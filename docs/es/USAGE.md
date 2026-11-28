@@ -178,7 +178,10 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | Comando | Qué hace |
 |---|---|
 | `pedacito gui [PROJECT]` | Abre el panel de control en el navegador |
+| `pedacito setup [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]` | Asistente guiado de primera ejecución: inspecciona el hardware (etiquetando la VRAM desconocida como `"unknown"`), recomienda modelos `tiny`/`small`/`medium` sin conexión, ejecuta `models pull`/`serve` con consentimiento, escribe la configuración, autocalibra y ejecuta una prueba rápida opcional |
 | `pedacito models scan` | Encuentra servidores locales, elige modelos, escribe perfiles y los mide |
+| `pedacito models pull MODEL [--runtime ollama\|lemonade\|llama.cpp] [--yes] [--dry-run] [--json]` | Descarga de modelo con consentimiento y solo por argv (`--dry-run` imprime el argv y endpoint exactos; se rechaza sin `--yes` en modo no interactivo) |
+| `pedacito models serve MODEL [--runtime ollama\|lemonade\|llama.cpp] [--port PORT] [--yes] [--dry-run] [--json]` | Inicio de servidor de modelo con consentimiento y solo por argv mediante `processes.start` o carga nativa (`--dry-run` imprime el argv y endpoint exactos; se rechaza sin `--yes` en modo no interactivo) |
 | `pedacito models [--profile NAME] [--model ID]` | Muestra los números ajustados del perfil activo (o de uno indicado); `--model` nombra el id del modelo para esa vista |
 | `pedacito models refresh` | Actualiza ahora la caché del catálogo models.dev (ventanas de contexto y precios de proveedores alojados); si la descarga falla, se conserva la caché anterior |
 | `pedacito config --check` | Prueba la conexión y la generación. `--doctor` también sondea la salida estructurada y muestra el entorno resuelto del proyecto. `--setup` ejecuta la configuración inicial; `--upgrade [--dry-run]` agrega a tu archivo las opciones recién documentadas |

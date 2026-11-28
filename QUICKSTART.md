@@ -508,11 +508,28 @@ design loop.
 
 ### B1. Check the connection
 
-First-time setup. This finds local servers, lists their models, and writes a
-profile for each one:
+First-time guided setup. `pedacito setup` probes your OS, CPU architecture, RAM,
+VRAM (labeled `"unknown"` rather than `0` on Windows AMD/Intel, falling back
+conservatively to RAM-based recommendations), free disk, local runtimes
+(`ollama`, `llama-server`, `lemonade-server`, `lms`), and running servers;
+recommends offline `tiny`/`small`/`medium` models; runs consent-gated pull/serve;
+writes your profile; auto-calibrates; and runs an optional smoke task:
 
 ```bash
-pedacito config --setup
+pedacito setup
+pedacito setup --dry-run --json
+pedacito setup --non-interactive --runtime ollama --model qwen2.5-coder:7b --yes --skip-smoke
+```
+
+You can also run the classic interactive config setup (`pedacito config --setup`),
+or manage downloads and serving explicitly with consent-gated `models pull` and
+`models serve` (both refuse without `--yes` in non-interactive mode unless
+`--dry-run` is given, and always use argv-only subprocesses with `shell=False`):
+
+```bash
+pedacito models pull qwen2.5-coder:7b --runtime ollama --dry-run
+pedacito models pull qwen2.5-coder:7b --runtime ollama --yes
+pedacito models serve qwen2.5-coder:7b --runtime ollama --port 11434 --yes
 ```
 
 Then verify the connection:
