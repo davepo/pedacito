@@ -15,12 +15,23 @@ pip install -e ".[dev]"
 ```
 
 ```bash
-pytest -q                       # the full suite
-pytest -q tests/test_doc_sync.py tests/test_release_hygiene.py   # docs and release guards
-ruff check pedacito tests       # lint
+pytest -q                       # la suite completa
+pytest -q tests/test_doc_sync.py tests/test_release_hygiene.py   # protecciones de docs y publicación
+ruff check pedacito tests scripts  # lint
+python scripts/quality_gate.py --all  # protecciones de código muerto, rendimiento y tamaño de prompts
 ```
 
 Se requiere Python 3.11 o superior. Las pruebas no deben necesitar un servidor de modelos en ejecución.
+
+## Controles continuos de calidad
+
+[`scripts/quality_gate.py`](../../scripts/quality_gate.py) aplica tres líneas base automatizadas en CI:
+
+- **Alcanzabilidad y código muerto (`--dead-code`):** ejecuta un barrido con `ast` de la biblioteca estándar sobre módulos, funciones y clases en `pedacito/` (más `vulture` opcional si está instalado en `PATH`), consultando [`scripts/dead_code_allowlist.json`](../../scripts/dead_code_allowlist.json) para puntos de entrada dinámicos, APIs públicas, utilidades de plataforma y elementos heredados pendientes de limpieza.
+- **Presupuestos de rendimiento (`--perf`):** mide la latencia de importación en frío (`pedacito`), la indexación de un fixture Python de 50 archivos con `index.build` y la latencia del manejador `/api/state` frente a [`perf_budget.json`](../../perf_budget.json). Usa `--multiplier FLOAT` (CI usa `--multiplier 2.0`) para escalar los límites `max_ms` en ejecutores más lentos.
+- **Inflación de tokens de prompt (`--prompt-bloat`):** verifica que los prompts del sistema y esquemas `lean` (en dos fases e intercalado) y `standard` gather por defecto se mantengan dentro de los límites de tokens fijados en [`perf_budget.json`](../../perf_budget.json).
+
+Ejecuta `python scripts/quality_gate.py --all --json` para obtener un informe legible por máquina (código de salida `0` si pasa, `1` si hay regresión).
 
 ## Mapa del código
 
