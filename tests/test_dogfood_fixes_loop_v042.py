@@ -171,3 +171,36 @@ def test_run_command_schema_explains_length_and_single_argv_limit():
     assert "<= 300 chars" in description
     assert "single argv command" in description
     assert "no shell pipes/&&" in description
+
+
+def test_policy_denial_breaks_agent_reanchor_repair_loop(tmp_path):
+    from pedacito import agent as agent_mod
+    from pedacito.edits import Result
+
+    cfg = Config()
+    cfg.repair_rounds = 3
+    idx = types.SimpleNamespace(root=tmp_path, files=[], units=[])
+    ag = agent_mod.Agent.__new__(agent_mod.Agent)
+    ag.cfg = cfg
+    ag.cfg.post_edit_check = False
+    ag.index = idx
+    ag.client = types.SimpleNamespace(
+        stream_truncated=False,
+        chat=lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("re-anchor LLM call must not fire on policy denial")))
+    ag._apply_counted = lambda *a, **kw: [
+        Result(file="nope.py", ok=False,
+               message="denied by policy (mode:plan): capability 'write' is refused")
+    ]
+    ag._baseline_findings = lambda *a, **kw: None
+    ag._task_budget_exceeded = lambda *a, **kw: False
+    emitted = []
+    ag.events = types.SimpleNamespace(
+        emit=lambda kind, **kw: emitted.append((kind, kw)))
+
+    results, _reply = ag.apply(
+        "--- FILE: nope.py\n<<<<<<< SEARCH\n=======\nx = 1\n>>>>>>> REPLACE\n",
+        dry_run=False, repair_rounds=3, backup_dir=None,
+    )
+    assert len(results) == 1 and not results[0].ok
+    assert any(k == "gate_error" and kw.get("gate") == "policy" for k, kw in emitted)

@@ -126,7 +126,20 @@ def typed_category(ev: dict) -> str:
     if kind == "step_rejected":
         return "schema_rejection" if ev.get("reason") == "malformed" else ""
     if kind == "gate_error":
+        if ev.get("gate") == "policy" or ev.get("obs_code") == "permission_denial":
+            return "permission_denial"
         return "format_error" if ev.get("gate") == "syntax" else "edit_failed"
+    if kind == "permission_decision":
+        return "permission_denial" if str(ev.get("decision") or "").lower() == "deny" else ""
+    if kind == "task":
+        return "edit_failed" if int(ev.get("edits_failed") or 0) > 0 else ""
+    if kind == "call":
+        return "truncation" if str(ev.get("finish") or "").lower() == "length" else ""
+    if kind == "prompt_error":
+        return "edit_failed"
+    if kind == "session_cancelled":
+        reason = str(ev.get("reason") or "").lower()
+        return "" if "daemon shutdown" in reason else "cancelled"
     if kind == "run_cancelled":
         return "cancelled"
     if kind == "finish":
