@@ -297,7 +297,7 @@ _RECIPES: tuple[dict[str, Any], ...] = (
 _RECIPE_BY_ID = {r["id"]: r for r in _RECIPES}
 
 
-def list_recipes() -> list[dict[str, Any]]:
+def list_recipes(*, cfg=None, root=None) -> list[dict[str, Any]]:
     """The codemod catalog, in stable documented order.
 
     Every entry names its ``id``, supported ``languages``, ``symbol`` role,
@@ -305,7 +305,42 @@ def list_recipes() -> list[dict[str, Any]]:
     ``options`` with explicit names, required flags and descriptions. The
     result is a deep copy: callers may mutate it without touching the registry.
     """
-    return copy.deepcopy(list(_RECIPES))
+    recipes = copy.deepcopy(list(_RECIPES))
+    if cfg is None:
+        return recipes
+    # Package codemods are declarative JSON only and remain hidden unless both
+    # the manifest trust pin and allow_package_codemods are active.
+    try:
+        from . import packages as packages_mod
+        roots = [None]
+        if root is not None:
+            roots.append(Path(root) / ".pedacito" / "packages")
+        known = {str(recipe["id"]) for recipe in recipes}
+        for package_root in roots:
+            for asset in packages_mod.package_asset_paths(
+                    "codemods", root=package_root, cfg=cfg):
+                files = ([asset] if asset.is_file() else
+                         sorted(asset.glob("*.json")) if asset.is_dir() else [])
+                for path in files:
+                    try:
+                        payload = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    rows = payload if isinstance(payload, list) else [payload]
+                    for row in rows:
+                        if not isinstance(row, dict) or not row.get("id"):
+                            continue
+                        item = copy.deepcopy(row)
+                        item["id"] = f"package:{path.parent.name}/{item['id']}"
+                        if item["id"] in known:
+                            continue
+                        item["status"] = "unverified"
+                        item["implemented"] = False
+                        recipes.append(item)
+                        known.add(item["id"])
+    except (OSError, ValueError):
+        pass
+    return recipes
 
 
 def _option_value(text: str) -> str:

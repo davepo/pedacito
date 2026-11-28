@@ -59,6 +59,7 @@ from . import profiles as profiles_mod
 from . import prompts as prompts_mod
 from . import roles as roles_mod
 from . import runner as runner_mod
+from . import safety
 from . import security
 from . import select as select_mod
 from . import servers as servers_mod
@@ -155,7 +156,7 @@ _SLASH_COMMANDS = [
     "/pin", "/rules", "/hybrid", "/arena",
     "/diff", "/checkpoints", "/undo", "/checkout", "/run", "/fix", "/tools",
     "/git",
-    "/update",
+    "/update", "/reload",
     "/expand", "/collapse",
     "/reset", "/sidebar", "/scroll", "/mouse", "/clear",
     "/quit", "/exit",
@@ -281,8 +282,10 @@ Pedacito TUI commands
   /fix                      send the last /run crash traceback into a repair
                             task
   /update [run]             check PyPI for a newer Pedacito and offer the
-                            upgrade (run skips the confirmation; editable
-                            installs get git-pull instructions)
+                             upgrade (run skips the confirmation; editable
+                             installs get git-pull instructions)
+  /reload                   refresh installed package metadata and themes
+  /NAME [ARGS...]           run a trusted package command template as a task
   /reset                    wipe .pedacito state (keeps memory and config)
   /sidebar                  toggle the activity / plan pane
   /scroll up|down|top|bottom|N
@@ -382,6 +385,8 @@ Comandos de Pedacito TUI
   /run [CMD]                ejecutar el punto de entrada detectado o CMD
   /fix                      enviar el último error de /run para repararlo
   /update [run]             buscar actualizaciones en PyPI y actualizar
+  /reload                   actualizar metadatos de paquetes y temas instalados
+  /NOMBRE [ARGS...]         ejecutar una plantilla de comando de paquete como tarea
   /reset                    limpiar el estado de .pedacito (conserva memoria)
   /sidebar                  mostrar u ocultar el panel de actividad / plan
   /scroll up|down|top|bottom|N  desplazar la transcripción
@@ -4297,6 +4302,9 @@ class TuiSession:
         if cmd == "security":
             self._security(arg)
             return
+        if cmd == "reload":
+            self._reload_packages()
+            return
         if cmd == "theme":
             self._theme(arg)
             return
@@ -4448,8 +4456,55 @@ class TuiSession:
                          "system")
             self._dirty = True
             return
+        if self._custom_command(cmd, arg):
+            return
         self._append(i18n.t("tui.unknown_command", lang=self.lang, cmd=cmd),
                      "error")
+
+    def _reload_packages(self) -> None:
+        """Refresh inert package metadata and theme state without importing code."""
+        from . import packages as packages_mod
+        try:
+            project_root = packages_mod._packages_root("project", self.root)
+            user_packages = packages_mod.reload_packages()
+            project_packages = packages_mod.reload_packages(root=project_root)
+            self._reload_theme()
+            self._append(i18n.t(
+                "tui.reload.done", lang=self.lang,
+                count=len(user_packages) + len(project_packages)), "system")
+        except (OSError, ValueError) as exc:
+            self._append(i18n.t(
+                "tui.reload.error", lang=self.lang,
+                message=safety.redact(str(exc))), "error")
+
+    def _custom_command(self, name: str, arguments: str) -> bool:
+        """Run a command asset as a prompt template, never as executable code."""
+        from . import packages as packages_mod
+        try:
+            paths = packages_mod.package_asset_paths(
+                "commands", cfg=self.cfg)
+            paths += packages_mod.package_asset_paths(
+                "commands",
+                root=packages_mod._packages_root("project", self.root),
+                cfg=self.cfg)
+            command_files = []
+            for asset in paths:
+                if asset.is_file():
+                    command_files.append(asset)
+                elif asset.is_dir():
+                    command_files.extend(
+                        p for p in asset.rglob("*.md") if p.is_file())
+            match = next((p for p in command_files
+                          if p.stem.casefold() == name.casefold()), None)
+            if match is None:
+                return False
+            template = match.read_text(encoding="utf-8")
+            prompt = packages_mod.expand_command(template, arguments, self.root)
+        except (OSError, ValueError, security.SecurityError) as exc:
+            self._append(f"Custom command failed: {exc}", "error")
+            return True
+        self.run_task(prompt)
+        return True
 
     def status_report(self) -> str:
         t = self.telemetry()

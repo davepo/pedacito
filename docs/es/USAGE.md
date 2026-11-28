@@ -598,6 +598,22 @@ verificación dentro del ciclo que existía cuando terminó la tarea. El contrat
 y el compromiso de privacidad están en
 [SECURITY.md — Exportación de trayectorias](SECURITY.md#exportación-de-trayectorias).
 
+## Paquetes locales y comandos personalizados
+
+`pdc pkg install RUTA` instala un paquete validado con `pedacito-package.toml`
+en el almacén del usuario; agrega `--scope project` para usar
+`.pedacito/packages/`. Las URL de Git se clonan con Git y el código del paquete
+no se importa ni se ejecuta. Usa `pdc pkg audit NOMBRE`, `pdc pkg list --json`,
+`pdc pkg reload` y `pdc pkg uninstall NOMBRE` para inspeccionar y administrar
+el archivo de bloqueo. Tras revisar el manifiesto, confía en él con
+`pdc trust --package NOMBRE_O_RUTA`.
+
+Los comandos de paquete se invocan en la TUI como `/nombre-del-comando`.
+Aceptan `$ARGUMENTS`, `$1` hasta `$9` y argumentos `@archivo` relativos al
+proyecto y seguros. `/reload` actualiza los metadatos de paquetes y temas sin
+ejecutar código del paquete. Los hooks y codemods requieren un manifiesto
+confiable y además activar `allow_package_hooks` o `allow_package_codemods`.
+
 ## Fijar contexto con `@`
 
 Menciona un archivo o un símbolo con `@` en tu prompt, y Pedacito fija su código fuente exacto en la

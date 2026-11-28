@@ -647,6 +647,26 @@ class DaemonServer:
                 if ws.state != "closed"]}
         if path == "/v1/sessions" and method == "POST":
             return self._create_or_attach(body)
+        if path == "/v1/reload" and method == "POST":
+            from . import packages as packages_mod, safety
+            try:
+                items = packages_mod.reload_packages()
+                project_root = body.get("root")
+                if project_root:
+                    project_root = Path(str(project_root)).expanduser().resolve()
+                    project_container = packages_mod._packages_root(
+                        "project", project_root)
+                    items += packages_mod.reload_packages(
+                        root=project_container)
+                return 200, {"ok": True, "packages": [
+                    {"name": item.name, "version": item.version,
+                     "kind": item.kind,
+                     "path": safety.redact(item.path.as_posix()),
+                     "trusted": item.trusted}
+                    for item in items]}
+            except (OSError, ValueError) as exc:
+                return 400, {"ok": False,
+                             "error": safety.redact(str(exc))}
         if path == "/v1/quiesce" and method == "POST":
             root = body.get("root")
             try:

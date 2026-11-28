@@ -1147,6 +1147,11 @@ class Config:
     # -- run without a shell, JSON event on stdin.
     hooks: dict = field(default_factory=dict)
     hook_timeout: int = 10
+    # Packages are metadata/content only by default. Package hooks and codemods
+    # require both a trusted manifest and these explicit user-scope gates.
+    packages_enabled: bool = True
+    allow_package_hooks: bool = False
+    allow_package_codemods: bool = False
     # Opt-in `fetch` action: URL -> readable text, domain-allowlisted.
     allow_fetch: bool = False
     fetch_allowed_hosts: tuple[str, ...] = ()
@@ -1755,8 +1760,10 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "allow_fetch", "fetch_allowed_hosts",
                "enable_web", "wrap_observations", "redact_secrets",
                "security_outbound_mode", "protected_paths", "auto_plan_file",
-               "allow_image_gen",
-               "permission_mode", "approval_policy", "policy_file",
+                "allow_image_gen",
+                "packages_enabled", "allow_package_hooks",
+                "allow_package_codemods",
+                "permission_mode", "approval_policy", "policy_file",
                "daemon_auto_start", "max_parallel_sessions")
 TRUST_FILE = "trusted_projects.json"
 
@@ -3838,6 +3845,11 @@ semantic_min_score = 0.2
 
 [agent]
 # Project context and the model's own checklist.
+# Package metadata and prompt assets are enabled by default. Package hooks and
+# codemods stay inert unless explicitly enabled AND their manifest is trusted.
+# packages_enabled = true
+# allow_package_hooks = false
+# allow_package_codemods = false
 use_project_instructions = true
 max_instruction_chars = 2000
 max_todo_chars = 1500

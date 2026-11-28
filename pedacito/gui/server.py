@@ -415,6 +415,27 @@ def _agents_route(method: str, path: str, query, body):
     return 404, {"ok": False, "detail": f"unknown agent action {action!r}"}
 
 
+@post("/api/reload")
+def _reload_packages(q, body=None):
+    """Refresh the current package inventory without executing package code."""
+    from .. import packages as packages_mod
+    from .. import safety
+    root = _project_root()
+    project_root = (packages_mod._packages_root("project", root)
+                    if root is not None else None)
+    try:
+        user = packages_mod.reload_packages()
+        project = (packages_mod.reload_packages(root=project_root)
+                   if project_root is not None else [])
+        return 200, {"ok": True, "packages": [
+            {"name": item.name, "version": item.version, "kind": item.kind,
+             "path": safety.redact(item.path.as_posix()),
+             "trusted": item.trusted}
+            for item in user + project]}
+    except (OSError, ValueError) as exc:
+        return 400, {"ok": False, "detail": safety.redact(str(exc))}
+
+
 @get("/api/state")
 def _state(q, body=None):
     # `status` carries the header/engine telemetry; the chat transcript rides

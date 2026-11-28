@@ -45,14 +45,37 @@ class HookResult:
         return self.decision == "deny"
 
 
-def _commands(cfg, event: str) -> list[str]:
+def _commands(cfg, event: str, root=None) -> list[str]:
     table = getattr(cfg, "hooks", None) or {}
     raw = table.get(event)
-    if not raw:
-        return []
-    if isinstance(raw, str):
-        return [raw]
-    return [str(c) for c in raw if str(c).strip()]
+    out = ([raw] if isinstance(raw, str) else
+           [str(c) for c in (raw or ()) if str(c).strip()])
+    # Package hooks are data-only JSON, and require both an unchanged trust
+    # pin and the explicit config opt-in in package_asset_paths.
+    try:
+        from . import packages as packages_mod
+        roots = [None]
+        if root is not None:
+            roots.append(Path(root) / ".pedacito" / "packages")
+        for package_root in roots:
+            for asset in packages_mod.package_asset_paths(
+                    "hooks", root=package_root, cfg=cfg):
+                files = ([asset] if asset.is_file() else
+                         sorted(asset.glob("*.json")) if asset.is_dir() else [])
+                for path in files:
+                    try:
+                        data = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    commands = data.get(event, []) if isinstance(data, dict) else []
+                    if isinstance(commands, str):
+                        out.append(commands)
+                    elif isinstance(commands, list):
+                        out.extend(str(command) for command in commands
+                                   if str(command).strip())
+    except (OSError, ValueError):
+        pass
+    return out
 
 
 def _argv(command: str, payload: dict) -> list[str]:
@@ -73,15 +96,15 @@ def _argv(command: str, payload: dict) -> list[str]:
     return out
 
 
-def has_hooks(cfg, event: str) -> bool:
-    return bool(_commands(cfg, event))
+def has_hooks(cfg, event: str, root=None) -> bool:
+    return bool(_commands(cfg, event, root))
 
 
 def fire(cfg, root, event: str, **fields) -> HookResult:
     """Run every command registered for `event`; the first deny wins, and
     contexts are concatenated. Never raises."""
     result = HookResult()
-    cmds = _commands(cfg, event)
+    cmds = _commands(cfg, event, root)
     if not cmds:
         return result
     try:
@@ -96,13 +119,13 @@ def fire(cfg, root, event: str, **fields) -> HookResult:
                           f"denied by policy ({decision.matched_rule}): "
                           f"{decision.reason}")
     payload = {"event": event, "cwd": str(root), **fields}
-    stdin = json.dumps(payload, default=str)
+    stdin = safety.redact(json.dumps(payload, default=str))
     timeout = max(1, int(getattr(cfg, "hook_timeout", 10) or 10))
     contexts: list[str] = []
     for command in cmds:
         argv = _argv(command, payload)
         if not argv:
-            print(f"[hook] {event}: could not parse `{command}`",
+            print(f"[hook] {event}: could not parse `{safety.redact(command)}`",
                   file=sys.stderr)
             continue
         try:
@@ -111,13 +134,14 @@ def fire(cfg, root, event: str, **fields) -> HookResult:
                 max_output=4000, stdin_text=stdin,
                 env=dict(safety.child_env(cfg), PEDACITO_EVENT=event))
         except Exception as e:              # a hook must never kill a run
-            print(f"[hook] {event}: `{command}` failed ({e})", file=sys.stderr)
+            print(f"[hook] {event}: `{safety.redact(command)}` failed "
+                  f"({safety.redact(str(e))})", file=sys.stderr)
             continue
         if stopped:
-            print(f"[hook] {event}: `{command}` stopped ({stopped}) after "
+            print(f"[hook] {event}: `{safety.redact(command)}` stopped ({stopped}) after "
                   f"{timeout}s", file=sys.stderr)
             continue
-        text = (out or "").strip()
+        text = safety.redact((out or "").strip())
         decision, message, context = "allow", "", ""
         if text.startswith("{") or text.endswith("}"):
             obj = None
@@ -136,7 +160,8 @@ def fire(cfg, root, event: str, **fields) -> HookResult:
             decision, message = "deny", message or text or "denied by hook"
             text = ""
         elif rc not in (0, 2) and rc is not None:
-            print(f"[hook] {event}: `{command}` exited {rc}", file=sys.stderr)
+            print(f"[hook] {event}: `{safety.redact(command)}` exited {rc}",
+                  file=sys.stderr)
         if text and event.startswith("post_"):
             context = context or text
         if decision == "deny" and event.startswith("pre_"):

@@ -207,6 +207,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito recover ACTION ...` | `list [PROJECT]` shows unfinished journals by UUID; `rollback TASK_ID [PROJECT] [--apply]` previews the bound pre-run checkpoint and writes only with `--apply`. `resume` and `cleanup` refuse when safety cannot be proved |
 | `pedacito update [--run]` | Check PyPI for a newer Pedacito and optionally upgrade this install |
 | `pedacito restore PROJ` | Undo the last write |
+| `pedacito pkg install|uninstall|list|audit|reload` | Manage offline-first local packages, their SHA-256 lockfile, and package audits; `--scope project` selects the project store |
 | `pedacito commit [--all] [-m MSG] [-y]` | Scan the staged diff for secrets, then create a local commit. Never pushes; `--no-model` drafts the message offline and `--allow-secrets` is the explicit override |
 | `pedacito pr [--base main] [--draft] [--dry-run] [-y]` | Draft a grounded title/body from the branch diff, commit log and recent checkpoints, then open the pull request with `gh`. Never pushes the branch |
 | `pedacito rename OLD NEW` | Multi-file symbol rename through the AST and the tokenizer, no model call. `--file` scopes it, `--strings` also renames whole-word string literals, `--include-labels` only test-label strings, `--apply` writes (default: diff preview) |
@@ -218,7 +219,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito eval` | Score the harness on fixture repositories. Use `--baseline` as a regression gate |
 | `pedacito bench [BENCHMARK\|all]` | Run the six-project diagnostic benchmark suite and hidden holdout rubric. `--list` and `--recent` need no model; `--json` and `--strict` fit CI |
 | `pedacito bench compare BASELINE CURRENT` | Gate two eval scorecards written by `pedacito eval --scorecard`: exit 0 pass, 1 regression, 2 invalid or incomparable. Needs no model; `--max-prompt-growth` defaults to 0, and `--strict` (or `--tolerance 0`) gates any pass-rate drop |
-| `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Upkeep and specialist tools. `mcp list` shows the named MCP servers' tools and trust flags |
+| `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Upkeep and specialist tools. `trust --package NAME_OR_PATH` pins reviewed package content; `mcp list` shows the named MCP servers' tools and trust flags |
 
 Benchmarks also run from the GUI through the **Benchmarks** button; the CLI
 command builds the same projects and writes the same reports.
@@ -591,6 +592,23 @@ task, so its result is reported by `--json`; the trajectory records the
 in-loop verification that existed when the task finished. The full metadata
 contract and the privacy trade are in
 [SECURITY.md — Trajectory export](SECURITY.md#trajectory-export).
+
+## Pinning context with `@`
+
+## Local packages and custom commands
+
+`pdc pkg install PATH` installs a validated `pedacito-package.toml` package into
+the user store; add `--scope project` to use `.pedacito/packages/` instead.
+Git URLs are cloned with Git and package code is not imported or run. Use
+`pdc pkg audit NAME`, `pdc pkg list --json`, `pdc pkg reload`, and
+`pdc pkg uninstall NAME` to inspect and manage the lockfile. Trust a manifest
+after review with `pdc trust --package NAME_OR_PATH`.
+
+Package-defined command templates are invoked in the TUI as `/command-name`.
+They accept `$ARGUMENTS`, `$1` through `$9`, and safe project-relative `@file`
+arguments. `/reload` refreshes package metadata and themes without executing
+package code. Hooks and codemods need both a trusted package manifest and the
+explicit `allow_package_hooks` or `allow_package_codemods` setting.
 
 ## Pinning context with `@`
 

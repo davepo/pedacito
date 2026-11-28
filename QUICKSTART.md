@@ -1172,6 +1172,8 @@ only the map is stale.
 | `pedacito prune PROJ` | Delete old sessions, backups, and events |
 | `pedacito reset PROJ [--reindex]` | Wipe `.pedacito/` runtime state. Code and config stay |
 | `pedacito trust PROJ` | Approve a project's `.pedacito.toml` so its execution settings and capability toggles apply |
+| `pedacito trust --package NAME_OR_PATH` | Pin a reviewed package manifest and its assets |
+| `pedacito pkg install|uninstall|list|audit|reload` | Manage local/Git packages, the SHA-256 lockfile and package capability audits |
 | `pedacito worktree create\|list\|remove NAME` | Manage isolated git worktrees |
 | `pedacito serve --root PROJ --name web -- npm run dev` | Start a named background server for the project |
 | `pedacito procs --root PROJ [logs\|stop NAME] [--all]` | List, tail or stop the project's background servers. The list hides superseded stopped entries; `--all` shows them |

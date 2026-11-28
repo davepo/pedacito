@@ -1,0 +1,469 @@
+"""Offline-first package installation, auditing and custom-command expansion.
+
+Package metadata is inert: this module never imports package Python code.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlparse
+
+from . import config, fileio, pkg_manifest, safety, security
+
+LOCK_FILENAME = "packages.lock.json"
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_GIT_SCHEMES = {"https", "http", "ssh", "git"}
+
+
+@dataclass(frozen=True)
+class InstalledPackage:
+    name: str
+    version: str
+    kind: str
+    path: Path
+    source: str
+    sha256: str
+    trusted: bool
+    capabilities: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class AuditReport:
+    name: str
+    version: str
+    capabilities: tuple[str, ...]
+    risk_level: str
+    warnings: tuple[str, ...]
+    trusted: bool
+
+
+def _packages_root(scope: str, root: Path | str | None) -> Path:
+    if scope not in ("user", "project"):
+        raise ValueError("scope must be 'user' or 'project'")
+    if root is not None:
+        explicit = Path(root).expanduser().resolve()
+        if scope == "project":
+            return security.resolve_safe_path(
+                explicit, Path(".pedacito") / "packages")
+        return explicit
+    if scope == "user":
+        return Path(config.USER_STATE_DIR) / "packages"
+    project_root = Path.cwd().resolve()
+    return security.resolve_safe_path(
+        project_root, Path(".pedacito") / "packages")
+
+
+def _read_lock(packages_root: Path) -> dict:
+    try:
+        lock_path = security.resolve_safe_path(
+            packages_root, LOCK_FILENAME)
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, security.SecurityError):
+        return {"schema_version": 1, "packages": {}}
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        return {"schema_version": 1, "packages": {}}
+    packages = data.get("packages")
+    if not isinstance(packages, dict):
+        return {"schema_version": 1, "packages": {}}
+    return data
+
+
+def _write_lock(packages_root: Path, data: dict) -> None:
+    packages_root.mkdir(parents=True, exist_ok=True)
+    lock = security.resolve_safe_path(packages_root, LOCK_FILENAME)
+    rel = lock.relative_to(packages_root).as_posix()
+    allowed, reason = security.check_sensitive_write(packages_root, rel)
+    if not allowed:
+        raise ValueError(reason)
+    fileio.write_bytes(
+        lock,
+        json.dumps(data, indent=2, sort_keys=True).encode("utf-8"),
+    )
+
+
+def _tree_sha256(root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
+        if path.name == ".git" or ".git" in path.relative_to(root).parts:
+            continue
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink() or security.is_junction_or_reparse(path):
+            raise ValueError(f"package contains a link/reparse point: {rel}")
+        if not path.is_file():
+            continue
+        if security.is_sensitive_path(rel):
+            raise ValueError(f"package contains a sensitive file: {rel}")
+        try:
+            payload = path.read_bytes()
+            text = payload.decode("utf-8")
+        except (UnicodeDecodeError, OSError):
+            text = ""
+        if text and security.scan_text_for_secrets(text, rel):
+            raise ValueError(f"package contains a credential-like secret: {rel}")
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\x00")
+        digest.update(path.read_bytes())
+        digest.update(b"\x00")
+    return digest.hexdigest()
+
+
+def _git_source(source: str) -> bool:
+    parsed = urlparse(source)
+    return parsed.scheme.lower() in _GIT_SCHEMES or source.startswith("git@")
+
+
+def _safe_source(source: str) -> str:
+    """A lockfile-safe source string with URL credentials/query removed."""
+    if not _git_source(source):
+        return Path(source).expanduser().as_posix()
+    parsed = urlparse(source)
+    if parsed.scheme:
+        host = parsed.hostname or ""
+        if parsed.port:
+            host = f"{host}:{parsed.port}"
+        return parsed._replace(netloc=host, query="", fragment="").geturl()
+    return safety.redact(source.split("?", 1)[0])
+
+
+def _git_executable() -> str:
+    git = shutil.which("git")
+    if not git:
+        raise ValueError("Git is required to install a Git package")
+    path = Path(git)
+    # On Windows subprocess cannot reliably execute .cmd shims with shell=False.
+    if os.name == "nt" and path.suffix.lower() in (".cmd", ".bat"):
+        exe = path.with_suffix(".exe")
+        if exe.is_file():
+            return str(exe)
+        raise ValueError("Git must resolve to git.exe on Windows")
+    return str(path)
+
+
+def _stage_source(source: str, staging: Path) -> tuple[Path, str]:
+    if _git_source(source):
+        result = subprocess.run(
+            [_git_executable(), "clone", "--depth", "1", "--", source,
+             str(staging)],
+            shell=False, check=False, capture_output=True, text=True,
+            timeout=300,
+        )
+        if result.returncode:
+            # Do not include raw remote stderr in user-facing output.
+            raise ValueError(f"git clone failed with exit code {result.returncode}")
+        git_dir = staging / ".git"
+        if git_dir.exists():
+            _remove_tree(git_dir)
+        return staging, _safe_source(source)
+
+    raw_source = Path(source).expanduser()
+    source_path = security.resolve_safe_path(
+        raw_source.parent if raw_source.is_absolute() else Path.cwd(),
+        raw_source.name if raw_source.is_absolute() else raw_source)
+    if not source_path.is_dir():
+        raise ValueError(f"package source is not a directory: {source_path}")
+    for item in source_path.rglob("*"):
+        if item.is_symlink() or security.is_junction_or_reparse(item):
+            raise ValueError(
+                f"local package contains a link/reparse point: "
+                f"{item.relative_to(source_path).as_posix()}")
+    shutil.copytree(source_path, staging, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(".git"))
+    return staging, source_path.as_posix()
+
+
+def install_package(
+    source, *, scope="user", root=None, trust=False, dry_run=False,
+) -> InstalledPackage:
+    """Validate and install a local directory or Git URL; package code is inert."""
+    source_text = str(source)
+    packages_root = _packages_root(scope, root)
+    with tempfile.TemporaryDirectory(prefix=".pdc-package-") as temp:
+        staged = Path(temp) / "package"
+        staged.mkdir()
+        package_dir, normalized_source = _stage_source(source_text, staged)
+        manifest = pkg_manifest.load_manifest(package_dir)
+        if not _NAME_RE.fullmatch(manifest.name):
+            raise ValueError(f"invalid package name: {manifest.name}")
+        digest = _tree_sha256(package_dir)
+        target = packages_root / manifest.name
+        if target.exists():
+            raise ValueError(f"package is already installed: {manifest.name}")
+        if dry_run:
+            return InstalledPackage(
+                manifest.name, manifest.version, manifest.kind, target,
+                safety.redact(normalized_source), digest, False,
+                manifest.capabilities)
+        packages_root.mkdir(parents=True, exist_ok=True)
+        target = security.resolve_safe_path(packages_root, manifest.name)
+        allowed, reason = security.check_sensitive_write(
+            packages_root, manifest.name, action="install")
+        if not allowed:
+            raise ValueError(reason)
+        installed_trusted = False
+        try:
+            with tempfile.TemporaryDirectory(
+                    prefix=".pdc-stage-", dir=packages_root) as install_tmp:
+                install_stage = Path(install_tmp) / "package"
+                shutil.copytree(package_dir, install_stage)
+                os.replace(install_stage, target)
+            if trust:
+                pkg_manifest.trust_manifest(target)
+                installed_trusted = pkg_manifest.is_manifest_trusted(target)
+            lock = _read_lock(packages_root)
+            lock["packages"][manifest.name] = {
+                "version": manifest.version,
+                "kind": manifest.kind,
+                "path": target.relative_to(packages_root).as_posix(),
+                "source": safety.redact(normalized_source),
+                "sha256": digest,
+                "trusted": installed_trusted,
+                "capabilities": list(manifest.capabilities),
+            }
+            _write_lock(packages_root, lock)
+        except Exception:
+            pkg_manifest.untrust_manifest(target)
+            _remove_tree(target)
+            raise
+        return InstalledPackage(
+            manifest.name, manifest.version, manifest.kind, target,
+            safety.redact(normalized_source), digest, installed_trusted,
+            manifest.capabilities)
+
+
+def _remove_tree(path: Path) -> None:
+    """Remove package data, retrying read-only files on Windows."""
+    def repair_and_retry(function, filename, _exc):
+        try:
+            os.chmod(filename, 0o700)
+            function(filename)
+        except OSError:
+            pass
+    shutil.rmtree(path, onerror=repair_and_retry)
+
+
+def list_packages(*, root=None) -> list[InstalledPackage]:
+    packages_root = (Path(root).expanduser().resolve() if root is not None
+                     else _packages_root("user", None))
+    lock = _read_lock(packages_root)
+    out: list[InstalledPackage] = []
+    for name, entry in sorted(lock["packages"].items()):
+        if not isinstance(name, str) or not _NAME_RE.fullmatch(name) \
+                or not isinstance(entry, dict):
+            continue
+        try:
+            target = security.resolve_safe_path(
+                packages_root, str(entry.get("path") or name))
+            manifest = pkg_manifest.load_manifest(target)
+        except (ValueError, OSError, security.SecurityError):
+            continue
+        try:
+            digest = _tree_sha256(target)
+        except ValueError:
+            digest = ""
+        out.append(InstalledPackage(
+            manifest.name, manifest.version, manifest.kind, target,
+            safety.redact(str(entry.get("source") or "")), digest,
+            pkg_manifest.is_manifest_trusted(target), manifest.capabilities))
+    return out
+
+
+def uninstall_package(name, *, scope="user", root=None) -> bool:
+    packages_root = _packages_root(scope, root)
+    key = str(name)
+    if not _NAME_RE.fullmatch(key):
+        raise ValueError("invalid package name")
+    lock = _read_lock(packages_root)
+    entry = lock["packages"].get(key)
+    if not isinstance(entry, dict):
+        return False
+    target = security.resolve_safe_path(
+        packages_root, str(entry.get("path") or key))
+    if target == packages_root:
+        raise ValueError("refusing to uninstall the package root")
+    allowed, reason = security.check_sensitive_write(
+        packages_root, target.relative_to(packages_root).as_posix(),
+        action="uninstall")
+    if not allowed:
+        raise ValueError(reason)
+    if target.exists():
+        pkg_manifest.untrust_manifest(target)
+        _remove_tree(target)
+    lock["packages"].pop(key, None)
+    _write_lock(packages_root, lock)
+    return True
+
+
+def audit_package(path_or_name, *, root=None) -> AuditReport:
+    candidate = Path(str(path_or_name)).expanduser()
+    packages_root = (Path(root).expanduser().resolve() if root is not None
+                     else _packages_root("user", None))
+    if candidate.exists():
+        path = security.resolve_safe_path(candidate.parent, candidate.name)
+    else:
+        path = security.resolve_safe_path(packages_root, str(path_or_name))
+    manifest = pkg_manifest.load_manifest(path)
+    warnings: list[str] = []
+    risky = set(manifest.capabilities) & {
+        "write_workspace", "run_commands", "network", "mcp_server",
+        "hooks", "codemods",
+    }
+    executable_kind = manifest.kind in ("extension", "hook", "codemod")
+    if risky:
+        warnings.append("declares elevated capabilities: " + ", ".join(sorted(risky)))
+    if executable_kind:
+        warnings.append(
+            f"package kind {manifest.kind!r} is execution-oriented; code is not auto-run")
+    for rel in manifest.entry_points.values():
+        resolved = security.resolve_safe_path(path, rel)
+        if security.is_sensitive_path(rel):
+            warnings.append(f"sensitive entry point: {rel}")
+        if resolved.is_file():
+            try:
+                text = resolved.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if safety.redact(text) != text:
+                warnings.append(f"secret-like text detected in {rel}")
+    trusted = pkg_manifest.is_manifest_trusted(path)
+    if not trusted:
+        warnings.append("manifest and assets are not trusted")
+    try:
+        package_root = (path.parent if path.name == pkg_manifest.MANIFEST_FILENAME
+                        else path)
+        lock_entry = _read_lock(packages_root)["packages"].get(manifest.name)
+        if isinstance(lock_entry, dict) and lock_entry.get("sha256"):
+            lock_target = security.resolve_safe_path(
+                packages_root, str(lock_entry.get("path") or manifest.name))
+            if lock_target == package_root:
+                current = _tree_sha256(package_root)
+                if current != str(lock_entry["sha256"]):
+                    warnings.append(
+                        "installed package tree checksum does not match the lockfile")
+    except (OSError, ValueError, security.SecurityError):
+        warnings.append("installed package tree could not be verified")
+    risk = "high" if risky or executable_kind else (
+        "medium" if warnings else "low")
+    return AuditReport(
+        manifest.name, manifest.version, manifest.capabilities,
+        risk, tuple(warnings), trusted)
+
+
+def reload_packages(*, root=None) -> list[InstalledPackage]:
+    """Refresh the inert package inventory; never imports or executes code."""
+    return list_packages(root=root)
+
+
+def package_asset_paths(kind: str, *, root=None, cfg=None) -> list[Path]:
+    """Return trusted prompt/data assets; executable asset classes stay gated."""
+    if kind not in pkg_manifest.ASSET_KINDS:
+        raise ValueError(f"unknown package asset kind: {kind}")
+    if cfg is not None and not getattr(cfg, "packages_enabled", True):
+        return []
+    if kind == "hooks" and not bool(
+            getattr(cfg, "allow_package_hooks", False)):
+        return []
+    if kind == "codemods" and not bool(
+            getattr(cfg, "allow_package_codemods", False)):
+        return []
+    result: list[Path] = []
+    for installed in list_packages(root=root):
+        try:
+            manifest = pkg_manifest.load_manifest(installed.path)
+        except ValueError:
+            continue
+        if kind == "hooks" and not (
+            pkg_manifest.is_manifest_trusted(installed.path)
+            and bool(getattr(cfg, "allow_package_hooks", False))
+        ):
+            continue
+        if kind == "codemods" and not (
+            pkg_manifest.is_manifest_trusted(installed.path)
+            and bool(getattr(cfg, "allow_package_codemods", False))
+        ):
+            continue
+        for rel in (manifest.assets or {}).get(kind, ()):
+            try:
+                path = security.resolve_safe_path(installed.path, rel)
+            except security.SecurityError:
+                continue
+            candidates = ([path] if path.is_file() else
+                          list(path.rglob("*")) if path.is_dir() else [])
+            unsafe = False
+            for candidate in candidates:
+                try:
+                    candidate_rel = candidate.relative_to(
+                        installed.path).as_posix()
+                    resolved = security.resolve_safe_path(
+                        installed.path, candidate_rel)
+                    if security.is_sensitive_path(candidate_rel):
+                        unsafe = True
+                        break
+                    if resolved.is_file():
+                        try:
+                            text = resolved.read_text(encoding="utf-8")
+                        except (OSError, UnicodeDecodeError):
+                            continue
+                        if security.scan_text_for_secrets(text, candidate_rel):
+                            unsafe = True
+                            break
+                except (security.SecurityError, ValueError, OSError):
+                    unsafe = True
+                    break
+            if unsafe:
+                continue
+            result.append(path)
+    return result
+
+
+def expand_command(template, arguments, root) -> str:
+    """Expand positional command args and safely read `@file` references."""
+    text = str(template)
+    args = ([str(v) for v in arguments] if not isinstance(arguments, str)
+            else [str(v) for v in shlex.split(arguments)])
+    root_path = Path(root).expanduser().resolve()
+    expanded_args: list[str] = []
+    for arg in args:
+        if arg.startswith("@"):
+            rel = arg[1:]
+            target = security.resolve_safe_path(root_path, rel)
+            if not target.is_file():
+                raise ValueError(f"command argument file is not a file: {rel}")
+            rel_path = target.relative_to(root_path).as_posix()
+            if security.is_sensitive_path(rel_path):
+                raise ValueError(f"refusing sensitive command argument file: {rel_path}")
+            allowed, reason = security.check_sensitive_write(
+                root_path, rel_path, action="read")
+            # check_sensitive_write allows ordinary reads; explicit sensitive
+            # checks above ensure a future policy cannot weaken this boundary.
+            if not allowed:
+                raise ValueError(reason)
+            content = target.read_text(encoding="utf-8")
+            if len(content) > 200_000:
+                raise ValueError(f"command argument file is too large: {rel_path}")
+            expanded_args.append(content)
+        else:
+            expanded_args.append(arg)
+    joined = " ".join(expanded_args)
+    def replace(match):
+        token = match.group(1)
+        if token == "ARGUMENTS":
+            return joined
+        index = int(token)
+        return expanded_args[index - 1] if len(expanded_args) >= index else ""
+    return safety.redact(re.sub(r"\$(ARGUMENTS|[1-9])\b", replace, text))
+
+
+__all__ = [
+    "AuditReport", "InstalledPackage", "audit_package", "expand_command",
+    "install_package", "list_packages", "package_asset_paths",
+    "reload_packages", "uninstall_package",
+]

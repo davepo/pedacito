@@ -270,6 +270,27 @@ COMMON_FLAGS = [
 
 CLI_COMMANDS = [
     {
+        "name": "pkg",
+        "usage": "pdc pkg install|uninstall|list|audit|reload ...",
+        "summary": "Install and audit local/Git packages, inspect the package "
+                   "lockfile, or refresh the inert package inventory.",
+        "keywords": ["package", "plugin", "custom command", "install package",
+                     "package trust", "reload"],
+        "examples": [
+            "pdc pkg install ./my-package --scope project",
+            "pdc pkg list --json",
+            "pdc pkg audit my-package",
+            "pdc pkg reload",
+        ],
+        "flags": [
+            {"flag": "--scope user|project",
+             "help": "select the user or current-project package store"},
+            {"flag": "--dry-run", "help": "validate without installing"},
+            {"flag": "--json", "help": "print machine-readable package data"},
+        ],
+        "common": False,
+    },
+    {
         "name": "index",
         "usage": "pedacito index PROJECT [--no-summaries | --resummarise]",
         "summary": "Build or refresh the project index (map + summaries) that "
@@ -1940,12 +1961,15 @@ CLI_COMMANDS = [
     },
     {
         "name": "trust",
-        "usage": "pedacito trust PROJECT [--yes]",
-        "summary": "Approve this project's .pedacito.toml so its hooks, MCP "
-                   "servers and verify commands may run.",
+        "usage": "pedacito trust PROJECT [--yes] | --package NAME_OR_PATH",
+        "summary": "Approve a project's execution config or pin a reviewed "
+                   "package manifest and its declared assets.",
         "keywords": ["project config", "approve", "execution", "security"],
-        "examples": ["pedacito trust .", "pedacito trust . --yes"],
+        "examples": ["pedacito trust .", "pedacito trust . --yes",
+                     "pedacito trust --package my-package"],
         "flags": [
+            {"flag": "--package NAME_OR_PATH",
+             "help": "trust a package manifest and its declared assets"},
             {"flag": "--yes", "help": "do not ask for confirmation"},
             {"flag": "--root DIR", "help": "project root"},
             {"flag": "--config FILE", "help": "use this config file"},
@@ -3877,6 +3901,9 @@ TOPICS = [
 # Exact GUI locations for the settings users ask about most. Everything else
 # gets the generic All settings path below.
 _SETTING_GUI = {
+    "packages_enabled": "Settings → All settings → Agent → packages_enabled",
+    "allow_package_hooks": "Settings → All settings → Agent → allow_package_hooks",
+    "allow_package_codemods": "Settings → All settings → Agent → allow_package_codemods",
     "vram_gb": "⚙ Settings → Model discovery → VRAM (GB), or Profiles → "
                "[Select Profile] → Connection & Capabilities → vram_gb",
     "base_url": "⚙ Settings → Profiles → [Select Profile] → Connection & "
@@ -3992,6 +4019,9 @@ _CONNECTION_KEYS = {
 _PROFILE_GROUPS = _REASONING_KEYS | _CONNECTION_KEYS
 
 _SETTING_KEYWORDS = {
+    "packages_enabled": ["packages", "package manager", "package loading"],
+    "allow_package_hooks": ["package hooks", "trusted hooks"],
+    "allow_package_codemods": ["package codemods", "trusted codemods"],
     "disable_thinking": ["thinking", "reasoning", "turn off thinking",
                          "disable reasoning", "no think", "no_think"],
     "thinking_suffix": ["/no_think", "thinking suffix", "qwen3"],

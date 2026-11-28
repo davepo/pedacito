@@ -528,7 +528,20 @@ edit or delete:
   The GUI twin is **Project ▾ → Skills library & creator…** (also linked from
   ⚙ Settings): browse every scope, preview which skills a task would inject,
   and create skills with the **✦ Auto-Draft from Description** button, saving
-  to the project or the global library.
+   to the project or the global library.
+- **Packages** are discovered when `packages_enabled` is true (the default).
+  Install validated local folders or Git URLs with
+  `pdc pkg install SOURCE`. User packages live in the user state directory;
+  `--scope project` stores them below `.pedacito/packages/`. The v1 lockfile
+  records package versions, sources and SHA-256 tree checksums. `pdc pkg audit`
+  reviews declared capabilities; `pdc trust --package NAME_OR_PATH` pins the
+  current manifest and declared assets. Package code is never imported on
+  installation or reload.
+- Package command assets are prompt templates invoked as `/NAME` in the TUI;
+  `$ARGUMENTS`, `$1`–`$9` and safe project-relative `@file` arguments are
+  supported. `/reload` refreshes package and theme metadata. Package hooks and
+  codemods are disabled unless the manifest is trusted and the corresponding
+  `allow_package_hooks` / `allow_package_codemods` setting is enabled.
 
 ### Project instructions
 
