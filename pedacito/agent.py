@@ -1843,7 +1843,7 @@ class Agent:
 
     def _hook(self, event: str, **fields):
         """Fire a user hook (hooks.py) when one is configured for `event`."""
-        if not hooks_mod.has_hooks(self.cfg, event):
+        if not hooks_mod.has_hooks(self.cfg, event, self.index.root):
             return hooks_mod.HookResult()
         return hooks_mod.fire(self.cfg, self.index.root, event, **fields)
 
