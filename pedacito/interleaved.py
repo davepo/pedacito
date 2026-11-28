@@ -302,6 +302,15 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
         "End the task. Call it once the work is done and verified, with a "
         "short summary of what changed (or why nothing could be done).",
         {"summary": _STR}, ("summary",)))
+    from .prompts import is_lean_profile
+    if is_lean_profile(cfg):
+        # The lean profile exposes only the 4-tool core: read, edit_file,
+        # write_file, finish -- plus `run` when it was actually offered (the
+        # conceptual `run_command` of LEAN_CORE_ACTIONS_INTERLEAVED).
+        core = {"read", "edit_file", "write_file", "finish"}
+        if "run" in tool_names(schemas):
+            core.add("run")
+        schemas = [s for s in schemas if s["function"]["name"] in core]
     return schemas
 
 
@@ -370,15 +379,22 @@ def _json_catalog(schemas: list[dict]) -> str:
 def build_system_prompt(cfg, schemas: list[dict], *, native: bool,
                         root=None) -> str:
     """The run's one system prompt. Deterministic: no clock, no counters."""
-    text = SYSTEM_PROMPT
     try:
         from . import prompts
-        text = prompts.with_project_rules(text, cfg, root)
-        lang = prompts.reply_language_directive(cfg)
-        if lang:
-            text += "\n\n" + lang
     except Exception:
-        pass
+        prompts = None
+    if prompts is not None and prompts.is_lean_profile(cfg):
+        text = prompts.lean_interleaved_system(cfg)
+    else:
+        text = SYSTEM_PROMPT
+        if prompts is not None:
+            try:
+                text = prompts.with_project_rules(text, cfg, root)
+                lang = prompts.reply_language_directive(cfg)
+                if lang:
+                    text += "\n\n" + lang
+            except Exception:
+                pass
     if not native:
         text += JSON_PROTOCOL + _json_catalog(schemas)
     return text

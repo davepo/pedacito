@@ -1035,9 +1035,11 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `scout_profile` | `""` | Perfil cuyo cliente ejecuta los pasos de búsqueda de la recolección mientras el perfil activo (arquitecto) planifica y edita; vacío = sin scout. |
 | `specialties` | `()` | En qué es bueno el modelo de este perfil, p. ej. `["coding", "testing_qa"]`; vacío = la tarjeta del modelo las detecta (heurísticas de nombre + biblioteca de arquitecturas + seis microsondas). Una lista explícita siempre gana sobre la tarjeta. Consulta [Enrutamiento automático por especialista](ARCHITECTURE.md#enrutamiento-automático-por-especialista). |
 | `auto_route_specialties` | false | Enruta cada tarea al perfil especialista que mejor coincida en los límites de las tareas (transferencia limpia de VRAM en un servidor local); `--auto-route` / `--no-auto-route` lo alternan por ejecución. |
+| `prompt_profile` | `"standard"` | `standard` (el paquete / esquema / catálogo de habilidades completo) o `lean` (un prompt de sistema imperativo de ~1.4k tokens y un núcleo de 4 herramientas — read/write/run/done en dos fases, read/edit/write/run/finish intercalado — con cero catálogo de habilidades, cero habilidades auto-inyectadas y cero boilerplate de web/navegador/MCP/LSP). `standard` es byte a byte idéntico al comportamiento anterior a que existiera este ajuste. |
 | `prompt_pack` | `""` | Densidad de instrucciones `tiny` / `small` / `full`; vacío = tarjeta del modelo y luego nivel. |
 | `answer_mode` | `""` | `rebuild` / `continue` / `auto`; vacío = tarjeta del modelo y luego `auto` (alojado) o `rebuild` (local). |
 | `compaction` | `"deterministic"` | Cómo se resumen las búsquedas plegadas: `deterministic`, `model` u `off` (recorte heredado por turno). |
+| `idle_compact_seconds` | `0` | Segundos de inactividad antes de que una sesión interactiva compacte su conversación almacenada en un resumen STATE (preservando el prefijo KV `messages[0:2]` byte a byte idéntico). `0` = desactivado. |
 | `rank_map` | true | Ordena el mapa para la tarea cuando no cabe completo. |
 | `repo_brief` / `max_brief_tokens` | true / 500 | Bloque de orientación determinista sobre el mapa. |
 | `verify_answer` | `"deterministic"` | `off` / `deterministic` / `full`: verifica las ediciones antes de escribirlas. |

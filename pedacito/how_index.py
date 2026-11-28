@@ -3891,6 +3891,8 @@ _SETTING_GUI = {
                             "dynamic_tool_pruning",
     "prompt_pack": "⚙ Settings → Profiles → [Select Profile] → Reasoning & "
                    "Execution Overrides → prompt_pack",
+    "prompt_profile": "⚙ Settings → Profiles → [Select Profile] → Reasoning & "
+                      "Execution Overrides → prompt_profile (standard / lean)",
     "answer_mode": "⚙ Settings → Profiles → [Select Profile] → Reasoning & "
                    "Execution Overrides → answer_mode",
     "edit_style": "⚙ Settings → Profiles → [Select Profile] → Reasoning & "
@@ -3921,8 +3923,8 @@ _SETTING_GUI = {
 _REASONING_KEYS = {
     "disable_thinking", "thinking_suffix", "step_reasoning_first",
     "incremental_edit_loop", "edit_plan_brief", "dynamic_tool_pruning",
-    "prompt_pack", "answer_mode", "edit_style", "edit_mode", "tool_mode",
-    "execution_mode",
+    "prompt_profile", "prompt_pack", "answer_mode", "edit_style", "edit_mode",
+    "tool_mode", "execution_mode",
     "best_of", "fuzzy_match", "temperature", "temperature_answer",
     "max_output_tokens", "context_tokens",
 }
@@ -3968,6 +3970,10 @@ _SETTING_KEYWORDS = {
     "step_reasoning_first": ["reasoning first", "reason before action"],
     "execution_mode": ["execution mode", "interleaved", "two phase",
                        "agentic loop", "agent loop", "task engine"],
+    "prompt_profile": ["lean prompt", "lean profile", "small prompt",
+                       "prompt profile", "minimal prompt", "four tools"],
+    "idle_compact_seconds": ["idle compaction", "idle compact", "compact when "
+                             "idle", "auto compact", "idle timeout"],
     "max_read_tokens": ["read budget", "token budget", "small context"],
     "max_gathered_chars": ["gather budget", "context budget", "small window"],
     "max_total_model_calls": ["call cap", "model call budget"],

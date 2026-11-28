@@ -972,6 +972,16 @@ conversation. Pedacito spends each on purpose.
   the actions that are enabled. With browser, shell and write off, the default
   lookup prompt is about 1,700 tokens instead of over 3,000; `tiny` is about 450.
   Override any section with `.pedacito/prompts/{gather,edit_format,answer}.md`.
+- **Lean prompt profile.** `prompt_profile = "lean"` ships a stripped-down
+  imperative system prompt (~1.4k tokens with the schema) and a 4-tool core —
+  `read`/`write`/`run`/`done` in two-phase gather, `read`/`edit_file`/
+  `write_file`/`run`/`finish` interleaved — with zero skill catalog,
+  auto-injected skills, or web/browser/MCP/LSP boilerplate. `standard` (the
+  default) is byte-identical to the behavior before the setting existed.
+- **Idle compaction.** An interactive session that sits untouched for
+  `idle_compact_seconds` folds its stored conversation into one `STATE` digest
+  the same way window pressure does, preserving the byte-identical
+  `messages[0:2]` KV-cache prefix; `0` disables it.
 - **One fold point.** A server caches the prompt *prefix*; rewriting an old
   turn throws the cache away from that turn on. So the lookup conversation is
   left alone until the window is really full, then the whole older band is

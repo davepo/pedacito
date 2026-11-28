@@ -3850,6 +3850,16 @@ class TuiSession:
         self._evict_servers()
         client, agent, idx = self._ensure_backend()
         cfg = self.cfg
+        if agent is not None:
+            # Interactive idle compaction: compact a conversation that sat
+            # untouched for idle_compact_seconds (time.monotonic(), so wall
+            # clock changes never matter), then stamp this task as activity.
+            compact = getattr(agent, "idle_compact_if_due", None)
+            mark = getattr(agent, "mark_activity", None)
+            if callable(compact):
+                compact()
+            if callable(mark):
+                mark()
         self._sync_pins()
         if self.resume_context:
             task = self.resume_context + "\n\nNEW TASK\n" + task

@@ -22,8 +22,10 @@ re-`read` before it is quoted.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import re
+from dataclasses import dataclass
 
 STATE_HEAD = ("RESULT:\nSTATE (earlier lookups, folded to free context -- the "
               "source they showed is no longer in this conversation; re-`read` "
@@ -182,3 +184,56 @@ def fold_middle(messages: list[dict], keep_pairs: int,
         {"role": "user", "content": STATE_HEAD + "\n" + state},
     ]
     return True
+
+
+@dataclass(frozen=True)
+class IdleCompactResult:
+    """Outcome of one idle compaction pass, with only redacted counts (never
+    raw message content). `prefix_hash_*` is the SHA-256 of the canonical JSON
+    of `messages[0:2]`, which idle compaction must always preserve."""
+    compacted: bool
+    messages_before: int
+    messages_after: int
+    chars_reclaimed: int
+    prefix_hash_before: str
+    prefix_hash_after: str
+
+
+def _prefix_hash(messages: list[dict]) -> str:
+    """SHA-256 of the canonical JSON of the first two messages -- the stable
+    KV-cache prefix that compaction must never touch."""
+    h = hashlib.sha256()
+    for m in messages[:2]:
+        h.update(json.dumps(m, sort_keys=True, default=str).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _total_chars(messages: list[dict]) -> int:
+    return sum(len(str(m.get("content") or "")) for m in messages)
+
+
+def idle_compact(messages: list[dict], *, keep_pairs: int = 2,
+                 max_chars: int = 1200,
+                 hypotheses: list[tuple[str, str]] | None = None
+                 ) -> IdleCompactResult:
+    """Compact an idle conversation into one STATE digest, preserving the
+    byte-identical `messages[0:2]` prefix.
+
+    This is `fold_middle` wrapped for interactive sessions: it returns a
+    redacted `IdleCompactResult` (counts and prefix hashes only, never message
+    text) so a caller can emit an `idle_compacted` event without leaking the
+    conversation. Fewer than 4 messages (or anything without the system + first
+    user pair) is left untouched; `fold_middle` guarantees the head is never
+    modified, so `prefix_hash_before == prefix_hash_after` always holds."""
+    before = len(messages)
+    chars_before = _total_chars(messages)
+    prefix_before = _prefix_hash(messages)
+    compacted = fold_middle(messages, keep_pairs=keep_pairs, max_chars=max_chars,
+                            hypotheses=hypotheses)
+    return IdleCompactResult(
+        compacted=compacted,
+        messages_before=before,
+        messages_after=len(messages),
+        chars_reclaimed=max(0, chars_before - _total_chars(messages)),
+        prefix_hash_before=prefix_before,
+        prefix_hash_after=_prefix_hash(messages))

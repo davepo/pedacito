@@ -875,6 +875,24 @@ def build_gather_json_schema(allowed_actions: list[str],
     return schema
 
 
+def _lean_offer_rows(cfg, core) -> list[tuple[str, str | None]]:
+    """The lean profile's 4-tool core: `read` and `done` always present,
+    `write` gated by allow_write, `run` gated by allow_shell. The schema and
+    the inspector read this same table, so neither can offer a tool the lean
+    core excludes."""
+    allow_write = bool(getattr(cfg, "allow_write", False))
+    allow_shell = bool(getattr(cfg, "allow_shell", False))
+    rows: list[tuple[str, str | None]] = []
+    for action in core:
+        if action == "write" and not allow_write:
+            rows.append((action, "config_disabled"))
+        elif action == "run" and not allow_shell:
+            rows.append((action, "config_disabled"))
+        else:
+            rows.append((action, None))
+    return rows
+
+
 def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     """Every action this run could offer, in schema order, each paired with
     None when its gate passes or with the reason it is absent. `schema_for`
@@ -885,7 +903,9 @@ def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     overlapping `git_diff` alias is omitted; a tiny profile keeps the small
     core, and `rename`/`remember`/`task`/`fetch` wait for the larger tiers.
     """
-    from .prompts import pack_for
+    from .prompts import pack_for, is_lean_profile, LEAN_CORE_ACTIONS_TWOPHASE
+    if is_lean_profile(cfg):
+        return _lean_offer_rows(cfg, LEAN_CORE_ACTIONS_TWOPHASE)
     pack = pack_for(cfg)
     tiny = pack == "tiny"
     compact_tier = pack in ("tiny", "small")
@@ -1016,6 +1036,7 @@ def _resolve_actions(cfg, task: str | None, force: tuple[str, ...] = ()):
     on the config."""
     had_task = hasattr(cfg, "_task_text")
     prev = getattr(cfg, "_task_text", None)
+    from .prompts import is_lean_profile
     if task is not None:
         cfg._task_text = task
     try:
@@ -1023,6 +1044,9 @@ def _resolve_actions(cfg, task: str | None, force: tuple[str, ...] = ()):
         offered = [name for name, absent in rows if absent is None]
         pruned: list[str] = []
         forced: list[str] = []
+        if is_lean_profile(cfg):
+            # The lean 4-tool core is never pruned and never forced wider.
+            return rows, offered, pruned, forced
         active = _prune_optional_actions(cfg, offered, force=tuple(force),
                                          pruned=pruned, forced=forced)
     finally:
@@ -1046,19 +1070,29 @@ def schema_for(cfg) -> dict:
     the same table `inspect_tools` reads."""
     _rows, actions, _pruned, _forced = _resolve_actions(
         cfg, None, _session_force(cfg))
+    from .prompts import is_lean_profile
 
     # Which fields no enabled action can use (computed from the tool opt-ins,
     # exactly as before, so default schemas stay byte-identical for the warm
-    # prompt cache). `content` stays: the always-available todo action uses
-    # it. `to` is only ever used by move.
+    # prompt cache). `content` stays on the standard profile: the always-available
+    # todo action uses it. `to` is only ever used by move.
     drop = set()
-    if not getattr(cfg, "allow_write", False):
+    if is_lean_profile(cfg):
+        # The 4-tool core never carries `to` (move/rename are out); `content`
+        # and `command` ride only when `write` / `run` are actually offered.
         drop.add("to")
-    if not (getattr(cfg, "allow_shell", False)
-            or getattr(cfg, "allow_serve", False)
-            or getattr(cfg, "allow_screenshots", False)
-            or getattr(cfg, "allow_browser", False)):
-        drop.add("command")
+        if "write" not in actions:
+            drop.add("content")
+        if "run" not in actions:
+            drop.add("command")
+    else:
+        if not getattr(cfg, "allow_write", False):
+            drop.add("to")
+        if not (getattr(cfg, "allow_shell", False)
+                or getattr(cfg, "allow_serve", False)
+                or getattr(cfg, "allow_screenshots", False)
+                or getattr(cfg, "allow_browser", False)):
+            drop.add("command")
     return build_gather_json_schema(
         actions, reasoning_first(cfg),
         compact=bool(getattr(cfg, "compact_step_schema", False)), drop=drop)
