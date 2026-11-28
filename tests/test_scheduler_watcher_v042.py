@@ -317,15 +317,17 @@ def test_snapshot_ignores_dirs_sensitive_files_and_nonmatching(tmp_path):
 
 
 def test_snapshot_never_follows_symlinks(tmp_path):
-    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "a.py").write_text("x = 1\n", encoding="utf-8")
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "escaped.py").write_text("secret = 1\n", encoding="utf-8")
     try:
-        (tmp_path / "link.py").symlink_to(outside / "escaped.py")
+        (proj / "link.py").symlink_to(outside / "escaped.py")
     except (OSError, NotImplementedError):
         pytest.skip("symlinks not available here")
-    snap = watcher.snapshot(tmp_path, patterns=("*.py",))
+    snap = watcher.snapshot(proj, patterns=("*.py",))
     assert "link.py" not in snap
     assert "escaped.py" not in snap
     assert sorted(snap) == ["a.py"]
@@ -334,7 +336,8 @@ def test_snapshot_never_follows_symlinks(tmp_path):
 def test_changes_between_detects_add_remove_modify(tmp_path):
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     before = watcher.snapshot(tmp_path, patterns=("*.py",))
-    (tmp_path / "a.py").write_text("x = 2\n", encoding="utf-8")
+    # Change byte length so modification is detected even within one NTFS mtime tick.
+    (tmp_path / "a.py").write_text("x = 222\n", encoding="utf-8")
     (tmp_path / "b.py").write_text("y = 1\n", encoding="utf-8")
     after = watcher.snapshot(tmp_path, patterns=("*.py",))
     assert watcher.changes_between(before, after) == ["a.py", "b.py"]
