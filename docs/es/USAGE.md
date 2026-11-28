@@ -182,7 +182,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito models [--profile NAME] [--model ID]` | Muestra los números ajustados del perfil activo (o de uno indicado); `--model` nombra el id del modelo para esa vista |
 | `pedacito models refresh` | Actualiza ahora la caché del catálogo models.dev (ventanas de contexto y precios de proveedores alojados); si la descarga falla, se conserva la caché anterior |
 | `pedacito config --check` | Prueba la conexión y la generación. `--doctor` también sondea la salida estructurada y muestra el entorno resuelto del proyecto. `--setup` ejecuta la configuración inicial; `--upgrade [--dry-run]` agrega a tu archivo las opciones recién documentadas |
-| `pedacito doctor [PROJECT]` | Alias de `pedacito config --doctor`: sondas de modelo/salida estructurada más el sandbox, el comando de pruebas detectado y el entorno resuelto sin conexión (intérprete, PATH, gestor de paquetes, evidencia). La detección nunca ejecuta un gestor de entornos |
+| `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]]` | Alias de `pedacito config --doctor`: sondas de modelo/salida estructurada más el sandbox, el comando de pruebas detectado y el entorno resuelto sin conexión (intérprete, PATH, gestor de paquetes, evidencia). La detección nunca ejecuta un gestor de entornos. `--bundle` escribe un ZIP de diagnóstico determinista y redactado, y sale sin conectar; no incluye código fuente, `.env` ni secretos sin procesar |
 | `pedacito calibrate` | Mide el modelo activo (o los perfiles locales con `--all`) y guarda una tarjeta de modelo que ajusta los valores por defecto. Los modelos alojados se rechazan |
 | `pedacito profiles [--recommend]` | Lista los perfiles con sus puntuaciones y sugiere enrutamiento de roles |
 | `pedacito profile [--show\|--run\|--reset]` | Muestra la instantánea de hardware, la última sonda de velocidad y el auto-ajuste activo; `--run` fuerza una sonda, `--reset` descarta las mediciones en caché |
@@ -215,6 +215,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito restore PROJ` | Deshace la última escritura |
 | `pedacito rename OLD NEW` | Renombrado de símbolos en varios archivos mediante el AST y el tokenizador, sin llamada al modelo. `--file` lo acota, `--strings` también renombra literales de cadena de palabra completa, `--include-labels` solo cadenas de etiquetas de prueba, `--apply` escribe (por defecto: vista previa del diff) |
 | `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | Lista, previsualiza o aplica una receta de codemod determinista (13 ids: imports, print→logger, extraer constante, anotación, parámetro, envolver try/context, mover símbolo/archivo, obsoleto, re-exportación). `--file`, `--symbol` y `--option KEY=VALUE` repetible; preview es lo predeterminado; apply requiere `allow_write` y confirma una única transacción atómica con instantáneas. La acción `codemod` del agente expone el mismo catálogo con `operation=list\|preview\|apply` |
+| `pedacito recipe list\|show\|run NAME` | Lista recetas de prompt incluidas, del usuario (`recipes/*.toml` en el directorio de configuración) y del proyecto (`.pedacito/recipes/*.toml`); `show` imprime un prompt y `run NAME [PROJECT] --var K=V ...` lo renderiza y ejecuta el motor normal de `ask`. `--dry-run` imprime el prompt renderizado sin conexión; `--json` es legible por máquina. Incluidas: `review-pr`, `add-tests`, `fix-lint`, `explain-arch` |
 | `pedacito image PROMPT` | Genera una imagen con un perfil de modelo de imagen configurado (`--out`, `--size WxH`, `--steps`, `--seed`, `--negative`, `--json`). Se guarda en `.pedacito/images/` |
 | `pedacito diag [PATH]` | Alias de `pedacito diagnose`: ejecuta el linter o verificador de tipos detectado en el proyecto |
 | `pedacito parsers prefetch [--languages ...]` | Precarga las gramáticas de tree-sitter para uso sin conexión o aislado, e informa ok o failed por lenguaje |
@@ -268,6 +269,63 @@ ofrece el mismo catálogo como acción `codemod` (`operation=list|preview|apply`
 con `recipe`, `file`, `symbol` y un objeto JSON `options`); allí `apply` pasa
 por el registro de mutaciones y las mismas compuertas de política, rutas
 protegidas y archivos sensibles.
+
+### Recetas de prompt
+
+Una receta de prompt es una tarea parametrizada guardada como TOML. Pedacito
+incluye cuatro: `review-pr` (requiere `--var base=main`), `add-tests`
+(`--var target=...`), `fix-lint` y `explain-arch` (`--var scope=...`). `list` y
+`show` funcionan sin conexión; `run --dry-run` renderiza el prompt y nunca
+llama a un modelo.
+
+```bash
+pedacito recipe list
+pedacito recipe show review-pr
+pedacito recipe run review-pr --var base=main --dry-run
+pedacito recipe run add-tests --var target=src/sync.py --apply
+```
+
+Un `run` real envía el texto renderizado por el flujo normal de `ask`, así que
+la indexación, los permisos, los presupuestos, la política, la verificación y
+la salida JSON se comportan igual que con una tarea escrita a mano. El `mode`
+de la receta elige el valor por defecto: `ask` es de solo lectura, `plan`
+empieza con el planificador y `apply` permite ediciones; `--apply` y `--plan`
+lo anulan para una ejecución.
+
+Añade tus propias recetas como archivos TOML en `.pedacito/recipes/` (proyecto)
+o en la carpeta `recipes/` del directorio de configuración del usuario. Una
+receta del proyecto gana sobre una del usuario con el mismo nombre, y ambas
+sobre una incluida:
+
+```toml
+name = "triage-issue"
+description = "Clasificar un issue de GitHub"
+mode = "ask"
+params = ["number"]
+prompt = """
+Lee el issue #{number}, reproduce el fallo si el informe es concreto y
+devuelve la causa probable, los archivos implicados y la información que
+falta. No modifiques archivos.
+"""
+```
+
+Los archivos de recetas del proyecto se abren con `resolve_safe_path`, así que
+una receta enlazada que apunte fuera del proyecto se omite. En el prompt de una
+receta, los marcadores `{name}` se reemplazan con las banderas repetibles
+`--var name=value`; cada parámetro declarado debe tener valor, y una variable
+no declarada se rechaza en lugar de descartarse en silencio.
+
+### Modo seguro
+
+`pdc --safe-mode <comando>` ejecuta cualquier comando en modo de solo lectura.
+`safe_mode` fija `permission_mode = "plan"` y desactiva shell, escrituras, MCP,
+web/fetch, hooks, skills e instrucciones del proyecto para esa ejecución; la
+CLI imprime un aviso de una línea y cada resumen JSON incluye
+`"safe_mode": true`. El interruptor es solo de ejecución: un `.pedacito.toml`
+o una variable `PEDACITO_*` no pueden activarlo ni desactivarlo, y el bucle
+vuelve a aplicar las restricciones en cada límite de tarea. Úsalo para revisar
+un repositorio desconocido o para una demostración en la que no se puede
+escribir nada.
 
 ### Recuperar una tarea interrumpida
 

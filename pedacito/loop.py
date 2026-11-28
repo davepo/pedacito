@@ -1537,6 +1537,8 @@ def run_verify(root: Path, command: str, timeout: int = 600, cfg=None
     `pytest`/`ruff` resolves as before. The whole process group is killed on
     timeout, so a GUI/launcher child cannot keep a window alive after the
     check gives up."""
+    if getattr(cfg, "safe_mode", False):
+        return False, "(safe mode: command execution is disabled)"
     rc, out, stopped, _ = proc_mod.run(
         command, cwd=root, timeout=timeout, shell=True, max_output=200_000,
         env=safety.child_env(cfg))
@@ -5071,6 +5073,13 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
     the prompt's own @mentions are always parsed by Agent.gather.
     `images` is an optional list of normalized image attachment dicts.
     """
+    if getattr(cfg, "safe_mode", False):
+        # Re-apply at the task boundary: a caller that flipped a capability
+        # on after config load still cannot escape --safe-mode.
+        from . import config as config_mod
+        config_mod.apply_safe_mode(cfg)
+        apply = False
+        review = False
     from . import memory as memory_mod
     has_saved_pinned = hasattr(cfg, "_pinned_refs")
     saved_pinned = getattr(cfg, "_pinned_refs", None)
@@ -6186,6 +6195,13 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
       is still paid for once, for the record, after the loop.
     """
     from .agent import Agent
+
+    if getattr(cfg, "safe_mode", False):
+        from . import config as config_mod
+        config_mod.apply_safe_mode(cfg)
+        apply = False
+        verify = ""
+        auto_install = False
 
     if pinned is not None:
         cfg._pinned_refs = [str(p).lstrip("@").strip()

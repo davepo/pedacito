@@ -820,6 +820,45 @@ respaldado) se reportan como hallazgos de higiene sin leer sus bytes. Los hallaz
 vista previa enmascarada y una huella SHA-256; los secretos en claro nunca salen del escáner. El
 comando sale con `0` si está limpio y con `1` si queda algún hallazgo.
 
+## Recetas de prompt, paquetes de diagnóstico y modo seguro (v0.4.2)
+
+**`pedacito recipe`.** Una receta es una plantilla de prompt TOML local, no
+código. Las recetas incluidas vienen dentro del paquete; las del proyecto viven
+en `.pedacito/recipes/*.toml` y se abren con `security.resolve_safe_path`, así
+que una receta enlazada que apunte fuera del proyecto se omite. Las recetas del
+usuario viven en la carpeta `recipes/` del directorio de configuración del
+usuario. `list` nunca llama a un modelo y `run --dry-run` solo renderiza el
+prompt. Un `run` real pasa el texto renderizado por el flujo normal de `ask`,
+de modo que siguen aplicándose las mismas puertas de permisos, presupuesto,
+política y redacción. Los valores de `--var K=V` son texto de tarea y se tratan
+como entrada no confiable, igual que cualquier otro prompt.
+
+**`pedacito doctor --bundle [OUT_ZIP]`.** El archivo es determinista y se
+construye solo con nombres de miembro fijos; nunca recorre ni copia el código
+fuente del proyecto. Contiene un informe de doctor redactado,
+`profiler.snapshot()`, el resumen del entorno sin conexión, `sandbox.status()`,
+`deps.all_extras_status()`, los últimos cinco resúmenes de eventos redactados y
+las claves de configuración efectivas que no son secretas. Cada miembro pasa
+por `safety.redact` y luego por `security.scan_text_for_secrets`; un hallazgo
+residual se enmascara o se reemplaza el texto completo, y la escritura se
+rechaza si el escaneo final aún coincide. Los campos de configuración con
+API keys o secretos (`api_key`, `api_key_env`, `api_key_keyring`, hooks, tablas
+de servidores MCP, tablas de perfiles y URLs de webhook) se omiten por
+completo. Una ruta de salida relativa se contiene dentro del proyecto con
+`resolve_safe_path`; una ruta absoluta se acepta como destino elegido por el
+usuario, pero se rechaza un nombre sensible, un destino `.env` o un archivo
+que no sea `.zip`. Los paquetes creados desde el mismo estado son idénticos
+byte a byte, así que un archivo de soporte se puede comparar y diferenciar.
+
+**`pdc --safe-mode`.** El modo seguro es un interruptor solo de ejecución.
+Fija `permission_mode = "plan"`, desactiva shell, escrituras, MCP, web/fetch,
+hooks, skills e instrucciones del proyecto, e imprime un aviso en stderr.
+Nunca se lee de `.pedacito.toml` ni de `PEDACITO_*`; solo la bandera de la CLI
+o una llamada explícita a `config.apply_safe_mode(cfg)` pueden activarlo, y el
+bucle vuelve a aplicar las restricciones en cada límite de tarea. Por tanto,
+la configuración de un proyecto no puede debilitarlo, y la salida JSON incluye
+`"safe_mode": true`.
+
 ## Límites conocidos y brechas
 
 Estos son límites reales. Léelos antes de depender de Pedacito para código no confiable.
