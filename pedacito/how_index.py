@@ -1516,6 +1516,36 @@ CLI_COMMANDS = [
         ],
     },
     {
+        "name": "import",
+        "usage": "pedacito import {claude,opencode,pi,cursor} [PROJECT] "
+                 "[--apply] [--overwrite] [--json]",
+        "summary": "Preview supported assistant instructions, commands, skills, "
+                   "rules and hook proposals. Read-only unless --apply is given; "
+                   "imported hooks are inert and untrusted.",
+        "keywords": ["import", "migrate", "claude code", "opencode", "pi",
+                     "cursor", "instructions", "commands", "skills", "hooks",
+                     "dry run"],
+        "examples": [
+            "pedacito import claude .",
+            "pedacito import opencode . --apply",
+            "pedacito import cursor . --apply --overwrite --json",
+        ],
+        "flags": [
+            {"flag": "SOURCE", "help": "claude, opencode, pi or cursor"},
+            {"flag": "PROJECT", "help": "the project (default: .)"},
+            {"flag": "--apply", "help": "write the previewed files"},
+            {"flag": "--overwrite",
+             "help": "replace existing target files (only with --apply)"},
+            {"flag": "--json", "help": "print the plan and result as JSON"},
+        ],
+        "notes": [
+            "The default preview writes nothing. Existing files are skipped "
+            "unless --overwrite is passed.",
+            "Imported hooks are commented proposals only. They are never "
+            "activated or executed by import.",
+        ],
+    },
+    {
         "name": "reset",
         "usage": "pedacito reset PROJECT [--dry-run] [--keep-memory] "
                  "[--reindex]",

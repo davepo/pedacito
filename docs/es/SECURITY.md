@@ -241,6 +241,18 @@ indexadas.
 
 ### La configuración del proyecto no es confiable por defecto
 
+`pedacito import {claude,opencode,pi,cursor}` es una operación local y sin conexión.
+Por defecto solo muestra una vista previa; para escribir se requiere `--apply`, y
+los destinos existentes requieren además la opción `--overwrite`. Las rutas se
+resuelven dentro del proyecto y se rechazan los destinos sensibles y los enlaces
+que escapan. La importación nunca ejecuta comandos ni hooks de origen. Las
+definiciones de hooks de Claude solo se copian como una propuesta comentada y
+explícitamente no confiable en `.pedacito/imported_hooks.toml.example`; no
+configuran Pedacito y requieren revisión humana y una acción de confianza
+separada antes de que cualquier hook pueda ejecutarse: revisa y adapta
+manualmente la propuesta en `.pedacito.toml`, y luego ejecuta
+`pdc trust PROJECT`. La importación no crea ni confía en `.pedacito.toml`.
+
 Un repositorio puede incluir un `.pedacito.toml`. Ese archivo no puede habilitar la ejecución por sí
 solo. Estos ajustes se ignoran en un archivo de proyecto hasta que lo leas y ejecutes
 `pedacito trust PROJECT`:
