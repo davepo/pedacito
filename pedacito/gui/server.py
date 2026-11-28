@@ -319,6 +319,102 @@ def _busy_reply(job):
               "or press Stop."})
 
 
+# --- Agent View backend (WP-4202A): live daemon / background sessions --------
+
+def _daemon_sessions() -> list:
+    """Live daemon sessions, or [] when no daemon is running. Never raises and
+    never blocks for long (2 s timeout): the GUI poll must stay responsive."""
+    try:
+        from .. import daemon as daemon_mod
+        code, body = daemon_mod.daemon_request("GET", "/v1/sessions",
+                                               timeout=2.0)
+        if code != 200:
+            return []
+        return list(body.get("sessions") or [])
+    except Exception:
+        return []
+
+
+def _agent_call(method: str, path: str, body=None):
+    """Call the loopback daemon; (None, None) when no daemon is running."""
+    from .. import daemon as daemon_mod
+    code, res = daemon_mod.daemon_request(method, path, body, timeout=3.0)
+    if code == 0:
+        return None, {"ok": False, "detail": "daemon not running"}
+    return code, res
+
+
+def _agents_list(q, body=None):
+    return 200, {"ok": True, "agents": _daemon_sessions()}
+
+
+def _agent_attach(sid, body=None):
+    code, res = _agent_call(
+        "POST", "/v1/sessions", {"session_id": sid, "client_id": "gui"})
+    if code is None:
+        return 503, res
+    if code not in (200, 201):
+        return code, {"ok": False,
+                      "detail": res.get("error") or f"status {code}"}
+    return 200, {"ok": True, "agent": res}
+
+
+def _agent_steer(sid, body=None):
+    message = str((body or {}).get("message")
+                  or (body or {}).get("text") or "").strip()
+    if not message:
+        return 400, {"ok": False, "detail": "message is required"}
+    code, res = _agent_call("POST", f"/v1/sessions/{sid}/steer",
+                            {"message": message})
+    if code is None:
+        return 503, res
+    if code != 200:
+        return code, {"ok": False,
+                      "detail": res.get("error") or f"status {code}"}
+    return 200, {"ok": True, "steered": True, **res}
+
+
+def _agent_cancel(sid, body=None):
+    code, res = _agent_call("POST", f"/v1/sessions/{sid}/cancel", {})
+    if code is None:
+        return 503, res
+    if code != 200:
+        return code, {"ok": False,
+                      "detail": res.get("error") or f"status {code}"}
+    return 200, {"ok": True, "cancelled": True, **res}
+
+
+def _agent_diff(sid, body=None):
+    code, res = _agent_call("GET", f"/v1/sessions/{sid}/diff")
+    if code is None:
+        return 503, res
+    if code != 200:
+        return code, {"ok": False,
+                      "detail": res.get("error") or f"status {code}"}
+    return 200, {"ok": True, **res}
+
+
+def _agents_route(method: str, path: str, query, body):
+    """Dispatch `/api/agents` (list) and `/api/agents/<id>/<action>` routes."""
+    parts = [p for p in path.split("/") if p]
+    if method == "GET":
+        if len(parts) == 2:
+            return _agents_list(query, body)
+        if len(parts) == 4 and parts[3] == "diff":
+            return _agent_diff(parts[2])
+        return 404, {"ok": False, "detail": "not found"}
+    if len(parts) != 4:
+        return 404, {"ok": False, "detail": "not found"}
+    sid, action = parts[2], parts[3]
+    if action == "attach":
+        return _agent_attach(sid, body)
+    if action == "steer":
+        return _agent_steer(sid, body)
+    if action == "cancel":
+        return _agent_cancel(sid, body)
+    return 404, {"ok": False, "detail": f"unknown agent action {action!r}"}
+
+
 @get("/api/state")
 def _state(q, body=None):
     # `status` carries the header/engine telemetry; the chat transcript rides
@@ -3359,6 +3455,10 @@ class _Handler(BaseHTTPRequestHandler):
             if url.path.startswith("/preview/"):
                 self._preview(url.path[len("/preview/"):])
                 return
+            if url.path == "/api/agents" or url.path.startswith("/api/agents/"):
+                code, obj = _agents_route("GET", url.path, query, None)
+                self._json(code, obj)
+                return
             if url.path == "/favicon.ico":
                 self._send(200, FAVICON_SVG, "image/svg+xml")
                 return
@@ -3391,6 +3491,24 @@ class _Handler(BaseHTTPRequestHandler):
                                  "detail": "Origin/Referer is not loopback"})
                 return
             url = urlparse(self.path)
+            if url.path == "/api/agents" or url.path.startswith("/api/agents/"):
+                self._discard_request_body()
+                body = {}
+                if url.path != "/api/agents":
+                    try:
+                        raw = review_mod.read_request_body(self, limit=MAX_BODY)
+                        body = json.loads(raw) if raw.strip() else {}
+                        if not isinstance(body, dict):
+                            body = {}
+                    except review_mod.RequestBodyError as e:
+                        self._json(e.status, {"ok": False, "detail": e.detail})
+                        return
+                    except ValueError:
+                        body = {}
+                code, obj = _agents_route("POST", url.path, parse_qs(url.query),
+                                          body)
+                self._json(code, obj)
+                return
             route = POST_ROUTES.get(url.path)
             if route is None:
                 self._discard_request_body()

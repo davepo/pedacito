@@ -1056,6 +1056,12 @@ class Config:
     daemon_auto_start: bool = False
     # Cap on subagents that may run in parallel (WP-4006); 3 by default.
     subagent_max_parallel: int = 3
+    # Cap on concurrent background sessions (`ask`/`auto`/`new --background`)
+    # the loopback daemon may run at once (validated 1..16). A submission that
+    # would exceed it is refused (HTTP 429 / a clear error) until one finishes
+    # or is cancelled. An execution switch, like daemon_auto_start: a project's
+    # own `.pedacito.toml` cannot change it until `pedacito trust`.
+    max_parallel_sessions: int = 3
 
     # --- Verification and tests ----------------------------------------------
     # Check an edit reply before/while applying it: "off", "deterministic"
@@ -1520,6 +1526,13 @@ def _coerce(name: str, value, path: Path | None = None):
                 f"{where}{name} must be a non-negative whole number of seconds "
                 f"(0 = disabled), got {value!r}")
         return value
+    if name == "max_parallel_sessions":
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or not 1 <= value <= 16:
+            raise ConfigError(
+                f"{where}{name} must be a whole number from 1 to 16, "
+                f"got {value!r}")
+        return value
     if name == "json_mode":
         norm = _JSON_MODE_ALIASES.get(str(value).strip().lower())
         if norm is None:
@@ -1744,7 +1757,7 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "security_outbound_mode", "protected_paths", "auto_plan_file",
                "allow_image_gen",
                "permission_mode", "approval_policy", "policy_file",
-               "daemon_auto_start")
+               "daemon_auto_start", "max_parallel_sessions")
 TRUST_FILE = "trusted_projects.json"
 
 

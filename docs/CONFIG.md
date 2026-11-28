@@ -869,6 +869,7 @@ Two keys set the default stance, and a per-project policy file can tighten it:
 | `daemon_port` | integer | `0` | Loopback port for the optional background daemon; `0` lets the OS choose an ephemeral one. |
 | `daemon_auto_start` | bool | false | Auto-start the background daemon for a run. An execution switch: a project config cannot turn it on until `pedacito trust`. |
 | `subagent_max_parallel` | integer | `3` | Cap on subagents that may run in parallel. |
+| `max_parallel_sessions` | integer | `3` | Cap (validated 1–16) on concurrent background sessions (`--background`) the loopback daemon runs at once; a submission over the cap is refused until one finishes or is cancelled. Trust-gated like `daemon_auto_start`. |
 
 The five modes are a strict lattice: `plan` ⊂ `ask` ⊂ `accept-edits` ⊂
 `workspace-write` ⊂ `danger`, and a subagent can only ever *intersect* (never

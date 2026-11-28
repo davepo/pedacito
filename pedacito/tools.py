@@ -4347,7 +4347,22 @@ def _run_gate(cfg, command: str, root, *, decision=None) -> str:
     return ""
 
 
-def tool_run(index, cfg, command: str) -> str:
+def _render_async_job(info) -> str:
+    """A short, redacted summary of one async job for the model."""
+    exit_part = (f", exit {info.exit_code}"
+                 if info.exit_code is not None else "")
+    head = (f"async job {info.job_id} [{info.status}] pid {info.pid} "
+            f"started {info.started_at:.0f}{exit_part}")
+    if info.command:
+        head += f"\ncommand: {info.command}"
+    tail = (info.log_tail or "").strip()
+    if tail:
+        head += f"\n--- log tail ---\n{tail}"
+    return head
+
+
+def tool_run(index, cfg, command: str, *, background: bool = False,
+             job_id: str = "", job_action: str = "") -> str:
     """Run one command in the project root and return its output. Gated by
     `allow_shell`.
 
@@ -4360,7 +4375,15 @@ def tool_run(index, cfg, command: str) -> str:
     -- and any package install (`pip install ...`), which fetches third-party
     code even when the shell is allowed -- asks the user first instead of
     failing: Allow Once/for Run/Always continue the command, Deny hands the
-    model a clean redirect."""
+    model a clean redirect.
+
+    Optional `background` / `job_id` / `job_action` (WP-4202A) drive a
+    task-scoped async command job through `processes.start_async_job` /
+    `poll_async_job` / `stop_async_job` when `allow_shell` is enabled. No new
+    gather action name is added: the model drives these through the existing
+    `run` action's optional parameters (native/interleaved tool call paths),
+    so standard/lean prompt schemas stay byte-identical.
+    """
     allow = bool(getattr(cfg, "allow_shell", False))
     broker = security.permission_broker_active()
     if not allow and not broker:
@@ -4368,6 +4391,25 @@ def tool_run(index, cfg, command: str) -> str:
                 "it to run tests or linters from the gather loop, or run the "
                 "command yourself.")
     cmd = _as_text(command).strip()
+    # --- async command jobs (task-scoped) ---------------------------------
+    action = str(job_action or "").strip().lower()
+    if action == "status":
+        from . import processes
+        info = processes.poll_async_job(index.root, str(job_id or "").strip())
+        return _render_async_job(info)
+    if action == "stop":
+        from . import processes
+        info = processes.stop_async_job(index.root, str(job_id or "").strip())
+        return _render_async_job(info)
+    if action == "start" or (background and not str(job_id or "").strip()):
+        if not cmd:
+            return "ERROR: run needs a `command`, e.g. `pytest -q`."
+        from . import processes
+        try:
+            info = processes.start_async_job(index.root, cmd, cfg=cfg)
+        except ValueError as e:
+            return f"ERROR: {e}"
+        return _render_async_job(info)
     if not cmd:
         return "ERROR: run needs a `command`, e.g. `pytest -q`."
     try:
@@ -6397,7 +6439,10 @@ def dispatch(index, cfg, step: dict, client=None, agent=None,
         return tool_api(index, cfg, _as_text(step.get("symbol")),
                         _as_text(step.get("pattern")))
     if action == RUN_ACTION:
-        return tool_run(index, cfg, step.get("command", ""))
+        return tool_run(index, cfg, step.get("command", ""),
+                        background=bool(step.get("background", False)),
+                        job_id=_as_text(step.get("job_id")) or "",
+                        job_action=_as_text(step.get("job_action")) or "")
     if action == RUN_TEST_ACTION:
         return tool_run_test(index, cfg,
                              _as_text(step.get("target")) or _as_text(step.get("file")),

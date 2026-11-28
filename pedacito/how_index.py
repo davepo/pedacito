@@ -866,6 +866,62 @@ CLI_COMMANDS = [
         "common": False,
     },
     {
+        "name": "agents",
+        "usage": "pedacito agents [list|attach|steer|cancel|diff] [SESSION_ID] "
+                 "[--message TEXT] [--json]",
+        "summary": "Supervise live daemon/background sessions: list them, "
+                   "attach a client, queue a steering message, cancel one, or "
+                   "show its redacted diff. `list` (the default) exits 0 with "
+                   "an empty list when no daemon is running.",
+        "keywords": ["agents", "background sessions", "supervise", "attach",
+                     "steer", "cancel", "diff", "daemon sessions",
+                     "agent view"],
+        "examples": [
+            "pedacito agents list",
+            "pedacito agents attach ses_abc123",
+            "pedacito agents steer ses_abc123 --message \"check sync.py first\"",
+            "pedacito agents cancel ses_abc123",
+            "pedacito agents diff ses_abc123",
+            "pedacito agents list --json",
+        ],
+        "flags": [
+            {"flag": "list", "help": "list live sessions (default)"},
+            {"flag": "attach SESSION_ID", "help": "attach a client to a session"},
+            {"flag": "steer SESSION_ID --message TEXT",
+             "help": "queue a steering message"},
+            {"flag": "cancel SESSION_ID", "help": "cancel a running session"},
+            {"flag": "diff SESSION_ID", "help": "show a session's redacted diff"},
+            {"flag": "--message TEXT", "help": "steering message (with steer)"},
+            {"flag": "--json", "help": "print one JSON object"},
+        ],
+        "notes": [
+            "every action talks to the loopback daemon; offline it reports "
+            "\"daemon not running\" and exits cleanly",
+            "background sessions are bounded by max_parallel_sessions",
+        ],
+        "common": False,
+    },
+    {
+        "name": "sessions",
+        "usage": "pedacito sessions [--json]",
+        "summary": "Alias of `pedacito agents list`: list the live daemon/"
+                   "background sessions. Exits 0 with an empty list when no "
+                   "daemon is running.",
+        "keywords": ["sessions", "daemon sessions", "list sessions",
+                     "background sessions"],
+        "examples": [
+            "pedacito sessions",
+            "pedacito sessions --json",
+        ],
+        "flags": [
+            {"flag": "--json", "help": "print one JSON object"},
+        ],
+        "notes": [
+            "alias of `pedacito agents list`",
+        ],
+        "common": False,
+    },
+    {
         "name": "config",
         "usage": "pedacito config [--init | --setup | --check | --doctor | "
                  "--upgrade [--dry-run] | --reference]",
@@ -4052,6 +4108,9 @@ _SETTING_KEYWORDS = {
                               "subagent concurrency"],
     "daemon_port": ["daemon port", "background daemon port"],
     "daemon_auto_start": ["daemon", "auto start daemon", "background daemon"],
+    "max_parallel_sessions": ["background sessions", "parallel sessions",
+                              "concurrent sessions", "background cap",
+                              "max parallel"],
     "auto_install_deps": ["pip install", "missing module", "dependency"],
     "enable_run_test_in_gather": ["run tests in gather", "pytest during "
                                   "investigation", "live traceback", "run_test"],

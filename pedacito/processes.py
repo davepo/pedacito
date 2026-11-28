@@ -42,10 +42,11 @@ import threading
 import time
 import uuid
 from ctypes import wintypes
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import browser, fileio, proc, safety, security
+from . import browser, fileio, proc, safety, sandbox, security
 from .index import state_dir
 
 PROC_DIR = "procs"
@@ -1189,6 +1190,292 @@ def stop(root, name: str) -> str:
     rec["stopped"] = time.time()
     _write_record(root, rec)
     return f"stopped {name} (pid {pid})"
+
+
+# --------------------------------------------------------------------------- #
+# Task-scoped async command jobs (WP-4202A)
+# --------------------------------------------------------------------------- #
+# A `run`-style command the harness starts WITHOUT waiting, so a single task
+# can drive a long-lived step (a build, a server warm-up, a slow test) across
+# several gather steps. Unlike the dev-server registry above, these jobs are
+# task-scoped: they live under `.pedacito/procs/async/`, are reaped on session
+# cancellation through `SessionResourceRegistry`, and their log tail is
+# redacted before it reaches the model or any log/event payload.
+
+@dataclass(frozen=True)
+class AsyncJobInfo:
+    """A JSON-safe snapshot of one task-scoped background command job."""
+
+    job_id: str
+    command: str
+    status: str
+    pid: int
+    started_at: float
+    exit_code: int | None
+    log_tail: str
+
+
+def _async_dir(root) -> Path:
+    return state_dir(Path(root), PROC_DIR, "async")
+
+
+def _async_record_path(root: Path, job_id: str) -> Path:
+    return _async_dir(root) / f"{_safe_name(job_id)}.json"
+
+
+def _async_log_path(root: Path, job_id: str) -> Path:
+    return _async_dir(root) / f"{_safe_name(job_id)}.log"
+
+
+def _read_async_record(root: Path, job_id: str) -> dict | None:
+    try:
+        data = json.loads(_async_record_path(root, job_id).read_text(
+            encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_async_record(root: Path, rec: dict) -> None:
+    path = _async_record_path(root, str(rec.get("job_id") or ""))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fileio.write_bytes(path, json.dumps(rec, indent=1).encode("utf-8"))
+
+
+def _async_log_tail(root: Path, job_id: str, tail_lines: int = 40) -> str:
+    """The last `tail_lines` of a job's log, redacted and containment-checked.
+
+    A hand-edited record can never point the reader outside the async job dir
+    (same gate as `_log_tail`), and every line passes `safety.redact` so a
+    credential a command printed never reaches a prompt or an event payload."""
+    rec = _read_async_record(root, job_id)
+    if rec is None:
+        return ""
+    raw = str(rec.get("log") or "")
+    if not raw:
+        return ""
+    path = Path(raw)
+    try:
+        security.resolve_safe_path(_async_dir(root), path)
+    except (security.SecurityError, OSError, ValueError, RuntimeError):
+        return ""
+    tail_lines = max(1, int(tail_lines or 40))
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - _LOG_TAIL_BYTES))
+            data = fh.read()
+    except (OSError, ValueError):
+        return ""
+    text = data.decode("utf-8", errors="replace")
+    lines = text.splitlines()[-tail_lines:]
+    return safety.redact("\n".join(lines))
+
+
+def _register_async_job(root: Path, job_id: str) -> str | None:
+    """Register `stop_async_job(root, job_id)` as the session's cleanup (D13)."""
+    try:
+        from . import session_ctx
+        sess = session_ctx.current_session()
+    except Exception:
+        return None
+    if sess is None or sess.resource_registry is None:
+        return None
+    try:
+        return sess.resource_registry.register(
+            "subprocess", f"async job {job_id}",
+            lambda: _stop_async_quiet(root, job_id))
+    except Exception:
+        return None
+
+
+def _stop_async_quiet(root: Path, job_id: str) -> None:
+    try:
+        stop_async_job(root, job_id)
+    except Exception:
+        pass
+
+
+def _unregister_async_job(resource_id: str | None) -> None:
+    if not resource_id:
+        return
+    try:
+        from . import session_ctx
+        sess = session_ctx.current_session()
+        if sess is not None and sess.resource_registry is not None:
+            sess.resource_registry.unregister(resource_id)
+    except Exception:
+        pass
+
+
+def _child_exit_code(pid: int) -> int | None:
+    child = _get_child(pid)
+    if child is None:
+        return None
+    try:
+        return child.poll()
+    except (OSError, ValueError):
+        return None
+
+
+def start_async_job(root, command, *, cfg, timeout_s: int = 300) -> AsyncJobInfo:
+    """Start `command` as a task-scoped background job and return its snapshot.
+
+    Runs argv-only (`shell=False`), sandboxed via `sandbox.py`, with a scrubbed
+    environment (`safety.child_env`), and registered on the bound session's
+    `resource_registry` so D13 cancellation reaps it. `timeout_s` is a ceiling
+    the caller (or a future reaper) may use; the child is not killed here.
+    """
+    root = Path(root).resolve()
+    job_id = f"job_{uuid.uuid4().hex[:12]}"
+    if isinstance(command, (list, tuple)):
+        argv = [str(x) for x in command]
+        command_text = shlex.join(argv) if argv else ""
+    else:
+        command_text = str(command or "").strip()
+        argv = _argv(command_text) if command_text else []
+    if not argv:
+        raise ValueError("empty command")
+    try:
+        run_argv, _note = sandbox.wrap(argv, cfg, root)
+    except sandbox.SandboxRefused as exc:
+        raise ValueError(f"sandbox refused: {exc}") from exc
+    env = safety.child_env(cfg)
+    log = _async_log_path(root, job_id)
+    rec = {
+        "job_id": job_id, "command": command_text, "pid": 0,
+        "cwd": str(root), "log": str(log), "job": "", "job_note": "",
+        "born": 0.0, "started": time.time(), "status": "starting",
+        "exit_code": None, "session_id": _current_session_id(),
+    }
+    _write_async_record(root, rec)
+    p = None
+    job = job_note = ""
+    born = 0.0
+    born_ft = 0
+    try:
+        with log.open("ab") as fh:
+            p = proc.spawn(run_argv, cwd=root, env=env,
+                           stdout=fh, stderr=subprocess.STDOUT,
+                           suspended=(os.name == "nt"))
+        with _CHILDREN_LOCK:
+            _CHILDREN[p.pid] = p
+        if os.name == "nt":
+            k = _kernel32()
+            if k is not None:
+                ft = _process_created(k, p.pid)
+                if ft:
+                    born_ft = ft
+                    born = _ft_to_unix(ft)
+        elif sys.platform == "linux":
+            born = _linux_proc_start_ticks(p.pid)
+        job, job_note = _job_wrap(p.pid, f"async-{job_id}")
+        if not _resume_child(p):
+            _forget_child(p.pid)
+            try:
+                p.kill()
+                p.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            with log.open("ab") as fh:
+                p = proc.spawn(run_argv, cwd=root, env=env,
+                               stdout=fh, stderr=subprocess.STDOUT)
+            with _CHILDREN_LOCK:
+                _CHILDREN[p.pid] = p
+            job, job_note = _job_wrap(p.pid, f"async-{job_id}")
+    except (OSError, ValueError) as exc:
+        rec.update(status="error", error=str(exc)[:400])
+        _write_async_record(root, rec)
+        return AsyncJobInfo(job_id=job_id, command=command_text, status="error",
+                            pid=0, started_at=float(rec["started"]),
+                            exit_code=None,
+                            log_tail=safety.redact(str(exc)[:400]))
+    rec.update(pid=p.pid, job=job, job_note=job_note, born=born,
+               status="running")
+    if born_ft:
+        rec["born_ft"] = born_ft
+    _write_async_record(root, rec)
+    resource_id = _register_async_job(root, job_id)
+    if resource_id:
+        rec["resource_id"] = resource_id
+        _write_async_record(root, rec)
+    return AsyncJobInfo(job_id=job_id, command=command_text, status="running",
+                        pid=p.pid, started_at=float(rec["started"]),
+                        exit_code=None, log_tail=_async_log_tail(root, job_id))
+
+
+def poll_async_job(root, job_id, *, tail_lines: int = 40) -> AsyncJobInfo:
+    """Return a live snapshot of `job_id`; marks the record exited when the
+    child is gone, and redacts the log tail."""
+    root = Path(root).resolve()
+    rec = _read_async_record(root, job_id)
+    if rec is None:
+        return AsyncJobInfo(job_id=job_id, command="", status="unknown",
+                            pid=0, started_at=0.0, exit_code=None,
+                            log_tail=f"ERROR: no async job named '{job_id}'")
+    pid = int(rec.get("pid") or 0)
+    born = float(rec.get("born") or 0.0)
+    status = str(rec.get("status") or "running")
+    exit_code = rec.get("exit_code")
+    if status == "running" and pid:
+        if not (_pid_matches_born(pid, born) and _alive(pid)):
+            exit_code = _child_exit_code(pid)
+            status = "exited"
+            rec["status"] = status
+            rec["exit_code"] = exit_code
+            _write_async_record(root, rec)
+    return AsyncJobInfo(
+        job_id=job_id, command=str(rec.get("command") or ""), status=status,
+        pid=pid, started_at=float(rec.get("started") or 0.0),
+        exit_code=exit_code, log_tail=_async_log_tail(root, job_id, tail_lines))
+
+
+def stop_async_job(root, job_id) -> AsyncJobInfo:
+    """Stop one async job and its descendants (process group / Windows job
+    object), dropping the D13 cleanup registration. A partial reaping keeps
+    the registration so teardown can retry."""
+    root = Path(root).resolve()
+    rec = _read_async_record(root, job_id)
+    if rec is None:
+        return AsyncJobInfo(job_id=job_id, command="", status="unknown",
+                            pid=0, started_at=0.0, exit_code=None,
+                            log_tail=f"ERROR: no async job named '{job_id}'")
+    pid = int(rec.get("pid") or 0)
+    kw: dict = {}
+    if rec.get("born_ft"):
+        kw["born_ft"] = int(rec["born_ft"])
+    note = _terminate_pid(pid, str(rec.get("job") or ""),
+                          started=float(rec.get("started") or 0.0),
+                          born=float(rec.get("born") or 0.0), **kw)
+    if note:
+        rec["status"] = "stop_incomplete"
+        rec["stop_note"] = note
+        rec["exit_code"] = _child_exit_code(pid)
+        _write_async_record(root, rec)
+        return AsyncJobInfo(
+            job_id=job_id, command=str(rec.get("command") or ""),
+            status="stop_incomplete", pid=pid,
+            started_at=float(rec.get("started") or 0.0),
+            exit_code=rec.get("exit_code"),
+            log_tail=_async_log_tail(root, job_id))
+    _unregister_async_job(rec.get("resource_id"))
+    child = _get_child(pid)
+    exit_code = _child_exit_code(pid)
+    if child is not None:
+        try:
+            child.wait(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    _forget_child(pid)
+    rec["status"] = "stopped"
+    rec["exit_code"] = exit_code
+    rec["stopped"] = time.time()
+    _write_async_record(root, rec)
+    return AsyncJobInfo(job_id=job_id, command=str(rec.get("command") or ""),
+                        status="stopped", pid=pid,
+                        started_at=float(rec.get("started") or 0.0),
+                        exit_code=exit_code,
+                        log_tail=_async_log_tail(root, job_id))
 
 
 _BASE_SUFFIX_RE = re.compile(r"-\d+$")

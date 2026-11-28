@@ -160,6 +160,21 @@ def _add_execution_mode(p):
                    help=i18n.t("cli.opt.execution_mode"))
 
 
+def _add_background_flags(p):
+    """--background / --worktree-branch / --no-worktree (ask/auto/new)."""
+    p.add_argument("--background", action="store_true",
+                   help="run in the background: submit the task to the "
+                        "loopback daemon (worktree-isolated by default) and "
+                        "print the session id immediately; bounded by "
+                        "max_parallel_sessions")
+    p.add_argument("--worktree-branch", metavar="NAME", default=None,
+                   help="worktree name for a --background run (default: the "
+                        "command name)")
+    p.add_argument("--no-worktree", action="store_true",
+                   help="with --background: run in the project directory "
+                        "instead of an isolated git worktree")
+
+
 def _add_allow_tool(p):
     """--allow-tool NAME: restore one action dynamic pruning removed, for this
     task only. Never overrides config, capability, consent or policy."""
@@ -3572,7 +3587,8 @@ def _cmd_daemon(args) -> int:
               file=sys.stderr)
         return 1
 
-    server = daemon_mod.DaemonServer(port=port, state_dir=state_dir)
+    server = daemon_mod.DaemonServer(port=port, state_dir=state_dir,
+                                     runner=daemon_mod.run_task_in_session)
     info = server.start()
     if json_out:
         payload = dict(info)
@@ -3589,6 +3605,185 @@ def _cmd_daemon(args) -> int:
         pass
     finally:
         server.stop()
+    return 0
+
+
+def _cmd_agents(args) -> int:
+    """`pedacito agents [list|attach|steer|cancel|diff] [SESSION_ID]` and its
+    `pedacito sessions` alias: supervise live daemon/background sessions."""
+    from . import daemon as daemon_mod
+
+    action = str(getattr(args, "action", "list") or "list").lower()
+    sid = str(getattr(args, "session_id", "") or "").strip()
+    json_out = bool(getattr(args, "json", False))
+    if action == "list":
+        info = daemon_mod.read_daemon_info()
+        if info is None:
+            if json_out:
+                print(json.dumps({"sessions": []}))
+            else:
+                print("daemon not running")
+            return 0
+        code, body = daemon_mod.daemon_request(
+            "GET", "/v1/sessions", timeout=3.0)
+        sessions = (body.get("sessions") or []) if code == 200 else []
+        if json_out:
+            print(json.dumps({"sessions": sessions}, default=str))
+            return 0 if code == 200 else 1
+        if code != 200:
+            print(f"daemon error: {body.get('error') or code}",
+                  file=sys.stderr)
+            return 1
+        if not sessions:
+            print("no active sessions")
+            return 0
+        for ws in sessions:
+            branch = ws.get("worktree_branch") or ""
+            task = str(ws.get("task") or "")[:40]
+            extra = f" worktree={branch}" if branch else ""
+            print(f"{ws.get('session_id')}  {ws.get('state')}  "
+                  f"{ws.get('root')}{extra}  {task}")
+        return 0
+    if not sid:
+        print(f"usage: pedacito agents {action} SESSION_ID", file=sys.stderr)
+        return 2
+    code = 0
+    body: dict = {}
+    if action == "attach":
+        code, body = daemon_mod.daemon_request(
+            "POST", "/v1/sessions",
+            {"session_id": sid, "client_id": "cli"}, timeout=3.0)
+    elif action == "steer":
+        message = str(getattr(args, "message", "") or "").strip()
+        if not message:
+            print("usage: pedacito agents steer SESSION_ID --message TEXT",
+                  file=sys.stderr)
+            return 2
+        code, body = daemon_mod.daemon_request(
+            "POST", f"/v1/sessions/{sid}/steer",
+            {"message": message}, timeout=3.0)
+    elif action == "cancel":
+        code, body = daemon_mod.daemon_request(
+            "POST", f"/v1/sessions/{sid}/cancel", {}, timeout=3.0)
+    elif action == "diff":
+        code, body = daemon_mod.daemon_request(
+            "GET", f"/v1/sessions/{sid}/diff", timeout=3.0)
+    else:
+        print(f"unknown agents action: {action}", file=sys.stderr)
+        return 2
+    if code == 0:
+        print("daemon not running", file=sys.stderr)
+        return 1
+    if json_out:
+        print(json.dumps(body, default=str))
+    elif action == "diff":
+        print(body.get("diff", "") or "(no diff)")
+    elif body.get("ok"):
+        print(f"{action} {sid}: ok")
+    else:
+        print(f"{action} {sid}: {body.get('error') or body.get('detail') or 'failed'}",
+              file=sys.stderr)
+    return 0 if code in (200, 202) else 1
+
+
+def _submit_background(args, cfg) -> int:
+    """`ask`/`auto`/`new --background`: submit the task to the loopback daemon
+    (worktree-isolated by default), printing the session id immediately."""
+    from . import daemon as daemon_mod
+    from . import sandbox
+    from . import worktree
+
+    json_out = bool(getattr(args, "json", False))
+    root = _root(args)
+    if args.cmd == "new":
+        root = Path(str(getattr(args, "project", root) or root)
+                    ).expanduser().resolve()
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+    wants_write = bool(getattr(args, "apply", False))
+    wants_shell = bool(getattr(cfg, "allow_shell", False))
+    if wants_write or wants_shell:
+        try:
+            sandbox.enforce_unattended_gate(
+                cfg, background=True,
+                requires_sandbox=bool(wants_shell or wants_write))
+        except sandbox.SandboxRefused as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    worktree_name = ""
+    if not getattr(args, "no_worktree", False) and args.cmd != "new":
+        branch = getattr(args, "worktree_branch", None)
+        worktree_name = str(branch) if branch else args.cmd
+        try:
+            worktree._root(root)
+        except worktree.WorktreeError:
+            worktree_name = ""          # not a git repo: run in place
+
+    if daemon_mod.read_daemon_info() is None:
+        if not getattr(cfg, "daemon_auto_start", False):
+            print("ERROR: no daemon is running. Start one with "
+                  "`pedacito daemon start`, or set daemon_auto_start = true.",
+                  file=sys.stderr)
+            return 1
+        import subprocess
+        cmd = [sys.executable, "-m", "pedacito", "daemon", "start",
+               "--foreground"]
+        kwargs: dict = {"shell": False, "stdin": subprocess.DEVNULL,
+                        "stdout": subprocess.DEVNULL,
+                        "stderr": subprocess.DEVNULL}
+        if os.name == "nt":
+            kwargs["creationflags"] = (0x00000008 | 0x00000200)
+        else:
+            kwargs["start_new_session"] = True
+        try:
+            subprocess.Popen(cmd, **kwargs)
+        except OSError as exc:
+            print(f"daemon start failed: {exc}", file=sys.stderr)
+            return 1
+        deadline = time.time() + 8.0
+        while time.time() < deadline \
+                and daemon_mod.read_daemon_info() is None:
+            time.sleep(0.1)
+    if daemon_mod.read_daemon_info() is None:
+        print("ERROR: the daemon did not start in time.", file=sys.stderr)
+        return 1
+
+    task = str(getattr(args, "task", "") or "").strip()
+    if args.cmd == "new":
+        task = task or str(getattr(args, "project", "") or "")
+
+    code, session = daemon_mod.daemon_request(
+        "POST", "/v1/sessions",
+        {"root": str(root), "worktree": worktree_name,
+         "profile": str(getattr(args, "profile", "") or ""),
+         "background": True, "client_id": "cli"})
+    if code not in (200, 201):
+        print(f"ERROR: daemon refused the session: "
+              f"{session.get('error') or code}", file=sys.stderr)
+        return 1
+    sid = session.get("session_id")
+    code, body = daemon_mod.daemon_request(
+        "POST", f"/v1/sessions/{sid}/prompt",
+        {"task": task, "apply": bool(getattr(args, "apply", False)),
+         "background": True})
+    if code not in (200, 202):
+        print(f"ERROR: daemon refused the task: {body.get('error') or code}",
+              file=sys.stderr)
+        return 1
+    if json_out:
+        print(json.dumps(
+            {"ok": True, "session_id": sid, "state": body.get("state"),
+             "root": session.get("root"),
+             "worktree_branch": session.get("worktree_branch")},
+            default=str))
+    else:
+        branch = session.get("worktree_branch") or ""
+        extra = f" worktree={branch}" if branch else ""
+        print(f"background session {sid} started{extra}")
     return 0
 
 
@@ -5178,6 +5373,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                             "record_trajectories = true for this run only")
     _add_execution_mode(p_ask)
     _add_allow_tool(p_ask)
+    _add_background_flags(p_ask)
 
     p_explain = sub.add_parser(
         "explain", help=t("cli.cmd.explain"))
@@ -5259,6 +5455,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                             "sectioned spec (with interface contracts) before "
                             "planning")
     _add_execution_mode(p_new)
+    _add_background_flags(p_new)
 
     p_auto = sub.add_parser(
         "auto", help="autonomous loop: plan a goal, then implement its tasks "
@@ -5319,6 +5516,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                              "including the Task-vs-Auto nudge")
     _add_execution_mode(p_auto)
     _add_allow_tool(p_auto)
+    _add_background_flags(p_auto)
 
     p_plan = sub.add_parser("plan", help=t("cli.cmd.plan"))
     _add_common(p_plan, paths_nargs="*")
@@ -5448,6 +5646,31 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_daemon.set_defaults(apply=False, review=False, no_review=True,
                           refine=False, plan=False, no_plan=True,
                           resume=False, jsonl=False, rpc=False)
+
+    p_agents = sub.add_parser(
+        "agents", help="supervise live daemon/background sessions "
+                       "(list, attach, steer, cancel, diff)")
+    p_agents.add_argument("action", nargs="?", default="list",
+                          choices=("list", "attach", "steer", "cancel", "diff"),
+                          help="list (default), attach, steer, cancel or diff")
+    p_agents.add_argument("session_id", nargs="?", default="",
+                          help="the daemon session id (attach/steer/cancel/diff)")
+    p_agents.add_argument("--message", metavar="TEXT", default="",
+                          help="steering message (with steer)")
+    p_agents.add_argument("--json", action="store_true",
+                          help="print one JSON object")
+    p_agents.set_defaults(apply=False, review=False, no_review=True,
+                           refine=False, plan=False, no_plan=True,
+                           resume=False, jsonl=False, rpc=False)
+
+    p_sessions = sub.add_parser(
+        "sessions", help="alias of `pedacito agents list` (live daemon "
+                         "sessions)")
+    p_sessions.add_argument("--json", action="store_true",
+                            help="print one JSON object")
+    p_sessions.set_defaults(apply=False, review=False, no_review=True,
+                            refine=False, plan=False, no_plan=True,
+                            resume=False, jsonl=False, rpc=False)
 
     p_cal = sub.add_parser(
         "calibrate", help="measure the configured model (tool choice, edit "
@@ -6067,6 +6290,14 @@ def _main(argv=None) -> int:
     if args.cmd == "daemon":
         return _cmd_daemon(args)
 
+    # `agents` / `sessions` supervise a live daemon over loopback and need no
+    # model, config or index (offline == empty list / "daemon not running").
+    if args.cmd in ("agents", "sessions"):
+        if args.cmd == "sessions":
+            args.action = "list"
+            args.session_id = ""
+        return _cmd_agents(args)
+
     # `acp` owns stdout for JSON-RPC 2.0. Point every human line at stderr
     # before config/index work starts, so not even setup chatter can corrupt
     # the protocol stream; `_cmd_rpc` recovers the real stream from `args`.
@@ -6195,6 +6426,11 @@ def _main(argv=None) -> int:
     except ConfigError as e:
         print(f"Config error: {e}", file=sys.stderr)
         return 2
+
+    # `ask`/`auto`/`new --background` submit to the daemon and print the
+    # session id immediately: no client, index build or model load here.
+    if getattr(args, "background", False) and args.cmd in ("ask", "auto", "new"):
+        return _submit_background(args, cfg)
 
     try:
         if args.cmd == "config":
