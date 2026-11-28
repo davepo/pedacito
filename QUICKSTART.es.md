@@ -520,6 +520,17 @@ pedacito setup --dry-run --json
 pedacito setup --non-interactive --runtime ollama --model qwen2.5-coder:7b --yes --skip-smoke
 ```
 
+Para una máquina aislada, crea un paquete verificado en una máquina conectada y
+lleva la carpeta. `pedacito setup --offline` verifica cada SHA-256 antes de
+escribir nada, omite el descubrimiento de servidores, pull, serve y calibración,
+y fija `check_for_updates = false` y `auto_refresh_model_catalog = false`:
+
+```bash
+pedacito bundle create ./pedacito-offline --include-wheels
+pedacito bundle verify ./pedacito-offline
+pedacito setup --offline ./pedacito-offline --non-interactive --json
+```
+
 También puedes ejecutar la configuración interactiva clásica (`pedacito config --setup`),
 o gestionar descargas e inicio de servidores con `models pull` y `models serve`
 con consentimiento (ambos se rechazan sin `--yes` en modo no interactivo salvo que
@@ -1152,6 +1163,7 @@ solo el mapa está desactualizado.
 |---|---|
 | `pedacito gui [PROJECT]` | Panel de control en el navegador: Task/Edit, Ask, Auto, New, How ?, Benchmarks, Settings |
 | `pedacito config --setup` | Configuración inicial: encuentra servidores y escribe perfiles |
+| `pedacito bundle create OUT_DIR \| verify BUNDLE_DIR` | Crea o verifica un paquete sin conexión (documentación, idiomas, metadatos de parsers, wheels opcionales) con integridad SHA-256; `setup --offline BUNDLE_DIR` aprovisiona desde él con cero llamadas de red |
 | `pedacito config --check` | ¿El servidor está activo y el modelo funciona? |
 | `pedacito config --doctor` | También sondea la salida estructurada, la ventana de contexto, el tokenizador y el sandbox |
 | `pedacito config --upgrade [--dry-run]` | Agrega a tu configuración las opciones recién documentadas, comentadas; `--dry-run` solo las lista |

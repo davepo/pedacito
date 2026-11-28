@@ -59,6 +59,8 @@ _ES_SYNONYMS = {
     "habilidades": ("skill", "skills"),
     "instalar": ("install", "pip", "setup"),
     "instalacion": ("install", "pip", "setup"),
+    "paquete": ("bundle", "package", "offline", "air-gapped"),
+    "sinconexion": ("offline", "bundle", "air-gapped"),
     "comando": ("command", "commands", "cli", "usage"),
     "comandos": ("command", "commands", "cli", "usage"),
     "error": ("fail", "failure", "troubleshoot"),
@@ -107,6 +109,9 @@ _SYNONYMS = {
     "config": ("configuration", "configure", "settings", "toml", "init"),
     "configuration": ("config", "settings", "toml"),
     "install": ("pip", "setup", "install"),
+    "bundle": ("offline", "air-gapped", "manifest", "verify", "wheels"),
+    "offline": ("bundle", "air-gapped", "no network", "check_for_updates",
+                "auto_refresh_model_catalog"),
     "command": ("cli", "terminal", "usage"),
     "cli": ("command", "terminal", "shell", "pedacito"),
     "run": ("command", "execute", "start", "usage"),
@@ -1287,22 +1292,30 @@ CLI_COMMANDS = [
     },
     {
         "name": "setup",
-        "usage": "pedacito setup [--non-interactive] [--runtime NAME] "
-                 "[--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]",
+        "usage": "pedacito setup [--offline BUNDLE_DIR] [--non-interactive] "
+                 "[--runtime NAME] [--model ID] [--skip-smoke] [--yes] "
+                 "[--dry-run] [--json]",
         "summary": "Guided first-run setup wizard: probes RAM, VRAM (labeled "
                    "unknown rather than 0 on Windows AMD/Intel), disk and "
                    "local runtimes; recommends tiny/small/medium models "
                    "offline; performs consent-gated pull/serve, writes "
-                   "config, runs quick calibration and an optional smoke task.",
+                   "config, runs quick calibration and an optional smoke task. "
+                   "--offline verifies an air-gapped bundle first, uses "
+                   "discover=False and pins check_for_updates = false and "
+                   "auto_refresh_model_catalog = false for zero network calls.",
         "keywords": ["setup", "wizard", "first run", "hardware probe",
-                     "recommend", "vram unknown", "pull", "serve", "calibrate"],
+                     "recommend", "vram unknown", "pull", "serve", "calibrate",
+                     "offline", "air-gapped", "bundle", "no network"],
         "examples": [
             "pedacito setup",
             "pedacito setup --dry-run --json",
             "pedacito setup --non-interactive --runtime ollama "
             "--model qwen2.5-coder:7b --yes --skip-smoke",
+            "pedacito setup --offline ./pedacito-offline --json",
         ],
         "flags": [
+            {"flag": "--offline BUNDLE_DIR",
+             "help": "verify this bundle, then configure zero-network mode"},
             {"flag": "--non-interactive", "help": "run without prompts"},
             {"flag": "--runtime NAME", "help": "preferred runtime"},
             {"flag": "--model ID", "help": "explicit model id"},
@@ -1314,6 +1327,35 @@ CLI_COMMANDS = [
             {"flag": "--json", "help": "print structured JSON"},
         ],
         "common": True,
+    },
+    {
+        "name": "bundle",
+        "usage": "pedacito bundle create OUT_DIR [--include-wheels] [--json] "
+                 "| pedacito bundle verify BUNDLE_DIR [--json]",
+        "summary": "Build or verify an air-gapped offline bundle: Pedacito's "
+                   "docs, EN/ES locale catalogs, parser grammar metadata, "
+                   "prompt/model pack metadata and optional wheels, plus a "
+                   "SHA-256 bundle-manifest.json. verify rejects traversal, "
+                   "symlinks/junctions, missing or extra files and any digest "
+                   "mismatch. Both actions are local-only.",
+        "keywords": ["bundle", "offline", "air-gapped", "airgapped",
+                     "manifest", "sha256", "verify", "wheels", "locales",
+                     "parser metadata", "prompt packs", "no network"],
+        "examples": [
+            "pedacito bundle create ./pedacito-offline",
+            "pedacito bundle create ./pedacito-offline --include-wheels "
+            "--json",
+            "pedacito bundle verify ./pedacito-offline",
+            "pedacito setup --offline ./pedacito-offline --json",
+        ],
+        "flags": [
+            {"flag": "create OUT_DIR", "help": "write the bundle and manifest"},
+            {"flag": "verify BUNDLE_DIR",
+             "help": "check schema, paths, links and SHA-256 digests"},
+            {"flag": "--include-wheels",
+             "help": "copy local .whl files from dist/ or wheelhouse/"},
+            {"flag": "--json", "help": "print structured JSON"},
+        ],
     },
     {
         "name": "profile",
@@ -2606,6 +2648,40 @@ GUI_TOPICS = [
                      "optional extras"],
         "settings": ["default_projects_dir"],
         "cli": ["deps"],
+    },
+    {
+        "id": "offline-bundle",
+        "title": "Provision an air-gapped machine from an offline bundle",
+        "summary": "Build a deterministic bundle on a connected machine, carry "
+                   "it over, verify every SHA-256 digest, then run setup with "
+                   "zero network calls. Docs, EN/ES locales, parser metadata "
+                   "and optional wheels travel with it; model weights stay in "
+                   "your runtime.",
+        "steps": [
+            "On the connected machine: `pedacito bundle create "
+            "./pedacito-offline --include-wheels` (add --json for the "
+            "manifest)",
+            "The bundle carries README/docs, locales/en.json and es.json, "
+            "parsers/grammars.json, packs/prompt-packs.json and any local "
+            "wheels, plus bundle-manifest.json",
+            "Carry the folder over and run `pedacito bundle verify "
+            "./pedacito-offline`; exit 0 means every path, link and digest is "
+            "intact",
+            "On the air-gapped machine: `pedacito setup --offline "
+            "./pedacito-offline --json`. It verifies the bundle again before "
+            "writing anything",
+            "The written profile sets check_for_updates = false and "
+            "auto_refresh_model_catalog = false, and setup uses discover=False "
+            "with no pull, serve, calibration or smoke call",
+            "A tampered, incomplete or symlinked bundle exits 1 and leaves the "
+            "config untouched",
+        ],
+        "keywords": ["offline", "air-gapped", "airgapped", "bundle", "manifest",
+                     "sha256", "verify", "wheels", "parser metadata", "locales",
+                     "no network", "zero network", "check_for_updates",
+                     "auto_refresh_model_catalog"],
+        "settings": ["check_for_updates", "auto_refresh_model_catalog"],
+        "cli": ["bundle", "setup"],
     },
     {
         "id": "profiling-auto-tune",
