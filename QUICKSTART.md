@@ -521,6 +521,17 @@ pedacito setup --dry-run --json
 pedacito setup --non-interactive --runtime ollama --model qwen2.5-coder:7b --yes --skip-smoke
 ```
 
+For an air-gapped machine, build a verified bundle on a connected machine and
+carry the folder over. `pedacito setup --offline` verifies every SHA-256
+before it writes anything, skips server discovery, pull, serve and calibration,
+and pins `check_for_updates = false` plus `auto_refresh_model_catalog = false`:
+
+```bash
+pedacito bundle create ./pedacito-offline --include-wheels
+pedacito bundle verify ./pedacito-offline
+pedacito setup --offline ./pedacito-offline --non-interactive --json
+```
+
 You can also run the classic interactive config setup (`pedacito config --setup`),
 or manage downloads and serving explicitly with consent-gated `models pull` and
 `models serve` (both refuse without `--yes` in non-interactive mode unless
@@ -1153,6 +1164,7 @@ only the map is stale.
 |---|---|
 | `pedacito gui [PROJECT]` | Browser control panel: Task/Edit, Ask, Auto, New, How ?, Benchmarks, Settings |
 | `pedacito config --setup` | First-time setup: find servers and write profiles |
+| `pedacito bundle create OUT_DIR \| verify BUNDLE_DIR` | Build or verify an air-gapped bundle (docs, locales, parser metadata, optional wheels) with SHA-256 integrity; `setup --offline BUNDLE_DIR` provisions from it with zero network calls |
 | `pedacito config --check` | Is the server up, and does the model work? |
 | `pedacito config --doctor` | Also probe structured output, context window, tokenizer, and sandbox |
 | `pedacito config --upgrade [--dry-run]` | Add newly documented options to your config, commented out; `--dry-run` only lists them |

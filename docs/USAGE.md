@@ -177,7 +177,9 @@ commands. Run `pedacito <command> --help` for every flag.
 | Command | What it does |
 |---|---|
 | `pedacito gui [PROJECT]` | Open the browser control panel |
-| `pedacito setup [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]` | Guided first-run wizard: probe hardware (labeling unknown VRAM `"unknown"`), recommend offline `tiny`/`small`/`medium` models, run consent-gated `models pull`/`serve`, write config, auto-calibrate, and run an optional smoke task |
+| `pedacito setup [--offline BUNDLE_DIR] [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]` | Guided first-run wizard: probe hardware (labeling unknown VRAM `"unknown"`), recommend offline `tiny`/`small`/`medium` models, run consent-gated `models pull`/`serve`, write config, auto-calibrate, and run an optional smoke task. `--offline` verifies a bundle first, uses no server discovery, skips pull/serve/calibration, and pins `check_for_updates = false` plus `auto_refresh_model_catalog = false` for zero network calls |
+| `pedacito bundle create OUT_DIR [--include-wheels] [--json]` | Build an air-gapped bundle: docs, EN/ES locales, parser grammar metadata, prompt/model pack metadata and optional local wheels, with a SHA-256 `bundle-manifest.json` |
+| `pedacito bundle verify BUNDLE_DIR [--json]` | Verify a bundle's schema, path containment, symlink/junction refusal, file set and every SHA-256 digest. Exit 0 valid, 1 invalid |
 | `pedacito models scan` | Find local servers, pick models, write profiles, and measure them |
 | `pedacito models pull MODEL [--runtime ollama\|lemonade\|llama.cpp] [--yes] [--dry-run] [--json]` | Consent-gated, argv-only model download (`--dry-run` prints the exact argv/endpoint; refuses without `--yes` in non-interactive mode) |
 | `pedacito models serve MODEL [--runtime ollama\|lemonade\|llama.cpp] [--port PORT] [--yes] [--dry-run] [--json]` | Consent-gated, argv-only model server launch via `processes.start` or native runtime load (`--dry-run` prints the exact argv/endpoint; refuses without `--yes` in non-interactive mode) |
@@ -232,6 +234,34 @@ commands. Run `pedacito <command> --help` for every flag.
 
 Benchmarks also run from the GUI through the **Benchmarks** button; the CLI
 command builds the same projects and writes the same reports.
+
+### Air-gapped offline bundles
+
+A bundle is a folder you can carry across an air gap. Build it where Pedacito
+is installed, verify it where you need it, then provision with `setup --offline`:
+
+```bash
+# connected machine
+pedacito bundle create ./pedacito-offline --include-wheels
+pedacito bundle verify ./pedacito-offline
+
+# air-gapped machine (carry the folder over first)
+pedacito bundle verify ./pedacito-offline
+pedacito setup --offline ./pedacito-offline --non-interactive --json
+```
+
+`bundle create` writes the root documentation, `docs/` (including the Spanish
+mirrors), `locales/en.json` and `locales/es.json`, `parsers/grammars.json`,
+`packs/prompt-packs.json` and, with `--include-wheels`, any `.whl` files found
+in `dist/` or `wheelhouse/`. `bundle-manifest.json` records the POSIX relative
+path and SHA-256 of every file. Model weights are deliberately excluded.
+
+`setup --offline BUNDLE_DIR` verifies the manifest before it touches the user
+config. It runs with `discover=False` (no server probing), does not pull,
+serve, calibrate or run a smoke task, and writes `check_for_updates = false`
+and `auto_refresh_model_catalog = false`. A tampered, incomplete, traversal or
+symlinked bundle exits `1` and changes nothing. Both `bundle` actions and the
+offline setup path are local-only: zero network calls.
 
 ### Deterministic codemods
 

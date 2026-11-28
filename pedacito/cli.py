@@ -2380,9 +2380,56 @@ def _cmd_models_serve(args) -> int:
     return 0 if res.get("ok") else (2 if res.get("refused") else 1)
 
 
+def _cmd_bundle(args) -> int:
+    """`pedacito bundle create|verify`: build or check an air-gapped offline
+    bundle. Both actions are local-only and make no network call."""
+    from dataclasses import asdict
+
+    from . import bundle as bundle_mod
+
+    action = str(getattr(args, "bundle_action", "") or "")
+    as_json = bool(getattr(args, "json", False))
+    try:
+        if action == "create":
+            out_dir = Path(args.out_dir).expanduser()
+            manifest = bundle_mod.create_bundle(
+                out_dir,
+                include_wheels=bool(getattr(args, "include_wheels", False)),
+            )
+            if as_json:
+                print(json.dumps(asdict(manifest), indent=1,
+                                 sort_keys=True, default=str))
+            else:
+                print(f"Bundle created: {out_dir.as_posix()} "
+                      f"({len(manifest.files)} files)")
+                print("Manifest: "
+                      f"{(out_dir / bundle_mod.MANIFEST_FILENAME).as_posix()}")
+            return 0
+        if action == "verify":
+            bundle_dir = Path(args.bundle_dir).expanduser()
+            ok, errors = bundle_mod.verify_bundle(bundle_dir)
+            if as_json:
+                print(json.dumps({"ok": ok, "errors": errors}, indent=1))
+            elif ok:
+                print(f"Bundle valid: {bundle_dir.as_posix()}")
+            else:
+                print(f"Bundle invalid: {bundle_dir.as_posix()}", file=sys.stderr)
+                for error in errors:
+                    print(f"  - {error}", file=sys.stderr)
+            return 0 if ok else 1
+    except (OSError, ValueError, RuntimeError, security.SecurityError) as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=1))
+        else:
+            print(f"bundle {action} failed: {exc}", file=sys.stderr)
+        return 1
+    return 2
+
+
 def _cmd_setup(args) -> int:
     """`pedacito setup`: guided hardware probe, model recommendation, pull/serve,
-    config creation, auto-calibration, and optional smoke task."""
+    config creation, auto-calibration, and optional smoke task. With --offline
+    it verifies a bundle first and configures a zero-network profile."""
     from . import setup_wizard
     res = setup_wizard.run_setup(
         non_interactive=bool(getattr(args, "non_interactive", False)),
@@ -2394,6 +2441,8 @@ def _cmd_setup(args) -> int:
         config_path=Path(args.config) if getattr(args, "config", None) else None,
         root=(Path(args.root).expanduser().resolve()
               if getattr(args, "root", None) else None),
+        offline=(Path(args.offline).expanduser()
+                 if getattr(args, "offline", None) else None),
     )
     if getattr(args, "json", False):
         print(json.dumps(res, indent=1, default=str))
@@ -6208,6 +6257,29 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                          help="target config file (default: user config)")
     p_setup.add_argument("--root", default=None,
                          help="project root for background serve logs")
+    p_setup.add_argument("--offline", metavar="BUNDLE_DIR", default=None,
+                         help=t("cli.setup.offline"))
+
+    p_bundle = sub.add_parser("bundle", help=t("cli.cmd.bundle"))
+    p_bundle.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                          default=argparse.SUPPRESS, help=t("cli.opt.lang"))
+    bundle_sub = p_bundle.add_subparsers(dest="bundle_action", required=True)
+    p_bundle_create = bundle_sub.add_parser(
+        "create", help=t("cli.bundle.create"))
+    p_bundle_create.add_argument("out_dir", metavar="OUT_DIR",
+                                 help="directory to create the bundle in")
+    p_bundle_create.add_argument("--include-wheels", dest="include_wheels",
+                                 action="store_true",
+                                 help="also copy local .whl files from "
+                                      "dist/ or wheelhouse/")
+    p_bundle_create.add_argument("--json", action="store_true",
+                                 help="print the manifest as JSON")
+    p_bundle_verify = bundle_sub.add_parser(
+        "verify", help=t("cli.bundle.verify"))
+    p_bundle_verify.add_argument("bundle_dir", metavar="BUNDLE_DIR",
+                                 help="bundle directory to verify")
+    p_bundle_verify.add_argument("--json", action="store_true",
+                                 help="print the result as JSON")
 
     p_profiles = sub.add_parser(
         "profiles", help=t("cli.cmd.profiles"))
@@ -6849,6 +6921,8 @@ def _main(argv=None) -> int:
         return _cmd_deps(args)
     # `models` and `profile` read hardware/measurement state and must work on
     # a machine with no valid config (they only inspect the active profile).
+    if args.cmd == "bundle":
+        return _cmd_bundle(args)
     if args.cmd == "setup":
         return _cmd_setup(args)
     if args.cmd == "models":
