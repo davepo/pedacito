@@ -14,6 +14,7 @@ Covers the exact interface contracts shipped in this work package:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -197,7 +198,8 @@ def test_diff_redacts_secret_looking_text(server):
 def _git_repo(root: Path) -> bool:
     if not shutil.which("git"):
         return False
-    env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+    env = {**os.environ,
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
     for i, cmd in enumerate([
             ["git", "init"],
