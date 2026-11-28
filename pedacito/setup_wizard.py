@@ -405,8 +405,15 @@ def _write_setup_config(
     tier: str,
     vram_gb: int,
     runtime: str,
+    offline: bool = False,
 ) -> tuple[bool, str, str]:
-    """Write or update `target` with the selected profile. Returns (ok, profile_name, error)."""
+    """Write or update `target` with the selected profile. Returns (ok, profile_name, error).
+
+    With ``offline=True`` the two network-warm settings are pinned off in the
+    same write: ``check_for_updates`` (PyPI) and
+    ``auto_refresh_model_catalog`` (models.dev).  The result is a config that
+    never makes an outbound call on its own.
+    """
     try:
         existing = target.read_text(encoding="utf-8") if target.is_file() else ""
     except OSError as exc:
@@ -459,6 +466,12 @@ def _write_setup_config(
                 profile_name = pname
                 break
 
+    if offline:
+        text = config_editor.set_values(
+            text,
+            {"check_for_updates": False,
+             "auto_refresh_model_catalog": False},
+        )
     try:
         config_editor.validate_text(text, target.as_posix())
     except config.ConfigError as exc:
@@ -619,9 +632,17 @@ def run_setup(
     config_path: Path | None = None,
     root: Path | None = None,
     input_fn=None,
+    offline: Path | None = None,
 ) -> dict:
     """Guided setup wizard: probe hardware, recommend models, consent-gated
-    pull/serve, write config, auto-calibrate, and optional smoke task."""
+    pull/serve, write config, auto-calibrate, and optional smoke task.
+
+    With ``offline`` (the CLI's ``--offline BUNDLE_DIR``), the bundle is
+    verified before anything else, hardware discovery is limited to the local
+    machine (``discover=False``), no model pull/serve or calibration call is
+    attempted, and the written config pins ``check_for_updates = false`` and
+    ``auto_refresh_model_catalog = false``.  That path makes zero network
+    calls by construction."""
     if runtime and not _normalize_runtime(runtime):
         return {
             "ok": False,
@@ -629,7 +650,31 @@ def run_setup(
             "error": f"Unsupported runtime {runtime!r}; choose ollama, lemonade, llama.cpp, or lmstudio.",
         }
 
-    hw = probe_hardware(discover=True)
+    offline_dir = Path(offline).expanduser() if offline is not None else None
+    offline_info: dict | None = None
+    if offline_dir is not None:
+        from . import bundle as bundle_mod
+
+        verified, errors = bundle_mod.verify_bundle(offline_dir)
+        offline_info = {
+            "bundle_dir": offline_dir.as_posix(),
+            "verified": bool(verified),
+            "discover": False,
+            "network_calls": 0,
+            "errors": list(errors),
+        }
+        if not verified:
+            return {
+                "ok": False,
+                "dry_run": bool(dry_run),
+                "offline": offline_info,
+                "discover": False,
+                "network_calls": 0,
+                "error": "Offline bundle verification failed; nothing was "
+                         "installed or configured.",
+            }
+
+    hw = probe_hardware(discover=offline_dir is None)
     chosen_rt = _pick_runtime(hw, runtime)
     recs = recommend_models(hw, runtime=chosen_rt)
     running = _find_running_server(hw, chosen_rt)
@@ -639,7 +684,8 @@ def run_setup(
     proj_root = Path(root) if root is not None else Path.cwd()
 
     is_interactive = (
-        not non_interactive
+        offline_dir is None
+        and not non_interactive
         and not dry_run
         and (input_fn is not None or sys.stdin.isatty())
     )
@@ -686,17 +732,23 @@ def run_setup(
     }
 
     if dry_run:
-        pull_plan = (
-            servers.pull_model(chosen_model, runtime=chosen_rt, dry_run=True)
-            if supports_pull_serve and not model_already_present
-            else {"ok": True, "dry_run": True, "skipped": True, "reason": "already available or manual runtime"}
-        )
-        serve_plan = (
-            servers.serve_model(chosen_model, runtime=chosen_rt, dry_run=True, root=proj_root)
-            if supports_pull_serve and not server_already_running
-            else {"ok": True, "dry_run": True, "skipped": True, "reason": "server already running or manual runtime"}
-        )
-        return {
+        if offline_dir is not None:
+            pull_plan = {"ok": True, "dry_run": True, "skipped": True,
+                         "reason": "offline bundle: no model download"}
+            serve_plan = {"ok": True, "dry_run": True, "skipped": True,
+                          "reason": "offline bundle: no server launch"}
+        else:
+            pull_plan = (
+                servers.pull_model(chosen_model, runtime=chosen_rt, dry_run=True)
+                if supports_pull_serve and not model_already_present
+                else {"ok": True, "dry_run": True, "skipped": True, "reason": "already available or manual runtime"}
+            )
+            serve_plan = (
+                servers.serve_model(chosen_model, runtime=chosen_rt, dry_run=True, root=proj_root)
+                if supports_pull_serve and not server_already_running
+                else {"ok": True, "dry_run": True, "skipped": True, "reason": "server already running or manual runtime"}
+            )
+        result = {
             "ok": True,
             "dry_run": True,
             "hardware": _hardware_dict(hw),
@@ -707,6 +759,68 @@ def run_setup(
             "config": {"written": False, "dry_run": True, "path": target_cfg.as_posix()},
             "calibration": {"ok": True, "skipped": True, "dry_run": True},
             "smoke": {"ok": True, "skipped": True, "dry_run": True},
+        }
+        if offline_info is not None:
+            result["offline"] = offline_info
+            result["discover"] = False
+            result["network_calls"] = 0
+        return result
+
+    if offline_dir is not None:
+        # The explicit --offline flag is the consent to write the local
+        # profile: no model is pulled, served or calibrated, and no prompt is
+        # shown (there is nothing left to ask about).
+        cfg_written, profile_name, cfg_err = _write_setup_config(
+            target_cfg,
+            base_url=base_url,
+            model=chosen_model,
+            tier=chosen_tier,
+            vram_gb=_conservative_vram_gb(hw),
+            runtime=chosen_rt,
+            offline=True,
+        )
+        if not cfg_written:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "offline": offline_info,
+                "discover": False,
+                "network_calls": 0,
+                "hardware": _hardware_dict(hw),
+                "recommendations": [asdict(r) for r in recs],
+                "selected": selected,
+                "config": {
+                    "written": False,
+                    "path": target_cfg.as_posix(),
+                    "error": cfg_err,
+                },
+                "error": cfg_err,
+            }
+        return {
+            "ok": True,
+            "dry_run": False,
+            "offline": offline_info,
+            "discover": False,
+            "network_calls": 0,
+            "hardware": _hardware_dict(hw),
+            "recommendations": [asdict(r) for r in recs],
+            "selected": {**selected, "profile": profile_name},
+            "pull": {"ok": True, "skipped": True,
+                     "reason": "offline bundle: no model download"},
+            "serve": {"ok": True, "skipped": True,
+                      "reason": "offline bundle: no server launch"},
+            "config": {
+                "written": True,
+                "path": target_cfg.as_posix(),
+                "profile": profile_name,
+                "offline": True,
+                "check_for_updates": False,
+                "auto_refresh_model_catalog": False,
+            },
+            "calibration": {"ok": True, "skipped": True,
+                            "reason": "offline bundle"},
+            "smoke": {"ok": True, "skipped": True,
+                      "reason": "offline bundle"},
         }
 
     # Non-interactive (or non-TTY) without --yes refuses side effects.
@@ -850,6 +964,12 @@ def format_setup_report(result: dict) -> str:
             f"\nSelected: {sel.get('model')} via {sel.get('runtime')} "
             f"[{sel.get('tier')}] -> {sel.get('base_url')}"
         )
+    offline = result.get("offline") or {}
+    if offline.get("bundle_dir"):
+        state = "verified" if offline.get("verified") else "INVALID"
+        lines.append(f"Offline bundle: {offline['bundle_dir']} ({state})")
+        for error in offline.get("errors") or ():
+            lines.append(f"  - {error}")
     if result.get("dry_run"):
         lines.append("\nDry run (nothing executed or written):")
         for key in ("pull", "serve"):
