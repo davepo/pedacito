@@ -78,7 +78,9 @@ mismo conjunto núcleo sin instalar Pedacito.
 Extras opcionales: `pip install -e ".[full]"` agrega capturas de pantalla y el navegador
 headless, o elige uno con `pip install -e ".[vision]"` (capturas de pantalla) o
 `pip install -e ".[browser]"` para el navegador headless (luego ejecuta
-`python -m playwright install chromium`).
+`python -m playwright install chromium`). Después de instalar, `pedacito deps`
+muestra qué extras están instalados y su comando de instalación exacto, y
+`pedacito deps install browser --yes` instala uno sin reinstalar Pedacito.
 
 ---
 

@@ -136,7 +136,17 @@ def index_html(data: bytes) -> bytes:
 def list_dir(path: str, show_files: bool, hidden: bool) -> dict:
     """One directory for the folder browser."""
     home = Path.home()
-    start = path or (str(STATE.root.parent) if STATE.root else str(home))
+    # A configured default_projects_dir wins over the open project's parent
+    # (and home) as the browser's starting folder, so New / folder pickers
+    # open where the user keeps projects.
+    default_dir = ""
+    cfg = STATE.cfg
+    if cfg is not None:
+        raw = str(getattr(cfg, "default_projects_dir", "") or "").strip()
+        if raw:
+            default_dir = str(Path(raw).expanduser())
+    start = path or (default_dir or (str(STATE.root.parent)
+                                     if STATE.root else str(home)))
     p = Path(start).expanduser()
     try:
         p = p.resolve()
@@ -438,6 +448,38 @@ def _engine(q, body=None):
 @get("/api/snapshot")
 def _snapshot(q, body=None):
     return 200, STATE.snapshot()
+
+
+# --- optional extras (pedacito.deps): status and confirmation-gated install ---
+
+@get("/api/deps")
+def _deps(q, body=None):
+    """Live status of every optional extra (no subprocess beyond local
+    install-method detection; nothing is installed)."""
+    from .. import deps as deps_mod
+    return 200, {"ok": True,
+                 "extras": [deps_mod.status_to_dict(s)
+                            for s in deps_mod.all_extras_status()]}
+
+
+@post("/api/deps/install")
+def _deps_install(q, body=None):
+    """Install one extra. Confirmation-gated in the Settings dialog: the page
+    asks the user to confirm, then posts `{name, confirm: true}`. `dry_run`
+    returns the argv list without running it. Never runs a shell."""
+    from .. import deps as deps_mod
+    body = body or {}
+    name = str(body.get("name") or "").strip().lower()
+    if name not in deps_mod.EXTRAS:
+        return 400, {"ok": False,
+                     "detail": f"unknown extra {name!r} "
+                               f"(extras: {', '.join(deps_mod.EXTRAS)})"}
+    confirm = bool(body.get("confirm"))
+    dry_run = bool(body.get("dry_run"))
+    timeout_s = int(body.get("timeout_s") or 300) or 300
+    result = deps_mod.install_extra(name, confirm=confirm, dry_run=dry_run,
+                                    timeout_s=timeout_s)
+    return 200, {"ok": result["ok"], **result}
 
 
 # --- auto-update (pedacito.update): notice, manual check, upgrade, restart ----
@@ -3123,13 +3165,16 @@ POST_ROUTES["/api/calibrate"] = _models_calibrate
 @post("/api/calibrate/all")
 def _calibrate_all(q, body):
     """Calibrate every LOCAL profile in turn as one background job. Hosted
-    profiles are excluded; `recalibrate` re-measures fresh cards too. The
-    modal polls /api/state's `calibration` map for per-profile progress."""
+    profiles are excluded; `recalibrate` re-measures fresh cards too and
+    `stale_only` calibrates only local profiles whose card is missing or
+    stale. The modal polls /api/state's `calibration` map for progress."""
     recalibrate = bool(body.get("recalibrate"))
+    stale_only = bool(body.get("stale_only"))
     mode = "full" if str(body.get("mode", "")) == "full" else "quick"
     job = jobs.spawn("calibrate", "calibrating all local profiles",
                      lambda j: jobs.run_calibrate_all(
-                         j, {"recalibrate": recalibrate, "mode": mode}))
+                         j, {"recalibrate": recalibrate, "mode": mode,
+                             "stale_only": stale_only}))
     return _busy_reply(job)
 
 

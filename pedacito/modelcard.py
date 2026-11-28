@@ -134,7 +134,8 @@ def card_meta(card: dict | None) -> dict:
                 "calibrated_age_days": 0, "calibrated_stale": False,
                 "card_score": 0.0, "card_choices": {},
                 "is_image_model": False, "modality": "text",
-                "image_ok": False, "image_latency_s": 0.0}
+                "image_ok": False, "image_latency_s": 0.0,
+                "tok_per_s": 0.0, "edit_format": 0.0}
     ts = float(card.get("ts", 0) or 0)
     age_days = int((time.time() - ts) / 86400) if ts else 0
     at = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
@@ -149,7 +150,11 @@ def card_meta(card: dict | None) -> dict:
             "is_image_model": is_image,
             "modality": "image" if is_image else "text",
             "image_ok": bool(measured.get("image_ok")) if is_image else False,
-            "image_latency_s": float(measured.get("latency_s") or 0.0) if is_image else 0.0}
+            "image_latency_s": float(measured.get("latency_s") or 0.0) if is_image else 0.0,
+            # Compact profile-card chips (WP-4203A): generation speed and the
+            # edit-format cleanliness measured by `pedacito calibrate`.
+            "tok_per_s": float(measured.get("tok_per_s") or 0.0),
+            "edit_format": float(measured.get("edit_format") or 0.0)}
 
 
 def _refilter_saved_cards() -> dict:
