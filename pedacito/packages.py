@@ -116,6 +116,9 @@ class InstalledPackage:
     sha256: str
     trusted: bool
     capabilities: tuple[str, ...]
+    # "user" or "project"; empty for callers that pass an opaque container
+    # path and do not care which store it represents.
+    scope: str = ""
 
 
 @dataclass(frozen=True)
@@ -291,7 +294,7 @@ def install_package(
             return InstalledPackage(
                 manifest.name, manifest.version, manifest.kind, target,
                 safety.redact(normalized_source), digest, False,
-                manifest.capabilities)
+                manifest.capabilities, scope)
         packages_root.mkdir(parents=True, exist_ok=True)
         target = security.resolve_safe_path(packages_root, manifest.name)
         allowed, reason = security.check_sensitive_write(
@@ -326,7 +329,7 @@ def install_package(
         return InstalledPackage(
             manifest.name, manifest.version, manifest.kind, target,
             safety.redact(normalized_source), digest, installed_trusted,
-            manifest.capabilities)
+            manifest.capabilities, scope)
 
 
 def _remove_tree(path: Path) -> None:
@@ -340,9 +343,32 @@ def _remove_tree(path: Path) -> None:
     shutil.rmtree(path, onerror=repair_and_retry)
 
 
-def list_packages(*, root=None) -> list[InstalledPackage]:
-    packages_root = (Path(root).expanduser().resolve() if root is not None
-                     else _packages_root("user", None))
+def _package_stores(scope: str | None, root) -> list[tuple[str, Path]]:
+    """The (scope, package-container) pairs a caller asked for.
+
+    `scope=None` is the CLI's "both stores" request: the user store plus the
+    current project's contained `.pedacito/packages/` store. When `root` is
+    given with `scope=None` it is the project root (the documented meaning of
+    `--root` for `pkg list`/`pkg reload`). An explicit scope keeps the older
+    container semantics: `root` is the store itself for user scope, and the
+    project root for project scope.
+    """
+    if scope is None:
+        project_root = Path(root).expanduser() if root is not None else Path.cwd()
+        return [("user", _packages_root("user", None)),
+                ("project", _packages_root("project", project_root))]
+    if scope not in ("user", "project"):
+        raise ValueError("scope must be 'user', 'project' or None")
+    if root is not None:
+        packages_root = (Path(root).expanduser().resolve() if scope == "user"
+                         else _packages_root("project", root))
+    else:
+        packages_root = _packages_root(scope, None)
+    return [(scope, packages_root)]
+
+
+def _list_packages_at(packages_root: Path,
+                      scope: str = "") -> list[InstalledPackage]:
     lock = _read_lock(packages_root)
     out: list[InstalledPackage] = []
     for name, entry in sorted(lock["packages"].items()):
@@ -362,7 +388,22 @@ def list_packages(*, root=None) -> list[InstalledPackage]:
         out.append(InstalledPackage(
             manifest.name, manifest.version, manifest.kind, target,
             safety.redact(str(entry.get("source") or "")), digest,
-            pkg_manifest.is_manifest_trusted(target), manifest.capabilities))
+            pkg_manifest.is_manifest_trusted(target), manifest.capabilities,
+            scope))
+    return out
+
+
+def list_packages(*, root=None, scope: str | None = "user"
+                  ) -> list[InstalledPackage]:
+    """Installed packages from the requested store(s).
+
+    `scope="user"` (the default) and `scope="project"` keep their historic
+    container semantics. `scope=None` lists both stores and tags every item
+    with its `scope`, so `pdc pkg list` no longer hides project packages.
+    """
+    out: list[InstalledPackage] = []
+    for store_scope, packages_root in _package_stores(scope, root):
+        out.extend(_list_packages_at(packages_root, store_scope))
     return out
 
 
@@ -429,6 +470,8 @@ def audit_package(path_or_name, *, root=None) -> AuditReport:
     trusted = pkg_manifest.is_manifest_trusted(path)
     if not trusted:
         warnings.append("manifest and assets are not trusted")
+        warnings.append(
+            f"Run 'pdc trust --package {manifest.name}' to trust it.")
     try:
         package_root = (path.parent if path.name == pkg_manifest.MANIFEST_FILENAME
                         else path)
@@ -450,9 +493,10 @@ def audit_package(path_or_name, *, root=None) -> AuditReport:
         risk, tuple(warnings), trusted)
 
 
-def reload_packages(*, root=None) -> list[InstalledPackage]:
+def reload_packages(*, root=None, scope: str | None = "user"
+                    ) -> list[InstalledPackage]:
     """Refresh the inert package inventory; never imports or executes code."""
-    return list_packages(root=root)
+    return list_packages(root=root, scope=scope)
 
 
 def package_asset_paths(kind: str, *, root=None, cfg=None) -> list[Path]:

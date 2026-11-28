@@ -474,8 +474,9 @@ def apply(root: Path, request: CodemodRequest, *, index=None,
     if allow is False:
         return CodemodResult(
             False, {}, (), result.warnings,
-            "apply requires allow_write = true; use preview to inspect the "
-            "change first")
+            "apply requires allow_write; pass --allow-write on the CLI or set "
+            "allow_write = true in your user config; use preview to inspect "
+            "the change first")
     if cfg is not None:
         from . import policy as policy_mod
         for change in plan.changes:
