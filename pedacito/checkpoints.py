@@ -61,6 +61,15 @@ EXCLUDED_DIRS = frozenset({
     ".gradle", "target", "vendor", "Pods", "Carthage",
 })
 
+# pytest's per-run temp tree is a PREFIX (`pytest-of-<user>`), not a fixed
+# name, so it is matched separately from the exact-name set above (BUG-009).
+_PYTEST_OF_PREFIX = "pytest-of-"
+
+
+def _excluded_dir(name: str) -> bool:
+    """True when `name` is a directory a checkpoint must never snapshot."""
+    return name in EXCLUDED_DIRS or name.startswith(_PYTEST_OF_PREFIX)
+
 BINARY_EXTS = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tif",
     ".tiff", ".pdf", ".zip", ".gz", ".bz2", ".xz", ".7z", ".rar", ".tar",
@@ -236,7 +245,7 @@ def iter_workspace_files(root) -> list[tuple[str, Path]]:
         d = Path(dirpath)
         dirnames[:] = sorted(
             name for name in dirnames
-            if name not in EXCLUDED_DIRS and not (d / name).is_symlink()
+            if not _excluded_dir(name) and not (d / name).is_symlink()
             and not security.is_junction_or_reparse(d / name))
         for name in sorted(filenames):
             p = d / name

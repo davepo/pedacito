@@ -44,7 +44,8 @@ def test_autopsy_result_is_frozen_and_categories_are_exact():
     assert autopsy.CATEGORIES == (
         "unread_edit", "format_error", "truncation", "schema_rejection",
         "test_regression", "flake", "api_hallucination", "context_overflow",
-        "permission_denial", "timeout", "budget_stop", "partial_batch", "unknown",
+        "permission_denial", "timeout", "budget_stop", "partial_batch",
+        "edit_failed", "cancelled", "unknown",
     )
     assert set(autopsy.SEVERITY) == set(autopsy.CATEGORIES) - {"unknown"}
 

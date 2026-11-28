@@ -726,6 +726,26 @@ _SNAPSHOT_JS = """
 """
 
 
+_VISIBLE_SURFACE_TAGS = frozenset({
+    "canvas", "svg", "img", "video", "audio", "iframe", "embed", "object",
+    "picture", "source", "track",
+})
+
+
+def _empty_visible_surface(snap: dict) -> bool:
+    """True when the mounted page shows nothing a user could see: no text, no
+    interactive controls, and no canvas/svg/media element. A page that renders
+    literally nothing is the BUG-216 shape -- the entry module never mounted
+    (e.g. an ``init()`` that is defined but never called) -- and must never
+    pass as green."""
+    if snap.get("text_len"):
+        return False
+    if snap.get("controls"):
+        return False
+    return not any(e.get("tag") in _VISIBLE_SURFACE_TAGS
+                   for e in snap.get("elements", []))
+
+
 def _ident(e: dict) -> tuple:
     return (e.get("tag", ""), e.get("id", ""), e.get("classes", ""))
 
@@ -1231,6 +1251,17 @@ def _check_inproc(root, *, entry: str = "", timeout: int = 45,
             "mount_regression", "error",
             "the entry page loads ES modules but <body> is empty after "
             "load; the module graph did not mount any UI"))
+    # BUG-002: a page that renders an empty visible surface -- no text, no
+    # controls, no canvas/svg/media -- never gets a silent green. It is the
+    # same silent-unmount shape as BUG-216 (an entry script whose `init()`
+    # is defined but never called), even when there are no module scripts.
+    if _empty_visible_surface(snap):
+        findings.append(DomFinding(
+            "mount_regression", "error",
+            "the entry page rendered an empty visible surface (no text, no "
+            "controls, no canvas/svg/media); the page's init code likely "
+            "never ran, or it mounted nothing -- check that the entry "
+            "script's init/boot function is actually called"))
     findings.extend(_audio_findings(audio_report, audio_probe))
     if audio_report and (audio_report.get("contexts")
                          or audio_report.get("nodes")):
