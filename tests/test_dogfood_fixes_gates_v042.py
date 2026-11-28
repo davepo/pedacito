@@ -269,3 +269,29 @@ def test_cancelled_and_edit_failed_have_locale_text():
                 "autopsy.next.rerun_to_completion",
                 "autopsy.next.fix_gate_errors_then_retry"):
         assert key in en and key in es, key
+
+
+def test_autopsy_classifies_real_run_events_policy_truncation_and_cancel(tmp_path):
+    assert autopsy.typed_category(
+        {"kind": "gate_error", "gate": "policy", "file": "nope.py"}) == "permission_denial"
+    assert autopsy.typed_category(
+        {"kind": "permission_decision", "decision": "deny"}) == "permission_denial"
+    assert autopsy.typed_category(
+        {"kind": "call", "finish": "length"}) == "truncation"
+    assert autopsy.typed_category(
+        {"kind": "task", "edits_failed": 1}) == "edit_failed"
+    assert autopsy.typed_category(
+        {"kind": "prompt_error", "error": "boom"}) == "edit_failed"
+    assert autopsy.typed_category(
+        {"kind": "session_cancelled", "reason": "user cancel"}) == "cancelled"
+    assert autopsy.typed_category(
+        {"kind": "session_cancelled", "reason": "daemon shutdown"}) == ""
+
+    _write_log(tmp_path, [
+        _ev("call", 1, finish="length"),
+        _ev("gate_error", 2, gate="policy", obs_code="permission_denial", file="nope.py"),
+        _ev("exit", 3, code=1),
+    ])
+    res = autopsy.autopsy(tmp_path, "last")
+    assert res.category == "permission_denial"
+    assert res.incomplete is False

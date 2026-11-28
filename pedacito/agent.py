@@ -6145,6 +6145,15 @@ class Agent:
             failures = [r for r in results if not r.ok]
             if not failures:
                 break
+            if all("denied by policy" in str(r.message or "").lower()
+                   for r in failures):
+                ev_log = getattr(self, "events", None)
+                if ev_log is not None:
+                    for r in failures:
+                        ev_log.emit("gate_error", gate="policy",
+                                    obs_code="permission_denial",
+                                    file=r.file, failed=len(failures))
+                break
             if self._task_budget_exceeded("repair"):
                 break
             repair_tokens = max(2048, full_answer // (2 * (_round + 1)))
