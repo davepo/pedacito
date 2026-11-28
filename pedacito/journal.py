@@ -492,14 +492,6 @@ def _pre_run_checkpoints(records: list[JournalRecord]) -> list[str]:
             and str(r.data.get("phase", "")) == "pre"]
 
 
-def _last_worktree(records: list[JournalRecord]) -> str:
-    worktree = ""
-    for r in records:
-        if r.data.get("worktree"):
-            worktree = str(r.data["worktree"])
-    return worktree
-
-
 def _candidate(path: Path, records: list[JournalRecord],
                torn: bool, corrupt: bool,
                non_durable: bool) -> RecoveryCandidate | None:

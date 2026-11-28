@@ -698,10 +698,6 @@ def diagnostics_delta(before: tuple[Diagnostic, ...],
     return tuple(out)
 
 
-def _norm_rel(raw) -> str:
-    return str(raw or "").strip().replace("\\", "/").lstrip("/")
-
-
 def _gate_diagnostic(rel: str, d, version: int | None) -> Diagnostic | None:
     if not isinstance(d, dict):
         return None

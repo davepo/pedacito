@@ -1042,16 +1042,6 @@ def _js_module_info_from_root(root) -> dict:
     return info
 
 
-@_ts_guarded
-def _js_module_info(text: str, suffix: str) -> dict | None:
-    """Exports/locals/opaque/module facts for one JS/TS source, or None when
-    the parser cannot read it (the syntax gate owns that failure)."""
-    root = _ts_parse(text, suffix)
-    if root is None:
-        return None
-    return _js_module_info_from_root(root)
-
-
 def _js_imports_and_reexports(root) -> tuple[list[dict], list[dict]]:
     """Relative import and `export ... from` statements with exact lines."""
     imports: list[dict] = []

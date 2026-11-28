@@ -21,7 +21,6 @@ branch names, a per-session state dir, dirty-tree handling (`refuse` /
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 import threading
@@ -552,14 +551,6 @@ def prune_stale(
     except WorktreeError:
         pass
     return pruned
-
-
-def _same_path(a: Path, b: Path) -> bool:
-    """Case-insensitive path identity on Windows, exact on POSIX."""
-    try:
-        return os.path.normcase(str(a)) == os.path.normcase(str(b))
-    except Exception:                       # pragma: no cover - best effort
-        return str(a) == str(b)
 
 
 def remove_recorded_worktree(

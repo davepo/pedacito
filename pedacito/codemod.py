@@ -2486,14 +2486,6 @@ def _param_remove_span(source: _Source, fn: ast.AST, arg: ast.arg,
     return _remove_item_span(source, start, end, scope_start, scope_end)
 
 
-def _remove_param_def(source: _Source, fn: ast.AST, arg: ast.arg) -> str:
-    """Return the source with one parameter (and its comma) removed."""
-    start, end = _param_remove_span(source, fn, arg,
-                                    _open_paren_offset(source, fn),
-                                    _function_colon(source, fn))
-    return source.text[:start] + source.text[end:]
-
-
 def _expr_path(node: ast.AST) -> str:
     parts: list[str] = []
     while isinstance(node, ast.Attribute):
