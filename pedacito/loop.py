@@ -4603,6 +4603,8 @@ def _specialist_zero_edit_fallback(root, cfg, client, idx, task, tr, kw):
                 and not kw.get("is_repair")
                 and kw.get("answer_system") is None):
             return tr
+        if _policy_denied(tr):
+            return tr
         if any(r.ok for r in tr.results) or tr.changed:
             return tr
         if _is_noop(tr.reply) or task.strip() == _REMEDIATION_TITLE:
@@ -5298,6 +5300,12 @@ def _rollback_attempt(root: Path, cfg, attempt_tr: TaskResult | None,
     return _restore_backups(root, cfg, bdir, cur_idx)
 
 
+def _policy_denied(tr) -> bool:
+    """True when a result explicitly says the requested action was policy-blocked."""
+    return any("denied by policy" in str(getattr(result, "message", "")).lower()
+               for result in (getattr(tr, "results", None) or ()))
+
+
 def _run_ladder(root: Path, cfg, client, agent, idx, task: str, *,
                 apply: bool = True, review: bool = False,
                 answer_system: str | None = None,
@@ -5371,6 +5379,10 @@ def _run_ladder(root: Path, cfg, client, agent, idx, task: str, *,
         from .agent import Agent
         return _run_task_once(root, cfg, fb, Agent(idx, fb, cfg), idx, task,
                               **kw)
+    if _policy_denied(tr):
+        # Policy refusals are terminal; another model or edit style cannot
+        # legitimately turn a denied operation into an allowed one.
+        return tr
     if answer_system is not None or review:
         return tr
     if not getattr(cfg, "auto_escalate", True):
@@ -6674,6 +6686,26 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
             continue
         idx = tr.idx
 
+        if _policy_denied(tr):
+            if getattr(cfg, "safe_mode", False):
+                print("  [SAFE MODE REFUSAL: the requested edit/apply was "
+                      "blocked by policy; no changes were applied]",
+                      file=sys.stderr)
+                workspace.log_event(
+                    root, "safe-mode refusal: requested edit/apply blocked "
+                          "by policy", "ERROR")
+            else:
+                print("  [edit blocked by policy -- terminal; not retrying]",
+                      file=sys.stderr)
+                workspace.log_event(
+                    root, f"edit blocked by policy for task '{task[:60]}'; "
+                          "not retrying", "ERROR")
+            failed += 1
+            if stop_on_fail:
+                break
+            mark_failed(plan_path, task, notify=plan_changed)
+            continue
+
         if investigate:
             # The report is the deliverable; there is no code change to apply
             # or verify. A failed/empty run is still a failure.
@@ -6775,6 +6807,9 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
             continue
 
         ok_edits = [r for r in tr.results if r.ok]
+        if (hasattr(cfg, "_plan_landed_edits") and tr.applied
+                and (ok_edits or tr.changed)):
+            cfg._plan_landed_edits = True
         if not tr.applied or not (ok_edits or tr.changed):
             if task != _REMEDIATION_TITLE and _declares_incomplete(tr.reply):
                 # A reply describing work still required is never a no-op,

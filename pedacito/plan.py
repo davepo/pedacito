@@ -95,6 +95,17 @@ def requirement_titles(task: str, limit: int = 16) -> list[str]:
             reqs = reqs[1:]
     if len(reqs) < 2:
         return []
+    # A compact, unbulleted sentence can contain several connective verbs
+    # ("improve X, add Y, fix Z, and update tests") which the requirement
+    # ledger mistakes for independent tasks. Keep this short single-sentence
+    # shape together; explicit bullets and longer briefs still split.
+    compact = " ".join((task or "").split())
+    sentence_breaks = re.findall(r"[.!?](?:\s|$)", compact)
+    if (len(reqs) >= 4 and len(compact) <= 220
+            and "\n" not in (task or "")
+            and not re.match(r"^\s*(?:[-*]|\d+[.)])\s+", task or "")
+            and len(sentence_breaks) <= 1):
+        return []
     return [text for text, _terms in reqs][:limit]
 
 
@@ -146,6 +157,10 @@ def make_plan(task: str, idx, client, cfg, root: Path
     titles = requirement_titles(task)
     if titles:
         return titles, "requirements"
+    compact = " ".join((task or "").split())
+    if (len(compact) <= 220 and not re.search(r"[\n.!?]\s+\S", compact)
+            and len(verify.requirement_ledger(task, limit=8)) >= 4):
+        return [task.strip()], "requirements"
     from . import roles
     planner = roles.client_for(cfg, "planner", client)
     got, deps = loop.generate_tasks(task, planner, cfg, root=root,
@@ -224,6 +239,7 @@ def run_planned(root: Path, cfg, client, idx, task: str, *, apply: bool,
     replans = max(0, int(getattr(cfg, "max_replans", 1) or 0))
     goal = task
     code = 1
+    cfg._plan_landed_edits = False
     for attempt in range(replans + 1):
         code = loop.run_loop(root, cfg, client, idx, plan_path, apply=True,
                              stop_on_fail=True, goal=goal,
@@ -232,6 +248,11 @@ def run_planned(root: Path, cfg, client, idx, task: str, *, apply: bool,
         remaining = sum(1 for ln in loop.read_plan(plan_path)
                         if loop._is_unchecked(ln))
         if code == 0 or not remaining or attempt >= replans:
+            break
+        if cfg._plan_landed_edits:
+            print("\n[re-planning stopped: earlier plan steps already landed "
+                  "edits; leaving the remaining no-op/failure tasks intact]",
+                  file=sys.stderr)
             break
         failed = _last_failed(plan_path)
         print(f"\n[step failed -- asking the planner to revise the remaining "

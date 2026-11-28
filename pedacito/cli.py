@@ -1348,6 +1348,13 @@ def _ask_task_ok(args, cfg, tr, verify_passed, verify_ran: bool) -> bool:
     return True
 
 
+def _safe_mode_policy_refusal(cfg, tr) -> bool:
+    """Whether safe mode blocked a user-requested apply with a policy denial."""
+    return (bool(getattr(cfg, "safe_mode", False))
+            and bool(getattr(cfg, "_safe_mode_requested_apply", False))
+            and loop._policy_denied(tr))
+
+
 def _ask_verify_outcome(root, cfg, command: str, tr, *,
                         applied: bool) -> tuple[bool | None, bool]:
     """Run the effective verify command once after an applied task.
@@ -7592,6 +7599,8 @@ def _main(argv=None) -> int:
         print(f"Config error: {e}", file=sys.stderr)
         return 2
 
+    cfg._safe_mode_requested_apply = bool(
+        getattr(cfg, "safe_mode", False) and getattr(args, "apply", False))
     if getattr(cfg, "safe_mode", False):
         # Safe mode is read-only everywhere: no edits, verification command,
         # DOM check or trajectory write can be turned back on by a subcommand.
@@ -8198,6 +8207,11 @@ def _main(argv=None) -> int:
             from . import replay as replay_mod
             replay_mod.report(client)
             tr = locals_ref.get("last_result")
+            if _safe_mode_policy_refusal(cfg, tr):
+                print("SAFE MODE REFUSAL: the requested edit/apply was blocked "
+                      "by policy; no changes were applied.", file=sys.stderr)
+                elog.emit("exit", code=1)
+                return _finish(1, ok=False)
             changed, diff = _changes() if snapshot is not None else ([], "")
             applied_work = bool(
                 getattr(args, "apply", False)

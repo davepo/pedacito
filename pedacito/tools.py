@@ -297,9 +297,10 @@ STEP_SCHEMA = {
                "maxLength": 200},
         "command": {"type": "string",
                     "description": "For run/screenshot: executable and "
-                                   "arguments, e.g. 'pytest -q'. For browser: "
-                                   "a URL or a command that prints one. No "
-                                   "pipes or redirection. Empty otherwise.",
+                                   "arguments, e.g. 'pytest -q'; <= 300 chars, "
+                                   "single argv command, no shell pipes/&&. "
+                                   "For browser: URL or command that prints "
+                                   "one. Empty otherwise.",
                     "maxLength": 300},
         "content": {"type": "string",
                     "description": "For write/append: at most ~120 lines of file "
@@ -716,10 +717,11 @@ _FIELD_ACTION_FRAGMENTS = {
     ],
     "command": [
         (("run", "screenshot"),
-         "For run/screenshot: executable and arguments, e.g. 'pytest -q'."),
+         "For run/screenshot: executable and arguments, e.g. 'pytest -q'; "
+         "<= 300 chars, single argv command, no shell pipes/&&."),
         (("browser",),
-         "For browser: a URL or a command that prints one. No pipes or "
-         "redirection."),
+         "For browser: URL or command that prints one; <= 300 chars, single "
+         "argv command, no shell pipes/&&."),
     ],
     "content": [
         (("write", "append"),
@@ -2209,8 +2211,14 @@ def tool_read(index, cfg, file: str, start: int, end: int,
     giant class -- `read_skeleton = false` restores plain truncation."""
     file = _as_text(file)
     symbol = _as_text(symbol).strip()
-    start = _as_int(start, 1)
-    end = _as_int(end, 0)
+    raw_start = _as_int(start, 1)
+    raw_end = _as_int(end, 0)
+    start, end = raw_start, raw_end
+    if file.strip() and not symbol and (
+            (start > 0 and end > 0 and end < start)
+            or (start >= 1 and end == 0)):
+        return (f"ERROR: invalid line range L{start}-{end} "
+                "(start must be <= end).")
     max_lines = max(1, _as_int(getattr(cfg, "max_read_lines", 200), 200))
     if not file.strip() and not symbol:
         return ("ERROR: read needs a `file` (optionally with start/end), or a "
@@ -2296,8 +2304,8 @@ def tool_read(index, cfg, file: str, start: int, end: int,
     if start > len(lines):
         return f"ERROR: {rel} has only {len(lines)} lines."
     if end < start:
-        # Backwards range: read forward from `start` instead of failing.
-        end = min(start + max_lines - 1, len(lines))
+        return (f"ERROR: invalid line range L{start}-{end} "
+                "(start must be <= end).")
     # Whole-file read of a module that overflows the budget: return the
     # deterministic skeleton instead of the first 200 lines of a giant file.
     if (not symbol and getattr(cfg, "read_skeleton", True)
