@@ -937,6 +937,17 @@ class Config:
     auto_refresh_model_catalog: bool = True
 
     # --- Context management ---------------------------------------------------
+    # Prompt profile: "standard" (the full pack / schema / skill catalog, the
+    # default) or "lean" (a ~1.4k-token imperative system prompt and a 4-tool
+    # core -- read, write, run, done in two-phase; read, edit, write, run,
+    # finish interleaved -- with zero skill catalog, auto-injected skills, or
+    # web/browser/MCP/LSP boilerplate). "standard" is byte-identical to the
+    # behavior before this setting existed.
+    prompt_profile: str = "standard"
+    # Wall-clock seconds of idle before an interactive session compacts its
+    # stored conversation into a STATE digest (preserving the byte-identical
+    # messages[0:2] KV prefix). 0 = disabled.
+    idle_compact_seconds: int = 0
     # Prompt wording density: "tiny" | "small" | "full"; "" = chosen from the
     # tier / model card. Tiny lists only the enabled actions and short rules.
     prompt_pack: str = ""
@@ -1319,6 +1330,7 @@ _JSON_MODE_ALIASES = {
 # Closed-vocabulary string settings; "" means "choose automatically" where the
 # empty string is listed in _ENUM_EMPTY_OK.
 _ENUM_FIELDS = {
+    "prompt_profile": ("standard", "lean"),
     "prompt_pack": ("", "tiny", "small", "full"),
     "answer_mode": ("", "rebuild", "continue", "auto"),
     "compaction": ("deterministic", "model", "off"),
@@ -1501,6 +1513,12 @@ def _coerce(name: str, value, path: Path | None = None):
             raise ConfigError(
                 f"{where}{name} must be a non-negative whole number of bytes, "
                 f"got {value!r}")
+        return value
+    if name == "idle_compact_seconds":
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ConfigError(
+                f"{where}{name} must be a non-negative whole number of seconds "
+                f"(0 = disabled), got {value!r}")
         return value
     if name == "json_mode":
         norm = _JSON_MODE_ALIASES.get(str(value).strip().lower())
@@ -2773,6 +2791,10 @@ def _parse_env(name: str, raw: str):
         raise ConfigError(
             f"PEDACITO_{name.upper()}={raw!r} must be a positive whole "
             f"number of gigabytes")
+    if name == "idle_compact_seconds" and value < 0:
+        raise ConfigError(
+            f"PEDACITO_{name.upper()}={raw!r} must be a non-negative whole "
+            f"number of seconds (0 = disabled)")
     return value
 
 

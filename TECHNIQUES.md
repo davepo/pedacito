@@ -2223,7 +2223,27 @@ is chosen by `pedacito calibrate` from the three paired arms only when the model
 measures better than the legacy arm; the legacy prompt and legacy cards are
 unchanged on the default path.
 
-## Quick reference: techniques 5, 11, 17 to 51, 57
+### 58. Lean prompt profile and idle compaction
+
+**Problem.** A small window is finite: the prompt's fixed text, the skill catalog,
+memory, micro-facts, MCP/LSP/web boilerplate and the tool schema all draw from the
+same budget as the map and the source the task actually needs. A session left open
+while the user is away also keeps a full conversation resident that could be folded.
+
+**Technique.** `prompt_profile = "lean"` swaps the whole gather (and interleaved)
+system prompt for a stripped-down imperative brief and a 4-tool core -- `read`/
+`write`/`run`/`done` in two-phase gather, `read`/`edit_file`/`write_file`/`run`/
+`finish` interleaved -- with zero skill catalog, zero auto-injected skills and zero
+web/browser/MCP/LSP boilerplate. The combined system prompt + schema stays under
+1,450 estimated tokens. `standard` (the default) is byte-identical to before the
+setting existed, so no prompt cache or prompt-cache key changes on the default path.
+Separately, `idle_compact_seconds` (0 = off) folds an interactive session's stored
+conversation into one `STATE` digest once it has been idle that long, using
+`time.monotonic()` (wall-clock changes never matter) and emitting a redacted
+`idle_compacted` event. Both reuse `fold_middle`, so the byte-identical
+`messages[0:2]` KV prefix is preserved exactly as under window pressure.
+
+## Quick reference: techniques 5, 11, 17 to 51, 57 to 58 to 58
 
 | Technique | Section | How to turn it off | Where you see it |
 |---|---|---|---|
@@ -2267,6 +2287,7 @@ unchanged on the default path.
 | Specialist auto-routing + clean VRAM handoff | §50 | `auto_route_specialties = false` (default), or `--no-auto-route` per run | `specialist_routed` / `model_swap` events; **✦ Auto-route** in the GUI top bar; Specialties column in `pedacito profiles` |
 | Windows process-tree reaping (suspended job wrap + retained handle + orphan walk) | §51 | None (always on; it is the Windows `stop` path) | `job_note` / `born_ft` / `descendants` / `stop_note` / `stop_incomplete` in `.pedacito/procs/*.json`; the orphan crucible + fake-kernel32 portability tests |
 | Structured edit mode (one strict JSON reply, locally validated then applied atomically) | §57 | `edit_mode = "legacy"` (default) | `edit_mode = "structured"`; `schema_enforcement` (`strict`/`json_object`/`prompt_only`) and `schema_rejection` events; the three-arm `edit_mode_scores` on the model card |
+| Lean prompt profile + idle compaction (`prompt_profile`, `idle_compact_seconds`) | §58 | `prompt_profile = "standard"`, `idle_compact_seconds = 0` (both default) | A ~1.4k-token system prompt with the 4-tool core in Settings → Profiles → Reasoning & Execution Overrides; the redacted `idle_compacted` event |
 
 ## Techniques that exist but are not a good fit
 

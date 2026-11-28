@@ -2401,6 +2401,42 @@ class Agent:
         print("[older lookups folded into a STATE digest to fit the model's "
               "context window]", file=sys.stderr)
 
+    # ------------------------------------------------------------------ idle
+    def mark_activity(self, now=None) -> None:
+        """Record a monotonic activity stamp for idle-compaction tracking in
+        interactive sessions (chat/TUI/GUI). Call on any user input or model
+        turn so a later `idle_compact_if_due` measures real idle time."""
+        self._idle_activity = (time.monotonic() if now is None else float(now))
+
+    def idle_compact_if_due(self, now=None) -> fold_mod.IdleCompactResult | None:
+        """Compact the stored conversation once it has been idle for
+        `idle_compact_seconds` (0 = disabled), using `time.monotonic()` so wall
+        clock changes never matter. Emits a redacted `idle_compacted` event on
+        a real compaction (counts only, never message content)."""
+        cfg = self.cfg
+        secs = int(getattr(cfg, "idle_compact_seconds", 0) or 0)
+        if secs <= 0:
+            return None
+        now = time.monotonic() if now is None else float(now)
+        last = getattr(self, "_idle_activity", None)
+        if last is None:
+            self.mark_activity(now)
+            return None
+        if now - last < secs:
+            return None
+        self.mark_activity(now)
+        msgs = getattr(self, "_messages", None)
+        if not msgs:
+            return None
+        res = fold_mod.idle_compact(msgs)
+        if res.compacted:
+            self._emit("idle_compacted",
+                       messages_before=res.messages_before,
+                       messages_after=res.messages_after,
+                       chars_reclaimed=res.chars_reclaimed)
+            self._lossy = True
+        return res
+
     def _model_state(self, state_msg: str, client=None) -> str:
         """One small call that rewrites the extractive STATE into goal /
         findings / next-step lines (cfg.compaction = "model"); '' on any
@@ -2561,8 +2597,12 @@ class Agent:
                        for p in self.pinned_items])
         hint = {"flat": FLAT_HINT, "cards": CARDS_HINT,
                 "ranked": RANKED_HINT}.get(tier, DIRS_HINT)
-        gather_text = prompts_mod.gather_system(
-            self.cfg, base if base is not None else GATHER_BASE, TOOL_HELP)
+        lean = prompts_mod.is_lean_profile(self.cfg)
+        if lean:
+            gather_text = prompts_mod.lean_gather_system(self.cfg)
+        else:
+            gather_text = prompts_mod.gather_system(
+                self.cfg, base if base is not None else GATHER_BASE, TOOL_HELP)
         pack = prompts_mod.pack_for(self.cfg)
         override = prompts_mod.override_source(self.cfg, "gather")
         try:
@@ -2572,12 +2612,13 @@ class Agent:
         rules_id = "rule:.pedacito/rules.md" if rules_block else ""
         prompt_inspect_mod.note_section(
             "system:gather", gather_text,
-            reason=(f"pack={pack}; override={override or 'builtin'}; "
+            reason=(f"profile={getattr(self.cfg, 'prompt_profile', 'standard')}; "
+                    f"pack={pack}; override={override or 'builtin'}; "
                     f"rules={rules_id or 'none'}; tool_help={pack}"),
             matched=((rules_id,) if rules_id else ()))
         prompt_inspect_mod.note_section(
             "system:map-hint", hint, reason=f"map_tier={tier}")
-        system = gather_text + hint
+        system = gather_text + ("" if lean else hint)
         if getattr(self.cfg, "tool_mode", "grammar") == "plain":
             # The plain-word step protocol replaces the JSON grammar: tell the
             # model the exact words instead of relying on response_format.
@@ -2592,87 +2633,97 @@ class Agent:
         else:
             prompt_inspect_mod.note_disabled(
                 "system:plain-steps", "tool_mode=grammar")
-        project_notes = instructions_mod.render(root, self.cfg)
-        todo_notes = todo_mod.render(root, self.cfg,
-                                     limit=int(getattr(
-                                         self.cfg, "max_todo_chars", 1500)))
-        if project_notes:
-            system += "\n\n" + project_notes
-            prompt_inspect_mod.note_section(
-                "system:project-instructions", "\n\n" + project_notes,
-                reason="project instruction files")
-        else:
-            prompt_inspect_mod.note_disabled(
-                "system:project-instructions", "no project instructions")
-        memory_notes = memory_mod.render(root, self.cfg)
-        if memory_notes:
-            system += "\n\n" + memory_notes
-            prompt_inspect_mod.note_section(
-                "system:memory", "\n\n" + memory_notes,
-                reason="project/global memory entries",
-                matched=prompt_inspect_mod.memory_ids(memory_notes))
-        else:
-            prompt_inspect_mod.note_disabled("system:memory", "no memory entries")
-        try:
-            micro_notes = memory_mod.render_micro_facts(root, self.cfg)
-        except Exception:
-            micro_notes = ""
-        if micro_notes:
-            system += "\n\n" + micro_notes
-            prompt_inspect_mod.note_section(
-                "system:memory-micro", "\n\n" + micro_notes,
-                reason="micro-fact entries",
-                matched=prompt_inspect_mod.memory_ids(micro_notes))
-        try:
-            lesson_notes = memory_mod.render_anti_patterns(root, self.cfg)
-        except Exception:
-            lesson_notes = ""
-        if lesson_notes:
-            system += "\n\n" + lesson_notes
-            prompt_inspect_mod.note_section(
-                "system:memory-lessons", "\n\n" + lesson_notes,
-                reason="anti-pattern lessons",
-                matched=prompt_inspect_mod.memory_ids(lesson_notes))
-        if "skill" in schema_for(self.cfg)["properties"]["action"]["enum"]:
-            skill_notes = skills_mod.catalog(root, self.cfg, task=task)
-            if skill_notes:
-                system += "\n\n" + skill_notes
+        if not lean:
+            project_notes = instructions_mod.render(root, self.cfg)
+            todo_notes = todo_mod.render(root, self.cfg,
+                                         limit=int(getattr(
+                                             self.cfg, "max_todo_chars", 1500)))
+            if project_notes:
+                system += "\n\n" + project_notes
                 prompt_inspect_mod.note_section(
-                    "system:skills", "\n\n" + skill_notes,
-                    reason="skill catalog (task-ranked)",
-                    matched=prompt_inspect_mod.skill_ids(skill_notes))
+                    "system:project-instructions", "\n\n" + project_notes,
+                    reason="project instruction files")
             else:
                 prompt_inspect_mod.note_disabled(
-                    "system:skills", "no skill catalog entries")
+                    "system:project-instructions", "no project instructions")
+            memory_notes = memory_mod.render(root, self.cfg)
+            if memory_notes:
+                system += "\n\n" + memory_notes
+                prompt_inspect_mod.note_section(
+                    "system:memory", "\n\n" + memory_notes,
+                    reason="project/global memory entries",
+                    matched=prompt_inspect_mod.memory_ids(memory_notes))
+            else:
+                prompt_inspect_mod.note_disabled("system:memory", "no memory entries")
+            try:
+                micro_notes = memory_mod.render_micro_facts(root, self.cfg)
+            except Exception:
+                micro_notes = ""
+            if micro_notes:
+                system += "\n\n" + micro_notes
+                prompt_inspect_mod.note_section(
+                    "system:memory-micro", "\n\n" + micro_notes,
+                    reason="micro-fact entries",
+                    matched=prompt_inspect_mod.memory_ids(micro_notes))
+            try:
+                lesson_notes = memory_mod.render_anti_patterns(root, self.cfg)
+            except Exception:
+                lesson_notes = ""
+            if lesson_notes:
+                system += "\n\n" + lesson_notes
+                prompt_inspect_mod.note_section(
+                    "system:memory-lessons", "\n\n" + lesson_notes,
+                    reason="anti-pattern lessons",
+                    matched=prompt_inspect_mod.memory_ids(lesson_notes))
+            if "skill" in schema_for(self.cfg)["properties"]["action"]["enum"]:
+                skill_notes = skills_mod.catalog(root, self.cfg, task=task)
+                if skill_notes:
+                    system += "\n\n" + skill_notes
+                    prompt_inspect_mod.note_section(
+                        "system:skills", "\n\n" + skill_notes,
+                        reason="skill catalog (task-ranked)",
+                        matched=prompt_inspect_mod.skill_ids(skill_notes))
+                else:
+                    prompt_inspect_mod.note_disabled(
+                        "system:skills", "no skill catalog entries")
+            else:
+                prompt_inspect_mod.note_disabled(
+                    "system:skills", "skill action not offered")
+            if todo_notes:
+                system += "\n\n" + todo_notes
+                prompt_inspect_mod.note_section(
+                    "system:todo", "\n\n" + todo_notes, reason="todo checklist")
+            else:
+                prompt_inspect_mod.note_disabled("system:todo", "no todo checklist")
+            mcp_notes = (mcp_mod.render(self.cfg)
+                         if getattr(self.cfg, "allow_mcp", False) else "")
+            # Named-server path: only the handful of the servers'
+            # tools that match THIS task, each a compact one-line signature.
+            named_notes = mcp_injection(self.cfg)
+            mcp_notes = "\n\n".join(x for x in (mcp_notes, named_notes) if x)
+            if mcp_notes:
+                system += "\n\n" + mcp_notes
+                prompt_inspect_mod.note_section(
+                    "system:mcp", "\n\n" + mcp_notes, reason="MCP server notes")
+            else:
+                prompt_inspect_mod.note_disabled("system:mcp", "no MCP notes")
+            # Exact task-named libraries only: a bounded static API block. It is
+            # empty for tasks that name no declared dependency, so their prompt
+            # stays byte-identical; it is never rebuilt mid-gather.
+            api_notes = tools_mod.api_injection(self.cfg)
+            if api_notes:
+                system += "\n\n" + api_notes
+                prompt_inspect_mod.note_section(
+                    "system:api", "\n\n" + api_notes, reason="API oracle notes")
         else:
             prompt_inspect_mod.note_disabled(
-                "system:skills", "skill action not offered")
-        if todo_notes:
-            system += "\n\n" + todo_notes
-            prompt_inspect_mod.note_section(
-                "system:todo", "\n\n" + todo_notes, reason="todo checklist")
-        else:
-            prompt_inspect_mod.note_disabled("system:todo", "no todo checklist")
-        mcp_notes = (mcp_mod.render(self.cfg)
-                     if getattr(self.cfg, "allow_mcp", False) else "")
-        # Named-server path: only the handful of the servers'
-        # tools that match THIS task, each a compact one-line signature.
-        named_notes = mcp_injection(self.cfg)
-        mcp_notes = "\n\n".join(x for x in (mcp_notes, named_notes) if x)
-        if mcp_notes:
-            system += "\n\n" + mcp_notes
-            prompt_inspect_mod.note_section(
-                "system:mcp", "\n\n" + mcp_notes, reason="MCP server notes")
-        else:
-            prompt_inspect_mod.note_disabled("system:mcp", "no MCP notes")
-        # Exact task-named libraries only: a bounded static API block. It is
-        # empty for tasks that name no declared dependency, so their prompt
-        # stays byte-identical; it is never rebuilt mid-gather.
-        api_notes = tools_mod.api_injection(self.cfg)
-        if api_notes:
-            system += "\n\n" + api_notes
-            prompt_inspect_mod.note_section(
-                "system:api", "\n\n" + api_notes, reason="API oracle notes")
+                "system:project-instructions", "lean prompt profile")
+            prompt_inspect_mod.note_disabled("system:memory", "lean prompt profile")
+            prompt_inspect_mod.note_disabled(
+                "system:skills", "lean prompt profile (zero skill catalog)")
+            prompt_inspect_mod.note_disabled("system:todo", "lean prompt profile")
+            prompt_inspect_mod.note_disabled("system:mcp", "lean prompt profile")
+            prompt_inspect_mod.note_disabled("system:api", "lean prompt profile")
         if verbose:
             print(f"  [map: {tier}, ~{estimate_tokens(repo_map)} tokens, "
                   f"{len(self.index.files)} files]", file=sys.stderr)

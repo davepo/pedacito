@@ -1027,9 +1027,11 @@ config --reference` prints the annotated template. Key settings:
 | `scout_profile` | `""` | Profile whose client runs gather's lookup steps while the active (architect) profile plans and edits; empty = no scout. |
 | `specialties` | `()` | What this profile's model is good at, e.g. `["coding", "testing_qa"]`; empty = the model card detects them (name heuristics + architecture library + six micro-probes). An explicit list always beats the card. See [Specialist auto-routing](ARCHITECTURE.md#specialist-auto-routing). |
 | `auto_route_specialties` | false | Route each task to the best-matching specialist profile at task boundaries (clean VRAM handoff on one local server); `--auto-route` / `--no-auto-route` flip it per run. |
+| `prompt_profile` | `"standard"` | `standard` (the full pack / schema / skill catalog) or `lean` (a ~1.4k-token imperative system prompt and a 4-tool core — read/write/run/done in two-phase, read/edit/write/run/finish interleaved — with zero skill catalog, auto-injected skills, or web/browser/MCP/LSP boilerplate). `standard` is byte-identical to the behavior before this setting existed. |
 | `prompt_pack` | `""` | `tiny` / `small` / `full` instruction density; empty = model card, then tier. |
 | `answer_mode` | `""` | `rebuild` / `continue` / `auto`; empty = model card, then `auto` (hosted) or `rebuild` (local). |
 | `compaction` | `"deterministic"` | How folded lookups are summarised: `deterministic`, `model`, or `off` (legacy per-turn clipping). |
+| `idle_compact_seconds` | `0` | Wall-clock seconds of idle before an interactive session compacts its stored conversation into a STATE digest (preserving the byte-identical `messages[0:2]` KV prefix). `0` = disabled. |
 | `rank_map` | true | Rank the map for the task when it doesn't all fit. |
 | `repo_brief` / `max_brief_tokens` | true / 500 | Deterministic orientation block above the map. |
 | `verify_answer` | `"deterministic"` | `off` / `deterministic` / `full`: check edits before writing them. |

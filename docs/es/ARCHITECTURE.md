@@ -979,6 +979,14 @@ conversación. Pedacito gasta cada una a propósito.
   las acciones que están habilitadas. Con navegador, shell y escritura desactivados, el prompt de
   búsqueda por defecto es de unos 1,700 tokens en lugar de más de 3,000; `tiny` es de unos 450.
   Sobrescribe cualquier sección con `.pedacito/prompts/{gather,edit_format,answer}.md`.
+- **Perfil de prompt ligero.** `prompt_profile = "lean"` envía un prompt de sistema imperativo
+  reducido (~1.4k tokens con el esquema) y un núcleo de 4 herramientas — `read`/`write`/`run`/`done` en
+  la recolección de dos fases, `read`/`edit_file`/`write_file`/`run`/`finish` intercalado — con cero
+  catálogo de habilidades, cero habilidades auto-inyectadas y cero boilerplate de web/navegador/MCP/LSP.
+  `standard` (el valor por defecto) es byte a byte idéntico al comportamiento anterior.
+- **Compactación por inactividad.** Una sesión interactiva que permanece intacta durante
+  `idle_compact_seconds` pliega su conversación almacenada en un resumen `STATE` igual que la presión
+  de ventana, preservando el prefijo de caché KV `messages[0:2]` byte a byte idéntico; `0` la desactiva.
 - **Un solo punto de pliegue.** Un servidor guarda en caché el *prefijo* del prompt; reescribir un turno
   antiguo descarta la caché desde ese turno en adelante. Por eso la conversación de búsqueda se
   deja intacta hasta que la ventana está realmente llena, y entonces toda la franja más antigua se

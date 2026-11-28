@@ -60,6 +60,7 @@ EVENT_PHASE = {"step": "gather", "gather_done": "edit", "answer": "edit",
                "edit_intents": "edit", "incremental_edit": "edit",
                "verify": "verify", "tests": "verify",
                "rehydrate": "gather", "fold": "gather",
+               "idle_compacted": "gather",
                "interleaved_turn": "edit", "tool_call": "gather",
                "tool_result": "gather", "edit_staged": "edit",
                "gate_error": "verify"}
@@ -1337,6 +1338,16 @@ class State:
                 self.folds = 0
                 self.llm_call = {}
             job = self.job
+        # Interactive idle compaction (time.monotonic()): compact the shared
+        # agent's stored conversation once it has been idle for
+        # idle_compact_seconds, then stamp this job as activity.
+        agent = self.agent
+        if agent is not None and kind in RUN_KINDS:
+            try:
+                agent.idle_compact_if_due()
+                agent.mark_activity()
+            except Exception:
+                pass
         self.bus.publish("job", job=job.id, state="start", kind=kind,
                          title=title)
         return job

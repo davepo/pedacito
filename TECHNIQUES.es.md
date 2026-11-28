@@ -649,7 +649,25 @@ pedir un número acotado de veces y se registra como evento `schema_rejection` s
 `edit_mode` lo elige `pedacito calibrate` a partir de los tres brazos emparejados solo cuando el modelo mide mejor
 que el brazo legacy; el prompt legacy y las tarjetas legacy no cambian en la ruta por defecto.
 
-## Referencia rápida: técnicas 5, 11, 17 a 51, 57
+### 58. Perfil de prompt ligero y compactación por inactividad
+
+**Problema.** Una ventana pequeña es finita: el texto fijo del prompt, el catálogo de habilidades, la memoria,
+los micro-hechos, el boilerplate de MCP/LSP/web y el esquema de herramientas sacan del mismo presupuesto que el
+mapa y el código fuente que la tarea realmente necesita. Una sesión que queda abierta mientras el usuario se
+ausenta también mantiene residente una conversación completa que podría plegarse.
+
+**Técnica.** `prompt_profile = "lean"` cambia todo el prompt de sistema de la recolección (y del intercalado) por
+un resumen imperativo reducido y un núcleo de 4 herramientas — `read`/`write`/`run`/`done` en la recolección de dos
+fases, `read`/`edit_file`/`write_file`/`run`/`finish` intercalado — con cero catálogo de habilidades, cero
+habilidades auto-inyectadas y cero boilerplate de web/navegador/MCP/LSP. El prompt de sistema + esquema combinados
+se mantienen por debajo de 1,450 tokens estimados. `standard` (el valor por defecto) es byte a byte idéntico a
+antes de que existiera el ajuste, así que ninguna caché de prompt ni clave de caché cambia en la ruta por defecto.
+Aparte, `idle_compact_seconds` (0 = desactivado) pliega la conversación almacenada de una sesión interactiva en un
+resumen `STATE` una vez que ha estado inactiva ese tiempo, usando `time.monotonic()` (los cambios del reloj de
+pared nunca importan) y emitiendo un evento `idle_compacted` redactado. Ambos reutilizan `fold_middle`, de modo
+que el prefijo KV `messages[0:2]` byte a byte idéntico se preserva exactamente igual que bajo presión de ventana.
+
+## Referencia rápida: técnicas 5, 11, 17 a 51, 57 a 58
 
 | Técnica | Sección | Cómo desactivarla | Dónde se ve |
 |---|---|---|---|
@@ -693,6 +711,7 @@ que el brazo legacy; el prompt legacy y las tarjetas legacy no cambian en la rut
 | Autoenrutamiento a especialistas + traspaso limpio de VRAM | §50 | `auto_route_specialties = false` (por defecto), o `--no-auto-route` por ejecución | Eventos `specialist_routed` / `model_swap`; **✦ Auto-route** en la barra superior de la GUI; columna Specialties en `pedacito profiles` |
 | Limpieza del árbol de procesos en Windows (envoltorio de job suspendido + handle retenido + recorrido de huérfanos) | §51 | Ninguna (siempre activo; es el camino `stop` de Windows) | `job_note` / `born_ft` / `descendants` / `stop_note` / `stop_incomplete` en `.pedacito/procs/*.json`; el crisol de huérfanos + pruebas de portabilidad con kernel32 falso |
 | Modo de edición estructurado (una única respuesta JSON estricta, validada localmente y aplicada de forma atómica) | §57 | `edit_mode = "legacy"` (por defecto) | `edit_mode = "structured"`; eventos `schema_enforcement` (`strict`/`json_object`/`prompt_only`) y `schema_rejection`; los `edit_mode_scores` de tres brazos en la tarjeta del modelo |
+| Perfil de prompt ligero + compactación por inactividad (`prompt_profile`, `idle_compact_seconds`) | §58 | `prompt_profile = "standard"`, `idle_compact_seconds = 0` (ambos por defecto) | Un prompt de sistema de ~1.4k tokens con el núcleo de 4 herramientas en Settings → Profiles → Reasoning & Execution Overrides; el evento redactado `idle_compacted` |
 
 ## Técnicas que existen pero no encajan bien
 
