@@ -181,7 +181,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito models [--profile NAME] [--model ID]` | Print the active (or a named) profile's tuned numbers; `--model` names the model id for that view |
 | `pedacito models refresh` | Refresh the cached models.dev catalog (hosted context windows and prices) now; a failed fetch keeps the old cache |
 | `pedacito config --check` | Test the connection and generation. `--doctor` also probes structured output and reports the resolved project environment. `--setup` runs first-time setup; `--upgrade [--dry-run]` adds newly documented options to your file |
-| `pedacito doctor [PROJECT]` | Alias of `pedacito config --doctor`: model/structured-output probes plus the sandbox, detected test command and offline-resolved environment (interpreter, PATH, package manager, evidence). Detection never runs an environment manager |
+| `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]]` | Alias of `pedacito config --doctor`: model/structured-output probes plus the sandbox, detected test command and offline-resolved environment (interpreter, PATH, package manager, evidence). Detection never runs an environment manager. `--bundle` writes a deterministic, redacted diagnostic ZIP and exits without connecting; no source, `.env` or raw secret is included |
 | `pedacito calibrate` | Measure the active model (or `--all` local profiles) and save a model card that tunes defaults. Hosted models are refused |
 | `pedacito profiles [--recommend]` | List profiles with their scores, and suggest role routing |
 | `pedacito profile [--show\|--run\|--reset]` | Show the hardware snapshot, last speed probe and active auto-tune; `--run` forces one probe, `--reset` drops cached measurements |
@@ -216,6 +216,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito pr [--base main] [--draft] [--dry-run] [-y]` | Draft a grounded title/body from the branch diff, commit log and recent checkpoints, then open the pull request with `gh`. Never pushes the branch |
 | `pedacito rename OLD NEW` | Multi-file symbol rename through the AST and the tokenizer, no model call. `--file` scopes it, `--strings` also renames whole-word string literals, `--include-labels` only test-label strings, `--apply` writes (default: diff preview) |
 | `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | List, preview or apply one deterministic codemod recipe (13 ids: imports, print→logger, extract constant, annotation, parameter, wrap try/context, move symbol/file, deprecated, re-export). `--file`, `--symbol` and repeatable `--option KEY=VALUE`; preview is the default; apply needs `allow_write` and lands one atomic, snapshotted transaction. The agent's `codemod` action exposes the same catalog through `operation=list\|preview\|apply` |
+| `pedacito recipe list\|show\|run NAME` | List bundled, user (config-dir `recipes/*.toml`) and project (`.pedacito/recipes/*.toml`) prompt recipes; `show` prints one prompt, and `run NAME [PROJECT] --var K=V ...` renders it and runs the ordinary `ask` engine. `--dry-run` prints the rendered prompt offline; `--json` is machine-readable. Bundled: `review-pr`, `add-tests`, `fix-lint`, `explain-arch` |
 | `pedacito image PROMPT` | Generate one image with a configured image-model profile (`--out`, `--size WxH`, `--steps`, `--seed`, `--negative`, `--json`). Saved under `.pedacito/images/` |
 | `pedacito index`, `map`, `files`, `cost` | Build and inspect the index. These need no model call, except `index` summaries |
 | `pedacito diag [PATH]` | Alias of `pedacito diagnose`: run the project's detected linter or typechecker |
@@ -264,6 +265,59 @@ successful apply (no model call). The gather loop offers the same catalog as
 the `codemod` action (`operation=list|preview|apply`, with `recipe`, `file`,
 `symbol` and a JSON `options` object); `apply` there goes through the mutation
 ledger and the same policy, protected-path and sensitive-file gates.
+
+### Prompt recipes
+
+A prompt recipe is a parameterised task saved as TOML. Pedacito ships four:
+`review-pr` (needs `--var base=main`), `add-tests` (`--var target=...`),
+`fix-lint` and `explain-arch` (`--var scope=...`). `list` and `show` are
+offline; `run --dry-run` renders the prompt and never calls a model.
+
+```bash
+pedacito recipe list
+pedacito recipe show review-pr
+pedacito recipe run review-pr --var base=main --dry-run
+pedacito recipe run add-tests --var target=src/sync.py --apply
+pedacito recipe run fix-lint . --var unused=ignored   # fails: fix-lint declares no vars
+```
+
+A real `run` sends the rendered text through the ordinary `ask` pipeline, so
+indexing, permissions, budgets, policy, verification and JSON output behave
+exactly as they do for a typed task. The recipe's `mode` selects the default:
+`ask` is read-only, `plan` starts with the planner, and `apply` permits edits;
+`--apply` and `--plan` override it for one run.
+
+Add your own recipes as TOML files under `.pedacito/recipes/` (project) or the
+user config directory's `recipes/` folder. A project recipe wins over a user
+recipe with the same name, and both win over a bundled one:
+
+```toml
+name = "triage-issue"
+description = "Triage a GitHub issue"
+mode = "ask"
+params = ["number"]
+prompt = """
+Read issue #{number}, reproduce it if the report is specific, and return
+the likely root cause, the files involved and the missing information.
+Do not modify files.
+"""
+```
+
+Project recipe files are opened through `resolve_safe_path`, so a symlinked
+recipe that points outside the project is skipped. In a recipe prompt,
+`{name}` placeholders are replaced from repeatable `--var name=value` flags;
+every declared param must be supplied, and an undeclared variable is refused
+instead of silently dropped.
+
+### Safe mode
+
+`pdc --safe-mode <command>` runs any command read-only. `safe_mode` pins
+`permission_mode = "plan"` and disables shell, writes, MCP, web/fetch, hooks,
+skills and project instructions for that run; the CLI prints a one-line notice
+and every JSON summary carries `"safe_mode": true`. The switch is runtime-only:
+a `.pedacito.toml` or `PEDACITO_*` variable cannot turn it on or off, and the
+loop re-applies the restrictions at each task boundary. Use it for reviewing an
+unfamiliar repository or for a demo where nothing may be written.
 
 ### Recovering an interrupted task
 

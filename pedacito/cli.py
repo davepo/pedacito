@@ -55,8 +55,8 @@ from . import update as update_mod
 from . import workspace
 from .agent import Agent
 from .config import (Config, ConfigError, REFERENCE_TEMPLATE, TEMPLATE,
-                     USER_CONFIG, _ask, _guess_tier, auto_fit,
-                     cost_blind_warning, fill_default_prices,
+                     USER_CONFIG, _ask, _guess_tier, apply_safe_mode,
+                     auto_fit, cost_blind_warning, fill_default_prices,
                      find_project_config, interactive_setup,
                      is_project_config_path, load as load_config,
                      write_template)
@@ -150,6 +150,9 @@ def _add_common(p, paths_nargs="+", dest="paths"):
                         "usage, or unbounded output")
     p.add_argument("--image", action="append", default=[], metavar="FILE",
                    help=i18n.t("cli.opt.image"))
+    p.add_argument("--safe-mode", action="store_true",
+                   default=argparse.SUPPRESS,
+                   help=i18n.t("cli.opt.safe_mode"))
     p.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
                    default=argparse.SUPPRESS,
                    help=i18n.t("cli.opt.lang"))
@@ -400,6 +403,8 @@ def _config(args) -> Config:
     if getattr(args, "strict_cost", False):
         cfg.strict_cost_budget = True
         cfg.sources["strict_cost_budget"] = "--strict-cost"
+    if getattr(args, "safe_mode", False):
+        apply_safe_mode(cfg)
     # Fit token budgets to the server's real context window before any request;
     # `config` skips this so it reports the true sources. `tui` starts before
     # any model connection and fits lazily when its first task runs.
@@ -579,11 +584,39 @@ def _environment_report(root, cfg) -> str:
     ))
 
 
+def _cmd_doctor_bundle(args, cfg) -> int:
+    """`pdc doctor --bundle [OUT_ZIP]`: write the redacted support archive."""
+    from . import export as export_mod
+
+    root = _root(args)
+    raw = getattr(args, "bundle", "") or ""
+    out_path = Path(raw) if str(raw).strip() else \
+        root / "pedacito-doctor-bundle.zip"
+    try:
+        meta = export_mod.create_doctor_bundle(root, cfg, out_path)
+    except export_mod.ExportError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)},
+                             ensure_ascii=False))
+        else:
+            print(i18n.t("cli.error", message=str(exc)), file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, **meta}, ensure_ascii=False, indent=2))
+        return 0
+    print(i18n.t("cli.doctor.bundle.written", path=meta["path"],
+                 bytes=meta["bytes"], members=len(meta["members"])))
+    print(i18n.t("cli.doctor.bundle.redacted"))
+    return 0
+
+
 def _cmd_config(args, cfg) -> int:
     """`pedacito config`: write a starter (--init) or the reference template,
     else show each resolved setting and its origin; --check also tests the
     server connection and model, --doctor additionally probes which
     structured-output modes the server supports."""
+    if getattr(args, "bundle", None) is not None:
+        return _cmd_doctor_bundle(args, cfg)
     if getattr(args, "upgrade", False):
         target = (Path(args.path) if getattr(args, "path", None)
                   else Path(args.config) if getattr(args, "config", None)
@@ -1263,7 +1296,7 @@ def _ask_json_report(cfg, summary, *, ok: bool, files_changed, diff: str,
         sandbox_effective = sandbox.status(cfg)[0] == "active"
     except Exception:
         pass
-    return {
+    payload = {
         "ok": bool(ok),
         "model": clean(summary.get("model") or getattr(cfg, "model", "")),
         "provider": clean(provider),
@@ -1284,6 +1317,11 @@ def _ask_json_report(cfg, summary, *, ok: bool, files_changed, diff: str,
         "diff": diff_text[:ASK_JSON_DIFF_LIMIT],
         "diff_truncated": truncated,
     }
+    if getattr(cfg, "safe_mode", False):
+        # Only present when the run really is in safe mode, so the ordinary
+        # --json contract keeps its exact key set.
+        payload["safe_mode"] = True
+    return payload
 
 
 def _ask_task_ok(args, cfg, tr, verify_passed, verify_ran: bool) -> bool:
@@ -2415,9 +2453,13 @@ def _cmd_deps(args) -> int:
 
 def _light_config(args) -> Config:
     """Config for commands that never talk to a model (no vram_gb needed)."""
-    return load_config(root=_root(args), explicit=getattr(args, "config", None),
-                       profile=getattr(args, "profile", None),
-                       require_hardware=False, warn_budgets=False)
+    cfg = load_config(root=_root(args),
+                      explicit=getattr(args, "config", None),
+                      profile=getattr(args, "profile", None),
+                      require_hardware=False, warn_budgets=False)
+    if getattr(args, "safe_mode", False):
+        apply_safe_mode(cfg)
+    return cfg
 
 
 def _cmd_image(args) -> int:
@@ -3334,6 +3376,7 @@ def _cmd_context(args) -> int:
         "skills": {"matched": matched, "available": available},
         "memory": {"tokens": tokens["memory"]},
         "tokens_total": sum(tokens.values()),
+        "safe_mode": bool(getattr(cfg, "safe_mode", False)),
     }
     if getattr(args, "json", False):
         print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -3370,7 +3413,9 @@ def _cmd_history(args) -> int:
     totals = sessions_mod.usage_totals(root)
     if getattr(args, "json", False):
         print(json.dumps({"project": root.as_posix(), "timeline": rows,
-                          "totals": totals}, indent=2, ensure_ascii=False))
+                          "totals": totals,
+                          "safe_mode": bool(getattr(args, "safe_mode", False))},
+                         indent=2, ensure_ascii=False))
         return 0
     if not rows:
         print("No sessions or checkpoints recorded for this project.")
@@ -5347,6 +5392,8 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     ap.add_argument("--attach-daemon", action="store_true",
                     help="opt in to the loopback daemon for warm, shared "
                          "workspace sessions (off by default)")
+    ap.add_argument("--safe-mode", action="store_true",
+                    help=t("cli.opt.safe_mode"))
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_index = sub.add_parser("index", help=t("cli.cmd.index"))
@@ -5409,6 +5456,11 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                           help="apply a [profiles.NAME] block from your config")
     p_doctor.add_argument("--config", metavar="FILE",
                           help="use this config file as well")
+    p_doctor.add_argument("--bundle", nargs="?", const="", default=None,
+                          metavar="OUT_ZIP",
+                          help=t("cli.doctor.bundle.help"))
+    p_doctor.add_argument("--json", action="store_true",
+                          help="print the doctor-bundle metadata as JSON")
 
     p_how = sub.add_parser(
         "how", help=t("cli.cmd.how"))
@@ -5524,6 +5576,44 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_export.add_argument("--out", metavar="FILE",
                           help=t("cli.export.help.out"))
     p_export.add_argument("--root", default=None)
+
+    p_recipe = sub.add_parser("recipe", help=t("cli.cmd.recipe"))
+    p_recipe.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                          default=argparse.SUPPRESS, help=t("cli.opt.lang"))
+    p_recipe.add_argument("--safe-mode", action="store_true",
+                          default=argparse.SUPPRESS,
+                          help=t("cli.opt.safe_mode"))
+    recipe_sub = p_recipe.add_subparsers(
+        dest="recipe_action", required=True, metavar="{list,show,run}")
+    p_recipe_list = recipe_sub.add_parser("list", help=t("cli.recipe.help.list"))
+    p_recipe_list.add_argument("paths", nargs="?", default=".",
+                               help=t("cli.help.project"))
+    p_recipe_list.add_argument("--root", default=None)
+    p_recipe_list.add_argument("--json", action="store_true",
+                               help=t("cli.help.json"))
+    p_recipe_show = recipe_sub.add_parser("show", help=t("cli.recipe.help.show"))
+    p_recipe_show.add_argument("name", help=t("cli.recipe.help.name"))
+    p_recipe_show.add_argument("paths", nargs="?", default=".",
+                               help=t("cli.help.project"))
+    p_recipe_show.add_argument("--root", default=None)
+    p_recipe_show.add_argument("--json", action="store_true",
+                               help=t("cli.help.json"))
+    p_recipe_run = recipe_sub.add_parser("run", help=t("cli.recipe.help.run"))
+    p_recipe_run.add_argument("name", help=t("cli.recipe.help.name"))
+    _add_common(p_recipe_run, paths_nargs="?")
+    p_recipe_run.add_argument("--var", action="append", default=[],
+                              metavar="K=V",
+                              help=t("cli.recipe.help.var"))
+    p_recipe_run.add_argument("--dry-run", dest="dry_run", action="store_true",
+                              help=t("cli.recipe.help.dry_run"))
+    p_recipe_run.add_argument("--json", action="store_true",
+                              help=t("cli.help.json"))
+    p_recipe_run.add_argument("--apply", action="store_true",
+                              help=t("cli.opt.apply"))
+    p_recipe_run.add_argument("--plan", action="store_true",
+                              help=t("cli.recipe.help.plan"))
+    p_recipe_run.add_argument("--no-plan", dest="no_plan", action="store_true",
+                              help=t("cli.recipe.help.no_plan"))
 
     p_context = sub.add_parser("context", help=t("cli.cmd.context"))
     p_context.add_argument("paths", nargs="*", default=["."],
@@ -6524,7 +6614,7 @@ def _default_codemod_action(argv: list[str]) -> list[str]:
         if token.startswith(("--lang=", "--config=", "--profile=")):
             i += 1
             continue
-        if token in ("--attach-daemon", "-h", "--help"):
+        if token in ("--attach-daemon", "--safe-mode", "-h", "--help"):
             i += 1
             continue
         break
@@ -6566,6 +6656,118 @@ def _default_codemod_action(argv: list[str]) -> list[str]:
     return argv
 
 
+def _recipe_payload(recipe, *, prompt: bool = False) -> dict:
+    data = {
+        "name": recipe.name,
+        "description": recipe.description,
+        "mode": recipe.mode,
+        "params": list(recipe.params),
+        "source": recipe.source,
+    }
+    if prompt:
+        data["prompt_template"] = recipe.prompt_template
+    return data
+
+
+def _recipe_variables(raw) -> dict[str, str]:
+    from . import recipes as recipes_mod
+
+    variables: dict[str, str] = {}
+    for spec in raw or ():
+        name, sep, value = str(spec or "").partition("=")
+        name = name.strip()
+        if not sep or not name:
+            raise recipes_mod.RecipeError(
+                f"--var must be K=V, got {spec!r}")
+        variables[name] = value
+    return variables
+
+
+def _cmd_recipe(args) -> int:
+    """`pdc recipe list|show|run --dry-run`: the offline recipe surface."""
+    from . import recipes as recipes_mod
+
+    action = str(getattr(args, "recipe_action", "list") or "list")
+    try:
+        root = _root(args)
+        if action == "list":
+            items = recipes_mod.list_recipes(root)
+            if getattr(args, "json", False):
+                print(json.dumps({
+                    "ok": True,
+                    "recipes": [_recipe_payload(r) for r in items],
+                    "safe_mode": bool(getattr(args, "safe_mode", False)),
+                }, ensure_ascii=False, indent=2))
+                return 0
+            print(i18n.t("cli.recipe.list.header", count=len(items)))
+            for recipe in items:
+                params = ", ".join(recipe.params) or "-"
+                print(i18n.t(
+                    "cli.recipe.list.item", name=recipe.name,
+                    source=recipe.source, mode=recipe.mode,
+                    description=recipe.description, params=params))
+            return 0
+        recipe = recipes_mod.get_recipe(str(getattr(args, "name", "")), root)
+        if action == "show":
+            if getattr(args, "json", False):
+                print(json.dumps({
+                    "ok": True,
+                    "recipe": _recipe_payload(recipe, prompt=True),
+                    "safe_mode": bool(getattr(args, "safe_mode", False)),
+                }, ensure_ascii=False, indent=2))
+                return 0
+            print(i18n.t("cli.recipe.show.header", name=recipe.name,
+                         source=recipe.source))
+            print(i18n.t("cli.recipe.show.mode", mode=recipe.mode))
+            print(i18n.t("cli.recipe.show.description",
+                         description=recipe.description or "-"))
+            print(i18n.t("cli.recipe.show.params",
+                         params=", ".join(recipe.params) or "-"))
+            print()
+            print(recipe.prompt_template)
+            return 0
+        if action == "run":
+            variables = _recipe_variables(getattr(args, "var", []))
+            rendered = recipes_mod.render_recipe(recipe, variables)
+            if getattr(args, "json", False):
+                print(json.dumps({
+                    "ok": True,
+                    "dry_run": True,
+                    "recipe": _recipe_payload(recipe),
+                    "variables": variables,
+                    "prompt": rendered,
+                    "safe_mode": bool(getattr(args, "safe_mode", False)),
+                }, ensure_ascii=False, indent=2))
+            else:
+                print(rendered)
+            return 0
+        print(i18n.t("cli.recipe.unknown_action", action=action),
+              file=sys.stderr)
+        return 2
+    except recipes_mod.RecipeError as exc:
+        print(i18n.t("cli.error", message=str(exc)), file=sys.stderr)
+        return 2
+
+
+def _prepare_recipe_run(args):
+    """Render the recipe and rewrite `args` into an ordinary `ask` run."""
+    from . import recipes as recipes_mod
+
+    root = _root(args)
+    recipe = recipes_mod.get_recipe(str(getattr(args, "name", "")), root)
+    variables = _recipe_variables(getattr(args, "var", []))
+    task = recipes_mod.render_recipe(recipe, variables)
+    args.task = task
+    args.paths = [str(root)]
+    args.cmd = "ask"
+    if recipe.mode == "plan":
+        args.plan = True
+        args.no_plan = False
+    elif recipe.mode == "apply":
+        args.apply = True
+    return recipe, task
+
+
 def _main(argv=None) -> int:
     _configure_stdio()
     active_lang = _preparse_lang(argv)
@@ -6588,6 +6790,21 @@ def _main(argv=None) -> int:
         args.reference = False
         args.upgrade = False
         args.dry_run = False
+    if getattr(args, "safe_mode", False):
+        print(i18n.t("cli.safe_mode.notice"), file=sys.stderr)
+    # `pdc recipe list|show` (and any --dry-run) is offline; a real run
+    # renders the prompt and continues through the ordinary ask pipeline, so
+    # it picks up the same index, permissions, budget and JSON summary.
+    if getattr(args, "cmd", "") == "recipe":
+        from . import recipes as recipes_mod
+        if getattr(args, "recipe_action", "") in ("list", "show") \
+                or getattr(args, "dry_run", False):
+            return _cmd_recipe(args)
+        try:
+            _prepare_recipe_run(args)
+        except recipes_mod.RecipeError as exc:
+            print(i18n.t("cli.error", message=str(exc)), file=sys.stderr)
+            return 2
     ask_json = bool(getattr(args, "cmd", "") == "ask"
                     and getattr(args, "json", False))
     if ask_json and getattr(args, "jsonl", False):
@@ -6808,6 +7025,22 @@ def _main(argv=None) -> int:
     except ConfigError as e:
         print(f"Config error: {e}", file=sys.stderr)
         return 2
+
+    if getattr(cfg, "safe_mode", False):
+        # Safe mode is read-only everywhere: no edits, verification command,
+        # DOM check or trajectory write can be turned back on by a subcommand.
+        if hasattr(args, "apply"):
+            args.apply = False
+        if hasattr(args, "verify_cmd"):
+            args.verify_cmd = None
+        if hasattr(args, "verify_dom"):
+            args.verify_dom = False
+        if hasattr(args, "save_trajectory"):
+            args.save_trajectory = False
+        if hasattr(args, "no_review"):
+            args.no_review = True
+        if hasattr(args, "review"):
+            args.review = False
 
     # `ask`/`auto`/`new --background` submit to the daemon and print the
     # session id immediately: no client, index build or model load here.

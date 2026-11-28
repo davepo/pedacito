@@ -60,6 +60,9 @@ Full notes: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 | **Optional extras provisioner** | `pedacito deps` shows each optional extra's installed/version state and installs one (`pedacito deps install vision --yes`), via `pipx inject` or `pip install`, always after confirmation and never through a shell. The GUI Settings dialog lists the same extras with a preview. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
 | **Default projects folder** | `default_projects_dir` makes `pedacito new NAME`, the TUI `/new` and the GUI folder browser open new projects in one place. | [CONFIG.md](docs/CONFIG.md) |
 | **Stale-only recalibration** | A **Re-calibrate Stale Only** button and compact profile-card chips (Fresh/Stale/Uncalibrated, tok/s, edit-clean%) re-measure only the local models whose card is missing or stale. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Prompt recipes** | `pedacito recipe list\|show\|run` runs bundled `review-pr`, `add-tests`, `fix-lint` and `explain-arch` prompts, or your own `.pedacito/recipes/*.toml`; `--var K=V` fills placeholders and `--dry-run` prints offline. | [USAGE.md](docs/USAGE.md#prompt-recipes) |
+| **Redacted doctor bundle** | `pedacito doctor --bundle [OUT_ZIP]` writes a deterministic diagnostic ZIP with the environment, sandbox, extras, profiler snapshot and last five events, all redacted; no source, `.env` or raw secret is included. | [SECURITY.md](docs/SECURITY.md#prompt-recipes-doctor-bundles-and-safe-mode-v042) |
+| **Safe mode** | `pdc --safe-mode <command>` forces plan permissions and disables shell, writes, MCP, web, hooks, skills and project instructions; config files and `PEDACITO_*` cannot weaken it. | [CONFIG.md](docs/CONFIG.md#safe-mode-safe_mode---safe-mode) |
 
 ## What's new in v0.3.3
 
