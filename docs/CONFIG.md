@@ -459,6 +459,32 @@ notify_webhook_url = "https://hooks.example.com/pedacito"
 notify_webhook_events = ["failed", "permission"]
 ```
 
+## Local scheduler and file watcher (`schedules`, `watch_rules`)
+
+`pedacito schedule` runs local, cron-style tasks and `pedacito watch` runs a
+task when files change. Both store their rules as a list of tables in the
+config (`schedules` and `watch_rules`), but the CLI is the intended way to
+manage them (`pdc schedule add`, `pdc watch`).
+
+| Setting | Default | What it does |
+|---|---|---|
+| `schedules` | `[]` | A list of local cron tasks, each a table with `id`, `cron` (5 fields), `project`, `task`, `mode` (auto/two_phase/interleaved), `max_cost_usd`, `max_minutes` and `enabled`. |
+| `watch_rules` | `[]` | A list of debounced file-triggered tasks, each a table with `id`, `project`, `patterns`, `ignore`, `task`, `debounce_ms`, `max_cost_usd` and `max_minutes`. |
+
+Every triggered run — a due schedule or a watched-file change — runs
+`pedacito ask` under the shared execution guard: a cross-process project lock,
+the D14 unattended OS-sandbox gate (refused when no sandbox backend is
+active), worktree isolation for git repositories, a `RunBudget` cost/time cap,
+`redact` on logs and notifications, and a `notify.dispatch` on done/failed/
+budget. Because these settings cause Pedacito to execute tasks on your behalf,
+they are execution settings: a project's own `.pedacito.toml` cannot set them
+until `pedacito trust`.
+
+```toml
+# schedules = []
+# watch_rules = []
+```
+
 ## Hooks
 
 Hooks run your own program at well-defined moments:

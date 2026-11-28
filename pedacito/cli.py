@@ -31,6 +31,7 @@ import json
 import os
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -4006,6 +4007,153 @@ def _cmd_daemon(args) -> int:
     return 0
 
 
+def _cmd_schedule(args) -> int:
+    """`pedacito schedule list|add|remove|run-once|start`: local cron tasks."""
+    from . import scheduler
+    from . import sandbox as sandbox_mod
+
+    action = str(getattr(args, "action", "list") or "list")
+    json_out = bool(getattr(args, "json", False))
+    if action == "list":
+        specs = scheduler.load_schedules()
+        if json_out:
+            print(json.dumps({"schedules": [scheduler.spec_to_dict(s) for s in specs]},
+                             ensure_ascii=False))
+        else:
+            if not specs:
+                print("No schedules. Add one with `pedacito schedule add "
+                      "--id NAME --cron '0 9 * * 1-5' --task '...'`.")
+            for s in specs:
+                state = "" if s.enabled else " (disabled)"
+                print(f"{s.id}\t{s.cron}\t{s.project}\t{s.task}{state}")
+        return 0
+
+    if action == "add":
+        spec_id = str(getattr(args, "id", "") or "").strip()
+        cron = str(getattr(args, "cron", "") or "").strip()
+        task = str(getattr(args, "task", "") or "").strip()
+        if not spec_id:
+            print("ERROR: --id is required for `schedule add`", file=sys.stderr)
+            return 2
+        err = scheduler.validate_cron(cron)
+        if err:
+            print(f"ERROR: {err}", file=sys.stderr)
+            return 2
+        if not task:
+            print("ERROR: --task is required for `schedule add`", file=sys.stderr)
+            return 2
+        project = Path(getattr(args, "project", None) or ".").expanduser().resolve()
+        spec = scheduler.ScheduleSpec(
+            id=spec_id, cron=cron, project=project.as_posix(), task=task,
+            mode=str(getattr(args, "mode", "auto") or "auto"),
+            max_cost_usd=float(getattr(args, "max_cost", 0.50) or 0.0),
+            max_minutes=float(getattr(args, "max_minutes", 10.0) or 0.0),
+            enabled=True)
+        if not scheduler.add_schedule(spec):
+            print(f"ERROR: a schedule named '{spec_id}' already exists",
+                  file=sys.stderr)
+            return 2
+        try:
+            nxt = scheduler.next_run(cron, datetime.now())
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if json_out:
+            print(json.dumps({"added": scheduler.spec_to_dict(spec),
+                              "next_run": nxt.isoformat()}, ensure_ascii=False))
+        else:
+            print(f"Added schedule '{spec_id}' ({cron}); next run {nxt}.")
+        return 0
+
+    if action == "remove":
+        spec_id = str(getattr(args, "spec_id", "") or getattr(args, "id", "") or "").strip()
+        if not spec_id:
+            print("ERROR: `schedule remove` needs a schedule id", file=sys.stderr)
+            return 2
+        if not scheduler.remove_schedule(spec_id):
+            print(f"ERROR: no schedule named '{spec_id}'", file=sys.stderr)
+            return 2
+        if json_out:
+            print(json.dumps({"removed": spec_id}))
+        else:
+            print(f"Removed schedule '{spec_id}'.")
+        return 0
+
+    if action == "run-once":
+        spec_id = str(getattr(args, "spec_id", "") or "").strip()
+        if not spec_id:
+            print("ERROR: `schedule run-once` needs a schedule id", file=sys.stderr)
+            return 2
+        specs = [s for s in scheduler.load_schedules() if s.id == spec_id]
+        if not specs:
+            print(f"ERROR: no schedule named '{spec_id}'", file=sys.stderr)
+            return 2
+        cfg = _light_config(args)
+        try:
+            outcome = scheduler.run_due(specs[0], cfg, datetime.now(),
+                                        session_id=spec_id)
+        except sandbox_mod.SandboxRefused as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if json_out:
+            print(json.dumps(outcome, ensure_ascii=False))
+        else:
+            print(f"{spec_id}: {outcome['event']} (${outcome['cost_usd']:.4f})")
+        return 0 if outcome.get("ok") else 1
+
+    # action == "start"
+    cfg = _light_config(args)
+    try:
+        result = scheduler.run_scheduler(
+            cfg, poll_seconds=float(getattr(args, "poll_seconds", 15.0) or 15.0))
+    except KeyboardInterrupt:
+        result = {"ran": 0}
+    if json_out:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"Stopped after {result.get('ran', 0)} run(s).")
+    return 0
+
+
+def _cmd_watch(args) -> int:
+    """`pedacito watch [PROJECT] --glob ... -t ...`: debounced file watcher."""
+    from . import sandbox as sandbox_mod
+    from . import watcher
+
+    json_out = bool(getattr(args, "json", False))
+    task = str(getattr(args, "task", "") or "").strip()
+    if not task:
+        print("ERROR: --task is required for `pedacito watch`", file=sys.stderr)
+        return 2
+    project = Path(getattr(args, "project", None) or ".").expanduser().resolve()
+    globs = tuple(getattr(args, "glob", None) or ()) or ("*",)
+    rule = watcher.WatchRule(
+        id=f"watch_{project.name or 'root'}",
+        project=project.as_posix(), patterns=tuple(globs), ignore=(),
+        task=task,
+        debounce_ms=int(getattr(args, "debounce_ms", 1500) or 1500),
+        max_cost_usd=float(getattr(args, "max_cost", 0.50) or 0.0),
+        max_minutes=float(getattr(args, "max_minutes", 5.0) or 0.0))
+    cfg = _light_config(args)
+    try:
+        if getattr(args, "once", False):
+            result = watcher.watch_once(rule, cfg)
+        else:
+            result = watcher.run_watcher(rule, cfg)
+    except sandbox_mod.SandboxRefused as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    if json_out:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        if result.get("fired"):
+            changed = ", ".join(result.get("changed", [])[:10])
+            print(f"fired task ({changed})")
+        else:
+            print("no changes")
+    return 0
+
+
 def _cmd_agents(args) -> int:
     """`pedacito agents [list|attach|steer|cancel|diff] [SESSION_ID]` and its
     `pedacito sessions` alias: supervise live daemon/background sessions."""
@@ -6260,6 +6408,63 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                             refine=False, plan=False, no_plan=True,
                             resume=False, jsonl=False, rpc=False)
 
+    p_schedule = sub.add_parser(
+        "schedule", help=t("cli.cmd.schedule"))
+    p_schedule.add_argument("action", nargs="?", default="list",
+                            choices=("list", "add", "remove", "run-once",
+                                     "start"),
+                            help="list, add, remove, run-once or start "
+                                 "(default: list)")
+    p_schedule.add_argument("spec_id", nargs="?", default="",
+                            help="schedule id (remove / run-once)")
+    p_schedule.add_argument("--id", default="", metavar="ID",
+                            help="schedule id (add)")
+    p_schedule.add_argument("--cron", default="", metavar="EXPR",
+                            help="5-field cron expression, e.g. '0 9 * * 1-5' "
+                                 "(add)")
+    p_schedule.add_argument("--project", default=None, metavar="DIR",
+                            help="project root (add; default: current dir)")
+    p_schedule.add_argument("-t", "--task", default="", metavar="TEXT",
+                            help="task text (add)")
+    p_schedule.add_argument("--mode", default="auto",
+                            choices=("auto", "two_phase", "interleaved"),
+                            help="task engine for the run (add; default auto)")
+    p_schedule.add_argument("--max-cost", type=float, default=0.50,
+                            metavar="USD", help="cost cap per run (add)")
+    p_schedule.add_argument("--max-minutes", type=float, default=10.0,
+                            metavar="N", help="time cap per run, minutes (add)")
+    p_schedule.add_argument("--poll-seconds", type=float, default=15.0,
+                            metavar="N", help="poll interval (start)")
+    p_schedule.add_argument("--json", action="store_true",
+                            help="print one JSON object")
+    p_schedule.set_defaults(apply=False, review=False, no_review=True,
+                            refine=False, plan=False, no_plan=True,
+                            resume=False, jsonl=False, rpc=False)
+
+    p_watch = sub.add_parser(
+        "watch", help=t("cli.cmd.watch"))
+    p_watch.add_argument("project", nargs="?", default=".",
+                         help="project root (default: current directory)")
+    p_watch.add_argument("--glob", action="append", default=[], metavar="PATTERN",
+                         help="fnmatch glob to watch; repeatable (default: *)")
+    p_watch.add_argument("-t", "--task", default="", metavar="TEXT",
+                         help="task to run when a watched file changes "
+                              "(required)")
+    p_watch.add_argument("--debounce-ms", type=int, default=1500, metavar="N",
+                         help="quiet period before a burst of saves fires "
+                              "once (default: 1500)")
+    p_watch.add_argument("--max-cost", type=float, default=0.50,
+                         metavar="USD", help="cost cap per triggered run")
+    p_watch.add_argument("--max-minutes", type=float, default=5.0,
+                         metavar="N", help="time cap per triggered run, minutes")
+    p_watch.add_argument("--once", action="store_true",
+                         help="snapshot, debounce, then fire once and exit")
+    p_watch.add_argument("--json", action="store_true",
+                         help="print one JSON object")
+    p_watch.set_defaults(apply=False, review=False, no_review=True,
+                         refine=False, plan=False, no_plan=True,
+                         resume=False, jsonl=False, rpc=False)
+
     p_cal = sub.add_parser(
         "calibrate", help="measure the configured model (tool choice, edit "
                           "format, honesty, long context, ...) and save a "
@@ -7106,6 +7311,7 @@ def _main(argv=None) -> int:
              "parsers": _cmd_parsers,
              "serve": _cmd_serve, "procs": _cmd_procs, "lsp": _cmd_lsp,
              "mcp": _cmd_mcp, "image": _cmd_image, "commit": _cmd_commit,
+             "schedule": _cmd_schedule, "watch": _cmd_watch,
              "pr": _cmd_pr}
     if args.cmd in light:
         try:

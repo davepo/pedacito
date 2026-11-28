@@ -376,6 +376,19 @@ an active OS sandbox. When no backend is active they raise `SandboxRefused` and
 the command does not run. Interactive `ask` runs are not blocked by the gate, but
 they still use the sandbox when one exists.
 
+**Scheduled and file-triggered tasks.** `pedacito schedule` and `pedacito watch`
+run tasks unattended, so every triggered run goes through the same guard: a
+cross-process project lock (only one writer per project), the D14 unattended
+sandbox gate (a run with no active backend is refused with `SandboxRefused`),
+worktree isolation for git repositories (the task runs on a fresh session branch,
+never on your working tree), a `RunBudget` cost/time cap (`--max-cost`,
+`--max-minutes`), secret redaction on logs and notifications, and a
+`notify.dispatch` on done/failed/budget. The watcher's `os.scandir` snapshotter
+never follows symlinks/junctions, and skips `.git/`, `.pedacito/`,
+`node_modules/`, `.venv/` and sensitive files. The `schedules` and `watch_rules`
+config settings execute `pedacito ask` on your behalf, so they are execution
+settings: a project's own `.pedacito.toml` cannot set them until `pedacito trust`.
+
 The Linux `bwrap` arguments give the following guarantees:
 
 - `--die-with-parent`, `--new-session` and `--unshare-pid`: the child cannot outlive

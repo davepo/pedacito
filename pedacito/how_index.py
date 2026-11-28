@@ -1016,6 +1016,75 @@ CLI_COMMANDS = [
         "common": False,
     },
     {
+        "name": "schedule",
+        "usage": "pedacito schedule list | add | remove | run-once | start "
+                 "[--json]",
+        "summary": "Run local cron tasks. list shows the persisted schedules; "
+                   "add registers a 5-field cron schedule (id, cron, project, "
+                   "task, mode, max-cost, max-minutes); remove deletes one; "
+                   "run-once fires a schedule immediately; start polls and runs "
+                   "due schedules until interrupted. Every triggered run is "
+                   "worktree-isolated, D14 sandbox-gated and budget-capped.",
+        "keywords": ["schedule", "cron", "scheduled task", "run on a timer",
+                     "run-once", "cron job", "local cron", "periodic task"],
+        "examples": [
+            "pedacito schedule list",
+            "pedacito schedule add --id nightly --cron '0 3 * * *' "
+            "--project . -t 'run the nightly tests'",
+            "pedacito schedule remove nightly",
+            "pedacito schedule run-once nightly",
+            "pedacito schedule start",
+            "pedacito schedule list --json",
+        ],
+        "flags": [
+            {"flag": "list", "help": "show every persisted schedule"},
+            {"flag": "add --id ID --cron EXPR -t TEXT",
+             "help": "register a schedule (5-field cron, e.g. '0 9 * * 1-5')"},
+            {"flag": "remove ID", "help": "delete one schedule"},
+            {"flag": "run-once ID", "help": "run one schedule immediately"},
+            {"flag": "start", "help": "poll and run due schedules"},
+            {"flag": "--project DIR", "help": "project root for add"},
+            {"flag": "--mode MODE",
+             "help": "task engine: auto, two_phase or interleaved"},
+            {"flag": "--max-cost USD", "help": "cost cap per run"},
+            {"flag": "--max-minutes N", "help": "time cap per run, minutes"},
+            {"flag": "--json", "help": "print one JSON object"},
+        ],
+        "common": False,
+    },
+    {
+        "name": "watch",
+        "usage": "pedacito watch [PROJECT] --glob '*.py' -t TASK "
+                 "[--debounce-ms 1500] [--max-cost 0.50] [--max-minutes 5] "
+                 "[--once] [--json]",
+        "summary": "Watch a project and run a task when matching files change. "
+                   "A debounced os.scandir snapshot (mtime + size) detects the "
+                   "change; .git/, .pedacito/, node_modules/, .venv/, sensitive "
+                   "files and symlinks are always skipped. Each triggered run is "
+                   "worktree-isolated, D14 sandbox-gated and budget-capped. "
+                   "--once snapshots, debounces, fires once and exits.",
+        "keywords": ["watch", "file watcher", "debounce", "on file change",
+                     "watch files", "auto run on save", "file trigger"],
+        "examples": [
+            "pedacito watch . --glob '*.py' -t 'run the tests'",
+            "pedacito watch . --glob '*.py' --glob '*.md' -t 'rebuild docs'",
+            "pedacito watch . --glob '*.rs' -t 'cargo test' --debounce-ms 2000",
+            "pedacito watch . -t 'pytest' --once",
+        ],
+        "flags": [
+            {"flag": "PROJECT", "help": "project root (default: .)"},
+            {"flag": "--glob PATTERN", "help": "fnmatch glob to watch; repeatable"},
+            {"flag": "-t, --task TEXT", "help": "task to run on change (required)"},
+            {"flag": "--debounce-ms N",
+             "help": "quiet period before a burst fires once (default 1500)"},
+            {"flag": "--max-cost USD", "help": "cost cap per triggered run"},
+            {"flag": "--max-minutes N", "help": "time cap per run, minutes"},
+            {"flag": "--once", "help": "fire once and exit"},
+            {"flag": "--json", "help": "print one JSON object"},
+        ],
+        "common": False,
+    },
+    {
         "name": "config",
         "usage": "pedacito config [--init | --setup | --check | --doctor | "
                  "--upgrade [--dry-run] | --reference]",

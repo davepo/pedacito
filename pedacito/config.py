@@ -1085,6 +1085,20 @@ class Config:
     notify_webhook_events: list[str] = field(
         default_factory=lambda: ["done", "failed", "permission", "budget"])
 
+    # --- Local scheduler and file watcher (WP-4202C) -------------------------
+    # `pdc schedule` local cron tasks. Each entry is a table with id/cron/
+    # project/task/mode/max_cost_usd/max_minutes/enabled. Runs `pedacito ask`
+    # on your behalf (worktree-isolated, D14 sandbox-gated and budget-capped),
+    # so this is an execution setting: a project's own `.pedacito.toml` cannot
+    # set it until `pedacito trust`.
+    schedules: list[dict] = field(default_factory=list)
+    # `pdc watch` debounced file-triggered tasks. Each entry is a table with
+    # id/project/patterns/ignore/task/debounce_ms/max_cost_usd/max_minutes.
+    # Runs `pedacito ask` when matched files change, under the same worktree
+    # isolation, D14 sandbox gate and budget cap, so this is an execution
+    # setting: a project's own `.pedacito.toml` cannot set it until trust.
+    watch_rules: list[dict] = field(default_factory=list)
+
     # --- Verification and tests ----------------------------------------------
     # Check an edit reply before/while applying it: "off", "deterministic"
     # (free: dry-apply, placeholder / stale-reference / unread-citation
@@ -1798,7 +1812,8 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "allow_package_codemods",
                "permission_mode", "approval_policy", "policy_file",
                "daemon_auto_start", "max_parallel_sessions",
-               "notify_webhook_url", "notify_webhook_events")
+               "notify_webhook_url", "notify_webhook_events",
+               "schedules", "watch_rules")
 TRUST_FILE = "trusted_projects.json"
 # Events the notifiers understand (pedacito/notify.py): run finished, run
 # failed, a permission request, and a budget stop.
@@ -4026,6 +4041,14 @@ interface_lock = true
 # notify_gui = true
 # notify_webhook_url = ""               # execution setting: user config only
 # notify_webhook_events = ["done", "failed", "permission", "budget"]
+
+# Local scheduler (`pedacito schedule`) and file watcher (`pedacito watch`).
+# Both RUN `pedacito ask` for you (worktree-isolated, D14 sandbox-gated and
+# budget-capped), so they are execution settings: a project config cannot set
+# them until `pedacito trust`. Configure them with the CLI (`pdc schedule add`,
+# `pdc watch`) rather than by hand.
+# schedules = []
+# watch_rules = []
 
 # Project scaffolding (`pedacito new`).
 max_new_files = 24
