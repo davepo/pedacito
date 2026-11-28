@@ -465,6 +465,32 @@ notify_webhook_url = "https://hooks.example.com/pedacito"
 notify_webhook_events = ["failed", "permission"]
 ```
 
+## Programador local y vigilante de archivos (`schedules`, `watch_rules`)
+
+`pedacito schedule` ejecuta tareas cron locales y `pedacito watch` ejecuta una
+tarea cuando cambian archivos. Ambos guardan sus reglas como una lista de tablas
+en la configuración (`schedules` y `watch_rules`), pero la CLI es la forma
+prevista de gestionarlas (`pdc schedule add`, `pdc watch`).
+
+| Ajuste | Predeterminado | Qué hace |
+|---|---|---|
+| `schedules` | `[]` | Una lista de tareas cron locales, cada una una tabla con `id`, `cron` (5 campos), `project`, `task`, `mode` (auto/two_phase/interleaved), `max_cost_usd`, `max_minutes` y `enabled`. |
+| `watch_rules` | `[]` | Una lista de tareas activadas por cambios de archivo (con debounce), cada una una tabla con `id`, `project`, `patterns`, `ignore`, `task`, `debounce_ms`, `max_cost_usd` y `max_minutes`. |
+
+Cada ejecución activada — una tarea vencida o un cambio en un archivo vigilado —
+ejecuta `pedacito ask` bajo la protección compartida: un bloqueo de proyecto entre
+procesos, la compuerta D14 de sandbox de SO (rechazada cuando no hay backend
+activo), aislamiento en worktree para repositorios git, un tope de coste/tiempo
+`RunBudget`, `redact` en registros y notificaciones, y un `notify.dispatch` en
+done/failed/budget. Como estos ajustes hacen que Pedacito ejecute tareas por ti,
+son ajustes de ejecución: el `.pedacito.toml` de un proyecto no puede definirlos
+hasta `pedacito trust`.
+
+```toml
+# schedules = []
+# watch_rules = []
+```
+
 ## Hooks
 
 Los hooks ejecutan tu propio programa en momentos bien definidos:

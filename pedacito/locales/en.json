@@ -786,6 +786,8 @@
   "settings.hosted.price_title": "estimated USD per million tokens (input / output)",
   "cli.cmd.image": "generate an image using a configured image model profile",
   "cli.cmd.daemon": "headless loopback daemon with warm, isolated workspace sessions",
+  "cli.cmd.schedule": "local cron tasks (list, add, remove, run-once, start)",
+  "cli.cmd.watch": "debounced file-triggered tasks",
   "cli.image.opt.prompt": "description of the image to generate",
   "cli.image.opt.out": "output file path inside the workspace (default: .pedacito/images/...)",
   "cli.image.opt.size": "image dimensions, e.g. 1024x1024",

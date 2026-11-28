@@ -4,6 +4,24 @@ All notable changes to Pedacito (`pdc`) are documented here.
 
 ## v0.4.1 - Unreleased
 
+### Local scheduler, file watcher and notifications
+
+- **Local cron scheduler (`pedacito schedule`).** `list`, `add`, `remove`,
+  `run-once` and `start` manage a per-user `schedules.json` (atomic writes) with a
+  pure-Python 5-field cron matcher (`*`, `*/n`, ranges, lists, step ranges and the
+  day-of-month/day-of-week OR rule). No OS-level cron/systemd/Task Scheduler
+  registration.
+- **Debounced file watcher (`pedacito watch`).** An `os.scandir` mtime+size
+  snapshotter that skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`,
+  sensitive files and symlinks/junctions, with a configurable debounce and a
+  deterministic `--once`.
+- **Shared execution guard.** Every triggered run enforces a cross-process
+  project lock, the D14 unattended OS-sandbox gate (`SandboxRefused` when no
+  backend is active), worktree isolation for git repositories, a `RunBudget`
+  cost/time cap, `safety.redact` on logs/notifications and `notify.dispatch`.
+- **`schedules` and `watch_rules`** are new execution settings (trust-gated, so a
+  project's own `.pedacito.toml` cannot set them until `pedacito trust`).
+
 ### QA fixes
 
 - **Version metadata.** The package, `pyproject.toml` and `pdc --version` now
