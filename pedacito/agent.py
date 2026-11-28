@@ -2668,19 +2668,23 @@ class Agent:
         else:
             prompt_inspect_mod.note_disabled(
                 "system:plain-steps", "tool_mode=grammar")
+        # Lean drops optional catalogs and ambient memory, not the project's
+        # authoritative instructions. Keep the root AGENTS.md (and nested
+        # instruction files) in the prompt so lean has the same instruction
+        # semantics as the standard profile.
+        project_notes = instructions_mod.render(root, self.cfg)
+        if project_notes:
+            system += "\n\n" + project_notes
+            prompt_inspect_mod.note_section(
+                "system:project-instructions", "\n\n" + project_notes,
+                reason="project instruction files")
+        else:
+            prompt_inspect_mod.note_disabled(
+                "system:project-instructions", "no project instructions")
         if not lean:
-            project_notes = instructions_mod.render(root, self.cfg)
             todo_notes = todo_mod.render(root, self.cfg,
                                          limit=int(getattr(
                                              self.cfg, "max_todo_chars", 1500)))
-            if project_notes:
-                system += "\n\n" + project_notes
-                prompt_inspect_mod.note_section(
-                    "system:project-instructions", "\n\n" + project_notes,
-                    reason="project instruction files")
-            else:
-                prompt_inspect_mod.note_disabled(
-                    "system:project-instructions", "no project instructions")
             memory_notes = memory_mod.render(root, self.cfg)
             if memory_notes:
                 system += "\n\n" + memory_notes
@@ -2751,8 +2755,6 @@ class Agent:
                 prompt_inspect_mod.note_section(
                     "system:api", "\n\n" + api_notes, reason="API oracle notes")
         else:
-            prompt_inspect_mod.note_disabled(
-                "system:project-instructions", "lean prompt profile")
             prompt_inspect_mod.note_disabled("system:memory", "lean prompt profile")
             prompt_inspect_mod.note_disabled(
                 "system:skills", "lean prompt profile (zero skill catalog)")
