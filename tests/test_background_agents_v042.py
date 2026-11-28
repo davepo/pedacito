@@ -467,3 +467,41 @@ def test_background_flag_is_parsed():
     assert args.worktree_branch == "refactor"
     assert args.no_worktree is True
     assert args.task == "hello"
+
+
+def test_agents_attach_prints_a_status_summary(tmp_path, monkeypatch, capsys):
+    meta = {"ok": True, "attached": True, "session_id": "ses_x",
+            "state": "running", "task": "do work",
+            "worktree_branch": "pedacito/ask-x", "root": str(tmp_path),
+            "progress": {"phase": "running", "step": 2, "max_steps": 0},
+            "tokens": {"prompt": 10, "completion": 5, "total": 15},
+            "cost_usd": 0.0012, "changed_files": ["README.md"], "error": ""}
+    monkeypatch.setattr(daemon, "read_daemon_info",
+                        lambda *a, **k: {"pid": 1, "url": "http://127.0.0.1:1",
+                                         "token": "t"})
+    monkeypatch.setattr(daemon, "daemon_request", lambda *a, **k: (200, meta))
+    code = cli.main(["agents", "attach", "ses_x"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "ses_x" in out and "running" in out and "do work" in out
+    assert "pedacito/ask-x" in out and "README.md" in out
+
+
+def test_daemon_stop_returns_ok_true_on_acknowledged_stop(tmp_path, monkeypatch,
+                                                          capsys):
+    state = tmp_path / "state"
+    info = {"pid": 1, "url": "http://127.0.0.1:1", "token": "t"}
+    # The daemon acknowledges the stop but the discovery file never disappears:
+    # the JSON `ok` must still read True on a successful stop request.
+    monkeypatch.setattr(daemon, "read_daemon_info", lambda *a, **k: info)
+    monkeypatch.setattr(daemon, "daemon_request",
+                        lambda *a, **k: (202, {"ok": True, "stopping": True}))
+    clock = {"t": 100.0}
+    monkeypatch.setattr(cli.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(cli.time, "sleep",
+                        lambda s: clock.__setitem__("t", clock["t"] + s))
+    code = cli.main(["daemon", "stop", "--json", "--state-dir", str(state)])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["running"] is True
