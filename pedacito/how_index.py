@@ -81,6 +81,17 @@ _ES_SYNONYMS = {
     "aprobacion": ("approval", "approve", "approval_policy"),
     "doctor": ("environment", "environment resolver", "diagnose", "probe"),
     "entorno": ("environment", "doctor", "interpreter", "virtualenv", "venv"),
+    "paquete": ("package", "packages", "pkg"),
+    "paquetes": ("package", "packages", "pkg"),
+    "inicial": ("starter", "bundle", "bundled"),
+    "iniciales": ("starter", "bundle", "bundled"),
+    "instruccion": ("instruction", "instructions", "rules", "agents.md"),
+    "instrucciones": ("instruction", "instructions", "rules", "agents.md"),
+    "anidado": ("nested", "scoped"),
+    "anidada": ("nested", "scoped"),
+    "anidados": ("nested", "scoped"),
+    "anidadas": ("nested", "scoped"),
+    "ruta": ("path", "paths"),
 }
 
 
@@ -272,11 +283,16 @@ CLI_COMMANDS = [
     {
         "name": "pkg",
         "usage": "pdc pkg install|uninstall|list|audit|reload ...",
-        "summary": "Install and audit local/Git packages, inspect the package "
-                   "lockfile, or refresh the inert package inventory.",
+        "summary": "Install and audit local/Git packages or bundled starter "
+                   "packs, inspect the package lockfile, or refresh the inert "
+                   "package inventory.",
         "keywords": ["package", "plugin", "custom command", "install package",
-                     "package trust", "reload"],
+                     "package trust", "reload", "starter pack",
+                     "bundled starter pack", "pedacito-python",
+                     "pedacito-web", "pedacito-git",
+                     "pedacito-small-model-pack"],
         "examples": [
+            "pdc pkg install pedacito-python --scope project",
             "pdc pkg install ./my-package --scope project",
             "pdc pkg list --json",
             "pdc pkg audit my-package",
@@ -3872,6 +3888,60 @@ GUI_TOPICS = [
         "settings": [],
         "cli": ["ask", "rpc"],
     },
+    {
+        "id": "starter-packs",
+        "title": "Install a bundled starter pack by name",
+        "summary": "Four starter packs ship inside Pedacito and install offline "
+                   "by name: pedacito-small-model-pack (short loops and edits), "
+                   "pedacito-python (test-first and typing), pedacito-web "
+                   "(accessibility and responsive layout), and pedacito-git "
+                   "(safe commits and pull requests). Each is a normal "
+                   "pedacito-package.toml bundle with prompt-only skills and "
+                   "commands.",
+        "steps": [
+            "List them in Python with packages.list_starter_packs(), or install "
+            "one: pdc pkg install pedacito-python --scope project",
+            "The name resolves to the bundled copy; no network or Git call runs",
+            "Review it with pdc pkg audit pedacito-python and pin it with "
+            "pdc trust --package pedacito-python",
+            "Its skills join the catalog and its command files become "
+            "/command-name in the TUI",
+            "Uninstall with pdc pkg uninstall pedacito-python --scope project",
+        ],
+        "keywords": ["starter pack", "bundled package", "small model pack",
+                     "pedacito-python", "pedacito-web", "pedacito-git",
+                     "pedacito-small-model-pack", "install package offline",
+                     "package bundle", "skills pack", "commands pack"],
+        "settings": ["packages_enabled"],
+        "cli": ["pkg", "trust", "skills"],
+    },
+    {
+        "id": "nested-instructions",
+        "title": "Scope instructions to part of the repository",
+        "summary": "A nested AGENTS.md, CLAUDE.md or GEMINI.md applies to the "
+                   "files under its directory. When a task names a file, "
+                   "Pedacito walks that file's ancestor directories root-to-leaf "
+                   "and adds the matching instructions just before the task, "
+                   "without rewriting the cached system prompt. A run whose task "
+                   "names no scoped path adds no instruction token.",
+        "steps": [
+            "Place web/AGENTS.md beside the code it governs; the root AGENTS.md "
+            "stays global",
+            "Name the target in the task (edit web/app.js ...) and the nested "
+            "file is resolved for it",
+            "AGENTS.md, CLAUDE.md and GEMINI.md are all recognised; the first "
+            "one found in a directory wins",
+            "Sensitive files, .. traversal and symlinks that escape the project "
+            "are refused",
+            "Disable all project instructions with use_project_instructions = "
+            "false; max_instruction_chars caps the injected text",
+        ],
+        "keywords": ["nested instructions", "agents.md", "claude.md",
+                     "gemini.md", "path scoped", "project rules", "instruction file",
+                     "scoped conventions", "repository instructions"],
+        "settings": ["use_project_instructions", "max_instruction_chars"],
+        "cli": ["ask", "auto", "chat"],
+    },
 ]
 
 TOPICS = [
@@ -4022,6 +4092,11 @@ _SETTING_KEYWORDS = {
     "packages_enabled": ["packages", "package manager", "package loading"],
     "allow_package_hooks": ["package hooks", "trusted hooks"],
     "allow_package_codemods": ["package codemods", "trusted codemods"],
+    "use_project_instructions": ["project instructions", "agents.md",
+                                 "claude.md", "gemini.md",
+                                 "nested instructions"],
+    "max_instruction_chars": ["instruction size", "instruction budget",
+                              "truncate instructions"],
     "disable_thinking": ["thinking", "reasoning", "turn off thinking",
                          "disable reasoning", "no think", "no_think"],
     "thinking_suffix": ["/no_think", "thinking suffix", "qwen3"],
@@ -4454,6 +4529,9 @@ def _first_sentence(text: str, limit: int = 280) -> str:
 
 _ES_SUMMARIES = {
     "gui:permission-dialog": "Cuando el modelo pide algo que requiere permiso (acceso web, instalar un paquete, un comando de shell no aprobado o un archivo sensible), la ejecución se pausa hasta que respondas.",
+    "gui:starter-packs": "Cuatro paquetes iniciales vienen dentro de Pedacito y se instalan sin conexión por nombre: pedacito-small-model-pack (bucles y ediciones breves), pedacito-python (pruebas primero y tipado), pedacito-web (accesibilidad y diseño adaptable) y pedacito-git (commits y pull requests seguros). Cada uno es un paquete normal con habilidades y comandos de solo prompt.",
+    "gui:nested-instructions": "Un AGENTS.md, CLAUDE.md o GEMINI.md anidado se aplica a los archivos bajo su directorio. Cuando una tarea nombra un archivo, Pedacito recorre sus directorios ancestros de la raíz a la hoja y agrega las instrucciones coincidentes justo antes de la tarea, sin reescribir el prompt de sistema en caché. Una ejecución cuya tarea no nombra una ruta con alcance no agrega tokens de instrucciones.",
+    "cli:pkg": "Instala, audita y administra paquetes locales, de Git o paquetes iniciales incluidos por nombre; inspecciona el archivo de bloqueo y actualiza el inventario sin ejecutar código del paquete.",
     "gui:set-up-config": "Usa el asistente de configuración de la primera ejecución en Ajustes, o crea y prueba una configuración mínima desde la CLI.",
     "gui:find-settings": "Todos los ajustes es un formulario con búsqueda para cada clave de configuración, aplicado globalmente o a un solo perfil.",
     "gui:language-switch": "La GUI, la TUI y la CLI funcionan en inglés y español. Cambia el idioma en vivo en la GUI o la TUI, por ejecución en la CLI, o de forma permanente con el ajuste language; llm_reply_language controla por separado el idioma de las respuestas del modelo.",

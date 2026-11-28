@@ -499,8 +499,10 @@ edit or delete:
   secrets are masked, and anything that reads like an instruction to an
   assistant is refused. It is shown to the model as *hints, not truth*.
 - **Rules** (`.pedacito/rules/*.md` with a `paths: src/api/*.py` frontmatter
-  line, and nested `AGENTS.md`/`CLAUDE.md` files) are shown only when the model
-  reads a matching file. Pedacito also auto-manages `auto_*.md` rule files here
+  line, and nested `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` files) are shown only
+  when the model reads a matching file, and the nested files for a task's named
+  target paths are also resolved up front, root to leaf. Pedacito also
+  auto-manages `auto_*.md` rule files here
   (repair lessons promoted from `micro_facts.json`; see
   [Repair lessons](ARCHITECTURE.md#repair-lessons-and-repo-gotchas)) -- anything without the
   `auto_generated: true` frontmatter flag is never written or deleted by it.

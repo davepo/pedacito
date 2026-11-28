@@ -3468,7 +3468,7 @@ _EXTRA_FIELD_HELP = {
     "summarise_references": "Summarise reference files (markdown, JSON, ...) "
                             "instead of listing only their structure.",
     "max_instruction_chars": "Cap on project instruction text included in "
-                             "every prompt.",
+                             "every prompt, including nested path-scoped files.",
     "max_no_progress_steps": "Consecutive gather steps that add no new code "
                              "or symbol before gather ends cleanly.",
     "max_task_seconds": "Wall-clock ceiling for one task; 0 disables it.",
@@ -4142,7 +4142,8 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # max_read_lines caps one `read` call.
 # read_context_hint adds the enclosing signature and module imports to a
 # mid-file read.
-# use_project_instructions includes PEDACITO.md / AGENTS.md / CLAUDE.md.
+# use_project_instructions includes PEDACITO.md / AGENTS.md / CLAUDE.md /
+# GEMINI.md, plus nested instruction files for the paths a task names.
 # allow_write enables write/append/move/delete during gather.
 # allow_shell enables run/diagnose; commands execute without a shell.
 # allow_serve enables the background server registry (`serve` action and

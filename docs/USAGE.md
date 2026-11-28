@@ -610,6 +610,36 @@ arguments. `/reload` refreshes package metadata and themes without executing
 package code. Hooks and codemods need both a trusted package manifest and the
 explicit `allow_package_hooks` or `allow_package_codemods` setting.
 
+Four starter packs ship inside the package and install offline by name:
+`pedacito-small-model-pack` (short loops and exact edits),
+`pedacito-python` (test-first changes and typing), `pedacito-web`
+(accessibility and responsive layout) and `pedacito-git` (safe commits and
+pull requests). `pdc pkg list` prints their names:
+
+```sh
+pdc pkg install pedacito-python --scope project
+pdc pkg audit pedacito-python
+```
+
+Installing a starter pack is the same reviewed install as any other package:
+its skills join the catalog and its command files become `/command-name` in
+the TUI. No network call runs, and package code is never imported.
+
+### Path-scoped instructions
+
+Pedacito reads the first instruction file at the project root (`PEDACITO.md`,
+`AGENTS.md`, `CLAUDE.md` or `GEMINI.md`) into the system prompt. When a task
+names a file, Pedacito also reads nested `AGENTS.md`, `CLAUDE.md` or
+`GEMINI.md` files from each ancestor directory, root to leaf, and places them
+just before the task. A `web/AGENTS.md` therefore governs edits under `web/`
+without entering every prompt.
+
+The root file is not repeated, nested files are deduplicated, and a task that
+names no scoped path adds no instruction token. `use_project_instructions =
+false` disables both forms, and `max_instruction_chars` caps the injected text.
+Sensitive files, `..` traversal and symlinks that escape the project are
+refused.
+
 ## Pinning context with `@`
 
 Mention a file or a symbol with `@` in your prompt, and Pedacito pins its exact source into the

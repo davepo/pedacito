@@ -504,8 +504,9 @@ editar o eliminar:
   los secretos se enmascaran, y cualquier cosa que suene a una instrucción para un
   asistente se rechaza. Se le muestra al modelo como *pistas, no verdad*.
 - **Reglas** (`.pedacito/rules/*.md` con una línea de frontmatter `paths: src/api/*.py`,
-  y archivos `AGENTS.md`/`CLAUDE.md` anidados) se muestran solo cuando el modelo
-  lee un archivo coincidente. Pedacito también administra automáticamente archivos de reglas `auto_*.md` aquí
+  y archivos `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` anidados) se muestran solo cuando el modelo
+  lee un archivo coincidente, y los archivos anidados de las rutas objetivo que nombra una tarea
+  también se resuelven de antemano, de la raíz a la hoja. Pedacito también administra automáticamente archivos de reglas `auto_*.md` aquí
   (lecciones de reparación promovidas desde `micro_facts.json`; consulta
   [Lecciones de reparación](ARCHITECTURE.md#lecciones-de-reparación-y-trampas-del-repositorio)): cualquier cosa sin la
   marca de frontmatter `auto_generated: true` nunca es escrita ni eliminada por él.

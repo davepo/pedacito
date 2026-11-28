@@ -1,0 +1,12 @@
+schema_version = 1
+name = "pedacito-small-model-pack"
+version = "1.0.0"
+kind = "bundle"
+description = "Concise skills, commands and settings for small or tight-context models."
+capabilities = ["prompts", "model_profiles"]
+min_pedacito_version = "0.4.0"
+
+[assets]
+skills = ["skills"]
+commands = ["commands"]
+model_packs = ["model_packs"]
