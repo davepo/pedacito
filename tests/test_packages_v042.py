@@ -38,7 +38,8 @@ def test_local_install_lockfile_checksum_and_clean_uninstall(tmp_path):
     assert len(installed.sha256) == 64
     assert not installed.trusted
 
-    lock = json.loads((store / packages.LOCK_FILENAME).read_text())
+    lock = json.loads((store / packages.LOCK_FILENAME).read_text(
+        encoding="utf-8"))
     assert lock["schema_version"] == 1
     assert lock["packages"]["sample"]["sha256"] == installed.sha256
     assert packages.list_packages(root=store)[0].name == "sample"
