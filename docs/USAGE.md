@@ -205,6 +205,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito checkpoints` | List time-travel checkpoints and the active head; `--limit` and `--json` shape the output |
 | `pedacito checkout ID` | Restore the whole workspace or one `--file` from a checkpoint id (a unique prefix works) |
 | `pedacito recover ACTION ...` | `list [PROJECT]` shows unfinished journals by UUID; `rollback TASK_ID [PROJECT] [--apply]` previews the bound pre-run checkpoint and writes only with `--apply`. `resume` and `cleanup` refuse when safety cannot be proved |
+| `pedacito import {claude,opencode,pi,cursor} [PROJECT]` | Preview imported instructions, commands, skills and rules; writes only with `--apply`, skips existing files unless `--overwrite`, and never activates hooks |
 | `pedacito update [--run]` | Check PyPI for a newer Pedacito and optionally upgrade this install |
 | `pedacito restore PROJ` | Undo the last write |
 | `pedacito commit [--all] [-m MSG] [-y]` | Scan the staged diff for secrets, then create a local commit. Never pushes; `--no-model` drafts the message offline and `--allow-secrets` is the explicit override |
@@ -1177,6 +1178,7 @@ pedacito webcheck PROJ             # static contract checks for web files
 pedacito domcheck PROJ             # headless DOM smoke check (needs Playwright)
 pedacito memory PROJ [--add T | --forget T | --consolidate]
 pedacito skills [list | show NAME | add NAME | draft "PROMPT" | rm NAME] [PROJ] [--global]
+pedacito import {claude,opencode,pi,cursor} [PROJECT] [--apply] [--overwrite] [--json]
 pedacito prune PROJ --keep-sessions 50 --keep-backups 20 [--dry-run]
 pedacito reset PROJ [--dry-run] [--keep-memory] [--keep-config] [--reindex]
 pedacito trust PROJ                # approve a project's .pedacito.toml
@@ -1193,6 +1195,13 @@ pedacito serve --root PROJ --name web -- npm run dev
 pedacito procs --root PROJ [logs|stop NAME] [--all]
 pedacito lsp --root PROJ --file src/a.py --line 12 --op definition
 ```
+
+`pedacito import` previews project instructions, commands, skills and Cursor rules
+from Claude Code, OpenCode, Pi or Cursor without writing anything. Review the
+preview, then pass `--apply` to create the files; existing targets are skipped
+unless `--overwrite` is explicit. Claude hook settings become a commented,
+untrusted `.pedacito/imported_hooks.toml.example` proposal and are never
+activated or executed. `--json` prints the plan (and, with `--apply`, the result).
 
 Optional diagnostics gate (off by default; needs `allow_lsp = true` and
 `lsp_diagnostics_gate = true`, which a project file must have trusted): for a

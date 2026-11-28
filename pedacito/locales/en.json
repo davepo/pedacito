@@ -247,6 +247,7 @@
   "cli.doctor.env.evidence": "Environment evidence: {evidence}",
   "cli.doctor.env.none": "(none)",
   "cli.cmd.how": "ask how to use pedacito (smart built-in help)",
+  "cli.cmd.import": "preview or safely import assistant instructions, commands, skills and rules",
   "cli.cmd.ask": "run one task",
   "cli.cmd.ask_desc": "Run a single coding task against the indexed project.",
   "cli.cmd.explain": "answer questions about an indexed project's code",

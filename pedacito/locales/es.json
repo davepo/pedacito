@@ -247,6 +247,7 @@
   "cli.doctor.env.evidence": "Evidencia del entorno: {evidence}",
   "cli.doctor.env.none": "(ninguno)",
   "cli.cmd.how": "preguntar c\u00f3mo usar pedacito (ayuda integrada)",
+  "cli.cmd.import": "previsualizar o importar de forma segura instrucciones, comandos, skills y reglas de asistentes",
   "cli.cmd.ask": "ejecutar una tarea",
   "cli.cmd.ask_desc": "Ejecuta una tarea de programaci\u00f3n sobre el proyecto indexado.",
   "cli.cmd.explain": "responder preguntas sobre el c\u00f3digo de un proyecto indexado",
