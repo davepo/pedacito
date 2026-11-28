@@ -266,6 +266,7 @@
   "cli.pkg.opt.scope": "selecciona el almacén de paquetes del usuario o del proyecto",
   "cli.pkg.opt.dry_run": "valida un paquete sin instalarlo",
   "cli.pkg.opt.json": "imprime los detalles del paquete como JSON",
+  "cli.pkg.starter_packs": "Paquetes iniciales incluidos (instala por nombre, sin conexión): {names}",
   "tui.reload.done": "Paquetes actualizados: {count}; el código permanece inactivo.",
   "tui.reload.error": "No se pudieron actualizar los paquetes: {message}",
   "tui.quit": "Salir",

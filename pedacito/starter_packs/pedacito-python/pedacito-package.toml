@@ -1,0 +1,11 @@
+schema_version = 1
+name = "pedacito-python"
+version = "1.0.0"
+kind = "bundle"
+description = "Python test-first, typing and reproduction skills and commands."
+capabilities = ["prompts"]
+min_pedacito_version = "0.4.0"
+
+[assets]
+skills = ["skills"]
+commands = ["commands"]

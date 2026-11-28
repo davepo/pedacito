@@ -4046,6 +4046,11 @@ def _cmd_pkg(args) -> int:
                     print(f"{row.get('name')} {row.get('version')} "
                           f"[{row.get('kind')}] "
                           f"{'trusted' if row.get('trusted') else 'untrusted'}")
+                starters = packages_mod.list_starter_packs()
+                if starters:
+                    print(i18n.t(
+                        "cli.pkg.starter_packs",
+                        names=", ".join(str(pack) for pack in starters)))
             elif action == "audit":
                 print(f"{payload['name']} {payload['version']}: "
                       f"{payload['risk_level']} risk, "

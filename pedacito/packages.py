@@ -20,8 +20,90 @@ from urllib.parse import urlparse
 from . import config, fileio, pkg_manifest, safety, security
 
 LOCK_FILENAME = "packages.lock.json"
+STARTER_PACKS_DIRNAME = "starter_packs"
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _GIT_SCHEMES = {"https", "http", "ssh", "git"}
+
+
+class StarterPack:
+    """One bundled starter pack, discoverable and installable by name.
+
+    Equality with its name (and with its path) keeps both `"pedacito-python"
+    in list_starter_packs()` and `pkg_manifest.load_manifest(pack)` natural.
+    """
+
+    __slots__ = ("name", "version", "description", "path")
+
+    def __init__(self, manifest: pkg_manifest.PackageManifest, path: Path):
+        self.name = manifest.name
+        self.version = manifest.version
+        self.description = manifest.description
+        self.path = path
+
+    def __str__(self) -> str:
+        return self.name
+
+    def __repr__(self) -> str:
+        return f"StarterPack({self.name!r})"
+
+    def __fspath__(self) -> str:
+        return str(self.path)
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, StarterPack):
+            return self.name == other.name
+        if isinstance(other, str):
+            return self.name == other
+        try:
+            return self.path == Path(other)
+        except TypeError:
+            return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self.name)
+
+    def __lt__(self, other) -> bool:
+        return self.name < str(other)
+
+
+def _starter_packs_root() -> Path:
+    return Path(__file__).resolve().parent / STARTER_PACKS_DIRNAME
+
+
+def starter_pack_path(name) -> Path | None:
+    """The bundled starter pack directory named `name`, or None."""
+    key = str(name or "").strip()
+    if not _NAME_RE.fullmatch(key):
+        return None
+    root = _starter_packs_root()
+    if not root.is_dir():
+        return None
+    try:
+        candidate = security.resolve_safe_path(root, key)
+    except (security.SecurityError, OSError):
+        return None
+    if not candidate.is_dir():
+        return None
+    if not (candidate / pkg_manifest.MANIFEST_FILENAME).is_file():
+        return None
+    return candidate
+
+
+def list_starter_packs() -> list[StarterPack]:
+    """Every valid bundled starter pack, sorted by name."""
+    root = _starter_packs_root()
+    if not root.is_dir():
+        return []
+    packs: list[StarterPack] = []
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir():
+            continue
+        try:
+            manifest = pkg_manifest.load_manifest(entry)
+        except (ValueError, OSError, security.SecurityError):
+            continue
+        packs.append(StarterPack(manifest, entry))
+    return packs
 
 
 @dataclass(frozen=True)
@@ -186,11 +268,19 @@ def install_package(
     """Validate and install a local directory or Git URL; package code is inert."""
     source_text = str(source)
     packages_root = _packages_root(scope, root)
+    bundled_pack = None
+    if not _git_source(source_text) and not Path(
+            source_text).expanduser().exists():
+        bundled_pack = starter_pack_path(source_text)
+        if bundled_pack is not None:
+            source_text = str(bundled_pack)
     with tempfile.TemporaryDirectory(prefix=".pdc-package-") as temp:
         staged = Path(temp) / "package"
         staged.mkdir()
         package_dir, normalized_source = _stage_source(source_text, staged)
         manifest = pkg_manifest.load_manifest(package_dir)
+        if bundled_pack is not None:
+            normalized_source = f"bundled:{manifest.name}"
         if not _NAME_RE.fullmatch(manifest.name):
             raise ValueError(f"invalid package name: {manifest.name}")
         digest = _tree_sha256(package_dir)
@@ -306,7 +396,10 @@ def audit_package(path_or_name, *, root=None) -> AuditReport:
     candidate = Path(str(path_or_name)).expanduser()
     packages_root = (Path(root).expanduser().resolve() if root is not None
                      else _packages_root("user", None))
-    if candidate.exists():
+    bundled = None if candidate.exists() else starter_pack_path(path_or_name)
+    if bundled is not None:
+        path = bundled
+    elif candidate.exists():
         path = security.resolve_safe_path(candidate.parent, candidate.name)
     else:
         path = security.resolve_safe_path(packages_root, str(path_or_name))
@@ -463,7 +556,8 @@ def expand_command(template, arguments, root) -> str:
 
 
 __all__ = [
-    "AuditReport", "InstalledPackage", "audit_package", "expand_command",
-    "install_package", "list_packages", "package_asset_paths",
-    "reload_packages", "uninstall_package",
+    "AuditReport", "InstalledPackage", "StarterPack", "audit_package",
+    "expand_command", "install_package", "list_packages", "list_starter_packs",
+    "package_asset_paths", "reload_packages", "starter_pack_path",
+    "uninstall_package",
 ]

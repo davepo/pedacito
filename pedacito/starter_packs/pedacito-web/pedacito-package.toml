@@ -1,0 +1,11 @@
+schema_version = 1
+name = "pedacito-web"
+version = "1.0.0"
+kind = "bundle"
+description = "Accessibility and responsive-layout skills and commands for web work."
+capabilities = ["prompts"]
+min_pedacito_version = "0.4.0"
+
+[assets]
+skills = ["skills"]
+commands = ["commands"]

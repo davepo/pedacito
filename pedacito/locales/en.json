@@ -266,6 +266,7 @@
   "cli.pkg.opt.scope": "select the user or project package store",
   "cli.pkg.opt.dry_run": "validate a package without installing it",
   "cli.pkg.opt.json": "print package details as JSON",
+  "cli.pkg.starter_packs": "Bundled starter packs (install by name, offline): {names}",
   "tui.reload.done": "Reloaded {count} packages; package code remains inactive.",
   "tui.reload.error": "Package reload failed: {message}",
   "tui.quit": "Quit",

@@ -1244,6 +1244,32 @@ and the minimum Pedacito version it needs. `pkg_manifest.py` validates the file,
 and a person reviews it before anything in the package runs. See
 [SKILLS_AND_TOOLS.md](SKILLS_AND_TOOLS.md#package-manifests-pedacito-packagetoml).
 
+Four starter packs ship in `pedacito/starter_packs/`:
+`pedacito-small-model-pack`, `pedacito-python`, `pedacito-web` and
+`pedacito-git`. `packages.list_starter_packs()` validates each manifest, and
+`install_package("pedacito-python", ...)` resolves the bundled directory before
+staging, so the install is offline and carries the same lockfile, audit and
+uninstall path as any reviewed package. `[tool.setuptools.package-data]` ships
+`starter_packs/**/*` in the wheel.
+
+### Path-scoped instructions
+
+`instructions.find` selects the first root instruction file (`PEDACITO.md`,
+`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, then the `.pedacito/` variants).
+`find_for_path(root, target_rel)` walks every ancestor directory of a target
+root-to-leaf and returns at most one instruction file per directory, each
+resolved with `security.resolve_safe_path`; traversal, sensitive names and
+symlinks or junctions that escape the project are skipped.
+`render_for_paths(root, rel_paths, cfg)` deduplicates the matches in
+root-to-leaf order and caps the whole block, truncation note included, by
+`max_instruction_chars`.
+
+`Agent.gather` builds that block before the first two messages exist and puts
+it immediately before `TASK` in user0, so `messages[0:2]` are never rewritten.
+The root instruction file already rides the cached system prompt and is passed
+as `exclude`, so a task with no nested instruction file adds no token at all.
+The answer rebuild applies the same rule to its fresh conversation.
+
 ### Plan validation and impact
 
 `plan.check_plan(root, plan_path, index)` runs before Auto and Complex execute
