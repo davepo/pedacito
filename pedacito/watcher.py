@@ -128,24 +128,53 @@ def changes_between(before: dict[str, tuple[int, int]],
 
 
 def watch_once(rule: WatchRule, cfg, *, runner=None, session_id: str = "",
-               _snapshot=snapshot, _sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
-    """One debounced check (``pdc watch --once``).
+               wait: bool = False,
+               _snapshot=snapshot, _sleep: Callable[[float], None] = time.sleep,
+               _clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
+    """One check (``pdc watch --once``).
 
-    Snapshot, wait ``debounce_ms``, snapshot again; fire the task once when
-    anything changed. Returns a JSON-safe summary.
+    Without ``wait`` this is the instant script/CI check: snapshot, wait one
+    ``debounce_ms`` quiet period, snapshot again, fire at most once, and
+    return ``"waited": False``. With ``wait`` it keeps polling until the first
+    matching change arrives or ``max_minutes`` expires, then fires once (or
+    returns ``"timed_out": True``). Returns a JSON-safe summary.
     """
     root = Path(rule.project)
     before = _snapshot(root, patterns=rule.patterns, ignore=rule.ignore)
-    _sleep(float(rule.debounce_ms) / 1000.0)
-    after = _snapshot(root, patterns=rule.patterns, ignore=rule.ignore)
-    changed = changes_between(before, after)
-    if not changed:
-        return {"fired": False, "changed": []}
-    outcome = run_task_guarded(cfg, root, rule.task,
-                               max_cost_usd=rule.max_cost_usd,
-                               max_minutes=rule.max_minutes,
-                               session_id=session_id or rule.id, runner=runner)
-    return {"fired": True, "changed": changed, "outcome": outcome}
+    if not wait:
+        _sleep(float(rule.debounce_ms) / 1000.0)
+        after = _snapshot(root, patterns=rule.patterns, ignore=rule.ignore)
+        changed = changes_between(before, after)
+        if not changed:
+            return {"fired": False, "changed": [], "waited": False}
+        outcome = run_task_guarded(cfg, root, rule.task,
+                                   max_cost_usd=rule.max_cost_usd,
+                                   max_minutes=rule.max_minutes,
+                                   session_id=session_id or rule.id,
+                                   runner=runner)
+        return {"fired": True, "changed": changed, "waited": False,
+                "outcome": outcome}
+
+    # --wait: poll until the first change or the overall deadline. The poll
+    # interval follows the debounce period, with a small floor so a zero
+    # debounce cannot spin the CPU.
+    interval = max(0.05, float(rule.debounce_ms) / 1000.0)
+    deadline = _clock() + max(0.0, float(rule.max_minutes)) * 60.0
+    while True:
+        _sleep(interval)
+        after = _snapshot(root, patterns=rule.patterns, ignore=rule.ignore)
+        changed = changes_between(before, after)
+        if changed:
+            outcome = run_task_guarded(
+                cfg, root, rule.task, max_cost_usd=rule.max_cost_usd,
+                max_minutes=rule.max_minutes,
+                session_id=session_id or rule.id, runner=runner)
+            return {"fired": True, "changed": changed, "waited": True,
+                    "outcome": outcome}
+        if _clock() >= deadline:
+            return {"fired": False, "changed": [], "waited": True,
+                    "timed_out": True}
+        before = after
 
 
 def run_watcher(rule: WatchRule, cfg, *, runner=None,

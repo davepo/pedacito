@@ -196,7 +196,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito auto PROJ -t "..."` | Convierte una meta en una lista de verificación y luego la implementa tarea por tarea |
 | `pedacito autopsy --last [PROJECT]` | Clasifica por qué falló la última ejecución, a partir de sus eventos tipados registrados; solo lectura, sin llamar al modelo. Sale siempre con 0 |
 | `pedacito tools [PROJECT] [--task TEXTO]` | Muestra qué herramientas se ofrecen al modelo para una tarea, el motivo de cada una (activa o no) y su permiso; solo lectura. `--allow-tool NAME` en `ask`/`auto` restaura una herramienta podada solo para esa tarea |
-| `pedacito plan --check [PLAN] [PROJECT]` | Valida una lista de tareas contra el índice antes de una ejecución Auto o Complex; `--impact` previsualiza llamadores y pruebas. Sale con 0 si está limpio o solo hay advertencias, 1 ante errores definitivos y 2 si el plan no es válido |
+| `pedacito plan --check [PLAN] [PROJECT]` | Valida una lista de tareas contra el índice antes de una ejecución Auto o Complex; `--impact` previsualiza llamadores y pruebas. Sale con 0 si está limpio o solo hay advertencias, 1 ante errores definitivos y 2 si el plan no es válido. `pedacito plan --init [PROJECT]` escribe un `PLAN.md` inicial (no sobrescribe sin `--force`), y un plan ausente sugiere tanto `--plan FILE` como `--init` |
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Muestra el presupuesto y la procedencia del prompt de una ejecución: orden de secciones, conteos de tokens, método de conteo, hashes y disposiciones. `--compare` compara ids/hashes/conteos con una ejecución anterior; nunca muestra texto del prompt |
 | `pedacito new DIR -t "..."` | Inicia un proyecto desde cero |
 | `pedacito chat PROJ` | Sesión interactiva que mantiene caliente el índice (`--rpc` convierte la sesión en un protocolo de máquina) |
@@ -207,12 +207,12 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervisa sesiones vivas de daemon/en segundo plano: listarlas, adjuntar un cliente, encolar un mensaje de dirección, cancelar una o mostrar su diff redactado. `list` sale con código 0 y lista vacía cuando no hay daemon |
 | `pedacito sessions [--json]` | Alias de `pedacito agents list`: lista las sesiones vivas de daemon/en segundo plano (vacío cuando no hay daemon) |
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Tareas cron locales (sin registro en el sistema). `add --id NAME --cron '0 3 * * *' --project . -t '...'`; cada ejecución queda aislada en un worktree, protegida por la compuerta D14 de sandbox y limitada por presupuesto (`--max-cost`, `--max-minutes`) |
-| `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--max-cost 0.50] [--max-minutes 5] [--once] [--json]` | Tareas activadas por cambios de archivo (con debounce). El snapshot de `os.scandir` omite `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, archivos sensibles y enlaces simbólicos; cada ejecución usa la misma protección de worktree + sandbox + presupuesto |
+| `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--max-cost 0.50] [--max-minutes 5] [--once [--wait]] [--json]` | Tareas activadas por cambios de archivo (con debounce). El snapshot de `os.scandir` omite `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, archivos sensibles y enlaces simbólicos; cada ejecución usa la misma protección de worktree + sandbox + presupuesto. `--once` es una comprobación instantánea para scripts/CI (`"waited": false` en JSON); `--once --wait` sondea hasta el primer cambio coincidente o `--max-minutes`, dispara una vez y sale |
 | `pedacito how "..."` | Ayuda integrada para la CLI, la GUI y los ajustes |
 | `pedacito undo PROJ` | Restaura el espacio de trabajo al estado inmediatamente anterior a la última ejecución; `--list` muestra el árbol de checkpoints |
 | `pedacito checkpoints` | Lista los checkpoints de viaje en el tiempo y la cabeza activa; `--limit` y `--json` dan forma a la salida |
 | `pedacito export [SESIÓN\|last] [PROY] [--format html\|md\|json] [--out ARCHIVO]` | Exporta un registro de sesión con los secretos enmascarados, en Markdown, JSON o una página HTML autocontenida (sin scripts ni recursos externos). `--out` escribe solo dentro del proyecto. TUI: `/export [html\|md\|json] [ARCHIVO]` |
-| `pedacito context [PROY] [--task TEXTO] [--json]` | Muestra lo que cargaría la siguiente tarea: brief del repo, nivel del mapa, instrucciones, reglas, skills coincidentes, memoria, estimaciones de tokens y el `prompt_profile` activo. Sin conexión; no llama al modelo |
+| `pedacito context [PROY] [--task TEXTO] [--json]` | Muestra lo que cargaría la siguiente tarea: brief del repo, nivel del mapa, instrucciones, instrucciones anidadas con alcance de ruta, reglas, skills coincidentes, memoria, estimaciones de tokens y el `prompt_profile` activo. Con `--task`, las rutas que menciona aportan sus `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` anidados como `nested_instructions`. Sin conexión; no llama al modelo |
 | `pedacito history [PROY] [--limit N] [--search CONSULTA] [--json]` | Una cronología de registros de sesión y checkpoints, de más reciente a más antigua, con totales de tokens y coste redactados |
 | `pedacito checkout ID` | Restaura todo el espacio de trabajo o un `--file` desde un id de checkpoint (un prefijo único sirve) |
 | `pedacito recover ACTION ...` | `list [PROJECT]` muestra los diarios inacabados por UUID; `rollback TASK_ID [PROJECT] [--apply]` previsualiza el checkpoint previo vinculado y solo escribe con `--apply`. `resume` y `cleanup` se rechazan cuando no se puede probar la seguridad |
@@ -220,8 +220,9 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito update [--run]` | Verifica en PyPI si hay un Pedacito más reciente y, opcionalmente, actualiza esta instalación |
 | `pedacito deps [status\|install EXTRA]` | Muestra el estado instalado/versión de los extras opcionales e instala uno (`vision`, `browser`, `keyring`, `full`) con `pipx inject` o `pip install`, siempre tras la confirmación `--yes` o una vista previa `--dry-run`; nunca a través de un shell |
 | `pedacito restore PROJ` | Deshace la última escritura |
+| `pedacito pkg install\|uninstall\|list\|audit\|reload` | Administra paquetes locales sin conexión, su archivo de bloqueo SHA-256 y las auditorías. `list` y `reload` inspeccionan TANTO el almacén del usuario COMO el del proyecto actual en `.pedacito/packages/` salvo que `--scope user\|project` los acote; cada fila lleva su ámbito. Una auditoría no confiable imprime la sugerencia `pdc trust --package NOMBRE` |
 | `pedacito rename OLD NEW` | Renombrado de símbolos en varios archivos mediante el AST y el tokenizador, sin llamada al modelo. `--file` lo acota, `--strings` también renombra literales de cadena de palabra completa, `--include-labels` solo cadenas de etiquetas de prueba, `--apply` escribe (por defecto: vista previa del diff) |
-| `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | Lista, previsualiza o aplica una receta de codemod determinista (13 ids: imports, print→logger, extraer constante, anotación, parámetro, envolver try/context, mover símbolo/archivo, obsoleto, re-exportación). `--file`, `--symbol` y `--option KEY=VALUE` repetible; preview es lo predeterminado; apply requiere `allow_write` y confirma una única transacción atómica con instantáneas. La acción `codemod` del agente expone el mismo catálogo con `operation=list\|preview\|apply` |
+| `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | Lista, previsualiza o aplica una receta de codemod determinista (13 ids: imports, print→logger, extraer constante, anotación, parámetro, envolver try/context, mover símbolo/archivo, obsoleto, re-exportación). `--file`, `--symbol` y `--option KEY=VALUE` repetible; preview es lo predeterminado; apply requiere `allow_write` (o la opción explícita `--allow-write`, como `ask --apply`) y confirma una única transacción atómica con instantáneas. La acción `codemod` del agente expone el mismo catálogo con `operation=list\|preview\|apply` |
 | `pedacito recipe list\|show\|run NAME` | Lista recetas de prompt incluidas, del usuario (`recipes/*.toml` en el directorio de configuración) y del proyecto (`.pedacito/recipes/*.toml`); `show` imprime un prompt y `run NAME [PROJECT] --var K=V ...` lo renderiza y ejecuta el motor normal de `ask`. `--dry-run` imprime el prompt renderizado sin conexión; `--json` es legible por máquina. Incluidas: `review-pr`, `add-tests`, `fix-lint`, `explain-arch` |
 | `pedacito image PROMPT` | Genera una imagen con un perfil de modelo de imagen configurado (`--out`, `--size WxH`, `--steps`, `--seed`, `--negative`, `--json`). Se guarda en `.pedacito/images/` |
 | `pedacito diag [PATH]` | Alias de `pedacito diagnose`: ejecuta el linter o verificador de tipos detectado en el proyecto |
@@ -282,7 +283,7 @@ pedacito codemod list .
 pedacito codemod preview add_import --file app.py \
   --option module=typing --option name=Any
 pedacito codemod add_import --file app.py --option module=os   # preview es lo predeterminado
-pedacito codemod apply print_to_logger --file app.py           # requiere allow_write
+pedacito codemod apply print_to_logger --file app.py --allow-write  # opción explícita
 ```
 
 Los 13 ids de receta son `add_param`, `remove_param`, `add_import`,
@@ -296,9 +297,11 @@ receta con separador de ruta, un `--file` que escapa del proyecto mediante `..`
 o un enlace simbólico/junction, una ruta protegida o un archivo de secretos.
 
 `preview` y `list` no tienen efectos secundarios: no construyen índice, ni
-crean copias, checkpoints o escrituras de código. `apply` requiere
-`allow_write = true`, una política de escritura que lo permita y las mismas
-instantáneas que cualquier otra mutación; cada archivo tocado debe seguir
+crean copias, checkpoints o escrituras de código. `apply` requiere `allow_write`
+—pasa `--allow-write` para este comando, o activa `allow_write = true` en la
+configuración de usuario (el modo seguro sigue denegando)—, una política de
+escritura que lo permita y las mismas instantáneas que cualquier otra mutación;
+cada archivo tocado debe seguir
 analizándose antes de que confirme la única transacción atómica, así que nunca
 sobrevive un árbol a medio escribir. Tras un apply correcto se actualiza el
 índice existente en el sitio (sin llamada al modelo). El bucle de recopilación
@@ -705,10 +708,12 @@ y el compromiso de privacidad están en
 `pdc pkg install RUTA` instala un paquete validado con `pedacito-package.toml`
 en el almacén del usuario; agrega `--scope project` para usar
 `.pedacito/packages/`. Las URL de Git se clonan con Git y el código del paquete
-no se importa ni se ejecuta. Usa `pdc pkg audit NOMBRE`, `pdc pkg list --json`,
-`pdc pkg reload` y `pdc pkg uninstall NOMBRE` para inspeccionar y administrar
-el archivo de bloqueo. Tras revisar el manifiesto, confía en él con
-`pdc trust --package NOMBRE_O_RUTA`.
+no se importa ni se ejecuta. `pdc pkg list` y `pdc pkg reload` muestran AMBOS
+almacenes (cada fila lleva `(user)` o `(project)`); pasa
+`--scope user|project` para filtrar. Usa `pdc pkg audit NOMBRE` y
+`pdc pkg uninstall NOMBRE` para inspeccionar y administrar el archivo de
+bloqueo; una auditoría no confiable imprime el comando exacto
+`pdc trust --package NOMBRE_O_RUTA` para revisarlo y fijarlo.
 
 Los comandos de paquete se invocan en la TUI como `/nombre-del-comando`.
 Aceptan `$ARGUMENTS`, `$1` hasta `$9` y argumentos `@archivo` relativos al
@@ -953,10 +958,17 @@ cambiar los archivos fuente del proyecto (puede refrescar la caché del índice
 estático bajo `.pedacito/`):
 
 ```bash
+pedacito plan --init .                      # crea un PLAN.md inicial
+pedacito plan --init . --force              # sobrescribe una lista existente
 pedacito plan --check PLAN.md .             # valida la lista
 pedacito plan --check PLAN.md . --impact    # previsualiza también llamadores y pruebas
 pedacito plan --check PLAN.md . --json      # informe legible por máquina para CI
 ```
+
+`--init` escribe el archivo inicial solo cuando falta; un plan existente queda
+intacto salvo que `--force` sea explícito. Cuando `--check` no encuentra la
+lista, nombra ambas salidas: `--plan FILE` para apuntar a otro archivo y
+`pedacito plan --init` para crear el predeterminado.
 
 La comprobación se apoya en el índice y es deliberadamente conservadora.
 Contiene la ruta del plan y cada mención de archivo con
