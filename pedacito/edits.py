@@ -746,14 +746,6 @@ def _locate_with_indent(haystack: str, needle: str
     return start, end, _common_indent(hay[s : s + k]), _common_indent(need)
 
 
-def _locate(haystack: str, needle: str) -> tuple[int, int] | None:
-    """Find the unique span of `needle` in `haystack`: exact match first,
-    then trailing-whitespace tolerant, then dedent-normalized. Ambiguous
-    matches fail."""
-    hit = _locate_with_indent(haystack, needle)
-    return None if hit is None else (hit[0], hit[1])
-
-
 def _indent_of_line(text: str, lineno: int) -> str:
     """Leading whitespace of a 1-based line ("" when out of range)."""
     lines = text.split("\n")

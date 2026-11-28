@@ -112,11 +112,6 @@ def _serialize(data: dict[str, list[str]]) -> str:
     return "\n".join(lines)
 
 
-def _write(path: Path, data: dict[str, list[str]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fileio.write_bytes(path, _serialize(data).encode("utf-8"))
-
-
 def _update_memory(path: Path, mutate) -> None:
     """Read-modify-write a memory.md file under a per-path lock (no lost
     entries when concurrent sessions remember/forget at once)."""

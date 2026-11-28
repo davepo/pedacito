@@ -188,23 +188,6 @@ def head_id(root) -> str:
     return str(_load_index(root).get("head_id") or "")
 
 
-def head_checkpoint(root) -> dict | None:
-    data = _load_index(root)
-    entry = _find_entry(data, data.get("head_id") or "")
-    if entry is None and data["checkpoints"]:
-        entry = data["checkpoints"][-1]
-    return dict(entry) if entry is not None else None
-
-
-def active_head(root) -> dict | None:
-    """The checkpoint a new run would branch from (alias of head_checkpoint)."""
-    return head_checkpoint(root)
-
-
-def active_head_id(root) -> str:
-    return head_id(root)
-
-
 def _set_head(root, checkpoint_id: str) -> None:
     with _LOCK:
         data = _load_index(root)
@@ -1132,18 +1115,6 @@ def render_list(root, limit: int = 0) -> str:
             f"{_render_timestamp(cp.get('timestamp'))}  {n} file(s){parent}")
         lines.append(f"      {cp.get('label')}")
     return "\n".join(lines)
-
-
-def snapshot_size(root, checkpoint_id: str) -> int:
-    """Bytes held by one checkpoint snapshot (useful for tests and the UI)."""
-    cp_id = resolve_id(root, checkpoint_id)
-    total = 0
-    for p in _snapshot_map(snapshot_dir(root, cp_id)).values():
-        try:
-            total += p.stat().st_size
-        except OSError:
-            pass
-    return total
 
 
 def count_regular_bytes(path: Path) -> int:

@@ -1184,10 +1184,6 @@ def _probe_response_parts(transport: str, data: dict) -> tuple[
         return "", "", []
 
 
-def _auth_identity_for(base_url: str, model: str, cfg) -> str:
-    return _auth_identity(base_url, provider_for(base_url, model), cfg)
-
-
 def get_capabilities(base_url: str, model: str, *, allow_probe: bool = False,
                      cfg=None) -> ProviderCapabilities:
     """Known capabilities for ``(base_url, model)``.
