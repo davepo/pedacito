@@ -291,3 +291,116 @@ def search(root, query: str, scope: str = "") -> str:
             + "[Session logs are historical. Verify current code with `read` "
               "or `grep` before editing.]\n"
             + "\n".join(hits))
+
+
+# --------------------------------------------------- export and history views
+_EDIT_RE = re.compile(r"^- (applied|FAILED) `([^`]+)`:?\s*(.*)$")
+_SECTIONS = ("Lookups", "Response", "Edits")
+
+
+def resolve_ref(root, ref: str = "last") -> Path | None:
+    """The session log a reference names; `last` (or empty) is the newest."""
+    name = (ref or "").strip()
+    if not name or name.lower() == "last":
+        ps = paths(root)
+        return ps[0] if ps else None
+    return _resolve(root, name)
+
+
+def parse(text: str) -> dict:
+    """The parts of one session log: task, lookups, response and edit records.
+    Only the known section headings split the log, so a `## heading` inside a
+    model reply stays part of the reply."""
+    sections: dict[str, list[str]] = {}
+    cur = ""
+    for line in text.splitlines():
+        if line.startswith("## "):
+            head = line[3:].strip()
+            if head in _SECTIONS or head.startswith("Raw reply"):
+                cur = head if head in _SECTIONS else "Raw"
+                sections.setdefault(cur, [])
+                continue
+        sections.setdefault(cur, []).append(line)
+    lookups = [ln[2:].strip() for ln in sections.get("Lookups", [])
+               if ln.startswith("- ")]
+    edits = []
+    for ln in sections.get("Edits", []):
+        m = _EDIT_RE.match(ln)
+        if m:
+            edits.append({"status": m.group(1), "file": m.group(2),
+                          "message": m.group(3).strip()})
+    return {
+        "task": _task(text),
+        "lookups": [x for x in lookups if x != "(none)"],
+        "response": "\n".join(sections.get("Response", [])).strip(),
+        "edits": edits,
+    }
+
+
+def usage_totals(root) -> dict:
+    """LLM call counts, tokens and cost summed from the project's event logs.
+    Numbers only, plus model names passed through the redaction pipeline."""
+    from . import events
+    from .export import scrub
+    totals = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+              "cost": 0.0, "models": []}
+    if root is None:
+        return totals
+    models: set[str] = set()
+    for rec in events.load(root, limit_files=10_000):
+        if rec.get("kind") != "call":
+            continue
+        totals["calls"] += 1
+        totals["prompt_tokens"] += int(rec.get("prompt_tokens") or 0)
+        totals["completion_tokens"] += int(rec.get("completion_tokens") or 0)
+        totals["cost"] += float(rec.get("cost") or 0.0)
+        if rec.get("model"):
+            models.add(str(rec["model"]))
+    totals["cost"] = round(totals["cost"], 6)
+    totals["models"] = sorted(scrub(m) for m in models)
+    return totals
+
+
+def timeline(root, *, limit: int = 0, query: str = "") -> list[dict]:
+    """Session logs and checkpoints as one list, newest first, redacted.
+    `query` keeps rows whose kind, id, title or detail contain it (case
+    insensitive); `limit` keeps the newest N (0 keeps all)."""
+    from . import checkpoints
+    from .export import scrub
+    rows: list[dict] = []
+    for p in paths(root):
+        try:
+            text = _read_text(p)
+        except OSError:
+            continue
+        rows.append({"kind": "session", "time": p.stem, "id": p.name,
+                     "title": _task(text),
+                     "detail": f"{_edit_count(text)} edit(s)"})
+    if root is not None:
+        try:
+            cps = checkpoints.list_checkpoints(root)
+        except (OSError, ValueError, checkpoints.CheckpointError):
+            cps = []
+        for cp in cps:
+            rows.append({
+                "kind": "checkpoint",
+                "time": str(cp.get("timestamp") or ""),
+                "id": str(cp.get("id") or ""),
+                "title": str(cp.get("label") or cp.get("mode") or ""),
+                "detail": f"{int(cp.get('changed_file_count') or 0)} changed file(s)",
+            })
+    for row in rows:
+        for key in ("id", "title", "detail"):
+            row[key] = scrub(row[key])
+
+    def _key(row: dict) -> str:
+        return re.sub(r"\D", "", row["time"])[:14].ljust(14, "0")
+
+    rows.sort(key=_key, reverse=True)
+    q = (query or "").strip().lower()
+    if q:
+        rows = [r for r in rows if q in " ".join(
+            (r["kind"], r["id"], r["title"], r["detail"])).lower()]
+    if limit > 0:
+        rows = rows[:limit]
+    return rows

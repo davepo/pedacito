@@ -3131,6 +3131,125 @@ def _cmd_checkpoints(args) -> int:
     return 0
 
 
+def _cmd_export(args) -> int:
+    """`pedacito export`: one session log, redacted, as md, json or html."""
+    from . import export as export_mod
+    root = _root(args)
+    if not root.is_dir():
+        print(f"export: no such project directory: {root}", file=sys.stderr)
+        return 2
+    out = getattr(args, "out", None)
+    try:
+        body, meta = export_mod.export_session(
+            root, getattr(args, "session", "last") or "last",
+            fmt=getattr(args, "format", "md") or "md",
+            out_path=Path(out) if out else None)
+    except export_mod.ExportError as e:
+        print(f"export: {e}", file=sys.stderr)
+        return 2
+    if out:
+        red = meta["redactions"]
+        print(f"exported {meta['session']} -> {meta['path']} "
+              f"({red['redacted']} redacted, {red['masked']} masked)",
+              file=sys.stderr)
+    else:
+        sys.stdout.write(body)
+    return 0
+
+
+def _cmd_context(args) -> int:
+    """`pedacito context`: what the next task would load, with token counts.
+    Offline: no model call is made."""
+    from . import brief as brief_mod, instructions as instructions_mod
+    from . import memory as memory_mod, prompts as prompts_mod
+    from . import skills as skills_mod
+    from .export import scrub
+    root = _root(args)
+    if not root.is_dir():
+        print(f"context: no such project directory: {root}", file=sys.stderr)
+        return 2
+    cfg = _light_config(args)
+    task = str(getattr(args, "task", "") or "").strip()
+    idx = _get_index(args, cfg, None, rebuild=False, summarise=False)
+    brief_text = brief_mod.build_brief(idx, cfg)
+    map_text, tier = idx.map_for_prompt(cfg, task=task)
+    instr_rel, _ = instructions_mod.find(root)
+    instr_text = instructions_mod.render(root, cfg)
+    rules_text = prompts_mod.project_rules_block(cfg, root)
+    memory_text = memory_mod.render(root, cfg)
+    matched = [s["name"] for s in skills_mod.select_skills(root, task, cfg)] \
+        if task else []
+    available = skills_mod.names(root, cfg)
+    profile = str(getattr(cfg, "prompt_profile", "standard") or "standard")
+    tokens = {
+        "brief": estimate_tokens(brief_text) if brief_text else 0,
+        "map": estimate_tokens(map_text) if map_text else 0,
+        "instructions": estimate_tokens(instr_text) if instr_text else 0,
+        "rules": estimate_tokens(rules_text) if rules_text else 0,
+        "memory": estimate_tokens(memory_text) if memory_text else 0,
+    }
+    report = {
+        "project": root.as_posix(),
+        "prompt_profile": profile,
+        "task": scrub(task),
+        "brief": scrub(brief_text or ""),
+        "map": {"tier": tier, "tokens": tokens["map"]},
+        "instructions": {"file": instr_rel, "tokens": tokens["instructions"]},
+        "rules": {"file": ".pedacito/rules.md" if rules_text else "",
+                  "tokens": tokens["rules"]},
+        "skills": {"matched": matched, "available": available},
+        "memory": {"tokens": tokens["memory"]},
+        "tokens_total": sum(tokens.values()),
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Project: {report['project']}")
+    print(f"Prompt profile: {profile}")
+    print(f"\nRepo brief (~{tokens['brief']} tokens):")
+    print(report["brief"] or "  (none)")
+    print(f"\nMap tier: {tier} (~{tokens['map']} tokens in every prompt)")
+    print(f"Instructions: {instr_rel or 'none'} (~{tokens['instructions']} tokens)")
+    print(f"Rules: {report['rules']['file'] or 'none'} "
+          f"(~{tokens['rules']} tokens)")
+    if not task:
+        print("Skills: pass --task TEXT to see which skills match; available: "
+              + (", ".join(available) or "none"))
+    else:
+        print("Skills matched: " + (", ".join(matched) or "none")
+              + f"; available: {', '.join(available) or 'none'}")
+    print(f"Memory: ~{tokens['memory']} tokens")
+    print(f"\nEstimated context from these sections: ~{report['tokens_total']} tokens")
+    return 0
+
+
+def _cmd_history(args) -> int:
+    """`pedacito history`: session logs, checkpoints and usage totals, redacted."""
+    from . import sessions as sessions_mod
+    root = _root(args)
+    if not root.is_dir():
+        print(f"history: no such project directory: {root}", file=sys.stderr)
+        return 2
+    rows = sessions_mod.timeline(
+        root, limit=int(getattr(args, "limit", 0) or 0),
+        query=str(getattr(args, "search", "") or ""))
+    totals = sessions_mod.usage_totals(root)
+    if getattr(args, "json", False):
+        print(json.dumps({"project": root.as_posix(), "timeline": rows,
+                          "totals": totals}, indent=2, ensure_ascii=False))
+        return 0
+    if not rows:
+        print("No sessions or checkpoints recorded for this project.")
+    for r in rows:
+        print(f"{r['time'][:26]:<26} {r['kind']:<10} {r['id']:<28} "
+              f"{r['title']}  [{r['detail']}]")
+    print(f"\nLLM usage: {totals['calls']} call(s), "
+          f"{totals['prompt_tokens']:,} prompt / "
+          f"{totals['completion_tokens']:,} completion tokens, "
+          f"cost ${totals['cost']:.4f}")
+    return 0
+
+
 def _cmd_checkout(args) -> int:
     """`pedacito checkout <id>`: restore a whole checkpoint or one file."""
     root = _root(args)
@@ -5223,6 +5342,35 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                                   default=argparse.SUPPRESS,
                                   help=t("cli.opt.lang"))
 
+    p_export = sub.add_parser("export", help=t("cli.cmd.export"))
+    p_export.add_argument("session", nargs="?", default="last",
+                          help=t("cli.export.help.session"))
+    p_export.add_argument("paths", nargs="?", default=".",
+                          help=t("cli.help.project"))
+    p_export.add_argument("--format", choices=("html", "md", "json"), default="md",
+                          help=t("cli.export.help.format"))
+    p_export.add_argument("--out", metavar="FILE",
+                          help=t("cli.export.help.out"))
+    p_export.add_argument("--root", default=None)
+
+    p_context = sub.add_parser("context", help=t("cli.cmd.context"))
+    p_context.add_argument("paths", nargs="*", default=["."],
+                           help=t("cli.help.project"))
+    p_context.add_argument("--task", default="", help=t("cli.context.help.task"))
+    p_context.add_argument("--json", action="store_true", help=t("cli.help.json"))
+    p_context.add_argument("--root", default=None)
+    p_context.add_argument("--config", metavar="FILE")
+
+    p_history = sub.add_parser("history", help=t("cli.cmd.history"))
+    p_history.add_argument("paths", nargs="*", default=["."],
+                           help=t("cli.help.project"))
+    p_history.add_argument("--limit", type=int, default=20,
+                           help=t("cli.history.help.limit"))
+    p_history.add_argument("--search", metavar="QUERY",
+                           help=t("cli.history.help.search"))
+    p_history.add_argument("--json", action="store_true", help=t("cli.help.json"))
+    p_history.add_argument("--root", default=None)
+
     p_wt = sub.add_parser(
         "worktree",
         help="create/list/remove an isolated git worktree for risky runs")
@@ -6361,6 +6509,8 @@ def _main(argv=None) -> int:
              "rename": _cmd_rename,
              "undo": _cmd_undo, "checkpoints": _cmd_checkpoints,
              "checkout": _cmd_checkout,
+             "export": _cmd_export, "context": _cmd_context,
+             "history": _cmd_history,
              "parsers": _cmd_parsers,
              "serve": _cmd_serve, "procs": _cmd_procs, "lsp": _cmd_lsp,
              "mcp": _cmd_mcp, "image": _cmd_image, "commit": _cmd_commit,

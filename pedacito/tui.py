@@ -153,7 +153,7 @@ _SLASH_COMMANDS = [
     "/apply", "/verify", "/skills", "/skill", "/memory", "/procs", "/security",
     "/theme", "/lang", "/picard", "/image", "/attach",
     "/pin", "/rules", "/hybrid", "/arena",
-    "/diff", "/checkpoints", "/undo", "/checkout", "/run", "/fix", "/tools",
+    "/diff", "/checkpoints", "/export", "/undo", "/checkout", "/run", "/fix", "/tools",
     "/git",
     "/update",
     "/expand", "/collapse",
@@ -271,6 +271,9 @@ Pedacito TUI commands
                             guided local git: stage, scan for secrets and
                             commit (never pushes), or create a branch
   /checkpoints [N]          show the time-travel checkpoint tree
+  /export [html|md|json] [FILE]
+                            export the last session log, secrets masked
+                            (default file: session-<name>.<ext> in the project)
   /tools [TASK]             show which tools the model is offered for a task,
                             the reason each is on or off, and its permission
   /undo                     restore the state before the last run (or the
@@ -375,6 +378,9 @@ Comandos de Pedacito TUI
                             git local guiado: preparar, escanear secretos y
                             confirmar (nunca hace push) o crear una rama
   /checkpoints [N]          mostrar el árbol de checkpoints
+  /export [html|md|json] [FILE]
+                            exporta el último registro de sesión, con secretos
+                            enmascarados (archivo por defecto: session-<nombre>.<ext>)
   /tools [TAREA]            muestra qué herramientas se ofrecen al modelo para una tarea,
                             el motivo de cada una (activa o no) y su permiso
   /undo                     restaurar el estado anterior a la última ejecución
@@ -4399,6 +4405,9 @@ class TuiSession:
         if cmd == "checkpoints":
             self._checkpoints(arg)
             return
+        if cmd == "export":
+            self._export(arg)
+            return
         if cmd == "checkout":
             self._checkout(arg)
             return
@@ -5587,6 +5596,27 @@ class TuiSession:
                          "system")
         except OSError as exc:
             self._append(f"checkpoints: {exc}", "error")
+
+    def _export(self, arg: str = "") -> None:
+        from . import export as export_mod, sessions as sessions_mod
+        parts = str(arg or "").split()
+        fmt = "md"
+        if parts and parts[0].lower() in export_mod.FORMATS:
+            fmt = parts.pop(0).lower()
+        try:
+            log = sessions_mod.resolve_ref(self.root, "last")
+            if log is None:
+                raise export_mod.ExportError("no session log to export yet")
+            target = Path(parts[0]) if parts else Path(f"session-{log.stem}.{fmt}")
+            _, meta = export_mod.export_session(self.root, "last", fmt=fmt,
+                                                out_path=target)
+        except (export_mod.ExportError, OSError) as exc:
+            self._append(f"export: {exc}", "error")
+            return
+        red = meta["redactions"]
+        self._append(f"exported {meta['session']} -> {meta['path']} "
+                     f"({red['redacted']} redacted, {red['masked']} masked)",
+                     "system")
 
     def _checkout(self, arg: str) -> None:
         checkpoint_id = str(arg or "").strip()
