@@ -4951,8 +4951,7 @@ def _cmd_domcheck(args) -> int:
             f.kind == "mount_regression" for f in res.findings):
         print("domcheck: ok (unchanged vs baseline)")
     if not res.findings:
-        print("no DOM problems found (page loaded, module graph mounted, "
-              "controls bound)")
+        print("no DOM problems found (page loaded cleanly)")
         return 0
     for f in res.findings:
         print(f)

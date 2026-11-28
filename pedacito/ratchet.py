@@ -135,7 +135,8 @@ def _iter_candidate_files(root: Path, max_files: int):
                 if entry.is_symlink() or security.is_junction_or_reparse(entry):
                     continue
                 if entry.is_dir():
-                    if entry.name in SKIP_DIRS or entry.name.startswith('.'):
+                    if entry.name in SKIP_DIRS or entry.name.startswith('.') \
+                            or entry.name.startswith('pytest-of-'):
                         continue
                     stack.append(entry)
                     continue

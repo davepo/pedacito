@@ -985,7 +985,8 @@ pedacito tools . --allow-tool write --json     # preview one pruned tool
 `.pedacito/events/` and reports the most severe typed cause: `unread_edit`,
 `format_error`, `truncation`, `schema_rejection`, `test_regression`, `flake`,
 `api_hallucination`, `context_overflow`, `permission_denial`, `timeout`,
-`budget_stop` or `partial_batch`. Ties go to the earliest event. Each cause
+`budget_stop`, `partial_batch`, `edit_failed` or `cancelled`. Ties go to the
+earliest event. Each cause
 lists its redacted evidence (event id, sequence number, relative clock and a
 few short scalar fields) and next steps. It never calls a model, never re-runs
 anything and never guesses what the model intended. With no typed evidence, or

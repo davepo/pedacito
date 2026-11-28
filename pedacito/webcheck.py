@@ -1821,6 +1821,84 @@ def _unreferenced_sibling_findings(root: Path, htmls, jss, csss
     return out
 
 
+# BUG-003: an entry script that defines `function init(`/`main(`/`boot(` but
+# never calls it and never hands it to an event listener. The page then
+# renders nothing, yet every STATIC contract above stays green -- the runtime
+# "mount never happened" that only domcheck used to see.
+_ENTRY_FN_DEF_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:async\s+)?function\s+(init|main|boot)\s*\(", re.M)
+# Files whose very name marks them as tests/specs (never entry scripts).
+_ENTRY_TEST_FILE_RE = re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?$", re.I)
+_ENTRY_TEST_DIR_RE = re.compile(
+    r"(?:^|/)(?:__tests__|tests?|specs?|__mocks__|__fixtures__)/")
+
+
+def _entry_fn_exported(text: str, name: str) -> bool:
+    """True when `name` is a public API, not an orphaned bootstrap function:
+    `export function name`, `export { name }`, `export default name`, or a
+    `window`/`globalThis`/`module.exports` assignment."""
+    if re.search(rf"\bexport\s+function\s+{re.escape(name)}\b", text):
+        return True
+    if re.search(rf"\bexport\s*\{{[^{{}}]*\b{re.escape(name)}\b[^{{}}]*\}}", text):
+        return True
+    if re.search(rf"\bexport\s+default\s+{re.escape(name)}\b", text):
+        return True
+    if re.search(rf"\b(?:window|globalThis)\s*\.\s*{re.escape(name)}\s*=", text):
+        return True
+    return bool(re.search(
+        rf"\bmodule\.exports[\s\S]*?\b{re.escape(name)}\b", text))
+
+
+def _entry_fn_invoked(text: str, name: str) -> bool:
+    """True when `name` is actually invoked: a call site that is not the
+    definition itself, an `addEventListener`/`onload`/`on<event>` reference,
+    or an inline `onclick="name()"`-style handler."""
+    for m in re.finditer(rf"\b{re.escape(name)}\s*\(", text):
+        prefix = text[:m.start()].rstrip()
+        if re.search(r"(?:async\s+)?function\s*$", prefix):
+            continue            # this is the `function name(` definition
+        return True             # any other `name(` is a call site
+    if re.search(rf"addEventListener\s*\([^)]*\b{re.escape(name)}\b", text):
+        return True
+    if re.search(rf"\bonload\s*=\s*{re.escape(name)}\b", text):
+        return True
+    if re.search(rf"\bon\w+\s*=\s*[\"'][^\"']*\b{re.escape(name)}\s*\(", text):
+        return True
+    return False
+
+
+def _uninvoked_entry_findings(scopes, loads) -> list[Finding]:
+    """Flag a JS entry script whose `init`/`main`/`boot` is defined but never
+    invoked. Conservative: only files an HTML page actually loads are entry
+    scripts, exported functions and test/spec files are exempt, and any call
+    site or event-listener reference suppresses the finding."""
+    out: list[Finding] = []
+    for sc in scopes:
+        if sc.inline or not sc.text or sc.rel not in loads:
+            continue
+        if _ENTRY_TEST_FILE_RE.search(sc.rel) or _ENTRY_TEST_DIR_RE.search(sc.rel):
+            continue
+        seen: set[str] = set()
+        for m in _ENTRY_FN_DEF_RE.finditer(sc.text):
+            name = m.group(1)
+            if name in seen:
+                continue
+            seen.add(name)
+            # `export function init(` already matched; the exported case is
+            # rechecked against `export { init }` / `export default init`.
+            if _entry_fn_exported(sc.text, name):
+                continue
+            if _entry_fn_invoked(sc.text, name):
+                continue
+            out.append(Finding(
+                sc.rel, _line_of(sc.text, m.start()),
+                f"function `{name}` is defined in this entry script but never "
+                "called -- no call site, event listener, or export invokes it, "
+                "so the page's init/boot code never runs and the UI may stay "
+                "blank; call it (or bind it with addEventListener)", peer=sc.peer))
+    return out
+
+
 def run(root, files: list[str] | None = None) -> list[Finding]:
     """Every contract finding for the project under `root`, sorted by file
     and line. With `files`, only findings whose own file OR whose contract
@@ -2031,6 +2109,9 @@ def run(root, files: list[str] | None = None) -> list[Finding]:
     findings.extend(_empty_file_findings(htmls, jss, csss))
     findings.extend(_css_slash_comment_findings(csss))
     findings.extend(_unreferenced_sibling_findings(root, htmls, jss, csss))
+
+    # --- check 15: entry script defines init/main/boot but never calls it ----
+    findings.extend(_uninvoked_entry_findings(scopes, loads))
 
     # --- dedupe, filter, sort ----------------------------------------------
     uniq: list[Finding] = []

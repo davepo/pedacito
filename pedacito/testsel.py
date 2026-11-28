@@ -20,6 +20,7 @@ import re
 import shlex
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from . import env_resolve, proc, sandbox, testlinks
@@ -370,6 +371,31 @@ def _argv(command: str) -> list[str]:
         return command.split()
 
 
+# A pytest invocation, however it is spelled: `pytest -q`, `python -m pytest`,
+# `py.test`, or a venv path ending in `pytest`/`pytest.exe`.
+_PYTEST_RE = re.compile(r"(?:^|[\s\"'/\\])(?:py\.test|pytest)(?:\.exe)?\b", re.I)
+
+
+def _is_pytest_command(command: str) -> bool:
+    """True when `command` runs pytest, so the caller can inject a private
+    basetemp (BUG-009)."""
+    return bool(_PYTEST_RE.search(str(command or "")))
+
+
+def _pytest_temp_args(base: str) -> list[str]:
+    """pytest flags that keep its `pytest-of-<user>` tree out of the project
+    root: a private basetemp (in the system temp dir) and no retained tmp_path
+    directories (BUG-009)."""
+    return [f"--basetemp={base}", "-o", "tmp_path_retention_policy=none"]
+
+
+def _pytest_temp_env(base: str) -> dict[str, str]:
+    """Point the child's temp environment at the private basetemp, so a test
+    that reaches for `tempfile` directly also lands outside the project root
+    (on Windows the sandbox child can only write Low-Integrity paths)."""
+    return {"TMPDIR": base, "TMP": base, "TEMP": base}
+
+
 def run_command(root, cfg, command: str, timeout: int | None = None, *,
                 env: dict | None = None) -> tuple[bool, str]:
     """Run a test command as an argv (no shell) with the scrubbed environment;
@@ -392,12 +418,38 @@ def run_command(root, cfg, command: str, timeout: int | None = None, *,
     except sandbox.SandboxRefused as e:
         return False, f"could not run `{command}`: {e}"
     resolved = env_resolve.resolve_environment(root)
-    rc, out, stopped, _el = proc.run(
-        argv, cwd=Path(root), timeout=timeout, idle_timeout=0,
-        max_output=int(getattr(cfg, "max_shell_output_chars", 8000) or 8000) * 2,
-        env=env if env is not None else env_resolve.command_env(resolved, cfg),
-        windows_sandbox=sandbox.windows_sandbox_active(cfg),
-        bin_dirs=resolved.bin_dirs)
+    # BUG-009: give pytest a private basetemp OUTSIDE the project root, so its
+    # `pytest-of-<user>` tree never lands in the project (and never gets
+    # indexed/checkpointed). The basetemp is also a Windows sandbox writable
+    # dir and the child's temp env, so the Low-Integrity child can write it.
+    basetemp = ""
+    writable: tuple[Path, ...] = ()
+    if _is_pytest_command(command):
+        basetemp = tempfile.mkdtemp(prefix="pdc-pytest-")
+        writable = (Path(basetemp),)
+        argv += _pytest_temp_args(basetemp)
+    child_env = dict(env) if env is not None else \
+        env_resolve.command_env(resolved, cfg)
+    if basetemp:
+        child_env.update(_pytest_temp_env(basetemp))
+    try:
+        rc, out, stopped, _el = proc.run(
+            argv, cwd=Path(root), timeout=timeout, idle_timeout=0,
+            max_output=int(getattr(cfg, "max_shell_output_chars", 8000) or 8000) * 2,
+            env=child_env,
+            windows_sandbox=sandbox.windows_sandbox_active(cfg),
+            writable_dirs=writable,
+            bin_dirs=resolved.bin_dirs)
+    finally:
+        if basetemp:
+            shutil.rmtree(basetemp, ignore_errors=True)
+    # BUG-011: type the run outcome so autopsy can classify a test failure
+    # (the auto/recipe `run_impacted` path never emitted `test_result` before).
+    try:
+        from . import tools as tools_mod
+        tools_mod._emit_test_result(root, cfg, rc, stopped)
+    except Exception:
+        pass
     if box and rc not in (0, None) and not stopped:
         out += (f"\n[ran in a sandbox ({box}); a failure from a blocked write "
                 "outside the project or no network is the sandbox, not the "

@@ -982,12 +982,50 @@ def _top_anchor(source: _Source) -> tuple[int, str]:
     return len(source.text), "eof"
 
 
-def _insert_top(source: _Source, lines: list[str], *, purpose: str) -> str:
-    """Insert top-level lines with deliberate, minimal blank-line separation."""
-    offset, kind = _top_anchor(source)
+def _leading_future_imports(tree: ast.Module) -> list[ast.stmt]:
+    """The leading run of ``from __future__ import ...`` statements (after the
+    module docstring). A future import must be the first statement, so this
+    run is what a new one has to be inserted after."""
+    body = list(tree.body)
+    if body and _is_docstring_stmt(body[0]):
+        body = body[1:]
+    out: list[ast.stmt] = []
+    for stmt in body:
+        if isinstance(stmt, ast.ImportFrom) \
+                and _module_text(stmt) == "__future__":
+            out.append(stmt)
+        else:
+            break
+    return out
+
+
+def _future_anchor(source: _Source) -> tuple[int, str]:
+    """Where a ``from __future__ import ...`` belongs: after the module
+    docstring and any existing future imports, before every non-future
+    statement (BUG-005 -- a future import after a regular import is a
+    SyntaxError)."""
+    body = list(source.tree.body)
+    doc = _module_docstring(source.tree)
+    futures = _leading_future_imports(source.tree)
+    if futures:
+        return source.line_end(futures[-1].end_lineno or futures[-1].lineno), \
+            "after_futures"
+    if doc is not None:
+        return source.line_end(doc.end_lineno or doc.lineno), "after_docstring"
+    body = [s for s in body if s is not doc]
+    if body:
+        return source.line_start(_statement_start_line(body[0])), \
+            "before_first"
+    return len(source.text), "eof"
+
+
+def _insert_at(source: _Source, lines: list[str], offset: int, kind: str, *,
+               purpose: str) -> str:
+    """Insert lines at ``offset`` with deliberate, minimal blank-line
+    separation. ``kind`` names the anchor for the separation rules."""
     before, after = source.text[:offset], source.text[offset:]
     block = "\n".join(lines) + "\n"
-    if kind in ("after_imports", "after_docstring"):
+    if kind in ("after_imports", "after_docstring", "after_futures"):
         if before and not before.endswith("\n"):
             block = "\n" + block
         if purpose == "constant" or kind == "after_docstring":
@@ -1001,6 +1039,19 @@ def _insert_top(source: _Source, lines: list[str], *, purpose: str) -> str:
         if before and not before.endswith("\n"):
             block = "\n" + block
     return before + block + after
+
+
+def _insert_top(source: _Source, lines: list[str], *, purpose: str) -> str:
+    """Insert top-level lines with deliberate, minimal blank-line separation."""
+    offset, kind = _top_anchor(source)
+    return _insert_at(source, lines, offset, kind, purpose=purpose)
+
+
+def _insert_future(source: _Source, lines: list[str]) -> str:
+    """Insert a ``from __future__ import ...`` before every non-future
+    statement (the only place Python accepts it)."""
+    offset, kind = _future_anchor(source)
+    return _insert_at(source, lines, offset, kind, purpose="import")
 
 
 def _scope_bindings(stmts: list[ast.stmt]) -> dict[str, str]:
@@ -1440,7 +1491,12 @@ def _recipe_add_import(source: _Source, _symbol: str,
         raise _Refuse(
             f"refused: adding '{line}' would rebind existing module name "
             f"'{local}' ({bindings[local]}); nothing was written")
-    new_text = _insert_top(source, [line], purpose="import")
+    # BUG-005: `from __future__ import ...` must be the first statement --
+    # inserting it after a regular import would make the file fail to parse.
+    if module == "__future__":
+        new_text = _insert_future(source, [line])
+    else:
+        new_text = _insert_top(source, [line], purpose="import")
     return _Outcome(new_text)
 
 
