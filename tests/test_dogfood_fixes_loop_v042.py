@@ -134,13 +134,21 @@ def test_safe_mode_cli_refusal_requires_requested_apply():
     assert not cli._safe_mode_policy_refusal(cfg, tr)
 
 
-def test_read_rejects_inverted_and_zero_end_ranges(tmp_path):
-    index = types.SimpleNamespace(root=tmp_path)
+def test_read_rejects_inverted_and_negative_end_ranges(tmp_path):
+    (tmp_path / "source.py").write_text("one\ntwo\nthree\nfour\n", encoding="utf-8")
+    index = types.SimpleNamespace(
+        root=tmp_path,
+        resolve_file=lambda name: name,
+        in_file=lambda _rel: [],
+    )
     cfg = Config()
     assert "invalid line range" in tools.tool_read(
         index, cfg, "source.py", 4, 2)
     assert "start must be <= end" in tools.tool_read(
-        index, cfg, "source.py", 1, 0)
+        index, cfg, "source.py", 1, -1)
+    # end=0 is the whole-file default sentinel and must return lines, not empty
+    whole = tools.tool_read(index, cfg, "source.py", 1, 0)
+    assert "source.py lines 1-4:" in whole and "1 | one" in whole
 
 
 def test_read_keeps_zero_zero_whole_file_sentinel(tmp_path):
