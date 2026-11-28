@@ -763,6 +763,14 @@ pedacito checkout cp_0003_a1b2c3 ~/code/anki # restore the whole workspace
 pedacito checkout cp_0003 ~/code/anki --file app.py
 ```
 
+Para compartir o revisar una ejecución, exporta su registro de sesión con los secretos enmascarados (`pedacito export`), mira qué cargaría la siguiente tarea sin llamar a un modelo (`pedacito context`) y lee una sola cronología de sesiones, checkpoints y totales de tokens (`pedacito history`):
+
+```bash
+pedacito export last ~/code/anki --format html --out session.html
+pedacito context ~/code/anki --task "añadir reintento al fetcher"
+pedacito history ~/code/anki --limit 10
+```
+
 El botón **Checkpoints / Undo** del encabezado de la GUI previsualiza el diff unificado de cada
 checkpoint y ofrece **Restore Entire Workspace**, **Restore Selected File**
 y **Branch Prompt From Here**. La TUI expone `/checkpoints`, `/undo` y

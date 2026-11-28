@@ -1406,6 +1406,66 @@ CLI_COMMANDS = [
         ],
     },
     {
+        "name": "export",
+        "usage": "pedacito export [SESSION|last] [PROJECT] [--format html|md|json] [--out FILE]",
+        "summary": "Export one session log with secrets masked, as Markdown, JSON "
+                   "or a self-contained HTML page (no scripts, no external "
+                   "resources). --out writes inside the project only.",
+        "keywords": ["export", "share session", "session report", "html export",
+                     "redacted export", "session log", "save session"],
+        "examples": [
+            "pedacito export last .",
+            "pedacito export last . --format html --out session.html",
+            "pedacito export 20260101-120000 . --format json",
+        ],
+        "flags": [
+            {"flag": "SESSION", "help": "session log name, or last (default)"},
+            {"flag": "PATH", "help": "the project (default: .)"},
+            {"flag": "--format FMT", "help": "html, md or json (default md)"},
+            {"flag": "--out FILE", "help": "write to FILE inside the project instead of printing"},
+            {"flag": "--root DIR", "help": "project root"},
+        ],
+    },
+    {
+        "name": "context",
+        "usage": "pedacito context [PROJECT] [--task TEXT] [--json]",
+        "summary": "Show what the next task would load: the repo brief, the map "
+                   "tier, instructions, rules, matched skills and memory, with "
+                   "token estimates and the active prompt profile. Offline; "
+                   "makes no model call.",
+        "keywords": ["context", "what gets loaded", "prompt context", "brief",
+                     "token estimate", "prompt profile", "skills matched"],
+        "examples": [
+            "pedacito context .",
+            "pedacito context . --task \"add a retry to the fetcher\"",
+            "pedacito context . --json",
+        ],
+        "flags": [
+            {"flag": "PATH...", "help": "the project (default: .)"},
+            {"flag": "--task TEXT", "help": "task text: shows which skills match it"},
+            {"flag": "--json", "help": "print structured JSON"},
+        ],
+    },
+    {
+        "name": "history",
+        "usage": "pedacito history [PROJECT] [--limit N] [--search QUERY] [--json]",
+        "summary": "One timeline of session logs and checkpoints, newest first, "
+                   "with redacted LLM token and cost totals from the event logs.",
+        "keywords": ["history", "timeline", "sessions", "usage", "cost totals",
+                     "tokens used", "what happened"],
+        "examples": [
+            "pedacito history .",
+            "pedacito history . --limit 5",
+            "pedacito history . --search retry --json",
+        ],
+        "flags": [
+            {"flag": "PATH...", "help": "the project (default: .)"},
+            {"flag": "--limit N", "help": "show only the newest N entries (0 = all; default 20)"},
+            {"flag": "--search QUERY", "help": "keep entries containing QUERY"},
+            {"flag": "--json", "help": "print structured JSON"},
+        ],
+    },
+    {
         "name": "checkout",
         "usage": "pedacito checkout ID [PROJECT] [--file PATH]",
         "summary": "Restore the whole workspace, or one file, from a "
