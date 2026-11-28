@@ -1843,7 +1843,7 @@ class Agent:
 
     def _hook(self, event: str, **fields):
         """Fire a user hook (hooks.py) when one is configured for `event`."""
-        if not hooks_mod.has_hooks(self.cfg, event):
+        if not hooks_mod.has_hooks(self.cfg, event, self.index.root):
             return hooks_mod.HookResult()
         return hooks_mod.fire(self.cfg, self.index.root, event, **fields)
 
@@ -2328,6 +2328,41 @@ class Agent:
                     "and say what you assumed.")
         return f"USER ANSWER: {answer[:500]}"
 
+    def _path_scoped_targets(self, task: str) -> list[str]:
+        """Project-relative paths the task names, using the index's real case.
+
+        Raw task tokens are kept too: a directory that is not indexed (or a
+        file that does not exist yet) still has ancestors whose nested
+        instructions apply."""
+        wanted = self._task_file_targets(task)
+        if not wanted:
+            return []
+        matched = set(wanted)
+        for rel in self.index.files:
+            key = _norm_key(rel)
+            if any(self._file_token_match(key, w) for w in wanted):
+                matched.add(rel)
+        return sorted(matched)
+
+    def _path_scoped_notes(self, task: str) -> str:
+        """Nested AGENTS.md/CLAUDE.md/GEMINI.md instructions for a task's
+        target files, or '' when only the root instruction file applies.
+
+        The root file already rides the system prompt, so it is excluded here:
+        a run with no nested instruction file adds no prompt token at all."""
+        root = self.index.root
+        try:
+            root_rel, _text = instructions_mod.find(root)
+            targets = self._path_scoped_targets(
+                getattr(self, "task_targets", None) or task)
+            if not targets:
+                return ""
+            return instructions_mod.render_for_paths(
+                root, targets, self.cfg,
+                exclude=(root_rel,) if root_rel else ())
+        except Exception:
+            return ""
+
     def _scoped_rules(self, rel: str) -> str:
         """Path-scoped rules (`.pedacito/rules/*.md`, nested AGENTS.md) for a
         file the model just read, once per rule per task."""
@@ -2755,10 +2790,19 @@ class Agent:
         if self.pinned_context:
             pinned_section = ("### Explicitly Pinned Context\n\n"
                               + self.pinned_context + "\n\n")
+        # Path-scoped instructions for the files this task names. Built here,
+        # before the messages exist, so messages[0:2] are never rewritten; the
+        # block is empty (no token cost) when only the root file applies.
+        nested_notes = self._path_scoped_notes(task)
+        nested_section = ""
+        if nested_notes:
+            nested_section = ("### Path-Scoped Instructions\n\n"
+                              + nested_notes + "\n\n")
         user0 = (lead + "\n\n" if lead else "") \
             + pinned_section \
             + f"PROJECT MAP\n\n{repo_map}\n\n" \
-            + (examples + "\n\n" if examples else "") + f"TASK\n{task}"
+            + (examples + "\n\n" if examples else "") \
+            + nested_section + f"TASK\n{task}"
         if lead:
             prompt_inspect_mod.note_section(
                 "user0:lead", lead + "\n\n", reason="git/index orientation")
@@ -2780,6 +2824,13 @@ class Agent:
                 reason="few-shot step examples")
         else:
             prompt_inspect_mod.note_disabled("user0:fewshot", "few-shot disabled")
+        if nested_section:
+            prompt_inspect_mod.note_section(
+                "user0:nested-instructions", nested_section,
+                reason="nested instruction files for the task's target paths")
+        else:
+            prompt_inspect_mod.note_disabled(
+                "user0:nested-instructions", "no nested instruction files")
         prompt_inspect_mod.note_section("user0:task", f"TASK\n{task}",
                                          reason="user task text")
         if safety.has_secret(task) and is_hosted(self.cfg) \
@@ -5680,6 +5731,7 @@ class Agent:
         items with re-read pointers) before it ever refuses."""
         repo_map, _tier = self._map(task)
         project_notes = instructions_mod.render(self.index.root, self.cfg)
+        nested_notes = self._path_scoped_notes(task)
         todo_notes = todo_mod.render(self.index.root, self.cfg,
                                      limit=int(getattr(
                                          self.cfg, "max_todo_chars", 1500)))
@@ -5696,6 +5748,9 @@ class Agent:
         notes_prefix = ""
         if project_notes:
             notes_prefix += project_notes + "\n\n"
+        if nested_notes:
+            notes_prefix += ("### Path-Scoped Instructions\n\n"
+                             + nested_notes + "\n\n")
         if memory_notes:
             notes_prefix += memory_notes + "\n\n"
         if micro_notes:

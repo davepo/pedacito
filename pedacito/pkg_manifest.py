@@ -37,7 +37,10 @@ except ModuleNotFoundError:  # pragma: no cover - pyproject requires 3.11+
 
 MANIFEST_FILENAME = "pedacito-package.toml"
 MANIFEST_SCHEMA_VERSION = 1
-PACKAGE_KINDS = ("extension", "skill", "command", "model-pack")
+PACKAGE_KINDS = (
+    "extension", "skill", "command", "model-pack", "theme", "hook",
+    "codemod", "bundle",
+)
 DECLARED_CAPABILITIES = (
     "read_workspace",
     "write_workspace",
@@ -47,6 +50,11 @@ DECLARED_CAPABILITIES = (
     "hooks",
     "prompts",
     "model_profiles",
+    "themes",
+    "codemods",
+)
+ASSET_KINDS = (
+    "skills", "commands", "hooks", "themes", "codemods", "model_packs",
 )
 
 TRUST_FILENAME = "trusted_packages.json"
@@ -68,6 +76,7 @@ class PackageManifest:
     description: str
     capabilities: tuple[str, ...]
     entry_points: dict[str, str]
+    assets: dict[str, tuple[str, ...]] | None = None
     min_pedacito_version: str = "0.4.0"
     sha256: str = ""
     entry_points_sha256: str = ""
@@ -76,9 +85,16 @@ class PackageManifest:
 def _manifest_path(path: Path | str) -> Path:
     """Resolve a directory (containing the manifest) or the manifest itself."""
     candidate = Path(path).expanduser()
-    if candidate.is_dir():
-        candidate = candidate / MANIFEST_FILENAME
-    return candidate
+    from . import security
+    try:
+        resolved = security.resolve_safe_path(
+            candidate.parent if candidate.parent != Path("") else Path.cwd(),
+            candidate.name)
+        if candidate.is_dir():
+            return security.resolve_safe_path(resolved, MANIFEST_FILENAME)
+        return resolved
+    except security.SecurityError:
+        raise
 
 
 def _raw_bytes(path: Path | str) -> bytes:
@@ -87,9 +103,10 @@ def _raw_bytes(path: Path | str) -> bytes:
 
 def sha256_manifest(path: Path | str) -> str:
     """SHA-256 of the raw manifest bytes (empty string when unreadable)."""
+    from . import security
     try:
         return hashlib.sha256(_raw_bytes(path)).hexdigest()
-    except OSError:
+    except (OSError, ValueError, RuntimeError, security.SecurityError):
         return ""
 
 
@@ -177,6 +194,29 @@ def validate_manifest(data: dict[str, Any]) -> list[str]:
             if reason:
                 errors.append(f"entry_points.{key}: {reason}")
 
+    assets = data.get("assets", {})
+    if assets is None:
+        assets = {}
+    if not isinstance(assets, dict):
+        errors.append("assets must be a table mapping asset kinds to paths")
+    else:
+        for key, values in assets.items():
+            if key not in ASSET_KINDS:
+                errors.append(
+                    f"unknown assets kind {key!r}; expected one of "
+                    f"{list(ASSET_KINDS)}")
+                continue
+            if not isinstance(values, (list, tuple)):
+                errors.append(f"assets.{key} must be an array of relative paths")
+                continue
+            for value in values:
+                if not isinstance(value, str):
+                    errors.append(f"assets.{key} entries must be string paths")
+                    continue
+                reason = _invalid_entry_point(value)
+                if reason:
+                    errors.append(f"assets.{key}: {reason}")
+
     minimum = data.get("min_pedacito_version", "0.4.0")
     if minimum is not None and not isinstance(minimum, str):
         errors.append("min_pedacito_version must be a string")
@@ -186,7 +226,7 @@ def validate_manifest(data: dict[str, Any]) -> list[str]:
 def _resolve_entry_point(pkg_root: Path, rel: str) -> Path | None:
     """Resolve an entry-point path inside the package root.
 
-    Returns the resolved path when the file exists on disk, or ``None`` when
+    Returns the resolved path when the file/directory exists on disk, or ``None`` when
     it does not (minimal test manifests do not create dummy entry-point
     files). Raises ``ValueError`` for a traversal or a symlink that escapes
     the package root."""
@@ -196,7 +236,7 @@ def _resolve_entry_point(pkg_root: Path, rel: str) -> Path | None:
     except (security.SecurityError, OSError, ValueError, RuntimeError) as exc:
         raise ValueError(
             f"entry point {rel!r} escapes the package: {exc}") from exc
-    return resolved if resolved.is_file() else None
+    return resolved if resolved.exists() else None
 
 
 def _entry_points_digest(pkg_root: Path, entry_points: dict[str, str]) -> str:
@@ -206,6 +246,7 @@ def _entry_points_digest(pkg_root: Path, entry_points: dict[str, str]) -> str:
     order); the digest is empty when there are no such files, so a manifest
     whose entry points are not present still loads and trusts cleanly. A
     symlink escape is rejected by `_resolve_entry_point`."""
+    from . import security
     if not entry_points:
         return ""
     digest = hashlib.sha256()
@@ -215,18 +256,45 @@ def _entry_points_digest(pkg_root: Path, entry_points: dict[str, str]) -> str:
         target = _resolve_entry_point(pkg_root, rel)
         if target is None:
             continue
-        try:
-            data = target.read_bytes()
-        except OSError:
-            continue
-        digest.update(name.encode("utf-8"))
-        digest.update(b"\x00")
-        digest.update(rel.encode("utf-8"))
-        digest.update(b"\x00")
-        digest.update(data)
-        digest.update(b"\x00")
-        any_file = True
+        files = [target] if target.is_file() else sorted(
+            p for p in target.rglob("*") if p.is_file())
+        if target.is_dir():
+            for child in target.rglob("*"):
+                if child.is_symlink() or security.is_junction_or_reparse(child):
+                    _resolve_entry_point(
+                        pkg_root, child.relative_to(pkg_root).as_posix())
+        for file_path in files:
+            # Resolve every descendant too: nested symlinks/junctions must not
+            # make an asset directory digest bytes outside the package.
+            try:
+                safe_file = _resolve_entry_point(
+                    pkg_root, file_path.relative_to(pkg_root).as_posix())
+                if safe_file is None or not safe_file.is_file():
+                    continue
+                data = safe_file.read_bytes()
+            except OSError:
+                continue
+            digest.update(name.encode("utf-8"))
+            digest.update(b"\x00")
+            digest.update(rel.encode("utf-8"))
+            digest.update(b"\x00")
+            digest.update(file_path.relative_to(target if target.is_dir()
+                                                else target.parent)
+                          .as_posix().encode("utf-8"))
+            digest.update(b"\x00")
+            digest.update(data)
+            digest.update(b"\x00")
+            any_file = True
     return digest.hexdigest() if any_file else ""
+
+
+def _asset_entry_points(assets: dict[str, Any]) -> dict[str, str]:
+    """Flatten asset declarations into stable digest keys."""
+    flattened: dict[str, str] = {}
+    for kind in sorted(assets):
+        for i, rel in enumerate(assets[kind]):
+            flattened[f"assets.{kind}.{i}"] = str(rel)
+    return flattened
 
 
 def load_manifest(path: Path | str) -> PackageManifest:
@@ -249,6 +317,12 @@ def load_manifest(path: Path | str) -> PackageManifest:
             f"invalid package manifest {manifest_path}: " + "; ".join(errors))
     capabilities = data.get("capabilities") or []
     entry_points = {str(k): str(v) for k, v in (data.get("entry_points") or {}).items()}
+    assets = {
+        str(key): tuple(str(value) for value in values)
+        for key, values in (data.get("assets") or {}).items()
+    }
+    all_digest_paths = dict(entry_points)
+    all_digest_paths.update(_asset_entry_points(assets))
     return PackageManifest(
         schema_version=int(data["schema_version"]),
         name=str(data["name"]).strip(),
@@ -257,11 +331,12 @@ def load_manifest(path: Path | str) -> PackageManifest:
         description=str(data.get("description") or ""),
         capabilities=tuple(str(cap) for cap in capabilities),
         entry_points=entry_points,
+        assets=assets,
         min_pedacito_version=str(
             data.get("min_pedacito_version") or "0.4.0"),
         sha256=hashlib.sha256(raw).hexdigest(),
         entry_points_sha256=_entry_points_digest(
-            manifest_path.parent, entry_points),
+            manifest_path.parent, all_digest_paths),
     )
 
 
@@ -277,10 +352,11 @@ def _trust_store() -> Path:
 
 def _path_key(path: Path | str) -> str:
     """Stable identity for a manifest path in the trust store."""
+    from . import security
     try:
-        return str(_manifest_path(path).resolve())
-    except OSError:
-        return str(_manifest_path(path))
+        return _manifest_path(path).resolve().as_posix()
+    except (OSError, ValueError, RuntimeError, security.SecurityError):
+        return str(Path(path).expanduser())
 
 
 def _read_store() -> dict[str, Any]:
@@ -302,6 +378,7 @@ def _write_store(data: dict[str, Any]) -> None:
 def is_manifest_trusted(path: Path | str) -> bool:
     """True only when the manifest's current bytes AND its resolved entry-point
     files match the pinned digests (verified from a single consistent read)."""
+    from . import security
     key = _path_key(path)
     data = _read_store()
     entries = data.get("packages")
@@ -315,7 +392,7 @@ def is_manifest_trusted(path: Path | str) -> bool:
         return False
     try:
         manifest = load_manifest(path)     # one read, both digests
-    except ValueError:
+    except (ValueError, security.SecurityError):
         return False
     if manifest.sha256 != pinned:
         return False
@@ -360,6 +437,7 @@ def untrust_manifest(path: Path | str) -> bool:
 
 __all__ = [
     "DECLARED_CAPABILITIES",
+    "ASSET_KINDS",
     "MANIFEST_FILENAME",
     "MANIFEST_SCHEMA_VERSION",
     "PACKAGE_KINDS",

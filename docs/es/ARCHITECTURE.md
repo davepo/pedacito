@@ -1243,6 +1243,34 @@ Una extensión, una habilidad, un conjunto de comandos o un paquete de modelos s
 Pedacito que necesita. `pkg_manifest.py` valida el archivo, y una persona lo revisa antes de que se ejecute
 nada del paquete. Ver [SKILLS_AND_TOOLS.md](SKILLS_AND_TOOLS.md#manifiestos-de-paquete-pedacito-packagetoml).
 
+Cuatro paquetes iniciales vienen en `pedacito/starter_packs/`:
+`pedacito-small-model-pack`, `pedacito-python`, `pedacito-web` y
+`pedacito-git`. `packages.list_starter_packs()` valida cada manifiesto, e
+`install_package("pedacito-python", ...)` resuelve el directorio incluido antes
+de preparar la instalación, así que es sin conexión y conserva el mismo archivo
+de bloqueo, auditoría y desinstalación que cualquier paquete revisado.
+`[tool.setuptools.package-data]` incluye `starter_packs/**/*` en la rueda.
+
+### Instrucciones con alcance de ruta
+
+`instructions.find` elige el primer archivo de instrucciones de la raíz
+(`PEDACITO.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, luego las variantes en
+`.pedacito/`). `find_for_path(root, target_rel)` recorre cada directorio
+ancestro de un objetivo de la raíz a la hoja y devuelve como mucho un archivo
+de instrucciones por directorio, cada uno resuelto con
+`security.resolve_safe_path`; se omiten el recorrido con `..`, los nombres
+sensibles y los enlaces simbólicos o uniones que escapan del proyecto.
+`render_for_paths(root, rel_paths, cfg)` deduplica las coincidencias en orden
+raíz-hoja y limita todo el bloque, incluida la nota de truncado, con
+`max_instruction_chars`.
+
+`Agent.gather` construye ese bloque antes de que existan los dos primeros
+mensajes y lo coloca justo antes de `TASK` en user0, así que `messages[0:2]`
+nunca se reescriben. El archivo de instrucciones raíz ya viaja en el prompt de
+sistema en caché y se pasa como `exclude`, así que una tarea sin archivo de
+instrucciones anidado no agrega ningún token. La reconstrucción de la respuesta
+aplica la misma regla a su conversación nueva.
+
 ### Autopsia y disponibilidad de herramientas
 
 `autopsy.autopsy(root, run_id="last")` es una función pura sobre los registros

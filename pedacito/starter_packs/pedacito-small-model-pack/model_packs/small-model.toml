@@ -1,0 +1,9 @@
+# Reference settings for tiny local models. This file is inert data: Pedacito
+# never applies a package's model pack automatically.
+schema_version = 1
+name = "small-model"
+prompt_profile = "lean"
+prompt_pack = "tiny"
+execution_mode = "two_phase"
+max_steps = 4
+max_instruction_chars = 1200

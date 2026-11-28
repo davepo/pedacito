@@ -544,8 +544,9 @@ editar o eliminar:
   los secretos se enmascaran, y cualquier cosa que suene a una instrucción para un
   asistente se rechaza. Se le muestra al modelo como *pistas, no verdad*.
 - **Reglas** (`.pedacito/rules/*.md` con una línea de frontmatter `paths: src/api/*.py`,
-  y archivos `AGENTS.md`/`CLAUDE.md` anidados) se muestran solo cuando el modelo
-  lee un archivo coincidente. Pedacito también administra automáticamente archivos de reglas `auto_*.md` aquí
+  y archivos `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` anidados) se muestran solo cuando el modelo
+  lee un archivo coincidente, y los archivos anidados de las rutas objetivo que nombra una tarea
+  también se resuelven de antemano, de la raíz a la hoja. Pedacito también administra automáticamente archivos de reglas `auto_*.md` aquí
   (lecciones de reparación promovidas desde `micro_facts.json`; consulta
   [Lecciones de reparación](ARCHITECTURE.md#lecciones-de-reparación-y-trampas-del-repositorio)): cualquier cosa sin la
   marca de frontmatter `auto_generated: true` nunca es escrita ni eliminada por él.
@@ -573,7 +574,20 @@ editar o eliminar:
   El equivalente en la GUI es **Project ▾ → Skills library & creator…** (también enlazado desde
   ⚙ Settings): explora cada alcance, previsualiza qué skills inyectaría una tarea
   y crea skills con el botón **✦ Auto-Draft from Description**, guardando
-  en el proyecto o en la biblioteca global.
+   en el proyecto o en la biblioteca global.
+- **Paquetes** se descubren cuando `packages_enabled` es true (valor
+  predeterminado). Instala carpetas locales validadas o URL de Git con
+  `pdc pkg install ORIGEN`. Los paquetes del usuario se guardan en el directorio
+  de estado del usuario; `--scope project` usa `.pedacito/packages/`. El archivo
+  de bloqueo v1 registra versiones, orígenes y sumas SHA-256 del árbol.
+  `pdc pkg audit` revisa las capacidades declaradas; tras revisar el contenido,
+  `pdc trust --package NOMBRE_O_RUTA` fija el manifiesto y sus recursos.
+  Instalar y recargar nunca importa código del paquete.
+- Los recursos de comandos son plantillas de prompt que se invocan como `/NOMBRE`
+  en la TUI; admiten `$ARGUMENTS`, `$1`–`$9` y argumentos `@archivo` seguros y
+  relativos al proyecto. `/reload` actualiza los metadatos de paquetes y temas.
+  Los hooks y codemods de paquetes permanecen desactivados hasta confiar en el
+  manifiesto y activar `allow_package_hooks` o `allow_package_codemods`.
 
 ### Instrucciones del proyecto
 

@@ -608,6 +608,54 @@ verificación dentro del ciclo que existía cuando terminó la tarea. El contrat
 y el compromiso de privacidad están en
 [SECURITY.md — Exportación de trayectorias](SECURITY.md#exportación-de-trayectorias).
 
+## Paquetes locales y comandos personalizados
+
+`pdc pkg install RUTA` instala un paquete validado con `pedacito-package.toml`
+en el almacén del usuario; agrega `--scope project` para usar
+`.pedacito/packages/`. Las URL de Git se clonan con Git y el código del paquete
+no se importa ni se ejecuta. Usa `pdc pkg audit NOMBRE`, `pdc pkg list --json`,
+`pdc pkg reload` y `pdc pkg uninstall NOMBRE` para inspeccionar y administrar
+el archivo de bloqueo. Tras revisar el manifiesto, confía en él con
+`pdc trust --package NOMBRE_O_RUTA`.
+
+Los comandos de paquete se invocan en la TUI como `/nombre-del-comando`.
+Aceptan `$ARGUMENTS`, `$1` hasta `$9` y argumentos `@archivo` relativos al
+proyecto y seguros. `/reload` actualiza los metadatos de paquetes y temas sin
+ejecutar código del paquete. Los hooks y codemods requieren un manifiesto
+confiable y además activar `allow_package_hooks` o `allow_package_codemods`.
+
+Cuatro paquetes iniciales vienen dentro del paquete y se instalan sin conexión
+por nombre: `pedacito-small-model-pack` (bucles breves y ediciones exactas),
+`pedacito-python` (cambios con pruebas primero y tipado), `pedacito-web`
+(accesibilidad y diseño adaptable) y `pedacito-git` (commits y pull requests
+seguros). `pdc pkg list` imprime sus nombres:
+
+```sh
+pdc pkg install pedacito-python --scope project
+pdc pkg audit pedacito-python
+```
+
+Instalar un paquete inicial es la misma instalación revisada que cualquier
+otro paquete: sus habilidades se suman al catálogo y sus archivos de comando
+pasan a ser `/nombre-del-comando` en la TUI. No se hace ninguna llamada de red
+y el código del paquete nunca se importa.
+
+### Instrucciones con alcance de ruta
+
+Pedacito lee el primer archivo de instrucciones de la raíz del proyecto
+(`PEDACITO.md`, `AGENTS.md`, `CLAUDE.md` o `GEMINI.md`) en el prompt de
+sistema. Cuando una tarea nombra un archivo, Pedacito también lee los archivos
+anidados `AGENTS.md`, `CLAUDE.md` o `GEMINI.md` de cada directorio ancestro,
+de la raíz a la hoja, y los coloca justo antes de la tarea. Así, un
+`web/AGENTS.md` gobierna las ediciones bajo `web/` sin entrar en cada prompt.
+
+El archivo raíz no se repite, los archivos anidados se deduplican y una tarea
+que no nombra ninguna ruta con alcance no agrega tokens de instrucciones.
+`use_project_instructions = false` desactiva ambas formas, y
+`max_instruction_chars` limita el texto inyectado. Los archivos sensibles, el
+recorrido con `..` y los enlaces simbólicos que escapan del proyecto se
+rechazan.
+
 ## Fijar contexto con `@`
 
 Menciona un archivo o un símbolo con `@` en tu prompt, y Pedacito fija su código fuente exacto en la
