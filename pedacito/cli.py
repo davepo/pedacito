@@ -44,11 +44,13 @@ from . import fileio
 from . import hooks as hooks_mod
 from . import i18n
 from . import index as index_mod
+from . import importers as importers_mod
 from . import llm as llm_mod
 from . import loop
 from . import modelcard
 from . import profiles as profiles_mod
 from . import roles as roles_mod
+from . import security
 from . import update as update_mod
 from . import workspace
 from .agent import Agent
@@ -5111,6 +5113,45 @@ def _configure_stdio() -> None:
             pass
 
 
+def _cmd_import(args) -> int:
+    """Preview or explicitly apply a safe importer plan."""
+    root = Path(args.project).expanduser().resolve()
+    try:
+        plan = importers_mod.plan_import(root, args.source)
+        if args.apply:
+            result = importers_mod.apply_import(
+                root, plan, overwrite=args.overwrite)
+            payload = {"dry_run": False, "plan": importers_mod.plan_to_dict(plan),
+                       "result": result}
+        else:
+            payload = {"dry_run": True,
+                       "plan": importers_mod.plan_to_dict(plan)}
+    except (OSError, ValueError, security.SecurityError) as exc:
+        print(f"Import failed: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if args.apply:
+        print(f"Import from {args.source}:")
+        for label in ("created", "overwritten", "skipped", "blocked"):
+            for path in payload["result"][label]:
+                print(f"  {label}: {path}")
+        for warning in payload["result"]["warnings"]:
+            print(f"  warning: {warning}")
+    else:
+        print(f"Import from {args.source} (dry run; no files written):")
+        for item in plan.items:
+            print(f"  {item.action}: {item.source_path} -> {item.target_path}")
+            for warning in item.warnings:
+                print(f"    warning: {warning}")
+        for warning in plan.warnings:
+            print(f"  warning: {warning}")
+        print("Use --apply to write the previewed files.")
+    return 0
+
+
 _PROCESS_START = time.time()   # BUG-1007: "pre-existing" = red before this
 _LOCKED: list = []        # project roots this process holds the run lock for
 
@@ -6027,6 +6068,16 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_trust.add_argument("--config", metavar="FILE")
     p_trust.add_argument("--profile", metavar="NAME")
 
+    p_import = sub.add_parser("import", help=t("cli.cmd.import"))
+    p_import.add_argument("source", choices=importers_mod.IMPORTER_SOURCES)
+    p_import.add_argument("project", nargs="?", default=".")
+    p_import.add_argument("--apply", action="store_true",
+                          help="write the previewed files (default: dry run)")
+    p_import.add_argument("--overwrite", action="store_true",
+                          help="replace existing target files (requires --apply)")
+    p_import.add_argument("--json", action="store_true",
+                          help="print the plan and result as JSON")
+
     p_tests = sub.add_parser(
         "tests", help="show the detected test command and the tests a change "
                       "to FILES can break")
@@ -6432,6 +6483,10 @@ def _main(argv=None) -> int:
     # needed, and even the preview must work while another run holds the lock.
     if args.cmd == "recover":
         return _cmd_recover(args)
+
+    # Imports are offline and read-only unless the caller explicitly opts in.
+    if args.cmd == "import":
+        return _cmd_import(args)
 
     # The daemon is loopback-only and needs no model/config/index to answer
     # `status`, `sessions` or `stop`: it must exit 0 cleanly offline.
