@@ -2215,11 +2215,6 @@ def tool_read(index, cfg, file: str, start: int, end: int,
     raw_start = _as_int(start, 1)
     raw_end = _as_int(end, 0)
     start, end = raw_start, raw_end
-    if file.strip() and not symbol and (
-            (start > 0 and end > 0 and end < start)
-            or (start >= 1 and end == 0)):
-        return (f"ERROR: invalid line range L{start}-{end} "
-                "(start must be <= end).")
     max_lines = max(1, _as_int(getattr(cfg, "max_read_lines", 200), 200))
     if not file.strip() and not symbol:
         return ("ERROR: read needs a `file` (optionally with start/end), or a "
