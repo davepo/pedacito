@@ -67,6 +67,15 @@ _MAX_BODY_BYTES = 2 * 1024 * 1024
 _BODY_TOO_LARGE = object()
 
 
+def _exhausted_budget(ctx: Any) -> str:
+    """The ledger's reason when a budget is spent, else '' (never raises)."""
+    try:
+        ok, reason = ctx.budget_ledger.check()
+    except Exception:
+        return ""
+    return "" if ok else str(reason or "budget exceeded")
+
+
 def _state_path(state_dir: Path | str | None = None) -> Path:
     if state_dir is not None:
         return Path(state_dir).expanduser()
@@ -310,6 +319,8 @@ class DaemonServer:
         bus = events_mod.SessionEventBus(
             ctx.session_id, sink=self._root_log(root_path, cfg))
         ctx.event_bus = bus
+        bus.add_listener(
+            lambda env, _sid=ctx.session_id: self._on_bus_event(_sid, env))
         ctx.permission_broker = security.SessionPermissionBroker(
             ctx.session_id,
             approval_policy=approval,
@@ -795,6 +806,37 @@ class DaemonServer:
         return 202, {"ok": True, "session_id": ws.session_id,
                      "state": ws.state}
 
+    def _on_bus_event(self, session_id: str, env: Any) -> None:
+        """Mirror permission traffic into the session state and notify."""
+        kind = str(getattr(env, "kind", "") or "")
+        if kind not in ("permission_request", "permission_decision"):
+            return
+        with self._lock:
+            ws = self._sessions.get(session_id)
+        if ws is None:
+            return
+        if kind == "permission_decision":
+            if ws.state == "waiting_permission":
+                ws.state = "running"
+            return
+        if ws.state == "running":
+            ws.state = "waiting_permission"
+        payload = getattr(env, "payload", None) or {}
+        self._notify(ws, "permission",
+                     str(payload.get("action_summary") or "Permission requested"))
+
+    def _notify(self, ws: WorkspaceSession, event: str, detail: str) -> None:
+        """Fire the configured notification channels for `ws`; never raises."""
+        try:
+            from . import notify as notify_mod
+            note = notify_mod.make_notification(
+                event, detail, session_id=ws.session_id,
+                project=Path(str(ws.project_root or ws.ctx.root or "")).name,
+                cost_usd=ws.cost_usd)
+            notify_mod.dispatch_async(ws.ctx.cfg, note)
+        except Exception:
+            pass
+
     def _prompt_worker(self, session_id: str, task: str,
                        apply_: bool) -> None:
         ws = self.get_session(session_id)
@@ -848,12 +890,17 @@ class DaemonServer:
             ws.progress = {"phase": "done", "step": 1, "max_steps": 1}
             if bus is not None:
                 bus.emit("prompt_finished", ok=True, reply=reply[:8000])
+            if ws.background and not ctx.cancel_event.is_set():
+                why = _exhausted_budget(ctx)
+                self._notify(ws, "budget" if why else "done", why or task)
         except Exception as exc:
             ws.error = f"{type(exc).__name__}: {exc}"
             ws.state = "failed" if ws.background else "idle"
             ws.progress = {"phase": "failed", "step": 0, "max_steps": 0}
             if bus is not None:
                 bus.emit("prompt_error", ok=False, error=ws.error[:1000])
+            if ws.background and not ctx.cancel_event.is_set():
+                self._notify(ws, "failed", ws.error)
         finally:
             ws.last_activity = time.time()
             try:

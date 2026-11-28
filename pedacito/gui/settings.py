@@ -48,6 +48,27 @@ class FieldMeta:
 # Settings with curated GUI metadata. Keys absent here keep their name as the
 # label and the Config comment block as the description.
 FIELD_META: dict[str, FieldMeta] = {
+    "notify_desktop": FieldMeta(
+        label="Desktop notifications",
+        description="Show a desktop popup when a run finishes, fails, needs "
+                    "permission or hits a budget. Uses notify-send, osascript "
+                    "or PowerShell; silently skipped on a headless machine."),
+    "notify_bell": FieldMeta(
+        label="Terminal bell",
+        description="Ring the terminal bell on the same events, only when "
+                    "pedacito runs in an interactive terminal."),
+    "notify_gui": FieldMeta(
+        label="GUI toasts",
+        description="Show a toast in the browser GUI on the same events."),
+    "notify_webhook_url": FieldMeta(
+        label="Webhook URL",
+        description="POST a JSON payload to this URL for each enabled event. "
+                    "Private addresses need fetch_allowed_hosts. Settable in "
+                    "your user config only; a project file cannot set it."),
+    "notify_webhook_events": FieldMeta(
+        label="Webhook events",
+        description="Which events the webhook receives: done, failed, "
+                    "permission, budget."),
     "enable_web": FieldMeta(
         label="Enable Web Fetch & Search",
         description="Allow the agent to fetch URLs or search documentation "

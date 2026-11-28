@@ -1063,6 +1063,24 @@ class Config:
     # own `.pedacito.toml` cannot change it until `pedacito trust`.
     max_parallel_sessions: int = 3
 
+    # --- Notifications (WP-4202B) --------------------------------------------
+    # Desktop popup (notify-send on Linux, osascript on macOS, PowerShell on
+    # Windows) when a run finishes, fails, needs permission or hits a budget.
+    # Skipped silently on a headless machine.
+    notify_desktop: bool = False
+    # Terminal bell (BEL) on the same events, only when the terminal is a TTY.
+    notify_bell: bool = False
+    # Toast in the browser GUI for the same events.
+    notify_gui: bool = True
+    # JSON POST per event to this URL; empty turns the webhook off. The address
+    # goes through the SSRF guard (private hosts need fetch_allowed_hosts), the
+    # body is redacted and the request times out after 5 seconds. An execution
+    # switch: a project's own config cannot point notifications at a host.
+    notify_webhook_url: str = ""
+    # Which events the webhook receives: done, failed, permission, budget.
+    notify_webhook_events: list[str] = field(
+        default_factory=lambda: ["done", "failed", "permission", "budget"])
+
     # --- Verification and tests ----------------------------------------------
     # Check an edit reply before/while applying it: "off", "deterministic"
     # (free: dry-apply, placeholder / stale-reference / unread-citation
@@ -1533,6 +1551,17 @@ def _coerce(name: str, value, path: Path | None = None):
                 f"{where}{name} must be a whole number from 1 to 16, "
                 f"got {value!r}")
         return value
+    if name == "notify_webhook_events":
+        if not isinstance(value, (list, tuple)):
+            raise ConfigError(f"{where}{name} must be a list of events, e.g. "
+                              '["done", "failed"]')
+        events = [str(v).strip().lower() for v in value]
+        bad = [v for v in events if v not in NOTIFY_EVENTS]
+        if bad:
+            raise ConfigError(f"{where}{name} has unknown event(s) "
+                              f"{', '.join(bad)}; choose from "
+                              f"{', '.join(NOTIFY_EVENTS)}")
+        return list(dict.fromkeys(events))
     if name == "json_mode":
         norm = _JSON_MODE_ALIASES.get(str(value).strip().lower())
         if norm is None:
@@ -1757,8 +1786,12 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "security_outbound_mode", "protected_paths", "auto_plan_file",
                "allow_image_gen",
                "permission_mode", "approval_policy", "policy_file",
-               "daemon_auto_start", "max_parallel_sessions")
+               "daemon_auto_start", "max_parallel_sessions",
+               "notify_webhook_url", "notify_webhook_events")
 TRUST_FILE = "trusted_projects.json"
+# Events the notifiers understand (pedacito/notify.py): run finished, run
+# failed, a permission request, and a budget stop.
+NOTIFY_EVENTS = ("done", "failed", "permission", "budget")
 
 
 def _trust_path() -> Path:
@@ -3969,6 +4002,14 @@ auto_keep_checkpoints = 25
 # deleted; if the quota cannot be met safely, new snapshot writes stop.
 # checkpoint_quota_mb = 0
 interface_lock = true
+
+# Notifications: desktop popup, terminal bell, GUI toast and an optional
+# webhook for done, failed, permission and budget events.
+# notify_desktop = false
+# notify_bell = false
+# notify_gui = true
+# notify_webhook_url = ""               # execution setting: user config only
+# notify_webhook_events = ["done", "failed", "permission", "budget"]
 
 # Project scaffolding (`pedacito new`).
 max_new_files = 24

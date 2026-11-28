@@ -32,7 +32,7 @@ from .. import update as update_mod
 from ..agent import Agent
 from ..config import ConfigError
 from ..llm import CancelledError, LLMClient, LLMError
-from .core import STATE, Job, args_for, remember_recent
+from .core import RUN_KINDS, STATE, Job, args_for, remember_recent
 
 MAX_TEXT_CHARS = 60000
 _EDIT_BLOCK_RE = re.compile(
@@ -143,6 +143,8 @@ def spawn(kind: str, title: str, fn, *, echo=None) -> Job | None:
             pass            # a Stop that arrived after the job body finished
         finally:
             job.telemetry = _uninterruptible(events_mod.end_run)
+            _uninterruptible(_notify_job, job, err, run_cfg,
+                             Path(str(root or "")).name, sid)
             _uninterruptible(STATE.end_job, job, err)
             # The run may have loaded/evicted models: let the topbar chip see
             # the post-run memory now, not at its next poll.
@@ -159,6 +161,23 @@ def spawn(kind: str, title: str, fn, *, echo=None) -> Job | None:
             name=f"pedacito-gui-job-{job.id}",
         )
     return job
+
+
+def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
+    """Finished, failed or budget-stopped run: every notification channel.
+    A run the user stopped is not news; the dispatch never raises."""
+    if job.kind not in RUN_KINDS or job.cancelled:
+        return
+    try:
+        from .. import notify as notify_mod
+        event = ("budget" if "budget exceeded" in err
+                 else "failed" if err else "done")
+        detail = err or job.title
+        note = notify_mod.make_notification(
+            event, detail, session_id=sid, project=project)
+        notify_mod.dispatch_async(cfg, note, gui_sink=STATE.notify_gui)
+    except Exception:
+        pass
 
 
 def stop_job() -> bool:

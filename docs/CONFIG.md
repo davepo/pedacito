@@ -420,6 +420,45 @@ are replaced atomically; a version or declaration change invalidates the old
 key. The cache is not a substitute for reading the project's own source, and
 an execution-derived result is never reused after consent is withdrawn.
 
+## Notifications (`notify_desktop`, `notify_bell`, `notify_gui`, `notify_webhook_url`, `notify_webhook_events`)
+
+Pedacito can tell you when a run finishes, fails, needs a permission decision, or
+hits a budget. Four channels, each controlled separately:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `notify_desktop` | `false` | Desktop popup: `notify-send` on Linux, `osascript` on macOS, PowerShell on Windows. Skipped silently on a headless machine or when the tool is missing. |
+| `notify_bell` | `false` | Terminal bell (BEL), only when the terminal is a TTY. |
+| `notify_gui` | `true` | Toast in the browser GUI. |
+| `notify_webhook_url` | `""` | JSON `POST` to this URL. Empty turns the webhook off. |
+| `notify_webhook_events` | `["done", "failed", "permission", "budget"]` | Events the webhook receives. |
+
+Events: `done` (a run finished), `failed` (a run raised an error), `permission`
+(a permission request is waiting for you), `budget` (a cost, token or step budget
+stopped the run). The desktop, bell and GUI channels notify on all four events; only the webhook
+filters by `notify_webhook_events`. The GUI notifies on its own runs, and the
+background daemon notifies when a background session finishes.
+
+The webhook has its own rules:
+
+- `notify_webhook_url` is an execution setting. A project's `.pedacito.toml`
+  cannot set it, and it is honoured only after `pedacito trust` (or from your user
+  config).
+- The address goes through the same SSRF guard as `fetch`: loopback, private,
+  link-local and metadata addresses are refused unless the host is listed in
+  `fetch_allowed_hosts`. The connection is pinned to the address that was checked.
+- The request times out after 5 seconds and never blocks the run.
+- The body carries `source`, `event`, `title`, `body`, `session_id`, `project`,
+  `cost_usd` and `timestamp`. Title and body are redacted for secrets before they
+  leave Pedacito, and the body is scanned once more before sending.
+
+```toml
+notify_gui = true
+notify_desktop = true
+notify_webhook_url = "https://hooks.example.com/pedacito"
+notify_webhook_events = ["failed", "permission"]
+```
+
 ## Hooks
 
 Hooks run your own program at well-defined moments:

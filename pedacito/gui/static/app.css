@@ -1444,6 +1444,14 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 .cal-chip.image.ok b { color: var(--success); }
 .cal-chip.image.ok { border-color: color-mix(in srgb, var(--success) 45%, var(--border)); }
 .tag.hosted { color: var(--muted); border-style: dashed; }
+.tag.agent-done { color: var(--success); border-color: var(--success); }
+.tag.agent-failed { color: var(--danger); border-color: var(--danger); }
+.tag.agent-waiting_permission { color: var(--warning); border-color: var(--warning); }
+.agent-card { margin-bottom: 8px; }
+.agent-card .row { flex-wrap: wrap; }
+.agent-card .ellip { max-width: 60ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.agent-files { margin: 4px 0 0; padding-left: 18px; max-height: 120px; overflow: auto; font-size: 11.5px; }
 .tag.image { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); margin-right: 4px; }
 
 /* Generate Image dialog */

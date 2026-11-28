@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -32,7 +33,7 @@ from .. import prompt_inspect as prompt_inspect_mod
 from .. import review as review_mod
 from .. import prompts as prompts_mod
 from .. import runner as runner_mod
-from .. import security, themes as themes_mod, workspace
+from .. import safety, security, themes as themes_mod, workspace
 from .. import update as update_mod
 from .. import config as config_mod
 from ..config import ConfigError
@@ -344,8 +345,37 @@ def _agent_call(method: str, path: str, body=None):
     return code, res
 
 
+_AGENT_SID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
+_AGENT_DIFF_CAP = 200_000
+
+
+def _agent_sid_ok(sid: str) -> bool:
+    """A session id is spliced into a daemon URL, so only plain id characters
+    pass; `..` and separators never reach the loopback request."""
+    return bool(_AGENT_SID_RE.match(sid or "")) and ".." not in sid
+
+
+def _agent_text(value, limit: int) -> str:
+    """Session text (task, errors, file names) as the page may show it."""
+    text = security.redact_secrets_in_text(safety.redact(str(value or "")))
+    return text[:limit]
+
+
+def _agent_row(row: dict) -> dict:
+    out = dict(row)
+    if "task" in row:
+        out["task"] = _agent_text(row.get("task"), 400)
+    if "error" in row:
+        out["error"] = _agent_text(row.get("error"), 1000)
+    if "changed_files" in row:
+        out["changed_files"] = [_agent_text(f, 300)
+                                for f in (row.get("changed_files") or [])][:500]
+    return out
+
+
 def _agents_list(q, body=None):
-    return 200, {"ok": True, "agents": _daemon_sessions()}
+    rows = [_agent_row(r) for r in _daemon_sessions() if isinstance(r, dict)]
+    return 200, {"ok": True, "agents": rows}
 
 
 def _agent_attach(sid, body=None):
@@ -356,7 +386,7 @@ def _agent_attach(sid, body=None):
     if code not in (200, 201):
         return code, {"ok": False,
                       "detail": res.get("error") or f"status {code}"}
-    return 200, {"ok": True, "agent": res}
+    return 200, {"ok": True, "agent": _agent_row(res)}
 
 
 def _agent_steer(sid, body=None):
@@ -391,7 +421,12 @@ def _agent_diff(sid, body=None):
     if code != 200:
         return code, {"ok": False,
                       "detail": res.get("error") or f"status {code}"}
-    return 200, {"ok": True, **res}
+    diff = security.redact_secrets_in_text(safety.redact(str(res.get("diff") or "")))
+    return 200, {"ok": True, "session_id": sid,
+                 "changed_files": [_agent_text(f, 300)
+                                   for f in (res.get("changed_files") or [])][:500],
+                 "diff": diff[:_AGENT_DIFF_CAP],
+                 "truncated": len(diff) > _AGENT_DIFF_CAP}
 
 
 def _agents_route(method: str, path: str, query, body):
@@ -401,11 +436,15 @@ def _agents_route(method: str, path: str, query, body):
         if len(parts) == 2:
             return _agents_list(query, body)
         if len(parts) == 4 and parts[3] == "diff":
+            if not _agent_sid_ok(parts[2]):
+                return 400, {"ok": False, "detail": "bad session id"}
             return _agent_diff(parts[2])
         return 404, {"ok": False, "detail": "not found"}
     if len(parts) != 4:
         return 404, {"ok": False, "detail": "not found"}
     sid, action = parts[2], parts[3]
+    if not _agent_sid_ok(sid):
+        return 400, {"ok": False, "detail": "bad session id"}
     if action == "attach":
         return _agent_attach(sid, body)
     if action == "steer":
