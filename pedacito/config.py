@@ -819,6 +819,10 @@ class Config:
     manage_gitignore: bool = True
     # On first run, create a commented .pedacitoignore.
     create_ignore_file: bool = True
+    # Parent folder new projects open into by default (`pdc new NAME`, the
+    # TUI's /new and the GUI's folder browser). Empty = the current directory /
+    # the open project's parent. `~` is expanded with Path.expanduser().
+    default_projects_dir: str = ""
 
     # Profile applied when --profile is not given (or PEDACITO_PROFILE). May be
     # set at the top level of the file, which `--setup` does; must exist in

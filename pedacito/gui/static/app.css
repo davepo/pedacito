@@ -1473,6 +1473,16 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 .prow-cal.ok { color: var(--success); }
 .prow-cal.stale { color: var(--warning); }
 
+/* Settings -> Profiles: compact per-profile card chips (Fresh/Stale/
+   Uncalibrated + tok/s + edit-clean%), WP-4203A. Smaller than the topbar chip. */
+.prow-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.prow-chips .chip { font-size: 10.5px; padding: 1px 7px; max-width: 220px; }
+.chip.ok { color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 45%, var(--border)); }
+.chip.warn { color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
+.chip.muted { color: var(--muted); }
+
 /* The live telemetry footer: one dense row under the workspace, click to
    unfold the drawer. The context bar fills green -> amber -> red. */
 #telemetryBar { flex: none; border-top: 1px solid var(--border);

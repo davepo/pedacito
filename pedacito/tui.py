@@ -4016,7 +4016,13 @@ class TuiSession:
             return
         target = Path(parts[0]).expanduser()
         if not target.is_absolute():
-            target = self.root / target
+            default_dir = str(getattr(self.cfg, "default_projects_dir", "")
+                              or "").strip()
+            if default_dir and target.name == parts[0]:
+                # A bare name opens into the configured projects folder.
+                target = Path(default_dir).expanduser() / target
+            else:
+                target = self.root / target
         target = target.resolve()
         prompt = " ".join(parts[1].split())
         if not self._security_outbound_guard(prompt):

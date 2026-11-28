@@ -209,6 +209,21 @@ def _root(args) -> Path:
     return index_mod.infer_root(list(paths))
 
 
+def _new_project_path(project, cfg) -> Path:
+    """The directory `pdc new PROJECT` scaffolds into.
+
+    A bare name (no path separators, not absolute) resolves against
+    `cfg.default_projects_dir` when it is set, so ``pdc new my-app`` lands in
+    the configured projects folder instead of the caller's current directory.
+    `~` is always expanded via ``Path.expanduser()``."""
+    raw = str(project or "").strip() or "."
+    p = Path(raw).expanduser()
+    default_dir = str(getattr(cfg, "default_projects_dir", "") or "").strip()
+    if default_dir and not p.is_absolute() and p.name == raw:
+        p = Path(default_dir).expanduser() / p
+    return p.resolve()
+
+
 def _project_paths(args, root: Path) -> list[str]:
     """Positional targets resolved against `root`, never the caller's CWD.
 
@@ -2341,6 +2356,63 @@ def _cmd_update(args) -> int:
     return code
 
 
+def _cmd_deps(args) -> int:
+    """`pdc deps [status|install EXTRA] [--yes] [--dry-run] [--json]`.
+
+    `status` (the default) prints each optional extra's installed/version
+    state and the exact install command; `install EXTRA` installs one extra
+    after confirmation (--yes) or a --dry-run preview. No model, index or
+    config is needed: install-method detection is purely local."""
+    import json as _json
+    from . import deps as deps_mod
+
+    action = getattr(args, "action", None) or "status"
+    want_json = bool(getattr(args, "json", False))
+
+    if action == "install":
+        extra = (getattr(args, "extra", None) or "").strip().lower()
+        if extra not in deps_mod.EXTRAS:
+            print(f"ERROR: unknown extra {extra!r}; extras: "
+                  f"{', '.join(deps_mod.EXTRAS)}", file=sys.stderr)
+            return 2
+        result = deps_mod.install_extra(
+            extra, confirm=bool(getattr(args, "yes", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            timeout_s=int(getattr(args, "timeout", 300) or 300))
+        if want_json:
+            print(_json.dumps(result))
+            return 0 if result.get("ok") else int(result.get("returncode", 1) or 1)
+        if result.get("refused"):
+            print(f"Refusing to install '{extra}': {result['detail']}")
+            print("Run with --yes to confirm, or --dry-run to preview.")
+            return 1
+        elif result.get("dry_run"):
+            print(f"Dry run for '{extra}' ({result['install_method']}):")
+            print("  " + " ".join(result["argv"]))
+            return 0
+        elif result.get("ok"):
+            print(f"Installed '{extra}' (exit 0).")
+            return 0
+        print(f"Install of '{extra}' failed (exit "
+              f"{result.get('returncode', 1)}).", file=sys.stderr)
+        return int(result.get("returncode", 1) or 1)
+
+    statuses = deps_mod.all_extras_status()
+    if want_json:
+        print(_json.dumps([deps_mod.status_to_dict(s) for s in statuses]))
+        return 0
+    method = statuses[0].install_method if statuses else "pip"
+    print(f"Optional extras (install method: {method})")
+    for s in statuses:
+        state = (f"installed {s.version}" if s.installed and s.version
+                 else "installed" if s.installed else "not installed")
+        print(f"  {s.name:<8} {state}")
+        print(f"            packages: {', '.join(s.packages)}")
+        print(f"            install:  {' '.join(s.install_argv)}")
+    print("\nInstall one with: pdc deps install <extra> --yes")
+    return 0
+
+
 def _light_config(args) -> Config:
     """Config for commands that never talk to a model (no vram_gb needed)."""
     return load_config(root=_root(args), explicit=getattr(args, "config", None),
@@ -3877,8 +3949,7 @@ def _submit_background(args, cfg) -> int:
     json_out = bool(getattr(args, "json", False))
     root = _root(args)
     if args.cmd == "new":
-        root = Path(str(getattr(args, "project", root) or root)
-                    ).expanduser().resolve()
+        root = _new_project_path(getattr(args, "project", root) or root, cfg)
         try:
             root.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -6407,6 +6478,27 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_update.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
                           default=argparse.SUPPRESS, help=t("cli.opt.lang"))
 
+    p_deps = sub.add_parser("deps", help=t("cli.cmd.deps"))
+    p_deps.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                        default=argparse.SUPPRESS, help=t("cli.opt.lang"))
+    p_deps.add_argument("action", nargs="?", default="status",
+                        choices=("status", "install"),
+                        help="status (default) or install")
+    p_deps.add_argument("extra", nargs="?", default=None,
+                        help="extra to install: vision, browser, keyring or "
+                             "full")
+    p_deps.add_argument("--json", action="store_true",
+                        help="print status as JSON")
+    p_deps.add_argument("--yes", dest="yes", action="store_true",
+                        help="confirm the install without an interactive prompt")
+    p_deps.add_argument("--dry-run", action="store_true",
+                        help="print the install command without running it")
+    p_deps.add_argument("--timeout", type=int, default=300, metavar="SECONDS",
+                        help="wall-clock cap on the install (default 300)")
+    p_deps.set_defaults(apply=False, review=False, no_review=True,
+                        refine=False, plan=False, no_plan=True,
+                        resume=False, jsonl=False, rpc=False)
+
     return ap
 
 
@@ -6617,6 +6709,10 @@ def _main(argv=None) -> int:
     # machine with no config at all (the opt-out then comes from env/user cfg).
     if args.cmd == "update":
         return _cmd_update(args)
+    # `deps` needs no model, index or vram -- and works with no config at all
+    # (install-method detection is purely local).
+    if args.cmd == "deps":
+        return _cmd_deps(args)
     # `models` and `profile` read hardware/measurement state and must work on
     # a machine with no valid config (they only inspect the active profile).
     if args.cmd == "models":
@@ -6954,7 +7050,7 @@ def _main(argv=None) -> int:
             except (OSError, ValueError) as e:
                 print(f"ERROR: {e}", file=sys.stderr)
                 return 2
-            root = Path(args.project).expanduser().resolve()
+            root = _new_project_path(args.project, cfg)
             spec = scaffold.load_spec(
                 prompt=args.task, spec_file=args.spec,
                 max_chars=cfg.max_spec_chars)
