@@ -506,11 +506,29 @@ de diseño completo.
 
 ### B1. Verifica la conexión
 
-Configuración inicial. Esto encuentra servidores locales, lista sus modelos y escribe un
-perfil para cada uno:
+Configuración inicial guiada. `pedacito setup` inspecciona tu sistema operativo,
+arquitectura de CPU, RAM, VRAM (etiquetada como `"unknown"` en lugar de `0` en
+Windows AMD/Intel, recurriendo de forma conservadora a recomendaciones basadas
+en RAM), disco libre, runtimes locales (`ollama`, `llama-server`,
+`lemonade-server`, `lms`) y servidores activos; recomienda modelos
+`tiny`/`small`/`medium` sin conexión; ejecuta pull/serve con consentimiento;
+escribe tu perfil; autocalibra y ejecuta una tarea de comprobación rápida opcional:
 
 ```bash
-pedacito config --setup
+pedacito setup
+pedacito setup --dry-run --json
+pedacito setup --non-interactive --runtime ollama --model qwen2.5-coder:7b --yes --skip-smoke
+```
+
+También puedes ejecutar la configuración interactiva clásica (`pedacito config --setup`),
+o gestionar descargas e inicio de servidores con `models pull` y `models serve`
+con consentimiento (ambos se rechazan sin `--yes` en modo no interactivo salvo que
+se pase `--dry-run`, y usan siempre subprocesos solo por argv con `shell=False`):
+
+```bash
+pedacito models pull qwen2.5-coder:7b --runtime ollama --dry-run
+pedacito models pull qwen2.5-coder:7b --runtime ollama --yes
+pedacito models serve qwen2.5-coder:7b --runtime ollama --port 11434 --yes
 ```
 
 Luego verifica la conexión:

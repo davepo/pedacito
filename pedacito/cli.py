@@ -2308,6 +2308,102 @@ def _cmd_models_show(args) -> int:
     return 0
 
 
+def _cmd_models_pull(args) -> int:
+    """`pedacito models pull MODEL`: consent-gated, argv-only model download."""
+    from . import servers
+    model_id = str(getattr(args, "target", "") or getattr(args, "model", "") or "").strip()
+    if not model_id:
+        msg = i18n.t("cli.models.pull.need_model")
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "action": "pull", "error": msg}, indent=1))
+        else:
+            print(msg, file=sys.stderr)
+        return 2
+    res = servers.pull_model(
+        model_id,
+        runtime=str(getattr(args, "runtime", "") or ""),
+        yes=bool(getattr(args, "yes", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=1, default=str))
+    elif res.get("dry_run"):
+        print(f"Dry run (models pull {res.get('runtime')}):")
+        print(f"  argv    : {' '.join(res.get('argv') or ())}")
+        print(f"  endpoint: {res.get('endpoint', '')}")
+    elif res.get("ok"):
+        print(f"Pulled {res.get('model')} via {res.get('runtime')}.")
+    else:
+        print(res.get("error") or "models pull failed", file=sys.stderr)
+    return 0 if res.get("ok") else (2 if res.get("refused") else 1)
+
+
+def _cmd_models_serve(args) -> int:
+    """`pedacito models serve MODEL`: consent-gated, argv-only model server launch."""
+    from . import servers
+    model_id = str(getattr(args, "target", "") or getattr(args, "model", "") or "").strip()
+    if not model_id:
+        msg = i18n.t("cli.models.serve.need_model")
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "action": "serve", "error": msg}, indent=1))
+        else:
+            print(msg, file=sys.stderr)
+        return 2
+    root = (Path(args.root).expanduser().resolve()
+            if getattr(args, "root", None) else Path.cwd())
+    try:
+        cfg = _light_config(args)
+    except ConfigError:
+        cfg = None
+    res = servers.serve_model(
+        model_id,
+        runtime=str(getattr(args, "runtime", "") or ""),
+        port=getattr(args, "port", None),
+        yes=bool(getattr(args, "yes", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        root=root,
+        config=cfg,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=1, default=str))
+    elif res.get("dry_run"):
+        print(f"Dry run (models serve {res.get('runtime')}):")
+        print(f"  argv    : {' '.join(res.get('argv') or ())}")
+        print(f"  endpoint: {res.get('endpoint', '')}")
+    elif res.get("ok"):
+        print(
+            f"Serving {res.get('model')} via {res.get('runtime')} at "
+            f"{res.get('endpoint')} ({res.get('method', 'started')})."
+        )
+    else:
+        print(res.get("error") or "models serve failed", file=sys.stderr)
+    return 0 if res.get("ok") else (2 if res.get("refused") else 1)
+
+
+def _cmd_setup(args) -> int:
+    """`pedacito setup`: guided hardware probe, model recommendation, pull/serve,
+    config creation, auto-calibration, and optional smoke task."""
+    from . import setup_wizard
+    res = setup_wizard.run_setup(
+        non_interactive=bool(getattr(args, "non_interactive", False)),
+        runtime=str(getattr(args, "runtime", "") or ""),
+        model=str(getattr(args, "model", "") or ""),
+        skip_smoke=bool(getattr(args, "skip_smoke", False)),
+        yes=bool(getattr(args, "yes", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        config_path=Path(args.config) if getattr(args, "config", None) else None,
+        root=(Path(args.root).expanduser().resolve()
+              if getattr(args, "root", None) else None),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=1, default=str))
+    else:
+        out = setup_wizard.format_setup_report(res)
+        stream = sys.stdout if res.get("ok") else sys.stderr
+        print(out, file=stream)
+    return 0 if res.get("ok") else (2 if res.get("refused") else 1)
+
+
 def _cmd_update(args) -> int:
     """`pedacito update [--run]`: check PyPI for a newer Pedacito release and
     optionally run the upgrade command for the detected install method.
@@ -6039,14 +6135,27 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_models.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
                           default=argparse.SUPPRESS, help=t("cli.opt.lang"))
     p_models.add_argument("action", nargs="?", default="show",
-                          choices=["scan", "show", "refresh"],
+                          choices=["scan", "show", "refresh", "pull", "serve"],
                           help="'scan' finds local servers and sets up "
                                "profiles; 'refresh' updates the cached "
-                               "hosted model catalog; 'show' (default) prints "
-                               "the active profile's snapshot and auto-tuned "
-                               "numbers")
+                               "hosted model catalog; 'pull' downloads a "
+                               "model (consent-gated); 'serve' starts a model "
+                               "server (consent-gated); 'show' (default) "
+                               "prints the active profile's snapshot and "
+                               "auto-tuned numbers")
+    p_models.add_argument("target", nargs="?", default="", metavar="MODEL",
+                          help="model id (with pull/serve)")
+    p_models.add_argument("--runtime", choices=["ollama", "lemonade", "llama.cpp"],
+                          default="",
+                          help="runtime for pull/serve (ollama, lemonade, llama.cpp)")
+    p_models.add_argument("--port", type=int, default=None, metavar="PORT",
+                          help="TCP port for models serve")
+    p_models.add_argument("--dry-run", dest="dry_run", action="store_true",
+                          help="with pull/serve: print the exact argv/endpoint without executing")
+    p_models.add_argument("--root", default=None,
+                          help="project root (with models serve)")
     p_models.add_argument("--json", action="store_true",
-                          help="with show: print structured JSON")
+                          help="with show/refresh/pull/serve: print structured JSON")
     p_models.add_argument("--url", action="append", default=[], metavar="URL",
                           help="server base url to probe; repeatable")
     p_models.add_argument("--api-key-env", metavar="VAR",
@@ -6064,7 +6173,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                           help="calibrate selected models (local default: quick; "
                                "hosted: only when given)")
     p_models.add_argument("-y", "--yes", action="store_true",
-                          help="non-interactive: select all matching models")
+                          help="confirm model pull/serve or select all matching models")
     p_models.add_argument("--vram-gb", type=int, default=None, metavar="GB",
                           help="GPU VRAM of the server machine (asked if omitted)")
     p_models.add_argument("--config", metavar="FILE",
@@ -6073,7 +6182,32 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_models.add_argument("--profile", metavar="NAME",
                           help="show this profile's snapshot (with show)")
     p_models.add_argument("--model", metavar="ID",
-                          help="model id override (with show)")
+                          help="model id override (with show/pull/serve)")
+
+    p_setup = sub.add_parser(
+        "setup", help=t("cli.cmd.setup"))
+    p_setup.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                         default=argparse.SUPPRESS, help=t("cli.opt.lang"))
+    p_setup.add_argument("--non-interactive", dest="non_interactive",
+                         action="store_true",
+                         help="run without interactive prompts")
+    p_setup.add_argument("--runtime", default="", metavar="NAME",
+                         help="preferred local runtime (ollama, lemonade, llama.cpp, lmstudio)")
+    p_setup.add_argument("--model", default="", metavar="ID",
+                         help="model id to configure")
+    p_setup.add_argument("--skip-smoke", dest="skip_smoke",
+                         action="store_true",
+                         help="skip the optional post-setup smoke task")
+    p_setup.add_argument("-y", "--yes", action="store_true",
+                         help="confirm model pull/serve and config write")
+    p_setup.add_argument("--dry-run", dest="dry_run", action="store_true",
+                         help="probe hardware and print exact actions without executing")
+    p_setup.add_argument("--json", action="store_true",
+                         help="print structured JSON result")
+    p_setup.add_argument("--config", metavar="FILE", default=None,
+                         help="target config file (default: user config)")
+    p_setup.add_argument("--root", default=None,
+                         help="project root for background serve logs")
 
     p_profiles = sub.add_parser(
         "profiles", help=t("cli.cmd.profiles"))
@@ -6715,12 +6849,18 @@ def _main(argv=None) -> int:
         return _cmd_deps(args)
     # `models` and `profile` read hardware/measurement state and must work on
     # a machine with no valid config (they only inspect the active profile).
+    if args.cmd == "setup":
+        return _cmd_setup(args)
     if args.cmd == "models":
         action = getattr(args, "action", "show")
         if action == "scan":
             return _cmd_models_scan(args)
         if action == "refresh":
             return _cmd_models_refresh(args)
+        if action == "pull":
+            return _cmd_models_pull(args)
+        if action == "serve":
+            return _cmd_models_serve(args)
         return _cmd_models_show(args)
     if args.cmd == "profile":
         return _cmd_profile(args)
