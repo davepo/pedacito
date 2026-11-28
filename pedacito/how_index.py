@@ -1144,6 +1144,88 @@ CLI_COMMANDS = [
         ],
     },
     {
+        "name": "models pull",
+        "usage": "pedacito models pull MODEL [--runtime ollama|lemonade|llama.cpp] "
+                 "[--yes] [--dry-run] [--json]",
+        "summary": "Consent-gated model download for ollama, lemonade or "
+                   "llama.cpp using argv-only subprocesses (shell=False). "
+                   "Refuses in non-interactive mode without --yes unless "
+                   "--dry-run is given (which prints the exact argv/endpoint).",
+        "keywords": ["models pull", "download model", "ollama pull",
+                     "lemonade pull", "llama.cpp", "consent", "dry-run"],
+        "examples": [
+            "pedacito models pull qwen2.5-coder:7b --runtime ollama --dry-run",
+            "pedacito models pull qwen2.5-coder:7b --runtime ollama --yes",
+        ],
+        "flags": [
+            {"flag": "pull", "help": "download a local model after confirmation"},
+            {"flag": "MODEL", "help": "model identifier or HuggingFace repo"},
+            {"flag": "--runtime ollama|lemonade|llama.cpp",
+             "help": "local runtime to use"},
+            {"flag": "-y, --yes", "help": "confirm download without prompting"},
+            {"flag": "--dry-run",
+             "help": "print the exact argv and endpoint without executing"},
+            {"flag": "--json", "help": "print structured JSON"},
+        ],
+    },
+    {
+        "name": "models serve",
+        "usage": "pedacito models serve MODEL [--runtime ollama|lemonade|llama.cpp] "
+                 "[--port PORT] [--yes] [--dry-run] [--json]",
+        "summary": "Consent-gated local model server launch via the process "
+                   "registry (processes.start) or native runtime load, using "
+                   "argv-only subprocesses (shell=False). Refuses without "
+                   "--yes in non-interactive mode unless --dry-run is given.",
+        "keywords": ["models serve", "start server", "serve model", "ollama",
+                     "lemonade", "llama-server", "llama.cpp", "port"],
+        "examples": [
+            "pedacito models serve qwen2.5-coder:7b --runtime ollama --dry-run",
+            "pedacito models serve Qwen2.5-Coder-7B-Instruct-GGUF "
+            "--runtime lemonade --port 8000 --yes",
+        ],
+        "flags": [
+            {"flag": "serve", "help": "start or load a local model server"},
+            {"flag": "MODEL", "help": "model id or local GGUF path"},
+            {"flag": "--runtime ollama|lemonade|llama.cpp",
+             "help": "local runtime to launch"},
+            {"flag": "--port PORT", "help": "loopback TCP port"},
+            {"flag": "-y, --yes", "help": "confirm server launch without prompting"},
+            {"flag": "--dry-run",
+             "help": "print the exact argv and endpoint without executing"},
+            {"flag": "--json", "help": "print structured JSON"},
+        ],
+    },
+    {
+        "name": "setup",
+        "usage": "pedacito setup [--non-interactive] [--runtime NAME] "
+                 "[--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]",
+        "summary": "Guided first-run setup wizard: probes RAM, VRAM (labeled "
+                   "unknown rather than 0 on Windows AMD/Intel), disk and "
+                   "local runtimes; recommends tiny/small/medium models "
+                   "offline; performs consent-gated pull/serve, writes "
+                   "config, runs quick calibration and an optional smoke task.",
+        "keywords": ["setup", "wizard", "first run", "hardware probe",
+                     "recommend", "vram unknown", "pull", "serve", "calibrate"],
+        "examples": [
+            "pedacito setup",
+            "pedacito setup --dry-run --json",
+            "pedacito setup --non-interactive --runtime ollama "
+            "--model qwen2.5-coder:7b --yes --skip-smoke",
+        ],
+        "flags": [
+            {"flag": "--non-interactive", "help": "run without prompts"},
+            {"flag": "--runtime NAME", "help": "preferred runtime"},
+            {"flag": "--model ID", "help": "explicit model id"},
+            {"flag": "--skip-smoke", "help": "skip the optional smoke task"},
+            {"flag": "-y, --yes",
+             "help": "confirm model pull/serve and config write"},
+            {"flag": "--dry-run",
+             "help": "probe and preview exact actions without executing"},
+            {"flag": "--json", "help": "print structured JSON"},
+        ],
+        "common": True,
+    },
+    {
         "name": "profile",
         "usage": "pedacito profile [--show | --run | --reset] [--json]",
         "summary": "Show the vendor-neutral hardware snapshot (RAM/VRAM with a "
