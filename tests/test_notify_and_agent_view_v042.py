@@ -407,6 +407,30 @@ def test_unrelated_bus_events_are_ignored(monkeypatch):
     assert notified == []
 
 
+def test_live_bus_events_advance_progress_tokens_and_cost():
+    srv = _bare_daemon()
+    ws = _ws()
+    srv._sessions[ws.session_id] = ws
+    srv._on_bus_event(ws.session_id, SimpleNamespace(
+        kind="step", payload={"n": 3, "action": "read", "detail": "app.py"}))
+    assert ws.progress["step"] == 3
+    assert ws.progress["phase"] == "running"
+    srv._on_bus_event(ws.session_id, SimpleNamespace(
+        kind="call", payload={"prompt_tokens": 120, "completion_tokens": 30,
+                              "cost": 0.0012}))
+    assert ws.tokens == {"prompt": 120, "completion": 30, "total": 150}
+    assert ws.cost_usd == pytest.approx(0.0012)
+    assert ws.last_activity > 0
+    # A second call accumulates; an unrelated event leaves the counters alone.
+    srv._on_bus_event(ws.session_id, SimpleNamespace(
+        kind="call", payload={"prompt_tokens": 10, "completion_tokens": 0,
+                              "cost": 0.0}))
+    assert ws.tokens["prompt"] == 130 and ws.tokens["completion"] == 30
+    before = ws.tokens["total"]
+    srv._on_bus_event(ws.session_id, SimpleNamespace(kind="tool_call", payload={}))
+    assert ws.tokens["total"] == before
+
+
 def test_exhausted_budget_reports_its_reason():
     class Ledger:
         def __init__(self, ok, reason=""):
