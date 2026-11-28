@@ -53,6 +53,14 @@ Start a model server first (LM Studio, Ollama, Lemonade or llama.cpp), then in t
 
 Full notes: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 
+## What's new in v0.4.1
+
+| Feature | What you get | Read more |
+|---|---|---|
+| **Local cron scheduler** | `pedacito schedule` runs local, cron-style tasks (`list`, `add`, `remove`, `run-once`, `start`) from a per-user `schedules.json`. Every run is worktree-isolated, D14 sandbox-gated and budget-capped. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Debounced file watcher** | `pedacito watch` runs a task when matching files change, with a configurable debounce. The `os.scandir` snapshotter skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks, and each triggered run goes through the same worktree + sandbox + budget guard. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Desktop & webhook notifications** | `notify_desktop`, `notify_bell`, `notify_gui` and `notify_webhook_url` fire on done/failed/permission/budget events (redacted, desktop tools only). | [CONFIG.md](docs/CONFIG.md) |
+
 ## What's new in v0.3.3
 
 | Feature | What you get | Read more |
