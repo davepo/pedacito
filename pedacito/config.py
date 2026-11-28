@@ -988,6 +988,11 @@ class Config:
     use_ripgrep: bool = True
 
     # --- Safety ---------------------------------------------------------------
+    # Runtime-only read-only switch set by `pdc --safe-mode`. It is NOT a
+    # config file key and is never read from `.pedacito.toml` or a
+    # PEDACITO_SAFE_MODE variable: only the CLI flag or an explicit
+    # `config.apply_safe_mode(cfg)` call can set it.
+    safe_mode: bool = False
     # Launch commands with a minimal environment (no ambient API keys/tokens).
     scrub_env: bool = True
     # Extra environment variable names (or NAME* prefixes) commands may see.
@@ -1321,7 +1326,13 @@ _NONE_WORDS = ("", "auto", "none", "default", "card")
 
 _FIELDS = {f.name: f for f in fields(Config)
            if f.name not in ("sources", "profiles", "active_profile",
-                             "model_size_bytes", "_hosted_server")}
+                             "model_size_bytes", "_hosted_server",
+                             "safe_mode")}
+# Runtime-only fields accepted in a file for forward compatibility but never
+# applied from it. `safe_mode` belongs here so neither `.pedacito.toml` nor a
+# PEDACITO_* variable can turn safe mode on or off; only --safe-mode or an
+# explicit apply_safe_mode(cfg) call does that.
+_RUNTIME_ONLY_FIELDS = ("safe_mode",)
 
 _ALIASES = {
     "vram": "vram_gb",
@@ -1496,6 +1507,8 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
     for name, body in (data.pop(PROFILE_SECTION, None) or {}).items():
         if not isinstance(body, dict):
             raise ConfigError(f"{path}: [profiles.{name}] must be a table")
+        body = {k: v for k, v in body.items()
+                if _canonical(k) not in _RUNTIME_ONLY_FIELDS}
         # `tier` is a preset selector consumed by _apply_preset, not a setting.
         bad = [k for k in body
                if _canonical(k) not in _FIELDS and k != "tier"]
@@ -1504,12 +1517,17 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
                               f"{', '.join(bad)}")
         profiles[name] = {_canonical(k): v for k, v in body.items()}
     for key, value in data.items():
+        if _canonical(key) in _RUNTIME_ONLY_FIELDS:
+            # Accepted but never applied: `safe_mode` is CLI/runtime only.
+            continue
         if isinstance(value, dict) and _canonical(key) not in _TABLE_FIELDS:
             if key not in _SECTIONS:
                 unknown.append(f"[{key}]")
                 continue
             for k, v in value.items():
                 field = _canonical(k)
+                if field in _RUNTIME_ONLY_FIELDS:
+                    continue
                 if field in _FIELDS:
                     flat[field] = v
                 else:
@@ -1756,6 +1774,65 @@ def find_project_config(root: Path) -> Path | None:
             return p
     p = root / ".pedacito" / "config.toml"
     return p if p.exists() else None
+
+
+# The capability switches `pdc --safe-mode` forces off. Kept as one table so
+# the guarantee is explicit and testable: nothing in this list can be left on
+# by a project config or a PEDACITO_* variable once safe mode applies.
+_SAFE_MODE_FORCED: tuple[tuple[str, object], ...] = (
+    ("permission_mode", "plan"),
+    ("allow_shell", False),
+    ("allow_write", False),
+    ("allow_mcp", False),
+    ("enable_mcp", False),
+    ("enable_web", False),
+    ("allow_fetch", False),
+    ("hooks", {}),
+    ("use_skills", False),
+    ("use_project_instructions", False),
+    # Execution paths that are separate opt-ins from allow_shell. Safe mode
+    # closes them too so "no shell" cannot be bypassed by `serve`, a browser
+    # session, a screenshot helper, an autofix pass or a test command.
+    ("allow_serve", False),
+    ("allow_browser", False),
+    ("allow_screenshots", False),
+    ("allow_lsp", False),
+    ("allow_subagents", False),
+    ("api_oracle_exec", False),
+    ("autofix_enabled", False),
+    ("shadow_tests", False),
+    ("auto_install_deps", False),
+    ("auto_smoke", False),
+    ("verify_tests", False),
+    ("verify_dom", False),
+    ("auto_verify", ""),
+    ("enable_run_test_in_gather", False),
+)
+
+
+def apply_safe_mode(cfg: Config) -> Config:
+    """Force `cfg` into read-only safe mode and return it.
+
+    Safe mode is intentionally stronger than any config layer: it clears
+    hooks and disables shell, writes, MCP, web/fetch, skills and project
+    instructions, and pins `permission_mode = "plan"`. It is called after the
+    whole config stack (including environment variables and CLI overrides) is
+    loaded, so neither `.pedacito.toml` nor `PEDACITO_*` can weaken it. The
+    same call is repeated at task boundaries by the loop, so a runtime path
+    that mutates the config cannot silently escape it either.
+    """
+    for key, value in _SAFE_MODE_FORCED:
+        if isinstance(value, dict):
+            setattr(cfg, key, dict(value))
+        else:
+            setattr(cfg, key, value)
+    cfg.safe_mode = True
+    sources = getattr(cfg, "sources", None)
+    if isinstance(sources, dict):
+        for key, _value in _SAFE_MODE_FORCED:
+            sources[key] = "--safe-mode"
+        sources["safe_mode"] = "--safe-mode"
+    return cfg
 
 
 

@@ -990,6 +990,24 @@ max_tokens = 0
 max_steps = 0
 ```
 
+## Safe mode (`safe_mode`, `--safe-mode`)
+
+`safe_mode` is a runtime switch, not a config-file setting. Pass
+`--safe-mode` before any command (`pdc --safe-mode ask ...`,
+`pdc --safe-mode doctor --bundle ...`, `pdc --safe-mode recipe run ...`) to
+run a read-only session: `permission_mode` is pinned to `"plan"`,
+`allow_shell`, `allow_write`, `allow_mcp`, `enable_mcp`, `enable_web` and
+`allow_fetch` are false, `hooks` is emptied, and `use_skills` and
+`use_project_instructions` are off. The CLI prints a one-line notice and any
+JSON it emits carries `"safe_mode": true`.
+
+The value is never read from `<project>/.pedacito.toml` or from a
+`PEDACITO_SAFE_MODE` environment variable. A file may mention `safe_mode` for
+forward compatibility, but it is ignored; only the flag or an explicit
+`config.apply_safe_mode(cfg)` call can set it. Nothing a project config or the
+environment does can turn safe mode back off, and the loop re-applies the same
+restrictions at every task boundary.
+
 ## Environment resolution
 
 Pedacito resolves the project's environment without executing anything.

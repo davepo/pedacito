@@ -1166,6 +1166,8 @@ solo el mapa está desactualizado.
 | `pedacito bundle create OUT_DIR \| verify BUNDLE_DIR` | Crea o verifica un paquete sin conexión (documentación, idiomas, metadatos de parsers, wheels opcionales) con integridad SHA-256; `setup --offline BUNDLE_DIR` aprovisiona desde él con cero llamadas de red |
 | `pedacito config --check` | ¿El servidor está activo y el modelo funciona? |
 | `pedacito config --doctor` | También sondea la salida estructurada, la ventana de contexto, el tokenizador y el sandbox |
+| `pedacito doctor [PROJECT] --bundle [OUT_ZIP]` | Escribe un ZIP de diagnóstico determinista y redactado (entorno, sandbox, extras, perfilador, últimos cinco eventos) y sale sin conectar al modelo |
+| `pedacito --safe-mode <comando>` | Ejecución de solo lectura: permisos de plan, sin shell, escrituras, MCP, web, hooks, skills ni instrucciones del proyecto; la configuración y el entorno no pueden debilitarlo |
 | `pedacito config --upgrade [--dry-run]` | Agrega a tu configuración las opciones recién documentadas, comentadas; `--dry-run` solo las lista |
 | `pedacito models [--profile NAME] [--model ID]` | Muestra los números ajustados del perfil activo (o de uno indicado); `--json` los imprime como JSON |
 | `pedacito models scan` | Encuentra servidores locales o una API alojada, elige modelos, escribe perfiles y los mide |
@@ -1193,6 +1195,7 @@ solo el mapa está desactualizado.
 | `pedacito recover list [PROJ]` | Muestra los diarios de tareas inacabadas por UUID. `recover rollback ID PROJ` previsualiza una reversión vinculada de forma segura; añade `--apply` para realizarla |
 | `pedacito rename OLD NEW [--file F] [--strings] [--include-labels] [--apply]` | Renombra un símbolo en todo el proyecto. Sin llamada al modelo; vista previa por defecto; `--strings` también renombra literales de cadena de palabra completa, `--include-labels` solo cadenas de etiquetas de prueba |
 | `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | Lista, previsualiza o aplica una receta determinista (imports, print→logger, constante, anotación, parámetro, try/context, mover símbolo/archivo, obsoleto, re-exportación). `--file`, `--symbol` y `--option KEY=VALUE` repetible; preview por defecto (sin escrituras); `apply` requiere `allow_write` y una única transacción atómica con instantáneas |
+| `pedacito recipe list\|show\|run NAME` | Lista, muestra o ejecuta una receta de prompt parametrizada. Incluidas `review-pr`, `add-tests`, `fix-lint`, `explain-arch`; recetas del proyecto en `.pedacito/recipes/*.toml`. `--var K=V` rellena marcadores, `--dry-run` imprime el prompt sin conexión, `--json` es legible por máquina |
 | `pedacito eval` | Puntúa el arnés sobre repositorios de prueba. Usa `--baseline` como compuerta |
 | `pedacito bench [BENCHMARK\|all]` | Ejecuta los seis benchmarks de diagnóstico y la rúbrica de evaluación. `--list`/`--recent` son gratis; `--json`/`--strict` para CI |
 | `pedacito memory PROJ` | Lista, agrega u olvida hechos recordados; `--consolidate` compacta el historial de sesiones en una entrega |

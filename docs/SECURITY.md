@@ -824,6 +824,41 @@ filenames (a backed-up `.env`, `id_rsa`, `*.pem`) are reported as hygiene findin
 reading their bytes. Findings carry a masked preview and SHA-256 fingerprint only; raw secrets
 never leave the scanner. The command exits `0` when clean and `1` when any finding remains.
 
+## Prompt recipes, doctor bundles and safe mode (v0.4.2)
+
+**`pedacito recipe`.** A recipe is a local TOML prompt template, not code.
+Bundled recipes ship inside the package; project recipes live in
+`.pedacito/recipes/*.toml` and are opened through `security.resolve_safe_path`,
+so a symlinked recipe that points outside the project is skipped. User recipes
+live under the user config directory's `recipes/` folder. `list` never calls a
+model, and `run --dry-run` only renders the prompt. A real `run` passes the
+rendered text through the ordinary `ask` pipeline, so every normal permission,
+budget, policy and redaction gate still applies. `--var K=V` values are task
+text and are treated as untrusted input like any other prompt.
+
+**`pedacito doctor --bundle [OUT_ZIP]`.** The archive is deterministic and
+built only from fixed member names; it never walks or copies project source.
+It contains a redacted doctor report, `profiler.snapshot()`, the offline
+environment summary, `sandbox.status()`, `deps.all_extras_status()`, the last
+five redacted event summaries and the effective non-secret config keys. Every
+member passes `safety.redact` and then `security.scan_text_for_secrets`; a
+residual finding is masked or the whole text is replaced, and the write is
+refused if the final scan still matches. API-key and secret-bearing config
+fields (`api_key`, `api_key_env`, `api_key_keyring`, hooks, MCP server tables,
+profile tables and webhook URLs) are omitted entirely. A relative output path
+is contained inside the project with `resolve_safe_path`; an absolute path is
+accepted for a user-chosen destination but a sensitive name, a `.env` target
+or a non-`.zip` file is refused. Bundles built from the same state are
+byte-identical, so a support archive can be compared and diffed.
+
+**`pdc --safe-mode`.** Safe mode is a runtime-only switch. It pins
+`permission_mode = "plan"`, disables shell, writes, MCP, web/fetch, hooks,
+skills and project instructions, and prints a notice on stderr. It is never
+read from `.pedacito.toml` or `PEDACITO_*`; the CLI flag or an explicit
+`config.apply_safe_mode(cfg)` call is the only way to enable it, and the loop
+re-applies the restrictions at each task boundary. A project config therefore
+cannot weaken it, and JSON output carries `"safe_mode": true`.
+
 ## Known limits and gaps
 
 These are real boundaries. Read them before you rely on Pedacito for untrusted code.
