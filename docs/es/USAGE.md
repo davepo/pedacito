@@ -204,6 +204,9 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito how "..."` | Ayuda integrada para la CLI, la GUI y los ajustes |
 | `pedacito undo PROJ` | Restaura el espacio de trabajo al estado inmediatamente anterior a la última ejecución; `--list` muestra el árbol de checkpoints |
 | `pedacito checkpoints` | Lista los checkpoints de viaje en el tiempo y la cabeza activa; `--limit` y `--json` dan forma a la salida |
+| `pedacito export [SESIÓN\|last] [PROY] [--format html\|md\|json] [--out ARCHIVO]` | Exporta un registro de sesión con los secretos enmascarados, en Markdown, JSON o una página HTML autocontenida (sin scripts ni recursos externos). `--out` escribe solo dentro del proyecto. TUI: `/export [html\|md\|json] [ARCHIVO]` |
+| `pedacito context [PROY] [--task TEXTO] [--json]` | Muestra lo que cargaría la siguiente tarea: brief del repo, nivel del mapa, instrucciones, reglas, skills coincidentes, memoria, estimaciones de tokens y el `prompt_profile` activo. Sin conexión; no llama al modelo |
+| `pedacito history [PROY] [--limit N] [--search CONSULTA] [--json]` | Una cronología de registros de sesión y checkpoints, de más reciente a más antigua, con totales de tokens y coste redactados |
 | `pedacito checkout ID` | Restaura todo el espacio de trabajo o un `--file` desde un id de checkpoint (un prefijo único sirve) |
 | `pedacito recover ACTION ...` | `list [PROJECT]` muestra los diarios inacabados por UUID; `rollback TASK_ID [PROJECT] [--apply]` previsualiza el checkpoint previo vinculado y solo escribe con `--apply`. `resume` y `cleanup` se rechazan cuando no se puede probar la seguridad |
 | `pedacito update [--run]` | Verifica en PyPI si hay un Pedacito más reciente y, opcionalmente, actualiza esta instalación |
