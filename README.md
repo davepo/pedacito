@@ -60,6 +60,9 @@ Full notes: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 | **Optional extras provisioner** | `pedacito deps` shows each optional extra's installed/version state and installs one (`pedacito deps install vision --yes`), via `pipx inject` or `pip install`, always after confirmation and never through a shell. The GUI Settings dialog lists the same extras with a preview. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
 | **Default projects folder** | `default_projects_dir` makes `pedacito new NAME`, the TUI `/new` and the GUI folder browser open new projects in one place. | [CONFIG.md](docs/CONFIG.md) |
 | **Stale-only recalibration** | A **Re-calibrate Stale Only** button and compact profile-card chips (Fresh/Stale/Uncalibrated, tok/s, edit-clean%) re-measure only the local models whose card is missing or stale. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Local cron scheduler** | `pedacito schedule` runs local, cron-style tasks (`list`, `add`, `remove`, `run-once`, `start`) from a per-user `schedules.json`. Every run is worktree-isolated, D14 sandbox-gated and budget-capped. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Debounced file watcher** | `pedacito watch` runs a task when matching files change, with a configurable debounce. The `os.scandir` snapshotter skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks, and each triggered run goes through the same worktree + sandbox + budget guard. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Desktop & webhook notifications** | `notify_desktop`, `notify_bell`, `notify_gui` and `notify_webhook_url` fire on done/failed/permission/budget events (redacted, desktop tools only). | [CONFIG.md](docs/CONFIG.md) |
 
 ## What's new in v0.3.3
 

@@ -381,6 +381,19 @@ activo deben ejecutarse dentro de un sandbox del sistema operativo activo. Si no
 lanzan `SandboxRefused` y el comando no se ejecuta. Las ejecuciones interactivas `ask` no
 quedan bloqueadas por la puerta, pero sí usan el sandbox cuando existe.
 
+**Tareas programadas y activadas por archivos.** `pedacito schedule` y `pedacito watch`
+ejecutan tareas sin supervisión, así que cada ejecución activada pasa por la misma
+protección: un bloqueo de proyecto entre procesos (solo un escritor por proyecto), la
+puerta D14 de sandbox desatendido (una ejecución sin backend activo se rechaza con
+`SandboxRefused`), aislamiento en worktree para repositorios git (la tarea corre en una
+rama de sesión nueva, nunca sobre tu árbol de trabajo), un tope de coste/tiempo `RunBudget`
+(`--max-cost`, `--max-minutes`), redacción de secretos en registros y notificaciones, y un
+`notify.dispatch` en done/failed/budget. El snapshot de `os.scandir` del vigilante nunca
+sigue enlaces simbólicos/junctions y omite `.git/`, `.pedacito/`, `node_modules/`, `.venv/`
+y archivos sensibles. Los ajustes `schedules` y `watch_rules` ejecutan `pedacito ask` por
+ti, así que son ajustes de ejecución: el `.pedacito.toml` de un proyecto no puede definirlos
+hasta `pedacito trust`.
+
 Los argumentos de `bwrap` en Linux ofrecen las siguientes garantías:
 
 - `--die-with-parent`, `--new-session` y `--unshare-pid`: el hijo no puede sobrevivir a
