@@ -549,6 +549,41 @@ def test_anthropic_stream_preserves_thinking_signature():
     assert parsed["text"] == ""
 
 
+def test_hosted_provider_endpoints_and_probe_headers():
+    from pedacito.gui import settings_api
+
+    assert providers.provider_by_id("gemini").base_url_template == (
+        "https://generativelanguage.googleapis.com/v1beta")
+    assert providers.provider_by_id("moonshot").base_url_template == (
+        "https://api.moonshot.ai/v1")
+    assert providers.provider_by_id("nebius").base_url_template == (
+        "https://api.tokenfactory.nebius.com/v1")
+    assert providers.provider_by_id("lambda").base_url_template == (
+        "https://api.lambda.ai/v1")
+    # Legacy host aliases still match their providers.
+    assert providers.provider_for("https://api.moonshot.cn/v1").id == "moonshot"
+    assert providers.provider_for("https://api.studio.nebius.ai/v1").id == "nebius"
+    assert providers.provider_for("https://api.lambdalabs.com/v1").id == "lambda"
+
+    # Native Gemini /v1beta/models rejects Authorization: Bearer; send x-goog-api-key only.
+    gem_h = settings_api._probe_headers(
+        "gemini", "https://generativelanguage.googleapis.com/v1beta", "AIzaFake")
+    assert gem_h == {"x-goog-api-key": "AIzaFake", "Accept": "application/json"}
+    assert "Authorization" not in gem_h
+
+    # OpenAI-compat Gemini /v1beta/openai uses Authorization: Bearer.
+    gem_oai = settings_api._probe_headers(
+        "gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "AIzaFake")
+    assert gem_oai["Authorization"] == "Bearer AIzaFake"
+
+    # Native Anthropic uses x-api-key + anthropic-version only.
+    ant_h = settings_api._probe_headers(
+        "anthropic", "https://api.anthropic.com/v1", "sk-ant-fake")
+    assert ant_h["x-api-key"] == "sk-ant-fake"
+    assert "anthropic-version" in ant_h
+    assert "Authorization" not in ant_h
+
+
 def test_gemini_thought_parts_and_signatures_round_trip():
     messages = [{
         "role": "assistant",

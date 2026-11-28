@@ -59,9 +59,12 @@ _HOST_TO_PROVIDER_IDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("router.huggingface.co", ("huggingface", "hf")),
     ("api-inference.huggingface.co", ("huggingface", "hf")),
     ("api.deepinfra.com", ("deepinfra",)),
+    ("api.tokenfactory.nebius.com", ("nebius",)),
+    ("api.studio.nebius.com", ("nebius",)),
     ("api.studio.nebius.ai", ("nebius",)),
     ("api.sambanova.ai", ("sambanova",)),
     ("api.hyperbolic.xyz", ("hyperbolic",)),
+    ("api.lambda.ai", ("lambda",)),
     ("api.lambdalabs.com", ("lambda",)),
     ("api.perplexity.ai", ("perplexity",)),
 )

@@ -429,10 +429,16 @@ def probe_server(base_url: str, api_key: str, which: str = "user",
                 api_key = STATE.cfg.api_key
     try:
         r = requests.get(base_url.rstrip("/") + "/models",
-                         headers={"Authorization": f"Bearer {api_key}"},
+                         headers=_probe_headers("", base_url, api_key),
                          timeout=8)
         r.raise_for_status()
-        ids = sorted({m.get("id", "?") for m in r.json().get("data", [])})
+        payload = r.json()
+        raw_items = (payload if isinstance(payload, list) else
+                     (payload.get("data") or payload.get("models") or []))
+        ids = sorted({
+            _clean_model_id(m.get("id") or m.get("name") or "?")
+            for m in raw_items if isinstance(m, dict)
+        })
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
     return {"ok": True, "models": ids}
@@ -1707,14 +1713,23 @@ def _clean_model_id(raw) -> str:
 
 
 def _probe_headers(preset_id: str, base_url: str, key: str) -> dict:
-    headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
     low_url = str(base_url or "").lower()
-    if preset_id == "anthropic" or "anthropic.com" in low_url:
-        headers["x-api-key"] = key
-        headers["anthropic-version"] = _ANTHROPIC_VERSION
-    if preset_id == "gemini" or "generativelanguage.googleapis.com" in low_url:
-        headers["x-goog-api-key"] = key
-    return headers
+    if (preset_id == "anthropic" or "anthropic.com" in low_url) \
+            and "/openai" not in low_url:
+        return {
+            "x-api-key": key,
+            "anthropic-version": _ANTHROPIC_VERSION,
+            "Accept": "application/json",
+        }
+    if (preset_id == "gemini" or "generativelanguage.googleapis.com" in low_url) \
+            and "/openai" not in low_url:
+        # Google's native /v1beta/models rejects Authorization: Bearer <API_KEY>
+        # with HTTP 401 (expects OAuth2 for Bearer); send x-goog-api-key only.
+        return {
+            "x-goog-api-key": key,
+            "Accept": "application/json",
+        }
+    return {"Authorization": f"Bearer {key}", "Accept": "application/json"}
 
 
 def _pos_int(val) -> int:

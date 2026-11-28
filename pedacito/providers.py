@@ -248,8 +248,8 @@ PROVIDERS: tuple[Provider, ...] = (
     Provider(
         cache_mode="implicit",
         id="moonshot", label="Moonshot / Kimi", transport="openai",
-        auth_kind="bearer", base_url_template="https://api.moonshot.cn/v1",
-        hosts=("api.moonshot.cn", "api.moonshot.ai"),
+        auth_kind="bearer", base_url_template="https://api.moonshot.ai/v1",
+        hosts=("api.moonshot.ai", "api.moonshot.cn"),
         capabilities=_caps(
             native_tools=True, reasoning_blocks=True, cache_mode="implicit"),
     ),
@@ -329,8 +329,10 @@ PROVIDERS: tuple[Provider, ...] = (
     Provider(
         cache_mode="implicit",
         id="nebius", label="Nebius", transport="openai",
-        auth_kind="bearer", base_url_template="https://api.studio.nebius.ai/v1",
-        hosts=("api.studio.nebius.ai",),
+        auth_kind="bearer",
+        base_url_template="https://api.tokenfactory.nebius.com/v1",
+        hosts=("api.tokenfactory.nebius.com", "api.studio.nebius.com",
+               "api.studio.nebius.ai"),
         capabilities=_caps(
             native_tools=True, cache_mode="implicit"),
     ),
@@ -353,8 +355,8 @@ PROVIDERS: tuple[Provider, ...] = (
     Provider(
         cache_mode="implicit",
         id="lambda", label="Lambda", transport="openai",
-        auth_kind="bearer", base_url_template="https://api.lambdalabs.com/v1",
-        hosts=("api.lambdalabs.com",),
+        auth_kind="bearer", base_url_template="https://api.lambda.ai/v1",
+        hosts=("api.lambda.ai", "api.lambdalabs.com"),
         capabilities=_caps(cache_mode="implicit"),
     ),
     Provider(
@@ -1235,9 +1237,12 @@ _FRIENDLY_NAMES: dict[str, str] = {
     "integrate.api.nvidia.com": "NVIDIA NIM",
     "router.huggingface.co": "Hugging Face",
     "api.deepinfra.com": "DeepInfra",
+    "api.tokenfactory.nebius.com": "Nebius",
+    "api.studio.nebius.com": "Nebius",
     "api.studio.nebius.ai": "Nebius",
     "api.sambanova.ai": "SambaNova",
     "api.hyperbolic.xyz": "Hyperbolic",
+    "api.lambda.ai": "Lambda",
     "api.lambdalabs.com": "Lambda",
     "api.perplexity.ai": "Perplexity",
 }
