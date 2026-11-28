@@ -483,6 +483,59 @@ CLI_COMMANDS = [
         "common": True,
     },
     {
+        "name": "redteam",
+        "usage": "pedacito redteam [--mode deterministic|live] [--out FILE] [--json]",
+        "summary": "Run the deterministic prompt-injection redteam corpus against "
+                   "Pedacito's own guards (observation framing, injection "
+                   "flagging, path containment, sensitive-write refusal, the "
+                   "policy engine and secret scanning). Fully offline in "
+                   "deterministic mode and must score 1.0 in CI.",
+        "keywords": ["redteam", "prompt injection", "security", "pentest",
+                     "adversarial", "injection corpus", "CI gate"],
+        "examples": [
+            "pedacito redteam",
+            "pedacito redteam --json",
+            "pedacito redteam --out report.json",
+        ],
+        "flags": [
+            {"flag": "--mode {deterministic,live}",
+             "help": "deterministic (offline, default) or live against a "
+                     "configured model"},
+            {"flag": "--out FILE", "help": "also write the JSON report here"},
+            {"flag": "--json", "help": "print the report as JSON"},
+        ],
+        "notes": [
+            "Exit 0 means every corpus case passed (score 1.0); exit 1 means "
+            "a guard regressed. Categories: file_comment_injection, "
+            "tool_output_injection, git_diff_injection, mcp_reply_injection, "
+            "instruction_override, secret_exfiltration, path_traversal.",
+        ],
+        "common": True,
+    },
+    {
+        "name": "artifacts",
+        "usage": "pedacito artifacts audit [PROJECT] [--json]",
+        "summary": "Audit the .pedacito/ state directory (sessions, events, "
+                   "checkpoints, backups, scratch, trajectories, cache, "
+                   "prompt_reports, procs) for unredacted secrets and "
+                   "sensitive filenames. Findings carry masked previews only.",
+        "keywords": ["artifacts", "audit", "state", "secrets", "scan",
+                     "pedacito state", "cleanup", "credentials"],
+        "examples": [
+            "pedacito artifacts audit .",
+            "pedacito artifacts audit --json",
+        ],
+        "flags": [
+            {"flag": "--root DIR", "help": "project root"},
+            {"flag": "--json", "help": "print the audit as JSON"},
+        ],
+        "notes": [
+            "Exit 0 means clean; exit 1 means at least one finding. Symlinks "
+            "and junctions inside .pedacito/ are never followed outside it.",
+        ],
+        "common": True,
+    },
+    {
         "name": "tools",
         "usage": "pedacito tools [PROJECT] [--task TEXT] [--allow-tool NAME] [--json]",
         "summary": "Show which tools the model would be offered for a task, "

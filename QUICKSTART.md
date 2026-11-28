@@ -1169,6 +1169,8 @@ only the map is stale.
 | `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | List, preview or apply one deterministic recipe (imports, print→logger, constant, annotation, parameter, try/context, move symbol/file, deprecated, re-export). `--file`, `--symbol`, repeatable `--option KEY=VALUE`; preview by default (no writes); `apply` needs `allow_write` and one atomic snapshotted transaction |
 | `pedacito eval` | Score the harness on fixture repositories. Use `--baseline` as a gate |
 | `pedacito bench [BENCHMARK\|all]` | Run the six diagnostic benchmarks and holdout rubric. `--list`/`--recent` are free; `--json`/`--strict` for CI |
+| `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Run the deterministic prompt-injection corpus against Pedacito's own guards (offline, scores 1.0 in CI); `--mode live` runs it against a configured model |
+| `pedacito artifacts audit [PROJECT] [--json]` | Scan `.pedacito/` state for unredacted secrets and sensitive filenames; exit 0 clean, 1 findings |
 | `pedacito memory PROJ` | List, add, or forget remembered facts; `--consolidate` compacts session history into a handoff |
 | `pedacito skills [list\|show\|add\|draft\|rm] [PROJ]` | Browse and manage the skill library (19 built-ins + custom); `--global` targets the user library |
 | `pedacito tests PROJ --files F` | Detected test command, and the tests an edit to F can break |

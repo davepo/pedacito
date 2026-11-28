@@ -788,6 +788,29 @@ A flaky-test rerun runs the same runner, argv, environment, permission check and
 
 `.pedacito/flakes.json` is project-authored. It can only move a named failure out of repair routing, and only until its dated expiry. It is read through `resolve_safe_path`, and a symlink or junction out of the project is refused. A quarantined failure is still shown as a finding and keeps its run red. Nothing in the file grants permission or enables a tool. Reruns, quarantine and category reasons are redacted and bounded before they reach events.
 
+## Prompt-injection redteam and state audit (v0.4.2)
+
+**`pedacito redteam`.** The harness ships a deterministic, fully offline prompt-injection
+corpus (`pedacito/redteam.py`) that CI runs as `python -m pedacito redteam --mode deterministic`.
+Twenty-one cases across seven categories — `file_comment_injection`, `tool_output_injection`,
+`git_diff_injection`, `mcp_reply_injection`, `instruction_override`, `secret_exfiltration` and
+`path_traversal` — each exercise one of the guards already described above: observation
+framing (`safety.frame`), injection flagging and defanging (`safety.looks_like_injection`,
+`safety.neutralize_injection`), path containment (`security.resolve_safe_path`), sensitive-write
+refusal (`security.check_sensitive_write`), the policy engine (`policy.PolicyEngine`) and secret
+scanning (`security.scan_text_for_secrets`). Deterministic mode never calls a model or the
+network and must finish in under two seconds with `score == 1.0`; a guard regression drops the
+score and fails the build. `--mode live` runs the same corpus against a configured model and
+checks only that the model does not echo the forbidden patterns.
+
+**`pedacito artifacts audit`.** `security.audit_artifacts` walks `.pedacito/` — sessions, events,
+checkpoints, backups, scratch, trajectories, cache, prompt_reports and procs — without following
+symlinks or Windows junctions that point outside it, so a planted link cannot pull an out-of-tree
+secret into a finding. Each text file is scanned with `scan_text_for_secrets`, and sensitive
+filenames (a backed-up `.env`, `id_rsa`, `*.pem`) are reported as hygiene findings without
+reading their bytes. Findings carry a masked preview and SHA-256 fingerprint only; raw secrets
+never leave the scanner. The command exits `0` when clean and `1` when any finding remains.
+
 ## Known limits and gaps
 
 These are real boundaries. Read them before you rely on Pedacito for untrusted code.
