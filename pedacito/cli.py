@@ -4271,6 +4271,30 @@ def _cmd_trust(args) -> int:
     """`pedacito trust`: approve this project's `.pedacito.toml` (execution-
     capable settings: hooks, mcp_servers, auto_verify, test_command) and/or its
     `.pedacito/policy.toml` (the trust-gated capability policy)."""
+    package_name = getattr(args, "package", None)
+    if package_name:
+        from . import packages as packages_mod, pkg_manifest
+        candidate = Path(package_name).expanduser()
+        if not candidate.exists():
+            found = next((p for p in packages_mod.list_packages()
+                          if p.name == package_name), None)
+            if found is None:
+                project_root = _root(args)
+                found = next((p for p in packages_mod.list_packages(
+                    root=project_root / ".pedacito" / "packages")
+                    if p.name == package_name), None)
+            if found is None:
+                print(f"Package not found: {package_name}", file=sys.stderr)
+                return 2
+            candidate = found.path
+        try:
+            manifest_path = pkg_manifest.trust_manifest(candidate)
+            print(f"Trusted package {manifest_path.parent.name} "
+                  f"({manifest_path.parent}).")
+            return 0
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     from . import policy as policy_mod
     from .config import EXEC_FIELDS, trust_project, validate_utf8_toml
     root = _root(args)
@@ -4317,6 +4341,85 @@ def _cmd_trust(args) -> int:
         trust_project(path)
         print(f"Trusted {path} (until the file changes).")
     return 0
+
+
+def _cmd_pkg(args) -> int:
+    from dataclasses import asdict
+    from . import packages as packages_mod, safety, security
+    action = args.action
+    root = getattr(args, "root", None)
+    scope = getattr(args, "scope", "user")
+    try:
+        if action in ("list", "reload", "audit") and scope == "project":
+            root = packages_mod._packages_root(
+                "project", Path(root).expanduser() if root else Path.cwd())
+        if action == "install":
+            result = packages_mod.install_package(
+                args.source, scope=scope, root=root, trust=args.trust,
+                dry_run=args.dry_run)
+            payload = asdict(result)
+            payload["path"] = result.path.as_posix()
+        elif action == "uninstall":
+            if args.dry_run:
+                container = packages_mod._packages_root(scope, root)
+                result = any(item.name == args.name for item in
+                             packages_mod.list_packages(root=container))
+                payload = {"removed": False, "would_remove": result,
+                           "name": args.name}
+            else:
+                result = packages_mod.uninstall_package(
+                    args.name, scope=scope, root=root)
+                payload = {"removed": result, "name": args.name}
+        elif action == "list":
+            payload = []
+            for item in packages_mod.list_packages(root=root):
+                entry = asdict(item)
+                entry["path"] = item.path.as_posix()
+                payload.append(entry)
+        elif action == "audit":
+            report = packages_mod.audit_package(args.target, root=root)
+            payload = asdict(report)
+        else:
+            payload = [asdict(item) | {"path": item.path.as_posix()}
+                       for item in packages_mod.reload_packages(root=root)]
+        safe_payload = safety.redact(json.dumps(payload, default=str))
+        if args.json:
+            print(safe_payload)
+        else:
+            if action in ("list", "reload"):
+                rows = payload
+                if not rows:
+                    print("No packages installed.")
+                for row in rows:
+                    print(f"{row.get('name')} {row.get('version')} "
+                          f"[{row.get('kind')}] "
+                          f"{'trusted' if row.get('trusted') else 'untrusted'}")
+                starters = packages_mod.list_starter_packs()
+                if starters:
+                    print(i18n.t(
+                        "cli.pkg.starter_packs",
+                        names=", ".join(str(pack) for pack in starters)))
+            elif action == "audit":
+                print(f"{payload['name']} {payload['version']}: "
+                      f"{payload['risk_level']} risk, "
+                      f"{'trusted' if payload['trusted'] else 'untrusted'}")
+                for warning in payload["warnings"]:
+                    print(f"- {warning}")
+            elif action == "uninstall":
+                if args.dry_run:
+                    print("Would remove package." if payload["would_remove"]
+                          else "Package not installed.")
+                else:
+                    print("Package removed." if payload["removed"]
+                          else "Package not installed.")
+            else:
+                print(f"{'Would install' if args.dry_run else 'Installed'} "
+                      f"{payload['name']} {payload['version']} at "
+                      f"{payload['path']}")
+        return 0
+    except (OSError, ValueError, security.SecurityError) as exc:
+        print(safety.redact(str(exc)), file=sys.stderr)
+        return 2
 
 
 def _cmd_tests(args) -> int:
@@ -6352,6 +6455,49 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_trust.add_argument("--root", default=None)
     p_trust.add_argument("--config", metavar="FILE")
     p_trust.add_argument("--profile", metavar="NAME")
+    p_trust.add_argument("--package", metavar="NAME_OR_PATH",
+                         help=t("cli.trust.package"))
+
+    p_pkg = sub.add_parser("pkg", help=t("cli.cmd.pkg"))
+    pkg_sub = p_pkg.add_subparsers(dest="action", required=True)
+    p_pkg_install = pkg_sub.add_parser("install", help=t("cli.pkg.install"))
+    p_pkg_install.add_argument("source")
+    p_pkg_install.add_argument("--scope", choices=("user", "project"), default="user",
+                               help=t("cli.pkg.opt.scope"))
+    p_pkg_install.add_argument("--root", default=None,
+                               help="explicit package container (project root for --scope project)")
+    p_pkg_install.add_argument("--trust", action="store_true")
+    p_pkg_install.add_argument("--dry-run", action="store_true",
+                               help=t("cli.pkg.opt.dry_run"))
+    p_pkg_install.add_argument("--json", action="store_true",
+                               help=t("cli.pkg.opt.json"))
+    p_pkg_uninstall = pkg_sub.add_parser("uninstall", help=t("cli.pkg.uninstall"))
+    p_pkg_uninstall.add_argument("name")
+    p_pkg_uninstall.add_argument("--scope", choices=("user", "project"), default="user",
+                                 help=t("cli.pkg.opt.scope"))
+    p_pkg_uninstall.add_argument("--root", default=None)
+    p_pkg_uninstall.add_argument("--dry-run", action="store_true",
+                                 help=t("cli.pkg.opt.dry_run"))
+    p_pkg_uninstall.add_argument("--json", action="store_true",
+                                 help=t("cli.pkg.opt.json"))
+    for action in ("list", "reload"):
+        parser = pkg_sub.add_parser(action, help=t(f"cli.pkg.{action}"))
+        parser.add_argument("--scope", choices=("user", "project"), default="user",
+                            help=t("cli.pkg.opt.scope"))
+        parser.add_argument("--root", default=None)
+        parser.add_argument("--dry-run", action="store_true",
+                            help=t("cli.pkg.opt.dry_run"))
+        parser.add_argument("--json", action="store_true",
+                            help=t("cli.pkg.opt.json"))
+    p_pkg_audit = pkg_sub.add_parser("audit", help=t("cli.pkg.audit"))
+    p_pkg_audit.add_argument("target")
+    p_pkg_audit.add_argument("--scope", choices=("user", "project"), default="user",
+                             help=t("cli.pkg.opt.scope"))
+    p_pkg_audit.add_argument("--root", default=None)
+    p_pkg_audit.add_argument("--dry-run", action="store_true",
+                             help=t("cli.pkg.opt.dry_run"))
+    p_pkg_audit.add_argument("--json", action="store_true",
+                             help=t("cli.pkg.opt.json"))
 
     p_import = sub.add_parser("import", help=t("cli.cmd.import"))
     p_import.add_argument("source", choices=importers_mod.IMPORTER_SOURCES)
@@ -6871,7 +7017,7 @@ def _main(argv=None) -> int:
             print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
             return 2
     light = {"prune": _cmd_prune, "reset": _cmd_reset, "memory": _cmd_memory,
-             "trust": _cmd_trust, "tests": _cmd_tests,
+              "trust": _cmd_trust, "pkg": _cmd_pkg, "tests": _cmd_tests,
              "webcheck": _cmd_webcheck, "domcheck": _cmd_domcheck,
              "skills": _cmd_skills, "plan": _cmd_plan,
              "autopsy": _cmd_autopsy, "tools": _cmd_tools,
@@ -7291,7 +7437,7 @@ def _main(argv=None) -> int:
                   tier=cfg.active_tier, pack=prompts_pack(cfg),
                   fingerprint=prompts_fingerprint(cfg))
         hooks_mod.fire(cfg, _root(args), "session_start", cmd=args.cmd) \
-            if hooks_mod.has_hooks(cfg, "session_start") else None
+            if hooks_mod.has_hooks(cfg, "session_start", _root(args)) else None
 
         root = _root(args)
         from . import checkpoint

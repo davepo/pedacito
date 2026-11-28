@@ -1198,6 +1198,8 @@ solo el mapa está desactualizado.
 | `pedacito prune PROJ` | Elimina sesiones, respaldos y eventos antiguos |
 | `pedacito reset PROJ [--reindex]` | Borra el estado de ejecución de `.pedacito/`. El código y la configuración permanecen |
 | `pedacito trust PROJ` | Aprueba el `.pedacito.toml` de un proyecto para que se apliquen sus ajustes de ejecución y sus interruptores de capacidades |
+| `pedacito trust --package NAME_OR_PATH` | Fija un manifiesto de paquete revisado y sus recursos |
+| `pedacito pkg install|uninstall|list|audit|reload` | Administra paquetes locales/Git, el archivo de bloqueo SHA-256 y las auditorías de capacidades |
 | `pedacito worktree create\|list\|remove NAME` | Administra git worktrees aislados |
 | `pedacito serve --root PROJ --name web -- npm run dev` | Inicia un servidor en segundo plano con nombre para el proyecto |
 | `pedacito procs --root PROJ [logs\|stop NAME] [--all]` | Lista, sigue o detiene los servidores en segundo plano del proyecto. La lista oculta las entradas detenidas reemplazadas; `--all` las muestra |

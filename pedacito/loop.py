@@ -2390,7 +2390,7 @@ def safe_text(text: str, cfg=None) -> str:
 
 def _fire(cfg, root, event: str, **fields):
     """Fire a user hook; a HookResult that allows when none is configured."""
-    if not hooks_mod.has_hooks(cfg, event):
+    if not hooks_mod.has_hooks(cfg, event, root):
         return hooks_mod.HookResult()
     return hooks_mod.fire(cfg, root, event, **fields)
 

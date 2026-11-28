@@ -215,6 +215,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito update [--run]` | Check PyPI for a newer Pedacito and optionally upgrade this install |
 | `pedacito deps [status\|install EXTRA]` | Show the optional extras' installed/version state and install one (`vision`, `browser`, `keyring`, `full`) via `pipx inject` or `pip install`, always after `--yes` confirmation or a `--dry-run` preview; never through a shell |
 | `pedacito restore PROJ` | Undo the last write |
+| `pedacito pkg install|uninstall|list|audit|reload` | Manage offline-first local packages, their SHA-256 lockfile, and package audits; `--scope project` selects the project store |
 | `pedacito commit [--all] [-m MSG] [-y]` | Scan the staged diff for secrets, then create a local commit. Never pushes; `--no-model` drafts the message offline and `--allow-secrets` is the explicit override |
 | `pedacito pr [--base main] [--draft] [--dry-run] [-y]` | Draft a grounded title/body from the branch diff, commit log and recent checkpoints, then open the pull request with `gh`. Never pushes the branch |
 | `pedacito rename OLD NEW` | Multi-file symbol rename through the AST and the tokenizer, no model call. `--file` scopes it, `--strings` also renames whole-word string literals, `--include-labels` only test-label strings, `--apply` writes (default: diff preview) |
@@ -228,7 +229,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito bench compare BASELINE CURRENT` | Gate two eval scorecards written by `pedacito eval --scorecard`: exit 0 pass, 1 regression, 2 invalid or incomparable. Needs no model; `--max-prompt-growth` defaults to 0, and `--strict` (or `--tolerance 0`) gates any pass-rate drop |
 | `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Run the deterministic prompt-injection redteam corpus against Pedacito's own guards (observation framing, injection flagging, path containment, sensitive-write refusal, the policy engine and secret scanning). Fully offline in deterministic mode and scores 1.0 in CI; `--mode live` runs it against a configured model. Exit 0 pass, 1 failure |
 | `pedacito artifacts audit [PROJECT] [--json]` | Scan the `.pedacito/` state directory (sessions, events, checkpoints, backups, scratch, trajectories, cache, prompt_reports, procs) for unredacted secrets and sensitive filenames. Findings carry masked previews only, and symlinks/junctions are never followed outside `.pedacito/`. Exit 0 clean, 1 findings |
-| `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Upkeep and specialist tools. `mcp list` shows the named MCP servers' tools and trust flags |
+| `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Upkeep and specialist tools. `trust --package NAME_OR_PATH` pins reviewed package content; `mcp list` shows the named MCP servers' tools and trust flags |
 
 Benchmarks also run from the GUI through the **Benchmarks** button; the CLI
 command builds the same projects and writes the same reports.
@@ -601,6 +602,53 @@ task, so its result is reported by `--json`; the trajectory records the
 in-loop verification that existed when the task finished. The full metadata
 contract and the privacy trade are in
 [SECURITY.md — Trajectory export](SECURITY.md#trajectory-export).
+
+## Pinning context with `@`
+
+## Local packages and custom commands
+
+`pdc pkg install PATH` installs a validated `pedacito-package.toml` package into
+the user store; add `--scope project` to use `.pedacito/packages/` instead.
+Git URLs are cloned with Git and package code is not imported or run. Use
+`pdc pkg audit NAME`, `pdc pkg list --json`, `pdc pkg reload`, and
+`pdc pkg uninstall NAME` to inspect and manage the lockfile. Trust a manifest
+after review with `pdc trust --package NAME_OR_PATH`.
+
+Package-defined command templates are invoked in the TUI as `/command-name`.
+They accept `$ARGUMENTS`, `$1` through `$9`, and safe project-relative `@file`
+arguments. `/reload` refreshes package metadata and themes without executing
+package code. Hooks and codemods need both a trusted package manifest and the
+explicit `allow_package_hooks` or `allow_package_codemods` setting.
+
+Four starter packs ship inside the package and install offline by name:
+`pedacito-small-model-pack` (short loops and exact edits),
+`pedacito-python` (test-first changes and typing), `pedacito-web`
+(accessibility and responsive layout) and `pedacito-git` (safe commits and
+pull requests). `pdc pkg list` prints their names:
+
+```sh
+pdc pkg install pedacito-python --scope project
+pdc pkg audit pedacito-python
+```
+
+Installing a starter pack is the same reviewed install as any other package:
+its skills join the catalog and its command files become `/command-name` in
+the TUI. No network call runs, and package code is never imported.
+
+### Path-scoped instructions
+
+Pedacito reads the first instruction file at the project root (`PEDACITO.md`,
+`AGENTS.md`, `CLAUDE.md` or `GEMINI.md`) into the system prompt. When a task
+names a file, Pedacito also reads nested `AGENTS.md`, `CLAUDE.md` or
+`GEMINI.md` files from each ancestor directory, root to leaf, and places them
+just before the task. A `web/AGENTS.md` therefore governs edits under `web/`
+without entering every prompt.
+
+The root file is not repeated, nested files are deduplicated, and a task that
+names no scoped path adds no instruction token. `use_project_instructions =
+false` disables both forms, and `max_instruction_chars` caps the injected text.
+Sensitive files, `..` traversal and symlinks that escape the project are
+refused.
 
 ## Pinning context with `@`
 

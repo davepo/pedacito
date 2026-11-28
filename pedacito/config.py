@@ -1169,6 +1169,11 @@ class Config:
     # -- run without a shell, JSON event on stdin.
     hooks: dict = field(default_factory=dict)
     hook_timeout: int = 10
+    # Packages are metadata/content only by default. Package hooks and codemods
+    # require both a trusted manifest and these explicit user-scope gates.
+    packages_enabled: bool = True
+    allow_package_hooks: bool = False
+    allow_package_codemods: bool = False
     # Opt-in `fetch` action: URL -> readable text, domain-allowlisted.
     allow_fetch: bool = False
     fetch_allowed_hosts: tuple[str, ...] = ()
@@ -1789,6 +1794,8 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "enable_web", "wrap_observations", "redact_secrets",
                "security_outbound_mode", "protected_paths", "auto_plan_file",
                "allow_image_gen",
+               "packages_enabled", "allow_package_hooks",
+               "allow_package_codemods",
                "permission_mode", "approval_policy", "policy_file",
                "daemon_auto_start", "max_parallel_sessions",
                "notify_webhook_url", "notify_webhook_events")
@@ -3498,7 +3505,7 @@ _EXTRA_FIELD_HELP = {
     "summarise_references": "Summarise reference files (markdown, JSON, ...) "
                             "instead of listing only their structure.",
     "max_instruction_chars": "Cap on project instruction text included in "
-                             "every prompt.",
+                             "every prompt, including nested path-scoped files.",
     "max_no_progress_steps": "Consecutive gather steps that add no new code "
                              "or symbol before gather ends cleanly.",
     "max_task_seconds": "Wall-clock ceiling for one task; 0 disables it.",
@@ -3875,6 +3882,11 @@ semantic_min_score = 0.2
 
 [agent]
 # Project context and the model's own checklist.
+# Package metadata and prompt assets are enabled by default. Package hooks and
+# codemods stay inert unless explicitly enabled AND their manifest is trusted.
+# packages_enabled = true
+# allow_package_hooks = false
+# allow_package_codemods = false
 use_project_instructions = true
 max_instruction_chars = 2000
 max_todo_chars = 1500
@@ -4175,7 +4187,8 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # max_read_lines caps one `read` call.
 # read_context_hint adds the enclosing signature and module imports to a
 # mid-file read.
-# use_project_instructions includes PEDACITO.md / AGENTS.md / CLAUDE.md.
+# use_project_instructions includes PEDACITO.md / AGENTS.md / CLAUDE.md /
+# GEMINI.md, plus nested instruction files for the paths a task names.
 # allow_write enables write/append/move/delete during gather.
 # allow_shell enables run/diagnose; commands execute without a shell.
 # allow_serve enables the background server registry (`serve` action and

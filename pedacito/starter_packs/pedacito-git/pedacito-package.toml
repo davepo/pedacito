@@ -1,0 +1,11 @@
+schema_version = 1
+name = "pedacito-git"
+version = "1.0.0"
+kind = "bundle"
+description = "Safe commit and pull-request preparation skills and commands."
+capabilities = ["prompts"]
+min_pedacito_version = "0.4.0"
+
+[assets]
+skills = ["skills"]
+commands = ["commands"]
