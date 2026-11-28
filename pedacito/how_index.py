@@ -293,7 +293,9 @@ CLI_COMMANDS = [
         "usage": "pdc pkg install|uninstall|list|audit|reload ...",
         "summary": "Install and audit local/Git packages or bundled starter "
                    "packs, inspect the package lockfile, or refresh the inert "
-                   "package inventory.",
+                   "package inventory. list and reload inspect BOTH the user "
+                   "store and the current project's .pedacito/packages/ unless "
+                   "--scope narrows them; each row carries its scope.",
         "keywords": ["package", "plugin", "custom command", "install package",
                      "package trust", "reload", "starter pack",
                      "bundled starter pack", "pedacito-python",
@@ -302,13 +304,15 @@ CLI_COMMANDS = [
         "examples": [
             "pdc pkg install pedacito-python --scope project",
             "pdc pkg install ./my-package --scope project",
-            "pdc pkg list --json",
+            "pdc pkg list",
+            "pdc pkg list --scope project --json",
             "pdc pkg audit my-package",
             "pdc pkg reload",
         ],
         "flags": [
             {"flag": "--scope user|project",
-             "help": "select the user or current-project package store"},
+             "help": "list only that store; omitted means user AND current "
+                     "project for list/reload, user for install/uninstall"},
             {"flag": "--dry-run", "help": "validate without installing"},
             {"flag": "--json", "help": "print machine-readable package data"},
         ],
@@ -456,12 +460,15 @@ CLI_COMMANDS = [
     },
     {
         "name": "plan",
-        "usage": "pedacito plan --check [PLAN] [PROJECT] [--impact] [--json]",
+        "usage": "pedacito plan --check [PLAN] [PROJECT] [--impact] [--json] "
+                 "| pedacito plan --init [PROJECT] [--force]",
         "summary": "Validate a checklist against the index before Auto or "
                    "Complex execution: contain every named path, resolve "
                    "explicit symbols, check dependency order and preview the "
                    "callers and tests. Warnings never block; definite errors "
-                   "exit 1 and an invalid plan exits 2.",
+                   "exit 1 and an invalid plan exits 2. --init writes a "
+                   "starter PLAN.md checklist (never overwriting without "
+                   "--force), and a missing plan hints at it.",
         "keywords": ["plan check", "validate plan", "impact", "callers",
                      "tests", "dependency order", "cycle", "preview",
                      "before auto", "before complex"],
@@ -470,6 +477,7 @@ CLI_COMMANDS = [
             "pedacito plan --check PLAN.md .",
             "pedacito plan --check PLAN.md . --impact",
             "pedacito plan --check PLAN.md . --json",
+            "pedacito plan --init .",
         ],
         "flags": [
             {"flag": "PLAN", "help": "the checklist (default: PLAN.md in the "
@@ -479,6 +487,11 @@ CLI_COMMANDS = [
                                         "order and impact; read-only"},
             {"flag": "--impact", "help": "print the conservative caller/test "
                                          "preview"},
+            {"flag": "--init", "help": "write a starter PLAN.md checklist when "
+                                       "it is missing; refuses to overwrite "
+                                       "without --force"},
+            {"flag": "--force", "help": "with --init: overwrite an existing "
+                                        "plan file"},
             {"flag": "--plan FILE", "help": "use this checklist instead of the "
                                             "positional PLAN"},
             {"flag": "--json", "help": "print issues and impact as JSON"},
@@ -1060,20 +1073,24 @@ CLI_COMMANDS = [
         "name": "watch",
         "usage": "pedacito watch [PROJECT] --glob '*.py' -t TASK "
                  "[--debounce-ms 1500] [--max-cost 0.50] [--max-minutes 5] "
-                 "[--once] [--json]",
+                 "[--once [--wait]] [--json]",
         "summary": "Watch a project and run a task when matching files change. "
                    "A debounced os.scandir snapshot (mtime + size) detects the "
                    "change; .git/, .pedacito/, node_modules/, .venv/, sensitive "
                    "files and symlinks are always skipped. Each triggered run is "
                    "worktree-isolated, D14 sandbox-gated and budget-capped. "
-                   "--once snapshots, debounces, fires once and exits.",
+                   "--once is an instant script/CI snapshot check (it does not "
+                   "wait); add --wait to poll until the first change arrives or "
+                   "--max-minutes expires, then fire once and exit.",
         "keywords": ["watch", "file watcher", "debounce", "on file change",
-                     "watch files", "auto run on save", "file trigger"],
+                     "watch files", "auto run on save", "file trigger",
+                     "wait for change", "watch once"],
         "examples": [
             "pedacito watch . --glob '*.py' -t 'run the tests'",
             "pedacito watch . --glob '*.py' --glob '*.md' -t 'rebuild docs'",
             "pedacito watch . --glob '*.rs' -t 'cargo test' --debounce-ms 2000",
             "pedacito watch . -t 'pytest' --once",
+            "pedacito watch . -t 'pytest' --once --wait --max-minutes 10",
         ],
         "flags": [
             {"flag": "PROJECT", "help": "project root (default: .)"},
@@ -1082,9 +1099,14 @@ CLI_COMMANDS = [
             {"flag": "--debounce-ms N",
              "help": "quiet period before a burst fires once (default 1500)"},
             {"flag": "--max-cost USD", "help": "cost cap per triggered run"},
-            {"flag": "--max-minutes N", "help": "time cap per run, minutes"},
-            {"flag": "--once", "help": "fire once and exit"},
-            {"flag": "--json", "help": "print one JSON object"},
+            {"flag": "--max-minutes N",
+             "help": "time cap per run, and the --once --wait deadline, minutes"},
+            {"flag": "--once", "help": "instant snapshot check: debounce, fire "
+                                      "at most once, exit (never waits)"},
+            {"flag": "--wait", "help": "with --once: poll until the first "
+                                      "matching change or --max-minutes expires"},
+            {"flag": "--json", "help": "print one JSON object (waited/timed_out "
+                                      "included)"},
         ],
         "common": False,
     },
@@ -1600,7 +1622,7 @@ CLI_COMMANDS = [
                  "[preview] RECIPE --file FILE [--symbol SYMBOL] "
                  "[--option KEY=VALUE ...] [PROJECT] | pedacito codemod "
                  "apply RECIPE --file FILE [--symbol SYMBOL] "
-                 "[--option KEY=VALUE ...] [PROJECT]",
+                 "[--option KEY=VALUE ...] [--allow-write] [PROJECT]",
         "summary": "Run one deterministic codemod recipe from the catalog: "
                    "add/remove import, print-to-logger, extract a constant, "
                    "add an annotation, add/remove a parameter, wrap a body in "
@@ -1610,10 +1632,12 @@ CLI_COMMANDS = [
                    "bindings and unsupported languages instead of guessing, "
                    "re-parses each output and preserves comments, encoding "
                    "and line endings. list and preview never write; preview "
-                   "is the default action. apply needs allow_write, the write "
-                   "policy and the normal snapshots, and lands as one atomic "
-                   "transaction -- partially written trees never survive. The "
-                   "same catalog is the agent's gated codemod action.",
+                   "is the default action. apply needs allow_write (pass "
+                   "--allow-write for this one command, or set allow_write = "
+                   "true in the user config), the write policy and the normal "
+                   "snapshots, and lands as one atomic transaction -- partially "
+                   "written trees never survive. The same catalog is the "
+                   "agent's gated codemod action.",
         "keywords": ["codemod", "recipe", "refactor", "add import",
                      "remove import", "print logging", "logger",
                      "extract constant", "annotation", "type hint",
@@ -1630,6 +1654,7 @@ CLI_COMMANDS = [
             "pedacito codemod apply print_to_logger --file app.py --root .",
             "pedacito codemod apply add_param --file pkg/core.py "
             "--symbol f --option name=retries --option default=3",
+            "pedacito codemod apply print_to_logger --file app.py --allow-write",
         ],
         "flags": [
             {"flag": "list", "help": "print the recipe catalog with option "
@@ -1638,6 +1663,9 @@ CLI_COMMANDS = [
                                         "(default when the action is omitted)"},
             {"flag": "apply", "help": "write through one atomic, snapshotted "
                                       "transaction (needs allow_write)"},
+            {"flag": "--allow-write", "help": "with apply: the explicit CLI "
+                                              "opt-in, like ask --apply; safe "
+                                              "mode still refuses"},
             {"flag": "RECIPE", "help": "recipe id from `pedacito codemod "
                                        "list`; path separators are refused"},
             {"flag": "--file FILE", "help": "project-relative source file the "
@@ -1760,20 +1788,27 @@ CLI_COMMANDS = [
         "name": "context",
         "usage": "pedacito context [PROJECT] [--task TEXT] [--json]",
         "summary": "Show what the next task would load: the repo brief, the map "
-                   "tier, instructions, rules, matched skills and memory, with "
-                   "token estimates and the active prompt profile. Offline; "
-                   "makes no model call.",
+                   "tier, instructions, path-scoped nested instructions, rules, "
+                   "matched skills and memory, with token estimates and the "
+                   "active prompt profile. With --task, paths named in the task "
+                   "(or indexed paths they match) contribute their nested "
+                   "AGENTS.md/CLAUDE.md/GEMINI.md instructions as "
+                   "`nested_instructions`. Offline; makes no model call.",
         "keywords": ["context", "what gets loaded", "prompt context", "brief",
-                     "token estimate", "prompt profile", "skills matched"],
+                     "token estimate", "prompt profile", "skills matched",
+                     "nested instructions", "path-scoped instructions"],
         "examples": [
             "pedacito context .",
             "pedacito context . --task \"add a retry to the fetcher\"",
-            "pedacito context . --json",
+            "pedacito context . --task \"update web/app.py\" --json",
         ],
         "flags": [
             {"flag": "PATH...", "help": "the project (default: .)"},
-            {"flag": "--task TEXT", "help": "task text: shows which skills match it"},
-            {"flag": "--json", "help": "print structured JSON"},
+            {"flag": "--task TEXT", "help": "task text: shows matching skills "
+                                            "and nested instructions for the "
+                                            "paths it names"},
+            {"flag": "--json", "help": "print structured JSON, including "
+                                       "nested_instructions"},
         ],
     },
     {

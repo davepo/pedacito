@@ -365,7 +365,7 @@ def test_watch_once_does_not_fire_without_changes(tmp_path, monkeypatch, cfg):
     ])
     out = watcher.watch_once(rule, cfg, _sleep=lambda s: None,
                              _snapshot=lambda *a, **k: next(seq))
-    assert out == {"fired": False, "changed": []}
+    assert out == {"fired": False, "changed": [], "waited": False}
 
 
 def test_run_watcher_triggers_then_resets_the_baseline(tmp_path, monkeypatch, cfg):

@@ -193,7 +193,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito ask PROJ -t "..."` | Run one task. Dry run by default. Add `--review`, `--apply`, `--plan`, `--refine`, `--jsonl`, or `--json` |
 | `pedacito explain PROJ -q "..."` | Answer a question about the code. Never edits |
 | `pedacito auto PROJ -t "..."` | Turn a goal into a checklist, then implement it task by task |
-| `pedacito plan --check [PLAN] [PROJECT]` | Validate a checklist against the index before an Auto or Complex run; `--impact` previews callers and tests. Exit 0 clean/warnings, 1 definite errors, 2 invalid |
+| `pedacito plan --check [PLAN] [PROJECT]` | Validate a checklist against the index before an Auto or Complex run; `--impact` previews callers and tests. Exit 0 clean/warnings, 1 definite errors, 2 invalid. `pedacito plan --init [PROJECT]` writes a starter `PLAN.md` (refuses to overwrite without `--force`), and a missing checklist hints at both `--plan FILE` and `--init` |
 | `pedacito autopsy --last [PROJECT]` | Classify why the last run failed, from its recorded typed events; read-only, no model call. Exit 0 always |
 | `pedacito tools [PROJECT] [--task TEXT]` | Show which tools the model is offered for a task, the reason each is on or off, and its permission; read-only. `--allow-tool NAME` on `ask`/`auto` restores one pruned tool for that task only |
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Show a run's prompt budget and provenance: section order, token counts, counting method, hashes and dispositions. `--compare` diffs ids/hashes/counts against an earlier run; never prompt text |
@@ -206,12 +206,12 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervise live daemon/background sessions: list them, attach a client, queue a steering message, cancel one, or show its redacted diff. `list` exits 0 with an empty list when no daemon runs |
 | `pedacito sessions [--json]` | Alias of `pedacito agents list`: list the live daemon/background sessions (empty when no daemon runs) |
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Local cron tasks (no OS registration). `add --id NAME --cron '0 3 * * *' --project . -t '...'`; every triggered run is worktree-isolated, D14 sandbox-gated and budget-capped (`--max-cost`, `--max-minutes`) |
-| `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--max-cost 0.50] [--max-minutes 5] [--once] [--json]` | Debounced file-triggered tasks. The `os.scandir` snapshotter skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks; each run uses the same worktree + sandbox + budget guard |
+| `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--max-cost 0.50] [--max-minutes 5] [--once [--wait]] [--json]` | Debounced file-triggered tasks. The `os.scandir` snapshotter skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks; each run uses the same worktree + sandbox + budget guard. `--once` is an instant script/CI check (`"waited": false` in JSON); `--once --wait` polls until the first matching change or `--max-minutes`, then fires once and exits |
 | `pedacito how "..."` | Built-in help for the CLI, the GUI, and settings |
 | `pedacito undo PROJ` | Restore the workspace to the state immediately before the last run; `--list` shows the checkpoint tree |
 | `pedacito checkpoints` | List time-travel checkpoints and the active head; `--limit` and `--json` shape the output |
 | `pedacito export [SESSION\|last] [PROJ] [--format html\|md\|json] [--out FILE]` | Export one session log with secrets masked, as Markdown, JSON or a self-contained HTML page (no scripts or external resources). `--out` writes inside the project only. TUI: `/export [html\|md\|json] [FILE]` |
-| `pedacito context [PROJ] [--task TEXT] [--json]` | Show what the next task would load: repo brief, map tier, instructions, rules, matched skills, memory, token estimates and the active `prompt_profile`. Offline; no model call |
+| `pedacito context [PROJ] [--task TEXT] [--json]` | Show what the next task would load: repo brief, map tier, instructions, path-scoped nested instructions, rules, matched skills, memory, token estimates and the active `prompt_profile`. With `--task`, paths it names contribute their nested `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` files as `nested_instructions`. Offline; no model call |
 | `pedacito history [PROJ] [--limit N] [--search QUERY] [--json]` | One timeline of session logs and checkpoints, newest first, with redacted token and cost totals |
 | `pedacito checkout ID` | Restore the whole workspace or one `--file` from a checkpoint id (a unique prefix works) |
 | `pedacito recover ACTION ...` | `list [PROJECT]` shows unfinished journals by UUID; `rollback TASK_ID [PROJECT] [--apply]` previews the bound pre-run checkpoint and writes only with `--apply`. `resume` and `cleanup` refuse when safety cannot be proved |
@@ -219,11 +219,11 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito update [--run]` | Check PyPI for a newer Pedacito and optionally upgrade this install |
 | `pedacito deps [status\|install EXTRA]` | Show the optional extras' installed/version state and install one (`vision`, `browser`, `keyring`, `full`) via `pipx inject` or `pip install`, always after `--yes` confirmation or a `--dry-run` preview; never through a shell |
 | `pedacito restore PROJ` | Undo the last write |
-| `pedacito pkg install|uninstall|list|audit|reload` | Manage offline-first local packages, their SHA-256 lockfile, and package audits; `--scope project` selects the project store |
+| `pedacito pkg install|uninstall|list|audit|reload` | Manage offline-first local packages, their SHA-256 lockfile, and package audits. `list` and `reload` inspect BOTH the user store and the current project's `.pedacito/packages/` unless `--scope user|project` narrows them; every row is tagged with its scope. An untrusted audit prints the `pdc trust --package NAME` hint |
 | `pedacito commit [--all] [-m MSG] [-y]` | Scan the staged diff for secrets, then create a local commit. Never pushes; `--no-model` drafts the message offline and `--allow-secrets` is the explicit override |
 | `pedacito pr [--base main] [--draft] [--dry-run] [-y]` | Draft a grounded title/body from the branch diff, commit log and recent checkpoints, then open the pull request with `gh`. Never pushes the branch |
 | `pedacito rename OLD NEW` | Multi-file symbol rename through the AST and the tokenizer, no model call. `--file` scopes it, `--strings` also renames whole-word string literals, `--include-labels` only test-label strings, `--apply` writes (default: diff preview) |
-| `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | List, preview or apply one deterministic codemod recipe (13 ids: imports, print→logger, extract constant, annotation, parameter, wrap try/context, move symbol/file, deprecated, re-export). `--file`, `--symbol` and repeatable `--option KEY=VALUE`; preview is the default; apply needs `allow_write` and lands one atomic, snapshotted transaction. The agent's `codemod` action exposes the same catalog through `operation=list\|preview\|apply` |
+| `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | List, preview or apply one deterministic codemod recipe (13 ids: imports, print→logger, extract constant, annotation, parameter, wrap try/context, move symbol/file, deprecated, re-export). `--file`, `--symbol` and repeatable `--option KEY=VALUE`; preview is the default; apply needs `allow_write` (or the explicit `--allow-write` opt-in, like `ask --apply`) and lands one atomic, snapshotted transaction. The agent's `codemod` action exposes the same catalog through `operation=list\|preview\|apply` |
 | `pedacito recipe list\|show\|run NAME` | List bundled, user (config-dir `recipes/*.toml`) and project (`.pedacito/recipes/*.toml`) prompt recipes; `show` prints one prompt, and `run NAME [PROJECT] --var K=V ...` renders it and runs the ordinary `ask` engine. `--dry-run` prints the rendered prompt offline; `--json` is machine-readable. Bundled: `review-pr`, `add-tests`, `fix-lint`, `explain-arch` |
 | `pedacito image PROMPT` | Generate one image with a configured image-model profile (`--out`, `--size WxH`, `--steps`, `--seed`, `--negative`, `--json`). Saved under `.pedacito/images/` |
 | `pedacito index`, `map`, `files`, `cost` | Build and inspect the index. These need no model call, except `index` summaries |
@@ -279,7 +279,7 @@ pedacito codemod list .
 pedacito codemod preview add_import --file app.py \
   --option module=typing --option name=Any
 pedacito codemod add_import --file app.py --option module=os   # preview is the default
-pedacito codemod apply print_to_logger --file app.py           # needs allow_write
+pedacito codemod apply print_to_logger --file app.py --allow-write  # explicit opt-in
 ```
 
 The 13 recipe ids are `add_param`, `remove_param`, `add_import`,
@@ -293,8 +293,10 @@ through `..` or a symlink/junction, a protected path, or a secrets file is
 refused before anything is read or written.
 
 `preview` and `list` are side-effect free: no index build, backup, checkpoint or
-source write happens. `apply` requires `allow_write = true`, an allowing write
-policy, and the same snapshots as any other mutation; every touched file must
+source write happens. `apply` requires `allow_write` — pass `--allow-write` for
+this one command, or set `allow_write = true` in the user config (safe mode
+still refuses) — plus an allowing write policy, and the same snapshots as any
+other mutation; every touched file must
 still parse before the single atomic transaction commits, so a partially
 written tree never survives. An existing index is refreshed in place after a
 successful apply (no model call). The gather loop offers the same catalog as
@@ -696,9 +698,11 @@ contract and the privacy trade are in
 `pdc pkg install PATH` installs a validated `pedacito-package.toml` package into
 the user store; add `--scope project` to use `.pedacito/packages/` instead.
 Git URLs are cloned with Git and package code is not imported or run. Use
-`pdc pkg audit NAME`, `pdc pkg list --json`, `pdc pkg reload`, and
-`pdc pkg uninstall NAME` to inspect and manage the lockfile. Trust a manifest
-after review with `pdc trust --package NAME_OR_PATH`.
+`pdc pkg list` and `pdc pkg reload` to see BOTH stores (each row is tagged
+`(user)` or `(project)`); pass `--scope user|project` to filter. Use
+`pdc pkg audit NAME` and `pdc pkg uninstall NAME` to inspect and manage the
+lockfile; an untrusted audit prints the exact
+`pdc trust --package NAME_OR_PATH` command to review and pin it.
 
 Package-defined command templates are invoked in the TUI as `/command-name`.
 They accept `$ARGUMENTS`, `$1` through `$9`, and safe project-relative `@file`
@@ -943,10 +947,17 @@ changing project source files (it may refresh the static index cache under
 `.pedacito/`):
 
 ```bash
+pedacito plan --init .                      # create a starter PLAN.md checklist
+pedacito plan --init . --force              # overwrite an existing checklist
 pedacito plan --check PLAN.md .             # validate the checklist
 pedacito plan --check PLAN.md . --impact    # preview callers and tests too
 pedacito plan --check PLAN.md . --json      # machine-readable report for CI
 ```
+
+`--init` writes the starter only when the file is missing; an existing plan is
+left untouched unless `--force` is explicit. When `--check` finds no checklist,
+it names both remedies: `--plan FILE` to point at another file, and
+`pedacito plan --init` to create the default one.
 
 The check is index-backed and deliberately conservative. It contains the plan
 path and every file mention with `security.resolve_safe_path`; a traversal, an

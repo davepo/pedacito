@@ -29,6 +29,7 @@ import argparse
 import fnmatch
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -302,6 +303,20 @@ def _fallback_profile_for_tui(root: Path, explicit: str | None) -> str:
     return order[0]
 
 
+# Commands that inspect local state and never talk to a model. Their config
+# load must not print the [auto-fit] hardware banner on stderr: a script that
+# asked for `pkg list --json`, `history` or `doctor` should see only its own
+# output. Model-backed commands keep the banner (it explains budget changes).
+_NON_MODEL_COMMANDS = frozenset({
+    "restore", "checkpoints", "checkout", "undo", "history", "context",
+    "export", "doctor", "pkg", "redteam", "artifacts", "agents", "schedule",
+    "deps", "bundle", "tools", "autopsy", "prompt", "plan", "codemod",
+    "import", "tests", "webcheck", "domcheck", "parsers", "models", "profile",
+    "profiles", "skills", "memory", "trust", "prune", "reset", "worktree",
+    "daemon", "recover", "lsp", "mcp", "procs", "serve", "update", "setup",
+})
+
+
 def _config(args) -> Config:
     """Load the Config from files/profile, then apply command-line overrides."""
     # `config` must be able to inspect a file that lacks the mandatory vram_gb.
@@ -410,7 +425,7 @@ def _config(args) -> Config:
     # `config` skips this so it reports the true sources. `tui` starts before
     # any model connection and fits lazily when its first task runs.
     if getattr(args, "cmd", "") not in ("config", "tui"):
-        auto_fit(cfg, verbose=True)
+        auto_fit(cfg, verbose=getattr(args, "cmd", "") not in _NON_MODEL_COMMANDS)
     # A measured model card (`pedacito calibrate`) fills settings the user
     # left at their defaults; explicit values always win.
     if getattr(args, "cmd", "") not in ("config", "calibrate"):
@@ -1696,12 +1711,61 @@ def _load_plan_index(root: Path, cfg):
     return idx
 
 
+PLAN_STARTER = """# Plan
+
+Goal: describe the change in one or two lines.
+
+- [ ] Read the files and tests this change touches.
+- [ ] Implement the change in the smallest coherent step.
+- [ ] Add or update the tests that prove the change.
+- [ ] Run the tests and the project checks, then fix any regression.
+"""
+
+
+def _init_plan(args) -> int:
+    """`pedacito plan --init`: write a starter checklist, never silently
+    overwriting an existing plan unless --force is passed."""
+    root, plan_arg = _plan_cli_targets(args)
+    if not root.is_dir():
+        print(i18n.t("cli.plan.invalid", message=f"not a directory: {root}"),
+              file=sys.stderr)
+        return 2
+    args.root = str(root)
+    cfg = _light_config(args)
+    plan_path = plan_arg or (root / cfg.auto_plan_file)
+    try:
+        rel = plan_path.resolve().relative_to(root.resolve()).as_posix()
+        target = security.resolve_safe_path(root, rel)
+    except (ValueError, security.SecurityError) as exc:
+        print(i18n.t("cli.plan.invalid", message=str(exc)), file=sys.stderr)
+        return 2
+    shown = plan_path.relative_to(root).as_posix() \
+        if plan_path.is_relative_to(root) else str(plan_path)
+    if target.exists() and not getattr(args, "force", False):
+        print(i18n.t("cli.plan.init.exists", plan=shown), file=sys.stderr)
+        return 1
+    allowed, reason = security.check_sensitive_write(
+        root, rel, action="plan init")
+    if not allowed:
+        print(i18n.t("cli.plan.init.refused", reason=reason), file=sys.stderr)
+        return 2
+    try:
+        fileio.write(target, PLAN_STARTER)
+    except OSError as exc:
+        print(i18n.t("cli.plan.init.error", error=str(exc)), file=sys.stderr)
+        return 2
+    print(i18n.t("cli.plan.init.created", plan=shown))
+    return 0
+
+
 def _cmd_plan(args) -> int:
     """`pedacito plan --check`: validate a checklist and preview its impact."""
     from dataclasses import asdict
 
     from . import plan as plan_mod
 
+    if getattr(args, "init", False):
+        return _init_plan(args)
     if not getattr(args, "check", False) and not getattr(args, "impact", False):
         print(i18n.t("cli.plan.usage"), file=sys.stderr)
         return 2
@@ -1724,6 +1788,7 @@ def _cmd_plan(args) -> int:
         shown_plan = plan_path.relative_to(root).as_posix()
     except ValueError:
         shown_plan = str(plan_path)
+    hint = "" if plan_path.is_file() else i18n.t("cli.plan.missing_hint")
 
     if getattr(args, "json", False):
         print(json.dumps({
@@ -1731,12 +1796,15 @@ def _cmd_plan(args) -> int:
             "issues": [asdict(i) for i in issues],
             "impact": asdict(impact),
             "exit_code": code,
+            "hint": hint,
         }, ensure_ascii=False, indent=2))
         return code
 
     print(i18n.t("cli.plan.header", plan=shown_plan))
     for issue in issues:
         print(plan_mod.render_issue(issue))
+    if hint:
+        print(hint)
     if getattr(args, "impact", False):
         print(i18n.t("cli.plan.impact.header"))
         for line in plan_mod.render_impact(impact):
@@ -3479,6 +3547,76 @@ def _cmd_export(args) -> int:
     return 0
 
 
+# A file-like token in a task ("web/app.py", "src\core.py"), used only to
+# find the paths whose nested instruction files apply.
+_CONTEXT_PATH_RE = re.compile(
+    r"(?<![\w./\\-])((?:[\w.-]+[/\\])*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7})"
+    r"(?![\w/\\-])")
+
+
+def _context_task_paths(root: Path, idx, task: str) -> list[str]:
+    """Project-relative paths a task names, in index spelling when possible."""
+    from . import fileio as fileio_mod
+    if not task:
+        return []
+    targets: list[str] = []
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for match in _CONTEXT_PATH_RE.finditer(task):
+        token = match.group(1).replace("\\", "/").strip("`\"'")
+        normalized = fileio_mod.normalise_rel(token).lower()
+        if normalized and normalized not in tokens:
+            tokens.append(normalized)
+        rel = idx.resolve_file(token) if idx is not None else None
+        if rel is None:
+            candidate = fileio_mod.normalise_rel(token)
+            parts = candidate.split("/")
+            if candidate and ".." not in parts:
+                try:
+                    exists = security.resolve_safe_path(
+                        root, candidate).exists()
+                except security.SecurityError:
+                    exists = False
+                if exists:
+                    rel = candidate
+        if rel and rel not in seen:
+            seen.add(rel)
+            targets.append(rel)
+    if idx is not None and tokens:
+        for rel in idx.files:
+            if rel in seen:
+                continue
+            key = rel.lower()
+            # Same direction as the agent's coverage matcher: a bare
+            # `app.py` may name `web/app.py`, but `web/app.py` must not add a
+            # separate root `app.py` (and its unrelated nested instructions).
+            if any(key == token or key.endswith("/" + token)
+                   for token in tokens):
+                seen.add(rel)
+                targets.append(rel)
+    return targets
+
+
+def _context_nested_instructions(root: Path, idx, cfg,
+                                 task: str) -> list[dict[str, object]]:
+    """Nested instruction files that apply to the task's target paths."""
+    from . import instructions as instructions_mod
+    if cfg is not None and not getattr(cfg, "use_project_instructions", True):
+        return []
+    root_rel, _ = instructions_mod.find(root)
+    rows: dict[str, int] = {}
+    for target in _context_task_paths(root, idx, task):
+        for rel, text in instructions_mod.find_for_path(root, target):
+            # The root file already rides the system prompt and is reported
+            # separately as `instructions`; only nested files belong here.
+            if rel == root_rel or rel in rows:
+                continue
+            stripped = (text or "").strip()
+            if stripped:
+                rows[rel] = estimate_tokens(stripped)
+    return [{"file": rel, "tokens": rows[rel]} for rel in sorted(rows)]
+
+
 def _cmd_context(args) -> int:
     """`pedacito context`: what the next task would load, with token counts.
     Offline: no model call is made."""
@@ -3499,6 +3637,8 @@ def _cmd_context(args) -> int:
     instr_text = instructions_mod.render(root, cfg)
     rules_text = prompts_mod.project_rules_block(cfg, root)
     memory_text = memory_mod.render(root, cfg)
+    nested = _context_nested_instructions(root, idx, cfg, task)
+    nested_tokens = sum(int(row["tokens"]) for row in nested)
     matched = [s["name"] for s in skills_mod.select_skills(root, task, cfg)] \
         if task else []
     available = skills_mod.names(root, cfg)
@@ -3517,11 +3657,12 @@ def _cmd_context(args) -> int:
         "brief": scrub(brief_text or ""),
         "map": {"tier": tier, "tokens": tokens["map"]},
         "instructions": {"file": instr_rel, "tokens": tokens["instructions"]},
+        "nested_instructions": nested,
         "rules": {"file": ".pedacito/rules.md" if rules_text else "",
                   "tokens": tokens["rules"]},
         "skills": {"matched": matched, "available": available},
         "memory": {"tokens": tokens["memory"]},
-        "tokens_total": sum(tokens.values()),
+        "tokens_total": sum(tokens.values()) + nested_tokens,
         "safe_mode": bool(getattr(cfg, "safe_mode", False)),
     }
     if getattr(args, "json", False):
@@ -3533,6 +3674,10 @@ def _cmd_context(args) -> int:
     print(report["brief"] or "  (none)")
     print(f"\nMap tier: {tier} (~{tokens['map']} tokens in every prompt)")
     print(f"Instructions: {instr_rel or 'none'} (~{tokens['instructions']} tokens)")
+    if task:
+        shown_nested = ", ".join(
+            f"{row['file']} (~{row['tokens']} tokens)" for row in nested)
+        print(f"Nested instructions: {shown_nested or 'none for task targets'}")
     print(f"Rules: {report['rules']['file'] or 'none'} "
           f"(~{tokens['rules']} tokens)")
     if not task:
@@ -4170,6 +4315,10 @@ def _cmd_watch(args) -> int:
     if not task:
         print("ERROR: --task is required for `pedacito watch`", file=sys.stderr)
         return 2
+    wait = bool(getattr(args, "wait", False))
+    if wait and not getattr(args, "once", False):
+        print(i18n.t("cli.watch.wait_requires_once"), file=sys.stderr)
+        return 2
     project = Path(getattr(args, "project", None) or ".").expanduser().resolve()
     globs = tuple(getattr(args, "glob", None) or ()) or ("*",)
     rule = watcher.WatchRule(
@@ -4182,7 +4331,7 @@ def _cmd_watch(args) -> int:
     cfg = _light_config(args)
     try:
         if getattr(args, "once", False):
-            result = watcher.watch_once(rule, cfg)
+            result = watcher.watch_once(rule, cfg, wait=wait)
         else:
             result = watcher.run_watcher(rule, cfg)
     except sandbox_mod.SandboxRefused as exc:
@@ -4194,6 +4343,10 @@ def _cmd_watch(args) -> int:
         if result.get("fired"):
             changed = ", ".join(result.get("changed", [])[:10])
             print(f"fired task ({changed})")
+        elif result.get("timed_out"):
+            print(i18n.t("cli.watch.timed_out",
+                         minutes=float(getattr(args, "max_minutes", 5.0)
+                                       or 0.0)))
         else:
             print("no changes")
     return 0
@@ -4592,9 +4745,15 @@ def _cmd_pkg(args) -> int:
     root = getattr(args, "root", None)
     scope = getattr(args, "scope", "user")
     try:
-        if action in ("list", "reload", "audit") and scope == "project":
+        if action == "audit" and scope == "project":
             root = packages_mod._packages_root(
                 "project", Path(root).expanduser() if root else Path.cwd())
+        # `list`/`reload` keep scope=None when --scope is omitted: the package
+        # module then reads the user store AND the current project store. An
+        # explicit --scope keeps the old meaning of --root (the store itself
+        # for user scope, the project root for project scope).
+        if action in ("list", "reload"):
+            root = Path(root).expanduser() if root else None
         if action == "install":
             result = packages_mod.install_package(
                 args.source, scope=scope, root=root, trust=args.trust,
@@ -4614,7 +4773,7 @@ def _cmd_pkg(args) -> int:
                 payload = {"removed": result, "name": args.name}
         elif action == "list":
             payload = []
-            for item in packages_mod.list_packages(root=root):
+            for item in packages_mod.list_packages(root=root, scope=scope):
                 entry = asdict(item)
                 entry["path"] = item.path.as_posix()
                 payload.append(entry)
@@ -4623,7 +4782,8 @@ def _cmd_pkg(args) -> int:
             payload = asdict(report)
         else:
             payload = [asdict(item) | {"path": item.path.as_posix()}
-                       for item in packages_mod.reload_packages(root=root)]
+                       for item in packages_mod.reload_packages(
+                           root=root, scope=scope)]
         safe_payload = safety.redact(json.dumps(payload, default=str))
         if args.json:
             print(safe_payload)
@@ -4633,9 +4793,12 @@ def _cmd_pkg(args) -> int:
                 if not rows:
                     print("No packages installed.")
                 for row in rows:
+                    where = (f" ({row['scope']})"
+                             if row.get("scope") else "")
                     print(f"{row.get('name')} {row.get('version')} "
                           f"[{row.get('kind')}] "
-                          f"{'trusted' if row.get('trusted') else 'untrusted'}")
+                          f"{'trusted' if row.get('trusted') else 'untrusted'}"
+                          f"{where}")
                 starters = packages_mod.list_starter_packs()
                 if starters:
                     print(i18n.t(
@@ -5344,6 +5507,12 @@ def _cmd_codemod(args) -> int:
         result = codemod_mod.preview(root, request, index=index, cfg=cfg)
         return _print_codemod_result(result, recipe, applied=False, root=root)
 
+    # `--allow-write` is the explicit CLI opt-in for this one apply, matching
+    # `ask --apply`; safe mode still wins and keeps the command read-only.
+    if (getattr(args, "allow_write", False)
+            and not getattr(cfg, "safe_mode", False)):
+        cfg.allow_write = True
+        cfg.sources["allow_write"] = "--allow-write"
     if not getattr(cfg, "allow_write", False):
         return _codemod_fail(i18n.t("cli.codemod.denied_write"))
     ok, reason = workspace.check_maintenance_safe(
@@ -6330,6 +6499,10 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                         help=t("cli.plan.opt.check"))
     p_plan.add_argument("--impact", action="store_true",
                         help=t("cli.plan.opt.impact"))
+    p_plan.add_argument("--init", action="store_true",
+                        help=t("cli.plan.opt.init"))
+    p_plan.add_argument("--force", action="store_true",
+                        help=t("cli.plan.opt.force"))
     p_plan.add_argument("--plan", dest="plan_file", metavar="FILE",
                         default=None, help=t("cli.plan.opt.plan"))
     p_plan.add_argument("--json", action="store_true",
@@ -6546,9 +6719,13 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_watch.add_argument("--max-cost", type=float, default=0.50,
                          metavar="USD", help="cost cap per triggered run")
     p_watch.add_argument("--max-minutes", type=float, default=5.0,
-                         metavar="N", help="time cap per triggered run, minutes")
+                         metavar="N",
+                         help="time cap per triggered run; with --once --wait, "
+                              "the wait deadline (minutes)")
     p_watch.add_argument("--once", action="store_true",
-                         help="snapshot, debounce, then fire once and exit")
+                         help=t("cli.watch.opt.once"))
+    p_watch.add_argument("--wait", action="store_true",
+                         help=t("cli.watch.opt.wait"))
     p_watch.add_argument("--json", action="store_true",
                          help="print one JSON object")
     p_watch.set_defaults(apply=False, review=False, no_review=True,
@@ -6849,8 +7026,10 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                                  help=t("cli.pkg.opt.json"))
     for action in ("list", "reload"):
         parser = pkg_sub.add_parser(action, help=t(f"cli.pkg.{action}"))
-        parser.add_argument("--scope", choices=("user", "project"), default="user",
-                            help=t("cli.pkg.opt.scope"))
+        # Omitted --scope means BOTH stores: the user store and the current
+        # project's .pedacito/packages/. An explicit value filters.
+        parser.add_argument("--scope", choices=("user", "project"), default=None,
+                            help=t("cli.pkg.opt.scope_both"))
         parser.add_argument("--root", default=None)
         parser.add_argument("--dry-run", action="store_true",
                             help=t("cli.pkg.opt.dry_run"))
@@ -6990,6 +7169,10 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                                  help=t("cli.codemod.opt.config"))
         p_cm_action.add_argument("--profile", metavar="NAME",
                                  help=t("cli.codemod.opt.profile"))
+        if codemod_action == "apply":
+            p_cm_action.add_argument(
+                "--allow-write", dest="allow_write", action="store_true",
+                help=t("cli.codemod.opt.allow_write"))
         p_cm_action.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
                                  default=argparse.SUPPRESS,
                                  help=t("cli.opt.lang"))
