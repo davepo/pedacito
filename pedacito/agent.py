@@ -46,6 +46,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import autopsy as autopsy_mod
 from . import config as config_mod
 from . import diagnostics as diagnostics_mod
 from . import events as events_mod
@@ -57,6 +58,7 @@ from . import imagegen as imagegen_mod
 from . import instructions as instructions_mod
 from . import mcp as mcp_mod
 from . import memory as memory_mod
+from . import prompt_inspect as prompt_inspect_mod
 from . import prompts as prompts_mod
 from . import safety
 from . import select as select_mod
@@ -64,8 +66,9 @@ from . import sessions as sessions_mod
 from . import skills as skills_mod
 from . import steering as steering_mod
 from . import todo as todo_mod
-from .config import is_hosted
-from .edits import Result, apply_edits, locate, malformed_blocks, parse_edits
+from .config import atomic_edits_enabled, is_hosted
+from .edits import (Result, apply_edits, apply_edits_atomic, locate,
+                    malformed_blocks, parse_edits)
 from .llm import (IMAGE_TOKENS_ESTIMATE, CancelledError, LLMError,
                   _append_message_text, _is_local_server,
                   estimate_messages, estimate_tokens)
@@ -75,6 +78,10 @@ from . import tools as tools_mod
 # Re-asks after a gather step reply dies at the output cap or has no salvageable
 # JSON, before giving up and answering from what was gathered.
 _MAX_GATHER_RECOVERIES = 2
+
+# Structured-mode (WP-4101B) re-asks after a reply fails strict JSON parsing or
+# local validation before the run accepts the explicit no-change object.
+_MAX_STRUCTURED_REASKS = 2
 
 # Consecutive re-reads that add no new source before gather stops (one duplicate
 # only gets a compact "already read" observation).
@@ -88,13 +95,13 @@ _MAX_REPEATED_STEPS = 3
 # Read-only steps whose result cannot change when the previous step is the
 # identical call. `read` has its own duplicate-range guard.
 _DEDUP_STEP_ACTIONS = {"grep", "find", "outline", "usages", "callers",
-                       "sessions", "diff", "git_diff", "diagnose"}
+                       "sessions", "diff", "git_diff", "diagnose", "api"}
 
 # Read-only steps whose repeat (even many steps later) adds nothing while the
 # index, the conversation and the working tree are unchanged.
 _CACHEABLE_ACTIONS = {"grep", "find", "outline", "usages", "callers",
                       "context", "git", "git_diff", "diagnose", "sessions",
-                      "fetch", "fetch_url", "web_search"}
+                      "fetch", "fetch_url", "web_search", "api"}
 # Steps that can change what the cacheable ones return.
 _MUTATING = {"write", "append", "move", "delete", "undo", "rename",
              "rename_symbol", "run",
@@ -102,6 +109,13 @@ _MUTATING = {"write", "append", "move", "delete", "undo", "rename",
 
 # Steps discarded for a cut-off payload before gather gives up.
 _MAX_PAYLOAD_CUTS = 2
+
+
+def _obs_code_fields(obs: str) -> dict:
+    """The typed cause of one observation, for the `step` event (empty when
+    the observation carries no known harness marker)."""
+    code = autopsy_mod.classify_observation(obs)
+    return {"obs_code": code} if code else {}
 
 # Consecutive malformed steps (rejected before dispatch, so they never reach
 # the dispatched-error streak) before gather gives up and answers with what
@@ -1464,6 +1478,13 @@ class Agent:
         self.live_evidence_kinds: set[str] = set()
         # Telemetry sink (events.EventLog); bound on first gather.
         self.events = None
+        # Prompt budget provenance for the last gather/answer (PromptReport):
+        # hashes and counts only, never section text. `_prompt_capture` is
+        # reactivated across the two phases so answer sections append to the
+        # same run report.
+        self.prompt_report = None
+        self._prompt_capture = None
+        self._prompt_prev = None
         # Gather conversation kept for answer continuation (see answer()).
         self._messages: list[dict] = []
         # Content-addressed evidence store and the read ledger:
@@ -1723,6 +1744,65 @@ class Agent:
         if self.events is not None:
             self.events.emit(kind, **fields)
 
+    # ------------------------------------------------- prompt provenance
+    def _prompt_begin(self, root) -> None:
+        """Start (or restart) this run's prompt capture.
+
+        The capture stores hashes, lengths, dispositions and rule/skill/
+        memory IDs only; section text is hashed and discarded immediately.
+        It never changes a message, a prompt prefix or a request body.
+        """
+        session_id = ""
+        try:
+            from . import session_ctx
+            sess = session_ctx.current_session()
+            if sess is not None:
+                session_id = sess.session_id
+        except Exception:
+            session_id = ""
+        actions: tuple[str, ...] = ()
+        try:
+            actions = tools_mod.schema_action_names(schema_for(self.cfg))
+        except Exception:
+            actions = ()
+        self._prompt_prev = prompt_inspect_mod.current_capture()
+        self._prompt_capture = prompt_inspect_mod.begin_capture(
+            model=str(getattr(self.cfg, "model", "") or ""),
+            root=root,
+            session_id=session_id,
+            schema_actions=actions,
+        )
+
+    def _prompt_rest(self) -> None:
+        """Restore whatever capture was active before this agent's phase."""
+        prompt_inspect_mod.activate(self._prompt_prev)
+
+    def _prompt_finish(self) -> None:
+        """Persist + emit the current report; never fail the task."""
+        capture = self._prompt_capture
+        if capture is None:
+            return
+        try:
+            self.prompt_report = capture.report()
+            capture.save(force=True)
+            events_mod.emit_prompt_report(self.events, self.prompt_report)
+        except Exception:
+            pass
+
+    def _prompt_resume(self):
+        """Reactivate this run's capture for the answer phase."""
+        capture = self._prompt_capture
+        if capture is None:
+            try:
+                root = getattr(self.index, "root", None)
+            except Exception:
+                root = None
+            self._prompt_begin(root)
+            capture = self._prompt_capture
+        if capture is None:
+            return None
+        return prompt_inspect_mod.activate(capture)
+
     def _run_cancelled(self) -> bool:
         """True when the active run's cancel token was set (GUI Stop/TUI
         Ctrl-C). Checked between gather steps so no new model call starts."""
@@ -1763,7 +1843,7 @@ class Agent:
 
     def _hook(self, event: str, **fields):
         """Fire a user hook (hooks.py) when one is configured for `event`."""
-        if not hooks_mod.has_hooks(self.cfg, event):
+        if not hooks_mod.has_hooks(self.cfg, event, self.index.root):
             return hooks_mod.HookResult()
         return hooks_mod.fire(self.cfg, self.index.root, event, **fields)
 
@@ -2248,6 +2328,41 @@ class Agent:
                     "and say what you assumed.")
         return f"USER ANSWER: {answer[:500]}"
 
+    def _path_scoped_targets(self, task: str) -> list[str]:
+        """Project-relative paths the task names, using the index's real case.
+
+        Raw task tokens are kept too: a directory that is not indexed (or a
+        file that does not exist yet) still has ancestors whose nested
+        instructions apply."""
+        wanted = self._task_file_targets(task)
+        if not wanted:
+            return []
+        matched = set(wanted)
+        for rel in self.index.files:
+            key = _norm_key(rel)
+            if any(self._file_token_match(key, w) for w in wanted):
+                matched.add(rel)
+        return sorted(matched)
+
+    def _path_scoped_notes(self, task: str) -> str:
+        """Nested AGENTS.md/CLAUDE.md/GEMINI.md instructions for a task's
+        target files, or '' when only the root instruction file applies.
+
+        The root file already rides the system prompt, so it is excluded here:
+        a run with no nested instruction file adds no prompt token at all."""
+        root = self.index.root
+        try:
+            root_rel, _text = instructions_mod.find(root)
+            targets = self._path_scoped_targets(
+                getattr(self, "task_targets", None) or task)
+            if not targets:
+                return ""
+            return instructions_mod.render_for_paths(
+                root, targets, self.cfg,
+                exclude=(root_rel,) if root_rel else ())
+        except Exception:
+            return ""
+
     def _scoped_rules(self, rel: str) -> str:
         """Path-scoped rules (`.pedacito/rules/*.md`, nested AGENTS.md) for a
         file the model just read, once per rule per task."""
@@ -2321,6 +2436,42 @@ class Agent:
         print("[older lookups folded into a STATE digest to fit the model's "
               "context window]", file=sys.stderr)
 
+    # ------------------------------------------------------------------ idle
+    def mark_activity(self, now=None) -> None:
+        """Record a monotonic activity stamp for idle-compaction tracking in
+        interactive sessions (chat/TUI/GUI). Call on any user input or model
+        turn so a later `idle_compact_if_due` measures real idle time."""
+        self._idle_activity = (time.monotonic() if now is None else float(now))
+
+    def idle_compact_if_due(self, now=None) -> fold_mod.IdleCompactResult | None:
+        """Compact the stored conversation once it has been idle for
+        `idle_compact_seconds` (0 = disabled), using `time.monotonic()` so wall
+        clock changes never matter. Emits a redacted `idle_compacted` event on
+        a real compaction (counts only, never message content)."""
+        cfg = self.cfg
+        secs = int(getattr(cfg, "idle_compact_seconds", 0) or 0)
+        if secs <= 0:
+            return None
+        now = time.monotonic() if now is None else float(now)
+        last = getattr(self, "_idle_activity", None)
+        if last is None:
+            self.mark_activity(now)
+            return None
+        if now - last < secs:
+            return None
+        self.mark_activity(now)
+        msgs = getattr(self, "_messages", None)
+        if not msgs:
+            return None
+        res = fold_mod.idle_compact(msgs)
+        if res.compacted:
+            self._emit("idle_compacted",
+                       messages_before=res.messages_before,
+                       messages_after=res.messages_after,
+                       chars_reclaimed=res.chars_reclaimed)
+            self._lossy = True
+        return res
+
     def _model_state(self, state_msg: str, client=None) -> str:
         """One small call that rewrites the extractive STATE into goal /
         findings / next-step lines (cfg.compaction = "model"); '' on any
@@ -2387,6 +2538,8 @@ class Agent:
         root = self.index.root
         self.cfg._root = str(root)
         self.cfg._is_git = gitinfo.is_repo(root)
+        # Prompt provenance for this run (hash/length metadata only).
+        self._prompt_begin(root)
         # Dynamic tool pruning reads the task text for trigger words and the
         # repository's per-tool task counters. A task start bumps the counter;
         # dispatch records actual uses while this gather runs.
@@ -2479,51 +2632,135 @@ class Agent:
                        for p in self.pinned_items])
         hint = {"flat": FLAT_HINT, "cards": CARDS_HINT,
                 "ranked": RANKED_HINT}.get(tier, DIRS_HINT)
-        system = prompts_mod.gather_system(
-            self.cfg, base if base is not None else GATHER_BASE, TOOL_HELP) + hint
+        lean = prompts_mod.is_lean_profile(self.cfg)
+        if lean:
+            gather_text = prompts_mod.lean_gather_system(self.cfg)
+        else:
+            gather_text = prompts_mod.gather_system(
+                self.cfg, base if base is not None else GATHER_BASE, TOOL_HELP)
+        pack = prompts_mod.pack_for(self.cfg)
+        override = prompts_mod.override_source(self.cfg, "gather")
+        try:
+            rules_block = prompts_mod.project_rules_block(self.cfg, root)
+        except Exception:
+            rules_block = ""
+        rules_id = "rule:.pedacito/rules.md" if rules_block else ""
+        prompt_inspect_mod.note_section(
+            "system:gather", gather_text,
+            reason=(f"profile={getattr(self.cfg, 'prompt_profile', 'standard')}; "
+                    f"pack={pack}; override={override or 'builtin'}; "
+                    f"rules={rules_id or 'none'}; tool_help={pack}"),
+            matched=((rules_id,) if rules_id else ()))
+        prompt_inspect_mod.note_section(
+            "system:map-hint", hint, reason=f"map_tier={tier}")
+        system = gather_text + ("" if lean else hint)
         if getattr(self.cfg, "tool_mode", "grammar") == "plain":
             # The plain-word step protocol replaces the JSON grammar: tell the
             # model the exact words instead of relying on response_format.
             # R4-BUG-03: do not advertise write/append while gather is
             # read-only; small models otherwise try an edit step and get it
             # rejected. Edits belong to the answer phase after `action done`.
-            system += tools_mod.plain_step_instructions(
+            plain_text = tools_mod.plain_step_instructions(
                 allow_write=bool(getattr(self.cfg, "allow_write", False)))
+            system += plain_text
+            prompt_inspect_mod.note_section(
+                "system:plain-steps", plain_text, reason="tool_mode=plain")
+        else:
+            prompt_inspect_mod.note_disabled(
+                "system:plain-steps", "tool_mode=grammar")
+        # Lean drops optional catalogs and ambient memory, not the project's
+        # authoritative instructions. Keep the root AGENTS.md (and nested
+        # instruction files) in the prompt so lean has the same instruction
+        # semantics as the standard profile.
         project_notes = instructions_mod.render(root, self.cfg)
-        todo_notes = todo_mod.render(root, self.cfg,
-                                     limit=int(getattr(
-                                         self.cfg, "max_todo_chars", 1500)))
         if project_notes:
             system += "\n\n" + project_notes
-        memory_notes = memory_mod.render(root, self.cfg)
-        if memory_notes:
-            system += "\n\n" + memory_notes
-        try:
-            micro_notes = memory_mod.render_micro_facts(root, self.cfg)
-        except Exception:
-            micro_notes = ""
-        if micro_notes:
-            system += "\n\n" + micro_notes
-        try:
-            lesson_notes = memory_mod.render_anti_patterns(root, self.cfg)
-        except Exception:
-            lesson_notes = ""
-        if lesson_notes:
-            system += "\n\n" + lesson_notes
-        if "skill" in schema_for(self.cfg)["properties"]["action"]["enum"]:
-            skill_notes = skills_mod.catalog(root, self.cfg, task=task)
-            if skill_notes:
-                system += "\n\n" + skill_notes
-        if todo_notes:
-            system += "\n\n" + todo_notes
-        mcp_notes = (mcp_mod.render(self.cfg)
-                     if getattr(self.cfg, "allow_mcp", False) else "")
-        # Named-server path: only the handful of the servers'
-        # tools that match THIS task, each a compact one-line signature.
-        named_notes = mcp_injection(self.cfg)
-        mcp_notes = "\n\n".join(x for x in (mcp_notes, named_notes) if x)
-        if mcp_notes:
-            system += "\n\n" + mcp_notes
+            prompt_inspect_mod.note_section(
+                "system:project-instructions", "\n\n" + project_notes,
+                reason="project instruction files")
+        else:
+            prompt_inspect_mod.note_disabled(
+                "system:project-instructions", "no project instructions")
+        if not lean:
+            todo_notes = todo_mod.render(root, self.cfg,
+                                         limit=int(getattr(
+                                             self.cfg, "max_todo_chars", 1500)))
+            memory_notes = memory_mod.render(root, self.cfg)
+            if memory_notes:
+                system += "\n\n" + memory_notes
+                prompt_inspect_mod.note_section(
+                    "system:memory", "\n\n" + memory_notes,
+                    reason="project/global memory entries",
+                    matched=prompt_inspect_mod.memory_ids(memory_notes))
+            else:
+                prompt_inspect_mod.note_disabled("system:memory", "no memory entries")
+            try:
+                micro_notes = memory_mod.render_micro_facts(root, self.cfg)
+            except Exception:
+                micro_notes = ""
+            if micro_notes:
+                system += "\n\n" + micro_notes
+                prompt_inspect_mod.note_section(
+                    "system:memory-micro", "\n\n" + micro_notes,
+                    reason="micro-fact entries",
+                    matched=prompt_inspect_mod.memory_ids(micro_notes))
+            try:
+                lesson_notes = memory_mod.render_anti_patterns(root, self.cfg)
+            except Exception:
+                lesson_notes = ""
+            if lesson_notes:
+                system += "\n\n" + lesson_notes
+                prompt_inspect_mod.note_section(
+                    "system:memory-lessons", "\n\n" + lesson_notes,
+                    reason="anti-pattern lessons",
+                    matched=prompt_inspect_mod.memory_ids(lesson_notes))
+            if "skill" in schema_for(self.cfg)["properties"]["action"]["enum"]:
+                skill_notes = skills_mod.catalog(root, self.cfg, task=task)
+                if skill_notes:
+                    system += "\n\n" + skill_notes
+                    prompt_inspect_mod.note_section(
+                        "system:skills", "\n\n" + skill_notes,
+                        reason="skill catalog (task-ranked)",
+                        matched=prompt_inspect_mod.skill_ids(skill_notes))
+                else:
+                    prompt_inspect_mod.note_disabled(
+                        "system:skills", "no skill catalog entries")
+            else:
+                prompt_inspect_mod.note_disabled(
+                    "system:skills", "skill action not offered")
+            if todo_notes:
+                system += "\n\n" + todo_notes
+                prompt_inspect_mod.note_section(
+                    "system:todo", "\n\n" + todo_notes, reason="todo checklist")
+            else:
+                prompt_inspect_mod.note_disabled("system:todo", "no todo checklist")
+            mcp_notes = (mcp_mod.render(self.cfg)
+                         if getattr(self.cfg, "allow_mcp", False) else "")
+            # Named-server path: only the handful of the servers'
+            # tools that match THIS task, each a compact one-line signature.
+            named_notes = mcp_injection(self.cfg)
+            mcp_notes = "\n\n".join(x for x in (mcp_notes, named_notes) if x)
+            if mcp_notes:
+                system += "\n\n" + mcp_notes
+                prompt_inspect_mod.note_section(
+                    "system:mcp", "\n\n" + mcp_notes, reason="MCP server notes")
+            else:
+                prompt_inspect_mod.note_disabled("system:mcp", "no MCP notes")
+            # Exact task-named libraries only: a bounded static API block. It is
+            # empty for tasks that name no declared dependency, so their prompt
+            # stays byte-identical; it is never rebuilt mid-gather.
+            api_notes = tools_mod.api_injection(self.cfg)
+            if api_notes:
+                system += "\n\n" + api_notes
+                prompt_inspect_mod.note_section(
+                    "system:api", "\n\n" + api_notes, reason="API oracle notes")
+        else:
+            prompt_inspect_mod.note_disabled("system:memory", "lean prompt profile")
+            prompt_inspect_mod.note_disabled(
+                "system:skills", "lean prompt profile (zero skill catalog)")
+            prompt_inspect_mod.note_disabled("system:todo", "lean prompt profile")
+            prompt_inspect_mod.note_disabled("system:mcp", "lean prompt profile")
+            prompt_inspect_mod.note_disabled("system:api", "lean prompt profile")
         if verbose:
             print(f"  [map: {tier}, ~{estimate_tokens(repo_map)} tokens, "
                   f"{len(self.index.files)} files]", file=sys.stderr)
@@ -2555,10 +2792,49 @@ class Agent:
         if self.pinned_context:
             pinned_section = ("### Explicitly Pinned Context\n\n"
                               + self.pinned_context + "\n\n")
+        # Path-scoped instructions for the files this task names. Built here,
+        # before the messages exist, so messages[0:2] are never rewritten; the
+        # block is empty (no token cost) when only the root file applies.
+        nested_notes = self._path_scoped_notes(task)
+        nested_section = ""
+        if nested_notes:
+            nested_section = ("### Path-Scoped Instructions\n\n"
+                              + nested_notes + "\n\n")
         user0 = (lead + "\n\n" if lead else "") \
             + pinned_section \
             + f"PROJECT MAP\n\n{repo_map}\n\n" \
-            + (examples + "\n\n" if examples else "") + f"TASK\n{task}"
+            + (examples + "\n\n" if examples else "") \
+            + nested_section + f"TASK\n{task}"
+        if lead:
+            prompt_inspect_mod.note_section(
+                "user0:lead", lead + "\n\n", reason="git/index orientation")
+        else:
+            prompt_inspect_mod.note_disabled("user0:lead", "no orientation notes")
+        if pinned_section:
+            prompt_inspect_mod.note_section(
+                "user0:pinned", pinned_section, reason="explicit @file/@symbol pins",
+                matched=[f"{p.kind}:{p.path or p.symbol_name}"
+                         for p in self.pinned_items])
+        else:
+            prompt_inspect_mod.note_disabled("user0:pinned", "no explicit pins")
+        prompt_inspect_mod.note_section(
+            "user0:map", f"PROJECT MAP\n\n{repo_map}\n\n",
+            reason=f"map_tier={tier}")
+        if examples:
+            prompt_inspect_mod.note_section(
+                "user0:fewshot", examples + "\n\n",
+                reason="few-shot step examples")
+        else:
+            prompt_inspect_mod.note_disabled("user0:fewshot", "few-shot disabled")
+        if nested_section:
+            prompt_inspect_mod.note_section(
+                "user0:nested-instructions", nested_section,
+                reason="nested instruction files for the task's target paths")
+        else:
+            prompt_inspect_mod.note_disabled(
+                "user0:nested-instructions", "no nested instruction files")
+        prompt_inspect_mod.note_section("user0:task", f"TASK\n{task}",
+                                         reason="user task text")
         if safety.has_secret(task) and is_hosted(self.cfg) \
                 and getattr(self.cfg, "redact_secrets", True):
             print("  [warning: the task text looks like it contains a secret "
@@ -2566,6 +2842,12 @@ class Agent:
         active_images = (list(images) if images is not None
                          else list(getattr(self.cfg, "_task_images", None) or ()))
         self._task_images = active_images
+        if active_images:
+            prompt_inspect_mod.note_section(
+                "user0:images", None, disposition="kept",
+                reason=f"count={len(active_images)}; vision input",
+                token_count=len(active_images) * IMAGE_TOKENS_ESTIMATE,
+                count_method="estimate:fixed-per-image")
         user0_content = imagegen_mod.make_multimodal_content(user0, active_images)
         messages = [
             {"role": "system", "content": system},
@@ -2960,6 +3242,7 @@ class Agent:
                 # A plain-word reply with no recognisable action: re-ask once
                 # with the exact format, then give up and move to the answer.
                 malformed_streak += 1
+                self._emit("step_rejected", n=step, reason="malformed")
                 self.steps_log.append(f"{step}. (no action parsed from plain reply)")
                 obs = ("[I could not read an action from your reply. Reply in "
                        "plain words, ONE action only, e.g. `action read / file "
@@ -3012,6 +3295,7 @@ class Agent:
                         break
             if cut:
                 payload_cuts += 1
+                self._emit("payload_cut", n=step, field=cut)
                 self.steps_log.append(
                     f"{step}. (discarded: `{cut}` payload cut off; NOT "
                     f"executed)")
@@ -3077,6 +3361,7 @@ class Agent:
                 budget = max(0, budget - len(obs))
                 self._fit(messages, gclient)
                 malformed_streak += 1
+                self._emit("step_rejected", n=step, reason="malformed")
                 if verbose:
                     print("  [step rejected: `read` (no file) -- no file or "
                           f"symbol given ({malformed_streak}/"
@@ -3466,6 +3751,10 @@ class Agent:
                     and sym not in resolved_symbols):
                 resolved_symbols.add(sym)
                 step_progress = True
+            if action == "api" and not obs.startswith("ERROR"):
+                # Exact public signatures are new evidence even though no
+                # project file/line range was read.
+                step_progress = True
             # An ERROR is navigation feedback, not source: record it compactly
             # so the SOURCE section does not look populated without code.
             if obs.startswith("ERROR"):
@@ -3479,7 +3768,8 @@ class Agent:
                 item = f"--- {action} {arg} failed: {obs[:160]}"
                 gathered.append(item)
                 self._emit("step", n=step, action=action, detail=arg[:120],
-                           obs_chars=len(obs), error=True)
+                           obs_chars=len(obs), error=True,
+                           **_obs_code_fields(obs))
                 messages.append({"role": "assistant", "content": _compact(stepjson)})
                 messages.append({"role": "user",
                                  "content": f"{obs}\n\n{nudge(step + 1)}"})
@@ -3599,7 +3889,8 @@ class Agent:
                 # lines, not the requested ones.
                 self._record_evidence(obs, step)
             self._emit("step", n=step, action=action, detail=str(detail)[:120],
-                       obs_chars=len(obs), duplicate=duplicate_read)
+                       obs_chars=len(obs), duplicate=duplicate_read,
+                       **_obs_code_fields(obs))
             messages.append({"role": "assistant", "content": _compact(stepjson)})
             messages.append({"role": "user",
                              "content": f"RESULT:\n{obs}\n\n{nudge(step + 1)}"})
@@ -3660,6 +3951,26 @@ class Agent:
         self._emit("gather_done", steps=step, files_read=len(spans),
                    folds=self.fold_count, lossy=self._lossy,
                    gathered_chars=len(self.gathered_source))
+        # The live conversation after user0 (tool steps + results). Hashing it
+        # lets the report show whether folding/eviction changed the request
+        # without retaining a single line of its content.
+        try:
+            history = messages[2:] if len(messages) > 2 else []
+            if history:
+                prompt_inspect_mod.note_section(
+                    "gather:history",
+                    json.dumps(history, ensure_ascii=False, default=str),
+                    disposition=("truncated"
+                                 if (self._lossy or self.fold_count) else "kept"),
+                    reason=(f"messages={len(history)}; folds={self.fold_count}; "
+                            f"lossy={self._lossy}"))
+            else:
+                prompt_inspect_mod.note_disabled(
+                    "gather:history", "no lookup turns")
+        except Exception:
+            pass
+        self._prompt_finish()
+        self._prompt_rest()
         return "\n\n".join(new_items)
 
     def _read_digest(self, spans: dict) -> str:
@@ -3933,9 +4244,109 @@ class Agent:
         self._creative_task = self._creative_for(task)
         if self._creative_task:
             self._emit_creative_mode()
-        with self._phase_temp("temperature_answer"):
-            return self._answer(task, gathered, stream, system, max_tokens,
-                                include_edit_format, images=images)
+        token = self._prompt_resume()
+        try:
+            with self._phase_temp("temperature_answer"):
+                if (self._structured_mode() and system is None
+                        and include_edit_format):
+                    return self._answer_structured(task, gathered, max_tokens)
+                return self._answer(task, gathered, stream, system, max_tokens,
+                                    include_edit_format, images=images)
+        finally:
+            self._prompt_finish()
+            if token is not None:
+                prompt_inspect_mod.deactivate(token)
+            else:
+                self._prompt_rest()
+
+    def _structured_mode(self) -> bool:
+        """True when the run answers with the strict structured JSON format
+        (WP-4101B). Only the default edit flow routes here: a caller-supplied
+        brief (scaffold/explain) always keeps the legacy block path."""
+        return getattr(self.cfg, "edit_mode", "legacy") == "structured"
+
+    def _answer_structured(self, task: str, gathered: str,
+                           max_tokens: int | None) -> str:
+        """Structured-mode answer: request ONE strict JSON object, re-asking a
+        bounded number of times when the reply fails strict parsing or local
+        validation. Returns the raw (already-validated) JSON text for `apply`.
+
+        Each rejection is recorded as a `schema_rejection` event without
+        persisting the raw reply; the rung the engine actually used is recorded
+        as `schema_enforcement` (strict | json_object | prompt_only), never
+        labelled sampler-enforced when it was only prompt-based."""
+        from .edits import (STRUCTURED_SCHEMA, parse_structured_reply,
+                            StructuredReplyError)
+        from .verify import validate_structured_reply
+        self._set_site("answer")
+        if self._task_budget_exceeded("answer"):
+            return '{"version":1,"intents":[],"edits":[]}'
+        system = self._answer_sys(task)
+        repo_map, _tier = self._map(task)
+        src = gathered or "(nothing was looked up)"
+        user = (f"PROJECT MAP\n\n{repo_map}\n\nSOURCE YOU REQUESTED\n\n{src}\n\n"
+                f"TASK\n{task}")
+        est = getattr(self.client, "estimate_tokens", None) or estimate_tokens
+        reply_room = self._answer_max_tokens(max_tokens)
+        limit = self.cfg.context_tokens - reply_room - self.cfg.reserve_tokens // 2
+        if est(user) > limit > 0 and not is_hosted(self.cfg):
+            head = f"PROJECT MAP\n\n{repo_map}\n\nSOURCE YOU REQUESTED\n\n"
+            src, _dropped = _trim_gathered(
+                src, lambda text: est(head) + est(text) > limit,
+                requirements=getattr(self, "requirements", None),
+                diagnostics=getattr(self, "active_diagnostics", None),
+                index=self.index)
+            user = (f"PROJECT MAP\n\n{repo_map}\n\nSOURCE YOU REQUESTED\n\n{src}"
+                    f"\n\nTASK\n{task}")
+        messages = [{"role": "system", "content": system},
+                    {"role": "user", "content": user}]
+        reasks = _MAX_STRUCTURED_REASKS
+        feedback = ""
+        for attempt in range(reasks + 1):
+            if self._task_budget_exceeded("structured answer"):
+                break
+            msgs = list(messages)
+            if feedback:
+                msgs.append({"role": "user", "content":
+                             "Your previous reply was rejected:\n" + feedback
+                             + "\n\nReply again with ONE strict JSON object "
+                             "only, exactly the {version, intents, edits} shape."})
+            try:
+                raw = self.client.chat(
+                    msgs, max_tokens=reply_room,
+                    json_schema=STRUCTURED_SCHEMA, stream=False)
+            except CancelledError:
+                raise
+            except LLMError as e:
+                self._emit("schema_rejection",
+                           reason=f"call failed: {str(e)[:120]}")
+                feedback = f"the request failed ({str(e).splitlines()[0][:120]})"
+                continue
+            enforcement = getattr(self.client, "last_schema_enforcement", "") \
+                or "prompt_only"
+            self._emit("answer", mode="structured",
+                       schema_enforcement=enforcement,
+                       reply_chars=len(raw or ""))
+            try:
+                intents, edits = parse_structured_reply(raw or "")
+            except StructuredReplyError as e:
+                self._emit("schema_rejection", reason=str(e)[:300])
+                feedback = f"it is not one strict JSON object: {e}"
+                continue
+            errors = validate_structured_reply(
+                self.index.root, intents, edits,
+                allowed_files=self._write_allowlist(),
+                read_spans=self._read_spans or None, cfg=self.cfg)
+            if errors:
+                self._emit("schema_rejection",
+                           reason="; ".join(errors[:5])[:300])
+                feedback = "; ".join(errors[:5])
+                continue
+            return raw.strip() if raw is not None else \
+                '{"version":1,"intents":[],"edits":[]}'
+        # Exhausted the re-ask budget: an explicit no-change reply, never a
+        # half-validated partial (no salvage / no partial application).
+        return '{"version":1,"intents":[],"edits":[]}'
 
     def _emit_creative_mode(self) -> None:
         """Record the effective answer temperature for a Creative/design task
@@ -4712,30 +5123,38 @@ class Agent:
         shared by the incremental microloop and the ordinary answer path
         (BUG-213): a zero-intent answer run used to skip the coverage verdict
         entirely because it never entered apply_edit_intents. check_coverage
-        and coverage_seeds see the SAME edit evidence (results, not the prose
-        reply). The follow-up hunks pay the same dry-apply/verify gate via
-        apply_edit_intents(_followup=True), which never recurses again.
-        Returns (results, reply, findings)."""
+        and coverage_seeds see the SAME edit evidence (results plus the
+        gather-mutation ledger, not the prose reply): a gather `write`/`append`
+        is edit evidence, so a literal it already landed is never judged
+        missing or inserted a second time (R2-BUG-01). The follow-up hunks pay
+        the same dry-apply/verify gate via apply_edit_intents(_followup=True),
+        which never recurses again. Returns (results, reply, findings)."""
         from . import verify as verify_mod
         tracker = getattr(self, "requirements", None)
         # Coverage mines the user's brief, not the harness-injected evidence
         # hint / contract map / retry notes the loop appended to `task`.
         clean_task = verify_mod.clean_task_for_coverage(task)
+        gather_files = list(getattr(self.cfg, "_task_mutations", None) or ())
+        gather_evidence = verify_mod.gather_edit_evidence(
+            self.index.root, gather_files)
+        evidence = list(results) + gather_evidence
         self._coverage_edit_targets = [
-            r.file for r in results
+            r.file for r in evidence
             if getattr(r, "ok", False) and getattr(r, "file", "")]
         findings.extend(verify_mod.check_coverage(
-            clean_task, reply, results, tracker=tracker))
+            clean_task, reply, results, tracker=tracker,
+            gather_edits=gather_evidence))
         # A half-answered multi-clause task used to end with an advisory
         # coverage warning. The requirement state machine seeds one bounded
         # follow-up pass from the clauses no edit addressed.
-        seeds = verify_mod.coverage_seeds(clean_task, reply, results,
-                                          tracker=tracker)
+        seeds = verify_mod.coverage_seeds(
+            clean_task, reply, results, tracker=tracker,
+            gather_edits=gather_evidence)
         # A removal whose file was never touched leaves its copy on disk even
         # though no after-text carries it: re-check the real files and merge
         # those clauses in, annotated with the exact line still to delete.
         seeds = verify_mod.merge_unmet(seeds, verify_mod.unmet_requirements(
-            self.index.root, clean_task, results, tracker=tracker))
+            self.index.root, clean_task, evidence, tracker=tracker))
         if seeds:
             if self._task_budget_exceeded("coverage follow-up"):
                 # The task is out of wall-clock/token budget: do not spend
@@ -4768,14 +5187,21 @@ class Agent:
                 reply += ("\n\nCoverage follow-up (unaddressed task clauses):"
                           "\n" + "\n".join(more_reply.splitlines()[1:]))
                 # The follow-up was the LAST chance to land the user's quoted
-                # copy. Re-read the final edited text: if a required literal
-                # is still missing (or a removed one is still present), the
-                # turn ends with a concrete finding instead of silent success.
+                # copy. Re-read the final edited text (and the gather files
+                # again, in case a follow-up hunk rewrote one): if a required
+                # literal is still missing (or a removed one is still present),
+                # the turn ends with a concrete finding instead of silent
+                # success.
+                still_gather = verify_mod.gather_edit_evidence(
+                    self.index.root, gather_files)
+                still_evidence = list(results) + still_gather
                 still = verify_mod.coverage_seeds(
-                    clean_task, reply, results, tracker=tracker)
+                    clean_task, reply, results, tracker=tracker,
+                    gather_edits=still_gather)
                 still = verify_mod.merge_unmet(
                     still, verify_mod.unmet_requirements(
-                        self.index.root, clean_task, results, tracker=tracker))
+                        self.index.root, clean_task, still_evidence,
+                        tracker=tracker))
                 for req in still:
                     hits = getattr(req, "literal_hits", [])
                     where = (" -- still on disk at "
@@ -5265,6 +5691,19 @@ class Agent:
                  + (digest + "\n\n" if digest else "")
                  + "ANSWER INSTRUCTIONS\n" + brief
                  + (_NEED_HINT if self._rehydration_rounds_left() else ""))
+        try:
+            prompt_inspect_mod.note_section(
+                "answer:system", brief, reason="continued answer brief",
+                matched=("prompt:answer",))
+            prompt_inspect_mod.note_section(
+                "answer:continue-instruction", final,
+                reason="continues the cached gather conversation")
+            prompt_inspect_mod.note_section(
+                "answer:gather-history",
+                json.dumps(msgs, ensure_ascii=False, default=str),
+                reason=f"messages={len(msgs)}; prefix reused")
+        except Exception:
+            pass
         msgs.append({"role": "user", "content": final})
         est = getattr(self.client, "estimate_tokens", None) or estimate_tokens
         print(f"[answer continues the lookup conversation, "
@@ -5294,6 +5733,7 @@ class Agent:
         items with re-read pointers) before it ever refuses."""
         repo_map, _tier = self._map(task)
         project_notes = instructions_mod.render(self.index.root, self.cfg)
+        nested_notes = self._path_scoped_notes(task)
         todo_notes = todo_mod.render(self.index.root, self.cfg,
                                      limit=int(getattr(
                                          self.cfg, "max_todo_chars", 1500)))
@@ -5310,6 +5750,9 @@ class Agent:
         notes_prefix = ""
         if project_notes:
             notes_prefix += project_notes + "\n\n"
+        if nested_notes:
+            notes_prefix += ("### Path-Scoped Instructions\n\n"
+                             + nested_notes + "\n\n")
         if memory_notes:
             notes_prefix += memory_notes + "\n\n"
         if micro_notes:
@@ -5325,6 +5768,7 @@ class Agent:
         if mcp_notes:
             notes_prefix += mcp_notes + "\n\n"
         src = gathered or "(nothing was looked up)"
+        dropped = 0
         need_hint = _NEED_HINT if self._rehydration_rounds_left() else ""
         # Pinned source is rendered as its own section before the map/source,
         # so automatic packing can trim only the automatic evidence below it.
@@ -5426,6 +5870,69 @@ class Agent:
             self._emit("degrade", notices=notices)
         img_tokens = len(images or ()) * IMAGE_TOKENS_ESTIMATE
         print(f"[answer context ~{est(user) + img_tokens} tokens]", file=sys.stderr)
+        # Record the final assembly (not an earlier draft): the section
+        # counts/hashes describe exactly the text built above, after any
+        # degradation. No section text is retained.
+        try:
+            brief_override = prompts_mod.override_source(self.cfg, "answer")
+            fmt_override = prompts_mod.override_source(self.cfg, "edit_format")
+            prompt_inspect_mod.note_section(
+                "answer:system", brief,
+                reason=(f"pack={prompts_mod.pack_for(self.cfg)}; "
+                        f"answer_override={brief_override or 'builtin'}; "
+                        f"edit_format_override={fmt_override or 'builtin'}"),
+                matched=("prompt:answer",))
+            if notes_prefix:
+                prompt_inspect_mod.note_section(
+                    "answer:notes", notes_prefix,
+                    reason="project instructions, memory, todo, MCP notes",
+                    matched=(prompt_inspect_mod.memory_ids(notes_prefix)
+                             + (("instructions",) if project_notes else ())
+                             + (("todo",) if todo_notes else ())
+                             + (("mcp",) if mcp_notes else ())))
+            else:
+                prompt_inspect_mod.note_section(
+                    "answer:notes", None, disposition="pruned",
+                    reason="omitted: answer prompt over budget")
+                for name in ("answer:notes:project-instructions",
+                             "answer:notes:memory", "answer:notes:todo",
+                             "answer:notes:mcp"):
+                    prompt_inspect_mod.note_section(
+                        name, None, disposition="pruned",
+                        reason="omitted: answer prompt over budget")
+            if pin_section:
+                prompt_inspect_mod.note_section(
+                    "answer:pinned", pin_section,
+                    reason="explicit pins kept ahead of packed source")
+            else:
+                prompt_inspect_mod.note_disabled(
+                    "answer:pinned", "no explicit pins")
+            prompt_inspect_mod.note_section(
+                "answer:map", f"PROJECT MAP\n\n{repo_map}\n\n",
+                reason=f"map_tier={_tier}")
+            prompt_inspect_mod.note_section(
+                "answer:source", f"SOURCE YOU REQUESTED\n\n{src}\n\n",
+                disposition=("truncated" if dropped else "kept"),
+                reason=(f"items_dropped={dropped}; packer=utility"
+                        if dropped else "all gathered items kept"))
+            prompt_inspect_mod.note_section(
+                "answer:task", f"TASK\n{task}" + need_hint,
+                reason="user task text")
+            if dropped:
+                prompt_inspect_mod.current_capture().set_pruned(
+                    "answer:source", f"{dropped} older source item(s) trimmed")
+            for notice in notices:
+                if "omitted" in notice:
+                    prompt_inspect_mod.current_capture().set_pruned(
+                        "answer:notes", notice)
+                elif "map shrunk" in notice:
+                    prompt_inspect_mod.current_capture().set_pruned(
+                        "answer:map", notice)
+                elif "reply budget" in notice:
+                    prompt_inspect_mod.current_capture().set_pruned(
+                        "answer:reply-budget", notice)
+        except Exception:
+            pass
         user_content = imagegen_mod.make_multimodal_content(user, images)
         return self._chat_needs(
             lambda m: self.client.chat(
@@ -5435,6 +5942,55 @@ class Agent:
              {"role": "user", "content": user_content}])
 
     # ------------------------------------------------------------------- edits
+    def _apply_structured(self, reply: str, dry_run: bool, task: str = "",
+                          gathered: str = "", backup_dir=None) -> tuple[list, str]:
+        """Apply a structured-mode reply: strict parse, local guard, materialize
+        to legacy whole-file edits, then the atomic transaction (or per-file
+        apply when atomic_edits is off). No salvage and no partial application;
+        a rejected reply yields failed results, never a half-written batch."""
+        from .edits import (StructuredReplyError, materialize_structured_edits,
+                            parse_structured_reply)
+        from .verify import validate_structured_reply
+        self._set_site("repair")
+        try:
+            intents, edits = parse_structured_reply(reply or "")
+        except StructuredReplyError as e:
+            self._emit("schema_rejection", reason=str(e)[:300])
+            return [Result(False, "*",
+                           f"structured reply rejected: {e}")], reply
+        if not intents and not edits:
+            return [], reply          # the explicit no-change object
+        allowlist = self._write_allowlist()
+        read_spans = self._read_spans or None
+        errors = validate_structured_reply(
+            self.index.root, intents, edits, allowed_files=allowlist,
+            read_spans=read_spans, cfg=self.cfg)
+        if errors:
+            self._emit("schema_rejection", reason="; ".join(errors[:5])[:300])
+            return [Result(False, "*", "structured reply rejected: "
+                           + "; ".join(errors[:5]))], reply
+        mat = materialize_structured_edits(
+            self.index.root, intents, edits, allowed_files=allowlist,
+            read_spans=read_spans, cfg=self.cfg)
+        if not mat.ok:
+            self._emit("schema_rejection",
+                       reason="; ".join(mat.errors[:5])[:300])
+            return [Result(False, "*", "structured reply rejected: "
+                           + "; ".join(mat.errors[:5]))], reply
+        if dry_run:
+            return list(mat.results), reply
+        edits_legacy = list(mat.edits)
+        if atomic_edits_enabled(self.cfg):
+            results = apply_edits_atomic(
+                self.index.root, edits_legacy, backup=self.cfg.backup,
+                backup_dir=backup_dir, cfg=self.cfg, allowlist=allowlist)
+        else:
+            results = apply_edits(
+                self.index.root, edits_legacy, backup=self.cfg.backup,
+                dry_run=False, backup_dir=backup_dir, cfg=self.cfg,
+                allowlist=allowlist)
+        return results, reply
+
     def apply(self, reply: str, dry_run: bool, repair_rounds: int | None = None,
               task: str = "", gathered: str = "",
               backup_dir=None) -> tuple[list, str]:
@@ -5444,6 +6000,10 @@ class Agent:
 
         A brand-new file is created from its block as soon as the block parses;
         only a block that must match existing text needs the repair loop."""
+        if self._structured_mode():
+            return self._apply_structured(reply, dry_run, task=task,
+                                          gathered=gathered,
+                                          backup_dir=backup_dir)
         if repair_rounds is None:
             repair_rounds = self.cfg.repair_rounds
         self._set_site("repair")
@@ -5584,6 +6144,15 @@ class Agent:
         for _round in range(repair_rounds):
             failures = [r for r in results if not r.ok]
             if not failures:
+                break
+            if all("denied by policy" in str(r.message or "").lower()
+                   for r in failures):
+                ev_log = getattr(self, "events", None)
+                if ev_log is not None:
+                    for r in failures:
+                        ev_log.emit("gate_error", gate="policy",
+                                    obs_code="permission_denial",
+                                    file=r.file, failed=len(failures))
                 break
             if self._task_budget_exceeded("repair"):
                 break
@@ -6091,21 +6660,24 @@ class Agent:
                         False, f, "refused: this file has unresolved git merge "
                                   "conflicts; resolve them first"))
                 edits = [e for e in edits if e not in blocked]
-        if edits and not dry_run and getattr(self.cfg, "atomic_edits", False):
-            # All or nothing: rehearse first, and write nothing when any
-            # file's edit (or any block already rejected above) would fail,
-            # so a coupled multi-file change is never left half-applied.
-            trial = apply_edits(self.index.root, edits, backup=False,
-                                dry_run=True, cfg=self.cfg,
-                                allowlist=self._write_allowlist())
-            bad = [r for r in trial if not r.ok]
-            if bad or failed:
-                held = [Result(False, r.file,
+        if edits and not dry_run and atomic_edits_enabled(self.cfg):
+            # Staged all-or-nothing transaction (WP-4105C): every candidate is
+            # validated and snapshotted to a durable WAL before the first
+            # write; a write failure rolls back the whole batch; a crash
+            # mid-commit is recovered on the next run.
+            if failed:
+                # Some edits were already refused above (merge conflicts, the
+                # repair test lock, unrequested build files): hold everything.
+                held = [Result(False, e.file,
                                "not written: atomic_edits is on and another "
-                               "file's edit failed; fix that one and resend "
-                               "ALL the blocks")
-                        for r in trial if r.ok]
-                return failed + bad + held
+                               "file's edit was refused; fix that one and "
+                               "resend ALL the blocks")
+                        for e in edits]
+                return failed + held
+            return failed + apply_edits_atomic(
+                self.index.root, edits, backup=self.cfg.backup,
+                backup_dir=backup_dir, cfg=self.cfg,
+                allowlist=self._write_allowlist())
         if edits:
             failed += apply_edits(self.index.root, edits,
                                   backup=self.cfg.backup, dry_run=dry_run,

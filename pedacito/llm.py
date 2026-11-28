@@ -37,7 +37,10 @@ import re
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
@@ -564,6 +567,25 @@ def _deny_accel_cap(base_url: str, model: str, cap: str) -> None:
             {"cache": True, "lookup": True})[cap] = False
 
 
+def runtime_capability_evidence(base_url: str, model: str) -> dict[str, bool]:
+    """Read-only bridge from the live refusal tables to `providers`.
+
+    Only *refusals* are evidence.  A missing entry means "not tried", not
+    "supported", so the adapter never upgrades an unknown capability to True.
+    Both locks are held briefly and copied, keeping the existing discipline.
+    """
+    with _JSON_CAPS_LOCK:
+        json_caps = dict(_JSON_CAPS.get(_json_cap_key(base_url, model)) or {})
+    with _ACCEL_CAPS_LOCK:
+        accel_caps = dict(_ACCEL_CAPS.get(_accel_cap_key(base_url, model)) or {})
+    from .providers import (capabilities_from_accel_caps,
+                            capabilities_from_json_caps)
+    evidence: dict[str, bool] = {}
+    evidence.update(capabilities_from_json_caps(json_caps))
+    evidence.update(capabilities_from_accel_caps(accel_caps))
+    return evidence
+
+
 # Real self-host ranges: RFC1918 plus carrier-grade NAT (a homelab behind a
 # CGNAT gateway is still the user's box), and IPv6 unique-local addresses.
 # The canonical predicate lives in config._endpoint_is_local; this module just
@@ -968,6 +990,63 @@ def _reasoning_text(message: dict) -> str:
             if parts:
                 return "".join(parts)
     return ""
+
+
+# Opaque reasoning is replayed to the provider on the next tool-call turn, so
+# it is an outbound path like any other.  These helpers keep the existing
+# secret guard covering it without ever writing the text to a log.
+_REASONING_MESSAGE_KEYS = (
+    "reasoning_content", "reasoning", "thinking", "analysis",
+    "reasoning_details", "reasoning_items", "encrypted_reasoning",
+)
+
+
+def _reasoning_payload_texts(messages) -> list[str]:
+    def item_text(item) -> str:
+        inner = _reasoning_text(item)
+        if inner:
+            return inner
+        direct = item.get("text")
+        if isinstance(direct, str) and direct:
+            return direct
+        summary = item.get("summary")
+        if isinstance(summary, list):
+            parts = [part.get("text") for part in summary
+                     if isinstance(part, dict)
+                     and isinstance(part.get("text"), str)]
+            if parts:
+                return "".join(parts)
+        return ""
+
+    texts: list[str] = []
+    for message in messages or ():
+        if not isinstance(message, dict):
+            continue
+        for key in _REASONING_MESSAGE_KEYS:
+            value = message.get(key)
+            text = _reasoning_text({key: value})
+            if text:
+                texts.append(text)
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict):
+                        inner = item_text(item)
+                        if inner:
+                            texts.append(inner)
+    return texts
+
+
+def _strip_reasoning_payload(messages) -> list[dict]:
+    out: list[dict] = []
+    for message in messages or ():
+        if not isinstance(message, dict):
+            out.append(message)
+            continue
+        copy_msg = dict(message)
+        for key in _REASONING_MESSAGE_KEYS:
+            copy_msg.pop(key, None)
+        out.append(copy_msg)
+    return out
 
 
 # Streaming inline-reasoning support. A token stream can split `<think>` (or
@@ -1652,14 +1731,142 @@ def _close(response) -> None:
 
 
 def _retry_after(response) -> float | None:
-    """Seconds from a `Retry-After` header (delta-seconds form), clamped."""
+    """Seconds from a `Retry-After` header, clamped.
+
+    Parses both the delta-seconds form (``"3"``) and the HTTP-date form
+    (``"Wed, 21 Oct 2015 07:28:00 GMT"``); an unparseable or absent value
+    returns None."""
     try:
         raw = (getattr(response, "headers", None) or {}).get("Retry-After")
-        if raw is None:
-            return None
-        return max(0.0, min(float(raw), 120.0))
-    except (TypeError, ValueError, AttributeError):
+    except (TypeError, AttributeError):
+        raw = None
+    if raw is None:
         return None
+    parsed = parse_retry_after(raw)
+    if parsed is None:
+        return None
+    return min(parsed, 120.0)
+
+
+def parse_retry_after(value, *, now_utc: datetime | None = None) -> float | None:
+    """Parse a ``Retry-After`` value into a non-negative delay in seconds.
+
+    Accepts the delta-seconds form (an integer/float string) and the HTTP-date
+    form (RFC 1123, as produced by ``email.utils``). Returns None for a blank
+    or unparseable value; an HTTP-date in the past yields 0.0.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    # Delta-seconds form first: a bare numeric string.
+    try:
+        return max(0.0, min(float(text), 86400.0))
+    except ValueError:
+        pass
+    # HTTP-date form.
+    try:
+        date = parsedate_to_datetime(text)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if date is None:
+        return None
+    if date.tzinfo is None:
+        date = date.replace(tzinfo=timezone.utc)
+    now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return max(0.0, min((date - now).total_seconds(), 86400.0))
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """Bounded exponential backoff with ``Retry-After`` (delta or HTTP-date).
+
+    Frozen, so a policy is a small, shareable, hashable value object. A
+    ``Retry-After`` value from the server is honoured as a floor; otherwise the
+    delay is ``base_s * 2**(attempt-1)`` (plus rng jitter) capped at ``cap_s``.
+    ``sleep`` applies the delay cancellably, clamped to a remaining deadline.
+    """
+
+    max_attempts: int = 5
+    base_s: float = 2.0
+    cap_s: float = 120.0
+
+    def retry_delay(self, attempt: int, retry_after: str | None, *,
+                    now_utc: datetime | None = None, rng=None) -> float:
+        """Delay in seconds before the next attempt (1-based `attempt`).
+
+        ``retry_after`` is the raw ``Retry-After`` header (delta-seconds or
+        HTTP-date); when present and parseable it is the whole delay (clamped
+        to ``cap_s``). Otherwise an exponential backoff with bounded jitter is
+        returned. ``rng`` must expose ``uniform(a, b)`` (``random.Random`` or a
+        deterministic fake); a missing rng skips jitter for full determinism.
+        """
+        cap = max(0.0, float(self.cap_s or 0.0))
+        if retry_after:
+            server = parse_retry_after(retry_after, now_utc=now_utc)
+            if server is not None:
+                return min(max(0.0, float(server)), cap) if cap else \
+                    max(0.0, float(server))
+        backoff = float(self.base_s or 0.0) * (2 ** max(0, int(attempt) - 1))
+        delay = min(backoff, cap) if cap else backoff
+        if rng is not None:
+            try:
+                jitter = float(rng.uniform(0.0, 0.25 * max(delay, 1.0)))
+            except Exception:
+                jitter = 0.0
+            delay = min(delay + jitter, cap) if cap else delay + jitter
+        return max(0.0, delay)
+
+    def sleep(self, delay: float, *, cancel_event=None,
+              deadline_monotonic: float | None = None) -> float:
+        """Sleep ``delay`` seconds cancellably, clamped to a remaining deadline.
+
+        Sleeps in small slices; aborts early when ``cancel_event`` is set or the
+        ``deadline_monotonic`` (a ``time.monotonic()`` timestamp) arrives.
+        Returns the seconds actually slept (>= 0), so the caller can re-check
+        cancellation/deadline and decide whether to retry. Never raises.
+        """
+        remaining = max(0.0, float(delay or 0.0))
+        if deadline_monotonic is not None:
+            remaining = min(remaining,
+                            max(0.0, float(deadline_monotonic) - time.monotonic()))
+        slept = 0.0
+        while remaining > 0:
+            if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+                break
+            chunk = min(0.25, remaining)
+            time.sleep(chunk)
+            slept += chunk
+            remaining -= chunk
+            if deadline_monotonic is not None \
+                    and time.monotonic() >= float(deadline_monotonic):
+                break
+        return slept
+
+
+def dedupe_stream_chunks(chunks, seen_ids=None):
+    """Drop already-seen stream chunks by opaque resume cursor/event id.
+
+    ``chunks`` is an iterable of ``(id, text)`` tuples; ``id`` is the opaque
+    resume cursor/event ID the adapter exposes (``""`` for a chunk that carries
+    none -- such chunks are always kept, since they cannot be deduplicated).
+    Returns ``(new_chunks, seen_ids)`` where ``seen_ids`` is the updated set, so
+    a resumed stream replays no already-delivered chunk and each distinct chunk
+    is accounted once. Purely functional and transport-agnostic.
+    """
+    seen = set(seen_ids or ())
+    new: list[tuple[str, str]] = []
+    for cid, text in chunks or ():
+        key = str(cid or "")
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        new.append((key, text))
+    return new, seen
 
 
 class LLMClient:
@@ -1738,6 +1945,10 @@ class LLMClient:
         # Label for the current call site (gather / answer / repair / ...);
         # set with `client.site = "answer"` and read by usage accounting.
         self.site = ""
+        # Reservation token held against a strict RunBudget for the in-flight
+        # call; set by `_reserve_call` before the request and settled in
+        # `_account` (or released-as-unknown on the next attempt).
+        self._active_reservation: str | None = None
         # Text streamed before a cancel or a mid-stream disconnect.
         self.partial_text = ""
         # Temporary sampling temperature (best-of-N candidates); None = config.
@@ -1747,6 +1958,11 @@ class LLMClient:
         self.last_response_id: str = ""
         self.last_reasoning_items: list[dict] = []
         self._responses_reasoning_by_text: dict[str, list[dict]] = {}
+        # Per-transport reasoning attached to the assistant turn that produced
+        # it.  The key is the visible assistant text, so the next tool-call turn
+        # can carry the opaque reasoning back without ever echoing it as
+        # visible content.
+        self._reasoning_by_text: dict[str, dict] = {}
         # Worked step examples built from the real project (set by the agent):
         # shown instead of one dummy object when the server has no grammar.
         self.fewshot: list[dict] = []
@@ -1769,6 +1985,11 @@ class LLMClient:
         self._cache_markers_rejected = False
         # "length" means cut off mid-answer: "valid JSON we never let it finish".
         self.last_finish_reason = ""
+        # Which rung of the structured-output ladder the last request actually
+        # used: "strict" (json_schema), "json_object", or "prompt_only". Read by
+        # the structured-edit path so a reply is never labelled "sampler-enforced"
+        # when the server only got a JSON-object or plain-prompt request.
+        self.last_schema_enforcement = ""
         # Calibrated chars-per-token from the server's tokenizer endpoint
         # (calibrate_tokenizer); 0.0 = uncalibrated, module heuristic applies.
         self.chars_per_token = 0.0
@@ -1950,10 +2171,79 @@ class LLMClient:
         temperature, say) would otherwise trigger a pointless trim cascade."""
         return bool(_CONTEXT_OVERFLOW_RE.search(body or ""))
 
+    def _emit_event(self, kind: str, **fields) -> None:
+        """A typed event for autopsy: codes and scalars only, never a server
+        body or prompt text. Never raises."""
+        try:
+            from . import events as events_mod
+            events_mod.get(self._outbound_root(), self.cfg).emit(kind, **fields)
+        except Exception:
+            pass
+
+    def _emit_error_code(self, code: str) -> None:
+        """A typed `llm_error` event for autopsy: the code only, never the
+        server's body text. Never raises."""
+        self._emit_event("llm_error", code=code)
+
+    def _budget_refusal(self, message: str, reason_code: str) -> BudgetExceeded:
+        """The BudgetExceeded for a refused call, after its typed event: a
+        `timeout` when the run's deadline refused it, else a `budget_stop`."""
+        if "deadline" in message.lower():
+            self._emit_event("timeout", reason_code="run_deadline")
+        else:
+            self._emit_event("budget_stop", reason_code=reason_code)
+        return BudgetExceeded(message)
+
+    def _timeout_error(self, req_timeout: float) -> LLMError:
+        """The LLMError for a request that ran out of time, after its typed
+        event. A request clamped by the run's deadline (--max-minutes) names
+        the timeout it actually had, not the configured `timeout`."""
+        clamped = float(req_timeout) < float(self.cfg.timeout)
+        self._emit_event("timeout", timeout_s=round(float(req_timeout), 1),
+                         reason_code="run_deadline" if clamped
+                         else "request_timeout")
+        if clamped:
+            return LLMError(
+                f"The server at {self.cfg.base_url} did not answer within "
+                f"{req_timeout:g}s, the time left in this run's budget "
+                f"(--max-minutes). `timeout` in your config is "
+                f"{self.cfg.timeout:g}s; raise --max-minutes to allow more.")
+        return LLMError(
+            f"The server at {self.cfg.base_url} did not answer within "
+            f"{self.cfg.timeout:g}s (`timeout` in your config). A slow "
+            "local model may need a larger timeout; a hosted API may be "
+            "overloaded.")
+
+    def _check_run_deadline(self) -> None:
+        """Refuse a retry that would start after the run's or the task's
+        wall-clock deadline (--max-minutes)."""
+        task = float(getattr(self.cfg, "_task_deadline", 0.0) or 0.0)
+        deadlines = [d for d in (task, self._run_deadline() or 0.0) if d]
+        if deadlines and time.monotonic() >= min(deadlines):
+            self._emit_event("timeout", reason_code="run_deadline")
+            raise LLMError(
+                "The run's time budget (--max-minutes) expired before this "
+                "model call could be retried; stopping instead of spending "
+                "more minutes on re-asks.")
+
     def _http_post(self, url: str, **kw):
         """`requests.post` through this client's pooled session (a fresh TCP/TLS
         handshake per call is pure latency on hosted APIs), unless a caller
         replaced `requests.post`."""
+        payload = kw.get("json")
+        if payload is not None:
+            # Hash-only provenance of the exact payload that leaves this
+            # client (after the outbound secret guard for the OpenAI path and
+            # after native translation elsewhere). Nothing is stored.
+            try:
+                from . import prompt_inspect
+                messages = (payload.get("messages")
+                            if isinstance(payload, dict) else None)
+                prompt_inspect.note_transport(
+                    payload, provider=self.provider_label(),
+                    message_count=len(messages or ()))
+            except Exception:
+                pass
         fn = requests.post
         if fn is not _REAL_POST:
             return fn(url, **kw)
@@ -1984,6 +2274,36 @@ class LLMClient:
             prov = provider_for(self.cfg.base_url, self.cfg.model)
             self._prov = prov
         return prov
+
+    def _capabilities(self):
+        """Known ``ProviderCapabilities`` for this endpoint (cached)."""
+        caps = getattr(self, "_caps", None)
+        if caps is None:
+            from .providers import get_capabilities
+            caps = get_capabilities(
+                self.cfg.base_url, self.cfg.model, cfg=self.cfg)
+            self._caps = caps
+        return caps
+
+    def idempotency_key(self) -> str | None:
+        """An idempotency key, or None when the provider lacks documented
+        idempotency support (``ProviderCapabilities.idempotency is not True``).
+
+        A fresh key is generated per logical request; callers that retry the
+        SAME logical request must reuse the same returned key, and must never
+        reuse it for a different request."""
+        caps = self._capabilities()
+        if caps is not None and caps.idempotency is True:
+            return f"pdc-{uuid.uuid4().hex}"
+        return None
+
+    def stream_resume_supported(self) -> bool:
+        """True only when the adapter documents opaque resume-cursor support
+        (``ProviderCapabilities.stream_resume is True``). False otherwise, in
+        which case a partial stream is exposed as interrupted and never
+        auto-replayed."""
+        caps = self._capabilities()
+        return bool(caps is not None and caps.stream_resume is True)
 
     def _reset_session(self) -> None:
         with self._session_lock:
@@ -2091,11 +2411,18 @@ class LLMClient:
         return bool(getattr(self.cfg, "circuit_breaker", True))
 
     def _sleep_cancelable(self, seconds: float, cancel_event=None) -> None:
-        """Sleep up to `seconds` in 0.25s slices, aborting promptly if cancelled."""
+        """Sleep up to `seconds` in 0.25s slices, aborting promptly if cancelled
+        and clamped to the active run deadline (never oversleep past it)."""
         if self._cancel_requested(cancel_event):
             raise RunCancelledError("Stopped by user during retry wait.")
         if seconds <= 0:
             return
+        deadline = self._run_deadline()
+        if deadline is not None:
+            remaining = float(deadline) - time.monotonic()
+            if remaining <= 0:
+                return            # the next call/check will refuse
+            seconds = min(float(seconds), remaining)
         if time.sleep is not _REAL_SLEEP:
             time.sleep(seconds)
             if self._cancel_requested(cancel_event):
@@ -2204,15 +2531,25 @@ class LLMClient:
             return payload
         root = self._outbound_root()
         findings = security_mod.scan_messages_for_secrets(messages, root)
+        reasoning_findings: list = []
+        for text in _reasoning_payload_texts(messages):
+            reasoning_findings.extend(
+                security_mod.scan_text_for_secrets(text, "<reasoning>"))
+        reasoning_findings = security_mod.unacknowledged_findings(
+            reasoning_findings, root)
+        findings = list(findings) + list(reasoning_findings)
         if not findings:
             return payload
         if mode == "redact" or getattr(
                 self.cfg, "_outbound_redact_secrets", False):
-            messages, count, redacted = security_mod.redact_messages(
+            messages, count, _redacted = security_mod.redact_messages(
                 messages, root)
+            if reasoning_findings:
+                messages = _strip_reasoning_payload(messages)
+                count += len(reasoning_findings)
             payload = {**payload, "messages": messages}
             if count:
-                self._notify_redaction(count, redacted, "redact")
+                self._notify_redaction(count, findings, "redact")
             return payload
         if getattr(self.cfg, "_outbound_acknowledge_secrets", False):
             # The user chose "Acknowledge & Send As-Is" for this request.
@@ -2224,21 +2561,45 @@ class LLMClient:
             host = _host_name(self.cfg) or "external provider"
             raise SecretConfirmationRequired(findings, host)
         # Non-interactive CLI/script: redact by default rather than block.
-        messages, count, redacted = security_mod.redact_messages(
+        messages, count, _redacted = security_mod.redact_messages(
             messages, root)
+        if reasoning_findings:
+            messages = _strip_reasoning_payload(messages)
+            count += len(reasoning_findings)
         payload = {**payload, "messages": messages}
         if count:
-            self._notify_redaction(count, redacted, "warn")
+            self._notify_redaction(count, findings, "warn")
         return payload
 
+    def _run_budget(self):
+        """The active run's ``RunBudget``, or None when none is bound."""
+        try:
+            from . import session_ctx
+            return session_ctx.current_run_budget(self.cfg)
+        except Exception:
+            return None
+
+    def _run_deadline(self) -> float | None:
+        """The active run's monotonic deadline, or None when uncapped."""
+        budget = self._run_budget()
+        if budget is None:
+            return None
+        return budget.deadline_monotonic
+
     def _effective_timeout(self) -> float:
-        """The per-request timeout, clamped to the task's remaining wall-clock
-        budget (floor 5s) when ``max_task_seconds`` is set and a task is
-        active. A single slow request must not run far past ``--max-minutes``."""
+        """The per-request timeout, clamped to the task's and the run's
+        remaining wall-clock budget (floor 5s). A single slow request must not
+        run far past ``--max-minutes`` or a run deadline."""
         timeout = float(self.cfg.timeout)
-        deadline = float(getattr(self.cfg, "_task_deadline", 0.0) or 0.0)
-        if deadline:
-            remaining = deadline - time.monotonic()
+        deadlines: list[float] = []
+        task = float(getattr(self.cfg, "_task_deadline", 0.0) or 0.0)
+        if task:
+            deadlines.append(task)
+        run = self._run_deadline()
+        if run is not None:
+            deadlines.append(run)
+        if deadlines:
+            remaining = min(deadlines) - time.monotonic()
             if remaining <= 0:
                 return 5.0
             return min(timeout, max(5.0, remaining))
@@ -2264,11 +2625,12 @@ class LLMClient:
             if trip_circuit:
                 self._record_success()
 
+        req_timeout = self._effective_timeout()
         try:
             try:
                 r = self._http_post(
                     self.url, headers=self.headers, json=payload,
-                    timeout=self._effective_timeout(), stream=stream)
+                    timeout=req_timeout, stream=stream)
             except requests.exceptions.ConnectionError:
                 # A pooled keep-alive connection the server already closed
                 # looks like a refused connection; retry once on a fresh
@@ -2280,7 +2642,7 @@ class LLMClient:
                 self._reset_session()
                 r = self._http_post(
                     self.url, headers=self.headers, json=payload,
-                    timeout=self._effective_timeout(), stream=stream)
+                    timeout=req_timeout, stream=stream)
             with self._session_lock:
                 self._session_used = True
         except requests.exceptions.ConnectionError as e:
@@ -2288,11 +2650,7 @@ class LLMClient:
             raise LLMError(CONNECT_HELP.format(url=self.cfg.base_url)) from e
         except requests.exceptions.Timeout as e:
             _fail()
-            raise LLMError(
-                f"The server at {self.cfg.base_url} did not answer within "
-                f"{self.cfg.timeout:g}s (`timeout` in your config). A slow "
-                "local model may need a larger timeout; a hosted API may be "
-                "overloaded.") from e
+            raise self._timeout_error(req_timeout) from e
         except requests.exceptions.RequestException as e:
             _fail()
             raise LLMError(
@@ -2322,6 +2680,7 @@ class LLMClient:
                     rate_limited=not loading)
             if self._context_too_long(body):
                 # chat() catches this, trims the conversation, and retries.
+                self._emit_error_code("context_overflow")
                 raise ContextOverflowError(
                     f"Server says the request exceeds its context window: "
                     f"{body[:300]}")
@@ -2607,6 +2966,8 @@ class LLMClient:
             if empty_streak > 2:
                 if always and self.last_reasoning_chars:
                     raise LLMError(self._always_thinks_fit_error(max_tokens))
+                if self.last_finish_reason == "length":
+                    raise LLMError(self._reasoning_exhausted_error(max_tokens))
                 return text
             effective_thinking_off = (disable_thinking
                                       if disable_thinking is not None
@@ -2652,6 +3013,7 @@ class LLMClient:
                 how = " with thinking disabled"
             else:
                 how = ""
+            self._check_run_deadline()
             print(f"[the model streamed an EMPTY answer (~"
                   f"{self.last_reasoning_chars:,} chars of hidden reasoning, "
                   f"finish '{self.last_finish_reason or 'stop'}'); "
@@ -2672,6 +3034,18 @@ class LLMClient:
             "profile, or pick a model with a larger window or a working "
             "thinking off switch.")
 
+    def _reasoning_exhausted_error(self, max_tokens: int) -> str:
+        """The diagnostic for a streamed reply that stayed empty after the
+        bounded retries because hidden reasoning used the whole reply budget
+        (finish 'length'). Retrying the same call again would not help."""
+        return (
+            f"'{self.cfg.model}' streamed no answer after 2 retries: each reply "
+            f"spent the {max_tokens}-token reply budget on hidden reasoning "
+            f"(~{self.last_reasoning_chars:,} chars, finish 'length') and emitted "
+            "nothing.\n"
+            "  Raise max_tokens_build / max_tokens_answer in your profile, set "
+            "disable_thinking = true, or pick a model that reasons less.")
+
     def _check_budget(self) -> None:
         """Raise BudgetExceeded before a call when a configured token/cost
         budget is already spent."""
@@ -2680,15 +3054,65 @@ class LLMClient:
             cost = self.stats["cost"]
         cap_tokens = int(getattr(self.cfg, "max_total_tokens", 0) or 0)
         if cap_tokens and used >= cap_tokens:
-            raise BudgetExceeded(
+            raise self._budget_refusal(
                 f"Token budget spent: {used:,} of max_total_tokens="
                 f"{cap_tokens:,}. Raise it (or pass --max-tokens-budget) to "
-                "continue; progress so far is saved.")
+                "continue; progress so far is saved.", "max_total_tokens")
         cap_cost = float(getattr(self.cfg, "max_cost", 0) or 0)
         if cap_cost and cost >= cap_cost:
-            raise BudgetExceeded(
+            raise self._budget_refusal(
                 f"Cost budget spent: ${cost:.4f} of max_cost="
-                f"${cap_cost:.2f}. Raise it (or pass --max-cost) to continue.")
+                f"${cap_cost:.2f}. Raise it (or pass --max-cost) to continue.",
+                "max_cost")
+
+    def _reserve_call(self, messages: list[dict], max_tokens: int) -> str | None:
+        """Reserve this call against a strict :class:`RunBudget` (if active).
+
+        Returns an opaque reservation token, or None when no strict run budget
+        is bound (legacy, uncapped behavior). A reservation left over from a
+        prior attempt that never reached ``_account`` (an error before usage
+        was known) is settled as unknown first, which poisons a strict budget
+        and surfaces as ``BudgetExceeded`` -- never an estimate.
+        """
+        budget = self._run_budget()
+        if budget is None or not budget.strict:
+            self._active_reservation = None
+            return None
+        from .session_ctx import RunBudgetError
+        if self._active_reservation is not None:
+            leftover = self._active_reservation
+            self._active_reservation = None
+            try:
+                budget.settle_call(leftover, None)
+            except RunBudgetError as e:
+                raise self._budget_refusal(str(e), "strict_cost") from e
+        prices = {
+            "input": float(getattr(self.cfg, "price_input_per_mtok", 0) or 0),
+            "output": float(getattr(self.cfg, "price_output_per_mtok", 0) or 0),
+            "cached": float(getattr(self.cfg, "price_cached_per_mtok", 0) or 0),
+            "cache_write": float(
+                getattr(self.cfg, "price_cache_write_per_mtok", 0) or 0),
+        }
+        prompt_est = estimate_messages(messages, self.estimate_tokens)
+        try:
+            token = budget.reserve_call(prompt_est, int(max_tokens or 0), prices)
+        except RunBudgetError as e:
+            raise self._budget_refusal(str(e), "strict_cost") from e
+        self._active_reservation = token
+        return token
+
+    def _settle_call(self, actual_usd: float | None) -> None:
+        """Settle the active reservation with ``actual_usd`` (or unknown)."""
+        budget = self._run_budget()
+        token = self._active_reservation
+        self._active_reservation = None
+        if budget is None or token is None:
+            return
+        from .session_ctx import RunBudgetError
+        try:
+            budget.settle_call(token, actual_usd)
+        except RunBudgetError as e:
+            raise self._budget_refusal(str(e), "strict_cost") from e
 
     def _account(self, usage: dict, timings: dict | None, seconds: float,
                  prompt_est: int, out_text: str = "") -> dict:
@@ -2697,6 +3121,7 @@ class LLMClient:
         usage = usage or {}
         pt = int(usage.get("prompt_tokens") or 0)
         ct = int(usage.get("completion_tokens") or 0)
+        reported_prompt = pt
         if not pt and not ct:
             # The server reported nothing: keep estimates so budgets and the
             # per-task summary still mean something.
@@ -2767,6 +3192,13 @@ class LLMClient:
                   "provider": self.provider_label(),
                   "finish": self.last_finish_reason}
         try:
+            from . import prompt_inspect
+            # Only a provider-reported input count is exact; the estimate
+            # fallback above must stay labelled as an estimate.
+            prompt_inspect.note_exact_usage(reported_prompt)
+        except Exception:
+            pass
+        try:
             from . import events
             events.note_call(record)
         except Exception:
@@ -2784,6 +3216,24 @@ class LLMClient:
                 cb(record)
             except Exception:
                 pass          # telemetry must never break a call
+        # Strict cost reservation: settle the reserved maximum with the actual
+        # cost when the server reported real usage; a response without usage
+        # settles as unknown and (strict) refuses rather than estimating.
+        if self._active_reservation is not None:
+            budget = self._run_budget()
+            if budget is not None and budget.strict:
+                reported = bool(usage) and bool(
+                    int(usage.get("prompt_tokens") or 0)
+                    or int(usage.get("completion_tokens") or 0))
+                self._settle_call(cost if reported else None)
+                try:
+                    from . import events as events_mod
+                    events_mod.note_budget(
+                        self._outbound_root(), self.cfg, budget.snapshot())
+                except Exception:
+                    pass
+            else:
+                self._active_reservation = None
         return record
 
     def _chat_once(self, messages: list[dict], max_tokens: int,
@@ -2802,6 +3252,10 @@ class LLMClient:
         and the request is re-sent one tier down immediately, so no call ever
         fails over server schema support differences."""
         self._check_budget()
+        self._reserve_call(messages, max_tokens)
+        # Reset the structured-output rung; a schema-less call stays "prompt_only"
+        # (the meaning of the field is the ladder a JSON request actually used).
+        self.last_schema_enforcement = "prompt_only"
         external_cancel = (cancel_event if cancel_event is not None
                            else getattr(self, "cancel_event", None))
         # `_cancel` belongs to the PREVIOUS stream (client.cancel() may be
@@ -2811,12 +3265,25 @@ class LLMClient:
         if self._token_set(external_cancel):
             raise RunCancelledError(
                 "Cancelled before the request left; nothing was sent.")
+        # Prompt provenance: record the stable prefix and the schema this
+        # request actually uses. No message is copied or modified; outside an
+        # Agent run the capture is absent and this is a no-op.
+        try:
+            from . import prompt_inspect
+            prompt_inspect.note_request(messages, schema)
+        except Exception:
+            pass
         # Native provider transports: OpenAI /v1/responses, Anthropic
         # /v1/messages, and Google Gemini /v1beta generateContent. The outbound
         # secret guard, replay digest, telemetry and cost accounting still run
         # on the OpenAI-shaped messages before they are translated.
         from . import transport_anthropic, transport_gemini, transport_openai
         if transport_openai.is_openai_responses(self.cfg):
+            # The Responses transport honours json_schema strictly when a schema
+            # is attached; Anthropic/Gemini below have no structured-output rung.
+            if json_schema is not None or (schema is not None
+                                           and self.cfg.json_mode != "object"):
+                self.last_schema_enforcement = "strict"
             return self._chat_once_openai_responses(
                 messages, max_tokens, schema=schema, stream=stream,
                 disable_thinking=disable_thinking, json_schema=json_schema,
@@ -2835,7 +3302,8 @@ class LLMClient:
                 cancel_event=cancel_event, on_stream=on_stream,
                 _count_call=_count_call, trip_circuit=trip_circuit)
         fmt_schema = json_schema if json_schema is not None else schema
-        msgs = [dict(m) for m in messages]
+        msgs = self._attach_cached_reasoning_items(
+            [dict(m) for m in messages], transport="openai")
         want_off = (disable_thinking if disable_thinking is not None
                     else self.cfg.disable_thinking)
         # An explicit suffix is always applied (it may be a user's own
@@ -2962,6 +3430,13 @@ class LLMClient:
                 tier = "object"
             else:
                 tier = "plain"
+            # Record which rung actually went out, so callers can label the
+            # reply's enforcement honestly (never "sampler-enforced" for the
+            # prompt-only fallback).
+            self.last_schema_enforcement = {
+                "schema": "strict", "object": "json_object",
+                "plain": "prompt_only",
+            }[tier]
             if tier == "schema":
                 payload["response_format"] = {
                     "type": "json_schema",
@@ -3132,21 +3607,23 @@ class LLMClient:
                                        on_stream=on_stream,
                                        _count_call=False,
                                        trip_circuit=trip_circuit)
-            if self._deny_accel_caps(payload, e):
+            low = str(e).lower()
+            if "stream_options" in payload and (
+                    "stream_options" in low or "include_usage" in low):
+                # An older server that rejects the usage option: remember and
+                # retry once without it. Check BEFORE _deny_accel_caps so a
+                # server explicitly complaining about stream_options does not
+                # mistakenly strip cache_prompt first.
+                self._stream_usage_ok = False
+                payload.pop("stream_options", None)
+                r = self._post(payload, stream=True, trip_circuit=trip_circuit)
+            elif self._deny_accel_caps(payload, e):
                 return self._chat_once(messages, max_tokens, schema, stream,
                                        disable_thinking, json_schema,
                                        cancel_event=cancel_event,
                                        on_stream=on_stream,
                                        _count_call=False,
                                        trip_circuit=trip_circuit)
-            low = str(e).lower()
-            if "stream_options" in payload and (
-                    "stream_options" in low or "include_usage" in low):
-                # An older server that rejects the usage option: remember and
-                # retry once without it.
-                self._stream_usage_ok = False
-                payload.pop("stream_options", None)
-                r = self._post(payload, stream=True, trip_circuit=trip_circuit)
             else:
                 raise
         if self._response_is_json(r):
@@ -3378,6 +3855,10 @@ class LLMClient:
         self.last_reasoning_chars = reasoning_chars
         text = strip_reasoning("".join(out))
         self.partial_text = text
+        reasoning_text = "".join(reasoning_parts)
+        reasoning_items = ([{"type": "reasoning_content", "text": reasoning_text}]
+                           if reasoning_text else [])
+        self._record_reasoning(text, "openai", reasoning_items, reasoning_text)
 
         # A server (or a test double) may answer a streaming request with a
         # standard JSON body instead of SSE. No data frame + a JSON body is
@@ -3462,10 +3943,11 @@ class LLMClient:
             if trip_circuit:
                 self._record_success()
 
+        req_timeout = self._effective_timeout()
         try:
             try:
                 r = self._http_post(url, headers=headers, json=payload,
-                                    timeout=self._effective_timeout(), stream=stream)
+                                    timeout=req_timeout, stream=stream)
             except requests.exceptions.ConnectionError:
                 with self._session_lock:
                     used = self._session_used
@@ -3473,7 +3955,7 @@ class LLMClient:
                     raise
                 self._reset_session()
                 r = self._http_post(url, headers=headers, json=payload,
-                                    timeout=self._effective_timeout(), stream=stream)
+                                    timeout=req_timeout, stream=stream)
             with self._session_lock:
                 self._session_used = True
         except requests.exceptions.ConnectionError as e:
@@ -3481,11 +3963,7 @@ class LLMClient:
             raise LLMError(CONNECT_HELP.format(url=self.cfg.base_url)) from e
         except requests.exceptions.Timeout as e:
             _fail()
-            raise LLMError(
-                f"The server at {self.cfg.base_url} did not answer within "
-                f"{self.cfg.timeout:g}s (`timeout` in your config). A slow "
-                "local model may need a larger timeout; a hosted API may be "
-                "overloaded.") from e
+            raise self._timeout_error(req_timeout) from e
         except requests.exceptions.RequestException as e:
             _fail()
             raise LLMError(
@@ -3511,6 +3989,7 @@ class LLMClient:
                     f"{r.status_code}: {body[:200]}",
                     retry_after=retry_after, rate_limited=True)
             if self._context_too_long(body):
+                self._emit_error_code("context_overflow")
                 raise ContextOverflowError(
                     f"Server says the request exceeds its context window: "
                     f"{body[:300]}")
@@ -3558,7 +4037,8 @@ class LLMClient:
         external_cancel = (cancel_event if cancel_event is not None
                            else getattr(self, "cancel_event", None))
         fmt_schema = json_schema if json_schema is not None else schema
-        msgs = [dict(m) for m in messages]
+        msgs = self._attach_cached_reasoning_items(
+            [dict(m) for m in messages], transport="anthropic")
         want_off = (disable_thinking if disable_thinking is not None
                     else self.cfg.disable_thinking)
 
@@ -3599,7 +4079,8 @@ class LLMClient:
             tools=openai_tools, tool_choice=openai_tool_choice, temperature=temp,
             cache_enabled=cache_enabled, cache_ttl=cache_ttl)
         headers = transport_anthropic.build_headers(_api_key(self.cfg),
-                                                    ttl=cache_ttl)
+                                                    ttl=cache_ttl,
+                                                    idempotency_key=self.idempotency_key())
 
         start_cb = self.on_start
         if start_cb is not None:
@@ -3809,6 +4290,8 @@ class LLMClient:
             if self._native_ok is None and text:
                 self._native_ok = True
 
+        self._record_reasoning(text, "anthropic",
+                               parsed.get("reasoning_items"), reasoning_text)
         if sink is None and self.echo_stream:
             sys.stdout.write("\n")
 
@@ -3832,6 +4315,9 @@ class LLMClient:
         text = self._anthropic_text(parsed, native)
         if native and self._native_ok is None and text:
             self._native_ok = True
+        self._record_reasoning(text, "anthropic",
+                               parsed.get("reasoning_items"),
+                               parsed.get("reasoning") or "")
         self._account(parsed.get("usage") or {}, None, time.time() - t0,
                       prompt_est, text)
         return text
@@ -3855,10 +4341,11 @@ class LLMClient:
             if trip_circuit:
                 self._record_success()
 
+        req_timeout = self._effective_timeout()
         try:
             try:
                 r = self._http_post(url, headers=headers, json=payload,
-                                    timeout=self._effective_timeout(), stream=stream)
+                                    timeout=req_timeout, stream=stream)
             except requests.exceptions.ConnectionError:
                 with self._session_lock:
                     used = self._session_used
@@ -3866,7 +4353,7 @@ class LLMClient:
                     raise
                 self._reset_session()
                 r = self._http_post(url, headers=headers, json=payload,
-                                    timeout=self._effective_timeout(), stream=stream)
+                                    timeout=req_timeout, stream=stream)
             with self._session_lock:
                 self._session_used = True
         except requests.exceptions.ConnectionError as e:
@@ -3874,11 +4361,7 @@ class LLMClient:
             raise LLMError(CONNECT_HELP.format(url=self.cfg.base_url)) from e
         except requests.exceptions.Timeout as e:
             _fail()
-            raise LLMError(
-                f"The server at {self.cfg.base_url} did not answer within "
-                f"{self.cfg.timeout:g}s (`timeout` in your config). A slow "
-                "local model may need a larger timeout; a hosted API may be "
-                "overloaded.") from e
+            raise self._timeout_error(req_timeout) from e
         except requests.exceptions.RequestException as e:
             _fail()
             raise LLMError(
@@ -3899,6 +4382,7 @@ class LLMClient:
                     f"{r.status_code}: {body[:200]}",
                     retry_after=retry_after, rate_limited=True)
             if self._context_too_long(body):
+                self._emit_error_code("context_overflow")
                 raise ContextOverflowError(
                     f"Server says the request exceeds its context window: "
                     f"{body[:300]}")
@@ -3919,7 +4403,8 @@ class LLMClient:
                            stream_error_cls, on_json_fallback, native: bool,
                            prompt_est: int, t0: float, external_cancel,
                            on_stream, provider_name: str,
-                           on_parsed_extra=None) -> str:
+                           on_parsed_extra=None,
+                           reasoning_transport: str = "") -> str:
         """Shared streaming loop for native transports (Gemini / OpenAI Responses)."""
         sink = self.stream_callback
         out_parts: list[str] = []
@@ -4052,6 +4537,10 @@ class LLMClient:
                 self._native_ok = True
         if on_parsed_extra is not None:
             on_parsed_extra(parsed, text)
+        elif reasoning_transport:
+            self._record_reasoning(
+                text, reasoning_transport, parsed.get("reasoning_items"),
+                reasoning_text)
 
         if sink is None and self.echo_stream:
             sys.stdout.write("\n")
@@ -4103,7 +4592,8 @@ class LLMClient:
         external_cancel = (cancel_event if cancel_event is not None
                            else getattr(self, "cancel_event", None))
         fmt_schema = json_schema if json_schema is not None else schema
-        msgs = [dict(m) for m in messages]
+        msgs = self._attach_cached_reasoning_items(
+            [dict(m) for m in messages], transport="gemini")
         want_off = (disable_thinking if disable_thinking is not None
                     else self.cfg.disable_thinking)
 
@@ -4168,7 +4658,7 @@ class LLMClient:
                             d, native=native, prompt_est=prompt_est, t0=t0),
                         native=native, prompt_est=prompt_est, t0=t0,
                         external_cancel=external_cancel, on_stream=on_stream,
-                        provider_name="Gemini")
+                        provider_name="Gemini", reasoning_transport="gemini")
                 data = r.json()
             finally:
                 with self._active_response_lock:
@@ -4190,7 +4680,7 @@ class LLMClient:
                 d, native=native, prompt_est=prompt_est, t0=t0),
             native=native, prompt_est=prompt_est, t0=t0,
             external_cancel=external_cancel, on_stream=on_stream,
-            provider_name="Gemini")
+            provider_name="Gemini", reasoning_transport="gemini")
 
     def _consume_gemini_data(self, data: dict, *, native: bool,
                              prompt_est: int, t0: float) -> str:
@@ -4203,6 +4693,9 @@ class LLMClient:
         text = self._anthropic_text(parsed, native)
         if native and self._native_ok is None and text:
             self._native_ok = True
+        self._record_reasoning(text, "gemini",
+                               parsed.get("reasoning_items"),
+                               parsed.get("reasoning") or "")
         self._account(parsed.get("usage") or {}, None, time.time() - t0,
                       prompt_est, text)
         return text
@@ -4210,16 +4703,34 @@ class LLMClient:
     # --------------------------------------------------------- OpenAI Responses
     # Opt-in /v1/responses transport for o3 / o4 / gpt-5 reasoning models.
 
-    def _attach_cached_reasoning_items(self, msgs: list[dict]) -> list[dict]:
-        if not self._responses_reasoning_by_text:
-            return msgs
+    def _attach_cached_reasoning_items(self, msgs: list[dict],
+                                       transport: str = "") -> list[dict]:
+        """Re-attach a prior assistant turn's opaque reasoning to the same
+        transport's next request.  Reasoning is never merged into `content`."""
         out: list[dict] = []
         for msg in msgs:
             if (isinstance(msg, dict) and msg.get("role") == "assistant"
                     and not msg.get("reasoning_items")
-                    and not msg.get("encrypted_reasoning")):
+                    and not msg.get("encrypted_reasoning")
+                    and not msg.get("reasoning_content")):
                 key = _content_plain_text(msg.get("content") or "")
-                if key and key in self._responses_reasoning_by_text:
+                entry = self._reasoning_by_text.get(key) if key else None
+                if entry is not None and (not transport
+                                          or entry.get("transport") == transport):
+                    copy_msg = dict(msg)
+                    reasoning_text = str(entry.get("text") or "")
+                    if transport == "openai":
+                        if reasoning_text:
+                            copy_msg["reasoning_content"] = reasoning_text
+                    else:
+                        copy_msg["reasoning_items"] = list(
+                            entry.get("items") or [])
+                        if reasoning_text and transport == "openai-responses":
+                            copy_msg["reasoning_content"] = reasoning_text
+                    out.append(copy_msg)
+                    continue
+                if transport == "openai-responses" and key \
+                        and key in self._responses_reasoning_by_text:
                     copy_msg = dict(msg)
                     copy_msg["reasoning_items"] = list(
                         self._responses_reasoning_by_text[key])
@@ -4228,15 +4739,35 @@ class LLMClient:
             out.append(msg)
         return out
 
-    def _record_responses_state(self, parsed: dict, text: str) -> None:
-        self.last_response_id = str(parsed.get("id") or "")
-        items = list(parsed.get("reasoning_items") or [])
-        self.last_reasoning_items = items
-        if items and text:
-            self._responses_reasoning_by_text[text] = items
+    def _record_reasoning(self, text: str, transport: str,
+                          items: list[dict] | None,
+                          reasoning_text: str = "") -> None:
+        """Remember the opaque reasoning from one assistant turn (bounded)."""
+        opaque = [dict(item) for item in (items or ())
+                  if isinstance(item, dict)]
+        self.last_reasoning_items = opaque
+        key = _content_plain_text(text or "")
+        if not key:
+            return
+        self._reasoning_by_text[key] = {
+            "transport": transport,
+            "items": opaque,
+            "text": str(reasoning_text or ""),
+        }
+        if len(self._reasoning_by_text) > 32:
+            oldest = next(iter(self._reasoning_by_text))
+            self._reasoning_by_text.pop(oldest, None)
+        if transport == "openai-responses" and opaque:
+            self._responses_reasoning_by_text[key] = list(opaque)
             if len(self._responses_reasoning_by_text) > 32:
                 oldest = next(iter(self._responses_reasoning_by_text))
                 self._responses_reasoning_by_text.pop(oldest, None)
+
+    def _record_responses_state(self, parsed: dict, text: str) -> None:
+        self.last_response_id = str(parsed.get("id") or "")
+        self._record_reasoning(
+            text, "openai-responses", parsed.get("reasoning_items"),
+            parsed.get("reasoning") or "")
 
     def _chat_once_openai_responses(
         self, messages: list[dict], max_tokens: int,
@@ -4254,7 +4785,8 @@ class LLMClient:
         external_cancel = (cancel_event if cancel_event is not None
                            else getattr(self, "cancel_event", None))
         fmt_schema = json_schema if json_schema is not None else schema
-        msgs = self._attach_cached_reasoning_items([dict(m) for m in messages])
+        msgs = self._attach_cached_reasoning_items(
+            [dict(m) for m in messages], transport="openai-responses")
         want_off = (disable_thinking if disable_thinking is not None
                     else self.cfg.disable_thinking)
 
@@ -4289,7 +4821,8 @@ class LLMClient:
             self.cfg, msgs, max_tokens, stream=stream, disable_thinking=want_off,
             tools=openai_tools, tool_choice=openai_tool_choice, temperature=temp,
             prompt_cache_key=pkey, json_schema=resp_schema)
-        headers = transport_openai.build_headers(_api_key(self.cfg))
+        headers = transport_openai.build_headers(
+            _api_key(self.cfg), idempotency_key=self.idempotency_key())
         url = transport_openai.responses_endpoint(self.cfg.base_url)
 
         if _count_call:
@@ -4403,6 +4936,10 @@ class LLMClient:
         except (KeyError, IndexError, TypeError) as e:
             raise LLMError(
                 f"Unexpected response shape: {json.dumps(data)[:500]}") from e
+        reasoning_text = _reasoning_text(msg) if isinstance(msg, dict) else ""
+        items = ([{"type": "reasoning_content", "text": reasoning_text}]
+                 if reasoning_text else [])
+        self._record_reasoning(text, "openai", items, reasoning_text)
         if native and self._native_ok is None:
             self._native_ok = True
         self._account(data.get("usage") or {}, data.get("timings"),
@@ -4637,6 +5174,10 @@ class LLMClient:
         if native and self._native_ok is None and text:
             self._native_ok = True
         self.partial_text = text
+        reasoning_text = "".join(reasoning_parts)
+        reasoning_items = ([{"type": "reasoning_content", "text": reasoning_text}]
+                           if reasoning_text else [])
+        self._record_reasoning(text, "openai", reasoning_items, reasoning_text)
         usage = dict(usage or {})
         if usage:
             if not _positive_int(usage.get("completion_tokens")):
@@ -4697,6 +5238,7 @@ class LLMClient:
         if not _json_caps(self.cfg.base_url, self.cfg.model).get(tier, True):
             return False
         _deny_json_cap(self.cfg.base_url, self.cfg.model, tier)
+        self._emit_error_code("schema_rejection")
         if tier == "schema":
             print("[engine JSON mode: this server refused json_schema; "
                   "retrying with json_object]", file=sys.stderr)
@@ -5609,6 +6151,8 @@ class LLMClient:
                             "api_key in your config (`pedacito config --check`).")
             raise LLMError(f"Server returned {status}: {body}{hint}") from e
         except requests.exceptions.Timeout as e:
+            self._emit_event("timeout", timeout_s=15.0,
+                             reason_code="model_list")
             raise LLMError(
                 f"The server at {self.cfg.base_url} did not answer within "
                 "15s while listing models. A local model may still be "

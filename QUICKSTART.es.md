@@ -78,7 +78,9 @@ mismo conjunto núcleo sin instalar Pedacito.
 Extras opcionales: `pip install -e ".[full]"` agrega capturas de pantalla y el navegador
 headless, o elige uno con `pip install -e ".[vision]"` (capturas de pantalla) o
 `pip install -e ".[browser]"` para el navegador headless (luego ejecuta
-`python -m playwright install chromium`).
+`python -m playwright install chromium`). Después de instalar, `pedacito deps`
+muestra qué extras están instalados y su comando de instalación exacto, y
+`pedacito deps install browser --yes` instala uno sin reinstalar Pedacito.
 
 ---
 
@@ -504,11 +506,40 @@ de diseño completo.
 
 ### B1. Verifica la conexión
 
-Configuración inicial. Esto encuentra servidores locales, lista sus modelos y escribe un
-perfil para cada uno:
+Configuración inicial guiada. `pedacito setup` inspecciona tu sistema operativo,
+arquitectura de CPU, RAM, VRAM (etiquetada como `"unknown"` en lugar de `0` en
+Windows AMD/Intel, recurriendo de forma conservadora a recomendaciones basadas
+en RAM), disco libre, runtimes locales (`ollama`, `llama-server`,
+`lemonade-server`, `lms`) y servidores activos; recomienda modelos
+`tiny`/`small`/`medium` sin conexión; ejecuta pull/serve con consentimiento;
+escribe tu perfil; autocalibra y ejecuta una tarea de comprobación rápida opcional:
 
 ```bash
-pedacito config --setup
+pedacito setup
+pedacito setup --dry-run --json
+pedacito setup --non-interactive --runtime ollama --model qwen2.5-coder:7b --yes --skip-smoke
+```
+
+Para una máquina aislada, crea un paquete verificado en una máquina conectada y
+lleva la carpeta. `pedacito setup --offline` verifica cada SHA-256 antes de
+escribir nada, omite el descubrimiento de servidores, pull, serve y calibración,
+y fija `check_for_updates = false` y `auto_refresh_model_catalog = false`:
+
+```bash
+pedacito bundle create ./pedacito-offline --include-wheels
+pedacito bundle verify ./pedacito-offline
+pedacito setup --offline ./pedacito-offline --non-interactive --json
+```
+
+También puedes ejecutar la configuración interactiva clásica (`pedacito config --setup`),
+o gestionar descargas e inicio de servidores con `models pull` y `models serve`
+con consentimiento (ambos se rechazan sin `--yes` en modo no interactivo salvo que
+se pase `--dry-run`, y usan siempre subprocesos solo por argv con `shell=False`):
+
+```bash
+pedacito models pull qwen2.5-coder:7b --runtime ollama --dry-run
+pedacito models pull qwen2.5-coder:7b --runtime ollama --yes
+pedacito models serve qwen2.5-coder:7b --runtime ollama --port 11434 --yes
 ```
 
 Luego verifica la conexión:
@@ -540,6 +571,11 @@ pedacito config --doctor
 Repite la verificación y luego sondea qué modos de salida estructurada admite el servidor,
 recomienda un `json_mode`, informa la ventana de contexto real y verifica
 si tree-sitter está activo. Las respuestas se recuerdan por una semana.
+`pedacito doctor` es el mismo informe con un nombre más corto; además imprime el
+entorno resuelto del proyecto sin conexión (intérprete, directorios del PATH,
+gestor de paquetes y la evidencia de la elección). La detección solo lee metadatos
+locales: nunca ejecuta un script de activación, uv/poetry/conda/tox/nox, `npx`,
+una instalación ni una petición de red.
 
 Después de actualizar Pedacito, `pedacito config --upgrade` agrega a tu configuración las
 opciones recién documentadas, comentadas, sin tocar tus
@@ -756,6 +792,14 @@ pedacito undo ~/code/anki                    # state immediately before the last
 pedacito checkpoints ~/code/anki             # ids, parents, modes, changed files
 pedacito checkout cp_0003_a1b2c3 ~/code/anki # restore the whole workspace
 pedacito checkout cp_0003 ~/code/anki --file app.py
+```
+
+Para compartir o revisar una ejecución, exporta su registro de sesión con los secretos enmascarados (`pedacito export`), mira qué cargaría la siguiente tarea sin llamar a un modelo (`pedacito context`) y lee una sola cronología de sesiones, checkpoints y totales de tokens (`pedacito history`):
+
+```bash
+pedacito export last ~/code/anki --format html --out session.html
+pedacito context ~/code/anki --task "añadir reintento al fetcher"
+pedacito history ~/code/anki --limit 10
 ```
 
 El botón **Checkpoints / Undo** del encabezado de la GUI previsualiza el diff unificado de cada
@@ -1119,8 +1163,11 @@ solo el mapa está desactualizado.
 |---|---|
 | `pedacito gui [PROJECT]` | Panel de control en el navegador: Task/Edit, Ask, Auto, New, How ?, Benchmarks, Settings |
 | `pedacito config --setup` | Configuración inicial: encuentra servidores y escribe perfiles |
+| `pedacito bundle create OUT_DIR \| verify BUNDLE_DIR` | Crea o verifica un paquete sin conexión (documentación, idiomas, metadatos de parsers, wheels opcionales) con integridad SHA-256; `setup --offline BUNDLE_DIR` aprovisiona desde él con cero llamadas de red |
 | `pedacito config --check` | ¿El servidor está activo y el modelo funciona? |
 | `pedacito config --doctor` | También sondea la salida estructurada, la ventana de contexto, el tokenizador y el sandbox |
+| `pedacito doctor [PROJECT] --bundle [OUT_ZIP]` | Escribe un ZIP de diagnóstico determinista y redactado (entorno, sandbox, extras, perfilador, últimos cinco eventos) y sale sin conectar al modelo |
+| `pedacito --safe-mode <comando>` | Ejecución de solo lectura: permisos de plan, sin shell, escrituras, MCP, web, hooks, skills ni instrucciones del proyecto; la configuración y el entorno no pueden debilitarlo |
 | `pedacito config --upgrade [--dry-run]` | Agrega a tu configuración las opciones recién documentadas, comentadas; `--dry-run` solo las lista |
 | `pedacito models [--profile NAME] [--model ID]` | Muestra los números ajustados del perfil activo (o de uno indicado); `--json` los imprime como JSON |
 | `pedacito models scan` | Encuentra servidores locales o una API alojada, elige modelos, escribe perfiles y los mide |
@@ -1140,8 +1187,15 @@ solo el mapa está desactualizado.
 | `pedacito mcp list` | Muestra las herramientas de los servidores MCP con nombre y sus indicadores de confianza |
 | `pedacito new DIR -t "..."` | Inicia un proyecto desde cero (o `--spec FILE`); `--no-complex` (alias `--single`) desactiva la escalada automática a Complex |
 | `pedacito auto PROJ -t "..."` | Planifica una meta y luego la implementa tarea por tarea |
+| `pedacito autopsy --last PROJ` | Clasifica por qué falló la última ejecución, a partir de sus eventos tipados registrados (solo lectura, sin llamar al modelo; `--json` para scripts) |
+| `pedacito tools PROJ [--task "..."] [--allow-tool NAME]` | Muestra qué herramientas se ofrecen al modelo para una tarea, el motivo de cada una (activa o no) y su permiso; `--allow-tool` restaura una herramienta podada solo para esa tarea |
+| `pedacito plan --check PLAN.md PROJ` | Valida una lista de tareas contra el índice antes de que se ejecute Auto o Complex (`--impact` previsualiza llamadores y pruebas; sale con 0 limpio/advertencias, 1 errores y 2 inválido) |
+| `pedacito prompt --explain --last PROJ` | Muestra el presupuesto y la procedencia del prompt de la última ejecución (orden de secciones, conteos de tokens, método de conteo, hashes, disposiciones). `--compare RUN_ID` compara solo ids/hashes/conteos; nunca el texto del prompt |
 | `pedacito restore PROJ` | Deshace la última escritura |
+| `pedacito recover list [PROJ]` | Muestra los diarios de tareas inacabadas por UUID. `recover rollback ID PROJ` previsualiza una reversión vinculada de forma segura; añade `--apply` para realizarla |
 | `pedacito rename OLD NEW [--file F] [--strings] [--include-labels] [--apply]` | Renombra un símbolo en todo el proyecto. Sin llamada al modelo; vista previa por defecto; `--strings` también renombra literales de cadena de palabra completa, `--include-labels` solo cadenas de etiquetas de prueba |
+| `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | Lista, previsualiza o aplica una receta determinista (imports, print→logger, constante, anotación, parámetro, try/context, mover símbolo/archivo, obsoleto, re-exportación). `--file`, `--symbol` y `--option KEY=VALUE` repetible; preview por defecto (sin escrituras); `apply` requiere `allow_write` y una única transacción atómica con instantáneas |
+| `pedacito recipe list\|show\|run NAME` | Lista, muestra o ejecuta una receta de prompt parametrizada. Incluidas `review-pr`, `add-tests`, `fix-lint`, `explain-arch`; recetas del proyecto en `.pedacito/recipes/*.toml`. `--var K=V` rellena marcadores, `--dry-run` imprime el prompt sin conexión, `--json` es legible por máquina |
 | `pedacito eval` | Puntúa el arnés sobre repositorios de prueba. Usa `--baseline` como compuerta |
 | `pedacito bench [BENCHMARK\|all]` | Ejecuta los seis benchmarks de diagnóstico y la rúbrica de evaluación. `--list`/`--recent` son gratis; `--json`/`--strict` para CI |
 | `pedacito memory PROJ` | Lista, agrega u olvida hechos recordados; `--consolidate` compacta el historial de sesiones en una entrega |
@@ -1159,6 +1213,8 @@ solo el mapa está desactualizado.
 | `pedacito prune PROJ` | Elimina sesiones, respaldos y eventos antiguos |
 | `pedacito reset PROJ [--reindex]` | Borra el estado de ejecución de `.pedacito/`. El código y la configuración permanecen |
 | `pedacito trust PROJ` | Aprueba el `.pedacito.toml` de un proyecto para que se apliquen sus ajustes de ejecución y sus interruptores de capacidades |
+| `pedacito trust --package NAME_OR_PATH` | Fija un manifiesto de paquete revisado y sus recursos |
+| `pedacito pkg install|uninstall|list|audit|reload` | Administra paquetes locales/Git, el archivo de bloqueo SHA-256 y las auditorías de capacidades |
 | `pedacito worktree create\|list\|remove NAME` | Administra git worktrees aislados |
 | `pedacito serve --root PROJ --name web -- npm run dev` | Inicia un servidor en segundo plano con nombre para el proyecto |
 | `pedacito procs --root PROJ [logs\|stop NAME] [--all]` | Lista, sigue o detiene los servidores en segundo plano del proyecto. La lista oculta las entradas detenidas reemplazadas; `--all` las muestra |

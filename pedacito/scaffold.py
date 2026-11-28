@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1375,6 +1376,10 @@ def _build_repair_note(target: PlannedFile, bad: list, root: Path) -> str:
     return "\n".join(parts)
 
 
+def _past_deadline(deadline: float | None) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
+
+
 def build_project(client, cfg, idx, plan: Plan, verbose: bool = True,
                   on_file=None, backup_dir=None,
                   tests_first: bool | None = None,
@@ -1382,9 +1387,10 @@ def build_project(client, cfg, idx, plan: Plan, verbose: bool = True,
     """Run a build pass for each planned source file, in plan order, stopping
     early if the server goes away. Returns
     {"done": [paths], "noop": [paths], "failed": [(path, message)],
-     "skipped": [paths], "capped": bool}; `noop` holds files the build left
-    untouched because they were already complete (they count as finished, not
-    failed).
+     "skipped": [paths], "capped": bool, "aborted": bool}; `noop` holds files
+    the build left untouched because they were already complete (they count as
+    finished, not failed). `aborted` is set when a model error (for example a
+    reply that spent its whole budget on hidden reasoning) stopped the build.
 
     With `tests_first` (spec-driven scaffolding), test stubs are implemented
     before their sources so the tests define the contract. The default keeps
@@ -1404,6 +1410,7 @@ def build_project(client, cfg, idx, plan: Plan, verbose: bool = True,
     failed: list[tuple[str, str]] = []
     skipped: list[str] = []
     capped = False
+    aborted = False
     for i, t in enumerate(targets):
         if deadline is not None and time.monotonic() >= deadline:
             skipped.extend(x.path for x in targets[i:])
@@ -1431,11 +1438,12 @@ def build_project(client, cfg, idx, plan: Plan, verbose: bool = True,
                 raise
             except LLMError as e:
                 print(f"  stopped: {e}", file=sys.stderr)
-                failed.append((t.path, "server error"))
+                reason = (str(e).splitlines() or ["server error"])[0]
+                failed.append((t.path, reason[:200]))
                 skipped.extend(x.path for x in targets
                                if x.path not in done and x.path not in noop
                                and x.path != t.path)
-                stopped = True
+                stopped = aborted = True
                 break
             ok = [r for r in results if r.ok]
             bad = [r for r in results if not r.ok]
@@ -1449,7 +1457,7 @@ def build_project(client, cfg, idx, plan: Plan, verbose: bool = True,
                     idx = index_mod.reindex_file(idx, r.file, cfg)
                 if on_file is not None:
                     on_file(t.path, idx)
-            if not bad or attempt:
+            if not bad or attempt or _past_deadline(deadline):
                 break
             # BUG-201: a failed build pass gets ONE repair re-ask (the
             # diagnostic + a window of the file) before it is reported
@@ -1470,7 +1478,7 @@ def build_project(client, cfg, idx, plan: Plan, verbose: bool = True,
                 for r in bad:
                     print(f"  FAILED {r.file}: {r.message}", file=sys.stderr)
     return {"done": done, "noop": noop, "failed": failed, "skipped": skipped,
-            "capped": capped}
+            "capped": capped, "aborted": aborted}
 
 
 def _cli_source_for_docs(idx, plan: Plan, max_chars: int = 6000) -> str:
@@ -1979,11 +1987,13 @@ def _fix_from_output(client, cfg, idx: Index, py_rels, project_name: str,
 def verify_and_fix(client, cfg, idx: Index, py_rels, project_name: str,
                    backup_dir, *, explicit_cmd: str = "", rounds: int = 2,
                    smoke: bool = True, smoke_timeout: int = 20,
-                   verbose: bool = True) -> tuple[bool, str]:
+                   verbose: bool = True,
+                   deadline: float | None = None) -> tuple[bool, str]:
     """Run the explicit --verify and/or a smoke run, feeding failures back to
     the model for up to `rounds` repairs. Returns (passed, final_output).
     Missing dependencies are reported, not repaired; environment failures count
-    as "could not verify"."""
+    as "could not verify". `deadline` (a `time.monotonic()` value) stops the
+    repair rounds once the run's time budget has passed."""
     from . import loop
 
     def checks():
@@ -2011,7 +2021,7 @@ def verify_and_fix(client, cfg, idx: Index, py_rels, project_name: str,
             return True, (f"could not verify in this environment: "
                           f"{env[0][1][:200]}")
         label, last = code_fails[0]
-        if attempt >= rounds:
+        if attempt >= rounds or _past_deadline(deadline):
             return False, last
         if verbose:
             print(f"\n  [verify failed ({label}); repairing, "
@@ -2020,6 +2030,283 @@ def verify_and_fix(client, cfg, idx: Index, py_rels, project_name: str,
                                 backup_dir, label, last, verbose):
             return False, last
     return False, last
+
+
+# ---------------------------------------------------------------------------
+# Console-script entry points (R2-BUG-03)
+# ---------------------------------------------------------------------------
+
+_SCRIPT_TABLES = ("scripts", "gui-scripts")
+_SCRIPT_HEADER_RE = re.compile(
+    r"^\s*\[project\.(scripts|gui-scripts)\]\s*(?:#.*)?$")
+_TOML_KEY_RE = re.compile(
+    r"""^\s*(?P<key>"[^"]*"|'[^']*'|[A-Za-z0-9_-]+)\s*=""")
+
+
+@dataclass(frozen=True)
+class ScriptFinding:
+    """One console-script entry whose target does not resolve in the project."""
+
+    table: str
+    name: str
+    target: str
+    reason: str
+
+    def __str__(self) -> str:
+        return (f"project.{self.table} {self.name!r} -> {self.target!r}: "
+                f"{self.reason}")
+
+
+def _parse_script_target(value: Any) -> tuple[str, str] | None:
+    """Split `"package.module:callable"` (optionally `... [extra]`) into parts.
+
+    Returns None for a value that is not a well-formed entry-point reference;
+    the caller still reports it, so a malformed target is never silently kept.
+    """
+    if not isinstance(value, str):
+        return None
+    text = re.sub(r"\s*\[[^\]]*\]\s*$", "", value.strip()).strip()
+    module, sep, attr = text.partition(":")
+    module, attr = module.strip(), attr.strip()
+    if not sep or not module or not attr:
+        return None
+    if any(not part.isidentifier() for part in module.split(".")):
+        return None
+    if any(not part.isidentifier() for part in attr.split(".")):
+        return None
+    return module, attr
+
+
+def _rel(root: Path, path: Path) -> str:
+    """A child path as the project-relative slash form used on screen."""
+    try:
+        return str(path.relative_to(root)).replace("\\", "/")
+    except ValueError:                  # pragma: no cover - callers pass children
+        return str(path)
+
+
+def _script_module_files(root: Path, module: str) -> list[Path]:
+    """Every file that could provide `module`: flat and `src/` layouts."""
+    rel = module.replace(".", "/")
+    return [root / f"{rel}.py", root / rel / "__init__.py",
+            root / "src" / f"{rel}.py", root / "src" / rel / "__init__.py"]
+
+
+def _target_names(node: ast.AST) -> set[str]:
+    """Names bound by one assignment target, through tuple/list unpacking."""
+    if isinstance(node, ast.Name):
+        return {node.id}
+    if isinstance(node, (ast.Tuple, ast.List)):
+        names: set[str] = set()
+        for element in node.elts:
+            names |= _target_names(element)
+        return names
+    if isinstance(node, ast.Starred):
+        return _target_names(node.value)
+    return set()
+
+
+def _top_level_names(body) -> set[str]:
+    """Names a module binds at import time: definitions, assignments and
+    imports at top level, including the bodies of top-level if/try blocks.
+    Nested function/class bodies are deliberately not scanned: an entry point
+    must name a module-level symbol, not a private local of some function."""
+    names: set[str] = set()
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                names |= _target_names(target)
+        elif isinstance(node, ast.AnnAssign):
+            names |= _target_names(node.target)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    names.add(alias.asname or alias.name)
+        elif isinstance(node, (ast.If, ast.Try, ast.TryStar)):
+            names |= _top_level_names(node.body)
+            names |= _top_level_names(node.orelse)
+            if isinstance(node, (ast.Try, ast.TryStar)):
+                for handler in node.handlers:
+                    names |= _top_level_names(handler.body)
+                names |= _top_level_names(node.finalbody)
+        elif isinstance(node, ast.Match):
+            for case in node.cases:
+                names |= _top_level_names(case.body)
+    return names
+
+
+def _script_target_error(root: Path, module: str, attr: str) -> str | None:
+    """Why `module:attr` does not resolve in this tree, or None when it does."""
+    candidates = _script_module_files(root, module)
+    files = [path for path in candidates if path.is_file()]
+    if not files:
+        looked = ", ".join(_rel(root, path) for path in candidates)
+        return f"module {module!r} not found (looked for {looked})"
+    top = attr.split(".")[0]
+    unreadable: list[str] = []
+    for path in files:
+        try:
+            tree = ast.parse(fileio.read_text(path))
+        except (OSError, SyntaxError, ValueError):
+            unreadable.append(_rel(root, path))
+            continue
+        if top in _top_level_names(tree.body):
+            return None
+    if len(unreadable) == len(files):
+        return f"could not parse {', '.join(unreadable)} to verify {top!r}"
+    checked = [_rel(root, path) for path in files
+               if _rel(root, path) not in unreadable]
+    return f"{', '.join(checked)} does not define or import {top!r}"
+
+
+def script_entry_findings(root: Path) -> list[ScriptFinding]:
+    """Every `[project.scripts]` / `[project.gui-scripts]` target in
+    `pyproject.toml` that does not resolve in the scaffolded project.
+
+    `pytest -q` never imports a console script, so a scaffold could ship
+    `[project.scripts] addition-module = "main:main"` with no `main.py` and
+    still verify green (R2-BUG-03). Each target is resolved statically, in a
+    flat or `src/` layout, and its top-level symbol is checked in the module's
+    AST (an imported name counts as bound)."""
+    root = Path(root)
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return []
+    try:
+        data = tomllib.loads(fileio.read_text(pyproject))
+    except (OSError, tomllib.TOMLDecodeError):
+        return []
+    project = data.get("project")
+    if not isinstance(project, dict):
+        return []
+    findings: list[ScriptFinding] = []
+    for table in _SCRIPT_TABLES:
+        entries = project.get(table)
+        if not isinstance(entries, dict):
+            continue
+        for name, value in entries.items():
+            parsed = _parse_script_target(value)
+            reason = ("not a 'module:function' target" if parsed is None
+                      else _script_target_error(root, *parsed))
+            if reason:
+                target = value if isinstance(value, str) else repr(value)
+                findings.append(ScriptFinding(table, str(name), target,
+                                              reason))
+    return findings
+
+
+def _toml_key(line: str) -> str | None:
+    """The bare key of a `key = value` line, or None for any other line."""
+    match = _TOML_KEY_RE.match(line)
+    if match is None:
+        return None
+    key = match.group("key")
+    return key[1:-1] if key[:1] in "\"'" else key
+
+
+def prune_broken_script_entries(root: Path,
+                                findings: list[ScriptFinding]
+                                ) -> list[ScriptFinding]:
+    """Drop `findings` from the standard script tables of `pyproject.toml`.
+
+    Only `[project.scripts]` / `[project.gui-scripts]` table syntax is
+    rewritten. An entry written some other way (an inline table under
+    `[project]`) is left alone and returned, so the caller reports it instead
+    of pretending it is resolved. Returns the findings still in the file."""
+    root = Path(root)
+    pyproject = root / "pyproject.toml"
+    try:
+        text, style = fileio.read(pyproject)
+    except OSError:
+        return list(findings)
+    lines = text.splitlines(keepends=True)
+    wanted = {(finding.table, finding.name) for finding in findings}
+    tables: list[tuple[str, int, int]] = []
+    current: str | None = None
+    start = 0
+    for index, line in enumerate(lines):
+        match = _SCRIPT_HEADER_RE.match(line)
+        if match:
+            if current is not None:
+                tables.append((current, start, index))
+            current, start = match.group(1), index
+        elif current is not None and re.match(r"^\s*\[", line):
+            tables.append((current, start, index))
+            current = None
+    if current is not None:
+        tables.append((current, start, len(lines)))
+
+    drop: set[int] = set()
+    removed: set[tuple[str, str]] = set()
+    for table, start, end in tables:
+        for index in range(start + 1, end):
+            key = _toml_key(lines[index])
+            if key is not None and (table, key) in wanted:
+                drop.add(index)
+                removed.add((table, key))
+    if not drop:
+        return list(findings)
+    # An emptied table must not leave a bare `[project.scripts]` header (or a
+    # doubled blank line where it stood).
+    for _table, start, end in tables:
+        if not any(index in drop for index in range(start + 1, end)):
+            continue
+        if any(index not in drop and _toml_key(lines[index]) is not None
+               for index in range(start + 1, end)):
+            continue
+        drop.add(start)
+        if end - 1 > start and lines[end - 1].strip() == "":
+            drop.add(end - 1)
+    new_text = "".join(line for index, line in enumerate(lines)
+                       if index not in drop)
+    if new_text != text:
+        try:
+            tomllib.loads(new_text)
+        except tomllib.TOMLDecodeError:    # pragma: no cover - defensive
+            return list(findings)
+        try:
+            fileio.write(pyproject, new_text, style)
+        except OSError:
+            return list(findings)
+    return [finding for finding in findings
+            if (finding.table, finding.name) not in removed]
+
+
+def _script_entry_gate(root: Path) -> list[ScriptFinding]:
+    """Report and remove console-script entries that do not resolve.
+
+    A broken `[project.scripts]` target is worse than no console script: the
+    build and its tests can be green while the installed command dies with
+    `ModuleNotFoundError` (R2-BUG-03). Resolvable entries stay untouched;
+    broken ones are removed from `pyproject.toml` with a concrete finding.
+    Returns the findings that removal could not resolve."""
+    findings = script_entry_findings(root)
+    if not findings:
+        return []
+    remaining = prune_broken_script_entries(root, findings)
+    removed = [finding for finding in findings if finding not in remaining]
+    # Always print: removing a declared command changes the project's public
+    # surface, so a quiet run must still say so.
+    for finding in removed:
+        print(f"  [entry point removed from pyproject.toml: {finding}]",
+              file=sys.stderr)
+    for finding in remaining:
+        print(f"  [entry point: {finding}]", file=sys.stderr)
+    if removed:
+        workspace.log_event(
+            root, f"new: removed {len(removed)} broken console-script "
+                  "entry point(s) from pyproject.toml", "WARN")
+    if remaining:
+        workspace.log_event(
+            root, f"new: {len(remaining)} broken console-script entry "
+                  "point(s) remain in pyproject.toml", "ERROR")
+    return remaining
 
 
 # Top-level entries that Pedacito itself puts in a project folder: its state
@@ -2123,6 +2410,10 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
     `log_command`, when given, is recorded in the run log -- but only on the
     write path, after the refusal guard: a dry run or a refusal writes nothing
     into the target (BUG-006)."""
+    # Establish the run's deadline + strict cost budget before any model load.
+    from .loop import ensure_run_budget
+    ensure_run_budget(cfg, int(max_minutes or 0))
+
     if not force:
         entries = [p.name for p in root.iterdir()
                    if not is_harness_owned(p.name)] if root.is_dir() else []
@@ -2293,13 +2584,9 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
     print(f"\n--- building {len(plan.sources)} file(s) "
           f"({'WRITING' if apply else 'for review'}) ---",
           file=sys.stderr)
-    summary = build_project(client, cfg, idx, plan, verbose=verbose,
-                            backup_dir=backup_dir,
-                            tests_first=True if design_doc else None,
-                            deadline=deadline)
-    if summary.get("capped"):
-        # The budget ran out between files: close the run honestly instead of
-        # spending more minutes on repair/docs/gates over a half-built tree.
+    def _close_capped(summary: dict) -> int:
+        """The budget ran out: close the run honestly instead of spending more
+        minutes on repair/docs/gates over a half-built tree."""
         print("\n" + summarise_result(summary))
         print(f"\nBUILD CAPPED: the {minutes}-minute time budget ran out; the "
               "skipped files are still stubs.\n"
@@ -2310,8 +2597,25 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
                   f"{len(summary['skipped'])} file(s) left as stubs", "WARN")
         _new_checkpoint(f"new: {plan.project_name} (capped)")
         return 1
+
+    summary = build_project(client, cfg, idx, plan, verbose=verbose,
+                            backup_dir=backup_dir,
+                            tests_first=True if design_doc else None,
+                            deadline=deadline)
+    if summary.get("capped") or _past_deadline(deadline):
+        return _close_capped(summary)
+    if summary.get("aborted"):
+        # A model error stopped the build; the later phases would only call
+        # the same model again, so the run ends here with a non-zero exit.
+        print("\n" + summarise_result(summary))
+        print("\nBUILD INCOMPLETE: the model could not finish a file (see the "
+              "message above); later steps were skipped.", file=sys.stderr)
+        workspace.log_event(root, "new: build stopped by a model error", "ERROR")
+        _new_checkpoint(f"new: {plan.project_name} (incomplete)")
+        return 1
     contract_failed = False
     tests_failed = False
+    scripts_failed = False
 
     # Files are built independently, so repair cross-file import mismatches.
     n_fixed = fix_import_errors(client, cfg, idx, plan, backup_dir,
@@ -2331,6 +2635,8 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
     if docs_summary["done"] and verbose:
         print(f"  documented {len(docs_summary['done'])} file(s)",
               file=sys.stderr)
+    if _past_deadline(deadline):
+        return _close_capped(summary)
     print("\n" + summarise_result(summary))
 
     # BUG-05: the per-file build can leave `def main()` without the __main__
@@ -2364,7 +2670,8 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
             v_ok, v_out = verify_and_fix(
                 client, cfg, idx, [f.path for f in plan.files],
                 plan.project_name, backup_dir, explicit_cmd=check_cmd,
-                rounds=rounds, smoke=False, verbose=verbose)
+                rounds=rounds, smoke=False, verbose=verbose,
+                deadline=deadline)
             if v_ok and v_out.startswith("could not verify"):
                 print(f"  [warning] {v_out}", file=sys.stderr)
                 workspace.log_event(root, f"new: {v_out}", "WARN")
@@ -2387,6 +2694,12 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
         # A repair round may have rewritten the entry point without its guard.
         _ensure_python_cli_entrypoint(root, plan)
 
+        # R2-BUG-03: `pytest -q` never imports a console script, so a
+        # `[project.scripts]` target the build did not actually provide shipped
+        # green. Validate it statically and drop an entry that cannot resolve.
+        if _script_entry_gate(root):
+            scripts_failed = True
+
     if apply:
         # BUG-17: a freshly applied scaffold is a real project; give it a git
         # repository so `git status`/checkpoints/worktrees work immediately.
@@ -2403,7 +2716,8 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
                                     [], render_plan(plan), [], backup_dir, when)
         print(f"[session: {p.relative_to(root)}]", file=sys.stderr)
     _new_checkpoint(f"new: {plan.project_name}")
-    return 1 if summary["failed"] or contract_failed or tests_failed else 0
+    return 1 if (summary["failed"] or contract_failed or tests_failed
+                 or scripts_failed) else 0
 
 
 def verify_receipt(root: Path, explicit_cmd: str, smoke: bool,
@@ -2434,7 +2748,7 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
     each run in a fresh context with optional `verify` repair. Returns the
     loop's exit code. `started` is the monotonic start of the whole run, so
     the --max-minutes budget also bounds the optional README pass at the end."""
-    from . import loop
+    from . import loop, plan as plan_mod
 
     if started is None:
         started = time.monotonic()
@@ -2451,6 +2765,17 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
     loop.write_plan(plan_file, plan.project_name or spec.title, titles)
     loop.emit_plan_updated(plan_file, root=root, cfg=cfg, reason="created")
 
+    # WP-4104C: validate the generated checklist against the skeleton index
+    # before handing it to the autonomous loop. A generated plan normally names
+    # files that already exist on disk; this gate still catches an escaping
+    # path, a protected/sensitive target or a broken dependency order before
+    # the first implementation task runs. A caller that stubbed write_plan has
+    # nothing on disk to validate; leave that harness case to the loop.
+    if titles and plan_file.is_file():
+        gate_code = plan_mod.gate_plan(root, plan_file, idx, cfg=cfg)
+        if gate_code is not None:
+            return gate_code
+
     print(f"\n--- auto: implementing {len(titles)} task(s) in fresh contexts "
           f"(plan: {plan_file}) ---", file=sys.stderr)
     workspace.log_event(root, f"complex: {len(titles)} task(s) -> {plan_file.name}")
@@ -2465,6 +2790,7 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
         stop_on_fail=not keep_going,
         answer_system=AUTO_IMPLEMENT_SYSTEM,
         auto_install=auto_install,
+        validate_plan=False,
     )
 
     # BUG-806: fresh contexts are exactly why this gate is needed here, not
@@ -2590,6 +2916,12 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
                         code = 1
             # A repair round may have rewritten main.py without its guard.
             _ensure_python_cli_entrypoint(root, plan)
+
+    # R2-BUG-03: the loop's tests and smoke run never import a console script.
+    # Validate every `[project.scripts]` / `[project.gui-scripts]` target in
+    # the finished tree, so `new --complex` cannot ship a broken command.
+    if _script_entry_gate(root) and code == 0:
+        code = 1
 
     # The loop implemented the sources in fresh contexts; the planned docs
     # (the README) are still skeleton stubs. Describe the real project with

@@ -12,6 +12,7 @@ Pedacito necesita **Python 3.11 o superior**. No necesita Node.js para el arnés
 
 - [Instalar desde PyPI](#instalar)
 - [Actualización](#actualización)
+- [Paquete sin conexión (air-gapped)](#paquete-sin-conexión-air-gapped)
 - [Elegir un modelo para tu GPU](#qué-modelo-se-ajusta-a-tu-gpu)
 - [Conectar un servidor de modelos](#configuración-del-servidor-de-modelos)
 - [Servidores de inferencia en GPU: ROCm y CUDA](#servidores-de-inferencia-en-gpu-rocm-y-cuda)
@@ -126,6 +127,42 @@ antes. Consulta la [referencia de configuración](CONFIG.md#referencia-de-config
 
 Después de actualizar, `pedacito config --upgrade` agrega a tu configuración las opciones
 recién documentadas, comentadas (consulta [QUICKSTART B1](../../QUICKSTART.es.md)).
+
+## Paquete sin conexión (air-gapped)
+
+Para una máquina que nunca puede alcanzar PyPI, models.dev ni un servidor local
+mientras se aprovisiona, crea un paquete en una máquina conectada y lleva la
+carpeta:
+
+```bash
+# máquina conectada
+pedacito bundle create ./pedacito-offline --include-wheels
+pedacito bundle verify ./pedacito-offline
+
+# máquina aislada
+pedacito bundle verify ./pedacito-offline
+pedacito setup --offline ./pedacito-offline --non-interactive --json
+```
+
+`bundle create` empaqueta las guías raíz, `docs/` (con los espejos en español y
+sus recursos), `locales/en.json` y `locales/es.json`, metadatos de gramáticas de
+parsers y metadatos de paquetes de prompts/modelos. `--include-wheels` copia
+además los archivos `.whl` de `dist/` o `wheelhouse/`. `bundle-manifest.json`
+registra cada ruta relativa POSIX con su SHA-256; los pesos de los modelos no se
+incluyen a propósito.
+
+`bundle verify` sale con `0` solo cuando el esquema del manifiesto es válido,
+cada ruta listada permanece dentro del paquete, ningún componente es un enlace
+simbólico o junction de Windows, no falta ni sobra ningún archivo y cada digest
+coincide. Sale con `1` ante un paquete manipulado, incompleto o inseguro.
+
+`setup --offline BUNDLE_DIR` verifica el paquete antes de escribir nada. Usa
+`discover=False` (sin sondear servidores), omite pull, serve, calibración y la
+prueba rápida, y fija `check_for_updates = false` y
+`auto_refresh_model_catalog = false` en la configuración del usuario. Todo el
+camino hace cero llamadas de red, y una verificación fallida deja la
+configuración intacta. Apunta `PEDACITO_DOCS` al paquete si también quieres que
+`pedacito how` lea la documentación de la carpeta transportada.
 
 ## ¿Qué modelo se ajusta a tu GPU?
 

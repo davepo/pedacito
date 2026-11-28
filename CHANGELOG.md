@@ -2,6 +2,112 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.4.2 — 2026-11-28
+
+v0.4.1 was never released. Its engine, reliability, tooling and eval work ships in
+v0.4.2 together with the operator UX, package system and continuous quality gates below.
+
+### Engine, Reliability, Tooling & Eval Foundation (originally developed for v0.4.1)
+
+- **Structured edit mode.** `edit_mode = "structured"` applies structured edits.
+  The default stays `legacy`.
+- **Deterministic codemods (`pdc codemod`).** Thirteen recipes with a `list`,
+  `preview` and all-or-nothing atomic `apply`. Package codemods stay inert unless
+  `allow_package_codemods` is set and the package manifest is trusted.
+- **Autofix ladder (`autofix_enabled`).** Opt-in deterministic fixes, such as
+  `ruff check --fix`, run before the model is asked to repair a finding.
+- **Offline environment resolver (`env_resolve`).** Finds the project's Python
+  environment, tool executables and dependency roots without network access.
+- **Offline API oracle (`api` action).** Checks calls against installed package
+  surfaces offline. Execution-based checks stay behind `api_oracle_exec`.
+- **Opt-in LSP diagnostics gate (`lsp_diagnostics_gate`).** Compares language-server
+  diagnostics before and after an edit. It needs `allow_lsp`.
+- **Prompt budget inspector.** `pdc prompt --explain` and `--compare` report section
+  order, token counts, hashes and kept/pruned state. Reports never store prompt text.
+- **Deterministic autopsy (`pdc autopsy`).** Classifies a finished run from its typed
+  events. Pedacito never guesses from free text.
+- **Tool inspector.** `pdc tools`, `/tools`, and `--allow-tool NAME`, which restores
+  one action that dynamic pruning removed, for a single task.
+- **Plan validation and impact.** `pdc plan --check --impact` validates a plan and
+  reports the files it would touch.
+- **Flaky-test classifier and quarantine.** Failing tests are classified, and flaky
+  ones can be quarantined in `.pedacito/flakes.json`.
+- **End-to-end `RunBudget`.** Deadline and cost reservations span the whole run, with
+  retry and stream-safety guards.
+- **Shadow test isolation and checkpoint GC.** Shadow tests run in isolation, and
+  `checkpoint_quota_mb` caps the bytes held by the three checkpoint stores.
+- **Provider registry and capability probing.** More than 20 hosted and 5 local
+  providers. Capability probing is opt-in.
+- **Eval v2 scorecards.** `pdc bench compare` checks scorecards, with `--tolerance`
+  and `--strict` for CI.
+- **QA fixes.**
+  - Version metadata: the package, `pyproject.toml` and `pdc --version` report the
+    current release.
+  - Plan dependency cycles: a cycle finding names every task in the cycle, including
+    all members of a strongly connected component.
+  - Scorecard tolerance: `pedacito bench compare` accepts `--tolerance` and `--strict`.
+  - API oracle: a dotted attribute such as `requests.get` resolves to its root
+    package, `requests`.
+
+### Operator UX, Lean Prompting, Packages & Continuous Quality Gates (v0.4.2)
+
+- **Lean prompting.** `prompt_profile = "lean"` (default `standard`) sends a smaller
+  system prompt and tool schema. `idle_compact_seconds` compacts an idle session's
+  context.
+- **Continuous quality gate.** `python scripts/quality_gate.py --all` runs the
+  dead-code reachability sweep, the performance budgets in `perf_budget.json` and the
+  prompt-bloat guards. CI runs it on every change.
+- **Agent View.** `pdc agents` and `pdc sessions` list live sessions, and the GUI
+  Agent View shows the same list.
+- **Background runs.** `--background` runs a task in its own worktree.
+  `max_parallel_sessions` (1 to 16, default 3) caps how many run at once.
+- **Task-scoped async command jobs.** Long shell commands run as jobs owned by one
+  task and report back when they finish.
+- **Notifications.** `notify.py` sends desktop, bell, GUI and webhook notifications.
+  Every message is redacted.
+- **Local cron scheduler (`pdc schedule`).** `list`, `add`, `remove`, `run-once` and
+  `start` manage a per-user `schedules.json` (atomic writes) with a pure-Python
+  5-field cron matcher. There is no OS-level cron, systemd or Task Scheduler
+  registration.
+- **Debounced file watcher (`pdc watch`).** An `os.scandir` mtime and size snapshotter
+  skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks
+  or junctions. The debounce is configurable and `--once` is deterministic.
+- **Shared execution guard.** Every scheduled or watched run enforces a cross-process
+  project lock, the D14 unattended sandbox gate (`SandboxRefused` when no backend is
+  active), worktree isolation in git repositories, a `RunBudget` cost and time cap,
+  `safety.redact` on logs and notifications, and `notify.dispatch`.
+- **Scheduler and watch settings.** `schedules` and `watch_rules` are execution
+  settings, gated by trust. A project's own `.pedacito.toml` cannot set them until
+  `pedacito trust` is run.
+- **Guided setup (`pdc setup`).** A guided wizard. `pdc models pull` and
+  `pdc models serve` need explicit consent. `pdc deps` (`deps.py`) shows and installs
+  optional extras after confirmation.
+- **Default projects folder.** `default_projects_dir` sets where `pdc new NAME`, the
+  TUI `/new` and the GUI folder browser create projects.
+- **GUI calibration.** A **Re-calibrate Stale Only** button and compact profile-card
+  chips (fresh, stale, uncalibrated, tok/s, edit-clean %).
+- **Air-gapped bundle.** `pdc bundle` writes an offline bundle, and `pdc setup --offline`
+  installs from it.
+- **Package System v1.** `pdc pkg` installs and manages packages with a lockfile and a
+  capability audit. `pdc trust --package` pins a manifest. Custom commands accept
+  `$ARGUMENTS` and `@file`, `/reload` reloads them, and four starter packs ship in the
+  box.
+- **Importers.** `pdc import` is a dry-run importer for Claude, OpenCode, Pi and Cursor
+  configuration.
+- **Nested instructions.** Path-scoped `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` apply
+  to the files beneath them.
+- **Export, context, history and recipes.** `pdc export --format html|md|json` writes a
+  redacted export. `pdc context`, `pdc history` and `pdc recipe` are new.
+- **Diagnostics and safe mode.** `pdc doctor --bundle` writes a redacted diagnostic ZIP.
+  The global `pdc --safe-mode` forces plan permissions and disables shell, writes, MCP,
+  web, hooks, skills and project instructions.
+- **Red-team and artifact audit.** `pdc redteam` runs a deterministic CI suite.
+  `pdc artifacts audit` checks the release artifacts.
+- **Supply chain.** A CycloneDX SBOM, a Sigstore and SLSA release workflow, SPDX
+  `license = "MIT"` packaging, and full local Windows test hygiene.
+- **Maintenance.** Unreferenced legacy helpers are removed and the dead-code allowlist
+  is trimmed to entries that still need it. Cold import stays well inside its budget.
+
 ## v0.4.0 — 2026-11-26
 
 ### Session Foundation, Isolation Contract, Sandbox, Daemon and Parallel Subagents

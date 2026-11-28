@@ -310,6 +310,39 @@ def list_themes(root=None) -> dict:
     themes = _merged(store)
     custom = [name for name in store.get("custom_themes", {})
               if name in themes]
+    # Package themes are inert JSON token maps; no package Python is imported.
+    try:
+        from . import packages as packages_mod
+        roots = [None]
+        if root is not None:
+            roots.append(Path(root) / ".pedacito" / "packages")
+        for package_root in roots:
+            for asset in packages_mod.package_asset_paths(
+                    "themes", root=package_root):
+                files = ([asset] if asset.is_file() else
+                         sorted(asset.glob("*.json")) if asset.is_dir() else [])
+                for path in files:
+                    try:
+                        payload = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    entries = payload if "tokens" not in payload else {
+                        str(payload.get("name") or path.stem): payload["tokens"]}
+                    for name, tokens in entries.items():
+                        key = str(name).strip()
+                        if not key or key.casefold() in {
+                                n.casefold() for n in BUILTIN_THEMES}:
+                            continue
+                        try:
+                            themes[key] = validate_theme(tokens)
+                            custom.append(key)
+                        except (TypeError, ValueError):
+                            continue
+    except (OSError, ValueError):
+        pass
+    custom = sorted(set(custom))
     return {
         "themes": themes,
         "active_theme": _active_name(store, root, themes),

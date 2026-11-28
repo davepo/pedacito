@@ -396,7 +396,39 @@ def _scan(root, cfg) -> dict[str, dict]:
             found[name] = {"description": meta.get("description", "")[:120],
                            "body": body, "meta": meta,
                            "triggers": _parse_triggers(meta.get("triggers", "")),
-                           "source": str(p)}
+                            "source": str(p)}
+    # Package assets are prompt text only; package Python modules are never
+    # imported. Resolution and containment are enforced by packages.py.
+    try:
+        from . import packages as packages_mod
+        package_roots = [None]
+        if root is not None:
+            package_roots.append(Path(root) / ".pedacito" / "packages")
+        for package_root in package_roots:
+            for asset in packages_mod.package_asset_paths(
+                    "skills", root=package_root, cfg=cfg):
+                files = ([asset] if asset.is_file() else
+                         sorted(p for p in asset.rglob("*.md") if p.is_file()))
+                for p in files:
+                    if security.is_sensitive_path(p):
+                        continue
+                    try:
+                        meta, body = _frontmatter(
+                            p.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                    fallback = p.parent.name if p.name == "SKILL.md" else p.stem
+                    name = (meta.get("name") or fallback).strip().lower()
+                    if not _NAME_RE.match(name) or name in found:
+                        continue
+                    found[name] = {
+                        "description": meta.get("description", "")[:120],
+                        "body": body, "meta": meta,
+                        "triggers": _parse_triggers(meta.get("triggers", "")),
+                        "source": str(p),
+                    }
+    except (OSError, ValueError):
+        pass
     for name, (desc, body, triggers) in BUILTIN_SKILLS.items():
         found.setdefault(name, {"description": desc, "body": body, "meta": {},
                                 "triggers": list(triggers),

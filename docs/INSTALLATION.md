@@ -12,6 +12,7 @@ Pedacito needs **Python 3.11 or newer**. It does not need Node.js for the harnes
 
 - [Install from PyPI](#install)
 - [Upgrading](#upgrading)
+- [Offline bundle (air-gapped)](#offline-bundle-air-gapped)
 - [Choose a model for your GPU](#which-model-fits-your-gpu)
 - [Connect a model server](#model-server-setup)
 - [GPU inference servers: ROCm and CUDA](#gpu-inference-servers-rocm-and-cuda)
@@ -126,6 +127,42 @@ before. See the [configuration reference](CONFIG.md#configuration-reference).
 
 After upgrading, `pedacito config --upgrade` appends any newly documented
 options to your config, commented out (see [QUICKSTART B1](../QUICKSTART.md)).
+
+## Offline bundle (air-gapped)
+
+For a machine that can never reach PyPI, models.dev or a local server while it
+is being provisioned, build a bundle on a connected machine and carry the
+folder across:
+
+```bash
+# connected machine
+pedacito bundle create ./pedacito-offline --include-wheels
+pedacito bundle verify ./pedacito-offline
+
+# air-gapped machine
+pedacito bundle verify ./pedacito-offline
+pedacito setup --offline ./pedacito-offline --non-interactive --json
+```
+
+`bundle create` packages the root guides, `docs/` (with the Spanish mirrors and
+assets), `locales/en.json` and `locales/es.json`, parser grammar metadata and
+prompt/model pack metadata. `--include-wheels` additionally copies `.whl`
+files found in `dist/` or `wheelhouse/`. `bundle-manifest.json` records every
+POSIX relative path with its SHA-256; model weight files are deliberately not
+bundled.
+
+`bundle verify` exits `0` only when the manifest schema is valid, every listed
+path stays inside the bundle, no component is a symlink or Windows junction,
+no file is missing or unlisted, and every digest matches. It exits `1` for a
+tampered, incomplete or unsafe bundle.
+
+`setup --offline BUNDLE_DIR` verifies the bundle before writing anything. It
+uses `discover=False` (no server probing), skips pull, serve, calibration and
+the smoke task, and pins `check_for_updates = false` plus
+`auto_refresh_model_catalog = false` in the user config. The whole path makes
+zero network calls, and a failed verification leaves the config untouched.
+Point `PEDACITO_DOCS` at the bundle when you also want `pedacito how` to read
+the docs from the carried folder.
 
 ## Which model fits your GPU?
 

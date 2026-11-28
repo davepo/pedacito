@@ -49,8 +49,30 @@ Start a model server first (LM Studio, Ollama, Lemonade or llama.cpp), then in t
 | **Session daemon** | `pedacito daemon` is a token-protected loopback service with per-session event replay | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
 | **Parallel subagents** | `subagent_max_parallel` bounds concurrent subagents; read-only roles stay read-only | [CONFIG.md](docs/CONFIG.md) |
 | **Package manifest** | `pedacito-package.toml` declares what an extension or skill package needs | [SKILLS_AND_TOOLS.md](docs/SKILLS_AND_TOOLS.md#package-manifests-pedacito-packagetoml) |
+| **Prompt budget inspector** | `pedacito prompt --explain --last` and the GUI **Prompt** tab show each request section's order, token count, counting method, hash and kept/pruned state. Reports store hashes/counts, never prompt text; `--compare RUN_ID` diffs ids/hashes/counts | [USAGE.md](docs/USAGE.md#inspecting-the-prompt-budget) |
 
 Full notes: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
+
+## What's new in v0.4.2
+
+| Feature | What you get | Read more |
+|---|---|---|
+| **Optional extras provisioner** | `pedacito deps` shows each optional extra's installed/version state and installs one (`pedacito deps install vision --yes`), via `pipx inject` or `pip install`, always after confirmation and never through a shell. The GUI Settings dialog lists the same extras with a preview. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Default projects folder** | `default_projects_dir` makes `pedacito new NAME`, the TUI `/new` and the GUI folder browser open new projects in one place. | [CONFIG.md](docs/CONFIG.md) |
+| **Stale-only recalibration** | A **Re-calibrate Stale Only** button and compact profile-card chips (Fresh/Stale/Uncalibrated, tok/s, edit-clean%) re-measure only the local models whose card is missing or stale. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Local cron scheduler** | `pedacito schedule` runs local, cron-style tasks (`list`, `add`, `remove`, `run-once`, `start`) from a per-user `schedules.json`. Every run is worktree-isolated, D14 sandbox-gated and budget-capped. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Debounced file watcher** | `pedacito watch` runs a task when matching files change, with a configurable debounce. The `os.scandir` snapshotter skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks, and each triggered run goes through the same worktree + sandbox + budget guard. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Desktop & webhook notifications** | `notify_desktop`, `notify_bell`, `notify_gui` and `notify_webhook_url` fire on done/failed/permission/budget events (redacted, desktop tools only). | [CONFIG.md](docs/CONFIG.md) |
+| **Prompt recipes** | `pedacito recipe list\|show\|run` runs bundled `review-pr`, `add-tests`, `fix-lint` and `explain-arch` prompts, or your own `.pedacito/recipes/*.toml`; `--var K=V` fills placeholders and `--dry-run` prints offline. | [USAGE.md](docs/USAGE.md#prompt-recipes) |
+| **Redacted doctor bundle** | `pedacito doctor --bundle [OUT_ZIP]` writes a deterministic diagnostic ZIP with the environment, sandbox, extras, profiler snapshot and last five events, all redacted; no source, `.env` or raw secret is included. | [SECURITY.md](docs/SECURITY.md#prompt-recipes-doctor-bundles-and-safe-mode-v042) |
+| **Safe mode** | `pdc --safe-mode <command>` forces plan permissions and disables shell, writes, MCP, web, hooks, skills and project instructions; config files and `PEDACITO_*` cannot weaken it. | [CONFIG.md](docs/CONFIG.md#safe-mode-safe_mode---safe-mode) |
+| **Lean prompts & idle compaction** | `prompt_profile = "lean"` keeps the system prompt and tool schema small (about 490 to 830 tokens against a 1,450-token budget in the quality gate); `idle_compact_seconds` compacts an idle session's context. | [CONFIG.md](docs/CONFIG.md) |
+| **Guided setup & offline bundles** | `pdc setup` runs a guided first-run wizard; `pdc models pull` and `pdc models serve` need explicit consent. `pdc bundle` builds an air-gapped bundle, and `pdc setup --offline` installs from it. | [INSTALLATION.md](docs/INSTALLATION.md#offline-bundle-air-gapped) |
+| **Agent View & background runs** | `pdc agents` and `pdc sessions`, plus the GUI Agent View, list live sessions. `--background` runs a task in its own worktree, capped by `max_parallel_sessions`. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Package System v1** | `pdc pkg` manages packages with a lockfile and a capability audit. `pdc trust --package` pins a manifest. Custom commands take `$ARGUMENTS` and `@file`, `/reload` reloads them, and four starter packs ship with Pedacito. | [USAGE.md](docs/USAGE.md#local-packages-and-custom-commands) |
+| **Importers & nested instructions** | `pdc import` dry-runs Claude, OpenCode, Pi and Cursor configuration. Path-scoped `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` apply to the files beneath them. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Export, context & history** | `pdc export --format html\|md\|json` writes redacted exports; `pdc context` and `pdc history` are new commands. | [SECURITY.md](docs/SECURITY.md#trajectory-export) |
+| **Quality gates & supply chain** | `python scripts/quality_gate.py --all` checks dead code, startup time and prompt budgets in CI. `pdc redteam` runs a deterministic red-team suite. Releases ship a CycloneDX SBOM through a Sigstore/SLSA workflow. | [CONTRIBUTING.md](docs/CONTRIBUTING.md#continuous-quality-gates) |
 
 ## What's new in v0.3.3
 
@@ -58,11 +80,13 @@ Full notes: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 |---|---|---|
 | **Agent Client Protocol bridge** | `pedacito acp` speaks JSON-RPC 2.0 over stdio for editors and agent hosts: `session/new`, `session/prompt` with text, `@file` and image blocks, streamed `session/update` events and `session/request_permission`. It wraps the same warm engine as `rpc`, which gains `--events` and `--describe`. | [ACP bridge](docs/USAGE.md#acp-agent-client-protocol-bridge) |
 | **Headless session daemon** | `pedacito daemon` keeps one warm index and the model leases in a loopback-only HTTP/SSE server with isolated workspace sessions, bearer-token auth, attach/detach, permission and review routing, and clean quiesce/shutdown. `pedacito daemon status` exits 0 offline. | [CLI at a glance](docs/USAGE.md#the-cli-at-a-glance) |
+| **Background supervision** | `ask`/`auto`/`new --background` submits the task to the daemon (worktree-isolated by default, bounded by `max_parallel_sessions`) and prints the session id immediately; `pedacito agents` and `pedacito sessions` supervise the live sessions with list/attach/steer/cancel/diff. | [CLI at a glance](docs/USAGE.md#the-cli-at-a-glance) |
 | **Rich zero-dependency TUI** | Inline syntax-highlighted diffs, collapsible tool-call cards (`Ctrl+O`, `/expand`, `/collapse`), an `@` fuzzy picker for files, symbols and images, and clickable SGR mouse zones for the language switch, sidebar tabs and scrollbar. | [`tui`](docs/USAGE.md#tui-split-screen-terminal-session) |
 | **Local, LAN & Tailscale endpoints** | One locality rule covers loopback, `.local`, RFC 1918, Tailscale/CGNAT (`100.64.0.0/10`), link-local and IPv6 ULA. Local cards without a calibrated temperature are marked stale for recalibration. | [Local endpoints](docs/CONFIG.md#local-lan-and-tailscale-endpoints) |
 | **Small-model & sparse-MoE upgrades** | `tool_mode = "plain"` (plain-word gather steps, A/B-tested by `calibrate`), an opt-in `proactive_escalation` router, shadow-tested `best_of`, and an interleaved pre-stop verifier. Oversized tool output spills to `.pedacito/scratch/`, which the model can read but never write. | [Configuration](docs/CONFIG.md#configuration-reference) |
 | **Guided git, hardened** | `pedacito commit` and `pedacito pr` run a secret pre-flight scan before every commit and PR, never push or force-push, and are shared by the TUI `/git` and the GUI Git drawer. `undo` refuses to rewind past a moved git HEAD without `--force`. | [Git and pull requests](docs/USAGE.md#git-commit-and-pull-requests) |
 | **Reliable runs & CLI polish** | Pre-run checkpoints for divergent trees, `restore --checkpoint`, offline tree-sitter fallback with `parsers prefetch`, `pedacito diag`, `models --profile/--model`, `new --no-complex`, honest partial-batch semantics and a hard `--max-minutes` clamp. | [Offline parsers and diag](docs/USAGE.md#offline-parsers-parsers-prefetch-and-diag) |
+| **Deterministic codemods** | `pedacito codemod list/preview/apply` runs one of 13 AST/tokenizer recipes (imports, print→logger, constant, annotation, parameter, try/context, move symbol/file, deprecated, re-export) with no model call. Preview is the default and writes nothing; apply needs `allow_write` and lands one atomic, snapshotted transaction. The agent gets the same catalogue as a gated `codemod` action. | [Deterministic codemods](docs/USAGE.md#deterministic-codemods) |
 | **GUI hardening** | Partial-hunk review sign-off with per-hunk provenance, persistent thread cards, deterministic `/compact` handoffs, a responsive narrow layout, and quiet client disconnects. | [Review page](docs/USAGE.md#review-page) |
 | **Windows PowerShell 5.1 note** | On PowerShell 5.1, `2>&1` wraps stderr lines as error records; use `2>$null` for clean JSON output. | [Windows stderr](docs/USAGE.md#windows-powershell-51-capturing-stderr-21) |
 
@@ -84,6 +108,12 @@ Full notes: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 | Feature | What you get | Read more |
 |---|---|---|
 | **Bilingual EN / ES UI, TUI & docs** | Switch the GUI with the EN/ES top-bar toggle, the TUI with `F3` or `/lang`, the CLI with `--lang es` or `PEDACITO_LANG`. `llm_reply_language` controls the language of the model's explanations. Every guide has a Spanish edition. | [Language & localization](docs/CONFIG.md#language--localization-language-llm_reply_language) |
+
+Manage local packages with `pdc pkg install PATH`, `pdc pkg audit NAME`,
+`pdc pkg list`, and `pdc pkg uninstall NAME`. Package code is not imported;
+reviewed manifests can be pinned with `pdc trust --package NAME_OR_PATH`.
+The TUI supports package command templates as `/NAME` and refreshes metadata
+with `/reload`.
 | **Advanced system profiling & auto-tune** | `pedacito profile` shows a vendor-neutral RAM/VRAM snapshot with a source per number (Linux sysfs, NVIDIA `nvidia-smi`, macOS `vm_stat`, Windows `winapi`), a cached prefill/generation probe and the active profile's tuning. `auto_tune = true` (opt-in) fits context, retrieval budgets and timeout to free memory; missing telemetry makes it abstain, and existing configs do not change. | [System profiling and auto-tune](docs/CONFIG.md#advanced-system-profiling-and-auto-tune) |
 | **Context-aware auto-update** | A quiet, opt-out release check: one anonymous PyPI GET at startup (2 s timeout, cached 24 h), a dismissible GUI banner with a streamed upgrade and Restart, `pdc update --run`, and the TUI `/update`. The command matches your install method (pipx, venv, pip --user, or git for editable checkouts). `check_for_updates = false` keeps Pedacito fully offline. | [Upgrading](docs/INSTALLATION.md#upgrading) |
 | **Local image generation** | `pedacito image` and the GUI/TUI `/image` generate images on a local Lemonade Server, with calibration for image models. | [Local image generation](docs/USAGE.md#local-image-generation) |

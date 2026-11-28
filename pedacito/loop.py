@@ -18,6 +18,7 @@ Usage
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import shutil
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from . import checkpoints as checkpoints_mod
+from . import checkpoint_gc
 from . import diagnostics, events as events_mod, hooks as hooks_mod
 from . import fileio
 from . import safety, workspace
@@ -39,6 +41,7 @@ from . import prompts as prompts_mod
 from . import ratchet as ratchet_mod
 from . import review as review_mod
 from . import security as security_mod
+from . import test_classify
 from . import testsel
 from . import todo as todo_mod
 from . import trajectories
@@ -47,10 +50,40 @@ from .llm import CancelledError, CircuitOpenError, LLMError
 
 
 # ---------------------------------------------------------------- task journal
+def _journal_root(journal) -> Path | None:
+    """The project root a journal lives under (``<root>/.pedacito/journal/``),
+    or None when it cannot be derived."""
+    try:
+        p = Path(journal.path)
+        if not p.is_absolute():
+            return None
+        # <root>/.pedacito/journal/<stem>.jsonl  ->  up three levels
+        parent = p
+        for _ in range(3):
+            parent = parent.parent
+        return parent
+    except Exception:
+        return None
+
+
+def _journal_surface_error(root, message: str) -> None:
+    """Surface a journal disk error to the run log and stderr; never raise."""
+    try:
+        if root is not None:
+            workspace.log_event(Path(root), message, "ERROR")
+    except Exception:
+        pass
+    try:
+        print(f"  [task journal] {message}", file=sys.stderr)
+    except Exception:
+        pass
+
+
 def _journal_open(root, cfg, task: str):
     """Best-effort `TaskJournal` for this task, stored on ``cfg._task_journal``
     (and on the bound session, so subprocess helpers can append too). Returns
-    the journal or None when the root is absent / read-only."""
+    the journal or None when the root is absent / read-only. A lost durability
+    guarantee is surfaced, never swallowed."""
     try:
         from . import journal as journal_mod
         sid = ""
@@ -63,6 +96,8 @@ def _journal_open(root, cfg, task: str):
             pass
         journal = journal_mod.TaskJournal(root, task, session_id=sid)
         journal.append("task_start", task=(task or "")[:400])
+        if getattr(journal, "durable", True) is False:
+            _journal_surface_error(root, journal.error)
         try:
             from . import session_ctx
             sess = session_ctx.current_session()
@@ -71,29 +106,44 @@ def _journal_open(root, cfg, task: str):
         except Exception:
             pass
         return journal
-    except Exception:
+    except Exception as exc:
+        _journal_surface_error(root, f"could not open task journal: {exc}")
         return None
 
 
 def _journal_append(cfg, kind: str, **data) -> None:
-    """Append one journal record, silently swallowing any failure."""
+    """Append one journal record, surfacing (not swallowing) durability loss."""
     journal = getattr(cfg, "_task_journal", None)
     if journal is None:
         return
     try:
         journal.append(kind, **data)
-    except Exception:
-        pass
+    except Exception as exc:
+        _journal_surface_error(_journal_root(journal),
+                               f"journal append failed: {exc}")
+        return
+    if getattr(journal, "durable", True) is False:
+        _journal_surface_error(
+            _journal_root(journal),
+            f"task journal lost its durability guarantee: {journal.error}")
 
 
-def _journal_close(cfg) -> None:
-    """Close (append task_end) and detach the task journal, best effort."""
+def _journal_close(cfg, status: str = "completed") -> None:
+    """Close (append task_end with `status`) and detach the task journal, best
+    effort. A non-durable journal is surfaced, never silently claimed as a
+    durable terminal outcome."""
     journal = getattr(cfg, "_task_journal", None)
     if journal is not None:
         try:
-            journal.close(status="completed")
-        except Exception:
-            pass
+            journal.close(status=status)
+            if getattr(journal, "durable", True) is False:
+                _journal_surface_error(
+                    _journal_root(journal),
+                    f"task journal is not durable; terminal outcome "
+                    f"'{status}' is unrecoverable: {journal.error}")
+        except Exception as exc:
+            _journal_surface_error(_journal_root(journal),
+                                   f"could not close task journal: {exc}")
     try:
         cfg._task_journal = None
     except Exception:
@@ -105,6 +155,27 @@ def _journal_close(cfg) -> None:
             sess._task_journal = None
     except Exception:
         pass
+
+
+def _recover_atomic(root, cfg) -> None:
+    """Roll back any atomic edit transaction a previous run left mid-commit.
+
+    Runs before this run snapshots or writes anything, so the pre-run
+    checkpoint captures the rolled-back state. Best effort and surfaced: a
+    leftover transaction that cannot be recovered must not stop the run, but
+    it is reported."""
+    try:
+        from . import journal as journal_mod
+        restored = journal_mod.recover_atomic(root)
+        if restored:
+            print(f"  [recovered {len(restored)} file(s) from an interrupted "
+                  f"atomic edit transaction]", file=sys.stderr)
+    except Exception as exc:
+        try:
+            print(f"  [could not recover a leftover atomic edit transaction: "
+                  f"{exc}]", file=sys.stderr)
+        except Exception:
+            pass
 
 
 # A task line in the plan file: `- [ ] do the thing` / `- [x] done thing`.
@@ -160,6 +231,19 @@ def _is_noop(reply: str) -> bool:
     already complete). Only consulted when NO edit applied."""
     low = (reply or "").lower()
     return any(p in low for p in _NOOP_PHRASES)
+
+
+def _structured_files(reply: str) -> list[str]:
+    """The normalised file paths a structured-mode reply touches (from its
+    intents and edits); [] when it is not a strict structured object. Used for
+    the pre_edit hook and test baselines without a legacy `parse_edits` pass."""
+    try:
+        from .edits import parse_structured_reply
+        intents, edits = parse_structured_reply(reply or "")
+    except Exception:
+        return []
+    return sorted({e.file for e in edits if e.file}
+                  | {i.file for i in intents if i.file})
 
 
 def _normalized_reply(reply: str) -> str:
@@ -436,17 +520,22 @@ def _checkpoint_task(root: Path, cfg, task: str, phase: str) -> dict | None:
     Checkpointing is best-effort: a full disk or a racing process must never
     turn a working task into a failed one.  Dry runs leave the tree untouched;
     a review task records its pre-sign-off baseline here and its accepted
-    write in `_review`.
+    write in `_review`. The checkpoint is bound to the task's WAL UUID so
+    recovery can verify the exact association before restoring.
     """
     try:
         mode = checkpoint_mode(cfg)
         title = _task_title(task).strip()[:200] or "task"
+        wal_id = ""
+        journal = getattr(cfg, "_task_journal", None)
+        if journal is not None:
+            wal_id = str(getattr(journal, "wal_id", "") or "")
         if phase == "pre":
             entry = checkpoints_mod.ensure_pre_run_checkpoint(
-                root, f"baseline before {title}", mode=mode)
+                root, f"baseline before {title}", mode=mode, wal_id=wal_id)
         else:
             entry = checkpoints_mod.create_checkpoint(
-                root, title, mode=mode)
+                root, title, mode=mode, wal_id=wal_id)
         if isinstance(entry, dict) and entry.get("id"):
             _journal_append(cfg, "checkpoint", checkpoint_id=str(entry["id"]),
                             phase=phase, mode=mode)
@@ -1448,6 +1537,8 @@ def run_verify(root: Path, command: str, timeout: int = 600, cfg=None
     `pytest`/`ruff` resolves as before. The whole process group is killed on
     timeout, so a GUI/launcher child cannot keep a window alive after the
     check gives up."""
+    if getattr(cfg, "safe_mode", False):
+        return False, "(safe mode: command execution is disabled)"
     rc, out, stopped, _ = proc_mod.run(
         command, cwd=root, timeout=timeout, shell=True, max_output=200_000,
         env=safety.child_env(cfg))
@@ -2242,6 +2333,10 @@ class TaskResult:
     clauses: dict = field(default_factory=dict)
     clause_texts: dict = field(default_factory=dict)
     unaccepted: list = field(default_factory=list)
+    # Exit-code verdict overriding a clean finish: False when a protected,
+    # sensitive or policy guard refused a gather-phase write (BUG-03). None means
+    # no objection was recorded.
+    ok: bool | None = None
     # Per-task usage: tokens, cache-hit ratio, seconds, cost (see _task_stats).
     stats: dict = field(default_factory=dict)
     # True when the task stopped early because it hit max_task_seconds or
@@ -2297,7 +2392,7 @@ def safe_text(text: str, cfg=None) -> str:
 
 def _fire(cfg, root, event: str, **fields):
     """Fire a user hook; a HookResult that allows when none is configured."""
-    if not hooks_mod.has_hooks(cfg, event):
+    if not hooks_mod.has_hooks(cfg, event, root):
         return hooks_mod.HookResult()
     return hooks_mod.fire(cfg, root, event, **fields)
 
@@ -2314,6 +2409,165 @@ def _run_tests(idx, cfg, files: list[str]):
     if desc == "no test command detected":
         return None
     return ok, out, desc
+
+
+def _run_shadow_tests(root, idx, cfg, files: list[str]):
+    """`_run_tests` inside an isolated shadow copy (`shadow_tests`, §3.7): the
+    impacted tests run in an independent no-link copy of the project with a
+    private HOME/TMP and a scrubbed environment. The copy is removed after the
+    run. Returns (passed, output, description), or None as `_run_tests` does."""
+    from . import env_resolve, workspace_overlay
+    root = Path(root)
+    shadow = workspace_overlay.build_shadow_copy(root, cfg=cfg)
+    home = None
+    try:
+        resolved = env_resolve.resolve_environment(root)
+        home, _tmp, env = proc_mod.shadow_environment(
+            shadow, cfg=cfg, bin_dirs=resolved.bin_dirs)
+        shadow_idx = copy.copy(idx)
+        shadow_idx.root = shadow
+        ok, out, desc = testsel.run_impacted(shadow_idx, cfg, files, env=env)
+    finally:
+        shutil.rmtree(shadow, ignore_errors=True)
+        if home is not None:
+            shutil.rmtree(home.parent, ignore_errors=True)
+    if desc == "no test command detected":
+        return None
+    events_mod.get(root, cfg).emit(
+        "shadow_tests", status="ran", ok=bool(ok), files=len(files))
+    return ok, out, f"{desc} (isolated shadow copy)"
+
+
+def _shadow_unavailable(root, cfg, files, collect, reason: str) -> None:
+    """`shadow_tests` was requested but the impacted tests could not run in an
+    isolated copy: say so on stderr and in the event stream, and leave the
+    change UNVERIFIED (a red finding), never green."""
+    from . import sandbox, verify as verify_mod
+    msg = (f"shadow_tests is on but the impacted tests could not run in an "
+           f"isolated copy: {reason}. The tests were NOT run, so this change "
+           "is UNVERIFIED.")
+    print(f"  [shadow tests: unavailable -- {reason}; the run stays "
+          "unverified]", file=sys.stderr)
+    workspace.log_event(Path(root), msg, "ERROR")
+    events_mod.get(root, cfg).emit(
+        "shadow_tests", status="unavailable", ok=False, files=len(files),
+        backend=sandbox.backend_name())
+    if collect is not None:
+        collect.append(verify_mod.Finding("tests", "error", "", msg))
+
+
+@dataclass(frozen=True)
+class _RedRun:
+    """Routing verdict for one red test run (WP-4105D). `real` is what repair
+    may see; `unverified` means the run stays red and is not repaired."""
+    real: tuple[FailureIdentity, ...]
+    unverified: bool
+    category: str
+    summary: str
+
+
+def _emit_test_category(root, cfg, round_: int, c, quarantined=False) -> None:
+    events_mod.emit_test_category(
+        events_mod.get(root, cfg), round_=round_, category=c.kind,
+        node_id=c.node_id, baseline=c.baseline, rerun=c.rerun,
+        reason=c.reason, quarantined=quarantined)
+
+
+def _classify_new_failures(root, cfg, idx, changed, out, base_out, diff,
+                           reruns: dict, skip: set) -> dict:
+    """{node id: TestClassification} for each new failure of a red run.
+
+    A failing node is rerun at most once per verify run (`reruns` remembers
+    every verdict across repair rounds) and at most `MAX_RERUN_NODES` nodes are
+    rerun. Nodes without a stable pytest id, a file inside the project, or
+    budget are classified `unknown` and are not rerun. `skip` holds quarantined
+    ids, which are reported but never rerun or repaired."""
+    base = testsel.impacted_base(root, cfg, changed)
+    verdicts: dict = {}
+    for fail in diff.new:
+        nid = fail.test_id
+        if nid in skip:
+            continue
+        if nid in reruns:
+            verdicts[nid] = reruns[nid]
+            continue
+        bstatus = test_classify.baseline_status(
+            base_out, failure_identities(base_out or ""), nid)
+        cmd = test_classify.rerun_command(base, nid)
+        if not cmd or not test_classify.node_file_inside(root, nid):
+            verdicts[nid] = test_classify.TestClassification(
+                "unknown", nid, bstatus, "not_run",
+                "no stable node id to rerun; the failure is unverified")
+            continue
+        if len(reruns) >= test_classify.MAX_RERUN_NODES:
+            verdicts[nid] = test_classify.TestClassification(
+                "unknown", nid, bstatus, "not_run",
+                "rerun budget for this verify run is spent")
+            continue
+        passed, rerun_out = testsel.run_command(root, cfg, cmd)
+        verdict = test_classify.classify_test_failure(
+            out, test_classify.NodeRerun(nid, bool(passed), rerun_out or ""),
+            base_out)
+        reruns[nid] = verdict
+        verdicts[nid] = verdict
+    return verdicts
+
+
+def _triage_red_run(root, cfg, idx, changed, out, base_out, desc, diff,
+                    current, reruns: dict, quarantine: dict,
+                    round_: int) -> _RedRun:
+    """Decide which failures of a red run may enter model repair (WP-4105D).
+
+    Infrastructure stops (timeout, collection error, missing dependency,
+    infrastructure) consume no rerun. A recorded-history pre-existing failure and
+    an all-pre-existing red suite keep their legacy handling. Otherwise each new
+    failure is classified and only `real_failure` is repairable."""
+    infra = test_classify.classify_output_kind(
+        out, has_node_failures=test_classify.has_test_node(current))
+    if infra:
+        note = test_classify.TestClassification(
+            infra, "", "absent" if not base_out else "not_failing", "not_run",
+            f"{infra}: the run stopped before a test verdict; not repaired")
+        _emit_test_category(root, cfg, round_, note)
+        return _RedRun((), True, infra, note.reason)
+    if not diff.new:
+        if not current:
+            return _RedRun((), True, "unknown",
+                           "no failing test could be identified")
+        return _RedRun((), False, "", "")
+    if not base_out and testsel.PRE_EXISTING_LABEL in desc:
+        return _RedRun((), False, "", "")
+
+    quarantined = {f.test_id for f in diff.new if f.test_id in quarantine}
+    verdicts = _classify_new_failures(root, cfg, idx, changed, out, base_out,
+                                      diff, reruns, quarantined)
+    real: list[FailureIdentity] = []
+    unverified: list[str] = []
+    category = ""
+    for fail in diff.new:
+        nid = fail.test_id
+        if nid in quarantined:
+            q = quarantine[nid]
+            events_mod.emit_test_category(
+                events_mod.get(root, cfg), round_=round_,
+                category="quarantined", node_id=nid, baseline="failed",
+                rerun="not_run", reason=f"{q.reason} (until {q.expires})",
+                quarantined=True)
+            unverified.append(f"quarantined: {nid}")
+            category = category or "quarantined"
+            continue
+        verdict = verdicts[nid]
+        _emit_test_category(root, cfg, round_, verdict)
+        if verdict.kind in test_classify.REPAIRABLE_KINDS:
+            real.append(fail)
+        else:
+            unverified.append(f"{verdict.kind}: {nid}")
+            category = category or verdict.kind
+    if real:
+        return _RedRun(tuple(real), False, "real_failure",
+                       f"{len(real)} attributable failure(s)")
+    return _RedRun((), True, category or "unknown",
+                   "; ".join(unverified)[:300])
 
 
 # A test command the TASK ITSELF names ("make node --test tests/x.test.js
@@ -2989,8 +3243,51 @@ def _restore_rejected_files(root, backup_dir, rels, idx, cfg):
     return restored, deleted, idx
 
 
+def _run_autofix_pass(root, cfg, results, reply, changed):
+    """Run the opt-in §3.4 autofix ladder before the model repair rounds.
+
+    A retained candidate is already committed to disk by `run_autofix`; here we
+    only refresh the in-memory `Result.after` buffers for the kept files so the
+    syntax gate and any later review diff see the fixed content, and note the
+    outcome in the reply. A discarded candidate (or any exception) leaves
+    `results`/`reply` untouched so the ordinary model repair proceeds.
+    """
+    try:
+        from . import autofix as autofix_mod
+        from . import env_resolve as env_resolve_mod
+        env = env_resolve_mod.resolve_environment(root)
+        deadline = getattr(cfg, "_task_deadline", 0) or None
+        result = autofix_mod.run_autofix(root, changed, cfg=cfg, env=env,
+                                         deadline=deadline)
+    except Exception as exc:
+        try:
+            workspace.log_event(root, f"autofix skipped: {exc}", "WARN")
+        except Exception:
+            pass
+        return results, reply
+    if not result.verified:
+        return results, reply
+    kept = set(result.kept)
+    refreshed: list = []
+    for r in results:
+        rel = fileio_norm(getattr(r, "file", ""))
+        if getattr(r, "ok", False) and rel and rel in kept:
+            try:
+                path = security_mod.resolve_safe_path(root, rel)
+                text, _style = fileio.read(path)
+                r.after = text
+                r.message = (str(getattr(r, "message", "") or "").rstrip()
+                             + f" [autofix: {result.reason}]")
+            except Exception:
+                pass
+        refreshed.append(r)
+    note = (f"\n\n[Pedacito autofixed {len(kept)} file(s) before repair: "
+            f"{result.reason}.]")
+    return refreshed, (reply.rstrip() + note if reply.strip() else reply)
+
+
 def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
-                     baseline, edit_files, collect=None):
+                     baseline, edit_files, collect=None, lsp=()):
     """After edits were written, run the impacted tests (`verify_tests`).
 
     Before every subprocess run the dry-applied buffers are parsed in-process:
@@ -3030,7 +3327,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
              or _test_run_consent(cfg))
     gates_wanted = (_static_enabled(cfg) or _frontend_enabled(cfg)
                     or bool(getattr(cfg, "interface_lock", True))
-                    or _dom_wanted(cfg))
+                    or _dom_wanted(cfg) or bool(lsp))
     if not (tests_wanted or gates_wanted):
         _note_tests_not_run(root, cfg, task)
         return results, reply, None, False
@@ -3044,13 +3341,17 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             text = getattr(e, "message", None) or str(e)
             collect.append(verify_mod.Finding(kind, "error", "", str(text)))
 
-    def unresolved_tests(severity, diff, score, out) -> None:
+    def unresolved_tests(severity, diff, score, out, triage=None) -> None:
         """Record a red suite as a finding so task.findings / RPC blockers name
         it even without --strict (BUG-323). A purely pre-existing failure is a
-        warning (R2: it predates this task); a new failure is an error."""
+        warning (R2: it predates this task); a new failure is an error. A red
+        run that could not be attributed (WP-4105D) stays an error and says so."""
         if collect is None:
             return
-        if diff.new:
+        if triage is not None and triage.unverified:
+            msg = (f"the test run is red and NOT verified "
+                   f"({triage.category}): {triage.summary or 'no attributable failure'}")
+        elif diff.new:
             msg = (f"{len(diff.new)} new test failure(s) introduced by this "
                    f"task; {len(diff.still_failing)} still failing")
         elif score > 0:
@@ -3088,10 +3389,22 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                   "created file(s) to the pre-task state]", file=sys.stderr)
 
     changed = sorted({r.file for r in results if r.ok and r.file}) or edit_files
+    if getattr(cfg, "autofix_enabled", False) and changed:
+        # §3.4 autofix ladder: try the project's own deterministic fixers on an
+        # independent shadow copy BEFORE the model repair rounds. A retained
+        # candidate is committed to disk here, so the gates below re-check the
+        # fixed content and the model is only asked to repair what remains.
+        results, reply = _run_autofix_pass(root, cfg, results, reply, changed)
+        changed = (sorted({fileio_norm(r.file) for r in results if r.ok and r.file})
+                   or edit_files)
     base_out = (baseline[1] if baseline is not None and not baseline[0]
                 else "")
     base_failures = failure_identities(base_out)
     base_score = _failure_score(base_out) if base_out else 0
+    reruns: dict = {}              # node id -> verdict, one rerun per node (WP-4105D)
+    quarantine, q_warnings = test_classify.load_quarantine(root)
+    for warning in q_warnings:
+        workspace.log_event(root, f"flakes: {warning}", "WARN")
     max_rounds = max(0, int(getattr(cfg, "repair_rounds", 2) or 0))
     tests_ok = None
     preexisting_only = False       # the red suite is entirely pre-existing (R2)
@@ -3100,6 +3413,9 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
     pending_lesson: list = []      # (kind, text) this task broke and can mend
     lesson_kinds: set = set()      # every distilled failure kind this run saw
     injected = _injected_lessons(root)   # lessons this run's prompt carried
+    lsp_pending = list(lsp or ())  # LSP gate findings for this batch (once)
+    if collect is not None:
+        collect.extend(f for f in lsp_pending if f.severity != "error")
     for round_ in range(max_rounds + 1):
         syntax = verify_mod.check_syntax(results)
         if syntax:
@@ -3289,6 +3605,43 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             changed = sorted({fileio_norm(r.file) for r in results if r.ok})
             continue
 
+        # LSP diagnostics gate (WP-4103C, opt-in): NEW error-level diagnostics
+        # on lines this batch changed are repaired like any gate finding. The
+        # batch's diagnostics are collected once, so the list is consumed here.
+        if lsp_pending:
+            blockers = [f for f in lsp_pending if f.severity == "error"]
+            lsp_pending = []
+            if blockers:
+                tests_ok = False
+                lines = [f"- {f.file}:{f.line}: {f.message}" for f in blockers[:20]]
+                print(f"  [lsp gate: {len(blockers)} new diagnostic(s) on "
+                      "changed lines -- tests/lint subprocess skipped until they "
+                      "are fixed]", file=sys.stderr)
+                workspace.log_event(
+                    root, "LSP diagnostics gate found new diagnostics on the "
+                          "changed lines; test/lint subprocess skipped", "ERROR")
+                if round_ >= max_rounds:
+                    unresolved('lsp', blockers)
+                    break
+                finding = verify_mod.Finding(
+                    "lsp", "error", "",
+                    "after your edits the language server reports NEW "
+                    "diagnostics on lines you changed. No test or lint process "
+                    "was run. Fix these first:\n" + "\n".join(lines))
+                fixed = agent._repair_from_findings(task, reply, [finding],
+                                                    results)
+                if not fixed:
+                    unresolved('lsp', blockers)     # BUG-311: keep the blocker
+                    break
+                new = agent._apply_once(fixed, False, backup_dir)
+                if not any(r.ok for r in new):
+                    unresolved('lsp', blockers)
+                    break
+                results = _merge_repair_results(results, new)
+                reply = (reply.rstrip() + "\n\n" + fixed)
+                changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+                continue
+
         # Headless DOM smoke gate (TECHNIQUES.md #45, opt-in): the static
         # gates above prove the contracts the browser enforces at LOAD;
         # this one proves the page actually MOUNTS. It runs the entry page
@@ -3353,7 +3706,26 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             _note_lesson_run(root, cfg, lesson_kinds, injected)
             _note_tests_not_run(root, cfg, task)
             return results, reply, tests_ok, False
-        got = _run_tests(idx, cfg, changed)
+        if getattr(cfg, "shadow_tests", False):
+            from . import sandbox
+            if not sandbox.shadow_network_isolation(cfg):
+                _shadow_unavailable(
+                    root, cfg, changed, collect,
+                    f"the `{sandbox.backend_name() or 'no'}` sandbox cannot "
+                    "enforce network isolation on this platform")
+                tests_ok = False
+                break
+            try:
+                got = _run_shadow_tests(root, idx, cfg, changed)
+            except Exception as exc:
+                _shadow_unavailable(
+                    root, cfg, changed, collect,
+                    f"the isolated copy could not be built "
+                    f"({type(exc).__name__}: {exc})")
+                tests_ok = False
+                break
+        else:
+            got = _run_tests(idx, cfg, changed)
         if got is None:
             # Boundary open (tests_wanted), nothing to run: say so honestly.
             _note_lesson_run(root, cfg, lesson_kinds, injected)
@@ -3388,10 +3760,16 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             pre_existing=len(diff.pre_existing))
         if ok:
             break
-        # A new identity repairs even when the total count is flat or lower;
-        # a genuinely worse count (including output with no parseable ids)
-        # keeps the old score-based guard.
-        should_repair = bool(diff.new) or score > base_score
+        # Only a failing test that a rerun showed to be a real, attributable
+        # failure of this change reaches repair (WP-4105D). Flakes, infra and
+        # anything unattributable stop here as unverified: the run stays red.
+        triage = _triage_red_run(root, cfg, idx, changed, out, base_out, desc,
+                                 diff, current, reruns, quarantine, round_)
+        repair_diff = FailureDiff(
+            new=list(triage.real), fixed=list(diff.fixed),
+            still_failing=list(diff.still_failing),
+            pre_existing=list(diff.pre_existing))
+        should_repair = bool(triage.real)
         last_worse = should_repair
         # Baseline-aware verdict (R2): with no in-run baseline to diff
         # against, the cross-run command history is the only baseline there
@@ -3405,24 +3783,26 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             print("  [tests: failure pre-dates this run (recorded command "
                   "history); not auto-repaired]", file=sys.stderr)
         if not should_repair:
-            preexisting_only = not ok
-            if not ok and score > 0:
+            preexisting_only = not ok and not triage.unverified
+            if triage.unverified:
+                print(f"  [tests: not repaired -- {triage.category}: "
+                      f"{triage.summary or 'no attributable failure'}; the run "
+                      "stays red and unverified]", file=sys.stderr)
+            elif not ok and score > 0:
                 # Honest exit: the suite is still red, but every remaining
-                # failure predates this task (or no identity could be parsed
-                # and it was no worse than the baseline). Say so instead of
-                # ending on a silent FAILED line.
+                # failure predates this task. Say so instead of ending on a
+                # silent FAILED line.
                 print(f"  [tests: {score} failure(s) remain; the suite "
                       f"already had {base_score} before this task, so they "
                       "predate it and were not auto-repaired]", file=sys.stderr)
-            unresolved_tests("warn", diff, score, last_out)   # BUG-323
+            unresolved_tests("error" if triage.unverified else "warn",
+                             diff, score, last_out, triage)   # BUG-323
             break
         if round_ >= max_rounds:
             unresolved_tests("error", diff, score, last_out)  # BUG-323
             break
-        packet = traceback_repair_packet(root, diff, current=current)
-        intro = ("after your edits these tests fail (they did not before):\n"
-                 if diff.new else
-                 "after your edits the test suite is failing more severely:\n")
+        packet = traceback_repair_packet(root, repair_diff, current=current)
+        intro = "after your edits these tests fail (they did not before):\n"
         finding = verify_mod.Finding("tests", "error", "", intro + packet)
         fixed = agent._repair_from_findings(task, reply, [finding], results)
         if not fixed:
@@ -3446,6 +3826,127 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             "rounds; the edits apply but the code does not work")
     _note_lesson_run(root, cfg, lesson_kinds, injected)
     return results, reply, tests_ok, preexisting_only
+
+
+_LSP_GATE_MAX_BYTES = 1_048_576
+
+
+@dataclass(frozen=True)
+class _LSPGate:
+    """Baseline state of the opt-in LSP diagnostics gate for one symbol batch.
+    `texts` holds each file's pre-edit text ("" for a file the edit creates,
+    None when it could not be read or is too large to compare)."""
+    rels: tuple[str, ...]
+    env: Any
+    texts: dict
+    before_status: str
+    before: tuple
+    remaining: float
+
+
+def _lsp_gate_texts(root: Path, rels) -> dict:
+    out: dict = {}
+    for rel in rels:
+        try:
+            path = security_mod.resolve_safe_path(root, rel)
+        except security_mod.SecurityError:
+            out[rel] = None
+            continue
+        if not path.exists():
+            out[rel] = ""
+            continue
+        try:
+            if not path.is_file() or path.stat().st_size > _LSP_GATE_MAX_BYTES:
+                out[rel] = None
+            else:
+                out[rel] = path.read_bytes().decode("utf-8", "replace")
+        except OSError:
+            out[rel] = None
+    return out
+
+
+def _lsp_gate_begin(root, cfg, files, *, written: bool = False) -> _LSPGate | None:
+    """Baseline diagnostics before a symbol batch lands. Returns None when the
+    gate is off (lsp_diagnostics_gate and allow_lsp are both required).
+    `written` marks files a gather-phase action already changed: their
+    pre-edit state is gone, so the gate reports `unavailable` for them rather
+    than inventing a baseline."""
+    if not (getattr(cfg, "lsp_diagnostics_gate", False)
+            and getattr(cfg, "allow_lsp", False)):
+        return None
+    from . import env_resolve, lsp as lsp_mod
+    root = Path(root).resolve()
+    rels = tuple(sorted({fileio_norm(f) for f in files if f}))
+    if written:
+        return _LSPGate(rels, None, {}, "unavailable", (), 0.0)
+    env = env_resolve.resolve_environment(root)
+    texts = _lsp_gate_texts(root, rels)
+    deadline = time.monotonic() + lsp_mod.GATE_BUDGET_SECONDS
+    status, before = lsp_mod.collect_gate_diagnostics(
+        root, list(rels), cfg=cfg, environment=env, deadline=deadline)
+    remaining = max(0.0, deadline - time.monotonic())
+    return _LSPGate(rels, env, texts, status, before, remaining)
+
+
+def _lsp_gate_finish(gate, root, cfg) -> list:
+    """Actionable gate findings after the batch landed, as verify Findings
+    (severity "error" feeds repair). The gate spends only the budget left from
+    the baseline, so the edit's own time does not count against it. Any
+    status other than ok is unverified: nothing is reported and an event
+    records why. Never raises."""
+    if gate is None:
+        return []
+    from . import lsp as lsp_mod, verify as verify_mod
+    root = Path(root).resolve()
+    status = gate.before_status
+    after: tuple = ()
+    actionable: tuple = ()
+    try:
+        if status == "ok":
+            deadline = time.monotonic() + gate.remaining
+            status, after = lsp_mod.collect_gate_diagnostics(
+                root, list(gate.rels), cfg=cfg, environment=gate.env,
+                deadline=deadline)
+        if status == "ok":
+            changed: dict = {}
+            maps: dict = {}
+            now = _lsp_gate_texts(root, gate.rels)
+            for rel in gate.rels:
+                old, new = gate.texts.get(rel), now.get(rel)
+                if old is None or new is None:
+                    status = "unavailable"
+                    break
+                changed[rel], maps[rel] = lsp_mod.diff_line_maps(old, new)
+            if status == "ok":
+                actionable = lsp_mod.diagnostics_delta(
+                    gate.before, after, changed, line_maps=maps)
+    except Exception:
+        status = "unavailable"
+    findings = []
+    for d in actionable:
+        findings.append(verify_mod.Finding(
+            kind="lsp",
+            severity="error" if d.severity in (1, 2) else "warn",
+            file=d.file,
+            message=f"{d.code or 'diagnostic'}: {d.message}",
+            line=d.line,
+            lines=(d.line, d.end_line)))
+    try:
+        events_mod.get(root, cfg).emit(
+            "lsp_gate", status=status, files=len(gate.rels),
+            before=len(gate.before), after=len(after),
+            actionable=len(actionable), budget_s=lsp_mod.GATE_BUDGET_SECONDS)
+    except Exception:
+        pass
+    return findings
+
+
+def _lsp_gate_settle(root, cfg, *gates) -> list:
+    """Actionable findings of every LSP gate a task ran (None entries skipped)."""
+    out: list = []
+    for gate in gates:
+        out.extend(_lsp_gate_finish(gate, root, cfg))
+    return out
 
 
 def _post_edit_lint_incremental(root, cfg, agent, task, results, reply,
@@ -4102,6 +4603,8 @@ def _specialist_zero_edit_fallback(root, cfg, client, idx, task, tr, kw):
                 and not kw.get("is_repair")
                 and kw.get("answer_system") is None):
             return tr
+        if _policy_denied(tr):
+            return tr
         if any(r.ok for r in tr.results) or tr.changed:
             return tr
         if _is_noop(tr.reply) or task.strip() == _REMEDIATION_TITLE:
@@ -4572,6 +5075,13 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
     the prompt's own @mentions are always parsed by Agent.gather.
     `images` is an optional list of normalized image attachment dicts.
     """
+    if getattr(cfg, "safe_mode", False):
+        # Re-apply at the task boundary: a caller that flipped a capability
+        # on after config load still cannot escape --safe-mode.
+        from . import config as config_mod
+        config_mod.apply_safe_mode(cfg)
+        apply = False
+        review = False
     from . import memory as memory_mod
     has_saved_pinned = hasattr(cfg, "_pinned_refs")
     saved_pinned = getattr(cfg, "_pinned_refs", None)
@@ -4601,6 +5111,8 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             # A review task writes only after a human sign-off, but the state
             # before the proposal is exactly what an undo must restore, so the
             # baseline is recorded here and the accepted review adds its child.
+            if writes:
+                _recover_atomic(root, cfg)
             _checkpoint_task(root, cfg, task, "pre")
         if not getattr(cfg, "_auto_step", 0):
             # Standalone task (ask/chat/eval): no outer loop owns the static or
@@ -4732,8 +5244,17 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
     finally:
         # Record the terminal journal entry before the deadline is cleared, so
         # a task that ends (or crashes into this finally) is never left as an
-        # incomplete task for crash recovery.
-        _journal_close(cfg)
+        # incomplete task for crash recovery. The outcome reflects HOW the task
+        # ended: a propagating cancellation is "cancelled", any other exception
+        # "failed", and a clean return "completed".
+        exc_type = sys.exc_info()[0]
+        if exc_type is None:
+            status = "completed"
+        elif issubclass(exc_type, CancelledError):
+            status = "cancelled"
+        else:
+            status = "failed"
+        _journal_close(cfg, status=status)
         # The task's wall-clock budget is over: clear the deadline so the next
         # task's (or a post-task summary refresh's) requests are not clamped
         # by a stale deadline.
@@ -4753,12 +5274,9 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
                 delattr(cfg, "_task_images")
 
 
-def _rollback_attempt(root: Path, cfg, attempt_tr: TaskResult | None,
-                      idx=None):
-    bdir = getattr(attempt_tr, "backup_dir", None) if attempt_tr else None
-    cur_idx = idx if idx is not None else getattr(attempt_tr, "idx", None)
-    if not bdir:
-        return cur_idx
+def _restore_backups(root: Path, cfg, bdir, cur_idx=None):
+    """Put every file a backup directory holds back to its pre-task bytes and
+    remove the files it created; re-index what came back. Returns the index."""
     bpath = Path(bdir)
     if not bpath.is_dir():
         return cur_idx
@@ -4771,6 +5289,21 @@ def _rollback_attempt(root: Path, cfg, attempt_tr: TaskResult | None,
             except Exception:
                 pass
     return cur_idx
+
+
+def _rollback_attempt(root: Path, cfg, attempt_tr: TaskResult | None,
+                      idx=None):
+    bdir = getattr(attempt_tr, "backup_dir", None) if attempt_tr else None
+    cur_idx = idx if idx is not None else getattr(attempt_tr, "idx", None)
+    if not bdir:
+        return cur_idx
+    return _restore_backups(root, cfg, bdir, cur_idx)
+
+
+def _policy_denied(tr) -> bool:
+    """True when a result explicitly says the requested action was policy-blocked."""
+    return any("denied by policy" in str(getattr(result, "message", "")).lower()
+               for result in (getattr(tr, "results", None) or ()))
 
 
 def _run_ladder(root: Path, cfg, client, agent, idx, task: str, *,
@@ -4846,6 +5379,10 @@ def _run_ladder(root: Path, cfg, client, agent, idx, task: str, *,
         from .agent import Agent
         return _run_task_once(root, cfg, fb, Agent(idx, fb, cfg), idx, task,
                               **kw)
+    if _policy_denied(tr):
+        # Policy refusals are terminal; another model or edit style cannot
+        # legitimately turn a denied operation into an allowed one.
+        return tr
     if answer_system is not None or review:
         return tr
     if not getattr(cfg, "auto_escalate", True):
@@ -4986,6 +5523,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
     todo_mod.clear(root)          # a fresh checklist per task; auto has PLAN.md
     _fire(cfg, root, "pre_task", task=task[:500])
     print("\n--- looking things up ---", file=sys.stderr)
+    cfg._task_refusals = []       # guard refusals of THIS attempt (BUG-03)
     gathered = agent.gather(task, backup_dir=backup_dir, is_repair=is_repair)
     blueprint = str(getattr(cfg, "_hybrid_blueprint", "") or "")
     if blueprint:
@@ -5000,6 +5538,9 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
     # the deepclitest pattern -- produces no answer-phase edit blocks, and
     # its mutations used to bypass post-edit verification entirely.
     gather_mut = list(getattr(cfg, "_task_mutations", None) or ())
+    gather_refused = list(getattr(cfg, "_task_refusals", None) or ())
+    gather_gate = (_lsp_gate_begin(root, cfg, gather_mut, written=True)
+                   if gather_mut else None)
     tests_ok = None
     tests_preexisting_only = False
     print("--- answering ---\n", file=sys.stderr)
@@ -5011,13 +5552,16 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
     fabricated = False       # reply's only blocks were no-ops
     fabricated_only = False  # ...and the reply did not declare "no changes"
     intents: list = []
+    structured = (answer_system is None
+                  and getattr(cfg, "edit_mode", "legacy") == "structured")
     if (answer_system is None and apply and not review
+            and not structured
             and hasattr(agent, "incremental_eligible")
             and agent.incremental_eligible(task)):
         intents = agent.plan_edit_intents(task, gathered)
         if len(intents) < 2:
             intents = []          # single target: the ordinary reply is cheaper
-    incremental = bool(intents)
+    incremental = bool(intents) and not structured
 
     def _mark_fabricated(text: str) -> str:
         """Record null-only blocks; add the "No changes" marker only when the
@@ -5031,7 +5575,52 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                 "reply was a no-op (SEARCH == REPLACE) and was discarded; "
                 "nothing was written.]")
 
-    if incremental:
+    if structured:
+        # Structured mode (WP-4101B): one strict JSON reply, generated and
+        # re-asked (bounded) inside agent.answer, then parsed, locally guarded
+        # and applied atomically inside agent.apply. No legacy block parsing
+        # and no salvage; a rejected reply lands as failed results, never a
+        # half-written batch.
+        raw_reply = agent.answer(task, gathered, system=answer_system)
+        edit_files = _structured_files(raw_reply)
+        pre = _fire(cfg, root, "pre_edit", files=edit_files, task=task[:300])
+        baseline_tests = None
+        if apply and not review and edit_files and getattr(
+                cfg, "verify_tests", False) \
+                and (getattr(cfg, "allow_shell", False)
+                     or _test_run_consent(cfg)):
+            baseline_tests = _run_tests(idx, cfg, edit_files)
+            _note_baseline_lesson_run(root, cfg, baseline_tests)
+        if apply and not review:
+            _capture_dom_baseline(root, cfg, edit_files)
+        if pre.denied:
+            print(f"  [edits blocked by a pre_edit hook: {pre.message}]",
+                  file=sys.stderr)
+            results = [Result(False, f, f"blocked by a pre_edit hook: "
+                                        f"{pre.message}") for f in edit_files]
+            reply = raw_reply
+        else:
+            lsp_gate = (_lsp_gate_begin(root, cfg, edit_files)
+                        if apply and not review and edit_files else None)
+            results, reply = agent.apply(
+                raw_reply, dry_run=review or not apply, task=task,
+                gathered=gathered, backup_dir=None if review else backup_dir)
+            if apply and not review and (
+                    any(r.ok for r in results) or gather_mut):
+                _fire(cfg, root, "post_edit",
+                      files=sorted({r.file for r in results if r.ok}
+                                   | set(gather_mut)))
+                results, reply, tests_ok, tests_preexisting_only = \
+                    _post_edit_tests(
+                        root, cfg, agent, idx, task, results, reply,
+                        backup_dir, baseline_tests,
+                        sorted(set(edit_files) | set(gather_mut)),
+                        collect=findings,
+                        lsp=_lsp_gate_settle(
+                            root, cfg,
+                            lsp_gate if any(r.ok for r in results) else None,
+                            gather_gate))
+    elif incremental:
         # One symbol hunk at a time, each dry-applied and verified
         # before it is written. The full impacted-test/lint pass runs once,
         # after the last hunk, exactly like the ordinary apply path.
@@ -5051,6 +5640,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                 lint_baseline = diagnostics.quick_findings(root, edit_files)
             except Exception:
                 lint_baseline = {}
+        lsp_gate = None
         if pre.denied:
             print(f"  [edits blocked by a pre_edit hook: {pre.message}]",
                   file=sys.stderr)
@@ -5058,6 +5648,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                                         f"{pre.message}") for f in edit_files]
             reply = raw_reply = ""
         else:
+            lsp_gate = _lsp_gate_begin(root, cfg, edit_files)
             results, reply, findings = agent.apply_edit_intents(
                 task, gathered, intents, backup_dir=backup_dir,
                 verbose=True)
@@ -5073,7 +5664,10 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                     root, f"incremental batch PARTIALLY applied: {landed} of "
                           f"{len(results)} block(s) landed; not applied: "
                           f"{missing}", "WARN")
-            findings = verify_mod.dedupe_findings(findings)
+            lsp_items = _lsp_gate_settle(
+                root, cfg, lsp_gate if any(r.ok for r in results) else None,
+                gather_gate)
+            findings = verify_mod.dedupe_findings(list(findings))
             for f in findings:
                 workspace.log_event(root, f"verify: {f.render()}",
                                     "WARN" if f.severity == "warn" else "ERROR")
@@ -5085,7 +5679,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                     root, cfg, agent, idx, task, results, reply,
                     backup_dir, baseline_tests,
                     sorted(set(edit_files) | set(gather_mut)),
-                    collect=findings)
+                    collect=findings, lsp=lsp_items)
                 results, reply = _post_edit_lint_incremental(
                     root, cfg, agent, task, results, reply, backup_dir,
                     lint_baseline)
@@ -5157,6 +5751,8 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                            for f in edit_files]
                 reply = raw_reply
             else:
+                lsp_gate = (_lsp_gate_begin(root, cfg, edit_files)
+                            if apply and not review and edit_files else None)
                 results, reply = agent.apply(
                     raw_reply, dry_run=review or not apply, task=task,
                     gathered=gathered,
@@ -5195,7 +5791,11 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                         root, cfg, agent, idx, task, results, reply,
                         backup_dir, baseline_tests,
                         sorted(set(edit_files) | set(gather_mut)),
-                        collect=findings)
+                        collect=findings,
+                        lsp=_lsp_gate_settle(
+                            root, cfg,
+                            lsp_gate if any(r.ok for r in results) else None,
+                            gather_gate))
             if not results and getattr(agent, "noop_discards", None):
                 # The reply's only blocks were null edits (SEARCH == REPLACE)
                 # dropped by parse_edits: the model had concluded no edit was
@@ -5206,7 +5806,8 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                                           f"block(s) ({files}); treated as a "
                                           f"refusal to edit", "WARN")
                 reply = _mark_fabricated(reply)
-    if not incremental and not results and not _is_noop(reply) \
+    if not incremental and not structured and not results \
+            and not _is_noop(reply) \
             and not contradicted and not gather_mut:
         # Zero edit blocks: one bounded recovery (honour read tool-calls or
         # re-ask with the edit protocol). Skipped for no-op replies ("already
@@ -5247,7 +5848,8 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                                       f"block(s) ({files}); treated as a "
                                       f"refusal to edit", "WARN")
             reply = _mark_fabricated(reply)
-    if (not incremental and not results and not contradicted and not fabricated
+    if (not incremental and not structured and not results
+            and not contradicted and not fabricated
             and not _is_noop(reply) and not gather_mut):
         # A "no changes" declaration is a decision, not a parse failure, and
         # a gather-only run wrote its changes with tool actions instead of
@@ -5273,6 +5875,29 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                           verify_mod.REQ_READ)]
     # One finding per clause, not per gate that re-checked it (BUG-207).
     findings = verify_mod.dedupe_findings(findings)
+    task_ok = False if gather_refused else None
+    if gather_refused and apply and not review:
+        from .config import atomic_edits_enabled
+        print(f"  [refused by a protected/sensitive/policy guard: "
+              f"{', '.join(gather_refused[:8])}]", file=sys.stderr)
+        workspace.log_event(
+            root, "gather-phase write refused by a protected/sensitive/policy "
+                  f"guard: {', '.join(gather_refused[:8])}", "ERROR")
+        if atomic_edits_enabled(cfg):
+            if backup_dir is not None:
+                idx = _restore_backups(root, cfg, backup_dir, idx)
+                results = [Result(False, r.file, "rolled back: a write in this "
+                                  "task was refused (atomic_edits)")
+                           for r in results]
+                gather_mut = []
+                print("  [atomic_edits: a refused write rolled back every "
+                      "change this task made]", file=sys.stderr)
+                workspace.log_event(root, "atomic_edits: rolled back the "
+                                          "task's changes after a refused write",
+                                    "ERROR")
+            else:
+                print("  [atomic_edits: backups are off, so the partial "
+                      "changes could not be rolled back]", file=sys.stderr)
     applied = False
     if review:
         if not parse_edits(reply):
@@ -5384,7 +6009,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                       tests_preexisting_only=tests_preexisting_only,
                       budget_hit=bool(getattr(agent, "_task_budget_hit", False)),
                       clauses=clauses, clause_texts=clause_texts,
-                      unaccepted=unaccepted)
+                      unaccepted=unaccepted, ok=task_ok)
 
 
 # Corrective re-runs are one-shot: a second identical failure is a verdict,
@@ -5475,13 +6100,43 @@ _NOOP_EVIDENCE_RETRY_NOTE = (
     "line, citing what you read.")
 
 
+def ensure_run_budget(cfg, max_minutes: int = 0, *, now: float | None = None):
+    """Establish the run's :class:`RunBudget` before any model work, if none is
+    already bound.
+
+    The monotonic deadline derives from ``max_minutes`` (the run's own
+    wall-clock budget) and starts before any model load/lease, so leases,
+    backoff, streaming, gates, tests, teardown and child launches are all
+    clamped to the same deadline. ``now`` is the monotonic anchor for the
+    deadline (defaults to ``time.monotonic()``); callers that already captured
+    the run start pass it so the anchor is not re-read. A strict cost cap
+    (``strict_cost_budget``) turns ``max_cost`` into a reservation-based cap;
+    without it the run is uncapped and retains legacy estimate-only behavior.
+    """
+    from . import session_ctx
+    existing = session_ctx.current_run_budget(cfg)
+    if existing is not None:
+        return existing
+    minutes = int(max_minutes or 0)
+    anchor = time.monotonic() if now is None else float(now)
+    deadline = (anchor + minutes * 60.0) if minutes > 0 else None
+    strict = bool(getattr(cfg, "strict_cost_budget", False))
+    max_cost = float(getattr(cfg, "max_cost", 0) or 0)
+    if not strict:
+        max_cost = 0.0
+    budget = session_ctx.RunBudget(
+        deadline_monotonic=deadline, max_cost_usd=max_cost)
+    session_ctx.set_run_budget(budget, cfg)
+    return budget
+
+
 def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
              apply: bool = True, verify: str = "", repair_rounds: int = 2,
              max_tasks: int = 0, max_minutes: int = 0,
              stop_on_fail: bool = True,
              answer_system: str | None = None, auto_install: bool = False,
              goal: str = "", on_task=None, strict: bool = False,
-             verify_final: bool = False,
+             verify_final: bool = False, validate_plan: bool = True,
              pinned: list | None = None) -> int:
     """Run the Ralph loop until the plan is empty (or a cap/stop is hit).
 
@@ -5511,6 +6166,11 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
                         from a title still bind the worker. Forced file-reads
                         are mined from the task TITLE only (agent.task_targets).
     - ``on_task``       optional callback invoked with each completed task.
+    - ``validate_plan`` check the checklist against the index before the first
+                        task (WP-4104C). Warnings never block; a definite
+                        containment/security/dependency error stops with 1 and
+                        an invalid plan stops with 2. Scaffold's Complex path
+                        validates once itself and passes False here.
 
     Task handling:
     - Investigation-only tasks ("Reproduce...", "Locate the cause...") are
@@ -5548,6 +6208,13 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
     """
     from .agent import Agent
 
+    if getattr(cfg, "safe_mode", False):
+        from . import config as config_mod
+        config_mod.apply_safe_mode(cfg)
+        apply = False
+        verify = ""
+        auto_install = False
+
     if pinned is not None:
         cfg._pinned_refs = [str(p).lstrip("@").strip()
                             for p in pinned if str(p).strip()]
@@ -5568,6 +6235,23 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
         except Exception:
             pass
 
+    # WP-4104C: validate the checklist at the actual execution boundary, before
+    # any task can write. Warnings are logged only; a definite plan error stops
+    # the run, and an unreadable/escaping plan is invalid (exit 2).
+    if validate_plan:
+        try:
+            from . import plan as plan_mod
+            gate_code = plan_mod.gate_plan(root, Path(plan_path), idx, cfg=cfg)
+        except Exception as exc:      # validation must not become a new failure
+            gate_code = None
+            try:
+                workspace.log_event(root, f"plan check skipped: "
+                                          f"{type(exc).__name__}", "WARN")
+            except Exception:
+                pass
+        if gate_code is not None:
+            return gate_code
+
     attempted = 0
     done = 0
     failed = 0
@@ -5578,6 +6262,10 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
     partial_tasks: list[tuple[str, int, int]] = []
     red_tasks: list[str] = []   # BUG-808: ticked done while the gate was red
     started_at = time.monotonic()
+    # Establish the run's deadline + strict cost budget from the same anchor
+    # the loop already uses, before any model load or lease, so gates, tests,
+    # backoff and child launches are all clamped to it.
+    ensure_run_budget(cfg, max_minutes, now=started_at)
     # Reports/edit summaries carried into later task prompts so a fresh
     # context still benefits from earlier findings.
     context_notes: list[str] = []
@@ -5890,6 +6578,17 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
         attempted += 1
         print(f"\n=== task {attempted}: {task} ===", file=sys.stderr)
         if ratchet_on:
+            # Checkpoint quota (§3.7): free eligible history first, and stop
+            # new snapshot-dependent writes (the green ratchet) when the quota
+            # cannot be met without deleting protected history.
+            quota_ok, quota_reason = checkpoint_gc.enforce_quota(root, cfg)
+            if not quota_ok:
+                msg = ("checkpoint quota "
+                       f"({getattr(cfg, 'checkpoint_quota_mb', 0)} MB) cannot "
+                       f"be met safely; stopping: {quota_reason}")
+                workspace.log_event(root, msg, "ERROR")
+                print(f"\n[stopped: {msg}]", file=sys.stderr)
+                break
             step_no += 1
             try:
                 snap = ratchet_mod.begin(
@@ -5986,6 +6685,26 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
             mark_failed(plan_path, task, notify=plan_changed)
             continue
         idx = tr.idx
+
+        if _policy_denied(tr):
+            if getattr(cfg, "safe_mode", False):
+                print("  [SAFE MODE REFUSAL: the requested edit/apply was "
+                      "blocked by policy; no changes were applied]",
+                      file=sys.stderr)
+                workspace.log_event(
+                    root, "safe-mode refusal: requested edit/apply blocked "
+                          "by policy", "ERROR")
+            else:
+                print("  [edit blocked by policy -- terminal; not retrying]",
+                      file=sys.stderr)
+                workspace.log_event(
+                    root, f"edit blocked by policy for task '{task[:60]}'; "
+                          "not retrying", "ERROR")
+            failed += 1
+            if stop_on_fail:
+                break
+            mark_failed(plan_path, task, notify=plan_changed)
+            continue
 
         if investigate:
             # The report is the deliverable; there is no code change to apply
@@ -6088,6 +6807,9 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
             continue
 
         ok_edits = [r for r in tr.results if r.ok]
+        if (hasattr(cfg, "_plan_landed_edits") and tr.applied
+                and (ok_edits or tr.changed)):
+            cfg._plan_landed_edits = True
         if not tr.applied or not (ok_edits or tr.changed):
             if task != _REMEDIATION_TITLE and _declares_incomplete(tr.reply):
                 # A reply describing work still required is never a no-op,

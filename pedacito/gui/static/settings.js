@@ -59,6 +59,8 @@
   // Updates tab: the last GET/POST /api/update answer. Kept outside X so
   // switching to another tab and back does not fire another check.
   var UPD = { data: null, loaded: false, busy: false, err: '' };
+  // Optional extras (pedacito.deps): last GET /api/deps answer + install state.
+  var DEPS = { data: null, loaded: false, busy: false, err: '', installing: '' };
 
   PDC.openSettings = function (opts) {
     opts = opts || {};
@@ -67,6 +69,7 @@
           target: opts.target || '', pending: {}, models: [],
           search: opts.search || '', focusSearch: !!opts.search };
     UPD = { data: null, loaded: false, busy: false, err: '' };
+    DEPS = { data: null, loaded: false, busy: false, err: '', installing: '' };
     X.modal = PDC.modal(t('gui.settings', null, 'Settings'), h('div', { class: 'tip', text: t('common.loading', null, 'Loading\u2026') }), [{ label: t('common.close', null, 'Close') }]);
     X.body = X.modal.body;
     PDC.api('/api/settings').then(function (d) { X.data = d; pickDefaults(); render(); });
@@ -773,6 +776,7 @@
             isImg ? h('span', { class: 'tag image', text: '\uD83C\uDFA8 image' }) : null,
             hosted ? h('span', { class: 'tag hosted', text: '\u2601 hosted' }) : null),
           h('div', { class: 'prow-sub mono ellip', text: sub, title: sub }),
+          h('div', { class: 'prow-chips' }, calChips(cal)),
           h('div', { class: 'prow-cal small-text ' + (hosted ? 'muted' : cal.calibrated ? (cal.calibrated_stale ? 'stale' : 'ok') : 'muted'),
             text: calLine(cal), title: calTitle(cal) })),
         h('span', { class: 'prow-actions' },
@@ -835,6 +839,32 @@
       bits.push(k + ': ' + v);
     });
     return bits.join('\n');
+  }
+  // Compact profile-card chips (WP-4203A): Fresh/Stale/Uncalibrated plus the
+  // card's measured generation speed and edit-format cleanliness.
+  function calChips(cal) {
+    var chips = [];
+    if (cal.is_hosted) {
+      chips.push(h('span', { class: 'chip muted', text: 'Hosted' }));
+      return chips;
+    }
+    if (cal.is_image_model) {
+      chips.push(h('span', { class: 'chip', text: '\uD83C\uDFA8 Image' }));
+      return chips;
+    }
+    if (!cal.calibrated) {
+      chips.push(h('span', { class: 'chip muted', text: 'Uncalibrated' }));
+      return chips;
+    }
+    chips.push(h('span', { class: 'chip ' + (cal.calibrated_stale ? 'warn' : 'ok'),
+      text: cal.calibrated_stale ? 'Stale' : 'Fresh' }));
+    if (cal.tok_per_s) {
+      chips.push(h('span', { class: 'chip', text: Number(cal.tok_per_s).toFixed(1) + ' tok/s' }));
+    }
+    if (cal.edit_format) {
+      chips.push(h('span', { class: 'chip', text: Math.round(Number(cal.edit_format) * 100) + '% edit-clean' }));
+    }
+    return chips;
   }
   function scanner() {
     var box = h('div', {});
@@ -1156,8 +1186,10 @@
         progress);
       var modal = PDC.modal(t('settings.calall.title', null, 'Calibrate All Local Models'), body, [
         { label: t('gui.cal.cancel', null, 'Cancel') },
+        { label: t('settings.calall.stale_only', null, 'Re-calibrate Stale Only'), stay: true,
+          onclick: function () { start(true); } },
         { label: t('settings.calall.run', { n: local.length }, 'Calibrate ' + local.length + ' profile(s)'), primary: true, stay: true,
-          onclick: function () { start(); } }
+          onclick: function () { start(false); } }
       ], { onClose: function () { if (timer) clearTimeout(timer); } });
       var foot = modal.box.querySelector('.modal-foot');
       var timer = 0, started = false;
@@ -1194,10 +1226,10 @@
           setTimeout(function () { modal.close(); PDC.refreshState(); }, 1600);
         }, function () { timer = setTimeout(poll, 3000); });
       }
-      function start() {
+      function start(staleOnly) {
         if (started) return;
         started = true;
-        PDC.api('/api/calibrate/all', { recalibrate: reChk.checked, mode: modeSel.value || 'quick' }).then(function (j) {
+        PDC.api('/api/calibrate/all', { recalibrate: reChk.checked, stale_only: !!staleOnly, mode: modeSel.value || 'quick' }).then(function (j) {
           if (!j.ok) {
             PDC.toast(j.detail || 'could not start the calibration', true);
             started = false;
@@ -1988,7 +2020,85 @@
             h('b', { text: 'Upgrade' }),
             h('div', { class: 'small-text', text: info.instructions }))
         : null,
-      UPD.err ? h('div', { class: 'note-box err', text: UPD.err }) : null);
+      UPD.err ? h('div', { class: 'note-box err', text: UPD.err }) : null,
+      depsSection());
+  }
+  // pedacito.deps: live status via GET /api/deps and a confirmation-gated
+  // install via POST /api/deps/install. Nothing installs until the user
+  // confirms the exact argv list; a Preview button shows the command dry-run.
+  function loadDeps() {
+    if (DEPS.busy) return;
+    DEPS.busy = true;
+    PDC.api('/api/deps').then(function (j) {
+      DEPS.busy = false; DEPS.loaded = true;
+      DEPS.data = j && j.extras ? j.extras : []; DEPS.err = ''; render();
+    }, function () {
+      DEPS.busy = false; DEPS.loaded = true;
+      DEPS.err = 'The GUI server did not answer.'; render();
+    });
+  }
+
+  function installExtra(name) {
+    var status = DEPS.data.filter(function (s) { return s.name === name; })[0] || {};
+    var argv = (status.install_argv || []).join(' ');
+    PDC.confirm(
+      'Install the \u201c' + name + '\u201d extra?\n\nRuns:\n  ' + argv +
+      '\n\nThis downloads and installs ' + (status.packages || []).join(', ') +
+      ' into the ' + (status.install_method || 'pip') + ' environment.',
+      'Install', true).then(function (ok) {
+        if (!ok) return;
+        DEPS.installing = name; DEPS.err = ''; render();
+        PDC.api('/api/deps/install', { name: name, confirm: true }).then(function (j) {
+          DEPS.installing = '';
+          if (j && j.ok) { DEPS.data = null; loadDeps(); PDC.toast('Installed \u201c' + name + '\u201d.'); }
+          else { DEPS.err = (j && (j.detail || j.error)) || ('Install of \u201c' + name + '\u201d failed.'); render(); }
+        }, function () { DEPS.installing = ''; DEPS.err = 'The GUI server did not answer.'; render(); });
+      });
+  }
+
+  function previewExtra(name) {
+    var status = DEPS.data.filter(function (s) { return s.name === name; })[0] || {};
+    PDC.api('/api/deps/install', { name: name, dry_run: true }).then(function (j) {
+      PDC.modal('Preview install \u2014 ' + name,
+        h('div', { class: 'note-box mono', text: (j && j.argv ? j.argv.join(' ') : (j && j.detail) || 'no command') }),
+        [{ label: t('common.close', null, 'Close') }]);
+    });
+  }
+
+  function depsSection() {
+    if (!DEPS.loaded && !DEPS.busy) loadDeps();
+    var extras = DEPS.data || [];
+    var rows = extras.map(function (s) {
+      var installed = s.installed;
+      var line = installed
+        ? (s.version ? s.version : 'installed')
+        : 'not installed';
+      return h('div', { class: 'prow' },
+        h('div', { class: 'prow-main' },
+          h('div', { class: 'prow-head' },
+            h('b', { class: 'prow-name', text: s.name }),
+            h('span', { class: 'tag ' + (installed ? 'act' : ''), text: installed ? 'installed' : 'not installed' })),
+          h('div', { class: 'prow-sub mono ellip', text: (s.packages || []).join(', '), title: (s.packages || []).join(', ') }),
+          h('div', { class: 'prow-cal small-text muted',
+            text: 'install: ' + (s.install_argv || []).join(' ') })),
+        h('span', { class: 'prow-actions' },
+          h('button', { class: 'small', text: 'Preview', title: 'show the install command without running it',
+            onclick: function () { previewExtra(s.name); } }),
+          installed
+            ? h('button', { class: 'small ghost', disabled: true, text: 'Installed' })
+            : h('button', { class: 'small primary', text: DEPS.installing === s.name ? 'Installing\u2026' : 'Install',
+                disabled: DEPS.installing !== '',
+                title: 'install ' + (s.packages || []).join(', '),
+                onclick: function () { installExtra(s.name); } })));
+    });
+    return h('div', { style: 'margin-top:16px' },
+      h('div', { class: 'note-box' },
+        h('b', { text: 'Optional extras' }),
+        h('div', { class: 'small-text',
+          text: 'Vision (Pillow), Browser (Playwright) and Keyring are optional packages. Installing one runs ' +
+            (extras[0] ? extras[0].install_method : 'pip') + ' with the command shown; nothing runs until you confirm.' })),
+      h('div', { style: 'margin-top:8px' }, rows),
+      DEPS.err ? h('div', { class: 'note-box err', text: DEPS.err }) : null);
   }
 
   // ----- all settings ----------------------------------------------------------------

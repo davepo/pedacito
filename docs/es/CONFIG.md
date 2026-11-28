@@ -227,6 +227,48 @@ sondea el proveedor activo e informa la caché como *observed*, *not observed*
 o *explicit-only* (las cachés estilo DeepSeek persisten de forma asíncrona, así que "not
 observed" no es "unsupported").
 
+## Registro de proveedores y evidencia de capacidades
+
+Un solo registro en `pedacito/providers.py` respalda los perfiles alojados, los
+runtimes locales y el catálogo de alta rápida de la GUI. El lado alojado cubre
+OpenAI, Anthropic, Google Gemini, DeepSeek, Qwen/DashScope, OpenRouter, Groq,
+Mistral, Moonshot/Kimi, xAI, Together, Cerebras, Fireworks, MiniMax, Z.ai/GLM,
+NVIDIA NIM, Hugging Face, DeepInfra, Nebius, SambaNova, Hyperbolic, Lambda,
+Perplexity y LiteLLM. Los runtimes locales incluyen LM Studio, Ollama, llama.cpp,
+vLLM, Lemonade/lemond, Strata/Avalon, MLX-LM, SGLang, TabbyAPI, KoboldCpp y
+LocalAI. El diálogo Add Hosted Provider de la GUI conserva su subconjunto estable
+de siete entradas de alta rápida.
+
+La coincidencia de host es exacta: una entrada coincide con su nombre de host o
+con un sufijo delimitado por puntos (`.example.com`, `*.example.com`), nunca con
+una subcadena. `notapi.openai.com`, `api.openai.com.attacker.test` y
+`api.openai.com@evil.test` siguen siendo endpoints personalizados.
+
+Las capacidades son de tres estados: `None` significa desconocido, nunca
+soportado. `providers.get_capabilities(base_url, model)` combina la evidencia del
+catálogo, los metadatos de contexto/salida de models.dev en caché y los rechazos
+observados en vivo por las escaleras de JSON Schema y aceleración. No realiza
+E/S de red. Un sondeo solo se ejecuta con consentimiento explícito
+(`allow_probe=True`), envía una petición mínima y acotada, no sigue redirecciones
+(las credenciales nunca cruzan un límite de redirección) y guarda el resultado
+24 horas en `provider_capabilities.json` junto a `config.toml`. La clave de caché
+es la URL normalizada más el modelo exacto más un hash de identidad de
+autenticación; no contiene claves de API, prompts, salidas de herramientas ni
+credenciales. El uso sin conexión nunca sondea automáticamente.
+
+Azure OpenAI, AWS Bedrock y Google Vertex son entradas del catálogo marcadas
+**solo pasarela**: sus protocolos nativos de autenticación y endpoint no están
+implementados aquí, así que solo funcionan detrás de una pasarela compatible con
+OpenAI configurada y se informan como `unverified`, no como verdes. No cuentan
+como integraciones nativas soportadas.
+
+El estado de razonamiento se conserva entre turnos de herramientas del asistente
+en todos los transportes: `reasoning_content` compatible con OpenAI, bloques de
+pensamiento de Anthropic con sus firmas, y partes de pensamiento de Gemini /
+`thoughtSignature`. Se reproduce como metadatos del protocolo, nunca se mezcla
+con el contenido visible ni se escribe en registros o en la caché de
+capacidades.
+
 ## Las APIs alojadas conservan su propio muestreo
 
 Un proveedor alojado ajusta el muestreo por modelo por sí mismo, así que Pedacito deja de dictarlo:
@@ -351,6 +393,104 @@ se sirve en `GET /api/mcp/tools`. Consulta
 [Técnicas §30](../../TECHNIQUES.es.md)
 para saber por qué la poda tiene esta forma.
 
+## Oráculo de API sin conexión (`api_oracle_exec`)
+
+Cuando una tarea nombra una biblioteca que los manifiestos del proyecto
+declaran exactamente, el ciclo de recolección ofrece una acción `api` de solo
+lectura. Responde con la versión del paquete y las firmas públicas exactas de
+las declaraciones estáticas: archivos `.pyi` y `.py` de Python más metadatos de
+distribución, y archivos `node_modules/**/*.d.ts` contenidos en el proyecto.
+Nunca importa el código del paquete, ejecuta un script del paquete ni hace una
+petición de red, y una búsqueda sin resultados se informa como **desconocida**,
+no como prueba de que la API no exista.
+
+`api_oracle_exec = true` (desactivado por defecto) enriquece opcionalmente un
+fallo estático ejecutando la cadena de herramientas resuelta: `go doc`,
+`cargo metadata --offline --no-deps` o el `inspect` del intérprete del
+proyecto. Esa ruta también necesita `allow_shell` y una política que lo
+permita; los comandos son solo argv, están limitados por el plazo de la tarea,
+su salida está acotada y se etiquetan como derivados de ejecución en la
+respuesta. La configuración de un proyecto no puede activarlo hasta que
+ejecutes `pedacito trust`.
+
+```toml
+api_oracle_exec = true   # solo con allow_shell; la indexación estática no necesita ninguno
+```
+
+El índice se cachea en `.pedacito/cache/api/` por paquete, identidad del
+entorno, versión y hashes de contenido de declaraciones/archivos de bloqueo.
+Los registros de caché solo guardan metadatos de símbolos, se redactan sus
+secretos, tienen límites de tamaño y elementos y se reemplazan de forma
+atómica; un cambio de versión o de declaración invalida la clave anterior. La
+caché no sustituye la lectura del código fuente del proyecto, y un resultado
+derivado de ejecución nunca se reutiliza después de retirar el consentimiento.
+
+## Notificaciones (`notify_desktop`, `notify_bell`, `notify_gui`, `notify_webhook_url`, `notify_webhook_events`)
+
+Pedacito puede avisarte cuando una ejecución termina, falla, necesita una decisión de
+permiso o alcanza un presupuesto. Hay cuatro canales, cada uno con su propio ajuste:
+
+| Ajuste | Por defecto | Qué hace |
+|---|---|---|
+| `notify_desktop` | `false` | Aviso de escritorio: `notify-send` en Linux, `osascript` en macOS, PowerShell en Windows. Se omite en silencio en una máquina sin pantalla o si falta la herramienta. |
+| `notify_bell` | `false` | Campana del terminal (BEL), solo si el terminal es un TTY. |
+| `notify_gui` | `true` | Aviso emergente en la GUI del navegador. |
+| `notify_webhook_url` | `""` | `POST` en JSON a esta URL. Vacío desactiva el webhook. |
+| `notify_webhook_events` | `["done", "failed", "permission", "budget"]` | Eventos que recibe el webhook. |
+
+Eventos: `done` (una ejecución terminó), `failed` (una ejecución lanzó un error),
+`permission` (hay una solicitud de permiso esperando tu decisión) y `budget` (un
+presupuesto de coste, tokens o pasos detuvo la ejecución). Los canales de escritorio,
+campana y GUI avisan de los cuatro eventos; solo el webhook filtra por
+`notify_webhook_events`. La GUI avisa de sus propias ejecuciones, y el daemon en
+segundo plano avisa cuando termina una sesión en segundo plano.
+
+El webhook tiene reglas propias:
+
+- `notify_webhook_url` es un ajuste de ejecución. El `.pedacito.toml` de un proyecto
+  no puede fijarlo, y solo se respeta tras `pedacito trust` (o desde tu configuración
+  de usuario).
+- La dirección pasa por el mismo guardián SSRF que `fetch`: las direcciones de bucle
+  local, privadas, de enlace local y de metadatos se rechazan salvo que el host figure
+  en `fetch_allowed_hosts`. La conexión queda fijada a la dirección que se comprobó.
+- La petición expira a los 5 segundos y nunca bloquea la ejecución.
+- El cuerpo incluye `source`, `event`, `title`, `body`, `session_id`, `project`,
+  `cost_usd` y `timestamp`. El título y el cuerpo se redactan de secretos antes de salir
+  de Pedacito, y el cuerpo se vuelve a escanear antes de enviarlo.
+
+```toml
+notify_gui = true
+notify_desktop = true
+notify_webhook_url = "https://hooks.example.com/pedacito"
+notify_webhook_events = ["failed", "permission"]
+```
+
+## Programador local y vigilante de archivos (`schedules`, `watch_rules`)
+
+`pedacito schedule` ejecuta tareas cron locales y `pedacito watch` ejecuta una
+tarea cuando cambian archivos. Ambos guardan sus reglas como una lista de tablas
+en la configuración (`schedules` y `watch_rules`), pero la CLI es la forma
+prevista de gestionarlas (`pdc schedule add`, `pdc watch`).
+
+| Ajuste | Predeterminado | Qué hace |
+|---|---|---|
+| `schedules` | `[]` | Una lista de tareas cron locales, cada una una tabla con `id`, `cron` (5 campos), `project`, `task`, `mode` (auto/two_phase/interleaved), `max_cost_usd`, `max_minutes` y `enabled`. |
+| `watch_rules` | `[]` | Una lista de tareas activadas por cambios de archivo (con debounce), cada una una tabla con `id`, `project`, `patterns`, `ignore`, `task`, `debounce_ms`, `max_cost_usd` y `max_minutes`. |
+
+Cada ejecución activada — una tarea vencida o un cambio en un archivo vigilado —
+ejecuta `pedacito ask` bajo la protección compartida: un bloqueo de proyecto entre
+procesos, la compuerta D14 de sandbox de SO (rechazada cuando no hay backend
+activo), aislamiento en worktree para repositorios git, un tope de coste/tiempo
+`RunBudget`, `redact` en registros y notificaciones, y un `notify.dispatch` en
+done/failed/budget. Como estos ajustes hacen que Pedacito ejecute tareas por ti,
+son ajustes de ejecución: el `.pedacito.toml` de un proyecto no puede definirlos
+hasta `pedacito trust`.
+
+```toml
+# schedules = []
+# watch_rules = []
+```
+
 ## Hooks
 
 Los hooks ejecutan tu propio programa en momentos bien definidos:
@@ -430,8 +570,9 @@ editar o eliminar:
   los secretos se enmascaran, y cualquier cosa que suene a una instrucción para un
   asistente se rechaza. Se le muestra al modelo como *pistas, no verdad*.
 - **Reglas** (`.pedacito/rules/*.md` con una línea de frontmatter `paths: src/api/*.py`,
-  y archivos `AGENTS.md`/`CLAUDE.md` anidados) se muestran solo cuando el modelo
-  lee un archivo coincidente. Pedacito también administra automáticamente archivos de reglas `auto_*.md` aquí
+  y archivos `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` anidados) se muestran solo cuando el modelo
+  lee un archivo coincidente, y los archivos anidados de las rutas objetivo que nombra una tarea
+  también se resuelven de antemano, de la raíz a la hoja. Pedacito también administra automáticamente archivos de reglas `auto_*.md` aquí
   (lecciones de reparación promovidas desde `micro_facts.json`; consulta
   [Lecciones de reparación](ARCHITECTURE.md#lecciones-de-reparación-y-trampas-del-repositorio)): cualquier cosa sin la
   marca de frontmatter `auto_generated: true` nunca es escrita ni eliminada por él.
@@ -459,7 +600,20 @@ editar o eliminar:
   El equivalente en la GUI es **Project ▾ → Skills library & creator…** (también enlazado desde
   ⚙ Settings): explora cada alcance, previsualiza qué skills inyectaría una tarea
   y crea skills con el botón **✦ Auto-Draft from Description**, guardando
-  en el proyecto o en la biblioteca global.
+   en el proyecto o en la biblioteca global.
+- **Paquetes** se descubren cuando `packages_enabled` es true (valor
+  predeterminado). Instala carpetas locales validadas o URL de Git con
+  `pdc pkg install ORIGEN`. Los paquetes del usuario se guardan en el directorio
+  de estado del usuario; `--scope project` usa `.pedacito/packages/`. El archivo
+  de bloqueo v1 registra versiones, orígenes y sumas SHA-256 del árbol.
+  `pdc pkg audit` revisa las capacidades declaradas; tras revisar el contenido,
+  `pdc trust --package NOMBRE_O_RUTA` fija el manifiesto y sus recursos.
+  Instalar y recargar nunca importa código del paquete.
+- Los recursos de comandos son plantillas de prompt que se invocan como `/NOMBRE`
+  en la TUI; admiten `$ARGUMENTS`, `$1`–`$9` y argumentos `@archivo` seguros y
+  relativos al proyecto. `/reload` actualiza los metadatos de paquetes y temas.
+  Los hooks y codemods de paquetes permanecen desactivados hasta confiar en el
+  manifiesto y activar `allow_package_hooks` o `allow_package_codemods`.
 
 ### Instrucciones del proyecto
 
@@ -800,6 +954,7 @@ de política por proyecto puede endurecerla:
 | `daemon_port` | entero | `0` | Puerto de bucle invertido para el daemon en segundo plano opcional; `0` deja que el sistema elija uno efímero. |
 | `daemon_auto_start` | bool | false | Iniciar automáticamente el daemon en segundo plano para una ejecución. Es un interruptor de ejecución: la configuración de un proyecto no puede activarlo hasta `pedacito trust`. |
 | `subagent_max_parallel` | entero | `3` | Límite de subagentes que pueden ejecutarse en paralelo. |
+| `max_parallel_sessions` | entero | `3` | Límite (validado 1–16) de sesiones en segundo plano (`--background`) que el daemon loopback ejecuta a la vez; un envío por encima del límite se rechaza hasta que una termine o se cancele. Sujeto a confianza como `daemon_auto_start`. |
 
 Los cinco modos forman una retícula estricta: `plan` ⊂ `ask` ⊂ `accept-edits` ⊂
 `workspace-write` ⊂ `danger`, y un subagente solo puede *intersectar* (nunca
@@ -840,6 +995,73 @@ max_cost_usd = 0.0
 max_tokens = 0
 max_steps = 0
 ```
+
+## Modo seguro (`safe_mode`, `--safe-mode`)
+
+`safe_mode` es un interruptor de ejecución, no un ajuste del archivo de
+configuración. Pasa `--safe-mode` antes de cualquier comando
+(`pdc --safe-mode ask ...`, `pdc --safe-mode doctor --bundle ...`,
+`pdc --safe-mode recipe run ...`) para ejecutar una sesión de solo lectura:
+`permission_mode` queda fijado en `"plan"`, y `allow_shell`, `allow_write`,
+`allow_mcp`, `enable_mcp`, `enable_web` y `allow_fetch` quedan en false,
+`hooks` se vacía y `use_skills` y `use_project_instructions` se desactivan. La
+CLI imprime un aviso de una línea y cualquier JSON que emita incluye
+`"safe_mode": true`.
+
+El valor nunca se lee de `<proyecto>/.pedacito.toml` ni de una variable de
+entorno `PEDACITO_SAFE_MODE`. Un archivo puede mencionar `safe_mode` por
+compatibilidad futura, pero se ignora; solo la bandera o una llamada explícita
+a `config.apply_safe_mode(cfg)` pueden activarlo. Nada de lo que haga la
+configuración del proyecto o el entorno puede desactivar el modo seguro, y el
+bucle vuelve a aplicar las mismas restricciones en cada límite de tarea.
+
+## Resolución del entorno
+
+Pedacito resuelve el entorno del proyecto sin ejecutar nada.
+`resolve_environment` lee marcadores locales (`.venv`, `uv.lock`,
+`poetry.lock`, `Pipfile`, `conda-meta`, `tox.ini`/`.tox`,
+`noxfile.py`/`.nox`, archivos de bloqueo de pnpm/yarn/bun, `Cargo.toml`,
+`go.mod`) e intérpretes existentes, y aplica una precedencia fija: primero un
+intérprete existente del proyecto, después un `VIRTUAL_ENV`/`CONDA_PREFIX`
+activo explícito, luego los metadatos del gestor de paquetes y por último el
+`PATH` ambiental. La ambigüedad se informa en la línea de evidencia de
+`pedacito doctor`; la elección sigue siendo determinista. En Windows se usa
+`Scripts` en lugar de `bin` y se comprueban las extensiones ejecutables de
+`PATHEXT`.
+
+`test_command` sigue siendo autoritativo: un comando explícito nunca se
+reescribe. Los comandos detectados, `run_test`, `diagnose`, los servidores LSP
+y los lanzamientos de `run` reciben los directorios bin resueltos al principio
+del `PATH` y el entorno hijo depurado habitual (`scrub_env` /
+`env_passthrough` siguen aplicándose), así que las herramientas del proyecto
+ganan sin filtrar secretos ambientales. Un `test_command` explícito puede
+seguir diciendo `python`; el `PATH` hijo conserva los directorios del venv del
+proyecto, pero el texto no cambia. `pedacito doctor` (el alias documentado de
+`pedacito config --doctor`) imprime el tipo resuelto, el intérprete, los
+directorios del `PATH`, el gestor de paquetes y la evidencia.
+
+## Pruebas inestables y cuarentena (`.pedacito/flakes.json`)
+
+Tras una edición, una ejecución de pruebas en rojo solo vuelve al modelo cuando un test fallido es atribuible al cambio. Un nodo fallido, como `tests/test_x.py::test_y`, que no fallaba en la línea base previa a la edición se vuelve a ejecutar una vez, con el mismo runner y comando. Si vuelve a fallar la misma aserción, es un fallo real y se envía a la reparación. Una nueva ejecución que pasa se registra como inestable. Un timeout, un error de recolección, una dependencia ausente o cualquier otra parada de infraestructura nunca se vuelve a ejecutar ni se repara.
+
+Todo resultado distinto de un fallo real deja la ejecución en rojo y no verificada, y nunca se informa como verde. Cada decisión se registra como un evento `test_category`.
+
+Solo se vuelve a ejecutar el identificador `ruta::nodo` de pytest. Otros runners (npm, `node --test`, cargo, go) no tienen reejecución de nodos en esta versión, así que sus fallos nuevos se detienen como no verificados en lugar de repararse. Pedacito no inventa su sintaxis.
+
+Para tolerar una prueba inestable conocida durante un tiempo, añade tú mismo una entrada explícita con fecha:
+
+```json
+{
+  "quarantine": [
+    {"test_id": "tests/test_x.py::test_y", "reason": "seguido en la incidencia 12", "expires": "2027-01-31"}
+  ]
+}
+```
+
+- `reason` y `expires` (`AAAA-MM-DD`) son obligatorios. Una entrada sin fecha válida y no caducada se ignora, con una advertencia en el registro de la ejecución.
+- Un fallo en cuarentena se muestra como hallazgo y como evento `test_category`. No se vuelve a ejecutar ni se envía a la reparación. La ejecución sigue en rojo.
+- El archivo solo se lee desde dentro del proyecto. Un enlace simbólico o una unión que salga fuera se rechaza.
+- El archivo solo cambia el enrutamiento de la reparación. No puede activar una herramienta, un comando ni un permiso.
 
 ## Referencia de configuración
 
@@ -885,7 +1107,8 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `record_trajectories` | false | Exportación opcional de trayectorias de prompt completo para el filtrado de conjuntos de datos SFT/GRPO: un archivo JSON por tarea bajo `.pedacito/trajectories/`, que contiene los mensajes reales con forma ChatML/OpenAI (sistema, usuario, asistente, llamadas a herramientas y resultados de herramientas) más metadatos (`verify_passed`, `harness_version`, `edit_format`, `model_id`, `provider`, `task_hash`, `started_at`, `elapsed_s`, totales de tokens). A diferencia de `replay`, contiene prompts completos; cada cadena pasa por `safety.redact` y el archivo serializado se vuelve a escanear con `security.scan_text_for_secrets`, con un hallazgo residual enmascarado o la escritura rechazada. Solo local, sin red ni telemetría. `pdc ask --save-trajectory` fuerza la captura para una ejecución en memoria (entrada `sources` en vivo `--save-trajectory`) sin escribir la clave. Consulta [SECURITY.md — Exportación de trayectorias](SECURITY.md#exportación-de-trayectorias). |
 | `review` | false | Usa siempre la página de revisión. |
 | `fuzzy_match` | false | Ancla aproximadamente los bloques de búsqueda casi coincidentes. |
-| `edit_style` | unset | `quote` (resumen por defecto) o `anchor` (prefiere `SYMBOL` + definición completa, SEARCH solo para ediciones pequeñas); sin definir deja que decida la tarjeta del modelo. |
+| `edit_style` | unset | `quote` (resumen por defecto) o `anchor` (prefiere `SYMBOL` + definición completa, SEARCH solo para ediciones pequeñas); sin definir deja que decida la tarjeta del modelo. Solo se usa cuando `edit_mode = "legacy"`. |
+| `edit_mode` | `"legacy"` | `legacy` (bloques de búsqueda/reemplazo, el valor por defecto) o `structured` (un único objeto JSON estricto con `version`/`intents`/`edits`, validado localmente y aplicado de forma atómica). Sin definir (o con la clave ausente) deja que decida la tarjeta del modelo a partir de la comparación de tres brazos de `pedacito calibrate`; un valor explícito siempre gana. |
 | `creative_mode` | false | Modo creativo/de diseño (Builder) para CADA tarea: persona de diseñador, temperatura de respuesta ≥ 0.6 en servidores locales, un presupuesto de respuesta de ≥ 8192 tokens, reescrituras de HTML/CSS de archivo completo. `--creative`, `/creative on` de la TUI o el interruptor ✨ Creative de la GUI lo definen por ejecución. Consulta [Modo creativo / de diseño](USAGE.md#modo-creativo--de-diseño). |
 | `creative_auto` | true | Detecta automáticamente las tareas de diseño (prompts de sitio web/portafolio/rediseño, objetivos `.html`/`.css`/`.svg`/`.jsx`/`.tsx`/`.vue`/`.svelte`) cuando `creative_mode` está desactivado. Ambos en false = ediciones quirúrgicas en todas partes (`/creative off`). |
 | `creative_temperature_delta` | unset | Temperatura extra añadida a la línea base de respuesta en el modo creativo/de diseño (oscilación relativa, no un piso estático). Sin definir = automática por nivel (`+0.20` tiny/small, `+0.30` en el resto); un float explícito en `0.0`–`0.8` la anula. Limitada a `0.95` (`1.0` con un delta explícito) y nunca por debajo de la línea base, de modo que una Gemma calibrada en `0.6` sube a `0.9` mientras que un modelo tiny de `0.2` solo se empuja a `0.4`. |
@@ -895,6 +1118,8 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `allow_shell` | false | `run` y `diagnose`. Desde la configuración propia de un proyecto: se ignora hasta `pedacito trust`. |
 | `allow_serve` / `serve_wait` | false / 3.0 | Servidores de desarrollo en segundo plano (acción `serve`, `pedacito serve`); segundos de espera por una URL impresa. Un servidor que imprime una más tarde igual la tiene registrada, en la siguiente consulta de `procs`/`logs`. |
 | `allow_lsp` / `lsp_servers` / `lsp_timeout` | false / `{}` / 10 | Definición/referencias/hover/diagnósticos exactos mediante un servidor de lenguaje; los comandos por extensión anulan la detección en PATH. |
+| `lsp_diagnostics_gate` | false | Puerta de diagnósticos opcional para ediciones de símbolos; también requiere `allow_lsp`. Compara los diagnósticos del servidor antes y después de la edición dentro de un único presupuesto de 2,9 s y envía a la reparación solo los hallazgos NUEVOS en líneas cambiadas. Un servidor que no puede demostrar que el resultado es actual, un tiempo agotado o un servidor ausente se informan como no verificados, nunca como correctos. Está en `EXEC_FIELDS`: un archivo de proyecto no puede activarlo sin `pedacito trust`. |
+| `api_oracle_exec` | false | Enriquecimiento opcional con ejecución para la acción de recolección de solo lectura `api`: `go doc`, `cargo metadata --offline --no-deps` o el `inspect` del intérprete resuelto. También necesita `allow_shell` y una política que lo permita. La indexación estática de `.pyi`/`.py`/`.d.ts` nunca importa el código del paquete, ejecuta un script ni usa la red. Desde la configuración propia de un proyecto: se ignora hasta `pedacito trust`. |
 | `allow_screenshots` / `allow_browser` | false | Captura de pantalla y de navegador headless. Desde la configuración propia de un proyecto: se ignora hasta `pedacito trust`. |
 | `vision_model` | `""` | Modelo multimodal usado para describir las capturas. |
 | `modality` | `""` | Qué tipo de modelo sirve un perfil: `""` (autodetección por el id del modelo y los metadatos del servidor), `"text"`, `"image"`, `"audio"` o `"embedding"`. Solo `"image"` abre la ruta de [generación local de imágenes](#generación-local-de-imágenes-image_profile-allow_image_gen). |
@@ -910,14 +1135,17 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `scout_profile` | `""` | Perfil cuyo cliente ejecuta los pasos de búsqueda de la recolección mientras el perfil activo (arquitecto) planifica y edita; vacío = sin scout. |
 | `specialties` | `()` | En qué es bueno el modelo de este perfil, p. ej. `["coding", "testing_qa"]`; vacío = la tarjeta del modelo las detecta (heurísticas de nombre + biblioteca de arquitecturas + seis microsondas). Una lista explícita siempre gana sobre la tarjeta. Consulta [Enrutamiento automático por especialista](ARCHITECTURE.md#enrutamiento-automático-por-especialista). |
 | `auto_route_specialties` | false | Enruta cada tarea al perfil especialista que mejor coincida en los límites de las tareas (transferencia limpia de VRAM en un servidor local); `--auto-route` / `--no-auto-route` lo alternan por ejecución. |
+| `prompt_profile` | `"standard"` | `standard` (el paquete / esquema / catálogo de habilidades completo) o `lean` (un prompt de sistema imperativo de ~1.4k tokens y un núcleo de 4 herramientas — read/write/run/done en dos fases, read/edit/write/run/finish intercalado — con cero catálogo de habilidades, cero habilidades auto-inyectadas y cero boilerplate de web/navegador/MCP/LSP). `standard` es byte a byte idéntico al comportamiento anterior a que existiera este ajuste. |
 | `prompt_pack` | `""` | Densidad de instrucciones `tiny` / `small` / `full`; vacío = tarjeta del modelo y luego nivel. |
 | `answer_mode` | `""` | `rebuild` / `continue` / `auto`; vacío = tarjeta del modelo y luego `auto` (alojado) o `rebuild` (local). |
 | `compaction` | `"deterministic"` | Cómo se resumen las búsquedas plegadas: `deterministic`, `model` u `off` (recorte heredado por turno). |
+| `idle_compact_seconds` | `0` | Segundos de inactividad antes de que una sesión interactiva compacte su conversación almacenada en un resumen STATE (preservando el prefijo KV `messages[0:2]` byte a byte idéntico). `0` = desactivado. |
 | `rank_map` | true | Ordena el mapa para la tarea cuando no cabe completo. |
 | `repo_brief` / `max_brief_tokens` | true / 500 | Bloque de orientación determinista sobre el mapa. |
 | `verify_answer` | `"deterministic"` | `off` / `deterministic` / `full`: verifica las ediciones antes de escribirlas. |
 | `best_of` | 1 | Muestrea N respuestas candidatas de edición y conserva la de mejor puntuación. |
 | `verify_tests` / `test_command` | false / `""` | Ejecuta las pruebas afectadas tras las ediciones aplicadas (necesita `allow_shell`); `test_command` es la anulación de la detección del ejecutor. |
+| `shadow_tests` | false | Pruebas sombra aisladas optativas (§3.7): ejecuta el comando de pruebas dentro de una copia independiente de `VirtualWorkspace` con un HOME/TMP privado, material de dependencias copiado (nunca enlazado), puertos de loopback asignados por separado, un entorno depurado y el sandbox del sistema operativo. La selección de puertos no es un espacio de nombres de red y Windows no puede prometer aislamiento de red; donde el aislamiento solicitado no puede aplicarse, la ejecución informa `unavailable` y rechaza la ejecución desatendida. Ejecuta comandos, así que es un ajuste de `EXEC_FIELDS` (protegido por confianza). |
 | `auto_verify` | `""` | Cadena de comando que se ejecuta tras cada tarea de Auto; un fallo devuelve su salida para reparación. Vacío = desactivado; nunca un bool. El `/verify on` de la TUI y **Post-edit verify** de la GUI lo detectan y lo completan. `pdc ask --verify-cmd "..."` lo anula para una ejecución, en memoria (consulta [USAGE.md](USAGE.md#modo-headless-y-automatización)). |
 | `auto_verify_final` | false | Ejecuta `auto_verify` una vez tras la última tarea sin marcar del plan en lugar de tras cada tarea (útil cuando toda la suite no puede pasar a mitad del plan). |
 | `auto_repair_rounds` / `auto_verify_rounds` | 2 / 2 | Rondas de reparación por verificación fallida por tarea; rondas de verificación en tiempo de ejecución tras una ejecución `auto --apply`. |
@@ -939,6 +1167,7 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `wrap_observations` / `redact_secrets` | true | Delimita la salida no confiable; enmascara secretos en registros y sesiones. |
 | `max_total_tokens` / `max_cost` | 0 | Se detiene antes de la siguiente llamada una vez gastado (0 = sin límite). |
 | `price_input_per_mtok` / `price_output_per_mtok` / `price_cached_per_mtok` / `price_cache_write_per_mtok` | 0 | USD por millón de tokens, para el informe de costos; el precio de escritura cubre los tokens de creación de caché explícita. |
+| `strict_cost_budget` | false | Aplica `max_cost` de forma estricta: reserva un máximo conservador a partir de precios/límite de salida conocidos antes de cada llamada facturable y rechaza precios desconocidos, uso desconocido tras una llamada, o salida no acotada. Por defecto false mantiene el `max_cost` estimativo heredado. Las correcciones de facturación del proveedor más allá del uso reportado quedan fuera de la garantía local. |
 | `prompt_cache` / `prompt_cache_ttl` / `prompt_cache_key` | `auto` / `5m` / `""` | Caché de prompts alojada (consulta [Caché de prompts alojada](#caché-de-prompts-alojada)): `auto` deja que decida la tabla de proveedores, `implicit`/`explicit`/`off` la anulan, `prompt_cache_key = "auto"` deriva una clave de afinidad de caché estable. |
 | `enable_prompt_cache` / `enable_prompt_lookup` / `prompt_lookup_num_tokens` | true / false / 10 | Aceleración del servidor local (consulta [Aceleración de inferencia local](#aceleración-de-inferencia-local)): envía `cache_prompt` y/o `prompt_lookup_num_tokens` solo a endpoints autoalojados; un rechazo 400/422 elimina la clave y se recuerda por servidor+modelo. |
 | `enable_mcp` / `mcp_servers` | true / `{}` | El puente MCP de servidores con nombre (consulta [Servidores MCP con nombre](#servidores-mcp-con-nombre)): tablas `[mcp_servers.<name>]` con `command`/`args`/`url`/`env`/`enabled`/`trusted`; la lista heredada `mcp_servers = ["cmd", ...]` sigue alimentando la acción `mcp`. Los servidores definidos por el `.pedacito.toml` de un proyecto no confiable se ignoran. |
@@ -962,7 +1191,7 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `edit_plan_brief` | true | El resumen de edición pide 1-3 líneas de plan antes de los bloques (archivo, líneas o símbolo, por qué) y ningún otro texto entre los bloques ni dentro de ellos. Una sobrescritura de prompt (`edit_format.md`, `answer.md`) lo omite. |
 | `sandbox` / `sandbox_network` | true / false | Sandbox del sistema operativo para `run` y los comandos de prueba; permite la red dentro de él. |
 | `sandbox_writable` / `sandbox_strict` | `[]` / false | Directorios escribibles extra; se niega a ejecutar cuando no se puede aplicar ningún sandbox. |
-| `atomic_edits` | false | Escribe una respuesta de varios archivos todo o nada (cualquier fallo no escribe nada). |
+| `atomic_edits` | false (automático en tiers locales pequeños) | Aplicación por etapas de varios archivos todo o nada: cada archivo se valida y su imagen previa se guarda en un WAL duradero antes de la primera escritura; un fallo de escritura revierte todo el lote y un corte a mitad de la confirmación se recupera en la siguiente ejecución. Un `true`/`false` explícito siempre gana; sin configurar se activa solo para un endpoint local cuyo tier es tiny/small/medium. |
 
 Todos los demás ajustes públicos se listan a continuación, agrupados por subsistema, con su valor por defecto real.
 `pedacito config --reference` imprime las mismas claves como una plantilla anotada.
@@ -1020,6 +1249,7 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `use_project_instructions` | `true` | Incluye el PEDACITO.md / AGENTS.md / CLAUDE.md del repositorio en cada prompt. |
 | `manage_gitignore` | `true` | En la primera ejecución, agrega .pedacito/ al .gitignore del proyecto. |
 | `create_ignore_file` | `true` | En la primera ejecución, crea un .pedacitoignore comentado. |
+| `default_projects_dir` | `""` | Carpeta padre donde se abren los proyectos nuevos por defecto (`pedacito new NAME`, el `/new` de la TUI y el navegador de carpetas de la GUI). Vacío significa el directorio actual o el padre del proyecto abierto; se expande `~`. |
 | `use_ripgrep` | `true` | Usa ripgrep para `grep` cuando está instalado (mismo formato de salida). |
 
 </details>
@@ -1055,6 +1285,7 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `auto_diagnostics` | `false` | Tras cada tarea de `auto` (cuando no se define ningún comando --verify), ejecuta el linter/verificador de tipos detectado del proyecto y devuelve los fallos a las rondas de reparación. |
 | `diagnostics_timeout` | `90` | Segundos permitidos para una ejecución del linter/verificador de tipos de auto-diagnostics. |
 | `max_diagnostics_chars` | `8000` | Tope del texto de diagnósticos devuelto a la reparación. |
+| `autofix_enabled` | `false` | Escalera de corrección automática optativa (§3.4): antes de las rondas de reparación del modelo, ejecuta los formateadores/linters deterministas propios del proyecto (`ruff check --fix`, Biome o ESLint `--fix` instalados, `gofmt`, `cargo fmt` y luego `cargo clippy --fix`) sobre una copia sombra independiente sin enlaces, y confirma un candidato solo cuando el conjunto de identidad de hallazgos de la línea base se reduce estrictamente, no aparecen hallazgos nuevos y las pruebas impactadas realmente se ejecutan y siguen verdes respecto de una línea base verde. Herramientas faltantes, ausencia de pruebas, línea base roja, tiempos de espera, modificaciones fuera de alcance o un desajuste del hash de la preimagen descartan el candidato (`verified=false`), nunca "verde". Ejecuta comandos, así que está protegido por confianza como el resto de ajustes de ejecución. |
 | `max_write_chars` | `200000` | Techo del contenido de una llamada `write`, en caracteres. |
 | `max_write_lines` | `120` | Máximo de líneas que una respuesta puede emitir para un archivo (`write` de recolección o bloque de edición de la fase de respuesta). |
 | `allow_rename` | `true` | Trata la creación de una nueva ruta emparejada con un bloque que vacía un archivo existente de la misma extensión como un movimiento real (el archivo antiguo se elimina). |
@@ -1123,6 +1354,7 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `security_outbound_mode` | `"warn"` | Protección saliente hacia proveedores en la nube: antes de que una petición salga hacia un endpoint alojado, escanea sus mensajes en busca de secretos no reconocidos. |
 | `keep_sessions` | `0` | Valores por defecto de `pedacito prune` (0 = conservar todo). |
 | `keep_backups` | `0` | Respaldos que conserva `pedacito prune`; 0 conserva todo. |
+| `checkpoint_quota_mb` | `0` | Tope de bytes de checkpoints/instantáneas/ratchet/respaldos conservados bajo `.pedacito/` (§3.7). 0 = ilimitado (legado). Cuando se define, una pasada de mantenimiento borra primero lo elegible más antiguo y nunca toca la cabeza activa, sus ancestros, un WAL/recuperación en curso, la frontera verde, las instantáneas de seguridad ni los archivos creados por el usuario; si la cuota no puede cumplirse de forma segura, las nuevas escrituras dependientes de instantáneas se detienen y la ejecución explica por qué. |
 | `log_max_bytes` | `2000000` | Rota el registro de eventos tras esta cantidad de bytes. |
 
 </details>

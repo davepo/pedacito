@@ -1,0 +1,715 @@
+"""WP-4201B: Continuous quality gate runner (dead-code, perf, prompt-bloat).
+
+Pure Python 3.11+ stdlib + existing pedacito dependencies.
+Cross-platform (Linux, macOS, Windows); argv-only subprocesses (shell=False).
+
+Usage:
+    python scripts/quality_gate.py --all --multiplier 2.0
+    python scripts/quality_gate.py --dead-code --json
+    python scripts/quality_gate.py --perf --multiplier 1.5
+    python scripts/quality_gate.py --prompt-bloat
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_BUDGET_PATH = REPO_ROOT / "perf_budget.json"
+DEFAULT_ALLOWLIST_PATH = REPO_ROOT / "scripts" / "dead_code_allowlist.json"
+
+_REQUIRED_PERF_KEYS = (
+    "cold_import_pedacito_ms",
+    "index_fixture_50_files_ms",
+    "gui_api_state_poll_ms",
+    "lean_prompt_max_tokens",
+    "standard_gather_prompt_max_tokens",
+)
+
+_VULTURE_LINE_RE = re.compile(
+    r"^(?P<path>.+?):(?P<line>\d+):\s+unused\s+(?P<kind>function|class)\s+"
+    r"'(?P<name>[A-Za-z_]\w*)'"
+)
+
+
+def load_perf_budget(path: Path = DEFAULT_BUDGET_PATH) -> dict[str, Any]:
+    """Load and validate perf_budget.json."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise ValueError("perf_budget.json must have schema_version == 1")
+    budgets = data.get("budgets")
+    if not isinstance(budgets, dict):
+        raise ValueError("perf_budget.json missing 'budgets' object")
+    for key in _REQUIRED_PERF_KEYS:
+        if key not in budgets or not isinstance(budgets[key], dict):
+            raise ValueError(f"perf_budget.json missing budget entry: {key}")
+    for key in (
+        "cold_import_pedacito_ms",
+        "index_fixture_50_files_ms",
+        "gui_api_state_poll_ms",
+    ):
+        entry = budgets[key]
+        if float(entry.get("max_ms", 0)) <= 0 or int(entry.get("median_of", 0)) < 1:
+            raise ValueError(f"Invalid timing budget for {key}: {entry!r}")
+    for key in ("lean_prompt_max_tokens", "standard_gather_prompt_max_tokens"):
+        entry = budgets[key]
+        if int(entry.get("max_tokens", 0)) <= 0:
+            raise ValueError(f"Invalid token budget for {key}: {entry!r}")
+    return data
+
+
+def load_dead_code_allowlist(
+    path: Path = DEFAULT_ALLOWLIST_PATH,
+) -> dict[str, Any]:
+    """Load and validate scripts/dead_code_allowlist.json."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise ValueError("dead_code_allowlist.json must have schema_version == 1")
+    modules = data.get("modules")
+    symbols = data.get("symbols")
+    if not isinstance(modules, dict) or not isinstance(symbols, dict):
+        raise ValueError("dead_code_allowlist.json must define 'modules' and 'symbols' dicts")
+    return data
+
+
+def _resolve_import_module(
+    cur_mod: str, level: int, module: str | None, is_pkg: bool
+) -> str | None:
+    if level == 0:
+        return module
+    parts = cur_mod.split(".") if is_pkg else cur_mod.split(".")[:-1]
+    if level - 1 > len(parts):
+        return None
+    base = parts[: len(parts) - (level - 1)]
+    return ".".join(base + module.split(".")) if module else ".".join(base)
+
+
+def _dotted_name(node: ast.AST) -> str | None:
+    parts: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _pyproject_entry_targets(root: Path) -> tuple[set[str], set[tuple[str, str]]]:
+    """Read [project.scripts] module and symbol entrypoints from pyproject.toml."""
+    entry_mods: set[str] = set()
+    entry_syms: set[tuple[str, str]] = set()
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return entry_mods, entry_syms
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return entry_mods, entry_syms
+    scripts = data.get("project", {}).get("scripts", {})
+    if isinstance(scripts, dict):
+        for target in scripts.values():
+            if not isinstance(target, str) or ":" not in target:
+                continue
+            mod_name, _, attr = target.partition(":")
+            mod_name = mod_name.strip()
+            attr = attr.strip().split(".", 1)[0]
+            if mod_name.startswith("pedacito"):
+                entry_mods.add(mod_name)
+                if attr:
+                    rel = mod_name.replace(".", "/") + ".py"
+                    entry_syms.add((rel, attr))
+    return entry_mods, entry_syms
+
+
+def _is_route_decorated(node: ast.AST) -> bool:
+    decs = getattr(node, "decorator_list", ()) or ()
+    for dec in decs:
+        if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Name):
+            if dec.func.id in ("get", "post"):
+                return True
+    return False
+
+
+def _run_vulture_optional(
+    root: Path,
+    pkg_dir: Path,
+    allow_modules: set[str],
+    allow_symbols: set[str],
+    route_symbols: set[str],
+) -> dict[str, Any]:
+    """Invoke vulture if present on PATH (argv-only, shell=False)."""
+    exe = shutil.which("vulture")
+    if not exe:
+        return {"available": False, "findings": []}
+    proc = subprocess.run(
+        [exe, "--min-confidence", "80", str(pkg_dir)],
+        cwd=str(root),
+        shell=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    findings: list[dict[str, Any]] = []
+    for raw_line in (proc.stdout or "").splitlines():
+        m = _VULTURE_LINE_RE.match(raw_line.strip())
+        if not m:
+            continue
+        raw_path = Path(m.group("path"))
+        try:
+            rel = (
+                raw_path.resolve().relative_to(root.resolve()).as_posix()
+                if raw_path.is_absolute()
+                else raw_path.as_posix()
+            )
+        except ValueError:
+            rel = raw_path.as_posix()
+        name = m.group("name")
+        sym_key = f"{rel}::{name}"
+        mod_name = rel[:-3].replace("/", ".") if rel.endswith(".py") else rel
+        if mod_name.endswith(".__init__"):
+            mod_name = mod_name[: -len(".__init__")]
+        if sym_key in allow_symbols or sym_key in route_symbols or mod_name in allow_modules:
+            continue
+        findings.append(
+            {
+                "file": rel,
+                "line": int(m.group("line")),
+                "kind": m.group("kind"),
+                "name": name,
+                "symbol": sym_key,
+            }
+        )
+    return {"available": True, "returncode": proc.returncode, "findings": findings}
+
+
+def check_dead_code(
+    root: Path = REPO_ROOT,
+    allowlist_path: Path | None = None,
+    *,
+    pkg_name: str = "pedacito",
+    use_vulture: bool = True,
+) -> dict[str, Any]:
+    """AST module/function/class reachability sweep over `<root>/<pkg_name>/`."""
+    root = Path(root).resolve()
+    allow_path = Path(allowlist_path) if allowlist_path else (root / "scripts" / "dead_code_allowlist.json")
+    allowlist = load_dead_code_allowlist(allow_path)
+    allow_modules = set(allowlist.get("modules", {}).keys())
+    allow_symbols = set(allowlist.get("symbols", {}).keys())
+
+    pkg_dir = root / pkg_name
+    if not pkg_dir.is_dir():
+        raise FileNotFoundError(f"Package directory not found: {pkg_dir.as_posix()}")
+
+    py_files = sorted(
+        p for p in pkg_dir.rglob("*.py") if "__pycache__" not in p.parts
+    )
+    mod_to_rel: dict[str, str] = {}
+    rel_to_mod: dict[str, str] = {}
+    trees: dict[str, ast.Module] = {}
+    defs_by_rel: dict[str, dict[str, ast.AST]] = {}
+    route_symbols: set[str] = set()
+
+    for p in py_files:
+        rel = p.relative_to(root).as_posix()
+        parts = p.relative_to(root).with_suffix("").parts
+        is_pkg = p.name == "__init__.py"
+        mod = ".".join(parts[:-1]) if is_pkg else ".".join(parts)
+        mod_to_rel[mod] = rel
+        rel_to_mod[rel] = mod
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=rel)
+        trees[rel] = tree
+        defs: dict[str, ast.AST] = {}
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name.startswith("__") and node.name.endswith("__"):
+                    continue
+                defs[node.name] = node
+                if _is_route_decorated(node):
+                    route_symbols.add(f"{rel}::{node.name}")
+        defs_by_rel[rel] = defs
+
+    # 1. Module reachability from package entrypoints + allowlisted modules
+    entry_mods, entry_syms = _pyproject_entry_targets(root)
+    mod_seeds = {pkg_name, f"{pkg_name}.__main__", f"{pkg_name}.cli"} | entry_mods | allow_modules
+    mod_deps: dict[str, set[str]] = {}
+    file_sym_imports: dict[str, dict[str, set[tuple[str, str]]]] = {}
+    file_mod_aliases: dict[str, dict[str, set[str]]] = {}
+
+    for p in py_files:
+        rel = p.relative_to(root).as_posix()
+        is_pkg = p.name == "__init__.py"
+        cur_mod = rel_to_mod[rel]
+        deps: set[str] = set()
+        sym_map: dict[str, set[tuple[str, str]]] = {}
+        mod_map: dict[str, set[str]] = {}
+        for node in ast.walk(trees[rel]):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in mod_to_rel:
+                        deps.add(alias.name)
+                        if alias.asname:
+                            mod_map.setdefault(alias.asname, set()).add(mod_to_rel[alias.name])
+                        elif "." not in alias.name:
+                            mod_map.setdefault(alias.name, set()).add(mod_to_rel[alias.name])
+            elif isinstance(node, ast.ImportFrom):
+                target_mod = _resolve_import_module(
+                    cur_mod, node.level, node.module, is_pkg
+                )
+                if not target_mod or not (
+                    target_mod == pkg_name or target_mod.startswith(pkg_name + ".")
+                ):
+                    continue
+                if target_mod in mod_to_rel:
+                    deps.add(target_mod)
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    sub_mod = f"{target_mod}.{alias.name}"
+                    if sub_mod in mod_to_rel:
+                        deps.add(sub_mod)
+                        mod_map.setdefault(local, set()).add(mod_to_rel[sub_mod])
+                    elif target_mod in mod_to_rel:
+                        trel = mod_to_rel[target_mod]
+                        if alias.name == "*":
+                            for sname in defs_by_rel.get(trel, {}):
+                                sym_map.setdefault(sname, set()).add((trel, sname))
+                        else:
+                            sym_map.setdefault(local, set()).add((trel, alias.name))
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "import_module"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                target = node.args[0].value
+                if target in mod_to_rel:
+                    deps.add(target)
+        mod_deps[cur_mod] = deps
+        file_sym_imports[rel] = sym_map
+        file_mod_aliases[rel] = mod_map
+
+    reachable_mods: set[str] = set()
+    mod_queue = [m for m in mod_seeds if m in mod_to_rel]
+    while mod_queue:
+        m = mod_queue.pop()
+        if m in reachable_mods:
+            continue
+        reachable_mods.add(m)
+        for nxt in mod_deps.get(m, ()):
+            if nxt not in reachable_mods:
+                mod_queue.append(nxt)
+
+    unreachable_modules = [
+        {"module": m, "file": mod_to_rel[m]}
+        for m in sorted(set(mod_to_rel) - reachable_mods)
+    ]
+
+    # 2. Symbol (function / class) reachability across pedacito/
+    def resolve_sym(
+        rel: str, name: str, seen: set[tuple[str, str]] | None = None
+    ) -> set[tuple[str, str]]:
+        if seen is None:
+            seen = set()
+        if (rel, name) in seen:
+            return set()
+        seen.add((rel, name))
+        out: set[tuple[str, str]] = set()
+        if name in defs_by_rel.get(rel, {}):
+            out.add((rel, name))
+        for trel, tname in file_sym_imports.get(rel, {}).get(name, ()):
+            out |= resolve_sym(trel, tname, seen)
+        return out
+
+    def extract_edges(rel: str, nodes: list[ast.AST]) -> set[tuple[str, str]]:
+        edges: set[tuple[str, str]] = set()
+        local_defs = defs_by_rel[rel]
+        mod_imp = file_mod_aliases[rel]
+        for n in nodes:
+            for sub in ast.walk(n):
+                if isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Store):
+                    edges |= resolve_sym(rel, sub.id)
+                elif isinstance(sub, ast.Attribute):
+                    if isinstance(sub.value, ast.Name) and sub.value.id in mod_imp:
+                        for trel in mod_imp[sub.value.id]:
+                            edges |= resolve_sym(trel, sub.attr)
+                    else:
+                        dn = _dotted_name(sub.value)
+                        if dn and dn in mod_to_rel:
+                            edges |= resolve_sym(mod_to_rel[dn], sub.attr)
+                elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    if sub.value.isidentifier() and sub.value in local_defs:
+                        edges.add((rel, sub.value))
+        return edges
+
+    top_edges: dict[str, set[tuple[str, str]]] = {}
+    def_edges: dict[tuple[str, str], set[tuple[str, str]]] = {}
+
+    for p in py_files:
+        rel = p.relative_to(root).as_posix()
+        tree = trees[rel]
+        top_nodes: list[ast.AST] = []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name in defs_by_rel[rel]:
+                    top_nodes.extend(node.decorator_list)
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        top_nodes.extend(node.args.defaults)
+                        top_nodes.extend(d for d in node.args.kw_defaults if d is not None)
+                    else:
+                        top_nodes.extend(node.bases)
+                        top_nodes.extend(node.keywords)
+                    def_edges[(rel, node.name)] = extract_edges(rel, list(node.body))
+            else:
+                top_nodes.append(node)
+        top_edges[rel] = extract_edges(rel, top_nodes)
+
+    sym_queue: list[tuple[str, str]] = []
+    for sym_key in entry_syms:
+        if sym_key[1] in defs_by_rel.get(sym_key[0], {}):
+            sym_queue.append(sym_key)
+    default_cli = f"{pkg_name}/cli.py"
+    if "main" in defs_by_rel.get(default_cli, {}):
+        sym_queue.append((default_cli, "main"))
+    # Module-level statements run when reachable modules are imported
+    for mod in reachable_mods:
+        rel = mod_to_rel[mod]
+        sym_queue.extend(top_edges.get(rel, ()))
+    # Route-registered handlers (@get/@post) and allowlisted symbols
+    for sym_key in route_symbols | allow_symbols:
+        rel, _, name = sym_key.partition("::")
+        if name in defs_by_rel.get(rel, {}):
+            sym_queue.append((rel, name))
+
+    reachable_syms: set[tuple[str, str]] = set()
+    while sym_queue:
+        item = sym_queue.pop()
+        if item in reachable_syms:
+            continue
+        reachable_syms.add(item)
+        for nxt in def_edges.get(item, ()):
+            if nxt not in reachable_syms:
+                sym_queue.append(nxt)
+
+    unreachable_symbols: list[dict[str, Any]] = []
+    for rel in sorted(defs_by_rel):
+        for name, node in sorted(defs_by_rel[rel].items(), key=lambda kv: kv[1].lineno):
+            if (rel, name) not in reachable_syms:
+                kind = "class" if isinstance(node, ast.ClassDef) else "function"
+                unreachable_symbols.append(
+                    {
+                        "file": rel,
+                        "line": node.lineno,
+                        "kind": kind,
+                        "name": name,
+                        "symbol": f"{rel}::{name}",
+                    }
+                )
+
+    vulture_res = (
+        _run_vulture_optional(root, pkg_dir, allow_modules, allow_symbols, route_symbols)
+        if use_vulture
+        else {"available": False, "findings": []}
+    )
+
+    ok = (
+        not unreachable_modules
+        and not unreachable_symbols
+        and not vulture_res["findings"]
+    )
+    return {
+        "ok": ok,
+        "scanned_files": len(py_files),
+        "allowlisted_modules": len(allow_modules),
+        "allowlisted_symbols": len(allow_symbols),
+        "unreachable_modules": unreachable_modules,
+        "unreachable_symbols": unreachable_symbols,
+        "vulture": vulture_res,
+    }
+
+
+def _measure_cold_import_ms(root: Path, median_of: int) -> tuple[float, list[float]]:
+    samples: list[float] = []
+    for _ in range(median_of):
+        t0 = time.perf_counter()
+        subprocess.run(
+            [sys.executable, "-c", "import pedacito"],
+            cwd=str(root),
+            shell=False,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    return statistics.median(samples), samples
+
+
+def _measure_index_fixture_ms(median_of: int) -> tuple[float, list[float]]:
+    from pedacito import index as index_mod
+    from pedacito.config import Config
+
+    cfg = Config()
+    cfg.log_events = False
+    cfg.log_sessions = False
+
+    samples: list[float] = []
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        for run_idx in range(median_of):
+            proj = base / f"fixture_{run_idx}"
+            proj.mkdir(parents=True, exist_ok=True)
+            for i in range(50):
+                (proj / f"mod_{i:02d}.py").write_text(
+                    f'"""Module {i}."""\n\n'
+                    f"def fn_{i}(x: int) -> int:\n"
+                    f"    return x + {i}\n\n"
+                    f"class Worker_{i}:\n"
+                    f"    def run(self, value: int) -> int:\n"
+                    f"        return fn_{i}(value)\n",
+                    encoding="utf-8",
+                )
+            t0 = time.perf_counter()
+            index_mod.build(["."], cfg, root=proj, summarise=False, verbose=False)
+            samples.append((time.perf_counter() - t0) * 1000.0)
+    return statistics.median(samples), samples
+
+
+def _measure_gui_api_state_ms(median_of: int) -> tuple[float, list[float]]:
+    from pedacito.gui import server as gui_server
+
+    handler = gui_server.GET_ROUTES["/api/state"]
+    samples: list[float] = []
+    for _ in range(median_of):
+        t0 = time.perf_counter()
+        status, body = handler({})
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        if status != 200 or not isinstance(body, dict):
+            raise RuntimeError(f"/api/state returned unexpected response: {status}")
+        samples.append(elapsed)
+    return statistics.median(samples), samples
+
+
+def check_perf(
+    root: Path = REPO_ROOT,
+    budget_path: Path = DEFAULT_BUDGET_PATH,
+    *,
+    multiplier: float = 1.0,
+) -> dict[str, Any]:
+    """Run timing benchmarks against perf_budget.json scaled by multiplier."""
+    if multiplier <= 0:
+        raise ValueError("--multiplier must be positive")
+    root = Path(root).resolve()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    budgets = load_perf_budget(budget_path)["budgets"]
+
+    import_cfg = budgets["cold_import_pedacito_ms"]
+    import_med, import_samples = _measure_cold_import_ms(
+        root, int(import_cfg["median_of"])
+    )
+    import_limit = float(import_cfg["max_ms"]) * multiplier
+
+    index_cfg = budgets["index_fixture_50_files_ms"]
+    index_med, index_samples = _measure_index_fixture_ms(int(index_cfg["median_of"]))
+    index_limit = float(index_cfg["max_ms"]) * multiplier
+
+    state_cfg = budgets["gui_api_state_poll_ms"]
+    state_med, state_samples = _measure_gui_api_state_ms(int(state_cfg["median_of"]))
+    state_limit = float(state_cfg["max_ms"]) * multiplier
+
+    metrics = {
+        "cold_import_pedacito_ms": {
+            "median_ms": round(import_med, 2),
+            "samples_ms": [round(x, 2) for x in import_samples],
+            "base_max_ms": float(import_cfg["max_ms"]),
+            "scaled_max_ms": round(import_limit, 2),
+            "ok": import_med <= import_limit,
+        },
+        "index_fixture_50_files_ms": {
+            "median_ms": round(index_med, 2),
+            "samples_ms": [round(x, 2) for x in index_samples],
+            "base_max_ms": float(index_cfg["max_ms"]),
+            "scaled_max_ms": round(index_limit, 2),
+            "ok": index_med <= index_limit,
+        },
+        "gui_api_state_poll_ms": {
+            "median_ms": round(state_med, 3),
+            "samples_ms": [round(x, 3) for x in state_samples],
+            "base_max_ms": float(state_cfg["max_ms"]),
+            "scaled_max_ms": round(state_limit, 2),
+            "ok": state_med <= state_limit,
+        },
+    }
+    return {
+        "ok": all(m["ok"] for m in metrics.values()),
+        "multiplier": multiplier,
+        "metrics": metrics,
+    }
+
+
+def check_prompt_bloat(
+    root: Path = REPO_ROOT,
+    budget_path: Path = DEFAULT_BUDGET_PATH,
+) -> dict[str, Any]:
+    """Verify lean (two-phase & interleaved) and standard gather prompt+schema tokens."""
+    root = Path(root).resolve()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+
+    from pedacito import interleaved, prompts, tools
+    from pedacito.agent import GATHER_BASE
+    from pedacito.config import Config
+    from pedacito.llm import estimate_tokens
+
+    budgets = load_perf_budget(budget_path)["budgets"]
+    lean_max = int(budgets["lean_prompt_max_tokens"]["max_tokens"])
+    std_max = int(budgets["standard_gather_prompt_max_tokens"]["max_tokens"])
+
+    cfg_lean = Config()
+    cfg_lean.prompt_profile = "lean"
+    cfg_lean.allow_write = True
+    cfg_lean.allow_shell = True
+    cfg_lean.log_events = False
+    cfg_lean.log_sessions = False
+    cfg_lean.use_project_rules = False
+
+    lean_tp_sys = prompts.lean_gather_system(cfg_lean)
+    lean_tp_schema = tools.schema_for(cfg_lean)
+    lean_tp_tokens = estimate_tokens(lean_tp_sys) + estimate_tokens(
+        json.dumps(lean_tp_schema)
+    )
+
+    lean_iv_sys = prompts.lean_interleaved_system(cfg_lean)
+    lean_iv_schemas = interleaved.build_tool_schemas(cfg_lean)
+    lean_iv_tokens = estimate_tokens(lean_iv_sys) + estimate_tokens(
+        json.dumps(lean_iv_schemas)
+    )
+
+    cfg_std = Config()
+    cfg_std.log_events = False
+    cfg_std.log_sessions = False
+    cfg_std.use_project_rules = False
+    std_sys = prompts.gather_system(cfg_std, GATHER_BASE, tools.TOOL_HELP)
+    std_schema = tools.schema_for(cfg_std)
+    std_tokens = estimate_tokens(std_sys) + estimate_tokens(json.dumps(std_schema))
+
+    checks = {
+        "lean_twophase": {
+            "tokens": lean_tp_tokens,
+            "max_tokens": lean_max,
+            "ok": lean_tp_tokens <= lean_max,
+        },
+        "lean_interleaved": {
+            "tokens": lean_iv_tokens,
+            "max_tokens": lean_max,
+            "ok": lean_iv_tokens <= lean_max,
+        },
+        "standard_gather": {
+            "tokens": std_tokens,
+            "max_tokens": std_max,
+            "ok": std_tokens <= std_max,
+        },
+    }
+    return {
+        "ok": all(c["ok"] for c in checks.values()),
+        "checks": checks,
+    }
+
+
+def _print_human(results: dict[str, Any]) -> None:
+    if "dead_code" in results:
+        dc = results["dead_code"]
+        status = "PASS" if dc["ok"] else "FAIL"
+        print(
+            f"[dead-code] {status} (scanned={dc['scanned_files']} files, "
+            f"allowlisted_modules={dc['allowlisted_modules']}, "
+            f"allowlisted_symbols={dc['allowlisted_symbols']})"
+        )
+        for mod in dc["unreachable_modules"]:
+            print(f"  unreachable module: {mod['module']} ({mod['file']})")
+        for sym in dc["unreachable_symbols"]:
+            print(f"  unreachable {sym['kind']}: {sym['symbol']} (L{sym['line']})")
+        for vf in dc["vulture"]["findings"]:
+            print(f"  vulture unused {vf['kind']}: {vf['symbol']} (L{vf['line']})")
+
+    if "perf" in results:
+        pf = results["perf"]
+        status = "PASS" if pf["ok"] else "FAIL"
+        print(f"[perf] {status} (multiplier={pf['multiplier']}x)")
+        for name, m in pf["metrics"].items():
+            mark = "OK" if m["ok"] else "FAIL"
+            print(
+                f"  {name}: {m['median_ms']} ms <= {m['scaled_max_ms']} ms "
+                f"(base {m['base_max_ms']} ms) [{mark}]"
+            )
+
+    if "prompt_bloat" in results:
+        pb = results["prompt_bloat"]
+        status = "PASS" if pb["ok"] else "FAIL"
+        print(f"[prompt-bloat] {status}")
+        for name, c in pb["checks"].items():
+            mark = "OK" if c["ok"] else "FAIL"
+            print(f"  {name}: {c['tokens']} <= {c['max_tokens']} tokens [{mark}]")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Pedacito continuous quality gates (dead-code, perf, prompt-bloat)."
+    )
+    parser.add_argument("--dead-code", action="store_true", help="Run AST dead-code reachability sweep.")
+    parser.add_argument("--perf", action="store_true", help="Run performance budget benchmarks.")
+    parser.add_argument("--prompt-bloat", action="store_true", help="Run prompt-token bloat guards.")
+    parser.add_argument("--all", action="store_true", help="Run all quality gates.")
+    parser.add_argument(
+        "--multiplier",
+        type=float,
+        default=1.0,
+        help="Scale max_ms ceilings for slower CI runners (default: 1.0).",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON report.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    run_all = args.all or not (args.dead_code or args.perf or args.prompt_bloat)
+
+    results: dict[str, Any] = {}
+    if run_all or args.dead_code:
+        results["dead_code"] = check_dead_code(REPO_ROOT, DEFAULT_ALLOWLIST_PATH)
+    if run_all or args.perf:
+        results["perf"] = check_perf(
+            REPO_ROOT, DEFAULT_BUDGET_PATH, multiplier=args.multiplier
+        )
+    if run_all or args.prompt_bloat:
+        results["prompt_bloat"] = check_prompt_bloat(REPO_ROOT, DEFAULT_BUDGET_PATH)
+
+    overall_ok = all(section["ok"] for section in results.values())
+    payload = {"ok": overall_ok, "gates": results}
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        _print_human(results)
+    return 0 if overall_ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

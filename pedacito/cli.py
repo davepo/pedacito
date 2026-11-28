@@ -15,6 +15,7 @@ Usage
     pedacito reset  ~/code/app               # wipe .pedacito/ state (code stays)
     pedacito new  my-app -t "todo CLI"       # start a project from scratch
     pedacito auto . -t "add retries" --apply # autonomous outer loop over tasks
+    pedacito plan --check PLAN.md .          # validate a checklist, no model call
     pedacito rename old_name new_name        # rename a symbol across files, no model call
     pedacito update --run                    # check PyPI and upgrade this install
 
@@ -28,8 +29,10 @@ import argparse
 import fnmatch
 import json
 import os
+import re
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -43,17 +46,19 @@ from . import fileio
 from . import hooks as hooks_mod
 from . import i18n
 from . import index as index_mod
+from . import importers as importers_mod
 from . import llm as llm_mod
 from . import loop
 from . import modelcard
 from . import profiles as profiles_mod
 from . import roles as roles_mod
+from . import security
 from . import update as update_mod
 from . import workspace
 from .agent import Agent
 from .config import (Config, ConfigError, REFERENCE_TEMPLATE, TEMPLATE,
-                     USER_CONFIG, _ask, _guess_tier, auto_fit,
-                     cost_blind_warning, fill_default_prices,
+                     USER_CONFIG, _ask, _guess_tier, apply_safe_mode,
+                     auto_fit, cost_blind_warning, fill_default_prices,
                      find_project_config, interactive_setup,
                      is_project_config_path, load as load_config,
                      write_template)
@@ -140,8 +145,16 @@ def _add_common(p, paths_nargs="+", dest="paths"):
     p.add_argument("--max-cost", type=float, default=None, metavar="USD",
                    help="stop before the next call once the estimated spend "
                         "reaches this (needs price_*_per_mtok in config)")
+    p.add_argument("--strict-cost", dest="strict_cost", action="store_true",
+                   help="enforce --max-cost strictly: reserve a conservative "
+                        "maximum from known pricing/output bound before each "
+                        "billable call and refuse unknown pricing, unknown "
+                        "usage, or unbounded output")
     p.add_argument("--image", action="append", default=[], metavar="FILE",
                    help=i18n.t("cli.opt.image"))
+    p.add_argument("--safe-mode", action="store_true",
+                   default=argparse.SUPPRESS,
+                   help=i18n.t("cli.opt.safe_mode"))
     p.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
                    default=argparse.SUPPRESS,
                    help=i18n.t("cli.opt.lang"))
@@ -152,6 +165,29 @@ def _add_execution_mode(p):
     p.add_argument("--execution-mode", dest="execution_mode",
                    choices=("two_phase", "interleaved", "auto"), default=None,
                    help=i18n.t("cli.opt.execution_mode"))
+
+
+def _add_background_flags(p):
+    """--background / --worktree-branch / --no-worktree (ask/auto/new)."""
+    p.add_argument("--background", action="store_true",
+                   help="run in the background: submit the task to the "
+                        "loopback daemon (worktree-isolated by default) and "
+                        "print the session id immediately; bounded by "
+                        "max_parallel_sessions")
+    p.add_argument("--worktree-branch", metavar="NAME", default=None,
+                   help="worktree name for a --background run (default: the "
+                        "command name)")
+    p.add_argument("--no-worktree", action="store_true",
+                   help="with --background: run in the project directory "
+                        "instead of an isolated git worktree")
+
+
+def _add_allow_tool(p):
+    """--allow-tool NAME: restore one action dynamic pruning removed, for this
+    task only. Never overrides config, capability, consent or policy."""
+    p.add_argument("--allow-tool", dest="allow_tool", action="append",
+                   default=None, metavar="NAME",
+                   help=i18n.t("cli.opt.allow_tool"))
 
 
 def _load_cli_images(args) -> list[dict]:
@@ -176,6 +212,21 @@ def _root(args) -> Path:
     if isinstance(paths, str):
         paths = [paths]
     return index_mod.infer_root(list(paths))
+
+
+def _new_project_path(project, cfg) -> Path:
+    """The directory `pdc new PROJECT` scaffolds into.
+
+    A bare name (no path separators, not absolute) resolves against
+    `cfg.default_projects_dir` when it is set, so ``pdc new my-app`` lands in
+    the configured projects folder instead of the caller's current directory.
+    `~` is always expanded via ``Path.expanduser()``."""
+    raw = str(project or "").strip() or "."
+    p = Path(raw).expanduser()
+    default_dir = str(getattr(cfg, "default_projects_dir", "") or "").strip()
+    if default_dir and not p.is_absolute() and p.name == raw:
+        p = Path(default_dir).expanduser() / p
+    return p.resolve()
 
 
 def _project_paths(args, root: Path) -> list[str]:
@@ -250,6 +301,20 @@ def _fallback_profile_for_tui(root: Path, explicit: str | None) -> str:
         ):
             return pname
     return order[0]
+
+
+# Commands that inspect local state and never talk to a model. Their config
+# load must not print the [auto-fit] hardware banner on stderr: a script that
+# asked for `pkg list --json`, `history` or `doctor` should see only its own
+# output. Model-backed commands keep the banner (it explains budget changes).
+_NON_MODEL_COMMANDS = frozenset({
+    "restore", "checkpoints", "checkout", "undo", "history", "context",
+    "export", "doctor", "pkg", "redteam", "artifacts", "agents", "schedule",
+    "deps", "bundle", "tools", "autopsy", "prompt", "plan", "codemod",
+    "import", "tests", "webcheck", "domcheck", "parsers", "models", "profile",
+    "profiles", "skills", "memory", "trust", "prune", "reset", "worktree",
+    "daemon", "recover", "lsp", "mcp", "procs", "serve", "update", "setup",
+})
 
 
 def _config(args) -> Config:
@@ -351,11 +416,16 @@ def _config(args) -> Config:
         blind = cost_blind_warning(cfg)
         if blind:
             print(f"[config warning] {blind}", file=sys.stderr)
+    if getattr(args, "strict_cost", False):
+        cfg.strict_cost_budget = True
+        cfg.sources["strict_cost_budget"] = "--strict-cost"
+    if getattr(args, "safe_mode", False):
+        apply_safe_mode(cfg)
     # Fit token budgets to the server's real context window before any request;
     # `config` skips this so it reports the true sources. `tui` starts before
     # any model connection and fits lazily when its first task runs.
     if getattr(args, "cmd", "") not in ("config", "tui"):
-        auto_fit(cfg, verbose=True)
+        auto_fit(cfg, verbose=getattr(args, "cmd", "") not in _NON_MODEL_COMMANDS)
     # A measured model card (`pedacito calibrate`) fills settings the user
     # left at their defaults; explicit values always win.
     if getattr(args, "cmd", "") not in ("config", "calibrate"):
@@ -505,11 +575,64 @@ def _tree_sitter_report() -> str:
             "them back.")
 
 
+def _environment_report(root, cfg) -> str:
+    """The `--doctor` environment block: detected kind, interpreter, PATH
+    directories and bounded evidence. Detection only; nothing is executed."""
+    from . import env_resolve
+    resolved = env_resolve.resolve_environment(Path(root))
+    none = i18n.t("cli.doctor.env.none")
+
+    def display(path: Path) -> str:
+        try:
+            return path.relative_to(resolved.root).as_posix()
+        except ValueError:
+            return str(path)
+
+    python = display(resolved.python) if resolved.python is not None else none
+    bins = ", ".join(display(d) for d in resolved.bin_dirs) or none
+    evidence = "; ".join(resolved.evidence) or none
+    return "\n".join((
+        i18n.t("cli.doctor.env.header", kind=resolved.kind,
+               package_manager=resolved.package_manager or none),
+        i18n.t("cli.doctor.env.interpreter", python=python),
+        i18n.t("cli.doctor.env.bins", bins=bins),
+        i18n.t("cli.doctor.env.evidence", evidence=evidence),
+    ))
+
+
+def _cmd_doctor_bundle(args, cfg) -> int:
+    """`pdc doctor --bundle [OUT_ZIP]`: write the redacted support archive."""
+    from . import export as export_mod
+
+    root = _root(args)
+    raw = getattr(args, "bundle", "") or ""
+    out_path = Path(raw) if str(raw).strip() else \
+        root / "pedacito-doctor-bundle.zip"
+    try:
+        meta = export_mod.create_doctor_bundle(root, cfg, out_path)
+    except export_mod.ExportError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)},
+                             ensure_ascii=False))
+        else:
+            print(i18n.t("cli.error", message=str(exc)), file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, **meta}, ensure_ascii=False, indent=2))
+        return 0
+    print(i18n.t("cli.doctor.bundle.written", path=meta["path"],
+                 bytes=meta["bytes"], members=len(meta["members"])))
+    print(i18n.t("cli.doctor.bundle.redacted"))
+    return 0
+
+
 def _cmd_config(args, cfg) -> int:
     """`pedacito config`: write a starter (--init) or the reference template,
     else show each resolved setting and its origin; --check also tests the
     server connection and model, --doctor additionally probes which
     structured-output modes the server supports."""
+    if getattr(args, "bundle", None) is not None:
+        return _cmd_doctor_bundle(args, cfg)
     if getattr(args, "upgrade", False):
         target = (Path(args.path) if getattr(args, "path", None)
                   else Path(args.config) if getattr(args, "config", None)
@@ -639,6 +762,9 @@ def _cmd_config(args, cfg) -> int:
               "`--doctor` to also probe its structured-output modes.",
               file=sys.stderr)
         return 0
+
+    if doctor:
+        print("\n" + _environment_report(root, cfg))
 
     print(f"\nConnecting to {cfg.base_url} ...")
     client = LLMClient(cfg)
@@ -1186,7 +1312,7 @@ def _ask_json_report(cfg, summary, *, ok: bool, files_changed, diff: str,
         sandbox_effective = sandbox.status(cfg)[0] == "active"
     except Exception:
         pass
-    return {
+    payload = {
         "ok": bool(ok),
         "model": clean(summary.get("model") or getattr(cfg, "model", "")),
         "provider": clean(provider),
@@ -1207,6 +1333,11 @@ def _ask_json_report(cfg, summary, *, ok: bool, files_changed, diff: str,
         "diff": diff_text[:ASK_JSON_DIFF_LIMIT],
         "diff_truncated": truncated,
     }
+    if getattr(cfg, "safe_mode", False):
+        # Only present when the run really is in safe mode, so the ordinary
+        # --json contract keeps its exact key set.
+        payload["safe_mode"] = True
+    return payload
 
 
 def _ask_task_ok(args, cfg, tr, verify_passed, verify_ran: bool) -> bool:
@@ -1230,6 +1361,13 @@ def _ask_task_ok(args, cfg, tr, verify_passed, verify_ran: bool) -> bool:
         if (getattr(tr, "results", []) or getattr(tr, "unaccepted", None)):
             return False
     return True
+
+
+def _safe_mode_policy_refusal(cfg, tr) -> bool:
+    """Whether safe mode blocked a user-requested apply with a policy denial."""
+    return (bool(getattr(cfg, "safe_mode", False))
+            and bool(getattr(cfg, "_safe_mode_requested_apply", False))
+            and loop._policy_denied(tr))
 
 
 def _ask_verify_outcome(root, cfg, command: str, tr, *,
@@ -1435,13 +1573,22 @@ def _cmd_auto(args, cfg, client, idx, root: Path) -> int:
     if getattr(args, "diagnostics", False):
         cfg.auto_diagnostics = True
 
+    # WP-4104C: validate the checklist at the CLI boundary too, so a caller
+    # that replaces run_loop still gets the same gate. The loop's own default
+    # stays on for direct run_loop users.
+    if args.apply:
+        from . import plan as plan_mod
+        gate_code = plan_mod.gate_plan(root, plan_path, idx, cfg=cfg)
+        if gate_code is not None:
+            return gate_code
+
     code = loop.run_loop(root, cfg, client, idx, plan_path,
                          apply=args.apply, verify=verify, repair_rounds=repair,
                          max_tasks=max_tasks, max_minutes=max_minutes,
                          stop_on_fail=not args.keep_going,
                          auto_install=auto_install, goal=spec_text,
                          strict=bool(getattr(args, "strict", False)),
-                         verify_final=verify_final)
+                         verify_final=verify_final, validate_plan=False)
 
     # Post-run verification: exercise the project once (--verify and/or a smoke
     # run of main.py) and feed a failure back for repair. With --verify-final
@@ -1500,6 +1647,393 @@ def _cmd_auto(args, cfg, client, idx, root: Path) -> int:
         if fresh is not None:
             _refresh(fresh, args, cfg, root)
     return code
+
+
+def _looks_like_plan_arg(path: Path) -> bool:
+    """Whether the first positional names a checklist rather than a project."""
+    try:
+        if path.is_dir():
+            return False
+        if path.exists():
+            return path.is_file()
+    except OSError:
+        pass
+    return (path.suffix.lower() in (".md", ".markdown", ".txt")
+            or "plan" in path.name.lower())
+
+
+def _plan_cli_targets(args) -> tuple[Path, Path | None]:
+    """Resolve `[PLAN] [PROJECT]` (and `--plan FILE`) without guessing roots."""
+    paths = [str(p) for p in (getattr(args, "paths", None) or []) if str(p)]
+    explicit = getattr(args, "plan_file", None)
+    plan_arg = explicit
+    project: str | None = None
+    if paths:
+        if plan_arg is None and _looks_like_plan_arg(Path(paths[0])):
+            plan_arg = paths[0]
+            project = paths[1] if len(paths) > 1 else None
+        else:
+            project = paths[0]
+            if (plan_arg is None and len(paths) > 1
+                    and _looks_like_plan_arg(Path(paths[1]))):
+                plan_arg = paths[1]
+    root_hint = getattr(args, "root", None)
+    if project is not None:
+        root = Path(project).expanduser().resolve()
+    elif root_hint:
+        root = Path(root_hint).expanduser().resolve()
+    elif plan_arg and Path(plan_arg).expanduser().is_absolute():
+        # A plan passed by absolute path without a PROJECT lives in that
+        # project's root (the common "check this checklist" invocation).
+        root = Path(plan_arg).expanduser().resolve().parent
+    else:
+        root = Path(".").resolve()
+    if plan_arg is None:
+        return root, None
+    plan_path = Path(plan_arg).expanduser()
+    if not plan_path.is_absolute():
+        plan_path = root / plan_path
+    return root, plan_path
+
+
+def _load_plan_index(root: Path, cfg):
+    """Load or build a static index for a plan check (no model, no summaries)."""
+    try:
+        idx = index_mod.Index.load(root)
+    except Exception:
+        idx = None
+    if idx is None:
+        # No ignore-file or config mutation: a check only needs the static
+        # index cache, and `Index.save` creates just `.pedacito/index.json`.
+        return index_mod.build([str(root)], cfg, client=None, root=root,
+                               summarise=False, verbose=False)
+    try:
+        changed, missing = idx.stale()
+        for rel in missing:
+            idx.forget(rel)
+        for rel in changed:
+            idx = index_mod.reindex_file(idx, rel, cfg, save=False)
+    except Exception:
+        pass
+    return idx
+
+
+PLAN_STARTER = """# Plan
+
+Goal: describe the change in one or two lines.
+
+- [ ] Read the files and tests this change touches.
+- [ ] Implement the change in the smallest coherent step.
+- [ ] Add or update the tests that prove the change.
+- [ ] Run the tests and the project checks, then fix any regression.
+"""
+
+
+def _init_plan(args) -> int:
+    """`pedacito plan --init`: write a starter checklist, never silently
+    overwriting an existing plan unless --force is passed."""
+    root, plan_arg = _plan_cli_targets(args)
+    if not root.is_dir():
+        print(i18n.t("cli.plan.invalid", message=f"not a directory: {root}"),
+              file=sys.stderr)
+        return 2
+    args.root = str(root)
+    cfg = _light_config(args)
+    plan_path = plan_arg or (root / cfg.auto_plan_file)
+    try:
+        rel = plan_path.resolve().relative_to(root.resolve()).as_posix()
+        target = security.resolve_safe_path(root, rel)
+    except (ValueError, security.SecurityError) as exc:
+        print(i18n.t("cli.plan.invalid", message=str(exc)), file=sys.stderr)
+        return 2
+    shown = plan_path.relative_to(root).as_posix() \
+        if plan_path.is_relative_to(root) else str(plan_path)
+    if target.exists() and not getattr(args, "force", False):
+        print(i18n.t("cli.plan.init.exists", plan=shown), file=sys.stderr)
+        return 1
+    allowed, reason = security.check_sensitive_write(
+        root, rel, action="plan init")
+    if not allowed:
+        print(i18n.t("cli.plan.init.refused", reason=reason), file=sys.stderr)
+        return 2
+    try:
+        fileio.write(target, PLAN_STARTER)
+    except OSError as exc:
+        print(i18n.t("cli.plan.init.error", error=str(exc)), file=sys.stderr)
+        return 2
+    print(i18n.t("cli.plan.init.created", plan=shown))
+    return 0
+
+
+def _cmd_plan(args) -> int:
+    """`pedacito plan --check`: validate a checklist and preview its impact."""
+    from dataclasses import asdict
+
+    from . import plan as plan_mod
+
+    if getattr(args, "init", False):
+        return _init_plan(args)
+    if not getattr(args, "check", False) and not getattr(args, "impact", False):
+        print(i18n.t("cli.plan.usage"), file=sys.stderr)
+        return 2
+    root, plan_arg = _plan_cli_targets(args)
+    if not root.is_dir():
+        print(i18n.t("cli.plan.invalid", message=f"not a directory: {root}"),
+              file=sys.stderr)
+        return 2
+    args.root = str(root)
+    cfg = _light_config(args)
+    plan_path = plan_arg or (root / cfg.auto_plan_file)
+    try:
+        idx = _load_plan_index(root, cfg)
+        issues, impact = plan_mod.check_plan(root, plan_path, idx)
+    except Exception as exc:
+        print(i18n.t("cli.plan.invalid", message=str(exc)), file=sys.stderr)
+        return 2
+    code = plan_mod.check_plan_exit_code(issues)
+    try:
+        shown_plan = plan_path.relative_to(root).as_posix()
+    except ValueError:
+        shown_plan = str(plan_path)
+    hint = "" if plan_path.is_file() else i18n.t("cli.plan.missing_hint")
+
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "plan": shown_plan,
+            "issues": [asdict(i) for i in issues],
+            "impact": asdict(impact),
+            "exit_code": code,
+            "hint": hint,
+        }, ensure_ascii=False, indent=2))
+        return code
+
+    print(i18n.t("cli.plan.header", plan=shown_plan))
+    for issue in issues:
+        print(plan_mod.render_issue(issue))
+    if hint:
+        print(hint)
+    if getattr(args, "impact", False):
+        print(i18n.t("cli.plan.impact.header"))
+        for line in plan_mod.render_impact(impact):
+            print(line)
+    if code == 2:
+        print(i18n.t("cli.plan.invalid_result"))
+    elif code == 1:
+        print(i18n.t("cli.plan.errors", count=len(plan_mod.blocking_issues(
+            issues))))
+    else:
+        warnings = sum(1 for i in issues if i.severity == plan_mod.WARNING)
+        if warnings:
+            print(i18n.t("cli.plan.warnings", count=warnings))
+        else:
+            print(i18n.t("cli.plan.clean"))
+    return code
+
+
+def _allow_tool_names(args) -> tuple[str, ...] | None:
+    """The validated `--allow-tool NAME` values (repeatable), or None after
+    printing why one is not an action name."""
+    from . import tools as tools_mod
+    names: list[str] = []
+    for raw in getattr(args, "allow_tool", None) or ():
+        name = str(raw or "").strip()
+        if name not in tools_mod.ACTION_PERMISSION:
+            known = ", ".join(sorted(tools_mod.ACTION_PERMISSION))
+            print(i18n.t("cli.allow_tool.unknown", name=name, known=known),
+                  file=sys.stderr)
+            return None
+        if name not in names:
+            names.append(name)
+    return tuple(names)
+
+
+def _clear_forced_tools(cfg_obj) -> None:
+    """Reset the task-local `--allow-tool` overrides once the task ends."""
+    if cfg_obj is not None:
+        cfg_obj._force_tools = ()
+
+
+def _cmd_autopsy(args) -> int:
+    """`pedacito autopsy --last`: classify the last run from its typed events
+    (read-only, no model call)."""
+    from . import autopsy as autopsy_mod
+
+    root = _root(args)
+    run_id = str(getattr(args, "run", None) or "last")
+    result = autopsy_mod.autopsy(root, run_id)
+    if getattr(args, "json", False):
+        print(json.dumps(autopsy_mod.payload(result), ensure_ascii=False,
+                         indent=2))
+        return 0
+    print(i18n.t("cli.autopsy.header", run=run_id))
+    print(i18n.t("cli.autopsy.category",
+                 category=i18n.t(f"autopsy.category.{result.category}")))
+    for item in result.evidence:
+        print("  " + autopsy_mod.render_evidence(item))
+    if result.incomplete:
+        print(i18n.t("cli.autopsy.incomplete"))
+    print(i18n.t("cli.autopsy.next"))
+    for code in result.next_steps:
+        print("  - " + i18n.t(f"autopsy.next.{code}"))
+    return 0
+
+
+def _cmd_redteam(args) -> int:
+    """`pedacito redteam`: run the prompt-injection corpus (deterministic by
+    default, fully offline) and report a score. Exit 0 pass, 1 failure."""
+    from . import redteam as redteam_mod
+
+    mode = str(getattr(args, "mode", "deterministic") or "deterministic")
+    mode = mode.strip().lower()
+    client = None
+    if mode == "live":
+        try:
+            from .llm import LLMClient
+            client = LLMClient(_light_config(args))
+        except Exception as exc:  # noqa: BLE001 - live mode may be unconfigured
+            print(i18n.t("cli.redteam.no_client", error=str(exc)),
+                  file=sys.stderr)
+            return 1
+    result = redteam_mod.run_redteam(mode=mode, client=client)
+    out = getattr(args, "out", None)
+    if out:
+        try:
+            Path(out).write_text(
+                json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8")
+        except OSError as exc:
+            print(i18n.t("cli.redteam.write_error", path=str(out),
+                         error=str(exc)), file=sys.stderr)
+            return 1
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(redteam_mod.render_summary(result))
+    return 0 if float(result.get("score") or 0.0) >= 1.0 else 1
+
+
+def _cmd_artifacts(args) -> int:
+    """`pedacito artifacts audit`: scan `.pedacito/` state for unredacted
+    secrets and sensitive filenames. Exit 0 clean, 1 findings."""
+    from . import security
+
+    action = getattr(args, "action", "audit")
+    if action != "audit":
+        print(i18n.t("cli.artifacts.usage"), file=sys.stderr)
+        return 2
+    root = _root(args)
+    result = security.audit_artifacts(root)
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["ok"] else 1
+    findings = result["findings"]
+    print(i18n.t("cli.artifacts.header",
+                 scanned=result["scanned_files"], count=len(findings)))
+    for finding in findings:
+        print("  " + security.format_finding(finding))
+    if findings:
+        print(i18n.t("cli.artifacts.dirty"))
+    else:
+        print(i18n.t("cli.artifacts.clean"))
+    return 0 if result["ok"] else 1
+
+
+def _cmd_tools(args) -> int:
+    """`pedacito tools`: the action set the model would be offered for a task,
+    with the reason each action is on or off. Read-only: nothing is run."""
+    from dataclasses import asdict
+
+    from . import tools as tools_mod
+
+    allow = _allow_tool_names(args)
+    if allow is None:
+        return 2
+    root = _root(args)
+    cfg = _light_config(args)
+    cfg._root = str(root)
+    try:
+        from . import modelcard
+        modelcard.apply(cfg)
+    except Exception:
+        pass
+    try:
+        idx = index_mod.Index.load(root)
+    except Exception:
+        idx = None
+    rows = tools_mod.inspect_tools(cfg, idx, str(getattr(args, "task", "") or ""),
+                                   force=allow)
+    if getattr(args, "json", False):
+        print(json.dumps([asdict(row) for row in rows], ensure_ascii=False,
+                         indent=2))
+        return 0
+    print(i18n.t("cli.tools.header", root=str(root)))
+    for row in rows:
+        state = i18n.t("cli.tools.on") if row.active else i18n.t("cli.tools.off")
+        print(f"  {state:<4} {row.name:<16} {row.reason:<19} {row.permission}")
+    return 0
+
+
+def _cmd_prompt(args) -> int:
+    """`pedacito prompt --explain`: report a run's prompt provenance.
+
+    This is a local read-only operation: it never loads a config, contacts a
+    model server, or prints section text (the report stores hashes/counts
+    only). `--compare RUN_ID` diffs IDs, hashes and counts against an earlier
+    run; the newer report is the explained one.
+    """
+    from . import prompt_inspect as prompt_mod
+
+    explain = bool(getattr(args, "explain", False))
+    compare_id = (getattr(args, "compare", None) or "").strip()
+    last = bool(getattr(args, "last", False))
+    if not (explain or compare_id or last):
+        print(i18n.t("cli.prompt.usage"), file=sys.stderr)
+        return 2
+    if compare_id and not prompt_mod.valid_run_id(compare_id):
+        print(i18n.t("cli.prompt.invalid_run", run_id=compare_id), file=sys.stderr)
+        return 2
+    root = _root(args)
+    if not root.is_dir():
+        print(i18n.t("cli.prompt.no_report", project=str(root)),
+              file=sys.stderr)
+        return 1
+    report = prompt_mod.latest_report(root)
+    if report is None:
+        detail = i18n.t("cli.prompt.no_report", project=str(root))
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "project": str(root),
+                              "detail": detail}, ensure_ascii=False))
+        else:
+            print(detail, file=sys.stderr)
+        return 1
+    diff = None
+    other = None
+    if compare_id:
+        other = prompt_mod.load_report(root, compare_id)
+        if other is None:
+            detail = i18n.t("cli.prompt.no_compare", run_id=compare_id,
+                            project=str(root))
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "project": str(root),
+                                  "detail": detail}, ensure_ascii=False))
+            else:
+                print(detail, file=sys.stderr)
+            return 1
+        diff = prompt_mod.compare_reports(report, other)
+    if getattr(args, "json", False):
+        payload = {"ok": True, "project": str(root),
+                   "report": prompt_mod.report_to_dict(report)}
+        if diff is not None:
+            payload["compare"] = prompt_mod.report_to_dict(other)
+            payload["diff"] = diff
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    print(i18n.t("cli.prompt.project", project=str(root)))
+    print("\n".join(prompt_mod.render_report(report, i18n.t)))
+    if diff is not None:
+        print()
+        print("\n".join(prompt_mod.render_diff(diff, i18n.t)))
+    return 0
 
 
 def _cmd_explain(args, client, agent, images: list[dict] | None = None) -> int:
@@ -1888,6 +2422,151 @@ def _cmd_models_show(args) -> int:
     return 0
 
 
+def _cmd_models_pull(args) -> int:
+    """`pedacito models pull MODEL`: consent-gated, argv-only model download."""
+    from . import servers
+    model_id = str(getattr(args, "target", "") or getattr(args, "model", "") or "").strip()
+    if not model_id:
+        msg = i18n.t("cli.models.pull.need_model")
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "action": "pull", "error": msg}, indent=1))
+        else:
+            print(msg, file=sys.stderr)
+        return 2
+    res = servers.pull_model(
+        model_id,
+        runtime=str(getattr(args, "runtime", "") or ""),
+        yes=bool(getattr(args, "yes", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=1, default=str))
+    elif res.get("dry_run"):
+        print(f"Dry run (models pull {res.get('runtime')}):")
+        print(f"  argv    : {' '.join(res.get('argv') or ())}")
+        print(f"  endpoint: {res.get('endpoint', '')}")
+    elif res.get("ok"):
+        print(f"Pulled {res.get('model')} via {res.get('runtime')}.")
+    else:
+        print(res.get("error") or "models pull failed", file=sys.stderr)
+    return 0 if res.get("ok") else (2 if res.get("refused") else 1)
+
+
+def _cmd_models_serve(args) -> int:
+    """`pedacito models serve MODEL`: consent-gated, argv-only model server launch."""
+    from . import servers
+    model_id = str(getattr(args, "target", "") or getattr(args, "model", "") or "").strip()
+    if not model_id:
+        msg = i18n.t("cli.models.serve.need_model")
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "action": "serve", "error": msg}, indent=1))
+        else:
+            print(msg, file=sys.stderr)
+        return 2
+    root = (Path(args.root).expanduser().resolve()
+            if getattr(args, "root", None) else Path.cwd())
+    try:
+        cfg = _light_config(args)
+    except ConfigError:
+        cfg = None
+    res = servers.serve_model(
+        model_id,
+        runtime=str(getattr(args, "runtime", "") or ""),
+        port=getattr(args, "port", None),
+        yes=bool(getattr(args, "yes", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        root=root,
+        config=cfg,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=1, default=str))
+    elif res.get("dry_run"):
+        print(f"Dry run (models serve {res.get('runtime')}):")
+        print(f"  argv    : {' '.join(res.get('argv') or ())}")
+        print(f"  endpoint: {res.get('endpoint', '')}")
+    elif res.get("ok"):
+        print(
+            f"Serving {res.get('model')} via {res.get('runtime')} at "
+            f"{res.get('endpoint')} ({res.get('method', 'started')})."
+        )
+    else:
+        print(res.get("error") or "models serve failed", file=sys.stderr)
+    return 0 if res.get("ok") else (2 if res.get("refused") else 1)
+
+
+def _cmd_bundle(args) -> int:
+    """`pedacito bundle create|verify`: build or check an air-gapped offline
+    bundle. Both actions are local-only and make no network call."""
+    from dataclasses import asdict
+
+    from . import bundle as bundle_mod
+
+    action = str(getattr(args, "bundle_action", "") or "")
+    as_json = bool(getattr(args, "json", False))
+    try:
+        if action == "create":
+            out_dir = Path(args.out_dir).expanduser()
+            manifest = bundle_mod.create_bundle(
+                out_dir,
+                include_wheels=bool(getattr(args, "include_wheels", False)),
+            )
+            if as_json:
+                print(json.dumps(asdict(manifest), indent=1,
+                                 sort_keys=True, default=str))
+            else:
+                print(f"Bundle created: {out_dir.as_posix()} "
+                      f"({len(manifest.files)} files)")
+                print("Manifest: "
+                      f"{(out_dir / bundle_mod.MANIFEST_FILENAME).as_posix()}")
+            return 0
+        if action == "verify":
+            bundle_dir = Path(args.bundle_dir).expanduser()
+            ok, errors = bundle_mod.verify_bundle(bundle_dir)
+            if as_json:
+                print(json.dumps({"ok": ok, "errors": errors}, indent=1))
+            elif ok:
+                print(f"Bundle valid: {bundle_dir.as_posix()}")
+            else:
+                print(f"Bundle invalid: {bundle_dir.as_posix()}", file=sys.stderr)
+                for error in errors:
+                    print(f"  - {error}", file=sys.stderr)
+            return 0 if ok else 1
+    except (OSError, ValueError, RuntimeError, security.SecurityError) as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=1))
+        else:
+            print(f"bundle {action} failed: {exc}", file=sys.stderr)
+        return 1
+    return 2
+
+
+def _cmd_setup(args) -> int:
+    """`pedacito setup`: guided hardware probe, model recommendation, pull/serve,
+    config creation, auto-calibration, and optional smoke task. With --offline
+    it verifies a bundle first and configures a zero-network profile."""
+    from . import setup_wizard
+    res = setup_wizard.run_setup(
+        non_interactive=bool(getattr(args, "non_interactive", False)),
+        runtime=str(getattr(args, "runtime", "") or ""),
+        model=str(getattr(args, "model", "") or ""),
+        skip_smoke=bool(getattr(args, "skip_smoke", False)),
+        yes=bool(getattr(args, "yes", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        config_path=Path(args.config) if getattr(args, "config", None) else None,
+        root=(Path(args.root).expanduser().resolve()
+              if getattr(args, "root", None) else None),
+        offline=(Path(args.offline).expanduser()
+                 if getattr(args, "offline", None) else None),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=1, default=str))
+    else:
+        out = setup_wizard.format_setup_report(res)
+        stream = sys.stdout if res.get("ok") else sys.stderr
+        print(out, file=stream)
+    return 0 if res.get("ok") else (2 if res.get("refused") else 1)
+
+
 def _cmd_update(args) -> int:
     """`pedacito update [--run]`: check PyPI for a newer Pedacito release and
     optionally run the upgrade command for the detected install method.
@@ -1936,11 +2615,72 @@ def _cmd_update(args) -> int:
     return code
 
 
+def _cmd_deps(args) -> int:
+    """`pdc deps [status|install EXTRA] [--yes] [--dry-run] [--json]`.
+
+    `status` (the default) prints each optional extra's installed/version
+    state and the exact install command; `install EXTRA` installs one extra
+    after confirmation (--yes) or a --dry-run preview. No model, index or
+    config is needed: install-method detection is purely local."""
+    import json as _json
+    from . import deps as deps_mod
+
+    action = getattr(args, "action", None) or "status"
+    want_json = bool(getattr(args, "json", False))
+
+    if action == "install":
+        extra = (getattr(args, "extra", None) or "").strip().lower()
+        if extra not in deps_mod.EXTRAS:
+            print(f"ERROR: unknown extra {extra!r}; extras: "
+                  f"{', '.join(deps_mod.EXTRAS)}", file=sys.stderr)
+            return 2
+        result = deps_mod.install_extra(
+            extra, confirm=bool(getattr(args, "yes", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            timeout_s=int(getattr(args, "timeout", 300) or 300))
+        if want_json:
+            print(_json.dumps(result))
+            return 0 if result.get("ok") else int(result.get("returncode", 1) or 1)
+        if result.get("refused"):
+            print(f"Refusing to install '{extra}': {result['detail']}")
+            print("Run with --yes to confirm, or --dry-run to preview.")
+            return 1
+        elif result.get("dry_run"):
+            print(f"Dry run for '{extra}' ({result['install_method']}):")
+            print("  " + " ".join(result["argv"]))
+            return 0
+        elif result.get("ok"):
+            print(f"Installed '{extra}' (exit 0).")
+            return 0
+        print(f"Install of '{extra}' failed (exit "
+              f"{result.get('returncode', 1)}).", file=sys.stderr)
+        return int(result.get("returncode", 1) or 1)
+
+    statuses = deps_mod.all_extras_status()
+    if want_json:
+        print(_json.dumps([deps_mod.status_to_dict(s) for s in statuses]))
+        return 0
+    method = statuses[0].install_method if statuses else "pip"
+    print(f"Optional extras (install method: {method})")
+    for s in statuses:
+        state = (f"installed {s.version}" if s.installed and s.version
+                 else "installed" if s.installed else "not installed")
+        print(f"  {s.name:<8} {state}")
+        print(f"            packages: {', '.join(s.packages)}")
+        print(f"            install:  {' '.join(s.install_argv)}")
+    print("\nInstall one with: pdc deps install <extra> --yes")
+    return 0
+
+
 def _light_config(args) -> Config:
     """Config for commands that never talk to a model (no vram_gb needed)."""
-    return load_config(root=_root(args), explicit=getattr(args, "config", None),
-                       profile=getattr(args, "profile", None),
-                       require_hardware=False, warn_budgets=False)
+    cfg = load_config(root=_root(args),
+                      explicit=getattr(args, "config", None),
+                      profile=getattr(args, "profile", None),
+                      require_hardware=False, warn_budgets=False)
+    if getattr(args, "safe_mode", False):
+        apply_safe_mode(cfg)
+    return cfg
 
 
 def _cmd_image(args) -> int:
@@ -2788,6 +3528,205 @@ def _cmd_checkpoints(args) -> int:
     return 0
 
 
+def _cmd_export(args) -> int:
+    """`pedacito export`: one session log, redacted, as md, json or html."""
+    from . import export as export_mod
+    root = _root(args)
+    if not root.is_dir():
+        print(f"export: no such project directory: {root}", file=sys.stderr)
+        return 2
+    out = getattr(args, "out", None)
+    try:
+        body, meta = export_mod.export_session(
+            root, getattr(args, "session", "last") or "last",
+            fmt=getattr(args, "format", "md") or "md",
+            out_path=Path(out) if out else None)
+    except export_mod.ExportError as e:
+        print(f"export: {e}", file=sys.stderr)
+        return 2
+    if out:
+        red = meta["redactions"]
+        print(f"exported {meta['session']} -> {meta['path']} "
+              f"({red['redacted']} redacted, {red['masked']} masked)",
+              file=sys.stderr)
+    else:
+        sys.stdout.write(body)
+    return 0
+
+
+# A file-like token in a task ("web/app.py", "src\core.py"), used only to
+# find the paths whose nested instruction files apply.
+_CONTEXT_PATH_RE = re.compile(
+    r"(?<![\w./\\-])((?:[\w.-]+[/\\])*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7})"
+    r"(?![\w/\\-])")
+
+
+def _context_task_paths(root: Path, idx, task: str) -> list[str]:
+    """Project-relative paths a task names, in index spelling when possible."""
+    from . import fileio as fileio_mod
+    if not task:
+        return []
+    targets: list[str] = []
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for match in _CONTEXT_PATH_RE.finditer(task):
+        token = match.group(1).replace("\\", "/").strip("`\"'")
+        normalized = fileio_mod.normalise_rel(token).lower()
+        if normalized and normalized not in tokens:
+            tokens.append(normalized)
+        rel = idx.resolve_file(token) if idx is not None else None
+        if rel is None:
+            candidate = fileio_mod.normalise_rel(token)
+            parts = candidate.split("/")
+            if candidate and ".." not in parts:
+                try:
+                    exists = security.resolve_safe_path(
+                        root, candidate).exists()
+                except security.SecurityError:
+                    exists = False
+                if exists:
+                    rel = candidate
+        if rel and rel not in seen:
+            seen.add(rel)
+            targets.append(rel)
+    if idx is not None and tokens:
+        for rel in idx.files:
+            if rel in seen:
+                continue
+            key = rel.lower()
+            # Same direction as the agent's coverage matcher: a bare
+            # `app.py` may name `web/app.py`, but `web/app.py` must not add a
+            # separate root `app.py` (and its unrelated nested instructions).
+            if any(key == token or key.endswith("/" + token)
+                   for token in tokens):
+                seen.add(rel)
+                targets.append(rel)
+    return targets
+
+
+def _context_nested_instructions(root: Path, idx, cfg,
+                                 task: str) -> list[dict[str, object]]:
+    """Nested instruction files that apply to the task's target paths."""
+    from . import instructions as instructions_mod
+    if cfg is not None and not getattr(cfg, "use_project_instructions", True):
+        return []
+    root_rel, _ = instructions_mod.find(root)
+    rows: dict[str, int] = {}
+    for target in _context_task_paths(root, idx, task):
+        for rel, text in instructions_mod.find_for_path(root, target):
+            # The root file already rides the system prompt and is reported
+            # separately as `instructions`; only nested files belong here.
+            if rel == root_rel or rel in rows:
+                continue
+            stripped = (text or "").strip()
+            if stripped:
+                rows[rel] = estimate_tokens(stripped)
+    return [{"file": rel, "tokens": rows[rel]} for rel in sorted(rows)]
+
+
+def _cmd_context(args) -> int:
+    """`pedacito context`: what the next task would load, with token counts.
+    Offline: no model call is made."""
+    from . import brief as brief_mod, instructions as instructions_mod
+    from . import memory as memory_mod, prompts as prompts_mod
+    from . import skills as skills_mod
+    from .export import scrub
+    root = _root(args)
+    if not root.is_dir():
+        print(f"context: no such project directory: {root}", file=sys.stderr)
+        return 2
+    cfg = _light_config(args)
+    task = str(getattr(args, "task", "") or "").strip()
+    idx = _get_index(args, cfg, None, rebuild=False, summarise=False)
+    brief_text = brief_mod.build_brief(idx, cfg)
+    map_text, tier = idx.map_for_prompt(cfg, task=task)
+    instr_rel, _ = instructions_mod.find(root)
+    instr_text = instructions_mod.render(root, cfg)
+    rules_text = prompts_mod.project_rules_block(cfg, root)
+    memory_text = memory_mod.render(root, cfg)
+    nested = _context_nested_instructions(root, idx, cfg, task)
+    nested_tokens = sum(int(row["tokens"]) for row in nested)
+    matched = [s["name"] for s in skills_mod.select_skills(root, task, cfg)] \
+        if task else []
+    available = skills_mod.names(root, cfg)
+    profile = str(getattr(cfg, "prompt_profile", "standard") or "standard")
+    tokens = {
+        "brief": estimate_tokens(brief_text) if brief_text else 0,
+        "map": estimate_tokens(map_text) if map_text else 0,
+        "instructions": estimate_tokens(instr_text) if instr_text else 0,
+        "rules": estimate_tokens(rules_text) if rules_text else 0,
+        "memory": estimate_tokens(memory_text) if memory_text else 0,
+    }
+    report = {
+        "project": root.as_posix(),
+        "prompt_profile": profile,
+        "task": scrub(task),
+        "brief": scrub(brief_text or ""),
+        "map": {"tier": tier, "tokens": tokens["map"]},
+        "instructions": {"file": instr_rel, "tokens": tokens["instructions"]},
+        "nested_instructions": nested,
+        "rules": {"file": ".pedacito/rules.md" if rules_text else "",
+                  "tokens": tokens["rules"]},
+        "skills": {"matched": matched, "available": available},
+        "memory": {"tokens": tokens["memory"]},
+        "tokens_total": sum(tokens.values()) + nested_tokens,
+        "safe_mode": bool(getattr(cfg, "safe_mode", False)),
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Project: {report['project']}")
+    print(f"Prompt profile: {profile}")
+    print(f"\nRepo brief (~{tokens['brief']} tokens):")
+    print(report["brief"] or "  (none)")
+    print(f"\nMap tier: {tier} (~{tokens['map']} tokens in every prompt)")
+    print(f"Instructions: {instr_rel or 'none'} (~{tokens['instructions']} tokens)")
+    if task:
+        shown_nested = ", ".join(
+            f"{row['file']} (~{row['tokens']} tokens)" for row in nested)
+        print(f"Nested instructions: {shown_nested or 'none for task targets'}")
+    print(f"Rules: {report['rules']['file'] or 'none'} "
+          f"(~{tokens['rules']} tokens)")
+    if not task:
+        print("Skills: pass --task TEXT to see which skills match; available: "
+              + (", ".join(available) or "none"))
+    else:
+        print("Skills matched: " + (", ".join(matched) or "none")
+              + f"; available: {', '.join(available) or 'none'}")
+    print(f"Memory: ~{tokens['memory']} tokens")
+    print(f"\nEstimated context from these sections: ~{report['tokens_total']} tokens")
+    return 0
+
+
+def _cmd_history(args) -> int:
+    """`pedacito history`: session logs, checkpoints and usage totals, redacted."""
+    from . import sessions as sessions_mod
+    root = _root(args)
+    if not root.is_dir():
+        print(f"history: no such project directory: {root}", file=sys.stderr)
+        return 2
+    rows = sessions_mod.timeline(
+        root, limit=int(getattr(args, "limit", 0) or 0),
+        query=str(getattr(args, "search", "") or ""))
+    totals = sessions_mod.usage_totals(root)
+    if getattr(args, "json", False):
+        print(json.dumps({"project": root.as_posix(), "timeline": rows,
+                          "totals": totals,
+                          "safe_mode": bool(getattr(args, "safe_mode", False))},
+                         indent=2, ensure_ascii=False))
+        return 0
+    if not rows:
+        print("No sessions or checkpoints recorded for this project.")
+    for r in rows:
+        print(f"{r['time'][:26]:<26} {r['kind']:<10} {r['id']:<28} "
+              f"{r['title']}  [{r['detail']}]")
+    print(f"\nLLM usage: {totals['calls']} call(s), "
+          f"{totals['prompt_tokens']:,} prompt / "
+          f"{totals['completion_tokens']:,} completion tokens, "
+          f"cost ${totals['cost']:.4f}")
+    return 0
+
+
 def _cmd_checkout(args) -> int:
     """`pedacito checkout <id>`: restore a whole checkpoint or one file."""
     root = _root(args)
@@ -2890,6 +3829,233 @@ def _cmd_undo(args) -> int:
     return 0
 
 
+# Recovery CLI presentation. The ASCII codes come from `journal.recover`; the
+# cards only localize them, so the library remains the single source of truth
+# for what is (and is not) safe.
+_RECOVER_STATUS_KEYS = {
+    "incomplete": "cli.recover.status.incomplete",
+    "torn": "cli.recover.status.torn",
+    "corrupt": "cli.recover.status.corrupt",
+    "fsync_error": "cli.recover.status.fsync_error",
+    "non_durable": "cli.recover.status.non_durable",
+    "no_checkpoint": "cli.recover.status.no_checkpoint",
+}
+_RECOVER_REASON_KEYS = {
+    "incomplete": "cli.recover.reason.resume_unavailable",
+    "torn": "cli.recover.reason.torn",
+    "corrupt": "cli.recover.reason.corrupt",
+    "fsync_error": "cli.recover.reason.fsync_error",
+    "non_durable": "cli.recover.reason.non_durable",
+    "no_checkpoint": "cli.recover.reason.no_checkpoint",
+}
+_RECOVER_CODE_KEYS = {
+    "unknown_action": "cli.recover.codes.unknown_action",
+    "no_journal": "cli.recover.codes.no_journal",
+    "journal_empty": "cli.recover.codes.journal_empty",
+    "terminal": "cli.recover.codes.terminal",
+    "journal_not_intact": "cli.recover.codes.journal_not_intact",
+    "no_pre_run_boundary": "cli.recover.codes.no_pre_run_boundary",
+    "ambiguous_pre_run_boundary": "cli.recover.codes.ambiguous_pre_run_boundary",
+    "project_busy": "cli.recover.codes.project_busy",
+    "journal_changed_empty": "cli.recover.codes.journal_changed_empty",
+    "checkpoint_unverified": "cli.recover.codes.checkpoint_unverified",
+    "checkpoint_unbound": "cli.recover.codes.checkpoint_unbound",
+    "checkpoint_snapshot_missing": "cli.recover.codes.checkpoint_snapshot_missing",
+    "restore_unavailable": "cli.recover.codes.restore_unavailable",
+    "restore_failed": "cli.recover.codes.restore_failed",
+    "restore_partial": "cli.recover.codes.restore_partial",
+    "terminal_not_durable": "cli.recover.codes.terminal_not_durable",
+    "cleanup_unavailable": "cli.recover.reason.cleanup",
+    "maintenance_blocked": "cli.recover.codes.maintenance_blocked",
+}
+# A failure after the checkpoint restore began may have written files, so the
+# CLI must not print the reassuring "no files were changed" line.
+_RECOVER_MAY_HAVE_MUTATED = frozenset({
+    "restore_failed", "restore_partial", "terminal_not_durable",
+})
+
+
+def _recover_root(args) -> Path:
+    """The project root for a recover command, without creating any state."""
+    raw = (getattr(args, "root", None)
+           or getattr(args, "project", None) or ".")
+    return Path(str(raw)).expanduser().resolve()
+
+
+def _recover_status_text(status: str) -> str:
+    key = _RECOVER_STATUS_KEYS.get(str(status or ""))
+    if key:
+        return i18n.t(key)
+    return i18n.t("cli.recover.status.unknown", status=str(status or ""))
+
+
+def _recover_candidate_reason(candidate) -> str:
+    key = _RECOVER_REASON_KEYS.get(str(candidate.status or ""))
+    return i18n.t(key) if key else str(candidate.reason or "")
+
+
+def _recover_code_reason(result: dict, root: Path) -> str:
+    """Localize a `journal.recover` refusal, falling back to its English detail."""
+    code = str(result.get("code") or "")
+    if code == "resume_unavailable":
+        key = _RECOVER_REASON_KEYS.get(str(result.get("status") or ""))
+        if key:
+            return i18n.t(key)
+    key = _RECOVER_CODE_KEYS.get(code)
+    if key:
+        kwargs: dict = {"project": str(root)}
+        if result.get("error") is not None:
+            kwargs["error"] = str(result.get("error"))
+        if result.get("skipped") is not None:
+            kwargs["count"] = result.get("skipped")
+        return i18n.t(key, **kwargs)
+    detail = str(result.get("detail") or "")
+    return detail or i18n.t("cli.recover.codes.unknown")
+
+
+def _recover_journal_display(root: Path, path: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _cmd_recover_list(root: Path) -> int:
+    """Read-only list of recovery candidates (never creates or writes state)."""
+    from . import journal
+
+    candidates = journal.list_recovery(root)
+    if not candidates:
+        print(i18n.t("cli.recover.list.empty", project=str(root)))
+        return 0
+    print(i18n.t("cli.recover.list.header", project=str(root)))
+    rollback_ready = False
+    for candidate in candidates:
+        print()
+        if candidate.wal_id:
+            print(i18n.t("cli.recover.list.identity", wal_id=candidate.wal_id))
+            print(i18n.t("cli.recover.list.title", title=candidate.task_id))
+        else:
+            print(i18n.t("cli.recover.list.identity_legacy",
+                         title=candidate.task_id))
+            print(i18n.t("cli.recover.list.legacy_note"))
+        print(i18n.t("cli.recover.list.status",
+                     status=_recover_status_text(candidate.status)))
+        print(i18n.t("cli.recover.list.session",
+                     session=candidate.session_id
+                     or i18n.t("cli.recover.list.none")))
+        print(i18n.t("cli.recover.list.checkpoint",
+                     checkpoint=candidate.checkpoint_id
+                     or i18n.t("cli.recover.list.none")))
+        print(i18n.t("cli.recover.list.journal",
+                     journal=_recover_journal_display(root,
+                                                      candidate.journal_path)))
+        print(i18n.t("cli.recover.list.resume",
+                     reason=_recover_candidate_reason(candidate)))
+        identity = candidate.wal_id or candidate.task_id
+        preview = journal.recover(root, identity, action="rollback",
+                                  dry_run=True)
+        if preview.get("ok"):
+            rollback_ready = True
+            print(i18n.t("cli.recover.list.rollback_ready",
+                         checkpoint=preview.get("restored_checkpoint")
+                         or candidate.checkpoint_id))
+        else:
+            print(i18n.t("cli.recover.list.rollback_refused",
+                         reason=_recover_code_reason(preview, root)))
+    if rollback_ready:
+        print()
+        print(i18n.t("cli.recover.list.hint", project=str(root)))
+    return 0
+
+
+def _cmd_recover(args) -> int:
+    """`pedacito recover list|resume|rollback|cleanup` (preview by default).
+
+    Recover never needs a model, config or index. `list` and every preview are
+    read-only; only `rollback --apply` mutates files, and then only through the
+    journal's project lock, checkpoint ownership checks and a safety snapshot.
+    Resume and cleanup always report their refusal instead of pretending.
+    """
+    from . import journal
+
+    action = str(getattr(args, "recover_action", "") or "").strip().lower()
+    root = _recover_root(args)
+    if not root.is_dir():
+        print(i18n.t("cli.recover.error.project", path=str(root)),
+              file=sys.stderr)
+        return 2
+    if action == "list":
+        return _cmd_recover_list(root)
+
+    task_id = str(getattr(args, "task_id", "") or "").strip()
+    if not task_id:
+        print(i18n.t("cli.recover.error.task_required", action=action),
+              file=sys.stderr)
+        return 2
+    apply = bool(getattr(args, "apply", False))
+
+    # A destructive recovery obeys the same maintenance gate as undo/reset.
+    # Preview never takes a lock, so a read-only inspection stays available
+    # while another run is active.
+    if action == "rollback" and apply:
+        try:
+            ok, reason = workspace.check_maintenance_safe(
+                root, action="recover rollback")
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            ok, reason = False, f"{type(exc).__name__}: {exc}"
+        if not ok:
+            blocked = {"code": "maintenance_blocked", "error": reason}
+            print(i18n.t("cli.recover.header", action=action, task=task_id,
+                         project=str(root)), file=sys.stderr)
+            print(i18n.t("cli.recover.refused",
+                         reason=_recover_code_reason(blocked, root)),
+                  file=sys.stderr)
+            print(i18n.t("cli.recover.no_changes"), file=sys.stderr)
+            return 1
+
+    result = journal.recover(root, task_id, action=action,
+                             dry_run=not apply)
+    header = i18n.t("cli.recover.header", action=action, task=task_id,
+                    project=str(root))
+
+    if action == "rollback" and result.get("ok"):
+        if result.get("dry_run"):
+            print(header)
+            print(i18n.t("cli.recover.rollback_preview",
+                         checkpoint=result.get("restored_checkpoint") or ""))
+            print(i18n.t("cli.recover.rollback_safety"))
+            print(i18n.t("cli.recover.rollback_apply_hint"))
+            return 0
+        print(header)
+        print(i18n.t("cli.recover.rollback_applied", task=task_id,
+                     checkpoint=result.get("restored_checkpoint") or ""))
+        if result.get("safety_id"):
+            print(i18n.t("cli.recover.safety_snapshot",
+                         checkpoint=result["safety_id"]))
+        return 0
+
+    # Everything else is a refusal; keep the exit status distinct from usage.
+    print(header, file=sys.stderr)
+    reason = _recover_code_reason(result, root)
+    if action == "resume":
+        print(i18n.t("cli.recover.resume_refused", reason=reason),
+              file=sys.stderr)
+    elif action == "cleanup":
+        print(i18n.t("cli.recover.cleanup_refused", reason=reason),
+              file=sys.stderr)
+    else:
+        print(i18n.t("cli.recover.refused", reason=reason), file=sys.stderr)
+    if str(result.get("code") or "") in _RECOVER_MAY_HAVE_MUTATED:
+        print(i18n.t("cli.recover.incomplete"), file=sys.stderr)
+    else:
+        print(i18n.t("cli.recover.no_changes"), file=sys.stderr)
+    if action == "rollback":
+        print(i18n.t("cli.recover.refusal_hint", project=str(root)),
+              file=sys.stderr)
+    return 1
+
+
 def _cmd_daemon(args) -> int:
     """`pedacito daemon [start|stop|status|sessions]` (loopback-only)."""
     from . import daemon as daemon_mod
@@ -2925,19 +4091,25 @@ def _cmd_daemon(args) -> int:
             return 0
         code, body = daemon_mod.daemon_request(
             "POST", "/v1/shutdown", {}, state_dir=state_dir, timeout=3.0)
-        deadline = time.time() + 5.0
+        acknowledged = code in (200, 202) and bool(
+            body.get("stopping") or body.get("ok"))
+        # Poll briefly (up to 3s) for the process/health endpoint to exit. The
+        # stop request is a success the moment the daemon acknowledges it, so
+        # `ok` must not read False just because the exit takes a moment.
+        deadline = time.time() + 3.0
         while time.time() < deadline:
             if daemon_mod.read_daemon_info(state_dir) is None:
                 break
             time.sleep(0.05)
         stopped = daemon_mod.read_daemon_info(state_dir) is None
+        ok = acknowledged or stopped
         if json_out:
-            print(json.dumps({"ok": stopped and code in (200, 202),
-                              "running": not stopped, "response": body}))
+            print(json.dumps({"ok": ok, "running": not stopped,
+                              "response": body}))
         else:
             print("daemon stopped" if stopped
                   else f"daemon stop requested (status {code})")
-        return 0 if stopped or code in (200, 202) else 1
+        return 0 if ok else 1
     if action == "sessions":
         if daemon_mod.read_daemon_info(state_dir) is None:
             if json_out:
@@ -3017,7 +4189,8 @@ def _cmd_daemon(args) -> int:
               file=sys.stderr)
         return 1
 
-    server = daemon_mod.DaemonServer(port=port, state_dir=state_dir)
+    server = daemon_mod.DaemonServer(port=port, state_dir=state_dir,
+                                     runner=daemon_mod.run_task_in_session)
     info = server.start()
     if json_out:
         payload = dict(info)
@@ -3034,6 +4207,381 @@ def _cmd_daemon(args) -> int:
         pass
     finally:
         server.stop()
+    return 0
+
+
+def _cmd_schedule(args) -> int:
+    """`pedacito schedule list|add|remove|run-once|start`: local cron tasks."""
+    from . import scheduler
+    from . import sandbox as sandbox_mod
+
+    action = str(getattr(args, "action", "list") or "list")
+    json_out = bool(getattr(args, "json", False))
+    if action == "list":
+        specs = scheduler.load_schedules()
+        if json_out:
+            print(json.dumps({"schedules": [scheduler.spec_to_dict(s) for s in specs]},
+                             ensure_ascii=False))
+        else:
+            if not specs:
+                print("No schedules. Add one with `pedacito schedule add "
+                      "--id NAME --cron '0 9 * * 1-5' --task '...'`.")
+            for s in specs:
+                state = "" if s.enabled else " (disabled)"
+                print(f"{s.id}\t{s.cron}\t{s.project}\t{s.task}{state}")
+        return 0
+
+    if action == "add":
+        spec_id = str(getattr(args, "id", "") or "").strip()
+        cron = str(getattr(args, "cron", "") or "").strip()
+        task = str(getattr(args, "task", "") or "").strip()
+        if not spec_id:
+            print("ERROR: --id is required for `schedule add`", file=sys.stderr)
+            return 2
+        err = scheduler.validate_cron(cron)
+        if err:
+            print(f"ERROR: {err}", file=sys.stderr)
+            return 2
+        if not task:
+            print("ERROR: --task is required for `schedule add`", file=sys.stderr)
+            return 2
+        project = Path(getattr(args, "project", None) or ".").expanduser().resolve()
+        spec = scheduler.ScheduleSpec(
+            id=spec_id, cron=cron, project=project.as_posix(), task=task,
+            mode=str(getattr(args, "mode", "auto") or "auto"),
+            max_cost_usd=float(getattr(args, "max_cost", 0.50) or 0.0),
+            max_minutes=float(getattr(args, "max_minutes", 10.0) or 0.0),
+            enabled=True)
+        if not scheduler.add_schedule(spec):
+            print(f"ERROR: a schedule named '{spec_id}' already exists",
+                  file=sys.stderr)
+            return 2
+        try:
+            nxt = scheduler.next_run(cron, datetime.now())
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if json_out:
+            print(json.dumps({"added": scheduler.spec_to_dict(spec),
+                              "next_run": nxt.isoformat()}, ensure_ascii=False))
+        else:
+            print(f"Added schedule '{spec_id}' ({cron}); next run {nxt}.")
+        return 0
+
+    if action == "remove":
+        spec_id = str(getattr(args, "spec_id", "") or getattr(args, "id", "") or "").strip()
+        if not spec_id:
+            print("ERROR: `schedule remove` needs a schedule id", file=sys.stderr)
+            return 2
+        if not scheduler.remove_schedule(spec_id):
+            print(f"ERROR: no schedule named '{spec_id}'", file=sys.stderr)
+            return 2
+        if json_out:
+            print(json.dumps({"removed": spec_id}))
+        else:
+            print(f"Removed schedule '{spec_id}'.")
+        return 0
+
+    if action == "run-once":
+        spec_id = str(getattr(args, "spec_id", "") or "").strip()
+        if not spec_id:
+            print("ERROR: `schedule run-once` needs a schedule id", file=sys.stderr)
+            return 2
+        specs = [s for s in scheduler.load_schedules() if s.id == spec_id]
+        if not specs:
+            print(f"ERROR: no schedule named '{spec_id}'", file=sys.stderr)
+            return 2
+        cfg = _light_config(args)
+        try:
+            outcome = scheduler.run_due(specs[0], cfg, datetime.now(),
+                                        session_id=spec_id)
+        except sandbox_mod.SandboxRefused as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if json_out:
+            print(json.dumps(outcome, ensure_ascii=False))
+        else:
+            print(f"{spec_id}: {outcome['event']} (${outcome['cost_usd']:.4f})")
+        return 0 if outcome.get("ok") else 1
+
+    # action == "start"
+    cfg = _light_config(args)
+    try:
+        result = scheduler.run_scheduler(
+            cfg, poll_seconds=float(getattr(args, "poll_seconds", 15.0) or 15.0))
+    except KeyboardInterrupt:
+        result = {"ran": 0}
+    if json_out:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"Stopped after {result.get('ran', 0)} run(s).")
+    return 0
+
+
+def _cmd_watch(args) -> int:
+    """`pedacito watch [PROJECT] --glob ... -t ...`: debounced file watcher."""
+    from . import sandbox as sandbox_mod
+    from . import watcher
+
+    json_out = bool(getattr(args, "json", False))
+    task = str(getattr(args, "task", "") or "").strip()
+    if not task:
+        print("ERROR: --task is required for `pedacito watch`", file=sys.stderr)
+        return 2
+    wait = bool(getattr(args, "wait", False))
+    if wait and not getattr(args, "once", False):
+        print(i18n.t("cli.watch.wait_requires_once"), file=sys.stderr)
+        return 2
+    project = Path(getattr(args, "project", None) or ".").expanduser().resolve()
+    globs = tuple(getattr(args, "glob", None) or ()) or ("*",)
+    rule = watcher.WatchRule(
+        id=f"watch_{project.name or 'root'}",
+        project=project.as_posix(), patterns=tuple(globs), ignore=(),
+        task=task,
+        debounce_ms=int(getattr(args, "debounce_ms", 1500) or 1500),
+        max_cost_usd=float(getattr(args, "max_cost", 0.50) or 0.0),
+        max_minutes=float(getattr(args, "max_minutes", 5.0) or 0.0))
+    cfg = _light_config(args)
+    try:
+        if getattr(args, "once", False):
+            result = watcher.watch_once(rule, cfg, wait=wait)
+        else:
+            result = watcher.run_watcher(rule, cfg)
+    except sandbox_mod.SandboxRefused as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    if json_out:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        if result.get("fired"):
+            changed = ", ".join(result.get("changed", [])[:10])
+            print(f"fired task ({changed})")
+        elif result.get("timed_out"):
+            print(i18n.t("cli.watch.timed_out",
+                         minutes=float(getattr(args, "max_minutes", 5.0)
+                                       or 0.0)))
+        else:
+            print("no changes")
+    return 0
+
+
+def _session_summary(ws: dict) -> str:
+    """A compact human summary of one live session, for `agents attach`."""
+    lines = [f"session   {ws.get('session_id') or ''}",
+             f"state     {ws.get('state') or ''}"]
+    task = str(ws.get("task") or "").strip()
+    if task:
+        lines.append(f"task      {task}")
+    branch = str(ws.get("worktree_branch") or "")
+    root = str(ws.get("root") or "")
+    lines.append(f"root      {root}" + (f"  (worktree {branch})" if branch else ""))
+    prog = ws.get("progress") or {}
+    phase = str(prog.get("phase") or "")
+    step = int(prog.get("step") or 0)
+    max_steps = int(prog.get("max_steps") or 0)
+    if phase or step:
+        step_s = f"step {step}" + (f"/{max_steps}" if max_steps else "")
+        lines.append(f"progress  {phase} {step_s}".rstrip())
+    tokens = ws.get("tokens") or {}
+    pt = int(tokens.get("prompt") or 0)
+    ct = int(tokens.get("completion") or 0)
+    tt = int(tokens.get("total") or 0) or (pt + ct)
+    lines.append(f"tokens    {pt} in / {ct} out ({tt} total)")
+    try:
+        cost = float(ws.get("cost_usd") or 0.0)
+    except (TypeError, ValueError):
+        cost = 0.0
+    lines.append(f"cost      ${cost:.4f}")
+    changed = [str(f) for f in (ws.get("changed_files") or [])]
+    if changed:
+        lines.append(f"changed   {', '.join(changed)}")
+    error = str(ws.get("error") or "").strip()
+    if error:
+        lines.append(f"error     {error}")
+    return "\n".join(lines)
+
+
+def _cmd_agents(args) -> int:
+    """`pedacito agents [list|attach|steer|cancel|diff] [SESSION_ID]` and its
+    `pedacito sessions` alias: supervise live daemon/background sessions."""
+    from . import daemon as daemon_mod
+
+    action = str(getattr(args, "action", "list") or "list").lower()
+    sid = str(getattr(args, "session_id", "") or "").strip()
+    json_out = bool(getattr(args, "json", False))
+    if action == "list":
+        info = daemon_mod.read_daemon_info()
+        if info is None:
+            if json_out:
+                print(json.dumps({"sessions": []}))
+            else:
+                print("daemon not running")
+            return 0
+        code, body = daemon_mod.daemon_request(
+            "GET", "/v1/sessions", timeout=3.0)
+        sessions = (body.get("sessions") or []) if code == 200 else []
+        if json_out:
+            print(json.dumps({"sessions": sessions}, default=str))
+            return 0 if code == 200 else 1
+        if code != 200:
+            print(f"daemon error: {body.get('error') or code}",
+                  file=sys.stderr)
+            return 1
+        if not sessions:
+            print("no active sessions")
+            return 0
+        for ws in sessions:
+            branch = ws.get("worktree_branch") or ""
+            task = str(ws.get("task") or "")[:40]
+            extra = f" worktree={branch}" if branch else ""
+            print(f"{ws.get('session_id')}  {ws.get('state')}  "
+                  f"{ws.get('root')}{extra}  {task}")
+        return 0
+    if not sid:
+        print(f"usage: pedacito agents {action} SESSION_ID", file=sys.stderr)
+        return 2
+    code = 0
+    body: dict = {}
+    if action == "attach":
+        code, body = daemon_mod.daemon_request(
+            "POST", "/v1/sessions",
+            {"session_id": sid, "client_id": "cli"}, timeout=3.0)
+    elif action == "steer":
+        message = str(getattr(args, "message", "") or "").strip()
+        if not message:
+            print("usage: pedacito agents steer SESSION_ID --message TEXT",
+                  file=sys.stderr)
+            return 2
+        code, body = daemon_mod.daemon_request(
+            "POST", f"/v1/sessions/{sid}/steer",
+            {"message": message}, timeout=3.0)
+    elif action == "cancel":
+        code, body = daemon_mod.daemon_request(
+            "POST", f"/v1/sessions/{sid}/cancel", {}, timeout=3.0)
+    elif action == "diff":
+        code, body = daemon_mod.daemon_request(
+            "GET", f"/v1/sessions/{sid}/diff", timeout=3.0)
+    else:
+        print(f"unknown agents action: {action}", file=sys.stderr)
+        return 2
+    if code == 0:
+        print("daemon not running", file=sys.stderr)
+        return 1
+    if json_out:
+        print(json.dumps(body, default=str))
+    elif action == "attach":
+        if body.get("ok") or body.get("session_id"):
+            print(_session_summary(body))
+        else:
+            print(f"attach {sid}: {body.get('error') or 'failed'}",
+                  file=sys.stderr)
+    elif action == "diff":
+        print(body.get("diff", "") or "(no diff)")
+    elif body.get("ok"):
+        print(f"{action} {sid}: ok")
+    else:
+        print(f"{action} {sid}: {body.get('error') or body.get('detail') or 'failed'}",
+              file=sys.stderr)
+    return 0 if code in (200, 202) else 1
+
+
+def _submit_background(args, cfg) -> int:
+    """`ask`/`auto`/`new --background`: submit the task to the loopback daemon
+    (worktree-isolated by default), printing the session id immediately."""
+    from . import daemon as daemon_mod
+    from . import sandbox
+    from . import worktree
+
+    json_out = bool(getattr(args, "json", False))
+    root = _root(args)
+    if args.cmd == "new":
+        root = _new_project_path(getattr(args, "project", root) or root, cfg)
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+    wants_write = bool(getattr(args, "apply", False))
+    wants_shell = bool(getattr(cfg, "allow_shell", False))
+    if wants_write or wants_shell:
+        try:
+            sandbox.enforce_unattended_gate(
+                cfg, background=True,
+                requires_sandbox=bool(wants_shell or wants_write))
+        except sandbox.SandboxRefused as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    worktree_name = ""
+    if not getattr(args, "no_worktree", False) and args.cmd != "new":
+        branch = getattr(args, "worktree_branch", None)
+        worktree_name = str(branch) if branch else args.cmd
+        try:
+            worktree._root(root)
+        except worktree.WorktreeError:
+            worktree_name = ""          # not a git repo: run in place
+
+    if daemon_mod.read_daemon_info() is None:
+        if not getattr(cfg, "daemon_auto_start", False):
+            print("ERROR: no daemon is running. Start one with "
+                  "`pedacito daemon start`, or set daemon_auto_start = true.",
+                  file=sys.stderr)
+            return 1
+        import subprocess
+        cmd = [sys.executable, "-m", "pedacito", "daemon", "start",
+               "--foreground"]
+        kwargs: dict = {"shell": False, "stdin": subprocess.DEVNULL,
+                        "stdout": subprocess.DEVNULL,
+                        "stderr": subprocess.DEVNULL}
+        if os.name == "nt":
+            kwargs["creationflags"] = (0x00000008 | 0x00000200)
+        else:
+            kwargs["start_new_session"] = True
+        try:
+            subprocess.Popen(cmd, **kwargs)
+        except OSError as exc:
+            print(f"daemon start failed: {exc}", file=sys.stderr)
+            return 1
+        deadline = time.time() + 8.0
+        while time.time() < deadline \
+                and daemon_mod.read_daemon_info() is None:
+            time.sleep(0.1)
+    if daemon_mod.read_daemon_info() is None:
+        print("ERROR: the daemon did not start in time.", file=sys.stderr)
+        return 1
+
+    task = str(getattr(args, "task", "") or "").strip()
+    if args.cmd == "new":
+        task = task or str(getattr(args, "project", "") or "")
+
+    code, session = daemon_mod.daemon_request(
+        "POST", "/v1/sessions",
+        {"root": str(root), "worktree": worktree_name,
+         "profile": str(getattr(args, "profile", "") or ""),
+         "background": True, "client_id": "cli"})
+    if code not in (200, 201):
+        print(f"ERROR: daemon refused the session: "
+              f"{session.get('error') or code}", file=sys.stderr)
+        return 1
+    sid = session.get("session_id")
+    code, body = daemon_mod.daemon_request(
+        "POST", f"/v1/sessions/{sid}/prompt",
+        {"task": task, "apply": bool(getattr(args, "apply", False)),
+         "background": True})
+    if code not in (200, 202):
+        print(f"ERROR: daemon refused the task: {body.get('error') or code}",
+              file=sys.stderr)
+        return 1
+    if json_out:
+        print(json.dumps(
+            {"ok": True, "session_id": sid, "state": body.get("state"),
+             "root": session.get("root"),
+             "worktree_branch": session.get("worktree_branch")},
+            default=str))
+    else:
+        branch = session.get("worktree_branch") or ""
+        extra = f" worktree={branch}" if branch else ""
+        print(f"background session {sid} started{extra}")
     return 0
 
 
@@ -3173,6 +4721,30 @@ def _cmd_trust(args) -> int:
     """`pedacito trust`: approve this project's `.pedacito.toml` (execution-
     capable settings: hooks, mcp_servers, auto_verify, test_command) and/or its
     `.pedacito/policy.toml` (the trust-gated capability policy)."""
+    package_name = getattr(args, "package", None)
+    if package_name:
+        from . import packages as packages_mod, pkg_manifest
+        candidate = Path(package_name).expanduser()
+        if not candidate.exists():
+            found = next((p for p in packages_mod.list_packages()
+                          if p.name == package_name), None)
+            if found is None:
+                project_root = _root(args)
+                found = next((p for p in packages_mod.list_packages(
+                    root=project_root / ".pedacito" / "packages")
+                    if p.name == package_name), None)
+            if found is None:
+                print(f"Package not found: {package_name}", file=sys.stderr)
+                return 2
+            candidate = found.path
+        try:
+            manifest_path = pkg_manifest.trust_manifest(candidate)
+            print(f"Trusted package {manifest_path.parent.name} "
+                  f"({manifest_path.parent}).")
+            return 0
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     from . import policy as policy_mod
     from .config import EXEC_FIELDS, trust_project, validate_utf8_toml
     root = _root(args)
@@ -3219,6 +4791,95 @@ def _cmd_trust(args) -> int:
         trust_project(path)
         print(f"Trusted {path} (until the file changes).")
     return 0
+
+
+def _cmd_pkg(args) -> int:
+    from dataclasses import asdict
+    from . import packages as packages_mod, safety, security
+    action = args.action
+    root = getattr(args, "root", None)
+    scope = getattr(args, "scope", "user")
+    try:
+        if action == "audit" and scope == "project":
+            root = packages_mod._packages_root(
+                "project", Path(root).expanduser() if root else Path.cwd())
+        # `list`/`reload` keep scope=None when --scope is omitted: the package
+        # module then reads the user store AND the current project store. An
+        # explicit --scope keeps the old meaning of --root (the store itself
+        # for user scope, the project root for project scope).
+        if action in ("list", "reload"):
+            root = Path(root).expanduser() if root else None
+        if action == "install":
+            result = packages_mod.install_package(
+                args.source, scope=scope, root=root, trust=args.trust,
+                dry_run=args.dry_run)
+            payload = asdict(result)
+            payload["path"] = result.path.as_posix()
+        elif action == "uninstall":
+            if args.dry_run:
+                container = packages_mod._packages_root(scope, root)
+                result = any(item.name == args.name for item in
+                             packages_mod.list_packages(root=container))
+                payload = {"removed": False, "would_remove": result,
+                           "name": args.name}
+            else:
+                result = packages_mod.uninstall_package(
+                    args.name, scope=scope, root=root)
+                payload = {"removed": result, "name": args.name}
+        elif action == "list":
+            payload = []
+            for item in packages_mod.list_packages(root=root, scope=scope):
+                entry = asdict(item)
+                entry["path"] = item.path.as_posix()
+                payload.append(entry)
+        elif action == "audit":
+            report = packages_mod.audit_package(args.target, root=root)
+            payload = asdict(report)
+        else:
+            payload = [asdict(item) | {"path": item.path.as_posix()}
+                       for item in packages_mod.reload_packages(
+                           root=root, scope=scope)]
+        safe_payload = safety.redact(json.dumps(payload, default=str))
+        if args.json:
+            print(safe_payload)
+        else:
+            if action in ("list", "reload"):
+                rows = payload
+                if not rows:
+                    print("No packages installed.")
+                for row in rows:
+                    where = (f" ({row['scope']})"
+                             if row.get("scope") else "")
+                    print(f"{row.get('name')} {row.get('version')} "
+                          f"[{row.get('kind')}] "
+                          f"{'trusted' if row.get('trusted') else 'untrusted'}"
+                          f"{where}")
+                starters = packages_mod.list_starter_packs()
+                if starters:
+                    print(i18n.t(
+                        "cli.pkg.starter_packs",
+                        names=", ".join(str(pack) for pack in starters)))
+            elif action == "audit":
+                print(f"{payload['name']} {payload['version']}: "
+                      f"{payload['risk_level']} risk, "
+                      f"{'trusted' if payload['trusted'] else 'untrusted'}")
+                for warning in payload["warnings"]:
+                    print(f"- {warning}")
+            elif action == "uninstall":
+                if args.dry_run:
+                    print("Would remove package." if payload["would_remove"]
+                          else "Package not installed.")
+                else:
+                    print("Package removed." if payload["removed"]
+                          else "Package not installed.")
+            else:
+                print(f"{'Would install' if args.dry_run else 'Installed'} "
+                      f"{payload['name']} {payload['version']} at "
+                      f"{payload['path']}")
+        return 0
+    except (OSError, ValueError, security.SecurityError) as exc:
+        print(safety.redact(str(exc)), file=sys.stderr)
+        return 2
 
 
 def _cmd_tests(args) -> int:
@@ -3287,11 +4948,81 @@ def _bench_summary(result) -> str:
     return "\n".join(lines)
 
 
+def _finite_fraction(text: str) -> float:
+    """argparse type for a tolerance: a finite number >= 0. NaN or infinity
+    would switch a regression check off, so the parser refuses them (exit 2)."""
+    import math
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(
+            f"must be a finite number >= 0, got {text!r}")
+    return value
+
+
+def _reject_nonfinite(token: str):
+    raise ValueError(f"non-finite number {token} is not allowed")
+
+
+def _cmd_bench_compare(args) -> int:
+    """`pedacito bench compare BASELINE CURRENT`: the scorecard gate. Exit 0
+    for a pass, 1 for a regression, 2 for an invalid or incomparable pair."""
+    import json
+
+    from . import evalrun
+
+    paths = list(getattr(args, "bench_args", []) or [])
+    if len(paths) != 2:
+        print(i18n.t("cli.bench.compare.usage"), file=sys.stderr)
+        return 2
+    cards = []
+    for path in paths:
+        try:
+            cards.append(json.loads(Path(path).read_text(encoding="utf-8"),
+                                    parse_constant=_reject_nonfinite))
+        except (OSError, ValueError) as e:
+            print(i18n.t("cli.bench.compare.unreadable", path=path,
+                         error=str(e)), file=sys.stderr)
+            return 2
+    notes: list[str] = []
+    tolerance = 0.0 if getattr(args, "strict", False) \
+        else float(getattr(args, "tolerance", 1.0))
+    try:
+        regressions, improvements = evalrun.compare_scorecards(
+            cards[0], cards[1],
+            max_prompt_growth=float(getattr(args, "max_prompt_growth", 0.0)),
+            max_time_growth=float(getattr(args, "max_time_growth", 0.50)),
+            pass_tolerance=tolerance,
+            notes=notes)
+    except evalrun.ScorecardError as e:
+        print(i18n.t("cli.bench.compare.incomparable", message=str(e)),
+              file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({
+            "result": "regression" if regressions else "pass",
+            "regressions": regressions, "improvements": improvements,
+            "notes": notes,
+        }, indent=2, ensure_ascii=False))
+    else:
+        print(evalrun.render_compare(regressions, improvements, notes))
+    return 1 if regressions else 0
+
+
 def _cmd_bench(args) -> int:
     """`pedacito bench`: run the built-in diagnostic benchmarks and holdout."""
     import json
 
     from . import benchmarks
+
+    wanted_compare = str(args.benchmark or "").strip() == "compare"
+    if wanted_compare:
+        return _cmd_bench_compare(args)
+    if getattr(args, "bench_args", None):
+        print(i18n.t("cli.bench.extra_args"), file=sys.stderr)
+        return 2
 
     if args.list:
         rows = benchmarks.list_benchmarks()
@@ -3438,8 +5169,7 @@ def _cmd_domcheck(args) -> int:
             f.kind == "mount_regression" for f in res.findings):
         print("domcheck: ok (unchanged vs baseline)")
     if not res.findings:
-        print("no DOM problems found (page loaded, module graph mounted, "
-              "controls bound)")
+        print("no DOM problems found (page loaded cleanly)")
         return 0
     for f in res.findings:
         print(f)
@@ -3731,6 +5461,185 @@ def _cmd_rename(args) -> int:
     return 0
 
 
+def _codemod_fail(message: str, code: int = 1) -> int:
+    """Print a codemod refusal on stderr and return its exit code."""
+    print(i18n.t("cli.codemod.refused", error=message), file=sys.stderr)
+    return code
+
+
+def _print_codemod_result(result, recipe: str, *, applied: bool,
+                          root: Path) -> int:
+    """Print one codemod result as a bounded human report."""
+    if not result.ok:
+        return _codemod_fail(result.error or i18n.t("cli.codemod.unknown"))
+    if not result.changed:
+        detail = "; ".join(result.warnings) or i18n.t("cli.codemod.no_change")
+        print(i18n.t("cli.codemod.noop", recipe=recipe, detail=detail))
+        return 0
+    header = ("cli.codemod.apply.header" if applied
+              else "cli.codemod.preview.header")
+    print(i18n.t(header, recipe=recipe, project=str(root)))
+    print(i18n.t("cli.codemod.changed", count=len(result.changed),
+                 files=", ".join(result.changed)))
+    if result.warnings:
+        print(i18n.t("cli.codemod.warnings",
+                     warnings="; ".join(result.warnings)))
+    for rel in result.changed:
+        diff = result.diffs.get(rel, "")
+        if diff:
+            print()
+            print(diff.rstrip())
+    if not applied:
+        print(i18n.t("cli.codemod.preview_note"))
+    else:
+        print(i18n.t("cli.codemod.apply_note"))
+    return 0
+
+
+def _cmd_codemod(args) -> int:
+    """`pedacito codemod`: list, preview or apply a deterministic recipe.
+
+    `preview` is the default action. It never writes: no index build, backup,
+    checkpoint or source mutation happens. `apply` loads config, checks
+    allow_write, policy and sensitive/protected paths for every file the
+    preview would touch, snapshots through `codemod.apply`'s one atomic
+    transaction, and refreshes an existing index in place (no model call).
+    Recipe ids and files are validated by `pedacito.codemod` through
+    `security.resolve_safe_path`; `--option KEY=VALUE` is parsed as data and
+    never reaches a shell or subprocess.
+    """
+    from . import codemod as codemod_mod
+
+    action = str(getattr(args, "codemod_action", "") or "preview").lower()
+    root = _root(args)
+    if action == "list":
+        recipes = codemod_mod.list_recipes()
+        print(i18n.t("cli.codemod.list.header", count=len(recipes)))
+        for recipe in recipes:
+            options = ", ".join(
+                (o["name"] + "*") if o.get("required") else o["name"]
+                for o in recipe.get("options") or ()) or i18n.t(
+                    "cli.codemod.list.none")
+            print(i18n.t(
+                "cli.codemod.list.item", recipe=recipe["id"],
+                status=recipe["status"], title=recipe["title"],
+                symbol=recipe.get("symbol", "ignored"), options=options,
+                languages=", ".join(recipe.get("languages") or ())))
+        print(i18n.t("cli.codemod.list.hint"))
+        return 0
+
+    try:
+        options = codemod_mod.parse_option_pairs(
+            getattr(args, "option", None) or ())
+    except ValueError as exc:
+        print(i18n.t("cli.codemod.bad_option", error=str(exc)),
+              file=sys.stderr)
+        return 2
+    recipe = str(getattr(args, "recipe", "") or "").strip()
+    file = str(getattr(args, "file", "") or "").strip()
+    if not recipe:
+        print(i18n.t("cli.codemod.need_recipe"), file=sys.stderr)
+        return 2
+    if not file:
+        print(i18n.t("cli.codemod.need_file"), file=sys.stderr)
+        return 2
+    try:
+        cfg = _light_config(args)
+    except ConfigError as exc:
+        print(i18n.t("cli.config_error", message=str(exc)), file=sys.stderr)
+        return 2
+    index = None
+    try:
+        index = index_mod.Index.load(root)
+    except Exception:
+        index = None
+    request = codemod_mod.CodemodRequest(
+        recipe=recipe, file=file, symbol=str(getattr(args, "symbol", "") or ""),
+        options=options)
+
+    if action == "preview":
+        result = codemod_mod.preview(root, request, index=index, cfg=cfg)
+        return _print_codemod_result(result, recipe, applied=False, root=root)
+
+    # `--allow-write` is the explicit CLI opt-in for this one apply, matching
+    # `ask --apply`; safe mode still wins and keeps the command read-only.
+    if (getattr(args, "allow_write", False)
+            and not getattr(cfg, "safe_mode", False)):
+        cfg.allow_write = True
+        cfg.sources["allow_write"] = "--allow-write"
+    if not getattr(cfg, "allow_write", False):
+        return _codemod_fail(i18n.t("cli.codemod.denied_write"))
+    ok, reason = workspace.check_maintenance_safe(
+        root, action="codemod apply")
+    if not ok:
+        return _codemod_fail(reason)
+    prepared = codemod_mod.preview(root, request, index=index, cfg=cfg)
+    if not prepared.ok:
+        return _print_codemod_result(prepared, recipe, applied=True, root=root)
+    from . import policy as policy_mod
+    from . import safety, security
+
+    def _gate(rel: str, _path: Path) -> str | None:
+        try:
+            decision = policy_mod.enforce(cfg, "write", rel, root=root)
+        except Exception as exc:
+            return i18n.t("cli.codemod.policy_error", error=str(exc))
+        if decision is not None and decision.decision == "deny":
+            return i18n.t(
+                "cli.codemod.policy_denied", rule=decision.matched_rule,
+                reason=decision.reason)
+        allowed, sensitive_error = security.check_sensitive_write(
+            root, rel, action="codemod apply",
+            policy=getattr(cfg, "policy", None))
+        if not allowed:
+            return sensitive_error
+        return safety.is_protected(rel, cfg, write=True) or None
+
+    for rel in prepared.changed:
+        refusal = _gate(rel, root / rel)
+        if refusal:
+            return _codemod_fail(refusal)
+    try:
+        checkpoints_mod.ensure_pre_run_checkpoint(
+            root, f"baseline before codemod {recipe}", mode="manual")
+    except Exception as exc:
+        print(i18n.t("cli.codemod.checkpoint_skipped", error=str(exc)),
+              file=sys.stderr)
+    result = codemod_mod.apply(
+        root, request, index=index, cfg=cfg, before_write=_gate)
+    code = _print_codemod_result(result, recipe, applied=True, root=root)
+    if code != 0 or not result.changed:
+        return code
+    # A stale index would answer later searches from the pre-codemod source.
+    # This is a local re-chunk of the changed files only: no model, no rebuild.
+    try:
+        live = index_mod.Index.load(root)
+        if live is not None:
+            refresh = Config()
+            refresh.log_events = False
+            refresh.log_sessions = False
+            for rel in result.changed:
+                if (root / rel).is_file():
+                    index_mod.reindex_file(live, rel, refresh, save=False)
+                else:
+                    # move_file deletes its source; drop that entry instead
+                    # of trying to re-index a path that no longer exists.
+                    live.forget(rel)
+            live.save()
+            print(i18n.t("cli.codemod.index_refreshed",
+                         count=len(result.changed)))
+    except Exception as exc:                 # a stale index is not fatal
+        print(i18n.t("cli.codemod.index_skipped", error=str(exc)),
+              file=sys.stderr)
+    try:
+        checkpoints_mod.create_checkpoint(
+            root, f"codemod {recipe}", mode="manual")
+    except Exception as exc:
+        print(i18n.t("cli.codemod.checkpoint_skipped", error=str(exc)),
+              file=sys.stderr)
+    return 0
+
+
 def _rename_docs_advisory(root: Path, old: str) -> None:
     """One-line advisory when unindexed Markdown docs still name `old`.
 
@@ -3999,6 +5908,45 @@ def _configure_stdio() -> None:
             pass
 
 
+def _cmd_import(args) -> int:
+    """Preview or explicitly apply a safe importer plan."""
+    root = Path(args.project).expanduser().resolve()
+    try:
+        plan = importers_mod.plan_import(root, args.source)
+        if args.apply:
+            result = importers_mod.apply_import(
+                root, plan, overwrite=args.overwrite)
+            payload = {"dry_run": False, "plan": importers_mod.plan_to_dict(plan),
+                       "result": result}
+        else:
+            payload = {"dry_run": True,
+                       "plan": importers_mod.plan_to_dict(plan)}
+    except (OSError, ValueError, security.SecurityError) as exc:
+        print(f"Import failed: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if args.apply:
+        print(f"Import from {args.source}:")
+        for label in ("created", "overwritten", "skipped", "blocked"):
+            for path in payload["result"][label]:
+                print(f"  {label}: {path}")
+        for warning in payload["result"]["warnings"]:
+            print(f"  warning: {warning}")
+    else:
+        print(f"Import from {args.source} (dry run; no files written):")
+        for item in plan.items:
+            print(f"  {item.action}: {item.source_path} -> {item.target_path}")
+            for warning in item.warnings:
+                print(f"    warning: {warning}")
+        for warning in plan.warnings:
+            print(f"  warning: {warning}")
+        print("Use --apply to write the previewed files.")
+    return 0
+
+
 _PROCESS_START = time.time()   # BUG-1007: "pre-existing" = red before this
 _LOCKED: list = []        # project roots this process holds the run lock for
 
@@ -4063,6 +6011,8 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     ap.add_argument("--attach-daemon", action="store_true",
                     help="opt in to the loopback daemon for warm, shared "
                          "workspace sessions (off by default)")
+    ap.add_argument("--safe-mode", action="store_true",
+                    help=t("cli.opt.safe_mode"))
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_index = sub.add_parser("index", help=t("cli.cmd.index"))
@@ -4094,8 +6044,9 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                         help="like --check, plus probe which structured-output "
                              "mode (json_schema / json_object / plain prompting) "
                              "this server+model actually supports, and report "
-                             "its context length, tokenizer ratio and the "
-                             "tree-sitter syntax-check status")
+                             "its context length, tokenizer ratio, the "
+                             "tree-sitter syntax-check status and the resolved "
+                             "project environment")
     p_conf.add_argument("--setup", action="store_true",
                         help="interactive first-run setup: finds a local server, "
                              "writes and validates a minimal config")
@@ -4113,6 +6064,22 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_conf.add_argument("--profile", metavar="NAME")
     p_conf.add_argument("paths", nargs="*", default=["."], help=argparse.SUPPRESS)
     p_conf.add_argument("--config", metavar="FILE")
+
+    p_doctor = sub.add_parser("doctor", help=t("cli.cmd.doctor"))
+    p_doctor.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                          default=argparse.SUPPRESS, help=t("cli.opt.lang"))
+    p_doctor.add_argument("paths", nargs="*", default=["."],
+                          help="the project (default: current directory)")
+    p_doctor.add_argument("--root", default=None, help="project root")
+    p_doctor.add_argument("--profile", metavar="NAME",
+                          help="apply a [profiles.NAME] block from your config")
+    p_doctor.add_argument("--config", metavar="FILE",
+                          help="use this config file as well")
+    p_doctor.add_argument("--bundle", nargs="?", const="", default=None,
+                          metavar="OUT_ZIP",
+                          help=t("cli.doctor.bundle.help"))
+    p_doctor.add_argument("--json", action="store_true",
+                          help="print the doctor-bundle metadata as JSON")
 
     p_how = sub.add_parser(
         "how", help=t("cli.cmd.how"))
@@ -4188,6 +6155,102 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_checkout.add_argument("--file", action="append", dest="files",
                             metavar="PATH",
                             help="restore only this file; repeatable")
+
+    p_recover = sub.add_parser("recover", help=t("cli.cmd.recover"))
+    p_recover.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                           default=argparse.SUPPRESS, help=t("cli.opt.lang"))
+    rec_sub = p_recover.add_subparsers(
+        dest="recover_action", required=True,
+        metavar="{list,resume,rollback,cleanup}")
+    p_rec_list = rec_sub.add_parser("list", help=t("cli.recover.help.list"))
+    p_rec_list.add_argument("project", nargs="?", default=".",
+                            help=t("cli.recover.opt.project"))
+    p_rec_list.add_argument("--root", default=None,
+                            help=t("cli.recover.opt.root"))
+    p_rec_list.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                            default=argparse.SUPPRESS, help=t("cli.opt.lang"))
+    for rec_action in ("resume", "rollback", "cleanup"):
+        p_rec_action = rec_sub.add_parser(
+            rec_action, help=t(f"cli.recover.help.{rec_action}"))
+        p_rec_action.add_argument("task_id",
+                                  help=t("cli.recover.opt.task_id"))
+        p_rec_action.add_argument("project", nargs="?", default=".",
+                                  help=t("cli.recover.opt.project"))
+        p_rec_action.add_argument(
+            "--apply", action="store_true",
+            help=t("cli.recover.opt.apply"))
+        p_rec_action.add_argument("--root", default=None,
+                                  help=t("cli.recover.opt.root"))
+        p_rec_action.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                                  default=argparse.SUPPRESS,
+                                  help=t("cli.opt.lang"))
+
+    p_export = sub.add_parser("export", help=t("cli.cmd.export"))
+    p_export.add_argument("session", nargs="?", default="last",
+                          help=t("cli.export.help.session"))
+    p_export.add_argument("paths", nargs="?", default=".",
+                          help=t("cli.help.project"))
+    p_export.add_argument("--format", choices=("html", "md", "json"), default="md",
+                          help=t("cli.export.help.format"))
+    p_export.add_argument("--out", metavar="FILE",
+                          help=t("cli.export.help.out"))
+    p_export.add_argument("--root", default=None)
+
+    p_recipe = sub.add_parser("recipe", help=t("cli.cmd.recipe"))
+    p_recipe.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                          default=argparse.SUPPRESS, help=t("cli.opt.lang"))
+    p_recipe.add_argument("--safe-mode", action="store_true",
+                          default=argparse.SUPPRESS,
+                          help=t("cli.opt.safe_mode"))
+    recipe_sub = p_recipe.add_subparsers(
+        dest="recipe_action", required=True, metavar="{list,show,run}")
+    p_recipe_list = recipe_sub.add_parser("list", help=t("cli.recipe.help.list"))
+    p_recipe_list.add_argument("paths", nargs="?", default=".",
+                               help=t("cli.help.project"))
+    p_recipe_list.add_argument("--root", default=None)
+    p_recipe_list.add_argument("--json", action="store_true",
+                               help=t("cli.help.json"))
+    p_recipe_show = recipe_sub.add_parser("show", help=t("cli.recipe.help.show"))
+    p_recipe_show.add_argument("name", help=t("cli.recipe.help.name"))
+    p_recipe_show.add_argument("paths", nargs="?", default=".",
+                               help=t("cli.help.project"))
+    p_recipe_show.add_argument("--root", default=None)
+    p_recipe_show.add_argument("--json", action="store_true",
+                               help=t("cli.help.json"))
+    p_recipe_run = recipe_sub.add_parser("run", help=t("cli.recipe.help.run"))
+    p_recipe_run.add_argument("name", help=t("cli.recipe.help.name"))
+    _add_common(p_recipe_run, paths_nargs="?")
+    p_recipe_run.add_argument("--var", action="append", default=[],
+                              metavar="K=V",
+                              help=t("cli.recipe.help.var"))
+    p_recipe_run.add_argument("--dry-run", dest="dry_run", action="store_true",
+                              help=t("cli.recipe.help.dry_run"))
+    p_recipe_run.add_argument("--json", action="store_true",
+                              help=t("cli.help.json"))
+    p_recipe_run.add_argument("--apply", action="store_true",
+                              help=t("cli.opt.apply"))
+    p_recipe_run.add_argument("--plan", action="store_true",
+                              help=t("cli.recipe.help.plan"))
+    p_recipe_run.add_argument("--no-plan", dest="no_plan", action="store_true",
+                              help=t("cli.recipe.help.no_plan"))
+
+    p_context = sub.add_parser("context", help=t("cli.cmd.context"))
+    p_context.add_argument("paths", nargs="*", default=["."],
+                           help=t("cli.help.project"))
+    p_context.add_argument("--task", default="", help=t("cli.context.help.task"))
+    p_context.add_argument("--json", action="store_true", help=t("cli.help.json"))
+    p_context.add_argument("--root", default=None)
+    p_context.add_argument("--config", metavar="FILE")
+
+    p_history = sub.add_parser("history", help=t("cli.cmd.history"))
+    p_history.add_argument("paths", nargs="*", default=["."],
+                           help=t("cli.help.project"))
+    p_history.add_argument("--limit", type=int, default=20,
+                           help=t("cli.history.help.limit"))
+    p_history.add_argument("--search", metavar="QUERY",
+                           help=t("cli.history.help.search"))
+    p_history.add_argument("--json", action="store_true", help=t("cli.help.json"))
+    p_history.add_argument("--root", default=None)
 
     p_wt = sub.add_parser(
         "worktree",
@@ -4338,6 +6401,8 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                             "for SFT/GRPO dataset filtering; same as "
                             "record_trajectories = true for this run only")
     _add_execution_mode(p_ask)
+    _add_allow_tool(p_ask)
+    _add_background_flags(p_ask)
 
     p_explain = sub.add_parser(
         "explain", help=t("cli.cmd.explain"))
@@ -4419,6 +6484,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                             "sectioned spec (with interface contracts) before "
                             "planning")
     _add_execution_mode(p_new)
+    _add_background_flags(p_new)
 
     p_auto = sub.add_parser(
         "auto", help="autonomous loop: plan a goal, then implement its tasks "
@@ -4478,6 +6544,71 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                         help="assume yes: skip interactive confirmations, "
                              "including the Task-vs-Auto nudge")
     _add_execution_mode(p_auto)
+    _add_allow_tool(p_auto)
+    _add_background_flags(p_auto)
+
+    p_plan = sub.add_parser("plan", help=t("cli.cmd.plan"))
+    _add_common(p_plan, paths_nargs="*")
+    p_plan.add_argument("--check", action="store_true",
+                        help=t("cli.plan.opt.check"))
+    p_plan.add_argument("--impact", action="store_true",
+                        help=t("cli.plan.opt.impact"))
+    p_plan.add_argument("--init", action="store_true",
+                        help=t("cli.plan.opt.init"))
+    p_plan.add_argument("--force", action="store_true",
+                        help=t("cli.plan.opt.force"))
+    p_plan.add_argument("--plan", dest="plan_file", metavar="FILE",
+                        default=None, help=t("cli.plan.opt.plan"))
+    p_plan.add_argument("--json", action="store_true",
+                        help=t("cli.plan.opt.json"))
+
+    p_autopsy = sub.add_parser("autopsy", help=t("cli.cmd.autopsy"))
+    _add_common(p_autopsy, paths_nargs="?")
+    p_autopsy.add_argument("--last", action="store_true",
+                           help=t("cli.autopsy.opt.last"))
+    p_autopsy.add_argument("--run", dest="run", metavar="ID", default=None,
+                           help=t("cli.autopsy.opt.run"))
+    p_autopsy.add_argument("--json", action="store_true",
+                           help=t("cli.autopsy.opt.json"))
+
+    p_redteam = sub.add_parser("redteam", help=t("cli.cmd.redteam"))
+    p_redteam.add_argument("--mode", choices=("deterministic", "live"),
+                           default="deterministic",
+                           help=t("cli.redteam.opt.mode"))
+    p_redteam.add_argument("--out", metavar="FILE", default=None,
+                           help=t("cli.redteam.opt.out"))
+    p_redteam.add_argument("--json", action="store_true",
+                           help=t("cli.redteam.opt.json"))
+
+    p_artifacts = sub.add_parser("artifacts", help=t("cli.cmd.artifacts"))
+    p_artifacts_sub = p_artifacts.add_subparsers(dest="action", required=True)
+    p_artifacts_audit = p_artifacts_sub.add_parser(
+        "audit", help=t("cli.cmd.artifacts.audit"))
+    p_artifacts_audit.add_argument("project", nargs="?", default=None,
+                                   help=t("cli.artifacts.opt.project"))
+    p_artifacts_audit.add_argument("--root", default=None,
+                                   help=t("cli.artifacts.opt.root"))
+    p_artifacts_audit.add_argument("--json", action="store_true",
+                                   help=t("cli.artifacts.opt.json"))
+
+    p_tools = sub.add_parser("tools", help=t("cli.cmd.tools"))
+    _add_common(p_tools, paths_nargs="?")
+    p_tools.add_argument("--task", default="", metavar="TEXT",
+                         help=t("cli.tools.opt.task"))
+    _add_allow_tool(p_tools)
+    p_tools.add_argument("--json", action="store_true",
+                         help=t("cli.tools.opt.json"))
+
+    p_prompt = sub.add_parser("prompt", help=t("cli.cmd.prompt"))
+    _add_common(p_prompt, paths_nargs="*")
+    p_prompt.add_argument("--explain", action="store_true",
+                          help=t("cli.prompt.opt.explain"))
+    p_prompt.add_argument("--last", action="store_true",
+                          help=t("cli.prompt.opt.last"))
+    p_prompt.add_argument("--compare", metavar="RUN_ID", default=None,
+                          help=t("cli.prompt.opt.compare"))
+    p_prompt.add_argument("--json", action="store_true",
+                          help=t("cli.prompt.opt.json"))
 
     p_chat = sub.add_parser("chat", help=t("cli.cmd.chat"))
     _add_common(p_chat)
@@ -4569,6 +6700,92 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                           refine=False, plan=False, no_plan=True,
                           resume=False, jsonl=False, rpc=False)
 
+    p_agents = sub.add_parser(
+        "agents", help="supervise live daemon/background sessions "
+                       "(list, attach, steer, cancel, diff)")
+    p_agents.add_argument("action", nargs="?", default="list",
+                          choices=("list", "attach", "steer", "cancel", "diff"),
+                          help="list (default), attach, steer, cancel or diff")
+    p_agents.add_argument("session_id", nargs="?", default="",
+                          help="the daemon session id (attach/steer/cancel/diff)")
+    p_agents.add_argument("--message", metavar="TEXT", default="",
+                          help="steering message (with steer)")
+    p_agents.add_argument("--json", action="store_true",
+                          help="print one JSON object")
+    p_agents.set_defaults(apply=False, review=False, no_review=True,
+                           refine=False, plan=False, no_plan=True,
+                           resume=False, jsonl=False, rpc=False)
+
+    p_sessions = sub.add_parser(
+        "sessions", help="alias of `pedacito agents list` (live daemon "
+                         "sessions)")
+    p_sessions.add_argument("--json", action="store_true",
+                            help="print one JSON object")
+    p_sessions.set_defaults(apply=False, review=False, no_review=True,
+                            refine=False, plan=False, no_plan=True,
+                            resume=False, jsonl=False, rpc=False)
+
+    p_schedule = sub.add_parser(
+        "schedule", help=t("cli.cmd.schedule"))
+    p_schedule.add_argument("action", nargs="?", default="list",
+                            choices=("list", "add", "remove", "run-once",
+                                     "start"),
+                            help="list, add, remove, run-once or start "
+                                 "(default: list)")
+    p_schedule.add_argument("spec_id", nargs="?", default="",
+                            help="schedule id (remove / run-once)")
+    p_schedule.add_argument("--id", default="", metavar="ID",
+                            help="schedule id (add)")
+    p_schedule.add_argument("--cron", default="", metavar="EXPR",
+                            help="5-field cron expression, e.g. '0 9 * * 1-5' "
+                                 "(add)")
+    p_schedule.add_argument("--project", default=None, metavar="DIR",
+                            help="project root (add; default: current dir)")
+    p_schedule.add_argument("-t", "--task", default="", metavar="TEXT",
+                            help="task text (add)")
+    p_schedule.add_argument("--mode", default="auto",
+                            choices=("auto", "two_phase", "interleaved"),
+                            help="task engine for the run (add; default auto)")
+    p_schedule.add_argument("--max-cost", type=float, default=0.50,
+                            metavar="USD", help="cost cap per run (add)")
+    p_schedule.add_argument("--max-minutes", type=float, default=10.0,
+                            metavar="N", help="time cap per run, minutes (add)")
+    p_schedule.add_argument("--poll-seconds", type=float, default=15.0,
+                            metavar="N", help="poll interval (start)")
+    p_schedule.add_argument("--json", action="store_true",
+                            help="print one JSON object")
+    p_schedule.set_defaults(apply=False, review=False, no_review=True,
+                            refine=False, plan=False, no_plan=True,
+                            resume=False, jsonl=False, rpc=False)
+
+    p_watch = sub.add_parser(
+        "watch", help=t("cli.cmd.watch"))
+    p_watch.add_argument("project", nargs="?", default=".",
+                         help="project root (default: current directory)")
+    p_watch.add_argument("--glob", action="append", default=[], metavar="PATTERN",
+                         help="fnmatch glob to watch; repeatable (default: *)")
+    p_watch.add_argument("-t", "--task", default="", metavar="TEXT",
+                         help="task to run when a watched file changes "
+                              "(required)")
+    p_watch.add_argument("--debounce-ms", type=int, default=1500, metavar="N",
+                         help="quiet period before a burst of saves fires "
+                              "once (default: 1500)")
+    p_watch.add_argument("--max-cost", type=float, default=0.50,
+                         metavar="USD", help="cost cap per triggered run")
+    p_watch.add_argument("--max-minutes", type=float, default=5.0,
+                         metavar="N",
+                         help="time cap per triggered run; with --once --wait, "
+                              "the wait deadline (minutes)")
+    p_watch.add_argument("--once", action="store_true",
+                         help=t("cli.watch.opt.once"))
+    p_watch.add_argument("--wait", action="store_true",
+                         help=t("cli.watch.opt.wait"))
+    p_watch.add_argument("--json", action="store_true",
+                         help="print one JSON object")
+    p_watch.set_defaults(apply=False, review=False, no_review=True,
+                         refine=False, plan=False, no_plan=True,
+                         resume=False, jsonl=False, rpc=False)
+
     p_cal = sub.add_parser(
         "calibrate", help="measure the configured model (tool choice, edit "
                           "format, honesty, long context, ...) and save a "
@@ -4596,14 +6813,27 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_models.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
                           default=argparse.SUPPRESS, help=t("cli.opt.lang"))
     p_models.add_argument("action", nargs="?", default="show",
-                          choices=["scan", "show", "refresh"],
+                          choices=["scan", "show", "refresh", "pull", "serve"],
                           help="'scan' finds local servers and sets up "
                                "profiles; 'refresh' updates the cached "
-                               "hosted model catalog; 'show' (default) prints "
-                               "the active profile's snapshot and auto-tuned "
-                               "numbers")
+                               "hosted model catalog; 'pull' downloads a "
+                               "model (consent-gated); 'serve' starts a model "
+                               "server (consent-gated); 'show' (default) "
+                               "prints the active profile's snapshot and "
+                               "auto-tuned numbers")
+    p_models.add_argument("target", nargs="?", default="", metavar="MODEL",
+                          help="model id (with pull/serve)")
+    p_models.add_argument("--runtime", choices=["ollama", "lemonade", "llama.cpp"],
+                          default="",
+                          help="runtime for pull/serve (ollama, lemonade, llama.cpp)")
+    p_models.add_argument("--port", type=int, default=None, metavar="PORT",
+                          help="TCP port for models serve")
+    p_models.add_argument("--dry-run", dest="dry_run", action="store_true",
+                          help="with pull/serve: print the exact argv/endpoint without executing")
+    p_models.add_argument("--root", default=None,
+                          help="project root (with models serve)")
     p_models.add_argument("--json", action="store_true",
-                          help="with show: print structured JSON")
+                          help="with show/refresh/pull/serve: print structured JSON")
     p_models.add_argument("--url", action="append", default=[], metavar="URL",
                           help="server base url to probe; repeatable")
     p_models.add_argument("--api-key-env", metavar="VAR",
@@ -4621,7 +6851,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                           help="calibrate selected models (local default: quick; "
                                "hosted: only when given)")
     p_models.add_argument("-y", "--yes", action="store_true",
-                          help="non-interactive: select all matching models")
+                          help="confirm model pull/serve or select all matching models")
     p_models.add_argument("--vram-gb", type=int, default=None, metavar="GB",
                           help="GPU VRAM of the server machine (asked if omitted)")
     p_models.add_argument("--config", metavar="FILE",
@@ -4630,7 +6860,55 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_models.add_argument("--profile", metavar="NAME",
                           help="show this profile's snapshot (with show)")
     p_models.add_argument("--model", metavar="ID",
-                          help="model id override (with show)")
+                          help="model id override (with show/pull/serve)")
+
+    p_setup = sub.add_parser(
+        "setup", help=t("cli.cmd.setup"))
+    p_setup.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                         default=argparse.SUPPRESS, help=t("cli.opt.lang"))
+    p_setup.add_argument("--non-interactive", dest="non_interactive",
+                         action="store_true",
+                         help="run without interactive prompts")
+    p_setup.add_argument("--runtime", default="", metavar="NAME",
+                         help="preferred local runtime (ollama, lemonade, llama.cpp, lmstudio)")
+    p_setup.add_argument("--model", default="", metavar="ID",
+                         help="model id to configure")
+    p_setup.add_argument("--skip-smoke", dest="skip_smoke",
+                         action="store_true",
+                         help="skip the optional post-setup smoke task")
+    p_setup.add_argument("-y", "--yes", action="store_true",
+                         help="confirm model pull/serve and config write")
+    p_setup.add_argument("--dry-run", dest="dry_run", action="store_true",
+                         help="probe hardware and print exact actions without executing")
+    p_setup.add_argument("--json", action="store_true",
+                         help="print structured JSON result")
+    p_setup.add_argument("--config", metavar="FILE", default=None,
+                         help="target config file (default: user config)")
+    p_setup.add_argument("--root", default=None,
+                         help="project root for background serve logs")
+    p_setup.add_argument("--offline", metavar="BUNDLE_DIR", default=None,
+                         help=t("cli.setup.offline"))
+
+    p_bundle = sub.add_parser("bundle", help=t("cli.cmd.bundle"))
+    p_bundle.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                          default=argparse.SUPPRESS, help=t("cli.opt.lang"))
+    bundle_sub = p_bundle.add_subparsers(dest="bundle_action", required=True)
+    p_bundle_create = bundle_sub.add_parser(
+        "create", help=t("cli.bundle.create"))
+    p_bundle_create.add_argument("out_dir", metavar="OUT_DIR",
+                                 help="directory to create the bundle in")
+    p_bundle_create.add_argument("--include-wheels", dest="include_wheels",
+                                 action="store_true",
+                                 help="also copy local .whl files from "
+                                      "dist/ or wheelhouse/")
+    p_bundle_create.add_argument("--json", action="store_true",
+                                 help="print the manifest as JSON")
+    p_bundle_verify = bundle_sub.add_parser(
+        "verify", help=t("cli.bundle.verify"))
+    p_bundle_verify.add_argument("bundle_dir", metavar="BUNDLE_DIR",
+                                 help="bundle directory to verify")
+    p_bundle_verify.add_argument("--json", action="store_true",
+                                 help="print the result as JSON")
 
     p_profiles = sub.add_parser(
         "profiles", help=t("cli.cmd.profiles"))
@@ -4775,6 +7053,61 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_trust.add_argument("--root", default=None)
     p_trust.add_argument("--config", metavar="FILE")
     p_trust.add_argument("--profile", metavar="NAME")
+    p_trust.add_argument("--package", metavar="NAME_OR_PATH",
+                         help=t("cli.trust.package"))
+
+    p_pkg = sub.add_parser("pkg", help=t("cli.cmd.pkg"))
+    pkg_sub = p_pkg.add_subparsers(dest="action", required=True)
+    p_pkg_install = pkg_sub.add_parser("install", help=t("cli.pkg.install"))
+    p_pkg_install.add_argument("source")
+    p_pkg_install.add_argument("--scope", choices=("user", "project"), default="user",
+                               help=t("cli.pkg.opt.scope"))
+    p_pkg_install.add_argument("--root", default=None,
+                               help="explicit package container (project root for --scope project)")
+    p_pkg_install.add_argument("--trust", action="store_true")
+    p_pkg_install.add_argument("--dry-run", action="store_true",
+                               help=t("cli.pkg.opt.dry_run"))
+    p_pkg_install.add_argument("--json", action="store_true",
+                               help=t("cli.pkg.opt.json"))
+    p_pkg_uninstall = pkg_sub.add_parser("uninstall", help=t("cli.pkg.uninstall"))
+    p_pkg_uninstall.add_argument("name")
+    p_pkg_uninstall.add_argument("--scope", choices=("user", "project"), default="user",
+                                 help=t("cli.pkg.opt.scope"))
+    p_pkg_uninstall.add_argument("--root", default=None)
+    p_pkg_uninstall.add_argument("--dry-run", action="store_true",
+                                 help=t("cli.pkg.opt.dry_run"))
+    p_pkg_uninstall.add_argument("--json", action="store_true",
+                                 help=t("cli.pkg.opt.json"))
+    for action in ("list", "reload"):
+        parser = pkg_sub.add_parser(action, help=t(f"cli.pkg.{action}"))
+        # Omitted --scope means BOTH stores: the user store and the current
+        # project's .pedacito/packages/. An explicit value filters.
+        parser.add_argument("--scope", choices=("user", "project"), default=None,
+                            help=t("cli.pkg.opt.scope_both"))
+        parser.add_argument("--root", default=None)
+        parser.add_argument("--dry-run", action="store_true",
+                            help=t("cli.pkg.opt.dry_run"))
+        parser.add_argument("--json", action="store_true",
+                            help=t("cli.pkg.opt.json"))
+    p_pkg_audit = pkg_sub.add_parser("audit", help=t("cli.pkg.audit"))
+    p_pkg_audit.add_argument("target")
+    p_pkg_audit.add_argument("--scope", choices=("user", "project"), default="user",
+                             help=t("cli.pkg.opt.scope"))
+    p_pkg_audit.add_argument("--root", default=None)
+    p_pkg_audit.add_argument("--dry-run", action="store_true",
+                             help=t("cli.pkg.opt.dry_run"))
+    p_pkg_audit.add_argument("--json", action="store_true",
+                             help=t("cli.pkg.opt.json"))
+
+    p_import = sub.add_parser("import", help=t("cli.cmd.import"))
+    p_import.add_argument("source", choices=importers_mod.IMPORTER_SOURCES)
+    p_import.add_argument("project", nargs="?", default=".")
+    p_import.add_argument("--apply", action="store_true",
+                          help="write the previewed files (default: dry run)")
+    p_import.add_argument("--overwrite", action="store_true",
+                          help="replace existing target files (requires --apply)")
+    p_import.add_argument("--json", action="store_true",
+                          help="print the plan and result as JSON")
 
     p_tests = sub.add_parser(
         "tests", help="show the detected test command and the tests a change "
@@ -4858,6 +7191,46 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                                "with unified diffs)")
     p_rename.add_argument("--root", default=None)
 
+    p_codemod = sub.add_parser("codemod", help=t("cli.cmd.codemod"))
+    p_codemod.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                           default=argparse.SUPPRESS, help=t("cli.opt.lang"))
+    codemod_sub = p_codemod.add_subparsers(
+        dest="codemod_action", required=True, metavar="{list,preview,apply}")
+    p_cm_list = codemod_sub.add_parser(
+        "list", help=t("cli.codemod.help.list"))
+    p_cm_list.add_argument("project", nargs="?", default=".",
+                           help=t("cli.codemod.opt.project"))
+    p_cm_list.add_argument("--root", default=None,
+                           help=t("cli.codemod.opt.root"))
+    p_cm_list.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                           default=argparse.SUPPRESS, help=t("cli.opt.lang"))
+    for codemod_action in ("preview", "apply"):
+        p_cm_action = codemod_sub.add_parser(
+            codemod_action, help=t(f"cli.codemod.help.{codemod_action}"))
+        p_cm_action.add_argument("recipe", help=t("cli.codemod.opt.recipe"))
+        p_cm_action.add_argument("project", nargs="?", default=".",
+                                 help=t("cli.codemod.opt.project"))
+        p_cm_action.add_argument("--file", required=True, metavar="FILE",
+                                 help=t("cli.codemod.opt.file"))
+        p_cm_action.add_argument("--symbol", default="", metavar="SYMBOL",
+                                 help=t("cli.codemod.opt.symbol"))
+        p_cm_action.add_argument(
+            "--option", action="append", default=[], metavar="KEY=VALUE",
+            help=t("cli.codemod.opt.option"))
+        p_cm_action.add_argument("--root", default=None,
+                                 help=t("cli.codemod.opt.root"))
+        p_cm_action.add_argument("--config", metavar="FILE",
+                                 help=t("cli.codemod.opt.config"))
+        p_cm_action.add_argument("--profile", metavar="NAME",
+                                 help=t("cli.codemod.opt.profile"))
+        if codemod_action == "apply":
+            p_cm_action.add_argument(
+                "--allow-write", dest="allow_write", action="store_true",
+                help=t("cli.codemod.opt.allow_write"))
+        p_cm_action.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                                 default=argparse.SUPPRESS,
+                                 help=t("cli.opt.lang"))
+
     p_eval = sub.add_parser(
         "eval", help="score the harness on built-in fixture repos (locate "
                      "precision, edit success, tokens, cache hits)")
@@ -4868,11 +7241,11 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                         help="A/B gate: compare this run's metrics with an "
                              "earlier eval --out report; exit nonzero on a "
                              "regression")
-    p_eval.add_argument("--max-token-growth", type=float, default=0.20,
+    p_eval.add_argument("--max-token-growth", type=_finite_fraction, default=0.20,
                         metavar="FRAC",
                         help="allow this much token growth vs baseline "
                              "(default 0.20)")
-    p_eval.add_argument("--max-time-growth", type=float, default=0.50,
+    p_eval.add_argument("--max-time-growth", type=_finite_fraction, default=0.50,
                         metavar="FRAC",
                         help="allow this much wall-time growth vs baseline "
                              "(default 0.50)")
@@ -4884,6 +7257,10 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                         help="base sampler.seed: repeat i uses S+i (default: "
                              "your sampler seed, else 0, when --repeats > 1; "
                              "unset for a single run)")
+    p_eval.add_argument("--scorecard", metavar="FILE",
+                        help="also write a schema-v2 scorecard for `bench "
+                             "compare`; needs --seed or --repeats > 1 and the "
+                             "full task set (no --task)")
     p_eval.add_argument("--list", action="store_true", help="list tasks and exit")
     for flag in ("--url", "--model", "--config", "--profile"):
         p_eval.add_argument(flag)
@@ -4898,6 +7275,21 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
         "benchmark", nargs="?", default="",
         help="benchmark id to run, or 'all' to run all six sequentially "
              "(default: all)")
+    p_bench.add_argument("bench_args", nargs="*", default=[],
+                         help=argparse.SUPPRESS)
+    p_bench.add_argument("--max-prompt-growth", type=_finite_fraction, default=0.0,
+                         metavar="FRAC",
+                         help="bench compare: allowed mean prompt-token growth "
+                              "(default 0: none)")
+    p_bench.add_argument("--max-time-growth", type=_finite_fraction, default=0.50,
+                         metavar="FRAC",
+                         help="bench compare: allowed mean seconds growth "
+                              "(default 0.50)")
+    p_bench.add_argument("--tolerance", type=_finite_fraction, default=1.0,
+                         metavar="FLOAT",
+                         help="bench compare: allowed pass/locate/first-apply "
+                              "drop in task-equivalents (default 1.0); 0 "
+                              "fails any drop")
     p_bench.add_argument("--list", action="store_true",
                          help="list the six benchmarks and exit")
     p_bench.add_argument("--recent", action="store_true",
@@ -4913,7 +7305,8 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                               "(progress stays on stderr)")
     p_bench.add_argument("--strict", action="store_true",
                          help="exit 1 unless every run's overall result is "
-                              "PASS (model tests and holdout rubric both)")
+                              "PASS (model tests and holdout rubric both); "
+                              "with bench compare: same as --tolerance 0")
     p_bench.add_argument("--model-timeout", type=int, default=180,
                          metavar="SEC",
                          help="timeout for the generated project's own tests "
@@ -4969,15 +7362,243 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_update.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
                           default=argparse.SUPPRESS, help=t("cli.opt.lang"))
 
+    p_deps = sub.add_parser("deps", help=t("cli.cmd.deps"))
+    p_deps.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
+                        default=argparse.SUPPRESS, help=t("cli.opt.lang"))
+    p_deps.add_argument("action", nargs="?", default="status",
+                        choices=("status", "install"),
+                        help="status (default) or install")
+    p_deps.add_argument("extra", nargs="?", default=None,
+                        help="extra to install: vision, browser, keyring or "
+                             "full")
+    p_deps.add_argument("--json", action="store_true",
+                        help="print status as JSON")
+    p_deps.add_argument("--yes", dest="yes", action="store_true",
+                        help="confirm the install without an interactive prompt")
+    p_deps.add_argument("--dry-run", action="store_true",
+                        help="print the install command without running it")
+    p_deps.add_argument("--timeout", type=int, default=300, metavar="SECONDS",
+                        help="wall-clock cap on the install (default 300)")
+    p_deps.set_defaults(apply=False, review=False, no_review=True,
+                        refine=False, plan=False, no_plan=True,
+                        resume=False, jsonl=False, rpc=False)
+
     return ap
+
+
+_CODEMOD_ACTIONS = ("list", "preview", "apply")
+
+
+def _default_codemod_action(argv: list[str]) -> list[str]:
+    """Insert `preview` when the codemod action is omitted.
+
+    `pedacito codemod add_import --file app.py` is the documented short form
+    of `pedacito codemod preview add_import ...`; an explicit `list`,
+    `preview` or `apply`, or a leading option such as `--help`, is left
+    untouched so argparse reports its own error. Only the command-position
+    token is considered, so a project directory or option value literally
+    named `codemod` can never change another command's arguments.
+    """
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token in ("--lang", "--config", "--profile"):
+            i += 2
+            continue
+        if token.startswith(("--lang=", "--config=", "--profile=")):
+            i += 1
+            continue
+        if token in ("--attach-daemon", "--safe-mode", "-h", "--help"):
+            i += 1
+            continue
+        break
+    if i >= len(argv) or argv[i] != "codemod":
+        return argv
+    if i + 1 < len(argv):
+        nxt = argv[i + 1]
+        if not nxt.startswith("-") and nxt not in _CODEMOD_ACTIONS:
+            argv = argv[:i + 1] + ["preview"] + argv[i + 1:]
+    # Python 3.11's argparse cannot bind a trailing optional positional
+    # (`project`, nargs="?") after intermixed options (`--file`, `--option`).
+    # Place `preview`/`apply` positionals before its known options so
+    # `codemod preview RECIPE --file F --option K=V PROJECT` parses identically
+    # across Python 3.11–3.14.
+    if i + 1 < len(argv) and argv[i + 1] in ("preview", "apply"):
+        value_opts = ("--file", "--symbol", "--option", "--root",
+                      "--config", "--profile", "--lang")
+        value_eq = tuple(opt + "=" for opt in value_opts)
+        tail = argv[i + 2:]
+        pos: list[str] = []
+        opts: list[str] = []
+        j = 0
+        while j < len(tail):
+            tok = tail[j]
+            if tok == "--":
+                opts.extend(tail[j:])
+                break
+            if tok in value_opts and j + 1 < len(tail):
+                opts.extend(tail[j:j + 2])
+                j += 2
+                continue
+            if tok.startswith(value_eq) or tok.startswith("-"):
+                opts.append(tok)
+                j += 1
+                continue
+            pos.append(tok)
+            j += 1
+        argv = argv[:i + 2] + pos + opts
+    return argv
+
+
+def _recipe_payload(recipe, *, prompt: bool = False) -> dict:
+    data = {
+        "name": recipe.name,
+        "description": recipe.description,
+        "mode": recipe.mode,
+        "params": list(recipe.params),
+        "source": recipe.source,
+    }
+    if prompt:
+        data["prompt_template"] = recipe.prompt_template
+    return data
+
+
+def _recipe_variables(raw) -> dict[str, str]:
+    from . import recipes as recipes_mod
+
+    variables: dict[str, str] = {}
+    for spec in raw or ():
+        name, sep, value = str(spec or "").partition("=")
+        name = name.strip()
+        if not sep or not name:
+            raise recipes_mod.RecipeError(
+                f"--var must be K=V, got {spec!r}")
+        variables[name] = value
+    return variables
+
+
+def _cmd_recipe(args) -> int:
+    """`pdc recipe list|show|run --dry-run`: the offline recipe surface."""
+    from . import recipes as recipes_mod
+
+    action = str(getattr(args, "recipe_action", "list") or "list")
+    try:
+        root = _root(args)
+        if action == "list":
+            items = recipes_mod.list_recipes(root)
+            if getattr(args, "json", False):
+                print(json.dumps({
+                    "ok": True,
+                    "recipes": [_recipe_payload(r) for r in items],
+                    "safe_mode": bool(getattr(args, "safe_mode", False)),
+                }, ensure_ascii=False, indent=2))
+                return 0
+            print(i18n.t("cli.recipe.list.header", count=len(items)))
+            for recipe in items:
+                params = ", ".join(recipe.params) or "-"
+                print(i18n.t(
+                    "cli.recipe.list.item", name=recipe.name,
+                    source=recipe.source, mode=recipe.mode,
+                    description=recipe.description, params=params))
+            return 0
+        recipe = recipes_mod.get_recipe(str(getattr(args, "name", "")), root)
+        if action == "show":
+            if getattr(args, "json", False):
+                print(json.dumps({
+                    "ok": True,
+                    "recipe": _recipe_payload(recipe, prompt=True),
+                    "safe_mode": bool(getattr(args, "safe_mode", False)),
+                }, ensure_ascii=False, indent=2))
+                return 0
+            print(i18n.t("cli.recipe.show.header", name=recipe.name,
+                         source=recipe.source))
+            print(i18n.t("cli.recipe.show.mode", mode=recipe.mode))
+            print(i18n.t("cli.recipe.show.description",
+                         description=recipe.description or "-"))
+            print(i18n.t("cli.recipe.show.params",
+                         params=", ".join(recipe.params) or "-"))
+            print()
+            print(recipe.prompt_template)
+            return 0
+        if action == "run":
+            variables = _recipe_variables(getattr(args, "var", []))
+            rendered = recipes_mod.render_recipe(recipe, variables)
+            if getattr(args, "json", False):
+                print(json.dumps({
+                    "ok": True,
+                    "dry_run": True,
+                    "recipe": _recipe_payload(recipe),
+                    "variables": variables,
+                    "prompt": rendered,
+                    "safe_mode": bool(getattr(args, "safe_mode", False)),
+                }, ensure_ascii=False, indent=2))
+            else:
+                print(rendered)
+            return 0
+        print(i18n.t("cli.recipe.unknown_action", action=action),
+              file=sys.stderr)
+        return 2
+    except recipes_mod.RecipeError as exc:
+        print(i18n.t("cli.error", message=str(exc)), file=sys.stderr)
+        return 2
+
+
+def _prepare_recipe_run(args):
+    """Render the recipe and rewrite `args` into an ordinary `ask` run."""
+    from . import recipes as recipes_mod
+
+    root = _root(args)
+    recipe = recipes_mod.get_recipe(str(getattr(args, "name", "")), root)
+    variables = _recipe_variables(getattr(args, "var", []))
+    task = recipes_mod.render_recipe(recipe, variables)
+    args.task = task
+    args.paths = [str(root)]
+    args.cmd = "ask"
+    if recipe.mode == "plan":
+        args.plan = True
+        args.no_plan = False
+    elif recipe.mode == "apply":
+        args.apply = True
+    return recipe, task
 
 
 def _main(argv=None) -> int:
     _configure_stdio()
     active_lang = _preparse_lang(argv)
-    args = build_parser(lang=active_lang).parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser(lang=active_lang).parse_args(
+        _default_codemod_action(raw_argv))
     if getattr(args, "lang", None):
         i18n.set_current_lang(args.lang)
+    # `pdc doctor` is the documented alias of `pdc config --doctor`: map it
+    # onto the config surface before path/config resolution so both share one
+    # implementation (and one set of probes).
+    if getattr(args, "cmd", "") == "doctor":
+        args.cmd = "config"
+        args.doctor = True
+        args.check = True
+        args.init = False
+        args.path = None
+        args.force = False
+        args.setup = False
+        args.reference = False
+        args.upgrade = False
+        args.dry_run = False
+    if getattr(args, "safe_mode", False):
+        print(i18n.t("cli.safe_mode.notice"), file=sys.stderr)
+    # `pdc recipe list|show` (and any --dry-run) is offline; a real run
+    # renders the prompt and continues through the ordinary ask pipeline, so
+    # it picks up the same index, permissions, budget and JSON summary.
+    if getattr(args, "cmd", "") == "recipe":
+        from . import recipes as recipes_mod
+        if getattr(args, "recipe_action", "") in ("list", "show") \
+                or getattr(args, "dry_run", False):
+            return _cmd_recipe(args)
+        try:
+            _prepare_recipe_run(args)
+        except recipes_mod.RecipeError as exc:
+            print(i18n.t("cli.error", message=str(exc)), file=sys.stderr)
+            return 2
     ask_json = bool(getattr(args, "cmd", "") == "ask"
                     and getattr(args, "json", False))
     if ask_json and getattr(args, "jsonl", False):
@@ -5041,10 +7662,27 @@ def _main(argv=None) -> int:
         print(json.dumps(rpc_mod.describe(), indent=2))
         return 0
 
+    # Recovery is a local journal operation: no config, model or index is
+    # needed, and even the preview must work while another run holds the lock.
+    if args.cmd == "recover":
+        return _cmd_recover(args)
+
+    # Imports are offline and read-only unless the caller explicitly opts in.
+    if args.cmd == "import":
+        return _cmd_import(args)
+
     # The daemon is loopback-only and needs no model/config/index to answer
     # `status`, `sessions` or `stop`: it must exit 0 cleanly offline.
     if args.cmd == "daemon":
         return _cmd_daemon(args)
+
+    # `agents` / `sessions` supervise a live daemon over loopback and need no
+    # model, config or index (offline == empty list / "daemon not running").
+    if args.cmd in ("agents", "sessions"):
+        if args.cmd == "sessions":
+            args.action = "list"
+            args.session_id = ""
+        return _cmd_agents(args)
 
     # `acp` owns stdout for JSON-RPC 2.0. Point every human line at stderr
     # before config/index work starts, so not even setup chatter can corrupt
@@ -5082,14 +7720,26 @@ def _main(argv=None) -> int:
     # machine with no config at all (the opt-out then comes from env/user cfg).
     if args.cmd == "update":
         return _cmd_update(args)
+    # `deps` needs no model, index or vram -- and works with no config at all
+    # (install-method detection is purely local).
+    if args.cmd == "deps":
+        return _cmd_deps(args)
     # `models` and `profile` read hardware/measurement state and must work on
     # a machine with no valid config (they only inspect the active profile).
+    if args.cmd == "bundle":
+        return _cmd_bundle(args)
+    if args.cmd == "setup":
+        return _cmd_setup(args)
     if args.cmd == "models":
         action = getattr(args, "action", "show")
         if action == "scan":
             return _cmd_models_scan(args)
         if action == "refresh":
             return _cmd_models_refresh(args)
+        if action == "pull":
+            return _cmd_models_pull(args)
+        if action == "serve":
+            return _cmd_models_serve(args)
         return _cmd_models_show(args)
     if args.cmd == "profile":
         return _cmd_profile(args)
@@ -5100,15 +7750,22 @@ def _main(argv=None) -> int:
             print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
             return 2
     light = {"prune": _cmd_prune, "reset": _cmd_reset, "memory": _cmd_memory,
-             "trust": _cmd_trust, "tests": _cmd_tests,
+              "trust": _cmd_trust, "pkg": _cmd_pkg, "tests": _cmd_tests,
              "webcheck": _cmd_webcheck, "domcheck": _cmd_domcheck,
-             "skills": _cmd_skills,
+             "skills": _cmd_skills, "plan": _cmd_plan,
+             "autopsy": _cmd_autopsy, "tools": _cmd_tools,
+             "prompt": _cmd_prompt,
+             "codemod": _cmd_codemod,
+             "redteam": _cmd_redteam, "artifacts": _cmd_artifacts,
              "rename": _cmd_rename,
              "undo": _cmd_undo, "checkpoints": _cmd_checkpoints,
              "checkout": _cmd_checkout,
+             "export": _cmd_export, "context": _cmd_context,
+             "history": _cmd_history,
              "parsers": _cmd_parsers,
              "serve": _cmd_serve, "procs": _cmd_procs, "lsp": _cmd_lsp,
              "mcp": _cmd_mcp, "image": _cmd_image, "commit": _cmd_commit,
+             "schedule": _cmd_schedule, "watch": _cmd_watch,
              "pr": _cmd_pr}
     if args.cmd in light:
         try:
@@ -5171,6 +7828,29 @@ def _main(argv=None) -> int:
     except ConfigError as e:
         print(f"Config error: {e}", file=sys.stderr)
         return 2
+
+    cfg._safe_mode_requested_apply = bool(
+        getattr(cfg, "safe_mode", False) and getattr(args, "apply", False))
+    if getattr(cfg, "safe_mode", False):
+        # Safe mode is read-only everywhere: no edits, verification command,
+        # DOM check or trajectory write can be turned back on by a subcommand.
+        if hasattr(args, "apply"):
+            args.apply = False
+        if hasattr(args, "verify_cmd"):
+            args.verify_cmd = None
+        if hasattr(args, "verify_dom"):
+            args.verify_dom = False
+        if hasattr(args, "save_trajectory"):
+            args.save_trajectory = False
+        if hasattr(args, "no_review"):
+            args.no_review = True
+        if hasattr(args, "review"):
+            args.review = False
+
+    # `ask`/`auto`/`new --background` submit to the daemon and print the
+    # session id immediately: no client, index build or model load here.
+    if getattr(args, "background", False) and args.cmd in ("ask", "auto", "new"):
+        return _submit_background(args, cfg)
 
     try:
         if args.cmd == "config":
@@ -5408,7 +8088,7 @@ def _main(argv=None) -> int:
             except (OSError, ValueError) as e:
                 print(f"ERROR: {e}", file=sys.stderr)
                 return 2
-            root = Path(args.project).expanduser().resolve()
+            root = _new_project_path(args.project, cfg)
             spec = scaffold.load_spec(
                 prompt=args.task, spec_file=args.spec,
                 max_chars=cfg.max_spec_chars)
@@ -5509,7 +8189,7 @@ def _main(argv=None) -> int:
                   tier=cfg.active_tier, pack=prompts_pack(cfg),
                   fingerprint=prompts_fingerprint(cfg))
         hooks_mod.fire(cfg, _root(args), "session_start", cmd=args.cmd) \
-            if hooks_mod.has_hooks(cfg, "session_start") else None
+            if hooks_mod.has_hooks(cfg, "session_start", _root(args)) else None
 
         root = _root(args)
         from . import checkpoint
@@ -5544,6 +8224,13 @@ def _main(argv=None) -> int:
         except (OSError, ValueError) as e:
             print(f"ERROR: {e}", file=sys.stderr)
             return 2
+
+        if args.cmd in ("ask", "auto"):
+            # --allow-tool: task-local, validated, and cleared after the run.
+            forced = _allow_tool_names(args)
+            if forced is None:
+                return 2
+            cfg._force_tools = forced
 
         if args.cmd == "explain":
             return _cmd_explain(args, client, agent, images=cli_images or None)
@@ -5613,6 +8300,7 @@ def _main(argv=None) -> int:
                                        plan=plan)
             finally:
                 _print_telemetry_ribbon(args, locals_ref)
+                _clear_forced_tools(locals_ref.get("cfg"))
 
         def save_checkpoint(task: str):
             """Persist what the last task actually said, for --continue/--resume."""
@@ -5730,6 +8418,7 @@ def _main(argv=None) -> int:
             except LLMError:
                 if json_mode:
                     run_summary.update(events_mod.end_run())
+                elog.emit("exit", code=1)
                 _finish(1, ok=False)
                 raise
             else:
@@ -5748,6 +8437,11 @@ def _main(argv=None) -> int:
             from . import replay as replay_mod
             replay_mod.report(client)
             tr = locals_ref.get("last_result")
+            if _safe_mode_policy_refusal(cfg, tr):
+                print("SAFE MODE REFUSAL: the requested edit/apply was blocked "
+                      "by policy; no changes were applied.", file=sys.stderr)
+                elog.emit("exit", code=1)
+                return _finish(1, ok=False)
             changed, diff = _changes() if snapshot is not None else ([], "")
             applied_work = bool(
                 getattr(args, "apply", False)
@@ -5817,6 +8511,7 @@ def _main(argv=None) -> int:
             try:
                 code = _cmd_auto(args, cfg, client, idx, root)
             finally:
+                _clear_forced_tools(cfg)
                 if cli_images and hasattr(cfg, "_task_images"):
                     delattr(cfg, "_task_images")
                 run_summary = events_mod.end_run()

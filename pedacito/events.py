@@ -10,6 +10,16 @@ rotated by `prune()`. Nothing is sent anywhere. String fields are passed
 through `safety.redact` so a secret that surfaced in a tool argument never
 lands on disk. `log.txt` stays the human-readable summary; this is the
 machine-readable record `pedacito eval` and `config --cost` read.
+
+Typed failure fields (additive; read by `autopsy.py`, never free text):
+`step.obs_code` and `tool_result.obs_code` (a harness marker category on an
+observation),
+`payload_cut` (a step's payload was cut off), `step_rejected` (a malformed
+step, `reason="malformed"`), `llm_error` (`code` is `context_overflow` or
+`schema_rejection`), `budget_stop` (a refused call: `reason_code` names the
+budget), `timeout` (a request or the run deadline ran out: `timeout_s`,
+`reason_code`), and `test_result` (`ok`, `stopped`). Raw observations and
+server bodies are never written as these fields.
 """
 
 from __future__ import annotations
@@ -28,6 +38,7 @@ from typing import Any, Callable
 from . import safety, session_ctx
 
 EVENT_DIR = "events"
+TEST_CATEGORY_KIND = "test_category"
 
 
 def _clean_value(v: Any, *, redact: bool, cap: int) -> Any:
@@ -395,6 +406,26 @@ def attach(client, log: EventLog | _SessionEventAdapter) -> None:
         client.on_start = lambda info: log.emit("llm_start", **info)
 
 
+def emit_prompt_report(log, report) -> None:
+    """Emit one bounded `prompt_report` event for a PromptReport.
+
+    The payload carries run/section IDs, counts, hashes and dispositions --
+    never section text, source or credentials. Inspection failures must never
+    break a run, so every error here is swallowed.
+    """
+    if log is None or report is None:
+        return
+    try:
+        from . import prompt_inspect
+        payload = prompt_inspect.event_payload(report)
+    except Exception:
+        return
+    try:
+        log.emit("prompt_report", **payload)
+    except Exception:
+        pass
+
+
 class RunTelemetry:
     """Aggregated LLM usage for ONE run (a /new, /auto or task job), kept
     session/context-scoped so concurrent jobs never mix their numbers while
@@ -491,6 +522,32 @@ def note_call(rec: dict) -> None:
             run.note(rec)
         except Exception:
             pass
+
+
+def emit_test_category(log, *, round_: int, category: str, node_id: str,
+                       baseline: str, rerun: str, reason: str,
+                       quarantined: bool = False) -> None:
+    """One `test_category` event: why a red test run was or was not sent to
+    repair (WP-4105D). `category` is a test_classify kind or `quarantined`;
+    the field is not called `kind`, which is the event's own name."""
+    log.emit(TEST_CATEGORY_KIND, round=int(round_), category=str(category),
+             node_id=str(node_id or "")[:300], baseline=str(baseline),
+             rerun=str(rerun), reason=str(reason or "")[:300],
+             quarantined=bool(quarantined))
+
+
+def note_budget(root, cfg, rec: dict) -> None:
+    """Emit one redacted ``run_budget`` event through the project event log.
+
+    ``rec`` carries bounded metadata only -- deadline/remaining, max/reserved/
+    spent USD, strict and ok -- never raw prompts, source, tool output or
+    credentials. New fields are additive to the existing (session_id, seq)
+    event envelope. Never raises.
+    """
+    try:
+        get(root, cfg).emit("run_budget", **rec)
+    except Exception:
+        pass
 
 
 def run_line(summary: dict) -> str:

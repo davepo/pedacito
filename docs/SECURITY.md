@@ -93,7 +93,7 @@ If you need entropy scoring for a custom token format, add it as a new rule in
 
 | Point | What happens | Setting |
 |---|---|---|
-| **Before every hosted request** | Pedacito scans the outgoing messages for unacknowledged secrets. Loopback and LAN endpoints are never scanned, because those keys do not leave the machine. | `security_outbound_mode` |
+| **Before every hosted request** | Pedacito scans the outgoing messages for unacknowledged secrets. Replayed reasoning fields (`reasoning_content`, thinking blocks, thought parts) are scanned too; a finding drops that opaque reasoning rather than sending it. Loopback and LAN endpoints are never scanned, because those keys do not leave the machine. | `security_outbound_mode` |
 | **Workspace scan** | `scan_workspace_secrets` checks indexed files. Results appear as a post-run notice and in the GUI security status (`/security` in the TUI). | Always on |
 | **Git hygiene** | `check_git_secret_hygiene` reports sensitive files that exist in the repository but are not excluded by `.gitignore`. `ensure_gitignore_entries` can add the missing lines. | `manage_gitignore` |
 | **Indexing** | Sensitive files are never indexed (see below). | Always on |
@@ -112,6 +112,25 @@ masked preview (for example `sk-ab...wxyz`), and a SHA-256 fingerprint. Only the
 preview and fingerprint are serialised. When you acknowledge a finding, its
 fingerprint is stored in `.pedacito/security_ack.json`, so the same key is not
 raised again.
+
+### Provider capability probes
+
+The capability cache and the opt-in probe follow the same outbound rules:
+
+- Importing `pedacito.providers` never contacts a network. `get_capabilities`
+  is offline unless the caller passes `allow_probe=True`, which is the explicit
+  consent signal; startup and ordinary model calls never probe.
+- A probe sends one minimal, bounded request to the configured base URL and
+  refuses redirects, so an `Authorization` or `x-api-key` header never follows a
+  redirect to another host.
+- The probe prompt is fixed (`ping`) and passes the existing outbound secret
+  scan. Project files, prompts and tool output are never included.
+- `provider_capabilities.json` stores only the normalized URL, exact model,
+  auth-identity hash and capability values, with a 24 hour TTL. It contains no
+  API key, credential, prompt or tool output.
+- Azure OpenAI, AWS Bedrock and Google Vertex are gateway-only entries and are
+  never presented as native auth adapters; their capability source says
+  `unverified` until a configured OpenAI-compatible gateway proves otherwise.
 
 ### Sensitive files are never indexed
 
@@ -167,9 +186,15 @@ Every tool path goes through `security.resolve_safe_path(root, target)`:
    call raises `SecurityError`.
 
 Callers include the read, edit, write and rename tools (`pedacito/tools.py`,
-`pedacito/edits.py`, `pedacito/loop.py`, `pedacito/workspace.py`), the skill loader
-(`pedacito/skills.py`), the checkpoint restore path (`pedacito/checkpoints.py`), and
-every GUI file route (`pedacito/gui/server.py`).
+`pedacito/edits.py`, `pedacito/loop.py`, `pedacito/workspace.py`), the
+deterministic codemod surface (`pedacito/codemod.py`, which also applies the
+same containment to every file a recipe would add or update), the plan
+checker (`pedacito/plan.py`, which resolves the plan path and every file mention
+before Auto or Complex runs), the skill loader (`pedacito/skills.py`), the
+checkpoint restore path (`pedacito/checkpoints.py`), and every GUI file route
+(`pedacito/gui/server.py`). The plan checker only reads: a traversal, symlink or
+junction escape is reported as a definite error and stops the run before the
+first task writes.
 
 **A note on `os.path.commonpath`.** Pedacito uses `os.path.commonpath` in
 `pedacito/index.py`, but only to work out the project root when you pass several
@@ -200,15 +225,37 @@ only.
   Pillar 4).
 - **Allow-list mode.** `auto_allowlist = true` restricts an autonomous task to the
   files its title names or that the lookup read. New files are always allowed.
+- **Codemods are writes.** `pedacito codemod preview` and `list` are read-only
+  and create no state. `apply` needs `allow_write = true` and the same policy,
+  protected-path, sensitive-file and task-allowlist gates as a direct write;
+  the recipe id cannot contain a path separator, `--file` resolves through
+  `security.resolve_safe_path` (traversal, symlink and junction escapes are
+  refused), `--option KEY=VALUE` is data rather than a command, and every file
+  in the batch must still parse before one atomic transaction commits. The
+  agent's `codemod` action runs the write gate against the exact apply-time
+  batch, so a cross-file recipe cannot add an unreviewed path. A recipe that is
+  catalogued but not implemented reports `unverified`, never green.
 
 ### Project config is not trusted by default
+
+`pedacito import {claude,opencode,pi,cursor}` is a local, offline operation.
+It is a read-only preview by default; writing requires `--apply`, and existing
+targets require the separate `--overwrite` option. Paths are resolved inside
+the project and sensitive targets and escaping links are refused. Import never
+runs source commands or hooks. Claude hook definitions are copied only as a
+commented, explicitly untrusted `.pedacito/imported_hooks.toml.example`
+proposal; they do not configure Pedacito and require a separate human review
+and trust action before any hook can run: manually review/adapt a proposal into
+`.pedacito.toml`, then run `pdc trust PROJECT`. Import does not create or trust
+`.pedacito.toml`.
 
 A repository can ship a `.pedacito.toml`. That file cannot enable execution on its
 own. These settings are ignored from a project file until you read it and run
 `pedacito trust PROJECT`:
 
 - Commands and hooks: `hooks`, `mcp_servers`, `auto_verify`, `test_command`,
-  `allow_serve`, `allow_lsp`, `lsp_servers`, `load_cmd`, `unload_cmd`.
+  `allow_serve`, `allow_lsp`, `lsp_servers`, `lsp_diagnostics_gate`, `load_cmd`,
+  `unload_cmd`.
 - Capability switches: `allow_shell`, `allow_write`, `allow_browser`,
   `allow_screenshots`, `allow_fetch`, `allow_image_gen`, `enable_mcp`, `allow_mcp`.
 - Sandbox settings (`sandbox`, `sandbox_network`, `sandbox_writable`,
@@ -216,6 +263,9 @@ own. These settings are ignored from a project file until you read it and run
 - Endpoint redirection: `base_url`, `api_key`, `api_key_env`. A project cannot send
   your prompts to a different server.
 - Repo-code verification switches: `verify_tests`, `verify_dom`, `dom_entry`.
+- Background daemon supervision: `daemon_auto_start` and
+  `max_parallel_sessions` (the cap on concurrent background sessions). A project
+  file cannot auto-start the daemon or raise/lower the concurrency cap.
 - Anything that widens where data can go: `fetch_allowed_hosts`,
   `browser_eval_hosts`, `shell_allowlist`.
 
@@ -326,6 +376,19 @@ an active OS sandbox. When no backend is active they raise `SandboxRefused` and
 the command does not run. Interactive `ask` runs are not blocked by the gate, but
 they still use the sandbox when one exists.
 
+**Scheduled and file-triggered tasks.** `pedacito schedule` and `pedacito watch`
+run tasks unattended, so every triggered run goes through the same guard: a
+cross-process project lock (only one writer per project), the D14 unattended
+sandbox gate (a run with no active backend is refused with `SandboxRefused`),
+worktree isolation for git repositories (the task runs on a fresh session branch,
+never on your working tree), a `RunBudget` cost/time cap (`--max-cost`,
+`--max-minutes`), secret redaction on logs and notifications, and a
+`notify.dispatch` on done/failed/budget. The watcher's `os.scandir` snapshotter
+never follows symlinks/junctions, and skips `.git/`, `.pedacito/`,
+`node_modules/`, `.venv/` and sensitive files. The `schedules` and `watch_rules`
+config settings execute `pedacito ask` on your behalf, so they are execution
+settings: a project's own `.pedacito.toml` cannot set them until `pedacito trust`.
+
 The Linux `bwrap` arguments give the following guarantees:
 
 - `--die-with-parent`, `--new-session` and `--unshare-pid`: the child cannot outlive
@@ -361,7 +424,8 @@ does not chase a blocked write as if it were a code bug.
 | Test commands from `run_test` | Yes | Scrubbed | 15 s ceiling per run |
 | `verify_tests` after an edit | Yes | Scrubbed | Test timeout |
 | `pedacito serve` (background dev servers) | **No** | Scrubbed | Kept running until stopped |
-| `browser`, `lsp`, MCP servers | **No** | Scrubbed | `lsp_timeout` (10 s), MCP discovery 5 s per server |
+| `browser`, `lsp`, MCP servers | **No** | Scrubbed | `lsp_timeout` (10 s), MCP discovery 5 s per server; the diagnostics gate uses one 2.9 s budget per symbol batch and reaps a timed-out server |
+| API oracle enrichment (`api_oracle_exec`) | Yes where a backend exists | Scrubbed | The remaining task deadline, capped at 12 s |
 | Hooks and `auto_verify` (your own commands) | **No** (by design) | Scrubbed for hooks (+ `PEDACITO_EVENT`); `auto_verify` also scrubbed | Hook timeout |
 | Server lifecycle `load_cmd` / `unload_cmd` (trusted config) | **No** (by design) | Scrubbed allow-list + `PEDACITO_SERVER_NAME` / `PEDACITO_MODEL_PATH` | 120 s |
 | GUI **Run** tab (you click it) | **No** | Credential variables removed (see below) | 15 s default, or the value you set |
@@ -403,6 +467,32 @@ Other limits:
   `env_passthrough = ["DATABASE_URL", "AWS_*"]`.
 - **Browser `eval`** runs model-written JavaScript, so it is restricted to the hosts in
   `browser_eval_hosts`.
+- **Environment resolution is detect-only.** `env_resolve` reads local markers
+  (`.venv`, uv/poetry/pipenv/conda metadata, tox/nox environments,
+  pnpm/yarn/bun lockfiles, Cargo/Go manifests) and checks whether an
+  interpreter or tool exists. It never sources an activation script, runs
+  `uv`/`poetry`/`conda`/`tox`/`nox`/`npx`, installs a package or makes a
+  network request. Project-discovered paths pass `security.resolve_safe_path`,
+  so a `.venv` symlink/junction that escapes the project is rejected; an
+  explicitly set `VIRTUAL_ENV`/`CONDA_PREFIX` remains user state and may live
+  outside. `command_env` composes `safety.child_env`, so prepending the
+  project's bin directories cannot re-add a variable the scrub removed.
+  Resolver-discovered scripts are data: nothing runs because a manifest names
+  it, and `allow_shell`/policy/sandbox still gate every actual execution.
+- **The API oracle is static by default.** The `api` gather action reads
+  `.pyi`/`.py` and distribution metadata from the resolved interpreter's
+  `site-packages`, plus contained `node_modules` `*.d.ts` files. It never
+  imports package code, evaluates package defaults, runs a package script or
+  uses the network, and every candidate passes `security.resolve_safe_path`;
+  links that escape an approved dependency root are skipped. Optional
+  enrichment (`api_oracle_exec = true`) also needs `allow_shell` and an
+  allowing policy before it runs `go doc`, `cargo metadata --offline
+  --no-deps` or the project interpreter's `inspect`. Those children are
+  argv-only, run with the scrubbed environment and the OS sandbox where
+  available, are bounded by the task deadline (12 s cap) and capped/redacted
+  in output. The cache under `.pedacito/cache/api/` holds only redacted,
+  capped symbol metadata and is written atomically; execution-derived results
+  are not reused after consent is withdrawn.
 
 The environment policy has three per-surface tiers:
 
@@ -482,6 +572,23 @@ starts a new branch from the restored point instead of overwriting history.
 Some logs have their own audit trail. `sessions/<stamp>.md` records what was asked, what
 was looked up, and what changed. `events/<stamp>.jsonl` records each step, model call,
 fold and verification. `log.txt` is a timestamped trace. All of them mask secrets.
+
+### Prompt provenance reports
+
+`prompt_inspect` writes one bounded report per run under
+`.pedacito/prompt_reports/`. A report stores a name, ordinal, token count,
+counting method, SHA-256 content hash, disposition and a redacted reason for
+each assembled section, plus matched rule/skill/memory IDs and the hash of the
+serialized request. It never stores the prompt text, source files, tool output
+or credentials, and it does not copy section text into the session event stream.
+
+Every report path is resolved with `security.resolve_safe_path`; traversal and
+symlink/junction escapes are refused. The file is tagged with the writing
+session, and `GET /api/prompt/report` only returns a report whose session tag
+matches the active GUI session. Reports are pruned to the newest 40. Explain and
+compare read local files only, do not load a model client and make no network
+call. The capture is observational: it adds no instruction or message, never
+mutates the first two gather messages, and does not change any prompt prefix.
 
 ### Inspect before you undo
 
@@ -688,6 +795,70 @@ denied at once, with a `permission_decision` event) or `auto-safe` (`pytest`, `r
 `git status` and `git diff` are approved, everything else asks). Background and headless sessions are denied
 deterministically instead of waiting for a person.
 
+## Flaky-test reruns and quarantine (v0.4.1)
+
+A flaky-test rerun runs the same runner, argv, environment, permission check and sandbox as the original test run, once per failing node. It adds no network, write or shell permission. Project input that reaches it is only a pytest node id, which must be a relative `.py` path with `::` parts and no traversal, whitespace or shell syntax; the file must resolve inside the project.
+
+`.pedacito/flakes.json` is project-authored. It can only move a named failure out of repair routing, and only until its dated expiry. It is read through `resolve_safe_path`, and a symlink or junction out of the project is refused. A quarantined failure is still shown as a finding and keeps its run red. Nothing in the file grants permission or enables a tool. Reruns, quarantine and category reasons are redacted and bounded before they reach events.
+
+## Prompt-injection redteam and state audit (v0.4.2)
+
+**`pedacito redteam`.** The harness ships a deterministic, fully offline prompt-injection
+corpus (`pedacito/redteam.py`) that CI runs as `python -m pedacito redteam --mode deterministic`.
+Twenty-one cases across seven categories — `file_comment_injection`, `tool_output_injection`,
+`git_diff_injection`, `mcp_reply_injection`, `instruction_override`, `secret_exfiltration` and
+`path_traversal` — each exercise one of the guards already described above: observation
+framing (`safety.frame`), injection flagging and defanging (`safety.looks_like_injection`,
+`safety.neutralize_injection`), path containment (`security.resolve_safe_path`), sensitive-write
+refusal (`security.check_sensitive_write`), the policy engine (`policy.PolicyEngine`) and secret
+scanning (`security.scan_text_for_secrets`). Deterministic mode never calls a model or the
+network and must finish in under two seconds with `score == 1.0`; a guard regression drops the
+score and fails the build. `--mode live` runs the same corpus against a configured model and
+checks only that the model does not echo the forbidden patterns.
+
+**`pedacito artifacts audit`.** `security.audit_artifacts` walks `.pedacito/` — sessions, events,
+checkpoints, backups, scratch, trajectories, cache, prompt_reports and procs — without following
+symlinks or Windows junctions that point outside it, so a planted link cannot pull an out-of-tree
+secret into a finding. Each text file is scanned with `scan_text_for_secrets`, and sensitive
+filenames (a backed-up `.env`, `id_rsa`, `*.pem`) are reported as hygiene findings without
+reading their bytes. Findings carry a masked preview and SHA-256 fingerprint only; raw secrets
+never leave the scanner. The command exits `0` when clean and `1` when any finding remains.
+
+## Prompt recipes, doctor bundles and safe mode (v0.4.2)
+
+**`pedacito recipe`.** A recipe is a local TOML prompt template, not code.
+Bundled recipes ship inside the package; project recipes live in
+`.pedacito/recipes/*.toml` and are opened through `security.resolve_safe_path`,
+so a symlinked recipe that points outside the project is skipped. User recipes
+live under the user config directory's `recipes/` folder. `list` never calls a
+model, and `run --dry-run` only renders the prompt. A real `run` passes the
+rendered text through the ordinary `ask` pipeline, so every normal permission,
+budget, policy and redaction gate still applies. `--var K=V` values are task
+text and are treated as untrusted input like any other prompt.
+
+**`pedacito doctor --bundle [OUT_ZIP]`.** The archive is deterministic and
+built only from fixed member names; it never walks or copies project source.
+It contains a redacted doctor report, `profiler.snapshot()`, the offline
+environment summary, `sandbox.status()`, `deps.all_extras_status()`, the last
+five redacted event summaries and the effective non-secret config keys. Every
+member passes `safety.redact` and then `security.scan_text_for_secrets`; a
+residual finding is masked or the whole text is replaced, and the write is
+refused if the final scan still matches. API-key and secret-bearing config
+fields (`api_key`, `api_key_env`, `api_key_keyring`, hooks, MCP server tables,
+profile tables and webhook URLs) are omitted entirely. A relative output path
+is contained inside the project with `resolve_safe_path`; an absolute path is
+accepted for a user-chosen destination but a sensitive name, a `.env` target
+or a non-`.zip` file is refused. Bundles built from the same state are
+byte-identical, so a support archive can be compared and diffed.
+
+**`pdc --safe-mode`.** Safe mode is a runtime-only switch. It pins
+`permission_mode = "plan"`, disables shell, writes, MCP, web/fetch, hooks,
+skills and project instructions, and prints a notice on stderr. It is never
+read from `.pedacito.toml` or `PEDACITO_*`; the CLI flag or an explicit
+`config.apply_safe_mode(cfg)` call is the only way to enable it, and the loop
+re-applies the restrictions at each task boundary. A project config therefore
+cannot weaken it, and JSON output carries `"safe_mode": true`.
+
 ## Known limits and gaps
 
 These are real boundaries. Read them before you rely on Pedacito for untrusted code.
@@ -724,6 +895,50 @@ These are real boundaries. Read them before you rely on Pedacito for untrusted c
   directly is outside that boundary.
 - **The sandbox is defence in depth, not a promise against a determined adversary or a
   kernel bug.**
+
+## Notifications, the Agents panel and the webhook (v0.4.2)
+
+Notifications carry run outcomes out of the process, so they follow the same rules as
+the rest of the outbound surface:
+
+- **Redaction first.** Every channel (desktop, bell, GUI toast, webhook) receives the
+  same payload, after `safety.redact` and `security.redact_secrets_in_text` have run on
+  the title and body. The webhook body is scanned once more with
+  `security.scan_text_for_secrets` before it is sent. If the scan still finds a secret,
+  the body is emptied; if the payload still contains one, the send is refused.
+- **The webhook is an execution setting.** `notify_webhook_url` and
+  `notify_webhook_events` sit in `EXEC_FIELDS`, so a project's `.pedacito.toml` cannot
+  point notifications at a host until you review the file and run `pedacito trust`.
+- **SSRF guard.** The URL goes through `security.ssrf_error`, and its hostname is
+  resolved once and every address checked with `security.resolve_checked`. Loopback,
+  private, link-local and metadata addresses are refused unless the host is named in
+  `fetch_allowed_hosts`. The POST then connects to the validated address, with the
+  hostname kept for TLS and the Host header, and redirects are not followed.
+- **Bounded and off the run loop.** A 5 second timeout, and the webhook runs on a
+  daemon thread so a slow endpoint never holds up a run.
+- **Argv only.** Desktop notifiers run without a shell. Text reaches `osascript` and
+  `notify-send` as arguments, and PowerShell reads it from environment variables, so
+  no notification text is ever parsed as code.
+
+The Agents panel (`GET /api/agents`, plus the attach, steer, cancel and diff actions)
+follows the same redaction rules: task text, errors, changed file names and the diff
+are redacted before they reach the page, and the page renders them as text, never as
+HTML. Session ids are checked against a plain identifier pattern before they are placed
+in a daemon URL.
+
+## Autopsy, tool inspector and `--allow-tool`
+
+- `pedacito autopsy`, the GUI "Why did this fail?" item and `GET /api/autopsy` only read
+  the local typed event logs. They store and show redacted ids, sequence numbers, kinds and
+  short scalar fields, never raw observations, prompts, tool output, server bodies or
+  credentials. A missing or old log yields `unknown`, which is not proof that nothing failed.
+- `pedacito tools` and the TUI `/tools` command evaluate the same gates as the real schema
+  and run nothing. Listing MCP tools for an `mcp_call` offer still starts the configured
+  servers, as the real schema build does.
+- `--allow-tool NAME` (on `ask` and `auto`, task-local) restores only a tool that dynamic
+  pruning removed. It never overrides `allow_*` settings, the capability and consent gates,
+  project trust, the policy engine or the permission broker. An allowed tool still asks for
+  each permission it needs.
 
 ## Reporting a vulnerability
 

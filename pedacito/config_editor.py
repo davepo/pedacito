@@ -37,6 +37,7 @@ from .config import ConfigError
 _INT_RANGES = {
     "daemon_port": (0, 65535),          # 0 = let the OS choose a port
     "subagent_max_parallel": (1, 32),
+    "max_parallel_sessions": (1, 16),
 }
 
 

@@ -93,7 +93,7 @@ Si necesitas una puntuación de entropía para un formato de token personalizado
 
 | Punto | Qué ocurre | Ajuste |
 |---|---|---|
-| **Antes de cada petición a un servicio alojado** | Pedacito escanea los mensajes salientes en busca de secretos no reconocidos. Los endpoints de loopback y LAN nunca se escanean, porque esas claves no salen de la máquina. | `security_outbound_mode` |
+| **Antes de cada petición a un servicio alojado** | Pedacito escanea los mensajes salientes en busca de secretos no reconocidos. Los campos de razonamiento reproducidos (`reasoning_content`, bloques de pensamiento, partes de pensamiento) también se escanean; si hay un hallazgo se descarta ese razonamiento opaco en lugar de enviarlo. Los endpoints de loopback y LAN nunca se escanean, porque esas claves no salen de la máquina. | `security_outbound_mode` |
 | **Escaneo del espacio de trabajo** | `scan_workspace_secrets` revisa los archivos indexados. Los resultados aparecen como un aviso posterior a la ejecución y en el estado de seguridad de la GUI (`/security` en la TUI). | Siempre activado |
 | **Higiene de git** | `check_git_secret_hygiene` informa los archivos sensibles que existen en el repositorio pero que no están excluidos por `.gitignore`. `ensure_gitignore_entries` puede agregar las líneas que faltan. | `manage_gitignore` |
 | **Indexación** | Los archivos sensibles nunca se indexan (ver abajo). | Siempre activado |
@@ -112,6 +112,29 @@ vista previa enmascarada (por ejemplo `sk-ab...wxyz`) y una huella SHA-256. Solo
 vista previa y la huella se serializan. Cuando reconoces un hallazgo, su
 huella se guarda en `.pedacito/security_ack.json`, de modo que la misma clave no se
 vuelve a señalar.
+
+### Sondas de capacidades de proveedores
+
+La caché de capacidades y la sonda opcional siguen las mismas reglas salientes:
+
+- Importar `pedacito.providers` nunca contacta una red. `get_capabilities`
+  funciona sin conexión salvo que quien llama pase `allow_probe=True`, que es la
+  señal de consentimiento explícito; el arranque y las llamadas normales al
+  modelo nunca sondean.
+- Una sonda envía una petición mínima y acotada a la `base_url` configurada y
+  rechaza redirecciones, así que una cabecera `Authorization` o `x-api-key`
+  nunca sigue una redirección a otro host.
+- El prompt de la sonda es fijo (`ping`) y pasa el escaneo saliente de secretos
+  existente. Los archivos del proyecto, los prompts y la salida de herramientas
+  nunca se incluyen.
+- `provider_capabilities.json` guarda solo la URL normalizada, el modelo exacto,
+  el hash de identidad de autenticación y los valores de capacidad, con un TTL de
+  24 horas. No contiene claves de API, credenciales, prompts ni salida de
+  herramientas.
+- Azure OpenAI, AWS Bedrock y Google Vertex son entradas solo pasarela y nunca
+  se presentan como adaptadores de autenticación nativos; su fuente de
+  capacidades dice `unverified` hasta que una pasarela compatible con OpenAI
+  configurada demuestre lo contrario.
 
 ### Los archivos sensibles nunca se indexan
 
@@ -167,9 +190,14 @@ Cada ruta de herramienta pasa por `security.resolve_safe_path(root, target)`:
    llamada lanza `SecurityError`.
 
 Los llamadores incluyen las herramientas de lectura, edición, escritura y renombrado (`pedacito/tools.py`,
-`pedacito/edits.py`, `pedacito/loop.py`, `pedacito/workspace.py`), el cargador de skills
-(`pedacito/skills.py`), la ruta de restauración de checkpoints (`pedacito/checkpoints.py`) y
-cada ruta de archivos de la GUI (`pedacito/gui/server.py`).
+`pedacito/edits.py`, `pedacito/loop.py`, `pedacito/workspace.py`), la superficie de codemods
+deterministas (`pedacito/codemod.py`, que también aplica la misma contención a cada archivo
+que una receta añadiría o actualizaría), el comprobador de planes
+(`pedacito/plan.py`, que resuelve la ruta del plan y cada mención de archivo antes de que se ejecute
+Auto o Complex), el cargador de skills (`pedacito/skills.py`), la ruta de restauración de checkpoints
+(`pedacito/checkpoints.py`) y cada ruta de archivos de la GUI (`pedacito/gui/server.py`). El
+comprobador de planes solo lee: un recorrido de ruta o una escapada por symlink o junction se informa
+como error definitivo y detiene la ejecución antes de que la primera tarea escriba.
 
 **Una nota sobre `os.path.commonpath`.** Pedacito usa `os.path.commonpath` en
 `pedacito/index.py`, pero solo para determinar la raíz del proyecto cuando pasas varias
@@ -200,15 +228,38 @@ indexadas.
   el Pilar 4).
 - **Modo de lista permitida.** `auto_allowlist = true` restringe una tarea autónoma a los
   archivos que nombra su título o que leyó la búsqueda. Los archivos nuevos siempre se permiten.
+- **Los codemods son escrituras.** `pedacito codemod preview` y `list` son de solo lectura
+  y no crean estado. `apply` requiere `allow_write = true` y las mismas compuertas de
+  política, rutas protegidas, archivos sensibles y lista permitida que una escritura
+  directa; el id de receta no puede contener un separador de ruta, `--file` se resuelve
+  mediante `security.resolve_safe_path` (se rechazan los escapes por recorrido, symlink y
+  junction), `--option KEY=VALUE` es un dato y no un comando, y cada archivo del lote debe
+  seguir analizándose antes de que confirme una única transacción atómica. La acción
+  `codemod` del agente ejecuta la compuerta de escritura contra el lote exacto del momento
+  de aplicar, así que una receta entre archivos no puede añadir una ruta no revisada. Una
+  receta catalogada pero no implementada informa `unverified`, nunca verde.
 
 ### La configuración del proyecto no es confiable por defecto
+
+`pedacito import {claude,opencode,pi,cursor}` es una operación local y sin conexión.
+Por defecto solo muestra una vista previa; para escribir se requiere `--apply`, y
+los destinos existentes requieren además la opción `--overwrite`. Las rutas se
+resuelven dentro del proyecto y se rechazan los destinos sensibles y los enlaces
+que escapan. La importación nunca ejecuta comandos ni hooks de origen. Las
+definiciones de hooks de Claude solo se copian como una propuesta comentada y
+explícitamente no confiable en `.pedacito/imported_hooks.toml.example`; no
+configuran Pedacito y requieren revisión humana y una acción de confianza
+separada antes de que cualquier hook pueda ejecutarse: revisa y adapta
+manualmente la propuesta en `.pedacito.toml`, y luego ejecuta
+`pdc trust PROJECT`. La importación no crea ni confía en `.pedacito.toml`.
 
 Un repositorio puede incluir un `.pedacito.toml`. Ese archivo no puede habilitar la ejecución por sí
 solo. Estos ajustes se ignoran en un archivo de proyecto hasta que lo leas y ejecutes
 `pedacito trust PROJECT`:
 
 - Comandos y hooks: `hooks`, `mcp_servers`, `auto_verify`, `test_command`,
-  `allow_serve`, `allow_lsp`, `lsp_servers`, `load_cmd`, `unload_cmd`.
+  `allow_serve`, `allow_lsp`, `lsp_servers`, `lsp_diagnostics_gate`, `load_cmd`,
+  `unload_cmd`.
 - Interruptores de capacidades: `allow_shell`, `allow_write`, `allow_browser`,
   `allow_screenshots`, `allow_fetch`, `allow_image_gen`, `enable_mcp`, `allow_mcp`.
 - Ajustes del sandbox (`sandbox`, `sandbox_network`, `sandbox_writable`,
@@ -216,6 +267,10 @@ solo. Estos ajustes se ignoran en un archivo de proyecto hasta que lo leas y eje
 - Redirección de endpoints: `base_url`, `api_key`, `api_key_env`. Un proyecto no puede enviar
   tus prompts a un servidor distinto.
 - Interruptores de verificación del código del repositorio: `verify_tests`, `verify_dom`, `dom_entry`.
+- Supervisión del daemon en segundo plano: `daemon_auto_start` y
+  `max_parallel_sessions` (el límite de sesiones en segundo plano concurrentes). Un
+  archivo de proyecto no puede iniciar el daemon automáticamente ni subir o bajar
+  el límite de concurrencia.
 - Cualquier cosa que amplíe adónde pueden ir los datos: `fetch_allowed_hosts`,
   `browser_eval_hosts`, `shell_allowlist`.
 
@@ -326,6 +381,19 @@ activo deben ejecutarse dentro de un sandbox del sistema operativo activo. Si no
 lanzan `SandboxRefused` y el comando no se ejecuta. Las ejecuciones interactivas `ask` no
 quedan bloqueadas por la puerta, pero sí usan el sandbox cuando existe.
 
+**Tareas programadas y activadas por archivos.** `pedacito schedule` y `pedacito watch`
+ejecutan tareas sin supervisión, así que cada ejecución activada pasa por la misma
+protección: un bloqueo de proyecto entre procesos (solo un escritor por proyecto), la
+puerta D14 de sandbox desatendido (una ejecución sin backend activo se rechaza con
+`SandboxRefused`), aislamiento en worktree para repositorios git (la tarea corre en una
+rama de sesión nueva, nunca sobre tu árbol de trabajo), un tope de coste/tiempo `RunBudget`
+(`--max-cost`, `--max-minutes`), redacción de secretos en registros y notificaciones, y un
+`notify.dispatch` en done/failed/budget. El snapshot de `os.scandir` del vigilante nunca
+sigue enlaces simbólicos/junctions y omite `.git/`, `.pedacito/`, `node_modules/`, `.venv/`
+y archivos sensibles. Los ajustes `schedules` y `watch_rules` ejecutan `pedacito ask` por
+ti, así que son ajustes de ejecución: el `.pedacito.toml` de un proyecto no puede definirlos
+hasta `pedacito trust`.
+
 Los argumentos de `bwrap` en Linux ofrecen las siguientes garantías:
 
 - `--die-with-parent`, `--new-session` y `--unshare-pid`: el hijo no puede sobrevivir a
@@ -361,7 +429,8 @@ no persiga una escritura bloqueada como si fuera un error de código.
 | Comandos de prueba de `run_test` | Sí | Depurado | Techo de 15 s por ejecución |
 | `verify_tests` tras una edición | Sí | Depurado | Tiempo límite de las pruebas |
 | `pedacito serve` (servidores de desarrollo en segundo plano) | **No** | Depurado | Se mantiene en ejecución hasta que se detenga |
-| `browser`, `lsp`, servidores MCP | **No** | Depurado | `lsp_timeout` (10 s), descubrimiento MCP 5 s por servidor |
+| `browser`, `lsp`, servidores MCP | **No** | Depurado | `lsp_timeout` (10 s), descubrimiento MCP 5 s por servidor; la puerta de diagnósticos usa un único presupuesto de 2,9 s por lote de símbolos y termina un servidor que agota el tiempo |
+| Enriquecimiento del oráculo de API (`api_oracle_exec`) | Sí donde hay un backend | Depurado | El plazo restante de la tarea, con tope de 12 s |
 | Hooks y `auto_verify` (tus propios comandos) | **No** (por diseño) | Depurado para los hooks (+ `PEDACITO_EVENT`); `auto_verify` también depurado | Tiempo límite del hook |
 | `load_cmd` / `unload_cmd` del ciclo de vida del servidor (configuración confiable) | **No** (por diseño) | Lista permitida depurada + `PEDACITO_SERVER_NAME` / `PEDACITO_MODEL_PATH` | 120 s |
 | Pestaña **Run** de la GUI (tú haces clic) | **No** | Variables de credenciales eliminadas (ver abajo) | 15 s por defecto, o el valor que definas |
@@ -403,6 +472,35 @@ Otros límites:
   `env_passthrough = ["DATABASE_URL", "AWS_*"]`.
 - **`eval` del navegador** ejecuta JavaScript escrito por el modelo, así que está restringido a los hosts de
   `browser_eval_hosts`.
+- **La resolución del entorno es solo de detección.** `env_resolve` lee
+  marcadores locales (`.venv`, metadatos de uv/poetry/pipenv/conda, entornos
+  de tox/nox, archivos de bloqueo de pnpm/yarn/bun, manifiestos de Cargo/Go)
+  y comprueba si existe un intérprete o una herramienta. Nunca carga un script
+  de activación, ejecuta `uv`/`poetry`/`conda`/`tox`/`nox`/`npx`, instala un
+  paquete ni hace una petición de red. Las rutas descubiertas en el proyecto
+  pasan por `security.resolve_safe_path`, así que un enlace simbólico o
+  junction de `.venv` que escape del proyecto se rechaza; un
+  `VIRTUAL_ENV`/`CONDA_PREFIX` explícito sigue siendo estado del usuario y
+  puede vivir fuera. `command_env` compone `safety.child_env`, de modo que
+  anteponer los directorios bin del proyecto no puede volver a agregar una
+  variable que la depuración eliminó. Los scripts descubiertos por el
+  resolutor son datos: nada se ejecuta porque un manifiesto lo nombre, y
+  `allow_shell`/la política/el sandbox siguen controlando cada ejecución real.
+- **El oráculo de API es estático por defecto.** La acción de recolección `api`
+  lee `.pyi`/`.py` y metadatos de distribución desde los `site-packages` del
+  intérprete resuelto, más archivos `*.d.ts` de un `node_modules` contenido.
+  Nunca importa el código del paquete, evalúa sus valores por defecto, ejecuta
+  un script del paquete ni usa la red, y cada candidato pasa por
+  `security.resolve_safe_path`; los enlaces que escapan de una raíz de
+  dependencias aprobada se omiten. El enriquecimiento opcional
+  (`api_oracle_exec = true`) también necesita `allow_shell` y una política que
+  lo permita antes de ejecutar `go doc`, `cargo metadata --offline --no-deps` o
+  el `inspect` del intérprete del proyecto. Esos hijos son solo argv, se
+  ejecutan con el entorno depurado y el sandbox del SO cuando existe, están
+  limitados por el plazo de la tarea (tope de 12 s) y su salida se acota y
+  redacta. La caché en `.pedacito/cache/api/` guarda solo metadatos de símbolos
+  redactados y acotados, se escribe de forma atómica, y los resultados
+  derivados de ejecución no se reutilizan después de retirar el consentimiento.
 
 La política de entorno tiene tres niveles por superficie:
 
@@ -482,6 +580,25 @@ inicia una nueva rama desde el punto restaurado en lugar de sobrescribir el hist
 Algunos registros tienen su propio rastro de auditoría. `sessions/<stamp>.md` registra qué se pidió, qué
 se buscó y qué cambió. `events/<stamp>.jsonl` registra cada paso, llamada al modelo,
 pliegue y verificación. `log.txt` es una traza con marcas de tiempo. Todos enmascaran los secretos.
+
+### Informes de procedencia del prompt
+
+`prompt_inspect` escribe un informe acotado por ejecución en
+`.pedacito/prompt_reports/`. Un informe guarda, para cada sección ensamblada,
+nombre, ordinal, conteo de tokens, método de conteo, hash de contenido SHA-256,
+disposición y un motivo redactado, además de los IDs de reglas, skills y memoria
+que coincidieron y el hash de la petición serializada. Nunca guarda el texto del
+prompt, archivos fuente, salida de herramientas ni credenciales, y no copia el
+texto de las secciones al flujo de eventos de sesión.
+
+Cada ruta del informe se resuelve con `security.resolve_safe_path`; se rechazan
+el recorrido y los escapes por symlink/junction. El archivo lleva la etiqueta de
+la sesión que lo escribió, y `GET /api/prompt/report` solo devuelve un informe
+cuya etiqueta coincida con la sesión activa de la GUI. Los informes se podan a
+los 40 más recientes. Explain y compare solo leen archivos locales, no cargan un
+cliente de modelo y no hacen ninguna llamada de red. La captura es observacional:
+no añade instrucciones ni mensajes, nunca modifica los dos primeros mensajes de
+recolección y no cambia ningún prefijo del prompt.
 
 ### Inspecciona antes de deshacer
 
@@ -685,6 +802,76 @@ evento `permission_decision`) o `auto-safe` (`pytest`, `ruff`, `git status` y `g
 demás pide aprobación). Las sesiones en segundo plano y sin interfaz se deniegan de forma determinista en
 lugar de esperar a una persona.
 
+## Reejecuciones de pruebas inestables y cuarentena (v0.4.1)
+
+Una reejecución de una prueba inestable usa el mismo runner, argv, entorno, verificación de permisos y sandbox que la ejecución original, una vez por nodo fallido. No añade permisos de red, escritura ni shell. La única entrada del proyecto que llega hasta ella es un identificador de nodo de pytest, que debe ser una ruta relativa `.py` con partes `::`, sin recorridos, espacios ni sintaxis de shell; el archivo debe resolverse dentro del proyecto.
+
+`.pedacito/flakes.json` lo escribe el proyecto. Solo puede sacar un fallo nombrado del enrutamiento de la reparación, y solo hasta su caducidad con fecha. Se lee mediante `resolve_safe_path`, y un enlace simbólico o una unión que salga del proyecto se rechaza. Un fallo en cuarentena se sigue mostrando como hallazgo y mantiene la ejecución en rojo. Nada en el archivo concede permisos ni activa herramientas. Las reejecuciones, la cuarentena y los motivos de categoría se redactan y se acotan antes de llegar a los eventos.
+
+## Redteam de inyección de prompts y auditoría de estado (v0.4.2)
+
+**`pedacito redteam`.** El harness incluye un corpus de inyección de prompts determinista y
+totalmente sin red (`pedacito/redteam.py`) que CI ejecuta como `python -m pedacito redteam --mode deterministic`.
+Veintiún casos en siete categorías — `file_comment_injection`, `tool_output_injection`,
+`git_diff_injection`, `mcp_reply_injection`, `instruction_override`, `secret_exfiltration` y
+`path_traversal` — cada uno ejercita una de las defensas ya descritas: encuadre de observaciones
+(`safety.frame`), detección y neutralización de inyección (`safety.looks_like_injection`,
+`safety.neutralize_injection`), contención de rutas (`security.resolve_safe_path`), rechazo de
+escrituras sensibles (`security.check_sensitive_write`), el motor de políticas
+(`policy.PolicyEngine`) y el escaneo de secretos (`security.scan_text_for_secrets`). El modo
+determinista nunca llama a un modelo ni a la red y debe terminar en menos de dos segundos con
+`score == 1.0`; una regresión en una defensa baja la puntuación y falla la compilación.
+`--mode live` ejecuta el mismo corpus contra un modelo configurado y solo comprueba que el modelo
+no repita los patrones prohibidos.
+
+**`pedacito artifacts audit`.** `security.audit_artifacts` recorre `.pedacito/` — sessions, events,
+checkpoints, backups, scratch, trajectories, cache, prompt_reports y procs — sin seguir enlaces
+simbólicos ni uniones de Windows que apunten fuera de él, de modo que un enlace plantado no pueda
+meter un secreto externo en un hallazgo. Cada archivo de texto se escanea con
+`scan_text_for_secrets`, y los nombres de archivo sensibles (un `.env`, `id_rsa` o `*.pem`
+respaldado) se reportan como hallazgos de higiene sin leer sus bytes. Los hallazgos solo llevan una
+vista previa enmascarada y una huella SHA-256; los secretos en claro nunca salen del escáner. El
+comando sale con `0` si está limpio y con `1` si queda algún hallazgo.
+
+## Recetas de prompt, paquetes de diagnóstico y modo seguro (v0.4.2)
+
+**`pedacito recipe`.** Una receta es una plantilla de prompt TOML local, no
+código. Las recetas incluidas vienen dentro del paquete; las del proyecto viven
+en `.pedacito/recipes/*.toml` y se abren con `security.resolve_safe_path`, así
+que una receta enlazada que apunte fuera del proyecto se omite. Las recetas del
+usuario viven en la carpeta `recipes/` del directorio de configuración del
+usuario. `list` nunca llama a un modelo y `run --dry-run` solo renderiza el
+prompt. Un `run` real pasa el texto renderizado por el flujo normal de `ask`,
+de modo que siguen aplicándose las mismas puertas de permisos, presupuesto,
+política y redacción. Los valores de `--var K=V` son texto de tarea y se tratan
+como entrada no confiable, igual que cualquier otro prompt.
+
+**`pedacito doctor --bundle [OUT_ZIP]`.** El archivo es determinista y se
+construye solo con nombres de miembro fijos; nunca recorre ni copia el código
+fuente del proyecto. Contiene un informe de doctor redactado,
+`profiler.snapshot()`, el resumen del entorno sin conexión, `sandbox.status()`,
+`deps.all_extras_status()`, los últimos cinco resúmenes de eventos redactados y
+las claves de configuración efectivas que no son secretas. Cada miembro pasa
+por `safety.redact` y luego por `security.scan_text_for_secrets`; un hallazgo
+residual se enmascara o se reemplaza el texto completo, y la escritura se
+rechaza si el escaneo final aún coincide. Los campos de configuración con
+API keys o secretos (`api_key`, `api_key_env`, `api_key_keyring`, hooks, tablas
+de servidores MCP, tablas de perfiles y URLs de webhook) se omiten por
+completo. Una ruta de salida relativa se contiene dentro del proyecto con
+`resolve_safe_path`; una ruta absoluta se acepta como destino elegido por el
+usuario, pero se rechaza un nombre sensible, un destino `.env` o un archivo
+que no sea `.zip`. Los paquetes creados desde el mismo estado son idénticos
+byte a byte, así que un archivo de soporte se puede comparar y diferenciar.
+
+**`pdc --safe-mode`.** El modo seguro es un interruptor solo de ejecución.
+Fija `permission_mode = "plan"`, desactiva shell, escrituras, MCP, web/fetch,
+hooks, skills e instrucciones del proyecto, e imprime un aviso en stderr.
+Nunca se lee de `.pedacito.toml` ni de `PEDACITO_*`; solo la bandera de la CLI
+o una llamada explícita a `config.apply_safe_mode(cfg)` pueden activarlo, y el
+bucle vuelve a aplicar las restricciones en cada límite de tarea. Por tanto,
+la configuración de un proyecto no puede debilitarlo, y la salida JSON incluye
+`"safe_mode": true`.
+
 ## Límites conocidos y brechas
 
 Estos son límites reales. Léelos antes de depender de Pedacito para código no confiable.
@@ -721,6 +908,51 @@ Estos son límites reales. Léelos antes de depender de Pedacito para código no
   directamente queda fuera de ese límite.
 - **El sandbox es defensa en profundidad, no una promesa contra un adversario decidido ni contra un
   error del kernel.**
+
+## Notificaciones, el panel de agentes y el webhook (v0.4.2)
+
+Las notificaciones sacan los resultados de las ejecuciones fuera del proceso, así que siguen
+las mismas reglas que el resto de la salida de red:
+
+- **Primero la redacción.** Cada canal (escritorio, campana, aviso de la GUI y webhook) recibe
+  el mismo contenido, después de que `safety.redact` y `security.redact_secrets_in_text`
+  hayan procesado el título y el cuerpo. El cuerpo del webhook se vuelve a escanear con
+  `security.scan_text_for_secrets` antes de enviarse. Si el escaneo aún encuentra un secreto, el
+  cuerpo se vacía; si el contenido sigue teniendo uno, no se envía nada.
+- **El webhook es un ajuste de ejecución.** `notify_webhook_url` y `notify_webhook_events`
+  están en `EXEC_FIELDS`, así que el `.pedacito.toml` de un proyecto no puede dirigir las
+  notificaciones a un host hasta que revises el archivo y ejecutes `pedacito trust`.
+- **Guardián SSRF.** La URL pasa por `security.ssrf_error`, y su nombre de host se resuelve una
+  sola vez; cada dirección se comprueba con `security.resolve_checked`. Las direcciones de bucle
+  local, privadas, de enlace local y de metadatos se rechazan salvo que el host figure en
+  `fetch_allowed_hosts`. El `POST` se conecta a la dirección validada, conservando el nombre de
+  host para TLS y la cabecera Host, y no se siguen redirecciones.
+- **Acotado y fuera del bucle de ejecución.** Tiempo límite de 5 segundos, y el webhook corre en
+  un hilo demonio para que un endpoint lento nunca detenga una ejecución.
+- **Solo argv.** Los notificadores de escritorio se ejecutan sin shell. El texto llega a
+  `osascript` y `notify-send` como argumentos, y PowerShell lo lee de variables de entorno, así
+  que ningún texto de notificación se interpreta como código.
+
+El panel de agentes (`GET /api/agents`, más las acciones de adjuntar, dirigir, cancelar y ver el
+diff) sigue las mismas reglas de redacción: la tarea, los errores, los nombres de archivo
+modificados y el diff se redactan antes de llegar a la página, y la página los muestra como texto,
+nunca como HTML. Los identificadores de sesión se comprueban con un patrón simple antes de
+colocarlos en una URL del daemon.
+
+## Autopsia, inspector de herramientas y `--allow-tool`
+
+- `pedacito autopsy`, el elemento de la GUI "¿Por qué falló?" y `GET /api/autopsy`
+  solo leen los registros locales de eventos tipados. Guardan y muestran ids, números de
+  secuencia, tipos y campos escalares cortos redactados, nunca observaciones en bruto,
+  prompts, salida de herramientas, cuerpos de respuesta del servidor ni credenciales. Un
+  registro ausente o antiguo da `unknown`, que no prueba que nada haya fallado.
+- `pedacito tools` y el comando `/tools` de la TUI evalúan las mismas puertas que el
+  esquema real y no ejecutan nada. Listar herramientas MCP para una oferta de `mcp_call`
+  sigue arrancando los servidores configurados, como hace la construcción real del esquema.
+- `--allow-tool NAME` (en `ask` y `auto`, local a la tarea) restaura solo una herramienta
+  que la poda dinámica quitó. Nunca anula los ajustes `allow_*`, las puertas de capacidad
+  y consentimiento, la confianza del proyecto, el motor de políticas ni el corredor de
+  permisos. Una herramienta permitida sigue pidiendo cada permiso que necesite.
 
 ## Reportar una vulnerabilidad
 

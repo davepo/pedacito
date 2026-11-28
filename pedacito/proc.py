@@ -21,6 +21,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -52,26 +53,118 @@ def venv_bin_dirs(root) -> list[str]:
     return out
 
 
-def with_venv_path(env: dict | None, root) -> dict:
+def with_venv_path(env: dict | None, root, *,
+                   bin_dirs: tuple | list | None = None) -> dict:
     """The child environment with the project's venv bin dirs prepended to
     PATH, so a bare `pytest -q` / `ruff check .` resolves when the tool lives
     in `.venv/bin` (or Pedacito's own venv) rather than the global PATH.
     Everything else passes through untouched; an explicit env stays explicit
-    (a copy, never the caller's dict)."""
+    (a copy, never the caller's dict).
+
+    `bin_dirs` (from `env_resolve.ResolvedEnvironment.bin_dirs`) replaces the
+    legacy `.venv`/`venv`/interpreter probe when a caller already resolved the
+    project environment. Passing an empty tuple is meaningful: use exactly no
+    extra directories, never silently fall back to the legacy probe."""
     base = dict(os.environ if env is None else env)
-    dirs = venv_bin_dirs(root)
+    dirs = ([str(d) for d in bin_dirs] if bin_dirs is not None
+            else venv_bin_dirs(root))
     if dirs:
-        path = base.get("PATH") or os.environ.get("PATH", "")
+        path_key = "PATH" if "PATH" in base else next(
+            (k for k in base if k.upper() == "PATH"), "PATH")
+        path = base.get(path_key) or os.environ.get(path_key, "")
         parts = path.split(os.pathsep) if path else []
         prepend = [d for d in dirs if d not in parts]
         if prepend:
-            base["PATH"] = os.pathsep.join(prepend + parts)
+            base[path_key] = os.pathsep.join(prepend + parts)
     return base
+
+
+def _run_deadline() -> float | None:
+    """The active session's run deadline (monotonic seconds), or None."""
+    try:
+        from . import session_ctx
+        rb = session_ctx.current_run_budget()
+        if rb is not None:
+            return rb.deadline_monotonic
+    except Exception:
+        pass
+    return None
+
+
+def clamp_timeout(timeout: float | None, deadline: float | None, *,
+                  now: float | None = None) -> tuple[float | None, str]:
+    """Clamp a child-launch ``timeout`` to a run ``deadline``.
+
+    Returns ``(timeout, refusal)``. ``timeout`` is the clamped wall-clock limit
+    (None = unbounded); ``refusal`` is a non-empty reason when the deadline has
+    already passed and the child must NOT be launched (so a run never silently
+    extends its budget past a deadline). Both ``timeout`` and ``deadline`` are
+    ``time.monotonic()``-based; ``now`` defaults to ``time.monotonic()``.
+    """
+    if deadline is None:
+        return timeout, ""
+    now = time.monotonic() if now is None else float(now)
+    remaining = float(deadline) - now
+    if remaining <= 0:
+        return None, "run deadline passed before the child launched"
+    if timeout is not None and timeout > 0:
+        return min(float(timeout), remaining), ""
+    return remaining, ""
+
+
+def shadow_environment(root, *, cfg=None, bin_dirs=None):
+    """A scrubbed child environment for isolated shadow tests (§3.7).
+
+    Creates a private HOME and TMP under a fresh temporary directory (so a
+    test that writes ``~/.cache``, ``$TMP`` or ``$TEMP`` cannot touch the
+    user's real files), scrubs ambient API keys/tokens through
+    ``safety.child_env``, and prepends the project's venv directories to PATH.
+    Returns ``(home, tmp, env)``; the caller owns cleanup of ``home.parent``.
+    """
+    base = Path(tempfile.mkdtemp(prefix="pedacito-shadow-home-")).resolve()
+    home = base / "home"
+    tmp = base / "tmp"
+    home.mkdir()
+    tmp.mkdir()
+    from . import safety
+    env = safety.child_env(cfg)
+    env.update({
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "TMP": str(tmp),
+        "TMPDIR": str(tmp),
+        "TEMP": str(tmp),
+    })
+    return home, tmp, with_venv_path(env, root, bin_dirs=bin_dirs)
+
+
+def allocate_loopback_ports(n: int = 1) -> list[int]:
+    """Reserve ``n`` free loopback ports and return them (bind-then-close).
+
+    Port selection is NOT a network namespace: these are merely ports that
+    were free at allocation time, so a shadow test can bind its own servers
+    without colliding with the harness. It does not isolate the network, and
+    Windows cannot promise network isolation.
+    """
+    import socket
+    ports: list[int] = []
+    socks: list[socket.socket] = []
+    try:
+        for _ in range(max(1, int(n))):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            socks.append(s)
+            ports.append(s.getsockname()[1])
+    finally:
+        for s in socks:
+            s.close()
+    return ports
 
 
 def spawn(command, *, cwd, env: dict | None = None,
           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-          suspended: bool = False) -> subprocess.Popen:
+          suspended: bool = False, bin_dirs: tuple | list | None = None
+          ) -> subprocess.Popen:
     """Start a child in its own process group without waiting for it.
 
     Used by the screenshot and browser actions, which later `terminate()` the
@@ -88,7 +181,8 @@ def spawn(command, *, cwd, env: dict | None = None,
         kwargs["creationflags"] = _CREATE_SUSPENDED
     return subprocess.Popen(
         command, cwd=str(cwd), stdin=subprocess.DEVNULL,
-        stdout=stdout, stderr=stderr, env=with_venv_path(env, cwd), **kwargs)
+        stdout=stdout, stderr=stderr,
+        env=with_venv_path(env, cwd, bin_dirs=bin_dirs), **kwargs)
 
 
 def terminate(proc: subprocess.Popen) -> None:
@@ -183,12 +277,13 @@ def _cancel_requested_proc(cancel_event: threading.Event | None) -> bool:
 
 
 def _run_windows_sandboxed(command, *, cwd, timeout, idle_timeout, max_output,
-                           env, stdin_text, cancel_event, writable_dirs=()):
+                           env, stdin_text, cancel_event, writable_dirs=(),
+                           bin_dirs=None):
     """Run `command` through the Windows Job Object + restricted-token sandbox
     and map the result onto `run()`'s (rc, output, stopped, seconds) shape."""
     from . import sandbox_win
     started = time.monotonic()
-    full_env = with_venv_path(env, cwd)
+    full_env = with_venv_path(env, cwd, bin_dirs=bin_dirs)
     try:
         rc, out, _err, _elapsed, stopped = sandbox_win._run_nt(
             list(command), cwd=Path(cwd), env=full_env,
@@ -208,12 +303,17 @@ def run(command, *, cwd, timeout: float | None = None,
         cancel_event: threading.Event | None = None,
         windows_sandbox: bool = False,
         writable_dirs: tuple = (),
+        bin_dirs: tuple | list | None = None,
         ) -> tuple[int | None, str, str, float]:
     """Run `command` and return (returncode, output, stopped, seconds).
 
     `timeout` is the hard wall-clock limit; `idle_timeout` stops the process
     after that many seconds with no output (0 disables it). `stopped` is one
-    of "", "idle", "timeout", "cancelled", or "error" (could not start).
+    of "", "idle", "timeout", "cancelled", "unreaped" (the child could not be
+    reaped within the cleanup grace period -- reported as a failure), or
+    "error" (could not start). The timeout is clamped to the active run's
+    remaining deadline (see `session_ctx.RunBudget`) so a child never runs past
+    a deadline; an already-passed deadline refuses to launch ("cancelled").
     Output is combined stdout+stderr, capped at about `max_output` characters
     by keeping the head and the tail (test summaries and tracebacks end the
     output).
@@ -226,12 +326,18 @@ def run(command, *, cwd, timeout: float | None = None,
     Object + restricted-token sandbox instead of a plain `Popen`.
     `writable_dirs` (Windows sandbox only) lists extra directories the child
     may write; they come from `cfg.sandbox_writable`.
+    `bin_dirs` overrides the legacy venv PATH probe with a resolved
+    environment's bin directories (see `env_resolve.command_env`).
     """
     if windows_sandbox and os.name == "nt":
         return _run_windows_sandboxed(
             command, cwd=cwd, timeout=timeout, idle_timeout=idle_timeout,
             max_output=max_output, env=env, stdin_text=stdin_text,
-            cancel_event=cancel_event, writable_dirs=writable_dirs)
+            cancel_event=cancel_event, writable_dirs=writable_dirs,
+            bin_dirs=bin_dirs)
+    timeout, refusal = clamp_timeout(timeout, _run_deadline())
+    if refusal:
+        return None, refusal, "cancelled", 0.0
     timeout = float(timeout or 0)
     idle_timeout = float(idle_timeout or 0)
     cap = max(200, int(max_output or 8000))
@@ -247,7 +353,8 @@ def run(command, *, cwd, timeout: float | None = None,
             command, cwd=str(cwd),
             stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            shell=shell, env=with_venv_path(env, cwd), **kwargs)
+            shell=shell, env=with_venv_path(env, cwd, bin_dirs=bin_dirs),
+            **kwargs)
     except (OSError, ValueError) as e:
         return None, str(e), "error", time.monotonic() - started
     resource_id = _register_subprocess(p, command)
@@ -334,6 +441,8 @@ def run(command, *, cwd, timeout: float | None = None,
                 rc = p.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 rc = None
+                stopped = "unreaped"   # an unreaped child is a failure, not a
+                # silent budget extension
         reader.join(timeout=3)
     finally:
         _unregister_subprocess(resource_id)

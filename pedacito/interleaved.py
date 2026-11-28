@@ -55,6 +55,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import autopsy as autopsy_mod
 from . import events as events_mod
 from . import fileio, safety, security
 from . import tools as tools_mod
@@ -301,6 +302,15 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
         "End the task. Call it once the work is done and verified, with a "
         "short summary of what changed (or why nothing could be done).",
         {"summary": _STR}, ("summary",)))
+    from .prompts import is_lean_profile
+    if is_lean_profile(cfg):
+        # The lean profile exposes only the 4-tool core: read, edit_file,
+        # write_file, finish -- plus `run` when it was actually offered (the
+        # conceptual `run_command` of LEAN_CORE_ACTIONS_INTERLEAVED).
+        core = {"read", "edit_file", "write_file", "finish"}
+        if "run" in tool_names(schemas):
+            core.add("run")
+        schemas = [s for s in schemas if s["function"]["name"] in core]
     return schemas
 
 
@@ -369,15 +379,22 @@ def _json_catalog(schemas: list[dict]) -> str:
 def build_system_prompt(cfg, schemas: list[dict], *, native: bool,
                         root=None) -> str:
     """The run's one system prompt. Deterministic: no clock, no counters."""
-    text = SYSTEM_PROMPT
     try:
         from . import prompts
-        text = prompts.with_project_rules(text, cfg, root)
-        lang = prompts.reply_language_directive(cfg)
-        if lang:
-            text += "\n\n" + lang
     except Exception:
-        pass
+        prompts = None
+    if prompts is not None and prompts.is_lean_profile(cfg):
+        text = prompts.lean_interleaved_system(cfg)
+    else:
+        text = SYSTEM_PROMPT
+        if prompts is not None:
+            try:
+                text = prompts.with_project_rules(text, cfg, root)
+                lang = prompts.reply_language_directive(cfg)
+                if lang:
+                    text += "\n\n" + lang
+            except Exception:
+                pass
     if not native:
         text += JSON_PROTOCOL + _json_catalog(schemas)
     return text
@@ -1945,7 +1962,8 @@ class _Loop:
             results.append(outcome.text)
             self.emit("tool_result", name=call.name, id=call.id, ok=outcome.ok,
                       chars=len(outcome.text), preview=outcome.text[:300],
-                      novel=novel, gate_errors=len(outcome.gate_errors))
+                      novel=novel, gate_errors=len(outcome.gate_errors),
+                      obs_code=autopsy_mod.classify_observation(outcome.text))
             if finished:
                 res.summary = outcome.summary
             max_sec = float(getattr(self.cfg, "max_task_seconds", 0) or 0)

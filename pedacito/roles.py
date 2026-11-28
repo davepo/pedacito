@@ -161,28 +161,6 @@ def proactive_escalation_reason(cfg, task: str, idx) -> str:
     return ""
 
 
-def scout_escalation_verdict(cfg, task: str, idx, scout_client) -> bool:
-    """Boundary-fewshot Scout classifier for an ambiguous task: True when the
-    task should escalate, False to keep it local. Uses the scout profile's
-    client when it is reachable and distinct from the worker; a failed or
-    absent scout never escalates (reactive escalation still covers it)."""
-    if scout_client is None:
-        return False
-    system = (
-        "Classify this coding task in ONE word: LOCAL if it is a well-defined "
-        "single-file execution task a local model can do, or ESCALATE if it "
-        "is architecturally complex, cross-module, or open-ended enough to "
-        "need a stronger model. Reply with just LOCAL or ESCALATE.")
-    try:
-        raw = scout_client.chat(
-            [{"role": "system", "content": system},
-             {"role": "user", "content": str(task or "")[:2000]}],
-            max_tokens=8, stream=False, disable_thinking=True)
-    except Exception:
-        return False
-    return bool(re.search(r"\bescalate\b", (raw or ""), re.I))
-
-
 def derive_config(cfg, profile: str):
     """A copy of `cfg` with profile `profile`'s settings (and tier preset)
     applied on top; None when the profile does not exist."""

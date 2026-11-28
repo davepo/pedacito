@@ -134,8 +134,10 @@ function loadI18n() {
 // Built-in hosted-provider catalog. settings.js seeds its "Add Hosted
 // Provider" dialog from this immediately, so the provider selector renders
 // even before (or if) GET /api/providers/presets ever answers; the server's
-// reply replaces it when it arrives. Mirrors settings_api.CLOUD_PROVIDERS
-// exactly -- if a preset is added or renamed there, change it here too.
+// reply replaces it when it arrives. Mirrors providers.provider_presets() --
+// the registry is the one source of truth, and settings_api.CLOUD_PROVIDERS is
+// exactly that tuple -- so if a preset is added or renamed there, change it
+// here too.
 // The dialog probes the chosen provider live (POST /api/providers/probe) and
 // imports each ticked model as a profile NAMED AFTER THE MODEL, not the
 // vendor (POST /api/providers/import).
@@ -512,6 +514,8 @@ const S = {
         updateDrawerOpen: false, updateManual: '', updateRunHidden: false },
   peek: null,
   how: { query: '', answer: null, loading: false, error: '', useModel: true },
+  prompt: { report: null, reports: [], diff: null, loading: false,
+            error: '', compare: '', runId: '' },
 };
 PDC.S = S;
 
@@ -601,10 +605,14 @@ Term.prototype.reset = function (text) {
   if (text) this.write(text);
 };
 let term = null;
+// A snapshot can resolve before WorkspacePane's mount effect has created the
+// Term. Keep its terminal text (and any early SSE bytes) until that effect
+// runs, otherwise a reload silently drops the recovered terminal.
+let pendingTermText = null;
 let termBuf = '', termQueued = false;
 function termFeed(text) {                 // batch raw SSE terminal traffic
   termBuf += text;
-  if (termQueued) return;
+  if (!term || termQueued) return;
   termQueued = true;
   requestAnimationFrame(() => { termQueued = false; if (term && termBuf) { term.write(termBuf); termBuf = ''; } });
 }
@@ -756,6 +764,7 @@ function applyStatus(s) {
   if (!j && lastJobId) {
     collapseDone(); loadPlan(); loadReview(); loadFiles(); loadBackups();
     loadPreview(true); loadRunnerTargets(true); loadCheckpoints(true);
+    if (S.ws.tab === 'prompt') loadPromptReport(true);
   }
   if (!j && S.ui.planGenerating && !S.ui.planGenFrom) {
     S.ui.planGenerating = false;
@@ -771,9 +780,12 @@ function applyStatus(s) {
   if ((s.root || '') !== (prev.root || '')) {
     loadPreview();                              // project opened/switched
     S.ws.targets = null; S.ws.runOut = null;
+    S.prompt.report = null; S.prompt.reports = []; S.prompt.diff = null;
+    S.prompt.error = ''; S.prompt.compare = ''; S.prompt.runId = '';
     loadRunnerTargets(true);
     S.cp.loaded = false;
     loadCheckpoints(true);
+    if (S.ws.tab === 'prompt' && s.root) loadPromptReport(true);
   }
   if ((s.files_sig || '') !== lastFilesSig) {   // index or workspace changed
     lastFilesSig = s.files_sig || '';
@@ -944,6 +956,7 @@ function loadSnapshot() {
     lastFilesSig = status.files_sig || '';
     applyStatus(status);
     if (term) term.reset(snap.term || '');
+    else pendingTermText = snap.term || '';
     connect(snap.seq || 0);
     loadReview();
     loadPlan();
@@ -999,6 +1012,12 @@ function connect(seq) {
   on('security', (e) => {
     if (e && e.message) PDC.toast(e.message);
     refreshState();
+  });
+  // WP-4202B: run finished / failed / permission / budget (redacted server-side).
+  on('notify', (e) => {
+    if (!e || !e.title) return;
+    PDC.toast(e.body ? e.title + ' \u2014 ' + e.body : e.title,
+      e.event === 'failed' || e.event === 'budget');
   });
   on('interleaved', (e) => {
     // Live tool-call cards from the interleaved engine. Append locally so
@@ -2259,6 +2278,7 @@ function setWsTab(t) {
     else if (t === 'backups') loadBackups(true);
     else if (t === 'preview') loadPreview(true);  // click again = reload page
     else if (t === 'runner') { loadRunnerTargets(true); S.ws.runRev++; emit(); }
+    else if (t === 'prompt') loadPromptReport(true);
     return;
   }
   S.ws.tab = t;
@@ -2268,6 +2288,7 @@ function setWsTab(t) {
   if (t === 'backups') loadBackups();
   if (t === 'preview') loadPreview();
   if (t === 'runner') loadRunnerTargets(true);
+  if (t === 'prompt') loadPromptReport();
   if (t === 'logs' && term) { term.follow = S.ui.termFollow; term.schedule(); }
   emit();
 }
@@ -2350,6 +2371,43 @@ function loadPlan() {
     applyPlanPayload(j);
   });
 }
+
+// ---- prompt budget inspector (read-only provenance) ----
+function loadPromptReport(force) {
+  if (!S.status.root) {
+    S.prompt.report = null;
+    S.prompt.reports = [];
+    S.prompt.diff = null;
+    S.prompt.error = '';
+    emit();
+    return Promise.resolve();
+  }
+  if (S.prompt.loading && !force) return Promise.resolve();
+  S.prompt.loading = true;
+  emit();
+  const parts = [];
+  if (S.prompt.runId) parts.push('run_id=' + encodeURIComponent(S.prompt.runId));
+  if (S.prompt.compare) parts.push('compare=' + encodeURIComponent(S.prompt.compare));
+  const url = '/api/prompt/report' + (parts.length ? '?' + parts.join('&') : '');
+  return PDC.api(url).then((j) => {
+    S.prompt.loading = false;
+    if (j._status !== 200 || !j.ok) {
+      S.prompt.error = j.detail || 'Could not load the prompt report.';
+      emit();
+      return;
+    }
+    S.prompt.report = j.report || null;
+    S.prompt.reports = j.reports || [];
+    S.prompt.diff = j.diff || null;
+    S.prompt.error = j.report ? '' : (j.detail || '');
+    emit();
+  }, () => {
+    S.prompt.loading = false;
+    S.prompt.error = 'Could not load the prompt report.';
+    emit();
+  });
+}
+PDC.loadPromptReport = loadPromptReport;
 function savePlan() {
   const text = planEdit.current ? planEdit.current.value : '';
   PDC.api('/api/plan', { text: text }).then((j) => {
@@ -4092,6 +4150,121 @@ function procsDialog() {
   PDC.api('/api/procs').then(paint, () => { status.textContent = 'The GUI server did not answer.'; });
 }
 
+// ---- Agent View (WP-4202B): live daemon / background sessions --------------
+// Polls GET /api/agents while the dialog is open (the poll stops on close).
+// The server already redacted session text; here every field still reaches the
+// page only through text nodes (h() / textContent), never innerHTML.
+const AGENT_ACTIVE = ['running', 'waiting_permission'];
+function agentsDialog() {
+  const list = h('div', { class: 'agent-list' });
+  const status = h('div', { class: 'muted small-text', style: 'margin-bottom:8px' });
+  const body = h('div', {}, status, list);
+  let timer = null;
+  let closed = false;
+  const stop = () => { closed = true; if (timer) clearInterval(timer); };
+  const enc = (sid) => encodeURIComponent(sid);
+  const act = (a, verb, payload, okText) => PDC.api('/api/agents/' + enc(a.session_id) + '/' + verb, payload)
+    .then((j) => {
+      if (j && j.ok) { PDC.toast(okText); poll(); }
+      else PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true);
+    }, () => PDC.toast(PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true));
+  const showDiff = (a, j) => {
+    const files = j.changed_files || [];
+    const pre = h('pre', { class: 'diffwrap mono', style: 'max-height:60vh;overflow:auto;white-space:pre;margin:0',
+      text: j.diff || PDC.t('gui.agents.no_diff', null, 'No changes against HEAD.') });
+    const note = j.truncated ? h('div', { class: 'muted small-text', text: PDC.t('gui.agents.truncated', null, 'Diff shortened to the first 200 KB.') }) : null;
+    const names = files.length ? h('ul', { class: 'agent-files' }, files.map((f) => h('li', { text: f }))) : null;
+    PDC.modal(PDC.t('gui.agents.diff_modal', { id: a.session_id }, 'Diff of ' + a.session_id), h('div', {}, names, note, pre),
+      [{ label: 'Close' }], { wide: true });
+  };
+  const card = (a) => {
+    const st = a.state || 'idle';
+    const active = AGENT_ACTIVE.indexOf(st) >= 0;
+    const prog = a.progress || {};
+    const progText = prog.max_steps ? (prog.step || 0) + ' / ' + prog.max_steps : (prog.phase || '');
+    const tokens = (a.tokens && a.tokens.total) || 0;
+    const cost = Number(a.cost_usd || 0);
+    const files = a.changed_files || [];
+    const attached = (a.attached_clients || []).indexOf('gui') >= 0;
+    const title = a.task || PDC.t('gui.agents.no_task', null, '(no task yet)');
+    const tagClass = 'tag agent-' + st + (st === 'running' ? ' act' : st === 'waiting_permission' ? ' warn' : '');
+    return h('div', { class: 'note-box agent-card' },
+      h('div', { class: 'row' },
+        h('b', { class: 'ellip', text: title }),
+        h('span', { class: tagClass, text: PDC.t('gui.agents.status.' + st, null, st) }),
+        a.background ? h('span', { class: 'tag', text: PDC.t('gui.agents.background', null, 'background') }) : null,
+        attached ? h('span', { class: 'tag', text: PDC.t('gui.agents.attached', null, 'attached') }) : null,
+        h('span', { class: 'grow' })),
+      h('div', { class: 'muted small-text' },
+        h('span', { class: 'mono', text: a.session_id || '' }),
+        progText ? ' \u00b7 ' + progText : '',
+        ' \u00b7 ' + PDC.t('gui.agents.tokens', { count: PDC.fmtInt(tokens) }, PDC.fmtInt(tokens) + ' tokens'),
+        ' \u00b7 $' + cost.toFixed(4)),
+      a.error ? h('div', { class: 'note-box err', text: a.error }) : null,
+      files.length ? h('div', { class: 'muted small-text', style: 'margin-top:4px',
+        text: PDC.t('gui.agents.changed', { count: files.length }, 'Changed files (' + files.length + ')') }) : null,
+      files.length ? h('ul', { class: 'agent-files' }, files.slice(0, 20).map((f) => h('li', { text: f })),
+        files.length > 20 ? h('li', { class: 'muted', text: PDC.t('gui.agents.more_files', { count: files.length - 20 }, '+' + (files.length - 20) + ' more') }) : null) : null,
+      h('div', { class: 'agent-actions' },
+        h('button', { class: 'small', title: PDC.t('gui.agents.attach_title', null, 'attach this GUI to the session'),
+          text: PDC.t('gui.agents.attach', null, 'Attach'),
+          onclick: () => act(a, 'attach', {}, PDC.t('gui.agents.attach_ok', { id: a.session_id }, 'Attached to ' + a.session_id + '.')) }),
+        h('button', { class: 'small', disabled: !active,
+          title: PDC.t('gui.agents.steer_title', null, 'queue a note the session reads between its steps'),
+          text: PDC.t('gui.agents.steer', null, 'Steer'),
+          onclick: () => PDC.prompt(PDC.t('gui.agents.steer_prompt', null, 'Steer this session'), '',
+            PDC.t('gui.agents.steer_ok', null, 'Send'), PDC.t('gui.agents.steer_ph', null, 'e.g. skip the migration and focus on tests'))
+            .then((text) => { if (text) act(a, 'steer', { message: text }, PDC.t('gui.agents.steer_sent', null, 'Note queued for the session.')); }) }),
+        h('button', { class: 'small danger', disabled: !active,
+          title: PDC.t('gui.agents.cancel_title', null, "stop this session's current run"),
+          text: PDC.t('gui.agents.cancel', null, 'Cancel'),
+          onclick: () => PDC.confirm(PDC.t('gui.agents.cancel_confirm', null, "Cancel this session's run? Anything it already wrote stays on disk."), PDC.t('gui.agents.cancel', null, 'Cancel'), true)
+            .then((ok) => { if (ok) act(a, 'cancel', {}, PDC.t('gui.agents.cancelled', null, 'Cancel requested.')); }) }),
+        h('button', { class: 'small', title: PDC.t('gui.agents.diff_title', null, "show the session's diff (redacted)"),
+          text: PDC.t('gui.agents.diff', null, 'Diff'),
+          onclick: () => PDC.api('/api/agents/' + enc(a.session_id) + '/diff').then((j) => {
+            if (j && j.ok) showDiff(a, j);
+            else PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true);
+          }, () => PDC.toast(PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true)) })));
+  };
+  function paint(j) {
+    if (closed) return;
+    clear(list);
+    if (!j || !j.ok) { status.textContent = (j && j.detail) || ''; return; }
+    const rows = j.agents || [];
+    status.textContent = rows.length ? PDC.t('gui.agents.count', { count: rows.length }, rows.length + ' session(s)') : '';
+    if (!rows.length) {
+      list.appendChild(h('div', { class: 'tip', text: PDC.t('gui.agents.empty', null, 'No live sessions. Background runs appear here while they run; start one with --background.') }));
+      return;
+    }
+    rows.forEach((a) => list.appendChild(card(a)));
+  }
+  function poll() {
+    if (closed) return;
+    PDC.api('/api/agents').then(paint, () => { status.textContent = PDC.t('gui.agents.offline', null, 'The GUI server did not answer.'); });
+  }
+  PDC.modal(PDC.t('gui.agents.title', null, 'Agents'), body, [{ label: 'Close' }], { wide: true, onClose: stop });
+  poll();
+  timer = setInterval(poll, 3000);
+}
+
+// "Why did this fail?": the read-only autopsy of the last run. The server
+// classifies it from typed events only; an unknown category means no evidence.
+function autopsyDialog() {
+  if (!_needRoot()) return;
+  const out = h('div', { class: 'note-box', style: 'margin-top:10px' });
+  const lines = h('pre', { class: 'diffwrap', style: 'max-height:40vh;overflow:auto;margin:8px 0 0' });
+  PDC.api('/api/autopsy').then((j) => {
+    if (!j.ok) { out.textContent = j.detail || 'The autopsy could not run.'; return; }
+    out.textContent = j.label + (j.incomplete ? ' \u2014 ' + PDC.t('gui.autopsy.incomplete', null, 'the run log is incomplete') : '');
+    lines.textContent = (j.evidence_lines || []).join('\n') || PDC.t('gui.autopsy.no_evidence', null, 'No typed evidence was recorded for the last run.');
+    if ((j.next_labels || []).length) lines.textContent += '\n\n' + j.next_labels.map((s) => '- ' + s).join('\n');
+  }, () => { out.textContent = 'The GUI server did not answer.'; });
+  PDC.modal('Why did this fail?', h('div', {},
+    h('p', { class: 'small-text', text: PDC.t('gui.autopsy.intro', null, 'Classified from the last run\u2019s recorded events. Nothing is re-run and no model is asked.') }),
+    out, lines), [{ label: 'Close' }], { wide: true });
+}
+
 // On-demand project checks: diagnose (linter/typecheck), webcheck (static web
 // contracts) and domcheck (headless DOM smoke). The server runs the check
 // synchronously and returns its report.
@@ -4596,7 +4769,9 @@ function TopBar() {
                        title=${PDC.t('gui.menu.skills_title', null, 'browse the built-in, user and project skills; write or auto-draft custom ones')} />
             <${MenuItem} label=${PDC.t('gui.menu.procs', null, 'Background servers\u2026')} action=${procsDialog}
                        title=${PDC.t('gui.menu.procs_title', null, 'servers live in the scratchpad while no project is open')} />
-            <${MenuItem} label=${PDC.t('gui.menu.checks', null, 'Run project checks\u2026')} disabled=${!s.root} action=${checksDialog} />
+            <${MenuItem} label=${PDC.t('gui.menu.autopsy', null, 'Why did this fail?\u2026')} disabled=${!s.root} action=${autopsyDialog}
+                        title=${PDC.t('gui.menu.autopsy_title', null, 'classify the last run from its recorded events; read-only, no model call')} />
+             <${MenuItem} label=${PDC.t('gui.menu.checks', null, 'Run project checks\u2026')} disabled=${!s.root} action=${checksDialog} />
             <${MenuItem} label=${PDC.t('gui.menu.prune', null, 'Prune old sessions/backups\u2026')} action=${pruneDialog}
                        title=${PDC.t('gui.menu.prune_title', null, 'prunes the scratchpad while no project is open')} />
             <${MenuItem} label=${PDC.t('gui.menu.reset', null, 'Reset project state\u2026')} disabled=${!!j} action=${resetDialog}
@@ -4617,6 +4792,8 @@ function TopBar() {
                   onClick=${openRulesDialog}>\uD83D\uDCDC ${PDC.t('gui.rules', null, 'Rules')}</button>
           <button id="serversBtn" title=${PDC.t('gui.servers_title', null, 'live VRAM/RAM and local model-server lifecycle')}
                   onClick=${() => serversDialog()}>${PDC.t('gui.servers', null, 'Servers')}</button>
+          <button id="agentsBtn" title=${PDC.t('gui.agents_title', null, 'live view of background and daemon sessions: attach, steer, cancel, open diff')}
+                  onClick=${() => agentsDialog()}>${PDC.t('gui.agents', null, 'Agents')}</button>
           <button id="benchBtn" title=${PDC.t('gui.benchmarks_title', null, 'run a diagnostic benchmark against a configured profile')} onClick=${() => openBenchmarks()}>\u25A6 ${PDC.t('gui.benchmarks', null, 'Benchmarks')}</button>
           <button id="arenaBtn" title=${PDC.t('gui.arena_title', null, 'compare two models on one prompt in isolated sandboxes, then apply the winner')}
                   disabled=${!s.root} onClick=${() => openArena()}>\u2694 ${PDC.t('gui.arena', null, 'Arena')}</button>
@@ -6077,11 +6254,20 @@ function WorkspacePane() {
   const s = S.status, j = s.job;
   const termRef = useRef(null);
   useEffect(() => {
-    if (termRef.current && !term) term = new Term(termRef.current);
+    if (termRef.current && !term) {
+      term = new Term(termRef.current);
+      if (pendingTermText !== null) {
+        term.reset(pendingTermText);
+        pendingTermText = null;
+      }
+      if (termBuf) { term.write(termBuf); termBuf = ''; }
+    }
   }, []);
   const tabs = [['files', PDC.t('gui.panel.files', null, 'Files')], ['runner', '\u25B6 ' + PDC.t('gui.run', null, 'Run')]]
     .concat(S.ws.pages.length ? [['preview', '\uD83C\uDF10 ' + PDC.t('gui.panel.preview', null, 'Preview')]] : [])
-    .concat([['backups', PDC.t('gui.panel.backups', null, 'Backups')], ['logs', PDC.t('gui.panel.logs', null, 'Logs')]]);
+    .concat([['prompt', '\uD83E\uDDEA ' + PDC.t('gui.panel.prompt', null, 'Prompt')],
+             ['backups', PDC.t('gui.panel.backups', null, 'Backups')],
+             ['logs', PDC.t('gui.panel.logs', null, 'Logs')]]);
   let tab = S.ws.tab;
   if (tab === 'preview' && !S.ws.pages.length) tab = 'runner';  // saved tab, no pages
   const idxSet = S.ws.indexedSet || new Set();
@@ -6119,7 +6305,8 @@ function WorkspacePane() {
           ${tab === 'files' ? (s.root ? PDC.fmtInt(S.ws.indexed.length) + ' of ' + PDC.fmtInt(all.length) + ' files indexed' : 'no project open')
           : tab === 'backups' ? 'undo a Task/Edit or Auto write'
           : tab === 'runner' ? 'preview + one-click commands'
-          : tab === 'preview' ? 'read-only \u00B7 reloads when a run finishes'
+          : tab === 'prompt' ? PDC.t('gui.prompt.subtitle', null, 'read-only \\u00b7 hashes and counts, no prompt text')
+          : tab === 'preview' ? 'read-only \\u00B7 reloads when a run finishes'
           : 'live output'}
         </span>
         ${tab === 'logs' ? html`
@@ -6218,6 +6405,70 @@ function WorkspacePane() {
               </div>` : null}
           `;
         })()}
+      </div>
+      <div class="ws-body" id="wsPrompt" hidden=${tab !== 'prompt'}>
+        <div class="ws-tools">
+          <select class="grow" title="report run" value=${S.prompt.runId}
+                  onchange=${(e) => { S.prompt.runId = e.target.value; loadPromptReport(true); }}>
+            <option value="">${PDC.t('gui.prompt.latest', null, 'latest report')}</option>
+            ${S.prompt.reports.map((id) => html`<option key=${id} value=${id}>${id}</option>`)}
+          </select>
+          <select title="compare with" value=${S.prompt.compare}
+                  onchange=${(e) => { S.prompt.compare = e.target.value; loadPromptReport(true); }}>
+            <option value="">${PDC.t('gui.prompt.no_compare', null, 'no comparison')}</option>
+            ${S.prompt.reports.filter((id) => id !== (S.prompt.report && S.prompt.report.run_id))
+              .map((id) => html`<option key=${id} value=${id}>${id}</option>`)}
+          </select>
+          <button class="small" disabled=${S.prompt.loading}
+                  onClick=${() => loadPromptReport(true)}>\u27F3 ${PDC.t('gui.prompt.refresh', null, 'Refresh')}</button>
+        </div>
+        ${!s.root ? html`<div class="tip">${PDC.t('gui.prompt.no_project', null, 'Open a project to inspect its prompt reports.')}</div>`
+        : S.prompt.loading && !S.prompt.report ? html`<div class="tip">${PDC.t('gui.prompt.loading', null, 'Loading the prompt report\u2026')}</div>`
+        : !S.prompt.report ? html`<div class="tip">${S.prompt.error || PDC.t('gui.prompt.empty', null, 'No prompt report yet \u2014 run a Task or Auto job; the report stores hashes and counts only.')}</div>`
+        : (() => {
+            const r = S.prompt.report;
+            const sections = r.sections || [];
+            const total = sections.reduce((n, x) => n + (x.token_count || 0), 0);
+            const diff = S.prompt.diff;
+            return html`
+              <div class="prompt-summary">
+                <span class="prompt-model">${r.model || '-'}</span>
+                <span class="muted small-text">${r.run_id}</span>
+                <span class="grow"></span>
+                <span class="muted small-text">${PDC.t('gui.prompt.prefix', { count: r.prefix_message_count }, 'prefix ' + r.prefix_message_count + ' msg')} \u00B7 #${String(r.prefix_hash || '').slice(0, 12)}</span>
+                <span class="prompt-total">${PDC.fmtInt(total)} ${PDC.t('gui.prompt.tokens', null, 'tokens')}</span>
+              </div>
+              <div class="prompt-actions">
+                <span class="muted small-text">${(r.schema_actions || []).length + ' ' + PDC.t('gui.prompt.schema', null, 'actions') + ' \u00B7 ' + ((r.pruned && Object.keys(r.pruned).length) || 0) + ' ' + PDC.t('gui.prompt.pruned', null, 'pruned')}</span>
+              </div>
+              <div class="prompt-list">
+                <div class="prompt-head">
+                  <span>#</span><span>${PDC.t('gui.prompt.section', null, 'section')}</span><span>${PDC.t('gui.prompt.tokens', null, 'tokens')}</span><span>${PDC.t('gui.prompt.method', null, 'method')}</span><span>${PDC.t('gui.prompt.disposition', null, 'state')}</span><span>hash</span>
+                </div>
+                ${sections.map((x) => html`
+                  <div key=${x.name} class="prompt-row" title=${x.reason || ''}>
+                    <span class="prompt-ord">${x.ordinal}</span>
+                    <span class="prompt-name">${x.name}${x.reason ? html`<span class="prompt-reason">${x.reason}</span>` : null}</span>
+                    <span class="prompt-num">${x.token_count == null ? '-' : PDC.fmtInt(x.token_count)}</span>
+                    <span class="prompt-method">${x.count_method}</span>
+                    <span class=${'prompt-disp ' + (x.disposition || '')}>${x.disposition}</span>
+                    <span class="prompt-hash mono">${'#' + String(x.content_hash || '').slice(0, 10)}</span>
+                  </div>`)}
+              </div>
+              ${r.pruned && Object.keys(r.pruned).length ? html`
+                <div class="prompt-pruned">
+                  <b>${PDC.t('gui.prompt.pruned', null, 'pruned / dropped')}</b>
+                  ${Object.keys(r.pruned).map((k) => html`<div key=${k} class="prompt-pruned-row"><code>${k}</code><span>${r.pruned[k]}</span></div>`)}
+                </div>` : null}
+              ${diff ? html`
+                <div class="prompt-diff">
+                  <b>${PDC.t('gui.prompt.compare', null, 'Compared with') + ' ' + diff.compare_run_id}</b>
+                  <span class="muted small-text">${(diff.sections.added || []).length + ' ' + PDC.t('gui.prompt.added', null, 'added') + ' \u00B7 ' + (diff.sections.removed || []).length + ' ' + PDC.t('gui.prompt.removed', null, 'removed') + ' \u00B7 ' + (diff.sections.changed || []).length + ' ' + PDC.t('gui.prompt.changed', null, 'changed') + ' \u00B7 ' + (diff.totals.delta >= 0 ? '+' : '') + diff.totals.delta + ' ' + PDC.t('gui.prompt.tokens', null, 'tokens')}</span>
+                  ${(diff.sections.changed || []).slice(0, 40).map((c) => html`
+                    <div key=${c.name} class="prompt-pruned-row"><code>${c.name}</code><span>${c.fields.join(', ')} \u00B7 ${c.before.token_count} \u2192 ${c.after.token_count}</span></div>`)}
+                </div>` : null}
+            `;
+          })()}
       </div>
       <div class="ws-body" id="wsBackups" hidden=${tab !== 'backups'}>
         <div class="ws-tools">
