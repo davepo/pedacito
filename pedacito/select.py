@@ -51,6 +51,8 @@ DEFAULT_IGNORE = [
     ".git/", "__pycache__/", ".venv/", "venv/", "env/", "node_modules/",
     ".mypy_cache/", ".pytest_cache/", ".ruff_cache/", ".tox/",
     ".pedacito/", "build/", "dist/", "*.egg-info/",
+    # pytest's per-run temp tree (BUG-009): never index or checkpoint it.
+    "pytest-of-*/",
     # Pedacito's own files.
     ".pedacito.toml", "pedacito.toml", ".pedacitoignore",
     "*.pyc", "*.pyo", "*.so", "*.bak", ".DS_Store",

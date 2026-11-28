@@ -30,7 +30,8 @@ from . import safety
 CATEGORIES = (
     "unread_edit", "format_error", "truncation", "schema_rejection",
     "test_regression", "flake", "api_hallucination", "context_overflow",
-    "permission_denial", "timeout", "budget_stop", "partial_batch", "unknown",
+    "permission_denial", "timeout", "budget_stop", "partial_batch",
+    "edit_failed", "cancelled", "unknown",
 )
 
 # Higher is more severe. Only the category ranks; the evidence order is by seq.
@@ -40,9 +41,11 @@ SEVERITY = {
     "permission_denial": 6,
     "context_overflow": 6,
     "partial_batch": 6,
+    "cancelled": 6,
     "format_error": 5,
     "schema_rejection": 5,
     "test_regression": 5,
+    "edit_failed": 5,
     "unread_edit": 4,
     "api_hallucination": 4,
     "truncation": 3,
@@ -67,7 +70,7 @@ _OBS_MARKERS = (
 _SCALAR_FIELDS = (
     "file", "action", "gate", "n", "step", "field", "stopped", "ok",
     "applied", "failed", "errors", "code", "obs_code", "phase", "rc",
-    "steps", "signal", "reason_code", "timeout_s",
+    "steps", "signal", "reason_code", "timeout_s", "stage", "stop_reason",
 )
 
 _NEXT_STEPS = {
@@ -83,6 +86,8 @@ _NEXT_STEPS = {
     "timeout": ("narrow_scope_or_raise_timeout",),
     "budget_stop": ("raise_budget_or_narrow_task",),
     "partial_batch": ("review_partial_edits",),
+    "edit_failed": ("fix_gate_errors_then_retry",),
+    "cancelled": ("rerun_to_completion",),
     "unknown": ("no_typed_evidence",),
 }
 
@@ -121,7 +126,18 @@ def typed_category(ev: dict) -> str:
     if kind == "step_rejected":
         return "schema_rejection" if ev.get("reason") == "malformed" else ""
     if kind == "gate_error":
-        return "format_error" if ev.get("gate") == "syntax" else ""
+        return "format_error" if ev.get("gate") == "syntax" else "edit_failed"
+    if kind == "run_cancelled":
+        return "cancelled"
+    if kind == "finish":
+        # A run that stopped early: a cancellation, or a non-OK finish whose
+        # gate errors were left unresolved.
+        stop = str(ev.get("stop_reason") or ev.get("error") or "").lower()
+        if "cancelled" in stop or "canceled" in stop:
+            return "cancelled"
+        if ev.get("ok") is False:
+            return "edit_failed"
+        return ""
     if kind == "verify":
         if int(ev.get("errors") or 0) <= 0:
             return ""

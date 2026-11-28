@@ -1011,7 +1011,8 @@ pedacito tools . --allow-tool write --json     # previsualiza una herramienta po
 `.pedacito/events/` y reporta la causa tipada más grave: `unread_edit`,
 `format_error`, `truncation`, `schema_rejection`, `test_regression`, `flake`,
 `api_hallucination`, `context_overflow`, `permission_denial`, `timeout`,
-`budget_stop` o `partial_batch`. En caso de empate gana el evento más antiguo.
+`budget_stop`, `partial_batch`, `edit_failed` o `cancelled`. En caso de empate
+gana el evento más antiguo.
 Cada causa lista su evidencia redactada (id del evento, número de secuencia,
 reloj relativo y unos pocos campos escalares cortos) y sus próximos pasos. Nunca
 llama a un modelo, nunca vuelve a ejecutar nada y nunca adivina lo que el modelo

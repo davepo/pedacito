@@ -51,6 +51,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -5276,11 +5277,22 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
     except sandbox.SandboxRefused as e:
         return f"ERROR: {e}"
     resolved, env = _resolved_execution_env(cfg, root)
-    rc, out, stopped, _elapsed = proc.run(
-        run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
-        max_output=cap, env=env,
-        windows_sandbox=sandbox.windows_sandbox_active(cfg),
-        bin_dirs=resolved.bin_dirs)
+    # BUG-009: a private basetemp keeps pytest's `pytest-of-<user>` tree out
+    # of the project root (also a Windows sandbox writable dir and temp env).
+    from . import testsel as testsel_mod
+    basetemp = tempfile.mkdtemp(prefix="pdc-pytest-")
+    run_argv += testsel_mod._pytest_temp_args(basetemp)
+    env = dict(env)
+    env.update(testsel_mod._pytest_temp_env(basetemp))
+    try:
+        rc, out, stopped, _elapsed = proc.run(
+            run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
+            max_output=cap, env=env,
+            windows_sandbox=sandbox.windows_sandbox_active(cfg),
+            writable_dirs=(Path(basetemp),),
+            bin_dirs=resolved.bin_dirs)
+    finally:
+        shutil.rmtree(basetemp, ignore_errors=True)
     if stopped == "error":
         return f"ERROR: could not run pytest: {str(out)[:300]}"
 
