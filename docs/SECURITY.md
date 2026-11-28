@@ -252,6 +252,9 @@ own. These settings are ignored from a project file until you read it and run
 - Endpoint redirection: `base_url`, `api_key`, `api_key_env`. A project cannot send
   your prompts to a different server.
 - Repo-code verification switches: `verify_tests`, `verify_dom`, `dom_entry`.
+- Background daemon supervision: `daemon_auto_start` and
+  `max_parallel_sessions` (the cap on concurrent background sessions). A project
+  file cannot auto-start the daemon or raise/lower the concurrency cap.
 - Anything that widens where data can go: `fetch_allowed_hosts`,
   `browser_eval_hosts`, `shell_allowlist`.
 

@@ -255,6 +255,10 @@ solo. Estos ajustes se ignoran en un archivo de proyecto hasta que lo leas y eje
 - Redirección de endpoints: `base_url`, `api_key`, `api_key_env`. Un proyecto no puede enviar
   tus prompts a un servidor distinto.
 - Interruptores de verificación del código del repositorio: `verify_tests`, `verify_dom`, `dom_entry`.
+- Supervisión del daemon en segundo plano: `daemon_auto_start` y
+  `max_parallel_sessions` (el límite de sesiones en segundo plano concurrentes). Un
+  archivo de proyecto no puede iniciar el daemon automáticamente ni subir o bajar
+  el límite de concurrencia.
 - Cualquier cosa que amplíe adónde pueden ir los datos: `fetch_allowed_hosts`,
   `browser_eval_hosts`, `shell_allowlist`.
 

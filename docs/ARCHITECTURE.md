@@ -1172,10 +1172,18 @@ for another session is refused with `session mismatch`. A non-interactive or
 
 `DaemonServer` (`daemon.py`) is a loopback-only HTTP/SSE service that owns
 isolated `WorkspaceSession`s. Each route is scoped to one session id:
-`/v1/sessions/<id>/events`, `/prompt`, `/cancel`, `/permission` and `/review`.
-Every request needs the per-run bearer token. The daemon's `quiesce` hook makes
-`check_maintenance_safe` refuse `reset` and `prune` while a daemon session is
-active.
+`/v1/sessions/<id>/events`, `/prompt`, `/cancel`, `/permission` and `/review`,
+plus the WP-4202A supervision surface `/steer` (queue a steering message) and
+`/diff` (a redacted unified diff of the session worktree). A session's lifecycle
+states are `idle`, `running`, `waiting_permission`, `done`, `failed`, `draining`
+and `closed`, and its metadata carries `task`, `progress`, `tokens`, `cost_usd`,
+`changed_files`, `error` and `background`. Concurrent background sessions
+(`ask`/`auto`/`new --background`) are bounded by `max_parallel_sessions`, and a
+submission over the cap is refused with HTTP 429. The GUI's `/api/agents` backend
+lists and steers these sessions, and `pedacito agents` / `pedacito sessions`
+supervise them from the CLI. Every request needs the per-run bearer token. The
+daemon's `quiesce` hook makes `check_maintenance_safe` refuse `reset` and `prune`
+while a daemon session is active.
 
 ### ModelLeaseManager
 

@@ -16,6 +16,8 @@ HTTP/SSE control surface:
     POST   /v1/sessions/<id>/cancel
     POST   /v1/sessions/<id>/permission
     POST   /v1/sessions/<id>/review
+    POST   /v1/sessions/<id>/steer      queue a steering message
+    GET    /v1/sessions/<id>/diff       redacted unified diff
     POST   /v1/quiesce
     POST   /v1/shutdown
 
@@ -31,6 +33,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import queue
 import secrets
 import threading
 import time
@@ -47,6 +50,14 @@ from .session_ctx import SessionContext, spawn_thread_with_context, use_session
 
 DAEMON_PROTOCOL_VERSION = "0.4.0"
 DISCOVERY_FILENAME = "daemon.json"
+
+# WP-4202A: the extended WorkspaceSession lifecycle states.
+DAEMON_SESSION_STATES = (
+    "idle", "running", "waiting_permission", "done", "failed",
+    "draining", "closed",
+)
+# States that count as "busy" for the max_parallel_sessions ceiling.
+_ACTIVE_STATES = ("running", "waiting_permission")
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 _LOOPBACK_SET = set(_LOOPBACK_HOSTS)
@@ -78,13 +89,26 @@ class WorkspaceSession:
     """One daemon-owned session and its live lifecycle state."""
 
     ctx: SessionContext
-    state: str = "idle"                 # idle | running | draining | closed
+    state: str = "idle"                 # see DAEMON_SESSION_STATES
     attached_clients: set[str] = field(default_factory=set)
     last_activity: float = field(default_factory=time.time)
     project_root: Path | None = None
     worktree_branch: str = ""
     error: str = ""
     workers: list[threading.Thread] = field(default_factory=list, repr=False)
+    # --- WP-4202A additive supervision fields ------------------------------
+    task: str = ""
+    progress: dict = field(default_factory=lambda: {
+        "phase": "", "step": 0, "max_steps": 0})
+    tokens: dict = field(default_factory=lambda: {
+        "prompt": 0, "completion": 0, "total": 0})
+    cost_usd: float = 0.0
+    changed_files: list[str] = field(default_factory=list)
+    background: bool = False
+    # Steering inbox: messages queued by POST /v1/sessions/<id>/steer are
+    # drained by the worker between gather steps (see agent.py steering).
+    steering_inbox: "queue.Queue[str]" = field(
+        default_factory=queue.Queue, repr=False)
 
     @property
     def session_id(self) -> str:
@@ -92,6 +116,9 @@ class WorkspaceSession:
 
     def metadata(self) -> dict[str, Any]:
         cfg = self.ctx.cfg
+        tokens = dict(self.tokens or {})
+        tokens.setdefault("total", int(tokens.get("prompt", 0))
+                          + int(tokens.get("completion", 0)))
         return {
             "session_id": self.ctx.session_id,
             "root": str(self.ctx.root or ""),
@@ -102,7 +129,21 @@ class WorkspaceSession:
             "profile": str(getattr(cfg, "active_profile", "") or ""),
             "created_at": self.ctx.created_at,
             "last_activity": self.last_activity,
+            # --- WP-4202A additive supervision fields ----------------------
+            "task": self.task,
+            "progress": dict(self.progress or {}),
+            "tokens": tokens,
+            "cost_usd": float(self.cost_usd or 0.0),
+            "changed_files": list(self.changed_files),
+            "error": self.error,
+            "background": bool(self.background),
         }
+
+    def queue_steering(self, message: str) -> None:
+        """Queue one steering message for the worker to drain between steps."""
+        text = str(message or "").strip()[:4000]
+        if text:
+            self.steering_inbox.put(text)
 
 
 class DaemonServer:
@@ -206,7 +247,7 @@ class DaemonServer:
             if ws.state != "closed":
                 ws.state = "draining"
         while time.monotonic() < deadline:
-            if not any(ws.state in ("running", "draining") and ws.workers
+            if not any(ws.state in (*_ACTIVE_STATES, "draining") and ws.workers
                        for ws in sessions):
                 break
             time.sleep(0.02)
@@ -370,7 +411,7 @@ class DaemonServer:
                 except OSError:
                     continue
             targets.append(ws)
-        running = [ws for ws in targets if ws.state == "running"]
+        running = [ws for ws in targets if ws.state in _ACTIVE_STATES]
         if not running:
             return True, ""
         for ws in running:
@@ -378,7 +419,7 @@ class DaemonServer:
         deadline = time.monotonic() + max(0.0, float(timeout_s or 0.0))
         while True:
             still = [ws for ws in running
-                     if ws.state in ("running", "draining")]
+                     if ws.state in (*_ACTIVE_STATES, "draining")]
             if not still:
                 break
             if time.monotonic() >= deadline:
@@ -453,7 +494,7 @@ class DaemonServer:
         out: list[str] = []
         wanted = Path(root).expanduser().resolve()
         for ws in self._all_sessions():
-            if ws.state not in ("running", "draining"):
+            if ws.state not in (*_ACTIVE_STATES, "draining"):
                 continue
             base = ws.project_root or ws.ctx.root
             try:
@@ -641,7 +682,41 @@ class DaemonServer:
                     return self._permission(ws, body)
                 if action == "review":
                     return self._review(ws, body)
+                if action == "steer":
+                    return self._steer(ws, body)
+            if len(parts) == 4 and method == "GET" and parts[3] == "diff":
+                return self._diff(ws)
         return 404, {"error": f"not found: {method} {path}"}
+
+    def _steer(self, ws: WorkspaceSession,
+               body: dict[str, Any]) -> tuple[int, Any]:
+        """Queue a steering message into the session's steering inbox."""
+        message = str(body.get("message") or body.get("text") or "").strip()
+        if not message:
+            return 400, {"error": "message is required"}
+        ws.queue_steering(message)
+        ws.last_activity = time.time()
+        return 200, {"ok": True, "session_id": ws.session_id,
+                     "queued": True}
+
+    def _diff(self, ws: WorkspaceSession) -> tuple[int, Any]:
+        """A redacted unified diff of the session's worktree / changed files."""
+        from . import safety
+        root = ws.ctx.root or ws.project_root
+        diff = ""
+        try:
+            if root is not None and (Path(root) / ".git").exists():
+                from . import worktree as worktree_mod
+                diff = worktree_mod._git_raw(
+                    root, ["diff", "HEAD", "--"])
+        except Exception:
+            diff = ""
+        return 200, {
+            "ok": True,
+            "session_id": ws.session_id,
+            "changed_files": list(ws.changed_files),
+            "diff": safety.redact(diff),
+        }
 
     def _create_or_attach(self, body: dict[str, Any]) -> tuple[int, Any]:
         sid = str(body.get("session_id") or body.get("sessionId") or "")
@@ -668,8 +743,25 @@ class DaemonServer:
             )
         except (OSError, ValueError, RuntimeError) as exc:
             return 400, {"error": f"{type(exc).__name__}: {exc}"}
+        ws.background = bool(body.get("background", False))
         ws.attached_clients.add(client)
         return 201, {"ok": True, "attached": False, **ws.metadata()}
+
+    def _max_parallel(self, cfg: Any = None) -> int:
+        """The clamped `max_parallel_sessions` ceiling (1..16, default 3)."""
+        cfg = cfg if cfg is not None else self._cfg_template
+        try:
+            return max(1, min(16, int(
+                getattr(cfg, "max_parallel_sessions", 3) or 3)))
+        except (TypeError, ValueError):
+            return 3
+
+    def _background_active_count(self) -> int:
+        """Background sessions currently running or waiting on permission."""
+        with self._lock:
+            return sum(
+                1 for ws in self._sessions.values()
+                if ws.background and ws.state in _ACTIVE_STATES)
 
     def _prompt(self, ws: WorkspaceSession,
                 body: dict[str, Any]) -> tuple[int, Any]:
@@ -677,11 +769,23 @@ class DaemonServer:
                    or body.get("message") or "").strip()
         if not task:
             return 400, {"error": "task is required"}
-        if ws.state == "running":
+        if ws.state in _ACTIVE_STATES:
             return 409, {"error": "session is busy"}
+        ws.background = ws.background or bool(body.get("background", False))
+        if ws.background:
+            limit = self._max_parallel(ws.ctx.cfg)
+            if self._background_active_count() >= limit:
+                return 429, {
+                    "error": f"max_parallel_sessions ({limit}) reached: "
+                             f"{self._background_active_count()} background "
+                             f"session(s) already running; cancel one or "
+                             f"wait for it to finish"}
         apply_ = bool(body.get("apply", False))
         client = str(body.get("client_id") or body.get("clientId") or "http")
         ws.attached_clients.add(client)
+        ws.task = task
+        ws.progress = {"phase": "running", "step": 0, "max_steps": 0}
+        ws.error = ""
         ws.state = "running"
         ws.last_activity = time.time()
         worker = spawn_thread_with_context(
@@ -698,6 +802,14 @@ class DaemonServer:
             return
         ctx = ws.ctx
         bus = ctx.event_bus
+        cfg = ctx.cfg
+        # Steering: deliver queued messages between gather steps (the same
+        # `cfg._steer` wiring the chat/REPL paths use).
+        if getattr(cfg, "allow_steering", True):
+            try:
+                cfg._steer = ws.steering_inbox
+            except Exception:
+                pass
         try:
             if bus is not None:
                 bus.emit("prompt_started", task=task[:4000], apply=bool(apply_))
@@ -710,19 +822,44 @@ class DaemonServer:
                 else:
                     result = None
             reply = ""
+            changed: list[str] = []
+            tokens: dict = {"prompt": 0, "completion": 0, "total": 0}
+            cost_usd = 0.0
             if isinstance(result, dict):
                 reply = str(result.get("reply") or result.get("digest") or "")
+                changed = list(result.get("changed_files")
+                               or result.get("changed") or [])
+                tokens = dict(result.get("tokens") or {})
+                try:
+                    cost_usd = float(result.get("cost_usd") or 0.0)
+                except (TypeError, ValueError):
+                    cost_usd = 0.0
             elif result is not None:
                 reply = str(result)
+            ws.changed_files = [str(f) for f in changed]
+            ws.tokens = {"prompt": int(tokens.get("prompt") or 0),
+                         "completion": int(tokens.get("completion") or 0),
+                         "total": int(tokens.get("total") or 0)}
+            ws.cost_usd = cost_usd
+            # Background sessions keep a rich terminal state; attached
+            # (foreground) sessions return to `idle` so an editor can prompt
+            # them again -- the pre-WP-4202A contract tests rely on that.
+            ws.state = "done" if ws.background else "idle"
+            ws.progress = {"phase": "done", "step": 1, "max_steps": 1}
             if bus is not None:
                 bus.emit("prompt_finished", ok=True, reply=reply[:8000])
         except Exception as exc:
             ws.error = f"{type(exc).__name__}: {exc}"
+            ws.state = "failed" if ws.background else "idle"
+            ws.progress = {"phase": "failed", "step": 0, "max_steps": 0}
             if bus is not None:
                 bus.emit("prompt_error", ok=False, error=ws.error[:1000])
         finally:
-            ws.state = "idle"
             ws.last_activity = time.time()
+            try:
+                cfg.__dict__.pop("_steer", None)
+            except Exception:
+                pass
 
     def _cancel(self, ws: WorkspaceSession) -> tuple[int, Any]:
         try:
@@ -931,11 +1068,75 @@ def daemon_status(state_dir: Path | str | None = None) -> dict[str, Any]:
             "info": info, "health": health}
 
 
+def run_task_in_session(ctx, task: str, apply_: bool = True) -> dict:
+    """The daemon's default worker runner: run `task` in the session's context.
+
+    Builds the LLM client and agent from the session's (warm, shared) index and
+    runs the standard task ladder. Returns a JSON-safe result the worker turns
+    into `reply` / `changed_files` / `tokens` / `cost_usd`. Every exception
+    propagates to the worker, which records it as `failed`.
+    """
+    from . import loop as loop_mod
+    from . import index as index_mod
+    from .agent import Agent
+    from .llm import LLMClient
+
+    root = ctx.root
+    cfg = ctx.cfg
+    idx = ctx.idx
+    if idx is None:
+        try:
+            idx = index_mod.Index.load(root)
+        except Exception:
+            idx = None
+        if idx is None:
+            idx = index_mod.Index(root, [])
+    client = LLMClient(cfg)
+    agent = Agent(idx, client, cfg)
+    tr = loop_mod.run_task(root, cfg, client, agent, idx, str(task),
+                           apply=bool(apply_))
+    changed: list[str] = []
+    diffs: list[str] = []
+    for r in (getattr(tr, "results", None) or []):
+        if not getattr(r, "ok", False):
+            continue
+        rel = str(getattr(r, "file", "") or "")
+        if rel:
+            changed.append(rel)
+        text = str(getattr(r, "diff", "") or "")
+        if text:
+            diffs.append(text)
+    if not changed:
+        changed = [str(f) for f in (getattr(tr, "changed", []) or [])
+                   if str(f).strip()]
+    stats = getattr(tr, "stats", {}) or {}
+    try:
+        prompt = int(stats.get("prompt_tokens")
+                     or stats.get("input_tokens") or 0)
+    except (TypeError, ValueError):
+        prompt = 0
+    try:
+        completion = int(stats.get("completion_tokens")
+                         or stats.get("output_tokens") or 0)
+    except (TypeError, ValueError):
+        completion = 0
+    return {
+        "reply": str(getattr(tr, "reply", "") or ""),
+        "changed_files": changed,
+        "diff": "\n".join(diffs),
+        "tokens": {"prompt": prompt, "completion": completion,
+                   "total": prompt + completion},
+        "cost_usd": 0.0,
+    }
+
+
 __all__ = [
     "DAEMON_PROTOCOL_VERSION",
+    "DAEMON_SESSION_STATES",
     "DaemonServer",
     "WorkspaceSession",
     "daemon_request",
     "daemon_status",
     "read_daemon_info",
+    "run_task_in_session",
 ]

@@ -874,6 +874,7 @@ de política por proyecto puede endurecerla:
 | `daemon_port` | entero | `0` | Puerto de bucle invertido para el daemon en segundo plano opcional; `0` deja que el sistema elija uno efímero. |
 | `daemon_auto_start` | bool | false | Iniciar automáticamente el daemon en segundo plano para una ejecución. Es un interruptor de ejecución: la configuración de un proyecto no puede activarlo hasta `pedacito trust`. |
 | `subagent_max_parallel` | entero | `3` | Límite de subagentes que pueden ejecutarse en paralelo. |
+| `max_parallel_sessions` | entero | `3` | Límite (validado 1–16) de sesiones en segundo plano (`--background`) que el daemon loopback ejecuta a la vez; un envío por encima del límite se rechaza hasta que una termine o se cancele. Sujeto a confianza como `daemon_auto_start`. |
 
 Los cinco modos forman una retícula estricta: `plan` ⊂ `ask` ⊂ `accept-edits` ⊂
 `workspace-write` ⊂ `danger`, y un subagente solo puede *intersectar* (nunca

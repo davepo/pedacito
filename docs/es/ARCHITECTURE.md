@@ -1173,7 +1173,14 @@ se deniega de inmediato y emite un evento `permission_decision`.
 
 `DaemonServer` (`daemon.py`) es un servicio HTTP/SSE solo de loopback que posee `WorkspaceSession`s
 aisladas. Cada ruta está limitada a un id de sesión: `/v1/sessions/<id>/events`, `/prompt`, `/cancel`,
-`/permission` y `/review`. Cada solicitud necesita el token portador de la ejecución. El hook `quiesce`
+`/permission` y `/review`, más la superficie de supervisión de WP-4202A `/steer` (encolar un mensaje de
+dirección) y `/diff` (un diff unificado redactado del worktree de la sesión). Los estados del ciclo de vida
+de una sesión son `idle`, `running`, `waiting_permission`, `done`, `failed`, `draining` y `closed`, y sus
+metadatos llevan `task`, `progress`, `tokens`, `cost_usd`, `changed_files`, `error` y `background`. Las
+sesiones en segundo plano concurrentes (`ask`/`auto`/`new --background`) están acotadas por
+`max_parallel_sessions`, y un envío por encima del límite se rechaza con HTTP 429. El backend `/api/agents`
+de la GUI lista y dirige estas sesiones, y `pedacito agents` / `pedacito sessions` las supervisan desde la
+CLI. Cada solicitud necesita el token portador de la ejecución. El hook `quiesce`
 del daemon hace que `check_maintenance_safe` rechace `reset` y `prune` mientras una sesión del daemon esté
 activa.
 
