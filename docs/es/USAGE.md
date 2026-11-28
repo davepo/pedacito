@@ -178,7 +178,9 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | Comando | Qué hace |
 |---|---|
 | `pedacito gui [PROJECT]` | Abre el panel de control en el navegador |
-| `pedacito setup [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]` | Asistente guiado de primera ejecución: inspecciona el hardware (etiquetando la VRAM desconocida como `"unknown"`), recomienda modelos `tiny`/`small`/`medium` sin conexión, ejecuta `models pull`/`serve` con consentimiento, escribe la configuración, autocalibra y ejecuta una prueba rápida opcional |
+| `pedacito setup [--offline BUNDLE_DIR] [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]` | Asistente guiado de primera ejecución: inspecciona el hardware (etiquetando la VRAM desconocida como `"unknown"`), recomienda modelos `tiny`/`small`/`medium` sin conexión, ejecuta `models pull`/`serve` con consentimiento, escribe la configuración, autocalibra y ejecuta una prueba rápida opcional. `--offline` verifica primero un paquete, no descubre servidores, omite pull/serve/calibración y fija `check_for_updates = false` y `auto_refresh_model_catalog = false` para cero llamadas de red |
+| `pedacito bundle create OUT_DIR [--include-wheels] [--json]` | Crea un paquete sin conexión: documentación, idiomas EN/ES, metadatos de gramáticas de parsers, metadatos de paquetes de prompts/modelos y wheels locales opcionales, con un `bundle-manifest.json` SHA-256 |
+| `pedacito bundle verify BUNDLE_DIR [--json]` | Verifica el esquema, la contención de rutas, el rechazo de enlaces simbólicos/junctions, el conjunto de archivos y cada digest SHA-256. Sale con 0 si es válido y 1 si no |
 | `pedacito models scan` | Encuentra servidores locales, elige modelos, escribe perfiles y los mide |
 | `pedacito models pull MODEL [--runtime ollama\|lemonade\|llama.cpp] [--yes] [--dry-run] [--json]` | Descarga de modelo con consentimiento y solo por argv (`--dry-run` imprime el argv y endpoint exactos; se rechaza sin `--yes` en modo no interactivo) |
 | `pedacito models serve MODEL [--runtime ollama\|lemonade\|llama.cpp] [--port PORT] [--yes] [--dry-run] [--json]` | Inicio de servidor de modelo con consentimiento y solo por argv mediante `processes.start` o carga nativa (`--dry-run` imprime el argv y endpoint exactos; se rechaza sin `--yes` en modo no interactivo) |
@@ -233,6 +235,36 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 
 Los benchmarks también se ejecutan desde la GUI mediante el botón **Benchmarks**; el comando
 de la CLI construye los mismos proyectos y escribe los mismos informes.
+
+### Paquetes sin conexión (air-gapped)
+
+Un paquete es una carpeta que puedes llevar a través de un aislamiento físico.
+Constrúyelo donde Pedacito está instalado, verifícalo donde lo necesitas y
+aprovisiona con `setup --offline`:
+
+```bash
+# máquina conectada
+pedacito bundle create ./pedacito-offline --include-wheels
+pedacito bundle verify ./pedacito-offline
+
+# máquina aislada (lleva antes la carpeta)
+pedacito bundle verify ./pedacito-offline
+pedacito setup --offline ./pedacito-offline --non-interactive --json
+```
+
+`bundle create` escribe la documentación raíz, `docs/` (incluidos los espejos
+en español), `locales/en.json` y `locales/es.json`, `parsers/grammars.json`,
+`packs/prompt-packs.json` y, con `--include-wheels`, los archivos `.whl` de
+`dist/` o `wheelhouse/`. `bundle-manifest.json` registra la ruta relativa POSIX
+y el SHA-256 de cada archivo. Los pesos de los modelos se excluyen a propósito.
+
+`setup --offline BUNDLE_DIR` verifica el manifiesto antes de tocar la
+configuración del usuario. Se ejecuta con `discover=False` (sin sondear
+servidores), no descarga, inicia, calibra ni ejecuta una prueba, y escribe
+`check_for_updates = false` y `auto_refresh_model_catalog = false`. Un paquete
+manipulado, incompleto, con traversal o con enlaces simbólicos sale con `1` y
+no cambia nada. Tanto `bundle` como el setup sin conexión son locales: cero
+llamadas de red.
 
 ### Codemods deterministas
 
