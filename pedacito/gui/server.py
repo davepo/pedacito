@@ -2372,8 +2372,7 @@ def _project_check(q, body):
                  "message": f.message} for f in res.findings]
         report = (res.error
                   or "\n".join(str(f) for f in res.findings)
-                  or "no DOM problems found (page loaded, module graph "
-                     "mounted, controls bound)")
+                  or "no DOM problems found (page loaded cleanly)")
         return 200, {"ok": True, "kind": kind, "passed": bool(res.ok),
                      "entry": res.entry, "error": res.error,
                      "report": report, "findings": rows}
