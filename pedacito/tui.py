@@ -59,6 +59,7 @@ from . import profiles as profiles_mod
 from . import prompts as prompts_mod
 from . import roles as roles_mod
 from . import runner as runner_mod
+from . import safety
 from . import security
 from . import select as select_mod
 from . import servers as servers_mod
@@ -153,9 +154,9 @@ _SLASH_COMMANDS = [
     "/apply", "/verify", "/skills", "/skill", "/memory", "/procs", "/security",
     "/theme", "/lang", "/picard", "/image", "/attach",
     "/pin", "/rules", "/hybrid", "/arena",
-    "/diff", "/checkpoints", "/undo", "/checkout", "/run", "/fix",
+    "/diff", "/checkpoints", "/export", "/undo", "/checkout", "/run", "/fix", "/tools",
     "/git",
-    "/update",
+    "/update", "/reload",
     "/expand", "/collapse",
     "/reset", "/sidebar", "/scroll", "/mouse", "/clear",
     "/quit", "/exit",
@@ -271,6 +272,11 @@ Pedacito TUI commands
                             guided local git: stage, scan for secrets and
                             commit (never pushes), or create a branch
   /checkpoints [N]          show the time-travel checkpoint tree
+  /export [html|md|json] [FILE]
+                            export the last session log, secrets masked
+                            (default file: session-<name>.<ext> in the project)
+  /tools [TASK]             show which tools the model is offered for a task,
+                            the reason each is on or off, and its permission
   /undo                     restore the state before the last run (or the
                             newest .pedacito/backups snapshot on old projects)
   /checkout ID              restore the whole workspace from a checkpoint
@@ -279,8 +285,10 @@ Pedacito TUI commands
   /fix                      send the last /run crash traceback into a repair
                             task
   /update [run]             check PyPI for a newer Pedacito and offer the
-                            upgrade (run skips the confirmation; editable
-                            installs get git-pull instructions)
+                             upgrade (run skips the confirmation; editable
+                             installs get git-pull instructions)
+  /reload                   refresh installed package metadata and themes
+  /NAME [ARGS...]           run a trusted package command template as a task
   /reset                    wipe .pedacito state (keeps memory and config)
   /sidebar                  toggle the activity / plan pane
   /scroll up|down|top|bottom|N
@@ -373,11 +381,18 @@ Comandos de Pedacito TUI
                             git local guiado: preparar, escanear secretos y
                             confirmar (nunca hace push) o crear una rama
   /checkpoints [N]          mostrar el árbol de checkpoints
+  /export [html|md|json] [FILE]
+                            exporta el último registro de sesión, con secretos
+                            enmascarados (archivo por defecto: session-<nombre>.<ext>)
+  /tools [TAREA]            muestra qué herramientas se ofrecen al modelo para una tarea,
+                            el motivo de cada una (activa o no) y su permiso
   /undo                     restaurar el estado anterior a la última ejecución
   /checkout ID              restaurar el espacio de trabajo desde un checkpoint
   /run [CMD]                ejecutar el punto de entrada detectado o CMD
   /fix                      enviar el último error de /run para repararlo
   /update [run]             buscar actualizaciones en PyPI y actualizar
+  /reload                   actualizar metadatos de paquetes y temas instalados
+  /NOMBRE [ARGS...]         ejecutar una plantilla de comando de paquete como tarea
   /reset                    limpiar el estado de .pedacito (conserva memoria)
   /sidebar                  mostrar u ocultar el panel de actividad / plan
   /scroll up|down|top|bottom|N  desplazar la transcripción
@@ -3846,6 +3861,16 @@ class TuiSession:
         self._evict_servers()
         client, agent, idx = self._ensure_backend()
         cfg = self.cfg
+        if agent is not None:
+            # Interactive idle compaction: compact a conversation that sat
+            # untouched for idle_compact_seconds (time.monotonic(), so wall
+            # clock changes never matter), then stamp this task as activity.
+            compact = getattr(agent, "idle_compact_if_due", None)
+            mark = getattr(agent, "mark_activity", None)
+            if callable(compact):
+                compact()
+            if callable(mark):
+                mark()
         self._sync_pins()
         if self.resume_context:
             task = self.resume_context + "\n\nNEW TASK\n" + task
@@ -3996,7 +4021,13 @@ class TuiSession:
             return
         target = Path(parts[0]).expanduser()
         if not target.is_absolute():
-            target = self.root / target
+            default_dir = str(getattr(self.cfg, "default_projects_dir", "")
+                              or "").strip()
+            if default_dir and target.name == parts[0]:
+                # A bare name opens into the configured projects folder.
+                target = Path(default_dir).expanduser() / target
+            else:
+                target = self.root / target
         target = target.resolve()
         prompt = " ".join(parts[1].split())
         if not self._security_outbound_guard(prompt):
@@ -4283,6 +4314,9 @@ class TuiSession:
         if cmd == "security":
             self._security(arg)
             return
+        if cmd == "reload":
+            self._reload_packages()
+            return
         if cmd == "theme":
             self._theme(arg)
             return
@@ -4385,11 +4419,17 @@ class TuiSession:
         if cmd == "checkpoints":
             self._checkpoints(arg)
             return
+        if cmd == "export":
+            self._export(arg)
+            return
         if cmd == "checkout":
             self._checkout(arg)
             return
         if cmd == "undo":
             self._undo()
+            return
+        if cmd == "tools":
+            self._tools_command(arg)
             return
         if cmd == "run":
             self._run_command(arg)
@@ -4431,8 +4471,55 @@ class TuiSession:
                          "system")
             self._dirty = True
             return
+        if self._custom_command(cmd, arg):
+            return
         self._append(i18n.t("tui.unknown_command", lang=self.lang, cmd=cmd),
                      "error")
+
+    def _reload_packages(self) -> None:
+        """Refresh inert package metadata and theme state without importing code."""
+        from . import packages as packages_mod
+        try:
+            project_root = packages_mod._packages_root("project", self.root)
+            user_packages = packages_mod.reload_packages()
+            project_packages = packages_mod.reload_packages(root=project_root)
+            self._reload_theme()
+            self._append(i18n.t(
+                "tui.reload.done", lang=self.lang,
+                count=len(user_packages) + len(project_packages)), "system")
+        except (OSError, ValueError) as exc:
+            self._append(i18n.t(
+                "tui.reload.error", lang=self.lang,
+                message=safety.redact(str(exc))), "error")
+
+    def _custom_command(self, name: str, arguments: str) -> bool:
+        """Run a command asset as a prompt template, never as executable code."""
+        from . import packages as packages_mod
+        try:
+            paths = packages_mod.package_asset_paths(
+                "commands", cfg=self.cfg)
+            paths += packages_mod.package_asset_paths(
+                "commands",
+                root=packages_mod._packages_root("project", self.root),
+                cfg=self.cfg)
+            command_files = []
+            for asset in paths:
+                if asset.is_file():
+                    command_files.append(asset)
+                elif asset.is_dir():
+                    command_files.extend(
+                        p for p in asset.rglob("*.md") if p.is_file())
+            match = next((p for p in command_files
+                          if p.stem.casefold() == name.casefold()), None)
+            if match is None:
+                return False
+            template = match.read_text(encoding="utf-8")
+            prompt = packages_mod.expand_command(template, arguments, self.root)
+        except (OSError, ValueError, security.SecurityError) as exc:
+            self._append(f"Custom command failed: {exc}", "error")
+            return True
+        self.run_task(prompt)
+        return True
 
     def status_report(self) -> str:
         t = self.telemetry()
@@ -5571,6 +5658,27 @@ class TuiSession:
         except OSError as exc:
             self._append(f"checkpoints: {exc}", "error")
 
+    def _export(self, arg: str = "") -> None:
+        from . import export as export_mod, sessions as sessions_mod
+        parts = str(arg or "").split()
+        fmt = "md"
+        if parts and parts[0].lower() in export_mod.FORMATS:
+            fmt = parts.pop(0).lower()
+        try:
+            log = sessions_mod.resolve_ref(self.root, "last")
+            if log is None:
+                raise export_mod.ExportError("no session log to export yet")
+            target = Path(parts[0]) if parts else Path(f"session-{log.stem}.{fmt}")
+            _, meta = export_mod.export_session(self.root, "last", fmt=fmt,
+                                                out_path=target)
+        except (export_mod.ExportError, OSError) as exc:
+            self._append(f"export: {exc}", "error")
+            return
+        red = meta["redactions"]
+        self._append(f"exported {meta['session']} -> {meta['path']} "
+                     f"({red['redacted']} redacted, {red['masked']} masked)",
+                     "system")
+
     def _checkout(self, arg: str) -> None:
         checkpoint_id = str(arg or "").strip()
         if not checkpoint_id:
@@ -5594,6 +5702,23 @@ class TuiSession:
                          "system")
         if result.get("safety_id"):
             self._append(f"  safety snapshot: {result['safety_id']}", "system")
+
+    def _tools_command(self, arg: str) -> None:
+        """/tools [TASK]: the same availability view as `pedacito tools`,
+        read-only (nothing is run)."""
+        from . import tools as tools_mod
+        try:
+            rows = tools_mod.inspect_tools(self.cfg, self.idx, arg or "")
+        except Exception as exc:
+            self._append(f"tools: {exc}", "error")
+            return
+        lines = [i18n.t("tui.tools.header", lang=self.lang)]
+        for row in rows:
+            state = (i18n.t("tui.tools.on", lang=self.lang) if row.active
+                     else i18n.t("tui.tools.off", lang=self.lang))
+            lines.append(f"  {state:<4} {row.name:<16} {row.reason:<19} "
+                         f"{row.permission}")
+        self._append("\n".join(lines), "system")
 
     def _undo(self) -> None:
         result = checkpoints_mod.undo_last_run(self.root)

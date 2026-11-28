@@ -17,10 +17,21 @@ pip install -e ".[dev]"
 ```bash
 pytest -q                       # the full suite
 pytest -q tests/test_doc_sync.py tests/test_release_hygiene.py   # docs and release guards
-ruff check pedacito tests       # lint
+ruff check pedacito tests scripts  # lint
+python scripts/quality_gate.py --all  # dead-code, perf budget and prompt-bloat gates
 ```
 
 Python 3.11 or newer is required. Tests must not need a running model server.
+
+## Continuous quality gates
+
+[`scripts/quality_gate.py`](../scripts/quality_gate.py) enforces three automated CI baselines:
+
+- **Dead-code reachability (`--dead-code`):** runs a stdlib `ast` module, function, and class reachability sweep over `pedacito/` (plus optional `vulture` when installed on `PATH`), consulting [`scripts/dead_code_allowlist.json`](../scripts/dead_code_allowlist.json) for known dynamic entrypoints, public APIs, platform hooks, and legacy items slated for cleanup.
+- **Performance budgets (`--perf`):** measures cold import latency (`pedacito`), indexing a 50-file Python fixture with `index.build`, and `/api/state` handler latency against [`perf_budget.json`](../perf_budget.json). Pass `--multiplier FLOAT` (CI uses `--multiplier 2.0`) to scale `max_ms` ceilings on slower runners.
+- **Prompt-token bloat (`--prompt-bloat`):** verifies that the `lean` two-phase, `lean` interleaved, and default `standard` gather system prompts + schemas stay within the token ceilings pinned in [`perf_budget.json`](../perf_budget.json).
+
+Run `python scripts/quality_gate.py --all --json` for a machine-readable report (exit `0` on pass, `1` on regression).
 
 ## Codebase map
 

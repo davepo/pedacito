@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -28,10 +29,11 @@ from .. import __version__ as PED_VERSION
 from .. import checkpoints as checkpoints_mod
 from .. import gitops
 from .. import i18n
+from .. import prompt_inspect as prompt_inspect_mod
 from .. import review as review_mod
 from .. import prompts as prompts_mod
 from .. import runner as runner_mod
-from .. import security, themes as themes_mod, workspace
+from .. import safety, security, themes as themes_mod, workspace
 from .. import update as update_mod
 from .. import config as config_mod
 from ..config import ConfigError
@@ -135,7 +137,17 @@ def index_html(data: bytes) -> bytes:
 def list_dir(path: str, show_files: bool, hidden: bool) -> dict:
     """One directory for the folder browser."""
     home = Path.home()
-    start = path or (str(STATE.root.parent) if STATE.root else str(home))
+    # A configured default_projects_dir wins over the open project's parent
+    # (and home) as the browser's starting folder, so New / folder pickers
+    # open where the user keeps projects.
+    default_dir = ""
+    cfg = STATE.cfg
+    if cfg is not None:
+        raw = str(getattr(cfg, "default_projects_dir", "") or "").strip()
+        if raw:
+            default_dir = str(Path(raw).expanduser())
+    start = path or (default_dir or (str(STATE.root.parent)
+                                     if STATE.root else str(home)))
     p = Path(start).expanduser()
     try:
         p = p.resolve()
@@ -318,6 +330,161 @@ def _busy_reply(job):
               "or press Stop."})
 
 
+# --- Agent View backend (WP-4202A): live daemon / background sessions --------
+
+def _daemon_sessions() -> list:
+    """Live daemon sessions, or [] when no daemon is running. Never raises and
+    never blocks for long (2 s timeout): the GUI poll must stay responsive."""
+    try:
+        from .. import daemon as daemon_mod
+        code, body = daemon_mod.daemon_request("GET", "/v1/sessions",
+                                               timeout=2.0)
+        if code != 200:
+            return []
+        return list(body.get("sessions") or [])
+    except Exception:
+        return []
+
+
+def _agent_call(method: str, path: str, body=None):
+    """Call the loopback daemon; (None, None) when no daemon is running."""
+    from .. import daemon as daemon_mod
+    code, res = daemon_mod.daemon_request(method, path, body, timeout=3.0)
+    if code == 0:
+        return None, {"ok": False, "detail": "daemon not running"}
+    return code, res
+
+
+_AGENT_SID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
+_AGENT_DIFF_CAP = 200_000
+
+
+def _agent_sid_ok(sid: str) -> bool:
+    """A session id is spliced into a daemon URL, so only plain id characters
+    pass; `..` and separators never reach the loopback request."""
+    return bool(_AGENT_SID_RE.match(sid or "")) and ".." not in sid
+
+
+def _agent_text(value, limit: int) -> str:
+    """Session text (task, errors, file names) as the page may show it."""
+    text = security.redact_secrets_in_text(safety.redact(str(value or "")))
+    return text[:limit]
+
+
+def _agent_row(row: dict) -> dict:
+    out = dict(row)
+    if "task" in row:
+        out["task"] = _agent_text(row.get("task"), 400)
+    if "error" in row:
+        out["error"] = _agent_text(row.get("error"), 1000)
+    if "changed_files" in row:
+        out["changed_files"] = [_agent_text(f, 300)
+                                for f in (row.get("changed_files") or [])][:500]
+    return out
+
+
+def _agents_list(q, body=None):
+    rows = [_agent_row(r) for r in _daemon_sessions() if isinstance(r, dict)]
+    return 200, {"ok": True, "agents": rows}
+
+
+def _agent_attach(sid, body=None):
+    code, res = _agent_call(
+        "POST", "/v1/sessions", {"session_id": sid, "client_id": "gui"})
+    if code is None:
+        return 503, res
+    if code not in (200, 201):
+        return code, {"ok": False,
+                      "detail": res.get("error") or f"status {code}"}
+    return 200, {"ok": True, "agent": _agent_row(res)}
+
+
+def _agent_steer(sid, body=None):
+    message = str((body or {}).get("message")
+                  or (body or {}).get("text") or "").strip()
+    if not message:
+        return 400, {"ok": False, "detail": "message is required"}
+    code, res = _agent_call("POST", f"/v1/sessions/{sid}/steer",
+                            {"message": message})
+    if code is None:
+        return 503, res
+    if code != 200:
+        return code, {"ok": False,
+                      "detail": res.get("error") or f"status {code}"}
+    return 200, {"ok": True, "steered": True, **res}
+
+
+def _agent_cancel(sid, body=None):
+    code, res = _agent_call("POST", f"/v1/sessions/{sid}/cancel", {})
+    if code is None:
+        return 503, res
+    if code != 200:
+        return code, {"ok": False,
+                      "detail": res.get("error") or f"status {code}"}
+    return 200, {"ok": True, "cancelled": True, **res}
+
+
+def _agent_diff(sid, body=None):
+    code, res = _agent_call("GET", f"/v1/sessions/{sid}/diff")
+    if code is None:
+        return 503, res
+    if code != 200:
+        return code, {"ok": False,
+                      "detail": res.get("error") or f"status {code}"}
+    diff = security.redact_secrets_in_text(safety.redact(str(res.get("diff") or "")))
+    return 200, {"ok": True, "session_id": sid,
+                 "changed_files": [_agent_text(f, 300)
+                                   for f in (res.get("changed_files") or [])][:500],
+                 "diff": diff[:_AGENT_DIFF_CAP],
+                 "truncated": len(diff) > _AGENT_DIFF_CAP}
+
+
+def _agents_route(method: str, path: str, query, body):
+    """Dispatch `/api/agents` (list) and `/api/agents/<id>/<action>` routes."""
+    parts = [p for p in path.split("/") if p]
+    if method == "GET":
+        if len(parts) == 2:
+            return _agents_list(query, body)
+        if len(parts) == 4 and parts[3] == "diff":
+            if not _agent_sid_ok(parts[2]):
+                return 400, {"ok": False, "detail": "bad session id"}
+            return _agent_diff(parts[2])
+        return 404, {"ok": False, "detail": "not found"}
+    if len(parts) != 4:
+        return 404, {"ok": False, "detail": "not found"}
+    sid, action = parts[2], parts[3]
+    if not _agent_sid_ok(sid):
+        return 400, {"ok": False, "detail": "bad session id"}
+    if action == "attach":
+        return _agent_attach(sid, body)
+    if action == "steer":
+        return _agent_steer(sid, body)
+    if action == "cancel":
+        return _agent_cancel(sid, body)
+    return 404, {"ok": False, "detail": f"unknown agent action {action!r}"}
+
+
+@post("/api/reload")
+def _reload_packages(q, body=None):
+    """Refresh the current package inventory without executing package code."""
+    from .. import packages as packages_mod
+    from .. import safety
+    root = _project_root()
+    project_root = (packages_mod._packages_root("project", root)
+                    if root is not None else None)
+    try:
+        user = packages_mod.reload_packages()
+        project = (packages_mod.reload_packages(root=project_root)
+                   if project_root is not None else [])
+        return 200, {"ok": True, "packages": [
+            {"name": item.name, "version": item.version, "kind": item.kind,
+             "path": safety.redact(item.path.as_posix()),
+             "trusted": item.trusted}
+            for item in user + project]}
+    except (OSError, ValueError) as exc:
+        return 400, {"ok": False, "detail": safety.redact(str(exc))}
+
+
 @get("/api/state")
 def _state(q, body=None):
     # `status` carries the header/engine telemetry; the chat transcript rides
@@ -341,6 +508,38 @@ def _engine(q, body=None):
 @get("/api/snapshot")
 def _snapshot(q, body=None):
     return 200, STATE.snapshot()
+
+
+# --- optional extras (pedacito.deps): status and confirmation-gated install ---
+
+@get("/api/deps")
+def _deps(q, body=None):
+    """Live status of every optional extra (no subprocess beyond local
+    install-method detection; nothing is installed)."""
+    from .. import deps as deps_mod
+    return 200, {"ok": True,
+                 "extras": [deps_mod.status_to_dict(s)
+                            for s in deps_mod.all_extras_status()]}
+
+
+@post("/api/deps/install")
+def _deps_install(q, body=None):
+    """Install one extra. Confirmation-gated in the Settings dialog: the page
+    asks the user to confirm, then posts `{name, confirm: true}`. `dry_run`
+    returns the argv list without running it. Never runs a shell."""
+    from .. import deps as deps_mod
+    body = body or {}
+    name = str(body.get("name") or "").strip().lower()
+    if name not in deps_mod.EXTRAS:
+        return 400, {"ok": False,
+                     "detail": f"unknown extra {name!r} "
+                               f"(extras: {', '.join(deps_mod.EXTRAS)})"}
+    confirm = bool(body.get("confirm"))
+    dry_run = bool(body.get("dry_run"))
+    timeout_s = int(body.get("timeout_s") or 300) or 300
+    result = deps_mod.install_extra(name, confirm=confirm, dry_run=dry_run,
+                                    timeout_s=timeout_s)
+    return 200, {"ok": result["ok"], **result}
 
 
 # --- auto-update (pedacito.update): notice, manual check, upgrade, restart ----
@@ -1220,9 +1419,82 @@ def _plan(q, body=None):
     return 200, plan_payload()
 
 
+@get("/api/prompt/report")
+def _prompt_report(q, body=None):
+    """Read-only provenance for this session's latest prompt report.
+
+    Reports are project-local and session-tagged: a report written by another
+    session (or another project) is never returned here. Only hashes, counts,
+    IDs and dispositions are exposed -- the inspector stores no prompt text.
+    """
+    with STATE.lock:
+        root = STATE.root
+        session_id = STATE.session_id
+    if root is None:
+        return 200, {"ok": True, "report": None, "reports": [],
+                     "detail": "No project is open."}
+    run_id = str((q.get("run_id") or [""])[0] or "").strip()
+    compare_id = str((q.get("compare") or [""])[0] or "").strip()
+    reports = prompt_inspect_mod.list_reports(root, session_id=session_id,
+                                              limit=20)
+    if run_id:
+        if not prompt_inspect_mod.valid_run_id(run_id):
+            return 400, {"ok": False, "detail": "Invalid run id."}
+        report = prompt_inspect_mod.load_report(
+            root, run_id, session_id=session_id)
+        if report is None:
+            return 404, {"ok": False,
+                         "detail": f"No prompt report {run_id!r} in this session."}
+    else:
+        report = prompt_inspect_mod.latest_report(
+            root, session_id=session_id)
+    payload = {
+        "ok": True,
+        "session_id": session_id,
+        "reports": reports,
+        "report": (prompt_inspect_mod.report_to_dict(report)
+                   if report is not None else None),
+    }
+    if report is None:
+        payload["detail"] = ("No prompt report for this session yet; run a "
+                             "task first.")
+        return 200, payload
+    if compare_id:
+        other = (prompt_inspect_mod.load_report(root, compare_id,
+                                                session_id=session_id)
+                 if prompt_inspect_mod.valid_run_id(compare_id) else None)
+        if other is None:
+            payload["detail"] = (f"No prompt report {compare_id!r} in this "
+                                 "session to compare with.")
+        else:
+            payload["compare"] = prompt_inspect_mod.report_to_dict(other)
+            payload["diff"] = prompt_inspect_mod.compare_reports(report, other)
+    return 200, payload
+
+
 @get("/api/settings")
 def _settings(q, body=None):
     return 200, settings_api.payload()
+
+
+@get("/api/autopsy")
+def _autopsy(q, body=None):
+    """"Why did this fail?": the same pure autopsy `pdc autopsy --last` runs,
+    over the open project's typed event logs. Read-only; no model call."""
+    from .. import autopsy as autopsy_mod
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": i18n.t("gui.autopsy.no_project")}
+    run_id = str((q.get("run") or ["last"])[0] or "last").strip()[:200]
+    result = autopsy_mod.autopsy(Path(root), run_id or "last")
+    out = autopsy_mod.payload(result)
+    out["ok"] = True
+    out["label"] = i18n.t(f"autopsy.category.{result.category}")
+    out["next_labels"] = [i18n.t(f"autopsy.next.{code}")
+                          for code in result.next_steps]
+    out["evidence_lines"] = [autopsy_mod.render_evidence(item)
+                             for item in result.evidence]
+    return 200, out
 
 
 # --- non-blocking secret & credential guard ------------------------------------
@@ -2100,8 +2372,7 @@ def _project_check(q, body):
                  "message": f.message} for f in res.findings]
         report = (res.error
                   or "\n".join(str(f) for f in res.findings)
-                  or "no DOM problems found (page loaded, module graph "
-                     "mounted, controls bound)")
+                  or "no DOM problems found (page loaded cleanly)")
         return 200, {"ok": True, "kind": kind, "passed": bool(res.ok),
                      "entry": res.entry, "error": res.error,
                      "report": report, "findings": rows}
@@ -2953,13 +3224,16 @@ POST_ROUTES["/api/calibrate"] = _models_calibrate
 @post("/api/calibrate/all")
 def _calibrate_all(q, body):
     """Calibrate every LOCAL profile in turn as one background job. Hosted
-    profiles are excluded; `recalibrate` re-measures fresh cards too. The
-    modal polls /api/state's `calibration` map for per-profile progress."""
+    profiles are excluded; `recalibrate` re-measures fresh cards too and
+    `stale_only` calibrates only local profiles whose card is missing or
+    stale. The modal polls /api/state's `calibration` map for progress."""
     recalibrate = bool(body.get("recalibrate"))
+    stale_only = bool(body.get("stale_only"))
     mode = "full" if str(body.get("mode", "")) == "full" else "quick"
     job = jobs.spawn("calibrate", "calibrating all local profiles",
                      lambda j: jobs.run_calibrate_all(
-                         j, {"recalibrate": recalibrate, "mode": mode}))
+                         j, {"recalibrate": recalibrate, "mode": mode,
+                             "stale_only": stale_only}))
     return _busy_reply(job)
 
 
@@ -3249,35 +3523,30 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
     def _discard_request_body(self) -> None:
-        """Consume a POST body we refuse before parsing it.
+        """Consume a request body we refuse before parsing it.
 
         A handler that answers and closes while the client is still sending a
         body makes Windows abort the connection (WinError 10053) before the
         client reads the 403/404/413 response. Draining the body first keeps
-        the refusal graceful on every platform; the cap matches MAX_BODY so a
-        hostile Content-Length cannot make us read forever."""
-        try:
-            n = max(0, int(self.headers.get("Content-Length") or 0))
-        except ValueError:
-            return
-        if (self.headers.get("Expect") or "").lower() == "100-continue":
-            # The client is waiting for a 100 before sending; closing with the
-            # refusal is already graceful and reading here would block.
-            return
-        remaining = min(n, MAX_BODY)
-        while remaining > 0:
-            try:
-                chunk = self.rfile.read(min(65536, remaining))
-            except OSError:
-                return
-            if not chunk:
-                return
-            remaining -= len(chunk)
+        the refusal graceful on every platform; `review.discard_request_body`
+        streams it away within an explicit byte cap and deadline, and never
+        sends 100 Continue to a request we have already refused."""
+        review_mod.discard_request_body(self)
 
     def do_GET(self):
         try:
             if not review_mod.request_allowed(self, post=False):
+                self._discard_request_body()
                 self._json(403, {"ok": False})
+                return
+            # GET bodies are unusual but legal, and clients that send `{}` on
+            # every request would otherwise leave unread bytes. Validate the
+            # declared body first: a short/invalid body is refused, never
+            # treated as a successful empty GET.
+            try:
+                review_mod.read_request_body(self, limit=MAX_BODY)
+            except review_mod.RequestBodyError as e:
+                self._json(e.status, {"ok": False, "detail": e.detail})
                 return
             url = urlparse(self.path)
             query = parse_qs(url.query)
@@ -3289,6 +3558,10 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if url.path.startswith("/preview/"):
                 self._preview(url.path[len("/preview/"):])
+                return
+            if url.path == "/api/agents" or url.path.startswith("/api/agents/"):
+                code, obj = _agents_route("GET", url.path, query, None)
+                self._json(code, obj)
                 return
             if url.path == "/favicon.ico":
                 self._send(200, FAVICON_SVG, "image/svg+xml")
@@ -3322,20 +3595,37 @@ class _Handler(BaseHTTPRequestHandler):
                                  "detail": "Origin/Referer is not loopback"})
                 return
             url = urlparse(self.path)
+            if url.path == "/api/agents" or url.path.startswith("/api/agents/"):
+                self._discard_request_body()
+                body = {}
+                if url.path != "/api/agents":
+                    try:
+                        raw = review_mod.read_request_body(self, limit=MAX_BODY)
+                        body = json.loads(raw) if raw.strip() else {}
+                        if not isinstance(body, dict):
+                            body = {}
+                    except review_mod.RequestBodyError as e:
+                        self._json(e.status, {"ok": False, "detail": e.detail})
+                        return
+                    except ValueError:
+                        body = {}
+                code, obj = _agents_route("POST", url.path, parse_qs(url.query),
+                                          body)
+                self._json(code, obj)
+                return
             route = POST_ROUTES.get(url.path)
             if route is None:
                 self._discard_request_body()
                 self._json(404, {"ok": False})
                 return
             try:
-                n = max(0, int(self.headers.get("Content-Length") or 0))
-            except ValueError:
-                n = 0
-            if n > MAX_BODY:
-                self._discard_request_body()
-                self._json(413, {"ok": False, "detail": "Request too large."})
+                raw = review_mod.read_request_body(self, limit=MAX_BODY)
+            except review_mod.RequestBodyError as e:
+                # A short, timed-out, invalid-length or oversized body is
+                # refused before the route sees anything: partial JSON that
+                # happens to parse must never reach a mutating handler.
+                self._json(e.status, {"ok": False, "detail": e.detail})
                 return
-            raw = self.rfile.read(n)
             try:
                 body = json.loads(raw) if raw.strip() else {}
             except ValueError:

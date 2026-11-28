@@ -51,16 +51,19 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime
 from html import unescape as _html_unescape
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
-from . import browser, fileio, proc, safety, sandbox, security, sessions, vision
+from . import browser, env_resolve, fileio, proc, safety, sandbox, security, sessions, vision
 from . import edits as edits_mod
 
 TOOL_HELP = """\
@@ -119,6 +122,9 @@ serve    - manage background servers (opt-in). args: symbol (start, list,
 lsp      - exact language-server symbols/diagnostics (opt-in). args: symbol
            (definition, references, hover, diagnostics), file, start=line,
            end=column
+api      - exact public signatures from a library the task names, read from
+           static .pyi/.py/.d.ts declarations (never imports it). args:
+           symbol (library name), pattern (optional symbol fragment)
 rename   - mechanically rename ONE definition and its references in the
            files that import it (refuses ambiguous names). args: symbol (old
            name), to (new name)
@@ -127,6 +133,14 @@ rename_symbol - deterministic multi-file rename: every exact identifier
            importers); strings and comments are never touched, every changed
            file must still parse, nothing lands if one would break. args:
            symbol (old name), to (new name), optional file (scope)
+codemod  - run one deterministic source recipe from the `codemod` catalog
+           (list/preview/apply): add/remove import, print->logger, extract a
+           constant, add annotation, add/remove parameter, wrap try/context,
+           move symbol/file, replace deprecated, add re-export. args:
+           operation (list|preview|apply), recipe (id from list), file
+           (project-relative target), symbol (recipe target), options
+           (JSON object of string values); list/preview never write, apply
+           needs allow_write and the same policy/snapshot rules as a write.
 write    - overwrite a whole file with text. args: file, content
 append   - add text to the END of a file.    args: file, content
 move     - rename/move one file.             args: file (old), to (new)
@@ -185,8 +199,8 @@ STEP_SCHEMA = {
                      "screenshot", "browser",
                      "todo",
                      "remember", "skill", "task", "fetch", "fetch_url",
-                     "web_search", "question", "mcp", "mcp_call",
-                     "done"],
+                     "web_search", "question", "mcp", "mcp_call", "lsp", "api",
+                     "codemod", "done"],
         },
         "file": {"type": "string",
                  "description": "For read/write/append/move/delete/undo. For "
@@ -228,6 +242,22 @@ STEP_SCHEMA = {
                                   "server/tool, or server to list its tools. "
                                   "Empty otherwise.",
                    "maxLength": 200},
+        "recipe": {"type": "string",
+                   "description": "For codemod: the catalog recipe id from "
+                                  "operation=list (for example add_import). "
+                                  "Empty otherwise.",
+                   "maxLength": 80},
+        "operation": {"type": "string",
+                      "description": "For codemod: list, preview or apply. "
+                                     "Preview and list never write; apply "
+                                     "needs allow_write. Empty otherwise.",
+                      "maxLength": 20},
+        "options": {"type": "string",
+                    "description": "For codemod: a JSON object of string "
+                                   "option values, e.g. {\"module\": "
+                                   "\"os\"}; use operation=list for each "
+                                   "recipe's option names. Empty otherwise.",
+                    "maxLength": 4000},
         "url": {"type": "string",
                 "description": "For fetch_url: the exact http(s) URL to read. "
                                "Empty otherwise.",
@@ -268,9 +298,10 @@ STEP_SCHEMA = {
                "maxLength": 200},
         "command": {"type": "string",
                     "description": "For run/screenshot: executable and "
-                                   "arguments, e.g. 'pytest -q'. For browser: "
-                                   "a URL or a command that prints one. No "
-                                   "pipes or redirection. Empty otherwise.",
+                                   "arguments, e.g. 'pytest -q'; <= 300 chars, "
+                                   "single argv command, no shell pipes/&&. "
+                                   "For browser: URL or command that prints "
+                                   "one. Empty otherwise.",
                     "maxLength": 300},
         "content": {"type": "string",
                     "description": "For write/append: at most ~120 lines of file "
@@ -326,6 +357,8 @@ MCP_CALL_ACTION = "mcp_call"
 FETCH_URL_ACTION = "fetch_url"
 WEB_SEARCH_ACTION = "web_search"
 GENERATE_IMAGE_ACTION = "generate_image"
+API_ACTION = "api"
+CODEMOD_ACTION = "codemod"
 WRITE_ACTIONS = (WRITE_ACTION, APPEND_ACTION)
 MUTATING_ACTIONS = WRITE_ACTIONS + (MOVE_ACTION, DELETE_ACTION, UNDO_ACTION)
 
@@ -351,6 +384,21 @@ _RUN_TEST_PROMPT_RE = re.compile(
     r"\b(?:test|tests|testing|pytest|fail|fails|failed|failure|bug|bugs|"
     r"fix|fixes|fixing|error|errors|traceback|tracebacks|reproduce|"
     r"reproduction|broken|assert|assertion|regression|repro)\b", re.I)
+
+# The deterministic codemod action is offered only on paths that ask for a
+# mechanical source transformation: adding a tool to every schema would grow
+# the gather prompt (and change its prefix) for tasks that never touch one.
+# Matching is case-insensitive and deliberately broad enough to catch the
+# recipe vocabulary a user actually writes.
+_CODEMOD_PROMPT_RE = re.compile(
+    r"\b(?:codemod|recipe|refactor|mechanical(?:ly)?|ast|"
+    r"imports?|from[- ]import|annotation|annotate|type hints?|"
+    r"constants?|extract|deprecat(?:e|ed|ion)|re-?exports?|"
+    r"parameters?|arguments?|signature|"
+    r"print|prints|logging|logger|"
+    r"try[/ ]except|exception handling|context manager|"
+    r"move (?:a )?(?:symbol|function|method|class|file)|"
+    r"wrap (?:a |the )?(?:function|method|body))\b", re.I)
 
 # Optional/specialized actions and the prompt words that justify keeping
 # them even when the repository's stats call them unused. Matching is
@@ -390,16 +438,24 @@ _PRUNE_TRIGGERS = {
                              r"screen|desktop)\b", re.I),
     "browser": re.compile(r"\b(browser|web page|website|url|http|localhost|"
                           r"headless|chromium)\b", re.I),
+    CODEMOD_ACTION: _CODEMOD_PROMPT_RE,
 }
 
 
-def _prune_optional_actions(cfg, actions: list[str]) -> list[str]:
+def _prune_optional_actions(cfg, actions: list[str], *,
+                            force: tuple[str, ...] = (),
+                            pruned: list[str] | None = None,
+                            forced: list[str] | None = None) -> list[str]:
     """Drop enabled-but-stale optional actions from the prompt schema.
 
     A tool is pruned only when dynamic_tool_pruning is on, the repository has
     reached the task threshold, the tool has gone unused that long, and the
     current task text contains none of its trigger words. Core actions are
     never candidates; config-disabled actions are already absent.
+
+    `force` (the task's `--allow-tool` names) keeps a pruned action; it never
+    touches anything else. `pruned` and `forced` collect what was removed and
+    what was kept only because of `force`, for the inspector.
     """
     if not getattr(cfg, "dynamic_tool_pruning", True):
         return actions
@@ -430,7 +486,15 @@ def _prune_optional_actions(cfg, actions: list[str]) -> list[str]:
         if _PRUNE_TRIGGERS[action].search(prompt):
             kept.append(action)
             continue
-        # stale and untriggered: omit its schema and its help entry
+        # stale and untriggered: omit its schema and its help entry, unless
+        # the task explicitly allows it (--allow-tool)
+        if action in force:
+            kept.append(action)
+            if forced is not None:
+                forced.append(action)
+            continue
+        if pruned is not None:
+            pruned.append(action)
     return kept
 
 
@@ -474,6 +538,16 @@ def _run_test_offered(cfg) -> bool:
     if _repo_has_tests(cfg):
         return True
     return bool(_RUN_TEST_PROMPT_RE.search(
+        str(getattr(cfg, "_task_text", "") or "")))
+
+
+def _codemod_offered(cfg) -> bool:
+    """`codemod` enters the schema only when the task asks for a mechanical
+    source transformation. Offering is not permission: `list`/`preview` are
+    read-only, and `apply` still needs allow_write plus the write policy
+    (and its snapshots) at call time. Tasks that never mention a recipe keep
+    the previous schema and prompt byte-for-byte."""
+    return bool(_CODEMOD_PROMPT_RE.search(
         str(getattr(cfg, "_task_text", "") or "")))
 
 
@@ -529,6 +603,40 @@ def _image_gen_offered(cfg) -> bool:
     return security.permission_broker_active()
 
 
+def _api_offered(cfg) -> bool:
+    """`api` enters the schema only when the task text names a library that
+    the project's own manifests declare exactly. That keeps the default
+    schema and prompt byte-identical on every path that does not ask for an
+    external API. Reading manifests is static; it never executes a manager."""
+    root = getattr(cfg, "_root", None) or getattr(cfg, "root", None)
+    task = str(getattr(cfg, "_task_text", "") or "")
+    if not root or not task.strip():
+        return False
+    try:
+        from . import api_oracle
+        return bool(api_oracle.named_libraries(Path(root), task))
+    except Exception:
+        return False
+
+
+def api_injection(cfg) -> str:
+    """A bounded named-library API block for the gather prompt, or ''.
+
+    The block is built only from exact task-named libraries, and only from the
+    static index (`.pyi`/`.py`/`.d.ts`), so prompt assembly never executes a
+    package or a toolchain. Tasks that name no declared dependency are
+    untouched."""
+    root = getattr(cfg, "_root", None) or getattr(cfg, "root", None)
+    task = str(getattr(cfg, "_task_text", "") or "")
+    if not root or not task.strip():
+        return ""
+    try:
+        from . import api_oracle
+        return api_oracle.injection(Path(root), task, cfg)
+    except Exception:
+        return ""
+
+
 def mcp_injection(cfg) -> str:
     """The compact MCP TOOLS block for the gather prompt: the relevant named
     tools' one-line signatures (server.name(args) -- summary), or '' when
@@ -573,6 +681,8 @@ _FIELD_ACTION_FRAGMENTS = {
         (("generate_image",),
          "For generate_image, the output image path (defaults to "
          ".pedacito/images/)."),
+        (("codemod",),
+         "For codemod, the project-relative source file the recipe targets."),
     ],
     "start": [
         (("read",), "For read."),
@@ -583,6 +693,8 @@ _FIELD_ACTION_FRAGMENTS = {
         (("find",), "For find: a name/signature/summary fragment."),
         (("git",), "For git: the git arguments."),
         (("fetch",), "For fetch: the URL."),
+        (("api",),
+         "For api: an optional public symbol or fragment to look up."),
         (("browser",),
          "For browser: optional actions like 'press Enter; hold Space 1.5; "
          "click #start; wait 2; eval <js>' -- hold keeps a key DOWN for N "
@@ -597,13 +709,20 @@ _FIELD_ACTION_FRAGMENTS = {
         (("read",), "or for read when file is empty (reads that definition)."),
         (("skill",), "For skill: the skill name."),
         (("mcp",), "For mcp: server/tool, or server to list its tools."),
+        (("api",),
+         "For api: the exact library name from the task (or the library "
+         "whose API you need)."),
+        (("codemod",),
+         "For codemod: the recipe's target symbol (empty when the recipe "
+         "ignores it)."),
     ],
     "command": [
         (("run", "screenshot"),
-         "For run/screenshot: executable and arguments, e.g. 'pytest -q'."),
+         "For run/screenshot: executable and arguments, e.g. 'pytest -q'; "
+         "<= 300 chars, single argv command, no shell pipes/&&."),
         (("browser",),
-         "For browser: a URL or a command that prints one. No pipes or "
-         "redirection."),
+         "For browser: URL or command that prints one; <= 300 chars, single "
+         "argv command, no shell pipes/&&."),
     ],
     "content": [
         (("write", "append"),
@@ -741,6 +860,14 @@ def build_gather_json_schema(allowed_actions: list[str],
             + ordered[ordered.index("symbol") + 1:]
         if not compact:
             required += ["prompt", "size"]
+    if CODEMOD_ACTION in actions:
+        # `recipe`/`operation`/`options` join the flat field set only while
+        # the task asks for a codemod; the default schema stays byte-identical.
+        ordered = ordered[:ordered.index("symbol") + 1] \
+            + ["recipe", "operation", "options"] \
+            + ordered[ordered.index("symbol") + 1:]
+        if not compact:
+            required += ["recipe", "operation", "options"]
     if step_reasoning_first:
         ordered = ["reasoning"] + [k for k in ordered if k != "reasoning"]
         schema["properties"]["reasoning"]["description"] = (
@@ -751,111 +878,316 @@ def build_gather_json_schema(allowed_actions: list[str],
     return schema
 
 
+def _lean_offer_rows(cfg, core) -> list[tuple[str, str | None]]:
+    """The lean profile's 4-tool core: `read` and `done` always present,
+    `write` gated by allow_write, `run` gated by allow_shell. The schema and
+    the inspector read this same table, so neither can offer a tool the lean
+    core excludes."""
+    allow_write = bool(getattr(cfg, "allow_write", False))
+    allow_shell = bool(getattr(cfg, "allow_shell", False))
+    rows: list[tuple[str, str | None]] = []
+    for action in core:
+        if action == "write" and not allow_write:
+            rows.append((action, "config_disabled"))
+        elif action == "run" and not allow_shell:
+            rows.append((action, "config_disabled"))
+        else:
+            rows.append((action, None))
+    return rows
+
+
+def _offer_rows(cfg) -> list[tuple[str, str | None]]:
+    """Every action this run could offer, in schema order, each paired with
+    None when its gate passes or with the reason it is absent. `schema_for`
+    and `inspect_tools` both read this table, so the schema the model sees and
+    the inspector's view cannot disagree.
+
+    On compact tiers `git` already covers `git diff`/`git status`, so the
+    overlapping `git_diff` alias is omitted; a tiny profile keeps the small
+    core, and `rename`/`remember`/`task`/`fetch` wait for the larger tiers.
+    """
+    from .prompts import pack_for, is_lean_profile, LEAN_CORE_ACTIONS_TWOPHASE
+    if is_lean_profile(cfg):
+        return _lean_offer_rows(cfg, LEAN_CORE_ACTIONS_TWOPHASE)
+    pack = pack_for(cfg)
+    tiny = pack == "tiny"
+    compact_tier = pack in ("tiny", "small")
+    rows: list[tuple[str, str | None]] = []
+
+    def gate(action: str, ok: bool, reason: str = "config_disabled") -> None:
+        rows.append((action, None if ok else reason))
+
+    for action in ("read", "grep", "find", "callers", "context", "outline",
+                   "usages", "sessions", "todo"):
+        gate(action, True)
+    gate("diff", bool(getattr(cfg, "allow_diff", True)))
+    allow_git = bool(getattr(cfg, "allow_git", True))
+    git_ok = allow_git and not tiny and bool(getattr(cfg, "_is_git", True))
+    git_reason = ("config_disabled" if not allow_git
+                  else "policy_denied" if tiny else "missing_dependency")
+    gate("git", git_ok, git_reason)
+    gate(GIT_DIFF_ACTION, git_ok and not compact_tier,
+         git_reason if not git_ok else "policy_denied")
+    allow_shell = bool(getattr(cfg, "allow_shell", False))
+    gate("run", allow_shell)
+    gate("diagnose", allow_shell)
+    # Scoped, sandboxed pytest runner for the gather phase: offered when the
+    # repo has tests or the task text names a failure. Runtime gates (path
+    # validation, no shell, broker when the setting is off) live in
+    # tool_run_test itself.
+    gate(RUN_TEST_ACTION, _run_test_offered(cfg), "not_relevant")
+    gate("serve", bool(getattr(cfg, "allow_serve", False)))
+    allow_write = bool(getattr(cfg, "allow_write", False))
+    for action in ("write", "append", "move", "delete"):
+        gate(action, allow_write)
+    # On tiny/small tiers keep the deterministic AST-gated `rename_symbol`
+    # and drop the overlapping legacy `rename` alias.
+    gate("rename", allow_write and not compact_tier,
+         "config_disabled" if not allow_write else "policy_denied")
+    gate("rename_symbol", allow_write)
+    # `undo` can only work from the task's snapshot dir; offering it with
+    # backups off would promise a recovery that cannot happen.
+    gate("undo", allow_write and bool(getattr(cfg, "backup", False)),
+         "config_disabled" if not allow_write else "missing_dependency")
+    gate("screenshot", bool(getattr(cfg, "allow_screenshots", False)))
+    gate("browser", bool(getattr(cfg, "allow_browser", False)))
+    use_memory = bool(getattr(cfg, "use_memory", True))
+    gate("remember", use_memory and not tiny,
+         "config_disabled" if not use_memory else "policy_denied")
+    use_skills = bool(getattr(cfg, "use_skills", True))
+    skills_ok = pack == "full" and _skills_exist(cfg)
+    gate("skill", skills_ok,
+         "config_disabled" if not use_skills
+         else "policy_denied" if pack != "full" else "missing_dependency")
+    allow_subagents = bool(getattr(cfg, "allow_subagents", False))
+    task_ok = allow_subagents and (
+        not tiny
+        or bool(str(getattr(cfg, "scout_profile", "") or "").strip())
+        or bool(_PRUNE_TRIGGERS["task"].search(
+            str(getattr(cfg, "_task_text", "") or ""))))
+    # A tiny profile gets `task` only when the task text asks for a
+    # subagent/delegate/research, unless a scout profile is available to
+    # absorb the child's lookups without touching the architect's slot.
+    gate("task", task_ok,
+         "config_disabled" if not allow_subagents else "not_relevant")
+    web_offered = bool(getattr(cfg, "enable_web", False)) or bool(
+        _WEB_PROMPT_RE.search(str(getattr(cfg, "_task_text", "") or "")))
+    allow_fetch = bool(getattr(cfg, "allow_fetch", False))
+    gate("fetch", allow_fetch and not tiny and not (compact_tier and web_offered),
+         "config_disabled" if not allow_fetch else "policy_denied")
+    # The built-in web tools: offered when enabled or when the task text
+    # names a URL / web intent; each call still asks the broker while
+    # enable_web is off (see fetch_url / web_search).
+    gate(FETCH_URL_ACTION, web_offered, "not_relevant")
+    gate(WEB_SEARCH_ACTION, web_offered, "not_relevant")
+    gate("question", bool(getattr(cfg, "_interactive", False)),
+         "missing_dependency")
+    mcp_call_on = _mcp_call_offered(cfg)
+    allow_mcp = bool(getattr(cfg, "allow_mcp", False))
+    gate("mcp", allow_mcp and not (compact_tier and mcp_call_on),
+         "config_disabled" if not allow_mcp else "policy_denied")
+    # The named-server path: offered only when at least one listed tool
+    # matches the task (see _mcp_relevant_tools). Calls on servers not
+    # marked `trusted` ask the permission broker first (tool_mcp_call).
+    gate(MCP_CALL_ACTION, mcp_call_on,
+         "config_disabled" if not getattr(cfg, "enable_mcp", True)
+         else "missing_dependency" if not _named_mcp_servers(cfg)
+         else "not_relevant")
+    gate("lsp", bool(getattr(cfg, "allow_lsp", False)))
+    # Read-only static API lookup for a library the task names exactly.
+    # Offered only when the project's manifests declare that library, so
+    # unaffected tasks keep the existing schema byte-for-byte.
+    gate(API_ACTION, _api_offered(cfg), "not_relevant")
+    # Deterministic codemods (list/preview/apply). Offered only when the task
+    # names a mechanical transformation; apply is still gated by allow_write
+    # and the write policy inside the tool.
+    gate(CODEMOD_ACTION, _codemod_offered(cfg), "not_relevant")
+    # Opt-in local/hosted image generation: offered only when an image
+    # profile is configured and either allow_image_gen is on or the
+    # permission broker is live (each call is then approved individually).
+    image_ok = _image_gen_offered(cfg)
+    gate(GENERATE_IMAGE_ACTION, image_ok,
+         "config_disabled" if _has_image_profile(cfg) else "missing_dependency")
+    gate("done", True)
+    return rows
+
+
+def _named_mcp_servers(cfg) -> list:
+    try:
+        from . import mcp
+        return list(mcp.named_servers(cfg) or [])
+    except Exception:
+        return []
+
+
+def _has_image_profile(cfg) -> bool:
+    try:
+        from . import imagegen
+        return bool(imagegen.has_image_profile(cfg))
+    except Exception:
+        return False
+
+
+def _session_force(cfg) -> tuple[str, ...]:
+    """The task-local `--allow-tool` names currently set on this config."""
+    return tuple(str(name) for name in (getattr(cfg, "_force_tools", ()) or ()))
+
+
+def _resolve_actions(cfg, task: str | None, force: tuple[str, ...] = ()):
+    """(rows, active, pruned, forced) for one run. `task` None reads the
+    config's own task text; a string evaluates that task without leaving it
+    on the config."""
+    had_task = hasattr(cfg, "_task_text")
+    prev = getattr(cfg, "_task_text", None)
+    from .prompts import is_lean_profile
+    if task is not None:
+        cfg._task_text = task
+    try:
+        rows = _offer_rows(cfg)
+        offered = [name for name, absent in rows if absent is None]
+        pruned: list[str] = []
+        forced: list[str] = []
+        if is_lean_profile(cfg):
+            # The lean 4-tool core is never pruned and never forced wider.
+            return rows, offered, pruned, forced
+        active = _prune_optional_actions(cfg, offered, force=tuple(force),
+                                         pruned=pruned, forced=forced)
+    finally:
+        if task is not None:
+            if had_task:
+                cfg._task_text = prev
+            else:
+                try:
+                    delattr(cfg, "_task_text")
+                except AttributeError:
+                    pass
+    return rows, active, pruned, forced
+
+
 def schema_for(cfg) -> dict:
     """Return STEP_SCHEMA narrowed to the actions this run allows, so the
     model cannot pick a disabled action. Fields only a disabled action uses
     (`to`, `command`) are dropped too. A tiny pack keeps the small core plus
     `context`: a 4B model never sees two dozen tools. `step_reasoning_first`
-    moves `reasoning` to the front."""
-    from .prompts import pack_for
-    pack = pack_for(cfg)
-    tiny = pack == "tiny"
-    compact_tier = pack in ("tiny", "small")
-    actions = ["read", "grep", "find", "callers"]
-    actions.append("context")
-    actions += ["outline", "usages", "sessions", "todo"]
-    if getattr(cfg, "allow_diff", True):
-        actions.append("diff")
-    if getattr(cfg, "allow_git", True) and not tiny \
-            and getattr(cfg, "_is_git", True):
-        actions.append("git")
-        # On compact tiers `git` already covers `git diff`/`git status`;
-        # omit the overlapping `git_diff` alias to shrink the tool grammar.
-        if not compact_tier:
-            actions.append(GIT_DIFF_ACTION)
-    if getattr(cfg, "allow_shell", False):
-        actions += ["run", "diagnose"]
-    if _run_test_offered(cfg):
-        # Scoped, sandboxed pytest runner for the gather phase: offered when
-        # the repo has tests or the task text names a failure. Runtime gates
-        # (path validation, no shell, broker when the setting is off) live in
-        # tool_run_test itself.
-        actions.append(RUN_TEST_ACTION)
-    if getattr(cfg, "allow_serve", False):
-        actions.append("serve")
-    if getattr(cfg, "allow_write", False):
-        actions += ["write", "append", "move", "delete"]
-        # On tiny/small tiers keep the deterministic AST-gated `rename_symbol`
-        # and drop the overlapping legacy `rename` alias.
-        if not compact_tier:
-            actions.append("rename")
-        actions.append("rename_symbol")
-        if getattr(cfg, "backup", False):
-            # `undo` can only work from the task's snapshot dir; offering it
-            # with backups off would promise a recovery that cannot happen.
-            actions.append("undo")
-    if getattr(cfg, "allow_screenshots", False):
-        actions.append("screenshot")
-    if getattr(cfg, "allow_browser", False):
-        actions.append("browser")
-    if getattr(cfg, "use_memory", True) and not tiny:
-        actions.append("remember")
-    if pack == "full" and _skills_exist(cfg):
-        actions.append("skill")
-    if getattr(cfg, "allow_subagents", False) and (
-            not tiny
-            or str(getattr(cfg, "scout_profile", "") or "").strip()
-            or _PRUNE_TRIGGERS["task"].search(
-                str(getattr(cfg, "_task_text", "") or ""))):
-        # A tiny profile gets `task` only when the task text asks for a
-        # subagent/delegate/research, unless a scout profile is available to
-        # absorb the child's lookups without touching the architect's slot.
-        actions.append("task")
-    web_offered = bool(getattr(cfg, "enable_web", False)) or bool(
-        _WEB_PROMPT_RE.search(str(getattr(cfg, "_task_text", "") or "")))
-    if getattr(cfg, "allow_fetch", False) and not tiny \
-            and not (compact_tier and web_offered):
-        actions.append("fetch")
-    if web_offered:
-        # the built-in web tools: offered when enabled or when the task text
-        # names a URL / web intent; each call still asks the broker while
-        # enable_web is off (see fetch_url / web_search below).
-        actions += [FETCH_URL_ACTION, WEB_SEARCH_ACTION]
-    if getattr(cfg, "_interactive", False):
-        actions.append("question")
-    mcp_call_on = _mcp_call_offered(cfg)
-    if getattr(cfg, "allow_mcp", False) and not (compact_tier and mcp_call_on):
-        actions.append("mcp")
-    if mcp_call_on:
-        # The named-server path: offered only when at least one listed tool
-        # matches the task (see _mcp_relevant_tools). Calls on servers not
-        # marked `trusted` ask the permission broker first (tool_mcp_call).
-        actions.append(MCP_CALL_ACTION)
-    if getattr(cfg, "allow_lsp", False):
-        actions.append("lsp")
-    if _image_gen_offered(cfg):
-        # Opt-in local/hosted image generation: offered only when an image
-        # profile is configured and either allow_image_gen is on or the
-        # permission broker is live (each call is then approved individually).
-        actions.append(GENERATE_IMAGE_ACTION)
-    actions.append("done")
-    actions = _prune_optional_actions(cfg, actions)
+    moves `reasoning` to the front. The action set comes from `_offer_rows`,
+    the same table `inspect_tools` reads."""
+    _rows, actions, _pruned, _forced = _resolve_actions(
+        cfg, None, _session_force(cfg))
+    from .prompts import is_lean_profile
 
     # Which fields no enabled action can use (computed from the tool opt-ins,
     # exactly as before, so default schemas stay byte-identical for the warm
-    # prompt cache). `content` stays: the always-available todo action uses
-    # it. `to` is only ever used by move.
+    # prompt cache). `content` stays on the standard profile: the always-available
+    # todo action uses it. `to` is only ever used by move.
     drop = set()
-    if not getattr(cfg, "allow_write", False):
+    if is_lean_profile(cfg):
+        # The 4-tool core never carries `to` (move/rename are out); `content`
+        # and `command` ride only when `write` / `run` are actually offered.
         drop.add("to")
-    if not (getattr(cfg, "allow_shell", False)
-            or getattr(cfg, "allow_serve", False)
-            or getattr(cfg, "allow_screenshots", False)
-            or getattr(cfg, "allow_browser", False)):
-        drop.add("command")
+        if "write" not in actions:
+            drop.add("content")
+        if "run" not in actions:
+            drop.add("command")
+    else:
+        if not getattr(cfg, "allow_write", False):
+            drop.add("to")
+        if not (getattr(cfg, "allow_shell", False)
+                or getattr(cfg, "allow_serve", False)
+                or getattr(cfg, "allow_screenshots", False)
+                or getattr(cfg, "allow_browser", False)):
+            drop.add("command")
     return build_gather_json_schema(
         actions, reasoning_first(cfg),
         compact=bool(getattr(cfg, "compact_step_schema", False)), drop=drop)
+
+
+ACTION_PERMISSION = {
+    "read": "none", "grep": "none", "find": "none", "callers": "none",
+    "context": "none", "outline": "none", "usages": "none",
+    "sessions": "none", "todo": "none", "done": "none",
+    "diff": "allow_diff", "git": "allow_git", "git_diff": "allow_git",
+    "run": "allow_shell", "diagnose": "allow_shell",
+    "run_test": "enable_run_test_in_gather or broker",
+    "serve": "allow_serve",
+    "write": "allow_write", "append": "allow_write", "move": "allow_write",
+    "delete": "allow_write", "rename": "allow_write",
+    "rename_symbol": "allow_write", "undo": "allow_write",
+    "screenshot": "allow_screenshots", "browser": "allow_browser",
+    "remember": "use_memory", "skill": "use_skills",
+    "task": "allow_subagents", "fetch": "allow_fetch",
+    "fetch_url": "enable_web or broker", "web_search": "enable_web or broker",
+    "question": "interactive session", "mcp": "allow_mcp",
+    "mcp_call": "enable_mcp and trusted server or broker",
+    "lsp": "allow_lsp", "api": "none", "generate_image": "allow_image_gen or broker",
+    "codemod": "allow_write",
+}
+
+TOOL_REASONS = ("active", "config_disabled", "policy_denied",
+                "missing_dependency", "not_relevant", "pruned", "forced")
+
+
+@dataclass(frozen=True)
+class ToolAvailability:
+    """One action's status for a task: whether the model is offered it, why
+    not, and the permission it would need. Built from the same table as
+    `schema_for`."""
+
+    name: str
+    active: bool
+    reason: str
+    permission: str
+
+
+def inspect_tools(cfg, index, task: str, *,
+                  force: tuple[str, ...] = ()) -> tuple[ToolAvailability, ...]:
+    """Availability of every action for `task`, read-only: nothing is run.
+
+    The result is exactly the action set `schema_for` would send for the same
+    task and `force`. `force` (the `--allow-tool` names) restores only actions
+    that dynamic pruning removed; config, capability, consent and policy gates
+    are unchanged. `index` is accepted for the planner's signature; the
+    availability does not read it.
+    """
+    rows, active, _pruned, forced = _resolve_actions(
+        cfg, str(task or ""), tuple(force or ()))
+    live = set(active)
+    out: list[ToolAvailability] = []
+    for name, absent in rows:
+        if absent is not None:
+            reason, ok = absent, False
+        elif name in forced:
+            reason, ok = "forced", True
+        elif name in live:
+            reason, ok = "active", True
+        else:
+            reason, ok = "pruned", False
+        out.append(ToolAvailability(
+            name=name, active=ok, reason=reason,
+            permission=ACTION_PERMISSION.get(name, "none")))
+    return tuple(out)
+
+
+def schema_action_names(schema: dict | None) -> tuple[str, ...]:
+    """Enabled action IDs in a step schema, in schema order.
+
+    The prompt inspector reads the SAME schema the request sends, so a
+    report cannot claim an action the model could not choose. Any shape
+    without the action enum yields an empty tuple rather than inventing
+    names.
+    """
+    if not isinstance(schema, dict):
+        return ()
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return ()
+    action = props.get("action")
+    if not isinstance(action, dict):
+        return ()
+    enum = action.get("enum")
+    if not isinstance(enum, (list, tuple)):
+        return ()
+    return tuple(str(name) for name in enum
+                 if isinstance(name, str) and name.strip())
 
 
 def _as_text(value) -> str:
@@ -933,7 +1265,7 @@ _PLAIN_SHORTHAND_VERBS = frozenset({
     "move", "delete", "undo", "rename", "rename_symbol", "run", "run_test",
     "screenshot", "browser", "todo", "remember", "skill", "task", "fetch",
     "fetch_url", "web_search", "question", "mcp", "mcp_call", "serve",
-    "generate_image", "lsp", "done",
+    "generate_image", "lsp", "api", "done",
 })
 
 # The field a shorthand's first bare value fills (`read a.py` -> file).
@@ -943,7 +1275,7 @@ _PLAIN_SHORTHAND_FIELD = {
     "symbol": "symbol", "callers": "symbol", "context": "symbol",
     "usages": "symbol",
     "rename": "symbol", "rename_symbol": "symbol", "skill": "symbol",
-    "lsp": "symbol", "mcp": "symbol", "mcp_call": "server",
+    "lsp": "symbol", "mcp": "symbol", "mcp_call": "server", "api": "symbol",
     "run": "command", "diagnose": "command", "serve": "command",
     "screenshot": "command", "browser": "command",
     "run_test": "target", "todo": "content", "remember": "content",
@@ -1880,8 +2212,9 @@ def tool_read(index, cfg, file: str, start: int, end: int,
     giant class -- `read_skeleton = false` restores plain truncation."""
     file = _as_text(file)
     symbol = _as_text(symbol).strip()
-    start = _as_int(start, 1)
-    end = _as_int(end, 0)
+    raw_start = _as_int(start, 1)
+    raw_end = _as_int(end, 0)
+    start, end = raw_start, raw_end
     max_lines = max(1, _as_int(getattr(cfg, "max_read_lines", 200), 200))
     if not file.strip() and not symbol:
         return ("ERROR: read needs a `file` (optionally with start/end), or a "
@@ -1967,8 +2300,8 @@ def tool_read(index, cfg, file: str, start: int, end: int,
     if start > len(lines):
         return f"ERROR: {rel} has only {len(lines)} lines."
     if end < start:
-        # Backwards range: read forward from `start` instead of failing.
-        end = min(start + max_lines - 1, len(lines))
+        return (f"ERROR: invalid line range L{start}-{end} "
+                "(start must be <= end).")
     # Whole-file read of a module that overflows the budget: return the
     # deterministic skeleton instead of the first 200 lines of a giant file.
     if (not symbol and getattr(cfg, "read_skeleton", True)
@@ -3074,13 +3407,55 @@ def tool_diagnose(index, cfg, file: str = "") -> str:
     return report + "\n[Fix these before claiming the task is complete.]"
 
 
+def tool_api(index, cfg, symbol: str = "", pattern: str = "") -> str:
+    """Read-only public-API lookup for one exact task-named library.
+
+    Static declarations first (`.pyi`/`.py`/distribution metadata and
+    contained `node_modules/*.d.ts`); optional Go/Rust/Python-inspect
+    enrichment only through `api_oracle_exec` + `allow_shell` + policy. The
+    observation is bounded and says "unknown" (never "missing") on a miss.
+    """
+    library = _as_text(symbol).strip()
+    query = _as_text(pattern).strip()
+    if not library:
+        return ("ERROR: api needs the library name in `symbol` (the exact "
+                "name from the task) and optionally a symbol fragment in "
+                "`pattern`.")
+    if not _api_offered(cfg):
+        return ("ERROR: `api` is available only when the task names a "
+                "library declared in this project's manifests. Read or grep "
+                "the project's own source instead.")
+    from . import api_oracle
+    named = api_oracle.named_libraries(index.root,
+                                       str(getattr(cfg, "_task_text", "") or ""))
+    canonical = api_oracle.match_named_library(named, library)
+    if not canonical:
+        shown = ", ".join(named) or "(none)"
+        return (f"ERROR: '{library}' is not one of the exact task-named "
+                f"libraries: {shown}. Use `read`/`grep` for project code.")
+    resolved = env_resolve.resolve_environment(index.root)
+    task_deadline = float(getattr(cfg, "_task_deadline", 0) or 0)
+    deadline = time.monotonic() + 8.0
+    if task_deadline > 0:
+        deadline = min(deadline, task_deadline)
+    result = api_oracle.index_api(
+        index.root, canonical, environment=resolved, cfg=cfg, deadline=deadline)
+    hits = (api_oracle.lookup_api(result, query, limit=12) if query
+            else result.symbols[:12])
+    return safety.frame(
+        API_ACTION,
+        api_oracle.render_result(result, hits, package=canonical, query=query),
+        cfg)
+
+
 def tool_lsp(index, cfg, symbol: str = "", file: str = "",
              start: int = 0, end: int = 0) -> str:
     """Definition/references/hover/diagnostics through an optional LSP."""
     if not getattr(cfg, "allow_lsp", False):
         return ("ERROR: `lsp` is disabled (config allow_lsp = false). "
                 "Enable it to use a language server.")
-    from . import lsp
+    from . import env_resolve, lsp
+    resolved = env_resolve.resolve_environment(index.root)
     op = (_as_text(symbol).strip() or "definition").lower()
     rel = index.resolve_file(_as_text(file)) or _root_rel(index, _as_text(file))
     if not rel:
@@ -3093,7 +3468,7 @@ def tool_lsp(index, cfg, symbol: str = "", file: str = "",
     # H7: spawning an external language server is execution; gate it with the
     # unified policy engine (a trusted `[commands].deny` or `plan` mode refuses
     # it) while read-only `lsp` with no server stays allowed.
-    lsp_cmd = lsp.command_for(index.root, rel, cfg)
+    lsp_cmd = lsp.command_for(index.root, rel, cfg, environment=resolved)
     if lsp_cmd:
         policy_err = _policy_denied(cfg, "run", " ".join(lsp_cmd),
                                     root=index.root)
@@ -3101,7 +3476,8 @@ def tool_lsp(index, cfg, symbol: str = "", file: str = "",
             return policy_err
     return lsp.result(index.root, cfg, op, rel,
                       line=_as_int(start, 1) or 1,
-                      column=_as_int(end, 1) or 1)
+                      column=_as_int(end, 1) or 1,
+                      environment=resolved)
 
 
 def tool_serve(index, cfg, symbol: str = "", command: str = "",
@@ -3295,6 +3671,25 @@ def _note_mutation(cfg, *rels: str) -> None:
             seen.append(rel)
 
 
+def _note_refusal(cfg, *rels: str) -> None:
+    """Record that a gather-phase mutation of `rels` was refused by a
+    protected-path, sensitive-path or policy guard. The task loop reads the
+    ledger (cfg._task_refusals, reset per attempt): a refused write must not
+    leave the task reported as a clean success."""
+    if cfg is None or not rels:
+        return
+    seen = getattr(cfg, "_task_refusals", None)
+    if seen is None:
+        seen = []
+        try:
+            cfg._task_refusals = seen
+        except AttributeError:
+            return
+    for rel in rels:
+        if rel and rel not in seen:
+            seen.append(rel)
+
+
 def _parse_error(path: Path, text: str) -> str:
     """'' when `text` parses as this file's language (or the language is
     unknown), else a short description of the syntax error."""
@@ -3335,7 +3730,10 @@ def _protected_error(cfg, rel: str, verb: str) -> str:
     """ERROR observation when `rel` is a path the model may never write
     (.git/, .pedacito/, the plan file, protected_paths), else ''."""
     why = safety.is_protected(rel, cfg)
-    return f"ERROR: {verb} refused: {why}." if why else ""
+    if not why:
+        return ""
+    _note_refusal(cfg, rel)
+    return f"ERROR: {verb} refused: {why}."
 
 
 def _task_allowlist_error(index, cfg, rel: str, verb: str) -> str:
@@ -3371,6 +3769,8 @@ def _policy_denied(cfg, capability: str, target: str, root=None) -> str:
         # FAIL CLOSED: a policy evaluation error is a denial, never "".
         return (f"ERROR: denied by policy: policy evaluation error: {exc}")
     if d is not None and d.decision == "deny":
+        if capability in ("write", "delete"):
+            _note_refusal(cfg, target)
         return (f"ERROR: denied by policy ({d.matched_rule}): {d.reason}")
     return ""
 
@@ -3415,6 +3815,7 @@ def tool_write(index, cfg, file: str, content: str,
     allowed, sensitive_error = security.check_sensitive_write(
         root, rel, action=verb, policy=getattr(cfg, "policy", None))
     if not allowed:
+        _note_refusal(cfg, rel)
         return f"ERROR: {sensitive_error}"
     err = _protected_error(cfg, rel, verb) \
         or _task_allowlist_error(index, cfg, rel, verb)
@@ -3950,7 +4351,22 @@ def _run_gate(cfg, command: str, root, *, decision=None) -> str:
     return ""
 
 
-def tool_run(index, cfg, command: str) -> str:
+def _render_async_job(info) -> str:
+    """A short, redacted summary of one async job for the model."""
+    exit_part = (f", exit {info.exit_code}"
+                 if info.exit_code is not None else "")
+    head = (f"async job {info.job_id} [{info.status}] pid {info.pid} "
+            f"started {info.started_at:.0f}{exit_part}")
+    if info.command:
+        head += f"\ncommand: {info.command}"
+    tail = (info.log_tail or "").strip()
+    if tail:
+        head += f"\n--- log tail ---\n{tail}"
+    return head
+
+
+def tool_run(index, cfg, command: str, *, background: bool = False,
+             job_id: str = "", job_action: str = "") -> str:
     """Run one command in the project root and return its output. Gated by
     `allow_shell`.
 
@@ -3963,7 +4379,15 @@ def tool_run(index, cfg, command: str) -> str:
     -- and any package install (`pip install ...`), which fetches third-party
     code even when the shell is allowed -- asks the user first instead of
     failing: Allow Once/for Run/Always continue the command, Deny hands the
-    model a clean redirect."""
+    model a clean redirect.
+
+    Optional `background` / `job_id` / `job_action` (WP-4202A) drive a
+    task-scoped async command job through `processes.start_async_job` /
+    `poll_async_job` / `stop_async_job` when `allow_shell` is enabled. No new
+    gather action name is added: the model drives these through the existing
+    `run` action's optional parameters (native/interleaved tool call paths),
+    so standard/lean prompt schemas stay byte-identical.
+    """
     allow = bool(getattr(cfg, "allow_shell", False))
     broker = security.permission_broker_active()
     if not allow and not broker:
@@ -3971,6 +4395,25 @@ def tool_run(index, cfg, command: str) -> str:
                 "it to run tests or linters from the gather loop, or run the "
                 "command yourself.")
     cmd = _as_text(command).strip()
+    # --- async command jobs (task-scoped) ---------------------------------
+    action = str(job_action or "").strip().lower()
+    if action == "status":
+        from . import processes
+        info = processes.poll_async_job(index.root, str(job_id or "").strip())
+        return _render_async_job(info)
+    if action == "stop":
+        from . import processes
+        info = processes.stop_async_job(index.root, str(job_id or "").strip())
+        return _render_async_job(info)
+    if action == "start" or (background and not str(job_id or "").strip()):
+        if not cmd:
+            return "ERROR: run needs a `command`, e.g. `pytest -q`."
+        from . import processes
+        try:
+            info = processes.start_async_job(index.root, cmd, cfg=cfg)
+        except ValueError as e:
+            return f"ERROR: {e}"
+        return _render_async_job(info)
     if not cmd:
         return "ERROR: run needs a `command`, e.g. `pytest -q`."
     try:
@@ -4042,7 +4485,6 @@ def tool_run(index, cfg, command: str) -> str:
     timeout = max(1, _as_int(getattr(cfg, "shell_timeout", 120), 120))
     idle = max(0, _as_int(getattr(cfg, "shell_idle_seconds", 10), 10))
     cap = max(200, _as_int(getattr(cfg, "max_shell_output_chars", 8000), 8000))
-    env = _child_env(cfg)
     gate_err = _run_gate(cfg, cmd, index.root)
     if gate_err:
         return gate_err
@@ -4050,10 +4492,12 @@ def tool_run(index, cfg, command: str) -> str:
         run_argv, box = sandbox.wrap(argv, cfg, index.root)
     except sandbox.SandboxRefused as e:
         return f"ERROR: {e}"
+    resolved, env = _resolved_execution_env(cfg, index.root)
     rc, out, stopped, _elapsed = proc.run(
         run_argv, cwd=index.root, timeout=timeout, idle_timeout=idle,
         max_output=cap, env=env,
-        windows_sandbox=sandbox.windows_sandbox_active(cfg))
+        windows_sandbox=sandbox.windows_sandbox_active(cfg),
+        bin_dirs=resolved.bin_dirs)
     if stopped == "error":
         return f"ERROR: could not run command: {out}"
 
@@ -4163,10 +4607,19 @@ def tool_run(index, cfg, command: str) -> str:
     return f"{head}\nOUTPUT:\n{out}{tail}"
 
 
-def _child_env(cfg=None) -> dict:
+def _child_env(cfg=None, root=None) -> dict:
     """Environment for launched commands: no colour, no pagers, and (unless
-    `scrub_env` is off) no ambient API keys or tokens."""
-    return safety.child_env(cfg)
+    `scrub_env` is off) no ambient API keys or tokens. With `root`, the
+    project's resolved interpreter/bin directories join PATH (detect-only)."""
+    if root is None:
+        return safety.child_env(cfg)
+    return env_resolve.command_env(env_resolve.resolve_environment(root), cfg)
+
+
+def _resolved_execution_env(cfg, root) -> tuple:
+    """(resolved environment, scrubbed child env) for one project root."""
+    resolved = env_resolve.resolve_environment(root)
+    return resolved, env_resolve.command_env(resolved, cfg)
 
 
 # ------------------------------------------------------------ run_test ----
@@ -4225,9 +4678,10 @@ def _pytest_runner_ok(argv: list[str], root: Path, cfg) -> bool:
     if hit is not None:
         return True
     try:
-        rc, _out, stopped, _el = proc.run(argv + ["--version"], cwd=root,
-                                          timeout=15, max_output=4096,
-                                          env=_child_env(cfg))
+        resolved, env = _resolved_execution_env(cfg, root)
+        rc, _out, stopped, _el = proc.run(
+            argv + ["--version"], cwd=root, timeout=15, max_output=4096,
+            env=env, bin_dirs=resolved.bin_dirs)
     except Exception:
         return False
     if rc == 0 and not stopped:
@@ -4258,21 +4712,30 @@ def _run_test_runner(root: Path, cfg) -> list[str] | None:
     bare python, then `pytest` from PATH. Each candidate is proven with a
     `--version` probe; none works: None (the caller explains that instead of
     running a guaranteed crash)."""
-    candidates: list[list[str]] = [[sys.executable, "-m", "pytest"]]
+    candidates: list[list[str]] = []
+    try:
+        resolved = env_resolve.resolve_environment(root)
+    except Exception:
+        resolved = None
+    if resolved is not None and resolved.python is not None:
+        candidates.append([str(resolved.python), "-m", "pytest"])
+    candidates.append([sys.executable, "-m", "pytest"])
     det = ""
     try:
         from . import testsel
         det = testsel.detect_test_command(root, cfg) or ""
     except Exception:
         det = ""
+    explicit = bool((getattr(cfg, "test_command", "") or "").strip())
     if det and "pytest" in det.lower():
         try:
             argv = _split_command(det)
         except ValueError:
             argv = []
         if argv:
-            if Path(argv[0]).name.lower().rstrip(".exe") in ("python", "python3",
-                                                              "py"):
+            if (not explicit
+                    and Path(argv[0]).name.lower().rstrip(".exe") in (
+                        "python", "python3", "py")):
                 argv[0] = sys.executable
             candidates.append(argv)
     if shutil.which("pytest"):
@@ -4378,7 +4841,6 @@ def _maybe_run_test_node(root: Path, cfg, tgt: str, filt: str):
                          _RUN_TEST_TIMEOUT_CAP))
     cap = max(2000, _as_int(getattr(cfg, "max_shell_output_chars", 8000),
                              8000))
-    env = _child_env(cfg)
     gate_err = _run_gate(cfg, display, root)
     if gate_err:
         return gate_err
@@ -4386,10 +4848,12 @@ def _maybe_run_test_node(root: Path, cfg, tgt: str, filt: str):
         run_argv, box = sandbox.wrap(argv, cfg, root)
     except sandbox.SandboxRefused as e:
         return f"ERROR: {e}"
+    resolved, env = _resolved_execution_env(cfg, root)
     rc, out, stopped, _elapsed = proc.run(
         run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
         max_output=cap, env=env,
-        windows_sandbox=sandbox.windows_sandbox_active(cfg))
+        windows_sandbox=sandbox.windows_sandbox_active(cfg),
+        bin_dirs=resolved.bin_dirs)
     if stopped == "error":
         return f"ERROR: could not run the Node tests: {str(out)[:300]}"
     try:
@@ -4398,6 +4862,7 @@ def _maybe_run_test_node(root: Path, cfg, tgt: str, filt: str):
                                cfg, kind="test")
     except Exception:
         pass
+    _emit_test_result(root, cfg, rc, stopped)
 
     raw = (out or "").strip()
     if stopped == "timeout":
@@ -4535,6 +5000,19 @@ def _polyglot_test_argv(root: Path, cfg, target: str,
     return None
 
 
+def _emit_test_result(root: Path, cfg, rc, stopped) -> None:
+    """Typed `test_result` event for autopsy: outcome and stop reason only,
+    never the test output. Never raises."""
+    try:
+        from . import events as events_mod
+        events_mod.get(root, cfg).emit(
+            "test_result", ok=bool(rc == 0 and not stopped),
+            stopped=str(stopped or ""),
+            rc=int(rc) if isinstance(rc, int) else -1)
+    except Exception:  # noqa: BLE001 - the event is best-effort
+        pass
+
+
 def _run_polyglot_test(root: Path, cfg, argv: list[str], kind: str,
                        display: str) -> str:
     """Execute one non-Python scoped test argv with the shared safety net:
@@ -4544,7 +5022,6 @@ def _run_polyglot_test(root: Path, cfg, argv: list[str], kind: str,
                          _RUN_TEST_TIMEOUT_CAP))
     cap = max(2000, _as_int(getattr(cfg, "max_shell_output_chars", 8000),
                              8000))
-    env = _child_env(cfg)
     gate_err = _run_gate(cfg, display, root)
     if gate_err:
         return gate_err
@@ -4552,10 +5029,12 @@ def _run_polyglot_test(root: Path, cfg, argv: list[str], kind: str,
         run_argv, box = sandbox.wrap(argv, cfg, root)
     except sandbox.SandboxRefused as e:
         return f"ERROR: {e}"
+    resolved, env = _resolved_execution_env(cfg, root)
     rc, out, stopped, _elapsed = proc.run(
         run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
         max_output=cap, env=env,
-        windows_sandbox=sandbox.windows_sandbox_active(cfg))
+        windows_sandbox=sandbox.windows_sandbox_active(cfg),
+        bin_dirs=resolved.bin_dirs)
     if stopped == "error":
         return f"ERROR: could not run the tests: {str(out)[:300]}"
     try:
@@ -4564,6 +5043,7 @@ def _run_polyglot_test(root: Path, cfg, argv: list[str], kind: str,
                                cfg, kind="test")
     except Exception:  # noqa: BLE001, S110 - evidence is best-effort
         pass
+    _emit_test_result(root, cfg, rc, stopped)
 
     raw = (out or "").strip()
     if stopped == "timeout":
@@ -4784,7 +5264,6 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
                          _RUN_TEST_TIMEOUT_CAP))
     cap = max(2000, _as_int(getattr(cfg, "max_shell_output_chars", 8000),
                              8000))
-    env = _child_env(cfg)
     gate_err = _run_gate(cfg, display, root)
     if gate_err:
         return gate_err
@@ -4792,10 +5271,23 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
         run_argv, box = sandbox.wrap(argv, cfg, root)
     except sandbox.SandboxRefused as e:
         return f"ERROR: {e}"
-    rc, out, stopped, _elapsed = proc.run(
-        run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
-        max_output=cap, env=env,
-        windows_sandbox=sandbox.windows_sandbox_active(cfg))
+    resolved, env = _resolved_execution_env(cfg, root)
+    # BUG-009: a private basetemp keeps pytest's `pytest-of-<user>` tree out
+    # of the project root (also a Windows sandbox writable dir and temp env).
+    from . import testsel as testsel_mod
+    basetemp = tempfile.mkdtemp(prefix="pdc-pytest-")
+    run_argv += testsel_mod._pytest_temp_args(basetemp)
+    env = dict(env)
+    env.update(testsel_mod._pytest_temp_env(basetemp))
+    try:
+        rc, out, stopped, _elapsed = proc.run(
+            run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
+            max_output=cap, env=env,
+            windows_sandbox=sandbox.windows_sandbox_active(cfg),
+            writable_dirs=(Path(basetemp),),
+            bin_dirs=resolved.bin_dirs)
+    finally:
+        shutil.rmtree(basetemp, ignore_errors=True)
     if stopped == "error":
         return f"ERROR: could not run pytest: {str(out)[:300]}"
 
@@ -4807,6 +5299,7 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
                                cfg, kind="test")
     except Exception:
         pass
+    _emit_test_result(root, cfg, rc, stopped)
 
     raw = (out or "").strip()
     if stopped == "timeout":
@@ -4842,6 +5335,15 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
                      "NOT in these tests. Do not re-run to watch it pass "
                      "again.")
     else:
+        from . import loop as loop_mod
+        from . import test_classify
+        infra = test_classify.classify_output_kind(
+            raw, has_node_failures=test_classify.has_test_node(
+                loop_mod.failure_identities(raw)))
+        if infra:
+            lines.append(f"CATEGORY: {infra} -- the run stopped before a "
+                         "verdict on the code, so it is unverified, not a "
+                         "failing test. Do not edit working code to chase it.")
         budget_tokens = max(200, _as_int(getattr(cfg, "max_read_tokens",
                                                  1200), 1200))
         condensed = _condense_failures(raw, int(budget_tokens
@@ -4965,7 +5467,7 @@ def tool_screenshot(index, cfg, client, command: str = "", file: str = "",
     out = out_dir / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".png")
     delay = start or _as_int(getattr(cfg, "screenshot_wait_seconds", 5), 5)
     delay = max(0, min(delay, 60))
-    env = _child_env(cfg)
+    env = _child_env(cfg, root)
 
     launched = None
     exit_code = None
@@ -5087,7 +5589,7 @@ def tool_browser(index, cfg, client, command: str = "", pattern: str = "",
         return f"ERROR: no screenshot named '{file}' under the project root."
 
     root = Path(index.root).resolve()
-    env = _child_env(cfg)
+    env = _child_env(cfg, root)
     server = None
     server_url = ""
     if re.match(r"^(?:https?://|localhost(?::\d+)?(?:/|$)|"
@@ -5660,6 +6162,145 @@ def web_search(cfg, query: str) -> str:
     return "\n".join(lines)
 
 
+def _codemod_catalog_text() -> str:
+    """The bounded, deterministic recipe catalog shown by operation=list."""
+    from . import codemod as codemod_mod
+    lines = [
+        "CODEMOD RECIPES (deterministic; list/preview never write; apply "
+        "needs allow_write and the write policy):",
+    ]
+    for recipe in codemod_mod.list_recipes():
+        options = ", ".join(
+            (o["name"] + "*") if o.get("required") else o["name"]
+            for o in recipe.get("options") or ()) or "(none)"
+        lines.append(
+            f"- {recipe['id']} [{recipe['status']}]: {recipe['title']} -- "
+            f"symbol: {recipe.get('symbol', 'ignored')}; options: {options}; "
+            f"languages: {', '.join(recipe.get('languages') or ())}")
+    lines.append(
+        "Call codemod with operation=preview|apply, recipe=<id>, "
+        "file=<project-relative path>, symbol=<recipe target>, and options="
+        "<JSON object of string values>. * = required option.")
+    text = "\n".join(lines)
+    return text[:6000] + ("\n[catalog clipped]" if len(text) > 6000 else "")
+
+
+def _codemod_observation(result, recipe: str, *, applied: bool) -> str:
+    """One bounded observation for an agent codemod preview or apply."""
+    if not result.ok:
+        error = result.error or "codemod refused"
+        if not error.lower().startswith("error:"):
+            error = "ERROR: " + error
+        return error
+    if not result.changed:
+        detail = "; ".join(result.warnings) or "the transformation produced no change"
+        return (f"CODEMOD {'APPLIED' if applied else 'PREVIEW'} "
+                f"`{recipe}`: NOTHING TO DO -- {detail}"
+                + ("" if applied else " (nothing was written)"))
+    head = (f"CODEMOD APPLIED `{recipe}`" if applied
+            else f"CODEMOD PREVIEW `{recipe}` (nothing was written)")
+    lines = [head + ": changed " + ", ".join(result.changed)]
+    for rel in result.changed:
+        diff = result.diffs.get(rel, "")
+        if diff:
+            lines.append(diff.rstrip("\n"))
+    if result.warnings:
+        lines.append("WARNINGS: " + "; ".join(result.warnings))
+    if not applied:
+        lines.append("(preview only: nothing was written)")
+    text = "\n".join(lines)
+    if len(text) > 6000:
+        text = text[:6000] + "\n[...diff clipped]"
+    return text
+
+
+def tool_codemod(index, cfg, operation: str = "", recipe: str = "",
+                 file: str = "", symbol: str = "", options: Any = "") -> str:
+    """`codemod` action: list, preview or apply one deterministic recipe.
+
+    `list` and `preview` are read-only; they never create a backup, index or
+    checkpoint and never write a source file. `apply` requires allow_write and
+    runs the same write gate as any other mutation -- policy, protected and
+    sensitive paths, the task write allowlist, one atomic transaction and the
+    task's mutation ledger -- so a denied call leaves every file untouched.
+    Recipe ids and files are resolved by `pedacito.codemod` through
+    `security.resolve_safe_path`, and the options object is parsed as data
+    (JSON only); no subprocess or shell is involved.
+    """
+    from . import codemod as codemod_mod
+
+    op = str(operation or "").strip().lower() or "preview"
+    if op not in ("list", "preview", "apply"):
+        return ("ERROR: codemod operation must be list, preview or apply "
+                f"(got {operation!r}); preview is the default.")
+    if op == "list":
+        return _codemod_catalog_text()
+
+    recipe = str(recipe or "").strip()
+    if not recipe:
+        return ("ERROR: codemod needs a recipe id; call codemod with "
+                "operation=list to see the catalog.")
+    if not str(file or "").strip():
+        return ("ERROR: codemod needs a project-relative `file` path for "
+                "preview or apply.")
+    try:
+        parsed_options = codemod_mod.parse_options_json(options)
+    except ValueError as exc:
+        return f"ERROR: codemod options: {exc}"
+    request = codemod_mod.CodemodRequest(
+        recipe=recipe, file=str(file), symbol=str(symbol or ""),
+        options=parsed_options)
+    root = Path(getattr(index, "root", None)
+                or getattr(cfg, "_root", None) or ".").resolve()
+
+    if op == "preview":
+        return _codemod_observation(
+            codemod_mod.preview(root, request, index=index, cfg=cfg),
+            recipe, applied=False)
+
+    if not getattr(cfg, "allow_write", False):
+        return ("ERROR: codemod apply needs allow_write = true. Preview the "
+                "recipe first (operation=preview) and ask the user to enable "
+                "writes; list and preview remain available.")
+
+    # A codemod can touch several files (callers, importers, a moved file).
+    # The callback below runs inside `codemod.apply` against the exact batch it
+    # is about to commit, so every path is gated before the one atomic write
+    # and a concurrent change cannot add an ungated file.
+    def _write_gate(rel: str, _path: Path) -> str | None:
+        denial = _policy_denied(cfg, "write", rel, root=root)
+        if denial:
+            return denial.removeprefix("ERROR: ")
+        allowed, sensitive_error = security.check_sensitive_write(
+            root, rel, action="codemod apply",
+            policy=getattr(cfg, "policy", None))
+        if not allowed:
+            return "ERROR: " + sensitive_error
+        refusal = _protected_error(cfg, rel, "codemod apply")
+        if refusal:
+            return refusal.removeprefix("ERROR: ")
+        if index is not None:
+            refusal = _task_allowlist_error(
+                index, cfg, rel, "codemod apply")
+            return refusal.removeprefix("ERROR: ") or None
+        return None
+
+    result = codemod_mod.apply(
+        root, request, index=index, cfg=cfg, before_write=_write_gate)
+    if result.ok and result.changed:
+        _note_mutation(cfg, *result.changed)
+        try:
+            from . import index as index_mod
+            for rel in result.changed:
+                if (root / rel).is_file():
+                    index_mod.reindex_file(index, rel, cfg, save=False)
+                else:
+                    index.forget(rel)
+        except Exception:
+            pass                    # a stale index is not a failed apply
+    return _codemod_observation(result, recipe, applied=True)
+
+
 def tool_generate_image(index, cfg, prompt: str, file: str = "",
                         size: str = "") -> str:
     """`generate_image` action: draw one image and save it into the project.
@@ -5809,8 +6450,14 @@ def dispatch(index, cfg, step: dict, client=None, agent=None,
         return tool_lsp(index, cfg, step.get("symbol", ""),
                         step.get("file", ""), step.get("start", 0),
                         step.get("end", 0))
+    if action == API_ACTION:
+        return tool_api(index, cfg, _as_text(step.get("symbol")),
+                        _as_text(step.get("pattern")))
     if action == RUN_ACTION:
-        return tool_run(index, cfg, step.get("command", ""))
+        return tool_run(index, cfg, step.get("command", ""),
+                        background=bool(step.get("background", False)),
+                        job_id=_as_text(step.get("job_id")) or "",
+                        job_action=_as_text(step.get("job_action")) or "")
     if action == RUN_TEST_ACTION:
         return tool_run_test(index, cfg,
                              _as_text(step.get("target")) or _as_text(step.get("file")),
@@ -5831,6 +6478,13 @@ def dispatch(index, cfg, step: dict, client=None, agent=None,
         return refactor.tool_rename_symbol(index, cfg, step.get("symbol", ""),
                                            step.get("to", ""),
                                            step.get("file", ""))
+    if action == CODEMOD_ACTION:
+        return tool_codemod(index, cfg,
+                            _as_text(step.get("operation")),
+                            _as_text(step.get("recipe")),
+                            _as_text(step.get("file")),
+                            _as_text(step.get("symbol")),
+                            step.get("options", ""))
     if action == GENERATE_IMAGE_ACTION:
         return tool_generate_image(index, cfg, _as_text(step.get("prompt")),
                                    _as_text(step.get("file")),

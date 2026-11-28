@@ -112,11 +112,6 @@ def _serialize(data: dict[str, list[str]]) -> str:
     return "\n".join(lines)
 
 
-def _write(path: Path, data: dict[str, list[str]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fileio.write_bytes(path, _serialize(data).encode("utf-8"))
-
-
 def _update_memory(path: Path, mutate) -> None:
     """Read-modify-write a memory.md file under a per-path lock (no lost
     entries when concurrent sessions remember/forget at once)."""
@@ -1557,7 +1552,8 @@ def _frontmatter(text: str) -> tuple[dict[str, str], str]:
 def rules_for(root, rel: str, max_chars: int = 600) -> list[tuple[str, str]]:
     """[(source, text)] of rules that apply to file `rel`: `.pedacito/rules/*.md`
     whose `paths:` globs match it, and the nearest nested AGENTS.md /
-    CLAUDE.md in the file's ancestor directories (the root one is global)."""
+    CLAUDE.md / GEMINI.md in the file's ancestor directories (the root one is
+    global)."""
     root = Path(root)
     rel = rel.replace("\\", "/")
     out: list[tuple[str, str]] = []
@@ -1583,7 +1579,7 @@ def rules_for(root, rel: str, max_chars: int = 600) -> list[tuple[str, str]]:
                             safety.strip_control(body).strip()[:max_chars]))
     d = Path(rel).parent
     while str(d) not in (".", ""):
-        for name in ("AGENTS.md", "CLAUDE.md", "PEDACITO.md"):
+        for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "PEDACITO.md"):
             cand_rel = f"{d.as_posix()}/{name}"
             try:
                 safe_p = security.resolve_safe_path(root, cand_rel)

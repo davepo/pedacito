@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install build tooling
+        run: |
+          python -m pip install --upgrade pip
+          pip install build cyclonedx-py
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: Generate CycloneDX SBOM
+        run: |
+          cyclonedx-py environment --format json -o dist/sbom.cyclonedx.json
+          cyclonedx-py environment --format xml -o dist/sbom.cyclonedx.xml
+
+      - name: Publish build provenance (SLSA attestation)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.whl
+            dist/sbom.cyclonedx.json
+            dist/sbom.cyclonedx.xml
+
+      - name: Sign artifacts with Sigstore
+        uses: sigstore/gh-action-sigstore-python@v3
+        with:
+          inputs: >-
+            dist/*.tar.gz
+            dist/*.whl
+            dist/sbom.cyclonedx.json
+            dist/sbom.cyclonedx.xml
+
+      - name: Publish to PyPI
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

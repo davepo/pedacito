@@ -43,7 +43,9 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -831,6 +833,23 @@ def _known_model(server: dict, model: str) -> str:
     return ""
 
 
+def _clamp_timeout_to_deadline(timeout: float) -> float:
+    """Clamp a control-plane timeout to the active run's remaining deadline, so
+    a model load/unload never runs past a run deadline (session_ctx.RunBudget).
+    Returns the original timeout when no deadline is bound or it has passed."""
+    try:
+        from . import session_ctx
+        rb = session_ctx.current_run_budget()
+        if rb is not None and rb.deadline_monotonic is not None:
+            remaining = float(rb.deadline_monotonic) - time.monotonic()
+            if remaining <= 0:
+                return 0.05
+            return min(float(timeout), remaining)
+    except Exception:
+        pass
+    return timeout
+
+
 def _lemonade_action(server: dict, action: str,
                      model: str) -> tuple[bool, str, str]:
     root = _root(str(server.get("base_url") or ""))
@@ -845,6 +864,7 @@ def _lemonade_action(server: dict, action: str,
         payload = {"model_name": model} if model else {}
         urls = (root + f"/v1/{action}", root + f"/api/v1/{action}")
         timeout = LOAD_TIMEOUT if action == "load" else ACTION_TIMEOUT
+    timeout = _clamp_timeout_to_deadline(timeout)
     for url in urls:
         ok, detail, resp = _post_json(url, headers, payload, timeout=timeout)
         if ok:
@@ -864,7 +884,8 @@ def _llama_action(server: dict, action: str,
     for url in (root + f"/models/{action}", root + f"/v1/models/{action}"):
         ok, detail, resp = _post_json(
             url, headers, payload,
-            timeout=LOAD_TIMEOUT if action == "load" else ACTION_TIMEOUT)
+            timeout=_clamp_timeout_to_deadline(
+                LOAD_TIMEOUT if action == "load" else ACTION_TIMEOUT))
         if ok:
             return True, f"POST {url}", detail
         if not _retry_next_spelling(resp, detail):
@@ -915,7 +936,8 @@ def _generic_action(server: dict, action: str,
         url = root + path
         ok, answer, resp = _post_json(
             url, headers, payload,
-            timeout=LOAD_TIMEOUT if action == "load" else ACTION_TIMEOUT)
+            timeout=_clamp_timeout_to_deadline(
+                LOAD_TIMEOUT if action == "load" else ACTION_TIMEOUT))
         if ok:
             return True, f"POST {url}", answer
         code = int(getattr(resp, "status_code", 0) or 0)
@@ -1337,10 +1359,373 @@ def format_server_states(states: list[dict], mem: dict | None = None) -> str:
     return "\n".join(lines)
 
 
+# --- consent-gated model pull / serve (WP-4203B) -----------------------------
+
+_PULL_SERVE_RUNTIMES = ("ollama", "lemonade", "llama.cpp")
+_RUNTIME_ALIASES = {
+    "ollama": "ollama",
+    "lemonade": "lemonade",
+    "lemonade-server": "lemonade",
+    "lemond": "lemonade",
+    "llama.cpp": "llama.cpp",
+    "llamacpp": "llama.cpp",
+    "llama-cpp": "llama.cpp",
+    "llama-server": "llama.cpp",
+    "llama_cpp": "llama.cpp",
+}
+_RUNTIME_BINARIES = {
+    "ollama": "ollama",
+    "lemonade": "lemonade-server",
+    "llama.cpp": "llama-server",
+}
+_RUNTIME_DEFAULT_PORTS = {
+    "ollama": 11434,
+    "lemonade": 8000,
+    "llama.cpp": 8080,
+}
+
+
+def _normalize_pull_serve_runtime(runtime: str) -> str:
+    raw = str(runtime or "").strip().lower()
+    if not raw:
+        for rt in _PULL_SERVE_RUNTIMES:
+            if shutil.which(_RUNTIME_BINARIES[rt]):
+                return rt
+        return "ollama"
+    return _RUNTIME_ALIASES.get(raw, "")
+
+
+def _validate_model_arg(model: str) -> tuple[str, str]:
+    text = str(model or "").strip()
+    if not text:
+        return "", "Model identifier must not be empty."
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return "", "Model identifier contains invalid control characters."
+    if text.startswith("-"):
+        return "", "Model identifier must not start with '-'."
+    return text, ""
+
+
+def _validate_port(port: int | None, default_port: int) -> tuple[int, str]:
+    if port is None:
+        return default_port, ""
+    try:
+        num = int(port)
+    except (TypeError, ValueError):
+        return 0, f"Invalid port: {port!r}"
+    if num < 1 or num > 65535:
+        return 0, f"Port out of range (1..65535): {num}"
+    return num, ""
+
+
+def _confirm_consent(prompt: str, *, yes: bool, interactive: bool | None = None,
+                     confirm_fn=None) -> tuple[bool, str]:
+    if yes:
+        return True, ""
+    is_tty = sys.stdin.isatty() if interactive is None else bool(interactive)
+    if not is_tty and confirm_fn is None:
+        return False, (
+            "Confirmation required: pass --yes in non-interactive mode "
+            "(or --dry-run to preview)."
+        )
+    try:
+        if confirm_fn is not None:
+            ans = str(confirm_fn(prompt) or "")
+        else:
+            ans = input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        return False, "Cancelled by user."
+    if ans.strip().lower() in ("y", "yes"):
+        return True, ""
+    return False, "Cancelled by user."
+
+
+def _pull_plan(model: str, rt: str) -> tuple[list[str], str]:
+    if rt == "ollama":
+        exe = shutil.which("ollama") or "ollama"
+        return [exe, "pull", model], "http://127.0.0.1:11434/api/pull"
+    if rt == "lemonade":
+        exe = shutil.which("lemonade-server") or "lemonade-server"
+        return [exe, "pull", model], "http://127.0.0.1:8000/api/v1/pull"
+    hf_exe = shutil.which("hf") or shutil.which("huggingface-cli")
+    if hf_exe:
+        argv = [hf_exe, "download", model]
+    else:
+        llama_exe = shutil.which("llama-server") or "llama-server"
+        argv = [llama_exe, "-hf", model]
+    repo = model.split(":", 1)[0]
+    return argv, f"https://huggingface.co/{repo}"
+
+
+def _serve_plan(model: str, rt: str, port: int) -> tuple[list[str], str, str]:
+    if rt == "ollama":
+        exe = shutil.which("ollama") or "ollama"
+        return [exe, "serve"], f"http://127.0.0.1:{port}/v1", "ollama"
+    if rt == "lemonade":
+        exe = shutil.which("lemonade-server") or "lemonade-server"
+        return ([exe, "serve", "--port", str(port)],
+                f"http://127.0.0.1:{port}/api/v1", "lemonade")
+    exe = shutil.which("llama-server") or "llama-server"
+    is_local_gguf = (model.lower().endswith(".gguf")
+                     or Path(model).is_file()
+                     or ("/" not in model and "\\" not in model
+                         and ":" not in model))
+    flag = "-m" if is_local_gguf else "-hf"
+    return ([exe, flag, model, "--host", "127.0.0.1", "--port", str(port)],
+            f"http://127.0.0.1:{port}/v1", "llama-server")
+
+
+def _exe_available(cmd0: str) -> bool:
+    if not cmd0:
+        return False
+    p = Path(cmd0)
+    if p.is_file():
+        return True
+    return shutil.which(cmd0) is not None
+
+
+def pull_model(model: str, *, runtime: str = "", yes: bool = False,
+               dry_run: bool = False, interactive: bool | None = None,
+               confirm_fn=None, timeout: float = 1800.0) -> dict:
+    """Consent-gated, argv-only model download for ollama/lemonade/llama.cpp."""
+    clean_model, model_err = _validate_model_arg(model)
+    if model_err:
+        return {"ok": False, "action": "pull", "runtime": str(runtime or ""),
+                "model": str(model or ""), "argv": [], "endpoint": "",
+                "error": model_err}
+    rt = _normalize_pull_serve_runtime(runtime)
+    if not rt:
+        return {"ok": False, "action": "pull", "runtime": str(runtime or ""),
+                "model": clean_model, "argv": [], "endpoint": "",
+                "error": f"Unsupported runtime {runtime!r}; choose ollama, lemonade, or llama.cpp."}
+
+    argv, endpoint = _pull_plan(clean_model, rt)
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "action": "pull",
+            "runtime": rt,
+            "model": clean_model,
+            "argv": argv,
+            "endpoint": endpoint,
+            "confirmed": False,
+        }
+
+    ok_consent, consent_err = _confirm_consent(
+        f"Pull model '{clean_model}' via {rt} ({shlex.join(argv)})? [y/N] ",
+        yes=yes, interactive=interactive, confirm_fn=confirm_fn,
+    )
+    if not ok_consent:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "refused": True,
+            "action": "pull",
+            "runtime": rt,
+            "model": clean_model,
+            "argv": argv,
+            "endpoint": endpoint,
+            "confirmed": False,
+            "error": consent_err,
+        }
+
+    if not _exe_available(argv[0]):
+        return {
+            "ok": False,
+            "dry_run": False,
+            "action": "pull",
+            "runtime": rt,
+            "model": clean_model,
+            "argv": argv,
+            "endpoint": endpoint,
+            "confirmed": True,
+            "error": f"Runtime executable not found on PATH: {argv[0]}",
+        }
+
+    try:
+        proc = subprocess.run(
+            argv, shell=False, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+            timeout=max(1.0, float(timeout or 1800.0)),
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "action": "pull",
+            "runtime": rt,
+            "model": clean_model,
+            "argv": argv,
+            "endpoint": endpoint,
+            "confirmed": True,
+            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+        }
+
+    stdout = (proc.stdout or "")[-2000:]
+    stderr = (proc.stderr or "")[-2000:]
+    err = ""
+    if proc.returncode != 0:
+        err = (stderr or stdout).strip()[:300] or f"exit {proc.returncode}"
+    return {
+        "ok": proc.returncode == 0,
+        "dry_run": False,
+        "action": "pull",
+        "runtime": rt,
+        "model": clean_model,
+        "argv": argv,
+        "endpoint": endpoint,
+        "confirmed": True,
+        "returncode": proc.returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "error": err,
+    }
+
+
+def serve_model(model: str, *, runtime: str = "", port: int | None = None,
+                yes: bool = False, dry_run: bool = False,
+                root: Path | str | None = None, config=None,
+                interactive: bool | None = None, confirm_fn=None) -> dict:
+    """Consent-gated, argv-only model serving via processes.start or native load."""
+    clean_model, model_err = _validate_model_arg(model)
+    if model_err:
+        return {"ok": False, "action": "serve", "runtime": str(runtime or ""),
+                "model": str(model or ""), "port": port, "argv": [],
+                "endpoint": "", "error": model_err}
+    rt = _normalize_pull_serve_runtime(runtime)
+    if not rt:
+        return {"ok": False, "action": "serve", "runtime": str(runtime or ""),
+                "model": clean_model, "port": port, "argv": [],
+                "endpoint": "",
+                "error": f"Unsupported runtime {runtime!r}; choose ollama, lemonade, or llama.cpp."}
+    use_port, port_err = _validate_port(port, _RUNTIME_DEFAULT_PORTS[rt])
+    if port_err:
+        return {"ok": False, "action": "serve", "runtime": rt,
+                "model": clean_model, "port": port, "argv": [],
+                "endpoint": "", "error": port_err}
+
+    argv, endpoint, kind = _serve_plan(clean_model, rt, use_port)
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "action": "serve",
+            "runtime": rt,
+            "model": clean_model,
+            "port": use_port,
+            "argv": argv,
+            "endpoint": endpoint,
+            "confirmed": False,
+        }
+
+    ok_consent, consent_err = _confirm_consent(
+        f"Start {rt} serving '{clean_model}' at {endpoint} ({shlex.join(argv)})? [y/N] ",
+        yes=yes, interactive=interactive, confirm_fn=confirm_fn,
+    )
+    if not ok_consent:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "refused": True,
+            "action": "serve",
+            "runtime": rt,
+            "model": clean_model,
+            "port": use_port,
+            "argv": argv,
+            "endpoint": endpoint,
+            "confirmed": False,
+            "error": consent_err,
+        }
+
+    # If the target local server is already online, prefer its native load API.
+    probed = _probe_server({"kind": kind, "base_url": endpoint, "name": rt},
+                           timeout=1.0)
+    if probed.get("online"):
+        if rt == "ollama":
+            root_url = _root(endpoint)
+            ok_load, detail, _resp = _post_json(
+                f"{root_url}/api/generate", {},
+                {"model": clean_model, "keep_alive": "5m"},
+                timeout=ACTION_TIMEOUT,
+            )
+            return {
+                "ok": bool(ok_load),
+                "dry_run": False,
+                "action": "serve",
+                "runtime": rt,
+                "model": clean_model,
+                "port": use_port,
+                "argv": argv,
+                "endpoint": endpoint,
+                "confirmed": True,
+                "method": "native_load",
+                "detail": detail,
+                "error": "" if ok_load else detail,
+            }
+        load_res = load_server_model(
+            {"kind": kind, "base_url": endpoint, "name": rt},
+            clean_model, config=config,
+        )
+        return {
+            "ok": bool(load_res.get("ok")),
+            "dry_run": False,
+            "action": "serve",
+            "runtime": rt,
+            "model": clean_model,
+            "port": use_port,
+            "argv": argv,
+            "endpoint": endpoint,
+            "confirmed": True,
+            "method": "native_load",
+            "load_result": load_res,
+            "error": "" if load_res.get("ok") else str(load_res.get("detail") or "load failed"),
+        }
+
+    if not _exe_available(argv[0]):
+        return {
+            "ok": False,
+            "dry_run": False,
+            "action": "serve",
+            "runtime": rt,
+            "model": clean_model,
+            "port": use_port,
+            "argv": argv,
+            "endpoint": endpoint,
+            "confirmed": True,
+            "error": f"Runtime executable not found on PATH: {argv[0]}",
+        }
+
+    from . import processes
+    proj_root = Path(root or Path.cwd()).resolve()
+    rec = processes.start(
+        proj_root, argv, name=f"model-{rt}", cfg=config, wait=3.0,
+    )
+    proc_info = dict(rec)
+    for path_key in ("cwd", "log"):
+        if proc_info.get(path_key):
+            proc_info[path_key] = Path(str(proc_info[path_key])).as_posix()
+    ok_start = proc_info.get("status") == "running"
+    return {
+        "ok": ok_start,
+        "dry_run": False,
+        "action": "serve",
+        "runtime": rt,
+        "model": clean_model,
+        "port": use_port,
+        "argv": argv,
+        "endpoint": endpoint,
+        "confirmed": True,
+        "method": "processes.start",
+        "process": proc_info,
+        "error": "" if ok_start else str(proc_info.get("error") or f"status={proc_info.get('status')}"),
+    }
+
+
 __all__ = [
     "GIB", "PROBE_TIMEOUT", "configured_local_servers", "evict_other_local_servers",
     "format_server_states", "get_hardware_memory", "is_local_url",
     "list_server_states", "load_server_model", "memory_badge",
-    "normalize_url", "pin_server_model", "server_summary",
-    "unload_all_local_servers", "unload_server_model",
+    "normalize_url", "pin_server_model", "pull_model", "serve_model",
+    "server_summary", "unload_all_local_servers", "unload_server_model",
 ]

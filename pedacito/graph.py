@@ -106,6 +106,64 @@ class Graph:
         out |= set(self.callers_files(rel))
         return out
 
+    def import_cycles(self, only=None) -> list[list[str]]:
+        """Strongly connected import components of size > 1, deterministic.
+
+        `only`, when given, restricts the graph to those files (edges to a
+        file outside the set are ignored). An import cycle is legal in Python
+        and in several other languages, so callers treat this as evidence and
+        a warning, never as a hard failure. The implementation is iterative
+        Tarjan so a deep import chain cannot hit the recursion limit.
+        """
+        allowed = set(self.files)
+        if only is not None:
+            allowed &= {str(f).replace("\\", "/") for f in only}
+        nodes = sorted(allowed)
+        adj = {
+            f: sorted(t for t in self.imports.get(f, ()) if t in allowed)
+            for f in nodes
+        }
+        indices: dict[str, int] = {}
+        low: dict[str, int] = {}
+        on_stack: set[str] = set()
+        stack: list[str] = []
+        components: list[list[str]] = []
+        counter = 0
+        for root in nodes:
+            if root in indices:
+                continue
+            work: list[tuple[str, int]] = [(root, 0)]
+            while work:
+                node, pos = work[-1]
+                if pos == 0:
+                    indices[node] = low[node] = counter
+                    counter += 1
+                    stack.append(node)
+                    on_stack.add(node)
+                if pos < len(adj[node]):
+                    target = adj[node][pos]
+                    work[-1] = (node, pos + 1)
+                    if target not in indices:
+                        work.append((target, 0))
+                    elif target in on_stack:
+                        low[node] = min(low[node], indices[target])
+                    continue
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    low[parent] = min(low[parent], low[node])
+                if low[node] == indices[node]:
+                    component: list[str] = []
+                    while True:
+                        item = stack.pop()
+                        on_stack.discard(item)
+                        component.append(item)
+                        if item == node:
+                            break
+                    if len(component) > 1:
+                        components.append(sorted(component))
+        return sorted(components, key=lambda c: (c[0], len(c), c))
+
     def import_reliable(self, rel: str) -> bool:
         """Whether 'no importers' means something for this file: the language
         resolves imports to files (not Go packages / C# namespaces), and at
@@ -356,3 +414,44 @@ def symbol_pagerank(index, seeds=None, *, iterations: int = 25,
     if seeds is None:
         g._sym_pr = result
     return result
+
+
+def symbol_importers(index, rel: str, symbol: str) -> list[str]:
+    """Importers of ``rel`` that import ``symbol`` from it via a from-import.
+
+    Resolved through the import graph (``index.graph.importers_of``) and each
+    importer's parsed import bindings, so a from-import of a same-named symbol
+    from ANOTHER module is never mistaken for this one. Used by cross-file
+    codemods (``move_symbol``) to find the import statements that must be
+    rewritten. Returns project-relative POSIX paths, sorted.
+    """
+    from . import fileio
+    from .imports import FileSet, python_import_bindings, resolve
+
+    try:
+        importers = index.graph.importers_of(rel)
+    except Exception:
+        return []
+    if not importers:
+        return []
+    fs = FileSet(index.files)
+    out: list[str] = []
+    for f in importers:
+        if not f.endswith(".py"):
+            continue
+        try:
+            text = fileio.read_text(index.root / f)
+        except (OSError, UnicodeDecodeError):
+            continue
+        for binding in python_import_bindings(text):
+            if binding.kind != "from":
+                continue
+            spec = ("." * binding.level) + binding.module
+            try:
+                targets = resolve(f, spec, fs) if spec else []
+            except Exception:
+                targets = []
+            if rel in targets and any(n == symbol for n, _a in binding.names):
+                out.append(f)
+                break
+    return sorted(out)

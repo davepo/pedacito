@@ -435,6 +435,7 @@ The model works through a small set of actions:
 | `todo` | Short `- [ ]` checklist saved to `.pedacito/todo.md` and shown in the answer prompt. |
 | `question` | Ask *you* one short question (interactive sessions only, at most twice a task). |
 | `run_test` | Run one scoped test check (pytest, Node/Vitest, Go, or Cargo, chosen from the target) and read the condensed traceback. On by default; see [Scoped test runs](#scoped-test-runs-during-investigation) |
+| `api` | Read exact public signatures for a library the task names and the project's manifests declare. Static `.pyi`/`.py`/distribution metadata and contained `node_modules/**/*.d.ts` first; a miss is unknown, never proof of absence. See [Offline API oracle](#offline-api-oracle) |
 | `done` | Stop gathering and answer. |
 
 Repeating a read-only lookup (even many steps later) that nothing has changed
@@ -454,11 +455,12 @@ do:
 |---|---|---|
 | `write` / `append` / `move` / `delete` | `allow_write = true` | Whole-file operations; `append` builds a file larger than one reply. |
 | `rename` | `allow_write = true` | Mechanically rename one definition and its references in the files that import it (strings and comments untouched, every file re-parsed, snapshotted). Refuses a name defined in several places and lists the references it left alone. |
+| `codemod` | `list`/`preview` always; `apply` with `allow_write = true` | Run one deterministic recipe from the shared catalogue (`add_import`, `remove_import`, `print_to_logger`, `extract_constant`, `add_annotation`, `add_param`, `remove_param`, `wrap_try`, `wrap_context`, `move_symbol`, `move_file`, `replace_deprecated`, `add_reexport`). `list`/`preview` never write; `apply` uses one atomic transaction, snapshots, the write policy, protected/sensitive-path gates and the mutation ledger. |
 | `undo` | `allow_write = true` (+ `backup`, on by default) | Self-recovery mid-task: reverts what this task's `write`/`append`/`move`/`delete` actions did so far (or just one of their files), pre-task snapshots come back, files the task created go away. |
 | `run` | `allow_shell = true` | Run one command (e.g. `pytest -q`), without a shell, so `&` and `nohup` are rejected and long-lived processes go to `serve`. A quiet GUI/server is stopped after `shell_idle_seconds`. |
 | `serve` | `allow_serve = true` | Start, list, log, or stop a background dev server. The registry and logs live under `.pedacito/procs/`; also `pedacito serve` / `pedacito procs`. The list collapses superseded stopped entries (restart history) behind a count; `procs --all` shows them. |
 | `diagnose` | `allow_shell = true` | Run the detected linter/type checker (`ruff`, `pyflakes`, `flake8`, `mypy`/`pyright` when configured, `npm lint`, `tsc`, `cargo check`, `go vet`, `rubocop`). Also available as `pedacito diagnose`. |
-| `lsp` | `allow_lsp = true` | Exact definition/references/hover/diagnostics through pyright/pylsp/typescript-language-server/rust-analyzer/gopls, or commands in `lsp_servers`. Also `pedacito lsp`. |
+| `lsp` | `allow_lsp = true` | Exact definition/references/hover/diagnostics through pyright/pylsp/typescript-language-server/rust-analyzer/gopls, or commands in `lsp_servers`. Also `pedacito lsp`. The opt-in diagnostics gate (`lsp_diagnostics_gate`, which also needs `allow_lsp`) runs in `loop.py` around symbol-batch edits: a baseline before the edit and a version-matched check after it share one 2.9 s budget, and only new findings on changed lines become repair findings. `lsp.py` keeps paths contained through `security.resolve_safe_path` and converts Windows drive and UNC URIs. Status `unavailable`, `timeout`, `stale` or `denied` is never green. |
 | `screenshot` | `allow_screenshots = true` | Capture the screen as text: size, brightness, blank-screen verdict, OCR, optional `vision_model` description. Needs the `vision` extra. |
 | `browser` | `allow_browser = true` | Headless browser: start a server command, open the page, click/type/hold keys, and report page text, canvas sizes, and console errors. Needs the `browser` extra. |
 | `mcp` | `allow_mcp = true` + `mcp_servers = [...]` | Call tools, prompts (`prompt:server/name`), or resources (`resource:server/uri`) from MCP servers. The catalog shows arguments, calls are validated, one live session per server is kept warm, and a server that was down at startup is retried. |
@@ -471,6 +473,29 @@ do:
 Treat them as a
 trust decision, but see [Safety](SECURITY.md): `run` is sandboxed by
 default where the OS allows, and the rest of the blast radius is limited too.
+
+### Environment resolution
+
+`env_resolve.resolve_environment` is an offline detector. It reads project
+markers (`.venv`, uv/poetry/pipenv/conda metadata, tox/nox environments,
+pnpm/yarn/bun lockfiles, Cargo/Go manifests) and existing interpreter paths;
+it never runs an activation script, `uv`/`poetry`/`conda`/`tox`/`nox`, `npx`,
+an install or a network request. Precedence is fixed: an existing project
+interpreter, an explicitly active `VIRTUAL_ENV`/`CONDA_PREFIX`, package-manager
+metadata, then the ambient `PATH`. The result is a frozen
+`ResolvedEnvironment(kind, python, bin_dirs, package_manager, workspace_root,
+evidence)`; competing environments are named on the `ambiguous:` evidence
+line rather than silently dropped. Project-discovered paths pass
+`security.resolve_safe_path`, so a `.venv` symlink or junction that escapes
+the project is rejected.
+
+`env_resolve.command_env` starts from `safety.child_env` and only prepends the
+resolved bin directories, so `run_test`, `diagnose`, LSP servers, side
+commands and `run` children see the project's tools while the existing
+allow-list scrub still removes ambient secrets. An explicit `test_command`
+remains authoritative and is never rewritten. Resolver-discovered scripts and
+manager manifests are data, never commands: nothing executes merely because a
+manifest names it.
 
 ### Scoped test runs during investigation
 
@@ -512,6 +537,51 @@ It is on by default (`enable_run_test_in_gather = true`). Set it to `false` to m
 every run ask first in the **Permission requested** dialog under **Test Execution**.
 A plain CLI run has no dialog, so there the tool reports that it is disabled.
 
+### Offline API oracle
+
+`api_oracle.py` answers one narrow question during gather: *what is the exact
+public signature of this symbol in a library the task named?* It is offered as
+the read-only `api` action only when the task text names a library that the
+project's own manifests (Python project metadata/requirements, `package.json`,
+`go.mod`, `Cargo.toml`/`Cargo.lock`) declare exactly. Tasks that name no such
+dependency never see the action, so their schema and prompt stay
+byte-identical.
+
+The default path is static and bounded:
+
+- Python `.pyi` files first, then `.py` files and distribution metadata
+  (`*.dist-info/METADATA`, `top_level.txt`) under the resolved interpreter's
+  `site-packages` directories;
+- contained `node_modules` `package.json` plus `*.d.ts` declarations
+  (including the `@types/<name>` fallback);
+- signatures are extracted with `ast` or declaration-line parsing, never by
+  importing the package or evaluating its defaults.
+
+`env_resolve.dependency_roots` supplies the approved roots: the project,
+its workspace, the resolved interpreter's site-packages, and a contained
+`node_modules`. Every file candidate passes `security.resolve_safe_path`, and
+the walk skips symlinks/junctions, so a declaration link that escapes an
+approved root is ignored rather than read.
+
+Optional enrichment is double-gated by `api_oracle_exec` (an `EXEC_FIELDS`
+setting, default `false`) and the existing `allow_shell` consent plus the
+policy engine: `go doc -all PACKAGE` (with `GOPROXY=off`), `cargo metadata
+--offline --no-deps --format-version 1`, or the resolved interpreter's
+`inspect`. Those children
+are argv-only, run with `env_resolve.command_env` and `proc.run`'s sandbox and
+deadline handling, and their output is capped, redacted and labelled
+`go-doc`/`cargo-metadata`/`python-inspect`. With the flag off, those paths
+return `unknown`, not a fabricated "missing API".
+
+The index lives in `.pedacito/cache/api/`. Its key is a SHA-256 over the
+package name, the resolved environment identity (kind, interpreter, bin dirs,
+workspace), the version, and content hashes of the declaration and lock files
+that were inspected. `fileio.write_bytes` performs the atomic replacement, so
+a concurrent reader sees a complete old or new record, and a changed version
+or declaration simply misses and prunes the old key. Cache records store only
+package/symbol metadata (redacted, capped at 512 KB and 900 symbols), never
+raw source, prompts or tool output.
+
 ### Repair lessons and repo gotchas
 
 Every time a repair round fixes a failed check, Pedacito records what the failure
@@ -550,6 +620,18 @@ The file also holds the commands Pedacito confirmed in this repository (see
 It is plain JSON. Read it, edit it, or delete it to forget everything it has
 learned. `micro_facts = false` turns recording and injection off, and
 `max_micro_fact_tokens` caps how much of it reaches the prompt.
+
+### Red test runs: flakes, infrastructure and repair routing
+
+`pedacito/test_classify.py` decides which failures of a red post-edit test run may reach model repair. Only `real_failure` may. Failure identities and baseline diffs come from the same `loop.failure_identities` used by the repair packet.
+
+- A timeout, a collection error, a missing dependency or another infrastructure stop is classified before any rerun. It is never rerun and never repaired.
+- A new failing pytest node is rerun at most once per verify run, with the original runner and the same argv and sandbox, and at most three nodes are rerun. A passing rerun that shows pass evidence is a `flake`. The same assertion failing again is a `real_failure`. Anything else is `unknown`.
+- Runners without a stable node id (npm, `node --test`, cargo, go) are never given invented pytest syntax, so their new failures are `unknown` and stop as unverified.
+- Quarantined ids from `.pedacito/flakes.json` are reported and not rerun. A quarantined failure never makes a run green.
+- Every decision is a `test_category` event with a redacted, bounded reason. Unverified outcomes are recorded as an error finding that says the run is not verified. They are never recorded as passing.
+
+This does not claim that a rerun proves determinism. One passing rerun is evidence of a flake, not proof that the test is fine. Windows sandboxing does not change this path.
 
 ## What gets indexed
 
@@ -614,13 +696,10 @@ pruned before they are walked, and nested `.gitignore` files are honoured.
 
 ```
 --- FILE: src/app.py
-<<<<<<< SEARCH
     def is_leech(self, lapses):
         return lapses >= 8
-=======
     def is_leech(self, lapses):
         return lapses >= self.leech_threshold
->>>>>>> REPLACE
 ```
 
 A block matches the file exactly (ignoring trailing whitespace) or it fails
@@ -637,11 +716,9 @@ it, and write only the new body:
 
 ```
 --- FILE: src/app.py
-<<<<<<< SYMBOL src/app.py :: Report.summarise
     @staticmethod
     def summarise(rows):
         return sum(rows)
->>>>>>> END_SYMBOL
 ```
 
 The span comes from the file's own AST (`ast` for Python, tree-sitter for
@@ -674,6 +751,17 @@ text (`fuzzy_min_ratio`, default 0.85). Such edits are flagged as approximate.
 A block the model *started* but never finished (a missing `=======` or
 `>>>>>>> REPLACE`, a block with no `--- FILE:` header) is reported back as a
 failure instead of being silently dropped.
+
+With `edit_mode = "structured"` the answer is instead one strict JSON object
+(`{"version":1,"intents":[...],"edits":[...]}`, `additionalProperties: false`),
+requested through the engine's `json_schema -> json_object -> prompt` ladder.
+The reply is parsed strictly (no salvage) and re-validated locally before it
+materializes into the same edit path and applies through the atomic transaction;
+the rung the engine actually honoured is recorded as `schema_enforcement`
+(`strict` / `json_object` / `prompt_only`), so a prompt-only fallback is never
+called sampler-enforced. `edit_mode` defaults to `legacy` and is chosen by
+`pedacito calibrate` from a three-arm comparison only when the model measures
+better; the legacy prompt and cards are unchanged on the default path.
 
 ### Renaming a symbol across the project
 
@@ -714,6 +802,47 @@ change and snapshots the originals first, so `pedacito restore` undoes it.
 In the GUI, **Project ▾ → Rename symbol…** takes the old name, the new name and an
 optional scope file. **Preview** shows the diffs, and **Rename** writes them.
 The dialog renames identifiers only; `--strings` is a CLI flag.
+
+### Deterministic codemods
+
+`pedacito/codemod.py` is a catalogue of provable, AST/tokenizer-based source
+recipes. The CLI and the agent share one `CodemodRequest(recipe, file, symbol,
+options)` and one `preview`/`apply` pair, so their behaviour cannot drift:
+
+```bash
+pedacito codemod list .
+pedacito codemod preview add_import --file app.py --option module=typing --option name=Any
+pedacito codemod apply print_to_logger --file app.py
+```
+
+The initial catalogue is `add_param`, `remove_param`, `add_import`,
+`remove_import`, `wrap_try`, `wrap_context`, `print_to_logger`,
+`extract_constant`, `add_annotation`, `move_symbol`, `move_file`,
+`replace_deprecated` and `add_reexport`. `list_recipes()` publishes each
+recipe's exact option names, symbol role, languages and status; a catalogued
+recipe that is not implemented reports `unverified` instead of pretending to
+be green.
+
+- **Preview is the default.** It computes the deterministic unified diff and
+  never writes, builds an index, creates a backup or checkpoint. `list` is
+  equally read-only.
+- **Apply is one transaction.** `apply` recomputes the batch from current
+  bytes, re-parses every output, and hands the whole set to
+  `edits.apply_edits_atomic` with preimage hashes. A policy, protection,
+  sensitive-path or syntax refusal leaves every file untouched. The agent
+  path adds `before_write`, evaluated against the exact apply-time batch, so a
+  cross-file recipe cannot introduce a file the policy gate never saw.
+- **Containment and data, not commands.** Recipe ids are catalog names and
+  reject path separators; files resolve through `security.resolve_safe_path`
+  (traversal, symlink and junction escapes refuse); `--option KEY=VALUE` is
+  parsed as data, and the agent's `options` field is JSON only. No subprocess
+  is involved.
+- **Encoding is preserved.** `fileio` carries each file's encoding, BOM and
+  line endings through the transaction.
+- **Agent exposure is pruned.** The `codemod` action enters the step schema
+  only when the task names a mechanical transformation; `ACTION_PERMISSION`
+  records that `apply` needs `allow_write`. A successful apply records the
+  changed paths in the task mutation ledger, so post-edit verification runs.
 
 ### Checking an answer before it is written
 
@@ -843,6 +972,16 @@ conversation. Pedacito spends each on purpose.
   the actions that are enabled. With browser, shell and write off, the default
   lookup prompt is about 1,700 tokens instead of over 3,000; `tiny` is about 450.
   Override any section with `.pedacito/prompts/{gather,edit_format,answer}.md`.
+- **Lean prompt profile.** `prompt_profile = "lean"` ships a stripped-down
+  imperative system prompt (~1.4k tokens with the schema) and a 4-tool core —
+  `read`/`write`/`run`/`done` in two-phase gather, `read`/`edit_file`/
+  `write_file`/`run`/`finish` interleaved — with zero skill catalog,
+  auto-injected skills, or web/browser/MCP/LSP boilerplate. `standard` (the
+  default) is byte-identical to the behavior before the setting existed.
+- **Idle compaction.** An interactive session that sits untouched for
+  `idle_compact_seconds` folds its stored conversation into one `STATE` digest
+  the same way window pressure does, preserving the byte-identical
+  `messages[0:2]` KV-cache prefix; `0` disables it.
 - **One fold point.** A server caches the prompt *prefix*; rewriting an old
   turn throws the cache away from that turn on. So the lookup conversation is
   left alone until the window is really full, then the whole older band is
@@ -888,6 +1027,7 @@ micro_facts.json      commands confirmed to work here, and repair lessons
 rules/*.md            path-scoped rules       skills/           your skills
                                              (NAME/SKILL.md or NAME.md)
 prompts/*.md          prompt overrides        fetch/              fetch cache
+prompt_reports/       prompt provenance (hashes/counts; no text)
 todo.md               current task checklist
 log.txt               timestamped event trace
 ```
@@ -956,6 +1096,32 @@ backups and event files and trims `log.txt`.
   and the recommendations title are looked up through `i18n.t`, so
   `pedacito --lang es profiles` prints Spanish labels. English stays the default.
 
+## Provider registry and capability evidence
+
+`pedacito/providers.py` is the one registry behind hosted compatibility quirks,
+the GUI quick-add presets and the capability matrix. It lists 24 hosted
+providers plus LiteLLM and three gateway-only placeholders, and 13 local
+runtimes (LM Studio, Ollama, llama.cpp, vLLM, Lemonade/lemond, Strata, Avalon,
+MLX-LM, SGLang, TabbyAPI, KoboldCpp, LocalAI). Host matching is equality or a
+dot-boundary suffix / `*` label, never a substring, so a look-alike host cannot
+inherit a provider's caching or capability claims.
+
+`ProviderCapabilities` keeps every feature tri-state: `None` is unknown and is
+never presented as supported. `get_capabilities` is offline by default and
+merges catalog evidence, cached models.dev metadata and refusals observed live
+by `llm._JSON_CAPS` / `_ACCEL_CAPS`. `probe_capabilities` runs only after
+explicit consent, makes one bounded minimal request, refuses redirects so auth
+cannot cross a host boundary, and stores a redacted 24 h cache entry keyed by
+normalized URL + exact model + auth-identity hash (never the secret). Azure
+OpenAI, AWS Bedrock and Google Vertex are gateway-only entries whose capability
+source says `unverified: requires configured OpenAI-compatible gateway`; they
+are not native adapters.
+
+The transports preserve opaque reasoning across assistant tool-call turns:
+OpenAI-compatible `reasoning_content`, Anthropic signed thinking blocks and
+Gemini thought parts / `thoughtSignature` are carried as separate protocol
+fields, not visible content, and are excluded from logs and capability caches.
+
 ## v0.4.0 session isolation, daemon and parallel subagents
 
 v0.4.0 lets several sessions run in one process, or behind `pedacito daemon`,
@@ -1006,10 +1172,18 @@ for another session is refused with `session mismatch`. A non-interactive or
 
 `DaemonServer` (`daemon.py`) is a loopback-only HTTP/SSE service that owns
 isolated `WorkspaceSession`s. Each route is scoped to one session id:
-`/v1/sessions/<id>/events`, `/prompt`, `/cancel`, `/permission` and `/review`.
-Every request needs the per-run bearer token. The daemon's `quiesce` hook makes
-`check_maintenance_safe` refuse `reset` and `prune` while a daemon session is
-active.
+`/v1/sessions/<id>/events`, `/prompt`, `/cancel`, `/permission` and `/review`,
+plus the WP-4202A supervision surface `/steer` (queue a steering message) and
+`/diff` (a redacted unified diff of the session worktree). A session's lifecycle
+states are `idle`, `running`, `waiting_permission`, `done`, `failed`, `draining`
+and `closed`, and its metadata carries `task`, `progress`, `tokens`, `cost_usd`,
+`changed_files`, `error` and `background`. Concurrent background sessions
+(`ask`/`auto`/`new --background`) are bounded by `max_parallel_sessions`, and a
+submission over the cap is refused with HTTP 429. The GUI's `/api/agents` backend
+lists and steers these sessions, and `pedacito agents` / `pedacito sessions`
+supervise them from the CLI. Every request needs the per-run bearer token. The
+daemon's `quiesce` hook makes `check_maintenance_safe` refuse `reset` and `prune`
+while a daemon session is active.
 
 ### ModelLeaseManager
 
@@ -1032,10 +1206,18 @@ or the run lock is held, and `force=True` is the only override.
 
 ### TaskJournal (WAL)
 
-`TaskJournal` (`journal.py`) appends one JSON line per step and fsyncs it by
-default. A torn trailing line is ignored. `find_incomplete_tasks` lists tasks that
-started but never ended, and `rollback_incomplete_task` records the rollback.
-A stale `run.lock` left by a dead process is taken over by `acquire_lock`.
+`TaskJournal` (`journal.py`) writes versioned UUID-named WAL files
+(`.pedacito/journal/<wal_id>.jsonl`, separate from the redacted task title),
+preserves monotonic sequence numbers across explicit `wal_id` reopens, and
+fsyncs each line by default. Write or fsync failures mark durability lost rather
+than succeeding silently; torn, corrupt, or non-durable journals are surfaced as
+non-recoverable rather than silently ignored. `list_recovery` inspects both
+v2 UUID journals and legacy title-named journals conservatively, and `recover`
+(`pedacito recover list|resume|rollback|cleanup`, preview-by-default, `--apply`
+to mutate) verifies cross-process locks, maintenance safety, ownership, and
+SHA-256 checkpoint manifests before restoring or cleaning up, refusing to mark a
+task terminal if restore or terminal durability fails. A stale `run.lock` left
+by a dead process is taken over by `acquire_lock`.
 
 ### SessionResourceRegistry and cancellation
 
@@ -1062,6 +1244,106 @@ and the minimum Pedacito version it needs. `pkg_manifest.py` validates the file,
 and a person reviews it before anything in the package runs. See
 [SKILLS_AND_TOOLS.md](SKILLS_AND_TOOLS.md#package-manifests-pedacito-packagetoml).
 
+Four starter packs ship in `pedacito/starter_packs/`:
+`pedacito-small-model-pack`, `pedacito-python`, `pedacito-web` and
+`pedacito-git`. `packages.list_starter_packs()` validates each manifest, and
+`install_package("pedacito-python", ...)` resolves the bundled directory before
+staging, so the install is offline and carries the same lockfile, audit and
+uninstall path as any reviewed package. `[tool.setuptools.package-data]` ships
+`starter_packs/**/*` in the wheel.
+
+### Path-scoped instructions
+
+`instructions.find` selects the first root instruction file (`PEDACITO.md`,
+`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, then the `.pedacito/` variants).
+`find_for_path(root, target_rel)` walks every ancestor directory of a target
+root-to-leaf and returns at most one instruction file per directory, each
+resolved with `security.resolve_safe_path`; traversal, sensitive names and
+symlinks or junctions that escape the project are skipped.
+`render_for_paths(root, rel_paths, cfg)` deduplicates the matches in
+root-to-leaf order and caps the whole block, truncation note included, by
+`max_instruction_chars`.
+
+`Agent.gather` builds that block before the first two messages exist and puts
+it immediately before `TASK` in user0, so `messages[0:2]` are never rewritten.
+The root instruction file already rides the cached system prompt and is passed
+as `exclude`, so a task with no nested instruction file adds no token at all.
+The answer rebuild applies the same rule to its fresh conversation.
+
+### Plan validation and impact
+
+`plan.check_plan(root, plan_path, index)` runs before Auto and Complex execute
+their first task (and is exposed as `pedacito plan --check [PLAN] [PROJECT]`).
+It contains the plan path and every file mention with
+`security.resolve_safe_path`, rejects traversal, symlink/junction escapes,
+sensitive and protected targets, resolves explicit `path: symbol` references
+against the static index, and checks dependency annotations for cycles, missing
+numbers and later-task order. A task that says it creates a file is a valid
+creation when its parent stays inside the project; a missing file with an edit
+verb and no creation marker is a definite error. On Windows a case-only
+collision with an existing file is an error because the filesystem cannot hold
+both; a case-sensitive filesystem treats the near-collision as a warning.
+
+`PlanImpact` is a conservative preview built from the same index: touched files
+and symbols, indexed callers (importers plus call edges and symbol callers),
+tests linked by language naming conventions, and deterministic `unknowns` for
+dynamic imports, approximate bare-name callers, unindexed files, planned
+creations and missing tests. An absent index or an unresolved dependency makes
+the preview smaller and explicitly unknown, never green. Warnings do not block;
+only definite errors stop a run, and an invalid plan maps to exit code 2.
+
+### Autopsy and tool availability
+
+`autopsy.autopsy(root, run_id="last")` is a pure function over the local typed
+event logs. It never calls a model. Each category comes from an event that
+the harness already writes with a machine-readable field: a `step` carrying
+`obs_code` (on `step` or the interleaved `tool_result`, set by
+`autopsy.classify_observation` on a fixed harness marker, never on model
+prose), `payload_cut`, `step_rejected`, `gate_error`,
+`verify` (finding kinds `unread` and `syntax`), `task_budget`,
+`incremental_partial`, `llm_error` (`context_overflow` or `schema_rejection`)
+and `test_result`. The most severe category wins, ties go to the earliest
+`seq`, and evidence carries only ids, sequence numbers, the relative clock,
+the kind and a whitelist of short scalar fields, all redacted. A missing or
+old log, or no matching event, yields `unknown`, and `incomplete` marks a run
+with no closing event or a sequence gap. `flake` and `api_hallucination` have
+no emitter in this build and are reported as unverified.
+
+`tools.inspect_tools(cfg, index, task, force=...)` reads the same
+`_offer_rows` table and the same `_prune_optional_actions` pass as
+`schema_for`, so the inspector cannot drift from the schema the model receives.
+Each row carries one reason from `active`, `config_disabled`, `policy_denied`,
+`missing_dependency`, `not_relevant`, `pruned` or `forced`, plus the permission
+it needs. `--allow-tool` (`cfg._force_tools`, set per `ask`/`auto` invocation
+and cleared when the task ends) only keeps tools that dynamic pruning would
+have removed. Config, capability, consent and policy gates never read it, and
+the inspector cannot execute anything. Listing MCP tools for `mcp_call`
+availability starts the named servers, as the real schema build already does.
+### Prompt budget provenance
+
+`prompt_inspect` captures the real assembly boundaries rather than rebuilding
+an approximation afterwards. `Agent.gather` records the system blocks (gather
+prompt, map hint, project instructions, memory, skills catalog, todo, MCP) and
+the first user turn (orientation, explicit pins, project map, few-shot, task);
+`Agent.answer` records the brief, notes, pins, map, packed source and task after
+any degradation. The first two messages are hashed once as the stable prefix,
+and `llm._http_post` hashes the serialized payload *after* outbound redaction
+(or native transport translation). `_account` upgrades the transport section to
+`exact:provider-usage` only when the provider reported an input-token count;
+everything else is labelled `estimate:chars-div-3.6`.
+
+A `PromptSection` stores a name, ordinal, token count, counting method,
+content hash, disposition and a bounded reason with matched rule/skill/memory
+IDs. It never stores the section text, so a report cannot leak a prompt, source
+file, tool output or credential. Reports live under
+`.pedacito/prompt_reports/`, resolve every path through
+`security.resolve_safe_path`, are tagged with the writing session, and are
+pruned to the newest 40. `pedacito prompt --explain [--last] [--compare RUN_ID]`
+and the GUI Prompt tab (`GET /api/prompt/report`) read the same files; a diff
+compares IDs, hashes and counts only. Explain never loads a model client or
+makes a network call, and the capture adds no instruction, message or prefix
+byte to any request.
+
 ## Known limits
 
 These are the real boundaries. Missing harness features are not on this list:
@@ -1086,11 +1368,17 @@ shipped.
   Pedacito). The dependency is pinned to `<0.26` (0.25.2 has cp314 wheels);
   CI covers 3.11–3.14. The chunker also pauses the cyclic GC around live
   nodes as a second line of defence.
-- `run` and test commands are sandboxed where bubblewrap/sandbox-exec work (not
-  on Windows, not where user namespaces are disabled -- you get a notice, not a
-  silent downgrade); `browser`, `fetch`, MCP, background `serve` processes and
-  LSP servers are guarded (scrubbed environment, protected paths, allowlists,
-  trust prompts), not sandboxed.
+- `run` and test commands are sandboxed where a backend works: Linux bubblewrap
+  and macOS sandbox-exec (Seatbelt), and Windows has an opt-in `win_restricted`
+  Job Object + restricted-token sandbox. The Windows backend isolates process
+  lifetime and restricts writes to the project and temporary directories, but
+  it does **not** hide user-readable files and does **not** filter outbound
+  network traffic (that needs an AppContainer); shadow tests therefore never
+  promise network isolation on Windows. Where a backend is absent or disabled
+  (user namespaces off, nesting forbidden) commands run unsandboxed with one
+  notice, not a silent downgrade; `browser`, `fetch`, MCP, background `serve`
+  processes and LSP servers are guarded (scrubbed environment, protected paths,
+  allowlists, trust prompts), not sandboxed.
 - `rename` is mechanical and conservative. A bare name renames only when it has
   exactly one definition anywhere, then follows imports, not types. The agent
   tool additionally takes a receiver-qualified query (`Store.save`): Python call
@@ -1100,9 +1388,13 @@ shipped.
   listed as "not renamed" rather than guessed; receiver tracking is
   Python-only. Every multi-file write is transactional: a snapshot or disk
   error partway rolls back the files already written in that batch, so no
-  half-renamed tree survives. Several edit blocks across files are still
-  applied per file unless `atomic_edits = true` (the snapshot and
-  `pedacito restore` are the safety net either way).
+  half-renamed tree survives. Several edit blocks across files are applied per
+  file unless the staged atomic batch is active (`atomic_edits` explicitly set,
+  or auto-enabled for a local tiny/small/medium endpoint): then every candidate
+  is validated and its preimage snapshotted to a durable WAL before the first
+  write, and a crash mid-commit is rolled back on the next run -- not
+  instantaneous filesystem-wide atomic visibility. The snapshot and
+  `pedacito restore` are the safety net either way.
 - Languages: Python by AST; JS/TS, Ruby, Go, Rust, Java, C, C++, C#, PHP,
   Kotlin, Swift, Scala and Lua through tree-sitter (a grammar quirk can drop an
   occasional Swift call edge); everything else is searchable reference text.

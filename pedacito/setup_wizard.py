@@ -1,0 +1,996 @@
+"""Guided first-run setup wizard (`pdc setup`): hardware/runtime probing,
+offline model recommendations, consent-gated model pull/serve, config writing,
+auto-calibration, and optional smoke verification.
+
+Pure Python 3.11+ stdlib plus existing Pedacito modules. Zero Node.js, no
+cloud dependency, no network call at import time.
+"""
+
+from __future__ import annotations
+
+import platform
+import shutil
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from . import config, config_editor, discovery, fileio, i18n, modelcard, profiler, servers
+from .llm import LLMClient, LLMError, one_shot_completion
+
+__all__ = [
+    "HardwareProbe",
+    "ModelRecommendation",
+    "format_setup_report",
+    "probe_hardware",
+    "recommend_models",
+    "run_setup",
+]
+
+
+@dataclass(frozen=True)
+class HardwareProbe:
+    os_name: str
+    arch: str
+    ram_gb: float
+    vram_gb: float | None
+    vram_source: str
+    disk_free_gb: float
+    runtimes: tuple[str, ...]
+    running_servers: tuple[dict, ...]
+
+
+@dataclass(frozen=True)
+class ModelRecommendation:
+    tier: str
+    model_id: str
+    runtime: str
+    quant: str
+    context_tokens: int
+    license: str
+    expected_tok_s: str
+    min_vram_gb: float
+    min_ram_gb: float
+    reason: str
+
+
+_RUNTIME_BINARIES: tuple[tuple[str, str], ...] = (
+    ("ollama", "ollama"),
+    ("llama-server", "llama.cpp"),
+    ("lemonade-server", "lemonade"),
+    ("lms", "lmstudio"),
+)
+
+_RUNTIME_ALIASES: dict[str, str] = {
+    "ollama": "ollama",
+    "lemonade": "lemonade",
+    "lemonade-server": "lemonade",
+    "lemond": "lemonade",
+    "llama.cpp": "llama.cpp",
+    "llamacpp": "llama.cpp",
+    "llama-cpp": "llama.cpp",
+    "llama-server": "llama.cpp",
+    "llama_cpp": "llama.cpp",
+    "lmstudio": "lmstudio",
+    "lm-studio": "lmstudio",
+    "lm studio": "lmstudio",
+    "lms": "lmstudio",
+}
+
+_RUNTIME_DEFAULT_URLS: dict[str, str] = {
+    "ollama": "http://127.0.0.1:11434/v1",
+    "lemonade": "http://127.0.0.1:8000/api/v1",
+    "llama.cpp": "http://127.0.0.1:8080/v1",
+    "lmstudio": "http://127.0.0.1:1234/v1",
+}
+
+_RUNTIME_PROVIDERS: dict[str, str] = {
+    "ollama": "ollama",
+    "lemonade": "lemonade",
+    "llama.cpp": "llama-server",
+    "lmstudio": "lmstudio",
+}
+
+# Offline deterministic model recommendations for tiny/small/medium coding tiers.
+_TIER_SPECS: tuple[dict, ...] = (
+    {
+        "tier": "tiny",
+        "quant": "Q4_K_M",
+        "context_tokens": 8192,
+        "license": "Apache-2.0",
+        "min_vram_gb": 2.5,
+        "min_ram_gb": 4.0,
+        "gpu_tok_s": "45-90 tok/s",
+        "cpu_tok_s": "10-25 tok/s (CPU/unknown VRAM)",
+        "models": {
+            "ollama": "qwen2.5-coder:3b",
+            "lemonade": "Qwen2.5-Coder-3B-Instruct-GGUF",
+            "llama.cpp": "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF:Q4_K_M",
+            "lmstudio": "qwen2.5-coder-3b-instruct",
+        },
+    },
+    {
+        "tier": "small",
+        "quant": "Q4_K_M",
+        "context_tokens": 16384,
+        "license": "Apache-2.0",
+        "min_vram_gb": 6.0,
+        "min_ram_gb": 12.0,
+        "gpu_tok_s": "25-60 tok/s",
+        "cpu_tok_s": "5-15 tok/s (CPU/unknown VRAM)",
+        "models": {
+            "ollama": "qwen2.5-coder:7b",
+            "lemonade": "Qwen2.5-Coder-7B-Instruct-GGUF",
+            "llama.cpp": "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M",
+            "lmstudio": "qwen2.5-coder-7b-instruct",
+        },
+    },
+    {
+        "tier": "medium",
+        "quant": "Q4_K_M",
+        "context_tokens": 32768,
+        "license": "Apache-2.0",
+        "min_vram_gb": 10.0,
+        "min_ram_gb": 24.0,
+        "gpu_tok_s": "15-35 tok/s",
+        "cpu_tok_s": "2-8 tok/s (CPU/unknown VRAM)",
+        "models": {
+            "ollama": "qwen2.5-coder:14b",
+            "lemonade": "Qwen2.5-Coder-14B-Instruct-GGUF",
+            "llama.cpp": "Qwen/Qwen2.5-Coder-14B-Instruct-GGUF:Q4_K_M",
+            "lmstudio": "qwen2.5-coder-14b-instruct",
+        },
+    },
+)
+
+
+def _normalize_runtime(name: str) -> str:
+    raw = str(name or "").strip().lower()
+    if not raw:
+        return ""
+    return _RUNTIME_ALIASES.get(raw, "")
+
+
+def _runtime_for_label(label: str) -> str:
+    low = str(label or "").strip().lower()
+    if low in _RUNTIME_ALIASES:
+        return _RUNTIME_ALIASES[low]
+    if "ollama" in low:
+        return "ollama"
+    if "lemonade" in low or "lemond" in low:
+        return "lemonade"
+    if "llama" in low:
+        return "llama.cpp"
+    if "lm studio" in low or "lmstudio" in low:
+        return "lmstudio"
+    return low or "openai-compatible"
+
+
+def _disk_free_gb() -> float:
+    candidates = []
+    try:
+        cfg_parent = Path(config.USER_CONFIG).parent
+        candidates.append(cfg_parent if cfg_parent.exists() else cfg_parent.parent)
+    except Exception:
+        pass
+    candidates.extend([Path.home(), Path.cwd()])
+    for path in candidates:
+        try:
+            if path and path.exists():
+                usage = shutil.disk_usage(path)
+                return round(float(usage.free) / (1024 ** 3), 2)
+        except OSError:
+            continue
+    return 0.0
+
+
+def probe_hardware(*, discover: bool = True) -> HardwareProbe:
+    """Probe OS, CPU arch, RAM, VRAM (never 0 when unknown), disk, runtimes,
+    and optionally running local model servers."""
+    try:
+        snap = profiler.snapshot()
+    except Exception:
+        snap = {}
+
+    os_name = str(
+        snap.get("platform")
+        or (platform.system().lower() if platform.system() else "")
+        or sys.platform
+    )
+    arch = str(platform.machine() or "unknown")
+
+    ram_raw = snap.get("ram_total_gb")
+    if ram_raw is None:
+        ram_raw = (snap.get("ram") or {}).get("total_gb")
+    try:
+        ram_gb = round(max(0.0, float(ram_raw or 0.0)), 2)
+    except (TypeError, ValueError):
+        ram_gb = 0.0
+
+    vram_raw = snap.get("vram_total_gb")
+    if vram_raw is None:
+        vram_raw = (snap.get("vram") or {}).get("total_gb")
+    vram_src_raw = str(
+        (snap.get("sources") or {}).get("vram_total_gb") or ""
+    ).strip()
+    try:
+        vram_val = float(vram_raw) if vram_raw is not None else 0.0
+    except (TypeError, ValueError):
+        vram_val = 0.0
+
+    if vram_val > 0 and vram_src_raw:
+        vram_gb: float | None = round(vram_val, 2)
+        vram_source = vram_src_raw
+    elif vram_val > 0:
+        vram_gb = round(vram_val, 2)
+        vram_source = "detected"
+    else:
+        # Windows AMD/Intel, Apple Silicon unified memory, or CPU-only hosts
+        # lack a discrete VRAM counter: report None + "unknown", never 0.
+        vram_gb = None
+        vram_source = "unknown"
+
+    found_runtimes: list[str] = []
+    for binary, rt_name in _RUNTIME_BINARIES:
+        try:
+            if shutil.which(binary) and rt_name not in found_runtimes:
+                found_runtimes.append(rt_name)
+        except Exception:
+            continue
+
+    running_servers: list[dict] = []
+    if discover:
+        try:
+            try:
+                discovered = discovery.discover_servers(timeout=1.5, budget=3.0)
+            except TypeError:
+                discovered = discovery.discover_servers()
+        except Exception:
+            discovered = ()
+        for item in discovered or ():
+            if not isinstance(item, (tuple, list)) or len(item) < 2:
+                continue
+            label = str(item[0] or "OpenAI-compatible")
+            base_url = str(item[1] or "")
+            models = list(item[2]) if len(item) > 2 and item[2] else []
+            running_servers.append({
+                "label": label,
+                "runtime": _runtime_for_label(label),
+                "base_url": base_url,
+                "models": [str(m) for m in models if m],
+            })
+
+    return HardwareProbe(
+        os_name=os_name,
+        arch=arch,
+        ram_gb=ram_gb,
+        vram_gb=vram_gb,
+        vram_source=vram_source,
+        disk_free_gb=_disk_free_gb(),
+        runtimes=tuple(found_runtimes),
+        running_servers=tuple(running_servers),
+    )
+
+
+def _pick_runtime(hw: HardwareProbe, explicit: str = "") -> str:
+    if explicit:
+        norm = _normalize_runtime(explicit)
+        if norm:
+            return norm
+    for srv in hw.running_servers:
+        rt = str(srv.get("runtime") or "")
+        if rt in _RUNTIME_DEFAULT_URLS:
+            return rt
+    for rt in hw.runtimes:
+        if rt in _RUNTIME_DEFAULT_URLS:
+            return rt
+    return "ollama"
+
+
+def recommend_models(hw: HardwareProbe, *, runtime: str = "") -> tuple[ModelRecommendation, ...]:
+    """Return offline deterministic model recommendations for tiny/small/medium tiers."""
+    chosen_rt = _pick_runtime(hw, runtime)
+    known_vram = hw.vram_gb is not None and hw.vram_gb > 0
+    recs: list[ModelRecommendation] = []
+
+    for spec in _TIER_SPECS:
+        model_id = spec["models"].get(chosen_rt, spec["models"]["ollama"])
+        disk_note = ""
+        if hw.disk_free_gb > 0 and hw.disk_free_gb < spec["min_vram_gb"] * 1.2:
+            disk_note = f" Low disk warning ({hw.disk_free_gb:.1f} GB free)."
+
+        if known_vram:
+            assert hw.vram_gb is not None
+            if hw.vram_gb < spec["min_vram_gb"]:
+                continue
+            reason = (
+                f"Fits {hw.vram_gb:.1f} GB VRAM ({hw.vram_source}); "
+                f"{spec['tier']} tier coding model.{disk_note}"
+            )
+            tok_s = spec["gpu_tok_s"]
+        else:
+            if hw.ram_gb < spec["min_ram_gb"]:
+                continue
+            reason = (
+                f"VRAM unknown ({hw.vram_source}); conservative RAM-based "
+                f"fit for {hw.ram_gb:.1f} GB RAM.{disk_note}"
+            )
+            tok_s = spec["cpu_tok_s"]
+
+        recs.append(
+            ModelRecommendation(
+                tier=spec["tier"],
+                model_id=model_id,
+                runtime=chosen_rt,
+                quant=spec["quant"],
+                context_tokens=spec["context_tokens"],
+                license=spec["license"],
+                expected_tok_s=tok_s,
+                min_vram_gb=spec["min_vram_gb"],
+                min_ram_gb=spec["min_ram_gb"],
+                reason=reason,
+            )
+        )
+
+    if not recs:
+        spec = _TIER_SPECS[0]
+        model_id = spec["models"].get(chosen_rt, spec["models"]["ollama"])
+        if known_vram:
+            assert hw.vram_gb is not None
+            why = (
+                f"Fallback tiny tier: {hw.vram_gb:.1f} GB VRAM is below "
+                f"{spec['min_vram_gb']:.1f} GB recommended minimum."
+            )
+            tok_s = spec["gpu_tok_s"]
+        else:
+            why = (
+                f"Fallback tiny tier (VRAM {hw.vram_source}): "
+                f"{hw.ram_gb:.1f} GB RAM is below {spec['min_ram_gb']:.1f} GB "
+                f"recommended minimum."
+            )
+            tok_s = spec["cpu_tok_s"]
+        recs.append(
+            ModelRecommendation(
+                tier=spec["tier"],
+                model_id=model_id,
+                runtime=chosen_rt,
+                quant=spec["quant"],
+                context_tokens=spec["context_tokens"],
+                license=spec["license"],
+                expected_tok_s=tok_s,
+                min_vram_gb=spec["min_vram_gb"],
+                min_ram_gb=spec["min_ram_gb"],
+                reason=why,
+            )
+        )
+
+    return tuple(recs)
+
+
+def _conservative_vram_gb(hw: HardwareProbe) -> int:
+    if hw.vram_gb is not None and hw.vram_gb > 0:
+        return max(1, int(round(hw.vram_gb)))
+    if hw.ram_gb >= 24.0:
+        return 8
+    if hw.ram_gb >= 12.0:
+        return 6
+    return 4
+
+
+def _hardware_dict(hw: HardwareProbe) -> dict:
+    return {
+        "os_name": hw.os_name,
+        "arch": hw.arch,
+        "ram_gb": hw.ram_gb,
+        "vram_gb": hw.vram_gb,
+        "vram_display": "unknown" if hw.vram_gb is None else f"{hw.vram_gb:.1f} GB",
+        "vram_source": hw.vram_source,
+        "disk_free_gb": hw.disk_free_gb,
+        "runtimes": list(hw.runtimes),
+        "running_servers": [dict(s) for s in hw.running_servers],
+    }
+
+
+def _find_running_server(hw: HardwareProbe, rt: str) -> dict | None:
+    for srv in hw.running_servers:
+        if str(srv.get("runtime") or "") == rt:
+            return srv
+    return None
+
+
+def _write_setup_config(
+    target: Path,
+    *,
+    base_url: str,
+    model: str,
+    tier: str,
+    vram_gb: int,
+    runtime: str,
+    offline: bool = False,
+) -> tuple[bool, str, str]:
+    """Write or update `target` with the selected profile. Returns (ok, profile_name, error).
+
+    With ``offline=True`` the two network-warm settings are pinned off in the
+    same write: ``check_for_updates`` (PyPI) and
+    ``auto_refresh_model_catalog`` (models.dev).  The result is a config that
+    never makes an outbound call on its own.
+    """
+    try:
+        existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+    except OSError as exc:
+        return False, "", f"Cannot read {target.as_posix()}: {exc}"
+
+    provider = _RUNTIME_PROVIDERS.get(runtime, "")
+    entry = {
+        "base_url": base_url,
+        "model": model,
+        "tier": tier,
+        "vram_gb": vram_gb,
+        "provider": provider,
+        "server_label": runtime,
+    }
+    if not existing.strip():
+        text = config.TEMPLATE
+        # Replace the example [profiles.default] block cleanly if present.
+        sample = (
+            '[profiles.default]\n'
+            '# The fallback profile. Replace these with your server and model.\n'
+            'base_url = "http://localhost:1234/v1"\n'
+            'model    = "google/gemma-3-27b"\n'
+        )
+        lines = [
+            "[profiles.default]",
+            f"base_url = {config_editor.literal(base_url)}",
+            f"model    = {config_editor.literal(model)}",
+            f"tier     = {config_editor.literal(tier)}",
+        ]
+        if provider:
+            lines.append(f"provider = {config_editor.literal(provider)}")
+        lines.append(f"vram_gb  = {vram_gb}")
+        if sample in text:
+            text = text.replace(sample, "\n".join(lines) + "\n", 1)
+            text = text.replace("vram_gb = 8\n", f"vram_gb = {vram_gb}\n", 1)
+            text = text.replace('# default_profile = ""', 'default_profile = "default"', 1)
+            profile_name = "default"
+        else:
+            text = config_editor.upsert_profiles(text, [entry])
+            _flat, profiles = config_editor.validate_text(text, target.as_posix())
+            profile_name = next(iter(profiles), "default")
+    else:
+        text = config_editor.upsert_profiles(existing, [entry])
+        _flat, profiles = config_editor.validate_text(text, target.as_posix())
+        norm_target = servers.normalize_url(base_url)
+        profile_name = "default"
+        for pname, body in profiles.items():
+            p_url = str(body.get("base_url") or _flat.get("base_url") or "")
+            if str(body.get("model") or "") == model and servers.normalize_url(p_url) == norm_target:
+                profile_name = pname
+                break
+
+    if offline:
+        text = config_editor.set_values(
+            text,
+            {"check_for_updates": False,
+             "auto_refresh_model_catalog": False},
+        )
+    try:
+        config_editor.validate_text(text, target.as_posix())
+    except config.ConfigError as exc:
+        return False, "", f"Generated config invalid: {exc}"
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            backup = target.with_name(target.name + ".bak")
+            backup.write_bytes(target.read_bytes())
+        fileio.write_bytes(target, text.encode("utf-8"))
+    except OSError as exc:
+        return False, "", f"Failed to write {target.as_posix()}: {exc}"
+
+    return True, profile_name, ""
+
+
+def _calibrate_and_smoke(
+    *,
+    base_url: str,
+    model: str,
+    vram_gb: int,
+    tier: str,
+    runtime: str,
+    skip_smoke: bool,
+) -> tuple[dict, dict]:
+    cfg = config.Config()
+    cfg.base_url = base_url
+    cfg.model = model
+    cfg.vram_gb = max(1, int(vram_gb))
+    cfg.tier = tier
+    cfg.provider = _RUNTIME_PROVIDERS.get(runtime, "")
+    cfg.timeout = 30.0
+    cfg.load_wait_seconds = 15
+
+    cal_info: dict = {"ok": False, "skipped": True, "reason": "server not reachable"}
+    smoke_info: dict = (
+        {"ok": True, "skipped": True, "reason": "--skip-smoke"}
+        if skip_smoke
+        else {"ok": False, "skipped": True, "reason": "server not reachable"}
+    )
+
+    try:
+        client = LLMClient(cfg)
+        client.check(warn=False)
+        client.warmup()
+    except (LLMError, OSError, ValueError) as exc:
+        reason = f"server not reachable: {str(exc)[:160]}"
+        cal_info["reason"] = reason
+        if not skip_smoke:
+            smoke_info["reason"] = reason
+        return cal_info, smoke_info
+
+    try:
+        card = modelcard.calibrate(client, cfg, verbose=False, quick=True)
+        card_path = modelcard.save_card(card)
+        cal_info = {
+            "ok": True,
+            "skipped": False,
+            "path": Path(card_path).as_posix(),
+            "overall": (card.get("measured") or {}).get("overall"),
+        }
+    except Exception as exc:
+        cal_info = {
+            "ok": False,
+            "skipped": False,
+            "error": f"{type(exc).__name__}: {str(exc)[:160]}",
+        }
+
+    if not skip_smoke:
+        try:
+            reply = one_shot_completion(
+                client,
+                [{"role": "user", "content": "Reply with OK."}],
+                max_tokens=16,
+                stream=False,
+                disable_thinking=True,
+            )
+            reply_text = str(reply or "").strip()
+            smoke_info = {
+                "ok": bool(reply_text),
+                "skipped": False,
+                "reply_preview": reply_text[:80],
+            }
+        except Exception as exc:
+            smoke_info = {
+                "ok": False,
+                "skipped": False,
+                "error": f"{type(exc).__name__}: {str(exc)[:160]}",
+            }
+
+    return cal_info, smoke_info
+
+
+def _prompt_interactive_choice(
+    hw: HardwareProbe,
+    recs: tuple[ModelRecommendation, ...],
+    explicit_runtime: str,
+    explicit_model: str,
+    ask_fn,
+) -> tuple[str, str, str, str]:
+    rt = _pick_runtime(hw, explicit_runtime)
+    running = _find_running_server(hw, rt)
+    default_rec = recs[-1]
+
+    if explicit_model:
+        chosen_model = explicit_model
+        chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
+    elif running and running.get("models"):
+        models = list(running["models"])
+        chosen_model = str(models[0])
+        chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
+        if len(models) > 1:
+            ans = str(ask_fn(f"Select model on {rt} [1-{len(models)}, default 1 ({chosen_model})]: ") or "").strip()
+            if ans.isdigit() and 1 <= int(ans) <= len(models):
+                chosen_model = str(models[int(ans) - 1])
+                chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
+            elif ans:
+                chosen_model = ans
+                chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
+    else:
+        default_idx = len(recs)
+        ans = str(
+            ask_fn(
+                f"Choose recommended tier [1-{len(recs)}, default {default_idx} ({default_rec.tier}: {default_rec.model_id})]: "
+            )
+            or ""
+        ).strip()
+        if ans.isdigit() and 1 <= int(ans) <= len(recs):
+            picked = recs[int(ans) - 1]
+            chosen_model = picked.model_id
+            chosen_tier = picked.tier
+            rt = picked.runtime
+        elif ans:
+            chosen_model = ans
+            chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
+        else:
+            chosen_model = default_rec.model_id
+            chosen_tier = default_rec.tier
+            rt = default_rec.runtime
+
+    base_url = (
+        str(running.get("base_url") or "")
+        if running and running.get("base_url")
+        else _RUNTIME_DEFAULT_URLS.get(rt, "http://127.0.0.1:11434/v1")
+    )
+    return rt, chosen_model, chosen_tier, base_url
+
+
+def run_setup(
+    *,
+    non_interactive: bool = False,
+    runtime: str = "",
+    model: str = "",
+    skip_smoke: bool = False,
+    yes: bool = False,
+    dry_run: bool = False,
+    config_path: Path | None = None,
+    root: Path | None = None,
+    input_fn=None,
+    offline: Path | None = None,
+) -> dict:
+    """Guided setup wizard: probe hardware, recommend models, consent-gated
+    pull/serve, write config, auto-calibrate, and optional smoke task.
+
+    With ``offline`` (the CLI's ``--offline BUNDLE_DIR``), the bundle is
+    verified before anything else, hardware discovery is limited to the local
+    machine (``discover=False``), no model pull/serve or calibration call is
+    attempted, and the written config pins ``check_for_updates = false`` and
+    ``auto_refresh_model_catalog = false``.  That path makes zero network
+    calls by construction."""
+    if runtime and not _normalize_runtime(runtime):
+        return {
+            "ok": False,
+            "dry_run": bool(dry_run),
+            "error": f"Unsupported runtime {runtime!r}; choose ollama, lemonade, llama.cpp, or lmstudio.",
+        }
+
+    offline_dir = Path(offline).expanduser() if offline is not None else None
+    offline_info: dict | None = None
+    if offline_dir is not None:
+        from . import bundle as bundle_mod
+
+        verified, errors = bundle_mod.verify_bundle(offline_dir)
+        offline_info = {
+            "bundle_dir": offline_dir.as_posix(),
+            "verified": bool(verified),
+            "discover": False,
+            "network_calls": 0,
+            "errors": list(errors),
+        }
+        if not verified:
+            return {
+                "ok": False,
+                "dry_run": bool(dry_run),
+                "offline": offline_info,
+                "discover": False,
+                "network_calls": 0,
+                "error": "Offline bundle verification failed; nothing was "
+                         "installed or configured.",
+            }
+
+    hw = probe_hardware(discover=offline_dir is None)
+    chosen_rt = _pick_runtime(hw, runtime)
+    recs = recommend_models(hw, runtime=chosen_rt)
+    running = _find_running_server(hw, chosen_rt)
+    default_rec = recs[-1]
+
+    target_cfg = Path(config_path) if config_path is not None else Path(config.USER_CONFIG)
+    proj_root = Path(root) if root is not None else Path.cwd()
+
+    is_interactive = (
+        offline_dir is None
+        and not non_interactive
+        and not dry_run
+        and (input_fn is not None or sys.stdin.isatty())
+    )
+
+    if is_interactive and not yes and input_fn is not None:
+        chosen_rt, chosen_model, chosen_tier, base_url = _prompt_interactive_choice(
+            hw, recs, runtime, model, input_fn
+        )
+        running = _find_running_server(hw, chosen_rt)
+    elif is_interactive and not yes:
+        chosen_rt, chosen_model, chosen_tier, base_url = _prompt_interactive_choice(
+            hw, recs, runtime, model, input
+        )
+        running = _find_running_server(hw, chosen_rt)
+    else:
+        if model:
+            chosen_model = str(model).strip()
+            chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
+        elif running and running.get("models"):
+            chosen_model = str(running["models"][0])
+            chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
+        else:
+            chosen_model = default_rec.model_id
+            chosen_tier = default_rec.tier
+        base_url = (
+            str(running.get("base_url") or "")
+            if running and running.get("base_url")
+            else _RUNTIME_DEFAULT_URLS.get(chosen_rt, "http://127.0.0.1:11434/v1")
+        )
+
+    running_models = list(running.get("models") or ()) if running else []
+    model_already_present = chosen_model in running_models
+    server_already_running = bool(running)
+    supports_pull_serve = chosen_rt in ("ollama", "lemonade", "llama.cpp")
+
+    selected = {
+        "runtime": chosen_rt,
+        "model": chosen_model,
+        "tier": chosen_tier,
+        "base_url": base_url,
+        "vram_gb": _conservative_vram_gb(hw),
+        "vram_source": hw.vram_source,
+        "config_path": target_cfg.as_posix(),
+    }
+
+    if dry_run:
+        if offline_dir is not None:
+            pull_plan = {"ok": True, "dry_run": True, "skipped": True,
+                         "reason": "offline bundle: no model download"}
+            serve_plan = {"ok": True, "dry_run": True, "skipped": True,
+                          "reason": "offline bundle: no server launch"}
+        else:
+            pull_plan = (
+                servers.pull_model(chosen_model, runtime=chosen_rt, dry_run=True)
+                if supports_pull_serve and not model_already_present
+                else {"ok": True, "dry_run": True, "skipped": True, "reason": "already available or manual runtime"}
+            )
+            serve_plan = (
+                servers.serve_model(chosen_model, runtime=chosen_rt, dry_run=True, root=proj_root)
+                if supports_pull_serve and not server_already_running
+                else {"ok": True, "dry_run": True, "skipped": True, "reason": "server already running or manual runtime"}
+            )
+        result = {
+            "ok": True,
+            "dry_run": True,
+            "hardware": _hardware_dict(hw),
+            "recommendations": [asdict(r) for r in recs],
+            "selected": selected,
+            "pull": pull_plan,
+            "serve": serve_plan,
+            "config": {"written": False, "dry_run": True, "path": target_cfg.as_posix()},
+            "calibration": {"ok": True, "skipped": True, "dry_run": True},
+            "smoke": {"ok": True, "skipped": True, "dry_run": True},
+        }
+        if offline_info is not None:
+            result["offline"] = offline_info
+            result["discover"] = False
+            result["network_calls"] = 0
+        return result
+
+    if offline_dir is not None:
+        # The explicit --offline flag is the consent to write the local
+        # profile: no model is pulled, served or calibrated, and no prompt is
+        # shown (there is nothing left to ask about).
+        cfg_written, profile_name, cfg_err = _write_setup_config(
+            target_cfg,
+            base_url=base_url,
+            model=chosen_model,
+            tier=chosen_tier,
+            vram_gb=_conservative_vram_gb(hw),
+            runtime=chosen_rt,
+            offline=True,
+        )
+        if not cfg_written:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "offline": offline_info,
+                "discover": False,
+                "network_calls": 0,
+                "hardware": _hardware_dict(hw),
+                "recommendations": [asdict(r) for r in recs],
+                "selected": selected,
+                "config": {
+                    "written": False,
+                    "path": target_cfg.as_posix(),
+                    "error": cfg_err,
+                },
+                "error": cfg_err,
+            }
+        return {
+            "ok": True,
+            "dry_run": False,
+            "offline": offline_info,
+            "discover": False,
+            "network_calls": 0,
+            "hardware": _hardware_dict(hw),
+            "recommendations": [asdict(r) for r in recs],
+            "selected": {**selected, "profile": profile_name},
+            "pull": {"ok": True, "skipped": True,
+                     "reason": "offline bundle: no model download"},
+            "serve": {"ok": True, "skipped": True,
+                      "reason": "offline bundle: no server launch"},
+            "config": {
+                "written": True,
+                "path": target_cfg.as_posix(),
+                "profile": profile_name,
+                "offline": True,
+                "check_for_updates": False,
+                "auto_refresh_model_catalog": False,
+            },
+            "calibration": {"ok": True, "skipped": True,
+                            "reason": "offline bundle"},
+            "smoke": {"ok": True, "skipped": True,
+                      "reason": "offline bundle"},
+        }
+
+    # Non-interactive (or non-TTY) without --yes refuses side effects.
+    if not yes and not is_interactive:
+        return {
+            "ok": False,
+            "refused": True,
+            "dry_run": False,
+            "hardware": _hardware_dict(hw),
+            "recommendations": [asdict(r) for r in recs],
+            "selected": selected,
+            "error": i18n.t("cli.setup.consent_required"),
+        }
+
+    ask = input_fn if input_fn is not None else input
+
+    def _ask_yes_no(prompt_text: str, default_yes: bool = False) -> bool:
+        if yes:
+            return True
+        try:
+            ans = str(ask(prompt_text) or "").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return False
+        if not ans:
+            return default_yes
+        return ans in ("y", "yes")
+
+    # Consent-gated pull (only if needed and binary exists or user confirms)
+    pull_result: dict = {"ok": True, "skipped": True, "reason": "model already available"}
+    if supports_pull_serve and not model_already_present:
+        if _ask_yes_no(f"Pull model '{chosen_model}' with {chosen_rt}? [y/N] ", default_yes=False):
+            pull_result = servers.pull_model(
+                chosen_model, runtime=chosen_rt, yes=True
+            )
+            if not pull_result.get("ok") and not servers._exe_available(
+                (pull_result.get("argv") or [""])[0]
+            ):
+                pull_result["skipped"] = True
+        else:
+            pull_result = {"ok": False, "skipped": True, "refused": True, "reason": "user declined pull"}
+
+    # Consent-gated serve (only if no matching server is running)
+    serve_result: dict = {"ok": True, "skipped": True, "reason": "server already running"}
+    if supports_pull_serve and not server_already_running:
+        if _ask_yes_no(f"Start {chosen_rt} serving '{chosen_model}'? [y/N] ", default_yes=False):
+            serve_result = servers.serve_model(
+                chosen_model, runtime=chosen_rt, yes=True, root=proj_root
+            )
+            if not serve_result.get("ok") and not servers._exe_available(
+                (serve_result.get("argv") or [""])[0]
+            ):
+                serve_result["skipped"] = True
+        else:
+            serve_result = {"ok": False, "skipped": True, "refused": True, "reason": "user declined serve"}
+
+    # Write config
+    cfg_written = False
+    profile_name = ""
+    cfg_err = ""
+    if _ask_yes_no(f"Write configuration to {target_cfg.as_posix()}? [Y/n] ", default_yes=True):
+        cfg_written, profile_name, cfg_err = _write_setup_config(
+            target_cfg,
+            base_url=base_url,
+            model=chosen_model,
+            tier=chosen_tier,
+            vram_gb=_conservative_vram_gb(hw),
+            runtime=chosen_rt,
+        )
+    else:
+        cfg_err = "user declined config write"
+
+    if cfg_err and not cfg_written and yes:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "hardware": _hardware_dict(hw),
+            "recommendations": [asdict(r) for r in recs],
+            "selected": selected,
+            "pull": pull_result,
+            "serve": serve_result,
+            "config": {"written": False, "path": target_cfg.as_posix(), "error": cfg_err},
+            "error": cfg_err,
+        }
+
+    cal_info, smoke_info = _calibrate_and_smoke(
+        base_url=base_url,
+        model=chosen_model,
+        vram_gb=_conservative_vram_gb(hw),
+        tier=chosen_tier,
+        runtime=chosen_rt,
+        skip_smoke=skip_smoke,
+    )
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "hardware": _hardware_dict(hw),
+        "recommendations": [asdict(r) for r in recs],
+        "selected": {**selected, "profile": profile_name},
+        "pull": pull_result,
+        "serve": serve_result,
+        "config": {
+            "written": cfg_written,
+            "path": target_cfg.as_posix(),
+            "profile": profile_name,
+            "error": cfg_err,
+        },
+        "calibration": cal_info,
+        "smoke": smoke_info,
+    }
+
+
+def format_setup_report(result: dict) -> str:
+    """Render a `run_setup` result dictionary as readable terminal text."""
+    hw = result.get("hardware") or {}
+    lines = [
+        f"Pedacito setup ({hw.get('os_name', '?')} / {hw.get('arch', '?')})",
+        f"  RAM     : {hw.get('ram_gb', 0)} GB",
+        f"  VRAM    : {hw.get('vram_display', 'unknown')} (source: {hw.get('vram_source', 'unknown')})",
+        f"  Disk    : {hw.get('disk_free_gb', 0)} GB free",
+        f"  Runtimes: {', '.join(hw.get('runtimes') or ()) or '(none detected on PATH)'}",
+    ]
+    running = hw.get("running_servers") or []
+    if running:
+        lines.append("  Running servers:")
+        for srv in running:
+            models = ", ".join(srv.get("models") or ()) or "(none listed)"
+            lines.append(f"    - {srv.get('label')} ({srv.get('base_url')}): {models}")
+    recs = result.get("recommendations") or []
+    if recs:
+        lines.append("\nOffline recommendations:")
+        for rec in recs:
+            lines.append(
+                f"  - [{rec['tier']}] {rec['model_id']} ({rec['runtime']}, "
+                f"{rec['quant']}, ctx {rec['context_tokens']}, {rec['license']}, "
+                f"{rec['expected_tok_s']}) -- {rec['reason']}"
+            )
+    sel = result.get("selected") or {}
+    if sel:
+        lines.append(
+            f"\nSelected: {sel.get('model')} via {sel.get('runtime')} "
+            f"[{sel.get('tier')}] -> {sel.get('base_url')}"
+        )
+    offline = result.get("offline") or {}
+    if offline.get("bundle_dir"):
+        state = "verified" if offline.get("verified") else "INVALID"
+        lines.append(f"Offline bundle: {offline['bundle_dir']} ({state})")
+        for error in offline.get("errors") or ():
+            lines.append(f"  - {error}")
+    if result.get("dry_run"):
+        lines.append("\nDry run (nothing executed or written):")
+        for key in ("pull", "serve"):
+            step = result.get(key) or {}
+            if step.get("argv"):
+                lines.append(f"  {key}: {' '.join(step['argv'])}  ({step.get('endpoint', '')})")
+    elif result.get("error"):
+        lines.append(f"\nError: {result['error']}")
+    else:
+        cfg = result.get("config") or {}
+        if cfg.get("written"):
+            lines.append(f"\nConfig written: {cfg.get('path')} (profile: {cfg.get('profile')})")
+        cal = result.get("calibration") or {}
+        if cal.get("ok") and not cal.get("skipped"):
+            lines.append(f"Calibrated: {cal.get('path')}")
+        elif cal.get("skipped"):
+            lines.append(f"Calibration skipped: {cal.get('reason')}")
+        smoke = result.get("smoke") or {}
+        if smoke.get("ok") and not smoke.get("skipped"):
+            lines.append(f"Smoke task passed: {smoke.get('reply_preview', 'OK')}")
+        elif smoke.get("skipped"):
+            lines.append(f"Smoke task skipped: {smoke.get('reason')}")
+    return "\n".join(lines)
+

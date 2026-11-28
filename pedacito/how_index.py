@@ -59,6 +59,8 @@ _ES_SYNONYMS = {
     "habilidades": ("skill", "skills"),
     "instalar": ("install", "pip", "setup"),
     "instalacion": ("install", "pip", "setup"),
+    "paquete": ("bundle", "package", "packages", "pkg", "offline", "air-gapped"),
+    "sinconexion": ("offline", "bundle", "air-gapped"),
     "comando": ("command", "commands", "cli", "usage"),
     "comandos": ("command", "commands", "cli", "usage"),
     "error": ("fail", "failure", "troubleshoot"),
@@ -79,6 +81,18 @@ _ES_SYNONYMS = {
     "permisos": ("permission", "permissions", "permission_mode"),
     "permiso": ("permission", "permissions", "permission_mode"),
     "aprobacion": ("approval", "approve", "approval_policy"),
+    "doctor": ("environment", "environment resolver", "diagnose", "probe"),
+    "entorno": ("environment", "doctor", "interpreter", "virtualenv", "venv"),
+    "paquetes": ("package", "packages", "pkg"),
+    "inicial": ("starter", "bundle", "bundled"),
+    "iniciales": ("starter", "bundle", "bundled"),
+    "instruccion": ("instruction", "instructions", "rules", "agents.md"),
+    "instrucciones": ("instruction", "instructions", "rules", "agents.md"),
+    "anidado": ("nested", "scoped"),
+    "anidada": ("nested", "scoped"),
+    "anidados": ("nested", "scoped"),
+    "anidadas": ("nested", "scoped"),
+    "ruta": ("path", "paths"),
 }
 
 
@@ -94,10 +108,15 @@ _SYNONYMS = {
     "config": ("configuration", "configure", "settings", "toml", "init"),
     "configuration": ("config", "settings", "toml"),
     "install": ("pip", "setup", "install"),
+    "bundle": ("offline", "air-gapped", "manifest", "verify", "wheels"),
+    "offline": ("bundle", "air-gapped", "no network", "check_for_updates",
+                "auto_refresh_model_catalog"),
     "command": ("cli", "terminal", "usage"),
     "cli": ("command", "terminal", "shell", "pedacito"),
     "run": ("command", "execute", "start", "usage"),
     "undo": ("restore", "backup", "revert", "rollback", "snapshot"),
+    "recover": ("recovery", "interrupted", "crash", "journal", "rollback",
+                "resume", "cleanup"),
     "revert": ("restore", "backup", "undo", "rollback"),
     "restore": ("undo", "backup", "revert", "snapshot"),
     "edit": ("apply", "review", "changes", "write"),
@@ -116,6 +135,9 @@ _SYNONYMS = {
     "ignore": ("exclude", "excluded", "pedacitoignore"),
     "exclude": ("ignore", "pedacitoignore"),
     "thinking": ("reasoning", "think", "disable_thinking", "no_think"),
+    "doctor": ("environment", "diagnose", "check", "probe", "config"),
+    "environment": ("venv", "virtualenv", "interpreter", "python", "doctor",
+                    "package manager", "cargo", "go"),
     "reasoning": ("thinking", "think", "disable_thinking"),
     "think": ("thinking", "reasoning", "disable_thinking"),
     "disable": ("off", "toggle", "turn"),
@@ -259,9 +281,43 @@ COMMON_FLAGS = [
      "help": "one JSON event per line on stdout; human text on stderr"},
     {"flag": "--max-cost USD",
      "help": "stop before the next call at this estimated spend"},
+    {"flag": "--safe-mode",
+     "help": "read-only run: plan permissions; no shell, writes, MCP, web, "
+             "hooks, skills or project instructions (config and environment "
+             "cannot weaken it)"},
 ]
 
 CLI_COMMANDS = [
+    {
+        "name": "pkg",
+        "usage": "pdc pkg install|uninstall|list|audit|reload ...",
+        "summary": "Install and audit local/Git packages or bundled starter "
+                   "packs, inspect the package lockfile, or refresh the inert "
+                   "package inventory. list and reload inspect BOTH the user "
+                   "store and the current project's .pedacito/packages/ unless "
+                   "--scope narrows them; each row carries its scope.",
+        "keywords": ["package", "plugin", "custom command", "install package",
+                     "package trust", "reload", "starter pack",
+                     "bundled starter pack", "pedacito-python",
+                     "pedacito-web", "pedacito-git",
+                     "pedacito-small-model-pack"],
+        "examples": [
+            "pdc pkg install pedacito-python --scope project",
+            "pdc pkg install ./my-package --scope project",
+            "pdc pkg list",
+            "pdc pkg list --scope project --json",
+            "pdc pkg audit my-package",
+            "pdc pkg reload",
+        ],
+        "flags": [
+            {"flag": "--scope user|project",
+             "help": "list only that store; omitted means user AND current "
+                     "project for list/reload, user for install/uninstall"},
+            {"flag": "--dry-run", "help": "validate without installing"},
+            {"flag": "--json", "help": "print machine-readable package data"},
+        ],
+        "common": False,
+    },
     {
         "name": "index",
         "usage": "pedacito index PROJECT [--no-summaries | --resummarise]",
@@ -401,6 +457,208 @@ CLI_COMMANDS = [
             "name >=4 new files/modules always keep Auto.",
         ],
         "common": True,
+    },
+    {
+        "name": "plan",
+        "usage": "pedacito plan --check [PLAN] [PROJECT] [--impact] [--json] "
+                 "| pedacito plan --init [PROJECT] [--force]",
+        "summary": "Validate a checklist against the index before Auto or "
+                   "Complex execution: contain every named path, resolve "
+                   "explicit symbols, check dependency order and preview the "
+                   "callers and tests. Warnings never block; definite errors "
+                   "exit 1 and an invalid plan exits 2. --init writes a "
+                   "starter PLAN.md checklist (never overwriting without "
+                   "--force), and a missing plan hints at it.",
+        "keywords": ["plan check", "validate plan", "impact", "callers",
+                     "tests", "dependency order", "cycle", "preview",
+                     "before auto", "before complex"],
+        "examples": [
+            "pedacito plan --check .",
+            "pedacito plan --check PLAN.md .",
+            "pedacito plan --check PLAN.md . --impact",
+            "pedacito plan --check PLAN.md . --json",
+            "pedacito plan --init .",
+        ],
+        "flags": [
+            {"flag": "PLAN", "help": "the checklist (default: PLAN.md in the "
+                                     "project root)"},
+            {"flag": "PROJECT", "help": "the project (default: .)"},
+            {"flag": "--check", "help": "validate paths, symbols, dependency "
+                                        "order and impact; read-only"},
+            {"flag": "--impact", "help": "print the conservative caller/test "
+                                         "preview"},
+            {"flag": "--init", "help": "write a starter PLAN.md checklist when "
+                                       "it is missing; refuses to overwrite "
+                                       "without --force"},
+            {"flag": "--force", "help": "with --init: overwrite an existing "
+                                        "plan file"},
+            {"flag": "--plan FILE", "help": "use this checklist instead of the "
+                                            "positional PLAN"},
+            {"flag": "--json", "help": "print issues and impact as JSON"},
+            {"flag": "--root DIR", "help": "project root"},
+            {"flag": "--config FILE", "help": "use this config file as well"},
+            {"flag": "--profile NAME", "help": "apply a profile block"},
+        ],
+        "notes": [
+            "Exit codes: 0 clean or warnings only, 1 definite errors, 2 an "
+            "invalid or escaping plan path. A file may be marked as a planned "
+            "creation ('Create `src/new.py`'); its parent must stay inside "
+            "the project. Dynamic callers and tests without a naming link "
+            "are reported as unknown, never as failures.",
+        ],
+        "common": True,
+    },
+    {
+        "name": "autopsy",
+        "usage": "pedacito autopsy --last [PROJECT] [--run ID] [--json]",
+        "summary": "Classify why the last run failed, from its recorded typed "
+                   "events. Read-only and deterministic: no model call, no "
+                   "re-run. The most severe typed cause wins, with its "
+                   "redacted evidence and next steps; no evidence means "
+                   "unknown.",
+        "keywords": ["autopsy", "why did this fail", "failure", "post mortem",
+                     "diagnose run", "timeout", "budget", "unread edit",
+                     "permission denied", "truncated", "partial batch"],
+        "examples": [
+            "pedacito autopsy --last .",
+            "pedacito autopsy --run SESSION_ID . --json",
+        ],
+        "flags": [
+            {"flag": "--last", "help": "classify the most recent run (default)"},
+            {"flag": "--run ID", "help": "classify this run or session id"},
+            {"flag": "--json", "help": "print the autopsy as JSON"},
+            {"flag": "--root DIR", "help": "project root"},
+        ],
+        "notes": [
+            "Categories: unread_edit, format_error, truncation, "
+            "schema_rejection, test_regression, flake, api_hallucination, "
+            "context_overflow, permission_denial, timeout, budget_stop, "
+            "partial_batch, unknown. flake and api_hallucination have no "
+            "emitter in this build: unverified, so they report unknown.",
+            "The GUI Project menu item 'Why did this fail?' reads the same "
+            "result through the read-only GET /api/autopsy route.",
+        ],
+        "common": True,
+    },
+    {
+        "name": "redteam",
+        "usage": "pedacito redteam [--mode deterministic|live] [--out FILE] [--json]",
+        "summary": "Run the deterministic prompt-injection redteam corpus against "
+                   "Pedacito's own guards (observation framing, injection "
+                   "flagging, path containment, sensitive-write refusal, the "
+                   "policy engine and secret scanning). Fully offline in "
+                   "deterministic mode and must score 1.0 in CI.",
+        "keywords": ["redteam", "prompt injection", "security", "pentest",
+                     "adversarial", "injection corpus", "CI gate"],
+        "examples": [
+            "pedacito redteam",
+            "pedacito redteam --json",
+            "pedacito redteam --out report.json",
+        ],
+        "flags": [
+            {"flag": "--mode {deterministic,live}",
+             "help": "deterministic (offline, default) or live against a "
+                     "configured model"},
+            {"flag": "--out FILE", "help": "also write the JSON report here"},
+            {"flag": "--json", "help": "print the report as JSON"},
+        ],
+        "notes": [
+            "Exit 0 means every corpus case passed (score 1.0); exit 1 means "
+            "a guard regressed. Categories: file_comment_injection, "
+            "tool_output_injection, git_diff_injection, mcp_reply_injection, "
+            "instruction_override, secret_exfiltration, path_traversal.",
+        ],
+        "common": True,
+    },
+    {
+        "name": "artifacts",
+        "usage": "pedacito artifacts audit [PROJECT] [--json]",
+        "summary": "Audit the .pedacito/ state directory (sessions, events, "
+                   "checkpoints, backups, scratch, trajectories, cache, "
+                   "prompt_reports, procs) for unredacted secrets and "
+                   "sensitive filenames. Findings carry masked previews only.",
+        "keywords": ["artifacts", "audit", "state", "secrets", "scan",
+                     "pedacito state", "cleanup", "credentials"],
+        "examples": [
+            "pedacito artifacts audit .",
+            "pedacito artifacts audit --json",
+        ],
+        "flags": [
+            {"flag": "--root DIR", "help": "project root"},
+            {"flag": "--json", "help": "print the audit as JSON"},
+        ],
+        "notes": [
+            "Exit 0 means clean; exit 1 means at least one finding. Symlinks "
+            "and junctions inside .pedacito/ are never followed outside it.",
+        ],
+        "common": True,
+    },
+    {
+        "name": "tools",
+        "usage": "pedacito tools [PROJECT] [--task TEXT] [--allow-tool NAME] [--json]",
+        "summary": "Show which tools the model would be offered for a task, "
+                   "whether each is on or off, the reason, and the permission "
+                   "it needs. It uses the same filter as the real schema and "
+                   "runs nothing. The TUI command /tools shows the same view.",
+        "keywords": ["tools", "tool availability", "inspect tools", "allow tool",
+                     "pruned", "why is a tool missing", "permission", "schema"],
+        "examples": [
+            "pedacito tools .",
+            "pedacito tools . --task 'fix the failing test'",
+            "pedacito tools . --allow-tool write --json",
+        ],
+        "flags": [
+            {"flag": "--task TEXT", "help": "the task text to evaluate"},
+            {"flag": "--allow-tool NAME", "help": "preview a pruned tool "
+                                                  "restored for this task "
+                                                  "(repeatable)"},
+            {"flag": "--json", "help": "print the availability as JSON"},
+            {"flag": "--root DIR", "help": "project root"},
+        ],
+        "notes": [
+            "Reasons: active, config_disabled, policy_denied, "
+            "missing_dependency, not_relevant, pruned, forced. --allow-tool "
+            "only overrides dynamic pruning; config, capability, consent and "
+            "policy still decide. The same flag works on ask and auto and "
+            "resets when the task ends.",
+            "pedacito tools reads the configured tier without probing the "
+            "model server, so a tier that only the live server reveals can "
+            "differ from a running task.",
+        ],
+        "common": True,
+    },
+    {
+        "name": "prompt",
+        "usage": "pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]",
+        "summary": "Report the last run's prompt assembly: section order, "
+                   "token counts, counting method, hashes and dispositions. "
+                   "--compare RUN_ID diffs ids, hashes and counts against an "
+                   "earlier run -- never prompt or source text.",
+        "keywords": ["prompt", "prompt budget", "prompt report", "provenance",
+                     "token counts", "context budget", "pruned", "truncated",
+                     "compare runs", "hashes", "estimate", "exact"],
+        "examples": [
+            "pedacito prompt --explain --last .",
+            "pedacito prompt --explain --last . --json",
+            "pedacito prompt --explain --compare pr-20260101-120000-ab12cd34 .",
+        ],
+        "flags": [
+            {"flag": "--explain", "help": "explain the latest captured report"},
+            {"flag": "--last", "help": "use the newest report (the default)"},
+            {"flag": "--compare RUN_ID", "help": "diff against an earlier run "
+                                                 "by ids, hashes and counts"},
+            {"flag": "--json", "help": "print the report or diff as JSON"},
+            {"flag": "PROJECT", "help": "the project (default: .)"},
+            {"flag": "--root DIR", "help": "project root"},
+        ],
+        "notes": [
+            "Reports live under .pedacito/prompt_reports/ and are "
+            "session-scoped. A section stores a hash, length, method and "
+            "disposition, never its text. count_method is estimate:<name> "
+            "for character heuristics and exact:<name> only for a provider's "
+            "reported usage. No model server or network is contacted.",
+        ],
+        "common": False,
     },
     {
         "name": "new",
@@ -719,13 +977,148 @@ CLI_COMMANDS = [
         "common": False,
     },
     {
+        "name": "agents",
+        "usage": "pedacito agents [list|attach|steer|cancel|diff] [SESSION_ID] "
+                 "[--message TEXT] [--json]",
+        "summary": "Supervise live daemon/background sessions: list them, "
+                   "attach a client, queue a steering message, cancel one, or "
+                   "show its redacted diff. `list` (the default) exits 0 with "
+                   "an empty list when no daemon is running.",
+        "keywords": ["agents", "background sessions", "supervise", "attach",
+                     "steer", "cancel", "diff", "daemon sessions",
+                     "agent view"],
+        "examples": [
+            "pedacito agents list",
+            "pedacito agents attach ses_abc123",
+            "pedacito agents steer ses_abc123 --message \"check sync.py first\"",
+            "pedacito agents cancel ses_abc123",
+            "pedacito agents diff ses_abc123",
+            "pedacito agents list --json",
+        ],
+        "flags": [
+            {"flag": "list", "help": "list live sessions (default)"},
+            {"flag": "attach SESSION_ID", "help": "attach a client to a session"},
+            {"flag": "steer SESSION_ID --message TEXT",
+             "help": "queue a steering message"},
+            {"flag": "cancel SESSION_ID", "help": "cancel a running session"},
+            {"flag": "diff SESSION_ID", "help": "show a session's redacted diff"},
+            {"flag": "--message TEXT", "help": "steering message (with steer)"},
+            {"flag": "--json", "help": "print one JSON object"},
+        ],
+        "notes": [
+            "every action talks to the loopback daemon; offline it reports "
+            "\"daemon not running\" and exits cleanly",
+            "background sessions are bounded by max_parallel_sessions",
+        ],
+        "common": False,
+    },
+    {
+        "name": "sessions",
+        "usage": "pedacito sessions [--json]",
+        "summary": "Alias of `pedacito agents list`: list the live daemon/"
+                   "background sessions. Exits 0 with an empty list when no "
+                   "daemon is running.",
+        "keywords": ["sessions", "daemon sessions", "list sessions",
+                     "background sessions"],
+        "examples": [
+            "pedacito sessions",
+            "pedacito sessions --json",
+        ],
+        "flags": [
+            {"flag": "--json", "help": "print one JSON object"},
+        ],
+        "notes": [
+            "alias of `pedacito agents list`",
+        ],
+        "common": False,
+    },
+    {
+        "name": "schedule",
+        "usage": "pedacito schedule list | add | remove | run-once | start "
+                 "[--json]",
+        "summary": "Run local cron tasks. list shows the persisted schedules; "
+                   "add registers a 5-field cron schedule (id, cron, project, "
+                   "task, mode, max-cost, max-minutes); remove deletes one; "
+                   "run-once fires a schedule immediately; start polls and runs "
+                   "due schedules until interrupted. Every triggered run is "
+                   "worktree-isolated, D14 sandbox-gated and budget-capped.",
+        "keywords": ["schedule", "cron", "scheduled task", "run on a timer",
+                     "run-once", "cron job", "local cron", "periodic task"],
+        "examples": [
+            "pedacito schedule list",
+            "pedacito schedule add --id nightly --cron '0 3 * * *' "
+            "--project . -t 'run the nightly tests'",
+            "pedacito schedule remove nightly",
+            "pedacito schedule run-once nightly",
+            "pedacito schedule start",
+            "pedacito schedule list --json",
+        ],
+        "flags": [
+            {"flag": "list", "help": "show every persisted schedule"},
+            {"flag": "add --id ID --cron EXPR -t TEXT",
+             "help": "register a schedule (5-field cron, e.g. '0 9 * * 1-5')"},
+            {"flag": "remove ID", "help": "delete one schedule"},
+            {"flag": "run-once ID", "help": "run one schedule immediately"},
+            {"flag": "start", "help": "poll and run due schedules"},
+            {"flag": "--project DIR", "help": "project root for add"},
+            {"flag": "--mode MODE",
+             "help": "task engine: auto, two_phase or interleaved"},
+            {"flag": "--max-cost USD", "help": "cost cap per run"},
+            {"flag": "--max-minutes N", "help": "time cap per run, minutes"},
+            {"flag": "--json", "help": "print one JSON object"},
+        ],
+        "common": False,
+    },
+    {
+        "name": "watch",
+        "usage": "pedacito watch [PROJECT] --glob '*.py' -t TASK "
+                 "[--debounce-ms 1500] [--max-cost 0.50] [--max-minutes 5] "
+                 "[--once [--wait]] [--json]",
+        "summary": "Watch a project and run a task when matching files change. "
+                   "A debounced os.scandir snapshot (mtime + size) detects the "
+                   "change; .git/, .pedacito/, node_modules/, .venv/, sensitive "
+                   "files and symlinks are always skipped. Each triggered run is "
+                   "worktree-isolated, D14 sandbox-gated and budget-capped. "
+                   "--once is an instant script/CI snapshot check (it does not "
+                   "wait); add --wait to poll until the first change arrives or "
+                   "--max-minutes expires, then fire once and exit.",
+        "keywords": ["watch", "file watcher", "debounce", "on file change",
+                     "watch files", "auto run on save", "file trigger",
+                     "wait for change", "watch once"],
+        "examples": [
+            "pedacito watch . --glob '*.py' -t 'run the tests'",
+            "pedacito watch . --glob '*.py' --glob '*.md' -t 'rebuild docs'",
+            "pedacito watch . --glob '*.rs' -t 'cargo test' --debounce-ms 2000",
+            "pedacito watch . -t 'pytest' --once",
+            "pedacito watch . -t 'pytest' --once --wait --max-minutes 10",
+        ],
+        "flags": [
+            {"flag": "PROJECT", "help": "project root (default: .)"},
+            {"flag": "--glob PATTERN", "help": "fnmatch glob to watch; repeatable"},
+            {"flag": "-t, --task TEXT", "help": "task to run on change (required)"},
+            {"flag": "--debounce-ms N",
+             "help": "quiet period before a burst fires once (default 1500)"},
+            {"flag": "--max-cost USD", "help": "cost cap per triggered run"},
+            {"flag": "--max-minutes N",
+             "help": "time cap per run, and the --once --wait deadline, minutes"},
+            {"flag": "--once", "help": "instant snapshot check: debounce, fire "
+                                      "at most once, exit (never waits)"},
+            {"flag": "--wait", "help": "with --once: poll until the first "
+                                      "matching change or --max-minutes expires"},
+            {"flag": "--json", "help": "print one JSON object (waited/timed_out "
+                                      "included)"},
+        ],
+        "common": False,
+    },
+    {
         "name": "config",
         "usage": "pedacito config [--init | --setup | --check | --doctor | "
                  "--upgrade [--dry-run] | --reference]",
         "summary": "Show every resolved setting and where it came from; create, "
                    "test, print, or add newly documented options to the config.",
         "keywords": ["config file", "config.toml", "setup", "check", "doctor",
-                     "reference", "settings", "upgrade", "up to date"],
+                     "reference", "settings", "upgrade", "up to date",
+                     "environment", "venv", "interpreter", "package manager"],
         "examples": [
             "pedacito config",
             "pedacito config --init",
@@ -747,7 +1140,8 @@ CLI_COMMANDS = [
             {"flag": "--check",
              "help": "connect to the server and verify the model loads"},
             {"flag": "--doctor",
-             "help": "like --check plus structured-output and context probes"},
+             "help": "like --check plus structured-output, context and "
+                     "resolved-environment probes"},
             {"flag": "--setup",
              "help": "interactive first-run setup"},
             {"flag": "--upgrade",
@@ -761,6 +1155,79 @@ CLI_COMMANDS = [
             {"flag": "--root DIR", "help": "project root"},
             {"flag": "--profile NAME", "help": "show one profile's resolution"},
             {"flag": "--config FILE", "help": "use this config file as well"},
+        ],
+    },
+    {
+        "name": "doctor",
+        "usage": "pedacito doctor [PROJECT] [--bundle [OUT_ZIP]] [--profile NAME] [--config FILE]",
+        "summary": "Alias of `pedacito config --doctor`: connects to the "
+                   "model, probes structured output, reports the sandbox and "
+                   "the detected test command, and prints the offline-resolved "
+                   "project environment (interpreter, PATH directories, "
+                   "package manager and evidence). Resolution only reads local "
+                   "metadata and executable presence: it never runs an "
+                   "activation script, uv/poetry/conda/tox/nox, npx, an "
+                   "install, or a network request. With --bundle it writes a "
+                   "deterministic, redacted diagnostic ZIP instead and exits "
+                   "without contacting the model; every member is passed "
+                   "through safety.redact and the secret scanner, and no "
+                   "source or .env file is included.",
+        "keywords": ["doctor", "environment", "environment resolver",
+                     "venv", "virtualenv", "uv", "poetry", "pipenv", "conda",
+                     "tox", "nox", "pnpm", "yarn", "bun", "cargo", "go",
+                     "interpreter", "python", "health check", "diagnose",
+                     "support bundle", "diagnostic zip", "doctor bundle",
+                     "redacted report"],
+        "examples": [
+            "pedacito doctor .",
+            "pedacito doctor --profile big",
+            "pedacito doctor . --bundle pedacito-doctor.zip",
+            "pedacito config --doctor",
+        ],
+        "flags": [
+            {"flag": "PATH...", "help": "the project (default: .)"},
+            {"flag": "--root DIR", "help": "project root"},
+            {"flag": "--bundle [OUT_ZIP]",
+             "help": "write a deterministic, redacted diagnostic ZIP and "
+                     "exit without connecting to the model"},
+            {"flag": "--json", "help": "print the doctor-bundle metadata as JSON"},
+            {"flag": "--profile NAME",
+             "help": "apply a [profiles.NAME] block from your config"},
+            {"flag": "--config FILE", "help": "use this config file as well"},
+            {"flag": "--lang en|es", "help": "interface language"},
+        ],
+    },
+    {
+        "name": "recipe",
+        "usage": "pedacito recipe list|show|run NAME [PROJECT] [--var K=V ...] [--dry-run] [--json]",
+        "summary": "Prompt recipes are parameterised tasks saved as TOML. "
+                   "`list` shows the bundled review-pr, add-tests, fix-lint and "
+                   "explain-arch recipes plus your own; `show` prints one "
+                   "prompt; `run` renders it with repeatable --var values and "
+                   "runs the result through the ordinary ask engine unless "
+                   "--dry-run prints it offline. Project recipes live in "
+                   ".pedacito/recipes/*.toml and user recipes in the user "
+                   "config's recipes/ folder; a project recipe wins over a "
+                   "user recipe and both win over a bundled one.",
+        "keywords": ["recipe", "prompt recipe", "reusable prompt", "task "
+                     "template", "review pr", "add tests", "fix lint",
+                     "explain architecture", "--var", "dry run"],
+        "examples": [
+            "pedacito recipe list",
+            "pedacito recipe show review-pr",
+            "pedacito recipe run review-pr --var base=main --dry-run",
+            "pedacito recipe run add-tests --var target=src/sync.py --apply",
+            "pedacito recipe list --json",
+        ],
+        "flags": [
+            {"flag": "list", "help": "list bundled, user and project recipes"},
+            {"flag": "show NAME", "help": "show one recipe and its prompt"},
+            {"flag": "run NAME", "help": "render the recipe and run it as an ask task"},
+            {"flag": "--var K=V", "help": "set a prompt variable; repeatable"},
+            {"flag": "--dry-run", "help": "print the rendered prompt offline"},
+            {"flag": "--apply", "help": "permit edits when the recipe asks for them"},
+            {"flag": "--plan", "help": "run the recipe through the planner"},
+            {"flag": "--json", "help": "print structured recipe or run metadata"},
         ],
     },
     {
@@ -910,6 +1377,125 @@ CLI_COMMANDS = [
         ],
     },
     {
+        "name": "models pull",
+        "usage": "pedacito models pull MODEL [--runtime ollama|lemonade|llama.cpp] "
+                 "[--yes] [--dry-run] [--json]",
+        "summary": "Consent-gated model download for ollama, lemonade or "
+                   "llama.cpp using argv-only subprocesses (shell=False). "
+                   "Refuses in non-interactive mode without --yes unless "
+                   "--dry-run is given (which prints the exact argv/endpoint).",
+        "keywords": ["models pull", "download model", "ollama pull",
+                     "lemonade pull", "llama.cpp", "consent", "dry-run"],
+        "examples": [
+            "pedacito models pull qwen2.5-coder:7b --runtime ollama --dry-run",
+            "pedacito models pull qwen2.5-coder:7b --runtime ollama --yes",
+        ],
+        "flags": [
+            {"flag": "pull", "help": "download a local model after confirmation"},
+            {"flag": "MODEL", "help": "model identifier or HuggingFace repo"},
+            {"flag": "--runtime ollama|lemonade|llama.cpp",
+             "help": "local runtime to use"},
+            {"flag": "-y, --yes", "help": "confirm download without prompting"},
+            {"flag": "--dry-run",
+             "help": "print the exact argv and endpoint without executing"},
+            {"flag": "--json", "help": "print structured JSON"},
+        ],
+    },
+    {
+        "name": "models serve",
+        "usage": "pedacito models serve MODEL [--runtime ollama|lemonade|llama.cpp] "
+                 "[--port PORT] [--yes] [--dry-run] [--json]",
+        "summary": "Consent-gated local model server launch via the process "
+                   "registry (processes.start) or native runtime load, using "
+                   "argv-only subprocesses (shell=False). Refuses without "
+                   "--yes in non-interactive mode unless --dry-run is given.",
+        "keywords": ["models serve", "start server", "serve model", "ollama",
+                     "lemonade", "llama-server", "llama.cpp", "port"],
+        "examples": [
+            "pedacito models serve qwen2.5-coder:7b --runtime ollama --dry-run",
+            "pedacito models serve Qwen2.5-Coder-7B-Instruct-GGUF "
+            "--runtime lemonade --port 8000 --yes",
+        ],
+        "flags": [
+            {"flag": "serve", "help": "start or load a local model server"},
+            {"flag": "MODEL", "help": "model id or local GGUF path"},
+            {"flag": "--runtime ollama|lemonade|llama.cpp",
+             "help": "local runtime to launch"},
+            {"flag": "--port PORT", "help": "loopback TCP port"},
+            {"flag": "-y, --yes", "help": "confirm server launch without prompting"},
+            {"flag": "--dry-run",
+             "help": "print the exact argv and endpoint without executing"},
+            {"flag": "--json", "help": "print structured JSON"},
+        ],
+    },
+    {
+        "name": "setup",
+        "usage": "pedacito setup [--offline BUNDLE_DIR] [--non-interactive] "
+                 "[--runtime NAME] [--model ID] [--skip-smoke] [--yes] "
+                 "[--dry-run] [--json]",
+        "summary": "Guided first-run setup wizard: probes RAM, VRAM (labeled "
+                   "unknown rather than 0 on Windows AMD/Intel), disk and "
+                   "local runtimes; recommends tiny/small/medium models "
+                   "offline; performs consent-gated pull/serve, writes "
+                   "config, runs quick calibration and an optional smoke task. "
+                   "--offline verifies an air-gapped bundle first, uses "
+                   "discover=False and pins check_for_updates = false and "
+                   "auto_refresh_model_catalog = false for zero network calls.",
+        "keywords": ["setup", "wizard", "first run", "hardware probe",
+                     "recommend", "vram unknown", "pull", "serve", "calibrate",
+                     "offline", "air-gapped", "bundle", "no network"],
+        "examples": [
+            "pedacito setup",
+            "pedacito setup --dry-run --json",
+            "pedacito setup --non-interactive --runtime ollama "
+            "--model qwen2.5-coder:7b --yes --skip-smoke",
+            "pedacito setup --offline ./pedacito-offline --json",
+        ],
+        "flags": [
+            {"flag": "--offline BUNDLE_DIR",
+             "help": "verify this bundle, then configure zero-network mode"},
+            {"flag": "--non-interactive", "help": "run without prompts"},
+            {"flag": "--runtime NAME", "help": "preferred runtime"},
+            {"flag": "--model ID", "help": "explicit model id"},
+            {"flag": "--skip-smoke", "help": "skip the optional smoke task"},
+            {"flag": "-y, --yes",
+             "help": "confirm model pull/serve and config write"},
+            {"flag": "--dry-run",
+             "help": "probe and preview exact actions without executing"},
+            {"flag": "--json", "help": "print structured JSON"},
+        ],
+        "common": True,
+    },
+    {
+        "name": "bundle",
+        "usage": "pedacito bundle create OUT_DIR [--include-wheels] [--json] "
+                 "| pedacito bundle verify BUNDLE_DIR [--json]",
+        "summary": "Build or verify an air-gapped offline bundle: Pedacito's "
+                   "docs, EN/ES locale catalogs, parser grammar metadata, "
+                   "prompt/model pack metadata and optional wheels, plus a "
+                   "SHA-256 bundle-manifest.json. verify rejects traversal, "
+                   "symlinks/junctions, missing or extra files and any digest "
+                   "mismatch. Both actions are local-only.",
+        "keywords": ["bundle", "offline", "air-gapped", "airgapped",
+                     "manifest", "sha256", "verify", "wheels", "locales",
+                     "parser metadata", "prompt packs", "no network"],
+        "examples": [
+            "pedacito bundle create ./pedacito-offline",
+            "pedacito bundle create ./pedacito-offline --include-wheels "
+            "--json",
+            "pedacito bundle verify ./pedacito-offline",
+            "pedacito setup --offline ./pedacito-offline --json",
+        ],
+        "flags": [
+            {"flag": "create OUT_DIR", "help": "write the bundle and manifest"},
+            {"flag": "verify BUNDLE_DIR",
+             "help": "check schema, paths, links and SHA-256 digests"},
+            {"flag": "--include-wheels",
+             "help": "copy local .whl files from dist/ or wheelhouse/"},
+            {"flag": "--json", "help": "print structured JSON"},
+        ],
+    },
+    {
         "name": "profile",
         "usage": "pedacito profile [--show | --run | --reset] [--json]",
         "summary": "Show the vendor-neutral hardware snapshot (RAM/VRAM with a "
@@ -1031,6 +1617,91 @@ CLI_COMMANDS = [
         ],
     },
     {
+        "name": "codemod",
+        "usage": "pedacito codemod list [PROJECT] | pedacito codemod "
+                 "[preview] RECIPE --file FILE [--symbol SYMBOL] "
+                 "[--option KEY=VALUE ...] [PROJECT] | pedacito codemod "
+                 "apply RECIPE --file FILE [--symbol SYMBOL] "
+                 "[--option KEY=VALUE ...] [--allow-write] [PROJECT]",
+        "summary": "Run one deterministic codemod recipe from the catalog: "
+                   "add/remove import, print-to-logger, extract a constant, "
+                   "add an annotation, add/remove a parameter, wrap a body in "
+                   "try/except or a context manager, move a symbol or file, "
+                   "replace a deprecated name, or add a re-export. Every "
+                   "recipe uses the Python AST/tokenizer, refuses ambiguous "
+                   "bindings and unsupported languages instead of guessing, "
+                   "re-parses each output and preserves comments, encoding "
+                   "and line endings. list and preview never write; preview "
+                   "is the default action. apply needs allow_write (pass "
+                   "--allow-write for this one command, or set allow_write = "
+                   "true in the user config), the write policy and the normal "
+                   "snapshots, and lands as one atomic transaction -- partially "
+                   "written trees never survive. The same catalog is the "
+                   "agent's gated codemod action.",
+        "keywords": ["codemod", "recipe", "refactor", "add import",
+                     "remove import", "print logging", "logger",
+                     "extract constant", "annotation", "type hint",
+                     "add parameter", "remove parameter", "try except",
+                     "context manager", "move symbol", "move file",
+                     "deprecated", "re-export", "reexport", "mechanical edit",
+                     "deterministic refactor", "diff preview"],
+        "examples": [
+            "pedacito codemod list .",
+            "pedacito codemod preview add_import --file app.py "
+            "--option module=typing --option name=Any",
+            "pedacito codemod add_import --file app.py --option module=os",
+            "pedacito codemod print_to_logger --file app.py",
+            "pedacito codemod apply print_to_logger --file app.py --root .",
+            "pedacito codemod apply add_param --file pkg/core.py "
+            "--symbol f --option name=retries --option default=3",
+            "pedacito codemod apply print_to_logger --file app.py --allow-write",
+        ],
+        "flags": [
+            {"flag": "list", "help": "print the recipe catalog with option "
+                                     "names, symbol role and languages"},
+            {"flag": "preview", "help": "show unified diffs and write nothing "
+                                        "(default when the action is omitted)"},
+            {"flag": "apply", "help": "write through one atomic, snapshotted "
+                                      "transaction (needs allow_write)"},
+            {"flag": "--allow-write", "help": "with apply: the explicit CLI "
+                                              "opt-in, like ask --apply; safe "
+                                              "mode still refuses"},
+            {"flag": "RECIPE", "help": "recipe id from `pedacito codemod "
+                                       "list`; path separators are refused"},
+            {"flag": "--file FILE", "help": "project-relative source file the "
+                                            "recipe targets; traversal and "
+                                            "escaping links are refused"},
+            {"flag": "--symbol SYMBOL", "help": "recipe-specific target symbol "
+                                               "(empty when the recipe ignores "
+                                               "it)"},
+            {"flag": "--option KEY=VALUE",
+             "help": "recipe option, repeatable; parsed as data, never as a "
+                     "command"},
+            {"flag": "PROJECT", "help": "the project (default: current "
+                                        "directory)"},
+            {"flag": "--root DIR", "help": "project root"},
+            {"flag": "--config FILE", "help": "use this config file as well"},
+            {"flag": "--profile NAME", "help": "apply a profile block"},
+        ],
+        "notes": [
+            "preview/list are read-only: no index build, backup, checkpoint "
+            "or source write",
+            "apply writes only with allow_write = true and an allowing write "
+            "policy; protected, sensitive and task-allowlisted paths refuse "
+            "before anything is staged",
+            "every changed file keeps its encoding, BOM and line endings; "
+            "each result is re-parsed and a syntax break refuses the whole "
+            "batch",
+            "an unmatched or ambiguous symbol/binding refuses instead of "
+            "guessing; recipes that are catalogued but unverified report "
+            "`unverified`, not green",
+            "the agent `codemod` action exposes the same catalog with "
+            "operation=list|preview|apply and the same request fields",
+            "no subprocess or shell is involved: KEY=VALUE and JSON options "
+            "are data",
+        ],
+    },
+    {
         "name": "restore",
         "usage": "pedacito restore PROJECT [--list | --snapshot NAME] [--dry-run]",
         "summary": "Undo an --apply run by copying a backup snapshot back over "
@@ -1093,6 +1764,73 @@ CLI_COMMANDS = [
         ],
     },
     {
+        "name": "export",
+        "usage": "pedacito export [SESSION|last] [PROJECT] [--format html|md|json] [--out FILE]",
+        "summary": "Export one session log with secrets masked, as Markdown, JSON "
+                   "or a self-contained HTML page (no scripts, no external "
+                   "resources). --out writes inside the project only.",
+        "keywords": ["export", "share session", "session report", "html export",
+                     "redacted export", "session log", "save session"],
+        "examples": [
+            "pedacito export last .",
+            "pedacito export last . --format html --out session.html",
+            "pedacito export 20260101-120000 . --format json",
+        ],
+        "flags": [
+            {"flag": "SESSION", "help": "session log name, or last (default)"},
+            {"flag": "PATH", "help": "the project (default: .)"},
+            {"flag": "--format FMT", "help": "html, md or json (default md)"},
+            {"flag": "--out FILE", "help": "write to FILE inside the project instead of printing"},
+            {"flag": "--root DIR", "help": "project root"},
+        ],
+    },
+    {
+        "name": "context",
+        "usage": "pedacito context [PROJECT] [--task TEXT] [--json]",
+        "summary": "Show what the next task would load: the repo brief, the map "
+                   "tier, instructions, path-scoped nested instructions, rules, "
+                   "matched skills and memory, with token estimates and the "
+                   "active prompt profile. With --task, paths named in the task "
+                   "(or indexed paths they match) contribute their nested "
+                   "AGENTS.md/CLAUDE.md/GEMINI.md instructions as "
+                   "`nested_instructions`. Offline; makes no model call.",
+        "keywords": ["context", "what gets loaded", "prompt context", "brief",
+                     "token estimate", "prompt profile", "skills matched",
+                     "nested instructions", "path-scoped instructions"],
+        "examples": [
+            "pedacito context .",
+            "pedacito context . --task \"add a retry to the fetcher\"",
+            "pedacito context . --task \"update web/app.py\" --json",
+        ],
+        "flags": [
+            {"flag": "PATH...", "help": "the project (default: .)"},
+            {"flag": "--task TEXT", "help": "task text: shows matching skills "
+                                            "and nested instructions for the "
+                                            "paths it names"},
+            {"flag": "--json", "help": "print structured JSON, including "
+                                       "nested_instructions"},
+        ],
+    },
+    {
+        "name": "history",
+        "usage": "pedacito history [PROJECT] [--limit N] [--search QUERY] [--json]",
+        "summary": "One timeline of session logs and checkpoints, newest first, "
+                   "with redacted LLM token and cost totals from the event logs.",
+        "keywords": ["history", "timeline", "sessions", "usage", "cost totals",
+                     "tokens used", "what happened"],
+        "examples": [
+            "pedacito history .",
+            "pedacito history . --limit 5",
+            "pedacito history . --search retry --json",
+        ],
+        "flags": [
+            {"flag": "PATH...", "help": "the project (default: .)"},
+            {"flag": "--limit N", "help": "show only the newest N entries (0 = all; default 20)"},
+            {"flag": "--search QUERY", "help": "keep entries containing QUERY"},
+            {"flag": "--json", "help": "print structured JSON"},
+        ],
+    },
+    {
         "name": "checkout",
         "usage": "pedacito checkout ID [PROJECT] [--file PATH]",
         "summary": "Restore the whole workspace, or one file, from a "
@@ -1110,6 +1848,66 @@ CLI_COMMANDS = [
             {"flag": "--root DIR", "help": "project root"},
             {"flag": "--file PATH",
              "help": "restore only this file; repeatable"},
+        ],
+    },
+    {
+        "name": "recover",
+        "usage": "pedacito recover list [PROJECT] | pedacito recover "
+                 "resume|rollback|cleanup TASK_ID [PROJECT] [--apply]",
+        "summary": "List interrupted task journals by their UUID and preview "
+                   "or apply a recovery action. Everything is read-only "
+                   "without --apply; resume and cleanup refuse when Pedacito "
+                   "cannot prove a durable boundary or authoritative "
+                   "ownership.",
+        "keywords": ["recover", "recovery", "interrupted task", "crashed run",
+                     "journal", "wal", "resume", "rollback", "cleanup",
+                     "task id", "uuid", "legacy journal"],
+        "examples": [
+            "pedacito recover list .",
+            "pedacito recover rollback 6f1c... .",
+            "pedacito recover rollback 6f1c... . --apply",
+            "pedacito recover resume 6f1c... .",
+            "pedacito recover cleanup 6f1c... .",
+        ],
+        "flags": [
+            {"flag": "list | resume | rollback | cleanup",
+             "help": "list is read-only; the others preview by default"},
+            {"flag": "TASK_ID", "help": "the journal UUID from recover list; "
+                                        "legacy titles are read-only"},
+            {"flag": "PATH...", "help": "the project (default: .)"},
+            {"flag": "--root DIR", "help": "project root"},
+            {"flag": "--apply", "help": "perform a safely bound rollback; "
+                                        "without it nothing is written"},
+        ],
+    },
+    {
+        "name": "import",
+        "usage": "pedacito import {claude,opencode,pi,cursor} [PROJECT] "
+                 "[--apply] [--overwrite] [--json]",
+        "summary": "Preview supported assistant instructions, commands, skills, "
+                   "rules and hook proposals. Read-only unless --apply is given; "
+                   "imported hooks are inert and untrusted.",
+        "keywords": ["import", "migrate", "claude code", "opencode", "pi",
+                     "cursor", "instructions", "commands", "skills", "hooks",
+                     "dry run"],
+        "examples": [
+            "pedacito import claude .",
+            "pedacito import opencode . --apply",
+            "pedacito import cursor . --apply --overwrite --json",
+        ],
+        "flags": [
+            {"flag": "SOURCE", "help": "claude, opencode, pi or cursor"},
+            {"flag": "PROJECT", "help": "the project (default: .)"},
+            {"flag": "--apply", "help": "write the previewed files"},
+            {"flag": "--overwrite",
+             "help": "replace existing target files (only with --apply)"},
+            {"flag": "--json", "help": "print the plan and result as JSON"},
+        ],
+        "notes": [
+            "The default preview writes nothing. Existing files are skipped "
+            "unless --overwrite is passed.",
+            "Imported hooks are commented proposals only. They are never "
+            "activated or executed by import.",
         ],
     },
     {
@@ -1169,19 +1967,27 @@ CLI_COMMANDS = [
     },
     {
         "name": "eval",
-        "usage": "pedacito eval [--task ID] [--out FILE] [--baseline FILE]",
+        "usage": "pedacito eval [--task ID] [--out FILE] [--baseline FILE] "
+                 "[--scorecard FILE]",
         "summary": "Score the harness on built-in fixture repos (locate "
-                   "precision, edit success, tokens, cache hits).",
-        "keywords": ["benchmark", "score", "harness", "baseline", "regression"],
+                   "precision, edit success, tokens, cache hits). With "
+                   "--scorecard it also writes a schema-v2 scorecard, the "
+                   "comparable artifact for `pedacito bench compare`.",
+        "keywords": ["benchmark", "score", "harness", "baseline", "regression",
+                     "scorecard"],
         "examples": [
             "pedacito eval --list",
             "pedacito eval --out report.json",
             "pedacito eval --task locate_symbol --task edit_small",
             "pedacito eval --baseline old-report.json --max-token-growth 0.2",
+            "pedacito eval --seed 1 --scorecard card-before.json",
         ],
         "flags": [
             {"flag": "--task ID", "help": "run only this task id; repeatable"},
             {"flag": "--out FILE", "help": "write the JSON report here"},
+            {"flag": "--scorecard FILE",
+             "help": "write a schema-v2 scorecard; needs --seed or --repeats "
+                     "greater than 1 and the full task set"},
             {"flag": "--baseline FILE",
              "help": "A/B gate against an earlier --out report"},
             {"flag": "--max-token-growth FRAC",
@@ -1462,6 +2268,45 @@ CLI_COMMANDS = [
         ],
     },
     {
+        "name": "deps",
+        "usage": "pedacito deps [status | install EXTRA] [--yes] [--dry-run] "
+                 "[--json]",
+        "summary": "Show and install Pedacito's optional extras (vision, "
+                   "browser, keyring, full). `status` (the default) reports "
+                   "each extra's installed/version state and the exact install "
+                   "command; `install EXTRA` installs one extra after "
+                   "confirmation (--yes) or a --dry-run preview. The install "
+                   "is pipx inject (or pip install) always run without a "
+                   "shell.",
+        "keywords": ["extras", "optional", "vision", "browser", "playwright",
+                     "keyring", "pillow", "install extra", "pipx inject",
+                     "deps"],
+        "examples": [
+            "pedacito deps",
+            "pedacito deps status",
+            "pedacito deps install vision --yes",
+            "pedacito deps install browser --dry-run",
+            "pedacito deps --json",
+        ],
+        "flags": [
+            {"flag": "status", "help": "show each extra's state and install "
+                                       "command (the default)"},
+            {"flag": "install EXTRA",
+             "help": "install vision, browser, keyring or full"},
+            {"flag": "--yes", "help": "confirm the install without prompting"},
+            {"flag": "--dry-run", "help": "print the install command without "
+                                          "running it"},
+            {"flag": "--json", "help": "print the status as JSON"},
+        ],
+        "notes": [
+            "Installation is confirmation-gated: nothing runs without --yes "
+            "(or --dry-run, which only previews the argv list). The command "
+            "is always an argv list run with shell=False.",
+            "The GUI's Settings dialog lists the same extras and asks you to "
+            "confirm the exact install command before it runs.",
+        ],
+    },
+    {
         "name": "serve",
         "usage": "pedacito serve [--name NAME] [--wait SECONDS] -- COMMAND...",
         "summary": "Start a background dev server, keep it alive, capture its "
@@ -1589,12 +2434,15 @@ CLI_COMMANDS = [
     },
     {
         "name": "trust",
-        "usage": "pedacito trust PROJECT [--yes]",
-        "summary": "Approve this project's .pedacito.toml so its hooks, MCP "
-                   "servers and verify commands may run.",
+        "usage": "pedacito trust PROJECT [--yes] | --package NAME_OR_PATH",
+        "summary": "Approve a project's execution config or pin a reviewed "
+                   "package manifest and its declared assets.",
         "keywords": ["project config", "approve", "execution", "security"],
-        "examples": ["pedacito trust .", "pedacito trust . --yes"],
+        "examples": ["pedacito trust .", "pedacito trust . --yes",
+                     "pedacito trust --package my-package"],
         "flags": [
+            {"flag": "--package NAME_OR_PATH",
+             "help": "trust a package manifest and its declared assets"},
             {"flag": "--yes", "help": "do not ask for confirmation"},
             {"flag": "--root DIR", "help": "project root"},
             {"flag": "--config FILE", "help": "use this config file"},
@@ -1606,7 +2454,8 @@ CLI_COMMANDS = [
         "usage": "pedacito tests PROJECT [--files FILE...]",
         "summary": "Show the detected test command and which tests a change to "
                    "the given files can break.",
-        "keywords": ["test command", "impacted tests", "pytest"],
+        "keywords": ["test command", "impacted tests", "pytest", "flaky test",
+                     "flake", "quarantine", "flakes.json"],
         "examples": [
             "pedacito tests .",
             "pedacito tests . --files src/app.py",
@@ -1665,7 +2514,8 @@ CLI_COMMANDS = [
     {
         "name": "bench",
         "usage": "pedacito bench [BENCHMARK|all] [--list | --recent] "
-                 "[--dir DIR] [--json] [--strict]",
+                 "[--dir DIR] [--json] [--strict] | pedacito bench compare "
+                 "BASELINE CURRENT [--json] [--tolerance FLOAT] [--strict]",
         "summary": "Run the six-project diagnostic benchmark suite with its "
                    "hidden holdout rubric, or list the benchmarks and recent "
                    "runs. A run builds the project through the normal loop, "
@@ -1678,10 +2528,22 @@ CLI_COMMANDS = [
             "pedacito bench rpn_expression_calc",
             "pedacito bench all --json --strict",
             "pedacito bench rpn_expression_calc --dir ~/benchmarks --json",
+            "pedacito bench compare before.json after.json",
+            "pedacito bench compare before.json after.json --strict",
         ],
         "flags": [
             {"flag": "BENCHMARK",
              "help": "one benchmark id, or 'all' for all six (default: all)"},
+            {"flag": "compare BASELINE CURRENT",
+             "help": "gate two eval scorecards: exit 0 pass, 1 regression, "
+                     "2 invalid or incomparable"},
+            {"flag": "--max-prompt-growth FRAC",
+             "help": "compare: allowed prompt-token growth (default 0)"},
+            {"flag": "--max-time-growth FRAC",
+             "help": "compare: allowed seconds growth (default 0.50)"},
+            {"flag": "--tolerance FLOAT",
+             "help": "compare: allowed pass/locate/first-apply drop in "
+                     "task-equivalents (default 1.0); 0 gates any drop"},
             {"flag": "--list", "help": "list the six benchmarks and exit"},
             {"flag": "--recent",
              "help": "list recent runs under the benchmarks root and exit"},
@@ -1690,7 +2552,8 @@ CLI_COMMANDS = [
             {"flag": "--json",
              "help": "print structured JSON on stdout for CI"},
             {"flag": "--strict",
-             "help": "exit 1 unless model tests and holdout rubric both pass"},
+             "help": "exit 1 unless model tests and holdout rubric both "
+                     "pass; with compare, same as --tolerance 0"},
             {"flag": "--model-timeout SEC",
              "help": "timeout for the generated project's own tests"},
             {"flag": "--holdout-timeout SEC",
@@ -1775,6 +2638,29 @@ GUI_TOPICS = [
                      "/attach", "--image"],
         "settings": [],
         "cli": ["ask", "new", "tui"],
+    },
+    {
+        "id": "prompt-inspector",
+        "title": "Inspect the prompt budget and provenance",
+        "summary": "See what the last run actually sent: every prompt section "
+                   "in assembly order with its token count, counting method, "
+                   "content hash and kept/pruned/truncated state. Reports "
+                   "store hashes and counts, never prompt or source text.",
+        "steps": [
+            "GUI: open the Workspace panel and choose the \U0001F9EA Prompt tab",
+            "Run a Task or Auto job; the tab refresh shows the newest "
+            "session-scoped report (Refresh reloads it)",
+            "Pick a report and an optional comparison to diff ids, hashes and "
+            "counts; no prompt text is displayed or stored",
+            "CLI: pedacito prompt --explain --last . (add --compare RUN_ID "
+            "to diff an earlier run, --json for machine output)",
+        ],
+        "keywords": ["prompt", "prompt budget", "prompt report",
+                     "prompt inspector", "token counts", "context budget",
+                     "provenance", "pruned", "truncated", "compare runs",
+                     "hashes", "estimate"],
+        "settings": [],
+        "cli": ["prompt"],
     },
     {
         "id": "switch-model",
@@ -1887,6 +2773,66 @@ GUI_TOPICS = [
                      "update banner", "pipx upgrade", "restart"],
         "settings": ["check_for_updates", "show_update_reminder"],
         "cli": ["update"],
+    },
+    {
+        "id": "optional-extras",
+        "title": "Install optional extras (vision, browser, keyring)",
+        "summary": "Vision (Pillow), Browser (Playwright) and Keyring are "
+                   "optional packages behind extras. The CLI and the Settings "
+                   "dialog show each extra's installed state and install it "
+                   "with pipx inject (or pip install), always after your "
+                   "confirmation and never through a shell.",
+        "steps": [
+            "CLI: `pedacito deps` lists every extra and its install command; "
+            "`pedacito deps install browser --yes` installs one.",
+            "GUI: ⚙ Settings → Updates → Optional extras lists each extra "
+            "with an Install button and a Preview that shows the exact "
+            "command first.",
+            "Nothing installs until you confirm: the CLI needs --yes and the "
+            "GUI asks you to confirm the command it will run.",
+            "After installing the browser extra, run `python -m playwright "
+            "install chromium` (or pipx run --spec playwright playwright "
+            "install chromium) for the headless browser.",
+        ],
+        "keywords": ["extras", "optional", "vision", "browser", "playwright",
+                     "keyring", "pillow", "install extra", "pipx inject",
+                     "optional extras"],
+        "settings": ["default_projects_dir"],
+        "cli": ["deps"],
+    },
+    {
+        "id": "offline-bundle",
+        "title": "Provision an air-gapped machine from an offline bundle",
+        "summary": "Build a deterministic bundle on a connected machine, carry "
+                   "it over, verify every SHA-256 digest, then run setup with "
+                   "zero network calls. Docs, EN/ES locales, parser metadata "
+                   "and optional wheels travel with it; model weights stay in "
+                   "your runtime.",
+        "steps": [
+            "On the connected machine: `pedacito bundle create "
+            "./pedacito-offline --include-wheels` (add --json for the "
+            "manifest)",
+            "The bundle carries README/docs, locales/en.json and es.json, "
+            "parsers/grammars.json, packs/prompt-packs.json and any local "
+            "wheels, plus bundle-manifest.json",
+            "Carry the folder over and run `pedacito bundle verify "
+            "./pedacito-offline`; exit 0 means every path, link and digest is "
+            "intact",
+            "On the air-gapped machine: `pedacito setup --offline "
+            "./pedacito-offline --json`. It verifies the bundle again before "
+            "writing anything",
+            "The written profile sets check_for_updates = false and "
+            "auto_refresh_model_catalog = false, and setup uses discover=False "
+            "with no pull, serve, calibration or smoke call",
+            "A tampered, incomplete or symlinked bundle exits 1 and leaves the "
+            "config untouched",
+        ],
+        "keywords": ["offline", "air-gapped", "airgapped", "bundle", "manifest",
+                     "sha256", "verify", "wheels", "parser metadata", "locales",
+                     "no network", "zero network", "check_for_updates",
+                     "auto_refresh_model_catalog"],
+        "settings": ["check_for_updates", "auto_refresh_model_catalog"],
+        "cli": ["bundle", "setup"],
     },
     {
         "id": "profiling-auto-tune",
@@ -2279,6 +3225,47 @@ GUI_TOPICS = [
         "cli": ["config", "models scan", "calibrate"],
     },
     {
+        "id": "provider-registry",
+        "title": "Provider catalog, capabilities and opt-in probes",
+        "summary": "One registry in pedacito/providers.py lists the hosted "
+                   "providers and local runtimes, matches hosts exactly, and "
+                   "reports only evidenced capabilities: unknown stays "
+                   "unverified, never green.",
+        "steps": [
+            "⚙ Settings → Model discovery → Add Hosted Provider keeps the "
+            "seven-entry quick-add catalog; the full registry also covers "
+            "Groq, Cerebras, Fireworks, Together, xAI, Mistral, Moonshot/Kimi, "
+            "MiniMax, Z.ai/GLM, NVIDIA NIM, Hugging Face, LiteLLM and more",
+            "Local presets include LM Studio, Ollama, llama.cpp, vLLM, "
+            "Lemonade, Strata/Avalon, MLX-LM, SGLang, TabbyAPI, KoboldCpp "
+            "and LocalAI; an exact local runtime label counts as local, a "
+            "look-alike provider name does not",
+            "Host matching is equality or a dot-boundary suffix: "
+            "api.openai.com.attacker.test and notapi.openai.com stay custom",
+            "Capabilities are tri-state (None = unknown). A probe runs only "
+            "with explicit consent, sends one minimal bounded request, refuses "
+            "redirects and caches for 24 h beside config.toml; import and "
+            "ordinary calls never probe",
+            "Azure OpenAI, AWS Bedrock and Google Vertex are gateway-only: "
+            "they need a configured OpenAI-compatible gateway and report "
+            "unverified rather than claiming native auth",
+            "Reasoning state survives tool turns: reasoning_content, signed "
+            "Anthropic thinking blocks and Gemini thoughtSignature are replayed "
+            "as protocol metadata, never as visible content",
+        ],
+        "keywords": ["provider catalog", "provider registry", "capabilities",
+                     "capability matrix", "probe", "unverified", "azure",
+                     "bedrock", "vertex", "gateway", "litellm", "groq",
+                     "cerebras", "fireworks", "together", "xai", "mistral",
+                     "moonshot", "kimi", "minimax", "z.ai", "glm", "nvidia",
+                     "hugging face", "lm studio", "ollama", "llama.cpp", "vllm",
+                     "mlx", "sglang", "tabbyapi", "koboldcpp", "localai",
+                     "reasoning_content", "thoughtsignature", "host matching"],
+        "settings": ["base_url", "prompt_cache", "json_mode", "tier",
+                     "anthropic_native", "gemini_native", "openai_responses"],
+        "cli": ["models scan", "config"],
+    },
+    {
         "id": "find-logs",
         "title": "Find logs and terminal output",
         "summary": "The Workspace Logs tab carries everything Pedacito prints; "
@@ -2472,7 +3459,8 @@ GUI_TOPICS = [
         "settings": ["allow_shell", "allow_write", "allow_browser",
                      "allow_screenshots", "shell_allowlist", "shell_deny",
                      "sandbox", "sandbox_network", "scrub_env", "allow_mcp",
-                     "mcp_servers", "mcp_timeout", "allow_lsp", "lsp_servers"],
+                     "mcp_servers", "mcp_timeout", "allow_lsp", "lsp_servers",
+                     "lsp_diagnostics_gate"],
         "cli": ["config"],
     },
     {
@@ -2649,6 +3637,48 @@ GUI_TOPICS = [
         "cli": ["config"],
     },
     {
+        "id": "agent-view",
+        "title": "Watch and steer background sessions (Agents)",
+        "summary": "The Agents panel lists the live daemon and background sessions: "
+                   "status, task, progress, tokens, cost and changed files. Attach, "
+                   "steer, cancel or open a redacted diff from each card.",
+        "steps": [
+            "Start a background session from the CLI with --background (the "
+            "daemon starts with it, or run pedacito daemon start)",
+            "Top bar → Agents: the list refreshes every few seconds while it is open",
+            "Steer queues a note the session reads between its steps; Cancel stops "
+            "its current run and keeps what it already wrote",
+            "Diff shows the session's changes, redacted; nothing is applied from here",
+            "max_parallel_sessions caps how many background sessions run at once",
+        ],
+        "keywords": ["agents", "agent view", "background", "daemon", "sessions",
+                     "steer", "attach", "cancel background", "watch agent", "live"],
+        "settings": ["max_parallel_sessions", "daemon_auto_start"],
+        "cli": ["daemon"],
+    },
+    {
+        "id": "notifications",
+        "title": "Get notified when a run finishes, fails or needs permission",
+        "summary": "Desktop popups, the terminal bell, GUI toasts and an optional "
+                   "webhook report done, failed, permission and budget events. Each "
+                   "channel is opt-in except the GUI toast.",
+        "steps": [
+            "⚙ Settings → All settings → search notify_ → turn on the channels you want → Save",
+            "Or in config.toml: notify_desktop = true, notify_bell = true, notify_gui = true",
+            "Webhook: set notify_webhook_url and notify_webhook_events; a project file "
+            "cannot set the URL (it is a trusted setting)",
+            "Private or loopback webhook hosts are refused unless listed in fetch_allowed_hosts",
+            "Payloads are redacted for secrets before any channel sends them; a headless "
+            "machine skips the desktop popup silently",
+        ],
+        "keywords": ["notify", "notification", "notifications", "alert", "toast",
+                     "webhook", "bell", "desktop notification", "popup", "tell me when",
+                     "done notification"],
+        "settings": ["notify_desktop", "notify_bell", "notify_gui", "notify_webhook_url",
+                     "notify_webhook_events", "fetch_allowed_hosts"],
+        "cli": ["config"],
+    },
+    {
         "id": "green-ratchet",
         "title": "See an Auto step rolled back (green ratchet)",
         "summary": "Auto saves a snapshot before each step. A step that still fails "
@@ -2716,6 +3746,39 @@ GUI_TOPICS = [
                      "go test", "cargo test"],
         "settings": ["enable_run_test_in_gather"],
         "cli": ["tests", "ask"],
+    },
+    {
+        "id": "api-oracle",
+        "title": "Look up exact library signatures before writing code",
+        "summary": "When a task names a library that the project's manifests "
+                   "declare exactly, the read-only api gather action returns "
+                   "the package version and exact public signatures from static "
+                   "Python .pyi/.py files plus distribution metadata, and from "
+                   "contained node_modules *.d.ts declarations. It never imports "
+                   "package code or uses the network by default. A miss is "
+                   "unknown, not proof the API is missing.",
+        "steps": [
+            "Nothing to click: the api action appears only when the task names "
+            "a declared dependency such as requests or react",
+            "The model calls action=api with symbol=<library> and an optional "
+            "pattern such as Session or useState; the answer lists exact "
+            "signatures and the declaration source label",
+            "⚙ Settings → All settings → search api_oracle_exec (off by default) "
+            "to permit optional go doc, cargo metadata --offline --no-deps or "
+            "Python inspect enrichment; it also needs allow_shell and an "
+            "allowing policy",
+            "Static results are cached under .pedacito/cache/api by package, "
+            "environment, version and declaration hashes; a version or "
+            "declaration change invalidates the old entry",
+            "When the answer says unknown, confirm with read/grep or the "
+            "library's own docs; do not assume the API does not exist",
+        ],
+        "keywords": ["api", "api oracle", "library", "signature", "signatures",
+                     "stub", "pyi", "d.ts", "typescript declarations", "go doc",
+                     "cargo metadata", "inspect", "api_oracle_exec", "offline",
+                     "hallucination", "exact api"],
+        "settings": ["api_oracle_exec", "allow_shell"],
+        "cli": ["ask", "chat"],
     },
     {
         "id": "frontend-contracts",
@@ -3384,6 +4447,60 @@ GUI_TOPICS = [
         "settings": [],
         "cli": ["ask", "rpc"],
     },
+    {
+        "id": "starter-packs",
+        "title": "Install a bundled starter pack by name",
+        "summary": "Four starter packs ship inside Pedacito and install offline "
+                   "by name: pedacito-small-model-pack (short loops and edits), "
+                   "pedacito-python (test-first and typing), pedacito-web "
+                   "(accessibility and responsive layout), and pedacito-git "
+                   "(safe commits and pull requests). Each is a normal "
+                   "pedacito-package.toml bundle with prompt-only skills and "
+                   "commands.",
+        "steps": [
+            "List them in Python with packages.list_starter_packs(), or install "
+            "one: pdc pkg install pedacito-python --scope project",
+            "The name resolves to the bundled copy; no network or Git call runs",
+            "Review it with pdc pkg audit pedacito-python and pin it with "
+            "pdc trust --package pedacito-python",
+            "Its skills join the catalog and its command files become "
+            "/command-name in the TUI",
+            "Uninstall with pdc pkg uninstall pedacito-python --scope project",
+        ],
+        "keywords": ["starter pack", "bundled package", "small model pack",
+                     "pedacito-python", "pedacito-web", "pedacito-git",
+                     "pedacito-small-model-pack", "install package offline",
+                     "package bundle", "skills pack", "commands pack"],
+        "settings": ["packages_enabled"],
+        "cli": ["pkg", "trust", "skills"],
+    },
+    {
+        "id": "nested-instructions",
+        "title": "Scope instructions to part of the repository",
+        "summary": "A nested AGENTS.md, CLAUDE.md or GEMINI.md applies to the "
+                   "files under its directory. When a task names a file, "
+                   "Pedacito walks that file's ancestor directories root-to-leaf "
+                   "and adds the matching instructions just before the task, "
+                   "without rewriting the cached system prompt. A run whose task "
+                   "names no scoped path adds no instruction token.",
+        "steps": [
+            "Place web/AGENTS.md beside the code it governs; the root AGENTS.md "
+            "stays global",
+            "Name the target in the task (edit web/app.js ...) and the nested "
+            "file is resolved for it",
+            "AGENTS.md, CLAUDE.md and GEMINI.md are all recognised; the first "
+            "one found in a directory wins",
+            "Sensitive files, .. traversal and symlinks that escape the project "
+            "are refused",
+            "Disable all project instructions with use_project_instructions = "
+            "false; max_instruction_chars caps the injected text",
+        ],
+        "keywords": ["nested instructions", "agents.md", "claude.md",
+                     "gemini.md", "path scoped", "project rules", "instruction file",
+                     "scoped conventions", "repository instructions"],
+        "settings": ["use_project_instructions", "max_instruction_chars"],
+        "cli": ["ask", "auto", "chat"],
+    },
 ]
 
 TOPICS = [
@@ -3413,6 +4530,9 @@ TOPICS = [
 # Exact GUI locations for the settings users ask about most. Everything else
 # gets the generic All settings path below.
 _SETTING_GUI = {
+    "packages_enabled": "Settings → All settings → Agent → packages_enabled",
+    "allow_package_hooks": "Settings → All settings → Agent → allow_package_hooks",
+    "allow_package_codemods": "Settings → All settings → Agent → allow_package_codemods",
     "vram_gb": "⚙ Settings → Model discovery → VRAM (GB), or Profiles → "
                "[Select Profile] → Connection & Capabilities → vram_gb",
     "base_url": "⚙ Settings → Profiles → [Select Profile] → Connection & "
@@ -3483,10 +4603,14 @@ _SETTING_GUI = {
                             "dynamic_tool_pruning",
     "prompt_pack": "⚙ Settings → Profiles → [Select Profile] → Reasoning & "
                    "Execution Overrides → prompt_pack",
+    "prompt_profile": "⚙ Settings → Profiles → [Select Profile] → Reasoning & "
+                      "Execution Overrides → prompt_profile (standard / lean)",
     "answer_mode": "⚙ Settings → Profiles → [Select Profile] → Reasoning & "
                    "Execution Overrides → answer_mode",
     "edit_style": "⚙ Settings → Profiles → [Select Profile] → Reasoning & "
                   "Execution Overrides → edit_style",
+    "edit_mode": "⚙ Settings → Profiles → [Select Profile] → Reasoning & "
+                 "Execution Overrides → edit_mode",
     "tool_mode": "⚙ Settings → Profiles → [Select Profile] → Reasoning & "
                  "Execution Overrides → tool_mode",
     "execution_mode": "⚙ Settings → Profiles → [Select Profile] → Reasoning & "
@@ -3506,12 +4630,17 @@ _SETTING_GUI = {
                          "max_output_tokens",
     "context_tokens": "⚙ Settings → Profiles → [Select Profile] → Reasoning & "
                       "Execution Overrides → context_tokens",
+    "default_projects_dir": "⚙ Settings → All settings → Workspace → "
+                            "default_projects_dir (or the GUI folder browser "
+                            "opens there, and `pedacito new NAME` creates "
+                            "projects there)",
 }
 
 _REASONING_KEYS = {
     "disable_thinking", "thinking_suffix", "step_reasoning_first",
     "incremental_edit_loop", "edit_plan_brief", "dynamic_tool_pruning",
-    "prompt_pack", "answer_mode", "edit_style", "tool_mode", "execution_mode",
+    "prompt_profile", "prompt_pack", "answer_mode", "edit_style", "edit_mode",
+    "tool_mode", "execution_mode",
     "best_of", "fuzzy_match", "temperature", "temperature_answer",
     "max_output_tokens", "context_tokens",
 }
@@ -3523,6 +4652,14 @@ _CONNECTION_KEYS = {
 _PROFILE_GROUPS = _REASONING_KEYS | _CONNECTION_KEYS
 
 _SETTING_KEYWORDS = {
+    "packages_enabled": ["packages", "package manager", "package loading"],
+    "allow_package_hooks": ["package hooks", "trusted hooks"],
+    "allow_package_codemods": ["package codemods", "trusted codemods"],
+    "use_project_instructions": ["project instructions", "agents.md",
+                                 "claude.md", "gemini.md",
+                                 "nested instructions"],
+    "max_instruction_chars": ["instruction size", "instruction budget",
+                              "truncate instructions"],
     "disable_thinking": ["thinking", "reasoning", "turn off thinking",
                          "disable reasoning", "no think", "no_think"],
     "thinking_suffix": ["/no_think", "thinking suffix", "qwen3"],
@@ -3557,10 +4694,16 @@ _SETTING_KEYWORDS = {
     "step_reasoning_first": ["reasoning first", "reason before action"],
     "execution_mode": ["execution mode", "interleaved", "two phase",
                        "agentic loop", "agent loop", "task engine"],
+    "prompt_profile": ["lean prompt", "lean profile", "small prompt",
+                       "prompt profile", "minimal prompt", "four tools"],
+    "idle_compact_seconds": ["idle compaction", "idle compact", "compact when "
+                             "idle", "auto compact", "idle timeout"],
     "max_read_tokens": ["read budget", "token budget", "small context"],
     "max_gathered_chars": ["gather budget", "context budget", "small window"],
     "max_total_model_calls": ["call cap", "model call budget"],
     "post_edit_check": ["syntax check", "lint after edit", "check edit"],
+    "autofix_enabled": ["autofix", "auto fix", "lint fix", "auto repair",
+                        "fix formatting", "format before repair"],
     "static_gate": ["undefined name", "missing import", "ruff", "static "
                     "analysis", "fast check", "syntax gate", "typo check"],
     "static_gate_timeout": ["ruff timeout", "static analysis timeout"],
@@ -3572,9 +4715,14 @@ _SETTING_KEYWORDS = {
     "auto_checkpoint_max_files": ["checkpoint file count", "snapshot limit"],
     "auto_keep_checkpoints": ["checkpoint retention", "keep snapshots",
                               "disk space"],
+    "checkpoint_quota_mb": ["checkpoint quota", "checkpoint disk quota",
+                             "snapshot quota", "gc", "garbage collection",
+                             "disk space", "retention", "free disk"],
     "repair_rounds": ["edit repair", "retry matching", "fix edits"],
     "best_of": ["best of n", "sample answers", "candidates"],
     "verify_tests": ["run tests", "test after edit", "pytest"],
+    "shadow_tests": ["shadow tests", "isolated tests", "sandboxed tests",
+                      "test isolation", "isolated copy"],
     "test_command": ["test command", "pytest", "npm test"],
     "auto_plan_file": ["plan file", "PLAN.md", "checklist file"],
     "include_references": ["reference files", "markdown", "csv", "json",
@@ -3628,6 +4776,9 @@ _SETTING_KEYWORDS = {
                               "subagent concurrency"],
     "daemon_port": ["daemon port", "background daemon port"],
     "daemon_auto_start": ["daemon", "auto start daemon", "background daemon"],
+    "max_parallel_sessions": ["background sessions", "parallel sessions",
+                              "concurrent sessions", "background cap",
+                              "max parallel"],
     "auto_install_deps": ["pip install", "missing module", "dependency"],
     "enable_run_test_in_gather": ["run tests in gather", "pytest during "
                                   "investigation", "live traceback", "run_test"],
@@ -3645,6 +4796,8 @@ _SETTING_KEYWORDS = {
                     "remember commands", "micro facts"],
     "max_micro_fact_tokens": ["lesson budget", "micro fact budget"],
     "edit_style": ["symbol edit", "anchor edit", "splice", "search replace"],
+    "edit_mode": ["structured edit", "structured output", "json edit reply",
+                  "edit mode", "legacy edit"],
     "creative_mode": ["creative", "creative mode", "design mode", "builder",
                       "ui polish", "designer persona", "website builder"],
     "creative_auto": ["creative auto", "detect design tasks", "auto creative",
@@ -3654,6 +4807,9 @@ _SETTING_KEYWORDS = {
                                    "temperature opt-in"],
     "hosted_temperature": ["hosted temperature", "pinned temperature",
                            "claude temperature", "provider temperature"],
+    "default_projects_dir": ["projects folder", "projects directory",
+                             "where new projects go", "default projects dir",
+                             "new project location", "workspace folder"],
 }
 
 
@@ -3666,6 +4822,9 @@ def _fallback_schema() -> list[dict]:
     base = Config()
     for field in fields(Config):
         if not hasattr(base, field.name) or field.name.startswith("_"):
+            continue
+        if field.name == "safe_mode":
+            # Runtime-only: `settings_dictionary` adds its own card below.
             continue
         if field.default is not MISSING:
             default = field.default
@@ -3784,6 +4943,25 @@ def settings_dictionary() -> list[dict]:
             "toml": 'default_profile = "my-profile"',
             "keywords": ["default model", "default profile", "startup model",
                          "profile"],
+        })
+    # Safe mode is runtime-only (never read from config.toml), so it is not
+    # in the GUI schema; it still needs a searchable card for `pdc how`.
+    if "safe_mode" not in known:
+        entries.append({
+            "key": "safe_mode", "title": "safe mode",
+            "group": "Safety", "type": "bool", "default": False,
+            "default_text": "false",
+            "help": "Read-only mode set by `pdc --safe-mode`: plan "
+                    "permissions, no shell, writes, MCP, web, hooks, skills "
+                    "or project instructions. It is never read from "
+                    "`.pedacito.toml` or PEDACITO_* environment variables, so "
+                    "a project or environment cannot weaken it.",
+            "choices": None, "secret": False,
+            "gui": "⚙ Settings → Safety → safe_mode (CLI flag --safe-mode)",
+            "profile_gui": "",
+            "toml": "# safe_mode is a CLI flag: pedacito --safe-mode <command>",
+            "keywords": ["safe mode", "read only", "lockdown", "read-only",
+                         "no writes", "no shell", "restricted", "plan mode"],
         })
     return entries
 
@@ -3939,6 +5117,9 @@ def _first_sentence(text: str, limit: int = 280) -> str:
 
 _ES_SUMMARIES = {
     "gui:permission-dialog": "Cuando el modelo pide algo que requiere permiso (acceso web, instalar un paquete, un comando de shell no aprobado o un archivo sensible), la ejecución se pausa hasta que respondas.",
+    "gui:starter-packs": "Cuatro paquetes iniciales vienen dentro de Pedacito y se instalan sin conexión por nombre: pedacito-small-model-pack (bucles y ediciones breves), pedacito-python (pruebas primero y tipado), pedacito-web (accesibilidad y diseño adaptable) y pedacito-git (commits y pull requests seguros). Cada uno es un paquete normal con habilidades y comandos de solo prompt.",
+    "gui:nested-instructions": "Un AGENTS.md, CLAUDE.md o GEMINI.md anidado se aplica a los archivos bajo su directorio. Cuando una tarea nombra un archivo, Pedacito recorre sus directorios ancestros de la raíz a la hoja y agrega las instrucciones coincidentes justo antes de la tarea, sin reescribir el prompt de sistema en caché. Una ejecución cuya tarea no nombra una ruta con alcance no agrega tokens de instrucciones.",
+    "cli:pkg": "Instala, audita y administra paquetes locales, de Git o paquetes iniciales incluidos por nombre; inspecciona el archivo de bloqueo y actualiza el inventario sin ejecutar código del paquete.",
     "gui:set-up-config": "Usa el asistente de configuración de la primera ejecución en Ajustes, o crea y prueba una configuración mínima desde la CLI.",
     "gui:find-settings": "Todos los ajustes es un formulario con búsqueda para cada clave de configuración, aplicado globalmente o a un solo perfil.",
     "gui:language-switch": "La GUI, la TUI y la CLI funcionan en inglés y español. Cambia el idioma en vivo en la GUI o la TUI, por ejecución en la CLI, o de forma permanente con el ajuste language; llm_reply_language controla por separado el idioma de las respuestas del modelo.",
@@ -3950,6 +5131,7 @@ _ES_SUMMARIES = {
     "gui:allow-tools": "Son ajustes de confianza opcionales en Todos los ajustes; permiten que el modelo ejecute comandos o escriba durante la fase de recopilación.",
     "gui:web-access": "El acceso web está desactivado por defecto. fetch_url y web_search se ejecutan si enable_web está activo, o si apruebas cada llamada en el diálogo de permisos.",
     "gui:api-key-hosted": "Pon la URL del servidor, el modelo y la clave de API en el perfil; para APIs alojadas usa api_key_env para que el secreto no quede en el archivo.",
+    "gui:provider-registry": "Un solo registro en pedacito/providers.py reúne proveedores alojados y runtimes locales, coincide con los hosts de forma exacta y solo informa capacidades con evidencia: desconocido queda como no verificado, nunca en verde. Los sondeos solo se ejecutan con consentimiento explícito, hacen una petición mínima, rechazan redirecciones y se guardan 24 horas; Azure, Bedrock y Vertex son solo pasarela y necesitan un gateway compatible con OpenAI.",
     "gui:index-project": "El botón Indexar de la barra superior construye el mapa; Mayús+clic crea un índice rápido sin resúmenes del modelo.",
     "gui:install-pedacito": "Instala desde PyPI con `pip install pedacito` (o `pipx install pedacito` para una CLI aislada); se requiere Python 3.11+. Ambos dejan `pedacito` y el alias corto `pdc` en tu PATH.",
     "gui:verify-tests": "El modo Auto puede ejecutar un comando de verificación tras cada tarea; Task/Edit puede correr las pruebas del proyecto tras las ediciones aplicadas.",
@@ -3958,6 +5140,8 @@ _ES_SUMMARIES = {
     "gui:live-telemetry": "Un pie bajo el espacio de trabajo de la GUI muestra la ventana de contexto, los tokens del turno y de la sesión, la velocidad de generación, los aciertos de caché KV y los pliegues mientras corre una tarea; la CLI imprime los mismos números en una línea.",
     "gui:cli-gui-cheatsheet": "La GUI y la CLI usan el mismo motor; usa la que te quede más cerca de la tarea.",
     "gui:named-mcp-servers": "Las tablas [mcp_servers.<nombre>] describen un servidor stdio (command + args) o uno Streamable HTTP (url). La fase de recopilación solo muestra al modelo las herramientas que coinciden con la tarea actual.",
+    "gui:agent-view": "El panel Agentes lista las sesiones vivas del daemon y en segundo plano: estado, tarea, progreso, tokens, coste y archivos modificados. Desde cada tarjeta puedes adjuntar, dirigir, cancelar o abrir un diff redactado.",
+    "gui:notifications": "Notificaciones de escritorio, campana de terminal, avisos en la GUI y un webhook opcional avisan de ejecuciones terminadas, fallidas, permisos y presupuesto. Cada canal es opcional, salvo el aviso en la GUI; los secretos se redactan antes de enviar nada.",
     "cli:daemon": "Daemon sin interfaz y solo de loopback: un índice caliente y concesiones de modelo compartidas por sesiones de espacio de trabajo aisladas. Cada endpoint exige el token de portador de cada ejecución y nada queda expuesto fuera de 127.0.0.1.",
     "cli:config": "Muestra cada ajuste resuelto y de dónde viene; crea, prueba, imprime o añade opciones documentadas al archivo de configuración.",
     "cli:trust": "Aprueba el .pedacito.toml de este proyecto para que sus hooks, servidores MCP y comandos de verificación puedan ejecutarse.",
@@ -3968,11 +5152,17 @@ _ES_SUMMARIES = {
     "cli:files": "Muestra qué archivos se indexarían y por qué, incluidos los archivos ignorados y sus motivos.",
     "cli:ask": "Ejecuta una tarea de código de principio a fin. Sin --apply es una ejecución de prueba que imprime las ediciones propuestas.",
     "cli:auto": "Convierte un objetivo en una lista de tareas y luego implementa cada una en un contexto nuevo. Sin --apply solo escribe o imprime el plan.",
+    "cli:plan": "Valida una lista de tareas contra el índice antes de la ejecución Auto o Complex: contiene cada ruta nombrada, resuelve los símbolos explícitos, comprueba el orden de dependencias y previsualiza llamadores y pruebas. Las advertencias no bloquean; los errores definitivos salen con 1 y un plan inválido con 2.",
+    "cli:autopsy": "Clasifica por qué falló la última ejecución a partir de sus eventos tipados registrados. Es de solo lectura y determinista: no llama al modelo ni vuelve a ejecutar nada. Gana la causa tipada más grave, con su evidencia redactada y sus próximos pasos; sin evidencia la causa es desconocida.",
+    "cli:tools": "Muestra qué herramientas se ofrecerían al modelo para una tarea, si cada una está activa o no, el motivo y el permiso que necesita. Usa el mismo filtro que el esquema real y no ejecuta nada. El comando /tools de la TUI muestra la misma vista.",
     "cli:reset": "Borra el estado de Pedacito de este proyecto (índice, planes, cachés, sesiones y respaldos); el código y los archivos de configuración no se tocan. No es un restablecimiento de la configuración.",
     "cli:undo": "Deshace la última ejecución: restaura el espacio de trabajo al estado anterior al checkpoint activo (o a la instantánea de respaldo más reciente en proyectos antiguos).",
+    "cli:recover": "Lista los diarios de tareas interrumpidas por su UUID y previsualiza o aplica una recuperación. Sin --apply no se escribe nada; resume y cleanup se rechazan cuando no se puede probar un límite duradero o una propiedad autoritativa.",
     "cli:gui": "Abre el panel de control local en el navegador (solo 127.0.0.1).",
     "cli:calibrate": "Mide el modelo configurado (elección de herramientas, formato de edición, honestidad, contexto largo y sondas de especialidad) y guarda una tarjeta de modelo que ajusta los valores por defecto.",
     "cli:rpc": "JSONL-RPC interactivo por stdin/stdout para editores y otros agentes: una petición JSON por línea; cada línea de stdout es un marco JSON y los diagnósticos humanos van a stderr.",
+    "cli:deps": "Muestra e instala los extras opcionales de Pedacito (vision, browser, keyring, full). La instalación es pipx inject (o pip install), siempre sin shell y solo tras tu confirmación.",
+    "gui:optional-extras": "Vision (Pillow), Browser (Playwright) y Keyring son paquetes opcionales. La CLI y el diálogo de Ajustes muestran el estado de cada extra y lo instalan con pipx inject (o pip install), siempre tras tu confirmación y nunca a través de un shell.",
 }
 
 

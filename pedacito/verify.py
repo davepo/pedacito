@@ -57,12 +57,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import fileio
-from .edits import locate, parse_edits
+from .edits import (Result, StructuredEdit, StructuredIntent, locate,
+                    materialize_structured_edits, parse_edits)
 
 
 @dataclass
 class Finding:
-    kind: str                  # placeholder | unread | stale | import | lost_wiring | gui_hazard | citation | coverage | model
+    kind: str                  # placeholder | unread | stale | import | lost_wiring | gui_hazard | citation | coverage | model | lsp
     severity: str              # "error" (fed to repair) | "warn"
     file: str
     message: str
@@ -2802,6 +2803,34 @@ def _edit_evidence_text(e) -> str:
             f"{getattr(e, 'search', '') or getattr(e, 'before', '')}")
 
 
+def gather_edit_evidence(root, files) -> list:
+    """Result-shaped edit evidence for gather-phase `write`/`append` mutations.
+
+    A gather action lands before the answer phase and produces no `Result`, so
+    its file used to be invisible to coverage: a quoted literal the model had
+    already appended was judged missing, and the follow-up inserted a second
+    copy (R2-BUG-01). Read each mutated file's CURRENT text (the same state the
+    answer phase sees) and present it as one successful edit. Deleted or
+    missing files carry no insertion evidence and are skipped."""
+    root = Path(root)
+    out: list = []
+    seen: set[str] = set()
+    for raw in files or ():
+        rel = fileio.normalise_rel(str(raw or ""))
+        if not rel or rel in seen:
+            continue
+        seen.add(rel)
+        path = root / rel
+        try:
+            if not path.is_file():
+                continue
+            text, _style = fileio.read(path, errors="replace")
+        except (OSError, ValueError):
+            continue
+        out.append(Result(True, rel, "gather-phase mutation", after=text))
+    return out
+
+
 # A test DECLARATION, not merely the word "test" in a file name or an import
 # line: the test-clause exemption below must not fire for an import-only edit
 # to a test file (BUG-205).
@@ -2979,12 +3008,16 @@ def _unaddressed(task: str, reply: str, edits,
 
 
 def check_coverage(task: str, reply: str, edits,
-                   tracker: RequirementTracker | None = None) -> list[Finding]:
+                   tracker: RequirementTracker | None = None, *,
+                   gather_edits=()) -> list[Finding]:
     """Requirements whose key terms appear nowhere in the edits, their file
     names, or the reply's prose. When a live RequirementTracker is supplied,
-    its states are authoritative for what counts as addressed."""
+    its states are authoritative for what counts as addressed. `gather_edits`
+    adds Result-shaped evidence for files a gather action already mutated
+    (`gather_edit_evidence`), so those writes count like answer-phase edits."""
     out: list[Finding] = []
-    for req in _unaddressed(task, reply, edits, tracker):
+    evidence = list(edits or ()) + list(gather_edits or ())
+    for req in _unaddressed(task, reply, evidence, tracker):
         if getattr(req, "missing_literals", None):
             # One verb per literal: the from-side of a replace (or a removal)
             # is "still present", an insertion that never landed is "missing"
@@ -3014,11 +3047,15 @@ def check_coverage(task: str, reply: str, edits,
 
 
 def coverage_seeds(task: str, reply: str, edits,
-                   tracker: RequirementTracker | None = None) -> list[Requirement]:
+                   tracker: RequirementTracker | None = None, *,
+                   gather_edits=()) -> list[Requirement]:
     """The unaddressed EDIT clauses of `task` after a batch: the deterministic
     trigger for one coverage-seeded follow-up pass. Report clauses are left to
-    the answer prose; only edit clauses can seed another edit intent."""
-    return [req for req in _unaddressed(task, reply, edits, tracker)
+    the answer prose; only edit clauses can seed another edit intent.
+    `gather_edits` carries gather-phase write evidence, exactly as in
+    `check_coverage`."""
+    evidence = list(edits or ()) + list(gather_edits or ())
+    return [req for req in _unaddressed(task, reply, evidence, tracker)
             if req.is_edit]
 
 
@@ -3380,3 +3417,54 @@ def parse_verdict(text: str, resolve=None, root=None) -> list[Finding]:
         out.append(Finding("model", severity, file,
                            m.group("what").strip()[:240], line_no))
     return out[:5]
+
+
+# --------------------------------------------------- structured-edit guard
+# `validate_structured_reply` is the deterministic preflight a structured-mode
+# reply must clear before anything is written: strict schema parse, exact
+# intent matching, containment/sensitive/protected/policy, symbol/search
+# resolution, no-op/overlap/scope, the syntax gate, and the existing
+# undefined-name static gate over the dry-applied buffers. WP-4101B feeds it
+# before the atomic transaction.
+def _structured_static_errors(mat, cfg) -> list[str]:
+    """New undefined-name (F821/`__all__`) errors in the dry-applied buffers,
+    the structured twin of `check_static` for materialized Results."""
+    out: list[str] = []
+    for r in mat.results:
+        rel = str(getattr(r, "file", "") or "")
+        if not rel.lower().endswith(".py"):
+            continue
+        if not getattr(cfg, "static_gate", True):
+            continue
+        before = getattr(r, "before", "") or ""
+        after = getattr(r, "after", "") or ""
+        new = _new_static_errors(rel, after, before)
+        if new:
+            out.append(
+                f"{rel}: this edit introduces names that do not exist at the "
+                "point they are used (a missing import or a typo): "
+                + "; ".join(new[:5]))
+    return out
+
+
+def validate_structured_reply(root, intents: list[StructuredIntent],
+                              edits: list[StructuredEdit], *,
+                              allowed_files: set[str] | None = None,
+                              read_spans: dict | None = None,
+                              cfg=None) -> list[str]:
+    """Preflight a structured reply; ``[]`` means every edit is valid to apply.
+
+    Runs the strict mechanical guard (:func:`edits.materialize_structured_edits`:
+    intent matching, containment, sensitive/protected/policy, symbol/search
+    resolution, no-op/overlap/scope, and the syntax gate) and then the existing
+    verifier gate (undefined-name static check) over the dry-applied buffers.
+    Nothing is written; each returned string is one refusal.
+    """
+    mat = materialize_structured_edits(root, intents, edits,
+                                       allowed_files=allowed_files,
+                                       read_spans=read_spans, cfg=cfg)
+    errors = list(mat.errors)
+    if errors:
+        return errors
+    errors.extend(_structured_static_errors(mat, cfg))
+    return errors

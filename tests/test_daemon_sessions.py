@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -102,7 +103,8 @@ def test_discovery_file_is_created_and_removed(tmp_path):
 def _git_repo(root: Path) -> bool:
     if not shutil.which("git"):
         return False
-    env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+    env = {**os.environ,
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
     commands = [
         ["git", "init"],
@@ -191,6 +193,60 @@ def test_worktree_session_and_resource_teardown(server, tmp_path):
     code, listed = _request(info, "GET", "/v1/sessions", token=info["token"])
     assert created["session_id"] not in {
         s["session_id"] for s in listed["sessions"]}
+
+
+def test_background_worktree_run_edits_only_the_worktree(server, tmp_path):
+    """BUG-001 regression: a background worktree run must resolve its index and
+    edit engine against the worktree root, never the primary working tree."""
+    srv, info, _state = server
+    root = tmp_path / "repo"
+    root.mkdir()
+    if not _git_repo(root):
+        pytest.skip("git is not available")
+
+    def runner(ctx, task, apply_):
+        # The agent resolves every relative path against `ctx.idx.root`; mimic
+        # that exact path so the test fails if the index is not re-rooted.
+        target = Path(ctx.idx.root) / "README.md"
+        target.write_text("edited in worktree\n", encoding="utf-8")
+        return {"reply": "done", "changed_files": ["README.md"]}
+
+    srv._runner = runner
+    code, created = _request(
+        info, "POST", "/v1/sessions",
+        {"root": str(root), "worktree": "iso", "background": True},
+        token=info["token"])
+    assert code == 201, created
+    sid = created["session_id"]
+    worktree_root = Path(created["root"])
+    assert worktree_root != root
+    # The warm index must be re-rooted onto the worktree (the BUG-001 cause).
+    ws = srv.get_session(sid)
+    assert ws.ctx.idx is not None
+    assert Path(ws.ctx.idx.root).resolve() == worktree_root.resolve()
+    assert Path(ws.ctx.idx.root).resolve() != root.resolve()
+
+    code, body = _request(info, "POST", f"/v1/sessions/{sid}/prompt",
+                          {"task": "edit readme", "background": True},
+                          token=info["token"])
+    assert code == 202
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if srv.get_session(sid).state == "done":
+            break
+        time.sleep(0.02)
+    assert srv.get_session(sid).state == "done"
+    assert srv.get_session(sid).changed_files == ["README.md"]
+    # The worktree was modified; the primary tree is 100% clean.
+    assert (worktree_root / "README.md").read_text(encoding="utf-8") \
+        == "edited in worktree\n"
+    assert (root / "README.md").read_text(encoding="utf-8") == "init\n"
+    # The diff endpoint computes against the worktree and reports the change.
+    code, diff_body = _request(info, "GET", f"/v1/sessions/{sid}/diff",
+                               token=info["token"])
+    assert code == 200
+    assert diff_body["changed_files"] == ["README.md"]
+    assert "edited in worktree" in diff_body["diff"]
 
 
 def test_permission_and_review_decisions_route_to_the_session(server, tmp_path):

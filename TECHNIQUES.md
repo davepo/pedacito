@@ -249,6 +249,15 @@ The cheapest reliable feedback is the code itself:
     `[INCREMENTAL BATCH PARTIALLY APPLIED]` warning that names what is missing
     and how to start over. A summary that reads "applied" is what let the next
     step build on a feature that was never finished.
+  - *Incremental vs. staged atomic batch.* The microloop above is incremental:
+    each verified hunk lands on its own, and a partial batch is reported, not
+    rolled back. `atomic_edits` is the opposite -- a staged all-or-nothing
+    transaction: every file in the reply is validated and its preimage
+    snapshotted to a durable WAL before the first write, and a write failure
+    (or a crash mid-commit, recovered on the next run) leaves the tree at its
+    pre-batch state. The microloop suits a small model that cannot hold a big
+    patch in one reply; the atomic batch suits a coupled multi-file change
+    that must never half-land.
 - **Failure-identity diffing.** Pytest's stable node ids (plus a normalized
   assertion signature when no id survives truncation) identify each failure
   across runs. The post-edit run is classified against the pre-edit baseline as
@@ -332,9 +341,12 @@ retries.
 edit format, planted-injection and honesty, long-context retrieval,
 continuation, a thinking A/B, and capabilities, and stores a per-model card.
 The card then picks `prompt_pack`, `answer_mode`, `best_of`, `verify_answer`,
-`tool_mode`, `fuzzy_match`, and `edit_style` *only for settings the user left
-at their default*, with an explicit config value always winning. The direction
-is deliberate: the *weakest* models get the *most* safety net.
+`tool_mode`, `fuzzy_match`, `edit_style`, and `edit_mode` *only for settings the
+user left at their default*, with an explicit config value always winning. The
+edit format is measured as three paired arms -- quote (legacy), anchor, and
+structured -- and a non-legacy arm is adopted only when it beats the legacy arm
+by the minimum improvement (0.05), ties preferring the current legacy arm. The
+direction is deliberate: the *weakest* models get the *most* safety net.
 
 ### 8. Prompt-cache layout
 
@@ -799,18 +811,17 @@ monotonic:
   directories and vendored/state directories skipped, size and count caps via
   `auto_checkpoint_max_file_bytes` / `auto_checkpoint_max_files`) into
   `.pedacito/checkpoints/step_<k>/` with a `manifest.json` recording size
-  and skip-state. The checkpoint is a **hard link** where the
-  filesystem allows it (`os.link`, with a `shutil.copy2` fallback for
-  EXDEV/EPERM/FAT) -- free, byte-identical by construction, no copy of a
-  multi-megabyte tree per step. That buys the price of one invariant: every
-  write that can touch a snapshotted path must REPLACE the file, never
-  rewrite it in place, because `open(path, "wb")` truncates through the
-  shared inode and would silently corrupt history. `fileio.write` is exactly
-  that atomic replacement (mkstemp beside the target, mode preserved,
-  `os.replace`), every loop write path goes through it, and `rollback`
+  and skip-state. The checkpoint is an **independent copy** -- a copy-on-write
+  reflink where the platform offers one, else `shutil.copy2` -- never a hard
+  link, and the destination is verified to be a distinct inode before it is
+  accepted. External in-place writers (formatters, hooks, tests) can therefore
+  never corrupt history through a shared inode. The cost is a real copy of the
+  tracked files per step, so `auto_keep_checkpoints` and `checkpoint_quota_mb`
+  bound that history. `fileio.write` remains the atomic replacement
+  (mkstemp beside the target, mode preserved, `os.replace`), and `rollback`
   restores the same way (snapshot bytes into a temp file, `os.replace`), so
-  the fast path -- skip the restore when size+mtime already match, which is
-  the common case for a true hard link -- stays safe.
+  the fast path -- skip the restore when size+mtime already match -- stays
+  safe.
   The plan file itself is on the never-snapshot list: the
   loop ticks boxes mid-step and no rollback may un-tick them.
 - **The frontier.** When a step verifies green, `ratchet.green` advances a
@@ -2053,28 +2064,72 @@ job -- so the registry's own job silently failed to create, `stop` fell back to
 reproduce the refusal (it allows the nesting), which is why the bug only showed
 on the runner.
 
-**The fix has three parts.** *Spawn suspended, wrap, resume:* on Windows the
-child is created with `CREATE_SUSPENDED` (0x4 -- subprocess does not export the
-flag), put in a named job, then its initial thread resumed via a toolhelp
+**The fix has three parts.** *Spawn suspended, wrap, retain, resume:* on Windows
+the child is created with `CREATE_SUSPENDED` (0x4 -- subprocess does not export
+the flag), put in a named job, and its initial thread resumed via a toolhelp
 snapshot (Popen drops the thread handle). Job membership is inherited only at
 CREATION, so a child that runs before assignment can spawn descendants that
 escape the job forever; freezing it closes that race. If the resume fails the
-child is killed and respawned running, never left frozen. *An orphan-aware
-fallback:* when no job could be created, `stop` walks the process snapshot by
-`ParentProcessId` -- which Windows keeps after the parent dies, unlike taskkill's
-live chain -- and kills each descendant; a creation-time guard
-(`GetProcessTimes` vs the leader's recorded birth) rejects PID reuse, since a
-"child" created before its parent is a stranger wearing the same pid.
-*Diagnostics, not silence:* `_job_wrap` returns `(job, note)` and the record
-carries `job_note` (the Win32 error, naming the runner's error-5 refusal) and
-`born` (the leader's creation time), so a stop that cannot reap the tree says why.
+child is killed and respawned running, never left frozen. Crucially, the job
+handle is RETAINED for the server's lifetime (`_JOB_HANDLES`): a named kernel
+object's name is removed from the namespace the moment its last handle closes --
+even while member processes still run -- so the first version's "create the job,
+close the handle, reopen it by name on stop" plan made `_job_kill` a no-op
+(`OpenJobObjectW` -> `ERROR_FILE_NOT_FOUND`) and leaked the orphan. `_job_kill`
+terminates through the retained handle (same process), or reopens it by name
+from another pedacito process while the starter still holds its handle. The
+handle is released only on explicit `stop` or once `QueryInformationJobObject`
+proves the job has no live members -- a leader exiting is exactly when orphans
+may still be members, so `list_procs` must not drop the handle just then.
+
+*An orphan-aware, fail-closed fallback:* when no job could be created, `stop`
+walks the live snapshot by `ParentProcessId` (which Windows keeps after the
+parent dies) and reaps each descendant it finds; but the snapshot holds live
+processes only, so a launcher that already exited hides everything below it --
+the venvlauncher -> real Python -> venvlauncher -> real Python chain collapses
+at both launchers. `start` therefore captures the exact descendant identities
+(`[pid, creation FILETIME]`) while the chain is still alive and retains them in
+the record (`descendants`). Every kill is fail-closed: open ONE handle, read the
+creation time on that SAME handle, compare EXACTLY, and terminate through that
+handle -- never `taskkill /T`, which could reach unchecked descendants. A pid
+whose identity is unknown, unreadable or mismatched (reused, even within a
+second) is left alone, and the leader and the live walk are guarded by the
+leader's exact `born_ft` the same way; records without a provable identity kill
+nothing by pid. The live walk is captured WHILE the validated leader handle is
+still open and BEFORE the leader is terminated, so a pid reused after the kill
+can never masquerade as our tree.
+
+*Diagnostics, not silence:* `_job_wrap` returns `(job, note)`; the record carries
+`job_note` (the Win32 error, naming the runner's error-5 refusal), `born_ft`
+(the leader's exact creation FILETIME) and `descendants`. `stop` records a clean
+`stopped` (with its timestamp, and the usual reaping + cleanup-registration
+drop) ONLY when job termination succeeded. Every fallback stop is instead
+persisted as `status: "stop_incomplete"` with `stop_note` and NO `stopped`
+timestamp, and the cleanup registration and child tracking are KEPT so a later
+`stop` (or session teardown) can retry safely; the incomplete entry is shown as
+such by `procs list` and the GUI, never collapsed as if cleanly stopped.
+
+**Limits, stated honestly.** A job object is process-local: the retained handle
+dies with the pedacito process that started the server, and with it the job's
+name. A server started by one CLI process and stopped by ANOTHER is reaped by
+job only while the starter stays alive; after the starter exits (or after a
+restart), `stop` relies on the captured identities and the live walk, which
+reach descendants that outlived their leader but not a chain of already-exited
+launchers whose identities were never captured. A descendant spawned after
+`start` returned is reaped only by the job (it is never in the captured set) --
+without a job it cannot be reached safely, and that is the best Windows offers
+without a persistent supervisor.
 
 **Prevention.** The Win32 sequence is pinned by fake-kernel32 tests that run on
 every platform (`tests/test_windows_portability.py`): refusal + error note, the
 orphan walk with a reuse trap, resume-only-own-threads, spawn-wrap-resume order,
-and respawn-on-resume-failure. A Windows-only crucible test puts the test process
-itself inside a job (the runner's shape) and runs the orphan scenario. Two
-portability traps the fakes cannot see, caught only by running on a real `nt`
+respawn-on-resume-failure, the retained-handle lifetime (wrap -> kill -> close,
+job-empty release), the exact-FILETIME validate-then-terminate-on-one-handle
+semantics, unknown/unreadable/reused-identity fail-closed behaviour, and the
+honest partial `stop` status. Windows-only crucible tests put the test process
+inside a job (the runner's shape), run the orphan scenario, and spawn a
+descendant after `start` returns to prove the retained job -- not the capture --
+reaps it. Two portability traps the fakes cannot see, caught only on a real `nt`
 interpreter (Wine): `subprocess.CREATE_SUSPENDED` does not exist, and the
 thread-snapshot API is `Thread32First`/`Thread32Next` -- there is NO wide variant
 (only the process snapshots have `W`). Covered by
@@ -2143,7 +2198,52 @@ words) escalates the task straight to the `escalate` role. A boundary-fewshot
 Scout classifier keeps well-defined single-file tasks local. Both paths run once per
 task, and the setting is off by default so existing reactive behaviour is unchanged.
 
-## Quick reference: techniques 5, 11, 17 to 51
+### 57. Structured edit mode: one strict JSON reply, validated before it writes
+
+**Problem.** A free-form search/replace reply leaves the harness to salvage what
+it can from prose, half-written blocks and near-miss quotes. Structured output
+(the reply *is* the schema) is only trustworthy when every rung of the request
+ladder is known and the reply is still re-checked locally.
+
+**Technique.** With `edit_mode = "structured"`, the answer is a single strict
+JSON object -- `{"version":1,"intents":[...],"edits":[...]}` with
+`additionalProperties: false` and the five actions (`replace_symbol`,
+`insert_after_symbol`, `search_replace`, `append`, `delete_symbol`). The request
+uses the same `json_schema -> json_object -> prompt` ladder as every structured
+call (§27), and the rung actually honoured is recorded as `schema_enforcement`
+(`strict` / `json_object` / `prompt_only`), so a prompt-only fallback is never
+labelled sampler-enforced. The reply is then parsed strictly (no salvage) and
+run through the same local guard as every edit (`validate_structured_reply`:
+intent matching, containment, sensitive/protected/policy, symbol/search
+resolution, no-op/overlap/scope, syntax and the undefined-name gate) before it
+materializes into legacy whole-file edits and applies through the atomic
+transaction (§20). A rejected reply is re-asked a bounded number of times and
+recorded as a `schema_rejection` event without persisting the raw reply. `edit_mode`
+is chosen by `pedacito calibrate` from the three paired arms only when the model
+measures better than the legacy arm; the legacy prompt and legacy cards are
+unchanged on the default path.
+
+### 58. Lean prompt profile and idle compaction
+
+**Problem.** A small window is finite: the prompt's fixed text, the skill catalog,
+memory, micro-facts, MCP/LSP/web boilerplate and the tool schema all draw from the
+same budget as the map and the source the task actually needs. A session left open
+while the user is away also keeps a full conversation resident that could be folded.
+
+**Technique.** `prompt_profile = "lean"` swaps the whole gather (and interleaved)
+system prompt for a stripped-down imperative brief and a 4-tool core -- `read`/
+`write`/`run`/`done` in two-phase gather, `read`/`edit_file`/`write_file`/`run`/
+`finish` interleaved -- with zero skill catalog, zero auto-injected skills and zero
+web/browser/MCP/LSP boilerplate. The combined system prompt + schema stays under
+1,450 estimated tokens. `standard` (the default) is byte-identical to before the
+setting existed, so no prompt cache or prompt-cache key changes on the default path.
+Separately, `idle_compact_seconds` (0 = off) folds an interactive session's stored
+conversation into one `STATE` digest once it has been idle that long, using
+`time.monotonic()` (wall-clock changes never matter) and emitting a redacted
+`idle_compacted` event. Both reuse `fold_middle`, so the byte-identical
+`messages[0:2]` KV prefix is preserved exactly as under window pressure.
+
+## Quick reference: techniques 5, 11, 17 to 51, 57 to 58 to 58
 
 | Technique | Section | How to turn it off | Where you see it |
 |---|---|---|---|
@@ -2185,7 +2285,9 @@ task, and the setting is off by default so existing reactive behaviour is unchan
 | Cargo test narrowing (integration-only changes) | §48 | No flag; fires only when provably safe (`test_command` wins) | `cargo test --test NAME` in the post-edit hook and `pedacito tests` output |
 | Strategy shift when no `escalate` role exists | §49 | `auto_escalate = false` | `strategy_shift` event; one same-model retry with the edit style flipped after an escalation reason |
 | Specialist auto-routing + clean VRAM handoff | §50 | `auto_route_specialties = false` (default), or `--no-auto-route` per run | `specialist_routed` / `model_swap` events; **✦ Auto-route** in the GUI top bar; Specialties column in `pedacito profiles` |
-| Windows process-tree reaping (suspended job wrap + orphan walk) | §51 | None (always on; it is the Windows `stop` path) | `job_note` / `born` in `.pedacito/procs/*.json`; the orphan crucible + fake-kernel32 portability tests |
+| Windows process-tree reaping (suspended job wrap + retained handle + orphan walk) | §51 | None (always on; it is the Windows `stop` path) | `job_note` / `born_ft` / `descendants` / `stop_note` / `stop_incomplete` in `.pedacito/procs/*.json`; the orphan crucible + fake-kernel32 portability tests |
+| Structured edit mode (one strict JSON reply, locally validated then applied atomically) | §57 | `edit_mode = "legacy"` (default) | `edit_mode = "structured"`; `schema_enforcement` (`strict`/`json_object`/`prompt_only`) and `schema_rejection` events; the three-arm `edit_mode_scores` on the model card |
+| Lean prompt profile + idle compaction (`prompt_profile`, `idle_compact_seconds`) | §58 | `prompt_profile = "standard"`, `idle_compact_seconds = 0` (both default) | A ~1.4k-token system prompt with the 4-tool core in Settings → Profiles → Reasoning & Execution Overrides; the redacted `idle_compacted` event |
 
 ## Techniques that exist but are not a good fit
 

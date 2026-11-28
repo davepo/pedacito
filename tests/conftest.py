@@ -26,6 +26,16 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import config as config_mod
+from pedacito import llm as llm_mod
+
+
+@pytest.fixture(autouse=True)
+def _isolate_live_probes(monkeypatch, request):
+    if request.node.get_closest_marker("live_probe") is not None:
+        return
+    monkeypatch.setenv("PEDACITO_CHECK_FOR_UPDATES", "false")
+    monkeypatch.setenv("PEDACITO_AUTO_REFRESH_MODEL_CATALOG", "false")
+    monkeypatch.setattr(llm_mod.LLMClient, "model_info", lambda self, model=None: None)
 
 
 @pytest.fixture(autouse=True)
@@ -49,6 +59,14 @@ def _isolate_environment(tmp_path, tmp_path_factory, monkeypatch):
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     if os.name == "nt":
+        import site
+        user_site = site.getusersitepackages()
+        if user_site and Path(user_site).is_dir():
+            cur_pp = os.environ.get("PYTHONPATH", "")
+            parts = [p for p in cur_pp.split(os.pathsep) if p]
+            if user_site not in parts:
+                parts.append(user_site)
+                monkeypatch.setenv("PYTHONPATH", os.pathsep.join(parts))
         appdata = iso / "appdata"
         (appdata / "pedacito").mkdir(parents=True)
         monkeypatch.setenv("APPDATA", str(appdata))

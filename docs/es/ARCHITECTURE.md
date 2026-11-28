@@ -433,6 +433,7 @@ El modelo trabaja con un conjunto pequeño de acciones:
 | `todo` | Lista de verificación corta `- [ ]` guardada en `.pedacito/todo.md` y mostrada en el prompt de respuesta. |
 | `question` | Te hace *a ti* una pregunta corta (solo en sesiones interactivas, como máximo dos veces por tarea). |
 | `run_test` | Ejecuta una verificación de prueba acotada (pytest, Node/Vitest, Go o Cargo, elegidos según el objetivo) y lee el traceback condensado. Activado por defecto; consulta [Ejecuciones de pruebas acotadas](#ejecuciones-de-pruebas-acotadas-durante-la-investigación) |
+| `api` | Lee firmas públicas exactas de una biblioteca que la tarea nombra y los manifiestos del proyecto declaran. Primero `.pyi`/`.py`/metadatos de distribución y `node_modules/**/*.d.ts` contenidos; un fallo es desconocido, nunca prueba de ausencia. Consulta [Oráculo de API sin conexión](#oráculo-de-api-sin-conexión-api_oracle_exec) |
 | `done` | Deja de recolectar y responde. |
 
 Repetir una búsqueda de solo lectura (incluso muchos pasos después) sobre la que nada ha cambiado
@@ -452,11 +453,12 @@ hacer:
 |---|---|---|
 | `write` / `append` / `move` / `delete` | `allow_write = true` | Operaciones de archivo completo; `append` construye un archivo más grande que una sola respuesta. |
 | `rename` | `allow_write = true` | Renombra mecánicamente una definición y sus referencias en los archivos que la importan (cadenas y comentarios intactos, cada archivo se vuelve a analizar, con instantánea). Rechaza un nombre definido en varios lugares y lista las referencias que dejó intactas. |
+| `codemod` | `list`/`preview` siempre; `apply` con `allow_write = true` | Ejecuta una receta determinista del catálogo compartido (`add_import`, `remove_import`, `print_to_logger`, `extract_constant`, `add_annotation`, `add_param`, `remove_param`, `wrap_try`, `wrap_context`, `move_symbol`, `move_file`, `replace_deprecated`, `add_reexport`). `list`/`preview` nunca escriben; `apply` usa una única transacción atómica, instantáneas, la política de escritura, las compuertas de rutas protegidas/sensibles y el registro de mutaciones. |
 | `undo` | `allow_write = true` (+ `backup`, activado por defecto) | Autorrecuperación a mitad de tarea: revierte lo que hicieron hasta ahora las acciones `write`/`append`/`move`/`delete` de esta tarea (o solo uno de sus archivos), las instantáneas previas a la tarea regresan, los archivos que creó la tarea desaparecen. |
 | `run` | `allow_shell = true` | Ejecuta un comando (p. ej. `pytest -q`), sin shell, de modo que `&` y `nohup` se rechazan y los procesos de larga duración van a `serve`. Una GUI/servidor silencioso se detiene después de `shell_idle_seconds`. |
 | `serve` | `allow_serve = true` | Inicia, lista, muestra los registros de o detiene un servidor de desarrollo en segundo plano. El registro y los logs viven bajo `.pedacito/procs/`; también `pedacito serve` / `pedacito procs`. La lista colapsa las entradas detenidas reemplazadas (historial de reinicios) tras un contador; `procs --all` las muestra. |
 | `diagnose` | `allow_shell = true` | Ejecuta el linter/verificador de tipos detectado (`ruff`, `pyflakes`, `flake8`, `mypy`/`pyright` cuando están configurados, `npm lint`, `tsc`, `cargo check`, `go vet`, `rubocop`). También disponible como `pedacito diagnose`. |
-| `lsp` | `allow_lsp = true` | Definición/referencias/hover/diagnósticos exactos mediante pyright/pylsp/typescript-language-server/rust-analyzer/gopls, o comandos en `lsp_servers`. También `pedacito lsp`. |
+| `lsp` | `allow_lsp = true` | Definición/referencias/hover/diagnósticos exactos mediante pyright/pylsp/typescript-language-server/rust-analyzer/gopls, o comandos en `lsp_servers`. También `pedacito lsp`. La puerta de diagnósticos opcional (`lsp_diagnostics_gate`, que también requiere `allow_lsp`) se ejecuta en `loop.py` alrededor de los lotes de ediciones de símbolos: una línea base antes de la edición y una comprobación con versión coincidente después comparten un único presupuesto de 2,9 s, y solo los hallazgos nuevos en líneas cambiadas pasan a ser hallazgos de reparación. `lsp.py` mantiene las rutas contenidas mediante `security.resolve_safe_path` y convierte las URI de unidad y UNC de Windows. Los estados `unavailable`, `timeout`, `stale` o `denied` nunca se muestran como correctos. |
 | `screenshot` | `allow_screenshots = true` | Captura la pantalla como texto: tamaño, brillo, veredicto de pantalla en blanco, OCR, descripción opcional con `vision_model`. Necesita el extra `vision`. |
 | `browser` | `allow_browser = true` | Navegador headless: inicia un comando de servidor, abre la página, hace clic/escribe/mantiene teclas e informa el texto de la página, los tamaños de canvas y los errores de consola. Necesita el extra `browser`. |
 | `mcp` | `allow_mcp = true` + `mcp_servers = [...]` | Llama a herramientas, prompts (`prompt:server/name`) o recursos (`resource:server/uri`) de servidores MCP. El catálogo muestra los argumentos, las llamadas se validan, se mantiene caliente una sesión activa por servidor, y se reintenta un servidor que estaba caído al iniciar. |
@@ -469,6 +471,30 @@ hacer:
 Trátalas como una
 decisión de confianza, pero consulta [Seguridad](SECURITY.md): `run` está en sandbox por
 defecto donde el sistema operativo lo permite, y el resto del radio de impacto también está limitado.
+
+### Resolución del entorno
+
+`env_resolve.resolve_environment` es un detector sin conexión. Lee marcadores
+del proyecto (`.venv`, metadatos de uv/poetry/pipenv/conda, entornos de
+tox/nox, archivos de bloqueo de pnpm/yarn/bun, manifiestos de Cargo/Go) y
+rutas de intérpretes existentes; nunca ejecuta un script de activación,
+`uv`/`poetry`/`conda`/`tox`/`nox`, `npx`, una instalación ni una petición de
+red. La precedencia es fija: un intérprete existente del proyecto, un
+`VIRTUAL_ENV`/`CONDA_PREFIX` activo explícito, los metadatos del gestor de
+paquetes y por último el `PATH` ambiental. El resultado es un
+`ResolvedEnvironment(kind, python, bin_dirs, package_manager, workspace_root,
+evidence)` congelado; los entornos competidores se nombran en la línea de
+evidencia `ambiguous:` en lugar de descartarse en silencio. Las rutas
+descubiertas en el proyecto pasan por `security.resolve_safe_path`, así que un
+enlace simbólico o junction de `.venv` que escape del proyecto se rechaza.
+
+`env_resolve.command_env` parte de `safety.child_env` y solo antepone los
+directorios bin resueltos, de modo que `run_test`, `diagnose`, los servidores
+LSP, los comandos laterales y los hijos de `run` ven las herramientas del
+proyecto mientras la depuración con lista permitida sigue eliminando secretos
+ambientales. Un `test_command` explícito sigue siendo autoritativo y nunca se
+reescribe. Los scripts y manifiestos descubiertos por el resolutor son datos,
+nunca comandos: nada se ejecuta solo porque un manifiesto lo nombre.
 
 ### Ejecuciones de pruebas acotadas durante la investigación
 
@@ -510,6 +536,51 @@ Está activado por defecto (`enable_run_test_in_gather = true`). Defínelo en `f
 cada ejecución pregunte primero en el diálogo **Permission requested** bajo **Test Execution**.
 Una ejecución simple de CLI no tiene diálogo, así que allí la herramienta informa que está deshabilitada.
 
+### Oráculo de API sin conexión (`api_oracle_exec`)
+
+`api_oracle.py` responde una pregunta concreta durante la recolección: *¿cuál es
+la firma pública exacta de este símbolo en una biblioteca que la tarea nombró?*
+Se ofrece como la acción de solo lectura `api` únicamente cuando el texto de la
+tarea nombra una biblioteca que los manifiestos del propio proyecto (metadatos
+y requisitos de Python, `package.json`, `go.mod`, `Cargo.toml`/`Cargo.lock`)
+declaran exactamente. Las tareas que no nombran esa dependencia nunca ven la
+acción, así que su esquema y su prompt quedan idénticos byte a byte.
+
+La ruta por defecto es estática y acotada:
+
+- primero archivos `.pyi` de Python, luego `.py` y metadatos de distribución
+  (`*.dist-info/METADATA`, `top_level.txt`) bajo los directorios
+  `site-packages` del intérprete resuelto;
+- `package.json` y declaraciones `*.d.ts` de un `node_modules` contenido
+  (incluida la alternativa `@types/<nombre>`);
+- las firmas se extraen con `ast` o analizando líneas de declaración, nunca
+  importando el paquete ni evaluando sus valores por defecto.
+
+`env_resolve.dependency_roots` entrega las raíces aprobadas: el proyecto, su
+workspace, los `site-packages` del intérprete resuelto y un `node_modules`
+contenido. Cada archivo candidato pasa por `security.resolve_safe_path`, y el
+recorrido omite symlinks/junctions, de modo que un enlace de declaración que
+escapa de una raíz aprobada se ignora en vez de leerse.
+
+El enriquecimiento opcional está doblemente condicionado por `api_oracle_exec`
+(un ajuste de `EXEC_FIELDS`, por defecto `false`) y el consentimiento existente
+`allow_shell` más el motor de políticas: `go doc -all PAQUETE` (con
+`GOPROXY=off`), `cargo metadata --offline --no-deps --format-version 1` o el
+`inspect` del intérprete resuelto. Esos hijos son solo argv, se ejecutan con `env_resolve.command_env` y el manejo
+de sandbox/plazo de `proc.run`, y su salida está acotada, redactada y etiquetada
+`go-doc`/`cargo-metadata`/`python-inspect`. Con el indicador apagado, esas rutas
+devuelven `unknown`, no una "API faltante" inventada.
+
+El índice vive en `.pedacito/cache/api/`. Su clave es un SHA-256 sobre el nombre
+del paquete, la identidad del entorno resuelto (tipo, intérprete, directorios
+bin, workspace), la versión y los hashes de contenido de las declaraciones y
+archivos de bloqueo inspeccionados. `fileio.write_bytes` hace el reemplazo
+atómico, así que un lector concurrente ve un registro completo viejo o nuevo, y
+una versión o declaración cambiada simplemente falla la clave y poda la
+anterior. Los registros guardan solo metadatos de paquete/símbolos (redactados,
+con topes de 512 KB y 900 símbolos), nunca código fuente, prompts ni salida de
+herramientas.
+
 ### Lecciones de reparación y trampas del repositorio
 
 Cada vez que una ronda de reparación corrige una verificación fallida, Pedacito registra cuál fue el fallo
@@ -548,6 +619,18 @@ El archivo también contiene los comandos que Pedacito confirmó en este reposit
 Es JSON simple. Léelo, edítalo o elimínalo para olvidar todo lo que ha
 aprendido. `micro_facts = false` desactiva el registro y la inyección, y
 `max_micro_fact_tokens` limita cuánto de él llega al prompt.
+
+### Ejecuciones en rojo: pruebas inestables, infraestructura y enrutamiento de la reparación
+
+`pedacito/test_classify.py` decide qué fallos de una ejecución de pruebas en rojo posterior a una edición pueden llegar a la reparación del modelo. Solo puede hacerlo `real_failure`. Las identidades de fallo y las diferencias con la línea base provienen del mismo `loop.failure_identities` que usa el paquete de reparación.
+
+- Un timeout, un error de recolección, una dependencia ausente u otra parada de infraestructura se clasifica antes de cualquier reejecución. Nunca se vuelve a ejecutar ni se repara.
+- Un nodo de pytest nuevo que falla se vuelve a ejecutar como máximo una vez por verificación, con el runner original y el mismo argv y sandbox; como máximo se reejecutan tres nodos. Una reejecución que pasa y muestra evidencia de paso es un `flake`. La misma aserción que vuelve a fallar es un `real_failure`. Cualquier otro caso es `unknown`.
+- Los runners sin identificador de nodo estable (npm, `node --test`, cargo, go) nunca reciben sintaxis de pytest inventada, así que sus fallos nuevos son `unknown` y se detienen como no verificados.
+- Los identificadores en cuarentena de `.pedacito/flakes.json` se informan y no se reejecutan. Un fallo en cuarentena nunca convierte una ejecución en verde.
+- Cada decisión es un evento `test_category` con un motivo redactado y acotado. Los resultados no verificados se registran como un hallazgo de error que indica que la ejecución no está verificada. Nunca se registran como aprobados.
+
+Esto no afirma que una reejecución demuestre determinismo. Una reejecución que pasa es evidencia de inestabilidad, no prueba de que la prueba esté bien. El sandbox de Windows no cambia esta ruta.
 
 ## Qué se indexa
 
@@ -673,6 +756,17 @@ Un bloque que el modelo *empezó* pero nunca terminó (un `=======` o
 `>>>>>>> REPLACE` faltante, un bloque sin encabezado `--- FILE:`) se informa como
 fallo en lugar de descartarse en silencio.
 
+Con `edit_mode = "structured"` la respuesta es en cambio un único objeto JSON estricto
+(`{"version":1,"intents":[...],"edits":[...]}`, `additionalProperties: false`),
+solicitado a través de la escalera `json_schema -> json_object -> prompt` del motor.
+La respuesta se analiza estrictamente (sin salvamento) y se vuelve a validar localmente antes de
+materializarse en la misma ruta de edición y aplicarse a través de la transacción atómica;
+el escalón que el motor realmente honró se registra como `schema_enforcement`
+(`strict` / `json_object` / `prompt_only`), de modo que una degradación solo de prompt nunca
+se llama impuesta por el muestreador. `edit_mode` es `legacy` por defecto y lo elige
+`pedacito calibrate` a partir de una comparación de tres brazos solo cuando el modelo mide
+mejor; el prompt legacy y las tarjetas legacy no cambian en la ruta por defecto.
+
 ### Renombrar un símbolo en todo el proyecto
 
 Un renombrado no necesita un modelo, así que Pedacito lo hace mecánicamente: cada identificador
@@ -712,6 +806,50 @@ cambio y guarda primero las instantáneas de los originales, de modo que `pedaci
 En la GUI, **Project ▾ → Rename symbol…** toma el nombre antiguo, el nombre nuevo y un
 archivo de alcance opcional. **Preview** muestra los diffs y **Rename** los escribe.
 El diálogo renombra solo identificadores; `--strings` es una opción de la CLI.
+
+### Codemods deterministas
+
+`pedacito/codemod.py` es un catálogo de recetas de código demostrables basadas en
+el AST y el tokenizador. La CLI y el agente comparten un único
+`CodemodRequest(recipe, file, symbol, options)` y un par `preview`/`apply`, de
+modo que su comportamiento no puede divergir:
+
+```bash
+pedacito codemod list .
+pedacito codemod preview add_import --file app.py --option module=typing --option name=Any
+pedacito codemod apply print_to_logger --file app.py
+```
+
+El catálogo inicial es `add_param`, `remove_param`, `add_import`,
+`remove_import`, `wrap_try`, `wrap_context`, `print_to_logger`,
+`extract_constant`, `add_annotation`, `move_symbol`, `move_file`,
+`replace_deprecated` y `add_reexport`. `list_recipes()` publica los nombres
+exactos de las opciones, el rol de `--symbol`, los lenguajes y el estado de cada
+receta; una receta catalogada pero no implementada informa `unverified` en vez
+de fingir que está en verde.
+
+- **Preview es lo predeterminado.** Calcula el diff unificado determinista y
+  nunca escribe, construye un índice ni crea copias o checkpoints. `list`
+  también es de solo lectura.
+- **Apply es una transacción.** `apply` recalcula el lote desde los bytes
+  actuales, vuelve a analizar cada salida y entrega el conjunto completo a
+  `edits.apply_edits_atomic` con hashes de las imágenes previas. Un rechazo de
+  política, protección, ruta sensible o sintaxis deja todos los archivos
+  intactos. La ruta del agente añade `before_write`, evaluado contra el lote
+  exacto del momento de aplicar, de modo que una receta entre archivos no puede
+  introducir un archivo que la compuerta de política nunca vio.
+- **Contención y datos, no comandos.** Los ids de receta son nombres de
+  catálogo y rechazan separadores de ruta; los archivos se resuelven mediante
+  `security.resolve_safe_path` (los escapes por recorrido, enlace simbólico o
+  junction se rechazan); `--option KEY=VALUE` se interpreta como dato y el campo
+  `options` del agente solo acepta JSON. No interviene ningún subproceso.
+- **La codificación se conserva.** `fileio` mantiene la codificación, el BOM y
+  los finales de línea de cada archivo durante la transacción.
+- **La exposición al agente se poda.** La acción `codemod` entra en el esquema
+  de pasos solo cuando la tarea nombra una transformación mecánica;
+  `ACTION_PERMISSION` registra que `apply` necesita `allow_write`. Un apply
+  correcto anota las rutas modificadas en el registro de mutaciones de la
+  tarea, así que la verificación posterior a la edición se ejecuta.
 
 ### Verificar una respuesta antes de escribirla
 
@@ -841,6 +979,14 @@ conversación. Pedacito gasta cada una a propósito.
   las acciones que están habilitadas. Con navegador, shell y escritura desactivados, el prompt de
   búsqueda por defecto es de unos 1,700 tokens en lugar de más de 3,000; `tiny` es de unos 450.
   Sobrescribe cualquier sección con `.pedacito/prompts/{gather,edit_format,answer}.md`.
+- **Perfil de prompt ligero.** `prompt_profile = "lean"` envía un prompt de sistema imperativo
+  reducido (~1.4k tokens con el esquema) y un núcleo de 4 herramientas — `read`/`write`/`run`/`done` en
+  la recolección de dos fases, `read`/`edit_file`/`write_file`/`run`/`finish` intercalado — con cero
+  catálogo de habilidades, cero habilidades auto-inyectadas y cero boilerplate de web/navegador/MCP/LSP.
+  `standard` (el valor por defecto) es byte a byte idéntico al comportamiento anterior.
+- **Compactación por inactividad.** Una sesión interactiva que permanece intacta durante
+  `idle_compact_seconds` pliega su conversación almacenada en un resumen `STATE` igual que la presión
+  de ventana, preservando el prefijo de caché KV `messages[0:2]` byte a byte idéntico; `0` la desactiva.
 - **Un solo punto de pliegue.** Un servidor guarda en caché el *prefijo* del prompt; reescribir un turno
   antiguo descarta la caché desde ese turno en adelante. Por eso la conversación de búsqueda se
   deja intacta hasta que la ventana está realmente llena, y entonces toda la franja más antigua se
@@ -886,6 +1032,7 @@ micro_facts.json      commands confirmed to work here, and repair lessons
 rules/*.md            path-scoped rules       skills/           your skills
                                              (NAME/SKILL.md or NAME.md)
 prompts/*.md          prompt overrides        fetch/              fetch cache
+prompt_reports/       prompt provenance (hashes/counts; no text)
 todo.md               current task checklist
 log.txt               timestamped event trace
 ```
@@ -951,6 +1098,35 @@ respaldos y archivos de eventos más recientes y recorta `log.txt`.
   recomendaciones se buscan con `i18n.t`, así que `pedacito --lang es profiles` imprime etiquetas en
   español. El inglés sigue siendo el predeterminado.
 
+## Registro de proveedores y evidencia de capacidades
+
+`pedacito/providers.py` es el único registro detrás de las peculiaridades de
+compatibilidad alojadas, los presets de alta rápida de la GUI y la matriz de
+capacidades. Enumera 24 proveedores alojados más LiteLLM y tres marcadores solo
+pasarela, y 13 runtimes locales (LM Studio, Ollama, llama.cpp, vLLM,
+Lemonade/lemond, Strata, Avalon, MLX-LM, SGLang, TabbyAPI, KoboldCpp, LocalAI).
+La coincidencia de host es igualdad o un sufijo delimitado por puntos / etiqueta
+`*`, nunca una subcadena, así que un host parecido no hereda las afirmaciones de
+caché o capacidades de un proveedor.
+
+`ProviderCapabilities` mantiene cada función en tres estados: `None` es
+desconocido y nunca se presenta como soportado. `get_capabilities` funciona sin
+red por defecto y combina la evidencia del catálogo, los metadatos de models.dev
+en caché y los rechazos observados en vivo por `llm._JSON_CAPS` /
+`_ACCEL_CAPS`. `probe_capabilities` solo se ejecuta tras consentimiento
+explícito, hace una petición mínima y acotada, rechaza redirecciones para que la
+autenticación no cruce un límite de host, y guarda una entrada de caché
+redactada de 24 h con clave URL normalizada + modelo exacto + hash de identidad
+de autenticación (nunca el secreto). Azure OpenAI, AWS Bedrock y Google Vertex
+son entradas solo pasarela cuya fuente de capacidades dice `unverified: requires
+configured OpenAI-compatible gateway`; no son adaptadores nativos.
+
+Los transportes conservan el razonamiento opaco entre turnos de herramientas del
+asistente: `reasoning_content` compatible con OpenAI, bloques de pensamiento
+firmados de Anthropic y partes de pensamiento de Gemini / `thoughtSignature` se
+llevan como campos separados del protocolo, no como contenido visible, y se
+excluyen de los registros y de las cachés de capacidades.
+
 ## Aislamiento de sesiones, daemon y subagentes paralelos (v0.4.0)
 
 v0.4.0 permite que varias sesiones se ejecuten en un mismo proceso, o detrás de `pedacito daemon`,
@@ -997,7 +1173,14 @@ se deniega de inmediato y emite un evento `permission_decision`.
 
 `DaemonServer` (`daemon.py`) es un servicio HTTP/SSE solo de loopback que posee `WorkspaceSession`s
 aisladas. Cada ruta está limitada a un id de sesión: `/v1/sessions/<id>/events`, `/prompt`, `/cancel`,
-`/permission` y `/review`. Cada solicitud necesita el token portador de la ejecución. El hook `quiesce`
+`/permission` y `/review`, más la superficie de supervisión de WP-4202A `/steer` (encolar un mensaje de
+dirección) y `/diff` (un diff unificado redactado del worktree de la sesión). Los estados del ciclo de vida
+de una sesión son `idle`, `running`, `waiting_permission`, `done`, `failed`, `draining` y `closed`, y sus
+metadatos llevan `task`, `progress`, `tokens`, `cost_usd`, `changed_files`, `error` y `background`. Las
+sesiones en segundo plano concurrentes (`ask`/`auto`/`new --background`) están acotadas por
+`max_parallel_sessions`, y un envío por encima del límite se rechaza con HTTP 429. El backend `/api/agents`
+de la GUI lista y dirige estas sesiones, y `pedacito agents` / `pedacito sessions` las supervisan desde la
+CLI. Cada solicitud necesita el token portador de la ejecución. El hook `quiesce`
 del daemon hace que `check_maintenance_safe` rechace `reset` y `prune` mientras una sesión del daemon esté
 activa.
 
@@ -1022,10 +1205,20 @@ ejecución esté tomado, y `force=True` es la única anulación.
 
 ### TaskJournal (WAL)
 
-`TaskJournal` (`journal.py`) añade una línea JSON por paso y, por defecto, hace fsync. Una última línea
-truncada se ignora. `find_incomplete_tasks` lista las tareas que empezaron y nunca terminaron, y
-`rollback_incomplete_task` registra la reversión. Un `run.lock` obsoleto que dejó un proceso muerto lo
-toma `acquire_lock`.
+`TaskJournal` (`journal.py`) escribe archivos WAL versionados con nombre UUID
+(`.pedacito/journal/<wal_id>.jsonl`, separados del título redactado de la tarea),
+mantiene números de secuencia monotónicos al reabrir un `wal_id` explícito y hace
+fsync por defecto en cada línea. Los fallos de escritura o fsync marcan la
+durabilidad como perdida en lugar de silenciarlos; los diarios truncados,
+corruptos o no duraderos se informan como no recuperables en vez de ignorarse.
+`list_recovery` inspecciona de forma conservadora tanto diarios UUID v2 como
+diarios heredados por título, y `recover` (`pedacito recover
+list|resume|rollback|cleanup`, vista previa por defecto y `--apply` para mutar)
+verifica bloqueos entre procesos, seguridad de mantenimiento, propiedad y
+manifiestos SHA-256 de checkpoints antes de restaurar o limpiar, negándose a
+marcar la tarea como terminal si falla la restauración o la durabilidad del
+registro terminal. Un `run.lock` obsoleto que dejó un proceso muerto lo toma
+`acquire_lock`.
 
 ### SessionResourceRegistry y cancelación
 
@@ -1049,6 +1242,117 @@ Una extensión, una habilidad, un conjunto de comandos o un paquete de modelos s
 `pedacito-package.toml` en su raíz: su `kind`, las `capabilities` que solicita y la versión mínima de
 Pedacito que necesita. `pkg_manifest.py` valida el archivo, y una persona lo revisa antes de que se ejecute
 nada del paquete. Ver [SKILLS_AND_TOOLS.md](SKILLS_AND_TOOLS.md#manifiestos-de-paquete-pedacito-packagetoml).
+
+Cuatro paquetes iniciales vienen en `pedacito/starter_packs/`:
+`pedacito-small-model-pack`, `pedacito-python`, `pedacito-web` y
+`pedacito-git`. `packages.list_starter_packs()` valida cada manifiesto, e
+`install_package("pedacito-python", ...)` resuelve el directorio incluido antes
+de preparar la instalación, así que es sin conexión y conserva el mismo archivo
+de bloqueo, auditoría y desinstalación que cualquier paquete revisado.
+`[tool.setuptools.package-data]` incluye `starter_packs/**/*` en la rueda.
+
+### Instrucciones con alcance de ruta
+
+`instructions.find` elige el primer archivo de instrucciones de la raíz
+(`PEDACITO.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, luego las variantes en
+`.pedacito/`). `find_for_path(root, target_rel)` recorre cada directorio
+ancestro de un objetivo de la raíz a la hoja y devuelve como mucho un archivo
+de instrucciones por directorio, cada uno resuelto con
+`security.resolve_safe_path`; se omiten el recorrido con `..`, los nombres
+sensibles y los enlaces simbólicos o uniones que escapan del proyecto.
+`render_for_paths(root, rel_paths, cfg)` deduplica las coincidencias en orden
+raíz-hoja y limita todo el bloque, incluida la nota de truncado, con
+`max_instruction_chars`.
+
+`Agent.gather` construye ese bloque antes de que existan los dos primeros
+mensajes y lo coloca justo antes de `TASK` en user0, así que `messages[0:2]`
+nunca se reescriben. El archivo de instrucciones raíz ya viaja en el prompt de
+sistema en caché y se pasa como `exclude`, así que una tarea sin archivo de
+instrucciones anidado no agrega ningún token. La reconstrucción de la respuesta
+aplica la misma regla a su conversación nueva.
+
+### Autopsia y disponibilidad de herramientas
+
+`autopsy.autopsy(root, run_id="last")` es una función pura sobre los registros
+de eventos tipados locales. Nunca llama a un modelo. Cada categoría proviene de
+un evento que el arnés ya escribe con un campo legible por máquina: un `step`
+con `obs_code` (en `step` o en el `tool_result` intercalado, fijado por
+`autopsy.classify_observation` ante una marca fija del arnés, nunca ante prosa
+del modelo), `payload_cut`, `step_rejected`,
+`gate_error`, `verify` (tipos de hallazgo `unread` y `syntax`), `task_budget`,
+`incremental_partial`, `llm_error` (`context_overflow` o `schema_rejection`) y
+`test_result`. Gana la categoría más grave, los empates van al `seq` más
+antiguo, y la evidencia solo contiene ids, números de secuencia, el reloj
+relativo, el tipo y una lista blanca de campos escalares cortos, todo redactado.
+Un registro ausente o antiguo, o ningún evento coincidente, da `unknown`; y
+`incomplete` marca una ejecución sin evento de cierre o con un hueco en la
+secuencia. `flake` y `api_hallucination` no tienen emisor en esta versión y se
+reportan como no verificados.
+
+`tools.inspect_tools(cfg, index, task, force=...)` lee la misma tabla
+`_offer_rows` y la misma pasada `_prune_optional_actions` que `schema_for`, así
+que el inspector no puede desviarse del esquema que recibe el modelo. Cada fila
+lleva un motivo de `active`, `config_disabled`, `policy_denied`,
+`missing_dependency`, `not_relevant`, `pruned` o `forced`, además del permiso
+que necesita. `--allow-tool` (`cfg._force_tools`, fijado por invocación de
+`ask`/`auto` y borrado al terminar la tarea) solo conserva herramientas que la
+poda dinámica habría quitado. Las puertas de configuración, capacidad,
+consentimiento y política nunca lo leen, y el inspector no puede ejecutar nada.
+Listar herramientas MCP para la disponibilidad de `mcp_call` arranca los
+servidores nombrados, como ya hace la construcción real del esquema.
+
+### Validación de planes e impacto
+
+`plan.check_plan(root, plan_path, index)` se ejecuta antes de que Auto y Complex
+ejecuten su primera tarea (y se expone como `pedacito plan --check [PLAN]
+[PROJECT]`). Contiene la ruta del plan y cada mención de archivo con
+`security.resolve_safe_path`, rechaza recorridos de ruta, escapadas por
+symlink/junction, destinos sensibles y protegidos, resuelve las referencias
+explícitas `ruta: símbolo` contra el índice estático, y comprueba las
+anotaciones de dependencia por ciclos, números inexistentes y orden de tareas
+posteriores. Una tarea que dice crear un archivo es una creación válida cuando
+su directorio padre queda dentro del proyecto; un archivo ausente con un verbo
+de edición y sin marca de creación es un error definitivo. En Windows una
+colisión solo por mayúsculas/minúsculas con un archivo existente es un error
+porque el sistema de archivos no puede tener ambos; un sistema sensible a
+mayúsculas trata la casi-colisión como advertencia.
+
+`PlanImpact` es una vista previa conservadora construida con el mismo índice:
+archivos y símbolos tocados, llamadores indexados (importadores, aristas de
+llamada y llamadores de símbolos), pruebas enlazadas por las convenciones de
+nombre de cada lenguaje y `unknowns` deterministas para importaciones
+dinámicas, llamadores aproximados por nombre simple, archivos sin indexar,
+creaciones planificadas y pruebas ausentes. Un índice ausente o una dependencia
+sin resolver hacen la vista previa más pequeña y explícitamente desconocida,
+nunca verde. Las advertencias no bloquean; solo los errores definitivos detienen
+una ejecución, y un plan inválido se asigna al código de salida 2.
+
+### Procedencia del presupuesto del prompt
+
+`prompt_inspect` captura los límites reales del ensamblado en lugar de
+reconstruir una aproximación después. `Agent.gather` registra los bloques del
+sistema (prompt de recolección, pista del mapa, instrucciones del proyecto,
+memoria, catálogo de skills, todo, MCP) y el primer turno del usuario
+(orientación, pines explícitos, mapa del proyecto, few-shot, tarea);
+`Agent.answer` registra el brief, las notas, los pines, el mapa, el fuente
+empaquetado y la tarea después de cualquier degradación. Los dos primeros
+mensajes se hashean una vez como prefijo estable, y `llm._http_post` hashea la
+carga serializada *después* del redactado de salida (o de la traducción al
+transporte nativo). `_account` asciende la sección de transporte a
+`exact:provider-usage` solo cuando el proveedor informó un conteo de tokens de
+entrada; todo lo demás se etiqueta `estimate:chars-div-3.6`.
+
+Una `PromptSection` guarda nombre, ordinal, conteo de tokens, método de conteo,
+hash de contenido, disposición y un motivo acotado con IDs de reglas, skills y
+memoria coincidentes. Nunca guarda el texto de la sección, así que un informe no
+puede filtrar un prompt, archivo fuente, salida de herramienta ni credencial.
+Los informes viven en `.pedacito/prompt_reports/`, resuelven cada ruta con
+`security.resolve_safe_path`, llevan la etiqueta de la sesión que los escribió y
+se podan a los 40 más recientes. `pedacito prompt --explain [--last]
+[--compare RUN_ID]` y la pestaña Prompt de la GUI (`GET /api/prompt/report`) leen
+los mismos archivos; una diferencia compara solo IDs, hashes y conteos. Explain
+nunca construye un cliente de modelo ni hace una llamada de red, y la captura no
+añade ninguna instrucción, mensaje ni byte de prefijo a ninguna petición.
 
 ## Límites conocidos
 
@@ -1074,11 +1378,16 @@ incluidos.
   Pedacito). La dependencia está fijada a `<0.26` (0.25.2 tiene wheels para cp314);
   el CI cubre 3.11–3.14. El fragmentador también pausa el GC cíclico alrededor de los nodos
   vivos como segunda línea de defensa.
-- `run` y los comandos de prueba están en sandbox donde funcionan bubblewrap/sandbox-exec (no
-  en Windows, ni donde los espacios de nombres de usuario están desactivados: recibes un aviso, no una
-  degradación silenciosa); `browser`, `fetch`, MCP, los procesos `serve` en segundo plano y
-  los servidores LSP están protegidos (entorno depurado, rutas protegidas, listas permitidas,
-  avisos de confianza), no en sandbox.
+- `run` y los comandos de prueba están en sandbox donde funciona un backend: bubblewrap en Linux
+  y sandbox-exec (Seatbelt) en macOS, y Windows tiene un sandbox optativo `win_restricted`
+  de Job Object + token restringido. El backend de Windows aísla el tiempo de vida del proceso
+  y restringe las escrituras al proyecto y a los directorios temporales, pero **no** oculta los
+  archivos legibles por el usuario y **no** filtra el tráfico de red saliente (eso requiere un
+  AppContainer); por eso las pruebas sombra nunca prometen aislamiento de red en Windows. Cuando
+  un backend está ausente o desactivado (espacios de nombres de usuario desactivados, anidamiento
+  prohibido), los comandos se ejecutan sin sandbox con un aviso, no con una degradación silenciosa;
+  `browser`, `fetch`, MCP, los procesos `serve` en segundo plano y los servidores LSP están
+  protegidos (entorno depurado, rutas protegidas, listas permitidas, avisos de confianza), no en sandbox.
 - `rename` es mecánico y conservador. Un nombre simple se renombra solo cuando tiene
   exactamente una definición en cualquier parte, y luego sigue las importaciones, no los tipos. La herramienta
   del agente además admite una consulta calificada por receptor (`Store.save`): los sitios de llamada de Python
@@ -1088,9 +1397,13 @@ incluidos.
   lista como "not renamed" en lugar de adivinarse; el seguimiento de receptores es
   solo de Python. Cada escritura de varios archivos es transaccional: un error de instantánea o de
   disco a mitad de camino revierte los archivos ya escritos en ese lote, de modo que ningún
-  árbol a medio renombrar sobrevive. Varios bloques de edición entre archivos aún se
-  aplican por archivo a menos que `atomic_edits = true` (la instantánea y
-  `pedacito restore` son la red de seguridad en cualquier caso).
+  árbol a medio renombrar sobrevive. Varios bloques de edición entre archivos se aplican por
+  archivo a menos que el lote atómico por etapas esté activo (`atomic_edits` explícito, o
+  auto-activado para un endpoint local tiny/small/medium): entonces cada candidato se valida
+  y su imagen previa se guarda en un WAL duradero antes de la primera escritura, y un corte
+  a mitad de la confirmación se revierte en la siguiente ejecución — no es visibilidad atómica
+  instantánea a nivel de sistema de archivos. La instantánea y
+  `pedacito restore` son la red de seguridad en cualquier caso.
 - Lenguajes: Python por AST; JS/TS, Ruby, Go, Rust, Java, C, C++, C#, PHP,
   Kotlin, Swift, Scala y Lua mediante tree-sitter (una rareza de la gramática puede omitir una
   arista de llamada ocasional en Swift); todo lo demás es texto de referencia con búsqueda.

@@ -20,9 +20,10 @@ import re
 import shlex
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
-from . import proc, safety, sandbox, testlinks
+from . import env_resolve, proc, sandbox, testlinks
 
 _NPM_PLACEHOLDER = re.compile(r"no test specified", re.IGNORECASE)
 
@@ -111,11 +112,16 @@ def _python_test_command(root: Path) -> str:
     we can actually launch, and fall back to unittest rather than emit a
     command that cannot run."""
     for cand in (root / ".venv" / "bin" / "pytest",
-                 root / ".venv" / "Scripts" / "pytest.exe"):
+                 root / ".venv" / "Scripts" / "pytest.exe",
+                 root / "venv" / "bin" / "pytest",
+                 root / "venv" / "Scripts" / "pytest.exe"):
         if cand.is_file():
             return f"{shlex.quote(str(cand))} -q"
     if _unittest_only(_py_test_files(root)):
         return _unittest_command()
+    resolved = env_resolve.resolve_environment(root)
+    if resolved.python is not None:
+        return f"{shlex.quote(str(resolved.python))} -m pytest -q"
     if shutil.which("pytest"):
         return "pytest -q"
     # A PATH `python` is not necessarily the interpreter running Pedacito:
@@ -365,10 +371,35 @@ def _argv(command: str) -> list[str]:
         return command.split()
 
 
-def run_command(root, cfg, command: str, timeout: int | None = None
-                ) -> tuple[bool, str]:
+# A pytest invocation, however it is spelled: `pytest -q`, `python -m pytest`,
+# `py.test`, or a venv path ending in `pytest`/`pytest.exe`.
+_PYTEST_RE = re.compile(r"(?:^|[\s\"'/\\])(?:py\.test|pytest)(?:\.exe)?\b", re.I)
+
+
+def _is_pytest_command(command: str) -> bool:
+    """True when `command` runs pytest, so the caller can inject a private
+    basetemp (BUG-009)."""
+    return bool(_PYTEST_RE.search(str(command or "")))
+
+
+def _pytest_temp_args(base: str) -> list[str]:
+    """pytest flags that keep its `pytest-of-<user>` tree out of the project
+    root: a private basetemp (in the system temp dir) and no retained tmp_path
+    directories (BUG-009)."""
+    return [f"--basetemp={base}", "-o", "tmp_path_retention_policy=none"]
+
+
+def _pytest_temp_env(base: str) -> dict[str, str]:
+    """Point the child's temp environment at the private basetemp, so a test
+    that reaches for `tempfile` directly also lands outside the project root
+    (on Windows the sandbox child can only write Low-Integrity paths)."""
+    return {"TMPDIR": base, "TMP": base, "TEMP": base}
+
+
+def run_command(root, cfg, command: str, timeout: int | None = None, *,
+                env: dict | None = None) -> tuple[bool, str]:
     """Run a test command as an argv (no shell) with the scrubbed environment;
-    (passed, output)."""
+    (passed, output). `env` replaces that environment (isolated shadow runs)."""
     argv = _argv(command)
     if not argv:
         return False, "(empty test command)"
@@ -386,11 +417,39 @@ def run_command(root, cfg, command: str, timeout: int | None = None
         argv, box = sandbox.wrap(argv, cfg, root)
     except sandbox.SandboxRefused as e:
         return False, f"could not run `{command}`: {e}"
-    rc, out, stopped, _el = proc.run(
-        argv, cwd=Path(root), timeout=timeout, idle_timeout=0,
-        max_output=int(getattr(cfg, "max_shell_output_chars", 8000) or 8000) * 2,
-        env=safety.child_env(cfg),
-        windows_sandbox=sandbox.windows_sandbox_active(cfg))
+    resolved = env_resolve.resolve_environment(root)
+    # BUG-009: give pytest a private basetemp OUTSIDE the project root, so its
+    # `pytest-of-<user>` tree never lands in the project (and never gets
+    # indexed/checkpointed). The basetemp is also a Windows sandbox writable
+    # dir and the child's temp env, so the Low-Integrity child can write it.
+    basetemp = ""
+    writable: tuple[Path, ...] = ()
+    if _is_pytest_command(command):
+        basetemp = tempfile.mkdtemp(prefix="pdc-pytest-")
+        writable = (Path(basetemp),)
+        argv += _pytest_temp_args(basetemp)
+    child_env = dict(env) if env is not None else \
+        env_resolve.command_env(resolved, cfg)
+    if basetemp:
+        child_env.update(_pytest_temp_env(basetemp))
+    try:
+        rc, out, stopped, _el = proc.run(
+            argv, cwd=Path(root), timeout=timeout, idle_timeout=0,
+            max_output=int(getattr(cfg, "max_shell_output_chars", 8000) or 8000) * 2,
+            env=child_env,
+            windows_sandbox=sandbox.windows_sandbox_active(cfg),
+            writable_dirs=writable,
+            bin_dirs=resolved.bin_dirs)
+    finally:
+        if basetemp:
+            shutil.rmtree(basetemp, ignore_errors=True)
+    # BUG-011: type the run outcome so autopsy can classify a test failure
+    # (the auto/recipe `run_impacted` path never emitted `test_result` before).
+    try:
+        from . import tools as tools_mod
+        tools_mod._emit_test_result(root, cfg, rc, stopped)
+    except Exception:
+        pass
     if box and rc not in (0, None) and not stopped:
         out += (f"\n[ran in a sandbox ({box}); a failure from a blocked write "
                 "outside the project or no network is the sandbox, not the "
@@ -407,10 +466,21 @@ def run_command(root, cfg, command: str, timeout: int | None = None
     return rc == 0, out
 
 
-def run_impacted(index, cfg, changed: list[str]) -> tuple[bool, str, str]:
+def impacted_base(root, cfg, changed: list[str]) -> str:
+    """The unnarrowed runner `run_impacted` would use for `changed`, '' when no
+    test command exists. A node rerun uses this same runner (WP-4105D)."""
+    base = detect_test_command(root, cfg)
+    if not base:
+        return ""
+    return _language_base(Path(root), changed, cfg, base)
+
+
+def run_impacted(index, cfg, changed: list[str], *,
+                 env: dict | None = None) -> tuple[bool, str, str]:
     """Run the tests a change can break: impacted ones first, then (if they
     pass and the command could be narrowed) nothing more -- the full suite is
-    the user's `--verify`. Returns (passed, output, description)."""
+    the user's `--verify`. Returns (passed, output, description). `env`
+    replaces the child environment (shadow runs, §3.7)."""
     base = detect_test_command(index.root, cfg)
     if not base:
         return True, "", "no test command detected"
@@ -439,7 +509,8 @@ def run_impacted(index, cfg, changed: list[str]) -> tuple[bool, str, str]:
         # cannot be assumed pre-existing (BUG-206). Keep the verdict
         # edit-caused so repair sees the failures this run created.
         was_failing = False
-    ok, out = run_command(index.root, cfg, cmd)
+    ok, out = (run_command(index.root, cfg, cmd, env=env) if env is not None
+               else run_command(index.root, cfg, cmd))
     if not ok and was_failing:
         desc += f" -- {PRE_EXISTING_LABEL}"
     if ok and "node --test" in cmd and _NODE_ZERO_TESTS_RE.search(out or ""):

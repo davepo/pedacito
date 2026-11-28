@@ -411,6 +411,18 @@ class Config:
     auto_diagnostics: bool = False
     diagnostics_timeout: int = 90
     max_diagnostics_chars: int = 8000
+    # Opt-in autofix ladder (§3.4): before the model repair rounds, run the
+    # project's own deterministic formatters/linters (`ruff check --fix`,
+    # installed Biome or ESLint `--fix`, `gofmt`, `cargo fmt`, then
+    # `cargo clippy --fix`) on an independent no-link shadow copy and commit a
+    # candidate ONLY when the baseline finding identity set strictly shrinks,
+    # no new findings appear, and the impacted tests actually run and stay
+    # green relative to a green baseline. Missing tools, no tests, a red
+    # baseline, timeouts, out-of-scope mutations or a preimage hash mismatch
+    # discard the candidate (verified=false), never "green". Runs commands, so
+    # it is an EXEC_FIELDS setting: a project's own `.pedacito.toml` cannot
+    # turn it on until `pedacito trust`. Off by default.
+    autofix_enabled: bool = False
     # After every applied edit, run the cheap per-file check (one linter run
     # per changed file, else a syntax parse) and feed back only findings that
     # were NOT in the file before the task (baseline diff), in at most
@@ -463,6 +475,17 @@ class Config:
     allow_lsp: bool = False
     lsp_servers: dict = field(default_factory=dict)
     lsp_timeout: float = 10.0
+    # Opt-in diagnostics gate for symbol edits: compares language-server
+    # diagnostics before and after the edit within one 2.9 s budget and feeds
+    # only NEW findings on changed lines to repair. Needs allow_lsp too.
+    lsp_diagnostics_gate: bool = False
+    # Opt-in API-oracle enrichment: after the static `.pyi`/`.py`/`.d.ts` index,
+    # allow the resolved toolchain to EXECUTE `go doc`, offline `cargo
+    # metadata --offline --no-deps`, or the project interpreter's `inspect`.
+    # `allow_shell` and the unified policy engine must also allow it. Static
+    # indexing never imports package code, runs a script or touches the
+    # network; off by default.
+    api_oracle_exec: bool = False
     # Let the gather loop create/overwrite files via `write`, grow them with
     # `append`, and rename/remove them with `move`/`delete`. Off by default: a
     # mid-gather write skips the edit path's syntax check and review page.
@@ -596,10 +619,15 @@ class Config:
     # Model cards make it an explicit choice for weaker edit-format scores;
     # an explicit false here wins and keeps the ordinary single-reply path.
     incremental_edit_loop: bool = True
+    # Edit reply mode: "legacy" (search/replace blocks, the default) or
+    # "structured" (one strict JSON object with `version`/`intents`/`edits`,
+    # locally validated and applied atomically). An explicit user value beats
+    # the model card (`pedacito calibrate` measures all three arms).
+    edit_mode: str = "legacy"
     # Edit block style: "quote" (SEARCH quoting is the default), "anchor"
     # (SYMBOL anchors with a full new definition are the default; SEARCH only
     # for small edits outside a definition), or None = the model card decides
-    # (`pedacito calibrate` measures both).
+    # (`pedacito calibrate` measures both). Only used in `edit_mode = "legacy"`.
     edit_style: str | None = None
     # Creative/design mode: a Senior Product Engineer & Visual Designer
     # persona, warmer answer sampling (>= 0.6 on local servers), an >= 8192
@@ -791,6 +819,10 @@ class Config:
     manage_gitignore: bool = True
     # On first run, create a commented .pedacitoignore.
     create_ignore_file: bool = True
+    # Parent folder new projects open into by default (`pdc new NAME`, the
+    # TUI's /new and the GUI's folder browser). Empty = the current directory /
+    # the open project's parent. `~` is expanded with Path.expanduser().
+    default_projects_dir: str = ""
 
     # Profile applied when --profile is not given (or PEDACITO_PROFILE). May be
     # set at the top level of the file, which `--setup` does; must exist in
@@ -897,6 +929,11 @@ class Config:
     # Cache-write tokens (explicit prompt caching) are billed separately from
     # cache reads on Anthropic/DashScope-style providers.
     price_cache_write_per_mtok: float = 0.0
+    # Strict (reservation-based) cost cap: when True, `max_cost` is enforced by
+    # reserving a conservative maximum from KNOWN pricing/output bound before
+    # every billable call and refusing unknown pricing, unknown usage, or
+    # unbounded output. Default False keeps the legacy estimate-only `max_cost`.
+    strict_cost_budget: bool = False
     # Quietly refresh the local models.dev provider catalog cache
     # (`model_catalog.json`, 24 h TTL) when probing or refreshing hosted
     # providers so context windows and pricing stay current. Never blocks
@@ -904,6 +941,17 @@ class Config:
     auto_refresh_model_catalog: bool = True
 
     # --- Context management ---------------------------------------------------
+    # Prompt profile: "standard" (the full pack / schema / skill catalog, the
+    # default) or "lean" (a ~1.4k-token imperative system prompt and a 4-tool
+    # core -- read, write, run, done in two-phase; read, edit, write, run,
+    # finish interleaved -- with zero skill catalog, auto-injected skills, or
+    # web/browser/MCP/LSP boilerplate). "standard" is byte-identical to the
+    # behavior before this setting existed.
+    prompt_profile: str = "standard"
+    # Wall-clock seconds of idle before an interactive session compacts its
+    # stored conversation into a STATE digest (preserving the byte-identical
+    # messages[0:2] KV prefix). 0 = disabled.
+    idle_compact_seconds: int = 0
     # Prompt wording density: "tiny" | "small" | "full"; "" = chosen from the
     # tier / model card. Tiny lists only the enabled actions and short rules.
     prompt_pack: str = ""
@@ -940,6 +988,11 @@ class Config:
     use_ripgrep: bool = True
 
     # --- Safety ---------------------------------------------------------------
+    # Runtime-only read-only switch set by `pdc --safe-mode`. It is NOT a
+    # config file key and is never read from `.pedacito.toml` or a
+    # PEDACITO_SAFE_MODE variable: only the CLI flag or an explicit
+    # `config.apply_safe_mode(cfg)` call can set it.
+    safe_mode: bool = False
     # Launch commands with a minimal environment (no ambient API keys/tokens).
     scrub_env: bool = True
     # Extra environment variable names (or NAME* prefixes) commands may see.
@@ -1012,6 +1065,44 @@ class Config:
     daemon_auto_start: bool = False
     # Cap on subagents that may run in parallel (WP-4006); 3 by default.
     subagent_max_parallel: int = 3
+    # Cap on concurrent background sessions (`ask`/`auto`/`new --background`)
+    # the loopback daemon may run at once (validated 1..16). A submission that
+    # would exceed it is refused (HTTP 429 / a clear error) until one finishes
+    # or is cancelled. An execution switch, like daemon_auto_start: a project's
+    # own `.pedacito.toml` cannot change it until `pedacito trust`.
+    max_parallel_sessions: int = 3
+
+    # --- Notifications (WP-4202B) --------------------------------------------
+    # Desktop popup (notify-send on Linux, osascript on macOS, PowerShell on
+    # Windows) when a run finishes, fails, needs permission or hits a budget.
+    # Skipped silently on a headless machine.
+    notify_desktop: bool = False
+    # Terminal bell (BEL) on the same events, only when the terminal is a TTY.
+    notify_bell: bool = False
+    # Toast in the browser GUI for the same events.
+    notify_gui: bool = True
+    # JSON POST per event to this URL; empty turns the webhook off. The address
+    # goes through the SSRF guard (private hosts need fetch_allowed_hosts), the
+    # body is redacted and the request times out after 5 seconds. An execution
+    # switch: a project's own config cannot point notifications at a host.
+    notify_webhook_url: str = ""
+    # Which events the webhook receives: done, failed, permission, budget.
+    notify_webhook_events: list[str] = field(
+        default_factory=lambda: ["done", "failed", "permission", "budget"])
+
+    # --- Local scheduler and file watcher (WP-4202C) -------------------------
+    # `pdc schedule` local cron tasks. Each entry is a table with id/cron/
+    # project/task/mode/max_cost_usd/max_minutes/enabled. Runs `pedacito ask`
+    # on your behalf (worktree-isolated, D14 sandbox-gated and budget-capped),
+    # so this is an execution setting: a project's own `.pedacito.toml` cannot
+    # set it until `pedacito trust`.
+    schedules: list[dict] = field(default_factory=list)
+    # `pdc watch` debounced file-triggered tasks. Each entry is a table with
+    # id/project/patterns/ignore/task/debounce_ms/max_cost_usd/max_minutes.
+    # Runs `pedacito ask` when matched files change, under the same worktree
+    # isolation, D14 sandbox gate and budget cap, so this is an execution
+    # setting: a project's own `.pedacito.toml` cannot set it until trust.
+    watch_rules: list[dict] = field(default_factory=list)
 
     # --- Verification and tests ----------------------------------------------
     # Check an edit reply before/while applying it: "off", "deterministic"
@@ -1028,6 +1119,15 @@ class Config:
     verify_tests: bool = False
     test_command: str = ""
     test_timeout: int = 300
+    # Opt-in isolated shadow tests (§3.7): run the project's test command
+    # inside an independent `VirtualWorkspace` copy with a private HOME/TMP,
+    # copied (never linked) dependency material, separately allocated loopback
+    # ports, a scrubbed environment and the OS sandbox. Port selection is NOT a
+    # network namespace, and Windows cannot promise network isolation: where the
+    # requested isolation cannot be enforced the run reports `unavailable` and
+    # refuses unattended execution instead of running the original tree. Runs
+    # commands, so it is an `EXEC_FIELDS` setting (trust-gated like the others).
+    shadow_tests: bool = False
     # Headless DOM smoke check after applied web edits (`pedacito domcheck`):
     # load the entry page in headless Chromium, prove the module graph mounts,
     # report page errors and unbound controls, and diff the mounted surface
@@ -1088,6 +1188,11 @@ class Config:
     # -- run without a shell, JSON event on stdin.
     hooks: dict = field(default_factory=dict)
     hook_timeout: int = 10
+    # Packages are metadata/content only by default. Package hooks and codemods
+    # require both a trusted manifest and these explicit user-scope gates.
+    packages_enabled: bool = True
+    allow_package_hooks: bool = False
+    allow_package_codemods: bool = False
     # Opt-in `fetch` action: URL -> readable text, domain-allowlisted.
     allow_fetch: bool = False
     fetch_allowed_hosts: tuple[str, ...] = ()
@@ -1139,6 +1244,13 @@ class Config:
     keep_backups: int = 0
     keep_events: int = 20
     log_max_bytes: int = 2_000_000
+    # Ceiling on the checkpoint/snapshot/ratchet/backup bytes kept under
+    # `.pedacito/` (§3.7). 0 = unlimited (legacy). When a quota is set, a
+    # maintenance pass plans deletion oldest-eligible-first and never touches
+    # the active head, its ancestors, an in-flight WAL/recovery, the green
+    # frontier, safety snapshots or authored files. If the quota cannot be met
+    # safely, new snapshot-dependent writes stop and the run explains why.
+    checkpoint_quota_mb: int = 0
 
     # --- Updates (opt-out) ------------------------------------------------------
     # Quiet check for newer Pedacito releases on PyPI: one anonymous GET at
@@ -1214,7 +1326,13 @@ _NONE_WORDS = ("", "auto", "none", "default", "card")
 
 _FIELDS = {f.name: f for f in fields(Config)
            if f.name not in ("sources", "profiles", "active_profile",
-                             "model_size_bytes", "_hosted_server")}
+                             "model_size_bytes", "_hosted_server",
+                             "safe_mode")}
+# Runtime-only fields accepted in a file for forward compatibility but never
+# applied from it. `safe_mode` belongs here so neither `.pedacito.toml` nor a
+# PEDACITO_* variable can turn safe mode on or off; only --safe-mode or an
+# explicit apply_safe_mode(cfg) call does that.
+_RUNTIME_ONLY_FIELDS = ("safe_mode",)
 
 _ALIASES = {
     "vram": "vram_gb",
@@ -1270,6 +1388,7 @@ _JSON_MODE_ALIASES = {
 # Closed-vocabulary string settings; "" means "choose automatically" where the
 # empty string is listed in _ENUM_EMPTY_OK.
 _ENUM_FIELDS = {
+    "prompt_profile": ("standard", "lean"),
     "prompt_pack": ("", "tiny", "small", "full"),
     "answer_mode": ("", "rebuild", "continue", "auto"),
     "compaction": ("deterministic", "model", "off"),
@@ -1279,6 +1398,7 @@ _ENUM_FIELDS = {
     "gui_theme": ("slate", "light", "daylight", "nord", "midnight",
                   "jazz_solo", "trapper_keeper", "memphis_arcade", "windbreaker"),
     "reasoning_effort": ("default", "low", "medium", "high"),
+    "edit_mode": ("legacy", "structured"),
     "execution_mode": ("two_phase", "interleaved", "auto"),
     "update_channel": ("stable", "any"),
     "language": ("en", "es"),
@@ -1387,6 +1507,8 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
     for name, body in (data.pop(PROFILE_SECTION, None) or {}).items():
         if not isinstance(body, dict):
             raise ConfigError(f"{path}: [profiles.{name}] must be a table")
+        body = {k: v for k, v in body.items()
+                if _canonical(k) not in _RUNTIME_ONLY_FIELDS}
         # `tier` is a preset selector consumed by _apply_preset, not a setting.
         bad = [k for k in body
                if _canonical(k) not in _FIELDS and k != "tier"]
@@ -1395,12 +1517,17 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
                               f"{', '.join(bad)}")
         profiles[name] = {_canonical(k): v for k, v in body.items()}
     for key, value in data.items():
+        if _canonical(key) in _RUNTIME_ONLY_FIELDS:
+            # Accepted but never applied: `safe_mode` is CLI/runtime only.
+            continue
         if isinstance(value, dict) and _canonical(key) not in _TABLE_FIELDS:
             if key not in _SECTIONS:
                 unknown.append(f"[{key}]")
                 continue
             for k, v in value.items():
                 field = _canonical(k)
+                if field in _RUNTIME_ONLY_FIELDS:
+                    continue
                 if field in _FIELDS:
                     flat[field] = v
                 else:
@@ -1452,6 +1579,30 @@ def _coerce(name: str, value, path: Path | None = None):
                 f"{where}{name} must be a non-negative whole number of bytes, "
                 f"got {value!r}")
         return value
+    if name == "idle_compact_seconds":
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ConfigError(
+                f"{where}{name} must be a non-negative whole number of seconds "
+                f"(0 = disabled), got {value!r}")
+        return value
+    if name == "max_parallel_sessions":
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or not 1 <= value <= 16:
+            raise ConfigError(
+                f"{where}{name} must be a whole number from 1 to 16, "
+                f"got {value!r}")
+        return value
+    if name == "notify_webhook_events":
+        if not isinstance(value, (list, tuple)):
+            raise ConfigError(f"{where}{name} must be a list of events, e.g. "
+                              '["done", "failed"]')
+        events = [str(v).strip().lower() for v in value]
+        bad = [v for v in events if v not in NOTIFY_EVENTS]
+        if bad:
+            raise ConfigError(f"{where}{name} has unknown event(s) "
+                              f"{', '.join(bad)}; choose from "
+                              f"{', '.join(NOTIFY_EVENTS)}")
+        return list(dict.fromkeys(events))
     if name == "json_mode":
         norm = _JSON_MODE_ALIASES.get(str(value).strip().lower())
         if norm is None:
@@ -1625,6 +1776,65 @@ def find_project_config(root: Path) -> Path | None:
     return p if p.exists() else None
 
 
+# The capability switches `pdc --safe-mode` forces off. Kept as one table so
+# the guarantee is explicit and testable: nothing in this list can be left on
+# by a project config or a PEDACITO_* variable once safe mode applies.
+_SAFE_MODE_FORCED: tuple[tuple[str, object], ...] = (
+    ("permission_mode", "plan"),
+    ("allow_shell", False),
+    ("allow_write", False),
+    ("allow_mcp", False),
+    ("enable_mcp", False),
+    ("enable_web", False),
+    ("allow_fetch", False),
+    ("hooks", {}),
+    ("use_skills", False),
+    ("use_project_instructions", False),
+    # Execution paths that are separate opt-ins from allow_shell. Safe mode
+    # closes them too so "no shell" cannot be bypassed by `serve`, a browser
+    # session, a screenshot helper, an autofix pass or a test command.
+    ("allow_serve", False),
+    ("allow_browser", False),
+    ("allow_screenshots", False),
+    ("allow_lsp", False),
+    ("allow_subagents", False),
+    ("api_oracle_exec", False),
+    ("autofix_enabled", False),
+    ("shadow_tests", False),
+    ("auto_install_deps", False),
+    ("auto_smoke", False),
+    ("verify_tests", False),
+    ("verify_dom", False),
+    ("auto_verify", ""),
+    ("enable_run_test_in_gather", False),
+)
+
+
+def apply_safe_mode(cfg: Config) -> Config:
+    """Force `cfg` into read-only safe mode and return it.
+
+    Safe mode is intentionally stronger than any config layer: it clears
+    hooks and disables shell, writes, MCP, web/fetch, skills and project
+    instructions, and pins `permission_mode = "plan"`. It is called after the
+    whole config stack (including environment variables and CLI overrides) is
+    loaded, so neither `.pedacito.toml` nor `PEDACITO_*` can weaken it. The
+    same call is repeated at task boundaries by the loop, so a runtime path
+    that mutates the config cannot silently escape it either.
+    """
+    for key, value in _SAFE_MODE_FORCED:
+        if isinstance(value, dict):
+            setattr(cfg, key, dict(value))
+        else:
+            setattr(cfg, key, value)
+    cfg.safe_mode = True
+    sources = getattr(cfg, "sources", None)
+    if isinstance(sources, dict):
+        for key, _value in _SAFE_MODE_FORCED:
+            sources[key] = "--safe-mode"
+        sources["safe_mode"] = "--safe-mode"
+    return cfg
+
+
 
 
 _LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1", "")
@@ -1659,7 +1869,8 @@ def _hostname(base_url: str) -> str:
 # `browser_eval_hosts`) widen what runs or where data may go, so they follow
 # the same rule.
 EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
-               "allow_serve", "allow_lsp", "lsp_servers", "sandbox",
+               "allow_serve", "allow_lsp", "lsp_servers",
+               "lsp_diagnostics_gate", "api_oracle_exec", "sandbox",
                "sandbox_network", "sandbox_writable", "sandbox_strict",
                "allow_shell", "allow_write", "allow_browser",
                "allow_screenshots", "enable_mcp", "allow_mcp",
@@ -1667,15 +1878,23 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "load_cmd", "unload_cmd",
                "scrub_env", "env_passthrough",
                "verify_tests", "verify_dom", "dom_entry",
+               "autofix_enabled", "shadow_tests",
                "shell_allowlist", "shell_allowlist_by_project",
                "browser_eval_hosts",
                "allow_fetch", "fetch_allowed_hosts",
                "enable_web", "wrap_observations", "redact_secrets",
                "security_outbound_mode", "protected_paths", "auto_plan_file",
                "allow_image_gen",
+               "packages_enabled", "allow_package_hooks",
+               "allow_package_codemods",
                "permission_mode", "approval_policy", "policy_file",
-               "daemon_auto_start")
+               "daemon_auto_start", "max_parallel_sessions",
+               "notify_webhook_url", "notify_webhook_events",
+               "schedules", "watch_rules")
 TRUST_FILE = "trusted_projects.json"
+# Events the notifiers understand (pedacito/notify.py): run finished, run
+# failed, a permission request, and a budget stop.
+NOTIFY_EVENTS = ("done", "failed", "permission", "budget")
 
 
 def _trust_path() -> Path:
@@ -2721,6 +2940,10 @@ def _parse_env(name: str, raw: str):
         raise ConfigError(
             f"PEDACITO_{name.upper()}={raw!r} must be a positive whole "
             f"number of gigabytes")
+    if name == "idle_compact_seconds" and value < 0:
+        raise ConfigError(
+            f"PEDACITO_{name.upper()}={raw!r} must be a non-negative whole "
+            f"number of seconds (0 = disabled)")
     return value
 
 
@@ -2908,10 +3131,15 @@ _LAN_V6_NETS = (ipaddress.ip_network("fc00::/7"),)
 
 # Runtime/provider labels that name a self-hosted server, whatever the URL says
 # (a tunneled box still runs on the user's hardware). Matched case-insensitively
-# after underscores are stripped, so "llama_cpp" folds to "llamacpp".
+# as exact spellings (after normalising separators), so "my-ollama-proxy" does
+# not become local merely because it resembles a runtime name.
 _LOCAL_PROVIDER_LABELS = ("local", "llamacpp", "llama.cpp", "lemonade",
                           "lemond", "vllm", "lmstudio", "ollama",
                           "strata", "avalon")
+_LOCAL_PROVIDER_COMPACT = frozenset(
+    re.sub(r"[\s_.-]+", "", label.lower())
+    for label in _LOCAL_PROVIDER_LABELS + ("local-moe", "mlx-lm", "sglang",
+                                           "tabbyapi", "koboldcpp", "localai"))
 
 
 def _endpoint_is_local(base_url: str, provider: str = "") -> bool:
@@ -2939,8 +3167,19 @@ def _endpoint_is_local(base_url: str, provider: str = "") -> bool:
         nets = _LAN_V4_NETS if addr.version == 4 else _LAN_V6_NETS
         if any(addr in net for net in nets):
             return True
-    name = str(provider or "").lower().replace("_", "")
-    return any(label in name for label in _LOCAL_PROVIDER_LABELS)
+    name = str(provider or "").strip().lower()
+    if not name:
+        return False
+    try:
+        from . import providers as providers_mod
+        if providers_mod.is_local_runtime_label(name):
+            return True
+    except Exception:
+        pass
+    # Exact legacy spellings only: a label that merely contains a runtime name
+    # ("my-ollama-proxy") must not make an arbitrary remote endpoint local.
+    compact = re.sub(r"[\s_.-]+", "", name)
+    return compact in _LOCAL_PROVIDER_COMPACT
 
 
 # --- model capability profiles ------------------------------------------------
@@ -3224,6 +3463,43 @@ def effective_tier(cfg) -> str:
     return str(getattr(cfg, "active_tier", "") or getattr(cfg, "tier", "") or "")
 
 
+def atomic_edits_enabled(cfg) -> bool:
+    """Whether the staged all-or-nothing edit transaction applies (WP-4105C).
+
+    ``atomic_edits`` defaults to ``False``, so a bare boolean cannot tell an
+    explicit ``false`` from the implicit default. Precedence, from strongest:
+
+    1. ``atomic_edits = true`` -- always atomic (the default is false, so a
+       true value can only be explicit).
+    2. ``atomic_edits = false`` with a config *source* other than the built-in
+       default -- the user (or a profile) wrote it explicitly, so legacy
+       per-file apply wins.
+    3. The implicit default (``cfg.sources`` says "default") -- atomic applies
+       only for a LOCAL endpoint whose effective tier is tiny/small/medium,
+       the models that most need a staged batch and cannot hold a huge
+       multi-file patch in one reply. Larger and hosted models keep legacy.
+
+    ``cfg.sources`` is populated by :func:`load`; a hand-built ``Config()``
+    leaves it empty, which reads as "default" (the field was never explicitly
+    set).
+    """
+    value = bool(getattr(cfg, "atomic_edits", False))
+    if value:
+        return True
+    sources = getattr(cfg, "sources", None) or {}
+    source = str(sources.get("atomic_edits", "default") or "default")
+    if source != "default":
+        return False                      # explicit false wins
+    if effective_tier(cfg) not in ("tiny", "small", "medium"):
+        return False
+    try:
+        return _endpoint_is_local(
+            str(getattr(cfg, "base_url", "") or ""),
+            str(getattr(cfg, "provider", "") or ""))
+    except Exception:
+        return False
+
+
 def effective_creative_temperature(cfg, base_temp: float) -> float:
     """The answer temperature for a Creative/design task on a LOCAL server.
 
@@ -3321,7 +3597,7 @@ _EXTRA_FIELD_HELP = {
     "summarise_references": "Summarise reference files (markdown, JSON, ...) "
                             "instead of listing only their structure.",
     "max_instruction_chars": "Cap on project instruction text included in "
-                             "every prompt.",
+                             "every prompt, including nested path-scoped files.",
     "max_no_progress_steps": "Consecutive gather steps that add no new code "
                              "or symbol before gather ends cleanly.",
     "max_task_seconds": "Wall-clock ceiling for one task; 0 disables it.",
@@ -3333,6 +3609,11 @@ _EXTRA_FIELD_HELP = {
     "lsp_servers": "Map file extensions to language-server commands, e.g. "
                    '{ ".py" = "pyright-langserver --stdio" }.',
     "lsp_timeout": "Seconds allowed for one language-server request.",
+    "lsp_diagnostics_gate": "Compare language-server diagnostics before and "
+                            "after a symbol edit (needs allow_lsp); only new "
+                            "findings on changed lines reach repair. Off by "
+                            "default; 'unverified' when the server cannot prove "
+                            "freshness.",
     "serve_wait": "Seconds to wait for a background server to print its "
                   "localhost URL.",
     "browser_headless": "Run the browser action headless (no visible window).",
@@ -3365,6 +3646,10 @@ _EXTRA_FIELD_HELP = {
                              "reporting and max_cost.",
     "price_cached_per_mtok": "USD per million cache-read tokens, used for "
                              "cost reporting.",
+    "strict_cost_budget": "Enforce max_cost strictly: reserve a conservative "
+                          "maximum from known pricing/output bound before each "
+                          "billable call and refuse unknown pricing, unknown "
+                          "usage, or unbounded output (default off, estimate-only).",
     "max_whole_file_lines": "Refuse a whole-file rewrite larger than this many "
                             "lines in a small context.",
     "max_brief_tokens": "Token cap for the deterministic repository brief.",
@@ -3689,6 +3974,11 @@ semantic_min_score = 0.2
 
 [agent]
 # Project context and the model's own checklist.
+# Package metadata and prompt assets are enabled by default. Package hooks and
+# codemods stay inert unless explicitly enabled AND their manifest is trusted.
+# packages_enabled = true
+# allow_package_hooks = false
+# allow_package_codemods = false
 use_project_instructions = true
 max_instruction_chars = 2000
 max_todo_chars = 1500
@@ -3749,6 +4039,13 @@ creative_auto = true
 # Diagnostics and MCP are opt-in. MCP also needs mcp_servers configured.
 auto_diagnostics = false
 post_edit_check = true
+# Opt-in autofix ladder: before model repair, run the project's own
+# formatters/linters (ruff check --fix, Biome/ESLint --fix, gofmt, cargo fmt,
+# cargo clippy --fix) on an independent no-link shadow copy and keep a
+# candidate only when it is a proven net-positive fix (fewer findings, no new
+# ones, impacted tests still green). Runs commands, so it needs trust in a
+# project config. Off by default.
+autofix_enabled = false
 # Deterministic HTML/JS DOM contract gate (missing <script src>/<link href>
 # targets, getElementById/querySelector('#id') names with no matching HTML id,
 # unparseable JS). Set false to disable the gate.
@@ -3773,6 +4070,18 @@ mcp_timeout = 30
 allow_lsp = false
 # lsp_servers = {}          # e.g. { ".py" = "pyright-langserver --stdio" }
 lsp_timeout = 10.0
+# Opt-in: report only NEW diagnostics on changed lines after a symbol edit
+# (needs allow_lsp; unverified when the server cannot prove freshness).
+lsp_diagnostics_gate = false
+# Opt-in: let the API oracle execute `go doc`, cargo metadata --offline
+# --no-deps, or the resolved interpreter's inspect after static declarations
+# produced nothing. Also needs allow_shell and an allowing policy.
+api_oracle_exec = false
+# Opt-in isolated shadow tests: run the test command in an independent copy
+# with a private HOME/TMP, copied (never linked) dependencies, loopback ports
+# and a scrubbed env under the OS sandbox. Runs commands, so a project config
+# needs `pedacito trust`. Windows cannot promise network isolation here.
+shadow_tests = false
 
 # Autonomous loop (`pedacito auto`).
 auto_plan_file = "PLAN.md"
@@ -3795,7 +4104,28 @@ auto_green_ratchet = true
 auto_checkpoint_max_file_bytes = 1000000
 auto_checkpoint_max_files = 1500
 auto_keep_checkpoints = 25
+# Ceiling (MB) on checkpoint/snapshot/ratchet/backup bytes under .pedacito/.
+# 0 = unlimited (legacy). When set, oldest-eligible history is GC'd and the
+# head/ancestors/in-flight WAL/green frontier/safety snapshots are never
+# deleted; if the quota cannot be met safely, new snapshot writes stop.
+# checkpoint_quota_mb = 0
 interface_lock = true
+
+# Notifications: desktop popup, terminal bell, GUI toast and an optional
+# webhook for done, failed, permission and budget events.
+# notify_desktop = false
+# notify_bell = false
+# notify_gui = true
+# notify_webhook_url = ""               # execution setting: user config only
+# notify_webhook_events = ["done", "failed", "permission", "budget"]
+
+# Local scheduler (`pedacito schedule`) and file watcher (`pedacito watch`).
+# Both RUN `pedacito ask` for you (worktree-isolated, D14 sandbox-gated and
+# budget-capped), so they are execution settings: a project config cannot set
+# them until `pedacito trust`. Configure them with the CLI (`pdc schedule add`,
+# `pdc watch`) rather than by hand.
+# schedules = []
+# watch_rules = []
 
 # Project scaffolding (`pedacito new`).
 max_new_files = 24
@@ -3957,7 +4287,8 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # max_read_lines caps one `read` call.
 # read_context_hint adds the enclosing signature and module imports to a
 # mid-file read.
-# use_project_instructions includes PEDACITO.md / AGENTS.md / CLAUDE.md.
+# use_project_instructions includes PEDACITO.md / AGENTS.md / CLAUDE.md /
+# GEMINI.md, plus nested instruction files for the paths a task names.
 # allow_write enables write/append/move/delete during gather.
 # allow_shell enables run/diagnose; commands execute without a shell.
 # allow_serve enables the background server registry (`serve` action and
@@ -3995,6 +4326,10 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # allow_lsp exposes exact definition/references/hover/diagnostics through a
 # language server; lsp_servers maps extensions to commands, and PATH detection
 # covers pyright/pylsp/typescript-language-server/rust-analyzer/gopls.
+# api_oracle_exec lets the API oracle enrich its read-only static index with
+# `go doc`, offline `cargo metadata --no-deps`, or the project interpreter's
+# inspect; it also needs allow_shell and an allowing policy. Off by default:
+# static `.pyi`/`.py`/`.d.ts` indexing never imports or executes package code.
 # auto_plan_file / auto_verify / auto_* configure `pedacito auto`.
 #
 # --- Context management and measurement ------------------------------------
@@ -4102,7 +4437,9 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # never write (on top of .git/, .pedacito/, the plan file); shell_deny lists
 # command patterns `run` refuses; browser_eval_hosts limits where the browser
 # `eval` action may run JavaScript.
-# atomic_edits = true writes a multi-file reply all-or-nothing.
+# atomic_edits = true stages a multi-file reply all-or-nothing (validate and
+# snapshot a durable WAL before the first write); left unset it auto-enables
+# for a local tiny/small/medium endpoint.
 # sandbox (on) runs `run` and post-edit test commands under bubblewrap (Linux)
 # or sandbox-exec (macOS): writes only to the project and a temp dir, .git/ and
 # .pedacito/ read-only, credentials hidden, network off. sandbox_network = true
@@ -4342,11 +4679,11 @@ _PROJECT_HEADER = """\
 #
 # Settings that run something are ignored until you read this file and run
 # `pedacito trust`: hooks, mcp_servers, auto_verify, test_command, allow_serve,
-# allow_lsp, lsp_servers, the sandbox settings, and the capability toggles
-# allow_shell, allow_write, allow_browser, allow_screenshots, enable_mcp and
-# allow_mcp. They are shown commented out here: active defaults would warn on
-# every load, and once trusted they would overrule the capabilities you granted
-# at user scope.
+# allow_lsp, lsp_servers, lsp_diagnostics_gate, api_oracle_exec, shadow_tests,
+# the sandbox settings, and the capability toggles allow_shell, allow_write,
+# allow_browser, allow_screenshots, enable_mcp and allow_mcp. They are shown
+# commented out here: active defaults would warn on every load, and once trusted
+# they would overrule the capabilities you granted at user scope.
 # Uncomment only the ones this repository genuinely needs. Everything else in
 # this file applies immediately.
 #

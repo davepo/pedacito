@@ -227,6 +227,45 @@ probes the active provider and reports the cache as *observed*, *not observed*,
 or *explicit-only* (DeepSeek-style caches persist asynchronously, so "not
 observed" is not "unsupported").
 
+## Provider registry and capability evidence
+
+One registry in `pedacito/providers.py` backs hosted profiles, local runtimes
+and the GUI quick-add catalog. The hosted side covers OpenAI, Anthropic, Google
+Gemini, DeepSeek, Qwen/DashScope, OpenRouter, Groq, Mistral, Moonshot/Kimi, xAI,
+Together, Cerebras, Fireworks, MiniMax, Z.ai/GLM, NVIDIA NIM, Hugging Face,
+DeepInfra, Nebius, SambaNova, Hyperbolic, Lambda, Perplexity and LiteLLM. Local
+runtimes include LM Studio, Ollama, llama.cpp, vLLM, Lemonade/lemond,
+Strata/Avalon, MLX-LM, SGLang, TabbyAPI, KoboldCpp and LocalAI. The GUI's Add
+Hosted Provider dialog keeps its stable seven-entry quick-add subset.
+
+Host matching is exact: an entry matches its hostname or a dot-boundary suffix
+(`.example.com`, `*.example.com`), never a substring. `notapi.openai.com`,
+`api.openai.com.attacker.test` and `api.openai.com@evil.test` stay custom
+endpoints.
+
+Capabilities are tri-state: `None` means unknown, never supported.
+`providers.get_capabilities(base_url, model)` blends built-in catalog evidence,
+cached models.dev context/output metadata and refusals observed live by the
+JSON-schema and acceleration ladders. It performs no network I/O. A probe runs
+only with explicit consent (`allow_probe=True`), sends one minimal bounded
+request, follows no redirects (credentials never cross a redirect boundary),
+and caches the result for 24 hours in `provider_capabilities.json` beside
+`config.toml`. The cache key is the normalized URL plus the exact model plus an
+auth-identity hash; it contains no API key, prompt, tool output or credential.
+Offline use never probes automatically.
+
+Azure OpenAI, AWS Bedrock and Google Vertex are catalog entries marked
+**gateway-only**: their native authentication and endpoint protocols are not
+implemented here, so they work only behind a configured OpenAI-compatible
+gateway and report `unverified`, not green. They are not counted as supported
+native integrations.
+
+Reasoning state is preserved across assistant tool-call turns on every
+transport: OpenAI-compatible `reasoning_content`, Anthropic thinking blocks with
+their signatures, and Gemini thought parts / `thoughtSignature`. It is replayed
+as protocol metadata, never merged into visible content and never written to
+logs or the capability cache.
+
 ## Hosted APIs keep their own sampling
 
 A hosted provider tunes sampling per model itself, so Pedacito stops dictating
@@ -353,6 +392,99 @@ served at `GET /api/mcp/tools`. See
 [Techniques §30](../TECHNIQUES.md#30-pruned-permission-gated-mcp-bridges-named-servers--mcp_call)
 for why the pruning is shaped this way.
 
+## Offline API oracle (`api_oracle_exec`)
+
+When a task names a library that the project's manifests declare exactly, the
+gather loop offers a read-only `api` action. It answers with the package
+version and exact public signatures from static declarations: Python `.pyi`
+and `.py` files plus distribution metadata, and contained
+`node_modules/**/*.d.ts` files. It never imports package code, runs a package
+script or makes a network request, and a miss is reported as **unknown** — not
+as proof that the API does not exist.
+
+`api_oracle_exec = true` (off by default) optionally enriches a static miss by
+executing the resolved toolchain: `go doc`, `cargo metadata --offline
+--no-deps`, or the project interpreter's `inspect`. That path also requires
+`allow_shell` and an allowing policy; the commands are argv-only, bounded by
+the task deadline, capped in output and labelled as execution-derived in the
+answer. A project config cannot turn it on until you run `pedacito trust`.
+
+```toml
+api_oracle_exec = true   # only with allow_shell; static indexing needs neither
+```
+
+The index is cached under `.pedacito/cache/api/` by package, environment
+identity, version and declaration/lockfile content hashes. Cache records hold
+only symbol metadata, are secret-redacted, are capped in size and items, and
+are replaced atomically; a version or declaration change invalidates the old
+key. The cache is not a substitute for reading the project's own source, and
+an execution-derived result is never reused after consent is withdrawn.
+
+## Notifications (`notify_desktop`, `notify_bell`, `notify_gui`, `notify_webhook_url`, `notify_webhook_events`)
+
+Pedacito can tell you when a run finishes, fails, needs a permission decision, or
+hits a budget. Four channels, each controlled separately:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `notify_desktop` | `false` | Desktop popup: `notify-send` on Linux, `osascript` on macOS, PowerShell on Windows. Skipped silently on a headless machine or when the tool is missing. |
+| `notify_bell` | `false` | Terminal bell (BEL), only when the terminal is a TTY. |
+| `notify_gui` | `true` | Toast in the browser GUI. |
+| `notify_webhook_url` | `""` | JSON `POST` to this URL. Empty turns the webhook off. |
+| `notify_webhook_events` | `["done", "failed", "permission", "budget"]` | Events the webhook receives. |
+
+Events: `done` (a run finished), `failed` (a run raised an error), `permission`
+(a permission request is waiting for you), `budget` (a cost, token or step budget
+stopped the run). The desktop, bell and GUI channels notify on all four events; only the webhook
+filters by `notify_webhook_events`. The GUI notifies on its own runs, and the
+background daemon notifies when a background session finishes.
+
+The webhook has its own rules:
+
+- `notify_webhook_url` is an execution setting. A project's `.pedacito.toml`
+  cannot set it, and it is honoured only after `pedacito trust` (or from your user
+  config).
+- The address goes through the same SSRF guard as `fetch`: loopback, private,
+  link-local and metadata addresses are refused unless the host is listed in
+  `fetch_allowed_hosts`. The connection is pinned to the address that was checked.
+- The request times out after 5 seconds and never blocks the run.
+- The body carries `source`, `event`, `title`, `body`, `session_id`, `project`,
+  `cost_usd` and `timestamp`. Title and body are redacted for secrets before they
+  leave Pedacito, and the body is scanned once more before sending.
+
+```toml
+notify_gui = true
+notify_desktop = true
+notify_webhook_url = "https://hooks.example.com/pedacito"
+notify_webhook_events = ["failed", "permission"]
+```
+
+## Local scheduler and file watcher (`schedules`, `watch_rules`)
+
+`pedacito schedule` runs local, cron-style tasks and `pedacito watch` runs a
+task when files change. Both store their rules as a list of tables in the
+config (`schedules` and `watch_rules`), but the CLI is the intended way to
+manage them (`pdc schedule add`, `pdc watch`).
+
+| Setting | Default | What it does |
+|---|---|---|
+| `schedules` | `[]` | A list of local cron tasks, each a table with `id`, `cron` (5 fields), `project`, `task`, `mode` (auto/two_phase/interleaved), `max_cost_usd`, `max_minutes` and `enabled`. |
+| `watch_rules` | `[]` | A list of debounced file-triggered tasks, each a table with `id`, `project`, `patterns`, `ignore`, `task`, `debounce_ms`, `max_cost_usd` and `max_minutes`. |
+
+Every triggered run — a due schedule or a watched-file change — runs
+`pedacito ask` under the shared execution guard: a cross-process project lock,
+the D14 unattended OS-sandbox gate (refused when no sandbox backend is
+active), worktree isolation for git repositories, a `RunBudget` cost/time cap,
+`redact` on logs and notifications, and a `notify.dispatch` on done/failed/
+budget. Because these settings cause Pedacito to execute tasks on your behalf,
+they are execution settings: a project's own `.pedacito.toml` cannot set them
+until `pedacito trust`.
+
+```toml
+# schedules = []
+# watch_rules = []
+```
+
 ## Hooks
 
 Hooks run your own program at well-defined moments:
@@ -432,8 +564,10 @@ edit or delete:
   secrets are masked, and anything that reads like an instruction to an
   assistant is refused. It is shown to the model as *hints, not truth*.
 - **Rules** (`.pedacito/rules/*.md` with a `paths: src/api/*.py` frontmatter
-  line, and nested `AGENTS.md`/`CLAUDE.md` files) are shown only when the model
-  reads a matching file. Pedacito also auto-manages `auto_*.md` rule files here
+  line, and nested `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` files) are shown only
+  when the model reads a matching file, and the nested files for a task's named
+  target paths are also resolved up front, root to leaf. Pedacito also
+  auto-manages `auto_*.md` rule files here
   (repair lessons promoted from `micro_facts.json`; see
   [Repair lessons](ARCHITECTURE.md#repair-lessons-and-repo-gotchas)) -- anything without the
   `auto_generated: true` frontmatter flag is never written or deleted by it.
@@ -461,7 +595,20 @@ edit or delete:
   The GUI twin is **Project ▾ → Skills library & creator…** (also linked from
   ⚙ Settings): browse every scope, preview which skills a task would inject,
   and create skills with the **✦ Auto-Draft from Description** button, saving
-  to the project or the global library.
+   to the project or the global library.
+- **Packages** are discovered when `packages_enabled` is true (the default).
+  Install validated local folders or Git URLs with
+  `pdc pkg install SOURCE`. User packages live in the user state directory;
+  `--scope project` stores them below `.pedacito/packages/`. The v1 lockfile
+  records package versions, sources and SHA-256 tree checksums. `pdc pkg audit`
+  reviews declared capabilities; `pdc trust --package NAME_OR_PATH` pins the
+  current manifest and declared assets. Package code is never imported on
+  installation or reload.
+- Package command assets are prompt templates invoked as `/NAME` in the TUI;
+  `$ARGUMENTS`, `$1`–`$9` and safe project-relative `@file` arguments are
+  supported. `/reload` refreshes package and theme metadata. Package hooks and
+  codemods are disabled unless the manifest is trusted and the corresponding
+  `allow_package_hooks` / `allow_package_codemods` setting is enabled.
 
 ### Project instructions
 
@@ -802,6 +949,7 @@ Two keys set the default stance, and a per-project policy file can tighten it:
 | `daemon_port` | integer | `0` | Loopback port for the optional background daemon; `0` lets the OS choose an ephemeral one. |
 | `daemon_auto_start` | bool | false | Auto-start the background daemon for a run. An execution switch: a project config cannot turn it on until `pedacito trust`. |
 | `subagent_max_parallel` | integer | `3` | Cap on subagents that may run in parallel. |
+| `max_parallel_sessions` | integer | `3` | Cap (validated 1–16) on concurrent background sessions (`--background`) the loopback daemon runs at once; a submission over the cap is refused until one finishes or is cancelled. Trust-gated like `daemon_auto_start`. |
 
 The five modes are a strict lattice: `plan` ⊂ `ask` ⊂ `accept-edits` ⊂
 `workspace-write` ⊂ `danger`, and a subagent can only ever *intersect* (never
@@ -841,6 +989,70 @@ max_cost_usd = 0.0
 max_tokens = 0
 max_steps = 0
 ```
+
+## Safe mode (`safe_mode`, `--safe-mode`)
+
+`safe_mode` is a runtime switch, not a config-file setting. Pass
+`--safe-mode` before any command (`pdc --safe-mode ask ...`,
+`pdc --safe-mode doctor --bundle ...`, `pdc --safe-mode recipe run ...`) to
+run a read-only session: `permission_mode` is pinned to `"plan"`,
+`allow_shell`, `allow_write`, `allow_mcp`, `enable_mcp`, `enable_web` and
+`allow_fetch` are false, `hooks` is emptied, and `use_skills` and
+`use_project_instructions` are off. The CLI prints a one-line notice and any
+JSON it emits carries `"safe_mode": true`.
+
+The value is never read from `<project>/.pedacito.toml` or from a
+`PEDACITO_SAFE_MODE` environment variable. A file may mention `safe_mode` for
+forward compatibility, but it is ignored; only the flag or an explicit
+`config.apply_safe_mode(cfg)` call can set it. Nothing a project config or the
+environment does can turn safe mode back off, and the loop re-applies the same
+restrictions at every task boundary.
+
+## Environment resolution
+
+Pedacito resolves the project's environment without executing anything.
+`resolve_environment` reads local markers (`.venv`, `uv.lock`,
+`poetry.lock`, `Pipfile`, `conda-meta`, `tox.ini`/`.tox`,
+`noxfile.py`/`.nox`, pnpm/yarn/bun lockfiles, `Cargo.toml`, `go.mod`) and
+existing interpreters, then applies a fixed precedence: an existing project
+interpreter first, an explicitly active `VIRTUAL_ENV`/`CONDA_PREFIX` next,
+then package-manager metadata, then the ambient `PATH`. Ambiguity is reported
+in `pedacito doctor`'s evidence line; the choice is still deterministic. On
+Windows, `Scripts` is used instead of `bin` and `PATHEXT` executable
+extensions are checked.
+
+`test_command` remains authoritative: an explicit command is never rewritten.
+Detected commands, `run_test`, `diagnose`, LSP servers and the `run`
+launches receive the resolved bin directories prepended to `PATH` and the
+usual scrubbed child environment (`scrub_env` / `env_passthrough` still
+apply), so project tools win without leaking ambient secrets. An explicit
+`test_command` may still say `python`; the child `PATH` keeps the project's
+venv directories, but the command text is unchanged. `pedacito doctor` (the
+documented alias of `pedacito config --doctor`) prints the resolved kind,
+interpreter, `PATH` directories, package manager and evidence.
+
+## Flaky tests and quarantine (`.pedacito/flakes.json`)
+
+After an edit, a red test run goes back to the model only when a failing test is attributable to the change. A failing node such as `tests/test_x.py::test_y` that was not failing in the pre-edit baseline is rerun once, with the same runner and command. If the same assertion fails again, the failure is a real failure and is sent to repair. A passing rerun is recorded as a flake. A timeout, a collection error, a missing dependency or any other infrastructure stop is never rerun and never repaired.
+
+Every outcome other than a real failure leaves the run red and unverified, and it is never reported as green. Each decision is recorded as a `test_category` event.
+
+Only pytest's `path::node` id is rerun. Other runners (npm, `node --test`, cargo, go) have no node rerun in this version, so their new failures stop as unverified instead of being repaired. Pedacito does not invent their syntax.
+
+To tolerate a known flaky test for a while, add an explicit, dated entry yourself:
+
+```json
+{
+  "quarantine": [
+    {"test_id": "tests/test_x.py::test_y", "reason": "tracked in issue 12", "expires": "2027-01-31"}
+  ]
+}
+```
+
+- `reason` and `expires` (`YYYY-MM-DD`) are required. An entry without a valid, unexpired date is ignored, with a warning in the run log.
+- A quarantined failure is shown as a finding and as a `test_category` event. It is not rerun and not sent to repair. The run stays red.
+- The file is read only from inside the project. A symlink or junction that leads outside is refused.
+- The file only changes repair routing. It cannot enable a tool, a command or a permission.
 
 ## Configuration reference
 
@@ -886,7 +1098,8 @@ config --reference` prints the annotated template. Key settings:
 | `record_trajectories` | false | Opt-in full-prompt trajectory export for SFT/GRPO dataset filtering: one JSON file per task under `.pedacito/trajectories/`, holding the real ChatML/OpenAI-shaped messages (system, user, assistant, tool calls and tool results) plus metadata (`verify_passed`, `harness_version`, `edit_format`, `model_id`, `provider`, `task_hash`, `started_at`, `elapsed_s`, token totals). Unlike `replay` it contains full prompts; every string is passed through `safety.redact` and the serialised file is re-scanned with `security.scan_text_for_secrets`, with a residual finding masked or the write refused. Local only, no network or telemetry. `pdc ask --save-trajectory` forces capture for one run in memory (live `sources` entry `--save-trajectory`) without writing the key. See [SECURITY.md — Trajectory export](SECURITY.md#trajectory-export). |
 | `review` | false | Always use the review page. |
 | `fuzzy_match` | false | Anchor near-miss search blocks approximately. |
-| `edit_style` | unset | `quote` (default brief) or `anchor` (prefer `SYMBOL` + full definition, SEARCH only for small edits); unset lets the model card decide. |
+| `edit_style` | unset | `quote` (default brief) or `anchor` (prefer `SYMBOL` + full definition, SEARCH only for small edits); unset lets the model card decide. Only used when `edit_mode = "legacy"`. |
+| `edit_mode` | `"legacy"` | `legacy` (search/replace blocks, the default) or `structured` (one strict JSON object with `version`/`intents`/`edits`, locally validated and applied atomically). Unset (or an absent key) lets the model card decide from `pedacito calibrate`'s three-arm comparison; an explicit value always wins. |
 | `creative_mode` | false | Creative/design (Builder) mode for EVERY task: designer persona, answer temperature ≥ 0.6 on local servers, an ≥ 8192-token reply budget, whole-file HTML/CSS rewrites. `--creative`, TUI `/creative on`, or the GUI's ✨ Creative toggle set it per run. See [Creative / design mode](USAGE.md#creative--design-mode). |
 | `creative_auto` | true | Auto-detect design tasks (website/portfolio/redesign prompts, `.html`/`.css`/`.svg`/`.jsx`/`.tsx`/`.vue`/`.svelte` targets) when `creative_mode` is off. Both false = surgical edits everywhere (`/creative off`). |
 | `creative_temperature_delta` | unset | Extra temperature added to the answer baseline in Creative/design mode (relative sway, not a static floor). Unset = automatic by tier (`+0.20` tiny/small, `+0.30` otherwise); an explicit float in `0.0`–`0.8` overrides it. Capped at `0.95` (`1.0` for an explicit delta) and never below the baseline, so a calibrated `0.6` Gemma becomes `0.9` while a `0.2` tiny model nudges to `0.4`. |
@@ -896,6 +1109,8 @@ config --reference` prints the annotated template. Key settings:
 | `allow_shell` | false | `run` and `diagnose`. From a project's own config: ignored until `pedacito trust`. |
 | `allow_serve` / `serve_wait` | false / 3.0 | Background dev servers (`serve` action, `pedacito serve`); seconds to wait for a printed URL. A server that prints one later still gets it recorded, on the next `procs`/`logs` look. |
 | `allow_lsp` / `lsp_servers` / `lsp_timeout` | false / `{}` / 10 | Exact definition/references/hover/diagnostics via a language server; per-extension commands override PATH detection. |
+| `lsp_diagnostics_gate` | false | Opt-in diagnostics gate for symbol edits; needs `allow_lsp` too. Compares the server's diagnostics before and after the edit within one 2.9 s budget and sends only NEW findings on changed lines to repair. A server that cannot prove freshness, a timeout or a missing server is reported as unverified, never as green. In `EXEC_FIELDS`: a project file cannot turn it on without `pedacito trust`. |
+| `api_oracle_exec` | false | Opt-in execution enrichment for the read-only `api` gather action: `go doc`, `cargo metadata --offline --no-deps`, or the resolved interpreter's `inspect`. It also requires `allow_shell` and an allowing policy. Static `.pyi`/`.py`/`.d.ts` indexing never imports package code, runs a script or uses the network. From a project's own config: ignored until `pedacito trust`. |
 | `allow_screenshots` / `allow_browser` | false | Screen and headless-browser capture. From a project's own config: ignored until `pedacito trust`. |
 | `vision_model` | `""` | Multimodal model used to describe captures. |
 | `modality` | `""` | What kind of model a profile serves: `""` (auto-detect from the model id and server metadata), `"text"`, `"image"`, `"audio"` or `"embedding"`. Only `"image"` opens the [local image generation](#local-image-generation-image_profile-allow_image_gen) path. |
@@ -911,14 +1126,17 @@ config --reference` prints the annotated template. Key settings:
 | `scout_profile` | `""` | Profile whose client runs gather's lookup steps while the active (architect) profile plans and edits; empty = no scout. |
 | `specialties` | `()` | What this profile's model is good at, e.g. `["coding", "testing_qa"]`; empty = the model card detects them (name heuristics + architecture library + six micro-probes). An explicit list always beats the card. See [Specialist auto-routing](ARCHITECTURE.md#specialist-auto-routing). |
 | `auto_route_specialties` | false | Route each task to the best-matching specialist profile at task boundaries (clean VRAM handoff on one local server); `--auto-route` / `--no-auto-route` flip it per run. |
+| `prompt_profile` | `"standard"` | `standard` (the full pack / schema / skill catalog) or `lean` (a ~1.4k-token imperative system prompt and a 4-tool core — read/write/run/done in two-phase, read/edit/write/run/finish interleaved — with zero skill catalog, auto-injected skills, or web/browser/MCP/LSP boilerplate). `standard` is byte-identical to the behavior before this setting existed. |
 | `prompt_pack` | `""` | `tiny` / `small` / `full` instruction density; empty = model card, then tier. |
 | `answer_mode` | `""` | `rebuild` / `continue` / `auto`; empty = model card, then `auto` (hosted) or `rebuild` (local). |
 | `compaction` | `"deterministic"` | How folded lookups are summarised: `deterministic`, `model`, or `off` (legacy per-turn clipping). |
+| `idle_compact_seconds` | `0` | Wall-clock seconds of idle before an interactive session compacts its stored conversation into a STATE digest (preserving the byte-identical `messages[0:2]` KV prefix). `0` = disabled. |
 | `rank_map` | true | Rank the map for the task when it doesn't all fit. |
 | `repo_brief` / `max_brief_tokens` | true / 500 | Deterministic orientation block above the map. |
 | `verify_answer` | `"deterministic"` | `off` / `deterministic` / `full`: check edits before writing them. |
 | `best_of` | 1 | Sample N candidate edit replies and keep the best-scoring one. |
 | `verify_tests` / `test_command` | false / `""` | Run impacted tests after applied edits (needs `allow_shell`); `test_command` is the runner detection override. |
+| `shadow_tests` | false | Opt-in isolated shadow tests (§3.7): run the test command inside an independent `VirtualWorkspace` copy with a private HOME/TMP, copied (never linked) dependency material, separately allocated loopback ports, a scrubbed environment and the OS sandbox. Port selection is not a network namespace and Windows cannot promise network isolation; where the requested isolation cannot be enforced the run reports `unavailable` and refuses unattended execution. Runs commands, so it is an `EXEC_FIELDS` setting (trust-gated). |
 | `auto_verify` | `""` | Command string run after each Auto task; a failure feeds its output back for repair. Empty = off; never a bool. The TUI `/verify on` and GUI **Post-edit verify** detect and fill it. `pdc ask --verify-cmd "..."` overrides it for one run, in memory (see [USAGE.md](USAGE.md#headless-and-automation)). |
 | `auto_verify_final` | false | Run `auto_verify` once after the plan's last unchecked task instead of after every task (useful when the whole suite cannot pass mid-plan). |
 | `auto_repair_rounds` / `auto_verify_rounds` | 2 / 2 | Repair rounds per failing per-task check; runtime-verification rounds after an `auto --apply` run. |
@@ -940,6 +1158,7 @@ config --reference` prints the annotated template. Key settings:
 | `wrap_observations` / `redact_secrets` | true | Fence untrusted output; mask secrets in logs and sessions. |
 | `max_total_tokens` / `max_cost` | 0 | Stop before the next call once spent (0 = no limit). |
 | `price_input_per_mtok` / `price_output_per_mtok` / `price_cached_per_mtok` / `price_cache_write_per_mtok` | 0 | USD per million tokens, for cost reporting; the write price covers explicit-cache creation tokens. |
+| `strict_cost_budget` | false | Enforce `max_cost` strictly: reserve a conservative maximum from known pricing/output bound before each billable call and refuse unknown pricing, unknown usage after a call, or unbounded output. Default false keeps the legacy estimate-only `max_cost`. Billed-provider corrections beyond reported usage are outside the local guarantee. |
 | `prompt_cache` / `prompt_cache_ttl` / `prompt_cache_key` | `auto` / `5m` / `""` | Hosted prompt caching (see [Hosted prompt caching](#hosted-prompt-caching)): `auto` lets the provider table decide, `implicit`/`explicit`/`off` override it, `prompt_cache_key = "auto"` derives a stable cache-affinity key. |
 | `enable_prompt_cache` / `enable_prompt_lookup` / `prompt_lookup_num_tokens` | true / false / 10 | Local server acceleration (see [Local inference acceleration](#local-inference-acceleration)): send `cache_prompt` and/or `prompt_lookup_num_tokens` to self-hosted endpoints only; a 400/422 refusal strips the key and is remembered per server+model. |
 | `enable_mcp` / `mcp_servers` | true / `{}` | The named-server MCP bridge (see [Named MCP servers](#named-mcp-servers)): `[mcp_servers.<name>]` tables with `command`/`args`/`url`/`env`/`enabled`/`trusted`; the legacy `mcp_servers = ["cmd", ...]` list keeps feeding the `mcp` action. Servers defined by an untrusted project's `.pedacito.toml` are ignored. |
@@ -963,7 +1182,7 @@ config --reference` prints the annotated template. Key settings:
 | `edit_plan_brief` | true | The edit brief asks for 1-3 plan lines before the blocks (file, lines or symbol, why) and no other text between or inside blocks. A prompt override (`edit_format.md`, `answer.md`) bypasses it. |
 | `sandbox` / `sandbox_network` | true / false | OS sandbox for `run` and test commands; allow network inside it. |
 | `sandbox_writable` / `sandbox_strict` | `[]` / false | Extra writable dirs; refuse to run when no sandbox can be applied. |
-| `atomic_edits` | false | Write a multi-file reply all-or-nothing (any failure writes nothing). |
+| `atomic_edits` | false (auto for local small tiers) | Staged all-or-nothing multi-file apply: every file is validated and its preimage snapshotted to a durable WAL before the first write; a write failure rolls back the whole batch and a crash mid-commit is recovered on the next run. An explicit `true`/`false` always wins; left unset it turns itself on only for a local endpoint whose tier is tiny/small/medium. |
 
 Every remaining public setting is listed below, grouped by subsystem, with its real default.
 `pedacito config --reference` prints the same keys as an annotated template.
@@ -1021,6 +1240,7 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `use_project_instructions` | `true` | Include the repository's PEDACITO.md / AGENTS.md / CLAUDE.md in every prompt. |
 | `manage_gitignore` | `true` | On first run, add .pedacito/ to the project's .gitignore. |
 | `create_ignore_file` | `true` | On first run, create a commented .pedacitoignore. |
+| `default_projects_dir` | `""` | Parent folder new projects open into by default (`pedacito new NAME`, the TUI `/new` and the GUI folder browser). Empty means the current directory or the open project's parent; `~` is expanded. |
 | `use_ripgrep` | `true` | Use ripgrep for `grep` when installed (same output format). |
 
 </details>
@@ -1056,6 +1276,7 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `auto_diagnostics` | `false` | After each `auto` task (when no --verify command is set), run the project's detected linter/type checker and feed failures into the repair rounds. |
 | `diagnostics_timeout` | `90` | Seconds allowed for one auto-diagnostics linter/typechecker run. |
 | `max_diagnostics_chars` | `8000` | Cap on diagnostics text fed back into repair. |
+| `autofix_enabled` | `false` | Opt-in §3.4 autofix ladder: before the model repair rounds, run the project's own deterministic formatters/linters (`ruff check --fix`, installed Biome or ESLint `--fix`, `gofmt`, `cargo fmt`, then `cargo clippy --fix`) on an independent no-link shadow copy, and commit a candidate only when the baseline finding identity set strictly shrinks, no new findings appear, and the impacted tests actually run and stay green relative to a green baseline. Missing tools, no tests, a red baseline, timeouts, out-of-scope modifications or a preimage hash mismatch discard the candidate (`verified=false`), never "green". Runs commands, so it is trust-gated like the other execution settings. |
 | `max_write_chars` | `200000` | Ceiling on one `write` call's contents, in characters. |
 | `max_write_lines` | `120` | Maximum lines one reply may emit for one file (gather `write` or answer-phase edit block). |
 | `allow_rename` | `true` | Treat a creation of a new path paired with a block that empties an existing same-extension file as a real move (old file deleted). |
@@ -1124,6 +1345,7 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `security_outbound_mode` | `"warn"` | Outbound cloud-provider guard: before a request leaves for a hosted endpoint, scan its messages for unacknowledged secrets. |
 | `keep_sessions` | `0` | `pedacito prune` defaults (0 = keep everything). |
 | `keep_backups` | `0` | Backups kept by `pedacito prune`; 0 keeps everything. |
+| `checkpoint_quota_mb` | `0` | Ceiling on the checkpoint/snapshot/ratchet/backup bytes kept under `.pedacito/` (§3.7). 0 = unlimited (legacy). When set, a maintenance pass deletes oldest-eligible-first and never touches the active head, its ancestors, an in-flight WAL/recovery, the green frontier, safety snapshots or authored files; if the quota cannot be met safely, new snapshot-dependent writes stop and the run explains why. |
 | `log_max_bytes` | `2000000` | Rotate the event log after this many bytes. |
 
 </details>

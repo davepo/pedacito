@@ -33,9 +33,7 @@ import contextlib
 import dataclasses
 import difflib
 import hashlib
-import os
 import shutil
-import subprocess
 import tempfile
 import threading
 import weakref
@@ -54,30 +52,95 @@ EditResult = Result
 MAX_MIRROR_BYTES = 400_000_000
 
 
-def _link_node_modules(link: Path, target: Path) -> None:
-    """Link a project's `node_modules` into a mirror, or skip cleanly.
+def copy_tree_no_link(root, dest, *, files=None,
+                      max_bytes: int = MAX_MIRROR_BYTES,
+                      skip_sensitive: bool = True) -> tuple[str, ...]:
+    """Copy the tracked project files (or the given `files` subset) into
+    `dest` as independent copies, with no link back to the originals.
 
-    An unprivileged symlink fails on Windows without the developer-mode
-    ``SeCreateSymbolicLinkPrivilege`` (``OSError`` / ``WinError 1314``). Fall
-    back to a directory junction (``mklink /J``, which needs no privilege), and
-    finally skip without failing mirror creation -- the project copy is still
-    fully usable, just without its already-installed dependencies.
+    This is the safe candidate copy the autofix ladder (§3.4) needs: every
+    file is a fresh ``shutil.copy2`` of the original, so a formatter/linter
+    running inside `dest` can never follow a symlink or junction back to the
+    project, and an in-place mutation cannot corrupt a hard-linked snapshot.
+    Unlike :meth:`VirtualWorkspace.exec_root`, which links the original
+    ``node_modules`` via symlink/junction, this copy never links any
+    dependency directory: dependency trees are simply left out (the tracked
+    source files, tests and manifests are what get copied).
+
+    Each path is resolved with :func:`security.resolve_safe_path`; traversal,
+    symlink/junction escapes and protected paths are refused, and secret/
+    credential files are skipped. Returns the project-relative POSIX paths
+    that were copied. `max_bytes` bounds the total copy so a vendored
+    monorepo cannot fill a temp disk (raising :class:`WorkspaceError`).
     """
-    try:
-        link.symlink_to(target, target_is_directory=True)
-        return
-    except OSError:
-        pass
-    if os.name == "nt":
+    from . import checkpoints
+
+    root = Path(str(root)).expanduser().resolve()
+    dest = Path(str(dest))
+    dest.mkdir(parents=True, exist_ok=True)
+
+    wanted: set[str] | None = None
+    if files is not None:
+        wanted = set()
+        for f in files:
+            rel = fileio.normalise_rel(str(f))
+            if rel:
+                wanted.add(rel)
+
+    sources: list[tuple[str, Path]] = []
+    if wanted is not None:
+        for rel in sorted(wanted):
+            try:
+                path = security.resolve_safe_path(root, rel)
+            except security.SecurityError:
+                continue
+            if path.is_file():
+                sources.append((rel, path))
+    else:
+        for rel, path in checkpoints.iter_workspace_files(root):
+            sources.append((rel, path))
+
+    copied: list[str] = []
+    total = 0
+    for rel, src in sources:
+        if skip_sensitive and security.is_sensitive_path(rel):
+            continue
+        if safety.is_protected(rel, None, write=True):
+            continue
         try:
-            subprocess.run(
-                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
-                capture_output=True, check=False, timeout=30)
-            if link.exists():
-                return
-        except (OSError, subprocess.SubprocessError):
-            pass
-    # Last resort: leave `node_modules` absent rather than crash the mirror.
+            total += src.stat().st_size
+        except OSError:
+            continue
+        if total > max_bytes:
+            raise WorkspaceError(
+                "the project is too large to copy for a shadow autofix run; "
+                "apply the edits first (or narrow the file set)")
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, target)
+        copied.append(rel)
+    return tuple(copied)
+
+
+def build_shadow_copy(root, *, cfg=None,
+                      max_bytes: int = MAX_MIRROR_BYTES) -> Path:
+    """An independent, no-link shadow copy of the tracked project files.
+
+    This is the copy the isolated shadow-test path (§3.7) runs against: a
+    fresh temporary directory holding ``copy_tree_no_link`` output, so no
+    symlink, junction or ``cmd /c mklink`` ever points the copy back at the
+    original tree or its ``node_modules``/dependency directories. The caller
+    owns cleanup (``shutil.rmtree``) and must reap any children first.
+
+    Returns the copy root.
+    """
+    dest = Path(tempfile.mkdtemp(prefix="pedacito-shadow-")).resolve()
+    try:
+        copy_tree_no_link(root, dest, max_bytes=max_bytes)
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    return dest
 
 
 def _register_mirror(ws: "VirtualWorkspace") -> None:
@@ -464,6 +527,38 @@ class VirtualWorkspace:
         return self.apply_edit(Edit(str(rel), search or "", replace or "",
                                     lines=lines, symbol=symbol or ""))
 
+    def apply_edits_batch(self, edits: list[Edit]) -> list[Result]:
+        """Apply a list of Edits all-or-nothing (WP-4105C staged transaction).
+
+        In apply mode the batch goes through :func:`edits.apply_edits_atomic`
+        (preflight, durable WAL snapshot, preimage hash re-check, rollback on
+        write error). In overlay mode every edit is staged in memory and a
+        failure anywhere rolls the whole batch back to its snapshot."""
+        if self.apply:
+            from .edits import apply_edits_atomic
+            return apply_edits_atomic(
+                self.root, list(edits),
+                backup=bool(getattr(self.cfg, "backup", True)),
+                backup_dir=self.backup_dir, cfg=self.cfg)
+        snap = self.snapshot()
+        applied: list[Result] = []
+        for i, e in enumerate(edits):
+            r = self.apply_edit(e)
+            if r.ok:
+                applied.append(r)
+                continue
+            self.rollback(snap)
+            held = [Result(False, rr.file,
+                           "not written: another edit in this batch failed; "
+                           "fix it and resend ALL the edits")
+                    for rr in applied]
+            tail = [Result(False, e2.file,
+                           "not written: another edit in this batch failed; "
+                           "fix it and resend ALL the edits")
+                    for e2 in edits[i + 1:]]
+            return held + [r] + tail
+        return applied
+
     def write(self, rel, content: str) -> Result:
         """Create a file, or replace one wholesale (the edit engine's fragment
         and wipe guards still apply to an overwrite)."""
@@ -598,9 +693,12 @@ class VirtualWorkspace:
                     dest = mirror / rel
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, dest)
-                deps = self.root / "node_modules"
-                if deps.is_dir() and not (mirror / "node_modules").exists():
-                    _link_node_modules(mirror / "node_modules", deps)
+                # Dependency trees are never linked into the mirror (no
+                # symlink, no Windows junction, no `cmd /c mklink`): a writable
+                # link back to the original node_modules/dependencies would let
+                # a command running in the mirror mutate the real tree. They
+                # are left out; a command that needs them reports them missing
+                # instead of silently running against the originals.
             except BaseException:
                 self.close()
                 raise

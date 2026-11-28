@@ -1,0 +1,202 @@
+"""Debounced file watcher (`pedacito watch`).
+
+    from . import watcher
+
+    rule = watcher.WatchRule(id="py", project=".", patterns=("*.py",),
+                             ignore=(), task="run the tests")
+    snap = watcher.snapshot(rule.project, patterns=rule.patterns, ignore=rule.ignore)
+    watcher.watch_once(rule, cfg)        # --once: fire once when files changed
+    watcher.run_watcher(rule, cfg)       # loop until stopped
+
+The snapshotter walks the tree with the standard library's ``os.scandir`` and
+records ``(mtime_ns, size)`` per file, so a change is detected by content or
+metadata without hashing. It always skips ``.git/``, ``.pedacito/``,
+``node_modules/`` and ``.venv/``, sensitive files (``security.is_sensitive_path``),
+and symlinks/junctions (never followed, so a link pointing outside the project
+root cannot pull the scan elsewhere). A configurable ``debounce_ms`` quiet
+period coalesces bursts of saves into one trigger. Like the scheduler, every
+triggered run goes through ``run_task_guarded`` (worktree isolation, the D14
+sandbox gate, a ``RunBudget`` cap, ``safety.redact``, the project lock and
+``notify.dispatch``).
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from . import security
+from .scheduler import run_task_guarded
+
+__all__ = [
+    "WatchRule",
+    "snapshot",
+    "changes_between",
+    "watch_once",
+    "run_watcher",
+]
+
+IGNORED_DIRS = frozenset({".git", ".pedacito", "node_modules", ".venv"})
+DEFAULT_PATTERNS = ("*",)
+
+
+@dataclass(frozen=True)
+class WatchRule:
+    """One debounced file-triggered task.
+
+    ``patterns`` are fnmatch globs matched against the file's project-relative
+    POSIX path (``*.py`` matches at any depth); ``ignore`` is a tuple of
+    fnmatch globs for names/paths to skip. ``debounce_ms`` is the quiet period
+    before a burst of saves becomes one trigger.
+    """
+
+    id: str
+    project: str
+    patterns: tuple[str, ...]
+    ignore: tuple[str, ...]
+    task: str
+    debounce_ms: int = 1500
+    max_cost_usd: float = 0.50
+    max_minutes: float = 5.0
+
+
+def _matches_any(name: str, globs: tuple[str, ...]) -> bool:
+    """Case-insensitive on Windows, exactly like the index's glob matching."""
+    return any(fnmatch.fnmatch(name, g) for g in globs)
+
+
+def snapshot(root, *, patterns: tuple[str, ...] = ("*",),
+             ignore: tuple[str, ...] = ()) -> dict[str, tuple[int, int]]:
+    """``{rel_posix_path: (mtime_ns, size)}`` for files matching ``patterns``.
+
+    A ``os.scandir`` walk that never follows symlinks/junctions, skips the
+    fixed ignored dirs and the ``ignore`` globs, and drops sensitive files.
+    """
+    root = Path(root)
+    patterns = tuple(patterns) or DEFAULT_PATTERNS
+    ignore = tuple(ignore) or ()
+    out: dict[str, tuple[int, int]] = {}
+    stack = [root]
+    while stack:
+        directory = stack.pop()
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            # Never follow symlinks/junctions: a link pointing outside the
+            # project root must not pull the scan elsewhere.
+            if entry.is_symlink():
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if name in IGNORED_DIRS or _matches_any(name, ignore):
+                        continue
+                    stack.append(Path(entry.path))
+                    continue
+            except OSError:
+                continue
+            try:
+                rel = Path(entry.path).relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if not _matches_any(rel, patterns):
+                continue
+            if _matches_any(name, ignore):
+                continue
+            if security.is_sensitive_path(Path(entry.path)):
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            out[rel] = (st.st_mtime_ns, st.st_size)
+    return out
+
+
+def changes_between(before: dict[str, tuple[int, int]],
+                    after: dict[str, tuple[int, int]]) -> list[str]:
+    """The changed/added/removed relative paths, sorted."""
+    keys = set(before) | set(after)
+    return sorted(rel for rel in keys
+                  if before.get(rel) != after.get(rel))
+
+
+def watch_once(rule: WatchRule, cfg, *, runner=None, session_id: str = "",
+               wait: bool = False,
+               _snapshot=snapshot, _sleep: Callable[[float], None] = time.sleep,
+               _clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
+    """One check (``pdc watch --once``).
+
+    Without ``wait`` this is the instant script/CI check: snapshot, wait one
+    ``debounce_ms`` quiet period, snapshot again, fire at most once, and
+    return ``"waited": False``. With ``wait`` it keeps polling until the first
+    matching change arrives or ``max_minutes`` expires, then fires once (or
+    returns ``"timed_out": True``). Returns a JSON-safe summary.
+    """
+    root = Path(rule.project)
+    before = _snapshot(root, patterns=rule.patterns, ignore=rule.ignore)
+    if not wait:
+        _sleep(float(rule.debounce_ms) / 1000.0)
+        after = _snapshot(root, patterns=rule.patterns, ignore=rule.ignore)
+        changed = changes_between(before, after)
+        if not changed:
+            return {"fired": False, "changed": [], "waited": False}
+        outcome = run_task_guarded(cfg, root, rule.task,
+                                   max_cost_usd=rule.max_cost_usd,
+                                   max_minutes=rule.max_minutes,
+                                   session_id=session_id or rule.id,
+                                   runner=runner)
+        return {"fired": True, "changed": changed, "waited": False,
+                "outcome": outcome}
+
+    # --wait: poll until the first change or the overall deadline. The poll
+    # interval follows the debounce period, with a small floor so a zero
+    # debounce cannot spin the CPU.
+    interval = max(0.05, float(rule.debounce_ms) / 1000.0)
+    deadline = _clock() + max(0.0, float(rule.max_minutes)) * 60.0
+    while True:
+        _sleep(interval)
+        after = _snapshot(root, patterns=rule.patterns, ignore=rule.ignore)
+        changed = changes_between(before, after)
+        if changed:
+            outcome = run_task_guarded(
+                cfg, root, rule.task, max_cost_usd=rule.max_cost_usd,
+                max_minutes=rule.max_minutes,
+                session_id=session_id or rule.id, runner=runner)
+            return {"fired": True, "changed": changed, "waited": True,
+                    "outcome": outcome}
+        if _clock() >= deadline:
+            return {"fired": False, "changed": [], "waited": True,
+                    "timed_out": True}
+        before = after
+
+
+def run_watcher(rule: WatchRule, cfg, *, runner=None,
+                stop: Callable[[], bool] | None = None,
+                _snapshot=snapshot, _sleep: Callable[[float], None] = time.sleep) -> dict[str, int]:
+    """Debounced watch loop until ``stop()`` is true (``pdc watch``).
+
+    After each quiet period a fresh snapshot is compared against the previous
+    one; a difference triggers exactly one guarded run. ``_snapshot`` /
+    ``_sleep`` are injectable for deterministic tests.
+    """
+    root = Path(rule.project)
+    before = _snapshot(root, patterns=rule.patterns, ignore=rule.ignore)
+    fired = 0
+    while not (stop is not None and stop()):
+        _sleep(float(rule.debounce_ms) / 1000.0)
+        after = _snapshot(root, patterns=rule.patterns, ignore=rule.ignore)
+        if changes_between(before, after):
+            run_task_guarded(cfg, root, rule.task,
+                             max_cost_usd=rule.max_cost_usd,
+                             max_minutes=rule.max_minutes,
+                             session_id=rule.id, runner=runner)
+            fired += 1
+        before = after
+    return {"fired": fired}
