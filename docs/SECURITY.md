@@ -238,6 +238,17 @@ only.
 
 ### Project config is not trusted by default
 
+`pedacito import {claude,opencode,pi,cursor}` is a local, offline operation.
+It is a read-only preview by default; writing requires `--apply`, and existing
+targets require the separate `--overwrite` option. Paths are resolved inside
+the project and sensitive targets and escaping links are refused. Import never
+runs source commands or hooks. Claude hook definitions are copied only as a
+commented, explicitly untrusted `.pedacito/imported_hooks.toml.example`
+proposal; they do not configure Pedacito and require a separate human review
+and trust action before any hook can run: manually review/adapt a proposal into
+`.pedacito.toml`, then run `pdc trust PROJECT`. Import does not create or trust
+`.pedacito.toml`.
+
 A repository can ship a `.pedacito.toml`. That file cannot enable execution on its
 own. These settings are ignored from a project file until you read it and run
 `pedacito trust PROJECT`:

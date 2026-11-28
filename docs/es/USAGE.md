@@ -206,6 +206,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito checkpoints` | Lista los checkpoints de viaje en el tiempo y la cabeza activa; `--limit` y `--json` dan forma a la salida |
 | `pedacito checkout ID` | Restaura todo el espacio de trabajo o un `--file` desde un id de checkpoint (un prefijo único sirve) |
 | `pedacito recover ACTION ...` | `list [PROJECT]` muestra los diarios inacabados por UUID; `rollback TASK_ID [PROJECT] [--apply]` previsualiza el checkpoint previo vinculado y solo escribe con `--apply`. `resume` y `cleanup` se rechazan cuando no se puede probar la seguridad |
+| `pedacito import {claude,opencode,pi,cursor} [PROJECT]` | Previsualiza instrucciones, comandos, skills y reglas importadas; solo escribe con `--apply`, omite archivos existentes salvo con `--overwrite` y nunca activa hooks |
 | `pedacito update [--run]` | Verifica en PyPI si hay un Pedacito más reciente y, opcionalmente, actualiza esta instalación |
 | `pedacito restore PROJ` | Deshace la última escritura |
 | `pedacito rename OLD NEW` | Renombrado de símbolos en varios archivos mediante el AST y el tokenizador, sin llamada al modelo. `--file` lo acota, `--strings` también renombra literales de cadena de palabra completa, `--include-labels` solo cadenas de etiquetas de prueba, `--apply` escribe (por defecto: vista previa del diff) |
@@ -1181,6 +1182,7 @@ pedacito webcheck PROJ             # static contract checks for web files
 pedacito domcheck PROJ             # headless DOM smoke check (needs Playwright)
 pedacito memory PROJ [--add T | --forget T | --consolidate]
 pedacito skills [list | show NAME | add NAME | draft "PROMPT" | rm NAME] [PROJ] [--global]
+pedacito import {claude,opencode,pi,cursor} [PROJECT] [--apply] [--overwrite] [--json]
 pedacito prune PROJ --keep-sessions 50 --keep-backups 20 [--dry-run]
 pedacito reset PROJ [--dry-run] [--keep-memory] [--keep-config] [--reindex]
 pedacito trust PROJ                # approve a project's .pedacito.toml
@@ -1197,6 +1199,13 @@ pedacito serve --root PROJ --name web -- npm run dev
 pedacito procs --root PROJ [logs|stop NAME] [--all]
 pedacito lsp --root PROJ --file src/a.py --line 12 --op definition
 ```
+
+`pedacito import` previsualiza instrucciones, comandos, skills y reglas de Cursor
+de Claude Code, OpenCode, Pi o Cursor sin escribir archivos. Revisa la vista previa
+y luego usa `--apply` para crear los archivos; los destinos existentes se omiten
+salvo que indiques `--overwrite`. La configuración de hooks de Claude se convierte
+en una propuesta comentada y no confiable en `.pedacito/imported_hooks.toml.example`;
+nunca se activa ni se ejecuta. `--json` imprime el plan y, con `--apply`, el resultado.
 
 Puerta de diagnósticos opcional (desactivada por defecto; requiere `allow_lsp = true` y `lsp_diagnostics_gate = true`, que un archivo de proyecto debe tener confiado): para un lote de ediciones de símbolos, Pedacito pide al servidor de lenguaje los diagnósticos de los archivos antes y después de la edición, dentro de un único presupuesto de 2,9 s, y envía a la reparación solo los hallazgos nuevos en líneas cambiadas. Si el servidor falta, tarda, no responde o no puede demostrar que sus diagnósticos coinciden con el archivo actual, la puerta informa *no verificado* y no repara nada. Es un evento (`lsp_gate`), no un aprobado.
 
