@@ -35,6 +35,25 @@ jobs:
         run: ruff check pedacito/ tests/ scripts/
       - name: Unit + fake-server end-to-end tests
         run: pytest -q
+      - name: Prompt-injection redteam (deterministic)
+        run: python -m pedacito redteam --mode deterministic
+
+  security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install (with dev extras)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Audit dependencies for known vulnerabilities (pip-audit)
+        run: |
+          python -m pip install pip-audit
+          pip-audit
 
   quality-gates:
     runs-on: ubuntu-latest

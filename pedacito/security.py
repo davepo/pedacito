@@ -83,6 +83,7 @@ __all__ = [
     "SecurityError",
     "SessionPermissionBroker",
     "acknowledge_findings",
+    "audit_artifacts",
     "check_git_secret_hygiene",
     "check_sensitive_write",
     "clear_security_cache",
@@ -1571,6 +1572,104 @@ def scan_workspace_secrets(root, files=None) -> list[SecretFinding]:
         if text:
             findings.extend(scan_text_for_secrets(text, label))
     return findings
+
+
+# --- `.pedacito/` artifact audit -------------------------------------------------
+
+# The state subtrees the audit walks. Symlinks and Windows junctions inside
+# `.pedacito/` are never followed outside it, so a planted link cannot pull an
+# out-of-tree secret (or `/etc/passwd`) into a finding's source path.
+_ARTIFACT_SUBDIRS = (
+    "sessions", "events", "checkpoints", "backups", "scratch",
+    "trajectories", "cache", "prompt_reports", "procs",
+)
+_MAX_ARTIFACT_FILES = 5000
+
+
+def _iter_artifact_files(state: Path):
+    """Bounded walk over `.pedacito/` state files, never following symlinks or
+    junctions. Each yielded entry is a regular file resolved inside `state`."""
+    try:
+        state_resolved = state.resolve()
+    except OSError:
+        return
+    stack = [Path(state)]
+    seen = 0
+    while stack and seen < _MAX_ARTIFACT_FILES:
+        directory = stack.pop()
+        try:
+            entries = sorted(directory.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if seen >= _MAX_ARTIFACT_FILES:
+                return
+            try:
+                if entry.is_symlink() or is_junction_or_reparse(entry):
+                    continue                      # never follow a link/junction
+                if entry.is_dir():
+                    stack.append(entry)
+                    continue
+                if not entry.is_file():
+                    continue
+                resolved = entry.resolve()
+                if not resolved.is_relative_to(state_resolved):
+                    continue                      # containment: refuse escapes
+                seen += 1
+                yield resolved
+            except OSError:
+                continue
+
+
+def audit_artifacts(root: Path) -> dict:
+    """Audit `.pedacito/` state for unredacted secrets and sensitive filenames.
+
+    Walks the state directory (sessions, events, checkpoints, backups, scratch,
+    trajectories, cache, prompt_reports, procs) WITHOUT following symlinks or
+    junctions that point outside it. Returns ``{ok, scanned_files, findings}``
+    where each finding carries a masked preview only -- raw secrets never leave
+    the scanner.
+    """
+    base = Path(root)
+    state = base / ".pedacito"
+    findings: list[dict] = []
+    scanned = 0
+    if not state.is_dir():
+        return {"ok": True, "scanned_files": 0, "findings": findings}
+    try:
+        state_resolved = state.resolve()
+    except OSError:
+        state_resolved = state
+    for path in _iter_artifact_files(state):
+        try:
+            rel = path.resolve().relative_to(state_resolved).as_posix()
+        except (OSError, ValueError):
+            continue
+        # A secret/credential filename under state (e.g. a backed-up `.env`) is
+        # itself a hygiene finding, reported without reading its bytes.
+        if is_sensitive_path(path):
+            scanned += 1
+            findings.append({
+                "file": rel,
+                "line": 0,
+                "kind": "sensitive_file",
+                "masked_preview": "***",
+                "fingerprint": "",
+            })
+            continue
+        text = _read_scan_text(path)
+        if text is None:
+            continue
+        scanned += 1
+        for finding in scan_text_for_secrets(text, rel):
+            findings.append(finding.to_dict())
+    findings.sort(key=lambda f: (f.get("file") or "", f.get("line") or 0,
+                                 f.get("kind") or ""))
+    return {
+        "ok": not findings,
+        "scanned_files": scanned,
+        "findings": findings,
+    }
 
 
 def _content_text(content) -> str:
