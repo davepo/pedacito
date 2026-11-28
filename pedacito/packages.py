@@ -236,7 +236,7 @@ def _stage_source(source: str, staging: Path) -> tuple[Path, str]:
             [_git_executable(), "clone", "--depth", "1", "--", source,
              str(staging)],
             shell=False, check=False, capture_output=True, text=True,
-            timeout=300,
+            encoding="utf-8", timeout=300,
         )
         if result.returncode:
             # Do not include raw remote stderr in user-facing output.
