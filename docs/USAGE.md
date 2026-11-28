@@ -206,6 +206,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito checkout ID` | Restore the whole workspace or one `--file` from a checkpoint id (a unique prefix works) |
 | `pedacito recover ACTION ...` | `list [PROJECT]` shows unfinished journals by UUID; `rollback TASK_ID [PROJECT] [--apply]` previews the bound pre-run checkpoint and writes only with `--apply`. `resume` and `cleanup` refuse when safety cannot be proved |
 | `pedacito update [--run]` | Check PyPI for a newer Pedacito and optionally upgrade this install |
+| `pedacito deps [status\|install EXTRA]` | Show the optional extras' installed/version state and install one (`vision`, `browser`, `keyring`, `full`) via `pipx inject` or `pip install`, always after `--yes` confirmation or a `--dry-run` preview; never through a shell |
 | `pedacito restore PROJ` | Undo the last write |
 | `pedacito commit [--all] [-m MSG] [-y]` | Scan the staged diff for secrets, then create a local commit. Never pushes; `--no-model` drafts the message offline and `--allow-secrets` is the explicit override |
 | `pedacito pr [--base main] [--draft] [--dry-run] [-y]` | Draft a grounded title/body from the branch diff, commit log and recent checkpoints, then open the pull request with `gh`. Never pushes the branch |

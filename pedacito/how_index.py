@@ -1813,6 +1813,45 @@ CLI_COMMANDS = [
         ],
     },
     {
+        "name": "deps",
+        "usage": "pedacito deps [status | install EXTRA] [--yes] [--dry-run] "
+                 "[--json]",
+        "summary": "Show and install Pedacito's optional extras (vision, "
+                   "browser, keyring, full). `status` (the default) reports "
+                   "each extra's installed/version state and the exact install "
+                   "command; `install EXTRA` installs one extra after "
+                   "confirmation (--yes) or a --dry-run preview. The install "
+                   "is pipx inject (or pip install) always run without a "
+                   "shell.",
+        "keywords": ["extras", "optional", "vision", "browser", "playwright",
+                     "keyring", "pillow", "install extra", "pipx inject",
+                     "deps"],
+        "examples": [
+            "pedacito deps",
+            "pedacito deps status",
+            "pedacito deps install vision --yes",
+            "pedacito deps install browser --dry-run",
+            "pedacito deps --json",
+        ],
+        "flags": [
+            {"flag": "status", "help": "show each extra's state and install "
+                                       "command (the default)"},
+            {"flag": "install EXTRA",
+             "help": "install vision, browser, keyring or full"},
+            {"flag": "--yes", "help": "confirm the install without prompting"},
+            {"flag": "--dry-run", "help": "print the install command without "
+                                          "running it"},
+            {"flag": "--json", "help": "print the status as JSON"},
+        ],
+        "notes": [
+            "Installation is confirmation-gated: nothing runs without --yes "
+            "(or --dry-run, which only previews the argv list). The command "
+            "is always an argv list run with shell=False.",
+            "The GUI's Settings dialog lists the same extras and asks you to "
+            "confirm the exact install command before it runs.",
+        ],
+    },
+    {
         "name": "serve",
         "usage": "pedacito serve [--name NAME] [--wait SECONDS] -- COMMAND...",
         "summary": "Start a background dev server, keep it alive, capture its "
@@ -2276,6 +2315,32 @@ GUI_TOPICS = [
                      "update banner", "pipx upgrade", "restart"],
         "settings": ["check_for_updates", "show_update_reminder"],
         "cli": ["update"],
+    },
+    {
+        "id": "optional-extras",
+        "title": "Install optional extras (vision, browser, keyring)",
+        "summary": "Vision (Pillow), Browser (Playwright) and Keyring are "
+                   "optional packages behind extras. The CLI and the Settings "
+                   "dialog show each extra's installed state and install it "
+                   "with pipx inject (or pip install), always after your "
+                   "confirmation and never through a shell.",
+        "steps": [
+            "CLI: `pedacito deps` lists every extra and its install command; "
+            "`pedacito deps install browser --yes` installs one.",
+            "GUI: ⚙ Settings → Updates → Optional extras lists each extra "
+            "with an Install button and a Preview that shows the exact "
+            "command first.",
+            "Nothing installs until you confirm: the CLI needs --yes and the "
+            "GUI asks you to confirm the command it will run.",
+            "After installing the browser extra, run `python -m playwright "
+            "install chromium` (or pipx run --spec playwright playwright "
+            "install chromium) for the headless browser.",
+        ],
+        "keywords": ["extras", "optional", "vision", "browser", "playwright",
+                     "keyring", "pillow", "install extra", "pipx inject",
+                     "optional extras"],
+        "settings": ["default_projects_dir"],
+        "cli": ["deps"],
     },
     {
         "id": "profiling-auto-tune",
@@ -3974,6 +4039,10 @@ _SETTING_GUI = {
                          "max_output_tokens",
     "context_tokens": "⚙ Settings → Profiles → [Select Profile] → Reasoning & "
                       "Execution Overrides → context_tokens",
+    "default_projects_dir": "⚙ Settings → All settings → Workspace → "
+                            "default_projects_dir (or the GUI folder browser "
+                            "opens there, and `pedacito new NAME` creates "
+                            "projects there)",
 }
 
 _REASONING_KEYS = {
@@ -4139,6 +4208,9 @@ _SETTING_KEYWORDS = {
                                    "temperature opt-in"],
     "hosted_temperature": ["hosted temperature", "pinned temperature",
                            "claude temperature", "provider temperature"],
+    "default_projects_dir": ["projects folder", "projects directory",
+                             "where new projects go", "default projects dir",
+                             "new project location", "workspace folder"],
 }
 
 
@@ -4463,6 +4535,8 @@ _ES_SUMMARIES = {
     "cli:gui": "Abre el panel de control local en el navegador (solo 127.0.0.1).",
     "cli:calibrate": "Mide el modelo configurado (elección de herramientas, formato de edición, honestidad, contexto largo y sondas de especialidad) y guarda una tarjeta de modelo que ajusta los valores por defecto.",
     "cli:rpc": "JSONL-RPC interactivo por stdin/stdout para editores y otros agentes: una petición JSON por línea; cada línea de stdout es un marco JSON y los diagnósticos humanos van a stderr.",
+    "cli:deps": "Muestra e instala los extras opcionales de Pedacito (vision, browser, keyring, full). La instalación es pipx inject (o pip install), siempre sin shell y solo tras tu confirmación.",
+    "gui:optional-extras": "Vision (Pillow), Browser (Playwright) y Keyring son paquetes opcionales. La CLI y el diálogo de Ajustes muestran el estado de cada extra y lo instalan con pipx inject (o pip install), siempre tras tu confirmación y nunca a través de un shell.",
 }
 
 

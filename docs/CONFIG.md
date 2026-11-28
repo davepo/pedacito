@@ -1142,6 +1142,7 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `use_project_instructions` | `true` | Include the repository's PEDACITO.md / AGENTS.md / CLAUDE.md in every prompt. |
 | `manage_gitignore` | `true` | On first run, add .pedacito/ to the project's .gitignore. |
 | `create_ignore_file` | `true` | On first run, create a commented .pedacitoignore. |
+| `default_projects_dir` | `""` | Parent folder new projects open into by default (`pedacito new NAME`, the TUI `/new` and the GUI folder browser). Empty means the current directory or the open project's parent; `~` is expanded. |
 | `use_ripgrep` | `true` | Use ripgrep for `grep` when installed (same output format). |
 
 </details>

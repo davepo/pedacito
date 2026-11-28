@@ -53,6 +53,14 @@ Start a model server first (LM Studio, Ollama, Lemonade or llama.cpp), then in t
 
 Full notes: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 
+## What's new in v0.4.2
+
+| Feature | What you get | Read more |
+|---|---|---|
+| **Optional extras provisioner** | `pedacito deps` shows each optional extra's installed/version state and installs one (`pedacito deps install vision --yes`), via `pipx inject` or `pip install`, always after confirmation and never through a shell. The GUI Settings dialog lists the same extras with a preview. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Default projects folder** | `default_projects_dir` makes `pedacito new NAME`, the TUI `/new` and the GUI folder browser open new projects in one place. | [CONFIG.md](docs/CONFIG.md) |
+| **Stale-only recalibration** | A **Re-calibrate Stale Only** button and compact profile-card chips (Fresh/Stale/Uncalibrated, tok/s, edit-clean%) re-measure only the local models whose card is missing or stale. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+
 ## What's new in v0.3.3
 
 | Feature | What you get | Read more |

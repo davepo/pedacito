@@ -78,7 +78,10 @@ same core set without installing Pedacito itself.
 Optional extras: `pip install -e ".[full]"` adds screenshots and the headless
 browser, or pick one with `pip install -e ".[vision]"` (screenshots) or
 `pip install -e ".[browser]"` for the headless browser (then run
-`python -m playwright install chromium`).
+`python -m playwright install chromium`). After installing, `pedacito deps`
+shows which extras are installed and their exact install command, and
+`pedacito deps install browser --yes` installs one without reinstalling
+Pedacito itself.
 
 ---
 
