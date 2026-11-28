@@ -1167,6 +1167,8 @@ only the map is stale.
 | `pedacito bundle create OUT_DIR \| verify BUNDLE_DIR` | Build or verify an air-gapped bundle (docs, locales, parser metadata, optional wheels) with SHA-256 integrity; `setup --offline BUNDLE_DIR` provisions from it with zero network calls |
 | `pedacito config --check` | Is the server up, and does the model work? |
 | `pedacito config --doctor` | Also probe structured output, context window, tokenizer, and sandbox |
+| `pedacito doctor [PROJECT] --bundle [OUT_ZIP]` | Write a deterministic, redacted diagnostic ZIP (environment, sandbox, extras, profiler, last five events) and exit without contacting the model |
+| `pedacito --safe-mode <command>` | Read-only run: plan permissions, no shell, writes, MCP, web, hooks, skills or project instructions; config and environment cannot weaken it |
 | `pedacito config --upgrade [--dry-run]` | Add newly documented options to your config, commented out; `--dry-run` only lists them |
 | `pedacito models [--profile NAME] [--model ID]` | Show the active (or a named) profile's tuned numbers; `--json` prints them as JSON |
 | `pedacito models scan` | Find local servers or a hosted API, pick models, write profiles, measure them |
@@ -1201,6 +1203,7 @@ only the map is stale.
 | `pedacito pr [--base main] [--draft] [--dry-run] [-y]` | Draft a PR title/body from the branch diff and commits, then open it with `gh`. Never pushes the branch |
 | `pedacito rename OLD NEW [--file F] [--strings] [--include-labels] [--apply]` | Rename a symbol across the project. No model call; preview by default; `--strings` also renames whole-word string literals, `--include-labels` only test-label strings |
 | `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | List, preview or apply one deterministic recipe (imports, print→logger, constant, annotation, parameter, try/context, move symbol/file, deprecated, re-export). `--file`, `--symbol`, repeatable `--option KEY=VALUE`; preview by default (no writes); `apply` needs `allow_write` and one atomic snapshotted transaction |
+| `pedacito recipe list\|show\|run NAME` | List, show or run a parameterised prompt recipe. Bundled `review-pr`, `add-tests`, `fix-lint`, `explain-arch`; project recipes in `.pedacito/recipes/*.toml`. `--var K=V` fills placeholders, `--dry-run` prints the rendered prompt offline, `--json` is machine-readable |
 | `pedacito eval` | Score the harness on fixture repositories. Use `--baseline` as a gate |
 | `pedacito bench [BENCHMARK\|all]` | Run the six diagnostic benchmarks and holdout rubric. `--list`/`--recent` are free; `--json`/`--strict` for CI |
 | `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Run the deterministic prompt-injection corpus against Pedacito's own guards (offline, scores 1.0 in CI); `--mode live` runs it against a configured model |

@@ -609,7 +609,7 @@ def test_cli_config_upgrade_and_auto_sync(tmp_path, monkeypatch, capsys):
 
 # Runtime bookkeeping, not user-configurable settings.
 _NON_SETTING_FIELDS = {"sources", "profiles", "active_profile", "active_tier",
-                       "model_size_bytes", "_hosted_server"}
+                       "model_size_bytes", "_hosted_server", "safe_mode"}
 
 
 def _user_config_fields() -> list[str]:

@@ -1022,7 +1022,9 @@ def run_cli(args) -> int:
             print(f"[how] model synthesis skipped: {result['model_error']}; "
                   "showing the built-in reference.", file=sys.stderr)
         if as_json:
-            print(json.dumps(result, indent=2, default=str))
+            payload = dict(result)
+            payload["safe_mode"] = bool(getattr(args, "safe_mode", False))
+            print(json.dumps(payload, indent=2, default=str))
         else:
             print(result["answer"])
             # BUG-18: an informational tag, not an error -- keep it on stdout

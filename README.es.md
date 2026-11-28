@@ -60,6 +60,9 @@ Notas completas: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 | **Provisión de extras opcionales** | `pedacito deps` muestra el estado instalado/versión de cada extra opcional e instala uno (`pedacito deps install vision --yes`), con `pipx inject` o `pip install`, siempre tras confirmación y nunca a través de un shell. El diálogo de Ajustes lista los mismos extras con una vista previa. | [USAGE.md](docs/es/USAGE.md#la-cli-de-un-vistazo) |
 | **Carpeta de proyectos por defecto** | `default_projects_dir` hace que `pedacito new NAME`, el `/new` de la TUI y el navegador de carpetas de la GUI abran los proyectos nuevos en un solo lugar. | [CONFIG.md](docs/es/CONFIG.md) |
 | **Recalibración solo de obsoletos** | Un botón **Recalibrar solo los obsoletos** y chips compactos en las tarjetas de perfil (Fresco/Obsoleto/Sin calibrar, tok/s, % edición limpia) vuelven a medir solo los modelos locales cuya tarjeta falta o está obsoleta. | [USAGE.md](docs/es/USAGE.md#la-cli-de-un-vistazo) |
+| **Recetas de prompt** | `pedacito recipe list\|show\|run` ejecuta las recetas incluidas `review-pr`, `add-tests`, `fix-lint` y `explain-arch`, o las tuyas en `.pedacito/recipes/*.toml`; `--var K=V` rellena marcadores y `--dry-run` imprime sin conexión. | [USAGE.md](docs/es/USAGE.md#recetas-de-prompt) |
+| **Paquete de diagnóstico redactado** | `pedacito doctor --bundle [OUT_ZIP]` escribe un ZIP de diagnóstico determinista con el entorno, el sandbox, los extras, la instantánea del perfilador y los últimos cinco eventos, todo redactado; no incluye código fuente, `.env` ni secretos sin procesar. | [SECURITY.md](docs/es/SECURITY.md) |
+| **Modo seguro** | `pdc --safe-mode <comando>` fuerza permisos de plan y desactiva shell, escrituras, MCP, web, hooks, skills e instrucciones del proyecto; los archivos de configuración y `PEDACITO_*` no pueden debilitarlo. | [CONFIG.md](docs/es/CONFIG.md#modo-seguro-safe_mode---safe-mode) |
 
 ## Novedades de la v0.3.3
 

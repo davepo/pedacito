@@ -996,6 +996,25 @@ max_tokens = 0
 max_steps = 0
 ```
 
+## Modo seguro (`safe_mode`, `--safe-mode`)
+
+`safe_mode` es un interruptor de ejecución, no un ajuste del archivo de
+configuración. Pasa `--safe-mode` antes de cualquier comando
+(`pdc --safe-mode ask ...`, `pdc --safe-mode doctor --bundle ...`,
+`pdc --safe-mode recipe run ...`) para ejecutar una sesión de solo lectura:
+`permission_mode` queda fijado en `"plan"`, y `allow_shell`, `allow_write`,
+`allow_mcp`, `enable_mcp`, `enable_web` y `allow_fetch` quedan en false,
+`hooks` se vacía y `use_skills` y `use_project_instructions` se desactivan. La
+CLI imprime un aviso de una línea y cualquier JSON que emita incluye
+`"safe_mode": true`.
+
+El valor nunca se lee de `<proyecto>/.pedacito.toml` ni de una variable de
+entorno `PEDACITO_SAFE_MODE`. Un archivo puede mencionar `safe_mode` por
+compatibilidad futura, pero se ignora; solo la bandera o una llamada explícita
+a `config.apply_safe_mode(cfg)` pueden activarlo. Nada de lo que haga la
+configuración del proyecto o el entorno puede desactivar el modo seguro, y el
+bucle vuelve a aplicar las mismas restricciones en cada límite de tarea.
+
 ## Resolución del entorno
 
 Pedacito resuelve el entorno del proyecto sin ejecutar nada.

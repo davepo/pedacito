@@ -281,6 +281,10 @@ COMMON_FLAGS = [
      "help": "one JSON event per line on stdout; human text on stderr"},
     {"flag": "--max-cost USD",
      "help": "stop before the next call at this estimated spend"},
+    {"flag": "--safe-mode",
+     "help": "read-only run: plan permissions; no shell, writes, MCP, web, "
+             "hooks, skills or project instructions (config and environment "
+             "cannot weaken it)"},
 ]
 
 CLI_COMMANDS = [
@@ -1133,7 +1137,7 @@ CLI_COMMANDS = [
     },
     {
         "name": "doctor",
-        "usage": "pedacito doctor [PROJECT] [--profile NAME] [--config FILE]",
+        "usage": "pedacito doctor [PROJECT] [--bundle [OUT_ZIP]] [--profile NAME] [--config FILE]",
         "summary": "Alias of `pedacito config --doctor`: connects to the "
                    "model, probes structured output, reports the sandbox and "
                    "the detected test command, and prints the offline-resolved "
@@ -1141,23 +1145,67 @@ CLI_COMMANDS = [
                    "package manager and evidence). Resolution only reads local "
                    "metadata and executable presence: it never runs an "
                    "activation script, uv/poetry/conda/tox/nox, npx, an "
-                   "install, or a network request.",
+                   "install, or a network request. With --bundle it writes a "
+                   "deterministic, redacted diagnostic ZIP instead and exits "
+                   "without contacting the model; every member is passed "
+                   "through safety.redact and the secret scanner, and no "
+                   "source or .env file is included.",
         "keywords": ["doctor", "environment", "environment resolver",
                      "venv", "virtualenv", "uv", "poetry", "pipenv", "conda",
                      "tox", "nox", "pnpm", "yarn", "bun", "cargo", "go",
-                     "interpreter", "python", "health check", "diagnose"],
+                     "interpreter", "python", "health check", "diagnose",
+                     "support bundle", "diagnostic zip", "doctor bundle",
+                     "redacted report"],
         "examples": [
             "pedacito doctor .",
             "pedacito doctor --profile big",
+            "pedacito doctor . --bundle pedacito-doctor.zip",
             "pedacito config --doctor",
         ],
         "flags": [
             {"flag": "PATH...", "help": "the project (default: .)"},
             {"flag": "--root DIR", "help": "project root"},
+            {"flag": "--bundle [OUT_ZIP]",
+             "help": "write a deterministic, redacted diagnostic ZIP and "
+                     "exit without connecting to the model"},
+            {"flag": "--json", "help": "print the doctor-bundle metadata as JSON"},
             {"flag": "--profile NAME",
              "help": "apply a [profiles.NAME] block from your config"},
             {"flag": "--config FILE", "help": "use this config file as well"},
             {"flag": "--lang en|es", "help": "interface language"},
+        ],
+    },
+    {
+        "name": "recipe",
+        "usage": "pedacito recipe list|show|run NAME [PROJECT] [--var K=V ...] [--dry-run] [--json]",
+        "summary": "Prompt recipes are parameterised tasks saved as TOML. "
+                   "`list` shows the bundled review-pr, add-tests, fix-lint and "
+                   "explain-arch recipes plus your own; `show` prints one "
+                   "prompt; `run` renders it with repeatable --var values and "
+                   "runs the result through the ordinary ask engine unless "
+                   "--dry-run prints it offline. Project recipes live in "
+                   ".pedacito/recipes/*.toml and user recipes in the user "
+                   "config's recipes/ folder; a project recipe wins over a "
+                   "user recipe and both win over a bundled one.",
+        "keywords": ["recipe", "prompt recipe", "reusable prompt", "task "
+                     "template", "review pr", "add tests", "fix lint",
+                     "explain architecture", "--var", "dry run"],
+        "examples": [
+            "pedacito recipe list",
+            "pedacito recipe show review-pr",
+            "pedacito recipe run review-pr --var base=main --dry-run",
+            "pedacito recipe run add-tests --var target=src/sync.py --apply",
+            "pedacito recipe list --json",
+        ],
+        "flags": [
+            {"flag": "list", "help": "list bundled, user and project recipes"},
+            {"flag": "show NAME", "help": "show one recipe and its prompt"},
+            {"flag": "run NAME", "help": "render the recipe and run it as an ask task"},
+            {"flag": "--var K=V", "help": "set a prompt variable; repeatable"},
+            {"flag": "--dry-run", "help": "print the rendered prompt offline"},
+            {"flag": "--apply", "help": "permit edits when the recipe asks for them"},
+            {"flag": "--plan", "help": "run the recipe through the planner"},
+            {"flag": "--json", "help": "print structured recipe or run metadata"},
         ],
     },
     {
@@ -4740,6 +4788,9 @@ def _fallback_schema() -> list[dict]:
     for field in fields(Config):
         if not hasattr(base, field.name) or field.name.startswith("_"):
             continue
+        if field.name == "safe_mode":
+            # Runtime-only: `settings_dictionary` adds its own card below.
+            continue
         if field.default is not MISSING:
             default = field.default
         elif field.default_factory is not MISSING:
@@ -4857,6 +4908,25 @@ def settings_dictionary() -> list[dict]:
             "toml": 'default_profile = "my-profile"',
             "keywords": ["default model", "default profile", "startup model",
                          "profile"],
+        })
+    # Safe mode is runtime-only (never read from config.toml), so it is not
+    # in the GUI schema; it still needs a searchable card for `pdc how`.
+    if "safe_mode" not in known:
+        entries.append({
+            "key": "safe_mode", "title": "safe mode",
+            "group": "Safety", "type": "bool", "default": False,
+            "default_text": "false",
+            "help": "Read-only mode set by `pdc --safe-mode`: plan "
+                    "permissions, no shell, writes, MCP, web, hooks, skills "
+                    "or project instructions. It is never read from "
+                    "`.pedacito.toml` or PEDACITO_* environment variables, so "
+                    "a project or environment cannot weaken it.",
+            "choices": None, "secret": False,
+            "gui": "⚙ Settings → Safety → safe_mode (CLI flag --safe-mode)",
+            "profile_gui": "",
+            "toml": "# safe_mode is a CLI flag: pedacito --safe-mode <command>",
+            "keywords": ["safe mode", "read only", "lockdown", "read-only",
+                         "no writes", "no shell", "restricted", "plan mode"],
         })
     return entries
 
