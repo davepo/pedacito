@@ -814,6 +814,36 @@ These are real boundaries. Read them before you rely on Pedacito for untrusted c
 - **The sandbox is defence in depth, not a promise against a determined adversary or a
   kernel bug.**
 
+## Notifications, the Agents panel and the webhook (v0.4.2)
+
+Notifications carry run outcomes out of the process, so they follow the same rules as
+the rest of the outbound surface:
+
+- **Redaction first.** Every channel (desktop, bell, GUI toast, webhook) receives the
+  same payload, after `safety.redact` and `security.redact_secrets_in_text` have run on
+  the title and body. The webhook body is scanned once more with
+  `security.scan_text_for_secrets` before it is sent. If the scan still finds a secret,
+  the body is emptied; if the payload still contains one, the send is refused.
+- **The webhook is an execution setting.** `notify_webhook_url` and
+  `notify_webhook_events` sit in `EXEC_FIELDS`, so a project's `.pedacito.toml` cannot
+  point notifications at a host until you review the file and run `pedacito trust`.
+- **SSRF guard.** The URL goes through `security.ssrf_error`, and its hostname is
+  resolved once and every address checked with `security.resolve_checked`. Loopback,
+  private, link-local and metadata addresses are refused unless the host is named in
+  `fetch_allowed_hosts`. The POST then connects to the validated address, with the
+  hostname kept for TLS and the Host header, and redirects are not followed.
+- **Bounded and off the run loop.** A 5 second timeout, and the webhook runs on a
+  daemon thread so a slow endpoint never holds up a run.
+- **Argv only.** Desktop notifiers run without a shell. Text reaches `osascript` and
+  `notify-send` as arguments, and PowerShell reads it from environment variables, so
+  no notification text is ever parsed as code.
+
+The Agents panel (`GET /api/agents`, plus the attach, steer, cancel and diff actions)
+follows the same redaction rules: task text, errors, changed file names and the diff
+are redacted before they reach the page, and the page renders them as text, never as
+HTML. Session ids are checked against a plain identifier pattern before they are placed
+in a daemon URL.
+
 ## Autopsy, tool inspector and `--allow-tool`
 
 - `pedacito autopsy`, the GUI "Why did this fail?" item and `GET /api/autopsy` only read

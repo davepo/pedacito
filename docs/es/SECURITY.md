@@ -820,6 +820,36 @@ Estos son límites reales. Léelos antes de depender de Pedacito para código no
 - **El sandbox es defensa en profundidad, no una promesa contra un adversario decidido ni contra un
   error del kernel.**
 
+## Notificaciones, el panel de agentes y el webhook (v0.4.2)
+
+Las notificaciones sacan los resultados de las ejecuciones fuera del proceso, así que siguen
+las mismas reglas que el resto de la salida de red:
+
+- **Primero la redacción.** Cada canal (escritorio, campana, aviso de la GUI y webhook) recibe
+  el mismo contenido, después de que `safety.redact` y `security.redact_secrets_in_text`
+  hayan procesado el título y el cuerpo. El cuerpo del webhook se vuelve a escanear con
+  `security.scan_text_for_secrets` antes de enviarse. Si el escaneo aún encuentra un secreto, el
+  cuerpo se vacía; si el contenido sigue teniendo uno, no se envía nada.
+- **El webhook es un ajuste de ejecución.** `notify_webhook_url` y `notify_webhook_events`
+  están en `EXEC_FIELDS`, así que el `.pedacito.toml` de un proyecto no puede dirigir las
+  notificaciones a un host hasta que revises el archivo y ejecutes `pedacito trust`.
+- **Guardián SSRF.** La URL pasa por `security.ssrf_error`, y su nombre de host se resuelve una
+  sola vez; cada dirección se comprueba con `security.resolve_checked`. Las direcciones de bucle
+  local, privadas, de enlace local y de metadatos se rechazan salvo que el host figure en
+  `fetch_allowed_hosts`. El `POST` se conecta a la dirección validada, conservando el nombre de
+  host para TLS y la cabecera Host, y no se siguen redirecciones.
+- **Acotado y fuera del bucle de ejecución.** Tiempo límite de 5 segundos, y el webhook corre en
+  un hilo demonio para que un endpoint lento nunca detenga una ejecución.
+- **Solo argv.** Los notificadores de escritorio se ejecutan sin shell. El texto llega a
+  `osascript` y `notify-send` como argumentos, y PowerShell lo lee de variables de entorno, así
+  que ningún texto de notificación se interpreta como código.
+
+El panel de agentes (`GET /api/agents`, más las acciones de adjuntar, dirigir, cancelar y ver el
+diff) sigue las mismas reglas de redacción: la tarea, los errores, los nombres de archivo
+modificados y el diff se redactan antes de llegar a la página, y la página los muestra como texto,
+nunca como HTML. Los identificadores de sesión se comprueban con un patrón simple antes de
+colocarlos en una URL del daemon.
+
 ## Autopsia, inspector de herramientas y `--allow-tool`
 
 - `pedacito autopsy`, el elemento de la GUI "¿Por qué falló?" y `GET /api/autopsy`

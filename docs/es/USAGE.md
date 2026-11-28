@@ -1093,6 +1093,27 @@ flujo JSON encadenado puede corromperse. Para una salida limpia apta para máqui
 (`pedacito ask . -t "..." --json 2>$null`), o ejecuta el comando en PowerShell 7 o `cmd.exe`, que
 combinan stderr como texto plano.
 
+### Panel de agentes y notificaciones
+
+Con sesiones en segundo plano en marcha (`--background`, o `pedacito daemon start`), el
+botón **Agentes** de la barra superior abre una lista en vivo de cada sesión del daemon:
+estado (`en curso`, `esperando permiso`, `terminada`, `fallida`, `inactiva`), tarea,
+progreso, número de tokens, coste y archivos modificados. La lista se actualiza cada
+pocos segundos mientras está abierta.
+
+- **Adjuntar** registra la GUI como cliente de la sesión.
+- **Dirigir** encola una nota; la sesión la lee entre sus pasos.
+- **Cancelar** detiene la ejecución actual de la sesión. Los archivos que ya escribió
+  se quedan en disco.
+- **Diff** abre los cambios de la sesión frente a `HEAD`, redactados de secretos.
+  Desde esta vista no se aplica nada.
+
+Las notificaciones te avisan cuando una ejecución termina, falla, espera una decisión de
+permiso o alcanza un presupuesto. La GUI muestra un aviso emergente por defecto. Los avisos
+de escritorio, la campana del terminal y el webhook están desactivados hasta que los
+actives. Configuración → Todos los ajustes → busca `notify_`, o consulta
+[Notificaciones en CONFIG](CONFIG.md#notificaciones-notify_desktop-notify_bell-notify_gui-notify_webhook_url-notify_webhook_events).
+
 ### `gui`: panel de control en el navegador
 
 ```bash

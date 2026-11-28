@@ -1089,6 +1089,24 @@ machine output, discard stderr (`pedacito ask . -t "..." --json 2>$null`), or
 run the command under PowerShell 7 or `cmd.exe`, which merge stderr as plain
 text.
 
+### Agents panel and notifications
+
+With background sessions running (`--background`, or `pedacito daemon start`), the
+top bar's **Agents** button opens a live list of every daemon session: status
+(`running`, `waiting for permission`, `done`, `failed`, `idle`), task, progress, token
+count, cost and changed files. The list refreshes every few seconds while it is open.
+
+- **Attach** registers the GUI as a client of the session.
+- **Steer** queues a note; the session reads it between its steps.
+- **Cancel** stops the session's current run. Files it already wrote stay on disk.
+- **Diff** opens the session's changes against `HEAD`, redacted for secrets.
+  Nothing is applied from this view.
+
+Notifications tell you when a run finishes, fails, waits for a permission decision,
+or hits a budget. The GUI shows a toast by default. Desktop popups, the terminal bell
+and a webhook are off until you turn them on. Settings → All settings → search
+`notify_`, or see [Notifications in CONFIG](CONFIG.md#notifications-notify_desktop-notify_bell-notify_gui-notify_webhook_url-notify_webhook_events).
+
 ### `gui`: browser control panel
 
 ```bash

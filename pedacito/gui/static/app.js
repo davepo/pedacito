@@ -1013,6 +1013,12 @@ function connect(seq) {
     if (e && e.message) PDC.toast(e.message);
     refreshState();
   });
+  // WP-4202B: run finished / failed / permission / budget (redacted server-side).
+  on('notify', (e) => {
+    if (!e || !e.title) return;
+    PDC.toast(e.body ? e.title + ' \u2014 ' + e.body : e.title,
+      e.event === 'failed' || e.event === 'budget');
+  });
   on('interleaved', (e) => {
     // Live tool-call cards from the interleaved engine. Append locally so
     // the Activity pane moves without a /api/state round trip; the poll
@@ -4144,6 +4150,104 @@ function procsDialog() {
   PDC.api('/api/procs').then(paint, () => { status.textContent = 'The GUI server did not answer.'; });
 }
 
+// ---- Agent View (WP-4202B): live daemon / background sessions --------------
+// Polls GET /api/agents while the dialog is open (the poll stops on close).
+// The server already redacted session text; here every field still reaches the
+// page only through text nodes (h() / textContent), never innerHTML.
+const AGENT_ACTIVE = ['running', 'waiting_permission'];
+function agentsDialog() {
+  const list = h('div', { class: 'agent-list' });
+  const status = h('div', { class: 'muted small-text', style: 'margin-bottom:8px' });
+  const body = h('div', {}, status, list);
+  let timer = null;
+  let closed = false;
+  const stop = () => { closed = true; if (timer) clearInterval(timer); };
+  const enc = (sid) => encodeURIComponent(sid);
+  const act = (a, verb, payload, okText) => PDC.api('/api/agents/' + enc(a.session_id) + '/' + verb, payload)
+    .then((j) => {
+      if (j && j.ok) { PDC.toast(okText); poll(); }
+      else PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true);
+    }, () => PDC.toast(PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true));
+  const showDiff = (a, j) => {
+    const files = j.changed_files || [];
+    const pre = h('pre', { class: 'diffwrap mono', style: 'max-height:60vh;overflow:auto;white-space:pre;margin:0',
+      text: j.diff || PDC.t('gui.agents.no_diff', null, 'No changes against HEAD.') });
+    const note = j.truncated ? h('div', { class: 'muted small-text', text: PDC.t('gui.agents.truncated', null, 'Diff shortened to the first 200 KB.') }) : null;
+    const names = files.length ? h('ul', { class: 'agent-files' }, files.map((f) => h('li', { text: f }))) : null;
+    PDC.modal(PDC.t('gui.agents.diff_modal', { id: a.session_id }, 'Diff of ' + a.session_id), h('div', {}, names, note, pre),
+      [{ label: 'Close' }], { wide: true });
+  };
+  const card = (a) => {
+    const st = a.state || 'idle';
+    const active = AGENT_ACTIVE.indexOf(st) >= 0;
+    const prog = a.progress || {};
+    const progText = prog.max_steps ? (prog.step || 0) + ' / ' + prog.max_steps : (prog.phase || '');
+    const tokens = (a.tokens && a.tokens.total) || 0;
+    const cost = Number(a.cost_usd || 0);
+    const files = a.changed_files || [];
+    const attached = (a.attached_clients || []).indexOf('gui') >= 0;
+    const title = a.task || PDC.t('gui.agents.no_task', null, '(no task yet)');
+    const tagClass = 'tag agent-' + st + (st === 'running' ? ' act' : st === 'waiting_permission' ? ' warn' : '');
+    return h('div', { class: 'note-box agent-card' },
+      h('div', { class: 'row' },
+        h('b', { class: 'ellip', text: title }),
+        h('span', { class: tagClass, text: PDC.t('gui.agents.status.' + st, null, st) }),
+        a.background ? h('span', { class: 'tag', text: PDC.t('gui.agents.background', null, 'background') }) : null,
+        attached ? h('span', { class: 'tag', text: PDC.t('gui.agents.attached', null, 'attached') }) : null,
+        h('span', { class: 'grow' })),
+      h('div', { class: 'muted small-text' },
+        h('span', { class: 'mono', text: a.session_id || '' }),
+        progText ? ' \u00b7 ' + progText : '',
+        ' \u00b7 ' + PDC.t('gui.agents.tokens', { count: PDC.fmtInt(tokens) }, PDC.fmtInt(tokens) + ' tokens'),
+        ' \u00b7 $' + cost.toFixed(4)),
+      a.error ? h('div', { class: 'note-box err', text: a.error }) : null,
+      files.length ? h('div', { class: 'muted small-text', style: 'margin-top:4px',
+        text: PDC.t('gui.agents.changed', { count: files.length }, 'Changed files (' + files.length + ')') }) : null,
+      files.length ? h('ul', { class: 'agent-files' }, files.slice(0, 20).map((f) => h('li', { text: f })),
+        files.length > 20 ? h('li', { class: 'muted', text: PDC.t('gui.agents.more_files', { count: files.length - 20 }, '+' + (files.length - 20) + ' more') }) : null) : null,
+      h('div', { class: 'agent-actions' },
+        h('button', { class: 'small', title: PDC.t('gui.agents.attach_title', null, 'attach this GUI to the session'),
+          text: PDC.t('gui.agents.attach', null, 'Attach'),
+          onclick: () => act(a, 'attach', {}, PDC.t('gui.agents.attach_ok', { id: a.session_id }, 'Attached to ' + a.session_id + '.')) }),
+        h('button', { class: 'small', disabled: !active,
+          title: PDC.t('gui.agents.steer_title', null, 'queue a note the session reads between its steps'),
+          text: PDC.t('gui.agents.steer', null, 'Steer'),
+          onclick: () => PDC.prompt(PDC.t('gui.agents.steer_prompt', null, 'Steer this session'), '',
+            PDC.t('gui.agents.steer_ok', null, 'Send'), PDC.t('gui.agents.steer_ph', null, 'e.g. skip the migration and focus on tests'))
+            .then((text) => { if (text) act(a, 'steer', { message: text }, PDC.t('gui.agents.steer_sent', null, 'Note queued for the session.')); }) }),
+        h('button', { class: 'small danger', disabled: !active,
+          title: PDC.t('gui.agents.cancel_title', null, "stop this session's current run"),
+          text: PDC.t('gui.agents.cancel', null, 'Cancel'),
+          onclick: () => PDC.confirm(PDC.t('gui.agents.cancel_confirm', null, "Cancel this session's run? Anything it already wrote stays on disk."), PDC.t('gui.agents.cancel', null, 'Cancel'), true)
+            .then((ok) => { if (ok) act(a, 'cancel', {}, PDC.t('gui.agents.cancelled', null, 'Cancel requested.')); }) }),
+        h('button', { class: 'small', title: PDC.t('gui.agents.diff_title', null, "show the session's diff (redacted)"),
+          text: PDC.t('gui.agents.diff', null, 'Diff'),
+          onclick: () => PDC.api('/api/agents/' + enc(a.session_id) + '/diff').then((j) => {
+            if (j && j.ok) showDiff(a, j);
+            else PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true);
+          }, () => PDC.toast(PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true)) })));
+  };
+  function paint(j) {
+    if (closed) return;
+    clear(list);
+    if (!j || !j.ok) { status.textContent = (j && j.detail) || ''; return; }
+    const rows = j.agents || [];
+    status.textContent = rows.length ? PDC.t('gui.agents.count', { count: rows.length }, rows.length + ' session(s)') : '';
+    if (!rows.length) {
+      list.appendChild(h('div', { class: 'tip', text: PDC.t('gui.agents.empty', null, 'No live sessions. Background runs appear here while they run; start one with --background.') }));
+      return;
+    }
+    rows.forEach((a) => list.appendChild(card(a)));
+  }
+  function poll() {
+    if (closed) return;
+    PDC.api('/api/agents').then(paint, () => { status.textContent = PDC.t('gui.agents.offline', null, 'The GUI server did not answer.'); });
+  }
+  PDC.modal(PDC.t('gui.agents.title', null, 'Agents'), body, [{ label: 'Close' }], { wide: true, onClose: stop });
+  poll();
+  timer = setInterval(poll, 3000);
+}
+
 // "Why did this fail?": the read-only autopsy of the last run. The server
 // classifies it from typed events only; an unknown category means no evidence.
 function autopsyDialog() {
@@ -4688,6 +4792,8 @@ function TopBar() {
                   onClick=${openRulesDialog}>\uD83D\uDCDC ${PDC.t('gui.rules', null, 'Rules')}</button>
           <button id="serversBtn" title=${PDC.t('gui.servers_title', null, 'live VRAM/RAM and local model-server lifecycle')}
                   onClick=${() => serversDialog()}>${PDC.t('gui.servers', null, 'Servers')}</button>
+          <button id="agentsBtn" title=${PDC.t('gui.agents_title', null, 'live view of background and daemon sessions: attach, steer, cancel, open diff')}
+                  onClick=${() => agentsDialog()}>${PDC.t('gui.agents', null, 'Agents')}</button>
           <button id="benchBtn" title=${PDC.t('gui.benchmarks_title', null, 'run a diagnostic benchmark against a configured profile')} onClick=${() => openBenchmarks()}>\u25A6 ${PDC.t('gui.benchmarks', null, 'Benchmarks')}</button>
           <button id="arenaBtn" title=${PDC.t('gui.arena_title', null, 'compare two models on one prompt in isolated sandboxes, then apply the winner')}
                   disabled=${!s.root} onClick=${() => openArena()}>\u2694 ${PDC.t('gui.arena', null, 'Arena')}</button>

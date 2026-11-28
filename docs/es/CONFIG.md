@@ -425,6 +425,46 @@ atómica; un cambio de versión o de declaración invalida la clave anterior. La
 caché no sustituye la lectura del código fuente del proyecto, y un resultado
 derivado de ejecución nunca se reutiliza después de retirar el consentimiento.
 
+## Notificaciones (`notify_desktop`, `notify_bell`, `notify_gui`, `notify_webhook_url`, `notify_webhook_events`)
+
+Pedacito puede avisarte cuando una ejecución termina, falla, necesita una decisión de
+permiso o alcanza un presupuesto. Hay cuatro canales, cada uno con su propio ajuste:
+
+| Ajuste | Por defecto | Qué hace |
+|---|---|---|
+| `notify_desktop` | `false` | Aviso de escritorio: `notify-send` en Linux, `osascript` en macOS, PowerShell en Windows. Se omite en silencio en una máquina sin pantalla o si falta la herramienta. |
+| `notify_bell` | `false` | Campana del terminal (BEL), solo si el terminal es un TTY. |
+| `notify_gui` | `true` | Aviso emergente en la GUI del navegador. |
+| `notify_webhook_url` | `""` | `POST` en JSON a esta URL. Vacío desactiva el webhook. |
+| `notify_webhook_events` | `["done", "failed", "permission", "budget"]` | Eventos que recibe el webhook. |
+
+Eventos: `done` (una ejecución terminó), `failed` (una ejecución lanzó un error),
+`permission` (hay una solicitud de permiso esperando tu decisión) y `budget` (un
+presupuesto de coste, tokens o pasos detuvo la ejecución). Los canales de escritorio,
+campana y GUI avisan de los cuatro eventos; solo el webhook filtra por
+`notify_webhook_events`. La GUI avisa de sus propias ejecuciones, y el daemon en
+segundo plano avisa cuando termina una sesión en segundo plano.
+
+El webhook tiene reglas propias:
+
+- `notify_webhook_url` es un ajuste de ejecución. El `.pedacito.toml` de un proyecto
+  no puede fijarlo, y solo se respeta tras `pedacito trust` (o desde tu configuración
+  de usuario).
+- La dirección pasa por el mismo guardián SSRF que `fetch`: las direcciones de bucle
+  local, privadas, de enlace local y de metadatos se rechazan salvo que el host figure
+  en `fetch_allowed_hosts`. La conexión queda fijada a la dirección que se comprobó.
+- La petición expira a los 5 segundos y nunca bloquea la ejecución.
+- El cuerpo incluye `source`, `event`, `title`, `body`, `session_id`, `project`,
+  `cost_usd` y `timestamp`. El título y el cuerpo se redactan de secretos antes de salir
+  de Pedacito, y el cuerpo se vuelve a escanear antes de enviarlo.
+
+```toml
+notify_gui = true
+notify_desktop = true
+notify_webhook_url = "https://hooks.example.com/pedacito"
+notify_webhook_events = ["failed", "permission"]
+```
+
 ## Hooks
 
 Los hooks ejecutan tu propio programa en momentos bien definidos:

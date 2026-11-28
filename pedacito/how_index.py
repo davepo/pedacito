@@ -3080,6 +3080,48 @@ GUI_TOPICS = [
         "cli": ["config"],
     },
     {
+        "id": "agent-view",
+        "title": "Watch and steer background sessions (Agents)",
+        "summary": "The Agents panel lists the live daemon and background sessions: "
+                   "status, task, progress, tokens, cost and changed files. Attach, "
+                   "steer, cancel or open a redacted diff from each card.",
+        "steps": [
+            "Start a background session from the CLI with --background (the "
+            "daemon starts with it, or run pedacito daemon start)",
+            "Top bar → Agents: the list refreshes every few seconds while it is open",
+            "Steer queues a note the session reads between its steps; Cancel stops "
+            "its current run and keeps what it already wrote",
+            "Diff shows the session's changes, redacted; nothing is applied from here",
+            "max_parallel_sessions caps how many background sessions run at once",
+        ],
+        "keywords": ["agents", "agent view", "background", "daemon", "sessions",
+                     "steer", "attach", "cancel background", "watch agent", "live"],
+        "settings": ["max_parallel_sessions", "daemon_auto_start"],
+        "cli": ["daemon"],
+    },
+    {
+        "id": "notifications",
+        "title": "Get notified when a run finishes, fails or needs permission",
+        "summary": "Desktop popups, the terminal bell, GUI toasts and an optional "
+                   "webhook report done, failed, permission and budget events. Each "
+                   "channel is opt-in except the GUI toast.",
+        "steps": [
+            "⚙ Settings → All settings → search notify_ → turn on the channels you want → Save",
+            "Or in config.toml: notify_desktop = true, notify_bell = true, notify_gui = true",
+            "Webhook: set notify_webhook_url and notify_webhook_events; a project file "
+            "cannot set the URL (it is a trusted setting)",
+            "Private or loopback webhook hosts are refused unless listed in fetch_allowed_hosts",
+            "Payloads are redacted for secrets before any channel sends them; a headless "
+            "machine skips the desktop popup silently",
+        ],
+        "keywords": ["notify", "notification", "notifications", "alert", "toast",
+                     "webhook", "bell", "desktop notification", "popup", "tell me when",
+                     "done notification"],
+        "settings": ["notify_desktop", "notify_bell", "notify_gui", "notify_webhook_url",
+                     "notify_webhook_events", "fetch_allowed_hosts"],
+        "cli": ["config"],
+    },
+    {
         "id": "green-ratchet",
         "title": "See an Auto step rolled back (green ratchet)",
         "summary": "Auto saves a snapshot before each step. A step that still fails "
@@ -4444,6 +4486,8 @@ _ES_SUMMARIES = {
     "gui:live-telemetry": "Un pie bajo el espacio de trabajo de la GUI muestra la ventana de contexto, los tokens del turno y de la sesión, la velocidad de generación, los aciertos de caché KV y los pliegues mientras corre una tarea; la CLI imprime los mismos números en una línea.",
     "gui:cli-gui-cheatsheet": "La GUI y la CLI usan el mismo motor; usa la que te quede más cerca de la tarea.",
     "gui:named-mcp-servers": "Las tablas [mcp_servers.<nombre>] describen un servidor stdio (command + args) o uno Streamable HTTP (url). La fase de recopilación solo muestra al modelo las herramientas que coinciden con la tarea actual.",
+    "gui:agent-view": "El panel Agentes lista las sesiones vivas del daemon y en segundo plano: estado, tarea, progreso, tokens, coste y archivos modificados. Desde cada tarjeta puedes adjuntar, dirigir, cancelar o abrir un diff redactado.",
+    "gui:notifications": "Notificaciones de escritorio, campana de terminal, avisos en la GUI y un webhook opcional avisan de ejecuciones terminadas, fallidas, permisos y presupuesto. Cada canal es opcional, salvo el aviso en la GUI; los secretos se redactan antes de enviar nada.",
     "cli:daemon": "Daemon sin interfaz y solo de loopback: un índice caliente y concesiones de modelo compartidas por sesiones de espacio de trabajo aisladas. Cada endpoint exige el token de portador de cada ejecución y nada queda expuesto fuera de 127.0.0.1.",
     "cli:config": "Muestra cada ajuste resuelto y de dónde viene; crea, prueba, imprime o añade opciones documentadas al archivo de configuración.",
     "cli:trust": "Aprueba el .pedacito.toml de este proyecto para que sus hooks, servidores MCP y comandos de verificación puedan ejecutarse.",
