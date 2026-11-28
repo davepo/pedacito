@@ -76,6 +76,27 @@ def _exhausted_budget(ctx: Any) -> str:
     return "" if ok else str(reason or "budget exceeded")
 
 
+def _as_int(value: Any) -> int:
+    """Coerce a token/step count from an event payload to a non-negative int."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _as_float(value: Any) -> float:
+    """Coerce a cost from an event payload to a float (never raises)."""
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+# Bus event kinds that advance the live supervision fields on a
+# `WorkspaceSession` while a background run executes (BUG-008 / UX #3).
+_LIVE_EVENT_KINDS = ("step", "gather_done", "call", "llm_start", "answer")
+
+
 def _state_path(state_dir: Path | str | None = None) -> Path:
     if state_dir is not None:
         return Path(state_dir).expanduser()
@@ -354,6 +375,11 @@ class DaemonServer:
             ctx.worktree = handle
             ctx.root = handle.path
             ws.worktree_branch = handle.branch
+            # BUG-001: the warm index was loaded from the PRIMARY root, but the
+            # agent and edit engine resolve every relative path against
+            # `idx.root`. Re-root a copy onto the worktree so reads and writes
+            # land in the isolated checkout, never the primary working tree.
+            ctx.idx = self._re_root_index(idx, handle.path)
         with self._lock:
             self._sessions[ctx.session_id] = ws
         bus.emit("session_created", root=str(ctx.root),
@@ -490,6 +516,23 @@ class DaemonServer:
         with self._lock:
             self._indexes.setdefault(key, idx)
             return self._indexes.get(key)
+
+    def _re_root_index(self, idx: Any, root: Path) -> Any:
+        """A fresh `Index` rooted at `root`, cloning the primary index's chunks
+        and metadata so the agent sees the worktree's files without sharing the
+        (mutable) primary index object. The worktree is a clean checkout of the
+        same HEAD, so the relative paths and line ranges stay valid."""
+        from .index import Index
+        if idx is None:
+            return Index(root, [])
+        return Index(
+            root,
+            list(getattr(idx, "chunks", []) or []),
+            dict(getattr(idx, "file_summaries", None) or {}),
+            dict(getattr(idx, "file_hashes", None) or {}),
+            dict(getattr(idx, "file_stats", None) or {}),
+            dict(getattr(idx, "file_imports", None) or {}),
+        )
 
     def _root_log(self, root: Path, cfg: Any) -> Any:
         try:
@@ -815,7 +858,9 @@ class DaemonServer:
         client = str(body.get("client_id") or body.get("clientId") or "http")
         ws.attached_clients.add(client)
         ws.task = task
-        ws.progress = {"phase": "running", "step": 0, "max_steps": 0}
+        ws.progress = {"phase": "running", "step": 0,
+                       "max_steps": int(getattr(ws.ctx.cfg, "max_steps", 0)
+                                         or 0)}
         ws.error = ""
         ws.state = "running"
         ws.last_activity = time.time()
@@ -827,10 +872,9 @@ class DaemonServer:
                      "state": ws.state}
 
     def _on_bus_event(self, session_id: str, env: Any) -> None:
-        """Mirror permission traffic into the session state and notify."""
+        """Mirror permission traffic and live run progress into the session."""
         kind = str(getattr(env, "kind", "") or "")
-        if kind not in ("permission_request", "permission_decision"):
-            return
+        payload = dict(getattr(env, "payload", None) or {})
         with self._lock:
             ws = self._sessions.get(session_id)
         if ws is None:
@@ -839,11 +883,46 @@ class DaemonServer:
             if ws.state == "waiting_permission":
                 ws.state = "running"
             return
-        if ws.state == "running":
-            ws.state = "waiting_permission"
-        payload = getattr(env, "payload", None) or {}
-        self._notify(ws, "permission",
-                     str(payload.get("action_summary") or "Permission requested"))
+        if kind == "permission_request":
+            if ws.state == "running":
+                ws.state = "waiting_permission"
+            self._notify(ws, "permission",
+                         str(payload.get("action_summary")
+                             or "Permission requested"))
+            return
+        self._on_live_event(ws, kind, payload)
+
+    def _on_live_event(self, ws: WorkspaceSession, kind: str,
+                       payload: dict[str, Any]) -> None:
+        """Advance `progress` / `tokens` / `cost_usd` / `last_activity` while a
+        background run executes, so `agents list` reads fresh values instead of
+        the values only written at completion (BUG-008 / UX #3)."""
+        if kind not in _LIVE_EVENT_KINDS:
+            return
+        ws.last_activity = time.time()
+        if kind == "step":
+            n = _as_int(payload.get("n"))
+            if n > 0:
+                prog = dict(getattr(ws, "progress", None) or {})
+                prog["phase"] = "running"
+                prog["step"] = n
+                ws.progress = prog
+        elif kind == "gather_done":
+            steps = _as_int(payload.get("steps"))
+            if steps:
+                prog = dict(getattr(ws, "progress", None) or {})
+                prog["step"] = steps
+                ws.progress = prog
+        elif kind == "call":
+            tokens = dict(getattr(ws, "tokens", None) or {})
+            pt = _as_int(payload.get("prompt_tokens"))
+            ct = _as_int(payload.get("completion_tokens"))
+            tokens["prompt"] = _as_int(tokens.get("prompt")) + pt
+            tokens["completion"] = _as_int(tokens.get("completion")) + ct
+            tokens["total"] = tokens["prompt"] + tokens["completion"]
+            ws.tokens = tokens
+            ws.cost_usd = _as_float(getattr(ws, "cost_usd", 0.0)) \
+                + _as_float(payload.get("cost"))
 
     def _notify(self, ws: WorkspaceSession, event: str, detail: str) -> None:
         """Fire the configured notification channels for `ws`; never raises."""
@@ -1159,6 +1238,13 @@ def run_task_in_session(ctx, task: str, apply_: bool = True) -> dict:
         if idx is None:
             idx = index_mod.Index(root, [])
     client = LLMClient(cfg)
+    # Route per-call usage into the session's event bus so `agents list` shows
+    # live tokens/cost while the run executes (BUG-008 / UX #3).
+    try:
+        from . import events as events_mod
+        events_mod.attach(client, events_mod.get(root, cfg))
+    except Exception:
+        pass
     agent = Agent(idx, client, cfg)
     tr = loop_mod.run_task(root, cfg, client, agent, idx, str(task),
                            apply=bool(apply_))
@@ -1193,7 +1279,7 @@ def run_task_in_session(ctx, task: str, apply_: bool = True) -> dict:
         "diff": "\n".join(diffs),
         "tokens": {"prompt": prompt, "completion": completion,
                    "total": prompt + completion},
-        "cost_usd": 0.0,
+        "cost_usd": float(stats.get("cost") or 0.0),
     }
 
 

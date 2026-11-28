@@ -3939,19 +3939,25 @@ def _cmd_daemon(args) -> int:
             return 0
         code, body = daemon_mod.daemon_request(
             "POST", "/v1/shutdown", {}, state_dir=state_dir, timeout=3.0)
-        deadline = time.time() + 5.0
+        acknowledged = code in (200, 202) and bool(
+            body.get("stopping") or body.get("ok"))
+        # Poll briefly (up to 3s) for the process/health endpoint to exit. The
+        # stop request is a success the moment the daemon acknowledges it, so
+        # `ok` must not read False just because the exit takes a moment.
+        deadline = time.time() + 3.0
         while time.time() < deadline:
             if daemon_mod.read_daemon_info(state_dir) is None:
                 break
             time.sleep(0.05)
         stopped = daemon_mod.read_daemon_info(state_dir) is None
+        ok = acknowledged or stopped
         if json_out:
-            print(json.dumps({"ok": stopped and code in (200, 202),
-                              "running": not stopped, "response": body}))
+            print(json.dumps({"ok": ok, "running": not stopped,
+                              "response": body}))
         else:
             print("daemon stopped" if stopped
                   else f"daemon stop requested (status {code})")
-        return 0 if stopped or code in (200, 202) else 1
+        return 0 if ok else 1
     if action == "sessions":
         if daemon_mod.read_daemon_info(state_dir) is None:
             if json_out:
@@ -4199,6 +4205,42 @@ def _cmd_watch(args) -> int:
     return 0
 
 
+def _session_summary(ws: dict) -> str:
+    """A compact human summary of one live session, for `agents attach`."""
+    lines = [f"session   {ws.get('session_id') or ''}",
+             f"state     {ws.get('state') or ''}"]
+    task = str(ws.get("task") or "").strip()
+    if task:
+        lines.append(f"task      {task}")
+    branch = str(ws.get("worktree_branch") or "")
+    root = str(ws.get("root") or "")
+    lines.append(f"root      {root}" + (f"  (worktree {branch})" if branch else ""))
+    prog = ws.get("progress") or {}
+    phase = str(prog.get("phase") or "")
+    step = int(prog.get("step") or 0)
+    max_steps = int(prog.get("max_steps") or 0)
+    if phase or step:
+        step_s = f"step {step}" + (f"/{max_steps}" if max_steps else "")
+        lines.append(f"progress  {phase} {step_s}".rstrip())
+    tokens = ws.get("tokens") or {}
+    pt = int(tokens.get("prompt") or 0)
+    ct = int(tokens.get("completion") or 0)
+    tt = int(tokens.get("total") or 0) or (pt + ct)
+    lines.append(f"tokens    {pt} in / {ct} out ({tt} total)")
+    try:
+        cost = float(ws.get("cost_usd") or 0.0)
+    except (TypeError, ValueError):
+        cost = 0.0
+    lines.append(f"cost      ${cost:.4f}")
+    changed = [str(f) for f in (ws.get("changed_files") or [])]
+    if changed:
+        lines.append(f"changed   {', '.join(changed)}")
+    error = str(ws.get("error") or "").strip()
+    if error:
+        lines.append(f"error     {error}")
+    return "\n".join(lines)
+
+
 def _cmd_agents(args) -> int:
     """`pedacito agents [list|attach|steer|cancel|diff] [SESSION_ID]` and its
     `pedacito sessions` alias: supervise live daemon/background sessions."""
@@ -4267,6 +4309,12 @@ def _cmd_agents(args) -> int:
         return 1
     if json_out:
         print(json.dumps(body, default=str))
+    elif action == "attach":
+        if body.get("ok") or body.get("session_id"):
+            print(_session_summary(body))
+        else:
+            print(f"attach {sid}: {body.get('error') or 'failed'}",
+                  file=sys.stderr)
     elif action == "diff":
         print(body.get("diff", "") or "(no diff)")
     elif body.get("ok"):
