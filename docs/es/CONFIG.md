@@ -1190,6 +1190,7 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `use_project_instructions` | `true` | Incluye el PEDACITO.md / AGENTS.md / CLAUDE.md del repositorio en cada prompt. |
 | `manage_gitignore` | `true` | En la primera ejecución, agrega .pedacito/ al .gitignore del proyecto. |
 | `create_ignore_file` | `true` | En la primera ejecución, crea un .pedacitoignore comentado. |
+| `default_projects_dir` | `""` | Carpeta padre donde se abren los proyectos nuevos por defecto (`pedacito new NAME`, el `/new` de la TUI y el navegador de carpetas de la GUI). Vacío significa el directorio actual o el padre del proyecto abierto; se expande `~`. |
 | `use_ripgrep` | `true` | Usa ripgrep para `grep` cuando está instalado (mismo formato de salida). |
 
 </details>

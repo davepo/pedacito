@@ -198,6 +198,12 @@ FIELD_META: dict[str, FieldMeta] = {
                     "'structured' -- one strict JSON object that is locally "
                     "validated and applied atomically. The model card picks "
                     "this only when you leave it unset."),
+    "default_projects_dir": FieldMeta(
+        label="Default Projects Folder",
+        description="Parent folder new projects open into by default "
+                    "(pedacito new, the TUI's /new and the GUI folder "
+                    "browser). Empty means the current directory or the open "
+                    "project's parent; ~ is expanded."),
 }
 
 _GROUP_RE = re.compile(r"^\s{4}#\s*---+\s*(.*?)\s*-+\s*$")

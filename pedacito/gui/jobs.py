@@ -855,7 +855,8 @@ def run_calibrate(job: Job, opts: dict) -> None:
 
 def run_calibrate_all(job: Job, opts: dict) -> None:
     """`pedacito calibrate --all` for the GUI: every LOCAL profile in turn,
-    hosted profiles excluded, fresh cards skipped unless `recalibrate`.
+    hosted profiles excluded, fresh cards skipped unless `recalibrate`, and
+    with `stale_only` only profiles whose card is missing or stale.
     Each card is saved as soon as it finishes and the model is unloaded
     between profiles; `job.title` names the profile in flight so the modal
     (polling /api/state) can show live progress, and the `calibration` map
@@ -866,26 +867,30 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
     from .. import modelcard, roles
     quick = str(opts.get("mode") or "quick") != "full"
     recalibrate = bool(opts.get("recalibrate"))
+    stale_only = bool(opts.get("stale_only"))
     with STATE.lock:
         root = STATE.root
     base = config_mod.load(root=root, require_hardware=False,
                            warn_budgets=False)
     names = [n for n in (base.profiles or {})
              if not roles.profile_is_hosted(base, n)]
-    todo: list[tuple[str, object]] = []
-    for n in names:
-        cfg = config_mod.load(root=root, profile=n, require_hardware=False,
-                              warn_budgets=False)
-        if modelcard.load(cfg) and not recalibrate:
-            continue
-        todo.append((n, cfg))
+    todo = _todo_profiles(names, root, recalibrate=recalibrate,
+                          stale_only=stale_only)
     if not todo:
+        state = "every local profile already has a fresh card" if names else \
+            "no local profiles are configured (hosted provider models use " \
+            "provider-table defaults)"
+        hint = ""
+        if names and stale_only:
+            hint = " \u2014 no local profile has a missing or stale card. Tick " \
+                   "\u201cRe-calibrate\u201d to measure every one again."
+        elif names:
+            hint = " \u2014 every local profile already has a fresh card. Tick " \
+                   "\u201cRe-calibrate\u201d to measure again."
         STATE.add_message(
             "system", "No local profiles need calibration"
-            + (" \u2014 every local profile already has a fresh card. Tick "
-               "\u201cRe-calibrate\u201d to measure again." if names else
-               " \u2014 no local profiles are configured (hosted provider "
-               "models use provider-table defaults)."), kind="calibrated")
+            + (f" \u2014 {state}." + hint if names else f" \u2014 {state}."),
+            kind="calibrated")
         return
     STATE.add_message(
         "system", f"Calibrating {len(todo)} local profile(s): "
@@ -963,6 +968,29 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
     STATE.add_message(
         "system", f"Calibrate-all finished: {done} of {len(todo)} local "
         f"profile(s) calibrated{fail_note}.", kind="calibrated")
+
+
+def _todo_profiles(names, root, *, recalibrate, stale_only):
+    """The local profile (name, cfg) pairs that still need calibration.
+
+    `recalibrate` re-measures fresh cards too; `stale_only` includes only
+    profiles whose card is missing or stale (the "Re-calibrate Stale Only"
+    button). Extracted from `run_calibrate_all` so the filter is unit-testable
+    without running any model server."""
+    from .. import config as config_mod
+    from .. import modelcard
+    todo: list[tuple[str, object]] = []
+    for n in names:
+        cfg = config_mod.load(root=root, profile=n, require_hardware=False,
+                              warn_budgets=False)
+        if stale_only:
+            meta = modelcard.profile_calibration(cfg)
+            if meta.get("calibrated") and not meta.get("calibrated_stale"):
+                continue
+        elif modelcard.load(cfg) and not recalibrate:
+            continue
+        todo.append((n, cfg))
+    return todo
 
 
 def run_benchmark(job: Job, opts: dict) -> None:
