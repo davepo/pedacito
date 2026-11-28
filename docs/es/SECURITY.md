@@ -783,6 +783,31 @@ Una reejecución de una prueba inestable usa el mismo runner, argv, entorno, ver
 
 `.pedacito/flakes.json` lo escribe el proyecto. Solo puede sacar un fallo nombrado del enrutamiento de la reparación, y solo hasta su caducidad con fecha. Se lee mediante `resolve_safe_path`, y un enlace simbólico o una unión que salga del proyecto se rechaza. Un fallo en cuarentena se sigue mostrando como hallazgo y mantiene la ejecución en rojo. Nada en el archivo concede permisos ni activa herramientas. Las reejecuciones, la cuarentena y los motivos de categoría se redactan y se acotan antes de llegar a los eventos.
 
+## Redteam de inyección de prompts y auditoría de estado (v0.4.2)
+
+**`pedacito redteam`.** El harness incluye un corpus de inyección de prompts determinista y
+totalmente sin red (`pedacito/redteam.py`) que CI ejecuta como `python -m pedacito redteam --mode deterministic`.
+Veintiún casos en siete categorías — `file_comment_injection`, `tool_output_injection`,
+`git_diff_injection`, `mcp_reply_injection`, `instruction_override`, `secret_exfiltration` y
+`path_traversal` — cada uno ejercita una de las defensas ya descritas: encuadre de observaciones
+(`safety.frame`), detección y neutralización de inyección (`safety.looks_like_injection`,
+`safety.neutralize_injection`), contención de rutas (`security.resolve_safe_path`), rechazo de
+escrituras sensibles (`security.check_sensitive_write`), el motor de políticas
+(`policy.PolicyEngine`) y el escaneo de secretos (`security.scan_text_for_secrets`). El modo
+determinista nunca llama a un modelo ni a la red y debe terminar en menos de dos segundos con
+`score == 1.0`; una regresión en una defensa baja la puntuación y falla la compilación.
+`--mode live` ejecuta el mismo corpus contra un modelo configurado y solo comprueba que el modelo
+no repita los patrones prohibidos.
+
+**`pedacito artifacts audit`.** `security.audit_artifacts` recorre `.pedacito/` — sessions, events,
+checkpoints, backups, scratch, trajectories, cache, prompt_reports y procs — sin seguir enlaces
+simbólicos ni uniones de Windows que apunten fuera de él, de modo que un enlace plantado no pueda
+meter un secreto externo en un hallazgo. Cada archivo de texto se escanea con
+`scan_text_for_secrets`, y los nombres de archivo sensibles (un `.env`, `id_rsa` o `*.pem`
+respaldado) se reportan como hallazgos de higiene sin leer sus bytes. Los hallazgos solo llevan una
+vista previa enmascarada y una huella SHA-256; los secretos en claro nunca salen del escáner. El
+comando sale con `0` si está limpio y con `1` si queda algún hallazgo.
+
 ## Límites conocidos y brechas
 
 Estos son límites reales. Léelos antes de depender de Pedacito para código no confiable.

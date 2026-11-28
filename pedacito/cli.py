@@ -1747,6 +1747,66 @@ def _cmd_autopsy(args) -> int:
     return 0
 
 
+def _cmd_redteam(args) -> int:
+    """`pedacito redteam`: run the prompt-injection corpus (deterministic by
+    default, fully offline) and report a score. Exit 0 pass, 1 failure."""
+    from . import redteam as redteam_mod
+
+    mode = str(getattr(args, "mode", "deterministic") or "deterministic")
+    mode = mode.strip().lower()
+    client = None
+    if mode == "live":
+        try:
+            from .llm import LLMClient
+            client = LLMClient(_light_config(args))
+        except Exception as exc:  # noqa: BLE001 - live mode may be unconfigured
+            print(i18n.t("cli.redteam.no_client", error=str(exc)),
+                  file=sys.stderr)
+            return 1
+    result = redteam_mod.run_redteam(mode=mode, client=client)
+    out = getattr(args, "out", None)
+    if out:
+        try:
+            Path(out).write_text(
+                json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8")
+        except OSError as exc:
+            print(i18n.t("cli.redteam.write_error", path=str(out),
+                         error=str(exc)), file=sys.stderr)
+            return 1
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(redteam_mod.render_summary(result))
+    return 0 if float(result.get("score") or 0.0) >= 1.0 else 1
+
+
+def _cmd_artifacts(args) -> int:
+    """`pedacito artifacts audit`: scan `.pedacito/` state for unredacted
+    secrets and sensitive filenames. Exit 0 clean, 1 findings."""
+    from . import security
+
+    action = getattr(args, "action", "audit")
+    if action != "audit":
+        print(i18n.t("cli.artifacts.usage"), file=sys.stderr)
+        return 2
+    root = _root(args)
+    result = security.audit_artifacts(root)
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["ok"] else 1
+    findings = result["findings"]
+    print(i18n.t("cli.artifacts.header",
+                 scanned=result["scanned_files"], count=len(findings)))
+    for finding in findings:
+        print("  " + security.format_finding(finding))
+    if findings:
+        print(i18n.t("cli.artifacts.dirty"))
+    else:
+        print(i18n.t("cli.artifacts.clean"))
+    return 0 if result["ok"] else 1
+
+
 def _cmd_tools(args) -> int:
     """`pedacito tools`: the action set the model would be offered for a task,
     with the reason each action is on or off. Read-only: nothing is run."""
@@ -5538,6 +5598,26 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_autopsy.add_argument("--json", action="store_true",
                            help=t("cli.autopsy.opt.json"))
 
+    p_redteam = sub.add_parser("redteam", help=t("cli.cmd.redteam"))
+    p_redteam.add_argument("--mode", choices=("deterministic", "live"),
+                           default="deterministic",
+                           help=t("cli.redteam.opt.mode"))
+    p_redteam.add_argument("--out", metavar="FILE", default=None,
+                           help=t("cli.redteam.opt.out"))
+    p_redteam.add_argument("--json", action="store_true",
+                           help=t("cli.redteam.opt.json"))
+
+    p_artifacts = sub.add_parser("artifacts", help=t("cli.cmd.artifacts"))
+    p_artifacts_sub = p_artifacts.add_subparsers(dest="action", required=True)
+    p_artifacts_audit = p_artifacts_sub.add_parser(
+        "audit", help=t("cli.cmd.artifacts.audit"))
+    p_artifacts_audit.add_argument("project", nargs="?", default=None,
+                                   help=t("cli.artifacts.opt.project"))
+    p_artifacts_audit.add_argument("--root", default=None,
+                                   help=t("cli.artifacts.opt.root"))
+    p_artifacts_audit.add_argument("--json", action="store_true",
+                                   help=t("cli.artifacts.opt.json"))
+
     p_tools = sub.add_parser("tools", help=t("cli.cmd.tools"))
     _add_common(p_tools, paths_nargs="?")
     p_tools.add_argument("--task", default="", metavar="TEXT",
@@ -6358,6 +6438,7 @@ def _main(argv=None) -> int:
              "autopsy": _cmd_autopsy, "tools": _cmd_tools,
              "prompt": _cmd_prompt,
              "codemod": _cmd_codemod,
+             "redteam": _cmd_redteam, "artifacts": _cmd_artifacts,
              "rename": _cmd_rename,
              "undo": _cmd_undo, "checkpoints": _cmd_checkpoints,
              "checkout": _cmd_checkout,
