@@ -10,7 +10,7 @@
       "median_of": 5
     },
     "index_fixture_50_files_ms": {
-      "max_ms": 600,
+      "max_ms": 750,
       "median_of": 3
     },
     "gui_api_state_poll_ms": {

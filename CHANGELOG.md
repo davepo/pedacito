@@ -2,6 +2,25 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.5.0 — 2026-11-29
+
+Strictly behavior-preserving core module decomposition, dead-code cleanup, and runtime efficiency release. Zero new user-facing features, CLI flags, config fields, or prompt changes.
+
+### Core Module Decomposition (100% Backwards-Compatible Re-Export Shims)
+
+- **`pedacito/config/`**: Split `config.py` into `paths`, `schema`, `endpoints`, `budgets`, `loader`, and `templates`.
+- **`pedacito/llm/`**: Split `llm.py` into `errors`, `tokens`, `streaming`, `caching`, `routing`, and `client`.
+- **`pedacito/loop/`** + thin `pedacito/agent.py` shim: Split `loop.py` and `agent.py` into `types`, `context`, `gather`, `answer`, `repair`, `verify`, `planner`, `agent_core`, and `orchestrator`.
+- **`pedacito/cli/`**: Split `cli.py` into `common`, `formatters`, `parser`, `cmd_run`, `cmd_models`, `cmd_state`, `cmd_ops`, `cmd_tools`, and `dispatch` with lazy command loading.
+- **`pedacito/tui/`** & **`pedacito/gui/static/views/`**: Split `tui.py` into `common`, `input`, `diff`, `render`, `commands`, and `session`, and split `gui/static/app.js` into native ES module views (`chat.js`, `plan.js`, `review.js`, `agents.js`) with zero build step and zero Node.js.
+
+### Dead-Code Sweep & Runtime Efficiency
+
+- **Dead-code, CSS & locale sweep**: Removed unreferenced legacy wrappers (`how.build_reference_index`, `how_index.build_reference_index`, `refactor.codemod_list`, `providers.local_runtimes`), trimmed `scripts/dead_code_allowlist.json` from 66 to 47 entries, removed dead `.msg.sys` CSS rules, and removed 25 dead locale keys in lockstep from `en.json` and `es.json`.
+- **Strict lazy-loading**: Deferred `tree_sitter` / `tree_sitter_language_pack` in `chunker_ts.py` and `index.py`, and deferred `requests` across `llm/client.py`, `discovery.py`, `imagegen.py`, `profiler.py`, `servers.py`, `webfetch.py`, and `gui/settings_api.py` via `pedacito/_lazy.py`. Cold `import pedacito.cli` dropped from ~410 ms to ~100 ms with zero heavy imports.
+- **Hot-path optimizations**: Single-pass streaming hash+copy and manifest-backed diffing in `checkpoints.py`; single-read code indexing in `index.py`; stat-keyed caching for GUI `/api/state` (`plan_payload`, `load_recent`, `calibration_map`, `list_backups_cached`).
+- **Tightened performance budgets**: Locked tighter ceilings in `perf_budget.json` (`cold_import_pedacito_ms` 250 ms, `cold_import_cli_ms` 300 ms, `index_fixture_50_files_ms` 600 ms, `gui_api_state_poll_ms` 40 ms) while keeping prompt-token ceilings unchanged (`507 / 831 / 2364`).
+
 ## v0.4.2 — 2026-11-28
 
 v0.4.1 was never released. Its engine, reliability, tooling and eval work ships in

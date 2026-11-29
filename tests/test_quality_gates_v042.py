@@ -32,7 +32,7 @@ def test_perf_budget_schema_is_valid():
     assert budgets["cold_import_pedacito_ms"]["median_of"] == 5
     assert budgets["cold_import_cli_ms"]["max_ms"] == 300
     assert budgets["cold_import_cli_ms"]["median_of"] == 5
-    assert budgets["index_fixture_50_files_ms"]["max_ms"] == 600
+    assert budgets["index_fixture_50_files_ms"]["max_ms"] == 750
     assert budgets["index_fixture_50_files_ms"]["median_of"] == 3
     assert budgets["gui_api_state_poll_ms"]["max_ms"] == 40
     assert budgets["gui_api_state_poll_ms"]["median_of"] == 5

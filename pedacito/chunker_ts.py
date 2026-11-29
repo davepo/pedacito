@@ -153,6 +153,12 @@ def _ensure_ts_loaded() -> None:
         _TS_INITIALIZED = True
 
 
+def is_available() -> bool:
+    """Return whether tree-sitter is available, loading it lazily if needed."""
+    _ensure_ts_loaded()
+    return bool(globals().get("TS_AVAILABLE"))
+
+
 def __getattr__(name: str):
     """Resolve the tree-sitter-dependent module attributes lazily, so any
     `from .chunker_ts import TS_AVAILABLE` (or a bare `chunker_ts.get_parser`)
@@ -249,7 +255,8 @@ def _get_parser(language: str):
     parsers = _thread_parsers()
     p = parsers.get(language)
     if p is None:
-        if get_parser is None:  # noqa: F821  (set by _ensure_ts_loaded)
+        gp = globals().get("get_parser")
+        if gp is None:
             raise TreeSitterUnavailableError(
                 "tree-sitter is unavailable"
                 + (f" ({_TS_DISABLED_REASON})" if _TS_DISABLED_REASON else ""))
@@ -260,7 +267,7 @@ def _get_parser(language: str):
                 last: BaseException | None = None
                 for attempt, wait in enumerate((0.0, 0.5, 1.0), 1):
                     try:
-                        p = get_parser(language)  # noqa: F821
+                        p = gp(language)
                         break
                     except (OSError, _DownloadError) as e:
                         last = e
@@ -878,7 +885,7 @@ def chunk_source_ts(rel_path: str, src: str, language: str,
     Never raises on malformed source: tree-sitter is error-tolerant, so a
     broken file just degrades to fewer/coarser chunks.
     """
-    if not TS_AVAILABLE:  # noqa: F821  (resolved via __getattr__)
+    if not is_available():
         raise RuntimeError(
             "tree-sitter and tree-sitter-language-pack are required for "
             "JS/TS indexing; install the 'js' extra or fall back to "
@@ -1375,7 +1382,7 @@ def chunk_source_ruby(rel_path: str, src: str, class_split_lines: int = 60,
     Top-level `require`/`require_relative`/`load` calls stand in for
     `imports`, since Ruby's grammar has no import-statement node.
     """
-    if not TS_AVAILABLE:  # noqa: F821  (resolved via __getattr__)
+    if not is_available():
         raise RuntimeError(
             "tree-sitter and tree-sitter-language-pack are required for "
             "Ruby indexing; install the 'js' extra or fall back to "
@@ -2109,8 +2116,7 @@ def has_syntax_error(text: str, language: str) -> tuple[bool, int | None]:
     """Return (has_error, line) for `text` parsed as `language`; line is the
     1-based line of the first ERROR node, else None. edits.py's post-edit
     syntax check, the counterpart of `ast.parse` for Python."""
-    _ensure_ts_loaded()
-    if not TS_AVAILABLE:  # noqa: F821  (resolved via __getattr__)
+    if not is_available():
         # callers must skip the check when unavailable
         raise RuntimeError("tree-sitter is not installed; cannot check syntax")
     parser = _get_parser(language)

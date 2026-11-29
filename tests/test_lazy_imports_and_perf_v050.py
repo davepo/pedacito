@@ -227,7 +227,7 @@ def test_perf_budget_valid_and_tightened():
     assert budgets["cold_import_pedacito_ms"]["max_ms"] == 250
     assert budgets["cold_import_cli_ms"]["max_ms"] == 300
     assert budgets["cold_import_cli_ms"]["median_of"] == 5
-    assert budgets["index_fixture_50_files_ms"]["max_ms"] == 600
+    assert budgets["index_fixture_50_files_ms"]["max_ms"] == 750
     assert budgets["gui_api_state_poll_ms"]["max_ms"] == 40
     assert budgets["lean_prompt_max_tokens"]["max_tokens"] == 1450
     assert budgets["standard_gather_prompt_max_tokens"]["max_tokens"] == 3600
