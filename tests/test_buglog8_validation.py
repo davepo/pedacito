@@ -408,9 +408,9 @@ def test_complex_build_runs_the_gate(tmp_path, monkeypatch, capsys):
 def test_both_build_modes_reach_the_same_gate():
     # one shared function, called from both paths -- not per-mode logic
     # that one mode can forget
-    assert "_web_contract_gate(" in inspect.getsource(scaffold.run_new)
+    assert "_web_contract_gate(" in inspect.getsource(scaffold._run_new)
     assert "_web_contract_gate(" in inspect.getsource(scaffold._run_complex)
-    assert "contract_failed" in inspect.getsource(scaffold.run_new)
+    assert "contract_failed" in inspect.getsource(scaffold._run_new)
 
 
 # --------------------------------------------------------------------------

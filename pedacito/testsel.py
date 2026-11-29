@@ -421,6 +421,14 @@ def _is_pytest_command(command: str) -> bool:
     return bool(_PYTEST_RE.search(str(command or "")))
 
 
+def _pytest_basetemp(scratch: str) -> str:
+    """The `--basetemp` pytest gets inside a run's private scratch dir. It must
+    NOT exist yet: pytest removes and recreates an existing basetemp, and a
+    Windows Low-Integrity child cannot create anything in the Medium-Integrity
+    temp root that holds the scratch dir (BUG-5108)."""
+    return str(Path(scratch) / "basetemp")
+
+
 def _pytest_temp_args(base: str) -> list[str]:
     """pytest flags that keep its `pytest-of-<user>` tree out of the project
     root: a private basetemp (in the system temp dir) and no retained tmp_path
@@ -428,11 +436,11 @@ def _pytest_temp_args(base: str) -> list[str]:
     return [f"--basetemp={base}", "-o", "tmp_path_retention_policy=none"]
 
 
-def _pytest_temp_env(base: str) -> dict[str, str]:
-    """Point the child's temp environment at the private basetemp, so a test
-    that reaches for `tempfile` directly also lands outside the project root
-    (on Windows the sandbox child can only write Low-Integrity paths)."""
-    return {"TMPDIR": base, "TMP": base, "TEMP": base}
+def _pytest_temp_env(scratch: str) -> dict[str, str]:
+    """Point the child's temp environment at the run's private scratch dir, so a
+    test that reaches for `tempfile` directly also lands outside the project
+    root (on Windows the sandbox child can only write Low-Integrity paths)."""
+    return {"TMPDIR": scratch, "TMP": scratch, "TEMP": scratch}
 
 
 def run_command(root, cfg, command: str, timeout: int | None = None, *,
@@ -459,18 +467,18 @@ def run_command(root, cfg, command: str, timeout: int | None = None, *,
     resolved = env_resolve.resolve_environment(root)
     # BUG-009: give pytest a private basetemp OUTSIDE the project root, so its
     # `pytest-of-<user>` tree never lands in the project (and never gets
-    # indexed/checkpointed). The basetemp is also a Windows sandbox writable
+    # indexed/checkpointed). The scratch dir is also a Windows sandbox writable
     # dir and the child's temp env, so the Low-Integrity child can write it.
-    basetemp = ""
+    scratch = ""
     writable: tuple[Path, ...] = ()
     if _is_pytest_command(command):
-        basetemp = tempfile.mkdtemp(prefix="pdc-pytest-")
-        writable = (Path(basetemp),)
-        argv += _pytest_temp_args(basetemp)
+        scratch = tempfile.mkdtemp(prefix="pdc-pytest-")
+        writable = (Path(scratch),)
+        argv += _pytest_temp_args(_pytest_basetemp(scratch))
     child_env = dict(env) if env is not None else \
         env_resolve.command_env(resolved, cfg)
-    if basetemp:
-        child_env.update(_pytest_temp_env(basetemp))
+    if scratch:
+        child_env.update(_pytest_temp_env(scratch))
     try:
         rc, out, stopped, _el = proc.run(
             argv, cwd=Path(root), timeout=timeout, idle_timeout=0,
@@ -480,8 +488,8 @@ def run_command(root, cfg, command: str, timeout: int | None = None, *,
             writable_dirs=writable,
             bin_dirs=resolved.bin_dirs)
     finally:
-        if basetemp:
-            shutil.rmtree(basetemp, ignore_errors=True)
+        if scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
     # BUG-011: type the run outcome so autopsy can classify a test failure
     # (the auto/recipe `run_impacted` path never emitted `test_result` before).
     try:
