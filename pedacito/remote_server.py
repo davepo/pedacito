@@ -561,18 +561,11 @@ def build_tls_context(cert: str | None, key: str | None, *,
 # -----------------------------------------------------------------------------
 
 def install_routes(manager: RemoteManager) -> None:
-    """Register the `/api/remote/*` routes as closures over `manager` in the
-    GUI server's shared route tables (idempotent; the closures are replaced)."""
+    """Bind `manager` to the GUI server's statically registered `/api/remote/*`
+    routes (idempotent; never mutates `POST_ROUTES` keys at runtime)."""
     from .gui import server as server_mod
 
-    server_mod.POST_ROUTES["/api/remote/pair"] = \
-        lambda q, body: manager.handle_pair(body or {})
-    server_mod.POST_ROUTES["/api/remote/revoke"] = \
-        lambda q, body: manager.handle_revoke(body or {})
-    server_mod.POST_ROUTES["/api/remote/permission"] = \
-        lambda q, body: manager.handle_permission(body or {})
-    server_mod.GET_ROUTES["/api/remote/status"] = \
-        lambda q, body=None: manager.handle_status()
+    server_mod.REMOTE_MANAGER = manager
 
 
 def run_remote(*, host: str = "127.0.0.1", port: int = 0,
