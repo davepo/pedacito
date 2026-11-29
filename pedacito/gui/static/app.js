@@ -16,6 +16,7 @@ import { AGENT_ACTIVE, HardwareBadge, _gb, _gbShort, _memCompact, _memText, agen
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
 const PDC = window.PDC = {};
+PDC.remote = null;   // {token, csrf} after pairing with a remote workspace
 
 function h(tag, props) {                    // plain-DOM builder (modals, term)
   const el = document.createElement(tag);
@@ -44,10 +45,17 @@ const clear = (el) => { while (el.firstChild) el.removeChild(el.firstChild); ret
 PDC.h = h; PDC.$ = $; PDC.clear = clear;
 
 PDC.api = (path, body, method) => {
+  const headers = {};
+  if (body !== undefined || method) headers['Content-Type'] = 'application/json';
+  // A paired remote/PWA session attaches its short-lived bearer + CSRF token
+  // to every request (kept in memory only, never persisted or cached).
+  if (PDC.remote && PDC.remote.token) {
+    headers['Authorization'] = 'Bearer ' + PDC.remote.token;
+    if (PDC.remote.csrf) headers['X-Pedacito-CSRF'] = PDC.remote.csrf;
+  }
   const opts = body === undefined && !method
-    ? { method: 'GET' }
-    : { method: method || 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body || {}) };
+    ? { method: 'GET', headers }
+    : { method: method || 'POST', headers, body: JSON.stringify(body || {}) };
   return fetch(path, opts).then((r) => r.json().then(
     (j) => { j._status = r.status; return j; },
     () => ({ ok: false, detail: 'bad response', _status: r.status })));
@@ -292,7 +300,10 @@ let permModal = null, permShownId = '';
 
 PDC.decidePermission = (id, decision) => {
   if (permModal) { const m = permModal; permModal = null; permShownId = ''; m.close(); }
-  PDC.api('/api/permission/decide', { id: id, decision: decision }).then(() => refreshState());
+  // A remote/PWA session approves/denies through the remote permission endpoint
+  // (read-only mode still permits it); the local GUI uses the loopback route.
+  const path = PDC.remote ? '/api/remote/permission' : '/api/permission/decide';
+  PDC.api(path, { id: id, decision: decision }).then(() => refreshState());
 };
 
 function syncPermissionModal(s) {
@@ -4207,6 +4218,33 @@ loadI18n();
 loadActiveTheme();
 loadSnapshot();
 setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
+
+// --------------------------------------------------- remote workspace / PWA ---
+// Register the offline-shell service worker (static assets only; the worker
+// itself never caches API responses or tokens). Then, when the page was opened
+// from a pairing URI (`?pair=CODE`), exchange the one-time code for a bearer
+// token + CSRF value and keep them in memory for the session.
+(function initRemote() {
+  if ('serviceWorker' in navigator &&
+      (location.protocol === 'https:' ||
+       ['localhost', '127.0.0.1', '::1'].includes(location.hostname))) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+  const params = new URLSearchParams(location.search);
+  const code = params.get('pair');
+  if (code) {
+    history.replaceState(null, '', location.pathname + location.hash);
+    PDC.api('/api/remote/pair', { code: code }).then((j) => {
+      if (j.ok && j.token) {
+        PDC.remote = { token: j.token, csrf: j.csrf || '' };
+        PDC.toast(PDC.t('gui.remote.paired', null, 'Paired with the remote workspace.'));
+        refreshState();
+      } else {
+        PDC.toast(j.detail || 'Pairing failed', true);
+      }
+    });
+  }
+})();
 
 
 export { $, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, callSettings, clear, composerHeightNow, consolidateSession, diffMode, dismissUpdateReminder, dragComposer, emit, h, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadRunnerTargets, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft };

@@ -1029,6 +1029,36 @@ Solo entonces el paquete entra en la ruta de instalación normal, donde sigue si
 
 **Artefactos de revisión.** Los artefactos se generan de forma determinista, sin llamadas al modelo ni red. Cada cuerpo pierde `<script src>` externos, `<link>`, etiquetas de incrustación, `@import` y subrecursos remotos `http(s)://`; después pasa por el redactor de exportación y se limita a 512 KB antes de guardarse. Los IDs de artefacto deben cumplir `^[A-Za-z0-9._-]+$` y no pueden ser nombres de dispositivo de Windows ni contener recorridos de ruta. La GUI sirve los artefactos con la CSP de vista previa de origen opaco (`sandbox allow-scripts allow-forms allow-modals`, sin `allow-same-origin`) y los enmarca con `sandbox="allow-scripts"`, de modo que un panel no puede llegar al origen de la GUI. `pdc export --include-artifacts` incrusta SVG como imágenes `data:` y HTML como código escapado, bajo `default-src 'none'; style-src 'unsafe-inline'; img-src data:`, así que ningún cuerpo de artefacto se ejecuta en una exportación.
 
+## Espacio de trabajo remoto seguro y PWA móvil
+
+`pdc serve --host DIR --allow-remote` expone la GUI web por la red como una PWA de
+revisión móvil, estrictamente opcional y de solo lectura por defecto. Las invariantes
+duras:
+
+- **Se rechaza el enlace no loopback** salvo que se pase `--allow-remote` **y** se
+  configure TLS (`--tls-cert` + `--tls-key`, o `--tls-self-signed` creando un certificado
+  autofirmado efímero mediante `openssl` solo con argv), o se pase un `--insecure-lan-http`
+  explícito para una VPN/túnel SSH de confianza (con una advertencia clara).
+- **Vinculación de dispositivos** (`PairingManager`): un código de un solo uso de 8
+  caracteres (TTL de 5 min, `hmac.compare_digest` en tiempo constante) se intercambia en
+  `POST /api/remote/pair` por un token portador HMAC-SHA256 de corta duración
+  (`remote_token_ttl_s`, por defecto 1 h, máximo 24 h), revocable en
+  `POST /api/remote/revoke`.
+- **CSRF y limitación de velocidad**: las peticiones que mutan requieren
+  `Authorization: Bearer <token>` y un `X-Pedacito-CSRF` coincidente; un token bucket por
+  IP limita la vinculación (5 / 5 min) y las peticiones de API (120 / min), devolviendo
+  HTTP 429.
+- **Solo lectura por defecto** (`remote_read_only = true`): las sesiones remotas/PWA
+  inspeccionan diffs, estado y registros y aprueban/deniegan avisos de permiso mediante
+  `POST /api/remote/permission`, pero no pueden escribir archivos ni ejecutar comandos de
+  shell salvo que se pase `--remote-write`.
+- `remote_allow`, `remote_token_ttl_s` y `remote_read_only` son `EXEC_FIELDS`, por lo que
+  una `.pedacito.toml` no confiable no puede habilitar un enlace remoto.
+  `pdc connect usuario@host:/proyecto` abre un túnel `ssh -N -L` solo con argv y rechaza
+  destinos con `-` inicial, por lo que la inyección de opciones SSH es imposible. El
+  service worker de la PWA cachea solo el shell estático de la interfaz, nunca las
+  respuestas de API ni los tokens.
+
 ## Reportar una vulnerabilidad
 
 Por favor abre un aviso de seguridad privado en el repositorio de GitHub, o escribe a

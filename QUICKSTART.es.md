@@ -1238,6 +1238,8 @@ solo el mapa está desactualizado.
 | `pedacito pkg install|uninstall|list|audit|reload` | Administra paquetes locales/Git, el archivo de bloqueo SHA-256 y las auditorías de capacidades |
 | `pedacito worktree create\|list\|remove NAME` | Administra git worktrees aislados |
 | `pedacito serve --root PROJ --name web -- npm run dev` | Inicia un servidor en segundo plano con nombre para el proyecto |
+| `pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed` | Sirve el espacio de trabajo remoto seguro + PWA móvil (vinculación de dispositivos, TLS, revisión de solo lectura) |
+| `pedacito connect usuario@host:/proyecto [--port N] [--dry-run]` | Abre un túnel SSH solo con argv hacia un espacio de trabajo remoto |
 | `pedacito procs --root PROJ [logs\|stop NAME] [--all]` | Lista, sigue o detiene los servidores en segundo plano del proyecto. La lista oculta las entradas detenidas reemplazadas; `--all` las muestra |
 | `pedacito lsp --root PROJ --file F --line N --op definition` | Pregunta al servidor de lenguaje del proyecto por definiciones, referencias o información al pasar el cursor |
 

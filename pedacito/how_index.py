@@ -2106,14 +2106,20 @@ CLI_COMMANDS = [
     },
     {
         "name": "gui",
-        "usage": "pedacito gui [PROJECT] [--profile NAME] [--port N] [--no-open]",
-        "summary": "Open the local browser control panel (127.0.0.1 only).",
-        "keywords": ["browser", "interface", "ui", "control panel", "web"],
+        "usage": "pedacito gui [PROJECT] [--profile NAME] [--port N] [--no-open] "
+                 "[--browser | --desktop]",
+        "summary": "Open the local browser control panel (127.0.0.1 only), or the "
+                   "optional native pywebview desktop shell when `pedacito[desktop]` "
+                   "is installed (falls back to the browser GUI automatically).",
+        "keywords": ["browser", "interface", "ui", "control panel", "web",
+                     "desktop", "pywebview", "native window", "webview"],
         "examples": [
             "pedacito gui",
             "pedacito gui .",
             "pedacito gui /path/to/project --profile qwen --port 8756",
             "pedacito gui . --no-open",
+            "pedacito gui . --desktop",
+            "pedacito gui . --browser",
         ],
         "flags": [
             {"flag": "PROJECT",
@@ -2122,6 +2128,12 @@ CLI_COMMANDS = [
             {"flag": "--port N", "help": "fixed port (default: OS-chosen)"},
             {"flag": "--no-open",
              "help": "print the URL instead of opening a browser"},
+            {"flag": "--browser",
+             "help": "open the legacy browser GUI even when pywebview is "
+                     "installed"},
+            {"flag": "--desktop",
+             "help": "request the native pywebview desktop shell (falls back "
+                     "to the browser GUI if unavailable)"},
             {"flag": "--lang {en,es}",
              "help": "interface language for the GUI (also the EN | ES "
                      "top-bar switcher)"},
@@ -2474,19 +2486,20 @@ CLI_COMMANDS = [
         "usage": "pedacito deps [status | install EXTRA] [--yes] [--dry-run] "
                  "[--json]",
         "summary": "Show and install Pedacito's optional extras (vision, "
-                   "browser, keyring, full). `status` (the default) reports "
+                   "browser, keyring, desktop, full). `status` (the default) reports "
                    "each extra's installed/version state and the exact install "
                    "command; `install EXTRA` installs one extra after "
                    "confirmation (--yes) or a --dry-run preview. The install "
                    "is pipx inject (or pip install) always run without a "
                    "shell.",
         "keywords": ["extras", "optional", "vision", "browser", "playwright",
-                     "keyring", "pillow", "install extra", "pipx inject",
-                     "deps"],
+                     "keyring", "pillow", "desktop", "pywebview",
+                     "install extra", "pipx inject", "deps"],
         "examples": [
             "pedacito deps",
             "pedacito deps status",
             "pedacito deps install vision --yes",
+            "pedacito deps install desktop --yes",
             "pedacito deps install browser --dry-run",
             "pedacito deps --json",
         ],
@@ -2494,7 +2507,7 @@ CLI_COMMANDS = [
             {"flag": "status", "help": "show each extra's state and install "
                                        "command (the default)"},
             {"flag": "install EXTRA",
-             "help": "install vision, browser, keyring or full"},
+             "help": "install vision, browser, keyring, desktop or full"},
             {"flag": "--yes", "help": "confirm the install without prompting"},
             {"flag": "--dry-run", "help": "print the install command without "
                                           "running it"},
@@ -2510,23 +2523,83 @@ CLI_COMMANDS = [
     },
     {
         "name": "serve",
-        "usage": "pedacito serve [--name NAME] [--wait SECONDS] -- COMMAND...",
-        "summary": "Start a background dev server, keep it alive, capture its "
-                   "log, and stop it later with procs.",
-        "keywords": ["dev server", "background process", "run server"],
+        "usage": "pedacito serve [--name NAME] [--wait SECONDS] -- COMMAND... "
+                 "| pedacito serve [--host ADDR] [--allow-remote] [--tls-*]",
+        "summary": "Two modes. With `-- COMMAND...` it starts a background dev "
+                   "server, keeps it alive, captures its log and stops it later "
+                   "with procs. With a remote flag (--host/--allow-remote/--port/"
+                   "--tls-*) or no command at all, it serves the secure remote "
+                   "workspace + mobile PWA behind device pairing, TLS and "
+                   "read-only review.",
+        "keywords": ["dev server", "background process", "run server",
+                     "remote workspace", "mobile", "pwa", "pairing",
+                     "allow-remote", "tls"],
         "examples": [
             'pedacito serve --name web -- python -m http.server 8000',
             "pedacito serve -- npm run dev",
+            "pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed",
+            "pedacito serve --host 0.0.0.0 --allow-remote --remote-write",
         ],
         "flags": [
-            {"flag": "COMMAND...", "help": "the command to run"},
+            {"flag": "COMMAND...", "help": "the command to run (dev-server mode)"},
             {"flag": "--name NAME",
              "help": "registry name (default: derived from the command)"},
             {"flag": "--wait SECONDS",
              "help": "seconds to wait for a printed URL"},
+            {"flag": "--host ADDR",
+             "help": "remote-workspace bind address (default 127.0.0.1)"},
+            {"flag": "--port N",
+             "help": "remote-workspace port (default: OS-chosen)"},
+            {"flag": "--allow-remote",
+             "help": "permit a non-loopback bind (requires TLS)"},
+            {"flag": "--tls-cert FILE / --tls-key FILE",
+             "help": "TLS certificate chain and key for the remote workspace"},
+            {"flag": "--tls-self-signed",
+             "help": "mint an ephemeral self-signed certificate (openssl)"},
+            {"flag": "--insecure-lan-http",
+             "help": "plain HTTP on a non-loopback bind (trusted VPN/SSH only)"},
+            {"flag": "--remote-write",
+             "help": "let remote sessions write files/run commands (default: "
+                     "read-only)"},
             {"flag": "--root DIR", "help": "project root"},
             {"flag": "--config FILE", "help": "use this config file"},
             {"flag": "--profile NAME", "help": "apply a profile block"},
+        ],
+        "notes": [
+            "Remote mode is opt-in and read-only by default: a remote/PWA "
+            "session can review diffs, status and logs and approve/deny "
+            "permission prompts, but cannot write files or run commands "
+            "without --remote-write.",
+        ],
+    },
+    {
+        "name": "connect",
+        "usage": "pedacito connect user@host:/project [--port N] "
+                 "[--local-port N] [--browser] [--dry-run]",
+        "summary": "Open an argv-only SSH tunnel (`ssh -N -L 127.0.0.1:<local>:"
+                   "127.0.0.1:<remote> user@host`) to a remote workspace and "
+                   "(by default) the local browser at the tunneled loopback "
+                   "port, with clean teardown on exit.",
+        "keywords": ["ssh", "tunnel", "remote", "connect", "port forward",
+                     "remote workspace", "mobile", "phone"],
+        "examples": [
+            "pedacito connect dev@mybox.local:/home/dev/app",
+            "pedacito connect dev@mybox.local:/home/dev/app --port 8756",
+            "pedacito connect dev@mybox.local:/home/dev/app --dry-run",
+        ],
+        "flags": [
+            {"flag": "user@host:/project",
+             "help": "the remote workspace to tunnel to (strictly validated; "
+                     "no leading `-`)"},
+            {"flag": "--port N", "help": "remote workspace port (default 8756)"},
+            {"flag": "--local-port N",
+             "help": "local tunnel port (default: OS-chosen)"},
+            {"flag": "--browser",
+             "help": "open the tunneled URL in the browser (the default)"},
+            {"flag": "--no-browser",
+             "help": "do not open a browser; print the URL only"},
+            {"flag": "--dry-run",
+             "help": "print the ssh command without running it"},
         ],
     },
     {
@@ -5247,6 +5320,12 @@ _SETTING_KEYWORDS = {
     "default_projects_dir": ["projects folder", "projects directory",
                              "where new projects go", "default projects dir",
                              "new project location", "workspace folder"],
+    "remote_allow": ["remote workspace", "remote bind", "allow remote",
+                     "remote access", "network bind"],
+    "remote_token_ttl_s": ["remote token lifetime", "pairing token ttl",
+                           "remote session timeout", "token expiry"],
+    "remote_read_only": ["remote read only", "remote review", "read only "
+                         "remote", "remote write", "remote_write"],
 }
 
 

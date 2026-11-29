@@ -979,12 +979,37 @@ def _submit_background(args, cfg) -> int:
 
 
 def _cmd_serve(args) -> int:
-    """`pedacito serve`: start a background dev server and register it."""
+    """`pedacito serve`: background dev-server launcher OR secure remote
+    workspace. Dispatch to remote mode when a remote flag is present (or no
+    positional command is given); otherwise keep the dev-server launcher 100%
+    backwards-compatible."""
+    command = [c for c in (getattr(args, "command", None) or []) if c != "--"]
+    remote_flags = (
+        getattr(args, "host", None) is not None
+        or getattr(args, "port", None) is not None
+        or bool(getattr(args, "allow_remote", False))
+        or getattr(args, "tls_cert", None)
+        or bool(getattr(args, "tls_self_signed", False)))
+    if remote_flags or not command:
+        from .. import remote_server
+        cfg = _light_config(args)
+        root = _root(args)
+        return remote_server.run_remote(
+            host=getattr(args, "host", None) or "127.0.0.1",
+            port=int(getattr(args, "port", None) or 0),
+            allow_remote=bool(getattr(args, "allow_remote", False)),
+            tls_cert=getattr(args, "tls_cert", None),
+            tls_key=getattr(args, "tls_key", None),
+            tls_self_signed=bool(getattr(args, "tls_self_signed", False)),
+            insecure_lan_http=bool(getattr(args, "insecure_lan_http", False)),
+            remote_write=bool(getattr(args, "remote_write", False)),
+            token_ttl_s=int(getattr(cfg, "remote_token_ttl_s", 3600) or 3600),
+            read_only=bool(getattr(cfg, "remote_read_only", True)),
+            root=str(root) if root is not None else None,
+            profile=getattr(args, "profile", None) or None)
     from .. import processes
     root = _root(args)
     cfg = _light_config(args)
-    command = [c for c in (getattr(args, "command", None) or [])
-               if c != "--"]
     if not command:
         print("Usage: pedacito serve --root PROJ [--name NAME] -- COMMAND...",
               file=sys.stderr)
@@ -1003,6 +1028,18 @@ def _cmd_serve(args) -> int:
         print(f"url: {rec['url']}")
     print(f"log: {rec['log']}")
     return 0 if rec.get("status") == "running" else 1
+
+
+def _cmd_connect(args) -> int:
+    """`pedacito connect user@host:/project`: open an SSH tunnel to a remote
+    workspace and (by default) the local browser at the tunneled port."""
+    from .. import remote_connect
+    return remote_connect.connect(
+        getattr(args, "target", ""),
+        port=getattr(args, "port", None),
+        local_port=getattr(args, "local_port", None),
+        browser=not bool(getattr(args, "no_browser", False)),
+        dry_run=bool(getattr(args, "dry_run", False)))
 
 
 def _cmd_procs(args) -> int:
@@ -1028,6 +1065,6 @@ def _cmd_procs(args) -> int:
 
 
 
-__all__ = ['_cmd_worktree', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_submit_background', '_cmd_serve', '_cmd_procs']
+__all__ = ['_cmd_worktree', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_procs']
 
 _common.forward_handlers(globals(), __all__)
