@@ -257,8 +257,14 @@ _DENY_EXES = frozenset({
 # Contained, safe local test/lint/read commands (no shell metacharacters).
 _SAFE_COMMAND_EXES = frozenset({
     "pytest", "ruff", "tsc", "cargo", "go", "vitest", "jest", "git",
-    "python", "python3", "pip", "npm", "npx", "pnpm", "yarn", "node",
+    "python", "python3", "py", "pip", "npm", "npx", "pnpm", "yarn", "node",
     "mypy", "pyright", "flake8", "black", "isort",
+})
+
+# `python -m <module>` runners that are a local test/lint, the same as the
+# bare executable. Any other module, and `-c`, stays denied.
+_SAFE_PYTHON_MODULES = frozenset({
+    "pytest", "unittest", "ruff", "mypy", "pyflakes", "flake8",
 })
 
 # `git` / `cargo` / `go` subcommands that are read-only or a local test/lint.
@@ -351,12 +357,37 @@ def _command_is_safe(command: str) -> tuple[bool, str]:
     if exe in ("pytest", "ruff", "tsc", "vitest", "jest", "mypy", "pyright",
                "flake8", "black", "isort"):
         return True, f"local {exe} test/lint"
-    if exe in ("python", "python3"):
-        # Only an explicit script/test invocation, never `-c` / module run.
-        if any(t in ("-c", "-m") for t in tokens[1:]):
-            return False, "python code execution is not auto-approved"
-        return True, "local python script"
+    if exe in ("python", "python3", "py"):
+        return _python_is_safe(tokens[1:])
     return False, f"command {exe!r} not on the safe allow-list"
+
+
+def _is_inline_code_flag(token: str) -> bool:
+    """`-c`, a bundled short flag containing `c` (`-Bc`), or a bare `-`
+    (program read from stdin): interpreter code execution."""
+    if token in ("-c", "-"):
+        return True
+    return (len(token) > 2 and token[0] == "-" and token[1] != "-"
+            and "c" in token[1:])
+
+
+def _python_is_safe(args: list[str]) -> tuple[bool, str]:
+    """`python <script>` and `python -m <runner>` only. Interpreter options
+    before the module name must be plain flags; `-c` and any other `-m`
+    module stay denied (fail closed)."""
+    code_msg = "python code execution is not auto-approved"
+    if "-m" not in args:
+        if any(_is_inline_code_flag(t) for t in args):
+            return False, code_msg
+        return True, "local python script"
+    idx = args.index("-m")
+    lead = args[:idx]
+    if any(not t.startswith("-") or _is_inline_code_flag(t) for t in lead):
+        return False, code_msg
+    module = args[idx + 1] if idx + 1 < len(args) else ""
+    if module not in _SAFE_PYTHON_MODULES:
+        return False, f"python -m {module or '<none>'} is not auto-approved"
+    return True, f"local python -m {module} test/lint"
 
 
 def _sensitive_target(capability: str, target: str,

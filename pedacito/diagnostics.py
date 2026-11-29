@@ -203,7 +203,8 @@ def run(root, cfg=None, files: list[str] | None = None, *,
     if environment is None:
         environment = env_resolve.resolve_environment(root)
     checks = detect(root, files, environment=environment)
-    if not checks:
+    missing = _missing_lang_tools(root, files, environment=environment)
+    if not checks and not missing:
         return True, ("No linter/type checker detected (looked for ruff, "
                       "pyflakes, flake8, mypy, pyright, npm lint, tsc, cargo, go vet, "
                       "rubocop).")
@@ -235,6 +236,11 @@ def run(root, cfg=None, files: list[str] | None = None, *,
             root, cfg, files, environment=environment, cap=cap)
         ok = ok and lang_ok
         chunks.extend(lang_chunks)
+    reported = {c.split(":", 1)[0] for c in chunks if c.startswith("CHECK ")}
+    for tool in missing:
+        label = _LANG_TOOL_LABELS.get(tool, tool)
+        if f"CHECK {label}" not in reported:
+            chunks.append(f"CHECK {label}: UNAVAILABLE (not installed)")
     report = "\n".join(chunks).strip()
     if len(report) > cap:
         report = report[:cap].rstrip() + "\n[... diagnostics truncated]"
@@ -298,7 +304,9 @@ def _run_lang_checks(root, cfg, files, *, environment=None,
         if res.status == "passed":
             status = "PASS"
         elif res.status == "unavailable":
-            status = "UNAVAILABLE"
+            status = ("UNAVAILABLE (not installed)"
+                      if "not found" in (res.raw_summary or "")
+                      else "UNAVAILABLE")
         elif res.status == "timeout":
             status = "TIMEOUT"
             ok = False
@@ -317,6 +325,41 @@ def _run_lang_checks(root, cfg, files, *, environment=None,
             chunks.append(f"({res.raw_summary})")
     return ok, chunks
 
+
+
+_LANG_TOOL_BINARIES = {"tsc": "tsc", "biome": "biome", "eslint": "eslint",
+                       "cargo": "cargo", "go_vet": "go"}
+_JS_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+
+
+def _missing_lang_tools(root: Path, files: list[str] | None, *,
+                        environment=None) -> list[str]:
+    """The TS/JS, Rust and Go checkers the project's sources call for whose
+    binary is not installed (BUG-5119). Resolves the same tools `lang_gates`
+    would and never runs one, so an absent toolchain shows up in `diagnose` as
+    an informational line instead of silence. Keys are `_LANG_TOOL_LABELS`."""
+    from . import lang_gates
+    if files is None:
+        changed = _project_lang_files(root)
+    else:
+        changed = [str(f) for f in files
+                   if str(f).lower().endswith(_LANG_GATE_EXTS)]
+    suffixes = {Path(f).suffix.lower() for f in changed}
+    wanted: list[str] = []
+    if suffixes & set(_JS_EXTS):
+        if (root / "tsconfig.json").is_file():
+            wanted.append("tsc")
+        if (root / "biome.json").is_file() or (root / "biome.jsonc").is_file():
+            wanted.append("biome")
+        else:
+            wanted.append("eslint")
+    if ".rs" in suffixes and (root / "Cargo.toml").is_file():
+        wanted.append("cargo")
+    if ".go" in suffixes and (root / "go.mod").is_file():
+        wanted.append("go_vet")
+    return [tool for tool in wanted
+            if lang_gates._resolve_cmd(_LANG_TOOL_BINARIES[tool],
+                                       environment) is None]
 
 
 def run_changed(root, cfg, changed: list[str] | None = None, *,

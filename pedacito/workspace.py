@@ -43,6 +43,7 @@ GITIGNORE_ENTRIES = (
     ".pedacitoignore",
     ".pedacito.toml",
     "pedacito.toml",
+    "pytest-of-*/",
 )
 
 IGNORE_TEMPLATE = """\

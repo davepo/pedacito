@@ -208,6 +208,11 @@ def _main(argv=None) -> int:
         if hasattr(args, "review_plan"):
             args.review_plan = False
         sys.stdout = sys.stderr
+    # BUG-5118: `goal --json` owns stdout for its single summary object; the
+    # loop's prose answer goes to stderr, as `ask --json` does.
+    if getattr(args, "cmd", "") == "goal" and getattr(args, "json", False):
+        args._json_stdout = sys.stdout
+        sys.stdout = sys.stderr
     # R2-BUG-02: resolve the project target exactly once, before any config
     # or index work. An omitted optional positional (`rpc`/`acp`/`tui`) is
     # NOT the same as an explicit ".": with `--root A` the target is A, never
@@ -717,6 +722,8 @@ def _main(argv=None) -> int:
                     delattr(cfg, "_task_images")
                 run_summary = events_mod.end_run()
             line = events_mod.run_line(run_summary)
+            sys.stdout.flush()
+            sys.stderr.flush()
             if line:
                 print("\n" + line, file=sys.stderr)
             else:
