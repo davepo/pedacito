@@ -29,7 +29,7 @@ from typing import Any
 from . import session_ctx
 
 PERMISSION_MODES = ("plan", "ask", "accept-edits", "workspace-write", "danger")
-APPROVAL_POLICIES = ("ask", "never", "auto-safe")
+APPROVAL_POLICIES = ("ask", "never", "auto-safe", "auto-classified")
 
 # Capabilities that mutate state or execute something: the budget gate and the
 # `plan` mode hard-deny apply to exactly these.
@@ -58,7 +58,7 @@ _STRICTNESS = {"deny": 3, "ask": 2, "allow": 1}
 _MODE_STRICTNESS = {
     "plan": 0, "ask": 1, "accept-edits": 2, "workspace-write": 3, "danger": 4,
 }
-_APPROVAL_STRICTNESS = {"never": 0, "ask": 1, "auto-safe": 2}
+_APPROVAL_STRICTNESS = {"never": 0, "ask": 1, "auto-safe": 2, "auto-classified": 3}
 
 # The `[policy]`, `[paths]`, `[commands]`, `[network]`, `[mcp]` and `[budget]`
 # tables must each be a dict; these list fields must be lists of strings.
@@ -820,6 +820,22 @@ class PolicyEngine:
                 return PolicyDecision("allow", "approval_policy:auto-safe",
                                       "known safe read-only/test command",
                                       True)
+        if self.approval_policy == "auto-classified":
+            from . import auto_classifier
+            verdict = auto_classifier.classify_action_output(
+                req.capability, req.target, cfg=self.cfg)
+            sandbox_needed = (req.capability == "run"
+                              or self.mode == "workspace-write"
+                              or d.requires_sandbox)
+            if verdict.allow:
+                return PolicyDecision(
+                    "allow", "auto-classified:safe", verdict.reason,
+                    requires_sandbox=sandbox_needed)
+            return PolicyDecision(
+                "deny", "auto-classified:blocked",
+                verdict.reason
+                + (f" — {verdict.redirect_hint}" if verdict.redirect_hint else ""),
+                requires_sandbox=sandbox_needed)
         return d
 
     def _is_safe_command(self, command: str) -> bool:

@@ -459,6 +459,39 @@ CLI_COMMANDS = [
         "common": True,
     },
     {
+        "name": "goal",
+        "usage": 'pedacito goal [PROJECT] -c "CONDITION" [--verify CMD] '
+                 '[--max-iterations N] [--max-cost USD] [--max-minutes M] '
+                 '[--no-verifier] [--json]',
+        "summary": "Continuous /goal loop: iterate until the condition holds, "
+                   "each iteration snapshotted, run as a task, gated by "
+                   "deterministic checks (the explicit --verify command, "
+                   "impacted tests, diagnostics), then optionally confirmed by "
+                   "a fast scout/verifier. Bounded by iterations, cost and "
+                   "minutes; a stall cap stops repeated identical failures.",
+        "keywords": ["goal loop", "until condition", "continuous", "verify",
+                     "loop", "iterate", "scout verifier", "converge"],
+        "examples": [
+            'pedacito goal . -c "all auth tests pass and ruff is clean"',
+            'pedacito goal . -c "make the build green" --verify "pytest -q"',
+            'pedacito goal . -c "all tests pass" --max-iterations 5 '
+            '--max-minutes 10 --json',
+        ],
+        "flags": [
+            {"flag": "-c, --condition TEXT", "help": "the condition (required)"},
+            {"flag": "--verify CMD",
+             "help": "deterministic command after each iteration; failures "
+                     "feed repair"},
+            {"flag": "--max-iterations N", "help": "stop after N iterations"},
+            {"flag": "--max-cost USD", "help": "stop at this estimated spend"},
+            {"flag": "--max-minutes M", "help": "wall-clock minute cap"},
+            {"flag": "--no-verifier",
+             "help": "skip the optional fast scout/verifier check"},
+            {"flag": "--json", "help": "one JSON summary object at loop end"},
+        ],
+        "common": True,
+    },
+    {
         "name": "plan",
         "usage": "pedacito plan --check [PLAN] [PROJECT] [--impact] [--json] "
                  "| pedacito plan --init [PROJECT] [--force]",
@@ -4794,8 +4827,16 @@ _SETTING_KEYWORDS = {
                         "accept edits", "workspace write", "danger",
                         "permission", "permissions", "politica"],
     "approval_policy": ["approval policy", "approval", "auto-safe",
-                        "auto safe", "never ask", "unattended", "headless",
-                        "approve"],
+                        "auto safe", "auto-classified", "auto classified",
+                        "dual layer", "classifier", "injection probe",
+                        "never ask", "unattended", "headless", "approve"],
+    "goal_max_iterations": ["goal loop", "goal iterations", "max iterations",
+                             "continuous goal", "loop cap"],
+    "goal_max_minutes": ["goal minutes", "goal deadline", "max minutes",
+                          "continuous goal", "loop time cap"],
+    "auto_classifier_model": ["auto classifier", "classifier model",
+                               "safety classifier", "auto-classified model",
+                               "layer 2", "verifier model"],
     "policy_file": ["policy file", "policy.toml", "capability policy",
                     "permission policy", "trust", "politica"],
     "subagent_max_parallel": ["parallel subagents", "subagent parallel",

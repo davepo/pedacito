@@ -1124,6 +1124,17 @@ def _main(argv=None) -> int:
                 return 1
             return code
 
+        if args.cmd == "goal":
+            events_mod.begin_run()
+            try:
+                code = _cmd_goal(args, cfg, client, idx, root)
+            finally:
+                run_summary = events_mod.end_run()
+            line = events_mod.run_line(run_summary)
+            if line:
+                print("\n" + line, file=sys.stderr)
+            return code
+
         # chat: interactive loop with the index kept warm between tasks
         def banner():
             """One-line status shown at the start of a chat session."""

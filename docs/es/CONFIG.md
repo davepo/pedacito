@@ -949,7 +949,10 @@ de política por proyecto puede endurecerla:
 | Ajuste | Valores | Por defecto | Significado |
 |---|---|---|---|
 | `permission_mode` | `"plan"` \| `"ask"` \| `"accept-edits"` \| `"workspace-write"` \| `"danger"` | `"ask"` | La matriz de capacidades de cinco modos. `plan` es de solo lectura (lecturas + subagentes de solo lectura); `ask` pide confirmación para cada mutación/ejecución; `accept-edits` aprueba automáticamente escrituras/ediciones del espacio de trabajo pero aún pregunta para ejecutar; `workspace-write` añade `run` en sandbox y hooks/subagentes configurados; `danger` permite todo lo que las reglas de denegación, las rutas seguras y los presupuestos sigan permitiendo. |
-| `approval_policy` | `"ask"` \| `"never"` \| `"auto-safe"` | `"ask"` | Cómo se resuelve un veredicto `ask`: preguntar al humano, rechazar (seguro sin supervisión), o aprobar automáticamente comandos seguros de solo lectura/test conocidos (`pytest`, `ruff`, `git status`, `git diff`, o un `[commands].allow` de confianza). |
+| `approval_policy` | `"ask"` \| `"never"` \| `"auto-safe"` \| `"auto-classified"` | `"ask"` | Cómo se resuelve un veredicto `ask`: preguntar al humano, rechazar (seguro sin supervisión), aprobar automáticamente comandos seguros de solo lectura/test conocidos (`pytest`, `ruff`, `git status`, `git diff`, o un `[commands].allow` de confianza), o modo automático de doble capa (`auto-classified`): una sonda de inyección en la entrada más un clasificador de seguridad determinista + opcional de modelo rápido en la salida. Cualquier ambigüedad, tiempo de espera o error del clasificador falla cerrado (bloqueo). |
+| `goal_max_iterations` | entero | `10` | Iteraciones máximas por defecto del ciclo continuo `pdc goal` / `/goal`. |
+| `goal_max_minutes` | flotante | `30.0` | Límite de minutos de reloj por defecto del ciclo continuo `pdc goal` / `/goal`. |
+| `auto_classifier_model` | cadena | `""` | Modelo/perfil rápido opcional para la clasificación de acciones ambiguas de Capa 2 en modo `auto-classified` (un nombre de perfil o un id de modelo). Vacío = sin clasificador de modelo, por lo que las acciones ambiguas fallan cerrado. Con puerta de confianza (ajuste `EXEC_FIELDS`). |
 | `policy_file` | una ruta | `.pedacito/policy.toml` | El archivo de política de capacidades con puerta de confianza. Sus reglas `[policy]`, `[paths]`, `[commands]`, `[network]`, `[mcp]` y `[budget]` solo se aplican después de `pedacito trust`; un archivo no confiable nunca puede ampliar los permisos. |
 | `daemon_port` | entero | `0` | Puerto de bucle invertido para el daemon en segundo plano opcional; `0` deja que el sistema elija uno efímero. |
 | `daemon_auto_start` | bool | false | Iniciar automáticamente el daemon en segundo plano para una ejecución. Es un interruptor de ejecución: la configuración de un proyecto no puede activarlo hasta `pedacito trust`. |
@@ -973,7 +976,7 @@ Un `.pedacito/policy.toml` tiene este aspecto:
 ```toml
 [policy]
 permission_mode = "ask"               # plan | ask | accept-edits | workspace-write | danger
-approval_policy = "ask"               # ask | never | auto-safe
+approval_policy = "ask"               # ask | never | auto-safe | auto-classified
 subagent_inheritance = "narrow_only"  # narrow_only | inherit_readonly
 
 [paths]
