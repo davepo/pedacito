@@ -283,6 +283,7 @@ def _cmd_daemon(args) -> int:
             print(f"daemon already running at {info.get('url')}")
         return 0
     port = int(getattr(args, "port", 0) or 0)
+    channels_arg = getattr(args, "channels", None)
     if not getattr(args, "foreground", False):
         import subprocess
         cmd = [sys.executable, "-m", "pedacito", "daemon", "start",
@@ -291,6 +292,8 @@ def _cmd_daemon(args) -> int:
             cmd += ["--port", str(port)]
         if state_dir:
             cmd += ["--state-dir", str(state_dir)]
+        if channels_arg:
+            cmd += ["--channels", str(channels_arg)]
         kwargs: dict = {"shell": False, "stdin": subprocess.DEVNULL,
                         "stdout": subprocess.DEVNULL,
                         "stderr": subprocess.DEVNULL}
@@ -321,8 +324,11 @@ def _cmd_daemon(args) -> int:
               file=sys.stderr)
         return 1
 
+    cfg = _light_config(args)
+    relay_channels = _channels_for(args, cfg)
     server = daemon_mod.DaemonServer(port=port, state_dir=state_dir,
-                                     runner=daemon_mod.run_task_in_session)
+                                     runner=daemon_mod.run_task_in_session,
+                                     channels=relay_channels)
     info = server.start()
     if json_out:
         payload = dict(info)
@@ -530,6 +536,9 @@ def _session_summary(ws: dict) -> str:
     error = str(ws.get("error") or "").strip()
     if error:
         lines.append(f"error     {error}")
+    relay = ", ".join(str(c) for c in (ws.get("relay_channels") or []))
+    if relay:
+        lines.append(f"relay     {relay}")
     return "\n".join(lines)
 
 
@@ -552,6 +561,16 @@ def _cmd_agents(args) -> int:
         code, body = daemon_mod.daemon_request(
             "GET", "/v1/sessions", timeout=3.0)
         sessions = (body.get("sessions") or []) if code == 200 else []
+        # `--channels` narrows the list to sessions using the named relay
+        # channels (empty = show every live session).
+        wanted = {n.strip().lower() for n in
+                  str(getattr(args, "channels", "") or "").split(",")
+                  if n.strip()}
+        if wanted:
+            sessions = [
+                ws for ws in sessions
+                if wanted & {str(c).lower() for c in (ws.get("relay_channels") or [])}
+            ]
         if json_out:
             print(json.dumps({"sessions": sessions}, default=str))
             return 0 if code == 200 else 1
@@ -566,8 +585,10 @@ def _cmd_agents(args) -> int:
             branch = ws.get("worktree_branch") or ""
             task = str(ws.get("task") or "")[:40]
             extra = f" worktree={branch}" if branch else ""
+            relay = ", ".join(str(c) for c in (ws.get("relay_channels") or []))
+            rinfo = f" relay=[{relay}]" if relay else ""
             print(f"{ws.get('session_id')}  {ws.get('state')}  "
-                  f"{ws.get('root')}{extra}  {task}")
+                  f"{ws.get('root')}{extra}{rinfo}  {task}")
         return 0
     if not sid:
         print(f"usage: pedacito agents {action} SESSION_ID", file=sys.stderr)
@@ -617,6 +638,19 @@ def _cmd_agents(args) -> int:
     return 0 if code in (200, 202) else 1
 
 
+def _channels_for(args, cfg) -> list:
+    """Resolve ``--channels`` to the configured relay-channel entries it selects.
+
+    Returns the full `permission_relay_channels` list when the flag is absent,
+    or the subset matched by the given names/kinds otherwise. The flag can only
+    narrow to channels already present in the trust-gated config."""
+    from .. import channels as channels_mod
+    names = getattr(args, "channels", None)
+    if not names:
+        return list(getattr(cfg, "permission_relay_channels", None) or [])
+    return channels_mod.select_channels(cfg, names)
+
+
 def _submit_background(args, cfg) -> int:
     """`ask`/`auto`/`new --background`: submit the task to the loopback daemon
     (worktree-isolated by default), printing the session id immediately."""
@@ -625,6 +659,7 @@ def _submit_background(args, cfg) -> int:
     from .. import worktree
 
     json_out = bool(getattr(args, "json", False))
+    relay_channels = _channels_for(args, cfg)
     root = _root(args)
     if args.cmd == "new":
         root = _new_project_path(getattr(args, "project", root) or root, cfg)
@@ -690,7 +725,8 @@ def _submit_background(args, cfg) -> int:
         "POST", "/v1/sessions",
         {"root": str(root), "worktree": worktree_name,
          "profile": str(getattr(args, "profile", "") or ""),
-         "background": True, "client_id": "cli"})
+         "background": True, "client_id": "cli",
+         "channels": relay_channels})
     if code not in (200, 201):
         print(f"ERROR: daemon refused the session: "
               f"{session.get('error') or code}", file=sys.stderr)

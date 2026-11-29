@@ -979,6 +979,19 @@ class Config:
     # own `.pedacito.toml` cannot change it until `pedacito trust`.
     max_parallel_sessions: int = 3
 
+    # --- Permission relay (WP-5104) ------------------------------------------
+    # Webhook channels (`ntfy`, `pushover`, `slack`, `telegram`, `pwa`) that
+    # receive parked permission prompts from background/headless daemon
+    # sessions for remote approve/deny. Each entry is a table with `name`,
+    # `kind`, `url`, and optional `token_env` / `secret_env` / `timeout_s`.
+    # A network/relay switch: a project's own `.pedacito.toml` cannot point
+    # permission prompts at a host until `pedacito trust` (see EXEC_FIELDS).
+    permission_relay_channels: list[dict] = field(default_factory=list)
+    # Max seconds a background session waits for a remote approve/deny before
+    # failing closed (deny). Bounds both the relay prompt expiry and the
+    # session permission broker's own timeout.
+    permission_relay_timeout_s: float = 120.0
+
     # --- Notifications (WP-4202B) --------------------------------------------
     # Desktop popup (notify-send on Linux, osascript on macOS, PowerShell on
     # Windows) when a run finishes, fails, needs permission or hits a budget.
@@ -1518,6 +1531,7 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "permission_mode", "approval_policy", "policy_file",
                "daemon_auto_start", "max_parallel_sessions",
                "notify_webhook_url", "notify_webhook_events",
+               "permission_relay_channels", "permission_relay_timeout_s",
                "schedules", "watch_rules")
 
 
