@@ -53,7 +53,7 @@ from urllib.parse import parse_qs, urlparse
 from . import fileio, workspace
 from .session_ctx import SessionContext, spawn_thread_with_context, use_session
 
-DAEMON_PROTOCOL_VERSION = "0.5.1"
+DAEMON_PROTOCOL_VERSION = "0.5.2"
 DISCOVERY_FILENAME = "daemon.json"
 
 # WP-4202A: the extended WorkspaceSession lifecycle states.

@@ -1016,6 +1016,36 @@ colocarlos en una URL del daemon.
   `outline`, `callers`, `context`, `read`) por stdio, todas detrás de `resolve_safe_path` y
   las exclusiones de archivos sensibles, con stdio UTF-8 en toda plataforma.
 
+## Espacio de trabajo remoto seguro y PWA móvil
+
+`pdc serve --host DIR --allow-remote` expone la GUI web por la red como una PWA de
+revisión móvil, estrictamente opcional y de solo lectura por defecto. Las invariantes
+duras:
+
+- **Se rechaza el enlace no loopback** salvo que se pase `--allow-remote` **y** se
+  configure TLS (`--tls-cert` + `--tls-key`, o `--tls-self-signed` creando un certificado
+  autofirmado efímero mediante `openssl` solo con argv), o se pase un `--insecure-lan-http`
+  explícito para una VPN/túnel SSH de confianza (con una advertencia clara).
+- **Vinculación de dispositivos** (`PairingManager`): un código de un solo uso de 8
+  caracteres (TTL de 5 min, `hmac.compare_digest` en tiempo constante) se intercambia en
+  `POST /api/remote/pair` por un token portador HMAC-SHA256 de corta duración
+  (`remote_token_ttl_s`, por defecto 1 h, máximo 24 h), revocable en
+  `POST /api/remote/revoke`.
+- **CSRF y limitación de velocidad**: las peticiones que mutan requieren
+  `Authorization: Bearer <token>` y un `X-Pedacito-CSRF` coincidente; un token bucket por
+  IP limita la vinculación (5 / 5 min) y las peticiones de API (120 / min), devolviendo
+  HTTP 429.
+- **Solo lectura por defecto** (`remote_read_only = true`): las sesiones remotas/PWA
+  inspeccionan diffs, estado y registros y aprueban/deniegan avisos de permiso mediante
+  `POST /api/remote/permission`, pero no pueden escribir archivos ni ejecutar comandos de
+  shell salvo que se pase `--remote-write`.
+- `remote_allow`, `remote_token_ttl_s` y `remote_read_only` son `EXEC_FIELDS`, por lo que
+  una `.pedacito.toml` no confiable no puede habilitar un enlace remoto.
+  `pdc connect usuario@host:/proyecto` abre un túnel `ssh -N -L` solo con argv y rechaza
+  destinos con `-` inicial, por lo que la inyección de opciones SSH es imposible. El
+  service worker de la PWA cachea solo el shell estático de la interfaz, nunca las
+  respuestas de API ni los tokens.
+
 ## Reportar una vulnerabilidad
 
 Por favor abre un aviso de seguridad privado en el repositorio de GitHub, o escribe a

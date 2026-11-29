@@ -995,6 +995,31 @@ in a daemon URL.
   `context`, `read`) over stdio, all behind `resolve_safe_path` and the sensitive-file
   exclusions, with UTF-8 stdio on every platform.
 
+## Secure remote workspace & mobile PWA
+
+`pdc serve --host ADDR --allow-remote` exposes the web GUI over the network as a
+mobile-review PWA, strictly opt-in and read-only by default. The hard invariants:
+
+- **Non-loopback bind is refused** unless `--allow-remote` is passed **and** TLS is
+  configured (`--tls-cert` + `--tls-key`, or `--tls-self-signed` minting an ephemeral
+  self-signed certificate via argv-only `openssl`), or an explicit `--insecure-lan-http`
+  is passed for a trusted VPN/SSH tunnel (with a loud warning).
+- **Device pairing** (`PairingManager`): a one-time 8-character code (5-min TTL,
+  constant-time `hmac.compare_digest`) exchanges at `POST /api/remote/pair` for a
+  short-lived HMAC-SHA256 bearer token (`remote_token_ttl_s`, default 1 h, capped 24 h),
+  revocable at `POST /api/remote/revoke`.
+- **CSRF & rate limiting**: mutating requests require `Authorization: Bearer <token>` and a
+  matching `X-Pedacito-CSRF`; a per-IP token bucket limits pairing (5 / 5 min) and API
+  requests (120 / min), returning HTTP 429.
+- **Read-only by default** (`remote_read_only = true`): remote/PWA sessions inspect diffs,
+  status and logs and approve/deny permission prompts via `POST /api/remote/permission`,
+  but cannot write files or run shell commands unless `--remote-write` is passed.
+- `remote_allow`, `remote_token_ttl_s` and `remote_read_only` are `EXEC_FIELDS`, so an
+  untrusted `.pedacito.toml` cannot enable a remote bind. `pdc connect user@host:/project`
+  opens an argv-only `ssh -N -L` tunnel and rejects leading `-` targets, so SSH option
+  injection is impossible. The PWA service worker caches only the static UI shell, never
+  API responses or tokens.
+
 ## Reporting a vulnerability
 
 Please open a private security advisory on the GitHub repository, or email

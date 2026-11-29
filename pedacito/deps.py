@@ -5,7 +5,8 @@ Pedacito's optional features ship behind extras in ``pyproject.toml``:
     vision   -> Pillow >= 10        (screenshot capture / pixel analysis)
     browser  -> playwright >= 1.40  (headless browser automation)
     keyring  -> keyring >= 25       (OS keychain API-key storage)
-    full     -> all three in one step
+    desktop  -> pywebview >= 5.0    (native OS WebView shell for `pedacito gui`)
+    full     -> vision + browser + keyring in one step
 
 This module reports, for each extra, whether its packages are importable in
 the current interpreter, the version of the primary package, and the exact
@@ -38,22 +39,25 @@ _EXTRA_SPECS: dict[str, tuple[str, ...]] = {
     "vision": ("Pillow>=10",),
     "browser": ("playwright>=1.40",),
     "keyring": ("keyring>=25",),
+    "desktop": ("pywebview>=5.0",),
     "full": ("Pillow>=10", "playwright>=1.40", "keyring>=25"),
 }
 _EXTRA_MODULES: dict[str, tuple[str, ...]] = {
     "vision": ("PIL",),
     "browser": ("playwright",),
     "keyring": ("keyring",),
+    "desktop": ("webview",),
     "full": ("PIL", "playwright", "keyring"),
 }
 _EXTRA_VERSION_DIST: dict[str, str] = {
     "vision": "Pillow",
     "browser": "playwright",
     "keyring": "keyring",
+    "desktop": "pywebview",
     "full": "",            # an aggregate: no single primary version
 }
 
-EXTRAS: tuple[str, ...] = ("vision", "browser", "keyring", "full")
+EXTRAS: tuple[str, ...] = ("vision", "browser", "keyring", "desktop", "full")
 
 
 @dataclass(frozen=True)
