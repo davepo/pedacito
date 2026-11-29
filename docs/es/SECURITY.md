@@ -190,7 +190,7 @@ Cada ruta de herramienta pasa por `security.resolve_safe_path(root, target)`:
    llamada lanza `SecurityError`.
 
 Los llamadores incluyen las herramientas de lectura, edición, escritura y renombrado (`pedacito/tools.py`,
-`pedacito/edits.py`, `pedacito/loop.py`, `pedacito/workspace.py`), la superficie de codemods
+`pedacito/edits.py`, `pedacito/loop/`, `pedacito/workspace.py`), la superficie de codemods
 deterministas (`pedacito/codemod.py`, que también aplica la misma contención a cada archivo
 que una receta añadiría o actualizaría), el comprobador de planes
 (`pedacito/plan.py`, que resuelve la ruta del plan y cada mención de archivo antes de que se ejecute
@@ -938,6 +938,35 @@ diff) sigue las mismas reglas de redacción: la tarea, los errores, los nombres 
 modificados y el diff se redactan antes de llegar a la página, y la página los muestra como texto,
 nunca como HTML. Los identificadores de sesión se comprueban con un patrón simple antes de
 colocarlos en una URL del daemon.
+
+## Límites de automatización y retransmisión de v0.5.1
+
+- **`auto-classified` no omite la política.** Su sonda de entrada marca
+  observaciones sospechosas y la capa de salida aplica reglas deterministas
+  antes de un clasificador opcional de modelo rápido. Una clasificación
+  ambigua, con timeout o fallida deniega la acción. Siguen aplicándose
+  `EXEC_FIELDS`, la confianza del proyecto, las rutas seguras, las decisiones
+  de permisos y la compuerta de sandbox D14; el modo seguro sigue siendo de
+  solo lectura.
+- **El Blackboard coordina; no autoriza.** Las rutas `/v1/blackboard/*` solo
+  las sirve el daemon de loopback y requieren su token bearer. Los mensajes
+  tienen alcance de proyecto o global, y los bloqueos de rutas son avisos de
+  coordinación: no conceden acceso a archivos ni reemplazan
+  `security.resolve_safe_path` y los controles de escritura.
+- **Permission Relay es optativo y requiere confianza.**
+  `permission_relay_channels` está en `config.EXEC_FIELDS`; una configuración
+  de proyecto no confiable no puede elegir un destino de retransmisión externa.
+  Antes de enviar, cada URL pasa por `security.ssrf_error` y
+  `security.resolve_checked`; la petición se fija a la IP validada, se
+  desactivan los proxies del entorno y no se siguen redirecciones. Los cuerpos
+  se redactan y se escanean con `security.scan_text_for_secrets`; un secreto
+  residual cancela el envío.
+- **Las decisiones remotas fallan cerradas.** El callback debe coincidir con
+  un id de solicitud vigente y de un solo uso, y con una firma HMAC-SHA256 del
+  cuerpo canónico de solicitud/decisión. Los callbacks vencidos, repetidos,
+  desconocidos o inválidos, los timeouts y errores del relay deniegan el
+  permiso en vez de aprobarlo. `permission_relay_timeout_s` es de 120 segundos
+  por defecto; el envío del relay tiene un límite de cinco segundos.
 
 ## Autopsia, inspector de herramientas y `--allow-tool`
 

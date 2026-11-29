@@ -185,17 +185,6 @@ def _suffix(rel: str) -> str:
     return PurePosixPath(rel).suffix.lower()
 
 
-def _language_of(rel: str) -> str:
-    ext = _suffix(rel)
-    if ext in _JS_EXTS:
-        return "ts" if ext in (".ts", ".tsx", ".mts", ".cts") else "js"
-    if ext in _RUST_EXTS:
-        return "rust"
-    if ext in _GO_EXTS:
-        return "go"
-    return ""
-
-
 def _run_tool(argv: list[str], root: Path, environment, cfg,
               timeout: int, cap: int) -> tuple[int | None, str, str, float]:
     """Run one checker argv with the scrubbed env and bounded observation."""

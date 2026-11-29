@@ -186,7 +186,7 @@ Every tool path goes through `security.resolve_safe_path(root, target)`:
    call raises `SecurityError`.
 
 Callers include the read, edit, write and rename tools (`pedacito/tools.py`,
-`pedacito/edits.py`, `pedacito/loop.py`, `pedacito/workspace.py`), the
+`pedacito/edits.py`, `pedacito/loop/`, `pedacito/workspace.py`), the
 deterministic codemod surface (`pedacito/codemod.py`, which also applies the
 same containment to every file a recipe would add or update), the plan
 checker (`pedacito/plan.py`, which resolves the plan path and every file mention
@@ -925,6 +925,32 @@ follows the same redaction rules: task text, errors, changed file names and the 
 are redacted before they reach the page, and the page renders them as text, never as
 HTML. Session ids are checked against a plain identifier pattern before they are placed
 in a daemon URL.
+
+## v0.5.1 automation and relay boundaries
+
+- **`auto-classified` is not a policy bypass.** Its input probe marks suspicious
+  observations, and the output layer applies deterministic rules before an
+  optional fast-model classifier. Ambiguous, timed-out or failed classification
+  denies the action. Existing `EXEC_FIELDS`, project-trust checks, safe-path
+  checks, permission decisions and the D14 sandbox gate still apply; safe mode
+  remains read-only.
+- **The Blackboard is local coordination, not authorization.** The
+  `/v1/blackboard/*` routes are served only by the loopback daemon and require
+  its bearer token. Messages are scoped to a project or global scope, and path
+  locks are advisory coordination hints; they do not grant file access or
+  replace `security.resolve_safe_path` and write checks.
+- **Permission Relay is opt-in and trust-gated.** `permission_relay_channels`
+  is in `config.EXEC_FIELDS`; an untrusted project config cannot select an
+  outbound relay destination. Before sending, each URL passes
+  `security.ssrf_error` and `security.resolve_checked`; the request is pinned
+  to the validated IP, environment proxies are disabled, and redirects are not
+  followed. Bodies are redacted and scanned with
+  `security.scan_text_for_secrets`; a residual secret aborts delivery.
+- **Remote decisions fail closed.** A callback must match a live, one-time
+  request id and an HMAC-SHA256 signature over the canonical request/decision
+  body. Expired, replayed, unknown or invalid callbacks, relay timeouts and
+  errors deny the permission rather than approving it. `permission_relay_timeout_s`
+  defaults to 120 seconds; the relay send itself is bounded to five seconds.
 
 ## Autopsy, tool inspector and `--allow-tool`
 

@@ -463,8 +463,9 @@ CLI_COMMANDS = [
         "usage": 'pedacito goal [PROJECT] -c "CONDITION" [--verify CMD] '
                  '[--max-iterations N] [--max-cost USD] [--max-minutes M] '
                  '[--no-verifier] [--json]',
-        "summary": "Continuous /goal loop: iterate until the condition holds, "
-                   "each iteration snapshotted, run as a task, gated by "
+        "summary": "Continuous /goal loop: iterate until the condition holds "
+                   "(goal_max_iterations defaults to 10 and goal_max_minutes "
+                   "to 30.0); each iteration is snapshotted, run as a task, gated by "
                    "deterministic checks (the explicit --verify command, "
                    "impacted tests, diagnostics), then optionally confirmed by "
                    "a fast scout/verifier. Bounded by iterations, cost and "
@@ -751,7 +752,7 @@ CLI_COMMANDS = [
     },
     {
         "name": "chat",
-        "usage": "pedacito chat PROJECT [--apply] [--resume]",
+        "usage": "pedacito chat PROJECT [--apply] [--resume [ID]]",
         "summary": "Interactive session: keep the index warm and switch "
                    "profiles without reloading the project.",
         "keywords": ["interactive", "repl", "session", "slash commands"],
@@ -759,13 +760,14 @@ CLI_COMMANDS = [
             "pedacito chat . --apply",
             "pedacito chat . --review",
             "pedacito chat . --resume",
+            "pedacito chat . --resume ses_abc123",
         ],
         "flags": [
             {"flag": "--apply", "help": "write edits to disk"},
             {"flag": "--review", "help": "open the review page before writing"},
             {"flag": "--no-review", "help": "never open the reviewer"},
-            {"flag": "--resume",
-             "help": "seed the first task with the newest chat checkpoint"},
+            {"flag": "--resume [ID]",
+             "help": "resume the newest chat session, or select one by id/prefix"},
             {"flag": "--rpc", "help": "speak the JSONL-RPC protocol instead "
                                       "of prose (see `pedacito rpc`)"},
         ],
@@ -786,7 +788,7 @@ CLI_COMMANDS = [
         "name": "tui",
         "usage": "pedacito tui [PROJECT] [-t \"task\"] [--no-apply] "
                  "[--headless]",
-        "summary": "Split-screen terminal UI: a transcript pane, a live "
+        "summary": "Split-screen terminal UI backed by SessionStore: a transcript pane, a live "
                    "activity/plan sidebar, a two-row telemetry footer with "
                    "the Context Meter, Burn Rate (token burn rate) and "
                    "tok/s, plus PgUp/PgDn and mouse-wheel scrollback with "
@@ -832,7 +834,9 @@ CLI_COMMANDS = [
             "cache, folds and Active model/role",
             "Slash commands: /help, /keys, /status (/telemetry), /auto GOAL, "
             "/auto! GOAL (force the multi-step loop, skipping the Task-mode "
-            "suggestion), /plan, /consolidate (/compact), /profile, /model ID, "
+            "suggestion), /plan, /plan execute, /goal CONDITION, /tree, "
+            "/fork NAME [TURN_ID], /clone [TURN_ID], /rewind TURN_ID, "
+            "/consolidate (/compact), /profile, /model ID, "
             "/auto-route, /think, /creative, /apply, /verify on|off|status, "
             "/skills, /memory, /procs, /diff, /undo, /image, /attach, "
             "/update, /reset, /sidebar, /scroll, /mouse, /lang, /picard, /clear, /quit",
@@ -843,6 +847,14 @@ CLI_COMMANDS = [
             "a multi-line paste as one block; Enter submits",
             "/lang [en|es] switches the interface language; F3 toggles "
             "EN/ES",
+            "Shift+Tab toggles read-only Plan Mode; /plan reviews a plan and "
+            "/plan execute returns to code mode for approved steps",
+            "SessionStore persists redacted turns and branches in "
+            ".pedacito/sessions.db; CLI chat --resume [ID] and ask --continue "
+            "resume prior context",
+            "Adjacent read-only tool calls batch concurrently, up to "
+            "max_read_batch_workers (default 4, clamped 1..8); mutations and "
+            "execution calls remain serial barriers",
             "/auto GOAL nudges single-pass edits: when the goal looks like a "
             "one-pass Task (existing-file tweaks, localized edit verbs, a "
             "tiny project), the TUI asks 'Run as a single-pass Task instead? "
@@ -975,13 +987,14 @@ CLI_COMMANDS = [
     {
         "name": "daemon",
         "usage": "pedacito daemon [start|stop|status|sessions] [--port N] "
-                 "[--foreground] [--json]",
+                 "[--foreground] [--channels NAME[,NAME...]] [--json]",
         "summary": "Headless loopback-only daemon: a warm index and model "
                    "leases shared by isolated workspace sessions. Every "
                    "endpoint requires the per-run bearer token and nothing "
                    "is exposed beyond 127.0.0.1. `status` (the default) exits "
                    "0 cleanly when no daemon is running, and `sessions` "
-                   "lists attached clients.",
+                   "lists attached clients. Also serves the scoped Blackboard "
+                   "and an optional Permission Relay.",
         "keywords": ["daemon", "background", "sessions", "workspace sessions",
                      "http", "sse", "attach", "detach", "bearer token",
                      "loopback", "warm index", "shared lease"],
@@ -1006,7 +1019,10 @@ CLI_COMMANDS = [
             "where the platform honours it), removed on stop when its pid "
             "matches",
             "HTTP/SSE control surface: /v1/health, /v1/sessions, "
-            "/v1/sessions/<id>/events, /v1/quiesce and /v1/shutdown",
+            "/v1/sessions/<id>/events, /v1/quiesce, /v1/shutdown and "
+            "/v1/blackboard/{publish,messages,locks}",
+            "--channels selects configured relay channels; callbacks require "
+            "a one-time request id and HMAC-SHA256 signature",
             "every request needs X-Pedacito-Token or Authorization: Bearer",
             "remote/WAN binding is refused by construction (loopback only)",
         ],
@@ -1820,6 +1836,12 @@ CLI_COMMANDS = [
             {"flag": "PATH...", "help": "the project (default: .)"},
             {"flag": "--session ID", "help": "show one session (default: newest)"},
             {"flag": "--ascii", "help": "ASCII-only tree connectors (Windows cp1252)"},
+        ],
+        "notes": [
+            "TUI /tree renders the active tree; /fork, /clone and /rewind "
+            "branch, copy a lineage or restore a linked checkpoint",
+            "chat --resume [ID] resumes a matching SessionStore chat; "
+            "ask --continue resumes the newest ask context",
         ],
     },
     {
@@ -2697,6 +2719,46 @@ GUI_TOPICS = [
                      "/attach", "--image"],
         "settings": [],
         "cli": ["ask", "new", "tui"],
+    },
+    {
+        "id": "session-branches",
+        "title": "Resume or branch a coding session",
+        "summary": "Use SessionStore to inspect and continue durable conversation "
+                   "history, branch from a turn, clone a lineage or rewind the "
+                   "transcript with its linked filesystem checkpoint.",
+        "steps": [
+            "CLI: run pdc tree . (or --session ID) to inspect branches, turns "
+            "and checkpoint links",
+            "TUI: /tree, then /fork NAME [TURN_ID], /clone [TURN_ID] or "
+            "/rewind TURN_ID",
+            "Resume with pdc chat . --resume [ID] or pdc ask . -t TASK "
+            "--continue; GUI Ask/Scratchpad offers Send to Task and Send to Auto",
+        ],
+        "keywords": ["SessionStore", "session tree", "branch session",
+                     "resume session", "clone session", "rewind session",
+                     "/tree", "/fork", "/clone", "/rewind", "--resume",
+                     "--continue", "handoff"],
+        "settings": ["fork_subagents", "session_worktree_per_branch"],
+        "cli": ["tree", "chat", "ask", "tui"],
+    },
+    {
+        "id": "interactive-plan-mode",
+        "title": "Use interactive Plan Mode and concurrent reads",
+        "summary": "Review a plan in a read-only permission mode, then explicitly "
+                   "switch to code mode to execute it. Contiguous read-only "
+                   "interleaved calls can batch concurrently.",
+        "steps": [
+            "GUI: use Plan Mode / Code Mode in the Plan panel",
+            "TUI: Shift+Tab toggles Plan Mode; /plan reviews and /plan execute "
+            "returns to code mode for the approved work",
+            "Adjacent read-only calls batch up to max_read_batch_workers; "
+            "mutations and execution calls remain serial barriers",
+        ],
+        "keywords": ["interactive plan", "plan mode", "Shift+Tab",
+                     "/plan execute", "read-only plan", "read batch",
+                     "concurrent reads", "context compaction"],
+        "settings": ["max_read_batch_workers", "context_compaction_ratio"],
+        "cli": ["tui", "plan"],
     },
     {
         "id": "prompt-inspector",
@@ -5180,6 +5242,8 @@ _ES_SUMMARIES = {
     "gui:find-settings": "Todos los ajustes es un formulario con búsqueda para cada clave de configuración, aplicado globalmente o a un solo perfil.",
     "gui:language-switch": "La GUI, la TUI y la CLI funcionan en inglés y español. Cambia el idioma en vivo en la GUI o la TUI, por ejecución en la CLI, o de forma permanente con el ajuste language; llm_reply_language controla por separado el idioma de las respuestas del modelo.",
     "gui:plan-only": "Marca Solo plan en las opciones de Auto, u omite --apply en la CLI; edita la lista de tareas en el panel Plan.",
+    "gui:session-branches": "Usa SessionStore para inspeccionar y continuar el historial durable de conversación, crear una rama desde un turno, clonar una línea o rebobinar la transcripción junto con el checkpoint de archivos enlazado.",
+    "gui:interactive-plan-mode": "Revisa un plan en un modo de permisos de solo lectura y luego cambia explícitamente al modo de código para ejecutarlo. Las llamadas contiguas de solo lectura pueden agruparse en paralelo.",
     "gui:run-auto": "Dale a Auto un objetivo; escribe una lista de tareas y las trabaja una por una, con verificación opcional de cada tarea.",
     "gui:switch-model": "Elige otro perfil en la barra superior y pulsa Cambiar; el proyecto abierto se recarga con ese modelo.",
     "gui:reset-config": "Restablece la configuración del usuario a los valores recomendados de Pedacito; antes se respalda el archivo anterior.",
@@ -5198,11 +5262,14 @@ _ES_SUMMARIES = {
     "gui:named-mcp-servers": "Las tablas [mcp_servers.<nombre>] describen un servidor stdio (command + args) o uno Streamable HTTP (url). La fase de recopilación solo muestra al modelo las herramientas que coinciden con la tarea actual.",
     "gui:agent-view": "El panel Agentes lista las sesiones vivas del daemon y en segundo plano: estado, tarea, progreso, tokens, coste y archivos modificados. Desde cada tarjeta puedes adjuntar, dirigir, cancelar o abrir un diff redactado.",
     "gui:notifications": "Notificaciones de escritorio, campana de terminal, avisos en la GUI y un webhook opcional avisan de ejecuciones terminadas, fallidas, permisos y presupuesto. Cada canal es opcional, salvo el aviso en la GUI; los secretos se redactan antes de enviar nada.",
-    "cli:daemon": "Daemon sin interfaz y solo de loopback: un índice caliente y concesiones de modelo compartidas por sesiones de espacio de trabajo aisladas. Cada endpoint exige el token de portador de cada ejecución y nada queda expuesto fuera de 127.0.0.1.",
+    "cli:daemon": "Daemon sin interfaz y solo de loopback: índice caliente, concesiones de modelo compartidas, Blackboard con alcance y Permission Relay opcional. Cada endpoint exige el token de portador y nada queda expuesto fuera de 127.0.0.1.",
+    "cli:chat": "Sesión interactiva que mantiene caliente el índice; --resume reanuda la sesión SessionStore más reciente o una seleccionada por id/prefijo.",
+    "cli:goal": "Ciclo continuo /goal: itera hasta cumplir la condición, con comprobaciones deterministas y verificación opcional de scout; por defecto, hasta 10 iteraciones o 30 minutos.",
+    "cli:tree": "Muestra el árbol de sesiones SessionStore con ramas, ids de turnos y enlaces a checkpoints; --session selecciona una sesión y --ascii usa conectores compatibles con Windows.",
     "cli:config": "Muestra cada ajuste resuelto y de dónde viene; crea, prueba, imprime o añade opciones documentadas al archivo de configuración.",
     "cli:trust": "Aprueba el .pedacito.toml de este proyecto para que sus hooks, servidores MCP y comandos de verificación puedan ejecutarse.",
     "cli:how": "Pregunta cómo usar Pedacito. Busca en la referencia integrada de la CLI, la GUI y los ajustes; funciona sin modelo con --offline.",
-    "cli:tui": "Interfaz de terminal dividida: panel de transcripción, barra lateral de actividad y plan, pie de telemetría y desplazamiento con PgUp/PgDn o la rueda del ratón.",
+    "cli:tui": "Interfaz de terminal dividida respaldada por SessionStore: panel de transcripción, barra lateral de actividad y plan, pie de telemetría y desplazamiento con PgUp/PgDn o la rueda del ratón.",
     "cli:index": "Construye o actualiza el índice del proyecto (mapa y resúmenes) que usan ask, explain y auto.",
     "cli:map": "Imprime el índice o mapa exactamente como lo recibiría el modelo.",
     "cli:files": "Muestra qué archivos se indexarían y por qué, incluidos los archivos ignorados y sus motivos.",
@@ -5241,6 +5308,30 @@ _ES_CARD_TEXT = {
         "Denegar y redirigir: rechaza la solicitud y se le indica al modelo que continúe solo con los archivos locales del proyecto. Detener, o dejar que el diálogo expire, también deniega",
     "The CLI has no dialog: a gated tool returns its 'disabled in config' error unless the matching setting is on":
         "La CLI no tiene diálogo: una herramienta restringida devuelve su error 'disabled in config' salvo que el ajuste correspondiente esté activado",
+    "resume the newest chat session, or select one by id/prefix":
+        "reanuda la sesión de chat más reciente o selecciona una por id/prefijo",
+    "enable permission-relay channels (ntfy, pushover, slack, telegram, pwa) already listed in permission_relay_channels":
+        "activa canales de retransmisión de permisos (ntfy, pushover, slack, telegram, pwa) ya incluidos en permission_relay_channels",
+    "--channels selects configured relay channels; callbacks require a one-time request id and HMAC-SHA256 signature":
+        "--channels selecciona canales de retransmisión configurados; los callbacks requieren un id de solicitud de un solo uso y una firma HMAC-SHA256",
+    "Shift+Tab toggles read-only Plan Mode; /plan reviews a plan and /plan execute returns to code mode for approved steps":
+        "Shift+Tab activa o desactiva Plan Mode de solo lectura; /plan revisa un plan y /plan execute vuelve al modo de código para los pasos aprobados",
+    "SessionStore persists redacted turns and branches in .pedacito/sessions.db; CLI chat --resume [ID] and ask --continue resume prior context":
+        "SessionStore guarda turnos redactados y ramas en .pedacito/sessions.db; CLI chat --resume [ID] y ask --continue reanudan el contexto anterior",
+    "Adjacent read-only tool calls batch concurrently, up to max_read_batch_workers (default 4, clamped 1..8); mutations and execution calls remain serial barriers":
+        "Las llamadas contiguas de herramientas de solo lectura se agrupan en paralelo, hasta max_read_batch_workers (por defecto 4, limitado a 1..8); las mutaciones y ejecuciones siguen siendo barreras secuenciales",
+    "CLI: run pdc tree . (or --session ID) to inspect branches, turns and checkpoint links":
+        "CLI: ejecuta pdc tree . (o --session ID) para inspeccionar ramas, turnos y enlaces a checkpoints",
+    "TUI: /tree, then /fork NAME [TURN_ID], /clone [TURN_ID] or /rewind TURN_ID":
+        "TUI: usa /tree y luego /fork NAME [TURN_ID], /clone [TURN_ID] o /rewind TURN_ID",
+    "Resume with pdc chat . --resume [ID] or pdc ask . -t TASK --continue; GUI Ask/Scratchpad offers Send to Task and Send to Auto":
+        "Reanuda con pdc chat . --resume [ID] o pdc ask . -t TASK --continue; Ask/Scratchpad en la GUI ofrece Send to Task y Send to Auto",
+    "GUI: use Plan Mode / Code Mode in the Plan panel":
+        "GUI: usa Plan Mode / Code Mode en el panel Plan",
+    "TUI: Shift+Tab toggles Plan Mode; /plan reviews and /plan execute returns to code mode for the approved work":
+        "TUI: Shift+Tab alterna Plan Mode; /plan revisa y /plan execute vuelve al modo de código para el trabajo aprobado",
+    "Adjacent read-only calls batch up to max_read_batch_workers; mutations and execution calls remain serial barriers":
+        "Las llamadas contiguas de solo lectura se agrupan hasta max_read_batch_workers; las mutaciones y ejecuciones siguen siendo barreras secuenciales",
     "Allow shell, write, browser or screenshot tools":
         "Permitir herramientas de shell, escritura, navegador o capturas de pantalla",
     "⚙ Settings → All settings → search for allow_shell / allow_write / allow_browser / allow_screenshots":

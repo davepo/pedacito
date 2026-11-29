@@ -1,10 +1,11 @@
 {
   "schema_version": 1,
-  "description": "Known dynamic entrypoints, public APIs, platform-specific hooks, and legacy items slated for WP-4206C.",
+  "description": "Documented public APIs, test helpers, platform hooks, and dynamic command entrypoints.",
   "modules": {},
   "symbols": {
     "pedacito/loop/context.py::_first_seen_spans": "public_api / test helper (tests/test_fuzz_invariants.py)",
     "pedacito/checkpoint.py::render_list": "public_api / conversation-checkpoint listing (tests/test_checkpoint.py::test_save_latest_render_and_list)",
+    "pedacito/cli/cmd_state.py::_cmd_tree": "dynamic_cli_entrypoint / registered through the command dispatch table",
     "pedacito/chunker_ts.py::_clear_parsers": "test_helper (tests/test_wp3306_reliability.py)",
     "pedacito/config/endpoints.py::kv_quant_bits": "public_api / compat re-export (tests/test_smoke.py)",
     "pedacito/config/endpoints.py::local_moe_output_budget": "public_api / compat helper (tests/test_servers_and_moe.py)",
@@ -15,6 +16,7 @@
     "pedacito/discovery.py::runtime_preset_id": "public_api (tests/test_provider_matrix_v041.py)",
     "pedacito/gitinfo.py::has_conflicts": "public_api (tests/test_features_misc.py)",
     "pedacito/how.py::HowSession": "public_api / interactive help session",
+    "pedacito/fold.py::idle_compact": "public_api / compatibility helper exercised by tests/test_lean_prompt_and_idle_compact.py",
     "pedacito/index.py::_chunk_file": "test_helper / legacy wrapper (tests/test_chunker.py, test_golden_chunkers.py)",
     "pedacito/journal.py::read_journal": "public_api (tests/test_recovery_v041.py, test_task_journal.py)",
     "pedacito/journal.py::rollback_incomplete_task": "public_api (tests/test_task_journal.py, test_v040_acceptance_gates.py)",
