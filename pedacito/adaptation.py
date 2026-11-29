@@ -279,14 +279,35 @@ def analyze_traces(root, *, max_traces: int = DEFAULT_MAX_TRACES) -> list[TraceI
 
 # ------------------------------------------------------------------ proposing
 
+def _reject_symlink_components(base: Path, rel: str) -> None:
+    """Refuse a symlink/junction on the target or any intermediate component.
+
+    A symlink under ``.pedacito/`` (``.pedacito/skills/tune.md ->
+    ../../app.py``, or ``.pedacito/skills -> elsewhere``) must never be
+    followed by the optimizer: the lexical extension/dir checks pass on the
+    unresolved name, so the write could otherwise land on a ``.py`` file or
+    outside the project. ``resolve_safe_path`` later catches a link that
+    ESCAPES the root, but a link that stays inside (``tune.md -> ../../app.py``
+    is still ``<root>/app.py``) needs this explicit component walk.
+    """
+    current = base
+    for part in rel.split("/"):
+        current = current / part
+        if current.is_symlink() or security.is_junction_or_reparse(current):
+            raise ValueError(
+                f"refusing symlink/junction in optimizer target: {rel}")
+
+
 def _validate_target(target_path, root=None) -> tuple[Path, str, Path]:
     """(root, POSIX rel path, resolved path) for a legal optimizer target.
 
     Legal means: under ``.pedacito/skills/`` or ``.pedacito/prompts/``, a
     ``.md``/``.txt`` extension, a safe filename (no traversal, no Windows
-    reserved device name, not a sensitive file). With `root` (or a derivable
-    existing project root) the path also passes ``resolve_safe_path`` so a
-    symlink escape is refused. Raises ValueError / SecurityError otherwise.
+    reserved device name, not a sensitive file), and free of symlinks/junctions
+    on the target and every intermediate component. With `root` (or a derivable
+    existing project root) the path also passes ``resolve_safe_path`` and is
+    re-verified on the RESOLVED path (extension + directory), so a symlink
+    escape is refused. Raises ValueError / SecurityError otherwise.
     """
     raw = str(target_path or "").strip().strip("`\"'")
     if not raw:
@@ -333,7 +354,27 @@ def _validate_target(target_path, root=None) -> tuple[Path, str, Path]:
     if security.is_sensitive_path(candidate):
         raise ValueError(f"refusing sensitive optimizer target: {rel}")
     if base.is_dir():
+        _reject_symlink_components(base, rel)
         safe = security.resolve_safe_path(base, rel)
+        # Re-verify the RESOLVED path: a symlink/junction may have rewritten
+        # `.pedacito/skills/tune.md` into an in-repo `.py` (or another dir),
+        # which the lexical checks above cannot see.
+        try:
+            safe_parts = safe.relative_to(base).parts
+        except ValueError as exc:
+            raise ValueError(
+                f"optimizer target escapes the project: {rel}") from exc
+        if len(safe_parts) < 2 or tuple(safe_parts[:2]) not in (
+                (".pedacito", "skills"), (".pedacito", "prompts")):
+            raise ValueError(
+                "optimizer target must resolve under .pedacito/skills/ or "
+                f".pedacito/prompts/: {rel}")
+        safe_suffix = safe.suffix.lower()
+        if safe_suffix not in ALLOWED_EXTENSIONS:
+            raise ValueError(
+                f"extension {safe_suffix or '(none)'!r} is not allowed after "
+                "resolving the target: a symlink/junction cannot rewrite a "
+                ".md/.txt target into another extension")
         if security.is_sensitive_path(safe):
             raise ValueError(f"refusing sensitive optimizer target: {rel}")
         return base, rel, safe

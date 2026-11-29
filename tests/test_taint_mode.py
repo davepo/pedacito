@@ -92,6 +92,120 @@ def test_policy_auto_safe_approves_when_clean():
     assert d.decision == "allow"
 
 
+def test_quarantine_downgrades_mode_allow_to_ask():
+    """In accept-edits/workspace-write/danger a mutating capability is `allow`
+    straight out of `_mode_decision`; a quarantined turn must downgrade it to
+    `ask` (not silently auto-approve)."""
+    for mode in ("accept-edits", "workspace-write", "danger"):
+        cfg = Config()
+        cfg.taint_mode = "strict"
+        cfg.permission_mode = mode
+        cfg.approval_policy = "ask"
+        with session_ctx.use_session(_session(cfg)):
+            taint.mark_tainted("web_search", "q")
+            engine = policy.PolicyEngine(cfg)
+            d = engine.evaluate(policy.PolicyRequest("write", "app.py"))
+            assert d.decision == "ask", (mode, d)
+            assert d.matched_rule == "taint:quarantined", (mode, d)
+
+
+def test_quarantine_denies_in_never_mode():
+    cfg = Config()
+    cfg.taint_mode = "strict"
+    cfg.permission_mode = "accept-edits"
+    cfg.approval_policy = "never"
+    with session_ctx.use_session(_session(cfg)):
+        taint.mark_tainted("web_search", "q")
+        engine = policy.PolicyEngine(cfg)
+        d = engine.evaluate(policy.PolicyRequest("write", "app.py"))
+        assert d.decision == "deny"
+        assert d.matched_rule == "taint:quarantined"
+
+
+def test_broker_auto_safe_low_risk_quarantine_blocks_auto_approve():
+    """The PermissionBroker's `auto-safe` + `risk_level == "low"` fast path must
+    not fire on a quarantined turn for a mutating action."""
+    from pedacito import security
+    from pedacito.security import SessionPermissionBroker
+    cfg = Config()
+    cfg.taint_mode = "strict"
+    calls = []
+
+    def responder(req):
+        calls.append(req)
+        return (True, "")
+
+    with session_ctx.use_session(_session(cfg)):
+        taint.mark_tainted("web_search", "q")
+        broker = SessionPermissionBroker("ses_x", approval_policy="auto-safe",
+                                         interactive=True, responder=responder)
+        ok, _msg = broker.request({
+            "category": security.CAT_TEST_EXECUTION, "detail": "pytest -q",
+            "risk_level": "low", "key": "pytest -q"})
+        assert ok is True
+        # Quarantined: routed through the responder (human), not auto-approved.
+        assert len(calls) == 1
+
+
+def test_broker_auto_safe_low_risk_approves_when_clean():
+    from pedacito import security
+    from pedacito.security import SessionPermissionBroker
+    cfg = Config()
+    calls = []
+
+    def responder(req):
+        calls.append(req)
+        return (True, "")
+
+    with session_ctx.use_session(_session(cfg)):
+        broker = SessionPermissionBroker("ses_x", approval_policy="auto-safe",
+                                         interactive=True, responder=responder)
+        ok, _msg = broker.request({
+            "category": security.CAT_TEST_EXECUTION, "detail": "pytest -q",
+            "risk_level": "low", "key": "pytest -q"})
+        assert ok is True
+        # Clean turn: the auto-safe fast path approves without the responder.
+        assert calls == []
+
+
+def test_policy_denied_fails_closed_on_taint_quarantine():
+    """`tools._policy_denied` must fail closed (headless) on a taint-quarantined
+    `ask` decision rather than returning '' and letting the legacy flow
+    auto-approve."""
+    from pedacito import security, tools
+    cfg = Config()
+    cfg.taint_mode = "strict"
+    cfg.permission_mode = "accept-edits"
+    security.install_permission_hook(None)
+    with session_ctx.use_session(_session(cfg)):
+        taint.mark_tainted("web_search", "q")
+        err = tools._policy_denied(cfg, "write", "app.py", root=None)
+        assert "denied by policy" in err
+        assert "taint:quarantined" in err
+
+
+def test_policy_denied_routes_taint_quarantine_through_broker():
+    from pedacito import security, tools
+    cfg = Config()
+    cfg.taint_mode = "strict"
+    cfg.permission_mode = "accept-edits"
+    seen = []
+
+    def hook(info):
+        seen.append(info)
+        return False, ""
+
+    security.install_permission_hook(hook)
+    try:
+        with session_ctx.use_session(_session(cfg)):
+            taint.mark_tainted("web_search", "q")
+            err = tools._policy_denied(cfg, "write", "app.py", root=None)
+            assert seen and seen[0]["risk_level"] == "high"
+            assert err  # denied by the hook
+    finally:
+        security.install_permission_hook(None)
+
+
 def test_taint_mode_config_default_is_warn():
     assert Config().taint_mode == "warn"
     assert taint.taint_mode(Config()) == "warn"

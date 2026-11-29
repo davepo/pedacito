@@ -21,6 +21,14 @@ from urllib.parse import urlencode, urlparse
 
 from . import security, webfetch
 
+# `tools._web_open` reference captured once at import time, so `_search_ddg`
+# can tell the real opener from a monkeypatched stand-in (tests patch
+# `tools._web_open`). `tools` is imported here safely: this module is itself
+# only ever imported by `tools.web_search`, after `tools` is fully initialised.
+from . import tools as _tools  # noqa: E402  (kept below `webfetch` on purpose)
+
+_REAL_WEB_OPEN = _tools._web_open
+
 SEARCH_PROVIDERS = ("searxng", "brave", "tavily", "exa", "google",
                     "deepseek", "ddg")
 
@@ -305,25 +313,37 @@ def _search_deepseek(cfg, query: str, max_results: int):
 
 
 def _search_ddg(cfg, query: str, max_results: int):
-    """DuckDuckGo HTML scrape. Drives `tools._web_open` so the legacy
-    monkeypatch seam (`urllib.request.OpenerDirector.open`) keeps working."""
-    from . import tools as tools_mod
+    """DuckDuckGo HTML scrape, SSRF-pinned through `_pinned_request` with
+    `allow_redirects=False` and `allow_hosts=()` -- the same SSRF + no-redirect
+    contract as the other six providers. A monkeypatched `tools._web_open`
+    (tests) keeps the legacy opener seam."""
     from urllib.parse import quote
 
-    url = tools_mod._WEB_SEARCH_ENGINE + quote(query)
-    resp = tools_mod._web_open(url, _allowed_hosts(cfg))
-    try:
-        status = int(getattr(resp, "status", 200) or 200)
-        body = tools_mod._web_body(resp)
-    finally:
+    url = _tools._WEB_SEARCH_ENGINE + quote(query)
+    if _tools._web_open is not _REAL_WEB_OPEN:
+        # A test stands in for the opener: drive the legacy monkeypatch seam.
+        resp = _tools._web_open(url, _allowed_hosts(cfg))
         try:
+            status = int(getattr(resp, "status", 200) or 200)
+            body = _tools._web_body(resp)
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+    else:
+        # Real opener: enforce the exact same SSRF + no-redirect contract as
+        # every other provider.
+        resp = _pinned_request("GET", url, ())
+        try:
+            status = resp.status_code
+            body = resp.text
+        finally:
             resp.close()
-        except Exception:
-            pass
     if status >= 400:
         raise SearchError(f"ddg returned HTTP {status}")
     out = []
-    for title, link, snippet in tools_mod._ddg_results(body)[:max_results]:
+    for title, link, snippet in _tools._ddg_results(body)[:max_results]:
         out.append(SearchResult(title=title, url=link, snippet=snippet,
                                 domain=_domain_of(link), provider="ddg",
                                 citation_id=0))

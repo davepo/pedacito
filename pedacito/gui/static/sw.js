@@ -43,6 +43,13 @@ self.addEventListener('fetch', (event) => {
       url.pathname.startsWith('/api/events')) {
     return;
   }
+  // Only same-origin shell requests with no query string may touch Cache
+  // Storage. A cross-origin request must not be served from (or written to)
+  // the shell cache, and a query like `/?pair=<code>` must never persist the
+  // one-time pairing code to Cache Storage.
+  if (url.origin !== self.location.origin || url.search) {
+    return;
+  }
   event.respondWith(
     caches.match(req).then((cached) => {
       if (cached) return cached;

@@ -165,6 +165,32 @@ def test_is_loopback_host():
     assert not rs.is_loopback_host("192.168.1.5")
 
 
+def test_is_loopback_host_rejects_empty_and_mdns():
+    # The empty string (wildcard bind 0.0.0.0) and *.local (mDNS LAN) are NOT
+    # loopback: they must not bypass the --allow-remote / TLS gate.
+    assert not rs.is_loopback_host("")
+    assert not rs.is_loopback_host("mybox.local")
+    assert not rs.is_loopback_host("nas.local")
+    # Loopback literals across the 127.0.0.0/8 range still pass.
+    assert rs.is_loopback_host("127.0.0.1")
+    assert rs.is_loopback_host("127.8.8.8")
+    assert rs.is_loopback_host("::1")
+    assert rs.is_loopback_host("localhost")
+    # A non-loopback name is never loopback.
+    assert not rs.is_loopback_host("example.com")
+
+
+def test_service_worker_never_caches_query_or_cross_origin():
+    # The offline-shell service worker must gate Cache Storage reads AND writes
+    # on same-origin + no-query, so `/?pair=<code>` (the one-time pairing code)
+    # can never be persisted to Cache Storage.
+    sw = (Path(__file__).resolve().parents[1]
+          / "pedacito" / "gui" / "static" / "sw.js").read_text(encoding="utf-8")
+    assert "url.origin !== self.location.origin" in sw
+    assert "url.search" in sw
+    assert "SHELL.includes(url.pathname)" in sw
+
+
 # --- live HTTP surface ---------------------------------------------------------
 
 @pytest.fixture

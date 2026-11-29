@@ -89,12 +89,17 @@ class RemoteServerError(RuntimeError):
 
 
 def is_loopback_host(host: str) -> bool:
-    """True when `host` is a loopback address/name (the default safe bind)."""
+    """True only when `host` is the literal ``localhost`` name or a loopback
+    IP literal (``127.0.0.1``, ``::1``, ``127.0.0.0/8`` ...).
+
+    The empty string (a wildcard ``0.0.0.0`` bind) and ``*.local`` (mDNS LAN)
+    names are NOT loopback: treating them as such let a non-loopback bind skip
+    the ``--allow-remote``/TLS gate in :func:`validate_bind`.
+    """
     h = str(host or "").strip().strip("[]").strip().lower()
     if not h:
-        return True
-    if h in ("localhost", "localhost.localdomain") or h.endswith(
-            (".localhost", ".local")):
+        return False
+    if h == "localhost":
         return True
     h = h.partition("%")[0]
     try:

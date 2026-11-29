@@ -83,6 +83,35 @@ def test_sanitize_masks_secrets_and_keeps_title_clean():
     assert "\n" not in art.title
 
 
+def test_sanitize_strips_unquoted_external_values():
+    # Unquoted external http(s)/protocol-relative attribute values must be
+    # blanked exactly like their quoted forms.
+    raw = ('<img src=http://tracker.example/p.png>'
+           '<svg><image href=https://z.example/i.png></svg>'
+           '<video poster=//cdn.example/p.jpg></video>'
+           '<p>ok</p>')
+    art = artifacts.sanitize_artifact("html", "t", raw)
+    body = art.body
+    for gone in ("tracker.example", "z.example", "cdn.example"):
+        assert gone not in body, gone
+    assert "<p>ok</p>" in body
+
+
+def test_save_artifact_re_sanitizes_direct_callers(tmp_path):
+    # A caller that constructs a ReviewArtifact directly (bypassing
+    # sanitize_artifact) must still not persist unsanitized HTML/SVG.
+    root = tmp_path / "proj"
+    root.mkdir()
+    art = artifacts.ReviewArtifact(
+        "html-x", "html", "t", "text/html",
+        '<img src=http://tracker.example/p.png><p>ok</p>', 1.0)
+    artifacts.save_artifact(root, art)
+    stored = artifacts.load_artifact(root, "html-x")
+    assert stored is not None
+    assert "tracker.example" not in stored.body
+    assert "<p>ok</p>" in stored.body
+
+
 def test_svg_bodies_are_detected_and_typed():
     art = artifacts.sanitize_artifact(
         "diagram", "Arch", '<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>')

@@ -81,12 +81,32 @@ _EMBED_RE = re.compile(
     re.I | re.S)
 _IMPORT_RE = re.compile(r"@import\b[^;]*;", re.I)
 _CSS_URL_RE = re.compile(r"url\(\s*[\"']?\s*(?:https?:|//)[^)]*\)", re.I)
+
+# External http(s)/protocol-relative attribute values, QUOTED or UNQUOTED
+# (group 2 is the quote character, or None for an unquoted value). A bare
+# `<img src=http://tracker/x>` must be blanked exactly like `src="..."`.
 _SUBRESOURCE_ATTR_RE = re.compile(
     r"(\b(?:src|xlink:src|poster|srcset|data|background|action|formaction)"
-    r"\s*=\s*)([\"'])\s*(?:https?:|//|ftp:|wss?:)[^\"']*\2", re.I)
+    r"\s*=\s*)"
+    r"(?:"
+    r"([\"'])\s*(?:https?:|//|ftp:|wss?:)[^\"']*\2"
+    r"|\s*(?:https?:|//|ftp:|wss?:)[^\s\"'<>]+"
+    r")", re.I)
 _SVG_HREF_RE = re.compile(
-    r"(<(?:use|image|feimage)\b[^>]*?\b(?:xlink:)?href\s*=\s*)([\"'])"
-    r"\s*(?:https?:|//)[^\"']*\2", re.I)
+    r"(<(?:use|image|feimage)\b[^>]*?\b(?:xlink:)?href\s*=\s*)"
+    r"(?:"
+    r"([\"'])\s*(?:https?:|//)[^\"']*\2"
+    r"|\s*(?:https?:|//)[^\s\"'<>]+"
+    r")", re.I)
+
+
+def _blank_external(match) -> str:
+    """Replacement for the subresource regexes: keep the attribute prefix and
+    blank the value, preserving quotes when the original was quoted."""
+    quote = match.group(2)
+    if quote:
+        return f"{match.group(1)}{quote}{quote}"
+    return match.group(1)
 
 
 def _strip_external(text: str) -> str:
@@ -95,8 +115,8 @@ def _strip_external(text: str) -> str:
     text = _EMBED_RE.sub("", text)
     text = _IMPORT_RE.sub("", text)
     text = _CSS_URL_RE.sub("url()", text)
-    text = _SUBRESOURCE_ATTR_RE.sub(r'\1\2\2', text)
-    text = _SVG_HREF_RE.sub(r'\1\2\2', text)
+    text = _SUBRESOURCE_ATTR_RE.sub(_blank_external, text)
+    text = _SVG_HREF_RE.sub(_blank_external, text)
     return text
 
 
@@ -323,7 +343,7 @@ def save_artifact(root, artifact: ReviewArtifact) -> Path:
         "kind": artifact.kind,
         "title": _clean_title(artifact.title),
         "content_type": artifact.content_type,
-        "body": _cap(export.scrub(artifact.body)),
+        "body": _cap(export.scrub(_strip_external(artifact.body))),
         "created_at": float(artifact.created_at),
         "session_id": export.scrub(str(artifact.session_id or ""))[:MAX_ID_CHARS],
     }
