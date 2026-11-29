@@ -38,7 +38,7 @@ Ejecuta `python scripts/quality_gate.py --all --json` para obtener un informe le
 | Ruta | Función |
 |---|---|
 | `pedacito/cli.py` | Analizador de argumentos y cada subcomando de `pedacito` |
-| `pedacito/config.py` | El dataclass `Config`, valores por defecto, carga de TOML, preajustes |
+| `pedacito/config/` | El dataclass `Config`, valores por defecto, carga de TOML, preajustes, clasificación de endpoints y plantillas |
 | `pedacito/index.py`, `chunker*.py` | Análisis del proyecto en unidades con rangos de línea exactos |
 | `pedacito/agent.py`, `loop.py`, `tools.py` | Ciclo de recolección, acciones y fase de respuesta |
 | `pedacito/edits.py`, `verify.py` | Bloques de edición, reparación y verificación |
