@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -284,6 +285,35 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _copy_and_hash_atomic(src: Path, dest: Path) -> str:
+    """Stream-copy `src` to `dest` and return its full SHA-256, in a single
+    pass: read `src` once in 64 KiB chunks, hashing while writing to a temp
+    file in `dest.parent`, close the temp file, then ``os.replace`` it over
+    `dest` (Windows safety: the temp handle is closed before the rename).
+
+    This replaces the old read-src + copy + read-dest triple read with one
+    read of `src` and one write, so a snapshot no longer double-reads its
+    source files."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=dest.name + ".", suffix=".pedacito-tmp",
+                               dir=str(dest.parent))
+    h = hashlib.sha256()
+    try:
+        with os.fdopen(fd, "wb") as dst_fh, src.open("rb") as src_fh:
+            for chunk in iter(lambda: src_fh.read(64 * 1024), b""):
+                h.update(chunk)
+                dst_fh.write(chunk)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return h.hexdigest()
+
+
 _MANIFEST_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -471,6 +501,63 @@ def _changed_paths(old: dict[str, Path], new: dict[str, Path]) -> list[str]:
     return changed
 
 
+def _diff_hashes(old_h: dict[str, str], new_h: dict[str, str]) -> list[str]:
+    """Rel paths whose digest differs between two hash maps (O(N), no I/O)."""
+    changed = []
+    for rel in sorted(set(old_h) | set(new_h)):
+        if old_h.get(rel) != new_h.get(rel):
+            changed.append(rel)
+    return changed
+
+
+def _load_manifest_hashes(root: Path, checkpoint_id: str) -> dict[str, str]:
+    """The parent snapshot's ``{rel: sha256}`` from its integrity manifest.
+
+    Raises ``OSError``/``ValueError`` when the manifest is absent or invalid,
+    so the caller can fall back to the legacy walk-and-hash diff. Each digest
+    must be a full 64-hex SHA-256 (the manifest invariant).
+    """
+    path = snapshot_manifest_path(root, checkpoint_id)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("manifest is not an object")
+    if data.get("version") != SNAPSHOT_MANIFEST_VERSION \
+            or data.get("complete") is not True:
+        raise ValueError("manifest is not a complete v1 snapshot")
+    files = data.get("files")
+    if not isinstance(files, dict):
+        raise ValueError("manifest has no file table")
+    out: dict[str, str] = {}
+    for rel, digest in files.items():
+        if not isinstance(rel, str) or not isinstance(digest, str) \
+                or not _MANIFEST_HASH_RE.fullmatch(digest):
+            raise ValueError("manifest has a malformed file entry")
+        out[rel] = digest
+    return out
+
+
+def _changed_paths_fast(root: Path, parent_id: str | None,
+                        copied_hashes: dict[str, str],
+                        copied: dict[str, Path]) -> list[str]:
+    """The files this checkpoint changes versus its parent, diffing the parent's
+    integrity manifest against the just-computed digests in O(N) memory without
+    re-walking or re-hashing the parent snapshot (or the freshly copied files).
+    A legacy manifest-less parent falls back to ``_snapshot_map`` +
+    ``_changed_paths``."""
+    if parent_id:
+        try:
+            parent_hashes = _load_manifest_hashes(root, parent_id)
+        except (OSError, ValueError, CheckpointError):
+            parent_hashes = None
+    else:
+        parent_hashes = {}
+    if parent_hashes is None:
+        base = (_snapshot_map(snapshot_dir(root, parent_id))
+                if parent_id else {})
+        return _changed_paths(base, copied)
+    return _diff_hashes(parent_hashes, copied_hashes)
+
+
 # A repair round labels its checkpoint with the fix prompt's first line, which
 # is boilerplate with no identifying detail ("Your last change failed this
 # check:"). Fold that bare prefix to a clean, generic label so the checkpoint
@@ -558,11 +645,8 @@ def create_checkpoint(root, label: str, mode: str = "task",
         failed: list[str] = []
         for rel, src in current.items():
             dest = tmp / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
             try:
-                digest = _file_sha256(src)
-                fileio.copy_file_atomic(src, dest)
-                copied_digest = _file_sha256(dest)
+                digest = _copy_and_hash_atomic(src, dest)
             except OSError:
                 failed.append(rel)
                 try:
@@ -570,7 +654,7 @@ def create_checkpoint(root, label: str, mode: str = "task",
                 except OSError:
                     pass
                 continue
-            if copied_digest != digest:
+            if require_complete and _file_sha256(dest) != digest:
                 failed.append(rel)
                 try:
                     dest.unlink()
@@ -610,9 +694,7 @@ def create_checkpoint(root, label: str, mode: str = "task",
                 # Keep the legacy checkpoint; it simply has no verified
                 # manifest, so recovery will refuse it.
 
-        base_dir = snapshot_dir(root, parent) if parent else None
-        base = _snapshot_map(base_dir) if base_dir is not None else {}
-        changed = _changed_paths(base, copied)
+        changed = _changed_paths_fast(root, parent, hashes, copied)
 
         entry = {
             "id": cp_id,

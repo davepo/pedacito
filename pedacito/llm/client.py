@@ -715,9 +715,25 @@ _CONTEXT_OVERFLOW_RE = re.compile(
     re.IGNORECASE)
 
 # Pool one connection set per client; tests (and users) may monkeypatch
-# `requests.post` / `time.sleep`, so patched functions are honoured.
-_REAL_POST = requests.post
+# `requests.post` / `time.sleep`, so patched functions are honoured. The
+# `requests` package is resolved lazily (through routing._LiveRequests), so
+# importing this module never loads it; `_real_post()` captures the genuine
+# `requests.post` once, on first use.
+_REAL_POST = None
 _REAL_SLEEP = time.sleep
+
+
+def _real_post():
+    """The genuine `requests.post` function, resolved lazily so importing this
+    module never loads the `requests` package. `requests.api.post` is immune to
+    the common ``monkeypatch.setattr("...requests.post", ...)`` trick (which
+    replaces the package's re-export), so this stays the real function while
+    the live `requests.post` name reads the patched one."""
+    global _REAL_POST
+    if _REAL_POST is None:
+        import requests.api as _api
+        _REAL_POST = _api.post
+    return _REAL_POST
 
 _OOM_MARKERS = (
     "cudamalloc",
@@ -1152,7 +1168,7 @@ class LLMClient:
             except Exception:
                 pass
         fn = requests.post
-        if fn is not _REAL_POST:
+        if fn is not _real_post():
             return fn(url, **kw)
         with self._session_lock:
             sess = self._session

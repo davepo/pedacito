@@ -33,7 +33,6 @@ from pathlib import Path
 
 from . import fileio, testlinks
 from .chunker import Chunk, chunk_source
-from .chunker_ts import chunk_file_ts, LANG_BY_EXT, TS_AVAILABLE
 from .imports import raw_imports
 from .llm import LLMError, ModelLoadError, estimate_tokens
 from .references import chunk_reference
@@ -1097,6 +1096,16 @@ def _chunk_file(rel: str, path: Path, cfg) -> list[Chunk]:
     return _chunk_with_imports(rel, path, cfg)[0]
 
 
+def _ts_available_for(suffix: str) -> bool:
+    """True when `suffix` is a tree-sitter language this build can chunk.
+
+    Importing `chunker_ts` (and probing tree-sitter) is deferred until a
+    non-Python extension is actually encountered, so a Python-only project
+    never loads tree-sitter while indexing."""
+    from . import chunker_ts
+    return suffix in chunker_ts.LANG_BY_EXT and chunker_ts.TS_AVAILABLE
+
+
 def _decode_bytes(raw: bytes) -> str:
     """LF-normalised UTF-8 text from raw file bytes (matches `fileio.read`)."""
     style = fileio.detect(raw)
@@ -1122,10 +1131,11 @@ def _chunk_with_imports(rel: str, path: Path, cfg, raw: bytes | None = None
             cfg.max_unit_tokens, cfg.unit_overlap_lines,
             tree=tree)),
             raw_imports(rel, src, tree=tree))
-    if suffix in LANG_BY_EXT and TS_AVAILABLE:
+    if _ts_available_for(suffix):
+        from . import chunker_ts
         src = _decode_bytes(raw) if raw is not None else fileio.read_text(path)
         try:
-            return (_unique_qualnames(chunk_file_ts(
+            return (_unique_qualnames(chunker_ts.chunk_file_ts(
                 rel, src, suffix, cfg.class_split_lines,
                 cfg.max_unit_lines, cfg.max_unit_chars,
                 cfg.max_unit_tokens, cfg.unit_overlap_lines)),
@@ -1346,6 +1356,8 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
     rels: list[str] = []
     files_kept: list[Path] = []
     imports_by_file: dict[str, list[str]] = {}
+    hashes_by_rel: dict[str, str] = {}
+    stats_by_rel: dict[str, list] = {}
     for f in files:
         try:
             rel = f.resolve().relative_to(root).as_posix()
@@ -1358,19 +1370,29 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
             continue
         rels.append(rel)
         files_kept.append(f)
+        raw: bytes | None = None
         try:
-            got, imps = _chunk_with_imports(rel, f, cfg)
+            # One read per code file: Python and tree-sitter files are fully
+            # read anyway, so read them once here and reuse the bytes for both
+            # chunking and the content hash (the reference path hashes on
+            # demand). Matches `reindex_file`'s single-read pattern.
+            if f.suffix.lower() in PY_EXTS or _ts_available_for(f.suffix.lower()):
+                raw = f.read_bytes()
+            got, imps = _chunk_with_imports(rel, f, cfg, raw=raw)
             chunks.extend(got)
             imports_by_file[rel] = imps
         except SyntaxError as e:
             print(f"[skip] {rel}: syntax error line {e.lineno}", file=sys.stderr)
-
-    idx = Index(root, chunks, file_imports=imports_by_file)
-    for rel, f in zip(rels, files_kept):
-        idx.file_hashes[rel] = file_hash(f)
+        hashes_by_rel[rel] = (
+            hashlib.sha256(raw).hexdigest()[:16] if raw is not None
+            else file_hash(f)
+        )
         st = file_stat(f)
         if st is not None:
-            idx.file_stats[rel] = st
+            stats_by_rel[rel] = st
+
+    idx = Index(root, chunks, file_imports=imports_by_file,
+                file_hashes=hashes_by_rel, file_stats=stats_by_rel)
 
     # apply cached summaries even when summarise=False, so static rebuilds
     # don't write an index.json with blank summaries
@@ -1468,7 +1490,7 @@ def reindex_file(index: Index, rel: str, cfg, save: bool = True) -> Index:
     suffix = path.suffix.lower()
     raw: bytes | None = None
     try:
-        if suffix in PY_EXTS or (suffix in LANG_BY_EXT and TS_AVAILABLE):
+        if suffix in PY_EXTS or _ts_available_for(suffix):
             raw = path.read_bytes()
         new, imports = _chunk_with_imports(rel, path, cfg, raw=raw)
     except (SyntaxError, OSError) as e:

@@ -2,15 +2,19 @@
   "schema_version": 1,
   "budgets": {
     "cold_import_pedacito_ms": {
-      "max_ms": 900,
+      "max_ms": 250,
+      "median_of": 5
+    },
+    "cold_import_cli_ms": {
+      "max_ms": 300,
       "median_of": 5
     },
     "index_fixture_50_files_ms": {
-      "max_ms": 1500,
+      "max_ms": 600,
       "median_of": 3
     },
     "gui_api_state_poll_ms": {
-      "max_ms": 150,
+      "max_ms": 40,
       "median_of": 5
     },
     "lean_prompt_max_tokens": {

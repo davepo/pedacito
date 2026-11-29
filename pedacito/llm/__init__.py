@@ -16,7 +16,6 @@ from email.utils import parsedate_to_datetime as parsedate_to_datetime
 from pathlib import Path as Path
 from urllib.parse import quote as quote
 from urllib.parse import urlparse as urlparse
-import requests as requests
 from .. import security as security_mod  # noqa: F401
 from . import client as _client
 from . import errors as _errors
@@ -177,3 +176,14 @@ thinking_off_fields = _client.thinking_off_fields
 thinking_suffix_for = _client.thinking_suffix_for
 timing_record = _streaming.timing_record
 unload_model = _client.unload_model
+
+
+def __getattr__(name: str):
+    """Resolve `requests` lazily so `import pedacito.llm` never loads the
+    `requests` package. `monkeypatch.setattr(llm, "requests", ...)` still
+    works: setattr writes into the module dict, which wins over this lookup
+    (and `routing._LiveRequests` reads the live `llm.requests` first)."""
+    if name == "requests":
+        import requests as _requests
+        return _requests
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
