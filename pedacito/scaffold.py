@@ -1615,6 +1615,82 @@ def _cli_source_for_docs(idx, plan: Plan, max_chars: int = 6000) -> str:
     return "\n\n".join(parts)
 
 
+def _readme_is_stub(text: str) -> bool:
+    """True when a README is still the skeleton placeholder (BUG-004): a
+    handful of lines and no section headers. Real documentation -- even a
+    short one with a `##` section -- is never overwritten by the fallback."""
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    return len(lines) <= 4 and not any(
+        ln.lstrip().startswith("## ") for ln in lines)
+
+
+def _fallback_readme_text(root: Path, plan: Plan, cfg) -> str:
+    """A clean deterministic README built from what was ACTUALLY generated
+    (BUG-004): the project title, an overview, the real file list, the CLI
+    entry point and the detected test command. No LLM call, no invented
+    features -- every claim is grounded in the files on disk."""
+    from . import testsel
+    title = plan.project_name or root.name or "Project"
+    overview = (plan.summary or "").strip()
+    if not overview and plan.spec is not None:
+        overview = plan.spec.text.strip().split("\n\n")[0][:300]
+    lines = [f"# {title}", ""]
+    if overview:
+        lines += [overview, ""]
+    lines += ["## Files", ""]
+    present = [f for f in plan.files if (root / f.path).is_file()]
+    for f in present[:40]:
+        purpose = f" -- {f.purpose}" if f.purpose else ""
+        lines.append(f"- `{f.path}`{purpose}")
+    if len(present) > 40:
+        lines.append(f"- ... (+{len(present) - 40} more)")
+    if not present:
+        lines.append("- (no generated files found)")
+    entry = next((n for n in ("main.py", "cli.py", "app.py", "__main__.py")
+                  if (root / n).is_file()), "")
+    run_cmd = f"python {entry}" if entry else _readme_run_command(plan)
+    lines += ["", "## Run", "", "```bash", run_cmd, "```", ""]
+    try:
+        test_cmd = (testsel.detect_test_command(root, cfg) or "").strip()
+    except Exception:
+        test_cmd = ""
+    lines += ["## Tests", "", "```bash", test_cmd or "python -m pytest",
+              "```", ""]
+    lines += ["---", "",
+              "*This README was generated deterministically by Pedacito "
+              "because the documentation step failed; it describes the "
+              "files actually on disk.*", ""]
+    return "\n".join(lines)
+
+
+def _write_fallback_readme(idx, plan: Plan, cfg, rel: str,
+                           verbose: bool = True) -> bool:
+    """BUG-004 (v0.5.2 dogfood): when the docs step failed and README.md is
+    still a stub, write a deterministic fallback instead of leaving the
+    3-line placeholder on disk. Returns True when a fallback was written;
+    never overwrites real documentation. The docs step itself stays reported
+    as failed -- the fallback is a mitigation, not a model success."""
+    if rel.lower() not in ("readme.md", "docs/readme.md"):
+        return False
+    path = idx.root / rel
+    try:
+        current = fileio.read_text(path, errors="replace")
+    except OSError:
+        return False
+    if not _readme_is_stub(current):
+        return False
+    try:
+        fileio.write(path, _fallback_readme_text(idx.root, plan, cfg))
+    except OSError:
+        return False
+    msg = (f"docs: wrote a deterministic fallback {rel} from the generated "
+           "files (the model documentation step failed)")
+    if verbose:
+        print(f"  [{msg}]", file=sys.stderr)
+    workspace.log_event(idx.root, msg, "WARN")
+    return True
+
+
 def build_docs(client, cfg, idx, plan: Plan, verbose: bool = True,
                backup_dir=None) -> dict:
     """Write the planned Markdown docs against the code that was actually
@@ -1701,8 +1777,11 @@ def build_docs(client, cfg, idx, plan: Plan, verbose: bool = True,
                                     stream=verbose, disable_thinking=True)
             edits = parse_edits(reply, discards=discards)
             if not edits:
-                failed.append((t.path, "model returned no edit block for the "
-                                       "documentation file"))
+                note = ("model returned no edit block for the "
+                        "documentation file")
+                if _write_fallback_readme(idx, plan, cfg, t.path, verbose):
+                    note += "; deterministic fallback README written"
+                failed.append((t.path, note))
                 if verbose:
                     print(f"  FAILED {t.path}: no documentation block",
                           file=sys.stderr)
@@ -1713,10 +1792,16 @@ def build_docs(client, cfg, idx, plan: Plan, verbose: bool = True,
             raise
         except LLMError as e:
             print(f"  stopped: {e}", file=sys.stderr)
-            failed.append((t.path, "server error"))
+            note = "server error"
+            if _write_fallback_readme(idx, plan, cfg, t.path, verbose):
+                note += "; deterministic fallback README written"
+            failed.append((t.path, note))
             skipped.extend(x.path for x in docs
                            if x.path not in done and x.path not in noop
                            and x.path != t.path)
+            # A README the error skipped would otherwise stay a stub too.
+            for rel in skipped:
+                _write_fallback_readme(idx, plan, cfg, rel, verbose)
             break
         ok = [r for r in results if r.ok]
         bad = [r for r in results if not r.ok]
@@ -1729,7 +1814,10 @@ def build_docs(client, cfg, idx, plan: Plan, verbose: bool = True,
             for r in ok:
                 _normalize_python_commands(idx.root, r.file)
         if bad:
-            failed.append((t.path, "; ".join(r.message for r in bad)[:200]))
+            note = "; ".join(r.message for r in bad)[:200]
+            if _write_fallback_readme(idx, plan, cfg, t.path, verbose):
+                note += "; deterministic fallback README written"
+            failed.append((t.path, note))
             if verbose:
                 for r in bad:
                     print(f"  FAILED {r.file}: {r.message}", file=sys.stderr)
@@ -3042,6 +3130,22 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
     if code:
         issues.append(("build loop", f"the autonomous loop exited {code} "
                        "(see the task lines above)"))
+
+    # BUG-003 (v0.5.2 dogfood): a rolled-back tests task can leave test files
+    # as one-line stubs; pytest then collects 0 tests (exit 5). Name them
+    # before verification so "no tests ran" is never a silent green.
+    from . import ratchet as ratchet_mod
+    stub_tests = ratchet_mod.empty_test_files(
+        root, [f.path for f in plan.files])
+    if stub_tests:
+        names = ", ".join(stub_tests[:5])
+        print(f"\n  [warning] {len(stub_tests)} test file(s) contain no "
+              f"executable tests (0 `def test_` / `class Test`): {names} -- "
+              "pytest will collect 0 tests (exit 5); that is NOT a green "
+              "verification]", file=sys.stderr)
+        workspace.log_event(
+            root, f"complex: {len(stub_tests)} test file(s) hold no "
+                  f"executable tests: {names}", "WARN")
 
     # BUG-806: fresh contexts are exactly why this gate is needed here, not
     # a reason to skip it. One task wrote index.html, another wrote main.js,

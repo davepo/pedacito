@@ -2735,6 +2735,32 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
             "workspace is at the last verified-green state -- re-read files "
             "before building on them.")
         _loop_attr("_prune_notes", _prune_notes)(context_notes)
+        # BUG-003 (v0.5.2 dogfood): a rollback can restore a test file to its
+        # one-line skeleton stub (or delete the only test file). pytest then
+        # collects 0 tests and exits 5 -- name the file(s) so "no tests ran"
+        # is never a silent green.
+        stub_tests = ratchet_mod.empty_test_files(root, info["restored"])
+        gone_tests = [rel for rel in info["deleted"]
+                      if ratchet_mod.is_test_file(rel)]
+        for rel in stub_tests:
+            msg = (f"green ratchet: {rel} was rolled back and now contains "
+                   "no executable tests (0 `def test_` / `class Test`); "
+                   "pytest will collect 0 tests (exit 5)")
+            print(f"  [warning] {msg}", file=sys.stderr)
+            workspace.log_event(root, msg, "WARN")
+        for rel in gone_tests:
+            msg = (f"green ratchet: {rel} was removed by the rollback; no "
+                   "executable tests remain in it")
+            print(f"  [warning] {msg}", file=sys.stderr)
+            workspace.log_event(root, msg, "WARN")
+        if stub_tests or gone_tests:
+            context_notes.append(
+                "### TESTS GONE: "
+                + ", ".join((stub_tests + gone_tests)[:12])
+                + "\nThe rollback left these test file(s) with no executable "
+                "tests. `pytest` collects 0 tests (exit 5) -- that is NOT a "
+                "green verification; rewrite the tests before relying on it.")
+            _loop_attr("_prune_notes", _prune_notes)(context_notes)
 
     def offer_remediation(task: str, tr, miss: str) -> bool:
         """Record a failed verification's report as a context note and insert
