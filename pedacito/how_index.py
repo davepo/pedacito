@@ -5090,17 +5090,6 @@ def topics() -> list[dict]:
     return [{"label": label, "query": query} for label, query in TOPICS]
 
 
-def build_reference_index() -> dict:
-    """The complete deterministic reference (handy for tests and tooling)."""
-    return {
-        "cli": CLI_COMMANDS,
-        "gui": GUI_TOPICS,
-        "settings": settings_dictionary(),
-        "common_flags": COMMON_FLAGS,
-        "topics": topics(),
-    }
-
-
 # ---------------------------------------------------------------- formatting --
 
 def _first_sentence(text: str, limit: int = 280) -> str:
