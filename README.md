@@ -2,7 +2,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.3.3-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.5.2-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -61,15 +61,23 @@ Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
 
-## What's new in v0.5.0
+## What's new in v0.5.2
+
+Consolidated release combining **v0.5.0** (modular architecture & startup performance), **v0.5.1** (persistent sessions, Plan Mode, goal loop, blackboard & multi-language gates), and **v0.5.2** (SDKs, CI workflows, MCP 2.0, web search, taint mode, registries, review artifacts, desktop shell, remote PWA, model adaptation & stratified scorecard):
 
 | Feature | What you get | Read more |
 |---|---|---|
-| **Modular core subpackages** | `config`, `llm`, `loop`, `cli`, and `tui` are decomposed into focused internal subpackages behind 100% backwards-compatible re-export shims, and `gui/static/app.js` is split into native ES module views (`chat`, `plan`, `review`, `agents`) with zero build step and zero Node.js. | [CONTRIBUTING.md](docs/CONTRIBUTING.md#codebase-map) |
-| **Strict lazy-loading & faster startup** | `tree-sitter`, `requests`, `playwright`, `Pillow`, and `keyring` load lazily on demand, cutting cold `import pedacito.cli` startup by ~75% while keeping prompt tokens byte-identical. | [CONTRIBUTING.md](docs/CONTRIBUTING.md#continuous-quality-gates) |
-| **Hot-path caching & single-pass checkpoints** | Checkpoints stream-copy and hash in one pass with manifest-backed diffing, code indexing hashes from a single read, and GUI `/api/state` uses stat-keyed caching. | [CHANGELOG.md](CHANGELOG.md#v050--2026-11-29) |
+| **Modular core & faster startup (v0.5.0)** | `config`, `llm`, `loop`, `cli`, and `tui` split into focused internal subpackages behind 100% compatible shims, plus native ES module GUI views (`chat`, `plan`, `review`, `agents`) with zero build step and zero Node.js. Strict lazy-loading (`tree-sitter`, `requests`, `playwright`, `Pillow`, `keyring`, `pywebview`), hot-path caching, single-pass checkpoints, quality gates, and `perf_budget.json` startup/prompt ceilings. | [CONTRIBUTING.md](docs/CONTRIBUTING.md#codebase-map) |
+| **SessionStore, Plan Mode & goal loop (v0.5.1)** | Persistent SQLite `SessionStore` with branching/tree rendering, interactive Plan Mode (`pdc plan`, `/plan`, GUI Plan pane), `context_manager` folding, concurrent read batching, continuous `goal_loop` (`pdc goal`), `auto-classified` approvals, daemon blackboard messages/locks, `--channels` permission relay, and deterministic multi-language gates (Python, TS/JS, Rust, Go). | [USAGE.md](docs/USAGE.md#sessionstore-branching-and-resume) |
+| **Python & JS SDKs + conformance (v0.5.2)** | `pedacito.sdk` ships synchronous `PedacitoClient` and asyncio `AsyncPedacitoClient` over `pedacito rpc`; `sdks/js/` is a zero-dependency external ESM client for Node 18+. Protocol `0.5.2` keeps every 0.4.0 frame and adds `sdk_conformance`, verified by a shared versioned fixture. | [USAGE.md](docs/USAGE.md#ci-helpers-pr-watching-and-the-sdks) |
+| **CI helpers & post-PR watcher (v0.5.2)** | `pdc issue`, `pdc review`, `pdc fix-ci`, and `pdc pr --watch` plus GitHub Actions / GitLab CI recipes. `pr --watch` polls checks and review comments, stages bounded fixes in an isolated worktree, and writes `.pedacito/pr_watch/<pr>/proposal_<id>.json` without ever running `git push`. | [USAGE.md](docs/USAGE.md#ci-helpers-pr-watching-and-the-sdks) |
+| **MCP 2.0, web search & taint mode (v0.5.2)** | MCP `2025-03-26` with OAuth 2.1 + PKCE keyring refresh, `tool_search` deferred loading (≤4 active tools), risk annotations, opt-in sampling/elicitation, and `pdc mcp serve`. Pluggable `web_search` (`searxng`, `brave`, `tavily`, `exa`, `google`, `deepseek`, `ddg`) with SSRF pinning + citations, paired with `taint_mode` quarantine for untrusted observations. | [SECURITY.md](docs/SECURITY.md#mcp-20-pluggable-web-search-and-taint-quarantine-v052) |
+| **Static registries & review artifacts (v0.5.2)** | `pdc pkg search` and `pdc pkg registry list\|add\|remove\|sync` verify tree SHA-256 and capability audits before installing. Interactive HTML/SVG review artifacts (`diff_heatmap`, `coverage`, `diagram`) render in an opaque-origin sandboxed iframe in the GUI and embed via `pdc export --include-artifacts`. | [USAGE.md](docs/USAGE.md#package-registries) |
+| **Standalone desktop app (v0.5.2)** | `pip install "pedacito[desktop]"` and `pdc gui` open a native `pywebview` shell (Windows WebView2 / macOS WKWebView / Linux GTK-Qt) with native file/folder pickers, drag-and-drop paths, and pop-out windows; `pdc gui --browser` forces the browser GUI, and the desktop shell falls back automatically when unavailable. | [INSTALLATION.md](docs/INSTALLATION.md#install) |
+| **Secure remote workspace & mobile PWA (v0.5.2)** | `pdc serve --host ADDR --allow-remote --tls-self-signed` serves the web GUI/PWA over TLS with one-time 8-char device pairing, short-lived HMAC tokens, CSRF, per-IP rate limiting, and read-only review by default; `pdc connect user@host:/project` opens an argv-only SSH tunnel. | [SECURITY.md](docs/SECURITY.md#secure-remote-workspace--mobile-pwa) |
+| **Model adaptation & stratified scorecard (v0.5.2)** | `pdc tune --from-traces` analyzes redacted trajectories to propose `.md`/`.txt` skill/prompt diffs (never mutating `.py` code) gated by a statistical holdout guard; `pdc bench --scorecard` and `pdc scorecard render` produce stratified `scorecard.json` metrics across `4b-9b`, `24b-32b-moe`, and `hosted-frontier` on Python, TS/JS, Rust, and Go. | [USAGE.md](docs/USAGE.md#model-adaptation-and-the-stratified-scorecard) |
 
-Full notes: [CHANGELOG.md](CHANGELOG.md#v050--2026-11-29).
+Full notes: [CHANGELOG.md](CHANGELOG.md#v052--2026-11-29).
 
 ## What's new in v0.4.2
 
@@ -91,16 +99,6 @@ Full notes: [CHANGELOG.md](CHANGELOG.md#v050--2026-11-29).
 | **Importers & nested instructions** | `pdc import` dry-runs Claude, OpenCode, Pi and Cursor configuration. Path-scoped `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` apply to the files beneath them. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
 | **Export, context & history** | `pdc export --format html\|md\|json` writes redacted exports; `pdc context` and `pdc history` are new commands. | [SECURITY.md](docs/SECURITY.md#trajectory-export) |
 | **Quality gates & supply chain** | `python scripts/quality_gate.py --all` checks dead code, startup time and prompt budgets in CI. `pdc redteam` runs a deterministic red-team suite. Releases ship a CycloneDX SBOM through a Sigstore/SLSA workflow. | [CONTRIBUTING.md](docs/CONTRIBUTING.md#continuous-quality-gates) |
-
-## What's new in v0.5.2
-
-| Feature | What you get | Read more |
-|---|---|---|
-| **Python & JS SDKs** | `pedacito.sdk` ships a synchronous `PedacitoClient` and an asyncio `AsyncPedacitoClient` over the warm `pedacito rpc` session; `sdks/js/` is an optional zero-dependency ESM client for Node 18+. Protocol `0.5.2` keeps every 0.4.0 frame and adds the `sdk_conformance` capability, verified by a shared versioned fixture. | [CI helpers and SDKs](docs/USAGE.md#ci-helpers-pr-watching-and-the-sdks) |
-| **CI helpers** | `pdc issue`, `pdc review` and `pdc fix-ci` turn an issue, a PR diff or a failing CI log into bounded work. Redacted proposals are written for review; nothing is pushed. | [CI helpers](docs/USAGE.md#ci-helpers-pr-watching-and-the-sdks) |
-| **Post-PR watcher** | `pdc pr --watch` polls CI checks and review comments, stages a bounded fix in an isolated git worktree, and writes `.pedacito/pr_watch/<pr>/proposal_<id>.json`. It never runs `git push` or `git push --force`. | [CI recipes](docs/ci/github-actions/fix-ci.yml) |
-| **Standalone desktop app** | `pip install "pedacito[desktop]"` and `pdc gui` opens the native pywebview shell (Windows WebView2 / macOS WKWebView / Linux GTK-Qt) with native file/folder pickers, drag-and-drop paths and pop-out windows; `pdc gui --browser` forces the browser GUI, and the desktop shell falls back automatically when unavailable. | [INSTALLATION.md](docs/INSTALLATION.md#install) |
-| **Secure remote workspace & mobile PWA** | `pdc serve --host ADDR --allow-remote --tls-self-signed` serves the web GUI over TLS with device pairing, short-lived HMAC tokens, CSRF and read-only review by default; `pdc connect user@host:/project` opens an argv-only SSH tunnel to it. | [SECURITY.md](docs/SECURITY.md#secure-remote-workspace--mobile-pwa) |
 
 ## What's new in v0.4.0
 

@@ -267,5 +267,5 @@ def test_daemon_blackboard_locks_release_on_close(tmp_path):
 
 def test_daemon_protocol_version_is_bumped():
     from pedacito import daemon
-    assert daemon.DAEMON_PROTOCOL_VERSION == "0.5.1"
+    assert daemon.DAEMON_PROTOCOL_VERSION == "0.5.2"
 
