@@ -137,6 +137,19 @@ def _coerce(name: str, value, path: Path | None = None):
                 f"{where}{name} must be a non-negative whole number of seconds "
                 f"(0 = disabled), got {value!r}")
         return value
+    if name == "max_read_batch_workers":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(
+                f"{where}{name} must be a whole number from 1 to 8, "
+                f"got {value!r}")
+        return max(1, min(8, value))
+    if name == "context_compaction_ratio":
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not 0.0 < float(value) <= 1.0:
+            raise ConfigError(
+                f"{where}{name} must be greater than 0 and at most 1, "
+                f"got {value!r}")
+        return float(value)
     if name == "max_parallel_sessions":
         if isinstance(value, bool) or not isinstance(value, int) \
                 or not 1 <= value <= 16:

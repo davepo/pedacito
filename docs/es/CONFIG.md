@@ -1142,6 +1142,8 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `answer_mode` | `""` | `rebuild` / `continue` / `auto`; vacío = tarjeta del modelo y luego `auto` (alojado) o `rebuild` (local). |
 | `compaction` | `"deterministic"` | Cómo se resumen las búsquedas plegadas: `deterministic`, `model` u `off` (recorte heredado por turno). |
 | `idle_compact_seconds` | `0` | Segundos de inactividad antes de que una sesión interactiva compacte su conversación almacenada en un resumen STATE (preservando el prefijo KV `messages[0:2]` byte a byte idéntico). `0` = desactivado. |
+| `context_compaction_ratio` | `0.78` | Fracción de la ventana de contexto a partir de la que se activa la compactación unificada; el rango válido es mayor que 0 y hasta 1. |
+| `max_read_batch_workers` | `4` | Número limitado de trabajadores para lotes contiguos de herramientas intercaladas de solo lectura; se limita a `1..8`. Las herramientas mutadoras siguen siendo secuenciales. |
 | `rank_map` | true | Ordena el mapa para la tarea cuando no cabe completo. |
 | `repo_brief` / `max_brief_tokens` | true / 500 | Bloque de orientación determinista sobre el mapa. |
 | `verify_answer` | `"deterministic"` | `off` / `deterministic` / `full`: verifica las ediciones antes de escribirlas. |
