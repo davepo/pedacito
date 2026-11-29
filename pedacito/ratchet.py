@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -479,6 +480,62 @@ def _prune_empty_parent(root: Path, rel: str) -> None:
         except OSError:
             return
         d = d.parent
+
+
+# --- test-file integrity (BUG-003, v0.5.2 dogfood) ---------------------------
+# A green-ratchet rollback can restore a test file to its one-line skeleton
+# stub (or delete the only test file). pytest then collects 0 tests and exits
+# 5 -- "no tests ran" -- which must never read as a green verification. These
+# helpers let the loop and the scaffold name the empty test files explicitly.
+_TEST_DEF_RE = re.compile(r"^\s*(?:def\s+test_|class\s+Test)", re.MULTILINE)
+
+
+def is_test_file(rel: str) -> bool:
+    """True for a Python test file by naming convention (test_*.py /
+    *_test.py), regardless of its content -- a stub still counts."""
+    name = str(rel).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name.endswith(".py") and (name.startswith("test_")
+                                     or name.endswith("_test.py"))
+
+
+def test_definition_count(text: str) -> int:
+    """Executable pytest tests a file defines (`def test_` / `class Test`)."""
+    return len(_TEST_DEF_RE.findall(text or ""))
+
+
+def empty_test_files(root: Path, rels: Iterable[str] | None = None) -> list[str]:
+    """Test files that exist but define NO executable tests (a rolled-back
+    stub). With *rels*, only those project-relative paths are inspected;
+    otherwise a bounded walk of the project (the same scope ``begin()``
+    snapshots). Returns sorted project-relative paths; never raises."""
+    root = Path(root)
+    if rels is None:
+        candidates: list[str] = []
+        for path, over_cap in _iter_candidate_files(root, DEFAULT_MAX_FILES):
+            if over_cap:
+                break
+            try:
+                rel = path.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if is_test_file(rel):
+                candidates.append(rel)
+    else:
+        candidates = [str(r).replace("\\", "/") for r in rels
+                      if is_test_file(str(r))]
+    out: list[str] = []
+    for rel in candidates:
+        path = root / rel
+        try:
+            if not path.is_file() \
+                    or path.stat().st_size > DEFAULT_MAX_FILE_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if test_definition_count(text) == 0:
+            out.append(rel)
+    return sorted(set(out))
 
 
 def prune(root: Path, keep: int = DEFAULT_KEEP) -> int:
