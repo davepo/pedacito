@@ -69,10 +69,12 @@ from .verify import (
     _capture_contract_baseline,
     _capture_dom_baseline,
     _capture_frontend_baseline,
+    _capture_lang_baseline,
     _capture_static_baseline,
     _failure_score,
     _frontend_enabled,
     _infer_task_checks,
+    _lang_gates_enabled,
     _lsp_gate_begin,
     _lsp_gate_settle,
     _new_contract_errors,
@@ -1824,6 +1826,10 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
             and not getattr(cfg, "_auto_step", 0)
             and getattr(cfg, "_contract_baseline", None) is None):
         _loop_attr("_capture_contract_baseline", _capture_contract_baseline)(root, cfg)
+    if (_loop_attr("_lang_gates_enabled", _lang_gates_enabled)(cfg)
+            and not getattr(cfg, "_auto_step", 0)
+            and getattr(cfg, "_lang_baseline", None) is None):
+        _loop_attr("_capture_lang_baseline", _capture_lang_baseline)(root, cfg)
     backup_dir = (workspace.new_backup_dir(root, when, unique=True)
                   if wants_write and cfg.backup else None)
     t_started = time.time()
@@ -2938,6 +2944,7 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
         _loop_attr("_capture_static_baseline", _capture_static_baseline)(root, cfg)
         _loop_attr("_capture_frontend_baseline", _capture_frontend_baseline)(root, cfg)
         _loop_attr("_capture_contract_baseline", _capture_contract_baseline)(root, cfg)
+        _loop_attr("_capture_lang_baseline", _capture_lang_baseline)(root, cfg)
 
         investigate = _loop_attr("_is_investigation_task", _is_investigation_task)(task)
         task_for_agent = task + _loop_attr("_evidence_hint", _evidence_hint)(task)

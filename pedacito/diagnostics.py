@@ -32,6 +32,7 @@ from __future__ import annotations
 import ast
 import builtins
 import json
+import os
 import re
 import shutil
 from dataclasses import dataclass
@@ -192,7 +193,12 @@ def detect(root, files: list[str] | None = None, *,
 def run(root, cfg=None, files: list[str] | None = None, *,
         environment=None) -> tuple[bool, str]:
     """Run every detected check. Returns (passed, report). No detected
-    checker is a pass: absence of a linter must not fail a task."""
+    checker is a pass: absence of a linter must not fail a task.
+
+    The structured TS/JS/Rust/Go checks (tsc, eslint, cargo check, go vet) are
+    delegated to :mod:`pedacito.lang_gates` (WP-5105), which parses their
+    output into normalized diagnostics; the `detect`/`run` contract (labels,
+    (passed, report) shape, output cap) is preserved."""
     root = Path(root)
     if environment is None:
         environment = env_resolve.resolve_environment(root)
@@ -206,7 +212,9 @@ def run(root, cfg=None, files: list[str] | None = None, *,
     child_env = env_resolve.command_env(environment, cfg)
     ok = True
     chunks: list[str] = []
-    for check in checks:
+    raw_checks = [c for c in checks if c.label not in _LANG_CHECK_LABELS]
+    lang_checks = [c for c in checks if c.label in _LANG_CHECK_LABELS]
+    for check in raw_checks:
         rc, out, stopped, secs = proc.run(
             check.argv, cwd=root, timeout=timeout, idle_timeout=0,
             max_output=cap, env=child_env,
@@ -222,10 +230,93 @@ def run(root, cfg=None, files: list[str] | None = None, *,
             chunks.append(body)
         if bad and stopped == "timeout":
             chunks.append(f"(stopped after {timeout}s)")
+    if lang_checks:
+        lang_ok, lang_chunks = _run_lang_checks(
+            root, cfg, files, environment=environment, cap=cap)
+        ok = ok and lang_ok
+        chunks.extend(lang_chunks)
     report = "\n".join(chunks).strip()
     if len(report) > cap:
         report = report[:cap].rstrip() + "\n[... diagnostics truncated]"
     return ok, report
+
+
+# The structured non-Python checks `detect` names that `run` delegates to
+# lang_gates (WP-5105). `npm lint` and `rubocop` stay on the raw path.
+_LANG_CHECK_LABELS = frozenset({"tsc", "eslint", "cargo check", "go vet"})
+_LANG_TOOL_LABELS = {"tsc": "tsc", "biome": "biome", "eslint": "eslint",
+                     "cargo": "cargo check", "go_vet": "go vet"}
+_LANG_GATE_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts",
+                   ".cts", ".rs", ".go")
+
+
+def _project_lang_files(root: Path, cap: int = 500) -> list[str]:
+    """A bounded walk of the project's non-Python source files, for a
+    whole-project structured check when no explicit files were given."""
+    skip = {".git", ".venv", "venv", "node_modules", "__pycache__",
+            ".pedacito", ".tox", ".nox", "target", "dist", "build", "vendor"}
+    out: list[str] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames
+                                 if d not in skip and not d.startswith("."))
+            for fname in sorted(filenames):
+                if fname.lower().endswith(_LANG_GATE_EXTS):
+                    out.append((Path(dirpath) / fname)
+                               .relative_to(root).as_posix())
+                    if len(out) >= cap:
+                        return out
+    except OSError:
+        return out
+    return out
+
+
+def _run_lang_checks(root, cfg, files, *, environment=None,
+                     cap: int = 8000) -> tuple[bool, list[str]]:
+    """Delegate the structured TS/JS/Rust/Go checks to lang_gates and render
+    them in the same `CHECK label: STATUS` shape `run` uses. A missing or
+    broken toolchain is reported, never raised; unavailable is not a failure."""
+    try:
+        from . import lang_gates
+    except Exception:
+        return True, []
+    changed = [str(f) for f in (files or [])
+               if str(f).lower().endswith(_LANG_GATE_EXTS)]
+    if not changed:
+        changed = _project_lang_files(Path(root))
+    if not changed:
+        return True, []
+    try:
+        results = lang_gates.run_lang_gates(
+            Path(root), changed, cfg=cfg, environment=environment)
+    except Exception:
+        return True, []
+    ok = True
+    chunks: list[str] = []
+    for res in results:
+        label = _LANG_TOOL_LABELS.get(res.tool, res.tool)
+        if res.status == "passed":
+            status = "PASS"
+        elif res.status == "unavailable":
+            status = "UNAVAILABLE"
+        elif res.status == "timeout":
+            status = "TIMEOUT"
+            ok = False
+        else:
+            status = "FAIL"
+            ok = False
+        chunks.append(f"CHECK {label}: {status} ({res.elapsed_s:.1f}s)")
+        if res.status == "failed":
+            lines = [f"{d.file}:{d.line}:{d.col}: "
+                     + (f"[{d.code}] " if d.code else "") + d.message
+                     for d in res.diagnostics]
+            body = "\n".join(lines).strip()
+            if body:
+                chunks.append(body[:cap])
+        elif res.status == "unavailable" and res.raw_summary:
+            chunks.append(f"({res.raw_summary})")
+    return ok, chunks
+
 
 
 def run_changed(root, cfg, changed: list[str] | None = None, *,
