@@ -1430,6 +1430,24 @@ CLI_COMMANDS = [
         ],
     },
     {
+        "name": "models list",
+        "usage": "pedacito models list [--json]",
+        "summary": "Alias for `pedacito models show`: print the active "
+                   "model's profile info, hardware snapshot, tuned context/"
+                   "timeout/concurrency budgets and auto-tune sources.",
+        "keywords": ["models list", "list models", "models show",
+                     "tuned numbers", "profile info"],
+        "examples": [
+            "pedacito models list",
+            "pedacito models list --json",
+        ],
+        "flags": [
+            {"flag": "--json", "help": "print structured JSON"},
+            {"flag": "--config FILE", "help": "use this config file"},
+            {"flag": "--profile NAME", "help": "apply a profile block"},
+        ],
+    },
+    {
         "name": "models refresh",
         "usage": "pedacito models refresh [--json] [--config FILE]",
         "summary": "Force-refresh the cached models.dev catalog now (context "
