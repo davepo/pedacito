@@ -525,11 +525,14 @@ def _corpus_fingerprint(docs_root: Path, lang: str) -> str:
     return h.hexdigest()
 
 
-def cached_corpus(docs_root: Path | None = None,
-                  lang: str = "en") -> list[Chunk]:
+def cached_corpus(docs_root: Path | None = None, lang: str = "en", *,
+                  with_cache_hit: bool = False):
     """`build_corpus` with an atomic on-disk cache under USER_STATE_DIR keyed by
     version + docs/source fingerprint (BUG-012). A read-only or missing state
-    directory simply falls back to a fresh build; the cache never breaks help."""
+    directory simply falls back to a fresh build; the cache never breaks help.
+
+    The CLI can request ``(chunks, cache_hit)`` to skip optional model
+    synthesis when a fresh corpus is already available."""
     root = docs_root or find_docs_root()
     key = _corpus_fingerprint(root, lang)
     path = _corpus_cache_path(lang)
@@ -538,7 +541,7 @@ def cached_corpus(docs_root: Path | None = None,
         if payload.get("key") == key and payload.get("lang") == lang:
             chunks = [Chunk(**rec) for rec in payload.get("chunks", [])]
             if chunks:
-                return chunks
+                return (chunks, True) if with_cache_hit else chunks
     except (OSError, ValueError, TypeError, KeyError):
         pass
     chunks = build_corpus(root, lang)
@@ -549,7 +552,7 @@ def cached_corpus(docs_root: Path | None = None,
         fileio.write_bytes(path, data)
     except OSError:
         pass                       # read-only USER_STATE_DIR: help still works
-    return chunks
+    return (chunks, False) if with_cache_hit else chunks
 
 
 def _weighted_terms(text: str) -> dict[str, float]:
@@ -857,6 +860,11 @@ def _server_models(cfg: Config, timeout: float = 1.5) -> list[str] | None:
 def _model_synthesis(question: str, matches: dict, cfg: Config,
                      client=None) -> tuple[str, str]:
     """Try a fast, grounded model rewrite. Returns (answer, error)."""
+    try:
+        configured_timeout = float(getattr(cfg, "timeout", 20.0) or 20.0)
+    except (TypeError, ValueError):
+        configured_timeout = 20.0
+    synthesis_timeout = min(configured_timeout, 20.0)
     if client is None:
         ids = _server_models(cfg)
         if ids is None:
@@ -867,7 +875,7 @@ def _model_synthesis(question: str, matches: dict, cfg: Config,
         try:
             fast = replace(
                 cfg,
-                timeout=min(float(getattr(cfg, "timeout", 20.0) or 20.0), 20.0),
+                timeout=synthesis_timeout,
                 load_wait_seconds=min(
                     int(getattr(cfg, "load_wait_seconds", 5) or 5), 5),
             )
@@ -889,8 +897,25 @@ def _model_synthesis(question: str, matches: dict, cfg: Config,
             disable_thinking=True,
         ).strip()
     except LLMError as e:
-        return "", str(e)
+        message = str(e)
+        if ("did not answer within" in message.lower()
+                or "timed out" in message.lower()
+                or "timeout" in message.lower()):
+            if synthesis_timeout < 20.0:
+                return "", (
+                    f"the model did not answer within {synthesis_timeout:g}s "
+                    "(configured timeout; help synthesis cap is 20s)")
+            return "", "the model did not answer within 20s " \
+                       "(the help synthesis cap)"
+        return "", message
     except Exception as e:                    # a help answer must never crash
+        if isinstance(e, TimeoutError):
+            if synthesis_timeout < 20.0:
+                return "", (
+                    f"the model did not answer within {synthesis_timeout:g}s "
+                    "(configured timeout; help synthesis cap is 20s)")
+            return "", "the model did not answer within 20s " \
+                       "(the help synthesis cap)"
         return "", f"{type(e).__name__}: {e}"
     if not text:
         return "", "the model returned an empty help answer"
@@ -1085,8 +1110,23 @@ def run_cli(args) -> int:
     lang = i18n.detect_lang(getattr(args, "lang", None), cfg=cfg)
 
     def respond(question: str) -> None:
-        result = answer_structured(question, cfg=cfg, use_model=not offline,
-                                   lang=lang)
+        try:
+            _corpus, cache_hit = cached_corpus(
+                lang=lang, with_cache_hit=True)
+        except Exception:
+            # Corpus caching is an optimization; a damaged or read-only state
+            # cache must not prevent deterministic help cards from rendering.
+            cache_hit = False
+        # Explicit connection/model flags mean the caller is deliberately
+        # selecting a model for this invocation; keep that override useful even
+        # when the reference corpus is warm. Ordinary repeated `how` calls can
+        # use the instant built-in cards instead of repeating synthesis.
+        explicit_model = any(getattr(args, name, None) for name in
+                             ("url", "api_key", "model"))
+        result = answer_structured(
+            question, cfg=cfg,
+            use_model=not offline and (not cache_hit or explicit_model),
+            lang=lang)
         if result.get("model_error") and not offline:
             print(f"[how] model synthesis skipped: {result['model_error']}; "
                   "showing the built-in reference.", file=sys.stderr)

@@ -410,15 +410,19 @@ def _ask_verify_outcome(root, cfg, command: str, tr, *,
     return bool(ok), True
 
 
-def _tests_status(tr) -> str:
-    """BUG-003: the impacted-test verdict for CI consumers, distinct from the
-    explicit `--verify-cmd` outcome (`verify_passed`). One of:
+def _tests_status(tr, verify_passed=None, verify_ran: bool = False) -> str:
+    """Verdict for CI consumers.
+
+    An explicit verify command takes precedence when it ran; otherwise use the
+    impacted-test verdict. One of:
 
     * ``"passed"``           -- impacted tests ran and were green;
     * ``"failed"``           -- impacted tests ran and this task left them red;
     * ``"preexisting_only"`` -- the suite was red before this task touched it;
-    * ``"not_run"``          -- no impacted-test check ran at all.
+    * ``"not_run"``          -- neither explicit verify nor impacted tests ran.
     """
+    if verify_ran:
+        return "passed" if verify_passed is True else "failed"
     if tr is None:
         return "not_run"
     ok = getattr(tr, "tests_ok", None)

@@ -161,17 +161,22 @@ class RenderMixin:
         turn_label = label(i18n.t("tui.footer.turn", lang=self.lang))
         session_label = label(i18n.t("tui.footer.session", lang=self.lang))
         sess_label = label(i18n.t("tui.footer.sess", lang=self.lang))
+        input_label = i18n.t("tui.footer.in", lang=self.lang)
+        output_label = i18n.t("tui.footer.out", lang=self.lang)
 
         if width >= 120:
             line1 = (
                 f"{label('Ctx:')} {painted} {prompt:,} / {context:,} "
-                f"({pct:.1f}%) | {turn_label} +{prompt:,} in / "
-                f"+{completion:,} out | {label('Speed:')} {speed:.1f} tok/s "
+                f"({pct:.1f}%) | {turn_label} +{prompt:,} {input_label} / "
+                f"+{completion:,} {output_label} | "
+                f"{label('Speed:')} {speed:.1f} tok/s "
                 f"(avg {avg:.1f} tok/s){state_note}")
             line2 = (
                 f"{session_label} "
-                f"{_compact_tokens(t['session_prompt_tokens'])} in / "
-                f"{_compact_tokens(t['session_completion_tokens'])} out | "
+                f"{_compact_tokens(t['session_prompt_tokens'])} "
+                f"{input_label} / "
+                f"{_compact_tokens(t['session_completion_tokens'])} "
+                f"{output_label} | "
                 f"{label('KV Cache:')} {cache:.0f}% | "
                 f"{label('Folds:')} {folds} | {label('Active:')} "
                 f"{active_text}")
