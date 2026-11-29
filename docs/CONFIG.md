@@ -944,7 +944,10 @@ Two keys set the default stance, and a per-project policy file can tighten it:
 | Setting | Values | Default | Meaning |
 |---|---|---|---|
 | `permission_mode` | `"plan"` \| `"ask"` \| `"accept-edits"` \| `"workspace-write"` \| `"danger"` | `"ask"` | The five-mode capability matrix. `plan` is read-only (reads + read-only subagents only); `ask` prompts for every mutation/execution; `accept-edits` auto-approves workspace writes/edits but still asks to run; `workspace-write` adds sandboxed `run` and configured hooks/subagents; `danger` allows everything the deny rules, safe-path and budget guards still permit. |
-| `approval_policy` | `"ask"` \| `"never"` \| `"auto-safe"` | `"ask"` | How an `ask` verdict resolves: ask the human, refuse (unattended-safe), or auto-approve known safe read-only/test commands (`pytest`, `ruff`, `git status`, `git diff`, or a trusted `[commands].allow`). |
+| `approval_policy` | `"ask"` \| `"never"` \| `"auto-safe"` \| `"auto-classified"` | `"ask"` | How an `ask` verdict resolves: ask the human, refuse (unattended-safe), auto-approve known safe read-only/test commands (`pytest`, `ruff`, `git status`, `git diff`, or a trusted `[commands].allow`), or dual-layer auto mode (`auto-classified`): an input-layer injection probe plus a deterministic + optional fast-model output safety classifier. Any classifier ambiguity, timeout or error fails closed (block). |
+| `goal_max_iterations` | integer | `10` | Default max iterations for the continuous `pdc goal` / `/goal` loop. |
+| `goal_max_minutes` | float | `30.0` | Default wall-clock minute cap for the continuous `pdc goal` / `/goal` loop. |
+| `auto_classifier_model` | string | `""` | Optional fast model/profile for Layer-2 ambiguous-action classification in `auto-classified` mode (a profile name or a model id). Empty = no model classifier, so ambiguous actions fail closed. Trust-gated (an `EXEC_FIELDS` setting). |
 | `policy_file` | a path | `.pedacito/policy.toml` | The trust-gated capability policy file. Its `[policy]`, `[paths]`, `[commands]`, `[network]`, `[mcp]` and `[budget]` rules apply only after `pedacito trust`; an untrusted file can never widen permissions. |
 | `daemon_port` | integer | `0` | Loopback port for the optional background daemon; `0` lets the OS choose an ephemeral one. |
 | `daemon_auto_start` | bool | false | Auto-start the background daemon for a run. An execution switch: a project config cannot turn it on until `pedacito trust`. |
@@ -967,7 +970,7 @@ A `.pedacito/policy.toml` looks like:
 ```toml
 [policy]
 permission_mode = "ask"               # plan | ask | accept-edits | workspace-write | danger
-approval_policy = "ask"               # ask | never | auto-safe
+approval_policy = "ask"               # ask | never | auto-safe | auto-classified
 subagent_inheritance = "narrow_only"  # narrow_only | inherit_readonly
 
 [paths]

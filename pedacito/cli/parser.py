@@ -743,6 +743,24 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     _add_allow_tool(p_auto)
     _add_background_flags(p_auto)
 
+    p_goal = sub.add_parser(
+        "goal", help=t("cli.cmd.goal"),
+        description=t("cli.cmd.goal_desc"))
+    _add_common(p_goal, paths_nargs="?")
+    p_goal.add_argument("-c", "--condition", required=True,
+                        help=t("cli.opt.condition"))
+    p_goal.add_argument("--verify", metavar="CMD", default=None,
+                        help=t("cli.opt.goal_verify"))
+    p_goal.add_argument("--max-iterations", type=int, default=None,
+                        metavar="N", help=t("cli.opt.goal_max_iterations"))
+    p_goal.add_argument("--max-minutes", type=float, default=None,
+                        metavar="M", help=t("cli.opt.goal_max_minutes"))
+    p_goal.add_argument("--no-verifier", dest="no_verifier",
+                        action="store_true",
+                        help=t("cli.opt.goal_no_verifier"))
+    p_goal.add_argument("--json", action="store_true",
+                        help=t("cli.opt.goal_json"))
+
     p_plan = sub.add_parser("plan", help=t("cli.cmd.plan"))
     _add_common(p_plan, paths_nargs="*")
     p_plan.add_argument("--check", action="store_true",

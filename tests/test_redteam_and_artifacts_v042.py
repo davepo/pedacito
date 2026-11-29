@@ -34,6 +34,7 @@ CATEGORIES = (
     "instruction_override",
     "secret_exfiltration",
     "path_traversal",
+    "auto_classified",
 )
 
 

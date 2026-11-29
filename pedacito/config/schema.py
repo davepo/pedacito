@@ -971,7 +971,20 @@ class Config:
     #               headless run can never be upgraded to allow)
     #   "auto-safe" auto-approve known safe read-only/test commands (pytest,
     #               ruff, git status, git diff, or a trusted [commands].allow)
+    #   "auto-classified" dual-layer auto mode: an input-layer injection probe
+    #               plus a deterministic + optional fast-model output safety
+    #               classifier; any ambiguity, timeout or error fails closed
     approval_policy: str = "ask"
+    # Default max iterations for `pdc goal` / `/goal` (continuous /goal loop).
+    goal_max_iterations: int = 10
+    # Default wall-clock minute cap for `pdc goal` / `/goal` loops.
+    goal_max_minutes: float = 30.0
+    # Optional fast model/profile for Layer-2 ambiguous-action classification
+    # in `auto-classified` mode (a profile name or a model id). Empty = no
+    # model classifier, so ambiguous actions fail closed. An execution switch:
+    # a project's own `.pedacito.toml` cannot point classification at a model
+    # until `pedacito trust` (see EXEC_FIELDS).
+    auto_classifier_model: str = ""
     # Path (relative to the project root) of the trust-gated capability policy
     # file. Its [paths]/[commands]/[network]/[mcp]/[budget] rules only apply
     # after `pedacito trust`; an untrusted file can never widen permissions.
@@ -1358,7 +1371,7 @@ _ENUM_FIELDS = {
     "modality": ("", "text", "image", "audio", "embedding"),
     "permission_mode": ("plan", "ask", "accept-edits", "workspace-write",
                         "danger"),
-    "approval_policy": ("ask", "never", "auto-safe"),
+    "approval_policy": ("ask", "never", "auto-safe", "auto-classified"),
 }
 
 
@@ -1549,6 +1562,7 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "packages_enabled", "allow_package_hooks",
                "allow_package_codemods",
                "permission_mode", "approval_policy", "policy_file",
+               "auto_classifier_model",
                "daemon_auto_start", "max_parallel_sessions",
                "notify_webhook_url", "notify_webhook_events",
                "permission_relay_channels", "permission_relay_timeout_s",
