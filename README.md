@@ -39,19 +39,37 @@ Start a model server first (LM Studio, Ollama, Lemonade or llama.cpp), then in t
 > Prefer Spanish? Use the `EN | ES` switcher in the GUI top bar, press `F3` in the TUI, or run
 > `pdc --lang es gui`. See [Language & localization](docs/CONFIG.md#language--localization-language-llm_reply_language).
 
-## What's new in v0.4.0
+## Documentation
+
+| Guide | What it covers |
+|---|---|
+| [Installation](docs/INSTALLATION.md) | pip, pipx, extras, model servers, GPU inference servers, upgrading |
+| [Usage](docs/USAGE.md) | GUI, CLI, TUI, autonomous runs, `@` pinning, language switching |
+| [Configuration](docs/CONFIG.md) | Config files, rules, themes, profiles, language, every setting |
+| [Architecture](docs/ARCHITECTURE.md) | Engine, server lifecycle manager, `local-moe`, hybrid routing, limits |
+| [Skills and tools](docs/SKILLS_AND_TOOLS.md) | 19 bundled skills, custom skills, MCP servers, hooks, prompt overrides |
+| [Security](docs/SECURITY.md) | Credential scanning, sandboxing, checkpoints, reporting |
+| [Contributing](docs/CONTRIBUTING.md) | Dev setup, tests, module map, docs and locale rules |
+| [QUICKSTART.md](QUICKSTART.md) | Step-by-step first runs with expected output |
+| [MODEL_GUIDE.md](MODEL_GUIDE.md) | Choosing, pairing and tuning models |
+| [TECHNIQUES.md](TECHNIQUES.md) | How Pedacito gets small models to work well |
+
+**Docs ownership.** `docs/` (INSTALLATION, ARCHITECTURE, USAGE, CONFIG, SKILLS_AND_TOOLS, SECURITY and CONTRIBUTING) is the canonical reference for settings, commands and guarantees. The three root guides, [QUICKSTART.md](QUICKSTART.md), [MODEL_GUIDE.md](MODEL_GUIDE.md) and [TECHNIQUES.md](TECHNIQUES.md), remain the canonical task-oriented guides: first runs, model pairing and tuning, and small-model techniques. This README is the index, and [CHANGELOG.md](CHANGELOG.md) is the history. New reference prose goes to `docs/`, new walkthroughs go to the root guides, and each set links to the other instead of copying text.
+
+Run `pdc --help` for every command, or `pdc how "your question"` for built-in help.
+Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
+newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
+Client Protocol for editors and agent hosts.
+
+## What's new in v0.5.0
 
 | Feature | What you get | Read more |
 |---|---|---|
-| **Isolated sessions** | Concurrent sessions in one process share no config, index, events, permissions or budgets | [ARCHITECTURE.md](docs/ARCHITECTURE.md#v040-session-isolation-daemon-and-parallel-subagents) |
-| **Permission modes & approvals** | `permission_mode` (plan, ask, accept-edits, workspace-write, danger) and `approval_policy`; a project's `.pedacito/policy.toml` only narrows, and only when trusted | [SECURITY.md](docs/SECURITY.md#sensitive-artifacts-policy-trust-and-approvals-v040) |
-| **Windows sandbox** | Commands run in a Job Object with a restricted token (`win_restricted`); unattended runs without a sandbox are refused | [SECURITY.md](docs/SECURITY.md#pillar-3-least-privilege-execution) |
-| **Session daemon** | `pedacito daemon` is a token-protected loopback service with per-session event replay | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
-| **Parallel subagents** | `subagent_max_parallel` bounds concurrent subagents; read-only roles stay read-only | [CONFIG.md](docs/CONFIG.md) |
-| **Package manifest** | `pedacito-package.toml` declares what an extension or skill package needs | [SKILLS_AND_TOOLS.md](docs/SKILLS_AND_TOOLS.md#package-manifests-pedacito-packagetoml) |
-| **Prompt budget inspector** | `pedacito prompt --explain --last` and the GUI **Prompt** tab show each request section's order, token count, counting method, hash and kept/pruned state. Reports store hashes/counts, never prompt text; `--compare RUN_ID` diffs ids/hashes/counts | [USAGE.md](docs/USAGE.md#inspecting-the-prompt-budget) |
+| **Modular core subpackages** | `config`, `llm`, `loop`, `cli`, and `tui` are decomposed into focused internal subpackages behind 100% backwards-compatible re-export shims, and `gui/static/app.js` is split into native ES module views (`chat`, `plan`, `review`, `agents`) with zero build step and zero Node.js. | [CONTRIBUTING.md](docs/CONTRIBUTING.md#codebase-map) |
+| **Strict lazy-loading & faster startup** | `tree-sitter`, `requests`, `playwright`, `Pillow`, and `keyring` load lazily on demand, cutting cold `import pedacito.cli` startup by ~75% while keeping prompt tokens byte-identical. | [CONTRIBUTING.md](docs/CONTRIBUTING.md#continuous-quality-gates) |
+| **Hot-path caching & single-pass checkpoints** | Checkpoints stream-copy and hash in one pass with manifest-backed diffing, code indexing hashes from a single read, and GUI `/api/state` uses stat-keyed caching. | [CHANGELOG.md](CHANGELOG.md#v050--2026-11-29) |
 
-Full notes: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
+Full notes: [CHANGELOG.md](CHANGELOG.md#v050--2026-11-29).
 
 ## What's new in v0.4.2
 
@@ -73,6 +91,20 @@ Full notes: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 | **Importers & nested instructions** | `pdc import` dry-runs Claude, OpenCode, Pi and Cursor configuration. Path-scoped `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` apply to the files beneath them. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
 | **Export, context & history** | `pdc export --format html\|md\|json` writes redacted exports; `pdc context` and `pdc history` are new commands. | [SECURITY.md](docs/SECURITY.md#trajectory-export) |
 | **Quality gates & supply chain** | `python scripts/quality_gate.py --all` checks dead code, startup time and prompt budgets in CI. `pdc redteam` runs a deterministic red-team suite. Releases ship a CycloneDX SBOM through a Sigstore/SLSA workflow. | [CONTRIBUTING.md](docs/CONTRIBUTING.md#continuous-quality-gates) |
+
+## What's new in v0.4.0
+
+| Feature | What you get | Read more |
+|---|---|---|
+| **Isolated sessions** | Concurrent sessions in one process share no config, index, events, permissions or budgets | [ARCHITECTURE.md](docs/ARCHITECTURE.md#v040-session-isolation-daemon-and-parallel-subagents) |
+| **Permission modes & approvals** | `permission_mode` (plan, ask, accept-edits, workspace-write, danger) and `approval_policy`; a project's `.pedacito/policy.toml` only narrows, and only when trusted | [SECURITY.md](docs/SECURITY.md#sensitive-artifacts-policy-trust-and-approvals-v040) |
+| **Windows sandbox** | Commands run in a Job Object with a restricted token (`win_restricted`); unattended runs without a sandbox are refused | [SECURITY.md](docs/SECURITY.md#pillar-3-least-privilege-execution) |
+| **Session daemon** | `pedacito daemon` is a token-protected loopback service with per-session event replay | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Parallel subagents** | `subagent_max_parallel` bounds concurrent subagents; read-only roles stay read-only | [CONFIG.md](docs/CONFIG.md) |
+| **Package manifest** | `pedacito-package.toml` declares what an extension or skill package needs | [SKILLS_AND_TOOLS.md](docs/SKILLS_AND_TOOLS.md#package-manifests-pedacito-packagetoml) |
+| **Prompt budget inspector** | `pedacito prompt --explain --last` and the GUI **Prompt** tab show each request section's order, token count, counting method, hash and kept/pruned state. Reports store hashes/counts, never prompt text; `--compare RUN_ID` diffs ids/hashes/counts | [USAGE.md](docs/USAGE.md#inspecting-the-prompt-budget) |
+
+Full notes: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 
 ## What's new in v0.3.3
 
@@ -133,29 +165,6 @@ with `/reload`.
 | **`@` pinning** | Write `@file.py` or `@Class.method` in a prompt to pin that exact code into every phase of the run. | [Pinning context](docs/USAGE.md#pinning-context-with-) |
 | **Checkpoint tree** | Every run is checkpointed. Inspect each change as a unified diff, then roll back with `pdc undo` or `pdc checkout`. | [Checkpoints and rollback](docs/SECURITY.md#pillar-4-immutable-audit-trail-and-time-travel) |
 | **Hybrid routing** | A strong architect model plans a task and a fast local editor implements it. On one GPU, the architect's server is evicted between the two stages. | [Hybrid routing](docs/ARCHITECTURE.md#hybrid-routing-an-architect-plans-an-editor-implements) |
-
-
-## Documentation
-
-| Guide | What it covers |
-|---|---|
-| [Installation](docs/INSTALLATION.md) | pip, pipx, extras, model servers, GPU inference servers, upgrading |
-| [Usage](docs/USAGE.md) | GUI, CLI, TUI, autonomous runs, `@` pinning, language switching |
-| [Configuration](docs/CONFIG.md) | Config files, rules, themes, profiles, language, every setting |
-| [Architecture](docs/ARCHITECTURE.md) | Engine, server lifecycle manager, `local-moe`, hybrid routing, limits |
-| [Skills and tools](docs/SKILLS_AND_TOOLS.md) | 19 bundled skills, custom skills, MCP servers, hooks, prompt overrides |
-| [Security](docs/SECURITY.md) | Credential scanning, sandboxing, checkpoints, reporting |
-| [Contributing](docs/CONTRIBUTING.md) | Dev setup, tests, module map, docs and locale rules |
-| [QUICKSTART.md](QUICKSTART.md) | Step-by-step first runs with expected output |
-| [MODEL_GUIDE.md](MODEL_GUIDE.md) | Choosing, pairing and tuning models |
-| [TECHNIQUES.md](TECHNIQUES.md) | How Pedacito gets small models to work well |
-
-**Docs ownership.** `docs/` (INSTALLATION, ARCHITECTURE, USAGE, CONFIG, SKILLS_AND_TOOLS, SECURITY and CONTRIBUTING) is the canonical reference for settings, commands and guarantees. The three root guides, [QUICKSTART.md](QUICKSTART.md), [MODEL_GUIDE.md](MODEL_GUIDE.md) and [TECHNIQUES.md](TECHNIQUES.md), remain the canonical task-oriented guides: first runs, model pairing and tuning, and small-model techniques. This README is the index, and [CHANGELOG.md](CHANGELOG.md) is the history. New reference prose goes to `docs/`, new walkthroughs go to the root guides, and each set links to the other instead of copying text.
-
-Run `pdc --help` for every command, or `pdc how "your question"` for built-in help.
-Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
-newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
-Client Protocol for editors and agent hosts.
 
 ## Contributing
 
