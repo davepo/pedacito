@@ -747,6 +747,7 @@ venv/
 build/
 dist/
 *.egg-info/
+pytest-of-*/
 
 # Pedacito
 .pedacito/
@@ -2168,6 +2169,48 @@ def verify_and_fix(client, cfg, idx: Index, py_rels, project_name: str,
     return False, last
 
 
+def _failed_label(item) -> str:
+    """The file a failed build entry names, for the issues line."""
+    if isinstance(item, (tuple, list)) and item:
+        return str(item[0])
+    return str(item)
+
+
+def _diagnose_gate(root: Path, cfg, client, idx: Index, plan: Plan, *,
+                   verbose: bool, issues: list[tuple[str, str]]) -> bool:
+    """Post-build gate (BUG-5102): a new project must be `pedacito diagnose`
+    clean. A red report gets one bounded repair round through the same model
+    path a failed test uses; whatever still fails is reported. Returns True
+    when findings remain."""
+    from . import diagnostics
+    ok, report = diagnostics.run(root, cfg)
+    if ok:
+        return False
+    if verbose:
+        print("\n--- diagnose found issues: asking for one repair pass ---",
+              file=sys.stderr)
+    backup_dir = (workspace.new_backup_dir(root, workspace.stamp())
+                  if cfg.backup else None)
+    _fix_from_output(client, cfg, idx, [f.path for f in plan.files],
+                     plan.project_name, backup_dir, "pedacito diagnose",
+                     report, verbose)
+    ok, report = diagnostics.run(root, cfg)
+    if ok:
+        if verbose:
+            print("  diagnose: clean", file=sys.stderr)
+        return False
+    print("\nBUILD INCOMPLETE: pedacito diagnose still reports findings:",
+          file=sys.stderr)
+    for ln in report.splitlines()[:12]:
+        print(f"  {ln}", file=sys.stderr)
+    print("\nFix them with:\n  pedacito ask . --apply --strict "
+          "-t \"fix the diagnose findings listed above\"", file=sys.stderr)
+    workspace.log_event(root, f"new: diagnose still reports findings: "
+                              f"{report[:200]}", "ERROR")
+    issues.append(("diagnose", "findings remain after one repair round"))
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Console-script entry points (R2-BUG-03)
 # ---------------------------------------------------------------------------
@@ -2545,7 +2588,45 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
 
     `log_command`, when given, is recorded in the run log -- but only on the
     write path, after the refusal guard: a dry run or a refusal writes nothing
-    into the target (BUG-006)."""
+    into the target (BUG-006).
+
+    Every exit 1 names its failing gates: `new: N issue(s) -- <gate: reason>`
+    goes to stderr before returning, and the write path records a `run_end`
+    event with the exit code (BUG-5101)."""
+    issues: list[tuple[str, str]] = []
+    code = _run_new(root, cfg, client, spec, issues=issues, apply=apply,
+                    review=review, plan_only=plan_only, force=force,
+                    verbose=verbose, complex=complex, verify=verify,
+                    repair_rounds=repair_rounds, max_tasks=max_tasks,
+                    max_minutes=max_minutes, keep_going=keep_going,
+                    auto_install=auto_install, design=design,
+                    log_command=log_command, no_complex=no_complex)
+    if code not in (0, 2):
+        if not issues:
+            issues.append(("build", "a step reported failure without detail"))
+        reasons = "; ".join(f"{gate}: {reason}" for gate, reason in issues)
+        print(f"new: {len(issues)} issue(s) -- {reasons}", file=sys.stderr)
+    if code != 2 and (apply or review or plan_only):
+        from . import events as events_mod
+        events_mod.get(root, cfg).emit(
+            "run_end", code=code,
+            issues=[{"gate": gate, "reason": reason} for gate, reason in issues])
+    sys.stdout.flush()
+    sys.stderr.flush()
+    return code
+
+
+def _run_new(root: Path, cfg, client, spec: Spec, *,
+             issues: list[tuple[str, str]], apply: bool = False,
+             review: bool = False, plan_only: bool = False, force: bool = False,
+             verbose: bool = True, complex: bool = False, verify: str = "",
+             repair_rounds: int | None = None, max_tasks: int | None = None,
+             max_minutes: int | None = None,
+             keep_going: bool = False, auto_install: bool = False,
+             design: bool = False, log_command: str = "",
+             no_complex: bool = False) -> int:
+    """The body of `run_new`. Each gate that makes the run fail appends a
+    `(gate, reason)` pair to `issues` next to the exit code it sets."""
     # Establish the run's deadline + strict cost budget before any model load.
     from .loop import ensure_run_budget
     ensure_run_budget(cfg, int(max_minutes or 0))
@@ -2704,7 +2785,10 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
                             keep_going=keep_going,
                             verbose=verbose, auto_install=auto_install,
                             design=design_doc is not None,
-                            started=run_started)
+                            started=run_started, issues=issues)
+        if apply and _diagnose_gate(root, cfg, client, idx, plan,
+                                    verbose=verbose, issues=issues):
+            code = 1
         if _ensure_git_repo(root) and verbose:
             print("  initialized git repository (.git)", file=sys.stderr)
         _new_checkpoint(f"new: {plan.project_name}")
@@ -2731,6 +2815,8 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
         workspace.log_event(
             root, f"new: {minutes}-minute time budget reached; "
                   f"{len(summary['skipped'])} file(s) left as stubs", "WARN")
+        issues.append(("time budget", f"{minutes}-minute limit reached; "
+                       f"{len(summary['skipped'])} file(s) left as stubs"))
         _new_checkpoint(f"new: {plan.project_name} (capped)")
         return 1
 
@@ -2747,11 +2833,13 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
         print("\nBUILD INCOMPLETE: the model could not finish a file (see the "
               "message above); later steps were skipped.", file=sys.stderr)
         workspace.log_event(root, "new: build stopped by a model error", "ERROR")
+        issues.append(("model", "a model error stopped the build (see above)"))
         _new_checkpoint(f"new: {plan.project_name} (incomplete)")
         return 1
     contract_failed = False
     tests_failed = False
     scripts_failed = False
+    diagnose_failed = False
 
     # Files are built independently, so repair cross-file import mismatches.
     n_fixed = fix_import_errors(client, cfg, idx, plan, backup_dir,
@@ -2783,6 +2871,9 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
     if apply:
         web_errors = _web_contract_gate(root, cfg, client, idx, plan,
                                         backup_dir, verbose=verbose)
+        if web_errors:
+            issues.append(("web contract", f"{len(web_errors)} frontend "
+                           "contract violation(s) remain"))
         if web_errors and not summary["failed"]:
             # Reported separately from a build step that failed: the
             # summary dict keeps its shape, the exit code sees this.
@@ -2825,6 +2916,8 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
                 print("\nFix them with:\n  pedacito ask . --apply --strict "
                       "-t \"make the failing tests pass without weakening "
                       "them\"", file=sys.stderr)
+                issues.append(("tests", f"the generated tests do not pass "
+                               f"({check_cmd})"))
                 if not summary["failed"]:
                     tests_failed = True
         # A repair round may have rewritten the entry point without its guard.
@@ -2833,8 +2926,15 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
         # R2-BUG-03: `pytest -q` never imports a console script, so a
         # `[project.scripts]` target the build did not actually provide shipped
         # green. Validate it statically and drop an entry that cannot resolve.
-        if _script_entry_gate(root):
+        remaining_entries = _script_entry_gate(root)
+        if remaining_entries:
             scripts_failed = True
+            issues.append(("entry point", f"{len(remaining_entries)} broken "
+                           "console-script target(s) remain"))
+
+        if _diagnose_gate(root, cfg, client, idx, plan, verbose=verbose,
+                          issues=issues):
+            diagnose_failed = True
 
     if apply:
         # BUG-17: a freshly applied scaffold is a real project; give it a git
@@ -2845,6 +2945,7 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
     if review and summary["done"]:
         results = _review_build(root, plan, summary, cfg, backup_dir, when)
         if results is None:
+            issues.append(("review", "no review page was produced"))
             _new_checkpoint(f"new: {plan.project_name}")
             return 1
     if cfg.log_sessions and when is not None:
@@ -2852,8 +2953,12 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
                                     [], render_plan(plan), [], backup_dir, when)
         print(f"[session: {p.relative_to(root)}]", file=sys.stderr)
     _new_checkpoint(f"new: {plan.project_name}")
+    if summary["failed"]:
+        issues.append(("build", f"{len(summary['failed'])} file(s) failed: "
+                       + ", ".join(_failed_label(item)
+                                   for item in summary["failed"][:3])))
     return 1 if (summary["failed"] or contract_failed or tests_failed
-                 or scripts_failed) else 0
+                 or scripts_failed or diagnose_failed) else 0
 
 
 def verify_receipt(root: Path, explicit_cmd: str, smoke: bool,
@@ -2877,7 +2982,8 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
                  max_minutes: int | None = None,
                  keep_going: bool = False,
                  verbose: bool = True, auto_install: bool = False,
-                 design: bool = False, started: float | None = None) -> int:
+                 design: bool = False, started: float | None = None,
+                 issues: list[tuple[str, str]] | None = None) -> int:
     """Complex mode: with skeleton, stubs and index in place, hand
     implementation to the autonomous loop. The plan becomes a resumable
     checklist (cfg.auto_plan_file, default PLAN.md), one task per source file,
@@ -2888,6 +2994,8 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
 
     if started is None:
         started = time.monotonic()
+    if issues is None:
+        issues = []
     rr = cfg.auto_repair_rounds if repair_rounds is None else repair_rounds
     mt = cfg.auto_max_tasks if max_tasks is None else max_tasks
     mm = (getattr(cfg, "auto_max_minutes", 0) if max_minutes is None
@@ -2910,6 +3018,9 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
     if titles and plan_file.is_file():
         gate_code = plan_mod.gate_plan(root, plan_file, idx, cfg=cfg)
         if gate_code is not None:
+            if gate_code:
+                issues.append(("plan gate", "the plan checklist was rejected "
+                               "(see above)"))
             return gate_code
 
     print(f"\n--- auto: implementing {len(titles)} task(s) in fresh contexts "
@@ -2928,14 +3039,20 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
         auto_install=auto_install,
         validate_plan=False,
     )
+    if code:
+        issues.append(("build loop", f"the autonomous loop exited {code} "
+                       "(see the task lines above)"))
 
     # BUG-806: fresh contexts are exactly why this gate is needed here, not
     # a reason to skip it. One task wrote index.html, another wrote main.js,
     # and neither saw the other's side of the contract.
     web_backup = (workspace.new_backup_dir(root, workspace.stamp())
                   if cfg.backup else None)
-    if _web_contract_gate(root, cfg, client, idx, plan, web_backup,
-                          verbose=verbose):
+    web_errors = _web_contract_gate(root, cfg, client, idx, plan, web_backup,
+                                    verbose=verbose)
+    if web_errors:
+        issues.append(("web contract", f"{len(web_errors)} frontend contract "
+                       "violation(s) remain"))
         if code == 0:
             code = 1
 
@@ -2987,6 +3104,9 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
                       file=sys.stderr)
             workspace.log_event(root, f"import check failed: {err[:200]}",
                                 "ERROR")
+            issues.append(("import", "missing dependencies: "
+                           + ", ".join(loop.pip_name(m) for m in missing)
+                           if missing else "the project does not import cleanly"))
             if code == 0:
                 code = 1
         else:
@@ -3018,6 +3138,7 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
                 workspace.log_event(root,
                                     f"api mismatches remain: {first}",
                                     "ERROR")
+                issues.append(("api", "call/signature mismatches remain"))
                 if code == 0:
                     code = 1
             else:
@@ -3048,6 +3169,8 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
                           file=sys.stderr)
                     workspace.log_event(root, f"verify failed: {v_out[:200]}",
                                         "ERROR")
+                    issues.append(("verify", "runtime verification failed "
+                                   "after repair"))
                     if code == 0:
                         code = 1
             # A repair round may have rewritten main.py without its guard.
@@ -3056,8 +3179,12 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
     # R2-BUG-03: the loop's tests and smoke run never import a console script.
     # Validate every `[project.scripts]` / `[project.gui-scripts]` target in
     # the finished tree, so `new --complex` cannot ship a broken command.
-    if _script_entry_gate(root) and code == 0:
-        code = 1
+    remaining_entries = _script_entry_gate(root)
+    if remaining_entries:
+        issues.append(("entry point", f"{len(remaining_entries)} broken "
+                       "console-script target(s) remain"))
+        if code == 0:
+            code = 1
 
     # The loop implemented the sources in fresh contexts; the planned docs
     # (the README) are still skeleton stubs. Describe the real project with
@@ -3085,8 +3212,11 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
     if docs_summary["done"] and verbose:
         print(f"  documented {len(docs_summary['done'])} file(s)",
               file=sys.stderr)
-    if docs_summary["failed"] and code == 0:
-        code = 1
+    if docs_summary["failed"]:
+        issues.append(("docs", f"{len(docs_summary['failed'])} document "
+                       "file(s) failed"))
+        if code == 0:
+            code = 1
 
     if cfg.log_sessions:
         p = workspace.write_session(root, f"new: {plan.project_name}",

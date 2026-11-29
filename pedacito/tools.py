@@ -5298,19 +5298,19 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
     # BUG-009: a private basetemp keeps pytest's `pytest-of-<user>` tree out
     # of the project root (also a Windows sandbox writable dir and temp env).
     from . import testsel as testsel_mod
-    basetemp = tempfile.mkdtemp(prefix="pdc-pytest-")
-    run_argv += testsel_mod._pytest_temp_args(basetemp)
+    scratch = tempfile.mkdtemp(prefix="pdc-pytest-")
+    run_argv += testsel_mod._pytest_temp_args(testsel_mod._pytest_basetemp(scratch))
     env = dict(env)
-    env.update(testsel_mod._pytest_temp_env(basetemp))
+    env.update(testsel_mod._pytest_temp_env(scratch))
     try:
         rc, out, stopped, _elapsed = proc.run(
             run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
             max_output=cap, env=env,
             windows_sandbox=sandbox.windows_sandbox_active(cfg),
-            writable_dirs=(Path(basetemp),),
+            writable_dirs=(Path(scratch),),
             bin_dirs=resolved.bin_dirs)
     finally:
-        shutil.rmtree(basetemp, ignore_errors=True)
+        shutil.rmtree(scratch, ignore_errors=True)
     if stopped == "error":
         return f"ERROR: could not run pytest: {str(out)[:300]}"
 
