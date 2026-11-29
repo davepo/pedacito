@@ -441,6 +441,13 @@ _PRUNE_TRIGGERS = {
     CODEMOD_ACTION: _CODEMOD_PROMPT_RE,
 }
 
+# BUG-015: words that name verification/command execution beyond the `run`
+# trigger's own vocabulary ("verify the build", "check it compiles"). A Complex
+# sub-task that names these keeps `run` exposed when allow_shell is on.
+_RUN_VERIFY_RE = re.compile(
+    r"\b(verify|verification|validate|check|smoke|compile|build|test|tests|"
+    r"pytest|execute|command|run)\b", re.I)
+
 
 def _prune_optional_actions(cfg, actions: list[str], *,
                             force: tuple[str, ...] = (),
@@ -473,6 +480,17 @@ def _prune_optional_actions(cfg, actions: list[str], *,
         if action == RUN_TEST_ACTION and _repo_has_tests(cfg):
             # The repository HAS tests: a stale usage counter must not hide
             # the one tool that turns a guess about a failure into evidence.
+            kept.append(action)
+            continue
+        if action == "run" and getattr(cfg, "allow_shell", False) and (
+                getattr(cfg, "_auto_step", 0)
+                or _RUN_VERIFY_RE.search(prompt)):
+            # BUG-015: a Complex/Auto sub-task (`new --complex`) with
+            # allow_shell on must keep `run` exposed -- the autonomous loop
+            # needs it to execute the project's verification commands, and a
+            # stale usage counter (or a sub-task whose text names verification
+            # rather than "run"/"test") must not silently drop it. Policy still
+            # gates execution; this only keeps the schema honest.
             kept.append(action)
             continue
         if action == MCP_CALL_ACTION and _mcp_call_offered(cfg):

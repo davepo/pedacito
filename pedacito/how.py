@@ -22,6 +22,7 @@ completion and command history.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import math
 import os
@@ -31,15 +32,17 @@ import sys
 import sysconfig
 import unicodedata
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import lru_cache
 from pathlib import Path
 
+from . import __version__
 from . import config as config_mod
+from . import fileio
 from . import how_index, i18n, prompts
 from .chunker import Chunk, chunk_source
-from .config import (Config, ConfigError, auto_fit, find_project_config,
-                     load as load_config, missing_hardware)
+from .config import (Config, ConfigError, USER_STATE_DIR, auto_fit,
+                     find_project_config, load as load_config, missing_hardware)
 from .llm import LLMClient, LLMError, estimate_tokens
 from .references import chunk_reference
 
@@ -488,6 +491,67 @@ def build_corpus(docs_root: Path | None = None,
     return chunks
 
 
+# ---------------------------------------------------------------------------
+# BUG-012: disk-cached corpus so `how` does not cold-load the whole doc+code
+# tree on every invocation.
+# ---------------------------------------------------------------------------
+def _corpus_cache_path(lang: str) -> Path:
+    return Path(USER_STATE_DIR) / f"how_corpus_{lang}.json"
+
+
+def _corpus_fingerprint(docs_root: Path, lang: str) -> str:
+    """Cache key: package version + language + the mtime/size of every doc and
+    package source file the corpus is built from. Any edit invalidates it."""
+    h = hashlib.sha256()
+    h.update(__version__.encode("utf-8"))
+    h.update(b"\0")
+    h.update(lang.encode("utf-8"))
+    for name, path in _documentation_paths(docs_root, lang):
+        try:
+            st = path.stat()
+            h.update(f"\0{name}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+        except OSError:
+            h.update(f"\0{name}:missing".encode("utf-8"))
+    pkg = Path(__file__).resolve().parent
+    for path in sorted(pkg.rglob("*.py")):
+        if "__pycache__" in path.parts or path.name == "how.py":
+            continue
+        try:
+            st = path.stat()
+            rel = path.relative_to(pkg).as_posix()
+            h.update(f"\0py:{rel}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+        except OSError:
+            continue
+    return h.hexdigest()
+
+
+def cached_corpus(docs_root: Path | None = None,
+                  lang: str = "en") -> list[Chunk]:
+    """`build_corpus` with an atomic on-disk cache under USER_STATE_DIR keyed by
+    version + docs/source fingerprint (BUG-012). A read-only or missing state
+    directory simply falls back to a fresh build; the cache never breaks help."""
+    root = docs_root or find_docs_root()
+    key = _corpus_fingerprint(root, lang)
+    path = _corpus_cache_path(lang)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if payload.get("key") == key and payload.get("lang") == lang:
+            chunks = [Chunk(**rec) for rec in payload.get("chunks", [])]
+            if chunks:
+                return chunks
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    chunks = build_corpus(root, lang)
+    try:
+        data = json.dumps(
+            {"key": key, "lang": lang, "chunks": [asdict(c) for c in chunks]},
+            ensure_ascii=False).encode("utf-8")
+        fileio.write_bytes(path, data)
+    except OSError:
+        pass                       # read-only USER_STATE_DIR: help still works
+    return chunks
+
+
 def _weighted_terms(text: str) -> dict[str, float]:
     """Lowercase question terms with weights: a compound identifier such as
     `max_steps` counts fully, its pieces much less."""
@@ -907,7 +971,9 @@ class HowSession:
 
     def _corpus(self) -> list[Chunk]:
         if self.chunks is None:
-            self.chunks = build_corpus(
+            # BUG-012: reuse the disk-cached corpus so a warm `how` session does
+            # not re-walk the docs + package ASTs on every cold start.
+            self.chunks = cached_corpus(
                 self.docs_root, i18n.detect_lang(cfg=self.cfg))
         return self.chunks
 

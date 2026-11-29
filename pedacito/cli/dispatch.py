@@ -921,9 +921,18 @@ def _main(argv=None) -> int:
                             ok = _ask_task_ok(args, cfg, tr_now,
                                               state["verify"],
                                               state["verify_ran"])
+                        # BUG-003: `verify_passed` reports ONLY an explicit
+                        # --verify-cmd outcome. When no verify command ran it
+                        # is null (never the impacted-test verdict, which used
+                        # to leak a false `verify_passed: false` beside
+                        # `ok: true`); the impacted-test verdict rides the
+                        # separate additive `tests_status` field instead.
                         payload = _ask_json_report(
                             cfg, run_summary, ok=ok, files_changed=changed,
-                            diff=diff, verify_passed=state["verify"])
+                            diff=diff,
+                            verify_passed=(state["verify"]
+                                           if state["verify_ran"] else None),
+                            tests_status=_tests_status(tr_now))
                         json_stdout.write(
                             json.dumps(payload, ensure_ascii=False) + "\n")
                         json_stdout.flush()

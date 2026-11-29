@@ -555,16 +555,51 @@ _NO_EDIT_TASK_RE = re.compile(
 
 
 def _report(results, dry_run: bool):
-    """Print each edit Result to stderr, with its unified diff in dry-run mode."""
+    """Print one reconciled edit-result line per file to stderr, with the
+    unified diff(s) in dry-run mode.
+
+    BUG-006: a batch can carry several Results for the SAME path -- two blocks
+    on one file, or a failed draft followed by its repair -- and printing each
+    verbatim showed contradictory ``[FAIL] foo.py`` and ``[ok ] foo.py`` lines
+    for one file. Group by path and report the final reconciled status (with
+    block counts when a file's blocks mixed). A single-result file keeps its
+    exact original line."""
     if not results:
         print("\n[no edit blocks in the reply]", file=sys.stderr)
         return
     print("", file=sys.stderr)
+    groups: dict[str, list] = {}
+    order: list[str] = []
     for r in results:
-        mark = "ok " if r.ok else "FAIL"
-        print(f"[{mark}] {r.file}: {r.message}", file=sys.stderr)
-        if r.ok and dry_run and r.diff:
-            print(r.diff)
+        key = fileio.normalise_rel(r.file or "") or str(r.file or "")
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(r)
+    for key in order:
+        rs = groups[key]
+        if len(rs) == 1:
+            r = rs[0]
+            mark = "ok " if r.ok else "FAIL"
+            print(f"[{mark}] {r.file}: {r.message}", file=sys.stderr)
+            if r.ok and dry_run and r.diff:
+                print(r.diff)
+            continue
+        ok_rs = [r for r in rs if r.ok]
+        bad_rs = [r for r in rs if not r.ok]
+        mark = "ok " if ok_rs else "FAIL"
+        if ok_rs and bad_rs:
+            msg = (f"applied {len(ok_rs)} block(s), {len(bad_rs)} failed "
+                   "(reconciled)")
+        elif ok_rs:
+            msg = f"applied {len(ok_rs)} block(s)"
+        else:
+            msg = bad_rs[-1].message
+        print(f"[{mark}] {rs[-1].file}: {msg}", file=sys.stderr)
+        if dry_run:
+            for r in ok_rs:
+                if r.diff:
+                    print(r.diff)
 
 
 # Answer-phase recovery. Small models sometimes emit another agent framework's
@@ -2404,6 +2439,22 @@ def ensure_run_budget(cfg, max_minutes: int = 0, *, now: float | None = None):
     return budget
 
 
+def _auto_finish_tally(done: int, unverified: int, failed: int,
+                       rolled_back: int, strict_bad: bool) -> str:
+    """The Complex/Auto finish tally (BUG-008). A run whose tasks ticked done
+    while the verification gate was RED is NOT clean: the unverified count is
+    surfaced explicitly (``N done, M unverified (gate RED), 0 failed``) so a CI
+    wrapper can distinguish a clean run from an unverified one at a glance."""
+    return (f"[{done} task(s) done"
+            + (f", {unverified} unverified (gate RED)" if unverified else "")
+            + f", {failed} failed"
+            + (f", {rolled_back} step(s) rolled back to the last green "
+               f"checkpoint" if rolled_back else "")
+            + (", --strict: task(s) ticked done with failed blocks or "
+               "failing tests -- NOT a clean finish" if strict_bad else "")
+            + "]")
+
+
 def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
              apply: bool = True, verify: str = "", repair_rounds: int = 2,
              max_tasks: int = 0, max_minutes: int = 0,
@@ -3642,12 +3693,13 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
                                   ratchet_mod.DEFAULT_KEEP)))
         except Exception:
             pass
-    print(f"\n[{done} task(s) done, {failed} failed"
-          + (f", {rolled_back} step(s) rolled back to the last green "
-             f"checkpoint" if rolled_back else "")
-          + (", --strict: task(s) ticked done with failed blocks or "
-             "failing tests -- NOT a clean finish" if strict_bad else "")
-          + "]", file=sys.stderr)
+    # BUG-008: a run whose tasks ticked done while the verification gate was
+    # RED is NOT a clean finish, yet the old tally said "0 failed" and exited
+    # 0 with only a separate note. Surface the unverified count in the tally
+    # itself so a CI wrapper reading the summary line can tell clean from
+    # unverified at a glance.
+    print("\n" + _auto_finish_tally(done, len(red_tasks), failed,
+                                    rolled_back, strict_bad), file=sys.stderr)
     remaining = sum(1 for ln in _loop_attr("read_plan", read_plan)(plan_path) if _is_unchecked(ln))
     if remaining:
         # Stopped with work outstanding (a cap, a time limit, or a failed
@@ -3658,7 +3710,9 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
                  if failed and stop_on_fail else "")
               + ".]", file=sys.stderr)
     workspace.log_event(root, f"auto loop finished: {done} done, "
-                              f"{failed} failed, {remaining} left"
+                              + (f"{len(red_tasks)} unverified (gate RED), "
+                                 if red_tasks else "")
+                              + f"{failed} failed, {remaining} left"
                               + (f", {rolled_back} rolled back"
                                  if rolled_back else "")
                               + (", strict: unclean task(s)" if strict_bad
@@ -3685,7 +3739,12 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
                                   f"{len(red_tasks)} verification-red "
                                   f"task(s)", "WARN")
     _loop_attr("_fire", _fire)(cfg, root, "notification", message=f"pedacito auto finished: "
-          f"{done} done, {failed} failed, {remaining} left"
+          f"{done} done"
+          + (f", {len(red_tasks)} unverified (gate RED)" if red_tasks else "")
+          + f", {failed} failed, {remaining} left"
           + (f", {rolled_back} step(s) rolled back to the last green "
              f"checkpoint" if rolled_back else ""))
+    # Exit-code contract is unchanged (BUG-008 surfaces the unverified count in
+    # the summary, not a new default failure): --strict already exits 1 via
+    # strict_bad; without it a red gate stays exit 0 but is labelled UNVERIFIED.
     return 0 if failed == 0 and not strict_bad else 1

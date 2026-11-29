@@ -29,7 +29,7 @@ from .. import themes as themes_mod
 from .. import update as update_mod
 from .. import workspace
 from .. import agent as agent_mod
-from .common import _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBOL_LIMIT, _active_label, _as_int, _meter
+from .common import _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBOL_LIMIT, _SWAP_ARROW, _active_label, _as_int, _meter, _safe_glyph
 
 HELP_TEXT = """\
 Pedacito TUI commands
@@ -389,8 +389,13 @@ class CommandsMixin:
         if persist:
             try:
                 i18n.save_user_language(code)
-            except OSError:
-                pass
+            except OSError as exc:
+                # BUG-010: a read-only state dir must not silently swallow the
+                # failure -- the language still switches for this session, but
+                # say it will not persist, localized like every other notice.
+                self._append(
+                    i18n.t("tui.lang_save_failed", lang=code, error=str(exc)),
+                    "error")
         name = i18n.t(f"lang.{code}", lang=code)
         self._append(i18n.t("tui.lang_switched", lang=code,
                             name=name, code=code), "system")
@@ -501,8 +506,7 @@ class CommandsMixin:
         for finding in findings:
             self._append(
                 f"[security] {security.format_finding(finding)}", "receipt")
-        question = ("[security] [A]cknowledge & send / [R]edact & send / "
-                    "[C]ancel (default: R):")
+        question = i18n.t("tui.security.send_prompt", lang=self.lang)
         self._set_banner(question)
         self._append(question, "activity")
         self._redraw(force=True)
@@ -1502,7 +1506,7 @@ class CommandsMixin:
             + tr("class_value", klass=self._model_class(),
                  effort=effort_val, streams=streams_val),
             f"  {tr('mode'):<8}: {getattr(self.cfg, 'execution_mode', 'two_phase') or 'two_phase'}"
-            f" \u2192 {self._resolved_execution_mode()}",
+            f" {_safe_glyph(_SWAP_ARROW, '->')} {self._resolved_execution_mode()}",
         ]
         card = getattr(self.cfg, "_card", None)
         if not isinstance(card, dict):

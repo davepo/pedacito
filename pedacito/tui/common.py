@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 import textwrap
 
 _ALT_SCREEN_ON = ("\x1b[?1049h\x1b[?1007h\x1b[?1000l\x1b[?1006l"
@@ -63,6 +64,20 @@ _SGR_MOUSE_RE = re.compile(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])")
 _PLAN_RE = re.compile(r"^\s*[-*]\s*\[([ xX])\]\s*(.*)$")
 
 _SWAP_ARROW = "\u2192"
+
+
+def _safe_glyph(unicode_ch: str, ascii_fallback: str) -> str:
+    """BUG-010: ``unicode_ch`` when the active stdout encoding can represent it,
+    else ``ascii_fallback``. A Windows ``cp1252`` console cannot encode arrows
+    (``→``/``↳``) or box-drawing characters; emitting them bare raises
+    UnicodeEncodeError or garbles the line. Call this at the point of output so
+    the real (possibly redirected) stdout encoding is consulted."""
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        unicode_ch.encode(enc)
+        return unicode_ch
+    except (UnicodeEncodeError, LookupError):
+        return ascii_fallback
 
 _TAB_PREFIX = {
     "/con": "/consolidate ",

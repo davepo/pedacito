@@ -68,10 +68,15 @@ def _print_telemetry_ribbon(args, locals_ref: dict) -> None:
 
 
 def _ask_json_report(cfg, summary, *, ok: bool, files_changed, diff: str,
-                     verify_passed) -> dict:
+                     verify_passed, tests_status: str = "not_run") -> dict:
     """The exact `pdc ask --json` object. Every string passes the same
     redaction as logs/session files, so a secret the task text carried into
-    an applied edit cannot come back out on stdout."""
+    an applied edit cannot come back out on stdout.
+
+    BUG-003: `verify_passed` is the explicit `--verify-cmd` outcome (``None``
+    when no verify command ran); `tests_status` is the separate impacted-test
+    verdict (``passed``/``failed``/``preexisting_only``/``not_run``) so a CI
+    consumer can tell an unverified run from a verified-clean one."""
     summary = summary or {}
 
     def clean(value) -> str:
@@ -106,6 +111,8 @@ def _ask_json_report(cfg, summary, *, ok: bool, files_changed, diff: str,
                                  if str(f).strip()}),
         "verify_passed": None if verify_passed is None
         else bool(verify_passed),
+        "tests_status": tests_status if tests_status in (
+            "passed", "failed", "preexisting_only", "not_run") else "not_run",
         "diff": diff_text[:ASK_JSON_DIFF_LIMIT],
         "diff_truncated": truncated,
     }

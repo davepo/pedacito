@@ -391,6 +391,8 @@
   "tui.lang_switched": "Language switched to {name} ({code}).",
   "tui.lang_current": "Current language: {name} ({code}). Use /lang en or /lang es (or press F3).",
   "tui.lang_invalid": "Unsupported language '{value}'. Use /lang en or /lang es.",
+  "tui.lang_save_failed": "Could not save the language preference ({error}); it applies to this session only.",
+  "tui.security.send_prompt": "[security] [A]cknowledge & send / [R]edact & send / [C]ancel (default: R):",
   "tui.perm.allow_project": "p = allow '{pattern}' in this project",
   "tui.status.title": "Pedacito TUI telemetry",
   "tui.status.profile": "profile",

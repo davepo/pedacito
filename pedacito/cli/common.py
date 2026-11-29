@@ -272,7 +272,11 @@ def _config(args) -> Config:
     # `config` skips this so it reports the true sources. `tui` starts before
     # any model connection and fits lazily when its first task runs.
     if getattr(args, "cmd", "") not in ("config", "tui"):
-        auto_fit(cfg, verbose=getattr(args, "cmd", "") not in _NON_MODEL_COMMANDS)
+        # BUG-013: only an actual model-run command may print the `[auto-fit]`
+        # hardware banner. An explicit allowlist (rather than a denylist that
+        # every new non-run command has to remember to join) keeps `diagnose`,
+        # `how`, `checkpoints`, `codemod`, `plan --check` and friends quiet.
+        auto_fit(cfg, verbose=getattr(args, "cmd", "") in _MODEL_RUN_COMMANDS)
     # A measured model card (`pedacito calibrate`) fills settings the user
     # left at their defaults; explicit values always win.
     if getattr(args, "cmd", "") not in ("config", "calibrate"):
@@ -532,6 +536,14 @@ _NON_MODEL_COMMANDS = frozenset({
     "import", "tests", "webcheck", "domcheck", "parsers", "models", "profile",
     "profiles", "skills", "memory", "trust", "prune", "reset", "worktree",
     "daemon", "recover", "lsp", "mcp", "procs", "serve", "update", "setup",
+    "diagnose", "how",
+})
+
+# BUG-013: the commands that actually drive a model run and may therefore print
+# the `[auto-fit]` hardware banner on stderr. Everything else stays quiet.
+_MODEL_RUN_COMMANDS = frozenset({
+    "ask", "chat", "auto", "new", "goal", "eval", "calibrate", "bench",
+    "review",
 })
 
 
