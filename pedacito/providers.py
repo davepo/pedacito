@@ -697,10 +697,6 @@ def local_runtime_ids() -> tuple[str, ...]:
     return tuple(p.id for p in PROVIDERS if p.local)
 
 
-def local_runtimes() -> tuple[Provider, ...]:
-    return tuple(p for p in PROVIDERS if p.local)
-
-
 def _normalize_runtime_label(label: str) -> str:
     return str(label or "").strip().lower()
 

@@ -886,11 +886,6 @@ def answer_structured(question: str, cfg: Config | None = None,
     return result
 
 
-def build_reference_index() -> dict:
-    """The full structured CLI/GUI/setting index used by `how`."""
-    return how_index.build_reference_index()
-
-
 def _history_messages(history: list[tuple[str, str]]) -> list[dict]:
     out: list[dict] = []
     for question, answer in history[-2:]:

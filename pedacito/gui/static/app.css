@@ -492,10 +492,6 @@ textarea { resize: none; background: var(--surface); }
 .msg.done .bubble, .msg.warn .bubble { font-size: 12.5px; color: var(--muted); }
 .msg.done .bubble { border-left: 3px solid var(--success); }
 .msg.warn .bubble { border-left: 3px solid var(--warning); }
-.msg.sys { align-self: center; max-width: 92%; color: var(--muted);
-  font-size: 12.5px; text-align: center; }
-.msg.sys .bubble { background: transparent; border: none; }
-.msg.sys .row { justify-content: center; }
 .head { font-weight: 800; margin-bottom: 6px; }
 .head.done { color: var(--success); }
 .head.warn, .head.error { color: var(--danger); }
