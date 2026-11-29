@@ -2499,6 +2499,8 @@ class State:
                 "execution_mode": (str(getattr(cfg, "execution_mode",
                                                "two_phase") or "two_phase")
                                    if cfg else "two_phase"),
+                "permission_mode": (str(getattr(cfg, "permission_mode", "ask")
+                                         or "ask") if cfg else "ask"),
                 "resolved_execution_mode": resolved_mode,
                 "reasoning_capable": bool(cfg) and (
                     config_mod.is_local_moe(cfg)

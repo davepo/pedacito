@@ -14,6 +14,7 @@ from .. import llm as llm_mod
 from .. import loop
 from .. import memory as memory_mod
 from .. import modelcard
+from .. import plan as plan_mod
 from .. import processes
 from .. import profiles as profiles_mod
 from .. import prompts as prompts_mod
@@ -44,8 +45,8 @@ Pedacito TUI commands
                             first; Enter/y accepts, n keeps Auto)
   /auto! GOAL               force the multi-step Auto loop (skip the
                             Task-mode suggestion)
-  /plan [GOAL]              show PLAN.md, or generate it from GOAL
-  /consolidate /compact     compact the session into a handoff checkpoint
+  /plan [GOAL|execute]      review a diffable plan, or execute the reviewed plan
+  /consolidate /compact     compact the live context and save a handoff
   /profile [NAME]           list profiles, or switch to NAME
   /profiles                 list all configured profiles
   /profile show|run|reset   hardware snapshot + last probe + active auto-tune;
@@ -141,7 +142,7 @@ Pedacito TUI commands
   /quit  /exit              leave and restore the terminal
 
 Enter: send | PgUp/PgDn/Wheel: scroll | Up/Down: history | Tab: complete
-F2: mouse mode | F3: [EN|es] | Esc/End: live bottom | Ctrl+C: cancel | /help | /quit
+F2: mouse mode | F3: [EN|es] | Shift+Tab: Plan/Code | Esc/End: live bottom | Ctrl+C: cancel | /help | /quit
 Plain text is a task: it runs through the normal gather/edit/verify loop.
 Web: https://www.pedacito.dev · Contact: contact@pedacito.dev"""
 
@@ -167,6 +168,7 @@ Pedacito TUI keybindings
   Tab                   complete slash commands, profiles, or @ fuzzy match
   F2                    toggle SGR mouse mode (native selection default)
   F3                    toggle interface language (EN <-> ES)
+  Shift+Tab             toggle Plan Mode and the previous permission mode
   Ctrl+C                cancel the running task
   /quit or /exit        leave and restore the terminal"""
 
@@ -192,6 +194,7 @@ Atajos de teclado de Pedacito TUI
   Tab                   completar comandos con barra, perfiles o selección @
   F2                    alternar modo ratón SGR (selección nativa por defecto)
   F3                    alternar idioma de la interfaz (EN <-> ES)
+  Shift+Tab             alternar Modo Plan y el modo de permisos anterior
   Ctrl+C                cancelar la tarea en ejecución
   /quit o /exit         salir y restaurar la terminal"""
 
@@ -203,8 +206,8 @@ Comandos de Pedacito TUI
   /new DIR PROMPT           crear un proyecto nuevo en DIR y cambiar a él
   /auto OBJETIVO            planificar OBJETIVO y ejecutar cada tarea en vivo
   /auto! OBJETIVO           forzar el ciclo multi-paso Auto sin sugerencia
-  /plan [OBJETIVO]          mostrar PLAN.md o generarlo desde OBJETIVO
-  /consolidate /compact     compactar la sesión en un punto de entrega
+  /plan [OBJETIVO|execute]  revisar el diff del plan o ejecutar el plan revisado
+  /consolidate /compact     compactar el contexto y guardar un traspaso
   /profile [NOMBRE]         listar perfiles o cambiar a NOMBRE
   /profiles                 listar todos los perfiles configurados
   /profile show|run|reset   hardware + última sonda + auto-ajuste activo
@@ -273,7 +276,7 @@ Comandos de Pedacito TUI
   /quit  /exit              salir y restaurar la terminal
 
 Enter: enviar | PgUp/PgDn/Rueda: desplazar | Up/Down: historial | Tab: completar
-F2: ratón | F3: [en|ES] | Esc/End: final | Ctrl+C: cancelar | /help | /quit
+F2: ratón | F3: [en|ES] | Shift+Tab: Plan/Código | Esc/End: final | Ctrl+C: cancelar | /help | /quit
 El texto normal es una tarea: se ejecuta en el ciclo gather/edit/verify.
 Web: https://www.pedacito.dev · Contact: contact@pedacito.dev"""
 
@@ -1141,6 +1144,11 @@ class CommandsMixin:
         if goal:
             client, _agent, _idx = self._ensure_backend()
             self._refresh_warmup(client)
+            old_path = self._plan_path()
+            try:
+                old_md = old_path.read_text(encoding="utf-8")
+            except OSError:
+                old_md = ""
             self._append(f"\u00bb /plan {goal}", "user")
             try:
                 titles = loop.generate_tasks(
@@ -1150,9 +1158,21 @@ class CommandsMixin:
                 self._append(i18n.t("tui.plan.failed", lang=self.lang,
                                     error=exc), "error")
                 return
-            loop.write_plan(self._plan_path(), goal, titles)
+            stamp = workspace.stamp()
+            path = self.root / ".pedacito" / "plans" / f"{stamp}.md"
+            suffix = 1
+            while path.exists():
+                path = self.root / ".pedacito" / "plans" / f"{stamp}-{suffix}.md"
+                suffix += 1
+            loop.write_plan(path, goal, titles)
+            self._active_plan_path = path
+            new_md = path.read_text(encoding="utf-8")
+            self._set_plan_mode(True)
             self._append(i18n.t("tui.plan.wrote", lang=self.lang,
-                                path=self._plan_path()), "system")
+                                path=path), "system")
+            diff = plan_mod.diff_plan_text(old_md, new_md)
+            self._append(diff or i18n.t("tui.plan.diff_empty",
+                                        lang=self.lang), "receipt")
         items = self.plan_items()
         if not items:
             self._append(i18n.t("tui.plan.none", lang=self.lang,
@@ -1160,6 +1180,72 @@ class CommandsMixin:
             return
         for checked, text in items:
             self._append(f"[{'x' if checked else ' '}] {text}", "system")
+
+    def _set_plan_mode(self, enabled: bool) -> None:
+        current = str(getattr(self.cfg, "permission_mode", "ask") or "ask")
+        if enabled:
+            if current != "plan":
+                self._permission_mode_before_plan = current
+                try:
+                    self.cfg._permission_mode_before_plan = current
+                except Exception:
+                    pass
+                self.cfg.permission_mode = "plan"
+            key = "tui.plan.mode_on"
+        else:
+            if current == "plan":
+                previous = (getattr(self, "_permission_mode_before_plan", "")
+                            or getattr(self.cfg, "_permission_mode_before_plan", "")
+                            or "ask")
+                self.cfg.permission_mode = str(previous)
+            key = "tui.plan.mode_off"
+        self._append(i18n.t(key, lang=self.lang,
+                            mode=getattr(self.cfg, "permission_mode", "ask")),
+                     "system")
+        self._dirty = True
+        self._redraw(force=True)
+
+    def _toggle_plan_mode(self) -> None:
+        """Toggle between Plan Mode and the permission mode active before it."""
+        enabled = str(getattr(self.cfg, "permission_mode", "ask")
+                      or "ask").lower() != "plan"
+        self._set_plan_mode(enabled)
+
+    def _execute_plan(self) -> None:
+        path = self._plan_path()
+        if not path.is_file():
+            self._append(i18n.t("tui.plan.execute_missing", lang=self.lang,
+                                path=path), "error")
+            return
+        if str(getattr(self.cfg, "permission_mode", "ask") or "ask") == "plan":
+            self._set_plan_mode(False)
+        client, _agent, idx = self._ensure_backend()
+        self._append(i18n.t("tui.plan.execute_started", lang=self.lang,
+                            path=path), "system")
+        self._refresh_warmup(client)
+        cfg = self.cfg
+
+        def work():
+            return loop.run_loop(
+                self.root, cfg, client, idx, path, apply=self.apply,
+                verify=str(getattr(cfg, "auto_verify", "") or ""),
+                repair_rounds=int(getattr(cfg, "auto_repair_rounds", 2) or 2),
+                max_tasks=int(getattr(cfg, "auto_max_tasks", 0) or 0),
+                max_minutes=int(getattr(cfg, "auto_max_minutes", 0) or 0),
+                stop_on_fail=True,
+                auto_install=bool(getattr(cfg, "auto_install_deps", False)),
+                goal=loop.read_plan_goal(path),
+            )
+
+        holder = self._run_in_worker(work)
+        error = holder.get("error")
+        if error is not None:
+            self._append(f"ERROR: {error}", "error")
+        else:
+            self._append(i18n.t("tui.plan.execute_done", lang=self.lang,
+                                code=holder.get("result")), "system")
+        self._sync_telemetry()
+        self._redraw(force=True)
 
     # --- project views -----------------------------------------------------
     def _index_for_view(self):
@@ -1341,7 +1427,10 @@ class CommandsMixin:
             self.run_auto(arg)
             return
         if cmd == "plan":
-            self.show_plan(arg)
+            if arg.strip().lower() == "execute":
+                self._execute_plan()
+            else:
+                self.show_plan(arg)
             return
         if cmd == "pin":
             self._pin(arg)
@@ -1586,6 +1675,22 @@ class CommandsMixin:
     # --- session toggles ---------------------------------------------------
     def _consolidate(self) -> None:
         messages = getattr(self.agent, "_messages", None) if self.agent else None
+        compact_result = None
+        if messages:
+            try:
+                from .. import context_manager as context_manager_mod
+                manager = context_manager_mod.ContextManager(
+                    self.cfg,
+                    provider_kind=str(getattr(self.cfg, "provider", "") or ""),
+                )
+                compact_result = manager.compact(
+                    messages, mode="consolidate", keep_pairs=2)
+                if not compact_result.prefix_preserved:
+                    raise RuntimeError(
+                        "context compaction changed messages[0:2]")
+            except Exception as exc:
+                self._append(f"compact failed: {exc}", "error")
+                return
         try:
             result = memory_mod.consolidate_session(
                 self.root, self.cfg, messages)
@@ -1608,6 +1713,11 @@ class CommandsMixin:
             f"consolidated: ~{result['before_tokens']:,} -> "
             f"~{result['after_tokens']:,} tokens; the next task starts from "
             f"the handoff ({result['path']})", "system")
+        if compact_result is not None and compact_result.compacted:
+            self._append(i18n.t(
+                "tui.compact.result", lang=self.lang,
+                before=compact_result.tokens_before,
+                after=compact_result.tokens_after), "system")
         self._append(result["summary"], "receipt")
         self._sync_telemetry()
         self._dirty = True

@@ -40,11 +40,23 @@ from __future__ import annotations
 import os
 import re
 import sys
+import difflib
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import fileio, loop, rank, safety, security, testlinks, verify, workspace
 from .select import CODE_EXTS, REFERENCE_EXTS
+
+
+def diff_plan_text(old_md: str, new_md: str) -> str:
+    """Return a unified, line-oriented diff between plan revisions."""
+    old_lines = str(old_md or "").splitlines(keepends=True)
+    new_lines = str(new_md or "").splitlines(keepends=True)
+    diff = difflib.unified_diff(
+        old_lines, new_lines, fromfile="plan (before)", tofile="plan (after)",
+        lineterm="\n",
+    )
+    return "".join(diff)
 
 
 def _sparse_moe(cfg) -> bool:

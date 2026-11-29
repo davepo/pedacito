@@ -245,6 +245,13 @@ class RenderMixin:
             else "success"
         )
         badge_text = self._style(badge, badge_tone)
+        permission_mode = str(getattr(self.cfg, "permission_mode", "ask")
+                              or "ask").strip().lower()
+        mode_label = i18n.t(
+            "tui.header.permission_plan" if permission_mode == "plan"
+            else "tui.header.permission_code",
+            lang=self.lang,
+        )
         line1_profile = i18n.t("tui.header.profile", lang=self.lang)
         line1_model = i18n.t("tui.header.model", lang=self.lang)
         line2_auto_route = i18n.t("tui.header.auto_route", lang=self.lang)
@@ -254,7 +261,8 @@ class RenderMixin:
         lang_pill = "[en|ES]" if self.lang == "es" else "[EN|es]"
         line1 = (f"{brand}{sep} {self._style(project, 'text')} "
                  f"{sep} {line1_profile}: {profile_text} {sep} {line1_model}: {model_text} "
-                 f"{sep} {badge_text}")
+                 f"{sep} {badge_text} {sep} "
+                 f"{self._style(mode_label, 'warning' if permission_mode == 'plan' else 'muted', bold=permission_mode == 'plan')}")
         img_badge = ""
         if self.pending_images:
             img_label = i18n.t("tui.header.images",
@@ -279,6 +287,19 @@ class RenderMixin:
 
     # --- sidebar -----------------------------------------------------------
     def _plan_path(self) -> Path:
+        active = getattr(self, "_active_plan_path", None)
+        if active is not None:
+            return Path(active)
+        plans_dir = self.root / ".pedacito" / "plans"
+        try:
+            plans = sorted(
+                (path for path in plans_dir.glob("*.md") if path.is_file()),
+                key=lambda path: (path.stat().st_mtime_ns, path.name),
+            )
+        except OSError:
+            plans = []
+        if plans:
+            return plans[-1]
         raw = str(getattr(self.cfg, "auto_plan_file", "") or "PLAN.md")
         path = Path(raw)
         return path if path.is_absolute() else self.root / path
