@@ -112,6 +112,7 @@ class BlackboardStore:
         self._lock = threading.RLock()
         self._messages: dict[str, list[BlackboardMessage]] = {}
         self._locks: dict[tuple[str, str], FileLockAdvisory] = {}
+        self._last_ts: float = 0.0
 
     # ------------------------------------------------------------------ #
     # messages
@@ -137,18 +138,22 @@ class BlackboardStore:
         ttl_s: float = DEFAULT_MESSAGE_TTL_S,
     ) -> BlackboardMessage:
         scope = str(scope or "global")
-        now = time.time()
         ttl = float(ttl_s if ttl_s is not None else DEFAULT_MESSAGE_TTL_S)
-        msg = BlackboardMessage(
-            msg_id=f"bb_{uuid.uuid4().hex[:12]}",
-            scope=scope,
-            topic=str(topic or "status")[:80],
-            sender_session_id=str(sender_session_id or ""),
-            payload=_redact(payload if isinstance(payload, dict) else {}),
-            created_at=now,
-            expires_at=now + max(0.0, ttl),
-        )
+        redacted_payload = _redact(payload if isinstance(payload, dict) else {})
         with self._lock:
+            now = time.time()
+            if now <= self._last_ts:
+                now = self._last_ts + 1e-6
+            self._last_ts = now
+            msg = BlackboardMessage(
+                msg_id=f"bb_{uuid.uuid4().hex[:12]}",
+                scope=scope,
+                topic=str(topic or "status")[:80],
+                sender_session_id=str(sender_session_id or ""),
+                payload=redacted_payload,
+                created_at=now,
+                expires_at=now + max(0.0, ttl),
+            )
             self._prune(scope, now)
             bucket = self._messages.setdefault(scope, [])
             bucket.append(msg)

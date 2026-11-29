@@ -212,6 +212,7 @@ def run_goal_loop(
     stop_on_stall = max(1, int(spec.stop_on_stall or 1))
 
     deadline = time.monotonic() + (max_minutes * 60.0 if max_minutes > 0 else 0.0)
+    perf_deadline = (time.perf_counter() + max_minutes * 60.0) if max_minutes > 0 else 0.0
     budget = session_ctx.RunBudget(deadline_monotonic=deadline or None,
                                    max_cost_usd=max_cost)
     session_ctx.set_run_budget(budget, cfg)
@@ -237,7 +238,9 @@ def run_goal_loop(
         if cancel_event is not None and cancel_event.is_set():
             stop_reason = "cancelled"
             break
-        if max_minutes > 0 and time.monotonic() >= deadline:
+        if max_minutes > 0 and (
+                time.monotonic() >= deadline
+                or time.perf_counter() >= perf_deadline):
             stop_reason = "deadline"
             break
         try:
