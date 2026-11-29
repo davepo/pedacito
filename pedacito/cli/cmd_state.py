@@ -220,6 +220,36 @@ def _cmd_checkpoints(args) -> int:
     return 0
 
 
+def _cmd_tree(args) -> int:
+    """`pedacito tree`: render the branching session tree from SessionStore."""
+    from .. import session_store
+    root = _root(args)
+    ascii_only = bool(getattr(args, "ascii", False))
+    if root is None or not root.is_dir():
+        root = None
+    try:
+        with session_store.SessionStore(root) as store:
+            sid = getattr(args, "session_id", "") or ""
+            if sid:
+                record = store.get_session(sid)
+                if record is None:
+                    print(f"tree: no session matches {sid!r}", file=sys.stderr)
+                    return 2
+                target = record.session_id
+            else:
+                latest = store.latest_session()
+                if latest is None:
+                    print("tree: no sessions recorded yet.", file=sys.stderr)
+                    return 0
+                target = latest.session_id
+            sys.stdout.write(store.render_tree(target, ascii_only=ascii_only))
+            sys.stdout.write("\n")
+    except Exception as exc:  # never let a read-only view crash the CLI
+        print(f"tree: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _cmd_export(args) -> int:
     """`pedacito export`: one session log, redacted, as md, json or html."""
     from .. import export as export_mod

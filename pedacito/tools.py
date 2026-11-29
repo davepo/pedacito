@@ -960,7 +960,12 @@ def _offer_rows(cfg) -> list[tuple[str, str | None]]:
          "config_disabled" if not use_skills
          else "policy_denied" if pack != "full" else "missing_dependency")
     allow_subagents = bool(getattr(cfg, "allow_subagents", False))
-    task_ok = allow_subagents and (
+    # `fork_subagents` (default on) enables the READ-ONLY `task` helper even
+    # when `allow_subagents` (which also unlocks writing `general` workers) is
+    # off. `safe_mode` forces both False.
+    fork_subagents = bool(getattr(cfg, "fork_subagents", True))
+    subagents_on = allow_subagents or fork_subagents
+    task_ok = subagents_on and (
         not tiny
         or bool(str(getattr(cfg, "scout_profile", "") or "").strip())
         or bool(_PRUNE_TRIGGERS["task"].search(
@@ -969,7 +974,7 @@ def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     # subagent/delegate/research, unless a scout profile is available to
     # absorb the child's lookups without touching the architect's slot.
     gate("task", task_ok,
-         "config_disabled" if not allow_subagents else "not_relevant")
+         "config_disabled" if not subagents_on else "not_relevant")
     web_offered = bool(getattr(cfg, "enable_web", False)) or bool(
         _WEB_PROMPT_RE.search(str(getattr(cfg, "_task_text", "") or "")))
     allow_fetch = bool(getattr(cfg, "allow_fetch", False))
@@ -1114,7 +1119,7 @@ ACTION_PERMISSION = {
     "rename_symbol": "allow_write", "undo": "allow_write",
     "screenshot": "allow_screenshots", "browser": "allow_browser",
     "remember": "use_memory", "skill": "use_skills",
-    "task": "allow_subagents", "fetch": "allow_fetch",
+    "task": "allow_subagents or fork_subagents", "fetch": "allow_fetch",
     "fetch_url": "enable_web or broker", "web_search": "enable_web or broker",
     "question": "interactive session", "mcp": "allow_mcp",
     "mcp_call": "enable_mcp and trusted server or broker",

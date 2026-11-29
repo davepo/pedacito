@@ -369,6 +369,9 @@ def test_subagent_depth_is_capped_and_disabled_by_default(tmp_path):
     from pedacito import subagent
     agent = _agent(tmp_path, Scripted(), SVC)
     assert tools.tool_task if hasattr(tools, "tool_task") else True
+    # WP-5101: `task` is enabled by default via `fork_subagents`; disabling it
+    # needs BOTH flags off.
+    agent.cfg.fork_subagents = False
     assert subagent.tool_task(agent.index, agent.cfg, agent.client, "q").startswith("ERROR")
     agent.cfg.allow_subagents = True
     agent.cfg._depth = 1                 # a local model: depth 1 is the cap
