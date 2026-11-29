@@ -212,7 +212,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito undo PROJ` | Restore the workspace to the state immediately before the last run; `--list` shows the checkpoint tree |
 | `pedacito checkpoints` | List time-travel checkpoints and the active head; `--limit` and `--json` shape the output |
 | `pedacito tree [PROJ] [--session ID] [--ascii]` | Render the branching session tree (SessionStore): every session, its branches, turn ids and checkpoint links. `--session` shows one session; `--ascii` uses cp1252-safe connectors |
-| `pedacito export [SESSION\|last] [PROJ] [--format html\|md\|json] [--out FILE]` | Export one session log with secrets masked, as Markdown, JSON or a self-contained HTML page (no scripts or external resources). `--out` writes inside the project only. TUI: `/export [html\|md\|json] [FILE]` |
+| `pedacito export [SESSION\|last] [PROJ] [--format html\|md\|json] [--out FILE] [--include-artifacts]` | Export one session log with secrets masked, as Markdown, JSON or a self-contained HTML page (no scripts or external resources). `--out` writes inside the project only. TUI: `/export [html\|md\|json] [FILE]` |
 | `pedacito context [PROJ] [--task TEXT] [--json]` | Show what the next task would load: repo brief, map tier, instructions, path-scoped nested instructions, rules, matched skills, memory, token estimates and the active `prompt_profile`. With `--task`, paths it names contribute their nested `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` files as `nested_instructions`. Offline; no model call |
 | `pedacito history [PROJ] [--limit N] [--search QUERY] [--json]` | One timeline of session logs and checkpoints, newest first, with redacted token and cost totals |
 | `pedacito checkout ID` | Restore the whole workspace or one `--file` from a checkpoint id (a unique prefix works) |
@@ -1665,6 +1665,27 @@ In the TUI use `/image PROMPT [--out FILE] [--size WxH] [--steps N] [--seed N] [
 **Project ▾ → 🎨 Generate image…**. Without `--out` the file is written to `.pedacito/images/`. To let the agent
 call the `generate_image` action itself, turn on `allow_image_gen`
 ([details](CONFIG.md#local-image-generation-image_profile-allow_image_gen)).
+
+## Package registries
+
+A registry is a static `registry.json` index (`schema_version: 1`) that lists installable packages with their source and `sha256`. Point Pedacito at one with a local path, a Git repository (`git+https://...`) or an `https://` URL:
+
+```bash
+pdc pkg registry add ./registry/registry.json
+pdc pkg registry add git+https://example.com/pedacito-registry.git
+pdc pkg registry list
+pdc pkg registry sync                  # refresh remote indexes now
+pdc pkg search python --tag python
+pdc pkg search --capability skills --json
+pdc pkg install pedacito-python --scope project
+pdc pkg install some-pack --registry https://example.com/registry.json --allow-untrusted
+```
+
+`pkg install NAME` looks in this order: bundled starter packs, then the configured registries (`package_registries` in config first, then the ones you added), then a path or Git source. A registry install stages the package, refuses it when the staged tree's SHA-256 differs from the listed `sha256`, checks the manifest's name and version, and runs the capability audit. A package with high-risk capabilities (`write_workspace`, `run_commands`, `network`, `mcp_server`, `hooks`, `codemods`) or an execution-oriented kind needs `--allow-untrusted`. Installed packages stay untrusted unless you pass `--trust` or run `pdc trust --package NAME`. Remote indexes are cached under your user state directory and refreshed only by `pdc pkg registry sync`. Credentials inside a registry URL are refused.
+
+## Review artifacts
+
+Review artifacts are self-contained SVG or HTML panels: a diff heatmap of added and removed lines per file and hunk, and coverage bars per module. They are built deterministically with no model call and no network, then redacted, capped at 512 KB and stored under `.pedacito/artifacts/` (the newest 30 are kept). Open the Review pane and switch from **Diff** to **Artifacts** to view them; each panel renders in a sandboxed frame. `pdc export last . --format html --include-artifacts` embeds them in an export: SVG as `data:` images, HTML as escaped source.
 
 ## Review page
 

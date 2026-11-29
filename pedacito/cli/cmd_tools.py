@@ -561,10 +561,132 @@ def _cmd_trust(args) -> int:
     return 0
 
 
+def _registry_config(args):
+    """Config for registry lookups: project and user settings, no hardware."""
+    from ..config import load_config
+    return load_config(root=_root(args), require_hardware=False)
+
+
+def _install_package_or_registry(args, scope, root, packages_mod):
+    """`pkg install`: starter pack, then registry, then path or Git source."""
+    from .. import registry as registry_mod
+    source = str(args.source)
+    registry_url = getattr(args, "registry_url", None)
+    if not registry_url and (
+            packages_mod._git_source(source)
+            or Path(source).expanduser().exists()
+            or packages_mod.starter_pack_path(source) is not None
+            or not packages_mod._NAME_RE.fullmatch(source)):
+        return packages_mod.install_package(
+            source, scope=scope, root=root, trust=args.trust,
+            dry_run=args.dry_run)
+    try:
+        return registry_mod.install_from_registry(
+            source, registry_url=registry_url, scope=scope, root=root,
+            allow_untrusted=bool(getattr(args, "allow_untrusted", False)),
+            trust=args.trust, dry_run=args.dry_run,
+            cfg=None if registry_url else _registry_config(args))
+    except registry_mod.RegistryNotFound:
+        if registry_url:
+            raise
+        return packages_mod.install_package(
+            source, scope=scope, root=root, trust=args.trust,
+            dry_run=args.dry_run)
+
+
+def _cmd_pkg_registry(args) -> int:
+    """`pkg search` and `pkg registry list|add|remove|sync`."""
+    from dataclasses import asdict
+    from .. import registry as registry_mod, safety
+    from ..config import ConfigError
+    action = args.action
+    try:
+        cfg = _registry_config(args)
+    except ConfigError as exc:
+        print(f"pkg: {exc}", file=sys.stderr)
+        return 2
+    errors: list[str] = []
+    if action == "search":
+        sources = ([args.registry_url] if args.registry_url
+                   else registry_mod.configured_sources(cfg))
+        loaded, errors = registry_mod.load_registries(sources)
+        hits = registry_mod.search(loaded, args.query or "", tag=args.tag,
+                                   capability=args.capability)
+        payload = {"results": [asdict(hit) for hit in hits], "errors": errors}
+        if args.json:
+            print(safety.redact(json.dumps(payload, default=str)))
+        else:
+            if not hits:
+                print("No matching packages.")
+            for hit in hits:
+                print(f"{hit.name} {hit.version} [{hit.kind}] "
+                      f"{hit.description} ({hit.registry})")
+    elif args.registry_action == "list":
+        configured = {str(item).strip() for item in cfg.package_registries}
+        payload = [{
+            "source": _display_or_raw(item),
+            "scope": "config" if item in configured else "user",
+        } for item in registry_mod.configured_sources(cfg)]
+        if args.json:
+            print(safety.redact(json.dumps(payload, default=str)))
+        else:
+            if not payload:
+                print("No package registries configured. Add one with: "
+                      "pdc pkg registry add <path|git+URL|https URL>")
+            for row in payload:
+                print(f"{row['source']} ({row['scope']})")
+    elif args.registry_action == "sync":
+        payload = registry_mod.sync_sources(cfg)
+        failed = [row for row in payload if not row["ok"]]
+        if args.json:
+            print(safety.redact(json.dumps(payload, default=str)))
+        else:
+            if not payload:
+                print("No package registries configured.")
+            for row in payload:
+                if row["ok"]:
+                    print(f"synced {row['source']} ({row['packages']} packages)")
+                else:
+                    print(f"failed {row['source']}: {row['error']}")
+        return 2 if failed else 0
+    elif args.registry_action == "add":
+        display = registry_mod.add_source(args.source)
+        payload = {"added": display}
+        if args.json:
+            print(safety.redact(json.dumps(payload, default=str)))
+        else:
+            print(f"Added package registry {display}.")
+    else:
+        removed = registry_mod.remove_source(args.source)
+        payload = {"removed": removed, "source": safety.redact(str(args.source))}
+        if args.json:
+            print(safety.redact(json.dumps(payload, default=str)))
+        elif removed:
+            print("Removed package registry.")
+        else:
+            print("Not in your registries (sources set in config "
+                  "package_registries are edited in the config file).")
+            return 1
+    for line in errors:
+        print(f"pkg: registry unavailable: {safety.redact(line)}", file=sys.stderr)
+    return 0
+
+
+def _display_or_raw(item) -> str:
+    from .. import registry as registry_mod, safety
+    try:
+        return registry_mod.display_source(registry_mod.normalize_source(item))
+    except registry_mod.RegistryError:
+        return safety.redact(str(item))[:200]
+
+
 def _cmd_pkg(args) -> int:
     from dataclasses import asdict
     from .. import packages as packages_mod, safety, security
+    from ..config import ConfigError
     action = args.action
+    if action in ("search", "registry"):
+        return _cmd_pkg_registry(args)
     root = getattr(args, "root", None)
     scope = getattr(args, "scope", "user")
     try:
@@ -578,9 +700,7 @@ def _cmd_pkg(args) -> int:
         if action in ("list", "reload"):
             root = Path(root).expanduser() if root else None
         if action == "install":
-            result = packages_mod.install_package(
-                args.source, scope=scope, root=root, trust=args.trust,
-                dry_run=args.dry_run)
+            result = _install_package_or_registry(args, scope, root, packages_mod)
             payload = asdict(result)
             payload["path"] = result.path.as_posix()
         elif action == "uninstall":
@@ -645,7 +765,7 @@ def _cmd_pkg(args) -> int:
                       f"{payload['name']} {payload['version']} at "
                       f"{payload['path']}")
         return 0
-    except (OSError, ValueError, security.SecurityError) as exc:
+    except (OSError, ValueError, security.SecurityError, ConfigError) as exc:
         print(safety.redact(str(exc)), file=sys.stderr)
         return 2
 

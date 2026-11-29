@@ -1145,6 +1145,10 @@ class Config:
     packages_enabled: bool = True
     allow_package_hooks: bool = False
     allow_package_codemods: bool = False
+    # Static package registries (`registry.json` index): local path, Git
+    # checkout (`git+https://...`) or https URL. Searched by `pdc pkg search`
+    # and `pdc pkg install <name>`; a project file cannot add one without trust.
+    package_registries: tuple[str, ...] = ()
     # Opt-in `fetch` action: URL -> readable text, domain-allowlisted.
     allow_fetch: bool = False
     fetch_allowed_hosts: tuple[str, ...] = ()
@@ -1271,7 +1275,7 @@ _TABLE_FIELDS = ("sampler", "roles", "hooks", "lsp_servers", "mcp_servers",
 _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
                  "env_passthrough", "protected_paths", "shell_deny",
                  "browser_eval_hosts", "fetch_allowed_hosts",
-                 "sandbox_writable", "specialties")
+                 "sandbox_writable", "specialties", "package_registries")
 
 
 # Settings that are a bool or a number, or None when the model card (or the
@@ -1560,7 +1564,7 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "security_outbound_mode", "protected_paths", "auto_plan_file",
                "allow_image_gen",
                "packages_enabled", "allow_package_hooks",
-               "allow_package_codemods",
+               "allow_package_codemods", "package_registries",
                "permission_mode", "approval_policy", "policy_file",
                "auto_classifier_model",
                "daemon_auto_start", "max_parallel_sessions",

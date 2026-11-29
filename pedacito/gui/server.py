@@ -30,6 +30,7 @@ from .. import checkpoints as checkpoints_mod
 from .. import gitops
 from .. import i18n
 from .. import prompt_inspect as prompt_inspect_mod
+from .. import artifacts as artifacts_mod
 from .. import review as review_mod
 from .. import prompts as prompts_mod
 from .. import runner as runner_mod
@@ -1512,6 +1513,16 @@ def _review_file(q, body=None):
         rid_int = 0
     out = STATE.review_file(rid_int, q.get("rel", [""])[0])
     return (200, out) if out else (404, {"ok": False, "detail": "no such file"})
+
+
+@get("/api/artifacts")
+def _artifacts_list(q, body=None):
+    root = STATE.root
+    if root is None:
+        return 200, {"ok": True, "artifacts": []}
+    items = artifacts_mod.list_artifacts(root)
+    return 200, {"ok": True,
+                 "artifacts": [artifacts_mod.summary(a) for a in items]}
 
 
 @get("/api/plan")
@@ -3758,6 +3769,29 @@ class _Handler(BaseHTTPRequestHandler):
         except _CLIENT_DISCONNECT:
             return
 
+    def _artifact_view(self, artifact_id: str) -> None:
+        """One stored review artifact, under the opaque-origin preview CSP."""
+        root = STATE.root
+        art = None
+        if root is not None:
+            art = artifacts_mod.load_artifact(root, unquote(artifact_id))
+        if art is None:
+            self._send(404, b"not found", "text/plain")
+            return
+        data = art.body.encode("utf-8")
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", f"{art.content_type}; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("Content-Security-Policy", PREVIEW_CSP)
+            self.end_headers()
+            self.wfile.write(data)
+        except _CLIENT_DISCONNECT:
+            return
+
     def _discard_request_body(self) -> None:
         """Consume a request body we refuse before parsing it.
 
@@ -3794,6 +3828,9 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if url.path.startswith("/preview/"):
                 self._preview(url.path[len("/preview/"):])
+                return
+            if url.path.startswith("/api/artifacts/") and url.path.endswith("/view"):
+                self._artifact_view(url.path[len("/api/artifacts/"):-len("/view")])
                 return
             if url.path == "/api/agents" or url.path.startswith("/api/agents/"):
                 code, obj = _agents_route("GET", url.path, query, None)

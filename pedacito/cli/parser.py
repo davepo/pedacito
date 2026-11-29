@@ -385,6 +385,9 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                           help=t("cli.export.help.format"))
     p_export.add_argument("--out", metavar="FILE",
                           help=t("cli.export.help.out"))
+    p_export.add_argument("--include-artifacts", action="store_true",
+                          dest="include_artifacts",
+                          help=t("cli.export.help.include_artifacts"))
     p_export.add_argument("--root", default=None)
 
     p_recipe = sub.add_parser("recipe", help=t("cli.cmd.recipe"))
@@ -1315,10 +1318,42 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_pkg_install.add_argument("--root", default=None,
                                help="explicit package container (project root for --scope project)")
     p_pkg_install.add_argument("--trust", action="store_true")
+    p_pkg_install.add_argument("--registry", dest="registry_url", metavar="URL",
+                               default=None, help=t("cli.pkg.opt.registry"))
+    p_pkg_install.add_argument("--allow-untrusted", action="store_true",
+                               dest="allow_untrusted",
+                               help=t("cli.pkg.opt.allow_untrusted"))
     p_pkg_install.add_argument("--dry-run", action="store_true",
                                help=t("cli.pkg.opt.dry_run"))
     p_pkg_install.add_argument("--json", action="store_true",
                                help=t("cli.pkg.opt.json"))
+    p_pkg_search = pkg_sub.add_parser("search", help=t("cli.pkg.search"))
+    p_pkg_search.add_argument("query", nargs="?", default="")
+    p_pkg_search.add_argument("--tag", default="", help=t("cli.pkg.opt.tag"))
+    p_pkg_search.add_argument("--capability", default="",
+                              help=t("cli.pkg.opt.capability"))
+    p_pkg_search.add_argument("--registry", dest="registry_url", metavar="URL",
+                              default=None, help=t("cli.pkg.opt.registry"))
+    p_pkg_search.add_argument("--json", action="store_true",
+                              help=t("cli.pkg.opt.json"))
+    p_pkg_registry = pkg_sub.add_parser("registry", help=t("cli.pkg.registry"))
+    registry_sub = p_pkg_registry.add_subparsers(
+        dest="registry_action", required=True,
+        metavar="{list,add,remove,sync}")
+    for reg_action in ("list", "sync"):
+        p_reg = registry_sub.add_parser(reg_action,
+                                        help=t(f"cli.pkg.registry.{reg_action}"))
+        p_reg.add_argument("--json", action="store_true",
+                           help=t("cli.pkg.opt.json"))
+    p_reg_add = registry_sub.add_parser("add", help=t("cli.pkg.registry.add"))
+    p_reg_add.add_argument("source", help=t("cli.pkg.registry.source"))
+    p_reg_add.add_argument("--json", action="store_true",
+                           help=t("cli.pkg.opt.json"))
+    p_reg_remove = registry_sub.add_parser("remove",
+                                           help=t("cli.pkg.registry.remove"))
+    p_reg_remove.add_argument("source", help=t("cli.pkg.registry.source"))
+    p_reg_remove.add_argument("--json", action="store_true",
+                              help=t("cli.pkg.opt.json"))
     p_pkg_uninstall = pkg_sub.add_parser("uninstall", help=t("cli.pkg.uninstall"))
     p_pkg_uninstall.add_argument("name")
     p_pkg_uninstall.add_argument("--scope", choices=("user", "project"), default="user",

@@ -619,6 +619,16 @@ Put build/test commands, style rules, and off-limits directories there. It is
 capped by `max_instruction_chars` (2000) and disabled with
 `use_project_instructions = false`.
 
+## Package registries (`package_registries`)
+
+`package_registries` lists static registry indexes that `pdc pkg search` and `pdc pkg install NAME` consult, in order. Each entry is a local path to `registry.json` (or a directory that holds it), a Git repository (`git+https://...`, `git@host:...`, `ssh://`, `git://`), or an `https://` URL. Plain `http://` and credentials inside the URL are refused. The default is `()`, meaning none.
+
+```toml
+package_registries = ["~/registries/pedacito/registry.json", "git+https://example.com/pedacito-registry.git"]
+```
+
+The field is execution-capable, so a project's `.pedacito.toml` cannot add a registry until you run `pedacito trust`. `pdc pkg registry add` keeps a separate list in your user state directory (`registries.json`) and does not edit this file. Remote indexes are cached under `registry_cache/` in the user state directory and refreshed only by `pdc pkg registry sync`. See [SECURITY.md - Package registries and review artifacts](SECURITY.md#package-registries-and-review-artifacts-v052) for the verification rules.
+
 ## Profiles, tiers, and token budgets
 
 `pedacito profiles` lists every profile with its measured harness-fit (mean ±

@@ -4,6 +4,7 @@
 
 import { html, render, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
 import { PDC, S, add, clear, diffMode, emit, h, job, loadFiles, loadRunnerTargets, refreshState, setPromptDraft } from '../app.js';
+import { ArtifactsPane } from './artifacts.js';
 
 function hselOf(rel) {
   const v = S.hsel[rel];
@@ -730,6 +731,27 @@ function uniLine(kind, no, cells, show, key) {   // unified row with +/\u2212 ma
 }
 
 
+function setReviewTab(tab) {
+  S.ui.reviewTab = tab;
+  emit();
+}
+
+function ReviewPane() {
+  const tab = S.ui.reviewTab === 'artifacts' ? 'artifacts' : 'diff';
+  return html`
+    <div class="review-pane">
+      <div class="review-tabs" role="tablist">
+        <button role="tab" class=${'small' + (tab === 'diff' ? ' on' : '')}
+                aria-selected=${tab === 'diff' ? 'true' : 'false'}
+                onClick=${() => setReviewTab('diff')}>${PDC.t('gui.review.tab_diff', null, 'Diff')}</button>
+        <button role="tab" class=${'small' + (tab === 'artifacts' ? ' on' : '')}
+                aria-selected=${tab === 'artifacts' ? 'true' : 'false'}
+                onClick=${() => setReviewTab('artifacts')}>${PDC.t('gui.review.tab_artifacts', null, 'Artifacts')}</button>
+      </div>
+      ${tab === 'artifacts' ? html`<${ArtifactsPane} />` : html`<${DiffPane} />`}
+    </div>`;
+}
+
 function DiffPane() {
   const R = S.review, D = S.diff;
   const unified = S.ui.diffMode === 'unified';
@@ -1008,4 +1030,4 @@ function DiffPane() {
 }
 
 
-export { hselOf, fileHunks, toggleHunk, toggleFileSel, loadReview, loadDiffFile, decide, editBox, toggleEdit, cpTime, fetchCheckpoints, loadCheckpoints, restoreCheckpoint, branchFromCheckpoint, openGitDialog, openCheckpointsDialog, openArena, setDiffMode, markedCells, codeLine, uniLine, DiffPane };
+export { hselOf, fileHunks, toggleHunk, toggleFileSel, loadReview, loadDiffFile, decide, editBox, toggleEdit, cpTime, fetchCheckpoints, loadCheckpoints, restoreCheckpoint, branchFromCheckpoint, openGitDialog, openCheckpointsDialog, openArena, setDiffMode, markedCells, codeLine, uniLine, DiffPane, ReviewPane };
