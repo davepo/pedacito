@@ -1091,9 +1091,12 @@ respaldos y archivos de eventos más recientes y recorta `log.txt`.
 - **Enrutador (`proactive_escalation`)**: enrutador de dos vías opcional. Una compuerta estructural sin
   tokens escala las tareas difíciles; un Scout de pocos ejemplos en la frontera mantiene en el worker las
   tareas simples de un solo archivo. Desactivado por defecto.
-- **`pedacito/tui.py`**: la vista enriquecida sin dependencias: diffs en línea, tarjetas plegables de
-  llamadas a herramientas (`Ctrl+O`, `/expand`, `/collapse`), el selector `@` de seis filas y las zonas de
-  ratón SGR. Sigue siendo una capa de terminal solo con la biblioteca estándar.
+- **`pedacito/tui/`**: la vista enriquecida sin dependencias, dividida en los módulos `input`,
+  `diff`, `render`, `commands` y `session` tras un shim de reexportación: diffs en línea, tarjetas
+  plegables de llamadas a herramientas (`Ctrl+O`, `/expand`, `/collapse`), el selector `@` de seis
+  filas y las zonas de ratón SGR. Sigue siendo una capa de terminal solo con la biblioteca estándar.
+  La GUI del navegador conserva una única superficie `window.PDC` y carga sus vistas nativas de
+  módulos ES desde `pedacito/gui/static/views/`.
 - **`pedacito/i18n.py` + `pedacito/profiles.py`**: los encabezados de `pedacito profiles` y el título de
   recomendaciones se buscan con `i18n.t`, así que `pedacito --lang es profiles` imprime etiquetas en
   español. El inglés sigue siendo el predeterminado.

@@ -223,8 +223,10 @@ def test_partial_hunk_review_persists_accepted_hunks_line_stats_and_unaccepted_c
     assert rev_msg["hunks_accepted"] == 1
     assert rev_msg["hunks_total"] == 2
 
-    # App.js displays concise partial-apply counts
-    app_js = APP_JS.read_text(encoding="utf-8")
+    # The review card lives in views/chat.js; the diff drawer in views/review.js.
+    app_js = ((STATIC_DIR / "views" / "chat.js").read_text(encoding="utf-8")
+              + "\n"
+              + (STATIC_DIR / "views" / "review.js").read_text(encoding="utf-8"))
     assert "accepted ' + acc + ' of ' + tot + ' hunks" in app_js
 
 
@@ -283,11 +285,12 @@ def test_thread_save_and_load_preserves_card_metadata_and_legacy_fallback(tmp_pa
     assert leg is not None
     assert "files" not in leg["messages"][0]
 
-    # Verify ReviewCard in app.js guards against undefined files and stale Open review
-    app_js = APP_JS.read_text(encoding="utf-8")
+    # Verify ReviewCard in views/chat.js guards against undefined files and
+    # stale Open review.
+    app_js = (STATIC_DIR / "views" / "chat.js").read_text(encoding="utf-8")
     rc_match = re.search(
         r"function ReviewCard\(props\)\s*\{([\s\S]*?)\n\}", app_js)
-    assert rc_match, "ReviewCard not found in app.js"
+    assert rc_match, "ReviewCard not found in views/chat.js"
     rc_body = rc_match.group(1)
     assert "liveMatch" in rc_body
     assert "fileCount != null" in rc_body

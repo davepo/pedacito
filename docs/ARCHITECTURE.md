@@ -1089,9 +1089,12 @@ backups and event files and trims `log.txt`.
 - **Router (`proactive_escalation`)** — an opt-in two-path router. A zero-token
   structural gate escalates hard tasks; a boundary-fewshot Scout keeps simple
   single-file tasks on the worker. Off by default.
-- **`pedacito/tui.py`** — the zero-dependency rich view: inline diffs, collapsible
-  tool-call cards (`Ctrl+O`, `/expand`, `/collapse`), the six-row `@` picker and
-  SGR mouse zones. It is still a stdlib-only terminal layer.
+- **`pedacito/tui/`** — the zero-dependency rich view, split into `input`,
+  `diff`, `render`, `commands` and `session` modules behind a re-export shim:
+  inline diffs, collapsible tool-call cards (`Ctrl+O`, `/expand`, `/collapse`),
+  the six-row `@` picker and SGR mouse zones. It is still a stdlib-only
+  terminal layer. The browser GUI keeps one shared `window.PDC` surface and
+  loads its native ES-module views from `pedacito/gui/static/views/`.
 - **`pedacito/i18n.py` + `pedacito/profiles.py`** — `pedacito profiles` headers
   and the recommendations title are looked up through `i18n.t`, so
   `pedacito --lang es profiles` prints Spanish labels. English stays the default.

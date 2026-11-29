@@ -1,0 +1,965 @@
+"""One split-screen session; composes the input, render and command mixins."""
+from __future__ import annotations
+
+import codecs
+import json
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+from .. import events as events_mod
+from .. import i18n
+from .. import index as index_mod
+from .. import loop
+from .. import security
+from .. import themes as themes_mod
+from .. import update as update_mod
+from .. import workspace
+from .. import agent as agent_mod
+from .. import config as config_mod
+from .. import llm as llm_mod
+from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _SWAP_ARROW, _as_float, _as_int, _isatty, _screen_size, _untrusted_text, enable_vt_mode
+from .commands import CommandsMixin
+from .input import InputMixin
+from .render import RenderMixin
+
+def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
+            initial_images: list[dict] | None = None,
+            headless: bool = False, stdin=None, stdout=None,
+            client=None, apply: bool = True, lang: str | None = None) -> int:
+    """Entry point for `pedacito tui`; returns the process exit code.
+
+    `headless=True`, or any non-TTY stdin, reads commands from `stdin` and
+    writes complete plain-text frames to `stdout`. This is the deterministic
+    path exercised on Linux and Windows CI without a real PTY.
+    """
+    # Resolve through the package so a test or caller that replaces
+    # ``pedacito.tui.TuiSession`` keeps steering the entry point, exactly as
+    # the old single-module function did.
+    from . import TuiSession as session_cls
+    session = session_cls(root, cfg, client=client, apply=apply,
+                          headless=headless, stdin=stdin, stdout=stdout,
+                          initial_task=initial_task,
+                          initial_images=initial_images, lang=lang)
+    return session.run()
+
+
+class TuiSession(InputMixin, RenderMixin, CommandsMixin):
+    """One split-screen session.
+
+    The constructor is deliberately side-effect-light: it installs the live
+    event listener and permission broker, but connects to no model and builds
+    no index. Those happen lazily on the first plain-text task. Headless
+    callers can pass width/height to make frames byte-for-byte deterministic.
+    """
+
+    # --- state -------------------------------------------------------------
+    def __init__(self, root, cfg: config_mod.Config | None = None, client=None, *,
+                 agent=None, idx=None,
+                 apply: bool = True, headless: bool | None = None,
+                 stdin=None, stdout=None, initial_task: str = "",
+                 initial_images: list[dict] | None = None,
+                 width: int | None = None, height: int | None = None,
+                 color: bool | None = None, sidebar: bool = True,
+                 lang: str | None = None):
+        self.root = Path(str(root)).expanduser().resolve()
+        self.cfg = cfg if cfg is not None else config_mod.Config()
+        self.lang = i18n.detect_lang(lang, self.cfg)
+        i18n.set_current_lang(self.lang)
+        # The active palette is shared with the GUI. Loading is tolerant:
+        # a hand-edited themes.json can never stop the session from opening.
+        try:
+            self.theme_name = themes_mod.get_active_theme_name(self.root)
+            self.theme = themes_mod.get_active_theme(self.root)
+        except Exception:
+            self.theme_name = themes_mod.DEFAULT_THEME
+            self.theme = dict(themes_mod.BUILTIN_THEMES[themes_mod.DEFAULT_THEME])
+        self.client = client
+        self.agent = agent
+        self.idx = idx
+        self.apply = bool(apply)
+        self.stdin = stdin if stdin is not None else sys.stdin
+        self.stdout = stdout if stdout is not None else sys.stdout
+        self.initial_task = str(initial_task or "")
+        self.width = int(width) if width else None
+        self.height = int(height) if height else None
+        if headless is None:
+            headless = not _isatty(self.stdin)
+        self.headless = bool(headless) or not _isatty(self.stdin)
+        if color is None:
+            color = not self.headless
+        self.color = bool(color)
+        self.sidebar = bool(sidebar)
+        self.sidebar_available = True
+
+        self.transcript: list[tuple[str, str]] = []
+        self.activity: list[str] = []
+        self.modified: list[str] = []
+        # Prompt editing and viewport state. scroll_offset == 0 is pinned to
+        # the live bottom; positive values mean "N wrapped lines back".
+        self.input_buf = ""
+        self.cursor_pos = 0
+        self.command_history: list[str] = []
+        self._history_pos = 0
+        self._history_draft = ""
+        self.scroll_offset = 0
+        self.sidebar_scroll_offset = 0
+        self.sidebar_tab = "all"
+        self.mouse_sgr = False
+        self._last_mouse_col = 0
+        self._last_mouse_row = 0
+        self.tool_cards: list[dict] = []
+        self._tool_call_starts: dict[str, tuple[float, int]] = {}
+        self._last_step_t = time.monotonic()
+        self.picker_open = False
+        self.picker_query = ""
+        self.picker_items: list[dict] = []
+        self.picker_index = 0
+        self._picker_dismissed_at: int | None = None
+        self._picker_candidates_cache: tuple[float, list[dict]] | None = None
+        self._current_task_text = ""
+        self._tests_not_run_flag = False
+        self._tests_ran_flag = False
+        self._prompt_view_start = 0
+        self._prompt_line_offset = 0
+        self._preferred_col: int | None = None
+        self._raw_buf = ""
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._old_termios = None
+        self._raw_mode = False
+        self._last_render_scroll_total = 0
+        self._scroll_seen_total = 0
+        self._scroll_seen_width = 0
+        self.folds = 0
+        self.resume_context = ""
+        # The last failed /run result, kept so /fix can turn the exact
+        # command, exit code and traceback into a repair task. `last_traceback`
+        # is the same text a scripted caller would display.
+        self.last_run_failure: dict | None = None
+        self.last_traceback = ""
+        # Explicit session pins added with `/pin add`. They ride every Task
+        # and Auto prompt through cfg._pinned_refs, independently of the
+        # prompt's own @file/@symbol mentions.
+        self.pins: list[str] = []
+        self.pending_images: list[dict] = list(initial_images or ())
+        self.last_telemetry: dict = {}
+        self._event_prompt = 0
+        self._event_completion = 0
+        self._event_speed = 0.0
+        self._event_session_prompt = 0
+        self._event_session_completion = 0
+        self._event_cached = 0
+        self._event_cost = 0.0
+        self._event_active = ""
+        self._context_override: int | None = None
+        self._prompt_banner = ""
+        # Compact live stream indicator, updated by `llm_stream` events and
+        # shown before the prompt while a reply is being generated:
+        # "[thinking... 412 tok | 38.4 tok/s]".
+        self._stream_status = ""
+        self._stream_phase = ""
+        self._dirty = True
+        self._quit = False
+        self._closed = False
+        self._running = False
+        self._write_lock = threading.RLock()
+        self._input_lock = threading.Lock()
+        self._terminal_ready = False
+        self._old_signals: dict = {}
+        self._event_path: Path | None = None
+        self._event_offset = 0
+        self._recent_events: dict[tuple, float] = {}
+        self._last_telemetry_key: tuple = ()
+        self._headless_sent = 0
+        self._headless_activity_sent = 0
+        # Security notices already printed in this session (fingerprints and
+        # unignored-file keys), so a run does not repeat the same warning.
+        self._security_notified: set[str] = set()
+        self._watch_stop = threading.Event()
+        self._watch_thread: threading.Thread | None = None
+        self._git_cache: tuple[float, dict] = (0.0, {})
+        self._session_allows: set[str] = set()
+        get_hook = getattr(security, "permission_handler", None)
+        try:
+            self._prev_permission_hook = get_hook() if callable(get_hook) else None
+        except Exception:
+            self._prev_permission_hook = None
+
+        self.elog = events_mod.get(self.root, self.cfg)
+        self._listener = self._on_event
+        try:
+            self.elog.listeners.append(self._listener)
+        except Exception:
+            pass
+        self._init_event_tail()
+        self.install_permission_handler()
+        # Quiet release check on a daemon thread (pedacito.update): never
+        # delays startup by a network round-trip; silent when offline or
+        # opted out (check_for_updates = false).
+        self.update_info: dict | None = None
+        self._update_thread = update_mod.check_for_update_async(
+            self.cfg, on_done=self._note_update)
+
+    @property
+    def profile(self) -> str:
+        return str(getattr(self.cfg, "active_profile", "") or "default")
+
+    @property
+    def pinned(self) -> list[str]:
+        """Canonical session pin references (the `/pin list` contents)."""
+        return list(self.pins)
+
+    @property
+    def interactive(self) -> bool:
+        return not self.headless
+
+    def _size(self) -> tuple[int, int]:
+        if self.width and self.height:
+            return self.width, self.height
+        columns, lines = _screen_size()
+        return self.width or columns, self.height or lines
+
+    def set_size(self, width: int, height: int) -> None:
+        """Pin the frame size (tests) or nudge it after a resize event."""
+        self.width = max(40, int(width))
+        self.height = max(12, int(height))
+        self._dirty = True
+
+    # --- theme -------------------------------------------------------------
+    def _colors_on(self) -> bool:
+        """ANSI styling needs an interactive color terminal and no NO_COLOR."""
+        return bool(self.color) and not os.environ.get("NO_COLOR")
+
+    def _style(self, text: str, token: str | None = None, *,
+               fg: str | None = None, bold: bool = False) -> str:
+        """Paint `text` with one token from the active shared palette."""
+        if not self._colors_on():
+            return text
+        color = fg or self.theme.get(token or "")
+        if not color:
+            return text
+        return themes_mod.style_text(text, fg=color, bold=bold)
+
+    def _reload_theme(self) -> None:
+        try:
+            self.theme_name = themes_mod.get_active_theme_name(self.root)
+            self.theme = themes_mod.get_active_theme(self.root)
+        except Exception:
+            self.theme_name = themes_mod.DEFAULT_THEME
+            self.theme = dict(themes_mod.BUILTIN_THEMES[themes_mod.DEFAULT_THEME])
+        self._dirty = True
+
+    # --- events ------------------------------------------------------------
+    def _init_event_tail(self) -> None:
+        """Start at the end of the newest log so old sessions stay out."""
+        directory = self.root / ".pedacito" / "events"
+        try:
+            files = sorted(directory.glob("*.jsonl"),
+                           key=lambda p: p.stat().st_mtime_ns)
+        except OSError:
+            return
+        if not files:
+            return
+        self._event_path = files[-1]
+        try:
+            self._event_offset = files[-1].stat().st_size
+        except OSError:
+            self._event_offset = 0
+
+    def _event_key(self, kind: str, fields: dict) -> tuple:
+        try:
+            payload = json.dumps(fields, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            payload = repr(fields)
+        return (str(kind), payload[:2000])
+
+    def _remember_event(self, kind: str, fields: dict,
+                        source: str = "live") -> bool:
+        """False when a file-tail record repeats the live listener's event."""
+        key = self._event_key(kind, fields)
+        now = time.monotonic()
+        seen = self._recent_events.get(key)
+        if source == "file" and seen is not None and now - seen < 2.0:
+            return False
+        self._recent_events[key] = now
+        if len(self._recent_events) > 400:
+            cutoff = now - 5.0
+            self._recent_events = {
+                k: ts for k, ts in self._recent_events.items() if ts >= cutoff}
+        return True
+
+    def _on_event(self, kind: str, fields: dict) -> None:
+        self._apply_event(kind, fields, source="live")
+
+    def _apply_event(self, kind: str, fields: dict,
+                     source: str = "live") -> None:
+        if not isinstance(fields, dict):
+            fields = {}
+        if not self._remember_event(kind, fields, source):
+            return
+        kind = str(kind or "")
+        if kind == "llm_stream":
+            # Throttled live deltas: keep one compact status line instead of
+            # appending every token to the transcript (which would flood it).
+            phase = str(fields.get("phase") or "")
+            tokens = _as_int(fields.get("tokens_so_far"))
+            speed = _as_float(fields.get("tok_per_sec"))
+            label = "thinking..." if phase == "reasoning" else "generating..."
+            self._stream_phase = phase
+            self._stream_status = f"[{label} {tokens} tok | {speed:.1f} tok/s]"
+            self._dirty = True
+            return
+        if kind == "llm_start":
+            self._stream_status = ""
+            self._stream_phase = ""
+            provider = str(fields.get("provider") or "")
+            model = str(fields.get("model") or "")
+            label = (f"{provider}/{model}" if provider and model
+                     else model or provider or "model")
+            phase = str(fields.get("phase") or "")
+            tail = f" ({phase})" if phase else ""
+            self.activity.append(f"[llm] Waiting for {label}...{tail}")
+        elif kind == "complex_auto":
+            text = str(fields.get("text") or "")
+            if text:
+                self.activity.append(text)
+                self._append(text, "system")
+        elif kind == "step":
+            action = str(fields.get("action") or "step")
+            detail = str(fields.get("detail") or fields.get("file") or "")
+            if fields.get("file") and fields.get("file") not in detail:
+                detail = f"{fields['file']} {detail}".strip()
+            self.activity.append(f"{action} {detail}".rstrip())
+            now_t = time.monotonic()
+            dur_ms = _as_int(fields.get("duration_ms"),
+                             max(1, int((now_t - self._last_step_t) * 1000)))
+            self._last_step_t = now_t
+            ok = not bool(fields.get("error", False))
+            output = str(fields.get("output") or fields.get("preview")
+                         or fields.get("obs") or "")
+            if not output and fields.get("obs_chars"):
+                output = f"({int(fields['obs_chars'])} chars observed)"
+            self.add_tool_card(action, detail, ok=ok, duration_ms=dur_ms,
+                               output=output)
+        elif kind == "tool_call":
+            name = str(fields.get("name") or fields.get("action") or "tool")
+            args = str(fields.get("args") or fields.get("detail") or "")
+            call_id = str(fields.get("id") or f"tc-{len(self.tool_cards) + 1}")
+            self.activity.append(f"{name} {args}".rstrip())
+            card = self.add_tool_card(name, args, ok=True, duration_ms=0,
+                                      output="")
+            self._tool_call_starts[call_id] = (time.monotonic(), card["id"])
+        elif kind == "tool_result":
+            call_id = str(fields.get("id") or "")
+            name = str(fields.get("name") or "tool")
+            ok = bool(fields.get("ok", True))
+            preview = str(fields.get("preview") or fields.get("output") or "")
+            dur_ms = _as_int(fields.get("duration_ms"), 0)
+            started = self._tool_call_starts.pop(call_id, None)
+            if started is not None:
+                t0, cid = started
+                if not dur_ms:
+                    dur_ms = max(1, int((time.monotonic() - t0) * 1000))
+                card = self.get_tool_card(cid)
+                if card is not None:
+                    card["ok"] = ok
+                    card["duration_ms"] = dur_ms
+                    if preview:
+                        card["output"] = _untrusted_text(preview)
+            else:
+                self.add_tool_card(name, str(fields.get("args") or ""),
+                                   ok=ok, duration_ms=dur_ms, output=preview)
+        elif kind == "tests":
+            self._tests_ran_flag = True
+        elif kind == "tests_not_run":
+            self._tests_not_run_flag = True
+        elif kind == "call":
+            self._stream_status = ""
+            self._stream_phase = ""
+            site = str(fields.get("site") or "call")
+            pt = _as_int(fields.get("prompt_tokens"))
+            ct = _as_int(fields.get("completion_tokens"))
+            seconds = _as_float(fields.get("seconds"))
+            cached = _as_int(fields.get("cached_tokens"))
+            self._context_override = None
+            self._event_prompt = pt
+            self._event_completion = ct
+            self._event_session_prompt += pt
+            self._event_session_completion += ct
+            self._event_cached += cached
+            self._event_cost += _as_float(fields.get("cost"))
+            if seconds > 0:
+                self._event_speed = ct / seconds
+            model = str(fields.get("model") or "")
+            if model:
+                self._event_active = model
+            self.activity.append(f"call {site} +{pt:,} in / +{ct:,} out")
+        elif kind == "specialist_routed":
+            profile = str(fields.get("profile") or "?")
+            specialty = str(fields.get("specialty") or "")
+            model = str(fields.get("model") or "")
+            tail = f" ({specialty})" if specialty else ""
+            self.activity.append(
+                f"specialist_routed {_SWAP_ARROW} {profile}{tail} "
+                f"{model}".strip())
+            detail = f" ({specialty})" if specialty else ""
+            self._event_active = f"{profile}{detail}"
+        elif kind == "model_swap":
+            old = str(fields.get("unloaded") or fields.get("from") or "?")
+            new = str(fields.get("loaded") or fields.get("to") or "?")
+            self.activity.append(
+                f"model_swap: {old} {_SWAP_ARROW} {new}")
+            if new and new != "?":
+                self._event_active = new
+        elif kind == "hybrid_stage":
+            label = str(fields.get("label") or
+                        f"Hybrid Stage {fields.get('stage', '?')}")
+            self.activity.append(label)
+            self._append(label, "system")
+            model = str(fields.get("model") or "")
+            if model:
+                self._event_active = model
+        elif kind == "arena_stage":
+            label = str(fields.get("label") or "arena")
+            self.activity.append(label)
+            if str(fields.get("phase") or "") in ("arena_start", "start"):
+                self._append(label, "system")
+        elif kind == "verify":
+            errors = _as_int(fields.get("errors"))
+            warnings = _as_int(fields.get("warnings"))
+            mark = "\u2713" if not errors else "\u2717"
+            task_check = str(fields.get("task") or self._current_task_text or "")
+            skipped_shell = bool(fields.get("tests_skipped")) or (
+                not bool(getattr(self.cfg, "allow_shell", False))
+                and not self._tests_ran_flag
+                and (bool(loop._task_named_tests(task_check))
+                     or self._tests_not_run_flag)
+            )
+            skipped_note = (
+                " \u2014 " + i18n.t("tui.verify.tests_skipped_shell",
+                                   lang=self.lang)
+                if skipped_shell else ""
+            )
+            text = (f"{mark} verify: {errors} error(s), "
+                    f"{warnings} warning(s){skipped_note}")
+            self.activity.append(text)
+            self._append(f"verification: {errors} error(s), "
+                         f"{warnings} warning(s){skipped_note}", "receipt")
+        elif kind == "fold":
+            n = _as_int(fields.get("n"), self.folds + 1)
+            self.folds = max(self.folds + 1, n)
+            self.activity.append(f"fold {self.folds} (context compacted)")
+        elif kind == "task":
+            title = str(fields.get("task") or fields.get("title") or "task")
+            self._current_task_text = title
+            self.activity.append(f"task: {title}")
+        elif kind == "command":
+            cmd = str(fields.get("cmd") or fields.get("command") or "")
+            if cmd:
+                self.activity.append(f"command: {cmd}")
+        if len(self.activity) > 200:
+            del self.activity[:-200]
+        self._dirty = True
+
+    def _poll_events(self, force: bool = False) -> None:
+        """Read complete new lines from the active event log (150 ms ticks)."""
+        directory = self.root / ".pedacito" / "events"
+        try:
+            files = sorted(directory.glob("*.jsonl"),
+                           key=lambda p: p.stat().st_mtime_ns)
+        except OSError:
+            return
+        if not files:
+            return
+        path = files[-1]
+        if path != self._event_path:
+            self._event_path = path
+            self._event_offset = 0
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return
+        if size < self._event_offset:
+            self._event_offset = 0
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                fh.seek(self._event_offset)
+                while True:
+                    line = fh.readline()
+                    if not line:
+                        break
+                    self._event_offset = fh.tell()
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(record, dict):
+                        continue
+                    kind = str(record.get("kind") or "")
+                    fields = {k: v for k, v in record.items()
+                              if k not in ("t", "kind")}
+                    self._apply_event(kind, fields, source="file")
+        except OSError:
+            return
+
+    # --- watcher -----------------------------------------------------------
+    def _start_watcher(self) -> None:
+        if self._watch_thread is not None and self._watch_thread.is_alive():
+            return
+        self._watch_stop.clear()
+        self._watch_thread = threading.Thread(
+            target=self._watch_loop, name="pdc-tui-watch", daemon=True)
+        self._watch_thread.start()
+
+    def _stop_watcher(self) -> None:
+        self._watch_stop.set()
+        thread = self._watch_thread
+        if thread is not None:
+            thread.join(timeout=1.0)
+        self._watch_thread = None
+
+    def _watch_loop(self) -> None:
+        while not self._watch_stop.wait(0.15):
+            self._poll_events()
+            before = self._last_telemetry_key
+            snapshot = self.telemetry()
+            key = (snapshot["last_prompt_tokens"],
+                   snapshot["last_completion_tokens"],
+                   snapshot["last_tok_per_s"],
+                   snapshot["avg_tok_per_s"],
+                   snapshot["context_utilization_pct"],
+                   snapshot["cache_hit_pct"],
+                   snapshot["session_prompt_tokens"],
+                   snapshot["session_completion_tokens"],
+                   snapshot["folds"])
+            if key != before:
+                self.last_telemetry = snapshot
+                self._last_telemetry_key = key
+                self._dirty = True
+            if self.interactive and self._dirty:
+                self._redraw()
+
+    # --- permissions -------------------------------------------------------
+    def install_permission_handler(self) -> None:
+        security.set_permission_handler(self._permission_hook)
+
+    def _permission_hook(self, info: dict) -> tuple[bool, str]:
+        category = str(info.get("category") or security.CAT_SHELL)
+        label = security.CATEGORY_LABELS.get(category, category)
+        detail = (str(info.get("detail") or "")
+                  or str(info.get("action_summary") or "")).strip()
+        key = str(info.get("key") or category)
+        if key in self._session_allows or f"{category}:*" in self._session_allows:
+            return True, f"Allowed for this session ({label})."
+        pattern = str(info.get("suggested_pattern") or "")
+        if not pattern and category in (security.CAT_SHELL,
+                                        security.CAT_TEST_EXECUTION):
+            pattern = security.suggest_shell_pattern(detail)
+        root = str(info.get("project_root") or "") or str(self.root)
+        opts = "y = once / a = session / n = deny"
+        if pattern:
+            opts += " / " + i18n.t("tui.perm.allow_project", lang=self.lang,
+                                   pattern=pattern)
+        allow_cue = (i18n.t("picard.confirm", lang=self.lang)
+                     if bool(getattr(self.cfg, "picard_mode", False))
+                     else "Allow?")
+        banner = (f"[Permission Required: {category} ({label}) "
+                  f"\u2014 {detail[:160]}] {allow_cue} ({opts}):")
+        self._set_banner(banner)
+        self._append(banner, "activity")
+        self._redraw(force=True)
+        answer = self._read_answer_line()
+        self.input_buf = ""
+        self.cursor_pos = 0
+        self._set_banner("")
+        text = (answer or "").strip().lower()
+        first = text.split()[0] if text else "n"
+        if first in ("y", "yes", "once"):
+            self._append("permission: allowed once", "receipt")
+            self._dirty = True
+            return True, f"Allowed once ({label})."
+        if first in ("a", "all", "always", "session"):
+            self._session_allows.add(key)
+            self._session_allows.add(f"{category}:*")
+            self._append("permission: allowed for this session", "receipt")
+            self._dirty = True
+            return True, f"Allowed for this session ({label})."
+        if first in ("p", "project") and pattern:
+            from .. import config as config_mod
+            norm = security.normalize_project_root(root)
+            cfg = self.cfg
+            if cfg is not None and norm:
+                mapping = dict(getattr(cfg, "shell_allowlist_by_project",
+                                       None) or {})
+                pats = tuple(mapping.get(norm, ()) or ())
+                if pattern not in pats:
+                    mapping[norm] = pats + (pattern,)
+                cfg.shell_allowlist_by_project = mapping
+            try:                                # best effort: in-memory wins
+                config_mod.add_project_shell_pattern(root, pattern)
+            except Exception:
+                pass
+            self._session_allows.add(key)
+            self._append(f"permission: allowed in this project ({pattern})",
+                         "receipt")
+            self._dirty = True
+            return True, f"Allowed in this project ({pattern})."
+        self._append("permission: denied", "receipt")
+        self._dirty = True
+        return False, security.DENIED_MESSAGE
+
+    # --- backend -----------------------------------------------------------
+    def _ensure_client(self):
+        if self.client is None:
+            self.client = llm_mod.LLMClient(self.cfg)
+        try:
+            if not getattr(self.cfg, "_root", ""):
+                # The LLM transport uses this to route `llm_stream` events to
+                # the project's EventLog (the TUI status listener reads them).
+                self.cfg._root = str(self.root)
+        except Exception:
+            pass
+        try:
+            events_mod.attach(self.client, self.elog)
+        except Exception:
+            pass
+        return self.client
+
+    def _ensure_backend(self):
+        client = self._ensure_client()
+        try:
+            from .. import config as config_mod
+            config_mod.auto_fit(self.cfg, verbose=False)
+        except Exception:
+            pass
+        if self.idx is None:
+            try:
+                self.idx = index_mod.Index.load(self.root)
+            except Exception:
+                self.idx = None
+            if self.idx is None:
+                try:
+                    workspace.ensure(self.root, self.cfg.manage_gitignore,
+                                     self.cfg.create_ignore_file)
+                    self.idx = index_mod.build(
+                        [str(self.root)], self.cfg, client=None,
+                        root=self.root, summarise=False, verbose=False)
+                except (SystemExit, Exception):
+                    # An empty or all-ignored project must still open a UI:
+                    # the model can answer questions without local source.
+                    self.idx = index_mod.Index(self.root, [])
+        if self.agent is None:
+            self.agent = agent_mod.Agent(self.idx, client, self.cfg)
+        return client, self.agent, self.idx
+
+    def _attach_runtime(self) -> None:
+        """Apply live toggles to already-built objects after /profile etc."""
+        if self.agent is not None:
+            self.agent.cfg = self.cfg
+        if self.idx is not None and self.agent is not None:
+            self.agent.index = self.idx
+
+    def _sync_pins(self) -> None:
+        """Publish the session pin list to every phase of the next run."""
+        try:
+            self.cfg._pinned_refs = list(self.pins)
+        except Exception:
+            pass
+        if self.agent is not None:
+            self.agent.cfg = self.cfg
+
+    def _refresh_warmup(self, client) -> None:
+        check = getattr(client, "check", None)
+        warmup = getattr(client, "warmup", None)
+        try:
+            if callable(check):
+                check(warn=False)
+            if callable(warmup):
+                warmup()
+        except llm_mod.LLMError as exc:
+            self._append(f"model warning: {exc}", "error")
+        except Exception:
+            pass
+
+    # --- task worker -------------------------------------------------------
+    def _run_in_worker(self, work) -> dict:
+        holder: dict = {"result": None, "error": None, "telemetry": {}}
+        self._start_watcher()
+
+        def runner():
+            # One run-scoped collector per task: every LLM call folds into it
+            # (events.note_call) so the closing aggregate covers exactly this
+            # run, never a previous one.
+            events_mod.begin_run()
+            try:
+                holder["result"] = work()
+            except BaseException as exc:          # shown, never silently lost
+                holder["error"] = exc
+            finally:
+                holder["telemetry"] = events_mod.end_run()
+
+        thread = threading.Thread(target=runner, name="pdc-tui-task",
+                                  daemon=True)
+        thread.start()
+        try:
+            thread.join()
+        except KeyboardInterrupt:
+            cancel = getattr(self.client, "cancel", None)
+            try:
+                if callable(cancel):
+                    cancel()
+            except Exception:
+                pass
+            self._append("cancelled (the session stays open)", "error")
+            holder["error"] = KeyboardInterrupt()
+        finally:
+            self._stream_status = ""
+            self._stream_phase = ""
+            self._poll_events(force=True)
+            self._stop_watcher()
+            self._sync_telemetry()
+        return holder
+
+    def _sync_telemetry(self) -> None:
+        snapshot = self.telemetry()
+        self.last_telemetry = snapshot
+        self._last_telemetry_key = (
+            snapshot["last_prompt_tokens"],
+            snapshot["last_completion_tokens"],
+            snapshot["last_tok_per_s"],
+            snapshot["avg_tok_per_s"],
+            snapshot["context_utilization_pct"],
+            snapshot["cache_hit_pct"],
+            snapshot["session_prompt_tokens"],
+            snapshot["session_completion_tokens"],
+            snapshot["folds"])
+        self._dirty = True
+
+    def _report_run_telemetry(self, holder: dict) -> None:
+        """The closing aggregate line after a run -- the same `[run: ...]`
+        text the CLI prints, so both surfaces tell one tokens/speed story."""
+        line = events_mod.run_line(holder.get("telemetry") or {})
+        if line:
+            self._append(line, "receipt")
+
+    def _record_result(self, task: str, tr) -> None:
+        def field(row, name, default=None):
+            if isinstance(row, dict):
+                return row.get(name, default)
+            return getattr(row, name, default)
+
+        if tr is None:
+            self._append(f"task finished: {task}", "system")
+            return
+        if isinstance(tr, int):
+            self._append(f"task finished with exit code {tr}", "system")
+            return
+        reply = field(tr, "reply", "") or ""
+        if reply:
+            self._append(reply, "assistant")
+        for row in field(tr, "results", []) or []:
+            ok = bool(field(row, "ok", False))
+            rel = str(field(row, "file", "") or "?")
+            msg = str(field(row, "message", "") or "")
+            mark = "\u2713 applied" if ok else "\u2717 failed"
+            self._append(f"{mark} {rel}: {msg}".rstrip(), "receipt")
+            if ok:
+                if rel not in self.modified:
+                    self.modified.append(rel)
+                for line in (field(row, "diff", "") or "").splitlines()[:24]:
+                    self._append(line, "diff")
+        for rel in field(tr, "changed", []) or []:
+            rel = str(rel)
+            if rel and rel not in self.modified:
+                self.modified.append(rel)
+        for step in field(tr, "steps", []) or []:
+            text = str(step).strip()
+            if text:
+                self.activity.append(text)
+        tests_ok = field(tr, "tests_ok")
+        if tests_ok is True:
+            self._append("tests: GREEN", "receipt")
+        elif tests_ok is False:
+            self._append("tests: RED", "error")
+        elif (not bool(getattr(self.cfg, "allow_shell", False))
+              and not self._tests_ran_flag
+              and (bool(loop._task_named_tests(task))
+                   or self._tests_not_run_flag)):
+            skipped_lbl = i18n.t("tui.verify.tests_skipped_shell",
+                                 lang=self.lang)
+            if not any(skipped_lbl in line for _k, line in self.transcript[-6:]):
+                self._append(skipped_lbl, "receipt")
+        for finding in field(tr, "findings", []) or []:
+            if field(finding, "severity", "error") == "error":
+                render = field(finding, "render")
+                detail = render() if callable(render) else str(finding)
+                self._append(f"finding: {detail}", "error")
+        if field(tr, "rolled_back", False):
+            self._append("green ratchet: this step was rolled back", "error")
+        self._dirty = True
+
+    # --- terminal ----------------------------------------------------------
+    def _signal_handler(self, _signum, _frame):
+        # The run loop / task joiner catches KeyboardInterrupt and the
+        # try/finally restores the terminal; restoring here would leave the
+        # session alive with cbreak/alternate-screen already torn down.
+        raise KeyboardInterrupt
+
+    def _prepare_terminal(self) -> None:
+        if not self.interactive:
+            return
+        enable_vt_mode(self.stdout)
+        for sig in (getattr(signal, "SIGINT", None),
+                    getattr(signal, "SIGTERM", None)):
+            if sig is None:
+                continue
+            try:
+                self._old_signals[sig] = signal.getsignal(sig)
+                signal.signal(sig, self._signal_handler)
+            except (ValueError, OSError, RuntimeError):
+                pass
+        self._enter_raw_mode()
+        self._terminal_ready = True
+        self._write(_ALT_SCREEN_ON)
+        if self.mouse_sgr:
+            self._write(_MOUSE_SGR_ON)
+
+    def _restore_terminal(self) -> None:
+        if self._terminal_ready:
+            self._terminal_ready = False
+            self._write(_ALT_SCREEN_OFF)
+            self._restore_raw_mode()
+        # Signal handlers are restored even when setup failed part-way, so an
+        # exception during _prepare_terminal never leaves SIGINT rerouted.
+        for sig, handler in list(self._old_signals.items()):
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError, RuntimeError):
+                pass
+        self._old_signals.clear()
+
+    def close(self) -> None:
+        """Idempotent teardown: watcher, listeners, broker, terminal."""
+        with self._write_lock:
+            self._closed = True
+        self._stop_watcher()
+        try:
+            if self._listener in self.elog.listeners:
+                self.elog.listeners.remove(self._listener)
+        except Exception:
+            pass
+        current = getattr(security, "permission_handler", None)
+        try:
+            installed = current() if callable(current) else None
+        except Exception:
+            installed = None
+        # Never clobber a broker another session installed after this one.
+        if installed is None or installed == self._permission_hook:
+            security.set_permission_handler(self._prev_permission_hook)
+        self._set_banner("")
+        self._restore_terminal()
+        self._restore_raw_mode()
+
+    # --- run loop ----------------------------------------------------------
+    def _idle_tick(self) -> None:
+        """Poll events/telemetry and repaint while no key is available."""
+        self._poll_events()
+        snapshot = self.telemetry()
+        key = (snapshot["last_prompt_tokens"],
+               snapshot["last_completion_tokens"],
+               snapshot["last_tok_per_s"],
+               snapshot["avg_tok_per_s"],
+               snapshot["context_utilization_pct"],
+               snapshot["cache_hit_pct"],
+               snapshot["session_prompt_tokens"],
+               snapshot["session_completion_tokens"],
+               snapshot["folds"])
+        if key != self._last_telemetry_key:
+            self.last_telemetry = snapshot
+            self._last_telemetry_key = key
+            self._dirty = True
+        if self._dirty:
+            self._redraw()
+
+    def _run_interactive(self) -> int:
+        """Raw-key loop: every repaint keeps the prompt and cursor intact."""
+        while not self._quit:
+            key = self.read_key_event(0.05)
+            if key is None:
+                self._idle_tick()
+                continue
+            if key == "PASTE_START":
+                pasted = self._read_bracketed_paste()
+                if pasted:
+                    self.handle_paste(pasted)
+                    self._redraw()
+                continue
+            if key == "CTRL_C":
+                if self.input_buf:
+                    self.input_buf = ""
+                    self.cursor_pos = 0
+                    self._dirty = True
+                else:
+                    self._append(i18n.t("tui.cancelled", lang=self.lang),
+                                 "error")
+                if self._dirty:
+                    self._redraw()
+                continue
+            # Ctrl+D scrolls down when there is scrollback to consume; at the
+            # live bottom with an empty prompt it keeps its old "leave" role.
+            if key == "CTRL_D" and not self.input_buf \
+                    and self.scroll_offset == 0:
+                break
+            self.handle_key(key)
+            if self._quit:
+                break
+            if self._dirty:
+                self._redraw()
+        return 0
+
+    def _run_headless(self) -> int:
+        while not self._quit:
+            line = self._readline()
+            if line is None:
+                break
+            if not line.strip():
+                continue
+            self.handle_line(line)
+            self._redraw(force=True)
+        return 0
+
+    def run(self, initial_task: str = "") -> int:
+        """Paint the session and read commands until EOF or /quit."""
+        self._running = True
+        try:
+            self._prepare_terminal()
+            self._redraw(force=True)
+            task = initial_task or self.initial_task
+            if task:
+                self.handle_line(task)
+                self._redraw(force=True)
+            if self.interactive:
+                return self._run_interactive()
+            return self._run_headless()
+        except KeyboardInterrupt:
+            if self.headless:
+                self._append("interrupted", "error")
+                try:
+                    self._redraw(force=True)
+                except Exception:
+                    pass
+        finally:
+            self.close()
+            if not self.headless and bool(
+                getattr(self.cfg, "show_update_reminder", True)
+            ):
+                reminder = update_mod.active_dev_reminder(
+                    self.cfg, lang=self.lang)
+                if reminder:
+                    self._write(reminder + "\n")
+        return 0

@@ -30,6 +30,8 @@ from pedacito.gui import server as server_mod
 from pedacito.gui import settings as gui_settings
 
 APP_JS = (ROOT / "pedacito" / "gui" / "static" / "app.js").read_text(encoding="utf-8")
+AGENTS_JS = (ROOT / "pedacito" / "gui" / "static" / "views" / "agents.js"
+             ).read_text(encoding="utf-8")
 APP_CSS = (ROOT / "pedacito" / "gui" / "static" / "app.css").read_text(encoding="utf-8")
 LOCALES = ROOT / "pedacito" / "locales"
 NOTIFY_FIELDS = ("notify_desktop", "notify_bell", "notify_gui",
@@ -513,9 +515,9 @@ def test_agent_steer_requires_a_message(monkeypatch):
 # ------------------------------------------------------------- GUI page contract
 
 def _dialog_block() -> str:
-    start = APP_JS.index("function agentsDialog()")
-    end = APP_JS.index('// "Why did this fail?"', start)
-    return APP_JS[start:end]
+    start = AGENTS_JS.index("function agentsDialog()")
+    end = AGENTS_JS.index("\nexport {", start)
+    return AGENTS_JS[start:end]
 
 
 def test_agent_view_renders_text_only():

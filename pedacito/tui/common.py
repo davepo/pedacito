@@ -1,0 +1,264 @@
+"""Shared constants, text helpers, and ANSI primitives for the TUI.
+
+This module is the leaves of the package DAG: it imports no sibling module, so
+``input``, ``diff``, ``render``, ``commands`` and ``session`` can all depend on
+it without a cycle.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import textwrap
+
+_ALT_SCREEN_ON = ("\x1b[?1049h\x1b[?1007h\x1b[?1000l\x1b[?1006l"
+                  "\x1b[?2004h\x1b[?25l\x1b[2J\x1b[H")
+
+_ALT_SCREEN_OFF = ("\x1b[?2004l\x1b[?2026l\x1b[0m\x1b[r\x1b[?1007l\x1b[?1000l"
+                   "\x1b[?1006l\x1b[?1049l\x1b[?25h")
+
+_PASTE_START = "\x1b[200~"
+
+_PASTE_END = "\x1b[201~"
+
+MAX_PROMPT_ROWS = 6
+
+_MAP_FILE_LIMIT = 40
+
+_MAP_SYMBOL_LIMIT = 4
+
+_MAP_SYMBOL_KINDS = ("function", "class", "classheader", "method")
+
+_FILES_LIMIT = 60
+
+_MOUSE_SGR_ON = "\x1b[?1007l\x1b[?1000h\x1b[?1006h"
+
+_MOUSE_SGR_OFF = "\x1b[?1000l\x1b[?1006l\x1b[?1007h"
+
+_SYNC_ON = "\x1b[?2026h"
+
+_SYNC_OFF = "\x1b[?2026l"
+
+_CLEAR = "\x1b[2J\x1b[H"
+
+_HOME = "\x1b[H"
+
+_HIDE_CURSOR = "\x1b[?25l"
+
+_SHOW_CURSOR = "\x1b[?25h"
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+_TERM_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|\x1b[PX^_][^\x1b]*(?:\x1b\\)?"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[@-Z\\-_]"
+    r"|\x1b")
+
+_TERM_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+_SGR_MOUSE_RE = re.compile(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+
+_PLAN_RE = re.compile(r"^\s*[-*]\s*\[([ xX])\]\s*(.*)$")
+
+_SWAP_ARROW = "\u2192"
+
+_TAB_PREFIX = {
+    "/con": "/consolidate ",
+    "/pro": "/profile ",
+    "/pin": "/pin ",
+    "/pic": "/picard ",
+    "/ru": "/rules ",
+    "/aut": "/auto-route ",
+    "/cre": "/creative ",
+    "/eff": "/effort ",
+    "/mod": "/mode ",
+    "/ser": "/servers",
+    "/unl": "/unload ",
+    "/hy": "/hybrid ",
+    "/ar": "/arena ",
+    "/la": "/lang ",
+    "/im": "/image ",
+    "/at": "/attach ",
+    "/ex": "/expand ",
+    "/col": "/collapse ",
+}
+
+_SLASH_COMMANDS = [
+    "/help", "/keys", "/status", "/telemetry", "/new", "/auto", "/auto!", "/plan",
+    "/consolidate", "/compact", "/profile", "/profiles", "/model",
+    "/auto-route", "/think", "/effort", "/mode", "/exec-mode",
+    "/creative", "/servers", "/unload",
+    "/apply", "/verify", "/skills", "/skill", "/memory", "/procs", "/security",
+    "/theme", "/lang", "/picard", "/image", "/attach",
+    "/pin", "/rules", "/hybrid", "/arena",
+    "/diff", "/checkpoints", "/export", "/undo", "/checkout", "/run", "/fix", "/tools",
+    "/git",
+    "/update", "/reload",
+    "/expand", "/collapse",
+    "/reset", "/sidebar", "/scroll", "/mouse", "/clear",
+    "/quit", "/exit",
+]
+
+_KNOWN_KEYS = {
+    "ENTER", "SHIFT_ENTER", "ALT_ENTER", "CTRL_J",
+    "PASTE_START", "PASTE_END",
+    "TAB", "BACKSPACE", "DELETE", "INSERT", "ESC",
+    "UP", "DOWN", "LEFT", "RIGHT", "HOME", "END",
+    "PAGE_UP", "PAGE_DOWN", "SHIFT_UP", "SHIFT_DOWN",
+    "SHIFT_LEFT", "SHIFT_RIGHT", "ALT_PAGE_UP", "ALT_PAGE_DOWN",
+    "WHEEL_UP", "WHEEL_DOWN", "MOUSE_CLICK",
+    "CTRL_C", "CTRL_D", "CTRL_K", "CTRL_L",
+    "CTRL_O", "CTRL_U", "CTRL_W", "F2", "F3", "SHIFT_TAB",
+}
+
+_PICKER_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+_AT_TOKEN_RE = re.compile(r"(?:^|(?<=[\s(\"'\[{]))@([^\s\"'()\]{}]*)$")
+
+_TOOL_CARD_ID_RE = re.compile(r"^\s*\[(\d+)\]\s+[\u2713\u2717]")
+
+def _untrusted_text(text) -> str:
+    """`text` with terminal escape sequences and control characters removed
+    (tabs and newlines kept), so repo or log content cannot retitle the window,
+    write to the clipboard or move the cursor outside the pane it was given."""
+    return _TERM_CONTROL_RE.sub("", _TERM_ESCAPE_RE.sub("", str(text or "")))
+
+def enable_vt_mode(stream=None) -> bool:
+    """Turn on VT100 processing where the platform needs permission.
+
+    POSIX terminals already understand ANSI, so this is a no-op there. On
+    Windows, `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (0x0004) is set on
+    STD_OUTPUT_HANDLE. Non-console handles (pipes, StringIO, redirected
+    output) are expected to fail and must never crash the caller.
+    """
+    if os.name != "nt":
+        return True
+    try:                                  # ctypes.windll exists on Windows
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)          # STD_OUTPUT_HANDLE
+        if handle in (0, -1):
+            return False
+        mode = wintypes.DWORD()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except Exception:
+        return False
+
+def _isatty(stream) -> bool:
+    try:
+        return bool(stream is not None and stream.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+def _display_width(text: str) -> int:
+    """Printable width of a string that may contain CSI escape sequences."""
+    return len(_ANSI_RE.sub("", text))
+
+def _truncate_visible(text: str, width: int) -> str:
+    """Cut `text` to `width` printable characters without splitting ANSI."""
+    width = max(0, int(width))
+    out: list[str] = []
+    used = 0
+    i = 0
+    while i < len(text) and used < width:
+        match = _ANSI_RE.match(text, i)
+        if match:
+            out.append(match.group(0))
+            i = match.end()
+            continue
+        out.append(text[i])
+        used += 1
+        i += 1
+    result = "".join(out)
+    # Do not let a truncated colored string bleed into the next pane.
+    if "\x1b[" in result and not result.endswith("\x1b[0m"):
+        result += "\x1b[0m"
+    return result
+
+def _fit(text: str, width: int) -> str:
+    """Truncate (ANSI-aware) and pad one rendered line to `width`."""
+    width = max(0, int(width))
+    cut = _truncate_visible(str(text), width)
+    pad = width - _display_width(cut)
+    return cut + (" " * max(0, pad))
+
+def _headless_rows(label: str, text, width: int) -> list[str]:
+    """Plain `label: text` rows for headless output, wrapped to `width`.
+    Continuation rows keep the label and the source line's indentation."""
+    width = max(20, int(width or 80))
+    prefix = f"{label}: "
+    rows: list[str] = []
+    for raw in str(text).splitlines() or [""]:
+        indent = min(len(raw) - len(raw.lstrip(" ")), width // 4)
+        rows.extend(textwrap.wrap(
+            prefix + raw, width=width,
+            subsequent_indent=" " * (len(prefix) + indent),
+            replace_whitespace=False, break_long_words=True,
+            break_on_hyphens=False) or [prefix.rstrip()])
+    return rows
+
+def _compact_tokens(n) -> str:
+    """14,200 -> 14.2k; small values stay exact (the telemetry footer)."""
+    try:
+        n = int(n or 0)
+    except (TypeError, ValueError):
+        return "0"
+    if abs(n) >= 1_000_000:
+        return f"{n / 1_000_000:.1f}m"
+    if abs(n) >= 1000:
+        return f"{n / 1000:.1f}k"
+    return f"{n:,}"
+
+def _as_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+def _as_float(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+def _meter(pct: float, width: int = 16) -> tuple[str, str, str]:
+    """(bar, ANSI color, state): green <70, amber 70-85, red >85."""
+    pct = max(0.0, min(100.0, _as_float(pct)))
+    filled = max(0, min(width, int(round(pct / 100 * width))))
+    bar = "\u2588" * filled + "\u2591" * (width - filled)
+    if pct > 85:
+        return bar, "31", "high"
+    if pct >= 70:
+        return bar, "33", "warn"
+    return bar, "32", "ok"
+
+def _active_label(value) -> str:
+    """Normalise `active_model_role` (dict or display string) to one line."""
+    if value is None:
+        return "worker"
+    if isinstance(value, str):
+        return value.strip() or "worker"
+    if isinstance(value, dict):
+        profile = str(value.get("profile") or "")
+        model = str(value.get("model") or "")
+        role = str(value.get("role") or "")
+        specialty = str(value.get("specialty") or "")
+        label = profile or model or "model"
+        detail = "/".join(part for part in (role, specialty) if part)
+        if detail:
+            return f"{label} [{detail}]"
+        return label
+    return str(value)
+
+def _screen_size(default=(100, 30)) -> tuple[int, int]:
+    try:
+        size = shutil.get_terminal_size(default)
+    except (OSError, ValueError):
+        size = os.terminal_size(default)
+    return max(40, int(size.columns)), max(12, int(size.lines))

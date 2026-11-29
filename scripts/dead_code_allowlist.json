@@ -41,6 +41,7 @@
     "pedacito/semantic.py::search": "public_api / legacy_wp4206c",
     "pedacito/skills.py::render_selected": "public_api (tests/test_skills_and_consolidation.py)",
     "pedacito/subagent.py::run_parallel_subagents": "public_api (tests/test_parallel_subagents.py)",
+    "pedacito/tui/diff.py::format_unified_diff": "public_api / compatibility re-export (pedacito.tui, tests/test_tui.py)",
     "pedacito/worktree.py::prune_stale": "public_api (tests/test_worktree_isolation.py)",
     "pedacito/worktree.py::remove_recorded_worktree": "public_api (tests/test_recovery_v041.py)",
     "pedacito/config/templates.py::_live_config": "CLI shared namespace / config template lookup",

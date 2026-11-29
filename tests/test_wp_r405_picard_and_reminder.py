@@ -190,8 +190,12 @@ def test_gui_state_and_settings_expose_picard_mode_and_reminder(gui):
 
 
 def test_gui_static_picard_text_and_reminder_wiring():
-    app_js = (ROOT / "pedacito" / "gui" / "static" / "app.js").read_text(encoding="utf-8")
-    settings_js = (ROOT / "pedacito" / "gui" / "static" / "settings.js").read_text(encoding="utf-8")
+    static = ROOT / "pedacito" / "gui" / "static"
+    app_js = ((static / "app.js").read_text(encoding="utf-8") + "\n"
+              + (static / "views" / "chat.js").read_text(encoding="utf-8")
+              + "\n"
+              + (static / "views" / "review.js").read_text(encoding="utf-8"))
+    settings_js = (static / "settings.js").read_text(encoding="utf-8")
 
     # Helper definition & tooltip semantic preservation
     assert "PDC.picardText" in app_js

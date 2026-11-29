@@ -45,7 +45,7 @@ Run `python scripts/quality_gate.py --all --json` for a machine-readable report 
 | `pedacito/llm.py`, `providers.py`, `servers.py` | Model clients, hosted provider table, server lifecycle |
 | `pedacito/security.py`, `safety.py`, `sandbox.py` | Secret scanning, redaction, OS sandbox |
 | `pedacito/skills.py`, `mcp.py`, `hooks.py`, `prompts.py` | Skills, MCP bridge, hooks, prompt overrides |
-| `pedacito/tui.py`, `pedacito/gui/` | Terminal UI and browser control panel |
+| `pedacito/tui/`, `pedacito/gui/` | Terminal UI package and browser control panel (native ES-module views) |
 | `pedacito/i18n.py`, `pedacito/locales/` | Localization engine and catalogs |
 | `pedacito/how_index.py`, `how.py` | The searchable `pedacito how` index |
 | `tests/` | The test suite, including documentation drift guards |

@@ -1,0 +1,1006 @@
+"""Header, sidebar, transcript, telemetry and scrollbar painting."""
+from __future__ import annotations
+
+import re
+import textwrap
+import time
+from pathlib import Path
+from .. import gitinfo
+from .. import i18n
+from .. import modelcard
+from .. import roles as roles_mod
+from .common import MAX_PROMPT_ROWS, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _compact_tokens, _fit, _headless_rows, _meter, _truncate_visible, _untrusted_text
+from .diff import style_unified_diff_line
+
+class RenderMixin:
+    """Header, sidebar, transcript, telemetry and scrollbar painting."""
+
+    # --- telemetry ---------------------------------------------------------
+    def telemetry(self) -> dict:
+        """A tolerant snapshot of the client's live telemetry.
+
+        Real `LLMClient` instances expose `telemetry()`; lightweight test
+        doubles may expose only the fields. Both are accepted, and a missing
+        field never raises while the UI is painting.
+        """
+        raw: dict = {}
+        client = self.client
+        if client is not None:
+            fn = getattr(client, "telemetry", None)
+            if callable(fn):
+                try:
+                    got = fn()
+                    if isinstance(got, dict):
+                        raw.update(got)
+                except Exception:
+                    pass
+            for key in ("last_prompt_tokens", "last_completion_tokens",
+                        "last_tok_per_s", "avg_tok_per_s", "context_tokens",
+                        "context_utilization_pct", "cache_hit_pct",
+                        "active_model_role", "stats", "last_elapsed_s"):
+                if key in raw:
+                    continue
+                try:
+                    raw[key] = getattr(client, key)
+                except Exception:
+                    continue
+
+        stats = raw.get("stats")
+        if not isinstance(stats, dict):
+            try:
+                stats = getattr(client, "stats", {}) or {}
+            except Exception:
+                stats = {}
+        if not isinstance(stats, dict):
+            stats = {}
+
+        prompt = _as_int(raw.get("last_prompt_tokens"))
+        completion = _as_int(raw.get("last_completion_tokens"))
+        context = _as_int(raw.get("context_tokens"))
+        if not context:
+            context = _as_int(getattr(self.cfg, "context_tokens", 0))
+        # Events are the live source of truth while a task runs; a test double
+        # that only emits `call` events still moves the meter.
+        if not prompt:
+            prompt = self._event_prompt
+        if not completion:
+            completion = self._event_completion
+        if self._context_override is not None:
+            prompt = self._context_override
+        raw_pct = raw.get("context_utilization_pct")
+        pct = _as_float(raw_pct)
+        if self._context_override is not None:
+            pct = (prompt / context * 100) if context else 0.0
+        elif context and (prompt and pct <= 0 or not isinstance(
+                raw_pct, (int, float))):
+            pct = prompt / context * 100
+        pct = round(max(0.0, min(100.0, pct)), 1)
+
+        avg = _as_float(raw.get("avg_tok_per_s"))
+        if "avg_tok_per_s" not in raw:
+            seconds = _as_float(stats.get("seconds"))
+            avg = (_as_int(stats.get("completion_tokens")) / seconds
+                   if seconds > 0 else 0.0)
+
+        session_prompt = _as_int(raw.get("session_prompt_tokens"),
+                                 _as_int(stats.get("prompt_tokens")))
+        session_completion = _as_int(
+            raw.get("session_completion_tokens"),
+            _as_int(stats.get("completion_tokens")))
+        if not session_prompt:
+            session_prompt = self._event_session_prompt
+        if not session_completion:
+            session_completion = self._event_session_completion
+        if not session_prompt and prompt:
+            session_prompt = prompt
+        if not session_completion and completion:
+            session_completion = completion
+
+        cache = raw.get("cache_hit_pct")
+        if cache is None:
+            total = _as_int(stats.get("prompt_tokens"))
+            cached = _as_int(stats.get("cached_tokens"))
+            if not total and self._event_session_prompt:
+                total = self._event_session_prompt
+                cached = self._event_cached
+            cache = (cached / total * 100) if total else 0.0
+        last_speed = _as_float(raw.get("last_tok_per_s"))
+        if not last_speed:
+            last_speed = self._event_speed
+        cost = _as_float(stats.get("cost")) or self._event_cost
+        active = self._event_active or raw.get("active_model_role", "worker")
+
+        return {
+            "last_prompt_tokens": prompt,
+            "last_completion_tokens": completion,
+            "context_tokens": context,
+            "context_utilization_pct": pct,
+            "last_tok_per_s": last_speed,
+            "avg_tok_per_s": round(avg, 1),
+            "session_prompt_tokens": session_prompt,
+            "session_completion_tokens": session_completion,
+            "cache_hit_pct": round(_as_float(cache), 1),
+            "cost": cost,
+            "active_model_role": active,
+            "folds": int(self.folds),
+            "stats": stats,
+        }
+
+    def context_bar(self, pct: float | None = None, width: int = 16) -> str:
+        """The plain `[████░░░░]` meter, useful to tests and callers."""
+        if pct is None:
+            pct = self.telemetry()["context_utilization_pct"]
+        return _meter(pct, width)[0]
+
+    def telemetry_lines(self, width: int | None = None) -> list[str]:
+        """The two footer rows, before line fitting."""
+        width = width or self._size()[0]
+        t = self.telemetry()
+        pct = t["context_utilization_pct"]
+        bar, _color, state = _meter(pct, 16)
+        meter_token = ("danger" if state == "high"
+                       else "warning" if state == "warn" else "success")
+        painted = self._style(bar, meter_token)
+        prompt = t["last_prompt_tokens"]
+        completion = t["last_completion_tokens"]
+        context = t["context_tokens"]
+        speed = t["last_tok_per_s"]
+        avg = t["avg_tok_per_s"]
+        cache = t["cache_hit_pct"]
+        folds = t["folds"]
+        active = _active_label(t["active_model_role"])
+        cost = t["cost"]
+        if cost:
+            active += f" (${cost:.4f})"
+        state_note = (self._style(" !HIGH", "danger", bold=True)
+                      if state == "high" else
+                      self._style(" !WARN", "warning", bold=True)
+                      if state == "warn" else "")
+        active_text = self._style(active, "accent")
+        label = lambda text: self._style(text, "muted")  # noqa: E731
+        turn_label = label(i18n.t("tui.footer.turn", lang=self.lang))
+        session_label = label(i18n.t("tui.footer.session", lang=self.lang))
+        sess_label = label(i18n.t("tui.footer.sess", lang=self.lang))
+
+        if width >= 120:
+            line1 = (
+                f"{label('Ctx:')} {painted} {prompt:,} / {context:,} "
+                f"({pct:.1f}%) | {turn_label} +{prompt:,} in / "
+                f"+{completion:,} out | {label('Speed:')} {speed:.1f} tok/s "
+                f"(avg {avg:.1f} tok/s){state_note}")
+            line2 = (
+                f"{session_label} "
+                f"{_compact_tokens(t['session_prompt_tokens'])} in / "
+                f"{_compact_tokens(t['session_completion_tokens'])} out | "
+                f"{label('KV Cache:')} {cache:.0f}% | "
+                f"{label('Folds:')} {folds} | {label('Active:')} "
+                f"{active_text}")
+        else:
+            line1 = (f"{label('Ctx:')} {prompt:,} / {context:,} ({pct:.1f}%) "
+                     f"{painted} {speed:.1f} tok/s{state_note}")
+            line2 = (f"{turn_label} +{prompt:,}/+{completion:,} | "
+                     f"{sess_label} "
+                     f"{_compact_tokens(t['session_prompt_tokens'])}/"
+                     f"{_compact_tokens(t['session_completion_tokens'])} | "
+                     f"{label('KV:')} {cache:.0f}% | {active_text}")
+        return [line1, line2]
+
+    # --- header ------------------------------------------------------------
+    def _git_state(self) -> dict:
+        now = time.time()
+        fetched, cached = self._git_cache
+        if now - fetched < 2.0:
+            return cached
+        try:
+            state = gitinfo.status(self.root)
+        except Exception:
+            state = {"branch": "", "dirty": [], "untracked": [],
+                     "conflicts": []}
+        self._git_cache = (now, state)
+        return state
+
+    def _calibration_badge(self) -> str:
+        try:
+            from .. import imagegen
+            if imagegen.profile_is_image_model(self.cfg):
+                card = modelcard.load(self.cfg)
+                if card and (card.get("measured") or {}).get("image_ok"):
+                    return "\U0001f3a8 Image \u2713"
+                return "\U0001f3a8 Image"
+        except Exception:
+            pass
+        try:
+            hosted = bool(getattr(self.cfg, "_hosted_server", False))
+            if not hosted and hasattr(roles_mod, "profile_is_hosted"):
+                hosted = roles_mod.profile_is_hosted(
+                    self.cfg, getattr(self.cfg, "active_profile", "") or "")
+        except Exception:
+            hosted = False
+        if hosted:
+            return "\u2601 Hosted"
+        return "\u2713 Calibrated"
+
+    def header_lines(self, width: int | None = None) -> list[str]:
+        width = width or self._size()[0]
+        profile = self.profile
+        model = str(getattr(self.cfg, "model", "") or "?")
+        badge = self._calibration_badge()
+        state = self._git_state()
+        branch = state.get("branch") or "no-git"
+        dirty = bool(state.get("dirty") or state.get("untracked")
+                     or state.get("conflicts"))
+        scout = str(getattr(self.cfg, "scout_profile", "") or "none")
+        routing = "ON" if getattr(self.cfg, "auto_route_specialties",
+                                  False) else "OFF"
+        sidebar = "on" if (self.sidebar and width >= 100) else "off"
+        project = self.root.name or str(self.root)
+        sep = self._style("\u2502", "muted")
+        brand = self._style(" pdc tui ", "accent", bold=True)
+        profile_text = self._style(profile, "accent")
+        model_text = self._style(model, "text")
+        badge_tone = (
+            "success" if badge.endswith("\u2713")
+            else "accent" if badge.startswith("\U0001f3a8")
+            else "warning" if badge.startswith("\u2601")
+            else "success"
+        )
+        badge_text = self._style(badge, badge_tone)
+        line1_profile = i18n.t("tui.header.profile", lang=self.lang)
+        line1_model = i18n.t("tui.header.model", lang=self.lang)
+        line2_auto_route = i18n.t("tui.header.auto_route", lang=self.lang)
+        line2_scout = i18n.t("tui.header.scout", lang=self.lang)
+        line2_sidebar = i18n.t("tui.header.sidebar", lang=self.lang)
+        lang_label = i18n.t("tui.header.lang", lang=self.lang)
+        lang_pill = "[en|ES]" if self.lang == "es" else "[EN|es]"
+        line1 = (f"{brand}{sep} {self._style(project, 'text')} "
+                 f"{sep} {line1_profile}: {profile_text} {sep} {line1_model}: {model_text} "
+                 f"{sep} {badge_text}")
+        img_badge = ""
+        if self.pending_images:
+            img_label = i18n.t("tui.header.images",
+                               lang=self.lang,
+                               n=len(self.pending_images))
+            img_badge = f" {sep} {self._style(img_label, 'accent')}"
+        picard_badge = ""
+        if bool(getattr(self.cfg, "picard_mode", False)):
+            picard_badge = f" {sep} {self._style('[Picard]', 'accent', bold=True)}"
+        line2 = (f" {self._style(line2_auto_route + ':', 'muted')} "
+                 f"{self._style(routing, 'success' if routing == 'ON' else 'muted')} "
+                 f"{sep} {self._style(line2_scout + ':', 'muted')} "
+                 f"{self._style(scout, 'text')} "
+                 f"{sep} {self._style('git:', 'muted')} "
+                 f"{self._style(branch + ('*' if dirty else ''), 'warning' if dirty else 'text')} "
+                 f"{sep} {self._style(line2_sidebar + ':', 'muted')} "
+                 f"{self._style(sidebar, 'text')} "
+                 f"{sep} {self._style(lang_label + ':', 'muted')} "
+                 f"{self._style(lang_pill, 'accent')}"
+                 f"{img_badge}{picard_badge}")
+        return [line1, line2]
+
+    # --- sidebar -----------------------------------------------------------
+    def _plan_path(self) -> Path:
+        raw = str(getattr(self.cfg, "auto_plan_file", "") or "PLAN.md")
+        path = Path(raw)
+        return path if path.is_absolute() else self.root / path
+
+    def plan_items(self) -> list[tuple[bool, str]]:
+        """`[(checked, text)]` from the active PLAN.md, in file order."""
+        path = self._plan_path()
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        out: list[tuple[bool, str]] = []
+        for line in lines:
+            match = _PLAN_RE.match(line)
+            if match:
+                out.append((match.group(1).lower() == "x",
+                            match.group(2).strip()))
+        return out
+
+    def _all_sidebar_rows(self, width: int) -> list[str]:
+        width = max(20, width)
+        tab = str(getattr(self, "sidebar_tab", "all") or "all").lower()
+        title = i18n.t("tui.sidebar.title", lang=self.lang)
+        rows: list[str] = [title]
+        items = self.plan_items()
+        show_plan = tab in ("all", "plan")
+        show_activity = tab in ("all", "activity")
+        show_files = tab in ("all", "files", "modified")
+        if show_plan:
+            rows.append(f"PLAN: {self._plan_path().name}")
+            if items:
+                for checked, text in items:
+                    mark = "x" if checked else " "
+                    rows.append(f"[{mark}] {text}")
+            else:
+                rows.append(i18n.t("tui.sidebar.no_plan", lang=self.lang))
+        if show_activity:
+            if len(rows) > 1:
+                rows.append("")
+            rows.append(i18n.t("tui.sidebar.activity", lang=self.lang))
+            if self.activity:
+                for row in self.activity:
+                    rows.append(row if row.startswith("\u00b7 ") else f"\u00b7 {row}")
+            else:
+                rows.append(i18n.t("tui.sidebar.waiting", lang=self.lang))
+        if show_files:
+            if len(rows) > 1:
+                rows.append("")
+            rows.append(i18n.t("tui.sidebar.modified", lang=self.lang))
+            if self.modified:
+                for rel in self.modified:
+                    rows.append(f"~ {rel}")
+            else:
+                rows.append(i18n.t("tui.sidebar.none_yet", lang=self.lang))
+        return rows
+
+    def _sidebar_lines(self, width: int, height: int) -> list[str]:
+        rows = self._all_sidebar_rows(width)
+        viewport = max(1, height)
+        total = len(rows)
+        limit = max(0, total - viewport)
+        self.sidebar_scroll_offset = max(
+            0, min(int(self.sidebar_scroll_offset), limit))
+        offset = int(self.sidebar_scroll_offset)
+        end = max(0, total - offset)
+        start = max(0, end - viewport)
+        visible = rows[start:end]
+        if offset > 0:
+            pill = f"[ \u2191 sidebar {offset} lines \u2014 Alt+PgDn ]"
+            if visible:
+                visible[-1] = pill
+            else:
+                visible = [pill]
+        return visible
+
+    # --- geometry ----------------------------------------------------------
+    def _show_sidebar(self, width: int | None = None) -> bool:
+        width = width if width is not None else self._size()[0]
+        return bool(self.sidebar and width >= 100)
+
+    def _transcript_width(self, width: int | None = None) -> int:
+        width = width if width is not None else self._size()[0]
+        if self._show_sidebar(width):
+            side_width = min(46, max(32, width // 3))
+            left_width = width - side_width - 1
+            return max(1, left_width - 1)
+        return max(1, width - 1)
+
+    def _prompt_row_count(self, height: int | None = None) -> int:
+        if "\n" not in self.input_buf:
+            return 1
+        h = height if height is not None else self._size()[1]
+        max_rows = max(1, min(MAX_PROMPT_ROWS, int(h) - 7))
+        return min(max_rows, self.input_buf.count("\n") + 1)
+
+    def _body_height(self, height: int | None = None) -> int:
+        height = height if height is not None else self._size()[1]
+        header = 2
+        footer = 2
+        prompt_rows = self._prompt_row_count(height)
+        return max(2, height - header - footer - 1 - prompt_rows)
+
+    def _transcript_viewport_height(self, height: int | None = None) -> int:
+        return max(1, self._body_height(height) - 1)
+
+    # --- tool cards --------------------------------------------------------
+    def _format_tool_card_summary(self, card: dict) -> str:
+        cid = int(card.get("id", 0))
+        mark = "\u2713" if card.get("ok", True) else "\u2717"
+        action = str(card.get("action") or "tool")
+        detail = str(card.get("detail") or "").strip()
+        dur = int(card.get("duration_ms", 0) or 0)
+        head = f"[{cid}] {mark} {action}"
+        if detail:
+            head += f" {detail}"
+        head += f" \u00b7 {dur}ms"
+        return head
+
+    def _render_tool_card_text(self, card: dict) -> str:
+        summary = self._format_tool_card_summary(card)
+        output = str(card.get("output") or "").strip()
+        if not card.get("expanded", False) or not output:
+            return summary
+        body_lines = [f"    \u2502 {ln}" for ln in output.splitlines()]
+        return "\n".join([summary] + body_lines)
+
+    def add_tool_card(self, action: str, detail: str = "", *,
+                      ok: bool = True, duration_ms: int = 0,
+                      output: str = "", expanded: bool = False) -> dict:
+        """Record a collapsible tool-call card in the transcript and return it."""
+        with self._write_lock:
+            cid = len(self.tool_cards) + 1
+            card = {
+                "id": cid,
+                "action": _untrusted_text(action).strip() or "tool",
+                "detail": _untrusted_text(detail).strip(),
+                "ok": bool(ok),
+                "duration_ms": max(0, int(duration_ms or 0)),
+                "output": _untrusted_text(output),
+                "expanded": bool(expanded),
+            }
+            self.tool_cards.append(card)
+            self._append(f"__TOOL_CARD__:{cid}", "tool_card")
+            return card
+
+    def get_tool_card(self, card_id: int) -> dict | None:
+        for card in self.tool_cards:
+            if int(card.get("id", 0)) == int(card_id):
+                return card
+        return None
+
+    def toggle_tool_card(self, target: int | str | None = None,
+                         *, expand: bool | None = None) -> list[dict]:
+        """Toggle, expand, or collapse tool card(s).
+
+        `target` may be None (the latest tool card), an integer ID (1-based),
+        or `"all"`. `expand=True` forces expand, `expand=False` forces
+        collapse, and `expand=None` toggles.
+        """
+        with self._write_lock:
+            if not self.tool_cards:
+                return []
+            if target is None or str(target).strip() == "":
+                cards = [self.tool_cards[-1]]
+            elif str(target).strip().lower() == "all":
+                cards = list(self.tool_cards)
+            else:
+                try:
+                    cid = int(str(target).strip())
+                except ValueError:
+                    return []
+                found = self.get_tool_card(cid)
+                cards = [found] if found is not None else []
+            for card in cards:
+                if expand is None:
+                    card["expanded"] = not bool(card.get("expanded", False))
+                else:
+                    card["expanded"] = bool(expand)
+            if cards:
+                self._dirty = True
+            return cards
+
+    # --- transcript and scrollbar ------------------------------------------
+    def _wrap_transcript_line(self, kind: str, text: str,
+                             width: int) -> list[str]:
+        if kind == "tool_card":
+            m = re.match(r"^__TOOL_CARD__:(\d+)$", str(text).strip())
+            card = self.get_tool_card(int(m.group(1))) if m else None
+            if card is not None:
+                rendered = self._render_tool_card_text(card)
+                tone = "success" if card.get("ok", True) else "danger"
+                lines = rendered.splitlines() or [rendered]
+                chunks: list[str] = []
+                for idx_l, raw_ln in enumerate(lines):
+                    wrapped = textwrap.wrap(
+                        "  " + raw_ln, width=max(1, width),
+                        replace_whitespace=False, drop_whitespace=False,
+                        break_long_words=True, break_on_hyphens=False) or ["  "]
+                    if idx_l == 0:
+                        chunks.extend(self._style(w, tone) for w in wrapped)
+                    else:
+                        chunks.extend(self._style(w, "muted") for w in wrapped)
+                return chunks
+        if kind == "diff":
+            body = str(text)
+            chunks = []
+            in_fence = False
+            for raw in body.splitlines() or [""]:
+                if raw.strip().startswith("```"):
+                    in_fence = not in_fence
+                    continue
+                wrapped = textwrap.wrap(
+                    "  " + raw, width=max(1, width),
+                    replace_whitespace=False, drop_whitespace=False,
+                    break_long_words=True, break_on_hyphens=False) or ["  "]
+                for w in wrapped:
+                    chunks.append(
+                        style_unified_diff_line(w, color=self._colors_on()))
+            return chunks
+
+        prefixes = {
+            "banner": "\u25c6 ",
+            "user": "\u00bb ",
+            "assistant": "\u25c6 ",
+            "system": "  ",
+            "activity": "  ",
+            "receipt": "  ",
+            "success": "  ",
+            "warn": "! ",
+            "diff": "  ",
+            "error": "! ",
+        }
+        tokens = {
+            "banner": "accent", "user": "accent", "assistant": "accent",
+            "receipt": "success", "success": "success",
+            "warn": "warning", "error": "danger",
+        }
+        prefix = prefixes.get(kind, "  ")
+        styled_prefix = self._style(prefix, tokens.get(kind), bold=True) \
+            if kind in tokens else prefix
+        whole_line = kind in ("receipt", "success", "warn", "error")
+        body = str(text)
+        chunks = []
+        in_diff_fence = False
+        for raw in body.splitlines() or [""]:
+            stripped_raw = raw.strip()
+            if stripped_raw.startswith("```diff") or stripped_raw.startswith("```patch"):
+                in_diff_fence = True
+                continue
+            if in_diff_fence and stripped_raw.startswith("```"):
+                in_diff_fence = False
+                continue
+            is_inline_diff = in_diff_fence or (
+                kind in ("assistant", "system")
+                and (raw.startswith("diff --git ")
+                     or raw.startswith("--- a/")
+                     or raw.startswith("+++ b/")
+                     or (raw.startswith("@@ ") and " @@" in raw))
+            )
+            if is_inline_diff:
+                wrapped = textwrap.wrap(
+                    "  " + raw, width=max(1, width),
+                    replace_whitespace=False, drop_whitespace=False,
+                    break_long_words=True, break_on_hyphens=False) or ["  "]
+                for w in wrapped:
+                    chunks.append(
+                        style_unified_diff_line(w, color=self._colors_on()))
+                prefix = "  "
+                continue
+            start = len(chunks)
+            chunks.extend(textwrap.wrap(
+                prefix + raw, width=max(1, width),
+                replace_whitespace=False, drop_whitespace=False,
+                break_long_words=True, break_on_hyphens=False) or [prefix])
+            if whole_line:
+                chunks[start:] = [self._style(chunk, tokens.get(kind))
+                                  for chunk in chunks[start:]]
+            elif styled_prefix != prefix and len(chunks) > start:
+                lead = chunks[start]
+                if lead.startswith(prefix):
+                    chunks[start] = styled_prefix + lead[len(prefix):]
+            prefix = "  "
+        return chunks
+
+    def _all_transcript_rows(self, width: int | None = None) -> list[str]:
+        width = width if width is not None else self._transcript_width()
+        if not self.transcript:
+            source = [
+                ("banner", f"Pedacito TUI \u2014 {self.root}"),
+                ("system", i18n.t("tui.welcome", lang=self.lang)),
+                ("system", i18n.t("tui.scroll_hint", lang=self.lang)),
+            ]
+        else:
+            source = self.transcript
+        rows: list[str] = []
+        for kind, text in source:
+            rows.extend(self._wrap_transcript_line(kind, text, width))
+        return rows
+
+    def max_scroll(self) -> int:
+        """Largest useful transcript scroll_offset for the current size."""
+        width, height = self._size()
+        total = len(self._all_transcript_rows(self._transcript_width(width)))
+        return max(0, total - self._transcript_viewport_height(height))
+
+    def sidebar_max_scroll(self) -> int:
+        width, height = self._size()
+        if not self._show_sidebar(width):
+            return 0
+        side_width = min(46, max(32, width // 3))
+        total = len(self._all_sidebar_rows(max(20, side_width - 1)))
+        return max(0, total - self._body_height(height))
+
+    def _sync_scroll_baseline(self) -> int:
+        """Record the current wrapped-line total before changing the offset."""
+        width = self._transcript_width()
+        total = len(self._all_transcript_rows(width))
+        self._scroll_seen_width = width
+        self._scroll_seen_total = total
+        return total
+
+    def _clamp_scroll(self, width: int | None = None,
+                      height: int | None = None) -> None:
+        width = width if width is not None else self._size()[0]
+        height = height if height is not None else self._size()[1]
+        total = len(self._all_transcript_rows(self._transcript_width(width)))
+        # Direct transcript appends (or event listeners from another thread)
+        # are not required to call _append. If the wrapped total grew while
+        # the user was scrolled back, preserve the text under their eyes.
+        if self._scroll_seen_width == width:
+            if self.scroll_offset > 0 and total > self._scroll_seen_total:
+                self.scroll_offset += total - self._scroll_seen_total
+        self._scroll_seen_width = width
+        self._scroll_seen_total = total
+        limit = max(0, total - self._transcript_viewport_height(height))
+        self.scroll_offset = max(0, min(int(self.scroll_offset), limit))
+        if self._show_sidebar(width):
+            side_width = min(46, max(32, width // 3))
+            side_total = len(self._all_sidebar_rows(max(20, side_width - 1)))
+            side_limit = max(0, side_total - self._body_height(height))
+            self.sidebar_scroll_offset = max(
+                0, min(int(self.sidebar_scroll_offset), side_limit))
+        else:
+            self.sidebar_scroll_offset = 0
+
+    def scroll_transcript(self, delta: int) -> int:
+        """Positive = up/back, negative = down/toward live. Returns offset."""
+        self._sync_scroll_baseline()
+        self.scroll_offset = max(
+            0, min(self.max_scroll(), int(self.scroll_offset) + int(delta)))
+        self._dirty = True
+        return self.scroll_offset
+
+    def scroll_sidebar(self, delta: int) -> int:
+        self.sidebar_scroll_offset = max(
+            0, min(self.sidebar_max_scroll(),
+                   int(self.sidebar_scroll_offset) + int(delta)))
+        self._dirty = True
+        return self.sidebar_scroll_offset
+
+    def scroll_to_top(self) -> int:
+        self._sync_scroll_baseline()
+        self.scroll_offset = self.max_scroll()
+        self._dirty = True
+        return self.scroll_offset
+
+    def scroll_to_bottom(self) -> int:
+        self.scroll_offset = 0
+        self._dirty = True
+        return self.scroll_offset
+
+    def _transcript_rows(self, width: int, height: int) -> list[str]:
+        rows = self._all_transcript_rows(width)
+        viewport = max(1, height)
+        total = len(rows)
+        limit = max(0, total - viewport)
+        self.scroll_offset = max(0, min(int(self.scroll_offset), limit))
+        offset = int(self.scroll_offset)
+        end = max(0, total - offset)
+        start = max(0, end - viewport)
+        visible = rows[start:end]
+        if offset > 0:
+            pill = (f"[ \u2191 Scrolled back {offset} lines \u2014 press "
+                    "PgDn / End / Esc to jump to live bottom ]")
+            if visible:
+                visible[-1] = pill
+            else:
+                visible = [pill]
+        self._last_render_scroll_total = total
+        return visible
+
+    # --- prompt painting ---------------------------------------------------
+    def _prompt_prefix(self) -> str:
+        prefix = f"pdc tui ({self.profile}) > "
+        if self._stream_status:
+            return f"{self._stream_status} {prefix}"
+        return prefix
+
+    def _prompt_visible(self, width: int) -> tuple[str, int]:
+        """Prompt line plus the cursor's 0-based column inside it.
+
+        When the typed line is wider than the terminal, the visible window
+        follows the cursor so editing never runs off-screen.
+        """
+        prefix = self._prompt_prefix()
+        if self._prompt_banner:
+            prefix = f"{self._prompt_banner} "
+        avail = max(1, int(width) - len(prefix))
+        buf = self.input_buf
+        cursor = max(0, min(int(self.cursor_pos), len(buf)))
+        if len(buf) <= avail:
+            start = 0
+            shown = buf
+        else:
+            start = max(0, cursor - avail + 1)
+            start = min(start, max(0, len(buf) - avail))
+            shown = buf[start:start + avail]
+        self._prompt_view_start = start
+        line = prefix + shown
+        col = min(max(0, len(prefix) + (cursor - start)), max(0, width - 1))
+        if self._colors_on():
+            if self._prompt_banner:
+                token = ("danger" if "denied" in prefix.lower()
+                         or "security" in prefix.lower() else "warning")
+                display_prefix = self._style(prefix, token, bold=True)
+            elif self._stream_status:
+                display_prefix = self._style(prefix, "muted")
+            else:
+                display_prefix = self._style(prefix, "accent", bold=True)
+            line = display_prefix + shown
+        return line, col
+
+    def _prompt_lines(self, width: int,
+                      max_rows: int = MAX_PROMPT_ROWS
+                      ) -> tuple[list[str], int, int]:
+        """Render the prompt zone (1 to `max_rows` lines) plus cursor pos.
+
+        Returns `(rendered_rows, cursor_row_idx, cursor_col)` where
+        `cursor_row_idx` is 0-based within `rendered_rows` and `cursor_col` is
+        0-based within that rendered row. Single-line drafts delegate directly
+        to `_prompt_visible()` to preserve exact prefix and cursor arithmetic.
+        """
+        if "\n" not in self.input_buf:
+            self._prompt_line_offset = 0
+            line, col = self._prompt_visible(width)
+            return [line], 0, col
+
+        width = max(1, int(width))
+        lines = self.input_buf.split("\n")
+        total_lines = len(lines)
+        cur_line, cur_col, _ = self._cursor_line_col()
+        visible_count = min(max(1, int(max_rows)), total_lines)
+
+        offset = int(self._prompt_line_offset)
+        if cur_line < offset:
+            offset = cur_line
+        elif cur_line >= offset + visible_count:
+            offset = cur_line - visible_count + 1
+        offset = max(0, min(offset, total_lines - visible_count))
+        self._prompt_line_offset = offset
+
+        window = lines[offset:offset + visible_count]
+        cursor_row_idx = cur_line - offset
+        scrolled = total_lines > visible_count
+
+        base_prefix = self._prompt_prefix()
+        if self._prompt_banner:
+            base_prefix = f"{self._prompt_banner} "
+        cont_prefix = "  \u2502 "
+
+        rendered_rows: list[str] = []
+        cursor_col = 0
+        for idx, text_line in enumerate(window):
+            if idx == 0:
+                raw_prefix = (f"[L{cur_line + 1}/{total_lines}] {base_prefix}"
+                              if scrolled else base_prefix)
+            else:
+                raw_prefix = cont_prefix
+            avail = max(1, width - len(raw_prefix))
+            safe_line = text_line.replace("\t", " ")
+            if idx == cursor_row_idx:
+                if len(safe_line) <= avail:
+                    start = 0
+                    shown = safe_line
+                else:
+                    start = max(0, cur_col - avail + 1)
+                    start = min(start, max(0, len(safe_line) - avail))
+                    shown = safe_line[start:start + avail]
+                self._prompt_view_start = start
+                cursor_col = min(
+                    max(0, len(raw_prefix) + (cur_col - start)),
+                    max(0, width - 1))
+            else:
+                shown = safe_line[:avail]
+
+            if self._colors_on():
+                if idx == 0:
+                    if self._prompt_banner:
+                        token = (
+                            "danger" if "denied" in raw_prefix.lower()
+                            or "security" in raw_prefix.lower()
+                            else "warning")
+                        display_prefix = self._style(
+                            raw_prefix, token, bold=True)
+                    elif self._stream_status:
+                        display_prefix = self._style(raw_prefix, "muted")
+                    else:
+                        display_prefix = self._style(
+                            raw_prefix, "accent", bold=True)
+                else:
+                    display_prefix = self._style(raw_prefix, "muted")
+                rendered_rows.append(display_prefix + shown)
+            else:
+                rendered_rows.append(raw_prefix + shown)
+
+        return rendered_rows, cursor_row_idx, cursor_col
+
+    def _cursor_screen_position(self, width: int,
+                                height: int) -> tuple[int, int]:
+        max_rows = max(1, min(MAX_PROMPT_ROWS, int(height) - 7))
+        rows, cursor_row_idx, col = self._prompt_lines(width, max_rows=max_rows)
+        # The prompt block occupies the final `len(rows)` rows of the frame;
+        # terminal coordinates are 1-based.
+        prompt_top = max(1, int(height) - len(rows) + 1)
+        screen_row = max(1, min(int(height), prompt_top + cursor_row_idx))
+        screen_col = max(1, min(int(width), col + 1))
+        return screen_row, screen_col
+
+    # --- frame -------------------------------------------------------------
+    def render_frame(self, width: int | None = None,
+                     height: int | None = None,
+                     sidebar: bool | None = None) -> str:
+        """Render one complete frame. The result has exactly `height` lines."""
+        width, height = (int(width) if width else self.width,
+                         int(height) if height else self.height)
+        if not width or not height:
+            default_w, default_h = self._size()
+            width, height = width or default_w, height or default_h
+        width, height = max(40, width), max(12, height)
+        self._clamp_scroll(width, height)
+        show_sidebar = self.sidebar if sidebar is None else bool(sidebar)
+        show_sidebar = show_sidebar and width >= 100
+
+        header = self.header_lines(width)
+        footer = self.telemetry_lines(width)
+        hint_key = ("tui.hint_bar_picard"
+                    if bool(getattr(self.cfg, "picard_mode", False))
+                    else "tui.hint_bar")
+        hint = i18n.t(hint_key, lang=self.lang)
+        transcript_heading = i18n.t("tui.transcript", lang=self.lang)
+        max_prompt_rows = max(
+            1, min(MAX_PROMPT_ROWS, height - len(header) - len(footer) - 3))
+        prompt_rows, _cursor_row, _cursor_col = self._prompt_lines(
+            width, max_rows=max_prompt_rows)
+        body_height = max(
+            2, height - len(header) - len(footer) - 1 - len(prompt_rows))
+
+        if show_sidebar:
+            side_width = min(46, max(32, width // 3))
+            left_width = width - side_width - 1
+            left = [transcript_heading] + self._transcript_rows(
+                left_width - 1, body_height - 1)
+            right = self._sidebar_lines(side_width - 1, body_height)
+            if self.picker_open and self.picker_items:
+                popup = self._picker_popup_lines(left_width - 1)
+                avail_t = max(1, body_height - 1)
+                while len(left) < avail_t + 1:
+                    left.append("")
+                for p_i, p_line in enumerate(popup):
+                    row_slot = max(1, avail_t + 1 - len(popup) + p_i)
+                    if row_slot < len(left):
+                        left[row_slot] = p_line
+            body: list[str] = []
+            for row in range(body_height):
+                lt = left[row] if row < len(left) else ""
+                rt = right[row] if row < len(right) else ""
+                body.append(_fit(lt, left_width) + "\u2502"
+                            + _fit(rt, side_width))
+        else:
+            body = [transcript_heading] + self._transcript_rows(
+                width - 1, body_height - 1)
+            body = [_fit(row, width) for row in body[:body_height]]
+            while len(body) < body_height:
+                body.append(_fit("", width))
+            if self.picker_open and self.picker_items:
+                popup = self._picker_popup_lines(width - 1)
+                for p_i, p_line in enumerate(popup):
+                    row_slot = max(1, body_height - len(popup) + p_i)
+                    if row_slot < len(body):
+                        body[row_slot] = _fit(p_line, width)
+
+        lines = [_fit(row, width) for row in header]
+        lines.extend(body)
+        lines.extend(_fit(row, width) for row in footer)
+        lines.append(_fit(hint, width))
+        for prompt_row in prompt_rows:
+            lines.append(_fit(prompt_row, width))
+
+        if len(lines) < height:
+            lines.extend(_fit("", width) for _ in range(height - len(lines)))
+        return "\n".join(lines[:height])
+
+    def render(self, width: int | None = None,
+               height: int | None = None) -> str:
+        return self.render_frame(width, height)
+
+    def layout(self, width: int | None = None,
+               height: int | None = None) -> str:
+        return self.render_frame(width, height)
+
+    # --- output ------------------------------------------------------------
+    def _write(self, text: str) -> None:
+        with self._write_lock:
+            try:
+                self.stdout.write(text)
+                self.stdout.flush()
+            except (OSError, ValueError, AttributeError):
+                pass
+
+    def _redraw(self, force: bool = False) -> None:
+        if not force and not self._dirty:
+            return
+        width, height = self._size()
+        self.width, self.height = width, height
+        frame = self.render_frame(width, height)
+        if self.headless:
+            # A viewport only shows its tail; scripted consumers (tests, CI)
+            # still need every command output and activity line, so emit the
+            # newly appended rows as plain text before the frame.
+            new_rows = self.transcript[self._headless_sent:]
+            new_activity = self.activity[self._headless_activity_sent:]
+            self._headless_sent = len(self.transcript)
+            self._headless_activity_sent = len(self.activity)
+            chunks: list[str] = []
+            if new_rows:
+                def _fmt_headless(kind: str, text: str) -> list[str]:
+                    if kind == "tool_card":
+                        m = re.match(r"^__TOOL_CARD__:(\d+)$", str(text).strip())
+                        card = self.get_tool_card(int(m.group(1))) if m else None
+                        if card is not None:
+                            return _headless_rows(
+                                "tool_card", self._render_tool_card_text(card),
+                                width)
+                    return _headless_rows(kind, text, width)
+                chunks.append("\n".join(row for kind, text in new_rows
+                                        for row in _fmt_headless(kind, text)))
+            if new_activity:
+                chunks.append("\n".join(
+                    row for item in new_activity
+                    for row in _headless_rows("activity", item, width)))
+            if chunks:
+                with self._write_lock:
+                    self._write("\n" + "\n".join(chunks) + "\n")
+        with self._write_lock:
+            if self.interactive:
+                row, col = self._cursor_screen_position(width, height)
+                self._write(_SYNC_ON + _HOME + frame + "\x1b[J"
+                            + _HIDE_CURSOR + f"\x1b[{row};{col}H"
+                            + _SHOW_CURSOR + _SYNC_OFF)
+            else:
+                self._write(frame + "\n")
+        self._dirty = False
+
+    def _append(self, text: str, kind: str = "system") -> None:
+        # Background workers (update check, probes) append while the main
+        # thread reads the same transcript for a frame. The write lock keeps
+        # the list/counters consistent, and a worker that arrives after
+        # close() cannot mutate a torn-down session.
+        with self._write_lock:
+            if self._closed:
+                return
+            body = _untrusted_text(text)
+            if len(body) > 12000:
+                body = body[:12000] + "\n[truncated in the transcript view]"
+            lines = body.splitlines() or [""]
+            width = self._transcript_width()
+            added = sum(len(self._wrap_transcript_line(kind, line, width))
+                        for line in lines)
+            if self.scroll_offset > 0:
+                # Keep the line the user is reading stationary: the viewport
+                # grew by exactly this many wrapped rows, so offset grows with
+                # it.
+                self.scroll_offset += max(0, added)
+            same_width = self._scroll_seen_width == width
+            for line in lines:
+                self.transcript.append((kind, line))
+            if same_width:
+                self._scroll_seen_total += max(0, added)
+            else:
+                self._scroll_seen_width = width
+                self._scroll_seen_total = len(self._all_transcript_rows(width))
+            self._dirty = True
+
+    def append(self, text: str, kind: str = "system") -> None:
+        """Public log append (keeps a scrolled-back viewport stationary)."""
+        self._append(text, kind)
+
+    def log(self, text: str, kind: str = "system") -> None:
+        self._append(text, kind)
+
+    def _append_many(self, text: str, kind: str = "system") -> None:
+        self._append(text, kind)
+
+    def _set_banner(self, text: str) -> None:
+        self._prompt_banner = _untrusted_text(text)
+
+    # --- picker overlay ----------------------------------------------------
+    def _picker_popup_lines(self, width: int) -> list[str]:
+        """Render the 6-row inline `@` fuzzy dropdown overlay."""
+        items = self.picker_items[:6]
+        lines: list[str] = []
+        for idx, item in enumerate(items):
+            selected = idx == self.picker_index
+            marker = "\u25b8 " if selected else "  "
+            kind = str(item.get("kind") or "file")
+            badge = {"file": "[file]", "symbol": "[sym]", "image": "[img]"}.get(
+                kind, f"[{kind}]")
+            val = str(item.get("value") or "")
+            raw_row = f"  {marker}{badge:<6} @{val}"
+            cut = _truncate_visible(raw_row, max(10, width - 1))
+            if selected:
+                lines.append(self._style(cut, "accent", bold=True))
+            else:
+                lines.append(self._style(cut, "muted"))
+        return lines
