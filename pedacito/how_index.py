@@ -290,20 +290,29 @@ COMMON_FLAGS = [
 CLI_COMMANDS = [
     {
         "name": "pkg",
-        "usage": "pdc pkg install|uninstall|list|audit|reload ...",
+        "usage": "pdc pkg install|uninstall|list|audit|reload|search|registry ...",
         "summary": "Install and audit local/Git packages or bundled starter "
                    "packs, inspect the package lockfile, or refresh the inert "
                    "package inventory. list and reload inspect BOTH the user "
                    "store and the current project's .pedacito/packages/ unless "
-                   "--scope narrows them; each row carries its scope.",
+                   "--scope narrows them; each row carries its scope. search "
+                   "and registry manage static registry.json indexes (local, "
+                   "git+ or https); install <name> tries starter packs, then "
+                   "registries, then a path or Git source. Registry packages "
+                   "must match their listed sha256 and pass the capability audit.",
         "keywords": ["package", "plugin", "custom command", "install package",
                      "package trust", "reload", "starter pack",
                      "bundled starter pack", "pedacito-python",
                      "pedacito-web", "pedacito-git",
-                     "pedacito-small-model-pack"],
+                     "pedacito-small-model-pack", "registry", "package registry",
+                     "search packages", "registry.json"],
         "examples": [
             "pdc pkg install pedacito-python --scope project",
             "pdc pkg install ./my-package --scope project",
+            "pdc pkg registry add ./registry/registry.json",
+            "pdc pkg search python --tag python --json",
+            "pdc pkg install pedacito-python --registry ./registry/registry.json",
+            "pdc pkg registry sync",
             "pdc pkg list",
             "pdc pkg list --scope project --json",
             "pdc pkg audit my-package",
@@ -313,6 +322,12 @@ CLI_COMMANDS = [
             {"flag": "--scope user|project",
              "help": "list only that store; omitted means user AND current "
                      "project for list/reload, user for install/uninstall"},
+            {"flag": "--registry URL",
+             "help": "search or install from this one registry index"},
+            {"flag": "--allow-untrusted",
+             "help": "confirm installing a package with high-risk capabilities"},
+            {"flag": "--tag TAG / --capability NAME",
+             "help": "narrow pkg search to one tag or declared capability"},
             {"flag": "--dry-run", "help": "validate without installing"},
             {"flag": "--json", "help": "print machine-readable package data"},
         ],
@@ -1846,10 +1861,12 @@ CLI_COMMANDS = [
     },
     {
         "name": "export",
-        "usage": "pedacito export [SESSION|last] [PROJECT] [--format html|md|json] [--out FILE]",
+        "usage": "pedacito export [SESSION|last] [PROJECT] [--format html|md|json] [--out FILE] [--include-artifacts]",
         "summary": "Export one session log with secrets masked, as Markdown, JSON "
                    "or a self-contained HTML page (no scripts, no external "
-                   "resources). --out writes inside the project only.",
+                   "resources). --out writes inside the project only. "
+                   "--include-artifacts embeds the project's saved review "
+                   "artifacts: SVG as data: images, HTML as escaped source.",
         "keywords": ["export", "share session", "session report", "html export",
                      "redacted export", "session log", "save session"],
         "examples": [
@@ -1862,6 +1879,7 @@ CLI_COMMANDS = [
             {"flag": "PATH", "help": "the project (default: .)"},
             {"flag": "--format FMT", "help": "html, md or json (default md)"},
             {"flag": "--out FILE", "help": "write to FILE inside the project instead of printing"},
+            {"flag": "--include-artifacts", "help": "embed saved review artifacts (html or json only)"},
             {"flag": "--root DIR", "help": "project root"},
         ],
     },
@@ -4809,6 +4827,44 @@ GUI_TOPICS = [
                      "package bundle", "skills pack", "commands pack"],
         "settings": ["packages_enabled"],
         "cli": ["pkg", "trust", "skills"],
+    },
+    {
+        "id": "plugin-registry",
+        "title": "Install packages from a static registry",
+        "summary": "A registry is one registry.json index (schema_version 1) that "
+                   "lists packages with their source and sha256. It can be a local "
+                   "path, a git+ repository or an https URL; remote indexes are "
+                   "cached and refreshed with sync, so installs work offline. "
+                   "Registry installs verify the staged tree against sha256 and "
+                   "run the capability audit before anything is written.",
+        "steps": [
+            "pdc pkg registry add ./registry/registry.json (or git+https://... / https://...)",
+            "pdc pkg search python --tag python searches names, tags and capabilities",
+            "pdc pkg install NAME checks starter packs, then registries, then a path or Git source",
+            "A checksum mismatch refuses the install; high-risk capabilities need --allow-untrusted",
+        ],
+        "keywords": ["registry", "package registry", "registry.json", "search packages",
+                     "plugin marketplace", "install from registry", "sha256 pin"],
+        "settings": ["package_registries", "packages_enabled"],
+        "cli": ["pkg"],
+    },
+    {
+        "id": "review-artifacts",
+        "title": "Review artifacts: diff heatmap and coverage visuals",
+        "summary": "Self-contained SVG panels built without a model call: a diff "
+                   "heatmap of added and removed lines per file and hunk, and "
+                   "coverage bars per module. Artifacts are redacted, capped at 512 KB, "
+                   "kept per project (newest 30) and shown in an isolated frame "
+                   "with no access to the GUI.",
+        "steps": [
+            "Open the review pane and switch from Diff to Artifacts",
+            "Pick an artifact in the list; it renders in a sandboxed frame",
+            "pdc export last . --format html --include-artifacts embeds them in an export",
+        ],
+        "keywords": ["artifact", "heatmap", "diff heatmap", "coverage visual",
+                     "review artifact", "svg panel", "artifacts tab"],
+        "settings": [],
+        "cli": ["export"],
     },
     {
         "id": "nested-instructions",

@@ -1016,6 +1016,19 @@ colocarlos en una URL del daemon.
   `outline`, `callers`, `context`, `read`) por stdio, todas detrás de `resolve_safe_path` y
   las exclusiones de archivos sensibles, con stdio UTF-8 en toda plataforma.
 
+## Registros de paquetes y artefactos de revisión (v0.5.2)
+
+**Registros.** Un registro es solo un índice, y sus entradas son metadatos inertes. `pdc pkg install NOMBRE` desde un registro:
+
+1. prepara el paquete en un directorio temporal (Git usa `git` solo con argv y `shell=False`; los orígenes locales rechazan enlaces y puntos de reparse);
+2. compara el digest del árbol preparado con el `sha256` de la entrada y rechaza cualquier diferencia, incluso un solo byte cambiado;
+3. compara el nombre y la versión del manifiesto con la entrada;
+4. ejecuta `packages.audit_package` y rechaza los paquetes de alto riesgo salvo que `--allow-untrusted` los confirme.
+
+Solo entonces el paquete entra en la ruta de instalación normal, donde sigue sin confianza hasta `pdc trust --package`. Los índices HTTPS pasan por el adaptador con anclaje SSRF: el host se resuelve una vez, se evalúa cada dirección devuelta, la conexión queda anclada a la IP validada y las redirecciones se rechazan. Un índice que contenga texto con apariencia de credenciales nunca se guarda en caché. `package_registries` está en `EXEC_FIELDS`, así que un archivo del proyecto no puede añadir un registro sin `pedacito trust`.
+
+**Artefactos de revisión.** Los artefactos se generan de forma determinista, sin llamadas al modelo ni red. Cada cuerpo pierde `<script src>` externos, `<link>`, etiquetas de incrustación, `@import` y subrecursos remotos `http(s)://`; después pasa por el redactor de exportación y se limita a 512 KB antes de guardarse. Los IDs de artefacto deben cumplir `^[A-Za-z0-9._-]+$` y no pueden ser nombres de dispositivo de Windows ni contener recorridos de ruta. La GUI sirve los artefactos con la CSP de vista previa de origen opaco (`sandbox allow-scripts allow-forms allow-modals`, sin `allow-same-origin`) y los enmarca con `sandbox="allow-scripts"`, de modo que un panel no puede llegar al origen de la GUI. `pdc export --include-artifacts` incrusta SVG como imágenes `data:` y HTML como código escapado, bajo `default-src 'none'; style-src 'unsafe-inline'; img-src data:`, así que ningún cuerpo de artefacto se ejecuta en una exportación.
+
 ## Reportar una vulnerabilidad
 
 Por favor abre un aviso de seguridad privado en el repositorio de GitHub, o escribe a

@@ -152,6 +152,9 @@ _EXTRA_FIELD_HELP = {
     "fetch_allowed_hosts": "Hosts the `fetch` action may contact; empty means "
                            "none.",
     "max_fetch_chars": "Cap on fetched page text fed back to the model.",
+    "package_registries": "Static package registries (registry.json): local "
+                          "paths, git+https:// repos or https:// URLs; empty "
+                          "means none.",
     "keep_backups": "Backups kept by `pedacito prune`; 0 keeps everything.",
     "keep_events": "Event files kept by `pedacito prune`; 0 keeps everything.",
     "log_max_bytes": "Rotate the event log after this many bytes.",

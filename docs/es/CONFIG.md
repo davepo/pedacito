@@ -681,6 +681,16 @@ Coloca ahí los comandos de compilación/prueba, las reglas de estilo y los dire
 limitado por `max_instruction_chars` (2000) y se desactiva con
 `use_project_instructions = false`.
 
+## Registros de paquetes (`package_registries`)
+
+`package_registries` lista los índices estáticos de registro que `pdc pkg search` y `pdc pkg install NOMBRE` consultan, en orden. Cada entrada es una ruta local a `registry.json` (o a un directorio que lo contiene), un repositorio Git (`git+https://...`, `git@host:...`, `ssh://`, `git://`) o una URL `https://`. Se rechazan `http://` y las credenciales dentro de la URL. El valor predeterminado es `()`, es decir, ninguno.
+
+```toml
+package_registries = ["~/registros/pedacito/registry.json", "git+https://example.com/pedacito-registry.git"]
+```
+
+El campo puede ejecutar código, así que el `.pedacito.toml` de un proyecto no puede añadir un registro hasta que ejecutes `pedacito trust`. `pdc pkg registry add` guarda una lista aparte en el directorio de estado del usuario (`registries.json`) y no modifica este archivo. Los índices remotos se guardan en caché en `registry_cache/` dentro del directorio de estado del usuario y solo se actualizan con `pdc pkg registry sync`. Consulta [SECURITY.md - Registros de paquetes y artefactos de revisión](SECURITY.md#registros-de-paquetes-y-artefactos-de-revisión-v052) para las reglas de verificación.
+
 ## Perfiles, niveles y presupuestos de tokens
 
 `pedacito profiles` lista cada perfil con su ajuste al arnés medido (media ±

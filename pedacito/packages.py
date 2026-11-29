@@ -267,8 +267,13 @@ def _stage_source(source: str, staging: Path) -> tuple[Path, str]:
 
 def install_package(
     source, *, scope="user", root=None, trust=False, dry_run=False,
+    source_label=None,
 ) -> InstalledPackage:
-    """Validate and install a local directory or Git URL; package code is inert."""
+    """Validate and install a local directory or Git URL; package code is inert.
+
+    `source_label` replaces the recorded source (the registry installer passes
+    `registry:<origin>` so the lockfile never shows its temporary staging path).
+    """
     source_text = str(source)
     packages_root = _packages_root(scope, root)
     bundled_pack = None
@@ -284,6 +289,8 @@ def install_package(
         manifest = pkg_manifest.load_manifest(package_dir)
         if bundled_pack is not None:
             normalized_source = f"bundled:{manifest.name}"
+        if source_label:
+            normalized_source = str(source_label)
         if not _NAME_RE.fullmatch(manifest.name):
             raise ValueError(f"invalid package name: {manifest.name}")
         digest = _tree_sha256(package_dir)

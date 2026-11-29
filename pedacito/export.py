@@ -13,6 +13,7 @@ project containment and sensitive-write gates.
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import html
 import json
@@ -69,6 +70,9 @@ def _scrubbed(value: Any, stats: dict) -> Any:
 
 
 _CSS = """
+figure { margin: 1rem 0; }
+figcaption { font-weight: 600; margin-bottom: 0.3rem; }
+img { max-width: 100%; height: auto; border: 1px solid #e6e6e6; }
 body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 52rem;
        padding: 0 1rem; color: #1d1f21; background: #fff; line-height: 1.5; }
 h1 { font-size: 1.4rem; margin-bottom: 0.2rem; }
@@ -86,6 +90,25 @@ li { margin: 0.2rem 0; }
 """
 
 
+def _artifact_panels(items: list[dict]) -> str:
+    """SVG artifacts as `data:` images (no script can run inside an image);
+    HTML artifacts as escaped source, since the export CSP forbids frames."""
+    e = html.escape
+    parts: list[str] = []
+    for item in items:
+        title = e(item["title"] or item["artifact_id"])
+        if item["content_type"] == "image/svg+xml":
+            encoded = base64.b64encode(item["body"].encode("utf-8")).decode("ascii")
+            panel = (f'<img alt="{title}" '
+                     f'src="data:image/svg+xml;base64,{encoded}">')
+        else:
+            panel = f"<pre>{e(item['body'])}</pre>"
+        parts.append(
+            f"<figure><figcaption>{title} <span class=\"muted\">"
+            f"({e(item['kind'])})</span></figcaption>{panel}</figure>\n")
+    return "".join(parts) or '<p class="muted">none</p>'
+
+
 def _html(doc: dict) -> str:
     e = html.escape
 
@@ -99,11 +122,15 @@ def _html(doc: dict) -> str:
         + (f": {e(ed['message'])}" if ed["message"] else "") + "</li>"
         for ed in doc["edits"]) or '<li class="muted">none</li>'
     title = e(doc["task"] or doc["session"])
+    artifacts_block = ""
+    if "artifacts" in doc:
+        artifacts_block = (f"<h2>Review artifacts</h2>\n"
+                           f"{_artifact_panels(doc['artifacts'])}")
     return (
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
         "<meta http-equiv=\"Content-Security-Policy\" "
-        "content=\"default-src 'none'; style-src 'unsafe-inline'\">\n"
+        "content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\">\n"
         "<meta name=\"referrer\" content=\"no-referrer\">\n"
         f"<title>{title}</title>\n<style>{_CSS}</style>\n</head>\n<body>\n"
         f"<h1>{title}</h1>\n"
@@ -112,6 +139,7 @@ def _html(doc: dict) -> str:
         f"<h2>Lookups</h2>\n<ul>{items(doc['lookups'])}</ul>\n"
         f"<h2>Response</h2>\n<pre>{e(doc['response'] or '(empty)')}</pre>\n"
         f"<h2>Edits</h2>\n<ul>{edits}</ul>\n"
+        f"{artifacts_block}"
         "</body>\n</html>\n"
     )
 
@@ -132,14 +160,32 @@ def _write(root, out_path: Path) -> tuple[Path, str]:
     return target, rel
 
 
+def _artifact_docs(root) -> list[dict]:
+    from . import artifacts
+
+    return [{
+        "artifact_id": item.artifact_id,
+        "kind": item.kind,
+        "title": item.title,
+        "content_type": item.content_type,
+        "body": item.body,
+        "created_at": item.created_at,
+        "session_id": item.session_id,
+    } for item in artifacts.list_artifacts(root)]
+
+
 def export_session(root, session_ref: str = "last", *, fmt: str = "md",
-                   out_path: Path | None = None) -> tuple[str, dict]:
+                   out_path: Path | None = None,
+                   include_artifacts: bool = False) -> tuple[str, dict]:
     """Render one session log, redacted, in `fmt`. Returns the rendered text
     and metadata. With `out_path` the text is also written inside the project
     (relative paths resolve against `root`, or the working directory when root
-    is None)."""
+    is None). `include_artifacts` embeds the project's saved review artifacts
+    (html and json only), each passed through `scrub` again."""
     if fmt not in FORMATS:
         raise ExportError(f"unknown format {fmt!r} (use html, md or json)")
+    if include_artifacts and fmt == "md":
+        raise ExportError("--include-artifacts needs --format html or json")
     log = sessions.resolve_ref(root, session_ref)
     if log is None:
         raise ExportError(f"no session named {session_ref!r}")
@@ -153,14 +199,17 @@ def export_session(root, session_ref: str = "last", *, fmt: str = "md",
         body = scrub(raw, stats)
     else:
         parts = sessions.parse(raw)
-        doc = _scrubbed({
+        doc = {
             "schema": SCHEMA,
             "session": log.name,
             "task": parts["task"],
             "lookups": parts["lookups"],
             "response": parts["response"],
             "edits": parts["edits"],
-        }, stats)
+        }
+        if include_artifacts:
+            doc["artifacts"] = _artifact_docs(root)
+        doc = _scrubbed(doc, stats)
         if fmt == "json":
             body = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
         else:

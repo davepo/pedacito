@@ -212,7 +212,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito how "..."` | Ayuda integrada para la CLI, la GUI y los ajustes |
 | `pedacito undo PROJ` | Restaura el espacio de trabajo al estado inmediatamente anterior a la última ejecución; `--list` muestra el árbol de checkpoints |
 | `pedacito checkpoints` | Lista los checkpoints de viaje en el tiempo y la cabeza activa; `--limit` y `--json` dan forma a la salida |
-| `pedacito export [SESIÓN\|last] [PROY] [--format html\|md\|json] [--out ARCHIVO]` | Exporta un registro de sesión con los secretos enmascarados, en Markdown, JSON o una página HTML autocontenida (sin scripts ni recursos externos). `--out` escribe solo dentro del proyecto. TUI: `/export [html\|md\|json] [ARCHIVO]` |
+| `pedacito export [SESIÓN\|last] [PROY] [--format html\|md\|json] [--out ARCHIVO] [--include-artifacts]` | Exporta un registro de sesión con los secretos enmascarados, en Markdown, JSON o una página HTML autocontenida (sin scripts ni recursos externos). `--out` escribe solo dentro del proyecto. TUI: `/export [html\|md\|json] [ARCHIVO]` |
 | `pedacito context [PROY] [--task TEXTO] [--json]` | Muestra lo que cargaría la siguiente tarea: brief del repo, nivel del mapa, instrucciones, instrucciones anidadas con alcance de ruta, reglas, skills coincidentes, memoria, estimaciones de tokens y el `prompt_profile` activo. Con `--task`, las rutas que menciona aportan sus `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` anidados como `nested_instructions`. Sin conexión; no llama al modelo |
 | `pedacito history [PROY] [--limit N] [--search CONSULTA] [--json]` | Una cronología de registros de sesión y checkpoints, de más reciente a más antigua, con totales de tokens y coste redactados |
 | `pedacito checkout ID` | Restaura todo el espacio de trabajo o un `--file` desde un id de checkpoint (un prefijo único sirve) |
@@ -1749,6 +1749,27 @@ En la TUI usa `/image PROMPT [--out FILE] [--size WxH] [--steps N] [--seed N] [-
 **Project ▾ → 🎨 Generate image…**. Sin `--out`, el archivo se escribe en `.pedacito/images/`. Para que el
 agente pueda llamar a la acción `generate_image` por su cuenta, activa `allow_image_gen`
 ([detalles](CONFIG.md#generación-local-de-imágenes-image_profile-allow_image_gen)).
+
+## Registros de paquetes
+
+Un registro es un índice estático `registry.json` (`schema_version: 1`) que lista paquetes instalables con su origen y su `sha256`. Indica a Pedacito uno con una ruta local, un repositorio Git (`git+https://...`) o una URL `https://`:
+
+```bash
+pdc pkg registry add ./registry/registry.json
+pdc pkg registry add git+https://example.com/pedacito-registry.git
+pdc pkg registry list
+pdc pkg registry sync                  # actualiza ahora los índices remotos
+pdc pkg search python --tag python
+pdc pkg search --capability skills --json
+pdc pkg install pedacito-python --scope project
+pdc pkg install algun-paquete --registry https://example.com/registry.json --allow-untrusted
+```
+
+`pkg install NOMBRE` busca en este orden: paquetes iniciales incluidos, luego los registros configurados (primero `package_registries` de la configuración, luego los que añadiste), y después una ruta o un origen Git. Una instalación desde registro prepara el paquete, rechaza el paquete si el SHA-256 del árbol preparado difiere del `sha256` listado, comprueba el nombre y la versión del manifiesto y ejecuta la auditoría de capacidades. Un paquete con capacidades de alto riesgo (`write_workspace`, `run_commands`, `network`, `mcp_server`, `hooks`, `codemods`) o de un tipo orientado a ejecución necesita `--allow-untrusted`. Los paquetes instalados siguen sin confianza salvo que uses `--trust` o ejecutes `pdc trust --package NOMBRE`. Los índices remotos se guardan en caché dentro del directorio de estado del usuario y solo se actualizan con `pdc pkg registry sync`. Las credenciales dentro de la URL de un registro se rechazan.
+
+## Artefactos de revisión
+
+Los artefactos de revisión son paneles SVG o HTML autocontenidos: un mapa de calor de diferencias con las líneas añadidas y eliminadas por archivo y por hunk, y barras de cobertura por módulo. Se generan de forma determinista, sin llamadas al modelo ni red, después se redactan, se limitan a 512 KB y se guardan en `.pedacito/artifacts/` (se conservan los 30 más recientes). Abre el panel de revisión y cambia de **Diferencias** a **Artefactos** para verlos; cada panel se muestra en un marco aislado. `pdc export last . --format html --include-artifacts` los incluye en una exportación: SVG como imágenes `data:` y HTML como código escapado.
 
 ## Página de revisión
 
