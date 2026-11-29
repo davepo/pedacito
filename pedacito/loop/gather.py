@@ -1,0 +1,2615 @@
+"""Gather phase helpers, requirement evidence state machine, prompts, and rehydration."""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+
+from .. import autopsy as autopsy_mod
+from .. import events as events_mod
+from .. import fileio
+from .. import gitinfo
+from .. import imagegen as imagegen_mod
+from .. import instructions as instructions_mod
+from .. import mcp as mcp_mod
+from .. import memory as memory_mod
+from .. import prompt_inspect as prompt_inspect_mod
+from .. import prompts as prompts_mod
+from .. import safety
+from .. import select as select_mod
+from .. import sessions as sessions_mod
+from .. import skills as skills_mod
+from .. import steering as steering_mod
+from .. import todo as todo_mod
+from .. import tools as tools_mod
+from ..config import is_hosted
+from ..llm import (
+    IMAGE_TOKENS_ESTIMATE,
+    CancelledError,
+    LLMError,
+    _append_message_text,
+    estimate_tokens,
+)
+from ..tools import TOOL_HELP, dispatch, mcp_injection, schema_for
+from .context import (
+    _OSCILLATION_WINDOW,
+    _TAIL_PRIORITY_ACTIONS,
+    _compact,
+    _delivered_end,
+    _delta_len,
+    _detect_oscillation,
+    _evict_duplicate_reads,
+    _fold_spans,
+    _group_cap_grep,
+    _oscillation_key,
+    _read_has_new_lines,
+    _split_read_obs,
+    _step_signature,
+)
+from .types import (
+    _FILE_CTX_RX,
+    _FILE_EXT_RX,
+    _FILE_TOKEN_RX,
+    _NUMBERED_LINE_RX,
+    _READ_HEAD_RX,
+    _READ_STEP_REFETCH,
+    EvidenceSpan,
+    EvidenceStore,
+    _agent_attr,
+    _norm_key,
+    sha256_text,
+)
+
+
+_MAX_GATHER_RECOVERIES = 2
+
+# Structured-mode (WP-4101B) re-asks after a reply fails strict JSON parsing or
+# local validation before the run accepts the explicit no-change object.
+_MAX_STRUCTURED_REASKS = 2
+
+# Consecutive re-reads that add no new source before gather stops (one duplicate
+# only gets a compact "already read" observation).
+_MAX_DUPLICATE_READS = 2
+
+# Failed steps (bad path, bad range, disabled action) are charged to the budget;
+# a streak of errors or the same exact step repeated ends the gather phase.
+_MAX_CONSECUTIVE_ERRORS = 4
+_MAX_REPEATED_STEPS = 3
+
+# Read-only steps whose result cannot change when the previous step is the
+# identical call. `read` has its own duplicate-range guard.
+_DEDUP_STEP_ACTIONS = {"grep", "find", "outline", "usages", "callers",
+                       "sessions", "diff", "git_diff", "diagnose", "api"}
+
+# Read-only steps whose repeat (even many steps later) adds nothing while the
+# index, the conversation and the working tree are unchanged.
+_CACHEABLE_ACTIONS = {"grep", "find", "outline", "usages", "callers",
+                      "context", "git", "git_diff", "diagnose", "sessions",
+                      "fetch", "fetch_url", "web_search", "api"}
+# Steps that can change what the cacheable ones return.
+_MUTATING = {"write", "append", "move", "delete", "undo", "rename",
+             "rename_symbol", "run",
+             "run_test", "browser", "screenshot", "mcp", "mcp_call", "task"}
+
+# Steps discarded for a cut-off payload before gather gives up.
+_MAX_PAYLOAD_CUTS = 2
+
+
+def _obs_code_fields(obs: str) -> dict:
+    """The typed cause of one observation, for the `step` event (empty when
+    the observation carries no known harness marker)."""
+    code = autopsy_mod.classify_observation(obs)
+    return {"obs_code": code} if code else {}
+
+# Consecutive malformed steps (rejected before dispatch, so they never reach
+# the dispatched-error streak) before gather gives up and answers with what
+# it has (BUG-209).
+_MAX_MALFORMED_STEPS = 3
+
+# Chars-per-token heuristic for the `read`/`context` token budget
+# (cfg.max_read_tokens) when the server has no calibrated tokenizer;
+# a calibrated `client.chars_per_token` measures instead.
+_READ_CHARS_PER_TOKEN = 3.5
+
+
+_MAX_REHYDRATION_ROUNDS = 2
+
+_MAX_NEEDS_PER_ROUND = 4
+# Hard char ceiling on one appended rehydration body.
+_MAX_REHYDRATED_CHARS = 8000
+# The standing offer the answer, repair and verifier instructions make: ask
+# for exact lines instead of guessing them. Lives at the TAIL of a turn the
+# harness builds fresh, so it never rewrites cached history bytes.
+_NEED_HINT = (
+    "\n\nIf a specific line range you need is missing from the source above, "
+    "do NOT guess its contents: put `NEED path/to/file.py:START-END` on its "
+    "own line (the exact range only, at most two such lines). The harness "
+    "will fetch those exact lines and ask you again. If you have everything "
+    "you need, answer now and write no NEED line.")
+
+FEWSHOT_HEADER = "EXAMPLE STEPS (this project):"
+# A copied `read` example stays in the transcript for every later call, so the
+# user0 examples read only a few lines. (The no-grammar fallback keeps 40.)
+FEWSHOT_USER0_READ_LINES = 12
+
+
+def fewshot_enabled(cfg) -> bool:
+    """True when `fewshot_steps` asks for worked steps in the first user turn.
+    Only an explicit True (the user's, or a model card's) turns it on."""
+    return getattr(cfg, "fewshot_steps", None) is True
+
+
+def fewshot_actions(file: str, symbol: str, start: int, end: int) -> list[dict]:
+    """The three worked steps for a definition `symbol` in `file`."""
+    return [
+        {"action": "grep", "pattern": symbol,
+         "reasoning": "find where it is used"},
+        {"action": "read", "file": file, "start": start, "end": end,
+         "reasoning": "read the definition"},
+        {"action": "done", "reasoning": "have what I need"},
+    ]
+
+
+def fewshot_block(shots: list[dict], schema: dict) -> str:
+    """The worked-examples text for the first user turn: three lines, one
+    step each, in the step schema's field order, unused fields left out (the
+    transcript echoes steps the same way). "" when there are no shots."""
+    from ..llm import schema_example_with
+    lines = []
+    for shot in shots[:3]:
+        full = json.loads(schema_example_with(schema, **shot))
+        lines.append(json.dumps({k: v for k, v in full.items()
+                                 if v not in ("", 0, None)}))
+    if not lines:
+        return ""
+    return FEWSHOT_HEADER + "\n" + "\n".join(lines)
+
+GATHER_BASE = f"""\
+You are a code assistant working through a lookup index of a software project.
+You cannot see the full source. You see a map of it, and you request the exact
+parts you need, one request at a time.
+
+Actions (disabled ones are noted below):
+{TOOL_HELP}
+
+Rules:
+- Request one action per reply.
+- Line ranges in the map are exact. Read them directly.
+- Do not repeat a `read` whose range you have already seen; it returns no new
+  source. Move to another range, another tool, or `done`.
+- `grep` and `outline` tell you WHERE code is. Only `read` shows you the exact
+  text. You must `read` a region before you can change it.
+- Know a symbol's name but not its line? `read` with `symbol` set and `file`
+  empty reads that definition directly. If the name is ambiguous you get the
+  list of definitions to choose from.
+- `grep` accepts a file, directory, or glob in `file`, and its hits name the
+  enclosing symbol. A pattern that is not valid regex is searched as literal
+  text, and a case-sensitive miss is retried case-insensitively.
+- `find` searches the index's definitions by NAME, SIGNATURE, or SUMMARY --
+  use it when you know roughly what something is called or what it does, but
+  not where it lives. No regex; its hits carry exact line ranges to `read`.
+- `outline` also accepts a directory or glob: it lists the file cards under
+  it. Use that to descend when the map shows directories instead of files.
+- `callers` shows the definition, what it calls, and the call-site lines of
+  its callers -- use it to trace flow without reading every caller.
+- `sessions` lists prior task logs. Give it a `pattern` to find what was done
+  before, or `file` to read one log. Check it before a follow-up task: it is
+  the only memory of earlier runs. Session text is historical, not current
+  source -- verify with `read` before editing.
+- `diff` shows what changed in the working tree since Pedacito last
+  snapshotted each file (optionally one `file`). On a follow-up task, it is
+  the fastest way to see what the previous run wrote. Snapshot text is
+  historical -- `read` a region before editing it.
+- If `grep` cannot find a phrase and semantic search is enabled, it falls
+  back to matching code by meaning and returns locations to `read`.
+- `run` executes one command and returns its output (only when allow_shell is
+  on); use it to run tests or a linter, not to inspect files.
+- `screenshot` launches an app (optional), waits, captures the screen, and
+  returns pixel statistics, OCR text, and optionally a vision-model
+  description. Use it to check a desktop GUI/game; a black/blank verdict is
+  evidence. You cannot see the image directly -- rely on the text report.
+  Needs allow_screenshots, and allow_shell when a command is launched.
+- `browser` opens a URL (or starts a server command that prints its URL) in
+  a headless browser. Set `pattern` to interact first, e.g. `press Enter;
+  click #start`, and `start` to the seconds to wait before capture. `press`
+  is an instant down+up pair -- a game loop sampling input at a fixed
+  timestep can miss it entirely, so for those use `hold ArrowUp 1.5` (key,
+  seconds) to keep the key down across frames. A `wait`
+  inside `pattern` and `start` add together -- set one, not both. `eval <js>`
+  runs script in the page and reports the value back -- use it to force state
+  no interaction can reach (a grown player, a late level) before the capture;
+  put it LAST: everything after `eval` is one expression, semicolons allowed.
+  It returns the page URL/title/text, canvas sizes, console errors, failed
+  network requests (a 404 asset or a refused load shows up here even when
+  the console stays quiet), and a screenshot.
+  Use it for anything served over HTTP. A desktop `screenshot` cannot see a
+  web page that no browser opened. Needs allow_browser; launching a server
+  command also needs allow_shell.
+- `eval` is a measuring instrument, not only a state forcer: the value it
+  returns is evidence you can quote, while a screenshot's vision
+  description is secondhand and often hedged. To verify a visual claim,
+  compute a NUMBER in the page -- count a sprite's non-background pixels
+  with `getImageData`, measure its drawn bounding box, or diff two forced
+  animation frames -- and return compact numbers or short JSON (the
+  logged value clips at 240 chars). "Frog pixels 84 -> 756 when scale
+  went 1 -> 3" is a defensible verdict; "looks larger" is not. The step
+  reply has its own token budget and every field a schema length cap: keep
+  eval JS minified (short names, no comments or newlines), and if the
+  harness reports your payload arrived cut off, send a shorter one or split
+  the measurement across two calls.
+- The page keeps running between your `eval` and the screenshot: a game
+  loop animates frames, moves sprites, and resumes spawning in that gap,
+  so the capture can show a later state than the one you forced. Build
+  forced states to survive it -- zero velocities, pin animation timers,
+  hold elapsed time under any spawn/phase threshold, or set the page's
+  paused flag if it has one -- and re-assert the state right before each
+  capture. When an eval'd number disagrees with the screenshot, the gap
+  explains it: re-force and re-measure rather than trusting either alone.
+- Canvas pixels are not game coordinates. Pixel-art sprites are drawn
+  zoomed -- each grid cell a block of device pixels, a 4x or 6x zoom is
+  common -- and may sit under a live `ctx.scale()`/`ctx.translate()`
+  transform (a growth multiplier, a camera). Before sampling pixels or
+  bounding boxes with `eval`, derive the mapping from the render source
+  or from canvas.width versus the logical world size, and scan a
+  generous region around a sprite's position instead of one exact point.
+- Do not claim dynamic behavior (spawn rates, animation, timing) from one
+  screenshot or from reading code. If the app needs interaction and the
+  available tools cannot drive it, say so plainly instead of guessing.
+- When the task asks you to LOCATE the code behind a behavior, the first
+  matching file is a hypothesis, not an answer: before `done`, confirm the
+  program's entry point actually loads it -- the import, the `<script>` tag,
+  or the instantiation site. A matching file that nothing loads is dead
+  code, and "fixing" it changes nothing.
+- Before blaming or editing a CSS/layout rule, confirm the selector actually
+  matches the live element: read the markup for its id/classes, and use
+  `browser` + `eval` for computed styles or dimensions when available. A rule
+  whose selector matches nothing has no effect, however plausible it looks --
+  check for a script (canvas.width/height, inline styles) that sets the value
+  instead.
+- For a web UI, confirm WHICH document is actually served before editing a
+  template or stylesheet: read the route that answers `/`, and check the
+  browser report's TITLE and PAGE TEXT. A template is not live unless the
+  route renders it; a missing static file can silently select an inline
+  fallback, and that fallback may never link the stylesheet you are editing.
+- `move` and `delete` are available only when allow_write is on. Prefer the
+  search/replace answer format for edits; use these for whole-file moves or
+  removals the task explicitly asks for.
+- Do not guess at code you have not read. If you need it, read it.
+- Choose `done` as soon as you have enough to do the task. Do not browse.
+- Fill every field. Use "" for unused strings and 0 for unused numbers.
+- Keep `reasoning` under 15 words. It is a note to yourself, not a plan."""
+
+# Map tier hints: every unit listed.
+FLAT_HINT = """
+The map below lists every function and class in the project with its line range.
+Go straight to `read` for the ones you need."""
+
+# One card per file.
+CARDS_HINT = """
+The map below is one card per FILE, not per function. Each card names the file's
+top-level definitions with their line ranges, but not their bodies or their
+methods.
+
+How to navigate it:
+- If a card already shows the symbol and line range you want, `read` it directly.
+- If you need to see inside a file (its methods, or definitions the card did not
+  list), `outline` that file first. Outline is cheap; guessing is not.
+- `grep` when you do not know which file something lives in. Set `file` to
+  restrict the search to one file.
+- Never invent a line range. If a range is not in the map or an outline you have
+  already run, you do not know it yet."""
+
+# The largest projects: likely-relevant file cards over a directory skeleton.
+RANKED_HINT = """
+The map below is too big to list every file, so it has two parts. First,
+LIKELY RELEVANT FILES: the files most related to your task (named in it,
+matching its words, or close to those in the import graph), with their
+definitions and line ranges -- `read` straight from them. Second, a
+DIRECTORY SKELETON of the whole project.
+
+How to navigate it:
+- Start with the likely-relevant files; the "why listed" line says why each is
+  there. That ranking is a hint: it can be wrong.
+- If what you need is not listed, `find` by name or concept, `grep` for text,
+  or `outline` a directory from the skeleton to descend.
+- Never invent a line range: use one from a card or an outline you have run."""
+
+# One card per directory.
+DIRS_HINT = """
+The map below is one card per DIRECTORY, not per file: this project is too big
+to list its files up front. Each card names some of the directory's files.
+
+How to navigate it:
+- `outline` a directory to see its files' cards, with line ranges.
+- `outline` a file for its units; `read` for exact text.
+- A file already named in a card can be `read` or `outline`d directly.
+- `grep` when you do not know where something lives; its hits name the file,
+  line, and enclosing symbol.
+- Never invent a line range: use one from a card or an outline you have run."""
+
+def gather_client(agent):
+    """The client the gather loop runs its steps on (scout routing):
+    `cfg.scout_profile`'s client when configured and reachable, else the
+    active architect client. Resolution failures fall back softly."""
+    if not str(getattr(agent.cfg, "scout_profile", "") or "").strip():
+        return agent.client
+    from .. import roles as roles_mod
+    try:
+        return roles_mod.scout_client(agent.cfg, agent.client)
+    except Exception:
+        return agent.client
+
+def fewshot_shots(agent, read_lines: int = 40) -> list[dict]:
+    """Three worked steps from THIS project (a real file, a real symbol):
+    grep it, read its definition (at most `read_lines` lines), done. []
+    when the project has no code."""
+    try:
+        for f in agent.index.code_files:
+            tops = agent.index.top_level(f)
+            if tops:
+                unit = tops[0]
+                return fewshot_actions(
+                    unit.file, unit.qualname.split(".")[0], unit.start,
+                    min(unit.scope_end or unit.end,
+                        unit.start + read_lines))
+    except Exception:
+        pass
+    return []
+
+def prime_fewshot(agent, client=None) -> None:
+    """Worked step examples from THIS project for the client to show when
+    the server cannot enforce a JSON grammar: a small model copies a
+    concrete example far better than a dummy `{"action": "read", "file":
+    ""}`. With `fewshot_steps` on, gather puts the same examples in the
+    first user turn instead, so the client falls back to its one dummy
+    example rather than repeating them."""
+    client = agent.client if client is None else client
+    if not hasattr(client, "fewshot"):
+        return
+    client.fewshot = [] if fewshot_enabled(agent.cfg) \
+        else fewshot_shots(agent, )
+
+def lead_notes(agent) -> str:
+    """Per-task orientation placed above the map: repo brief and git state."""
+    bits: list[str] = []
+    if getattr(agent.cfg, "repo_brief", True):
+        try:
+            from .brief import build_brief
+            budget = int(getattr(agent.cfg, "flat_map_token_budget", 4000))
+            brief = build_brief(
+                agent.index, agent.cfg,
+                max_tokens=min(int(getattr(agent.cfg, "max_brief_tokens", 500)),
+                               max(80, budget // 5)))
+            if brief:
+                bits.append(brief)
+        except Exception:
+            pass
+    try:
+        from .. import design as design_mod
+        design_brief = design_mod.brief(agent.index.root)
+        if design_brief:
+            bits.append(design_brief)
+    except Exception:
+        pass
+    try:
+        git = gitinfo.preamble(agent.index.root, agent.cfg)
+    except Exception:
+        git = ""
+    if git:
+        bits.append(git)
+    return "\n".join(bits)
+
+def cap_observation(agent, action: str, obs: str) -> str:
+    """Per-action ceiling for everything but source reads: one broad grep,
+    a chatty command or a big MCP reply must not eat the gather budget or
+    the tail of the window.
+
+    - `run`, `diagnose`, `serve`, `git_diff`: preserve 25% head +
+      `... [omitted N chars] ...` + 75% tail so tracebacks and exit
+      summaries at the bottom survive.
+    - `grep`: group-cap at max 5 hits per file first, then fall back to
+      the global cap if still over budget.
+    - Everything else: cut on a line boundary with a narrowing hint."""
+    if action in ("read", "context", "done", "todo") \
+            or obs.startswith("ERROR"):
+        return obs
+    tokens = int(getattr(agent.cfg, "max_observation_tokens", 0) or 0)
+    if tokens <= 0:
+        # auto: a quarter of the usable window, between 300 and 2,200 tokens
+        tokens = max(300, min(2200, agent._room() // 4))
+    cap = int(tokens * 3.6)
+    if len(obs) <= cap:
+        return obs
+    if action in _TAIL_PRIORITY_ACTIONS:
+        head_cap = max(1, cap // 4)
+        tail_cap = max(1, cap - head_cap)
+        head = obs[:head_cap]
+        h_nl = head.rfind("\n")
+        if h_nl > head_cap // 2:
+            head = head[:h_nl]
+        tail = obs[-tail_cap:]
+        t_nl = tail.find("\n")
+        if 0 <= t_nl < tail_cap // 2:
+            tail = tail[t_nl + 1:]
+        omitted = max(1, len(obs) - len(head) - len(tail))
+        return f"{head}\n... [omitted {omitted} chars] ...\n{tail}"
+    if action == "grep":
+        obs = _group_cap_grep(obs, max_per_file=5)
+        if len(obs) <= cap:
+            return obs
+    cut = obs[:cap]
+    nl = cut.rfind("\n")
+    if nl > cap // 2:
+        cut = cut[:nl]
+    left = obs.count("\n") - cut.count("\n")
+    return (cut + f"\n[output capped at ~{tokens} tokens; {max(left, 1)} "
+            "more line(s) not shown -- narrow the query (a file, a "
+            "tighter pattern) to see them]")
+
+def read_budget_chars(agent) -> float:
+    """Char room for cfg.max_read_tokens on one read/context observation:
+    the server's calibrated tokenizer when one answered, ~3.5
+    chars/token otherwise. 0.0 = budget off."""
+    cap = int(getattr(agent.cfg, "max_read_tokens", 0) or 0)
+    if cap <= 0:
+        return 0.0
+    cpt = float(getattr(agent.client, "chars_per_token", 0.0) or 0.0)
+    if cpt <= 0:
+        cpt = _READ_CHARS_PER_TOKEN
+    return cap * cpt
+
+def clip_read_to_token_budget(agent, obs: str) -> str:
+    """Enforce the read token budget on a `read`/`context` observation
+    BEFORE it is displayed and before the span ledger records it.
+
+    Truncates strictly at whole-line boundaries, rewrites the header to
+    the range actually delivered, and appends a next_start hint -- so the
+    ledger credits (start, actual_end): lines clipped away are never
+    falsely recorded as read, and an edit quoting them stays flagged as
+    quoting unread source."""
+    budget = read_budget_chars(agent)
+    if not budget or len(obs) <= budget:
+        return obs
+    m = _READ_HEAD_RX.match(obs)
+    head, body = _split_read_obs(obs)
+    start = int(m.group(2)) if m else 0
+    body_lines = body.split("\n")
+    kept: list[str] = []
+    used = len(head) + 1
+    shown_end = start - 1        # last numbered line that survived
+    for ln in body_lines:
+        # Truncate strictly at whole-line boundaries: stop on the first
+        # line that no longer fits -- but never leave a numbered read
+        # with zero source lines (keep going until the first numbered
+        # line is kept).
+        if (used + len(ln) + 1 > budget and kept
+                and (not m or shown_end >= start)):
+            break
+        used += len(ln) + 1
+        kept.append(ln)
+        pm = _NUMBERED_LINE_RX.match(ln)
+        if pm:
+            shown_end = max(shown_end, int(pm.group(1)))
+    if len(kept) == len(body_lines):
+        return obs               # odd or short body: nothing was clipped
+    if not m or shown_end < start:
+        # Not a numbered read (e.g. `context` for a whole file): the
+        # ledger never saw this shape, so a line-boundary cut suffices.
+        return (head + "\n" + "\n".join(kept) +
+                "\n[CLIPPED due to token budget; use a narrower range "
+                "to see the rest.]")
+    return (f"{m.group(1).strip()} lines {start}-{shown_end}:" +
+            head[m.end():] + "\n" + "\n".join(kept) +
+            f"\n[CLIPPED at line {shown_end} due to token budget. Use "
+            f"next_start={shown_end + 1} to continue reading.]")
+
+# ------------------------------------------- evidence & exact-span rehydration
+def record_evidence(agent, obs: str, step: int) -> EvidenceSpan | None:
+    """Hash and record the source lines a delivered read/context
+    observation actually shows (post clip), into `self.evidence`.
+    Observations with no numbered source -- outline cards, ERROR lines,
+    duplicate-range notes -- record nothing."""
+    span = agent.evidence.record_displayed(obs, step)
+    if span is not None:
+        agent._emit("evidence", file=span.file, start=span.start,
+                   end=span.end, sha=span.content_sha[:12],
+                   step=span.read_step)
+    return span
+
+def span_matches_requirement(span: EvidenceSpan, req) -> bool:
+    """Whether one evidence span names or overlaps a requirement."""
+    rel = _norm_key(span.file)
+    text = f"{span.file}\n{span.exact_text}".lower()
+    for term in getattr(req, "terms", ()) or ():
+        term = str(term or "").strip().lower()
+        if term and term in text:
+            return True
+    for a_rel, a, b in (list(getattr(req, "anchors", ()) or ())
+                        + list(getattr(req, "read_spans", ()) or ())):
+        if _norm_key(a_rel) != rel:
+            continue
+        if b and not (int(b) < int(span.start)
+                      or int(a) > int(span.end)):
+            return True
+        if not b and int(span.start) <= int(a) <= int(span.end):
+            return True
+    return False
+
+def span_utility(agent, span: EvidenceSpan, parent_reqs, child_reqs,
+                  pinned: set[tuple]) -> float:
+    """Deterministic utility rank for a subagent's read span."""
+    score = 0.0
+    for req in parent_reqs:
+        if span_matches_requirement(span, req):
+            score += 100.0
+            score += 5.0 * min(len(getattr(req, "terms", ()) or ()), 8)
+    for req in child_reqs:
+        if span_matches_requirement(span, req):
+            score += 10.0
+    if (_norm_key(span.file), int(span.start), int(span.end)) in pinned:
+        score += 25.0
+    # A larger exact span carries more reusable source, but never let size
+    # outrank a direct requirement match. Newer reads win ties.
+    score += min(max(0, int(span.end) - int(span.start) + 1), 120) * 0.1
+    score += max(0, int(getattr(span, "read_step", 0) or 0)) * 0.01
+    return score
+
+def select_subagent_evidence(agent, child, limit: int = 2
+                             ) -> list[EvidenceSpan]:
+    """The 1-2 highest-utility spans the child actually read and pinned.
+
+    Requirement-matching spans win, then pinned child evidence, then span
+    size and recency. Identical file/range/hash records are de-duplicated
+    so the parent tail never repeats the same source twice.
+    """
+    store = getattr(child, "evidence", None)
+    spans = list(getattr(store, "spans", ()) or ())
+    if not spans:
+        return []
+    parent_reqs = list(getattr(getattr(agent, "requirements", None),
+                              "items", ()) or ())
+    child_tracker = getattr(child, "requirements", None)
+    child_reqs = list(getattr(child_tracker, "items", ()) or ())
+    pinned = {(_norm_key(rel), int(a), int(b))
+              for rel, a, b in (getattr(child_tracker, "pinned_spans",
+                                        lambda: [])() or [])}
+    ranked: list[tuple[float, int, EvidenceSpan]] = []
+    seen: set[tuple] = set()
+    for order, span in enumerate(spans):
+        if (span is None or not getattr(span, "exact_text", None)
+                or not hasattr(span, "file")):
+            continue
+        key = (_norm_key(span.file), int(span.start), int(span.end),
+               getattr(span, "content_sha", ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        ranked.append((span_utility(agent, span, parent_reqs, child_reqs,
+                                          pinned), order, span))
+    ranked.sort(key=lambda row: (-row[0], -row[1]))
+    return [span for _score, _order, span in ranked[:max(1, int(limit))]]
+
+def absorb_subagent_evidence(agent, child, limit: int = 2
+                             ) -> list[EvidenceSpan]:
+    """Copy a child's best spans into this agent's evidence + read ledger.
+
+    This is the read-only handoff that lets a parent edit lines the helper
+    displayed without paying for a second `read`: the spans are hashed,
+    credited to the same ledger `check_unread` consults, and used to move
+    matching requirement clauses to LOCATED/READ.
+    """
+    selected = select_subagent_evidence(agent, child, limit=limit)
+    copied: list[EvidenceSpan] = []
+    if not isinstance(getattr(agent, "_read_spans", None), dict):
+        agent._read_spans = {}
+    # BUG-309: the evidence block is token-bounded -- a span it clips or
+    # drops was never shown to the parent, so the ledger and the evidence
+    # store must credit only the lines the render actually delivers.
+    for span, delivered_end in clip_subagent_spans(agent, selected):
+        kept_text = "\n".join(str(span.exact_text or "").split("\n")
+                              [:delivered_end - int(span.start) + 1])
+        copy = agent.evidence.record(span.file, span.start, delivered_end,
+                                    kept_text, span.read_step)
+        copied.append(copy)
+        key = _norm_key(copy.file)
+        ledger = agent._read_spans.setdefault(key, [])
+        if (copy.start, copy.end) not in ledger:
+            ledger.append((copy.start, copy.end))
+        tracker = getattr(agent, "requirements", None)
+        if tracker is not None and getattr(tracker, "task", ""):
+            try:
+                tracker.observe_search(
+                    "read", {"file": copy.file},
+                    f"{copy.file}\n{copy.exact_text}", agent.index)
+                tracker.observe_read(
+                    copy.file, copy.start, copy.end,
+                    f"{copy.file}\n{copy.exact_text}", agent.index)
+            except Exception:
+                pass
+        agent._emit("subagent_evidence", file=copy.file,
+                   start=copy.start, end=copy.end,
+                   sha=copy.content_sha[:12])
+    return copied
+
+def clip_subagent_spans(agent, spans: list[EvidenceSpan]
+                         ) -> list[tuple[EvidenceSpan, int]]:
+    """(span, delivered_end) pairs the token-bounded evidence block will
+    actually show: a clipped span credits only its kept lines, and a span
+    that does not fit at all is dropped. Shared by the render and the
+    ledger credit so the two can never disagree (BUG-309)."""
+    budget = read_budget_chars(agent)
+    used = 0
+    out: list[tuple[EvidenceSpan, int]] = []
+    for span in spans:
+        lines = str(span.exact_text or "").split("\n")
+        if not lines or not lines[0]:
+            continue
+        width = max(1, len(str(int(span.start) + len(lines) - 1)))
+        header = (f"{span.file} lines {int(span.start)}-"
+                  f"{int(span.start) + len(lines) - 1}:")
+        kept = 0
+        body_used = 0
+        for offset, line in enumerate(lines):
+            rendered = f"{int(span.start) + offset:>{width}} | {line}"
+            extra = len(rendered) + 1
+            if budget and kept and used + len(header) + 1 + body_used \
+                    + extra > budget:
+                break
+            kept += 1
+            body_used += extra
+        if not kept:
+            break
+        if budget and used + len(header) + 1 + body_used > budget \
+                and out:
+            break
+        out.append((span, int(span.start) + kept - 1))
+        used += len(header) + 1 + body_used
+        if budget and used >= budget:
+            break
+    return out
+
+def render_subagent_evidence(agent,
+                              spans: list[EvidenceSpan]) -> str:
+    """Numbered, token-bounded evidence block appended under the digest."""
+    if not spans:
+        return ""
+    chunks: list[str] = []
+    for span, end in clip_subagent_spans(agent, spans):
+        lines = str(span.exact_text or "").split("\n")
+        width = max(1, len(str(int(span.start) + len(lines) - 1)))
+        kept = [f"{int(span.start) + offset:>{width}} | {line}"
+                for offset, line in enumerate(
+                    lines[:end - int(span.start) + 1])]
+        header = f"{span.file} lines {int(span.start)}-{end}:"
+        chunks.append(header + "\n" + "\n".join(kept))
+    if not chunks:
+        return ""
+    return ("\n\nEXACT EVIDENCE ALREADY READ BY THE HELPER (numbered like "
+            "a `read`, hashed into this run's evidence store, and credited "
+            "to the read ledger -- use these lines directly; do not pay "
+            "for a second `read` of the same span):\n\n"
+            + "\n\n".join(chunks))
+
+def append_subagent_evidence(agent, digest: str,
+                             spans: list[EvidenceSpan]) -> str:
+    """Append the promoted spans beneath a child digest for RESULT:."""
+    block = render_subagent_evidence(agent, spans)
+    return ((digest or "").rstrip() + block) if block else (digest or "")
+
+def rehydration_rounds_left(agent) -> int:
+    """Rounds the explicit NEED rehydration may still run (Guiding
+    Constraint #3): cfg.max_rehydration_rounds, default 2; 0 disables."""
+    return max(0, int(getattr(agent.cfg, "max_rehydration_rounds",
+                              _MAX_REHYDRATION_ROUNDS) or 0))
+
+def fetch_exact_span(agent, name: str, start: int, end: int) -> str:
+    """Rehydration's single fetch point: lines `start`-`end` read FRESH
+    from disk, rendered exactly like a `read` observation, clipped to the
+    same `cfg.max_read_tokens` budget, hashed into the evidence store and
+    credited to the read ledger. Returns the rendered text (with a
+    hash-compare note when the file moved since a span covered by the
+    same range was recorded), or "" when the file/range is not on disk."""
+    rel = agent.index.resolve_file(name) or fileio.normalise_rel(name)
+    path = agent.index.root / rel
+    if not rel or not path.is_file():
+        return ""
+    try:
+        lines = fileio.read_lines(path)
+    except OSError:
+        return ""
+    if lines and lines[-1] == "" and len(lines) > 1:
+        lines = lines[:-1]             # same convention as tool_read
+    s = max(1, int(start))
+    e = min(max(int(end), s), len(lines))
+    if not lines or s > len(lines):
+        return ""
+    width = max(1, len(str(e)))
+    body = "\n".join(f"{i:>{width}} | {lines[i - 1]}"
+                     for i in range(s, e + 1))
+    obs = clip_read_to_token_budget(agent, f"{rel} lines {s}-{e}:\n{body}")
+    # The span that LAST showed these lines: an exact-range record
+    # compares whole, a wider covering record contributes just the
+    # s-e slice of its stored text (else every repair re-fetch would
+    # "change" against a superset hash that never matched to begin with).
+    covers = agent.evidence.covering(rel, s, e)
+    prior = covers[-1] if covers and covers[-1].exact_text else None
+    prior_sha = ""
+    if prior is not None:
+        if (prior.start, prior.end) == (s, e):
+            prior_sha = prior.content_sha
+        else:
+            seg = "\n".join(prior.exact_text.split("\n")
+                            [s - prior.start:e - prior.start + 1])
+            prior_sha = sha256_text(seg)
+    span = record_evidence(agent, obs, _READ_STEP_REFETCH)
+    if span is None:
+        span = agent.evidence.record(rel, s, e, "", _READ_STEP_REFETCH)
+    key = _norm_key(rel)
+    if not isinstance(getattr(agent, "_read_spans", None), dict):
+        agent._read_spans = {}
+    agent._read_spans.setdefault(key, []).append((span.start, span.end))
+    if prior and prior_sha != span.content_sha:
+        obs += (f"\n[content changed since it was last shown at step "
+                f"{prior.read_step}: was {prior_sha[:12]}..., "
+                f"now {span.content_sha[:12]}...]")
+    elif prior:
+        obs += f"\n[unchanged since step {prior.read_step}]"
+    return obs
+
+def chat_needs(agent, chat, msgs: list[dict]) -> str:
+    """Generate with the explicit `NEED path/to/file.py:120-168`
+    directive honoured (explicit): one `chat(msgs)` pass, and
+    while the reply's prose carries NEED lines and rehydration rounds
+    remain, fetch ONLY those exact spans and APPEND them as a fresh
+    assistant+user turn pair at the tail -- history is never rewritten,
+    so the server's prefix cache still covers every earlier byte -- then
+    re-ask. Bounded by cfg.max_rehydration_rounds (default 2, 0 = off).
+    `chat` raises LLMError on failure; callers keep their own handling."""
+    from .. import verify as verify_mod
+    reply = chat(msgs)
+    rounds = rehydration_rounds_left(agent)
+    while rounds:
+        wants = verify_mod.find_needs(reply or "")
+        if not wants:
+            break
+        rounds -= 1
+        fetched = []
+        for name, a, b in wants[:_MAX_NEEDS_PER_ROUND]:
+            obs = fetch_exact_span(agent, name, a, b)
+            if obs:
+                fetched.append(obs)
+        agent.rehydration_rounds += 1
+        agent._emit("rehydrate", mode="needs", asked=len(wants),
+                   fetched=len(fetched), round=agent.rehydration_rounds)
+        msgs.append({"role": "assistant", "content": reply})
+        if fetched:
+            msgs.append({"role": "user", "content":
+                "EXACT SOURCE FETCHED FOR YOUR `NEED` LINES (re-read from "
+                "disk just now, numbered like a `read`; copy SEARCH text "
+                "from it byte for byte, ignoring the line-number "
+                "prefixes). Continue the task now. Do not output a NEED "
+                "line for a span shown here.\n\n"
+                + "\n\n".join(fetched)})
+        else:
+            msgs.append({"role": "user", "content":
+                "None of those `NEED` ranges could be fetched (the file "
+                "or the lines are not on disk). Answer from the source "
+                "you have already seen and say what you could not "
+                "verify."})
+        reply = chat(msgs)
+    return reply
+
+def auto_rehydrate(agent, findings) -> str:
+    """Implicit repair auto-rehydration: for unread-region
+    and fuzzy-match findings that touch recorded evidence, re-fetch the
+    flagged spans fresh from disk and return a block to append at the
+    TAIL of the repair prompt. The read ledger is credited, so a
+    corrected reply quoting the rehydrated text no longer reads as a
+    guess. "" when no finding touches evidence."""
+    from .. import verify as verify_mod
+    targets = verify_mod.evidence_rehydrations(agent, findings)
+    chunks = []
+    for rel, a, b in targets:
+        obs = fetch_exact_span(agent, rel, a, b)
+        if obs:
+            chunks.append(obs)
+    if not chunks:
+        return ""
+    agent.rehydration_rounds += 1
+    agent._emit("rehydrate", mode="auto", spans=len(chunks),
+               round=agent.rehydration_rounds)
+    return ("\n\nFRESH SOURCE FOR THE FLAGGED REGIONS (re-read from disk "
+            "after the check flagged them; numbered like a `read` -- "
+            "copy SEARCH text from here, byte for byte, ignoring the "
+            "line-number prefixes):\n\n"
+            + "\n\n".join(chunks))[:_MAX_REHYDRATED_CHARS]
+
+def ask_user(agent, text: str, asked: int) -> str:
+    """The `question` action: relay one question to the user (bounded per
+    task); an empty answer tells the model to choose the safest reading."""
+    ask = getattr(agent.cfg, "_ask_user", None)
+    if ask is None or not text.strip():
+        return ("ERROR: no user is available to answer. State the "
+                "ambiguity and choose the safest interpretation.")
+    if asked >= steering_mod.MAX_QUESTIONS:
+        return ("ERROR: you already asked the maximum number of "
+                "questions. Decide, and state your assumption.")
+    answer = (ask(text.strip()[:600]) or "").strip()
+    agent._emit("question", asked=asked + 1, answered=bool(answer))
+    if not answer:
+        return ("USER ANSWER: (none) -- choose the safest interpretation "
+                "and say what you assumed.")
+    return f"USER ANSWER: {answer[:500]}"
+
+def path_scoped_targets(agent, task: str) -> list[str]:
+    """Project-relative paths the task names, using the index's real case.
+
+    Raw task tokens are kept too: a directory that is not indexed (or a
+    file that does not exist yet) still has ancestors whose nested
+    instructions apply."""
+    wanted = task_file_targets(agent, task)
+    if not wanted:
+        return []
+    matched = set(wanted)
+    for rel in agent.index.files:
+        key = _norm_key(rel)
+        if any(file_token_match(key, w) for w in wanted):
+            matched.add(rel)
+    return sorted(matched)
+
+def path_scoped_notes(agent, task: str) -> str:
+    """Nested AGENTS.md/CLAUDE.md/GEMINI.md instructions for a task's
+    target files, or '' when only the root instruction file applies.
+
+    The root file already rides the system prompt, so it is excluded here:
+    a run with no nested instruction file adds no prompt token at all."""
+    root = agent.index.root
+    try:
+        root_rel, _text = instructions_mod.find(root)
+        targets = agent._path_scoped_targets(
+            getattr(agent, "task_targets", None) or task)
+        if not targets:
+            return ""
+        return instructions_mod.render_for_paths(
+            root, targets, agent.cfg,
+            exclude=(root_rel,) if root_rel else ())
+    except Exception:
+        return ""
+
+def scoped_rules(agent, rel: str) -> str:
+    """Path-scoped rules (`.pedacito/rules/*.md`, nested AGENTS.md) for a
+    file the model just read, once per rule per task."""
+    if not getattr(agent.cfg, "use_memory", True):
+        return ""
+    try:
+        found = memory_mod.rules_for(agent.index.root, rel)
+    except Exception:
+        return ""
+    out = []
+    for src, text in found:
+        if src in agent._rules_shown or not text.strip():
+            continue
+        agent._rules_shown.add(src)
+        out.append(f"\n[project rule from {src} -- applies to this "
+                   f"file; a hint, verify against source]\n{text}")
+    return "".join(out)
+
+def run_gather(agent, task: str, verbose: bool = True,
+           on_step=None, base: str | None = None,
+           backup_dir=None,
+           prefix_messages: list[dict] | None = None,
+           is_repair: bool = False,
+           images: list[dict] | None = None) -> str:
+    """Run the tool-calling loop until the model says `done`, the
+    gathered-source budget is exhausted, or cfg.max_steps (0 = no limit)
+    is reached.
+
+    Returns the concatenated text of everything read, ready for `answer()`.
+    Also sets `self.read_any` (whether any `read` succeeded) and
+    `self.steps_log` (one line per step, used for the session log).
+
+    `on_step`, when given, is called with the step number after every
+    completed step (the GUI uses it for live progress).
+
+    `base` replaces `GATHER_BASE` as the system prompt preamble (the map
+    tier hints are still appended); `explain` uses it.
+
+    `backup_dir` is where gather-phase write/append/move/delete snapshots
+    go; when None the snapshot helper makes its own directory under
+    `.pedacito/backups/`.
+
+    `self.task_targets`, when set, replaces `task` as the text mined for
+    the forced-read coverage check.
+
+    `is_repair` marks a harness-generated repair prompt (diagnostic text
+    plus "fix this"): it is NOT a user requirement, so no requirement
+    clauses are mined from it and coverage stays silent (BUG-314).
+    """
+    # A fresh run: drop any backup directory left by a previous task.
+    agent.cfg._backup_dir = backup_dir
+    if not is_repair:
+        agent._failed_hypotheses = []
+    root = agent.index.root
+    agent.cfg._root = str(root)
+    agent.cfg._is_git = gitinfo.is_repo(root)
+    # Prompt provenance for this run (hash/length metadata only).
+    agent._prompt_begin(root)
+    # Dynamic tool pruning reads the task text for trigger words and the
+    # repository's per-tool task counters. A task start bumps the counter;
+    # dispatch records actual uses while this gather runs.
+    agent.cfg._task_text = task
+    try:
+        memory_mod.begin_tool_task(root, agent.cfg)
+    except Exception:
+        pass
+    # Scout/architect split: gather's per-tool lookup steps run on
+    # cfg.scout_profile when it names another reachable profile; dispatch,
+    # subagents, and the answer phase stay on the architect client.
+    gclient = agent._gather_client()
+    # Task-level budget guard (BUG-218): snapshot the wall clock and the
+    # cumulative output tokens at task start; gather, answer and every
+    # repair loop check the delta before spending another call.
+    agent._task_t0 = _agent_attr("time", time).time()
+    agent._task_clients = [agent.client] + (
+        [gclient] if gclient is not agent.client else [])
+    agent._task_tokens0 = sum(
+        int((getattr(c, "stats", None) or {}).get("completion_tokens", 0)
+            or 0)
+        for c in agent._task_clients)
+    agent._task_budget_hit = ""
+    # Expose the task's wall-clock deadline to the clients so each request
+    # timeout is clamped to the remaining budget (BUG: --max-minutes must
+    # not let one slow request run far past it).
+    cap_t = float(getattr(agent.cfg, "max_task_seconds", 0) or 0)
+    agent.cfg._task_deadline = (_agent_attr("time", time).monotonic() + cap_t) if cap_t > 0 else 0.0
+    if verbose and gclient is not agent.client:
+        print(f"  [scout: gather runs on profile "
+              f"'{getattr(agent.cfg, 'scout_profile', '')}']",
+              file=sys.stderr)
+    if agent.events is None:
+        agent.events = events_mod.get(root, agent.cfg)
+        events_mod.attach(agent.client, agent.events)
+    if gclient is not agent.client:
+        events_mod.attach(gclient, agent.events)
+    agent._set_site("gather", gclient)
+    agent._prime_fewshot(gclient)
+    repo_map, tier = agent._map(task)
+    # Explicit context pins are resolved BEFORE automatic retrieval: the
+    # task's `@file`/`@symbol` mentions plus any request-level `pinned`
+    # list. Their source text is placed ahead of the map in user0 and is
+    # never subject to automatic scoring/eviction.
+    agent.pinned_items = []
+    agent.pinned_context = ""
+    try:
+        pins = select_mod.parse_pinned_references(task, agent.index)
+        refs = [str(ref).strip() for ref in
+                (getattr(agent.cfg, "_pinned_refs", ()) or ())
+                if str(ref).strip()]
+        # `skill:NAME` refs are the manual `/skill NAME` (TUI) and
+        # "Use in next task" (GUI) injection. They ride the same
+        # pinned-context block as @file/@symbol, resolved here where the
+        # Config is available so the shipped project/user/bundled
+        # precedence applies.
+        skill_refs = [ref for ref in refs
+                      if ref.lower().startswith("skill:")]
+        file_refs = [ref for ref in refs
+                     if not ref.lower().startswith("skill:")]
+        pins.extend(select_mod.resolve_pinned_references(
+            file_refs, agent.index))
+        for ref in skill_refs:
+            name = ref.split(":", 1)[1].strip()
+            if not name:
+                continue
+            text, info = skills_mod.load(agent.index.root, agent.cfg, name)
+            if info is None:
+                continue
+            # `load` returns "SKILL name (source):\n<body>"; keep the
+            # full body and let render_pinned_context supply the header.
+            body = text.split("\n", 1)[1] if "\n" in text else text
+            pins.append(select_mod.PinnedContext(
+                raw_token=ref, kind="skill",
+                path=str(info.get("source") or ""),
+                symbol_name=name.strip().lower(), content=body))
+        agent.pinned_items = select_mod._dedupe_pins(pins)
+    except Exception:
+        agent.pinned_items = []
+    if agent.pinned_items:
+        agent.pinned_context = select_mod.render_pinned_context(
+            agent.pinned_items)
+        summary = select_mod.pinned_summary(agent.pinned_items)
+        print(f"Pinned context: {summary}", file=sys.stderr)
+        agent._emit(
+            "pinned_context", summary=summary,
+            items=[{"kind": p.kind, "path": p.path,
+                    "symbol": p.symbol_name,
+                    "start": p.start_line, "end": p.end_line}
+                   for p in agent.pinned_items])
+    hint = {"flat": FLAT_HINT, "cards": CARDS_HINT,
+            "ranked": RANKED_HINT}.get(tier, DIRS_HINT)
+    lean = prompts_mod.is_lean_profile(agent.cfg)
+    if lean:
+        gather_text = prompts_mod.lean_gather_system(agent.cfg)
+    else:
+        gather_text = prompts_mod.gather_system(
+            agent.cfg, base if base is not None else GATHER_BASE, TOOL_HELP)
+    pack = prompts_mod.pack_for(agent.cfg)
+    override = prompts_mod.override_source(agent.cfg, "gather")
+    try:
+        rules_block = prompts_mod.project_rules_block(agent.cfg, root)
+    except Exception:
+        rules_block = ""
+    rules_id = "rule:.pedacito/rules.md" if rules_block else ""
+    prompt_inspect_mod.note_section(
+        "system:gather", gather_text,
+        reason=(f"profile={getattr(agent.cfg, 'prompt_profile', 'standard')}; "
+                f"pack={pack}; override={override or 'builtin'}; "
+                f"rules={rules_id or 'none'}; tool_help={pack}"),
+        matched=((rules_id,) if rules_id else ()))
+    prompt_inspect_mod.note_section(
+        "system:map-hint", hint, reason=f"map_tier={tier}")
+    system = gather_text + ("" if lean else hint)
+    if getattr(agent.cfg, "tool_mode", "grammar") == "plain":
+        # The plain-word step protocol replaces the JSON grammar: tell the
+        # model the exact words instead of relying on response_format.
+        # R4-BUG-03: do not advertise write/append while gather is
+        # read-only; small models otherwise try an edit step and get it
+        # rejected. Edits belong to the answer phase after `action done`.
+        plain_text = tools_mod.plain_step_instructions(
+            allow_write=bool(getattr(agent.cfg, "allow_write", False)))
+        system += plain_text
+        prompt_inspect_mod.note_section(
+            "system:plain-steps", plain_text, reason="tool_mode=plain")
+    else:
+        prompt_inspect_mod.note_disabled(
+            "system:plain-steps", "tool_mode=grammar")
+    # Lean drops optional catalogs and ambient memory, not the project's
+    # authoritative instructions. Keep the root AGENTS.md (and nested
+    # instruction files) in the prompt so lean has the same instruction
+    # semantics as the standard profile.
+    project_notes = instructions_mod.render(root, agent.cfg)
+    if project_notes:
+        system += "\n\n" + project_notes
+        prompt_inspect_mod.note_section(
+            "system:project-instructions", "\n\n" + project_notes,
+            reason="project instruction files")
+    else:
+        prompt_inspect_mod.note_disabled(
+            "system:project-instructions", "no project instructions")
+    if not lean:
+        todo_notes = todo_mod.render(root, agent.cfg,
+                                     limit=int(getattr(
+                                         agent.cfg, "max_todo_chars", 1500)))
+        memory_notes = memory_mod.render(root, agent.cfg)
+        if memory_notes:
+            system += "\n\n" + memory_notes
+            prompt_inspect_mod.note_section(
+                "system:memory", "\n\n" + memory_notes,
+                reason="project/global memory entries",
+                matched=prompt_inspect_mod.memory_ids(memory_notes))
+        else:
+            prompt_inspect_mod.note_disabled("system:memory", "no memory entries")
+        try:
+            micro_notes = memory_mod.render_micro_facts(root, agent.cfg)
+        except Exception:
+            micro_notes = ""
+        if micro_notes:
+            system += "\n\n" + micro_notes
+            prompt_inspect_mod.note_section(
+                "system:memory-micro", "\n\n" + micro_notes,
+                reason="micro-fact entries",
+                matched=prompt_inspect_mod.memory_ids(micro_notes))
+        try:
+            lesson_notes = memory_mod.render_anti_patterns(root, agent.cfg)
+        except Exception:
+            lesson_notes = ""
+        if lesson_notes:
+            system += "\n\n" + lesson_notes
+            prompt_inspect_mod.note_section(
+                "system:memory-lessons", "\n\n" + lesson_notes,
+                reason="anti-pattern lessons",
+                matched=prompt_inspect_mod.memory_ids(lesson_notes))
+        if "skill" in _agent_attr("schema_for", schema_for)(agent.cfg)["properties"]["action"]["enum"]:
+            skill_notes = skills_mod.catalog(root, agent.cfg, task=task)
+            if skill_notes:
+                system += "\n\n" + skill_notes
+                prompt_inspect_mod.note_section(
+                    "system:skills", "\n\n" + skill_notes,
+                    reason="skill catalog (task-ranked)",
+                    matched=prompt_inspect_mod.skill_ids(skill_notes))
+            else:
+                prompt_inspect_mod.note_disabled(
+                    "system:skills", "no skill catalog entries")
+        else:
+            prompt_inspect_mod.note_disabled(
+                "system:skills", "skill action not offered")
+        if todo_notes:
+            system += "\n\n" + todo_notes
+            prompt_inspect_mod.note_section(
+                "system:todo", "\n\n" + todo_notes, reason="todo checklist")
+        else:
+            prompt_inspect_mod.note_disabled("system:todo", "no todo checklist")
+        mcp_notes = (mcp_mod.render(agent.cfg)
+                     if getattr(agent.cfg, "allow_mcp", False) else "")
+        # Named-server path: only the handful of the servers'
+        # tools that match THIS task, each a compact one-line signature.
+        named_notes = _agent_attr("mcp_injection", mcp_injection)(agent.cfg)
+        mcp_notes = "\n\n".join(x for x in (mcp_notes, named_notes) if x)
+        if mcp_notes:
+            system += "\n\n" + mcp_notes
+            prompt_inspect_mod.note_section(
+                "system:mcp", "\n\n" + mcp_notes, reason="MCP server notes")
+        else:
+            prompt_inspect_mod.note_disabled("system:mcp", "no MCP notes")
+        # Exact task-named libraries only: a bounded static API block. It is
+        # empty for tasks that name no declared dependency, so their prompt
+        # stays byte-identical; it is never rebuilt mid-gather.
+        api_notes = tools_mod.api_injection(agent.cfg)
+        if api_notes:
+            system += "\n\n" + api_notes
+            prompt_inspect_mod.note_section(
+                "system:api", "\n\n" + api_notes, reason="API oracle notes")
+    else:
+        prompt_inspect_mod.note_disabled("system:memory", "lean prompt profile")
+        prompt_inspect_mod.note_disabled(
+            "system:skills", "lean prompt profile (zero skill catalog)")
+        prompt_inspect_mod.note_disabled("system:todo", "lean prompt profile")
+        prompt_inspect_mod.note_disabled("system:mcp", "lean prompt profile")
+        prompt_inspect_mod.note_disabled("system:api", "lean prompt profile")
+    if verbose:
+        print(f"  [map: {tier}, ~{_agent_attr('estimate_tokens', estimate_tokens)(repo_map)} tokens, "
+              f"{len(agent.index.files)} files]", file=sys.stderr)
+    # Orientation that changes per task (git state) or per index (the
+    # brief) rides in the first user turn, not the system prompt, so the
+    # system prompt stays byte-identical across tasks for the server cache.
+    lead = agent._lead_notes()
+    if sessions_mod.clean_slate(root):
+        slate = ("CLEAN SLATE: this workspace has no source files left. "
+                 "Earlier sessions, memory and lessons describe a "
+                 "project that was deleted -- archived history, not "
+                 "current state. Build only what the current task asks "
+                 "for; do not restore old files on your own.")
+        lead = (lead + "\n" if lead else "") + slate
+    try:
+        tried = memory_mod.attempts_note(agent.index.root, task, agent.cfg)
+    except Exception:
+        tried = ""
+    if tried:
+        lead = (lead + "\n" if lead else "") + tried
+    examples = ""
+    if fewshot_enabled(agent.cfg):
+        # Once, here, never appended to a later turn: user0 is the cached
+        # prefix of every step.
+        examples = fewshot_block(
+            agent._fewshot_shots(FEWSHOT_USER0_READ_LINES),
+            _agent_attr("schema_for", schema_for)(agent.cfg))
+    pinned_section = ""
+    if agent.pinned_context:
+        pinned_section = ("### Explicitly Pinned Context\n\n"
+                          + agent.pinned_context + "\n\n")
+    # Path-scoped instructions for the files this task names. Built here,
+    # before the messages exist, so messages[0:2] are never rewritten; the
+    # block is empty (no token cost) when only the root file applies.
+    nested_notes = agent._path_scoped_notes(task)
+    nested_section = ""
+    if nested_notes:
+        nested_section = ("### Path-Scoped Instructions\n\n"
+                          + nested_notes + "\n\n")
+    user0 = (lead + "\n\n" if lead else "") \
+        + pinned_section \
+        + f"PROJECT MAP\n\n{repo_map}\n\n" \
+        + (examples + "\n\n" if examples else "") \
+        + nested_section + f"TASK\n{task}"
+    if lead:
+        prompt_inspect_mod.note_section(
+            "user0:lead", lead + "\n\n", reason="git/index orientation")
+    else:
+        prompt_inspect_mod.note_disabled("user0:lead", "no orientation notes")
+    if pinned_section:
+        prompt_inspect_mod.note_section(
+            "user0:pinned", pinned_section, reason="explicit @file/@symbol pins",
+            matched=[f"{p.kind}:{p.path or p.symbol_name}"
+                     for p in agent.pinned_items])
+    else:
+        prompt_inspect_mod.note_disabled("user0:pinned", "no explicit pins")
+    prompt_inspect_mod.note_section(
+        "user0:map", f"PROJECT MAP\n\n{repo_map}\n\n",
+        reason=f"map_tier={tier}")
+    if examples:
+        prompt_inspect_mod.note_section(
+            "user0:fewshot", examples + "\n\n",
+            reason="few-shot step examples")
+    else:
+        prompt_inspect_mod.note_disabled("user0:fewshot", "few-shot disabled")
+    if nested_section:
+        prompt_inspect_mod.note_section(
+            "user0:nested-instructions", nested_section,
+            reason="nested instruction files for the task's target paths")
+    else:
+        prompt_inspect_mod.note_disabled(
+            "user0:nested-instructions", "no nested instruction files")
+    prompt_inspect_mod.note_section("user0:task", f"TASK\n{task}",
+                                     reason="user task text")
+    if safety.has_secret(task) and is_hosted(agent.cfg) \
+            and getattr(agent.cfg, "redact_secrets", True):
+        print("  [warning: the task text looks like it contains a secret "
+              "and goes to a hosted API]", file=sys.stderr)
+    active_images = (list(images) if images is not None
+                     else list(getattr(agent.cfg, "_task_images", None) or ()))
+    agent._task_images = active_images
+    if active_images:
+        prompt_inspect_mod.note_section(
+            "user0:images", None, disposition="kept",
+            reason=f"count={len(active_images)}; vision input",
+            token_count=len(active_images) * IMAGE_TOKENS_ESTIMATE,
+            count_method="estimate:fixed-per-image")
+    user0_content = imagegen_mod.make_multimodal_content(user0, active_images)
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user0_content},
+    ]
+    if prefix_messages:
+        # Single-slot local server (TECHNIQUES.md #28): fork the parent's
+        # stable cached prefix byte-for-byte instead of sending a fresh
+        # system prompt that would evict the architect's KV cache. The
+        # helper brief rides at the tail as a normal assistant/user pair.
+        messages = [dict(m) for m in prefix_messages]
+        messages.append({"role": "assistant", "content":
+                         "I will handle this bounded, read-only lookup."})
+        messages.append({"role": "user", "content":
+                         "HELPER TASK (read-only, bounded research for "
+                         "the parent agent)\n" + task +
+                         "\n\nRequest only the exact source you need, "
+                         "then choose done."})
+    agent._messages = messages
+    agent._lossy = False          # True once history was folded/evicted
+    agent.fold_count = 0
+    agent._gather_task = task
+    agent._creative_task = agent._creative_for(task)
+    agent._rules_shown: set[str] = set()
+    # Fresh evidence store and rehydration counters for this run, like
+    # the ledger and backup dir below.
+    agent.evidence = EvidenceStore()
+    agent.rehydration_rounds = 0
+    # One requirement tracker for this task. It advances only
+    # from tool results and patches, never from an extra model call.
+    # A repair prompt is harness diagnostic text, not a user brief:
+    # mining it turned 'Your last change failed this check: ...' and
+    # 'Fix these first:' into coverage clauses (BUG-314).
+    from .. import verify as verify_mod
+    agent._is_repair = bool(is_repair)
+    agent.requirements = verify_mod.RequirementTracker(
+        "" if is_repair else verify_mod.clean_task_for_coverage(task))
+    agent.active_diagnostics = {}
+    # A fresh task never inherits a repair lock from the previous one
+    # (chat reuses one agent across tasks).
+    agent._repair_lock_task = None
+    agent._repair_lock_exempt = set()
+    gathered: list[str] = []
+    agent.steps_log: list[str] = []
+    agent.live_evidence_ok = False
+    agent.live_evidence_kinds = set()
+    did_read = False
+    read_nudged = False
+    # Successful reads only, per normalised file as (start, end) spans in
+    # step order. Coverage counts only real source the model saw, not grep
+    # hits or ERROR lines; the eviction pass replays it to find which
+    # lines each RESULT turn was first to show.
+    spans: dict[str, list[tuple[int, int]]] = {}
+    agent._read_spans = spans
+    step_cap = max(0, int(getattr(agent.cfg, "max_steps", 0) or 0))
+    unlimited = step_cap <= 0
+    # Files the task text names but no `read` has covered yet, refreshed
+    # after every successful read for the `done` nudge.
+    agent._targets_text = getattr(agent, "task_targets", None) or task
+    agent._unread_files: list[str] = agent._compute_unread(agent._targets_text)
+    # Inputs for the opt-in write allowlist (cfg.auto_allowlist): the live
+    # read ledger (same dict object, so it grows as gather reads) and the
+    # files the task title names. Reset per task, like _backup_dir above.
+    agent.cfg._task_reads = spans
+    agent.cfg._task_allowlist = agent._task_file_targets(agent._targets_text)
+    # Charged per NEW byte, so re-reading lines already in context is free.
+    # Explicit pins are allocated first: automatic retrieval only gets
+    # what remains after their (already-injected) source.
+    pinned_chars = (len(agent.pinned_context)
+                    + (len("### Explicitly Pinned Context\n\n")
+                       if agent.pinned_context else 0))
+    budget = max(0, int(agent.cfg.max_gathered_chars) - pinned_chars)
+
+    def nudge(step: int) -> str:
+        """Suffix telling the model how many lookups remain."""
+        if unlimited:
+            return ("[Next action? No lookup limit -- choose 'done' once "
+                    "the task is covered.]")
+        remaining = step_cap - step
+        return (f"[{remaining} lookups left after this one] Next action?"
+                if remaining else
+                "This is your LAST lookup. Choose 'done' unless you truly need one more.")
+
+    # Nudges ride with the preceding user message: some chat templates
+    # reject two user messages in a row.
+    _append_message_text(messages[-1], "\n\n" + nudge(1))
+
+    # Step-0 prefetch (opt-in): read the task-named files/symbols before
+    # the first model step. Runs through the normal tool path so the read
+    # ledger and SOURCE block are populated; the reads do not count toward
+    # max_steps.
+    if getattr(agent.cfg, "prefetch_targets", 0):
+        budget = agent._prefetch_step0(task, messages, gathered, spans,
+                                      budget, nudge, verbose, gclient)
+
+    step = 0
+    step_schema = _agent_attr("schema_for", schema_for)(agent.cfg)
+    done_confirmed = False   # one-shot "are you really done?" after a truncated reply
+    step_recoveries = 0      # re-asks after a step died at the output cap
+    duplicate_reads = 0      # consecutive reads that added no new lines
+    error_streak = 0         # consecutive failed (ERROR) observations
+    last_sig = None          # previous step's action+args, for loops
+    repeated = 0
+    payload_cuts = 0         # steps discarded for a cut-off payload
+    malformed_streak = 0     # consecutive steps rejected before dispatch
+    # One targeted recovery prompt per distress signal before gather gives
+    # up (cfg.stuck_recovery): a small model often escapes a loop when
+    # told, specifically, what it is doing.
+    recoveries = {"repeat": 0, "oscillation": 0, "errors": 0, "dup": 0}
+    recent_steps: list[tuple[str, str]] = []
+    questions = 0            # clarifying questions asked so far
+    ran: dict = {}           # step signature -> (step, index gen, folds, mutations)
+    # BUG-320: identical FAILING read-only steps used to be exempt from
+    # repeat suppression (errors are not cached, and the consecutive-step
+    # guard misses non-adjacent repeats), so one bad read ran to the
+    # no-progress lease. Remember each failure's signature; a repeat with
+    # an unchanged world is redirected, not dispatched again.
+    seen_failures: dict = {}
+    mutations = 0            # bumps when something that can change results ran
+    recover_on = bool(getattr(agent.cfg, "stuck_recovery", True))
+    # Action-independent global leases: they bound gather even when
+    # max_steps = 0 has removed the fixed lookup cap. `model_calls` is a
+    # hard ceiling on LLM invocations for this task; `no_progress` counts
+    # consecutive gather steps that added no new unread line span to the
+    # read ledger and resolved no new symbol. 0 on either turns it off.
+    call_cap = max(0, int(getattr(agent.cfg, "max_total_model_calls", 0) or 0))
+    no_progress_cap = max(0, int(getattr(agent.cfg, "max_no_progress_steps", 0) or 0))
+    model_calls = 0
+    no_progress = 0
+    loop_guard_fired = False    # TokenEconomizer r = 1 pre-lease redirect
+    resolved_symbols: set[str] = set()
+
+    def harness_note(text: str) -> None:
+        """Attach a harness verdict to the pending user turn; two bare
+        user messages in a row break some chat templates, so it rides
+        with the last one (as the nudges do)."""
+        if messages and messages[-1]["role"] == "user":
+            _append_message_text(messages[-1], "\n\n" + text)
+        else:
+            messages.append({"role": "user", "content": text})
+
+    def note_progress(made_progress: bool) -> bool:
+        """Update the no-progress streak; True return means the lease is
+        spent and gather must move on to the next phase.
+
+        One step before the hard lease, inject a single high-salience
+        redirect (TokenEconomizer's Loop Guard, r = 1): retrying the same
+        strategy is the commonest small-model stall, so name a different
+        tool before terminating. It fires at most once per turn."""
+        nonlocal no_progress, loop_guard_fired
+        no_progress = 0 if made_progress else no_progress + 1
+        if no_progress_cap <= 0 or no_progress < no_progress_cap:
+            if (no_progress_cap > 1 and no_progress == no_progress_cap - 1
+                    and not loop_guard_fired):
+                loop_guard_fired = True
+                harness_note(
+                    f"[LOOP GUARD: You have taken {no_progress} steps "
+                    "without adding new source lines or resolving new "
+                    "symbols. Do NOT repeat your previous search/lookup "
+                    "strategy. Either try a different tool (e.g. "
+                    "outline/usages) on an unread requirement target, or "
+                    "emit 'done' now.]")
+                agent._emit("recovery", signal="loop_guard", step=step)
+                if verbose:
+                    print("  [loop guard: one redirect before the "
+                          "no-progress lease; asking for a different "
+                          "strategy]", file=sys.stderr)
+            return False
+        harness_note(f"[Harness: gather stopped after {no_progress} "
+                     "consecutive steps that added no unread line span "
+                     "to the read ledger and resolved no new symbol. "
+                     "Answer from what was already gathered.]")
+        agent._emit("recovery", signal="no_progress", step=step)
+        agent._note_lease_strike(task)
+        if verbose:
+            print("  [gather stopped: the no-progress lease ran out; "
+                  "moving to answer]", file=sys.stderr)
+        return True
+
+    # --- deterministic requirement completion gate ---------------------
+    # One cheap harness action per unmet requirement (never a model call):
+    # read a located anchor, or grep for a specific term. The model sees
+    # the appended RESULT and gets the next turn; a stall cleanup variant
+    # appends at the tail without re-entering the loop.
+    req_assists: set[int] = set()
+    agent._requirement_assists = req_assists
+
+    def _requirement_action(plan: dict, req, tail: bool) -> bool:
+        nonlocal budget, did_read, read_nudged
+        act = plan.get("action")
+        if act not in ("read", "grep"):
+            return False
+        payload = {"action": act,
+                   "reasoning": "harness requirement assist"}
+        if act == "read":
+            payload.update(file=plan.get("file", ""),
+                           start=plan.get("start", 1),
+                           end=plan.get("end", 0))
+            detail = f"{payload['file']} L{payload['start']}-{payload['end']}"
+        else:
+            payload["pattern"] = plan.get("pattern", "")
+            detail = str(payload["pattern"])
+        try:
+            obs = _agent_attr("dispatch", dispatch)(agent.index, agent.cfg, payload,
+                           client=agent.client)
+        except Exception as e:
+            obs = (f"ERROR: {act} failed ({type(e).__name__}): "
+                   f"{str(e)[:160]}")
+        if not obs.startswith("ERROR"):
+            obs = safety.frame(act, obs, agent.cfg)
+            obs = agent._cap_observation(act, obs)
+        changed = False
+        if act == "read":
+            if not obs.startswith("ERROR"):
+                obs = agent._clip_read_to_token_budget(obs)
+            m = _READ_HEAD_RX.match(obs)
+            if m:
+                key = _norm_key(m.group(1))
+                s_, e_ = int(m.group(2)), int(m.group(3))
+                prior = list(spans.get(key, []))
+                delta = _delta_len(obs, prior)
+                if delta > budget:
+                    obs = ((obs[:budget] if budget > 0 else "") +
+                           "\n[truncated: context budget reached]")
+                    budget = 0
+                else:
+                    budget = max(0, budget - delta)
+                # BUG-309: credit only the lines that survived the cut.
+                # The old order appended the full requested span BEFORE
+                # the budget cut, so lines never shown counted as read
+                # and every later read of them became a duplicate note.
+                e_ = _delivered_end(obs, s_)
+                new_lines = _read_has_new_lines(obs, prior)
+                if e_ >= s_:
+                    spans.setdefault(key, []).append((s_, e_))
+                    agent.requirements.observe_read(
+                        m.group(1).strip(), s_, e_, obs, agent.index)
+                agent._unread_files = agent._compute_unread(
+                    agent._targets_text)
+                if new_lines:
+                    did_read = True
+                    read_nudged = False
+                    agent._record_evidence(obs, step)
+                    gathered.append(
+                        f"--- read {payload.get('file') or m.group(1).strip()}"
+                        f"\n{obs}")
+                    changed = True
+            else:
+                budget = max(0, budget - len(obs))
+                agent.requirements.observe_search(
+                    act, payload, obs, agent.index)
+        else:
+            budget = max(0, budget - len(obs))
+            agent.requirements.observe_search(act, payload, obs, agent.index)
+            gathered.append(f"--- {act} {detail}\n{obs}")
+            changed = True
+        if obs.startswith("ERROR"):
+            gathered.append(f"--- {act} {detail} failed: {obs[:160]}")
+        agent.steps_log.append(
+            f"{step}. auto-{act} {detail}  (requirement assist)")
+        if tail and messages and messages[-1]["role"] == "user":
+            _append_message_text(
+                messages[-1],
+                f"\n\n[HARNESS {act.upper()} for an unmet requirement]\n"
+                f"RESULT:\n{obs}",
+            )
+        else:
+            messages.append({"role": "assistant",
+                             "content": _compact(payload)})
+            messages.append({"role": "user",
+                             "content": f"RESULT:\n{obs}\n\n{nudge(step + 1)}"})
+        agent._emit("step", n=step, action=act, detail=detail[:120],
+                   obs_chars=len(obs), auto=True)
+        return changed or True
+
+    def _requirement_assist(tail: bool = False) -> bool:
+        """Run up to two deterministic actions for the oldest unmet
+        requirement (grep -> read when the grep located an anchor)."""
+        acted = False
+        last_idx = None
+        last_sig = None
+        for _ in range(2):
+            if budget <= 0 or not agent.requirements:
+                break
+            plan, req = agent.requirements.next_action(agent.index)
+            if plan is None or req is None:
+                break
+            idx = agent.requirements.items.index(req)
+            if idx in req_assists:
+                break
+            sig = (plan.get("action"), plan.get("file"), plan.get("start"),
+                   plan.get("end"), plan.get("pattern"))
+            if sig == last_sig:
+                break
+            last_sig, last_idx = sig, idx
+            _requirement_action(plan, req, tail)
+            acted = True
+            # A grep that located an anchor earns the immediate read of
+            # that exact span; READ/final requirements need no more.
+            if (plan.get("action") == "grep"
+                    and req.state == verify_mod.REQ_LOCATED
+                    and req.anchors):
+                continue
+            break
+        if acted and last_idx is not None:
+            req_assists.add(last_idx)
+        return acted
+
+    while unlimited or step < step_cap:
+        if agent._run_cancelled():
+            agent._emit("run_cancelled", stage="gather", step=step)
+            raise CancelledError(
+                "Stopped by user while gathering; no further work was "
+                "done.")
+        if call_cap > 0 and model_calls >= call_cap:
+            harness_note(f"[Harness: gather stopped -- this task reached "
+                         f"its ceiling of {call_cap} model calls. Answer "
+                         f"from what was already gathered.]")
+            agent._emit("recovery", signal="model_calls", step=step)
+            if verbose:
+                print(f"  [gather stopped: {model_calls} model calls "
+                      f"(cfg.max_total_model_calls); moving to answer]",
+                      file=sys.stderr)
+            break
+        if agent._task_budget_exceeded("gather"):
+            harness_note("[Harness: gather stopped -- the task budget "
+                         "ran out. Answer from what was already "
+                         "gathered.]")
+            break
+        step += 1
+        # Steering: lines the user typed mid-run join the turn that has
+        # not been sent yet, so the cached prefix is untouched.
+        for note in steering_mod.drain(getattr(agent.cfg, "_steer", None)):
+            _append_message_text(
+                messages[-1],
+                f"\n\n[The USER says, mid-task: {note}  -- follow this "
+                "over your earlier plan.]",
+            )
+            agent._emit("steer", step=step, chars=len(note))
+            if verbose:
+                print(f"  [steering delivered: {note[:70]}]", file=sys.stderr)
+        model_calls += 1
+        plain = getattr(agent.cfg, "tool_mode", "grammar") == "plain"
+        raw = ""
+        try:
+            if plain:
+                raw = gclient.chat(messages,
+                                   max_tokens=agent.cfg.max_tokens_step,
+                                   stream=False, disable_thinking=True)
+                stepjson = tools_mod.parse_plain_step(raw, step_schema)
+                if stepjson is None:
+                    stepjson = {}
+            else:
+                stepjson = gclient.chat_json(messages, step_schema,
+                                             agent.cfg.max_tokens_step,
+                                             disable_thinking=True)
+        except CancelledError:
+            raise
+        except LLMError as e:
+            # A step that cannot produce JSON ends gather, not the run:
+            # the answer phase works from whatever was gathered. Re-ask
+            # a couple of times first so earlier lookups are not wasted.
+            msg = str(e).lower()
+            if "token limit" in msg or "valid json" in msg:
+                step_recoveries += 1
+                if step_recoveries <= _MAX_GATHER_RECOVERIES:
+                    harness_note(
+                        "[Your last reply hit the output token limit and "
+                        "contained no valid action. Choose your next "
+                        "action now: put ONE short phrase in 'reasoning' "
+                        "(under 10 words) and fill 'action' plus its "
+                        "fields. Reply with the JSON object only.]")
+                    step -= 1        # the failed turn costs no step
+                    continue
+                print(f"  [gather step failed: {str(e)[:120]}...]\n"
+                      "  [proceeding to the answer phase with what was "
+                      "gathered so far]", file=sys.stderr)
+                break
+            raise
+        if not isinstance(stepjson, dict):
+            print(f"  [gather step was {type(stepjson).__name__}, not an "
+                  f"action object; moving to answer]", file=sys.stderr)
+            break
+        # BUG-321: the step grammar allows null fields. Drop them so a
+        # null `file` is the SAME step as a missing one -- signature,
+        # dispatch defaults and the log line agree -- instead of the
+        # literal string "None" reaching the tools and the step log.
+        stepjson = {k: v for k, v in stepjson.items() if v is not None}
+        action = str(stepjson.get("action") or "").strip()
+        why = str(stepjson.get("reasoning") or "").strip()
+        if plain and not action:
+            # A plain-word reply with no recognisable action: re-ask once
+            # with the exact format, then give up and move to the answer.
+            malformed_streak += 1
+            agent._emit("step_rejected", n=step, reason="malformed")
+            agent.steps_log.append(f"{step}. (no action parsed from plain reply)")
+            obs = ("[I could not read an action from your reply. Reply in "
+                   "plain words, ONE action only, e.g. `action read / file "
+                   "src/app.py / lines 10 to 40`, or `action done` when you "
+                   "have enough.]")
+            messages.append({"role": "assistant",
+                             "content": (raw or "(no reply)")})
+            messages.append({"role": "user",
+                             "content": f"{obs}\n\n{nudge(step + 1)}"})
+            budget = max(0, budget - len(obs))
+            agent._fit(messages, gclient)
+            if malformed_streak >= _MAX_MALFORMED_STEPS:
+                break
+            if note_progress(False):
+                break
+            continue
+        sig = _step_signature(stepjson)
+        is_repeat = sig == last_sig
+        if is_repeat:
+            repeated += 1
+        else:
+            last_sig = sig
+            repeated = 1
+
+        # Never dispatch a step whose payload arrived cut off: either the
+        # reply hit the token limit and the salvage kept half a field
+        # (client.truncated_field), or constrained sampling closed a string
+        # at exactly its schema maxLength. Discard without a live-step log
+        # line (it would falsely satisfy the live-evidence gate) and ask
+        # for a shorter or split payload.
+        cut = ""
+        note = ""
+        if getattr(gclient, "step_truncated", False):
+            tf = getattr(gclient, "truncated_field", "")
+            if tf and tf != "reasoning":
+                cut = tf
+                note = (f"your `{tf}` value was cut off by the reply "
+                        f"token limit before it finished")
+        if not cut:
+            props = (step_schema or {}).get("properties", {})
+            for tf, val in stepjson.items():
+                if tf == "reasoning" or not isinstance(val, str):
+                    continue
+                cap = int((props.get(tf) or {}).get("maxLength") or 0)
+                if cap and len(val) >= cap:
+                    cut = tf
+                    note = (f"your `{tf}` value arrived at exactly {cap} "
+                            f"chars -- the schema length cap closed it "
+                            f"mid-payload")
+                    break
+        if cut:
+            payload_cuts += 1
+            agent._emit("payload_cut", n=step, field=cut)
+            agent.steps_log.append(
+                f"{step}. (discarded: `{cut}` payload cut off; NOT "
+                f"executed)")
+            obs = (f"[Step NOT executed: {note}, so running it would "
+                   f"send half a payload. Send ONE shorter step now: "
+                   f"minify it (short names, no comments or extra "
+                   f"spaces), or split the work across two calls"
+                   + ("; build large file content with `write` then "
+                      "`append` chunks" if cut == "content" else "")
+                   + ".]")
+            messages.append({"role": "assistant",
+                             "content": _compact(stepjson)})
+            messages.append({"role": "user",
+                             "content": f"{obs}\n\n{nudge(step + 1)}"})
+            budget = max(0, budget - len(obs))
+            agent._fit(messages, gclient)
+            if verbose:
+                print(f"  [step {step} discarded: `{cut}` payload cut "
+                      f"off ({payload_cuts}/{_MAX_PAYLOAD_CUTS}); NOT "
+                      f"executed]", file=sys.stderr)
+            if payload_cuts >= _MAX_PAYLOAD_CUTS or budget <= 0:
+                if verbose:
+                    print("  [gather stopped: payloads keep arriving "
+                          "cut off; moving to answer]", file=sys.stderr)
+                break
+            # A discarded payload made no retrieval progress.
+            if note_progress(False):
+                break
+            continue
+
+        # BUG-209: a `read` with neither a file nor a symbol names nothing
+        # to fetch. Dispatching it only produces an ERROR observation the
+        # model re-picks ("read (no file) L1-end" three times in a row)
+        # until the no-progress lease dies. Reject it before dispatch, as
+        # a failed step: the failure cache redirects repeats and the
+        # error streak bounds the stall, without spending a live lookup.
+        if action == "read" and not str(stepjson.get("file") or "").strip() \
+                and not str(stepjson.get("symbol") or "").strip():
+            # Name a concrete, copyable example -- a real path from the
+            # index when there is one -- instead of only saying what is
+            # missing: small models repeat the empty read when the
+            # correction stays abstract.
+            example = ""
+            indexed = getattr(agent.index, "files", None) or []
+            if indexed:
+                example = (' Example: {"action":"read","file":'
+                           + json.dumps(indexed[0])
+                           + ',"start":1,"end":100}')
+            obs = ("ERROR: `read` needs a `file` (or a `symbol`) to read. "
+                   "Pick an exact path from the PROJECT MAP, or use "
+                   "`find`/`outline` to locate one first." + example)
+            seen_failures.setdefault(
+                sig, (step, agent.index.generation, agent.fold_count,
+                      mutations))
+            agent.steps_log.append(
+                f"{step}. read (rejected: no file or symbol given)")
+            agent._emit("step", n=step, action=action, detail="(no file)",
+                       obs_chars=len(obs), error=True)
+            messages.append({"role": "assistant",
+                             "content": _compact(stepjson)})
+            messages.append({"role": "user",
+                             "content": f"{obs}\n\n{nudge(step + 1)}"})
+            budget = max(0, budget - len(obs))
+            agent._fit(messages, gclient)
+            malformed_streak += 1
+            agent._emit("step_rejected", n=step, reason="malformed")
+            if verbose:
+                print("  [step rejected: `read` (no file) -- no file or "
+                      f"symbol given ({malformed_streak}/"
+                      f"{_MAX_MALFORMED_STEPS})]", file=sys.stderr)
+            # This path never dispatches, so the ERROR streak below
+            # cannot see it: bound the stall here too.
+            if malformed_streak >= _MAX_MALFORMED_STEPS:
+                if verbose:
+                    print(f"  [gather stopped after {malformed_streak} "
+                          "consecutive malformed steps; moving to answer]",
+                          file=sys.stderr)
+                break
+            if note_progress(False):
+                break
+            continue
+        malformed_streak = 0
+
+        detail = (stepjson.get("file") or stepjson.get("pattern")
+                  or stepjson.get("symbol") or stepjson.get("command") or "")
+        if action == "read":
+            detail = (f"{stepjson.get('file') or stepjson.get('symbol') or '(no file)'} "
+                      f"L{stepjson.get('start', 1)}-{stepjson.get('end', 'end')}")
+        elif action == "move":
+            detail = (f"{stepjson.get('file') or '(no file)'} -> "
+                      f"{stepjson.get('to') or '(no destination)'}")
+        elif action == "run":
+            detail = stepjson.get("command", "")
+        elif action == "run_test":
+            detail = ((stepjson.get("target")
+                       or stepjson.get("file") or "(whole suite)")
+                      + (f" -k {stepjson.get('filter')}"
+                         if stepjson.get("filter") else ""))
+        elif action == "browser":
+            detail = ((stepjson.get("command") or "")
+                      + (f" [{stepjson.get('pattern')}]"
+                         if stepjson.get("pattern") else ""))
+        elif action == "mcp_call":
+            # BUG-1103: the generic file/pattern/symbol fallback is empty
+            # for mcp_call; name the server.tool so the step log and the
+            # events file can answer "which tool ran at step N".
+            detail = (f"{stepjson.get('server') or '(no server)'}."
+                      f"{stepjson.get('tool') or '(no tool)'}")
+        elif action == "lsp":
+            detail = (f"{stepjson.get('symbol') or 'definition'} "
+                      f"{stepjson.get('file') or '(no file)'}")
+        agent.steps_log.append(f"{step}. {action} {detail}  ({why})")
+        if on_step is not None:
+            try:
+                on_step(step)
+            except Exception:
+                pass   # progress reporting must never break the loop
+        if verbose:
+            print(f"  step {step}: {action} {detail}  ({why[:80]})", file=sys.stderr)
+
+        if action == "done":
+            missing = list(agent._unread_files)
+            at_limit = (not unlimited and step >= step_cap)
+            # A `done` salvaged from a reply cut off at the token limit may
+            # be a truncation artifact; ask once to confirm.
+            if getattr(gclient, "step_truncated", False) \
+                    and not done_confirmed and not at_limit:
+                done_confirmed = True
+                messages.append({"role": "assistant",
+                                 "content": _compact(stepjson)})
+                messages.append({"role": "user", "content":
+                    "[Your previous reply hit the output token limit "
+                    "before it finished. If you truly have everything "
+                    "you need, say `done` again with 'reasoning' under 5 "
+                    "words. Otherwise take ONE more lookup.]"})
+                if verbose:
+                    print("  (done after a truncated reply; asking once "
+                          "to confirm)", file=sys.stderr)
+                continue
+            if missing and not at_limit and not read_nudged:
+                # The task names files never `read`; the answer phase
+                # cannot quote unread code. Nudge once per round of
+                # progress, then accept `done`.
+                listing = "\n".join(f"- {f}" for f in missing[:6])
+                read_nudged = True
+                messages.append({"role": "assistant", "content": _compact(stepjson)})
+                messages.append({"role": "user", "content":
+                    "Your task will change these files, but you have not "
+                    "`read` them yet:\n" + listing + "\n"
+                    "Edits must quote a file's text exactly, so you cannot "
+                    "write them blind. `read` each one above (start at line "
+                    "1; the reply tells you how many lines it has), then "
+                    "say done."})
+                if verbose:
+                    print("  (files the task needs were never read; asking "
+                          "it to read them before answering)", file=sys.stderr)
+                continue
+            if not did_read and not at_limit and not read_nudged:
+                # Grep output is trimmed, so edits cannot anchor on it.
+                read_nudged = True
+                messages.append({"role": "assistant", "content": _compact(stepjson)})
+                messages.append({"role": "user", "content":
+                    "You have not read any source yet, only located it. Edits "
+                    "must quote the file exactly, and grep output is trimmed. "
+                    "`read` the lines you intend to change, then say done."})
+                if verbose:
+                    print("  (no source read yet; asking it to read before "
+                          "answering)", file=sys.stderr)
+                continue
+            # Before accepting `done`, make sure every
+            # requirement has at least LOCATED/READ evidence. The cheapest
+            # action is deterministic: read a located anchor, else grep a
+            # specific requirement term. One assist per requirement. The
+            # gate is for multi-requirement tasks; a single clause already
+            # has the read nudge / prefetch path and must not turn an
+            # opt-out into a surprise lookup.
+            if (not at_limit and budget > 0 and agent.requirements
+                    and len(agent.requirements) >= 2):
+                req = agent.requirements.next_unmet()
+                idx = (agent.requirements.items.index(req)
+                       if req is not None else -1)
+                if req is not None and idx not in req_assists:
+                    messages.append({"role": "assistant",
+                                     "content": _compact(stepjson)})
+                    messages.append({"role": "user", "content":
+                        agent.requirements.prompt(req)
+                        + "\n[Harness: taking the cheapest lookup for it "
+                          "now.]"})
+                    if _requirement_assist():
+                        if verbose:
+                            print("  (a requirement was still "
+                                  f"{req.state}; the harness fetched the "
+                                  "cheapest lookup before accepting done)",
+                                  file=sys.stderr)
+                        continue
+            break
+
+        if action == "question":
+            obs = agent._ask_user(str(stepjson.get("content") or ""),
+                                 questions)
+            questions += 1
+            messages.append({"role": "assistant",
+                             "content": _compact(stepjson)})
+            messages.append({"role": "user",
+                             "content": f"RESULT:\n{obs}\n\n{nudge(step + 1)}"})
+            agent.steps_log[-1] += "  [asked the user]"
+            if note_progress(False):
+                break
+            continue
+
+        recent_steps.append(_oscillation_key(stepjson))
+        if len(recent_steps) > _OSCILLATION_WINDOW:
+            del recent_steps[:-_OSCILLATION_WINDOW]
+        osc_period = _detect_oscillation(recent_steps)
+        if osc_period and recover_on:
+            cycle = " -> ".join(
+                f"{a}({t})" if t else a
+                for a, t in recent_steps[-osc_period:])
+            if recover_on and recoveries["oscillation"] < 1:
+                recoveries["oscillation"] += 1
+                note = (f"[STUCK: you are oscillating in a period-"
+                        f"{osc_period} loop ({cycle}); alternating "
+                        "between the same steps cannot add new "
+                        "information. Do something DIFFERENT now: a "
+                        "different file or symbol, `find`/`grep` for "
+                        "what you are missing, or `done` if you already "
+                        "have what you need.]")
+                messages.append({"role": "assistant",
+                                 "content": _compact(stepjson)})
+                messages.append({"role": "user",
+                                 "content": f"{note}\n\n{nudge(step + 1)}"})
+                if agent.requirements and _requirement_assist(tail=True):
+                    if verbose:
+                        print("  [recovery: harness fetched the cheapest "
+                              "lookup for the oldest unmet requirement]",
+                              file=sys.stderr)
+                recent_steps.clear()
+                repeated, last_sig = 0, None
+                agent._emit("recovery", signal="oscillation",
+                           period=osc_period, step=step)
+                if verbose:
+                    print(f"  [recovery: period-{osc_period} oscillation "
+                          f"({cycle}); asking for a different move]",
+                          file=sys.stderr)
+                agent._fit(messages, gclient)
+                if note_progress(False):
+                    break
+                continue
+            if verbose:
+                print(f"  [gather stopped: period-{osc_period} "
+                      f"oscillation ({cycle}); moving to answer]",
+                      file=sys.stderr)
+            break
+
+        if repeated >= _MAX_REPEATED_STEPS:
+            if recover_on and recoveries["repeat"] < 1:
+                recoveries["repeat"] += 1
+                note = (f"[STUCK: you have sent the identical `{action}` "
+                        f"step {repeated} times; its result cannot change. "
+                        "Do something DIFFERENT now: a different file or "
+                        "range, `find`/`grep` for what you are missing, or "
+                        "`done` if you already have what you need.]")
+                messages.append({"role": "assistant",
+                                 "content": _compact(stepjson)})
+                messages.append({"role": "user",
+                                 "content": f"{note}\n\n{nudge(step + 1)}"})
+                # A prompt-only redirect left small models repeating the
+                # same step until the lease ran out (BUG-208). Take the
+                # deterministic requirement assist NOW: its observation
+                # rides with this user turn and moves the oldest unmet
+                # clause forward, so the next turn has new evidence to
+                # act on instead of the same empty choice.
+                if agent.requirements and _requirement_assist(tail=True):
+                    if verbose:
+                        print("  [recovery: harness fetched the cheapest "
+                              "lookup for the oldest unmet requirement]",
+                              file=sys.stderr)
+                repeated, last_sig = 0, None
+                agent._emit("recovery", signal="repeat", step=step)
+                if verbose:
+                    print(f"  [recovery: the same `{action}` step was "
+                          f"repeated; asking for a different move]",
+                          file=sys.stderr)
+                agent._fit(messages, gclient)
+                if note_progress(False):
+                    break
+                continue
+            if verbose:
+                print(f"  [gather stopped: the model repeated the same "
+                      f"`{action}` step {repeated} times; moving to "
+                      f"answer]", file=sys.stderr)
+            break
+
+        # Suppress an identical read-only step outright after the first
+        # repeat: its result cannot change, and a small model meeting an
+        # unchanged action space re-picks it until the lease dies
+        # (BUG-208's five identical reads). Mutating steps stay
+        # dispatchable -- a re-run after a change is legitimate work.
+        dedup_step = is_repeat and action not in _MUTATING
+        earlier = ran.get(sig) if action in _CACHEABLE_ACTIONS else None
+        if earlier is not None and (earlier[1] != agent.index.generation
+                                    or earlier[2] != agent.fold_count
+                                    or earlier[3] != mutations):
+            earlier = None       # the world or the conversation changed
+        failed_earlier = (seen_failures.get(sig)
+                          if action not in _MUTATING else None)
+        if failed_earlier is not None and (
+                failed_earlier[1] != agent.index.generation
+                or failed_earlier[2] != agent.fold_count
+                or failed_earlier[3] != mutations):
+            # A mutation may have created the missing file or fixed the
+            # cause: the same step is legitimate work again.
+            failed_earlier = None
+        if dedup_step:
+            # Identical to the previous (read-only) step: skip the dispatch.
+            obs = (f"[This exact `{action}` step already ran and its "
+                   "result is above. Repeating it cannot add information "
+                   "-- choose a different query/path or say done.]")
+        elif earlier is not None:
+            # The same read-only query ran earlier (not just one step ago)
+            # and nothing changed since: point at it instead of paying for
+            # the same observation twice.
+            obs = (f"[This exact `{action}` already ran at step "
+                   f"{earlier[0]} and nothing changed since; its result is "
+                   "earlier in this conversation. Use it, or choose a "
+                   "different query.]")
+            agent._emit("cached_step", action=action, first=earlier[0])
+        elif failed_earlier is not None:
+            # BUG-320: the same step already FAILED and nothing changed
+            # since -- dispatching it again can only repeat the error.
+            obs = (f"[This exact `{action}` step already failed at step "
+                   f"{failed_earlier[0]} and nothing changed since. "
+                   "Repeating it cannot succeed -- check the path/range "
+                   "against the PROJECT MAP, choose a different query, "
+                   "or say done.]")
+            agent._emit("cached_failure", action=action,
+                       first=failed_earlier[0])
+        else:
+            try:
+                hk = agent._hook("pre_tool", action=action,
+                                args={k: v for k, v in stepjson.items()
+                                      if v not in ("", 0, None)
+                                      and k != "reasoning"})
+                if not hk.denied and action == "run":
+                    hk = agent._hook("pre_run", command=str(
+                        stepjson.get("command", "")))
+                if hk.denied:
+                    obs = (f"ERROR: `{action}` was blocked by a pre_tool "
+                           f"hook: {hk.message}")
+                else:
+                    obs = _agent_attr("dispatch", dispatch)(agent.index, agent.cfg, stepjson,
+                                   client=agent.client)
+                    post = agent._hook("post_run" if action == "run"
+                                      else "post_tool", action=action,
+                                      ok=not obs.startswith("ERROR"))
+                    if post.context and not obs.startswith("ERROR"):
+                        obs += f"\n[hook output: {post.context}]"
+                if (action in ("run", "run_test", "screenshot", "browser")
+                        and not obs.startswith("ERROR")):
+                    agent.live_evidence_ok = True
+                    agent.live_evidence_kinds.add(action)
+            except Exception as e:
+                # A tool failure becomes an ERROR observation, not a crash.
+                print(f"  [{action} tool failed: "
+                      f"{type(e).__name__}: {e}]", file=sys.stderr)
+                obs = (f"ERROR: {action} failed "
+                       f"({type(e).__name__}): {str(e)[:200]}")
+            # Output from outside the project's own text is fenced as
+            # data, control characters are stripped, and instruction-like
+            # wording is flagged (small models are suggestible).
+            obs = safety.frame(action, obs, agent.cfg)
+            obs = agent._cap_observation(action, obs)
+            if action in _CACHEABLE_ACTIONS and not obs.startswith("ERROR"):
+                ran[sig] = (step, agent.index.generation, agent.fold_count,
+                            mutations)
+            if action not in _MUTATING and obs.startswith("ERROR"):
+                seen_failures.setdefault(
+                    sig, (step, agent.index.generation, agent.fold_count,
+                          mutations))
+            if action in _MUTATING:
+                mutations += 1
+        # The cut almost always lands inside 'reasoning'; tell the model
+        # so it stops writing essays.
+        if getattr(gclient, "step_truncated", False):
+            obs += ("\n[Note: your previous reply hit the output token "
+                    "limit before finishing its reasoning. Keep 'reasoning' "
+                    "under 10 words -- long ones get cut off and wasted.]")
+            # If the cut landed inside `content` of a write step, give the
+            # chunk size that fits one message (dispatch() refuses the
+            # oversized write).
+            if action in ("write", "append") and \
+                    len((stepjson.get("content") or "").splitlines()) > \
+                    max(1, int(getattr(agent.cfg, "max_write_lines", 0) or 0)):
+                obs += (f"\n[Your `{action}` was CUT OFF mid-content by the "
+                        "output token limit -- it was NOT applied. Split it: "
+                        f"`write` at most ~80 lines now; then `append` the "
+                        "next ~80. Repeat `append` until the file is "
+                        "complete. Never put a whole large file in one "
+                        "reply.]")
+        duplicate_read = False
+        read_delta = None
+        step_progress = False
+        if action in ("read", "context") and not obs.startswith("ERROR"):
+            # Tokenizer-aware hard budget (cfg.max_read_tokens) applied
+            # BEFORE the source is displayed and before the ledger sees
+            # it: a clipped read has its header rewritten to the range
+            # that was actually delivered, so the span recorded below
+            # credits only the lines the model was shown.
+            obs = agent._clip_read_to_token_budget(obs)
+            # A read is progress only when it shows lines not already in the
+            # span ledger; an exact duplicate is replaced by a compact note
+            # so the model does not lock onto one range.
+            m = _READ_HEAD_RX.match(obs)
+            if m:
+                key = _norm_key(m.group(1))
+                s_, e_ = int(m.group(2)), int(m.group(3))
+                prior = list(spans.get(key, []))
+                new_lines = _read_has_new_lines(obs, prior)
+                step_progress = new_lines
+                read_delta = _delta_len(obs, prior)
+                duplicate_read = (action == "read" and not new_lines)
+                spans.setdefault(key, []).append((s_, e_))
+                if agent.requirements:
+                    agent.requirements.observe_read(
+                        m.group(1).strip(), s_, e_, obs, agent.index)
+                if duplicate_read:
+                    obs = (f"{m.group(1).strip()} lines {s_}-{e_}: "
+                           "[already read; this range contains no new "
+                           "source. Do not repeat it -- choose `done` or "
+                           "a different file/range.]")
+            if not duplicate_read:
+                did_read = True
+                read_nudged = False     # progress re-arms the coverage nudge
+                # Path-scoped rules ride the OBSERVATION TAIL only, never
+                # the system prompt: mid-gather prompt edits would break
+                # the byte-stable prefix the server cache pins.
+                if m:
+                    obs += agent._scoped_rules(m.group(1).strip())
+                elif action == "context":
+                    rel = str(stepjson.get("file") or "").strip()
+                    if not rel:
+                        fm = _FILE_CTX_RX.search(obs)
+                        rel = fm.group(1) if fm else ""
+                    if rel:
+                        obs += agent._scoped_rules(rel)
+            agent._unread_files = agent._compute_unread(agent._targets_text)
+        # Progress also means a lookup step RESOLVED a symbol the ledger
+        # has never seen: naming a definition is information the answer
+        # phase could not derive from an earlier turn.
+        sym = str(stepjson.get("symbol") or "").strip().lower()
+        if (sym and action in ("read", "context")
+                and not obs.startswith("ERROR")
+                and sym not in resolved_symbols):
+            resolved_symbols.add(sym)
+            step_progress = True
+        if action == "api" and not obs.startswith("ERROR"):
+            # Exact public signatures are new evidence even though no
+            # project file/line range was read.
+            step_progress = True
+        # An ERROR is navigation feedback, not source: record it compactly
+        # so the SOURCE section does not look populated without code.
+        if obs.startswith("ERROR"):
+            error_streak += 1
+            duplicate_reads = 0      # an error is not a read
+            arg = (stepjson.get("file") or stepjson.get("pattern")
+                   or stepjson.get("symbol") or stepjson.get("command") or "")
+            arg = arg if isinstance(arg, str) else str(arg)
+            agent._record_failed_hypothesis(
+                f"{action} {arg}".strip(), obs)
+            item = f"--- {action} {arg} failed: {obs[:160]}"
+            gathered.append(item)
+            agent._emit("step", n=step, action=action, detail=arg[:120],
+                       obs_chars=len(obs), error=True,
+                       **_obs_code_fields(obs))
+            messages.append({"role": "assistant", "content": _compact(stepjson)})
+            messages.append({"role": "user",
+                             "content": f"{obs}\n\n{nudge(step + 1)}"})
+            # Charge errors too, so a model repeating one failing step
+            # cannot loop forever at max_steps = 0.
+            budget = max(0, budget - len(obs))
+            agent._fit(messages, gclient)
+            if error_streak >= _MAX_CONSECUTIVE_ERRORS:
+                if recover_on and recoveries["errors"] < 1 and budget > 0:
+                    recoveries["errors"] += 1
+                    _append_message_text(
+                        messages[-1],
+                        f"\n\n[STUCK: your last {error_streak} actions "
+                        "all failed. Re-read the PROJECT MAP for exact "
+                        "paths and line ranges; use `find` or `outline` "
+                        "to get a valid file name before `read`; never "
+                        "invent a range.]",
+                    )
+                    error_streak = 0
+                    agent._emit("recovery", signal="errors", step=step)
+                    if verbose:
+                        print("  [recovery: several failed steps in a row; "
+                              "pointing the model back at the map]",
+                              file=sys.stderr)
+                    continue
+                if verbose:
+                    print(f"  [gather stopped after {error_streak} "
+                          f"consecutive failed steps; moving to answer]",
+                          file=sys.stderr)
+                break
+            if budget <= 0:
+                if verbose:
+                    print("  [context budget exhausted; moving to answer]",
+                          file=sys.stderr)
+                break
+            if note_progress(False):      # an ERROR showed no new source
+                break
+            continue
+        error_streak = 0
+        if agent.requirements:
+            if action in ("write", "append", "move", "delete", "rename",
+                          "rename_symbol"):
+                target = (stepjson.get("file") or stepjson.get("to") or "")
+                agent.requirements.observe_patch(str(target), obs)
+            elif action not in ("read", "context"):
+                agent.requirements.observe_search(
+                    action, stepjson, obs, agent.index)
+        # Reads are charged by new lines only (the eviction pass at the
+        # end dedups the conversation).
+        if read_delta is not None:
+            if read_delta > budget:
+                obs = ((obs[:budget] if budget > 0 else "") +
+                       "\n[truncated: context budget reached]")
+                budget = 0
+                # BUG-309: the span ledger already credited the header's
+                # range; the cut just removed lines the model never saw.
+                # Shrink the entry to the delivered lines so a later read
+                # of them is not a false "already read" duplicate.
+                seq = spans.get(key)
+                if seq:
+                    end_ = _delivered_end(obs, s_)
+                    if end_ >= s_:
+                        seq[-1] = (s_, end_)
+                    else:
+                        seq.pop()
+            else:
+                budget = max(0, budget - read_delta)
+        else:
+            if len(obs) > budget:
+                obs = ((obs[:budget] if budget > 0 else "") +
+                       "\n[truncated: context budget reached]")
+                budget = 0
+            else:
+                budget = max(0, budget - len(obs))
+
+        if duplicate_read:
+            duplicate_reads += 1
+            if duplicate_reads >= _MAX_DUPLICATE_READS:
+                if recover_on and recoveries["dup"] < 1:
+                    recoveries["dup"] += 1
+                    duplicate_reads = 0
+                    obs += ("\n[STUCK: you keep re-reading lines you "
+                            "already have. They are above in this "
+                            "conversation. Read a DIFFERENT range or "
+                            "file, or say `done`.]")
+                    agent._emit("recovery", signal="duplicate_reads",
+                               step=step)
+                    if verbose:
+                        print("  [recovery: repeated reads without new "
+                              "source; asking for a new range]",
+                              file=sys.stderr)
+                else:
+                    if verbose:
+                        print("  [gather stopped: the model repeated the "
+                              "same read without new source; moving to "
+                              "answer]", file=sys.stderr)
+                    break
+        else:
+            duplicate_reads = 0
+
+        arg = (stepjson.get("file") or stepjson.get("pattern")
+               or stepjson.get("symbol") or stepjson.get("command"))
+        arg = arg if isinstance(arg, str) else ("" if arg is None else str(arg))
+        if action == "outline":
+            # Outlines are navigation only; keep them out of the answer prompt.
+            item = (f"--- outline {arg} (used for navigation; "
+                    f"{len(agent.index.in_file(agent.index.resolve_file(arg) or ''))} units)")
+        else:
+            item = f"--- {action} {arg}\n{obs}"
+        if not duplicate_read:
+            gathered.append(item)
+
+        if action in ("read", "context") and not duplicate_read:
+            # Content-address what the model was ACTUALLY shown: the obs
+            # here has survived the token clip, the char-budget cut and
+            # any scoped-rule note, so the span records the delivered
+            # lines, not the requested ones.
+            agent._record_evidence(obs, step)
+        agent._emit("step", n=step, action=action, detail=str(detail)[:120],
+                   obs_chars=len(obs), duplicate=duplicate_read,
+                   **_obs_code_fields(obs))
+        messages.append({"role": "assistant", "content": _compact(stepjson)})
+        messages.append({"role": "user",
+                         "content": f"RESULT:\n{obs}\n\n{nudge(step + 1)}"})
+
+        # The live conversation can outgrow the server's window even when
+        # the char budget has room (some servers reject the request,
+        # others silently drop the middle of the prompt): fold the older
+        # band ONCE (see fold.py) instead of trimming turn by turn.
+        agent._fit(messages, gclient)
+
+        if budget <= 0:
+            if verbose:
+                print("  [context budget exhausted; moving to answer]", file=sys.stderr)
+            break
+
+        if note_progress(step_progress):
+            break
+
+    # A stall exit on a multi-requirement task still gets one
+    # deterministic requirement lookup while budget remains. It is appended
+    # at the tail, never rewriting a cached prefix, and costs no model call.
+    if (budget > 0 and agent.requirements
+            and len(agent.requirements) >= 2):
+        req = agent.requirements.next_unmet()
+        if req is not None:
+            idx = agent.requirements.items.index(req)
+            if idx not in req_assists:
+                harness_note(agent.requirements.prompt(req)
+                             + "\n[Harness: one final deterministic "
+                               "lookup for it.]")
+                if _requirement_assist(tail=True):
+                    if verbose:
+                        print("  [gather stalled; the harness fetched "
+                              "the oldest unmet requirement]",
+                              file=sys.stderr)
+
+    # P6 (A4.2): one bounded post-gather prefetch when named targets are
+    # still unread or no ranked top-3 file was read.
+    if getattr(agent.cfg, "prefetch_targets", 0):
+        did_read = agent._post_gather_prefetch(
+            task, messages, gathered, spans, nudge, verbose) or did_read
+
+    agent.read_any = did_read
+    # Rewrite the SOURCE items down to the lines each read was first to
+    # show, so the answer phase sees every line once. The live
+    # conversation is NOT rewritten: it is only needed for answer
+    # continuation, which wants the cached prefix untouched.
+    new_items = _evict_duplicate_reads([], gathered, spans)
+    digest = agent._read_digest(spans)
+    if digest:
+        new_items = new_items + [digest]
+    # Pinned source is part of the SELECTED context, not a lookup result:
+    # keep it first so every downstream packer sees it before automatic
+    # evidence and can never drop it.
+    if agent.pinned_context:
+        new_items = [agent.pinned_context] + new_items
+    agent.gathered_source = "\n\n".join(new_items)
+    agent._emit("gather_done", steps=step, files_read=len(spans),
+               folds=agent.fold_count, lossy=agent._lossy,
+               gathered_chars=len(agent.gathered_source))
+    # The live conversation after user0 (tool steps + results). Hashing it
+    # lets the report show whether folding/eviction changed the request
+    # without retaining a single line of its content.
+    try:
+        history = messages[2:] if len(messages) > 2 else []
+        if history:
+            prompt_inspect_mod.note_section(
+                "gather:history",
+                json.dumps(history, ensure_ascii=False, default=str),
+                disposition=("truncated"
+                             if (agent._lossy or agent.fold_count) else "kept"),
+                reason=(f"messages={len(history)}; folds={agent.fold_count}; "
+                        f"lossy={agent._lossy}"))
+        else:
+            prompt_inspect_mod.note_disabled(
+                "gather:history", "no lookup turns")
+    except Exception:
+        pass
+    agent._prompt_finish()
+    agent._prompt_rest()
+    return "\n\n".join(new_items)
+
+def read_digest(agent, spans: dict) -> str:
+    """One line per file read during gather: the merged line ranges and
+    the definitions they cover. A cheap durable record of the lookups,
+    appended to the gathered source, so the answer phase keeps the map
+    even when eviction has dropped the original RESULT turns."""
+    lines = []
+    for key in sorted(spans):
+        folded = _fold_spans(spans[key])
+        ranges = ", ".join(f"{a}-{b}" for a, b in folded[:8])
+        if len(folded) > 8:
+            ranges += ", ..."
+        rel = agent.index.resolve_file(key) or key
+        names = []
+        for c in agent.index.in_file(rel):
+            if c.kind in ("module", "reference") \
+                    or c.qualname in ("module", "__trailing__"):
+                continue
+            if any(c.start <= b and a <= (c.scope_end or c.end)
+                   for a, b in folded):
+                names.append(c.qualname)
+        line = f"- {rel} lines {ranges}"
+        if names:
+            shown = ", ".join(names[:6])
+            if len(names) > 6:
+                shown += f", +{len(names) - 6} more"
+            line += f" ({shown})"
+        lines.append(line)
+    if not lines:
+        return ""
+    return ("--- digest (files read during gather)\n"
+            + "\n".join(lines))[:2000]
+
+# ------------------------------------------------------ coverage bookkeeping
+def file_token_match(r: str, w: str) -> bool:
+    """True when the normalised task token `w` names the normalised index
+    path `r`: exactly, or as the path's trailing segment (a bare `app.py`
+    naming `web/app.py`). The REVERSE was the reported misread: a task
+    naming `web/app.py` also matched a root `app.py`, so an unrelated
+    same-named file was forced-read and the "not yet read" nudge never
+    cleared after the real target was read in full.
+    """
+    return r == w or r.endswith("/" + w)
+
+def task_file_targets(agent, task: str) -> set[str]:
+    """Normalised paths mentioned in the task text. Only tokens containing
+    a slash or a dot-extension count, so prose words are ignored."""
+    out = set()
+    for t in _FILE_TOKEN_RX.findall(task or ""):
+        if "/" in t or _FILE_EXT_RX.search(t):
+            out.add(_norm_key(t))
+    return out
+
+def compute_unread(agent, task: str) -> list[str]:
+    """Files the task names but no successful `read` covered, as entries
+    like "prep/sentences.js (not yet read -- it has 222 lines, use start=1
+    end=222)". Any successful read of a file counts as coverage; grep hits
+    and ERROR lines do not."""
+    wanted = agent._task_file_targets(task)
+    if not wanted:
+        return []
+    matched: dict[str, str] = {}          # normalised rel -> canonical rel
+    for rel in agent.index.files:
+        r = _norm_key(rel)
+        for w in wanted:
+            if file_token_match(r, w):
+                matched[r] = rel
+    if not matched:
+        return []
+    missing = []
+    for low, rel in sorted(matched.items()):
+        if agent._read_spans.get(low):
+            continue
+        try:
+            lines = fileio.read_lines(agent.index.root / rel)
+            if lines and lines[-1] == "" and len(lines) > 1:
+                lines = lines[:-1]   # same convention as tool_read
+            if not lines or lines == [""]:
+                continue             # an empty file needs no read
+            n = max(1, len(lines))
+        except OSError:
+            n = 0
+        hint = f"it has {n} lines, use start=1 end={n}" if n else \
+               "it does not exist on disk yet"
+        missing.append(f"{rel} (not yet read -- {hint})")
+    return missing
+
+def post_gather_prefetch(agent, task, messages, gathered, spans, nudge,
+                          verbose) -> bool:
+    """P6 (A4.2): after gather, if named targets are still unread or no
+    ranked top-3 file was read, do ONE extra read through the normal tool
+    path (2.3's mechanism) -- a bounded expansion, never a new loop.
+    Returns True when it read something."""
+    if int(getattr(agent.cfg, "prefetch_targets", 0) or 0) <= 0:
+        return False
+    from .. import rank as rank_mod
+    max_lines = max(1, int(getattr(agent.cfg, "max_read_lines", 200) or 200))
+
+    def lines_of(rel):
+        try:
+            lines = fileio.read_lines(agent.index.root / rel)
+            if lines and lines[-1] == "" and len(lines) > 1:
+                lines = lines[:-1]
+            return max(1, len(lines)) if lines and lines != [""] else 0
+        except OSError:
+            return 0
+
+    target = None
+    # Trigger 1: a task-named file no `read` covered yet.
+    wanted = agent._task_file_targets(task)
+    for rel in sorted(agent.index.files):
+        r = _norm_key(rel)
+        if any(file_token_match(r, w)
+               for w in wanted) and not agent._read_spans.get(r):
+            n = lines_of(rel)
+            if n:
+                target = (rel, 1, min(n, max_lines))
+                break
+    # Trigger 2: zero reads of any ranked top-3 file.
+    if target is None:
+        for rk in rank_mod.rank_files(agent.index, task)[:3]:
+            if not agent._read_spans.get(_norm_key(rk.file)):
+                n = lines_of(rk.file)
+                if n:
+                    target = (rk.file, 1, min(n, max_lines))
+                break
+    if target is None:
+        return False
+    rel, start, end = target
+    if end <= 0:
+        return False
+    stepjson = {"action": "read", "file": rel, "start": start,
+                "end": end, "reasoning": "prefetch"}
+    try:
+        obs = _agent_attr("dispatch", dispatch)(agent.index, agent.cfg, stepjson, client=agent.client)
+    except Exception:
+        return False
+    obs = safety.frame("read", obs, agent.cfg)
+    obs = agent._cap_observation("read", obs)
+    if obs.startswith("ERROR"):
+        return False
+    # Same token budget as live reads, so the ledger credits exactly the
+    # lines the prefetch actually displayed.
+    obs = agent._clip_read_to_token_budget(obs)
+    m = _READ_HEAD_RX.match(obs)
+    if m:
+        spans.setdefault(_norm_key(m.group(1)), []).append(
+            (int(m.group(2)), int(m.group(3))))
+    agent._record_evidence(obs, 0)      # prefetch displays = step 0
+    gathered.append(f"--- read {rel}\n{obs}")
+    agent.steps_log.append(f"post read {rel} L{start}-{end}  (prefetch)")
+    messages.append({"role": "assistant", "content": _compact(stepjson)})
+    messages.append({"role": "user",
+                     "content": f"RESULT:\n{obs}\n\n{nudge(1)}"})
+    agent._unread_files = agent._compute_unread(agent._targets_text)
+    if verbose:
+        print(f"  (post-gather prefetch: read {rel})", file=sys.stderr)
+    return True
+
+def prefetch_step0(agent, task: str, messages: list, gathered: list,
+                    spans: dict, budget: int, nudge, verbose: bool,
+                    client=None) -> int:
+    """Read up to `cfg.prefetch_targets` task-named files and symbols
+    before the first model step, through the normal tool path so `spans`,
+    `gathered` and `steps_log` update. Returns the remaining char budget.
+    Prefetch reads do not count toward `max_steps`; the whole step-0 band
+    is capped at a quarter of the observation room."""
+    limit = max(0, int(getattr(agent.cfg, "prefetch_targets", 0) or 0))
+    if limit <= 0 or budget <= 0:
+        return budget
+    from .. import rank as rank_mod
+    max_lines = max(1, int(getattr(agent.cfg, "max_read_lines", 200) or 200))
+    est = getattr(agent.client if client is None else client,
+                  "estimate_tokens", None) or estimate_tokens
+    room = max(1, agent._room()) // 4        # <= 25% of the observation room
+
+    wanted = agent._task_file_targets(task)
+    named: dict[str, str] = {}              # normalised key -> canonical rel
+    for rel in agent.index.files:
+        r = _norm_key(rel)
+        for w in wanted:
+            if file_token_match(r, w):
+                named[r] = rel
+
+    def lines_of(rel: str) -> int:
+        try:
+            lines = fileio.read_lines(agent.index.root / rel)
+            if lines and lines[-1] == "" and len(lines) > 1:
+                lines = lines[:-1]
+            return max(1, len(lines)) if lines and lines != [""] else 0
+        except OSError:
+            return 0
+
+    targets: list[tuple[str, int, int]] = []
+    seen: set[str] = set()
+    # 1) task-named files small enough to read whole.
+    for rel in sorted(named.values()):
+        n = lines_of(rel)
+        if 0 < n <= max_lines:
+            seen.add(rel)
+            targets.append((rel, 1, n))
+    # 2) the files defining task-named symbols, trimmed to max_read_lines.
+    for c in rank_mod.task_symbols(agent.index, task):
+        if c.file in seen:
+            continue
+        end = c.scope_end or c.end
+        if end - c.start + 1 > max_lines:
+            end = c.start + max_lines - 1
+        seen.add(c.file)
+        targets.append((c.file, c.start, end))
+
+    spent = 0                                # prefetched tokens so far
+    prefetched = 0
+    for rel, start, end in targets[:limit]:
+        if prefetched >= limit or budget <= 0 or spent >= room:
+            break
+        stepjson = {"action": "read", "file": rel, "start": start,
+                    "end": end, "reasoning": "prefetch"}
+        try:
+            obs = _agent_attr("dispatch", dispatch)(agent.index, agent.cfg, stepjson,
+                           client=agent.client)
+        except Exception:
+            continue
+        obs = safety.frame("read", obs, agent.cfg)
+        obs = agent._cap_observation("read", obs)
+        if obs.startswith("ERROR"):
+            continue
+        obs = agent._clip_read_to_token_budget(obs)
+        m = _READ_HEAD_RX.match(obs)
+        if m:
+            spans.setdefault(_norm_key(m.group(1)), []).append(
+                (int(m.group(2)), int(m.group(3))))
+            delta = _delta_len(obs, [])
+        else:
+            delta = len(obs)
+        agent._record_evidence(obs, 0)  # prefetch displays = step 0
+        budget = max(0, budget - delta)
+        gathered.append(f"--- read {rel}\n{obs}")
+        agent.steps_log.append(f"0. read {rel} L{start}-{end}  (prefetch)")
+        messages.append({"role": "assistant", "content": _compact(stepjson)})
+        messages.append({"role": "user",
+                         "content": f"RESULT:\n{obs}\n\n{nudge(1)}"})
+        spent += est(obs)
+        prefetched += 1
+    agent._unread_files = agent._compute_unread(agent._targets_text)
+    return budget

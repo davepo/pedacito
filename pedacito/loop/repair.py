@@ -1,0 +1,1768 @@
+"""Repair helpers, failure identity/diff, repair lesson distiller, and post-edit test loop."""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+from .. import events as events_mod
+from .. import fileio
+from .. import index as index_mod
+from .. import prompts as prompts_mod
+from .. import security as security_mod
+from .. import test_classify, testsel, workspace
+from ..edits import Result, locate, parse_edits
+from ..llm import CancelledError, LLMError
+from .context import _fold_spans
+from .gather import _NEED_HINT
+from .types import (
+    _SEMANTIC_FAILURE_RE,
+    FailureDiff,
+    FailureIdentity,
+    _RedRun,
+    _loop_attr,
+    _project_rel,
+    _same_rel,
+    _suggest_escalation,
+    fileio_norm,
+)
+from .verify import (
+    _dom_wanted,
+    _failure_score,
+    _frontend_enabled,
+    _merge_repair_results,
+    _new_contract_errors,
+    _new_dom_errors,
+    _new_frontend_errors,
+    _new_static_errors,
+    _note_tests_not_run,
+    _run_shadow_tests,
+    _run_tests,
+    _shadow_unavailable,
+    _static_enabled,
+    _test_run_consent,
+)
+
+
+_PATH_LINE_RE = re.compile(
+    r"((?:[A-Za-z]:)?[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,8}):\d+")
+
+
+def _gate_flagged_files(errors) -> set:
+    """Files a deterministic gate finding names as broken: its `.file` field
+    plus any `path:line` location in the message. Test-FAILURE findings are
+    excluded -- a failing assertion is not proof the TEST is wrong, and
+    exempting the failing test would defeat the repair test-lock (#46)."""
+    out: set = set()
+    for f in errors or ():
+        if getattr(f, "kind", "") == "tests":
+            continue
+        path = getattr(f, "file", "") or ""
+        if path:
+            out.add(fileio.path_key(path))
+        msg = getattr(f, "message", "") or str(f)
+        for m in _PATH_LINE_RE.finditer(msg):
+            out.add(fileio.path_key(m.group(1)))
+    return out
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_PYTEST_SUMMARY_RE = re.compile(
+    r"(?m)^(?P<kind>FAILED|ERROR)\s+(?P<id>.+?)"
+    r"(?:\s+-\s+(?P<reason>.*))?$")
+_PYTEST_SECTION_RE = re.compile(r"^=+\s*(?:FAILURES|ERRORS)\s*=+$")
+_PYTEST_SHORT_RE = re.compile(r"^=+\s*short test summary info\s*=+$")
+_PYTEST_BLOCK_RE = re.compile(r"^_{3,}\s*(?P<name>.+?)\s*_{3,}$")
+_PYTEST_LOCATION_RE = re.compile(
+    r"^(?P<file>[^\s:][^:]*):(?P<line>\d+):\s*(?P<rest>.*)$")
+_PYTEST_FRAME_RE = re.compile(
+    r'^\s*File\s+"(?P<file>[^"]+)",\s+line\s+(?P<line>\d+),'
+    r'\s+in\s+(?P<func>.*)$', re.M)
+_TRACEBACK_EXC_RE = re.compile(
+    r"(?m)^(?P<exc>[A-Za-z_][\w.]*(?:Error|Exception|Failure|Exit))\b"
+    r"(?::\s*(?P<msg>.*))?$")
+# Node `--test` output (BUG-322): the TAP reporter prints `not ok N - name`
+# with an indented YAML detail block; the default spec reporter prints a
+# `✖ name` line with an indented AssertionError + stack. Neither matches the
+# pytest regexes, so without these every Node failure classified as 0/0/0/0.
+_NODE_TAP_NOTOK_RE = re.compile(r"^\s*not ok\s+\d+\s+-\s+(?P<name>.+?)\s*$")
+_NODE_SPEC_FAIL_RE = re.compile(
+    r"^\s*(?:✖|✗|×)\s+(?P<name>.+?)\s*(?:\(\d[\d.]*\s*ms\))?\s*$")
+
+def _normalise_test_id(test_id: str) -> str:
+    """Normalise path separators and a leading `./` so the same node id from
+    two runs compares equal; keep the class/function/param suffix intact."""
+    parts = str(test_id or "").strip().split("::")
+    head = parts[0].replace("\\", "/")
+    while head.startswith("./"):
+        head = head[2:]
+    return "::".join([head] + parts[1:])
+
+
+def _normalise_failure_signature(text: str) -> str:
+    """A stable assertion signature: whitespace, ANSI colour, object
+    addresses, source paths and line numbers are normalised; the assertion and
+    exception wording survives so two different failures stay distinguishable.
+    """
+    sig = _ANSI_ESCAPE_RE.sub("", str(text or ""))
+    sig = re.sub(r"0x[0-9a-fA-F]+", "0x<addr>", sig)
+    sig = re.sub(
+        r"(?<![\w])(?:[A-Za-z]:)?(?:[/\\][^\s:]+)+"
+        r"\.(?:py|pyw|js|jsx|ts|tsx|rb|go|rs|java|c|cc|cpp|h|hpp|cs|php|kt|"
+        r"kts|swift|scala|lua)(?::\d+)?", "<path>", sig)
+    sig = re.sub(
+        r"\b[\w./\\-]+\.(?:py|pyw|js|jsx|ts|tsx|rb|go|rs|java|c|cc|cpp|h|"
+        r"hpp|cs|php|kt|kts|swift|scala|lua):\d+\b", "<path>", sig)
+    sig = re.sub(r"\bline \d+\b", "line <n>", sig, flags=re.IGNORECASE)
+    sig = re.sub(r"\s+", " ", sig).strip()
+    return sig[:240] or "(no assertion message)"
+
+
+def _pytest_summary_rows(text: str) -> list[tuple[str, str, str]]:
+    """(kind, node id, reason) rows from pytest's short summary."""
+    rows = []
+    for m in _PYTEST_SUMMARY_RE.finditer(text or ""):
+        node_id = m.group("id").strip()
+        if not node_id:
+            continue
+        rows.append((m.group("kind").lower(), _normalise_test_id(node_id),
+                     _normalise_failure_signature(m.group("reason") or "")))
+    return rows
+
+
+def _pytest_failure_blocks(text: str) -> list[tuple[str, str]]:
+    """(header name, block text) for each pytest FAILURES/ERRORS section."""
+    blocks: list[tuple[str, str]] = []
+    in_failures = False
+    name = ""
+    buf: list[str] = []
+
+    def flush() -> None:
+        nonlocal name, buf
+        if name:
+            body = "\n".join(buf).strip("\n")
+            if body.strip():
+                blocks.append((name, body))
+        name, buf = "", []
+
+    for line in (text or "").splitlines():
+        if _PYTEST_SECTION_RE.match(line):
+            flush()
+            in_failures = True
+            continue
+        if _PYTEST_SHORT_RE.match(line):
+            flush()
+            in_failures = False
+            continue
+        if not in_failures:
+            continue
+        m = _PYTEST_BLOCK_RE.match(line)
+        if m:
+            flush()
+            name = m.group("name").strip()
+            continue
+        if name:
+            buf.append(line)
+    flush()
+    return blocks
+
+
+def _block_failure(name: str, block: str,
+                   node_id: str = "") -> FailureIdentity:
+    """Build a FailureIdentity from one pytest traceback/assertion block."""
+    lines = block.splitlines()
+    reason = ""
+    for ln in lines:
+        stripped = ln.lstrip()
+        if stripped.startswith("E ") or stripped == "E":
+            reason = stripped[1:].strip()
+            if reason:
+                break
+    loc_file, loc_line, loc_rest = "", 0, ""
+    for ln in reversed(lines):
+        m = _PYTEST_LOCATION_RE.match(ln.strip())
+        if not m:
+            continue
+        candidate = m.group("file").strip()
+        if "." in candidate or "/" in candidate or "\\" in candidate:
+            loc_file = candidate
+            loc_line = int(m.group("line"))
+            loc_rest = m.group("rest").strip()
+            break
+    if not reason:
+        reason = loc_rest
+    if not reason:
+        m = _TRACEBACK_EXC_RE.search(block)
+        if m:
+            reason = (m.group("exc")
+                      + (": " + m.group("msg") if m.group("msg") else ""))
+    frames = [(m.group("file"), int(m.group("line")), m.group("func").strip())
+              for m in _PYTEST_FRAME_RE.finditer(block)]
+    if not node_id:
+        if "::" in name:
+            node_id = name
+        elif loc_file:
+            node_id = f"{loc_file}::{name}"
+        else:
+            node_id = name
+    node_id = _normalise_test_id(node_id)
+    return FailureIdentity(
+        node_id, _normalise_failure_signature(reason),
+        "failed", loc_file, loc_line, block, frames)
+
+
+def _block_match(node_id: str, blocks: list[tuple[str, str]],
+                 used: set[int]) -> int | None:
+    """Index of the failure block that belongs to `node_id`, if any."""
+    tail = node_id.split("::")[-1]
+    bare = tail.split("[", 1)[0]
+    for i, (name, _body) in enumerate(blocks):
+        if i in used:
+            continue
+        n_tail = name.split("::")[-1].split("[", 1)[0]
+        if (name == node_id or name == tail
+                or node_id.endswith("::" + name)
+                or n_tail == bare):
+            return i
+    return None
+
+
+# A file-level TAP wrapper (`not ok N - tests/foo.test.js`) aggregates the
+# file's subtests; the real failing identities are the subtests inside it
+# (BUG-221). Recognise the wrapper by its test-file name.
+_NODE_TEST_FILE_RE = re.compile(r"\.(?:test|spec)\.[cm]?[jt]s$")
+# The spec reporter's `✖ failing tests:` line introduces the summary re-list,
+# not a test of its own; counting it inflated every red suite by one and
+# invented a spurious new/fixed identity when the baseline used TAP (BUG-221).
+_NODE_SPEC_HEADER_RE = re.compile(r"^failing tests:?$", re.IGNORECASE)
+
+
+def _node_error_message(block: list[str]) -> str:
+    """The assertion message from a TAP detail block. A quoted/plain
+    `error: '...'` value is taken as-is; a YAML block scalar (`error: |-` /
+    `>-`) carries its message on the following lines, so the literal `|-`
+    indicator must not become the signature (BUG-221)."""
+    for k, bl in enumerate(block):
+        em = re.match(r"error:\s*(.*)$", bl)
+        if not em:
+            continue
+        val = em.group(1).strip()
+        if re.fullmatch(r"[|>][+-]?", val):
+            msg: list[str] = []
+            for nxt in block[k + 1:]:
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*:(?:\s|$)", nxt) \
+                        or nxt == "...":
+                    break
+                if nxt:
+                    msg.append(nxt)
+            return " ".join(msg).strip()
+        return val.strip("'\"")
+    return ""
+
+
+def _node_subtests_from_block(btext: str) -> list[FailureIdentity]:
+    """The nested `not ok` subtests inside a file-level wrapper's detail block,
+    as identities keyed by the subtest name (BUG-221). The block's lines are
+    already de-indented, so each subtest runs from its `not ok` line to the
+    next one."""
+    lines = btext.splitlines()
+    marks = [i for i, ln in enumerate(lines) if _NODE_TAP_NOTOK_RE.match(ln)]
+    out: list[FailureIdentity] = []
+    for k, i in enumerate(marks):
+        m = _NODE_TAP_NOTOK_RE.match(lines[i])
+        name = re.sub(r"\s+", " ", m.group("name").strip())
+        end = marks[k + 1] if k + 1 < len(marks) else len(lines)
+        sub = [ln.strip() for ln in lines[i + 1:end] if ln.strip()]
+        stext = "\n".join(sub)
+        sig = _node_error_message(sub)
+        if not sig:
+            for bl in sub:
+                if re.search(r"\b\w*(?:Error|Exception)\b", bl):
+                    sig = bl
+                    break
+        file, lineno = "", 0
+        lm = re.search(r"location:\s*'?([^':\n]+):(\d+)", stext)
+        if lm:
+            file, lineno = lm.group(1), int(lm.group(2))
+        info = FailureIdentity("node::" + name,
+                               _normalise_failure_signature(sig or name),
+                               "failed")
+        info.file, info.line = file, lineno
+        info.block = stext
+        out.append(info)
+    return out
+
+
+def _node_failure_identities(text: str) -> dict[str, FailureIdentity]:
+    """Failing-test identities from Node `--test` output (TAP or spec reporter,
+    BUG-322). Each `not ok N - name` / `✖ name` line plus its indented detail
+    block becomes one identity keyed by the test name, with the assertion
+    signature and source location parsed out of the block.
+
+    BUG-221: the spec reporter's `✖ failing tests:` summary header is not a
+    test, and a file-level TAP wrapper (`not ok N - tests/foo.test.js`) is an
+    aggregate of its subtests, not a failure of its own. Counting either
+    inflated the totals and invented spurious new/fixed identities when the
+    baseline and the current run used different reporter/command shapes."""
+    infos: dict[str, FailureIdentity] = {}
+    lines = (text or "").splitlines()
+    i, n = 0, len(lines)
+    while i < n:
+        m = (_NODE_TAP_NOTOK_RE.match(lines[i])
+             or _NODE_SPEC_FAIL_RE.match(lines[i]))
+        if not m:
+            i += 1
+            continue
+        name = re.sub(r"\s+", " ", m.group("name").strip())
+        if _NODE_SPEC_HEADER_RE.match(name):
+            i += 1
+            continue
+        j = i + 1
+        block: list[str] = []
+        while j < n and (lines[j][:1] in (" ", "\t") or not lines[j].strip()):
+            if lines[j].strip():
+                block.append(lines[j].strip())
+            j += 1
+        btext = "\n".join(block)
+        # A file-level wrapper stands for its subtests: emit those instead so
+        # the identity is the actual test, stable across reporter shapes. A
+        # wrapper with no subtests (a module-link failure) stays one identity.
+        if _NODE_TEST_FILE_RE.search(name):
+            subs = _node_subtests_from_block(btext)
+            if subs:
+                for info in subs:
+                    infos[info.test_id] = info
+                i = j
+                continue
+        sig = _node_error_message(block)
+        if not sig:
+            for bl in block:
+                if re.search(r"\b\w*(?:Error|Exception)\b", bl):
+                    sig = bl
+                    break
+        signature = _normalise_failure_signature(sig or name)
+        file, lineno = "", 0
+        lm = re.search(r"location:\s*'?([^':\n]+):(\d+)", btext)
+        if lm:
+            file, lineno = lm.group(1), int(lm.group(2))
+        else:
+            fm = re.search(r"at\s+[^\n(]*\(?([^()\s]+):(\d+):\d+\)?", btext)
+            if fm:
+                file, lineno = fm.group(1), int(fm.group(2))
+        info = FailureIdentity("node::" + name, signature, "failed")
+        info.file, info.line = file, lineno
+        info.block = btext
+        infos[info.test_id] = info
+        i = j
+    return infos
+
+
+def failure_identities(output: str) -> dict[str, FailureIdentity]:
+    """Stable failing-test identities from a pytest or Node `--test` run, keyed
+    by node id / test name.
+
+    The short summary supplies ids and reasons; the FAILURES/ERRORS blocks
+    add the source location and project traceback frames. When a run has no
+    pytest summary (truncated output, another runner) a bare traceback still
+    yields one signature-keyed identity rather than silently losing the
+    failure. No model call and no file I/O happen here."""
+    text = _ANSI_ESCAPE_RE.sub("", output or "")
+    blocks = _pytest_failure_blocks(text)
+    infos: dict[str, FailureIdentity] = {}
+    used: set[int] = set()
+    for kind, node_id, reason in _pytest_summary_rows(text):
+        info = FailureIdentity(node_id, reason, kind)
+        i = _block_match(node_id, blocks, used)
+        if i is not None:
+            used.add(i)
+            detail = _block_failure(blocks[i][0], blocks[i][1], node_id)
+            info.file, info.line = detail.file, detail.line
+            info.block, info.frames = detail.block, detail.frames
+            if info.signature.startswith("(no assertion"):
+                info.signature = detail.signature
+        infos[node_id] = info
+    for i, (name, block) in enumerate(blocks):
+        if i in used:
+            continue
+        info = _block_failure(name, block)
+        if not info.test_id:
+            info.test_id = f"signature::{info.signature}"
+        if info.test_id in infos:
+            old = infos[info.test_id]
+            old.file, old.line = info.file, info.line
+            old.block, old.frames = info.block, info.frames
+            if old.signature.startswith("(no assertion"):
+                old.signature = info.signature
+        else:
+            infos[info.test_id] = info
+    if not infos:
+        # Node `--test` (TAP / spec) before the bare-traceback fallback, so a
+        # red Node suite classifies by identity instead of 0/0/0/0 (BUG-322).
+        infos = _node_failure_identities(text)
+    if not infos:
+        frames = [(m.group("file"), int(m.group("line")),
+                   m.group("func").strip())
+                  for m in _PYTEST_FRAME_RE.finditer(text)]
+        m = None
+        for m in _TRACEBACK_EXC_RE.finditer(text):
+            pass
+        if frames or m:
+            reason = ((m.group("exc")
+                       + (": " + m.group("msg") if m.group("msg") else ""))
+                      if m else "test failed")
+            signature = _normalise_failure_signature(reason)
+            ident = ("output::" + signature)
+            info = FailureIdentity(ident, signature, "error")
+            if frames:
+                info.frames = frames
+                info.file, info.line = frames[-1][0], frames[-1][1]
+            infos[ident] = info
+    return infos
+
+
+# Aliases used by callers that describe the parse step rather than the result.
+parse_failure_identities = failure_identities
+_failure_identities = failure_identities
+
+
+def classify_failures(baseline_output: str,
+                      current_output: str) -> FailureDiff:
+    """Diff post-edit failures against the pre-edit baseline by identity.
+
+    `new` is a current node id that was not failing before (or a signature
+    when ids are unavailable); `fixed` is a baseline id that is gone;
+    `still_failing` is the baseline intersection. A new failure is a repair
+    trigger even when the total failure count is unchanged."""
+    before = _loop_attr("failure_identities", failure_identities)(baseline_output)
+    after = _loop_attr("failure_identities", failure_identities)(current_output)
+    diff = FailureDiff(pre_existing=list(before.values()))
+    for key, failure in after.items():
+        if key in before:
+            diff.still_failing.append(failure)
+        else:
+            diff.new.append(failure)
+    diff.fixed = [failure for key, failure in before.items()
+                  if key not in after]
+    return diff
+
+
+_classify_failures = classify_failures
+
+def _source_window(root: Path, rel: str, line: int,
+                   max_lines: int = 15) -> tuple[str, int, int, str]:
+    """(numbered window, first line, last line, rel) around `line`; 15 lines
+    by default, with the implicated line marked `>>`."""
+    project_rel = _project_rel(root, rel)
+    if not project_rel:
+        return "", 0, 0, ""
+    try:
+        text = (Path(root) / project_rel).read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return "", 0, 0, project_rel
+    lines = text.split("\n")
+    if lines and lines[-1] == "" and len(lines) > 1:
+        lines.pop()
+    if not lines:
+        return "", 0, 0, project_rel
+    hit = max(1, min(int(line or 1), len(lines)))
+    before = max(1, max_lines // 2)
+    start = max(1, hit - before)
+    end = min(len(lines), start + max_lines - 1)
+    start = max(1, end - max_lines + 1)
+    shown = []
+    for i in range(start, end + 1):
+        mark = ">>" if i == hit else "  "
+        shown.append(f"{mark}{i:>4}| {lines[i - 1]}")
+    return "\n".join(shown), start, end, project_rel
+
+
+def _test_def_line(root: Path, test_id: str) -> int:
+    """Line of the test function named by a node id, when the traceback did
+    not record one (used to anchor the assertion window)."""
+    if "::" not in (test_id or ""):
+        return 0
+    file_part, _, tail = test_id.partition("::")
+    func = tail.split("::")[-1].split("[", 1)[0].strip()
+    rel = _project_rel(root, file_part)
+    if not rel or not func:
+        return 0
+    try:
+        lines = (Path(root) / rel).read_text(
+            encoding="utf-8", errors="replace").split("\n")
+    except OSError:
+        return 0
+    rx = re.compile(r"^\s*(?:async\s+)?def\s+" + re.escape(func) + r"\s*\(")
+    for i, line in enumerate(lines, 1):
+        if rx.match(line):
+            return i
+    return 0
+
+
+def _assertion_anchor(root: Path, failure: FailureIdentity) -> tuple[str, int]:
+    """(project file, line) of the failing assertion window."""
+    test_file = (failure.test_id.split("::", 1)[0]
+                 if "::" in (failure.test_id or "") else "")
+    if failure.file and failure.line:
+        if not test_file or _same_rel(failure.file, test_file):
+            return failure.file, failure.line
+    line = _test_def_line(root, failure.test_id)
+    if line:
+        return test_file, line
+    return (failure.file or test_file), failure.line
+
+
+def _project_frame(root: Path, failure: FailureIdentity,
+                   test_rel: str = "") -> tuple[str, int, str] | None:
+    """The innermost project-owned traceback frame outside the test file."""
+    for file, line, func in reversed(failure.frames or ()):
+        rel = _project_rel(root, file)
+        if not rel:
+            continue
+        if test_rel and _same_rel(rel, test_rel):
+            continue
+        return rel, int(line or 0), func
+    return None
+
+
+def traceback_repair_packet(root: Path, diff: FailureDiff,
+                            current=None) -> str:
+    """A compact, structured repair payload for a failed post-edit test run.
+
+    Only project-owned frames are quoted (`.venv`/site-packages are dropped).
+    Each new failure gets its normalized signature, a ~15-line failing-test
+    assertion window, and a ~15-line window around the innermost implicated
+    project traceback frame. Fixed and pre-existing ids are listed so the
+    model neither re-fixes old red tests nor chases unrelated ones."""
+    current = current or {}
+    focus = list(diff.new) or list(diff.still_failing) or list(current.values())
+    out = ["TRACEBACK REPAIR PACKET",
+           f"Failure identity diff: {len(diff.new)} new, {len(diff.fixed)} "
+           f"fixed, {len(diff.still_failing)} still failing, "
+           f"{len(diff.pre_existing)} pre-existing."]
+    if diff.fixed:
+        out.append("Fixed since the pre-edit baseline: "
+                   + ", ".join(f.test_id for f in diff.fixed[:5]))
+    if diff.still_failing:
+        out.append("Pre-existing failures still red (NOT caused by this edit): "
+                   + ", ".join(f.test_id for f in diff.still_failing[:5]))
+    if not focus:
+        out.append("No structured pytest node ids were parsed from the output.")
+        return "\n".join(out)
+    for failure in focus[:3]:
+        out.append("")
+        out.append(f"FAILING TEST: {failure.test_id}")
+        out.append(f"NORMALIZED FAILURE SIGNATURE: {failure.signature}")
+        anchor, line = _assertion_anchor(root, failure)
+        window, start, end, rel = _source_window(root, anchor, line)
+        if window:
+            out.append(f"ASSERTION WINDOW ({rel}:{start}-{end}):")
+            out.append(window)
+        test_rel = (_project_rel(root, failure.test_id.split("::", 1)[0])
+                    if "::" in (failure.test_id or "") else rel)
+        frame = _project_frame(root, failure, test_rel)
+        if frame:
+            frame_rel, frame_line, func = frame
+            fwindow, fs, fe, frel = _source_window(
+                root, frame_rel, frame_line)
+            if fwindow:
+                out.append(
+                    f"PROJECT TRACEBACK FRAME ({frel}:{frame_line}, in "
+                    f"{func or '?'}) window {fs}-{fe}:")
+                out.append(fwindow)
+    text = "\n".join(out)
+    return text[:9000]
+
+
+# Internal names kept short where the call sites read better.
+_traceback_packet = traceback_repair_packet
+
+def _emit_test_category(root, cfg, round_: int, c, quarantined=False) -> None:
+    events_mod.emit_test_category(
+        events_mod.get(root, cfg), round_=round_, category=c.kind,
+        node_id=c.node_id, baseline=c.baseline, rerun=c.rerun,
+        reason=c.reason, quarantined=quarantined)
+
+
+def _classify_new_failures(root, cfg, idx, changed, out, base_out, diff,
+                           reruns: dict, skip: set) -> dict:
+    """{node id: TestClassification} for each new failure of a red run.
+
+    A failing node is rerun at most once per verify run (`reruns` remembers
+    every verdict across repair rounds) and at most `MAX_RERUN_NODES` nodes are
+    rerun. Nodes without a stable pytest id, a file inside the project, or
+    budget are classified `unknown` and are not rerun. `skip` holds quarantined
+    ids, which are reported but never rerun or repaired."""
+    base = testsel.impacted_base(root, cfg, changed)
+    verdicts: dict = {}
+    for fail in diff.new:
+        nid = fail.test_id
+        if nid in skip:
+            continue
+        if nid in reruns:
+            verdicts[nid] = reruns[nid]
+            continue
+        bstatus = test_classify.baseline_status(
+            base_out, _loop_attr("failure_identities", failure_identities)(base_out or ""), nid)
+        cmd = test_classify.rerun_command(base, nid)
+        if not cmd or not test_classify.node_file_inside(root, nid):
+            verdicts[nid] = test_classify.TestClassification(
+                "unknown", nid, bstatus, "not_run",
+                "no stable node id to rerun; the failure is unverified")
+            continue
+        if len(reruns) >= test_classify.MAX_RERUN_NODES:
+            verdicts[nid] = test_classify.TestClassification(
+                "unknown", nid, bstatus, "not_run",
+                "rerun budget for this verify run is spent")
+            continue
+        passed, rerun_out = testsel.run_command(root, cfg, cmd)
+        verdict = test_classify.classify_test_failure(
+            out, test_classify.NodeRerun(nid, bool(passed), rerun_out or ""),
+            base_out)
+        reruns[nid] = verdict
+        verdicts[nid] = verdict
+    return verdicts
+
+
+def _triage_red_run(root, cfg, idx, changed, out, base_out, desc, diff,
+                    current, reruns: dict, quarantine: dict,
+                    round_: int) -> _RedRun:
+    """Decide which failures of a red run may enter model repair (WP-4105D).
+
+    Infrastructure stops (timeout, collection error, missing dependency,
+    infrastructure) consume no rerun. A recorded-history pre-existing failure and
+    an all-pre-existing red suite keep their legacy handling. Otherwise each new
+    failure is classified and only `real_failure` is repairable."""
+    infra = test_classify.classify_output_kind(
+        out, has_node_failures=test_classify.has_test_node(current))
+    if infra:
+        note = test_classify.TestClassification(
+            infra, "", "absent" if not base_out else "not_failing", "not_run",
+            f"{infra}: the run stopped before a test verdict; not repaired")
+        _loop_attr("_emit_test_category", _emit_test_category)(root, cfg, round_, note)
+        return _RedRun((), True, infra, note.reason)
+    if not diff.new:
+        if not current:
+            return _RedRun((), True, "unknown",
+                           "no failing test could be identified")
+        return _RedRun((), False, "", "")
+    if not base_out and testsel.PRE_EXISTING_LABEL in desc:
+        return _RedRun((), False, "", "")
+
+    quarantined = {f.test_id for f in diff.new if f.test_id in quarantine}
+    verdicts = _loop_attr("_classify_new_failures", _classify_new_failures)(root, cfg, idx, changed, out, base_out,
+                                      diff, reruns, quarantined)
+    real: list[FailureIdentity] = []
+    unverified: list[str] = []
+    category = ""
+    for fail in diff.new:
+        nid = fail.test_id
+        if nid in quarantined:
+            q = quarantine[nid]
+            events_mod.emit_test_category(
+                events_mod.get(root, cfg), round_=round_,
+                category="quarantined", node_id=nid, baseline="failed",
+                rerun="not_run", reason=f"{q.reason} (until {q.expires})",
+                quarantined=True)
+            unverified.append(f"quarantined: {nid}")
+            category = category or "quarantined"
+            continue
+        verdict = verdicts[nid]
+        _loop_attr("_emit_test_category", _emit_test_category)(root, cfg, round_, verdict)
+        if verdict.kind in test_classify.REPAIRABLE_KINDS:
+            real.append(fail)
+        else:
+            unverified.append(f"{verdict.kind}: {nid}")
+            category = category or verdict.kind
+    if real:
+        return _RedRun(tuple(real), False, "real_failure",
+                       f"{len(real)} attributable failure(s)")
+    return _RedRun((), True, category or "unknown",
+                   "; ".join(unverified)[:300])
+
+_LESSON_FILE_RE = re.compile(
+    r"[\w./\\-]+\.(?:py|js|mjs|cjs|jsx|ts|tsx|html|htm|css)\b")
+
+
+def _lesson_file(name: str) -> str:
+    """A lesson's file path: forward slashes and leading `./` segments removed,
+    case preserved (the ledger retires a lesson only when its file is gone, so
+    the name must still match the file on disk). `str.lstrip("./")` would strip
+    the leading dot of `.eslintrc.js` and lose the file."""
+    p = fileio.normalise_rel(name)
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def distill_repair_lesson(failure_text: str, check_label: str = ""):
+    """Reduce one gate/test failure blob to (kind, one-line lesson, files),
+    or None when no known pattern explains it. `check_label` is the gate
+    name the loop uses ("frontend contract", "static gate", "tests", ...);
+    the first recognizable pattern wins, so findings text should put the
+    root failure first. Deterministic: same text, same lesson, forever."""
+    text = str(failure_text or "")
+    if not text.strip():
+        return None
+    files = sorted({_lesson_file(m.group(0))
+                    for m in _LESSON_FILE_RE.finditer(text)})[:6]
+
+    def row(kind, msg):
+        return (kind, " ".join(str(msg).split())[:200], files)
+
+    m = re.search(r"queries DOM element '([^']+)'", text)
+    if m:
+        return row("dom_id_mismatch",
+                   f"{m.group(1)} was queried by JS but no rendered element "
+                   f"carried that id -- add the id to the template or query "
+                   f"what exists ({', '.join(files[:3]) or 'see finding'})")
+    m = re.search(r"references missing (?:script|stylesheet) asset "
+                  r"'([^']+)'", text)
+    if m:
+        return row("asset_404",
+                   f"HTML linked '{m.group(1)}' which did not exist -- "
+                   f"create the file or fix the path before linking it")
+    if re.search(r"does not parse|syntax error near", text):
+        return row("js_syntax",
+                   "an edit left a JS file unparsable -- a browser aborts "
+                   "the whole file on one syntax error; re-check the parse "
+                   "before calling a JS edit done")
+    if re.search(r"SyntaxError", text):
+        return row("syntax_error",
+                   "an edit left a Python file unparsable -- the traceback "
+                   "points at the line; fix the exact spot, not the outline")
+    m = re.search(r"undefined name '([^']+)'|NameError: name '([^']+)'",
+                  text)
+    if m:
+        name = m.group(1) or m.group(2)
+        return row("avoid_missing_import",
+                   f"'{name}' was used without being imported or defined at "
+                   f"that point -- import it where it is used, do not patch "
+                   f"around the name later")
+    m = re.search(r"cannot import name '?([^'\s]+)'?"
+                  r"|No module named '?([\w.\-]+)'?", text)
+    if m:
+        name = m.group(1) or m.group(2)
+        return row("missing_export",
+                   f"'{name}' could not be imported from the module that was "
+                   f"expected to provide it -- check the exporter's real "
+                   f"names (and the installed packages) before importing")
+    m = re.search(r"unexpected keyword argument '?([^'\s]+)'?"
+                  r"|(?:takes|accepts) \d+ positional arguments?", text)
+    if m:
+        detail = (f"keyword {m.group(1)}" if m.group(1)
+                  else "the positional count")
+        return row("signature_contract",
+                   "a call site did not match the function's real signature "
+                   f"(the caller disagreed on {detail}) -- reconcile caller "
+                   f"and callee in one step, never by renaming around it")
+    m = re.search(r"has no attribute '?([^'\s:]+)'?", text)
+    if m:
+        return row("missing_symbol",
+                   f"the module had no attribute '{m.group(1)}' at runtime "
+                   f"-- grep the exporter for the real name before calling it")
+    m = re.search(r"(?:FAILED|ERROR) ([\w./]+\.py::[\w.\[\]\-:]+)", text)
+    if m:
+        return row("broke_a_test",
+                   f"the last change made {m.group(1)} fail -- read what it "
+                   f"pins before editing the code it guards")
+    if re.search(r"^FAILED |^E +assert", text, re.M):
+        return row("failing_assertion",
+                   "an assertion the task was supposed to satisfy still "
+                   "failed -- run the test after the edit, not just before")
+    return None
+
+
+def _note_repair_failure(pending: list, kind: str, text: str,
+                         seen: set | None = None,
+                         recordable: bool = True) -> None:
+    """Remember a gate/test failure for later lesson distillation; the first
+    entry per kind wins (root causes precede follow-on noise). `seen`, when
+    given, collects the distilled failure kind even when no repair can follow
+    (`recordable` false): the lesson-effectiveness counters (R5) count every
+    failure a run observed, not only the ones it could mend."""
+    if seen is not None:
+        lesson = _loop_attr("distill_repair_lesson", distill_repair_lesson)(text, kind)
+        if lesson is not None:
+            seen.add(lesson[0])
+    if not recordable:
+        return
+    if any(k == kind for k, _ in pending):
+        return
+    pending.append((kind, str(text or "")[:6000]))
+
+
+def _note_lesson_run(root, cfg, kinds, injected=None) -> None:
+    """One observed check run against the lesson ledger's effectiveness
+    counters (R5); a retirement is surfaced as an event, and nothing here may
+    raise into the loop."""
+    try:
+        from .. import memory
+        out = memory.note_lesson_run(root, kinds, cfg, injected=injected)
+        if out.get("retired"):
+            events_mod.get(root, cfg).emit(
+                "lesson_retired", lessons=out["retired"],
+                reason="no avoided failure in "
+                       f"{memory._LESSON_RETIRE_RUNS} observed runs")
+    except Exception:
+        pass
+
+
+def _note_baseline_lesson_run(root, cfg, baseline) -> None:
+    """The pre-edit baseline is an observed check run too (BUG-213): count it
+    against the lesson ledger even when the task later applies nothing and
+    the post-edit path never runs. Kinds come from the same distillation the
+    post-edit gates use; `injected` is the ledger as it stood before the run,
+    so a lesson distilled mid-run is not counted against its own baseline."""
+    if baseline is None:
+        return
+    ok, out, _desc = baseline
+    kinds: set = set()
+    if not ok:
+        lesson = _loop_attr("distill_repair_lesson", distill_repair_lesson)(out, "tests")
+        if lesson is not None:
+            kinds.add(lesson[0])
+    _loop_attr("_note_lesson_run", _note_lesson_run)(root, cfg, kinds, _loop_attr("_injected_lessons", _injected_lessons)(root))
+
+
+def _injected_lessons(root) -> set | None:
+    """The lesson ids a run's prompt carries: the live ledger at run start.
+    None when the ledger cannot be read (count every live lesson then)."""
+    try:
+        from .. import memory
+        return {r.get("lesson_id") for r in memory.load_anti_patterns(root)}
+    except Exception:
+        return None
+
+
+def _record_repair_lesson(root, cfg, pending: list,
+                          only_kinds=None, skip_kinds=None) -> int:
+    """Distill each remembered failure whose kind is in scope into the
+    ledger and remove it from `pending`. Gate findings are in scope once the
+    deterministic re-check passes; test findings need a green test run.
+    Returns the number of lessons recorded."""
+    n = 0
+    keep = []
+    for kind, text in pending:
+        k = str(kind).strip().lower()
+        if (only_kinds is not None and k not in only_kinds
+                or skip_kinds is not None and k in skip_kinds):
+            keep.append((kind, text))
+            continue
+        lesson = _loop_attr("distill_repair_lesson", distill_repair_lesson)(text, k)
+        if lesson is not None:
+            try:
+                from .. import memory
+                if memory.record_anti_pattern(root, lesson[0], lesson[1],
+                                              lesson[2], cfg) is not None:
+                    n += 1
+            except Exception:
+                pass
+    pending[:] = keep
+    return n
+
+
+def _restore_rejected_files(root, backup_dir, rels, idx, cfg):
+    """BUG-218: put the files a failed gate rejected back to their pre-task
+    bytes, so an unrepairable violation is not left sitting in the tree.
+
+    A file the task MODIFIED is restored from the snapshot (first copy wins,
+    so these are the pre-task bytes); a file the task CREATED has no snapshot
+    copy and is removed instead. Returns (restored, deleted, idx). A None
+    backup_dir (review/dry runs, or a caller with no snapshot) is a graceful
+    no-op. Never raises: a rollback that cannot run must not sink the report
+    of the failure that triggered it."""
+    restored: list[str] = []
+    deleted: list[str] = []
+    if backup_dir is None:
+        return restored, deleted, idx
+    from .. import security
+    backup_dir = Path(backup_dir)
+    root = Path(root)
+    try:
+        created = set(fileio.created_manifest(backup_dir).read_text(
+            encoding="utf-8").splitlines())
+    except OSError:
+        created = set()
+    for rel in dict.fromkeys(rels):
+        rel = fileio.normalise_rel(rel)
+        if not rel:
+            continue
+        try:
+            dest = security.resolve_safe_path(root, rel)
+        except Exception:
+            continue
+        src = backup_dir / rel
+        if src.is_file():
+            try:
+                fileio.copy_file_atomic(src, dest)
+                restored.append(rel)
+            except OSError:
+                continue
+        elif rel in created and dest.is_file():
+            try:
+                dest.unlink()
+                deleted.append(rel)
+            except OSError:
+                continue
+            # A deleted file's stale index entry dies on the next refresh;
+            # re-indexing a path that no longer exists only logs a warning.
+            continue
+        else:
+            continue
+        try:
+            idx = index_mod.reindex_file(idx, rel, cfg)
+        except Exception:
+            pass
+    return restored, deleted, idx
+
+
+def _run_autofix_pass(root, cfg, results, reply, changed):
+    """Run the opt-in §3.4 autofix ladder before the model repair rounds.
+
+    A retained candidate is already committed to disk by `run_autofix`; here we
+    only refresh the in-memory `Result.after` buffers for the kept files so the
+    syntax gate and any later review diff see the fixed content, and note the
+    outcome in the reply. A discarded candidate (or any exception) leaves
+    `results`/`reply` untouched so the ordinary model repair proceeds.
+    """
+    try:
+        from .. import autofix as autofix_mod
+        from .. import env_resolve as env_resolve_mod
+        env = env_resolve_mod.resolve_environment(root)
+        deadline = getattr(cfg, "_task_deadline", 0) or None
+        result = autofix_mod.run_autofix(root, changed, cfg=cfg, env=env,
+                                         deadline=deadline)
+    except Exception as exc:
+        try:
+            workspace.log_event(root, f"autofix skipped: {exc}", "WARN")
+        except Exception:
+            pass
+        return results, reply
+    if not result.verified:
+        return results, reply
+    kept = set(result.kept)
+    refreshed: list = []
+    for r in results:
+        rel = fileio_norm(getattr(r, "file", ""))
+        if getattr(r, "ok", False) and rel and rel in kept:
+            try:
+                path = security_mod.resolve_safe_path(root, rel)
+                text, _style = fileio.read(path)
+                r.after = text
+                r.message = (str(getattr(r, "message", "") or "").rstrip()
+                             + f" [autofix: {result.reason}]")
+            except Exception:
+                pass
+        refreshed.append(r)
+    note = (f"\n\n[Pedacito autofixed {len(kept)} file(s) before repair: "
+            f"{result.reason}.]")
+    return refreshed, (reply.rstrip() + note if reply.strip() else reply)
+
+
+def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
+                     baseline, edit_files, collect=None, lsp=()):
+    """After edits were written, run the impacted tests (`verify_tests`).
+
+    Before every subprocess run the dry-applied buffers are parsed in-process:
+    a NEW syntax error rejects the hunk immediately and only the parser
+    diagnostic + 10-line window goes to repair. Once the patch parses, the
+    fast static gate (TECHNIQUES.md #19) scans the changed files on disk for
+    NEW undefined names / bad `__all__` entries / misplaced imports -- also
+    zero subprocess, zero tokens. Then failures are diffed by stable test
+    identity against the pre-edit baseline (`new` / `fixed` / `pre-existing` /
+    `still_failing`), and any `new` failure repairs even when the total count
+    did not rise. Repair receives a structured
+    Traceback Repair Packet, not the raw output tail.
+
+    Returns (results, reply, tests_ok); tests_ok is None when the tests did
+    not run (verification off, or no test command), else the last run's
+    pass/fail -- surfaced as TaskResult.tests_ok for `ask --strict` and the
+    eval scorer. `collect`, when given, receives every gate finding the run
+    could NOT repair: the edits still landed, so `applied` stays true, and a
+    caller that reports the task finished has to be told the last gate verdict
+    was red (one RPC `ask` answered `applied: true` for a module graph that
+    could not link).
+
+    The in-process gates are NOT gated on `allow_shell`: they parse and
+    scan files in this process (TECHNIQUES.md #19/#23), and the only
+    subprocess they would have protected -- pytest -- already declines to
+    run without the flags. A config that disabled the shell used to disable
+    every check too, so an `ask` build could report "applied and verified"
+    while its ES module graph could not even link; now the gates always
+    vet, and only the test subprocess honours the flags. BUG-1006 amended
+    that last sentence: a test command the USER granted (`--verify` naming
+    one, or `test_command`) carries its own consent -- the final gate and
+    the ledger already run and record exactly that command every task, so
+    the ladder may too.
+    """
+    tests_wanted = bool(getattr(cfg, "verify_tests", False)) \
+        and (bool(getattr(cfg, "allow_shell", False))
+             or _loop_attr("_test_run_consent", _test_run_consent)(cfg))
+    gates_wanted = (_loop_attr("_static_enabled", _static_enabled)(cfg) or _loop_attr("_frontend_enabled", _frontend_enabled)(cfg)
+                    or bool(getattr(cfg, "interface_lock", True))
+                    or _loop_attr("_dom_wanted", _dom_wanted)(cfg) or bool(lsp))
+    if not (tests_wanted or gates_wanted):
+        _loop_attr("_note_tests_not_run", _note_tests_not_run)(root, cfg, task)
+        return results, reply, None, False
+    from .. import verify as verify_mod
+
+    def unresolved(kind: str, errors) -> None:
+        """Hand the caller the gate errors this run ended on."""
+        if collect is None:
+            return
+        for e in list(errors)[:20]:
+            text = getattr(e, "message", None) or str(e)
+            collect.append(verify_mod.Finding(kind, "error", "", str(text)))
+
+    def unresolved_tests(severity, diff, score, out, triage=None) -> None:
+        """Record a red suite as a finding so task.findings / RPC blockers name
+        it even without --strict (BUG-323). A purely pre-existing failure is a
+        warning (R2: it predates this task); a new failure is an error. A red
+        run that could not be attributed (WP-4105D) stays an error and says so."""
+        if collect is None:
+            return
+        if triage is not None and triage.unverified:
+            msg = (f"the test run is red and NOT verified "
+                   f"({triage.category}): {triage.summary or 'no attributable failure'}")
+        elif diff.new:
+            msg = (f"{len(diff.new)} new test failure(s) introduced by this "
+                   f"task; {len(diff.still_failing)} still failing")
+        elif score > 0:
+            msg = (f"the test suite is still red: {score} failure(s), "
+                   f"{len(diff.pre_existing)} pre-existing")
+        else:
+            msg = "the test suite is still failing after this task"
+        tail = [ln for ln in (out or "").strip().splitlines() if ln.strip()][-6:]
+        if tail:
+            msg += "\n" + "\n".join(tail)
+        collect.append(verify_mod.Finding("tests", severity, "", msg))
+
+    def rollback_frontend(errors) -> None:
+        """BUG-218: the frontend gate ended unresolved -- restore the files it
+        rejected to their pre-task bytes so a broken module graph is not left
+        in the tree. The wording above stays honest (the edits DID land); this
+        is the cleanup at the failure exit, not a claim the write was refused.
+        """
+        nonlocal idx
+        from .. import spec as spec_mod
+        rels = [spec_mod.contract_error_file(e) for e in errors]
+        rels = [r for r in rels if r]
+        if not rels:
+            return
+        restored, deleted, idx = _loop_attr("_restore_rejected_files", _restore_rejected_files)(
+            root, backup_dir, rels, idx, cfg)
+        if restored or deleted:
+            workspace.log_event(
+                root, "frontend gate unresolved: restored "
+                      f"{len(restored)} rejected file(s) to their pre-task "
+                      f"bytes and removed {len(deleted)} created file(s) so "
+                      "the broken contract is not left in the tree", "WARN")
+            print(f"  [frontend gate: could not repair; rolled back "
+                  f"{len(restored)} modified and removed {len(deleted)} "
+                  "created file(s) to the pre-task state]", file=sys.stderr)
+
+    changed = sorted({r.file for r in results if r.ok and r.file}) or edit_files
+    if getattr(cfg, "autofix_enabled", False) and changed:
+        # §3.4 autofix ladder: try the project's own deterministic fixers on an
+        # independent shadow copy BEFORE the model repair rounds. A retained
+        # candidate is committed to disk here, so the gates below re-check the
+        # fixed content and the model is only asked to repair what remains.
+        results, reply = _loop_attr("_run_autofix_pass", _run_autofix_pass)(root, cfg, results, reply, changed)
+        changed = (sorted({fileio_norm(r.file) for r in results if r.ok and r.file})
+                   or edit_files)
+    base_out = (baseline[1] if baseline is not None and not baseline[0]
+                else "")
+    base_failures = _loop_attr("failure_identities", failure_identities)(base_out)
+    base_score = _loop_attr("_failure_score", _failure_score)(base_out) if base_out else 0
+    reruns: dict = {}              # node id -> verdict, one rerun per node (WP-4105D)
+    quarantine, q_warnings = test_classify.load_quarantine(root)
+    for warning in q_warnings:
+        workspace.log_event(root, f"flakes: {warning}", "WARN")
+    max_rounds = max(0, int(getattr(cfg, "repair_rounds", 2) or 0))
+    tests_ok = None
+    preexisting_only = False       # the red suite is entirely pre-existing (R2)
+    last_out = ""                  # the final test subprocess output, if any
+    last_worse = False             # ...and whether THIS task made it worse
+    pending_lesson: list = []      # (kind, text) this task broke and can mend
+    lesson_kinds: set = set()      # every distilled failure kind this run saw
+    injected = _loop_attr("_injected_lessons", _injected_lessons)(root)   # lessons this run's prompt carried
+    lsp_pending = list(lsp or ())  # LSP gate findings for this batch (once)
+    if collect is not None:
+        collect.extend(f for f in lsp_pending if f.severity != "error")
+    for round_ in range(max_rounds + 1):
+        syntax = verify_mod.check_syntax(results)
+        if syntax:
+            tests_ok = False
+            _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "syntax",
+                                 "\n".join(str(f.message) for f in syntax),
+                                 seen=lesson_kinds,
+                                 recordable=round_ < max_rounds)
+            print(f"  [syntax: {len(syntax)} new syntax error(s) -- "
+                  f"test/lint subprocess skipped until the patch parses]",
+                  file=sys.stderr)
+            workspace.log_event(
+                root, "syntax gate rejected the patch; subprocess checks "
+                      "skipped", "ERROR")
+            events_mod.get(root, cfg).emit(
+                "tests", ok=False, score=len(syntax), baseline=base_score,
+                round=round_, syntax=True, new=len(syntax), fixed=0,
+                still_failing=0, pre_existing=len(base_failures),
+                violations=[str(f.message)[:200] for f in syntax[:10]])
+            if round_ >= max_rounds:
+                unresolved('syntax', syntax)
+                break
+            fixed = agent._repair_from_findings(task, reply, syntax, results)
+            if not fixed:
+                unresolved('syntax', syntax)   # BUG-311: keep the blocker
+                break
+            new = agent._apply_once(fixed, False, backup_dir)
+            if not any(r.ok for r in new):
+                unresolved('syntax', syntax)
+                break
+            results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+            reply = (reply.rstrip() + "\n\n" + fixed)
+            changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+            continue
+
+        # Static gate (TECHNIQUES.md #19): a NEW undefined name / bad
+        # `__all__` / import-placement error costs a micro-repair round here
+        # instead of seconds of test subprocess -- and the subprocess never
+        # starts while the patch cannot even resolve its own names.
+        static = _loop_attr("_new_static_errors", _new_static_errors)(root, cfg, changed)
+        if static:
+            tests_ok = False
+            _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "static",
+                                 "\n".join(static), seen=lesson_kinds,
+                                 recordable=round_ < max_rounds)
+            print(f"  [static gate: {len(static)} new undefined-name/import "
+                  f"error(s) -- tests/lint subprocess skipped until they "
+                  f"are fixed]", file=sys.stderr)
+            workspace.log_event(
+                root, "static gate rejected the patch; test/lint "
+                      "subprocess skipped", "ERROR")
+            events_mod.get(root, cfg).emit(
+                "tests", ok=False, score=len(static), baseline=base_score,
+                round=round_, static=True, new=len(static), fixed=0,
+                still_failing=0, pre_existing=len(base_failures))
+            if round_ >= max_rounds:
+                unresolved('static', static)
+                break
+            finding = verify_mod.Finding(
+                "static", "error", "",
+                "after your edits the changed files fail the fast static "
+                "gate: these names do not exist at the point they are used "
+                "(a missing import, a typo, or a bad `__all__` entry). No "
+                "test or lint process was run. Fix these first:\n"
+                + "\n".join(f"- {e}" for e in static[:20]))
+            fixed = agent._repair_from_findings(task, reply, [finding],
+                                                results)
+            if not fixed:
+                unresolved('static', static)    # BUG-311: keep the blocker
+                break
+            new = agent._apply_once(fixed, False, backup_dir)
+            if not any(r.ok for r in new):
+                unresolved('static', static)
+                break
+            results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+            reply = (reply.rstrip() + "\n\n" + fixed)
+            changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+            continue
+
+        # DOM contract gate (TECHNIQUES.md #23): a broken <script src>, a
+        # query for an id no template defines, or a JS file that does not
+        # parse never raises here -- the browser is the only thing that
+        # notices, and it is not watching. The verifier checks exactly what
+        # the browser would enforce at load, for free, before the
+        # subprocess: an asset that 404s or an id typo costs a micro-repair
+        # round now instead of an invisible runtime `null` later.
+        fe = _loop_attr("_new_frontend_errors", _new_frontend_errors)(root, cfg, changed)
+        if fe:
+            tests_ok = False
+            # a lesson only when a repair can follow; the kind still counts
+            _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "frontend contract",
+                                 "\n".join(fe), seen=lesson_kinds,
+                                 recordable=round_ < max_rounds)
+            print(f"  [frontend gate: {len(fe)} new DOM contract violation(s)"
+                  f" -- tests/lint subprocess skipped until they are fixed]",
+                  file=sys.stderr)
+            # BUG-218: this gate runs AFTER the write (post-write gate +
+            # repair, BUG-323): "rejected the patch" read as if nothing had
+            # landed while the violating file sat on disk. Say what is true.
+            workspace.log_event(
+                root, "frontend contract gate found violations in the "
+                      "applied edits; test/lint subprocess skipped (the "
+                      "files stay written pending repair)", "ERROR")
+            # BUG-318: name the violations, not just their count, so the run
+            # log and event stream record what was rejected even when the
+            # repair produces nothing.
+            for v in fe[:10]:
+                workspace.log_event(
+                    root, f"frontend contract: {str(v)[:200]}", "ERROR")
+            events_mod.get(root, cfg).emit(
+                "tests", ok=False, score=len(fe), baseline=base_score,
+                round=round_, frontend=True, new=len(fe), fixed=0,
+                still_failing=0, pre_existing=len(base_failures),
+                violations=[str(e)[:200] for e in fe[:10]])
+            if round_ >= max_rounds:
+                unresolved('frontend', fe)
+                rollback_frontend(fe)
+                break
+            finding = verify_mod.Finding(
+                "frontend", "error", "",
+                "after your edits the HTML/JS breaks a DOM contract the "
+                "browser enforces at page load (a missing asset, a query "
+                "for an element id that is never rendered, or JS that does "
+                "not parse). No test or lint process was run. Fix these "
+                "first:\n"
+                + "\n".join(f"- {e}" for e in fe[:20]))
+            fixed = agent._repair_from_findings(task, reply, [finding],
+                                                results)
+            if not fixed:
+                unresolved('frontend', fe)      # BUG-311: keep the blocker
+                rollback_frontend(fe)
+                break
+            new = agent._apply_once(fixed, False, backup_dir)
+            if not any(r.ok for r in new):
+                unresolved('frontend', fe)
+                rollback_frontend(fe)
+                break
+            results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+            reply = (reply.rstrip() + "\n\n" + fixed)
+            changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+            continue
+
+        # Cross-file contract gate: a changed signature plus a
+        # test caller that still passes the old arity is proven broken here,
+        # statically -- running pytest only to watch it TypeError wastes the
+        # whole subprocess, so the gate vetoes the spawn like the frontend
+        # gate above does.
+        ce = _loop_attr("_new_contract_errors", _new_contract_errors)(root, cfg, changed)
+        if ce:
+            tests_ok = False
+            # a lesson only when a repair can follow; the kind still counts
+            _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "contract", "\n".join(ce),
+                                 seen=lesson_kinds,
+                                 recordable=round_ < max_rounds)
+            print(f"  [contract gate: {len(ce)} new cross-file contract "
+                  f"violation(s) -- tests/lint subprocess skipped until they "
+                  f"are fixed]", file=sys.stderr)
+            workspace.log_event(
+                root, "interface contract gate rejected the patch; "
+                      "test/lint subprocess skipped", "ERROR")
+            events_mod.get(root, cfg).emit(
+                "tests", ok=False, score=len(ce), baseline=base_score,
+                round=round_, contract=True, new=len(ce), fixed=0,
+                still_failing=0, pre_existing=len(base_failures),
+                violations=[str(e)[:200] for e in ce[:10]])
+            if round_ >= max_rounds:
+                unresolved('contract', ce)
+                break
+            finding = verify_mod.Finding(
+                "contract", "error", "",
+                "after your edits a call site cannot satisfy the real "
+                "signature in the module it imports from (a renamed, "
+                "missing or arity-changed interface; test callers included). "
+                "No test or lint process was run. Fix these first:\n"
+                + "\n".join(f"- {e}" for e in ce[:20]))
+            fixed = agent._repair_from_findings(task, reply, [finding],
+                                                results)
+            if not fixed:
+                unresolved('contract', ce)      # BUG-311: keep the blocker
+                break
+            new = agent._apply_once(fixed, False, backup_dir)
+            if not any(r.ok for r in new):
+                unresolved('contract', ce)
+                break
+            results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+            reply = (reply.rstrip() + "\n\n" + fixed)
+            changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+            continue
+
+        # LSP diagnostics gate (WP-4103C, opt-in): NEW error-level diagnostics
+        # on lines this batch changed are repaired like any gate finding. The
+        # batch's diagnostics are collected once, so the list is consumed here.
+        if lsp_pending:
+            blockers = [f for f in lsp_pending if f.severity == "error"]
+            lsp_pending = []
+            if blockers:
+                tests_ok = False
+                lines = [f"- {f.file}:{f.line}: {f.message}" for f in blockers[:20]]
+                print(f"  [lsp gate: {len(blockers)} new diagnostic(s) on "
+                      "changed lines -- tests/lint subprocess skipped until they "
+                      "are fixed]", file=sys.stderr)
+                workspace.log_event(
+                    root, "LSP diagnostics gate found new diagnostics on the "
+                          "changed lines; test/lint subprocess skipped", "ERROR")
+                if round_ >= max_rounds:
+                    unresolved('lsp', blockers)
+                    break
+                finding = verify_mod.Finding(
+                    "lsp", "error", "",
+                    "after your edits the language server reports NEW "
+                    "diagnostics on lines you changed. No test or lint process "
+                    "was run. Fix these first:\n" + "\n".join(lines))
+                fixed = agent._repair_from_findings(task, reply, [finding],
+                                                    results)
+                if not fixed:
+                    unresolved('lsp', blockers)     # BUG-311: keep the blocker
+                    break
+                new = agent._apply_once(fixed, False, backup_dir)
+                if not any(r.ok for r in new):
+                    unresolved('lsp', blockers)
+                    break
+                results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+                reply = (reply.rstrip() + "\n\n" + fixed)
+                changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+                continue
+
+        # Headless DOM smoke gate (TECHNIQUES.md #45, opt-in): the static
+        # gates above prove the contracts the browser enforces at LOAD;
+        # this one proves the page actually MOUNTS. It runs the entry page
+        # in headless Chromium and diffs the mounted surface against the
+        # pre-edit snapshot, so a replaced entry module that silently stops
+        # rendering (BUG-216) costs a micro-repair round here instead of
+        # shipping an empty page. Behind verify_dom AND allow_shell.
+        de = _loop_attr("_new_dom_errors", _new_dom_errors)(root, cfg, changed)
+        if de:
+            tests_ok = False
+            _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "dom", "\n".join(de),
+                                 seen=lesson_kinds,
+                                 recordable=round_ < max_rounds)
+            print(f"  [dom gate: {len(de)} headless DOM error(s) -- "
+                  f"tests/lint subprocess skipped until they are fixed]",
+                  file=sys.stderr)
+            workspace.log_event(
+                root, "headless DOM gate rejected the patch; test/lint "
+                      "subprocess skipped", "ERROR")
+            events_mod.get(root, cfg).emit(
+                "tests", ok=False, score=len(de), baseline=base_score,
+                round=round_, dom=True, new=len(de), fixed=0,
+                still_failing=0, pre_existing=len(base_failures),
+                violations=[str(e)[:200] for e in de[:10]])
+            if round_ >= max_rounds:
+                unresolved('dom', de)
+                break
+            finding = verify_mod.Finding(
+                "dom", "error", "",
+                "after your edits the entry page fails the headless DOM "
+                "smoke check (an uncaught page error, an asset/module that "
+                "no longer loads, or UI that was mounted before the edit "
+                "is now gone). No test or lint process was run. Fix these "
+                "first:\n"
+                + "\n".join(f"- {e}" for e in de[:20]))
+            fixed = agent._repair_from_findings(task, reply, [finding],
+                                                results)
+            if not fixed:
+                unresolved('dom', de)           # BUG-311: keep the blocker
+                break
+            new = agent._apply_once(fixed, False, backup_dir)
+            if not any(r.ok for r in new):
+                unresolved('dom', de)
+                break
+            results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+            reply = (reply.rstrip() + "\n\n" + fixed)
+            changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+            continue
+
+        if pending_lesson:
+            # Every gate this task tripped is green again (the deterministic
+            # re-check above just passed): distill what the failure was into
+            # the lesson ledger while the evidence is fresh. Test failures
+            # are deferred until a green test run proves the fix.
+            _loop_attr("_record_repair_lesson", _record_repair_lesson)(root, cfg, pending_lesson,
+                                  skip_kinds={"tests"})
+        if not tests_wanted:
+            # Every in-process gate is green; the test subprocess is not
+            # configured to run (verify_tests/allow_shell off). Report
+            # honestly that no tests executed rather than pretending the
+            # green gates are tests.
+            _loop_attr("_note_lesson_run", _note_lesson_run)(root, cfg, lesson_kinds, injected)
+            _loop_attr("_note_tests_not_run", _note_tests_not_run)(root, cfg, task)
+            return results, reply, tests_ok, False
+        if getattr(cfg, "shadow_tests", False):
+            from .. import sandbox
+            if not sandbox.shadow_network_isolation(cfg):
+                _loop_attr("_shadow_unavailable", _shadow_unavailable)(
+                    root, cfg, changed, collect,
+                    f"the `{sandbox.backend_name() or 'no'}` sandbox cannot "
+                    "enforce network isolation on this platform")
+                tests_ok = False
+                break
+            try:
+                got = _loop_attr("_run_shadow_tests", _run_shadow_tests)(root, idx, cfg, changed)
+            except Exception as exc:
+                _loop_attr("_shadow_unavailable", _shadow_unavailable)(
+                    root, cfg, changed, collect,
+                    f"the isolated copy could not be built "
+                    f"({type(exc).__name__}: {exc})")
+                tests_ok = False
+                break
+        else:
+            got = _loop_attr("_run_tests", _run_tests)(idx, cfg, changed)
+        if got is None:
+            # Boundary open (tests_wanted), nothing to run: say so honestly.
+            _loop_attr("_note_lesson_run", _note_lesson_run)(root, cfg, lesson_kinds, injected)
+            _loop_attr("_note_tests_not_run", _note_tests_not_run)(root, cfg, task, granted=True)
+            return results, reply, tests_ok, False
+        ok, out, desc = got
+        last_out = out
+        if not ok:
+            _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "tests", out,
+                                 seen=lesson_kinds,
+                                 recordable=round_ < max_rounds)
+        elif pending_lesson:
+            # fail -> pass, proven by this green run: distill what it was,
+            # including any gate finding that preceded the passing tests
+            _loop_attr("_record_repair_lesson", _record_repair_lesson)(root, cfg, pending_lesson)
+        tests_ok = ok
+        score = 0 if ok else _loop_attr("_failure_score", _failure_score)(out)
+        current = _loop_attr("failure_identities", failure_identities)(out)
+        diff = _loop_attr("classify_failures", classify_failures)(base_out, out)
+        detail = ""
+        if diff.new or diff.fixed or diff.still_failing:
+            detail = (f"; {len(diff.new)} new, {len(diff.fixed)} fixed, "
+                      f"{len(diff.still_failing)} still failing")
+        print(f"  [tests: {'passed' if ok else 'FAILED'} -- {desc}{detail}]",
+              file=sys.stderr)
+        workspace.log_event(root, f"tests {'passed' if ok else 'failed'}: "
+                                  f"{desc}", "INFO" if ok else "ERROR")
+        events_mod.get(root, cfg).emit(
+            "tests", ok=ok, score=score, baseline=base_score, round=round_,
+            new=len(diff.new), fixed=len(diff.fixed),
+            still_failing=len(diff.still_failing),
+            pre_existing=len(diff.pre_existing))
+        if ok:
+            break
+        # Only a failing test that a rerun showed to be a real, attributable
+        # failure of this change reaches repair (WP-4105D). Flakes, infra and
+        # anything unattributable stop here as unverified: the run stays red.
+        triage = _loop_attr("_triage_red_run", _triage_red_run)(root, cfg, idx, changed, out, base_out, desc,
+                                 diff, current, reruns, quarantine, round_)
+        repair_diff = FailureDiff(
+            new=list(triage.real), fixed=list(diff.fixed),
+            still_failing=list(diff.still_failing),
+            pre_existing=list(diff.pre_existing))
+        should_repair = bool(triage.real)
+        last_worse = should_repair
+        # Baseline-aware verdict (R2): with no in-run baseline to diff
+        # against, the cross-run command history is the only baseline there
+        # is. When it recorded this exact command failing before the run,
+        # the failure pre-dates the edit -- do not spend a repair round on
+        # it. An in-run baseline stays authoritative: classify_failures then
+        # separates new from pre-existing identities precisely.
+        if should_repair and not base_out \
+                and testsel.PRE_EXISTING_LABEL in desc:
+            should_repair = False
+            print("  [tests: failure pre-dates this run (recorded command "
+                  "history); not auto-repaired]", file=sys.stderr)
+        if not should_repair:
+            preexisting_only = not ok and not triage.unverified
+            if triage.unverified:
+                print(f"  [tests: not repaired -- {triage.category}: "
+                      f"{triage.summary or 'no attributable failure'}; the run "
+                      "stays red and unverified]", file=sys.stderr)
+            elif not ok and score > 0:
+                # Honest exit: the suite is still red, but every remaining
+                # failure predates this task. Say so instead of ending on a
+                # silent FAILED line.
+                print(f"  [tests: {score} failure(s) remain; the suite "
+                      f"already had {base_score} before this task, so they "
+                      "predate it and were not auto-repaired]", file=sys.stderr)
+            unresolved_tests("error" if triage.unverified else "warn",
+                             diff, score, last_out, triage)   # BUG-323
+            break
+        if round_ >= max_rounds:
+            unresolved_tests("error", diff, score, last_out)  # BUG-323
+            break
+        packet = _loop_attr("traceback_repair_packet", traceback_repair_packet)(root, repair_diff, current=current)
+        intro = "after your edits these tests fail (they did not before):\n"
+        finding = verify_mod.Finding("tests", "error", "", intro + packet)
+        fixed = agent._repair_from_findings(task, reply, [finding], results)
+        if not fixed:
+            unresolved_tests("error", diff, score, last_out)  # BUG-323
+            break
+        new = agent._apply_once(fixed, False, backup_dir)
+        if not any(r.ok for r in new):
+            unresolved_tests("error", diff, score, last_out)  # BUG-323
+            break
+        results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+        reply = (reply.rstrip() + "\n\n" + fixed)
+        changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+    if tests_ok is False and last_worse and last_out \
+            and _SEMANTIC_FAILURE_RE.search(last_out):
+        # The patch parses but does not WORK, and the repair rounds could not
+        # mend it: a stronger model is the next rung, not a third local retry.
+        _loop_attr("_suggest_escalation", _suggest_escalation)(
+            root, cfg,
+            "tests still fail with runtime/semantic errors (a TypeError, a "
+            "failed assertion, or a loop that never ends) after the repair "
+            "rounds; the edits apply but the code does not work")
+    _loop_attr("_note_lesson_run", _note_lesson_run)(root, cfg, lesson_kinds, injected)
+    return results, reply, tests_ok, preexisting_only
+
+def collapse_repair_turns(agent, messages: list[dict], prefix_index: int,
+                           *, receipt: str = "",
+                           clean_reply: str = "",
+                           reason: str = "") -> int:
+    """Pop failed drafts/diagnostics back to snapshot `prefix_index`.
+
+    The snapshot is taken immediately before asking for a hunk or entering
+    a repair loop. A successful repair leaves a clean state in the same
+    list -- a compact receipt (incremental mode) or the accepted reply --
+    so earlier cached bytes are reused instead of re-prefilling a broken
+    draft. An exhausted repair never calls this helper, keeping its final
+    failure visible to telemetry and shallow failure memory.
+
+    `reason` names what was wrong with the drafts being dropped. A run
+    that collapsed ten times in 137 seconds told its caller nothing: the
+    event carried a message count, and the failed block text lived only
+    in the transcript the collapse had just deleted. One line makes the
+    churn readable afterwards."""
+    if not bool(getattr(agent.cfg, "collapse_repair_turns", True)):
+        return 0
+    try:
+        prefix_index = int(prefix_index)
+    except (TypeError, ValueError):
+        return 0
+    if prefix_index < 0 or prefix_index > len(messages):
+        return 0
+    removed = len(messages) - prefix_index
+    if removed <= 0:
+        return 0
+    del messages[prefix_index:]
+    if receipt:
+        messages.append({"role": "user", "content": receipt})
+    elif clean_reply:
+        messages.append({"role": "assistant", "content": clean_reply})
+    agent._emit("repair_collapse", messages=removed, prefix=prefix_index,
+               reason=(reason or "").replace("\n", " ")[:160])
+    return removed
+
+def repair_from_findings(agent, task: str, reply: str, errors,
+                          results, findings=None, *, test_lock=True) -> str:
+    """One re-ask that shows the model its own edits plus the check's
+    findings; '' when it produced no usable blocks -- said out loud, so
+    a give-up mid-repair never reads as a clean run. `findings` (all
+    severities) additionally enables the implicit rehydration for fuzzy
+    WARNINGS; `errors` alone still drives the repair. `test_lock` arms
+    the repair test-lock (#46) on the corrected reply: post-edit gate
+    repairs may not rewrite pre-existing tests; preflight (which repairs
+    the task's own DRAFT, before any test ran) passes False."""
+    from .. import verify as verify_mod
+    if agent._task_budget_exceeded("gate repair"):
+        return ""
+
+    class _F:
+        def __init__(agent, file):
+            agent.file = file
+            agent.message = "check failed"
+
+    files = [fileio.normalise_rel(f.file) for f in errors if f.file]
+    src = agent._repair_source([_F(f) for f in dict.fromkeys(files)],
+                              "") if files else ""
+    blocks = agent._failed_block_texts(
+        reply, [_F(e.file) for e in parse_edits(reply)])
+    client = agent._role_client("repair")
+    system = agent._answer_sys(task)
+    if any(getattr(f, "kind", "") == "tests" for f in errors):
+        # The repair IS about failing tests; the value-bound rules ride
+        # along even when the task text never says "test" ("fix the cart
+        # total") -- the classic move there is weakening the red
+        # assertion instead of fixing the code.
+        rules = prompts_mod.test_rules(agent.cfg)
+        if rules not in system:
+            system += "\n\n" + rules
+    for err in errors:
+        agent._record_failed_hypothesis(
+            getattr(err, "file", "") or getattr(err, "kind", "check"),
+            getattr(err, "message", str(err)))
+    ledger = agent._format_hypothesis_ledger()
+    # Implicit rehydration: flagged regions the model WAS
+    # shown get their fresh exact bytes appended at the TAIL of this
+    # repair prompt, and the read ledger is credited -- the corrected
+    # quote can then land without re-flagging as an unread edit.
+    rehyd = agent._auto_rehydrate(findings if findings is not None
+                                 else errors)
+    msgs = [{"role": "system", "content": system},
+            {"role": "user", "content":
+                (f"SOURCE (current contents of the files involved)\n\n{src}\n\n"
+                 if src else "")
+                + f"TASK\n{task}\n\n"
+                + f"YOUR PROPOSED EDIT BLOCKS:\n{blocks}\n\n"
+                + "An automatic check of these edits found problems:\n"
+                + verify_mod.render(errors) + "\n\n"
+                + (f"{ledger}\n\n" if ledger else "")
+                + "Output the COMPLETE corrected set of search/replace blocks "
+                "for the whole task (not only the changed ones). Fix each "
+                "problem, or -- if a problem means you are editing code you "
+                "never read -- drop that edit and say what you could not "
+                "verify. Copy SEARCH text exactly from the SOURCE above. "
+                "Blocks only after a one-line explanation."
+                + (_NEED_HINT if agent._rehydration_rounds_left() else "")
+                + rehyd}]
+    # Snapshot P before the repair generation. A usable corrected reply
+    # collapses any NEED/rehydration turns _chat_needs appended, leaving
+    # one clean accepted reply; an exhausted repair keeps its failure.
+    repair_prefix = len(msgs)
+    try:
+        new = agent._chat_needs(
+            lambda m: agent._chat_at("temperature_repair", m, client=client,
+                                    max_tokens=agent.cfg.max_tokens_answer,
+                                    stream=False),
+            msgs)
+    except CancelledError:
+        raise
+    except LLMError as e:
+        print("  [repair: re-ask failed (%s); failing checks remain]"
+              % type(e).__name__, file=sys.stderr)
+        return ""
+    if not parse_edits(new):
+        print("  [repair: re-ask produced no usable fix; failing checks "
+              "remain]", file=sys.stderr)
+        return ""
+    agent._collapse_repair_turns(msgs, repair_prefix, clean_reply=new,
+                                reason="repair accepted after "
+                                       f"{len(msgs) - repair_prefix} "
+                                       "diagnostic turn(s)")
+    if test_lock:
+        # The corrected reply is a gate REPAIR: lock pre-existing test
+        # files against assertion-weakening (#46). One-shot -- the next
+        # real _apply_once consumes it. Files the gate itself flagged as
+        # broken are exempt: that is deterministic proof the file
+        # contradicts the current code, not a red assertion to game.
+        agent._arm_repair_test_lock(task, _loop_attr("_gate_flagged_files", _gate_flagged_files)(errors))
+    return new
+
+def arm_repair_test_lock(agent, task: str, exempt=()) -> None:
+    """Arm the one-shot repair test-lock (TECHNIQUES.md #46): the next
+    REAL apply of a repair reply vets writes to pre-existing test files.
+    `exempt` names files the deterministic gate proved broken."""
+    agent._repair_lock_task = task
+    agent._repair_lock_exempt = {fileio.path_key(f) for f in exempt}
+
+def filter_repair_test_edits(agent, edits: list, task: str):
+    """(kept edits, refused Results) for a repair reply. A pre-existing
+    test file is locked against assertion-weakening during gate repair
+    (TECHNIQUES.md #46); the prose TEST_RULES alone did not stop small
+    models from turning a red test green by deleting the assertion.
+    Exempt: the task (or one of its edit requirements) explicitly asks
+    for test changes; test files this task itself created; files a
+    deterministic gate flagged as broken."""
+    from .. import testlinks
+    if prompts_mod.wants_test_changes(task):
+        return edits, []
+    tracker = getattr(agent, "requirements", None)
+    if tracker is not None and getattr(tracker, "task", "") == task:
+        if any(r.is_edit and prompts_mod.wants_test_changes(r.text)
+               for r in tracker):
+            return edits, []
+    preexisting = getattr(agent.cfg, "_task_preexisting", None)
+    if preexisting is None:
+        preexisting = {fileio.path_key(f) for f in agent.index.files}
+    kept, refused = [], []
+    for e in edits:
+        rel = fileio.normalise_rel(e.file)
+        key = fileio.path_key(e.file)
+        if not testlinks.classify(rel)[0] or key not in preexisting \
+                or key in agent._repair_lock_exempt:
+            kept.append(e)
+            continue
+        refused.append(Result(
+            False, e.file,
+            "refused: a repair may not change a pre-existing test file "
+            "-- fix the CODE the test exercises, not the test. Weakening "
+            "or deleting an assertion to turn a red test green is not a "
+            "fix. Change a test only when the task explicitly asks for "
+            "test changes."))
+    if refused:
+        files = ", ".join(dict.fromkeys(r.file for r in refused))
+        print(f"  [repair: refused {len(refused)} edit block(s) to "
+               f"pre-existing test file(s) ({files}); the task does not "
+               "ask for test changes]", file=sys.stderr)
+    return kept, refused
+
+def diagnostics_source(agent, found: dict) -> str:
+    """Numbered source windows around each finding, read fresh from disk,
+    so the fix prompt quotes the files as they are right now."""
+    chunks = []
+    for rel in sorted(found)[:6]:
+        path = agent.index.root / rel
+        try:
+            text, _style = fileio.read(path, errors="strict")
+        except (OSError, UnicodeDecodeError):
+            continue
+        lines = text.split("\n")
+        spans: list[tuple[int, int]] = []
+        for it in (found[rel] or [])[:12]:
+            m = re.search(r":(\d+)(?::\d+)?[:\s]", it) \
+                or re.search(r"line (\d+)", it)
+            if not m:
+                continue
+            ln = int(m.group(1))
+            if 1 <= ln <= len(lines):
+                spans.append((max(0, ln - 5),
+                              min(len(lines), ln + 4)))  # ±4, 0-based
+        if not spans:
+            spans = [(0, min(len(lines), 20))]
+        shown: list[str] = []
+        for s, e in _fold_spans(spans):
+            shown.append(f"... lines {s + 1}-{e} ...")
+            shown.extend(f"{i + 1:>5}| {lines[i]}" for i in range(s, e))
+        chunks.append(f"FILE: {rel}\n" + "\n".join(shown))
+    return "\n\n".join(chunks)[:8000] or "(source unavailable)"
+
+def repair_source(agent, failures, prev_blocks: str = "") -> str:
+    """Current source of the failed files, read fresh from disk: the lines
+    around the fuzzy-located previous SEARCH text, else the file head up
+    to max_read_lines, else what gather captured."""
+    chunks = []
+    seen: set[str] = set()
+    for r in failures:
+        rel = fileio.normalise_rel(r.file or "")
+        low = rel.lower()
+        if not rel or low in seen:
+            continue
+        seen.add(low)
+        path = agent.index.root / rel
+        text = None
+        if path.is_file():
+            try:
+                text, _style = fileio.read(path, errors="strict")
+            except (OSError, UnicodeDecodeError):
+                text = None
+        if text is None:
+            # Not on disk: fall back to the gathered buffer.
+            for item in (agent.gathered_source or "").split("\n\n"):
+                m = re.match(r"--- \w+ (\S+)", item)
+                g = fileio.path_key(m.group(1)) if m else ""
+                if g and (g == low or g.endswith("/" + low) or
+                          low.endswith("/" + g)):
+                    chunks.append(item[:8000])
+                    break
+            continue
+        lines = text.split("\n")
+        start, end = 0, min(len(lines), int(getattr(agent.cfg, "max_read_lines", 400)))
+        span = None
+        for blk in prev_blocks.split("--- FILE:")[1:]:
+            m = re.search(r"<<<<<<< SEARCH\n(.*?)\n=======", blk, re.DOTALL)
+            if not m:
+                continue
+            needle = m.group(1)
+            if rel.lower() not in blk.lower().split("<<<<<<<")[0]:
+                continue
+            span = locate(text, needle, agent.cfg)
+            if span:
+                break
+        if span:
+            hit_line = text.count("\n", 0, span.start)
+            start = max(0, hit_line - 30)
+            end = min(len(lines), hit_line + 60)
+            end = max(end, min(start + 60, len(lines)))
+        numbered = "\n".join(f"{i:>5}| {lines[i]}"
+                             for i in range(start, end))
+        header = f"FILE: {rel} ({len(lines)} lines total; showing {start + 1}-{end})"
+        chunks.append(header + "\n" + numbered[:8000])
+    joined = "\n\n".join(chunks)
+    return joined or "(source unavailable -- the failed files are new; " \
+                     "output the FULL intended file contents in one block)"
