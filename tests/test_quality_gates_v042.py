@@ -266,6 +266,8 @@ def test_perf_multiplier_scales_ceilings_and_rejects_nonpositive(monkeypatch):
     monkeypatch.setattr(quality_gate, "_measure_cold_import_cli_ms", lambda _r, _n: (50.0, [50.0]))
     monkeypatch.setattr(quality_gate, "_measure_index_fixture_ms", lambda _n: (200.0, [200.0]))
     monkeypatch.setattr(quality_gate, "_measure_gui_api_state_ms", lambda _n: (2.0, [2.0]))
+    monkeypatch.setattr(quality_gate, "_measure_session_store_query_ms", lambda _n: (20.0, [20.0]))
+    monkeypatch.setattr(quality_gate, "_measure_read_batch_overhead_ms", lambda _n: (2.0, [2.0], 3.0, [3.0]))
 
     res_1x = quality_gate.check_perf(REPO_ROOT, REPO_ROOT / "perf_budget.json", multiplier=1.0)
     assert res_1x["ok"] is False
