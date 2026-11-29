@@ -670,6 +670,103 @@ def _capture_contract_baseline(root, cfg) -> None:
         cfg._contract_baseline = None
 
 
+# Non-Python deterministic gates (WP-5105): tsc/biome/eslint, cargo check,
+# go vet over changed TS/JS/Rust/Go files, diffed against a pre-edit baseline.
+_LANG_GATE_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts",
+                   ".cts", ".rs", ".go")
+_LANG_GATE_SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__",
+                        ".pedacito", ".tox", ".nox", "target", "dist", "build",
+                        ".next", ".turbo", "vendor"}
+
+
+def _lang_gates_enabled(cfg) -> bool:
+    """The non-Python gate chain is on unless explicitly ablated."""
+    return bool(getattr(cfg, "lang_gates", True))
+
+
+def _lang_changed(files: list[str]) -> list[str]:
+    """The subset of `files` a non-Python gate can check."""
+    return [f for f in files or ()
+            if str(f).lower().endswith(_LANG_GATE_EXTS)]
+
+
+def _lang_source_files(root: Path, cap: int = 500) -> list[str]:
+    """A bounded walk of the project's TS/JS/Rust/Go source files, for the
+    pre-edit baseline scan. Skips dependency/build directories."""
+    out: list[str] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames
+                                 if d not in _LANG_GATE_SKIP_DIRS
+                                 and not d.startswith("."))
+            for fname in sorted(filenames):
+                if not fname.lower().endswith(_LANG_GATE_EXTS):
+                    continue
+                rel = (Path(dirpath) / fname).relative_to(root).as_posix()
+                out.append(rel)
+                if len(out) >= cap:
+                    return out
+    except OSError:
+        return out
+    return out
+
+
+def _capture_lang_baseline(root, cfg) -> None:
+    """Record the non-Python diagnostics the project ALREADY has, so only
+    problems the current task introduces can gate it. A no-op (no baseline)
+    when the gates are off or the project has no non-Python manifest -- a
+    Python-only repo never pays for a toolchain scan."""
+    if not _loop_attr("_lang_gates_enabled", _lang_gates_enabled)(cfg):
+        cfg._lang_baseline = None
+        return
+    try:
+        from .. import lang_gates
+        root = Path(root)
+        if not any((root / n).is_file() for n in
+                   ("package.json", "tsconfig.json", "Cargo.toml", "go.mod")):
+            cfg._lang_baseline = None
+            return
+        files = _loop_attr("_lang_source_files", _lang_source_files)(root)
+        if not files:
+            cfg._lang_baseline = None
+            return
+        results = lang_gates.run_lang_gates(root, files, cfg=cfg, baseline=None)
+        cfg._lang_baseline = {d.identity() for r in results
+                              for d in r.diagnostics}
+    except Exception:
+        cfg._lang_baseline = None
+
+
+def _new_lang_errors(root, cfg, files: list[str]) -> list[str]:
+    """NEW non-Python gate diagnostics on the changed files, as finding lines.
+
+    Runs `lang_gates.run_lang_gates` scoped to the changed TS/JS/Rust/Go files
+    and diffs against `cfg._lang_baseline`; with no baseline recorded every
+    diagnostic counts as new (the safe direction for a gate). Never raises: a
+    missing tool or broken gate must not sink the task it cannot check."""
+    if not _loop_attr("_lang_gates_enabled", _lang_gates_enabled)(cfg):
+        return []
+    changed = _loop_attr("_lang_changed", _lang_changed)(files)
+    if not changed:
+        return []
+    try:
+        from .. import lang_gates
+        baseline = getattr(cfg, "_lang_baseline", None)
+        results = lang_gates.run_lang_gates(
+            Path(root), changed, cfg=cfg, baseline=baseline)
+    except Exception:
+        return []
+    out: list[str] = []
+    for res in results:
+        for d in res.new_diagnostics:
+            if d.severity != "error":
+                continue
+            loc = f"{d.file}:{d.line}" + (f":{d.col}" if d.col else "")
+            code = f" [{d.code}]" if d.code else ""
+            out.append(f"{loc}: {d.tool}{code}: {d.message}")
+    return out
+
+
 def _lsp_gate_texts(root: Path, rels) -> dict:
     out: dict = {}
     for rel in rels:

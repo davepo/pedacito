@@ -361,6 +361,13 @@ class Config:
     # ids suppress the check), and changed JS files must parse (`node
     # --check` or tree-sitter). Violations feed the same cheap repair loop.
     frontend_contracts: bool = True
+    # Non-Python deterministic gates (WP-5105): when non-Python files change,
+    # run the project's own installed checkers -- tsc/biome/eslint (TS/JS),
+    # cargo check (Rust), go vet (Go) -- and feed only NEW diagnostics (diffed
+    # against a pre-edit baseline) into repair. Read-only linters/checkers that
+    # reuse the existing toolchain detection and execution boundary; a missing
+    # tool is reported unavailable, never a crash or a failed green Python run.
+    lang_gates: bool = True
     # Restrict what one task may WRITE: existing files can only be modified,
     # moved or deleted when the task title names them or the lookup phase read
     # them; brand-new files are always allowed. Off by default.

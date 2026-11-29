@@ -773,6 +773,81 @@ pythonpath = ["."]
 """
 
 
+# ---------------------------------------------------------------------------
+# Starter manifests for non-Python projects (WP-5105). Deterministic, pure
+# Python, offline: they only assemble text, never run a tool or touch the
+# network, so `pedacito new` produces gate-ready TS/JS, Rust and Go skeletons.
+# ---------------------------------------------------------------------------
+
+def _manifest_name(name: str) -> str:
+    """A safe lowercase package/crate/module name from a project title."""
+    slug = "".join(c for c in str(name or "").lower().replace(" ", "-")
+                   if c.isalnum() or c in "-_").strip("-_")
+    return slug or "project"
+
+
+def starter_package_json(name: str, summary: str = "", *,
+                         typescript: bool = False) -> str:
+    """A minimal, gate-ready package.json (zero runtime dependencies).
+
+    The test script uses the built-in Node runner so a fresh JS project has a
+    detected test command without an install; a TypeScript project also gets a
+    `typecheck` script and the TypeScript devDependency so `tsc --noEmit`
+    (the TS gate) works once dependencies are installed."""
+    scripts = {"test": "node --test"}
+    data: dict = {
+        "name": _manifest_name(name),
+        "version": "0.1.0",
+        "description": (summary or name)[:200],
+        "private": True,
+        "type": "module",
+        "scripts": scripts,
+    }
+    if typescript:
+        scripts["typecheck"] = "tsc --noEmit"
+        data["devDependencies"] = {"typescript": "^5.0.0"}
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def starter_tsconfig_json() -> str:
+    """A strict, no-emit tsconfig.json the incremental `tsc` gate can use."""
+    data = {
+        "compilerOptions": {
+            "target": "ES2022",
+            "module": "NodeNext",
+            "moduleResolution": "NodeNext",
+            "strict": True,
+            "noEmit": True,
+            "esModuleInterop": True,
+            "skipLibCheck": True,
+            "forceConsistentCasingInFileNames": True,
+        },
+        "include": ["src/**/*", "*.ts"],
+    }
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def starter_cargo_toml(name: str, summary: str = "") -> str:
+    """A minimal Cargo.toml so `cargo check` / `cargo test` gates work."""
+    crate = _manifest_name(name).replace("-", "_")
+    description = (summary or name).replace('"', "'")[:200]
+    return (
+        "[package]\n"
+        f'name = "{crate}"\n'
+        'version = "0.1.0"\n'
+        'edition = "2021"\n'
+        f'description = "{description}"\n'
+        "\n"
+        "[dependencies]\n"
+    )
+
+
+def starter_go_mod(name: str, go_version: str = "1.21") -> str:
+    """A minimal go.mod so package-scoped `go vet` / `go test` gates work."""
+    module = _manifest_name(name)
+    return f"module {module}\n\ngo {go_version}\n"
+
+
 def _header(rel: str, purpose: str) -> str:
     """Skeleton content for one planned file: a comment naming the file and its
     purpose. It is the anchor the build pass replaces, so it must parse in the
@@ -957,15 +1032,31 @@ def apply_skeleton(root: Path, plan: Plan, dry_run: bool = False,
     wanted: dict[str, str] = {}
     name = "".join(c for c in plan.project_name.lower().replace(" ", "-")
                    if c.isalnum() or c == "-").strip("-") or "project"
+    summary = (plan.summary or name)[:120]
+    paths = [f.path.lower() for f in plan.files]
+    has_ts = any(p.endswith((".ts", ".tsx", ".mts", ".cts")) for p in paths)
+    has_js = any(p.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
+                             ".mts", ".cts")) for p in paths)
+    has_rs = any(p.endswith(".rs") for p in paths)
+    has_go = any(p.endswith(".go") for p in paths)
     for f in plan.files:
+        low = f.path.lower()
         if f.path in stubs:
             wanted[f.path] = stubs[f.path]
-        elif f.path.lower() == "pyproject.toml":
+        elif low == "pyproject.toml":
             # A planned pyproject gets a real starter file, never a bare
             # 1-line `# ...` header: a broken pyproject silently breaks
             # `pytest -q` / `pip install -e .` for a fresh scaffold.
-            wanted[f.path] = STARTER_PYPROJECT.format(
-                name=name, summary=(plan.summary or name)[:120])
+            wanted[f.path] = STARTER_PYPROJECT.format(name=name, summary=summary)
+        elif low == "package.json":
+            wanted[f.path] = starter_package_json(
+                name, summary, typescript=has_ts)
+        elif low == "tsconfig.json":
+            wanted[f.path] = starter_tsconfig_json()
+        elif low == "cargo.toml":
+            wanted[f.path] = starter_cargo_toml(name, summary)
+        elif low == "go.mod":
+            wanted[f.path] = starter_go_mod(name)
         else:
             wanted[f.path] = _header(f.path, f.purpose)
 
@@ -980,8 +1071,22 @@ def apply_skeleton(root: Path, plan: Plan, dry_run: bool = False,
         # it would mislead the repo brief, the diagnostics, and the model about
         # what stack and test command the project has.
         wanted.setdefault("pyproject.toml",
-                          STARTER_PYPROJECT.format(name=name,
-                                                   summary=(plan.summary or name)[:120]))
+                          STARTER_PYPROJECT.format(name=name, summary=summary))
+    if not plan.no_extras:
+        # Gate-ready starter manifests for non-Python plans (WP-5105): a
+        # package.json (+ tsconfig for TS) so the TS/JS gates and test
+        # detection work, a Cargo.toml for Rust, a go.mod for Go. Each is only
+        # added when the plan actually contains that language's files.
+        if has_js:
+            wanted.setdefault("package.json",
+                              starter_package_json(name, summary,
+                                                   typescript=has_ts))
+        if has_ts:
+            wanted.setdefault("tsconfig.json", starter_tsconfig_json())
+        if has_rs:
+            wanted.setdefault("Cargo.toml", starter_cargo_toml(name, summary))
+        if has_go:
+            wanted.setdefault("go.mod", starter_go_mod(name))
     if not plan.no_extras:
         wanted.setdefault(".gitignore", STARTER_GITIGNORE)
 
