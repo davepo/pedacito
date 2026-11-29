@@ -247,6 +247,32 @@ class SessionStore:
             except Exception:
                 return text
 
+    def _redact_data(self, value: Any) -> Any:
+        """Recursively redact every string in a JSON-ish value (BUG-5105).
+
+        `metadata` is free-form caller data (tool payloads, handoff notes), so
+        a secret can hide in a nested dict or list; redact the leaves, never
+        only `str(metadata)` (which would double-escape JSON and defeat the
+        patterns)."""
+        if not self.redact:
+            return value
+        if isinstance(value, str):
+            return self._redact(value)
+        if isinstance(value, dict):
+            return {(self._redact(k) if isinstance(k, str) else k):
+                    self._redact_data(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self._redact_data(v) for v in value]
+        if isinstance(value, set):
+            return [self._redact_data(v) for v in value]
+        return value
+
+    def _redact_json(self, data: dict | None) -> str:
+        """Serialised, redacted `metadata_json` (BUG-5105)."""
+        if not isinstance(data, dict):
+            data = {}
+        return self._dumps(self._redact_data(data))
+
     @staticmethod
     def _loads(raw: str | None) -> dict:
         try:
@@ -326,7 +352,7 @@ class SessionStore:
         sid = str(session_id or "").strip() or new_session_id()
         root_posix = "" if self.root is None else self.root.as_posix()
         now = _now()
-        title = str(title or "").strip()
+        title = self._redact(str(title or "").strip())
         with self._lock:
             with self._conn:
                 self._conn.execute(
@@ -335,7 +361,7 @@ class SessionStore:
                     " head_turn_id, created_at, updated_at, metadata_json)"
                     " VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)",
                     (sid, root_posix, title, mode, _DEFAULT_BRANCH, now, now,
-                     self._dumps(metadata)))
+                     self._redact_json(metadata)))
                 self._conn.execute(
                     "INSERT OR IGNORE INTO branches"
                     "(session_id, branch_name, head_turn_id, parent_branch,"
@@ -446,7 +472,7 @@ class SessionStore:
                     (tid, sid, branch, parent, seq, role, redacted,
                      str(model or ""), str(profile or ""), str(checkpoint_id or ""),
                      int(tokens_in or 0), int(tokens_out or 0), float(cost_usd or 0.0),
-                     now, self._dumps(metadata)))
+                     now, self._redact_json(metadata)))
                 self._conn.execute(
                     "INSERT INTO branches(session_id, branch_name, head_turn_id,"
                     " parent_branch, fork_turn_id, summary, worktree_path,"
@@ -462,6 +488,23 @@ class SessionStore:
         row = self._conn.execute(
             "SELECT * FROM turns WHERE turn_id = ?", (tid,)).fetchone()
         return self._turn_from_row(row)  # type: ignore[return-value]
+
+    def set_turn_checkpoint(self, turn_id: str, checkpoint_id: str) -> bool:
+        """Link an already-written turn to a checkpoint (BUG-5107).
+
+        The CLI persists the user turn at run start, before the task creates
+        its baseline checkpoint; this attaches that baseline once it exists so
+        `/rewind` restores the files that turn's task started from."""
+        tid = str(turn_id or "").strip()
+        cid = str(checkpoint_id or "").strip()
+        if not tid or not cid:
+            return False
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE turns SET checkpoint_id = ? WHERE turn_id = ?",
+                    (cid, tid))
+                return bool(cur.rowcount)
 
     def get_turn(self, turn_id: str) -> TurnNode | None:
         tid = str(turn_id or "").strip()
@@ -545,7 +588,7 @@ class SessionStore:
             chain.reverse()
             for t in chain:
                 preview = " ".join(t.content.split())[:60]
-                cp = f" ({t.checkpoint_id})" if t.checkpoint_id else ""
+                cp = f" [{t.checkpoint_id}]" if t.checkpoint_id else ""
                 lines.append(f"      {turn_mark} {t.turn_id} {t.role}"
                              f"{cp}: {preview}")
         return "\n".join(lines)
@@ -604,7 +647,8 @@ class SessionStore:
                     " worktree_branch = excluded.worktree_branch",
                     (sid, name, head, parent_branch,
                      fork_turn.turn_id if fork_turn else None,
-                     str(summary or ""), worktree_path, worktree_branch, now))
+                     self._redact(str(summary or "")), worktree_path,
+                     worktree_branch, now))
         return self._get_branch(sid, name)  # type: ignore[return-value]
 
     def switch_branch(self, session_id: str, branch_name: str) -> BranchRecord:
@@ -632,7 +676,8 @@ class SessionStore:
             raise ValueError(f"no such session: {session_id!r}")
         chain = self.lineage(sid, turn_id=from_turn_id)
         new_sid = new_session_id()
-        new_title = str(title or "").strip() or f"{src.title} (clone)"
+        new_title = (self._redact(str(title or "").strip())
+                     or self._redact(f"{src.title} (clone)"))
         with self._lock:
             with self._conn:
                 self._conn.execute(
@@ -641,7 +686,7 @@ class SessionStore:
                     " metadata_json) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)",
                     (new_sid, src.project_root, new_title, src.mode,
                      _DEFAULT_BRANCH, _now(), _now(),
-                     self._dumps(dict(src.metadata))))
+                     self._redact_json(dict(src.metadata))))
                 self._conn.execute(
                     "INSERT INTO branches(session_id, branch_name, head_turn_id,"
                     " parent_branch, fork_turn_id, summary, worktree_path,"

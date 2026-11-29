@@ -138,6 +138,14 @@ def _discovery_path(state_dir: Path | str | None = None) -> Path:
     return _state_path(state_dir) / DISCOVERY_FILENAME
 
 
+def state_dir_path(state_dir: Path | str | None = None) -> Path:
+    """The state directory `daemon`/`agents` read (BUG-5112).
+
+    Exposed so the CLI can name the directory it checked in an empty-list
+    message instead of silently talking to a different one."""
+    return _state_path(state_dir)
+
+
 def _format_url(host: str, port: int) -> str:
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
@@ -881,13 +889,34 @@ class DaemonServer:
         parts = [p for p in path.split("/") if p]
         action = parts[2] if len(parts) >= 3 else ""
         if action == "publish" and method == "POST":
-            scope = str(body.get("scope") or "global")
-            topic = str(body.get("topic") or "status")
+            # BUG-5110: never coerce an invalid publish into a "success".
+            # `payload` must be a JSON object (a list/string is a caller bug
+            # that would otherwise vanish), and an explicitly empty scope or
+            # topic is a typo, not "use the default".
+            if "scope" in body:
+                scope = body.get("scope")
+                if not isinstance(scope, str) or not scope.strip():
+                    return 400, {"error": "scope must be a non-empty string",
+                                 "field": "scope"}
+                scope = scope.strip()
+            else:
+                scope = "global"
+            if "topic" in body:
+                topic = body.get("topic")
+                if not isinstance(topic, str) or not topic.strip():
+                    return 400, {"error": "topic must be a non-empty string",
+                                 "field": "topic"}
+                topic = topic.strip()
+            else:
+                topic = "status"
+            payload = body.get("payload", {})
+            if payload is None:
+                payload = {}
+            if not isinstance(payload, dict):
+                return 400, {"error": "payload must be a JSON object",
+                             "field": "payload"}
             sender = str(body.get("sender_session_id")
                          or body.get("session_id") or "")
-            payload = body.get("payload")
-            if not isinstance(payload, dict):
-                payload = {}
             try:
                 ttl_s = float(body.get("ttl_s") or body.get("ttl") or 3600.0)
             except (TypeError, ValueError):
@@ -925,6 +954,20 @@ class DaemonServer:
         if not rel_path or not session_id:
             return 400, {"error": "rel_path and session_id are required"}
         action = str(body.get("action") or "acquire").strip().lower()
+        # BUG-5111: a ghost session must not hold an advisory lock for ten
+        # minutes. Validate the holder against the live registry; releasing a
+        # lock that already exists stays possible so a stale holder can be
+        # cleaned up after its session disappeared.
+        known = self.get_session(session_id) is not None
+        if not known:
+            held = any(
+                str(lk.rel_path) == rel_path
+                and str(lk.holder_session_id) == session_id
+                for lk in self._blackboard.list_locks(scope))
+            if action not in ("release", "unlock") or not held:
+                return 404, {
+                    "error": f"unknown session: {session_id}",
+                    "field": "session_id"}
         if action in ("release", "unlock"):
             ok = self._blackboard.release_lock(scope, rel_path, session_id)
             return 200, {"ok": bool(ok), "released": bool(ok)}

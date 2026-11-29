@@ -470,7 +470,8 @@ def _refine_task_text(cfg, client, root: Path, text: str, mode: str) -> str:
     return got["refined"]
 
 
-def _cmd_auto(args, cfg, client, idx, root: Path) -> int:
+def _cmd_auto(args, cfg, client, idx, root: Path, *,
+              mirror=None) -> int:
     """`pedacito auto`: generate a task list from a goal (or reuse a plan
     file), then implement every unchecked task in a fresh context window,
     optionally verifying each with --verify. Without --apply it only
@@ -590,13 +591,27 @@ def _cmd_auto(args, cfg, client, idx, root: Path) -> int:
         if gate_code is not None:
             return gate_code
 
+    # BUG-5106/5107: record each completed task the moment the plan advances,
+    # with the checkpoint head that task left behind.
+    def _on_task_done(task_title: str) -> None:
+        if mirror is None:
+            return
+        cp = ""
+        try:
+            from .. import checkpoints as checkpoints_mod
+            cp = checkpoints_mod.head_id(root)
+        except Exception:
+            cp = ""
+        mirror.task_done(str(task_title or ""), cp)
+
     code = loop.run_loop(root, cfg, client, idx, plan_path,
                          apply=args.apply, verify=verify, repair_rounds=repair,
                          max_tasks=max_tasks, max_minutes=max_minutes,
                          stop_on_fail=not args.keep_going,
                          auto_install=auto_install, goal=spec_text,
                          strict=bool(getattr(args, "strict", False)),
-                         verify_final=verify_final, validate_plan=False)
+                         verify_final=verify_final, validate_plan=False,
+                         on_task=_on_task_done if mirror is not None else None)
 
     # Post-run verification: exercise the project once (--verify and/or a smoke
     # run of main.py) and feed a failure back for repair. With --verify-final
@@ -657,7 +672,7 @@ def _cmd_auto(args, cfg, client, idx, root: Path) -> int:
     return code
 
 
-def _cmd_goal(args, cfg, client, idx, root: Path) -> int:
+def _cmd_goal(args, cfg, client, idx, root: Path, *, mirror=None) -> int:
     """`pedacito goal`: continuous `/goal` loop with deterministic gates and an
     optional fast scout/verifier check, bounded by iterations/cost/minutes."""
     from .. import goal_loop
@@ -682,10 +697,20 @@ def _cmd_goal(args, cfg, client, idx, root: Path) -> int:
     )
 
     try:
-        result = goal_loop.run_goal_loop(root, cfg, client, idx, spec)
+        result = goal_loop.run_goal_loop(
+            root, cfg, client, idx, spec,
+            session_store=(mirror.store if mirror is not None else None),
+            session_id=(mirror.session_id if mirror is not None else ""))
     except Exception as exc:  # SandboxRefused and other fail-closed errors
         print(f"goal error: {exc}", file=sys.stderr)
         return 2
+    if mirror is not None:
+        # One assistant turn closes the transcript and links the last
+        # ratchet checkpoint so /rewind can restore its files (BUG-5107).
+        mirror.turn("assistant", f"goal {result.stop_reason} "
+                                 f"(met: {str(result.met).lower()})",
+                    checkpoint_id=str(getattr(result, "final_checkpoint_id", "")
+                                      or ""))
 
     if getattr(args, "json", False):
         import json as _json
