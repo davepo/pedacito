@@ -445,7 +445,8 @@ class VirtualWorkspace:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 fileio.write(target, text, style)
             results = apply_edits(scratch, [dataclasses.replace(edit, file=rel)],
-                                  backup=False, dry_run=True, cfg=self.cfg)
+                                  backup=False, dry_run=True, cfg=self.cfg,
+                                  allow_whole_file=True)
         failed = [r for r in results if not r.ok]
         if failed:
             return failed[0]

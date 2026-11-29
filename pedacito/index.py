@@ -76,9 +76,44 @@ def state_dir(root: Path, *parts: str) -> Path:
     return d
 
 
+# Files/folders that mark a project root when walking upward from a path that
+# lives inside the current working directory (BUG-007). A `.pedacito` state
+# dir counts too: once a project has been indexed it must keep anchoring there.
+_PROJECT_MARKERS = (
+    ".git", ".pedacito", ".pedacito.toml", ".pedacitoignore",
+    "pyproject.toml", "package.json", "Cargo.toml", "go.mod",
+)
+
+
+def _has_project_marker(d: Path) -> bool:
+    """True when directory `d` contains a file/folder that marks a project root."""
+    try:
+        return any((d / name).exists() for name in _PROJECT_MARKERS)
+    except OSError:
+        return False
+
+
+def _cwd_has_files(d: Path) -> bool:
+    """True when `d` holds at least one regular file directly (a markerless
+    project root: source files at the top level, even without `.git` etc.)."""
+    try:
+        return any(p.is_file() for p in d.iterdir())
+    except OSError:
+        return False
+
+
 def infer_root(paths: list[str]) -> Path:
-    """Project root when --root wasn't given: the common ancestor of the
-    given paths (so `pedacito ask ~/code/anki` doesn't use the cwd)."""
+    """Project root when --root wasn't given.
+
+    A path that lives inside the current working directory walks upward to the
+    nearest enclosing project root (a folder carrying `.git`, `.pedacito`,
+    `.pedacito.toml`, `pyproject.toml`, `package.json`, `Cargo.toml` or
+    `go.mod`) -- so `pedacito ask tests/test_bookmarks.py` anchors at the repo
+    root instead of re-rooting the project at `tests/` (BUG-007). With no
+    marker anywhere (a standalone file in a temp dir), the old common-ancestor
+    rule still applies, and a path OUTSIDE the CWD keeps that rule too, so
+    `pedacito ask ~/code/anki` still uses that project, not the caller's CWD.
+    """
     if isinstance(paths, str):
         # A command whose positional is optional (`rpc`) hands one string;
         # iterating it as a sequence of characters resolved the root to `/`.
@@ -89,6 +124,45 @@ def infer_root(paths: list[str]) -> Path:
         resolved.append(q if q.is_dir() else q.parent)
     if not resolved:
         return Path.cwd().resolve()
+
+    cwd = Path.cwd().resolve()
+
+    def _inside_cwd(path: Path) -> bool:
+        try:
+            path.relative_to(cwd)
+            return True
+        except ValueError:
+            return False
+
+    # Every given path inside the CWD shares the CWD's enclosing project root:
+    # walk up from each one to the nearest marker, then use the deepest such
+    # root (the one closest to the paths, never shallower than the CWD itself).
+    if all(_inside_cwd(r) for r in resolved):
+        candidates: list[Path] = []
+        for r in resolved:
+            cur = r
+            while True:
+                if _has_project_marker(cur):
+                    candidates.append(cur)
+                    break
+                if cur == cwd:
+                    break
+                nxt = cur.parent
+                if nxt == cur:
+                    break
+                cur = nxt
+        if candidates:
+            # The deepest marker is the tightest enclosing project.
+            return max(candidates, key=lambda c: len(c.parts))
+        # No marker anywhere up to the CWD. If the CWD itself looks like a
+        # project (it has source files at the top level, even without a
+        # recognised marker), anchor there -- `pdc ask tests/foo.py` from a
+        # markerless project root must not re-root at `tests/`. Otherwise (a
+        # standalone file in an empty temp dir) fall through to the original
+        # common-ancestor / single-path-parent rule below.
+        if _cwd_has_files(cwd):
+            return cwd
+
     if len(resolved) == 1:
         return resolved[0]
     try:

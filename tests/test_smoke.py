@@ -551,7 +551,8 @@ def test_empty_search_overwrites_existing_file(tmp_path):
         ">>>>>>> REPLACE\n"
     )
     results = edits.apply_edits(tmp_path, edits.parse_edits(reply),
-                                backup=False, dry_run=False)
+                                backup=False, dry_run=False,
+                                allow_whole_file=True)
     assert results[0].ok, results[0].message
     assert "return 42" in (tmp_path / "assets.py").read_text(encoding="utf-8")
     assert "raise NotImplementedError" not in (tmp_path / "assets.py").read_text(encoding="utf-8")
@@ -1187,7 +1188,7 @@ def test_empty_search_overwrite_gets_the_write_guard(tmp_path):
     reply = ("--- FILE: mod.py\n<<<<<<< SEARCH\n=======\n"
              + window + "\n>>>>>>> REPLACE\n")
     results = edits.apply_edits(tmp_path, edits.parse_edits(reply),
-                                backup=False)
+                                backup=False, allow_whole_file=True)
     assert len(results) == 1 and not results[0].ok
     assert ("PARTIAL read" in results[0].message
             or "lost fragment" in results[0].message)
@@ -1199,7 +1200,7 @@ def test_empty_search_overwrite_gets_the_write_guard(tmp_path):
              "--- FILE: mod.py\n<<<<<<< SEARCH\n=======\n"
              + window + "\n>>>>>>> REPLACE\n")
     results = edits.apply_edits(tmp_path, edits.parse_edits(reply),
-                                backup=False)
+                                backup=False, allow_whole_file=True)
     assert any(not r.ok for r in results)
     assert (tmp_path / "mod.py").read_text(encoding="utf-8") == original
 
@@ -1208,7 +1209,7 @@ def test_empty_search_overwrite_gets_the_write_guard(tmp_path):
     reply = ("--- FILE: mod.py\n<<<<<<< SEARCH\n=======\n"
              + fresh + "\n>>>>>>> REPLACE\n")
     results = edits.apply_edits(tmp_path, edits.parse_edits(reply),
-                                backup=False)
+                                backup=False, allow_whole_file=True)
     assert len(results) == 1 and results[0].ok
     assert (tmp_path / "mod.py").read_text(encoding="utf-8").startswith("def brand_new_0")
 

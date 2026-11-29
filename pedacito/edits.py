@@ -182,6 +182,11 @@ class Edit:
     # heuristic must not reinterpret a trailing-line deletion as "the REPLACE
     # content is already present". Model edits leave this False.
     exact: bool = False
+    # A whole-file replacement the caller computed and validated itself (the
+    # structured-edit materialization). Its empty SEARCH is deliberate, so the
+    # empty-SEARCH-on-existing-file guard (BUG-008) lets it through; a model's
+    # free-form empty-SEARCH block leaves this False and is refused.
+    whole_file: bool = False
 
 
 @dataclass
@@ -1134,33 +1139,51 @@ def fragment_refusal(rel: str, original: str, new_text: str,
 
 
 def _content_lines(text: str) -> list[str]:
-    """Lines that carry content (blanks dropped, trailing whitespace
-    stripped), for already-applied comparisons."""
-    return [l.rstrip() for l in text.splitlines() if l.strip()]
+    """The exact line sequence of `text`, preserving blank lines and only
+    stripping trailing horizontal whitespace per line (never collapsing blank
+    lines). A REPLACE body's leading/trailing blank lines are dropped only by
+    the caller, so a blank-line-preserving comparison cannot mistake a
+    removal of a blank line for "already applied" (BUG-006)."""
+    return [l.rstrip() for l in text.splitlines()]
 
 
 def _replace_already_present(text: str, repl: str, start: int = -1,
                              allow_single: bool = False) -> bool:
-    """True when `repl`'s content lines already occur in `text` as one
-    contiguous run -- at offset `start` when given (the span the block
-    matched), anywhere otherwise. Replaces shorter than two content lines
-    never count by default: a single common line is too ambiguous to skip a
-    real edit over. `allow_single` relaxes that only after an earlier block
-    in the same file was already found on disk (gather-write drift), and
-    then only when the line occurs exactly once. Catches two field failures:
-    a block re-emitted after a gather write already landed it (the SEARCH no
-    longer matches but the REPLACE content is on disk), and repair rounds
-    that appended the same test pair again and again (the SEARCH still
-    matches and the REPLACE sits verbatim at the span, so applying would
-    duplicate it)."""
+    """True when `repl`'s lines already occur in `text` as one contiguous
+    run -- at offset `start` when given (the span the block matched),
+    anywhere otherwise.
+
+    The comparison preserves blank lines and whitespace structure (only
+    trailing horizontal spaces are ignored, never blank lines), so a block
+    whose REPLACE removes a blank line can never read as "already applied"
+    while the blank line is still present (BUG-006). The REPLACE body's own
+    leading/trailing blank lines are trimmed first: they are an artifact of
+    the edit-block framing, not content the block inserts.
+
+    Replaces shorter than two lines never count by default: a single common
+    line is too ambiguous to skip a real edit over. `allow_single` relaxes
+    that only after an earlier block in the same file was already found on
+    disk (gather-write drift), and then only when the line occurs exactly
+    once. Catches two field failures: a block re-emitted after a gather
+    write already landed it (the SEARCH no longer matches but the REPLACE
+    content is on disk), and repair rounds that appended the same test pair
+    again and again (the SEARCH still matches and the REPLACE sits verbatim
+    at the span, so applying would duplicate it)."""
     want = _content_lines(repl)
+    while want and not want[0].strip():
+        want = want[1:]
+    while want and not want[-1].strip():
+        want = want[:-1]
     if len(want) < 2 and not allow_single:
         return False
     if not want:
         return False
     if start >= 0:
-        hay = _content_lines(text[start:])
-        return hay[:len(want)] == want
+        hay = _content_lines(text)
+        # Map the character offset `start` to a line index: the block's span
+        # starts on the line whose text begins at (or just after) `start`.
+        line_index = text.count("\n", 0, start)
+        return hay[line_index:line_index + len(want)] == want
     hay = _content_lines(text)
     for i in range(len(hay) - len(want) + 1):
         if hay[i:i + len(want)] == want:
@@ -1175,7 +1198,8 @@ def _replace_already_present(text: str, repl: str, start: int = -1,
 # --------------------------------------------------------------------------
 def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                 dry_run: bool = False, backup_dir: Path | None = None,
-                cfg=None, allowlist: set[str] | None = None) -> list[Result]:
+                cfg=None, allowlist: set[str] | None = None,
+                allow_whole_file: bool = False) -> list[Result]:
     """Apply a list of Edits, grouped by file.
 
     Each path's blocks are applied IN ORDER against the evolving text, the
@@ -1731,6 +1755,31 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                         "copied source line, not a project path"))
                     continue
                 text = _creation_text(group)
+                # BUG-008: an empty/whitespace-only SEARCH against an EXISTING
+                # non-empty file is not a safe whole-file rewrite. A small model
+                # emits this shape to "add" a new suite and the harness used to
+                # apply it as a whole-file replacement (or, in the append-shaped
+                # case, re-write the file with its own content again), silently
+                # duplicating the file. A brand-new or empty file still creates
+                # cleanly; an existing file must anchor on real lines. Blocks the
+                # caller computed itself (exact/whole_file) still pass: those are
+                # validated whole-file replacements, not a model's empty-SEARCH.
+                # A whitespace-only REPLACE (a wipe) is left to the wipe veto,
+                # whose message says exactly what to do.
+                if (original is not None and original.strip() and text.strip()
+                        and not srcs
+                        and not allow_whole_file
+                        and not any(e.exact or e.whole_file for e in creating)):
+                    results.append(Result(
+                        False, rel,
+                        "refusing an empty-SEARCH block against an existing "
+                        "non-empty file: there is nothing to match, so this "
+                        "would overwrite (or duplicate) the whole file. Quote "
+                        "the lines to replace in SEARCH, or anchor the block "
+                        "with `--- FILE: <path> LINES <start>-<end>` (or "
+                        "`SYMBOL <name>`) and put the full replacement text "
+                        "in REPLACE."))
+                    continue
                 note = f"created with {len(text.splitlines())} line(s)"
                 if original is not None:
                     note = f"replaced contents ({len(original.splitlines())} -> {len(text.splitlines())} line(s))"
@@ -2157,7 +2206,8 @@ def _backup_one(src: Path, rel: str, backup_dir: Path | None) -> None:
 def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
                        backup_dir: Path | None = None, cfg=None,
                        allowlist: set[str] | None = None,
-                       expected_sha256: dict[str, str] | None = None
+                       expected_sha256: dict[str, str] | None = None,
+                       allow_whole_file: bool = False
                        ) -> list[Result]:
     """Staged all-or-nothing multi-file edit transaction (WP-4105C).
 
@@ -2198,7 +2248,7 @@ def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
 
     # Preflight: validate every candidate, writing nothing.
     dry = apply_edits(root, edits, backup=False, dry_run=True, cfg=cfg,
-                      allowlist=allowlist)
+                      allowlist=allowlist, allow_whole_file=allow_whole_file)
     bad = [r for r in dry if not r.ok]
     if bad:
         held = [Result(False, r.file,
@@ -2970,7 +3020,7 @@ def materialize_structured_edits(root, intents: list[StructuredIntent],
         files.append(rel)
         buffers[rel] = final
         styles[rel] = style
-        legacy_edits.append(Edit(rel, "", final))
+        legacy_edits.append(Edit(rel, "", final, whole_file=True))
 
     return StructuredMaterialization(tuple(files), buffers, styles,
                                      tuple(results), tuple(legacy_edits),
