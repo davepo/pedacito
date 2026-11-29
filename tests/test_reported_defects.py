@@ -453,7 +453,10 @@ def test_prefetch_named_target_shares_the_single_match_rule(tmp_path):
     agent, cfg, idx = _files(tmp_path, {
         "app.py": "import os\nX = 1\n",
         "web/app.py": "def page():\n    return 2\n"})
-    src = inspect.getsource(Agent._file_token_match)
+    from pedacito.loop import gather as _gather_mod
+    src = inspect.getsource(Agent._file_token_match) + inspect.getsource(
+        _gather_mod.file_token_match
+    )
     assert 'r == w or r.endswith("/" + w)' in src
     # the reverse rule must appear nowhere in the coverage bookkeeping code:
     body = inspect.getsource(Agent._compute_unread) \

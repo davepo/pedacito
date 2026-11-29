@@ -11,7 +11,11 @@ Run as `pedacito <command>` or `python -m pedacito <command>`.
 from __future__ import annotations
 
 from .parser import build_parser
-from .dispatch import main
+
+
+def main(argv=None) -> int:
+    from .dispatch import main as _dispatch_main
+    return _dispatch_main(argv)
 
 
 def __getattr__(name: str):
@@ -26,4 +30,4 @@ def __dir__():
     return sorted(set(globals()) | _compat.names())
 
 
-__all__ = ["main", "build_parser", "_red_verdict_note"]
+__all__ = ["main", "build_parser"]

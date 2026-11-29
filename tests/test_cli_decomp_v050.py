@@ -23,6 +23,7 @@ def test_import_cli_is_lightweight_and_acyclic():
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         shell=False,
     )
     assert result.returncode == 0, result.stderr
@@ -50,6 +51,7 @@ def test_cli_command_modules_import_without_cycles():
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         shell=False,
     )
     assert result.returncode == 0, result.stderr
@@ -70,6 +72,7 @@ def test_cli_parser_import_does_not_load_command_runtime():
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         shell=False,
     )
     assert result.returncode == 0, result.stderr

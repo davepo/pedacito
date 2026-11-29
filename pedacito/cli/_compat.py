@@ -13,6 +13,9 @@ def _runtime():
 
 
 def resolve(name: str):
+    if name == "_main":
+        dispatch = import_module("pedacito.cli.dispatch")
+        return dispatch._main
     parser = import_module("pedacito.cli.parser")
 
     if hasattr(parser, name):
