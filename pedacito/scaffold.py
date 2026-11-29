@@ -1451,7 +1451,8 @@ def build_pass(client, cfg, idx, plan: Plan, target: PlannedFile,
                        "spent the budget on its <think> block; try "
                        "thinking_suffix=/no_think or a non-reasoning model)")], reply
     results = apply_edits(idx.root, parse_edits(reply), backup=cfg.backup,
-                          dry_run=False, cfg=cfg, backup_dir=backup_dir)
+                          dry_run=False, cfg=cfg, backup_dir=backup_dir,
+                          allow_whole_file=True)
     return results, reply
 
 
@@ -1787,7 +1788,8 @@ def build_docs(client, cfg, idx, plan: Plan, verbose: bool = True,
                           file=sys.stderr)
                 continue
             results = apply_edits(idx.root, edits, backup=cfg.backup,
-                                  dry_run=False, cfg=cfg, backup_dir=backup_dir)
+                                  dry_run=False, cfg=cfg, backup_dir=backup_dir,
+                                  allow_whole_file=True)
         except CancelledError:
             raise
         except LLMError as e:
