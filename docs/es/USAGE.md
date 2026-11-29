@@ -184,7 +184,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito models scan` | Encuentra servidores locales, elige modelos, escribe perfiles y los mide |
 | `pedacito models pull MODEL [--runtime ollama\|lemonade\|llama.cpp] [--yes] [--dry-run] [--json]` | Descarga de modelo con consentimiento y solo por argv (`--dry-run` imprime el argv y endpoint exactos; se rechaza sin `--yes` en modo no interactivo) |
 | `pedacito models serve MODEL [--runtime ollama\|lemonade\|llama.cpp] [--port PORT] [--yes] [--dry-run] [--json]` | Inicio de servidor de modelo con consentimiento y solo por argv mediante `processes.start` o carga nativa (`--dry-run` imprime el argv y endpoint exactos; se rechaza sin `--yes` en modo no interactivo) |
-| `pedacito models [--profile NAME] [--model ID]` | Muestra los números ajustados del perfil activo (o de uno indicado); `--model` nombra el id del modelo para esa vista |
+| `pedacito models [list\|show] [--profile NAME] [--model ID] [--json]` | Muestra los números ajustados del perfil activo (o de uno indicado); `list` es un alias del `show` predeterminado; `--model` nombra el id del modelo para esa vista |
 | `pedacito models refresh` | Actualiza ahora la caché del catálogo models.dev (ventanas de contexto y precios de proveedores alojados); si la descarga falla, se conserva la caché anterior |
 | `pedacito config --check` | Prueba la conexión y la generación. `--doctor` también sondea la salida estructurada y muestra el entorno resuelto del proyecto. `--setup` ejecuta la configuración inicial; `--upgrade [--dry-run]` agrega a tu archivo las opciones recién documentadas |
 | `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]]` | Alias de `pedacito config --doctor`: sondas de modelo/salida estructurada más el sandbox, el comando de pruebas detectado y el entorno resuelto sin conexión (intérprete, PATH, gestor de paquetes, evidencia). La detección nunca ejecuta un gestor de entornos. `--bundle` escribe un ZIP de diagnóstico determinista y redactado, y sale sin conectar; no incluye código fuente, `.env` ni secretos sin procesar |
@@ -212,7 +212,8 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito how "..."` | Ayuda integrada para la CLI, la GUI y los ajustes |
 | `pedacito undo PROJ` | Restaura el espacio de trabajo al estado inmediatamente anterior a la última ejecución; `--list` muestra el árbol de checkpoints |
 | `pedacito checkpoints` | Lista los checkpoints de viaje en el tiempo y la cabeza activa; `--limit` y `--json` dan forma a la salida |
-| `pedacito export [SESIÓN\|last] [PROY] [--format html\|md\|json] [--out ARCHIVO] [--include-artifacts]` | Exporta un registro de sesión con los secretos enmascarados, en Markdown, JSON o una página HTML autocontenida (sin scripts ni recursos externos). `--out` escribe solo dentro del proyecto. TUI: `/export [html\|md\|json] [ARCHIVO]` |
+| `pedacito tree [PROJ] [--session ID] [--ascii] [--json]` | Muestra el árbol de sesiones con ramas (SessionStore): cada sesión, sus ramas, ids de turnos y enlaces a checkpoints. `--session` muestra una sesión; `--ascii` usa conectores compatibles con cp1252; `--json` imprime el árbol y las sesiones como JSON. Antes de la primera ejecución de `ask`/`chat` (aún sin `sessions.db`) lista los registros heredados `.pedacito/sessions/*.md` y el número de puntos de control en lugar de afirmar que no hay historial |
+| `pedacito export [SESIÓN\|last] [PROY] [--format\|--fmt html\|md\|json] [--out ARCHIVO] [--include-artifacts]` | Exporta un registro de sesión con los secretos enmascarados, en Markdown, JSON o una página HTML autocontenida (sin scripts ni recursos externos). `--fmt` es un alias de `--format`. `--out` escribe solo dentro del proyecto. TUI: `/export [html\|md\|json] [ARCHIVO]` |
 | `pedacito context [PROY] [--task TEXTO] [--json]` | Muestra lo que cargaría la siguiente tarea: brief del repo, nivel del mapa, instrucciones, instrucciones anidadas con alcance de ruta, reglas, skills coincidentes, memoria, estimaciones de tokens y el `prompt_profile` activo. Con `--task`, las rutas que menciona aportan sus `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` anidados como `nested_instructions`. Sin conexión; no llama al modelo |
 | `pedacito history [PROY] [--limit N] [--search CONSULTA] [--json]` | Una cronología de registros de sesión y checkpoints, de más reciente a más antigua, con totales de tokens y coste redactados |
 | `pedacito checkout ID` | Restaura todo el espacio de trabajo o un `--file` desde un id de checkpoint (un prefijo único sirve) |
@@ -916,8 +917,11 @@ la persona Builder en cada tarea, `auto` (el valor por defecto) detecta las tare
 
 Las transcripciones y ramas de tareas se guardan en la base de datos SQLite
 local `.pedacito/sessions.db` (modo WAL); los turnos se redactan antes de
-guardarse. `pdc tree [PROJECT] [--session ID] [--ascii]` y TUI `/tree` muestran
-ramas, ids de turnos y enlaces a checkpoints. En la TUI, `/fork NAME [TURN_ID]`
+guardarse. `pdc tree [PROJECT] [--session ID] [--ascii] [--json]` y TUI `/tree` muestran
+ramas, ids de turnos y enlaces a checkpoints. Hasta que la primera ejecución de
+`ask`/`chat` cree `.pedacito/sessions.db`, `pdc tree` lista los registros
+heredados `.pedacito/sessions/*.md` (y el número de puntos de control) y avisa
+cuándo empieza el historial con ramas. En la TUI, `/fork NAME [TURN_ID]`
 crea una rama desde el turno actual o uno indicado, `/clone [TURN_ID]` copia
 una línea de conversación a una sesión nueva y `/rewind TURN_ID` restaura
 juntos el checkpoint correspondiente y el final de la transcripción. Usa

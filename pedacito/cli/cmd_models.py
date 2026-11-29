@@ -101,7 +101,9 @@ def _cmd_models_refresh(args) -> int:
 
 
 def _cmd_models_show(args) -> int:
-    """`pedacito models` (no action): tuned numbers for the active profile."""
+    """`pedacito models list` / `show`: tuned numbers for the active profile.
+    `list` is an accepted alias (BUG-001): the command surface uses the
+    `models list` noun for the same view."""
     from .. import profiler
     try:
         cfg = _light_config(args)

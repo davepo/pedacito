@@ -337,6 +337,8 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                         help=t("cli.tree.opt.session"))
     p_tree.add_argument("--ascii", action="store_true",
                         help=t("cli.tree.opt.ascii"))
+    p_tree.add_argument("--json", action="store_true",
+                        help=t("cli.tree.opt.json"))
 
     p_checkout = sub.add_parser("checkout", help=t("cli.cmd.checkout"))
     p_checkout.add_argument("id", help="checkpoint id (a unique prefix works)")
@@ -381,7 +383,10 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                           help=t("cli.export.help.session"))
     p_export.add_argument("paths", nargs="?", default=".",
                           help=t("cli.help.project"))
-    p_export.add_argument("--format", choices=("html", "md", "json"), default="md",
+    # `--fmt` is a documented short alias kept from the dogfood CLI surface
+    # (BUG-015); both spellings land in `args.format`.
+    p_export.add_argument("--format", "--fmt", dest="format",
+                          choices=("html", "md", "json"), default="md",
                           help=t("cli.export.help.format"))
     p_export.add_argument("--out", metavar="FILE",
                           help=t("cli.export.help.out"))
@@ -1080,14 +1085,16 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_models.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
                           default=argparse.SUPPRESS, help=t("cli.opt.lang"))
     p_models.add_argument("action", nargs="?", default="show",
-                          choices=["scan", "show", "refresh", "pull", "serve"],
+                          choices=["scan", "show", "list", "refresh", "pull",
+                                   "serve"],
                           help="'scan' finds local servers and sets up "
                                "profiles; 'refresh' updates the cached "
                                "hosted model catalog; 'pull' downloads a "
                                "model (consent-gated); 'serve' starts a model "
                                "server (consent-gated); 'show' (default) "
                                "prints the active profile's snapshot and "
-                               "auto-tuned numbers")
+                               "auto-tuned numbers; 'list' is an alias for "
+                               "'show'")
     p_models.add_argument("target", nargs="?", default="", metavar="MODEL",
                           help="model id (with pull/serve)")
     p_models.add_argument("--runtime", choices=["ollama", "lemonade", "llama.cpp"],

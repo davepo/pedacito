@@ -454,6 +454,8 @@ def _main(argv=None) -> int:
         return _cmd_setup(args)
     if args.cmd == "models":
         action = getattr(args, "action", "show")
+        if action == "list":  # BUG-001: `models list` is an alias of `show`
+            action = "show"
         if action == "scan":
             return _cmd_models_scan(args)
         if action == "refresh":
@@ -462,6 +464,8 @@ def _main(argv=None) -> int:
             return _cmd_models_pull(args)
         if action == "serve":
             return _cmd_models_serve(args)
+        # `show` prints the available/configured models with the active
+        # profile's tuned numbers.
         return _cmd_models_show(args)
     if args.cmd == "profile":
         return _cmd_profile(args)
