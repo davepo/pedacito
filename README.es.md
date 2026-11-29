@@ -39,19 +39,34 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp).
 > ¿Prefieres español? Usa el selector `EN | ES` en la barra superior de la GUI, presiona `F3` en la TUI o ejecuta
 > `pdc --lang es gui`. Consulta [Idioma y localización](docs/es/CONFIG.md#idioma-y-localización-language-llm_reply_language).
 
-## Novedades de la v0.4.0
+## Documentación
+
+| Guía | Qué cubre |
+|---|---|
+| [Instalación](docs/es/INSTALLATION.md) | pip, pipx, extras, servidores de modelos, servidores de inferencia en GPU, actualización |
+| [Uso](docs/es/USAGE.md) | GUI, CLI, TUI, ejecuciones autónomas, anclaje con `@`, cambio de idioma |
+| [Configuración](docs/es/CONFIG.md) | Archivos de configuración, reglas, temas, perfiles, idioma, cada ajuste |
+| [Arquitectura](docs/es/ARCHITECTURE.md) | Motor, administrador del ciclo de vida de servidores, `local-moe`, enrutamiento híbrido, límites |
+| [Skills y herramientas](docs/es/SKILLS_AND_TOOLS.md) | 19 skills incluidas, skills personalizadas, servidores MCP, hooks, sobrescritura de prompts |
+| [Seguridad](docs/es/SECURITY.md) | Escaneo de credenciales, sandbox, checkpoints, reportes |
+| [Contribuir](docs/es/CONTRIBUTING.md) | Entorno de desarrollo, pruebas, mapa de módulos, reglas de docs y locales |
+| [QUICKSTART.es.md](QUICKSTART.es.md) | Primeras ejecuciones paso a paso con la salida esperada |
+| [MODEL_GUIDE.es.md](MODEL_GUIDE.es.md) | Cómo elegir, combinar y ajustar modelos |
+| [TECHNIQUES.es.md](TECHNIQUES.es.md) | Cómo Pedacito logra que los modelos pequeños funcionen bien |
+
+**Propiedad de la documentación.** `docs/` (INSTALLATION, ARCHITECTURE, USAGE, CONFIG, SKILLS_AND_TOOLS, SECURITY y CONTRIBUTING) es la referencia canónica de ajustes, comandos y garantías. Las tres guías de la raíz, [QUICKSTART.es.md](QUICKSTART.es.md), [MODEL_GUIDE.es.md](MODEL_GUIDE.es.md) y [TECHNIQUES.es.md](TECHNIQUES.es.md), siguen siendo las guías canónicas orientadas a tareas: primeras ejecuciones, combinación y ajuste de modelos, y técnicas para modelos pequeños. Este README es el índice, y [CHANGELOG.md](CHANGELOG.md) es el historial. La nueva prosa de referencia va en `docs/`, los nuevos tutoriales van en las guías de la raíz, y cada conjunto enlaza al otro en lugar de copiar texto.
+
+Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
+
+## Novedades de la v0.5.0
 
 | Función | Qué obtienes | Más información |
 |---|---|---|
-| **Sesiones aisladas** | Las sesiones concurrentes de un mismo proceso no comparten configuración, índice, eventos, permisos ni presupuestos | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#aislamiento-de-sesiones-daemon-y-subagentes-paralelos-v040) |
-| **Modos de permisos y aprobaciones** | `permission_mode` (plan, ask, accept-edits, workspace-write, danger) y `approval_policy`; el `.pedacito/policy.toml` de un proyecto solo restringe, y solo si el proyecto es de confianza | [SECURITY.md](docs/es/SECURITY.md#higiene-de-artefactos-sensibles-confianza-de-política-y-aprobaciones-v040) |
-| **Sandbox de Windows** | Los comandos se ejecutan en un Job Object con token restringido (`win_restricted`); las ejecuciones desatendidas sin sandbox se rechazan | [SECURITY.md](docs/es/SECURITY.md#pilar-3-ejecución-con-mínimos-privilegios) |
-| **Daemon de sesiones** | `pedacito daemon` es un servicio de loopback protegido por token con repetición de eventos por sesión | [USAGE.md](docs/es/USAGE.md#la-cli-de-un-vistazo) |
-| **Subagentes paralelos** | `subagent_max_parallel` acota los subagentes concurrentes; los roles de solo lectura siguen siendo de solo lectura | [CONFIG.md](docs/es/CONFIG.md) |
-| **Manifiesto de paquete** | `pedacito-package.toml` declara lo que necesita un paquete de extensión o habilidad | [SKILLS_AND_TOOLS.md](docs/es/SKILLS_AND_TOOLS.md#manifiestos-de-paquete-pedacito-packagetoml) |
-| **Inspector del presupuesto del prompt** | `pedacito prompt --explain --last` y la pestaña **Prompt** de la GUI muestran el orden, conteo de tokens, método de conteo, hash y estado de cada sección de la petición. Los informes guardan hashes/conteos, nunca el texto del prompt; `--compare RUN_ID` compara ids/hashes/conteos | [USAGE.md](docs/es/USAGE.md#inspeccionar-el-presupuesto-del-prompt) |
+| **Subpaquetes centrales modulares** | `config`, `llm`, `loop`, `cli` y `tui` se dividen en subpaquetes internos enfocados detrás de shims de re-exportación 100% compatibles, y `gui/static/app.js` se divide en vistas nativas de módulos ES (`chat`, `plan`, `review`, `agents`) sin paso de compilación ni Node.js. | [CONTRIBUTING.md](docs/es/CONTRIBUTING.md#mapa-del-código) |
+| **Carga diferida estricta y arranque más rápido** | `tree-sitter`, `requests`, `playwright`, `Pillow` y `keyring` se cargan bajo demanda, reduciendo el arranque en frío de `import pedacito.cli` en ~75% con prompts idénticos byte por byte. | [CONTRIBUTING.md](docs/es/CONTRIBUTING.md#controles-continuos-de-calidad) |
+| **Caché en rutas calientes y checkpoints en un solo paso** | Los checkpoints copian y calculan el hash en una sola pasada con diffs respaldados por manifiesto, la indexación calcula el hash desde una sola lectura y `/api/state` de la GUI usa caché por metadatos de archivo. | [CHANGELOG.md](CHANGELOG.md#v050--2026-11-29) |
 
-Notas completas: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
+Notas completas: [CHANGELOG.md](CHANGELOG.md#v050--2026-11-29).
 
 ## Novedades de la v0.4.2
 
@@ -73,6 +88,20 @@ Notas completas: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 | **Importadores e instrucciones anidadas** | `pdc import` simula en seco la configuración de Claude, OpenCode, Pi y Cursor. Los `AGENTS.md`, `CLAUDE.md` y `GEMINI.md` con alcance por ruta se aplican a los archivos que tienen debajo. | [USAGE.md](docs/es/USAGE.md#la-cli-de-un-vistazo) |
 | **Exportación, contexto e historial** | `pdc export --format html\|md\|json` escribe exportaciones redactadas; `pdc context` y `pdc history` son comandos nuevos. | [SECURITY.md](docs/es/SECURITY.md#exportación-de-trayectorias) |
 | **Puertas de calidad continuas y cadena de suministro** | `python scripts/quality_gate.py --all` revisa código muerto, tiempo de arranque y presupuestos de prompt en CI. `pdc redteam` ejecuta una suite determinista de red team. Las versiones publican un SBOM CycloneDX mediante un flujo Sigstore/SLSA. | [CONTRIBUTING.md](docs/es/CONTRIBUTING.md#controles-continuos-de-calidad) |
+
+## Novedades de la v0.4.0
+
+| Función | Qué obtienes | Más información |
+|---|---|---|
+| **Sesiones aisladas** | Las sesiones concurrentes de un mismo proceso no comparten configuración, índice, eventos, permisos ni presupuestos | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#aislamiento-de-sesiones-daemon-y-subagentes-paralelos-v040) |
+| **Modos de permisos y aprobaciones** | `permission_mode` (plan, ask, accept-edits, workspace-write, danger) y `approval_policy`; el `.pedacito/policy.toml` de un proyecto solo restringe, y solo si el proyecto es de confianza | [SECURITY.md](docs/es/SECURITY.md#higiene-de-artefactos-sensibles-confianza-de-política-y-aprobaciones-v040) |
+| **Sandbox de Windows** | Los comandos se ejecutan en un Job Object con token restringido (`win_restricted`); las ejecuciones desatendidas sin sandbox se rechazan | [SECURITY.md](docs/es/SECURITY.md#pilar-3-ejecución-con-mínimos-privilegios) |
+| **Daemon de sesiones** | `pedacito daemon` es un servicio de loopback protegido por token con repetición de eventos por sesión | [USAGE.md](docs/es/USAGE.md#la-cli-de-un-vistazo) |
+| **Subagentes paralelos** | `subagent_max_parallel` acota los subagentes concurrentes; los roles de solo lectura siguen siendo de solo lectura | [CONFIG.md](docs/es/CONFIG.md) |
+| **Manifiesto de paquete** | `pedacito-package.toml` declara lo que necesita un paquete de extensión o habilidad | [SKILLS_AND_TOOLS.md](docs/es/SKILLS_AND_TOOLS.md#manifiestos-de-paquete-pedacito-packagetoml) |
+| **Inspector del presupuesto del prompt** | `pedacito prompt --explain --last` y la pestaña **Prompt** de la GUI muestran el orden, conteo de tokens, método de conteo, hash y estado de cada sección de la petición. Los informes guardan hashes/conteos, nunca el texto del prompt; `--compare RUN_ID` compara ids/hashes/conteos | [USAGE.md](docs/es/USAGE.md#inspeccionar-el-presupuesto-del-prompt) |
+
+Notas completas: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 
 ## Novedades de la v0.3.3
 
@@ -126,26 +155,6 @@ Notas completas: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 | **Anclaje con `@`** | Escribe `@file.py` o `@Class.method` en un prompt para fijar ese código exacto en cada fase de la ejecución. | [Fijar contexto](docs/es/USAGE.md#fijar-contexto-con-) |
 | **Árbol de checkpoints** | Cada ejecución genera un checkpoint. Inspecciona cada cambio como un diff unificado y luego vuelve atrás con `pdc undo` o `pdc checkout`. | [Checkpoints y reversión](docs/es/SECURITY.md#pilar-4-registro-de-auditoría-inmutable-y-viaje-en-el-tiempo) |
 | **Enrutamiento híbrido** | Un modelo arquitecto potente planifica una tarea y un editor local rápido la implementa. En una sola GPU, el servidor del arquitecto se expulsa entre las dos etapas. | [Enrutamiento híbrido](docs/es/ARCHITECTURE.md#enrutamiento-híbrido-un-arquitecto-planifica-un-editor-implementa) |
-
-
-## Documentación
-
-| Guía | Qué cubre |
-|---|---|
-| [Instalación](docs/es/INSTALLATION.md) | pip, pipx, extras, servidores de modelos, servidores de inferencia en GPU, actualización |
-| [Uso](docs/es/USAGE.md) | GUI, CLI, TUI, ejecuciones autónomas, anclaje con `@`, cambio de idioma |
-| [Configuración](docs/es/CONFIG.md) | Archivos de configuración, reglas, temas, perfiles, idioma, cada ajuste |
-| [Arquitectura](docs/es/ARCHITECTURE.md) | Motor, administrador del ciclo de vida de servidores, `local-moe`, enrutamiento híbrido, límites |
-| [Skills y herramientas](docs/es/SKILLS_AND_TOOLS.md) | 19 skills incluidas, skills personalizadas, servidores MCP, hooks, sobrescritura de prompts |
-| [Seguridad](docs/es/SECURITY.md) | Escaneo de credenciales, sandbox, checkpoints, reportes |
-| [Contribuir](docs/es/CONTRIBUTING.md) | Entorno de desarrollo, pruebas, mapa de módulos, reglas de docs y locales |
-| [QUICKSTART.es.md](QUICKSTART.es.md) | Primeras ejecuciones paso a paso con la salida esperada |
-| [MODEL_GUIDE.es.md](MODEL_GUIDE.es.md) | Cómo elegir, combinar y ajustar modelos |
-| [TECHNIQUES.es.md](TECHNIQUES.es.md) | Cómo Pedacito logra que los modelos pequeños funcionen bien |
-
-**Propiedad de la documentación.** `docs/` (INSTALLATION, ARCHITECTURE, USAGE, CONFIG, SKILLS_AND_TOOLS, SECURITY y CONTRIBUTING) es la referencia canónica de ajustes, comandos y garantías. Las tres guías de la raíz, [QUICKSTART.es.md](QUICKSTART.es.md), [MODEL_GUIDE.es.md](MODEL_GUIDE.es.md) y [TECHNIQUES.es.md](TECHNIQUES.es.md), siguen siendo las guías canónicas orientadas a tareas: primeras ejecuciones, combinación y ajuste de modelos, y técnicas para modelos pequeños. Este README es el índice, y [CHANGELOG.md](CHANGELOG.md) es el historial. La nueva prosa de referencia va en `docs/`, los nuevos tutoriales van en las guías de la raíz, y cada conjunto enlaza al otro en lugar de copiar texto.
-
-Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
 
 ## Contribuir
 
