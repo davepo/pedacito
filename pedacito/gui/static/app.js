@@ -1761,12 +1761,15 @@ PDC.loadPromptReport = loadPromptReport;
 PDC.runPlan = function () {
   const info = S.plan || {};
   if (!info.exists) { PDC.toast('There is no plan to run yet.', true); return; }
-  const a = (S.opts && S.opts.auto) || {};
-  const s = S.status;
-  const goal = (s.last_auto && s.last_auto.text && info.path === s.plan_file) ? s.last_auto.text : '';
-  PDC.startRun({ mode: 'auto', text: goal, plan_file: info.path, plan_only: false, apply: true, verify: a.verify || '', repair: a.repair || '',
-    max_tasks: a.max_tasks || '', max_minutes: a.max_minutes || '', keep_going: !!a.keep_going, auto_install: !!a.auto_install, diagnostics: !!a.diagnostics,
-    creative: !!S.creative });
+  PDC.api('/api/plan/execute', {}).then((j) => {
+    if (!j.ok) {
+      PDC.toast(j.detail || PDC.t(
+        'gui.plan.execute_error', null, 'Could not execute the plan.'), true);
+      return;
+    }
+    PDC.toast(PDC.t('gui.plan.execute_started', null, 'Executing reviewed plan.'));
+    refreshState();
+  });
 };
 
 // ---- menu actions ----

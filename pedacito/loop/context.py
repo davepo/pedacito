@@ -719,12 +719,19 @@ def fit_messages(agent, messages: list[dict], client=None) -> bool:
         return False
     changed = False
     if getattr(cfg, "compaction", "deterministic") != "off":
+        from .. import context_manager as context_manager_mod
+        manager = context_manager_mod.ContextManager(
+            cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
         keep = fold_mod.tail_pairs_for(cfg)
         max_chars = max(500, min(2500, int(room * 3.6 * 0.10)))
         while True:
             before = estimate_messages(messages, est)
-            if fold_mod.fold_middle(messages, keep, max_chars,
-                                    hypotheses=agent._failed_hypotheses):
+            compacted = manager.compact(
+                messages, mode="fold_middle", keep_pairs=keep,
+                max_chars=max_chars, hypotheses=agent._failed_hypotheses)
+            if compacted.compacted:
+                if not compacted.prefix_preserved:
+                    raise RuntimeError("context compaction changed messages[0:2]")
                 after_fold(agent, messages, est, before, client)
                 changed = True
                 break
@@ -781,7 +788,18 @@ def idle_compact_if_due(agent, now=None) -> fold_mod.IdleCompactResult | None:
     msgs = getattr(agent, "_messages", None)
     if not msgs:
         return None
-    res = fold_mod.idle_compact(msgs)
+    from .. import context_manager as context_manager_mod
+    manager = context_manager_mod.ContextManager(
+        cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
+    before_chars = fold_mod._total_chars(msgs)
+    compacted = manager.compact(msgs, mode="idle_compact", keep_pairs=2)
+    res = fold_mod.IdleCompactResult(
+        compacted=compacted.compacted,
+        messages_before=compacted.messages_before,
+        messages_after=compacted.messages_after,
+        chars_reclaimed=max(0, before_chars - fold_mod._total_chars(msgs)),
+        prefix_hash_before=compacted.prefix_hash_before,
+        prefix_hash_after=compacted.prefix_hash_after)
     if res.compacted:
         agent._emit("idle_compacted",
                    messages_before=res.messages_before,

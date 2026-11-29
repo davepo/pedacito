@@ -859,6 +859,12 @@ class Config:
     # stored conversation into a STATE digest (preserving the byte-identical
     # messages[0:2] KV prefix). 0 = disabled.
     idle_compact_seconds: int = 0
+    # Prompt pressure at which the unified context manager compacts older
+    # turns. Must be in (0, 1]; 0.78 leaves headroom before the hard limit.
+    context_compaction_ratio: float = 0.78
+    # Maximum worker threads for one contiguous batch of read-only tools.
+    # Runtime and config loading clamp this to 1..8.
+    max_read_batch_workers: int = 4
     # Prompt wording density: "tiny" | "small" | "full"; "" = chosen from the
     # tier / model card. Tiny lists only the enabled actions and short rules.
     prompt_pack: str = ""
