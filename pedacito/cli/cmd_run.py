@@ -1,0 +1,971 @@
+# ruff: noqa: F821
+"""Cmd Run CLI implementation."""
+
+from __future__ import annotations
+
+from . import common as _common  # noqa: F401
+globals().update({key: value for key, value in vars(_common).items()
+                  if not (key.startswith("__") and key.endswith("__"))})
+
+def _switch_profile(args, ref, arg: str, kind: str = "profile") -> str:
+    """Switch the live session to another profile/model WITHOUT rebuilding the
+    index - the whole point of `chat` and `rpc`. Mutates `ref` (cfg/client/
+    agent re-resolve, `idx` stays). Returns a human label of what is now in
+    use. Raises `ConfigError`/`LLMError` - having restored `args` and left
+    `ref` untouched - when the new profile does not work."""
+    cfg = ref["cfg"]
+    prev_profile, prev_model = args.profile, args.model
+    if kind == "profile":
+        args.profile, args.model = arg, None
+    else:
+        args.model = arg
+    try:
+        new_cfg = _config(args)
+    except ConfigError:
+        args.profile, args.model = prev_profile, prev_model
+        raise
+    new_client = LLMClient(new_cfg)
+    try:
+        new_client.check(warn=False)
+        _evict_other_local_servers(new_cfg)
+        new_client.warmup()
+    except LLMError:
+        args.profile, args.model = prev_profile, prev_model
+        raise
+    # Live session choices survive a model switch: terminal/steering hooks,
+    # the scout selection (independent of the active profile), role routing,
+    # and hosts a human allowed from the permission broker this session.
+    for keep in ("_interactive", "_ask_user", "_steer", "scout_profile",
+                 "roles", "fetch_allowed_hosts"):
+        if keep in cfg.__dict__:
+            new_cfg.__dict__[keep] = cfg.__dict__[keep]
+    ref["cfg"], ref["client"] = new_cfg, new_client
+    ref["agent"] = Agent(ref["idx"], new_client, new_cfg)
+    # the new client's per-call usage must reach the same event log (and, in
+    # rpc mode, the same stdout tee) as the old one's did
+    events_mod.attach(new_client, events_mod.get(_root(args), new_cfg))
+    label = ""
+    if new_cfg.active_profile:
+        label = f"profile {new_cfg.active_profile}"
+        if new_cfg.active_tier:
+            label += f" [{new_cfg.active_tier} limits]"
+        label += ", "
+    return f"{label}model {new_cfg.model}"
+
+
+def _chat_command(line: str, args, cfg, ref) -> bool:
+    """Handle a /command typed in `pedacito chat`; returns False to end the
+    session. Profile switching keeps the index warm between models."""
+    parts = line[1:].split(None, 1)
+    cmd = parts[0].lower() if parts else ""
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd in ("quit", "exit", "q"):
+        return False
+
+    if cmd in ("help", "h", "?"):
+        print(CHAT_HELP, file=sys.stderr)
+        return True
+
+    if cmd == "profiles":
+        if not cfg.profiles:
+            print(_profiles_empty_note(), end="", file=sys.stderr)
+        else:
+            print(profiles_mod.render(profiles_mod.list_profiles(cfg)),
+                  file=sys.stderr)
+        return True
+
+    if cmd == "status":
+        print(f"  profile : {cfg.active_profile or '(none)'}", file=sys.stderr)
+        print(f"  model   : {cfg.model}", file=sys.stderr)
+        print(f"  steps   : {cfg.max_steps}", file=sys.stderr)
+        from .. import sandbox
+        print(f"  sandbox : {sandbox.status(cfg)[0]}", file=sys.stderr)
+        print(f"  writes  : {'ON' if args.apply else 'off (dry run)'}", file=sys.stderr)
+        print(f"  prompts : pack {prompts_pack(cfg)}, answer "
+              f"{ref['agent']._answer_mode()}, verify {cfg.verify_answer}"
+              f", best_of {cfg.best_of}", file=sys.stderr)
+        print(f"  window  : {cfg.context_tokens:,} tokens "
+              f"(map budget {cfg.flat_map_token_budget:,}, gathered source "
+              f"{cfg.max_gathered_chars:,} chars)", file=sys.stderr)
+        c = ref["client"]
+        if hasattr(c, "telemetry"):
+            t = c.telemetry()
+            print(f"  context : {_ascii_bar(t['context_utilization_pct'])} "
+                  f"{t['context_utilization_pct']}% "
+                  f"({t['last_prompt_tokens']:,}/{t['context_tokens']:,})",
+                  file=sys.stderr)
+            print(f"  speed   : {t['last_tok_per_s']:.1f} tok/s last turn, "
+                  f"{t['avg_tok_per_s']:.1f} tok/s session avg",
+                  file=sys.stderr)
+        card = getattr(cfg, "_card", None)
+        print(f"  card    : {'calibrated ' + format(card['measured'].get('overall', '?')) if card else 'none (run `pedacito calibrate`)'}",
+              file=sys.stderr)
+        if cfg.max_total_tokens or cfg.max_cost:
+            print(f"  budget  : {cfg.max_total_tokens or 'no'} tokens / "
+                  f"${cfg.max_cost or 0:.2f}", file=sys.stderr)
+        return True
+
+    if cmd == "cost":
+        c = ref["client"]
+        print("  " + _usage_line(c), file=sys.stderr)
+        if hasattr(c, "telemetry"):
+            t = c.telemetry()
+            print(f"  context : {_ascii_bar(t['context_utilization_pct'])} "
+                  f"{t['context_utilization_pct']}% "
+                  f"({t['last_prompt_tokens']:,}/{t['context_tokens']:,})"
+                  f"  |  speed: {t['last_tok_per_s']:.1f} tok/s last, "
+                  f"{t['avg_tok_per_s']:.1f} tok/s avg", file=sys.stderr)
+        for site, row in sorted(c.stats.get("by_site", {}).items()):
+            print(f"    {site:<12} {row['calls']:>3} calls  "
+                  f"{row['prompt_tokens']:>8,} in  "
+                  f"{row['completion_tokens']:>7,} out  "
+                  f"{row['cached_tokens']:>8,} cached"
+                  + (f"  {row['cache_write_tokens']:>8,} written"
+                     if row.get("cache_write_tokens") else ""),
+                  file=sys.stderr)
+        return True
+
+    if cmd == "memory":
+        from .. import memory
+        rows = memory.entries(_root(args))
+        if not rows:
+            print("  (nothing remembered yet)", file=sys.stderr)
+        for sc, cat, text in rows:
+            print(f"  [{sc}/{cat}] {text}", file=sys.stderr)
+        return True
+
+    if cmd == "skills":
+        from .. import skills
+        for name, info in sorted(skills._scan(_root(args), cfg).items()):
+            print(f"  {name:<22} {info['description']}", file=sys.stderr)
+        return True
+
+    if cmd in ("consolidate", "compact"):
+        from .. import memory
+        try:
+            res = memory.consolidate_session(_root(args), ref["cfg"])
+        except OSError as e:
+            print(f"  consolidate failed: {e}", file=sys.stderr)
+            return True
+        # The live buffer between chat tasks is the resume seed: the next
+        # task starts from the handoff alone, not the full transcript.
+        ref["resume_context"] = memory.handoff_prompt(res["summary"],
+                                                      _root(args))
+        print(f"  consolidated: ~{res['before_tokens']:,} -> "
+              f"~{res['after_tokens']:,} tokens; the next task starts from "
+              f"the handoff ({res['path']})", file=sys.stderr)
+        return True
+
+    if cmd == "apply":
+        if arg.lower() in ("on", "true", "yes"):
+            args.apply = True
+        elif arg.lower() in ("off", "false", "no"):
+            args.apply = False
+        else:
+            print("  Usage: /apply on   or   /apply off", file=sys.stderr)
+            return True
+        print(f"  writes {'ON' if args.apply else 'off (dry run)'}", file=sys.stderr)
+        return True
+
+    if cmd == "steps":
+        try:
+            n = max(1, int(arg))
+        except ValueError:
+            print("  Usage: /steps 8", file=sys.stderr)
+            return True
+        # Also update args: a later `/profile` re-resolves config via
+        # `_config(args)`, which applies args.steps on top.
+        args.steps = n
+        ref["cfg"].max_steps = n
+        ref["agent"].cfg = ref["cfg"]
+        print(f"  max_steps = {n}", file=sys.stderr)
+        return True
+
+    if cmd in ("profile", "model"):
+        if not arg:
+            print(f"  Usage: /{cmd} NAME", file=sys.stderr)
+            return True
+        try:
+            label = _switch_profile(args, ref, arg,
+                                    "profile" if cmd == "profile" else "model")
+        except ConfigError as e:
+            print(f"  {e}", file=sys.stderr)
+            return True
+        except LLMError as e:
+            print(f"  Could not switch: {e}", file=sys.stderr)
+            print(f"  Staying on {cfg.model}.", file=sys.stderr)
+            return True
+        print(f"  now using {label}", file=sys.stderr)
+        return True
+
+    print(f"  Unknown command '/{cmd}'. Try /help.", file=sys.stderr)
+    return True
+
+
+def prompts_pack(cfg) -> str:
+    from .. import prompts
+    return prompts.pack_for(cfg)
+
+
+def prompts_fingerprint(cfg) -> str:
+    from .. import prompts
+    return prompts.fingerprint(cfg)
+
+
+def _confirm_plan(plan_path) -> bool:
+    """`--review-plan`: let the user read/edit the plan file, then continue."""
+    try:
+        ans = input(f"\nEdit {plan_path} if you like, then press Enter to run "
+                    "it (n to cancel): ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return ans not in ("n", "no", "q")
+
+
+def _auto_mode_nudge(args, root: Path) -> bool:
+    """Task-vs-Auto suitability nudge for `pedacito auto -t ...`.
+
+    Returns True when the caller should run the prompt as a single-pass
+    Task (ask) instead of the multi-step loop. A TTY gets the recommendation
+    and a [Y/n] question (default Yes); a non-TTY stdin (CI pipe, automated
+    test) is NEVER blocked on input() -- it logs a one-line note and keeps
+    Auto. `--force-auto` / `--yes` bypass the check entirely."""
+    if getattr(args, "force_auto", False) or getattr(args, "yes", False):
+        return False
+    prompt = str(getattr(args, "task", None) or "").strip()
+    if not prompt:
+        return False
+    verdict = loop.evaluate_mode_suitability(prompt, root, "auto")
+    if not verdict["mismatch"]:
+        return False
+    if not sys.stdin.isatty():
+        print("\U0001f4a1 [pedacito] note: this looks like a single-pass "
+              "Task edit; continuing with Auto (run `pedacito ask` for one "
+              "pass, or --force-auto to silence this note).",
+              file=sys.stderr)
+        return False
+    print("\U0001f4a1 [pedacito] This request looks better suited for "
+          "single-pass Task mode than multi-step Auto mode:",
+          file=sys.stderr)
+    print(f"   {verdict['reason']}", file=sys.stderr)
+    try:
+        answer = input("Run as a single-pass Task instead? [Y/n]: ")
+    except EOFError:
+        return False
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        raise SystemExit(130)
+    return answer.strip().lower() in ("", "y", "yes")
+
+
+def _wants_review(args, cfg) -> bool:
+    """--review or config `review`, unless --no-review overrides it."""
+    if getattr(args, "no_review", False):
+        return False
+    return bool(getattr(args, "review", False) or cfg.review)
+
+
+def _strict_replay_error(args, client) -> str:
+    """The strict-replay failure text, or '' when the gate passes/disabled."""
+    if not getattr(args, "strict_replay", False):
+        return ""
+    from .. import replay as replay_mod
+    if isinstance(client, replay_mod.Replayer) and client.diverged:
+        return ("strict replay: the harness's prompts differed from the "
+                f"recording at call(s) {client.diverged[:8]}")
+    return ""
+
+
+def _ask_verify_command(args, cfg) -> str:
+    """Apply `--verify-cmd` to the live config for THIS run only and return
+    the effective command. The override carries a `sources` entry like any
+    other flag; no config file is ever written."""
+    cmd = getattr(args, "verify_cmd", None)
+    if cmd is not None:
+        cfg.auto_verify = str(cmd)
+        cfg.sources["auto_verify"] = "--verify-cmd"
+    return str(getattr(cfg, "auto_verify", "") or "").strip()
+
+
+def _ask_workspace_snapshot(root):
+    """A temporary copy of the snapshot-tracked workspace for `--json`.
+
+    Returns a `TemporaryDirectory` (caller cleans it up) or None. The
+    checkpoint walker already excludes `.pedacito`, `.git`, dependency trees
+    and build output, so the resulting diff is exactly the project's source;
+    the copy lives under `.pedacito/` and therefore never appears in it.
+    """
+    import shutil
+    import tempfile
+    holder = None
+    try:
+        files = checkpoints_mod.iter_workspace_files(root)
+        state = index_mod.state_dir(root)
+        state.mkdir(parents=True, exist_ok=True)
+        holder = tempfile.TemporaryDirectory(prefix="ask-json-",
+                                             dir=str(state))
+        base = Path(holder.name)
+        for rel, src in files:
+            dest = base / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+        return holder
+    except Exception:                        # reporting must never fail a run
+        if holder is not None:
+            holder.cleanup()
+        return None
+
+
+def _ask_result_changes(tr, applied: bool) -> tuple[list[str], str]:
+    """Files and unified diffs from a TaskResult's applied edit results.
+    Empty for a dry run or a result shape without edit records."""
+    if not applied or tr is None:
+        return [], ""
+    files, diffs = [], []
+    for r in (getattr(tr, "results", None) or []):
+        if not getattr(r, "ok", False):
+            continue
+        rel = str(getattr(r, "file", "") or "")
+        if rel:
+            files.append(rel)
+        text = str(getattr(r, "diff", "") or "")
+        if text:
+            diffs.append(text)
+    if not files:
+        files = [str(f) for f in (getattr(tr, "changed", []) or [])
+                 if str(f).strip()]
+    return files, "\n".join(diffs)
+
+
+def _ask_diff_since(root, holder) -> tuple[list[str], str]:
+    """(changed paths, combined unified diff) since the snapshot `holder`.
+    Best-effort: reporting must never turn a finished task into a failed one."""
+    if holder is None:
+        return [], ""
+    try:
+        before = checkpoints_mod._snapshot_map(Path(holder.name))
+        after = dict(checkpoints_mod.iter_workspace_files(root))
+        changed = checkpoints_mod._changed_paths(before, after)
+        parts = []
+        for rel in changed:
+            rec = checkpoints_mod._diff_pair(rel, before.get(rel),
+                                             after.get(rel))
+            if rec.get("diff"):
+                parts.append(rec["diff"])
+        return changed, "\n".join(parts)
+    except Exception:
+        return [], ""
+
+
+def _ask_task_ok(args, cfg, tr, verify_passed, verify_ran: bool) -> bool:
+    """Task success for the JSON verdict. It is deliberately not the process
+    exit code: without `--strict` a red impacted-test gate still exits 0 but
+    is not a successful task."""
+    if tr is None:
+        return False
+    if getattr(tr, "ok", None) is False:
+        return False
+    if getattr(tr, "fabricated", False):
+        return False
+    if (getattr(tr, "tests_ok", None) is False
+            and not getattr(tr, "tests_preexisting_only", False)):
+        return False
+    if verify_ran and verify_passed is False:
+        return False
+    if (getattr(args, "apply", False) and not _wants_review(args, cfg)
+            and not getattr(tr, "applied", False)
+            and not loop._is_noop(getattr(tr, "reply", "") or "")):
+        if (getattr(tr, "results", []) or getattr(tr, "unaccepted", None)):
+            return False
+    return True
+
+
+def _safe_mode_policy_refusal(cfg, tr) -> bool:
+    """Whether safe mode blocked a user-requested apply with a policy denial."""
+    return (bool(getattr(cfg, "safe_mode", False))
+            and bool(getattr(cfg, "_safe_mode_requested_apply", False))
+            and loop._policy_denied(tr))
+
+
+def _ask_verify_outcome(root, cfg, command: str, tr, *,
+                        applied: bool) -> tuple[bool | None, bool]:
+    """Run the effective verify command once after an applied task.
+    Returns (verify_passed, ran). With no command, the run's own impacted-test
+    verdict is the verification outcome -- None when no check ran."""
+    if not command or not applied:
+        return getattr(tr, "tests_ok", None), False
+    print(f"\n[verify: running `{command}`]", file=sys.stderr)
+    try:
+        ok, out = loop.run_verify(root, command, cfg=cfg)
+    except Exception as e:                   # a bad command is a failed check
+        print(f"  [verify: could not run ({type(e).__name__}: {e})]",
+              file=sys.stderr)
+        return False, True
+    print(f"[verify: {'passed' if ok else 'FAILED'}]", file=sys.stderr)
+    if not ok and out:
+        tail = "\n".join(f"    {ln}" for ln in out.splitlines()[-8:])
+        print(tail, file=sys.stderr)
+    return bool(ok), True
+
+
+def _strict_task_error(args, tr) -> str:
+    """The --strict failure text for one task result, or '' when the gate
+    passes or is disabled: a failed edit block (a partial application) or
+    impacted tests still red after the repair rounds. A purely pre-existing
+    red suite (R2, BUG-220) is not this task's failure -- same exemption the
+    loop's own strict gate uses."""
+    if not getattr(args, "strict", False) or tr is None:
+        return ""
+    bad = [r for r in getattr(tr, "results", []) if not r.ok]
+    if bad:
+        detail = "; ".join(f"{r.file}: {r.message}" for r in bad)
+        return f"strict: {len(bad)} edit block(s) failed: {detail[:300]}"
+    if (getattr(tr, "tests_ok", None) is False
+            and not getattr(tr, "tests_preexisting_only", False)):
+        return "strict: impacted tests still fail after the repair rounds"
+    return ""
+
+
+def _refine_task_text(cfg, client, root: Path, text: str, mode: str) -> str:
+    """`--refine`: one Prompt/Spec Architect pass over a brief idea before it
+    drives any pipeline. Prints the expanded, sectioned spec (objective /
+    files / interface contracts / requirements / verification) to stderr and
+    returns it; the original text comes back untouched if even the architect's
+    deterministic fallback cannot run, so --refine never dead-ends a command."""
+    from .. import spec as spec_mod
+    try:
+        got = spec_mod.refine_prompt(
+            text, root, cfg, roles_mod.client_for(cfg, "planner", client),
+            mode=mode)
+    except Exception as e:                       # must not lose the task
+        print(f"  [refine failed ({e}); using the original prompt]",
+              file=sys.stderr)
+        return text
+    print("  [prompt refined by the spec architect -- the run below uses "
+          "this spec]", file=sys.stderr)
+    print(got["refined"], file=sys.stderr)
+    return got["refined"]
+
+
+def _cmd_auto(args, cfg, client, idx, root: Path) -> int:
+    """`pedacito auto`: generate a task list from a goal (or reuse a plan
+    file), then implement every unchecked task in a fresh context window,
+    optionally verifying each with --verify. Without --apply it only
+    generates and prints the plan."""
+    from .. import scaffold
+
+    workspace.log_event(root, "command: " + " ".join(sys.argv))
+
+    if getattr(args, "worktree", ""):
+        from .. import worktree
+        try:
+            root = worktree.create(root, args.worktree)
+        except worktree.WorktreeError as e:
+            print(f"worktree error: {e}", file=sys.stderr)
+            return 2
+        print(f"  [running in git worktree {root}]", file=sys.stderr)
+        idx = index_mod.build([str(root)], cfg, client=client, root=root,
+                              summarise=False, verbose=True)
+
+    plan_path = Path(args.plan) if getattr(args, "plan", None) else \
+        (root / cfg.auto_plan_file)
+    if not plan_path.is_absolute():
+        plan_path = (root / plan_path).resolve()
+
+    if args.task or args.spec:
+        spec = scaffold.load_spec(
+            prompt=args.task, spec_file=args.spec,
+            max_chars=cfg.max_spec_chars)
+        if getattr(args, "refine", False):
+            spec.text = _refine_task_text(cfg, client, root, spec.text, "auto")
+        # The full spec travels with every task prompt so constraints dropped
+        # from the title still bind the worker.
+        spec_text = spec.text
+        # A new goal starts a NEW plan. Resume only when this very goal is
+        # already stored in the plan file AND unchecked work remains; a
+        # finished checklist (every box `[x]`) or a different goal archives
+        # the old plan and regenerates immediately, before Task 1 starts.
+        existing_plan = loop.read_plan(plan_path)
+        existing_goal = loop.read_plan_goal(plan_path)
+        goal_changed = bool(existing_goal.strip()) and \
+            existing_goal.strip() != spec.text.strip()
+        regenerate = (args.force
+                      or loop.next_task(existing_plan) is None
+                      or goal_changed
+                      or (plan_path.exists() and not existing_goal.strip()))
+        if regenerate:
+            if plan_path.exists():
+                archived = loop.archive_plan(
+                    plan_path, root,
+                    reason="force" if args.force else "new goal or completed")
+                if archived is not None:
+                    print(f"  [archived the previous plan to "
+                          f"{archived.relative_to(root)}; generating a new "
+                          f"one from the goal]", file=sys.stderr)
+                else:
+                    print("  [existing plan has no open tasks or the goal "
+                          "changed; generating a new one from the goal]",
+                          file=sys.stderr)
+            titles = loop.generate_tasks(
+                spec.text, roles_mod.client_for(cfg, "planner", client), cfg,
+                root=root)
+            # Persist the FULL spec, not just the title: a later `auto` resume
+            # without -t/--spec reads the goal back from the plan file
+            # (read_plan_goal) so workers still see every constraint.
+            loop.write_plan(plan_path, spec.text, titles)
+            # The checklist exists NOW: tell the GUI so its Plan panel fills
+            # before the first task's lookup starts.
+            loop.emit_plan_updated(plan_path, root=root, cfg=cfg,
+                                   reason="created")
+        if not args.apply:
+            print(plan_path.read_text(encoding="utf-8"), file=sys.stderr)
+            print(f"Plan: {plan_path}", file=sys.stderr)
+            print("Run with --apply to implement it. Edit the checklist to "
+                  "reorder, add, or remove tasks first if you like.",
+                  file=sys.stderr)
+            return 0
+    else:
+        if not plan_path.exists():
+            print(f"No plan file at {plan_path}.\n"
+                  "  Give -t \"goal\" or --spec FILE to generate one, or\n"
+                  "  --plan FILE to point at an existing task checklist.",
+                  file=sys.stderr)
+            return 2
+        # Resume of an existing plan with no fresh -t/--spec: the workers must
+        # still see the ORIGINAL goal, or every constraint that was never
+        # repeated in a task title is silently lost on the resumed run.
+        spec_text = loop.read_plan_goal(plan_path)
+
+    verify = args.verify if getattr(args, "verify", None) is not None \
+        else cfg.auto_verify
+    if verify and loop._task_named_tests(verify):
+        # BUG-1006: a test command the user typed at the CLI (or kept in
+        # trusted config) is consent to EXECUTE it -- the final gate already
+        # runs it every task; the per-step ladder must not claim "no test
+        # evidence" while the same pytest runs two sections away.
+        cfg._tests_user_consent = True
+    verify_final = bool(getattr(args, "verify_final", False)
+                        or getattr(cfg, "auto_verify_final", False))
+    repair = args.repair if getattr(args, "repair", None) is not None \
+        else cfg.auto_repair_rounds
+    max_tasks = args.max_tasks if getattr(args, "max_tasks", None) is not None \
+        else cfg.auto_max_tasks
+    max_minutes = args.max_minutes \
+        if getattr(args, "max_minutes", None) is not None \
+        else cfg.auto_max_minutes
+    auto_install = bool(getattr(args, "auto_install", False)
+                        or cfg.auto_install_deps)
+    if getattr(args, "diagnostics", False):
+        cfg.auto_diagnostics = True
+
+    # WP-4104C: validate the checklist at the CLI boundary too, so a caller
+    # that replaces run_loop still gets the same gate. The loop's own default
+    # stays on for direct run_loop users.
+    if args.apply:
+        from .. import plan as plan_mod
+        gate_code = plan_mod.gate_plan(root, plan_path, idx, cfg=cfg)
+        if gate_code is not None:
+            return gate_code
+
+    code = loop.run_loop(root, cfg, client, idx, plan_path,
+                         apply=args.apply, verify=verify, repair_rounds=repair,
+                         max_tasks=max_tasks, max_minutes=max_minutes,
+                         stop_on_fail=not args.keep_going,
+                         auto_install=auto_install, goal=spec_text,
+                         strict=bool(getattr(args, "strict", False)),
+                         verify_final=verify_final, validate_plan=False)
+
+    # Post-run verification: exercise the project once (--verify and/or a smoke
+    # run of main.py) and feed a failure back for repair. With --verify-final
+    # the loop already ran that exact command once after the last task and fed
+    # any failure to its repair rounds: when it ended green, run it no more.
+    # A RED final check keeps this pass -- including a run stopped before the
+    # check came due, where the loop only ran it "for the record" without
+    # repair and left repair and exit-code responsibility here. The smoke run
+    # is a separate check and survives either way.
+    smoke = bool(cfg.auto_smoke)
+    final_ran = bool(verify_final
+                     and getattr(cfg, "_verify_final_ran", False))
+    final_ok = bool(getattr(cfg, "_verify_final_ok", False))
+    post_verify = "" if (final_ran and final_ok) else verify
+    if args.apply and (post_verify or smoke):
+        skip = {".pedacito", "__pycache__", ".venv", "venv",
+                "node_modules", ".git"}
+        # Prune skipped dirs and virtualenvs (any name, via pyvenv.cfg) while
+        # walking so their contents are never traversed.
+        py_rels = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in skip
+                           and not is_venv_dir(Path(dirpath, d))]
+            py_rels.extend(Path(dirpath, f).relative_to(root).as_posix()
+                           for f in filenames if f.endswith(".py"))
+        py_rels.sort()
+        v_ok, v_out = scaffold.verify_and_fix(
+            client, cfg, idx, py_rels, root.name, None,
+            explicit_cmd=post_verify,
+            rounds=int(cfg.auto_verify_rounds or 0),
+            smoke=smoke,
+            smoke_timeout=int(cfg.auto_smoke_timeout or 20),
+            verbose=True)
+        if v_ok:
+            note, ran = scaffold.verify_receipt(root, post_verify, smoke,
+                                                v_ok, v_out)
+            print(f"  {note}", file=sys.stderr)
+            workspace.log_event(root, note, "INFO" if ran else "WARN")
+        else:
+            print("\n  [warning] runtime verification failed after repair:\n"
+                  + "\n".join(f"    {ln}" for ln in v_out.splitlines()[:10]),
+                  file=sys.stderr)
+            workspace.log_event(root, f"verify failed: {v_out[:200]}", "ERROR")
+            if code == 0:
+                code = 1
+    elif args.apply and final_ran and final_ok and verify:
+        # The whole-goal check ran (and passed) inside the loop: say so
+        # instead of silently dropping the post-run verify line.
+        print("  verify: passed (--verify-final ran once inside the loop)",
+              file=sys.stderr)
+    if args.apply:
+        # The run wrote files (tasks, repairs, installs): leave the saved
+        # index in line with the tree so the next session -- and a GUI
+        # watching this project -- sees every new file immediately.
+        fresh = index_mod.Index.load(root)
+        if fresh is not None:
+            _refresh(fresh, args, cfg, root)
+    return code
+
+
+def _looks_like_plan_arg(path: Path) -> bool:
+    """Whether the first positional names a checklist rather than a project."""
+    try:
+        if path.is_dir():
+            return False
+        if path.exists():
+            return path.is_file()
+    except OSError:
+        pass
+    return (path.suffix.lower() in (".md", ".markdown", ".txt")
+            or "plan" in path.name.lower())
+
+
+def _plan_cli_targets(args) -> tuple[Path, Path | None]:
+    """Resolve `[PLAN] [PROJECT]` (and `--plan FILE`) without guessing roots."""
+    paths = [str(p) for p in (getattr(args, "paths", None) or []) if str(p)]
+    explicit = getattr(args, "plan_file", None)
+    plan_arg = explicit
+    project: str | None = None
+    if paths:
+        if plan_arg is None and _looks_like_plan_arg(Path(paths[0])):
+            plan_arg = paths[0]
+            project = paths[1] if len(paths) > 1 else None
+        else:
+            project = paths[0]
+            if (plan_arg is None and len(paths) > 1
+                    and _looks_like_plan_arg(Path(paths[1]))):
+                plan_arg = paths[1]
+    root_hint = getattr(args, "root", None)
+    if project is not None:
+        root = Path(project).expanduser().resolve()
+    elif root_hint:
+        root = Path(root_hint).expanduser().resolve()
+    elif plan_arg and Path(plan_arg).expanduser().is_absolute():
+        # A plan passed by absolute path without a PROJECT lives in that
+        # project's root (the common "check this checklist" invocation).
+        root = Path(plan_arg).expanduser().resolve().parent
+    else:
+        root = Path(".").resolve()
+    if plan_arg is None:
+        return root, None
+    plan_path = Path(plan_arg).expanduser()
+    if not plan_path.is_absolute():
+        plan_path = root / plan_path
+    return root, plan_path
+
+
+def _load_plan_index(root: Path, cfg):
+    """Load or build a static index for a plan check (no model, no summaries)."""
+    try:
+        idx = index_mod.Index.load(root)
+    except Exception:
+        idx = None
+    if idx is None:
+        # No ignore-file or config mutation: a check only needs the static
+        # index cache, and `Index.save` creates just `.pedacito/index.json`.
+        return index_mod.build([str(root)], cfg, client=None, root=root,
+                               summarise=False, verbose=False)
+    try:
+        changed, missing = idx.stale()
+        for rel in missing:
+            idx.forget(rel)
+        for rel in changed:
+            idx = index_mod.reindex_file(idx, rel, cfg, save=False)
+    except Exception:
+        pass
+    return idx
+
+
+def _init_plan(args) -> int:
+    """`pedacito plan --init`: write a starter checklist, never silently
+    overwriting an existing plan unless --force is passed."""
+    root, plan_arg = _plan_cli_targets(args)
+    if not root.is_dir():
+        print(i18n.t("cli.plan.invalid", message=f"not a directory: {root}"),
+              file=sys.stderr)
+        return 2
+    args.root = str(root)
+    cfg = _light_config(args)
+    plan_path = plan_arg or (root / cfg.auto_plan_file)
+    try:
+        rel = plan_path.resolve().relative_to(root.resolve()).as_posix()
+        target = security.resolve_safe_path(root, rel)
+    except (ValueError, security.SecurityError) as exc:
+        print(i18n.t("cli.plan.invalid", message=str(exc)), file=sys.stderr)
+        return 2
+    shown = plan_path.relative_to(root).as_posix() \
+        if plan_path.is_relative_to(root) else str(plan_path)
+    if target.exists() and not getattr(args, "force", False):
+        print(i18n.t("cli.plan.init.exists", plan=shown), file=sys.stderr)
+        return 1
+    allowed, reason = security.check_sensitive_write(
+        root, rel, action="plan init")
+    if not allowed:
+        print(i18n.t("cli.plan.init.refused", reason=reason), file=sys.stderr)
+        return 2
+    try:
+        fileio.write(target, PLAN_STARTER)
+    except OSError as exc:
+        print(i18n.t("cli.plan.init.error", error=str(exc)), file=sys.stderr)
+        return 2
+    print(i18n.t("cli.plan.init.created", plan=shown))
+    return 0
+
+
+def _cmd_plan(args) -> int:
+    """`pedacito plan --check`: validate a checklist and preview its impact."""
+    from dataclasses import asdict
+
+    from .. import plan as plan_mod
+
+    if getattr(args, "init", False):
+        return _init_plan(args)
+    if not getattr(args, "check", False) and not getattr(args, "impact", False):
+        print(i18n.t("cli.plan.usage"), file=sys.stderr)
+        return 2
+    root, plan_arg = _plan_cli_targets(args)
+    if not root.is_dir():
+        print(i18n.t("cli.plan.invalid", message=f"not a directory: {root}"),
+              file=sys.stderr)
+        return 2
+    args.root = str(root)
+    cfg = _light_config(args)
+    plan_path = plan_arg or (root / cfg.auto_plan_file)
+    try:
+        idx = _load_plan_index(root, cfg)
+        issues, impact = plan_mod.check_plan(root, plan_path, idx)
+    except Exception as exc:
+        print(i18n.t("cli.plan.invalid", message=str(exc)), file=sys.stderr)
+        return 2
+    code = plan_mod.check_plan_exit_code(issues)
+    try:
+        shown_plan = plan_path.relative_to(root).as_posix()
+    except ValueError:
+        shown_plan = str(plan_path)
+    hint = "" if plan_path.is_file() else i18n.t("cli.plan.missing_hint")
+
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "plan": shown_plan,
+            "issues": [asdict(i) for i in issues],
+            "impact": asdict(impact),
+            "exit_code": code,
+            "hint": hint,
+        }, ensure_ascii=False, indent=2))
+        return code
+
+    print(i18n.t("cli.plan.header", plan=shown_plan))
+    for issue in issues:
+        print(plan_mod.render_issue(issue))
+    if hint:
+        print(hint)
+    if getattr(args, "impact", False):
+        print(i18n.t("cli.plan.impact.header"))
+        for line in plan_mod.render_impact(impact):
+            print(line)
+    if code == 2:
+        print(i18n.t("cli.plan.invalid_result"))
+    elif code == 1:
+        print(i18n.t("cli.plan.errors", count=len(plan_mod.blocking_issues(
+            issues))))
+    else:
+        warnings = sum(1 for i in issues if i.severity == plan_mod.WARNING)
+        if warnings:
+            print(i18n.t("cli.plan.warnings", count=warnings))
+        else:
+            print(i18n.t("cli.plan.clean"))
+    return code
+
+
+def _cmd_explain(args, client, agent, images: list[dict] | None = None) -> int:
+    """`pedacito explain`: answer questions about the indexed project in prose
+    (no edits). `main()` has already checked that an index exists."""
+    from .. import explain
+
+    question = (getattr(args, "question_opt", None) or "").strip()
+
+    def ask(q: str) -> str:
+        print("\n--- looking things up ---", file=sys.stderr)
+        return explain.answer(agent, q, images=images)
+
+    if question:
+        print(ask(question))
+    elif not sys.stdin.isatty():
+        piped = sys.stdin.read().strip()
+        if not piped:
+            print('Usage: pedacito explain PROJECT -q "your question"',
+                  file=sys.stderr)
+            return 2
+        print(ask(piped))
+    else:
+        print("Ask about this project's code. Type /quit to leave.",
+              file=sys.stderr)
+        while True:
+            try:
+                line = input("\nexplain> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print(file=sys.stderr)
+                break
+            if not line:
+                continue
+            if line.lower() in {"/quit", "/exit", "quit", "exit"}:
+                break
+            if line.lower() in {"/help", "help", "?"}:
+                print("  Ask anything about this project's code: how a "
+                      "function works,\n  what a file does, or how data or "
+                      "control flows between parts.\n  Examples: \"how does the "
+                      "sync client retry?\", \"what does src/app.py do?\",\n"
+                      "  \"trace the flow from request to response\".",
+                      file=sys.stderr)
+                continue
+            print()
+            print(ask(line))
+
+    print("\n" + _usage_line(client), file=sys.stderr)
+    return 0
+
+
+def _recipe_payload(recipe, *, prompt: bool = False) -> dict:
+    data = {
+        "name": recipe.name,
+        "description": recipe.description,
+        "mode": recipe.mode,
+        "params": list(recipe.params),
+        "source": recipe.source,
+    }
+    if prompt:
+        data["prompt_template"] = recipe.prompt_template
+    return data
+
+
+def _recipe_variables(raw) -> dict[str, str]:
+    from .. import recipes as recipes_mod
+
+    variables: dict[str, str] = {}
+    for spec in raw or ():
+        name, sep, value = str(spec or "").partition("=")
+        name = name.strip()
+        if not sep or not name:
+            raise recipes_mod.RecipeError(
+                f"--var must be K=V, got {spec!r}")
+        variables[name] = value
+    return variables
+
+
+def _cmd_recipe(args) -> int:
+    """`pdc recipe list|show|run --dry-run`: the offline recipe surface."""
+    from .. import recipes as recipes_mod
+
+    action = str(getattr(args, "recipe_action", "list") or "list")
+    try:
+        root = _root(args)
+        if action == "list":
+            items = recipes_mod.list_recipes(root)
+            if getattr(args, "json", False):
+                print(json.dumps({
+                    "ok": True,
+                    "recipes": [_recipe_payload(r) for r in items],
+                    "safe_mode": bool(getattr(args, "safe_mode", False)),
+                }, ensure_ascii=False, indent=2))
+                return 0
+            print(i18n.t("cli.recipe.list.header", count=len(items)))
+            for recipe in items:
+                params = ", ".join(recipe.params) or "-"
+                print(i18n.t(
+                    "cli.recipe.list.item", name=recipe.name,
+                    source=recipe.source, mode=recipe.mode,
+                    description=recipe.description, params=params))
+            return 0
+        recipe = recipes_mod.get_recipe(str(getattr(args, "name", "")), root)
+        if action == "show":
+            if getattr(args, "json", False):
+                print(json.dumps({
+                    "ok": True,
+                    "recipe": _recipe_payload(recipe, prompt=True),
+                    "safe_mode": bool(getattr(args, "safe_mode", False)),
+                }, ensure_ascii=False, indent=2))
+                return 0
+            print(i18n.t("cli.recipe.show.header", name=recipe.name,
+                         source=recipe.source))
+            print(i18n.t("cli.recipe.show.mode", mode=recipe.mode))
+            print(i18n.t("cli.recipe.show.description",
+                         description=recipe.description or "-"))
+            print(i18n.t("cli.recipe.show.params",
+                         params=", ".join(recipe.params) or "-"))
+            print()
+            print(recipe.prompt_template)
+            return 0
+        if action == "run":
+            variables = _recipe_variables(getattr(args, "var", []))
+            rendered = recipes_mod.render_recipe(recipe, variables)
+            if getattr(args, "json", False):
+                print(json.dumps({
+                    "ok": True,
+                    "dry_run": True,
+                    "recipe": _recipe_payload(recipe),
+                    "variables": variables,
+                    "prompt": rendered,
+                    "safe_mode": bool(getattr(args, "safe_mode", False)),
+                }, ensure_ascii=False, indent=2))
+            else:
+                print(rendered)
+            return 0
+        print(i18n.t("cli.recipe.unknown_action", action=action),
+              file=sys.stderr)
+        return 2
+    except recipes_mod.RecipeError as exc:
+        print(i18n.t("cli.error", message=str(exc)), file=sys.stderr)
+        return 2
+
+
+def _prepare_recipe_run(args):
+    """Render the recipe and rewrite `args` into an ordinary `ask` run."""
+    from .. import recipes as recipes_mod
+
+    root = _root(args)
+    recipe = recipes_mod.get_recipe(str(getattr(args, "name", "")), root)
+    variables = _recipe_variables(getattr(args, "var", []))
+    task = recipes_mod.render_recipe(recipe, variables)
+    args.task = task
+    args.paths = [str(root)]
+    args.cmd = "ask"
+    if recipe.mode == "plan":
+        args.plan = True
+        args.no_plan = False
+    elif recipe.mode == "apply":
+        args.apply = True
+    return recipe, task
+
+
+
+__all__ = ['_switch_profile', '_chat_command', 'prompts_pack', 'prompts_fingerprint', '_confirm_plan', '_auto_mode_nudge', '_wants_review', '_strict_replay_error', '_ask_verify_command', '_ask_workspace_snapshot', '_ask_result_changes', '_ask_diff_since', '_ask_task_ok', '_safe_mode_policy_refusal', '_ask_verify_outcome', '_strict_task_error', '_refine_task_text', '_cmd_auto', '_looks_like_plan_arg', '_plan_cli_targets', '_load_plan_index', '_init_plan', '_cmd_plan', '_cmd_explain', '_recipe_payload', '_recipe_variables', '_cmd_recipe', '_prepare_recipe_run']
+
+_common.forward_handlers(globals(), __all__)

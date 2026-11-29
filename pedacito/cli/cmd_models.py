@@ -1,0 +1,835 @@
+# ruff: noqa: F821
+"""Cmd Models CLI implementation."""
+
+from __future__ import annotations
+
+from . import common as _common  # noqa: F401
+globals().update({key: value for key, value in vars(_common).items()
+                  if not (key.startswith("__") and key.endswith("__"))})
+
+def _cmd_profile(args) -> int:
+    """`pedacito profile [--show | --run | --reset]`.
+
+    --show  print the hardware snapshot, the last cached speed probe and the
+            active tuning (default when no action flag is given)
+    --run   force one speed/prefill probe of the active model, then show it
+    --reset drop cached measurements and turn off an explicit auto_tune
+            opt-in in the selected config file
+    """
+    from .. import profiler
+    action = ("run" if getattr(args, "run", False)
+              else "reset" if getattr(args, "reset", False) else "show")
+    cfg = None
+    try:
+        cfg = _light_config(args)
+    except ConfigError as exc:
+        if action != "reset":
+            print(f"Config error: {exc}", file=sys.stderr)
+            return 2
+    if action == "reset":
+        path = profiler.reset()
+        changed = _disable_auto_tune_opt_in(args, cfg)
+        print(f"Dropped cached profiling measurements ({path}).")
+        if changed:
+            print(f"Set auto_tune = false in {changed}.")
+        else:
+            print("No explicit auto_tune = true was found in the selected "
+                  "config file.")
+        return 0
+    if cfg is None:
+        print("Config error: no usable configuration.", file=sys.stderr)
+        return 2
+    probe = None
+    if action == "run":
+        from .. import servers
+        if not servers.is_local_url(cfg.base_url):
+            print(f"{profiler.HOSTED_PROBE_REFUSAL}: {cfg.model} on "
+                  f"{cfg.base_url} (speed probes are local-only).",
+                  file=sys.stderr)
+            return 1
+        print(f"Probing {cfg.model} on {cfg.base_url} "
+              "(one prefill, one tiny completion)...", file=sys.stderr)
+        probe = profiler.probe_model_speed(cfg.base_url, cfg.model, cfg,
+                                           force=True)
+        if not probe.get("ok"):
+            print("Probe failed: " + str(probe.get("detail")
+                                         or "the server did not answer"),
+                  file=sys.stderr)
+            return 1
+    report = profiler.build_report(cfg, probe=probe, fetch_metadata=True)
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=1, default=str))
+    else:
+        print(profiler.format_profile_report(report))
+    return 0
+
+
+def _disable_auto_tune_opt_in(args, cfg=None) -> str:
+    """Turn an explicit auto_tune = true off in the selected config file.
+
+    The selected profile (--profile, else the active profile) is tried first;
+    when it does not carry the key, the global/universal scope is tried. Only
+    a value already true is touched. Returns the path that changed, or "".
+    """
+    path = Path(args.config) if getattr(args, "config", None) else USER_CONFIG
+    profile = str(getattr(args, "profile", "") or
+                  (getattr(cfg, "active_profile", "") if cfg else "") or "")
+    return config_editor.disable_auto_tune_opt_in(path, profile)
+
+
+def _cmd_models_refresh(args) -> int:
+    """`pedacito models refresh`: refresh the cached models.dev provider catalog."""
+    from .. import model_catalog
+    try:
+        cfg = _light_config(args)
+    except ConfigError:
+        cfg = None
+    res = model_catalog.refresh_catalog(force=True, cfg=cfg)
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=1, default=str))
+        return 0 if res.get("ok") else 1
+    if res.get("ok"):
+        print(f"Refreshed model catalog ({res.get('count', 0)} models) -> {res.get('path', '')}")
+        return 0
+    print(
+        f"Failed to refresh model catalog: "
+        f"{res.get('error') or res.get('detail') or 'unknown error'}",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def _cmd_models_show(args) -> int:
+    """`pedacito models` (no action): tuned numbers for the active profile."""
+    from .. import profiler
+    try:
+        cfg = _light_config(args)
+    except ConfigError as exc:
+        print(f"Config error: {exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "model", None):
+        cfg.model = str(args.model)
+    report = profiler.build_report(cfg, fetch_metadata=True)
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=1, default=str))
+        return 0
+    print(profiler.format_profile_report(report))
+    if cfg.profiles:
+        print("\nProfiles")
+        for name in sorted(cfg.profiles):
+            body = cfg.profiles.get(name) or {}
+            model = str(body.get("model") or cfg.model or "")
+            marker = "* " if name == cfg.active_profile else "  "
+            print(f"  {marker}{name:<20} {model}")
+    return 0
+
+
+def _cmd_models_pull(args) -> int:
+    """`pedacito models pull MODEL`: consent-gated, argv-only model download."""
+    from .. import servers
+    model_id = str(getattr(args, "target", "") or getattr(args, "model", "") or "").strip()
+    if not model_id:
+        msg = i18n.t("cli.models.pull.need_model")
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "action": "pull", "error": msg}, indent=1))
+        else:
+            print(msg, file=sys.stderr)
+        return 2
+    res = servers.pull_model(
+        model_id,
+        runtime=str(getattr(args, "runtime", "") or ""),
+        yes=bool(getattr(args, "yes", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=1, default=str))
+    elif res.get("dry_run"):
+        print(f"Dry run (models pull {res.get('runtime')}):")
+        print(f"  argv    : {' '.join(res.get('argv') or ())}")
+        print(f"  endpoint: {res.get('endpoint', '')}")
+    elif res.get("ok"):
+        print(f"Pulled {res.get('model')} via {res.get('runtime')}.")
+    else:
+        print(res.get("error") or "models pull failed", file=sys.stderr)
+    return 0 if res.get("ok") else (2 if res.get("refused") else 1)
+
+
+def _cmd_models_serve(args) -> int:
+    """`pedacito models serve MODEL`: consent-gated, argv-only model server launch."""
+    from .. import servers
+    model_id = str(getattr(args, "target", "") or getattr(args, "model", "") or "").strip()
+    if not model_id:
+        msg = i18n.t("cli.models.serve.need_model")
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "action": "serve", "error": msg}, indent=1))
+        else:
+            print(msg, file=sys.stderr)
+        return 2
+    root = (Path(args.root).expanduser().resolve()
+            if getattr(args, "root", None) else Path.cwd())
+    try:
+        cfg = _light_config(args)
+    except ConfigError:
+        cfg = None
+    res = servers.serve_model(
+        model_id,
+        runtime=str(getattr(args, "runtime", "") or ""),
+        port=getattr(args, "port", None),
+        yes=bool(getattr(args, "yes", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        root=root,
+        config=cfg,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=1, default=str))
+    elif res.get("dry_run"):
+        print(f"Dry run (models serve {res.get('runtime')}):")
+        print(f"  argv    : {' '.join(res.get('argv') or ())}")
+        print(f"  endpoint: {res.get('endpoint', '')}")
+    elif res.get("ok"):
+        print(
+            f"Serving {res.get('model')} via {res.get('runtime')} at "
+            f"{res.get('endpoint')} ({res.get('method', 'started')})."
+        )
+    else:
+        print(res.get("error") or "models serve failed", file=sys.stderr)
+    return 0 if res.get("ok") else (2 if res.get("refused") else 1)
+
+
+def _cmd_image(args) -> int:
+    """`pedacito image PROMPT ...`: generate one image and save it."""
+    import json as _json
+    from .. import imagegen, security
+
+    cfg = _light_config(args)
+    root = _root(args)
+    prompt = str(getattr(args, "prompt", "") or "").strip()
+    if not prompt:
+        print(i18n.t("cli.image.empty_prompt"), file=sys.stderr)
+        return 2
+    try:
+        res = imagegen.generate_image(
+            cfg, prompt,
+            output_path=getattr(args, "out", None),
+            size=getattr(args, "size", "") or "",
+            steps=getattr(args, "steps", 0) or 0,
+            cfg_scale=getattr(args, "cfg_scale", None),
+            seed=getattr(args, "seed", None),
+            negative_prompt=getattr(args, "negative", "") or "",
+            profile=getattr(args, "profile", None),
+            root=root,
+            user_out=True,
+        )
+    except (imagegen.ImageGenError, security.SecurityError) as exc:
+        if getattr(args, "json", False):
+            print(_json.dumps({"ok": False, "error": str(exc)}))
+        else:
+            print(i18n.t("cli.error", message=str(exc)), file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        print(_json.dumps(res, default=str))
+        return 0
+
+    dims = (f"{res['width']}x{res['height']}"
+            if res.get("width") and res.get("height")
+            else str(res.get("format") or ""))
+    model_str = str(res.get("model") or "")
+    if res.get("profile"):
+        model_str = f"{res['profile']} ({model_str})" if model_str else res["profile"]
+    print(i18n.t(
+        "cli.image.saved",
+        path=res.get("rel_path") or res.get("path", ""),
+        dims=dims,
+        elapsed=f"{float(res.get('elapsed_s') or 0.0):.2f}s",
+        model=model_str,
+    ))
+    return 0
+
+
+def _cmd_calibrate(args, cfg) -> int:
+    """`pedacito calibrate`: run the scripted mini-suite against the configured
+    model and save its model card."""
+    from .. import imagegen
+    if getattr(args, "all", False):
+        return _calibrate_all(args)
+    if not llm_mod._is_local_server(cfg):
+        print(modelcard.hosted_calibration_error(
+            cfg.active_profile or "(default)", cfg.model), file=sys.stderr)
+        return 2
+    existing = modelcard.load(cfg)
+    if existing and not args.recalibrate:
+        print(modelcard.render(existing))
+        print("\nA fresh card exists; pass --recalibrate to measure again.")
+        return 0
+    if imagegen.profile_is_image_model(cfg):
+        card = modelcard.calibrate_image_model(cfg, verbose=True)
+        path = modelcard.save_card(card)
+        print()
+        print(modelcard.render(card))
+        print(f"\nSaved to {path}.")
+        return 0
+    from .. import leases
+    lease = leases.default_lease_manager().acquire(
+        "cli", cfg.base_url, cfg.model, cfg=cfg, exclusive=True,
+        priority=leases.LeasePriority.EXCLUSIVE, timeout_s=0.0)
+    try:
+        client = LLMClient(cfg)
+        client.check()
+        _evict_other_local_servers(cfg)
+        client.warmup()
+        card = modelcard.calibrate(client, cfg, verbose=True, quick=args.quick,
+                                   repeats=getattr(args, "repeats", None))
+        path = modelcard.save_card(card)
+    finally:
+        lease.release()
+    print()
+    print(modelcard.render(card))
+    print(f"\nSaved to {path}. Settings you left at their defaults now follow "
+          "the card (prompt pack, answer mode, verifier, best-of-N); explicit "
+          "config values still win.")
+    return 0
+
+
+def _calibrate_all(args) -> int:
+    """`pedacito calibrate --all`: every LOCAL profile in turn. Hosted
+    profiles are skipped (provider-table defaults), fresh cards are skipped
+    unless --recalibrate, each card is saved as soon as it finishes, and the
+    model is unloaded between profiles so one card's VRAM fits the next."""
+    from .. import imagegen
+    base = _light_config(args)
+    all_names = list(base.profiles or {})
+    names = [n for n in all_names
+             if not roles_mod.profile_is_hosted(base, n)]
+    skipped_hosted = len(all_names) - len(names)
+    if skipped_hosted:
+        print(f"Skipping {skipped_hosted} hosted profile(s): hosted provider "
+              "models use provider-table defaults automatically.",
+              file=sys.stderr)
+    todo: list[tuple[str, Config]] = []
+    for n in names:
+        cfg = load_config(root=_root(args),
+                          explicit=getattr(args, "config", None),
+                          profile=n, require_hardware=False,
+                          warn_budgets=False)
+        if modelcard.load(cfg) and not getattr(args, "recalibrate", False):
+            continue
+        todo.append((n, cfg))
+    if not todo:
+        print("No local model profiles need calibration"
+              + (" (all fresh cards exist; pass --recalibrate to measure "
+                 "again)" if names else "") + ".")
+        return 0
+    if not getattr(args, "yes", False) and sys.stdin.isatty():
+        prompt = (f"Calibrate {len(todo)} local model profile(s) "
+                  f"({', '.join(n for n, _ in todo)})? This loads each model "
+                  "in turn and may take several minutes. [y/N]")
+        ans = input(prompt + " ")
+        if ans.strip().lower() not in ("y", "yes"):
+            print("Cancelled.")
+            return 0
+    done = 0
+    failed: list[str] = []
+    try:
+        for n, cfg in todo:
+            if imagegen.profile_is_image_model(cfg):
+                print(f"\n=== probing image profile '{n}' ({cfg.model}) [image] ===",
+                      file=sys.stderr)
+                try:
+                    card = modelcard.calibrate_image_model(cfg, verbose=True)
+                    path = modelcard.save_card(card)
+                    done += 1
+                    m = card.get("measured") or {}
+                    status = (f"verified ({m.get('latency_s', '?')}s)"
+                              if m.get("image_ok") else "probe failed")
+                    print(f"Saved image card for '{n}' ({status}) to {path}")
+                except Exception as e:
+                    failed.append(n)
+                    print(f"Image probe of '{n}' failed ({e}); skipping.",
+                          file=sys.stderr)
+                continue
+            print(f"\n=== calibrating profile '{n}' ({cfg.model}) ===",
+                  file=sys.stderr)
+            from .. import leases
+            lease = leases.default_lease_manager().acquire(
+                "cli", cfg.base_url, cfg.model, cfg=cfg, exclusive=True,
+                priority=leases.LeasePriority.EXCLUSIVE, timeout_s=0.0)
+            client = LLMClient(cfg)
+            try:
+                client.check()
+                client.warmup()
+                card = modelcard.calibrate(
+                    client, cfg, verbose=True, quick=args.quick,
+                    repeats=getattr(args, "repeats", None))
+                path = modelcard.save_card(card)
+                done += 1
+                score = (card.get("measured") or {}).get("overall")
+                print(f"Saved card for '{n}'"
+                      + (f" (score {score:.2f})" if score is not None else "")
+                      + f" to {path}")
+            except LLMError as e:
+                failed.append(n)
+                print(f"Calibration of '{n}' failed: {e}\n"
+                      "  Skipping and continuing with remaining profiles.",
+                      file=sys.stderr)
+            finally:
+                lease.release()
+                llm_mod.unload_model(client)
+    except KeyboardInterrupt:
+        print(f"\nInterrupted: kept the {done} card(s) finished so far.")
+    fail_note = (f" ({len(failed)} failed: {', '.join(failed)})"
+                 if failed else "")
+    print(f"\nCalibrated {done} of {len(todo)} local profile(s){fail_note}.")
+    return 0 if done > 0 or not failed else 1
+
+
+def _profile_base_urls() -> list[str]:
+    """base_urls already recorded in the user config, so a re-scan re-finds a
+    server on a custom port without the user repeating `--url`."""
+    try:
+        text = USER_CONFIG.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    try:
+        flat, profiles = config_editor.validate_text(text)
+    except ConfigError:
+        return []
+    urls: list[str] = []
+    if flat.get("base_url"):
+        urls.append(flat["base_url"])
+    for body in profiles.values():
+        if body.get("base_url"):
+            urls.append(body["base_url"])
+    return list(dict.fromkeys(urls))
+
+
+def _scan_auth() -> dict:
+    """Per-server Authorization headers for `models scan`, from the user
+    config's profiles plus STRATA_API_KEY/AVALON_API_KEY for Strata/Avalon
+    runtimes. Mirrors `settings_api._endpoint_auth` so the CLI and GUI scans
+    agree, and a key never crosses origins."""
+    from urllib.parse import urlparse
+
+    try:
+        text = USER_CONFIG.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    try:
+        flat, profiles = config_editor.validate_text(text)
+    except ConfigError:
+        return {}
+
+    def origin(url):
+        try:
+            p = urlparse(str(url or "").strip())
+        except ValueError:
+            return None
+        scheme = (p.scheme or "").lower()
+        if scheme not in ("http", "https") or not p.hostname:
+            return None
+        try:
+            port = p.port or (443 if scheme == "https" else 80)
+        except ValueError:
+            return None
+        return (scheme, p.hostname.lower(), port)
+
+    flat_url = str(flat.get("base_url") or "")
+    flat_origin = origin(flat_url)
+
+    def key_for(body, fallback):
+        key = str(body.get("api_key") or "")
+        env = str(body.get("api_key_env") or "")
+        if env:
+            key = os.environ.get(env, "") or key
+        if not key and str(body.get("provider") or "").lower() in (
+                "strata", "avalon", "local-moe", "local_moe", "localmoe"):
+            for name in ("STRATA_API_KEY", "AVALON_API_KEY"):
+                key = os.environ.get(name, "") or key
+        if not key and fallback:
+            key = str(flat.get("api_key") or "")
+            env = str(flat.get("api_key_env") or "")
+            if env:
+                key = os.environ.get(env, "") or key
+        return key
+
+    auth: dict[str, dict] = {}
+    for body in (profiles or {}).values():
+        if not isinstance(body, dict):
+            continue
+        base = str(body.get("base_url") or flat_url or "")
+        if not base:
+            continue
+        same = bool(flat_origin) and origin(base) == flat_origin
+        key = key_for(body, same)
+        if key:
+            auth[discovery.normalize_url(base)] = {
+                "Authorization": f"Bearer {key}"}
+    if flat_url:
+        key = key_for(flat, False)
+        if key:
+            auth.setdefault(discovery.normalize_url(flat_url),
+                            {"Authorization": f"Bearer {key}"})
+    return auth
+
+
+def _ask_vram(label: str, base_url: str, args) -> int:
+    """The VRAM of the machine running this server, asked once per server."""
+    if getattr(args, "vram_gb", None):
+        return int(args.vram_gb)
+    if getattr(args, "yes", False):
+        return 0                       # non-interactive: leave VRAM unset
+    raw = _ask(f"GPU VRAM on the '{label}' server machine ({base_url}), in GB",
+               "0")
+    try:
+        return int(raw)
+    except ValueError:
+        return 0
+
+
+def _scan_filter(models: list[dict], args) -> list[dict]:
+    """Apply `--match`, `--all`, `--loaded` to one server's model list,
+    keeping loaded models first."""
+    pat = (getattr(args, "match", "") or "").lower()
+    out = []
+    for m in models:
+        if pat and not fnmatch.fnmatch(m["id"].lower(), pat):
+            continue
+        if getattr(args, "loaded", False) and m.get("loaded") is not True:
+            continue
+        if not getattr(args, "all", False) and m.get("loaded") is False:
+            continue
+        out.append(m)
+    out.sort(key=lambda m: (0 if m.get("loaded") else 1))
+    return out
+
+
+def _interactive_pick(label: str, base_url: str, models: list[dict]) -> list[dict]:
+    """Let the user pick models from one server's list."""
+    from .. import imagegen
+    print(f"\n{label}  {base_url}  ({len(models)} model(s))")
+    for i, m in enumerate(models, 1):
+        mark = "*" if m.get("loaded") else " "
+        bits = [f"{i:>2}) {mark} {m['id']}"]
+        if imagegen.is_image_model(m["id"], labels=m.get("labels"),
+                                   recipe=m.get("recipe"),
+                                   modality=m.get("modality")):
+            bits.append("[image]")
+        if m.get("size_bytes"):
+            bits.append(f"{m['size_bytes'] / (1024 ** 3):.1f} GB")
+        print("  " + "  ".join(bits))
+    raw = _ask("Choose models (numbers, comma-separated, or 'all')", "all")
+    if raw.strip().lower() in ("", "all"):
+        return models
+    picks: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, _, b = part.partition("-")
+            try:
+                picks.update(range(int(a), int(b) + 1))
+            except ValueError:
+                pass
+        else:
+            try:
+                picks.add(int(part))
+            except ValueError:
+                pass
+    return [m for i, m in enumerate(models, 1) if i in picks]
+
+
+def _read_config_text(target: Path) -> str:
+    """The text to add profiles to: the target file if it has content, else
+    the starter template (so a first scan produces a valid config)."""
+    try:
+        text = target.read_text(encoding="utf-8")
+        if text.strip():
+            return text
+    except OSError:
+        pass
+    return TEMPLATE
+
+
+def _write_config_backup(target: Path, text: str) -> None:
+    """Validate, back up the old file as `.bak`, and write atomically."""
+    config_editor.validate_text(text, str(target))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        try:
+            Path(str(target) + ".bak").write_bytes(target.read_bytes())
+        except OSError:
+            pass
+    fileio.write_bytes(target, text.encode("utf-8"))
+
+
+def _scan_cfg(model: dict) -> Config:
+    """A Config for one scanned model, with identity only (no card applied)."""
+    from .. import imagegen
+    cfg = Config()
+    cfg.base_url = model["base_url"]
+    cfg.model = model["id"]
+    if imagegen.is_image_model(model["id"], labels=model.get("labels"),
+                               recipe=model.get("recipe"),
+                               modality=model.get("modality")):
+        cfg.modality = "image"
+    if model.get("vram_gb"):
+        cfg.vram_gb = int(model["vram_gb"])
+    if model.get("tier"):
+        cfg.tier = model["tier"]
+    cfg.sources = {}
+    return cfg
+
+
+def _scan_calibrate(models: list[dict], quick: bool) -> None:
+    """Calibrate the selected models, loaded first, skipping fresh cards. Each
+    card is saved as soon as it finishes, so Ctrl-C keeps the cards done so
+    far."""
+    from .. import imagegen
+    order = sorted(models, key=lambda m: (0 if m.get("loaded") else 1))
+    todo: list[Config] = []
+    for m in order:
+        cfg = _scan_cfg(m)
+        if modelcard.load(cfg):
+            continue
+        todo.append(cfg)
+    if not todo:
+        print("\nAll selected models already have a fresh card.")
+        return
+    print(f"\nCalibrating {len(todo)} model(s) "
+          f"({'quick' if quick else 'full'}); this can take a few minutes each.")
+    done = 0
+    from .. import leases
+    try:
+        for cfg in todo:
+            if imagegen.profile_is_image_model(cfg):
+                card = modelcard.calibrate_image_model(cfg, verbose=True)
+                modelcard.save_card(card)
+                done += 1
+                continue
+            lease = leases.default_lease_manager().acquire(
+                "cli", cfg.base_url, cfg.model, cfg=cfg, exclusive=True,
+                priority=leases.LeasePriority.EXCLUSIVE, timeout_s=0.0)
+            try:
+                client = LLMClient(cfg)
+                client.check()
+                client.warmup()
+                card = modelcard.calibrate(client, cfg, verbose=True,
+                                           quick=quick)
+                modelcard.save_card(card)
+                done += 1
+            finally:
+                lease.release()
+    except KeyboardInterrupt:
+        print(f"\nInterrupted: kept the {done} card(s) finished so far.")
+    except LLMError as e:
+        print(f"\nCalibration stopped: {e}", file=sys.stderr)
+
+
+def _is_hosted_url(url: str) -> bool:
+    from ..config import _endpoint_is_local
+    return not _endpoint_is_local(url or "")
+
+
+def _host_label(url: str) -> str:
+    from urllib.parse import urlparse
+    return urlparse(url or "").hostname or "hosted"
+
+
+def _scan_hosted(args, urls: list[str]) -> list[dict]:
+    """Hosted APIs are never auto-probed: the user passes --url + --api-key-env.
+    The key is read from the environment, never written to disk, and `--match`
+    is required because hosted catalogues can hold hundreds of models."""
+    from .. import providers
+    if not urls:
+        return []
+    api_key_env = getattr(args, "api_key_env", None)
+    if not api_key_env:
+        print("A hosted --url needs --api-key-env VAR (the secret is never "
+              "written to the config).", file=sys.stderr)
+        return []
+    key = os.environ.get(api_key_env, "")
+    if not key:
+        print(f"--api-key-env {api_key_env}: not set in the environment.",
+              file=sys.stderr)
+        return []
+    pat = (getattr(args, "match", "") or "").lower()
+    if not pat:
+        print("Hosted catalogues can hold hundreds of models; pass "
+              "--match PATTERN to choose which to add.", file=sys.stderr)
+        return []
+    out: list[dict] = []
+    for url in urls:
+        headers = {"Authorization": f"Bearer {key}"}
+        for mid in discovery.list_models(url, headers=headers):
+            if pat and not fnmatch.fnmatch(mid.lower(), pat):
+                continue
+            rec = {"id": mid, "base_url": url, "server_label": _host_label(url),
+                   "tier": "hosted", "api_key_env": api_key_env}
+            rec.update(providers.profile_overrides(url, mid))
+            out.append(rec)
+    return out
+
+
+def _to_scan_entry(m: dict) -> dict:
+    """The keys `upsert_profiles` writes for one scanned model."""
+    from .. import imagegen
+    is_img = imagegen.is_image_model(m["id"], labels=m.get("labels"),
+                                     recipe=m.get("recipe"),
+                                     modality=m.get("modality"))
+    api_key_env = m.get("api_key_env")
+    if not api_key_env and m.get("requires_api_key"):
+        prov_low = str(m.get("provider") or m.get("server_label") or "").lower()
+        if prov_low == "strata":
+            api_key_env = "STRATA_API_KEY"
+        elif prov_low == "avalon":
+            api_key_env = "AVALON_API_KEY"
+    entry: dict = {"model": m["id"], "base_url": m["base_url"],
+                   "modality": "image" if is_img else None,
+                   "server_label": m.get("server_label", ""),
+                   "provider": m.get("provider"),
+                   "tier": m.get("tier") or "",
+                   "vram_gb": m.get("vram_gb"),
+                   "quant": m.get("quant"),
+                   "size_gb": (f"{m['size_bytes'] / (1024 ** 3):.1f}"
+                               if m.get("size_bytes") else None),
+                   "api_key_env": api_key_env,
+                   "prompt_cache": m.get("prompt_cache"),
+                   "json_mode": m.get("json_mode"),
+                   "tool_mode": m.get("tool_mode")}
+    return entry
+
+
+def _cmd_models_scan(args) -> int:
+    """`pedacito models scan`: discover local servers and/or probe a hosted API,
+    pick models, write identity profiles (with a backup), then optionally
+    calibrate the chosen models."""
+    urls = list(getattr(args, "url", None) or [])
+    local_urls = [u for u in urls if not _is_hosted_url(u)]
+    hosted_urls = [u for u in urls if _is_hosted_url(u)]
+
+    auth = _scan_auth()
+    servers = discovery.discover_servers(timeout=2.0, urls=local_urls,
+                                         profile_urls=_profile_base_urls(),
+                                         auth=auth)
+    selected: list[dict] = []
+    if servers:
+        for label, base_url, _ids in servers:
+            vram = _ask_vram(label, base_url, args)
+            models = discovery.describe_models(base_url, vram_gb=vram, auth=auth)
+            picked = _scan_filter(models, args)
+            chosen = picked if getattr(args, "yes", False) \
+                else _interactive_pick(label, base_url, picked)
+            for m in chosen:
+                m["server_label"] = label
+                m["vram_gb"] = vram
+                # The local-MoE/Lemonade runtimes are written as `provider` so
+                # the profile classifies (and routes) as its real daemon, not
+                # as a generic "custom" server.
+                if label in ("Strata", "Avalon", "Lemonade"):
+                    m["provider"] = label.lower()
+                if not m.get("tier"):
+                    m["tier"] = _guess_tier(
+                        m["id"], {"model": m["id"], "base_url": base_url,
+                                  "provider": m.get("provider", "")}) or ""
+            selected.extend(chosen)
+    elif not hosted_urls:
+        print("No local model servers answered.", file=sys.stderr)
+        print("  Start one (LM Studio, Ollama, Lemonade, llama.cpp) and re-run,"
+              " or pass --url to probe a specific address.", file=sys.stderr)
+        return 1
+
+    hosted = _scan_hosted(args, hosted_urls)
+    if hosted_urls and not hosted:
+        return 1
+    selected += hosted
+
+    if not selected:
+        print("No models matched the selection.", file=sys.stderr)
+        return 1
+
+    target = Path(args.config) if getattr(args, "config", None) else USER_CONFIG
+    text = _read_config_text(target)
+    entries = [_to_scan_entry(m) for m in selected]
+    new = config_editor.upsert_profiles(text, entries)
+    if new == text:
+        print("All selected models already have profiles.")
+    else:
+        _write_config_backup(target, new)
+        print(f"Wrote {len(entries)} profile(s) to {target}")
+
+    # Calibration: local only. Hosted provider models are never calibrated
+    # -- they use the provider-table defaults automatically.
+    calibrate = getattr(args, "calibrate", None)
+    if calibrate != "none":
+        local = [m for m in selected
+                 if llm_mod._is_local_server(
+                     SimpleNamespace(base_url=m.get("base_url", "")))]
+        hosted_models = [m for m in selected if m not in local]
+        if local:
+            _scan_calibrate(local, quick=(calibrate or "quick") != "full")
+        if hosted_models:
+            print(f"\nSkipped calibration for {len(hosted_models)} hosted "
+                  "model(s): calibration is only for local models; hosted "
+                  "provider models use provider-table defaults "
+                  "automatically.", file=sys.stderr)
+    return 0
+
+
+def _profiles_empty_note() -> str:
+    """Why the profile table is empty, when the reason is a config file
+    pedacito never opened: `XDG_CONFIG_HOME` replaces ~/.config, so the
+    profiles the user wrote can sit in a shadowed file. Nothing is shadowed
+    (or the file simply has no profiles): the plain where-to-write line."""
+    note = config.xdg_shadow_note()
+    if note:
+        return note + "\n"
+    return (f"  No profiles defined. Add [profiles.NAME] blocks to "
+            f"{USER_CONFIG} (or pass --config), then re-run.\n")
+
+
+def _cmd_profiles(args, cfg) -> int:
+    """`pedacito profiles`: the shared table, optional recommendations, --json,
+    and --apply-roles."""
+    rows = profiles_mod.list_profiles(cfg)
+    recs = profiles_mod.recommend(rows)
+    if getattr(args, "json", False):
+        import json as _json
+        payload: dict = {"profiles": rows}
+        if getattr(args, "recommend", False):
+            payload["recommendations"] = recs
+        print(_json.dumps(payload, default=str))
+        return 0
+    print(profiles_mod.render(
+        rows, recs if getattr(args, "recommend", False) else None))
+    if not rows:
+        print(_profiles_empty_note(), end="", file=sys.stderr)
+    if getattr(args, "apply_roles", False):
+        return _cmd_profiles_apply(args, recs)
+    return 0
+
+
+def _cmd_profiles_apply(args, recs) -> int:
+    """Write the recommended `roles = {...}` after confirmation."""
+    target = Path(args.config) if getattr(args, "config", None) else USER_CONFIG
+    text = _read_config_text(target)
+    new = profiles_mod.apply_roles(text, recs)
+    if new == text:
+        print("No role recommendations to apply.")
+        return 0
+    roles = {role: rec["name"] for role, rec in recs.items()
+             if role in profiles_mod._SPECIALIST_ROLES and rec.get("name")}
+    if not getattr(args, "yes", False):
+        ans = _ask(f"Write roles = {roles} to {target}? [y/N]", "n")
+        if ans.lower() not in ("y", "yes"):
+            print("Not written.")
+            return 0
+    _write_config_backup(target, new)
+    print(f"Wrote roles = {roles} to {target}")
+    return 0
+
+
+
+__all__ = ['_cmd_profile', '_disable_auto_tune_opt_in', '_cmd_models_refresh', '_cmd_models_show', '_cmd_models_pull', '_cmd_models_serve', '_cmd_image', '_cmd_calibrate', '_calibrate_all', '_profile_base_urls', '_scan_auth', '_ask_vram', '_scan_filter', '_interactive_pick', '_read_config_text', '_write_config_backup', '_scan_cfg', '_scan_calibrate', '_is_hosted_url', '_host_label', '_scan_hosted', '_to_scan_entry', '_cmd_models_scan', '_profiles_empty_note', '_cmd_profiles', '_cmd_profiles_apply']
+
+_common.forward_handlers(globals(), __all__)

@@ -90,13 +90,12 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["pedacito", "pedacito.config", "pedacito.gui", "pedacito.llm", "pedacito.loop"]
+packages = ["pedacito", "pedacito.cli", "pedacito.config", "pedacito.gui", "pedacito.llm", "pedacito.loop"]
 include-package-data = false
 
 # The browser GUI's page, stylesheet and scripts are served from the package.
 [tool.setuptools.package-data]
 "pedacito.gui" = ["static/*"]
-"pedacito.llm" = []
 "pedacito" = ["locales/*.json", "starter_packs/**/*"]
 
 # `pedacito how` reads these files at runtime. Keep them in a normal

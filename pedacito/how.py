@@ -469,14 +469,9 @@ def build_corpus(docs_root: Path | None = None,
             chunks.extend(_split_large(chunk))
 
     pkg = Path(__file__).resolve().parent
-    source_paths = sorted(pkg.glob("*.py"))
-    # The config package was split into a subpackage (WP-5001A); keep its
-    # modules searchable, including the starter/reference templates.
     config_pkg = pkg / "config"
-    if config_pkg.is_dir():
-        source_paths.extend(sorted(config_pkg.glob("*.py")))
-    for path in source_paths:
-        if path.name == "how.py":
+    for path in sorted(pkg.rglob("*.py")):
+        if "__pycache__" in path.parts or path.name == "how.py":
             # Its text mentions every setting and would crowd out the real docs.
             continue
         rel = f"pedacito/{path.relative_to(pkg).as_posix()}"
@@ -642,7 +637,13 @@ def select_references(question: str, chunks: list[Chunk], cfg: Config,
     # cli.py's command list helps almost every "what command..." question.
     cli_preamble = next(
         (c for c in chunks
-         if c.file == "pedacito/cli.py" and c.qualname == "module"), None)
+         if c.file == "pedacito/cli/__init__.py" and c.qualname == "module"),
+        None,
+    )
+    if cli_preamble is None:
+        cli_preamble = next(
+            (c for c in chunks
+             if c.file == "pedacito/cli.py" and c.qualname == "module"), None)
     add(cli_preamble)
 
     # Starter config template for setup questions.

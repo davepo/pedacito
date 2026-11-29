@@ -1,0 +1,700 @@
+# ruff: noqa: F821
+"""Cmd State CLI implementation."""
+
+from __future__ import annotations
+
+from . import common as _common  # noqa: F401
+globals().update({key: value for key, value in vars(_common).items()
+                  if not (key.startswith("__") and key.endswith("__"))})
+
+def _cmd_prune(args) -> int:
+    """`pedacito prune`: retention for sessions, backups, events and log.txt."""
+    root = _root(args)
+    cfg = _light_config(args)
+    ok, reason = workspace.check_maintenance_safe(
+        root, action="prune", force=bool(getattr(args, "force", False)))
+    if not ok:
+        print(f"ERROR: {reason}", file=sys.stderr)
+        return 2
+    keep_s = args.keep_sessions if args.keep_sessions is not None \
+        else cfg.keep_sessions
+    keep_b = args.keep_backups if args.keep_backups is not None \
+        else cfg.keep_backups
+    removed = workspace.prune(root, keep_s, keep_b, cfg.keep_events,
+                              cfg.log_max_bytes, dry_run=args.dry_run)
+    verb = "would remove" if args.dry_run else "removed"
+    print(f"{verb}: {removed['sessions']} session(s), {removed['backups']} "
+          f"backup snapshot(s), {removed['events']} event file(s), "
+          f"{removed['log_bytes']:,} byte(s) of log.txt")
+    if not (keep_s or keep_b):
+        print("Nothing to do for sessions/backups: pass --keep-sessions N and "
+              "--keep-backups N (or set keep_sessions/keep_backups).")
+    return 0
+
+
+def _reset_worktrees(root: Path) -> list[tuple[str, str]]:
+    """Git worktrees registered directly under `.pedacito/worktrees/`."""
+    from .. import worktree
+    base = workspace.state_dir(root, "worktrees")
+    try:
+        base = base.resolve()
+        entries = worktree.list_paths(root)
+    except (OSError, worktree.WorktreeError):
+        return []
+    out: list[tuple[str, str]] = []
+    for path, branch in entries:
+        try:
+            p = Path(path).resolve()
+        except OSError:
+            continue
+        if p.parent == base:
+            out.append((p.name, branch))
+    return sorted(out)
+
+
+def _reset_reindex(args, root: Path) -> int:
+    """Rebuild the index after `pedacito reset --reindex`."""
+    try:
+        cfg = _config(args)
+    except ConfigError as e:
+        print(f"Config error: {e}", file=sys.stderr)
+        return 2
+    no_summaries = bool(getattr(args, "no_summaries", False))
+    client = None
+    try:
+        if not no_summaries:
+            client = LLMClient(cfg)
+            client.check()
+            client = roles_mod.client_for(cfg, "summarizer", client)
+        idx = index_mod.build([str(root)], cfg, client=client, root=root,
+                              summarise=not no_summaries,
+                              matcher=_matcher(args, root))
+    except (LLMError, OSError) as e:
+        print(f"reset: index rebuild failed: {e}", file=sys.stderr)
+        print("The state was reset; run `pedacito index PROJ` to retry.",
+              file=sys.stderr)
+        return 1
+    print(f"Indexed {len(idx.chunks)} units across {len(idx.files)} files "
+          f"({len(idx.code_files)} code, {len(idx.reference_files)} reference) "
+          f"-> {index_mod.state_dir(root)}", file=sys.stderr)
+    return 0
+
+
+def _cmd_reset(args) -> int:
+    """`pedacito reset`: wipe this project's `.pedacito/` runtime state.
+
+    Code, `.pedacito.toml`, `.pedacitoignore` and `.gitignore` are untouched.
+    Registered background servers are stopped first; live git worktrees under
+    `.pedacito/worktrees/` refuse the reset unless --force is given.
+    """
+    from .. import processes, worktree
+
+    root = _root(args)
+    if not root.is_dir():
+        print(f"reset: no such project directory: {root}", file=sys.stderr)
+        return 2
+    d = workspace.state_dir(root)
+    if d.is_symlink():
+        print(f"reset: refusing to reset {d}: it is a symlink", file=sys.stderr)
+        return 1
+    dry_run = bool(getattr(args, "dry_run", False))
+    keep_memory = bool(getattr(args, "keep_memory", False))
+    keep_config = bool(getattr(args, "keep_config", False))
+    force = bool(getattr(args, "force", False))
+
+    if not dry_run:
+        ok, reason = workspace.check_maintenance_safe(
+            root, action="reset", force=force)
+        if not ok:
+            print(f"ERROR: {reason}", file=sys.stderr)
+            return 2
+
+    lock_held = False
+    if not dry_run:
+        try:
+            workspace.acquire_lock(root)
+            lock_held = True
+        except workspace.ProjectBusy as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 2
+    try:
+        running = [r for r in processes.list_procs(root)
+                   if r.get("status") == "running"]
+        wts = _reset_worktrees(root)
+        if wts and not force:
+            names = ", ".join(name for name, _ in wts)
+            print(f"reset: {len(wts)} git worktree(s) live under "
+                  f"{d}/worktrees ({names}).\n  Remove them with "
+                  "`pedacito worktree remove NAME` first, or pass --force to "
+                  "discard anything uncommitted there.", file=sys.stderr)
+            return 2
+
+        try:
+            plan = workspace.reset(root, keep_memory=keep_memory,
+                                   keep_config=keep_config, dry_run=True)
+        except OSError as e:
+            print(f"reset: {e}", file=sys.stderr)
+            return 1
+
+        size = plan["bytes"]
+        size_text = (f"{size / 1024 / 1024:.1f} MB" if size >= 1024 * 1024
+                     else f"{size / 1024:.1f} KB")
+        print(f"{'Would reset' if dry_run else 'Resetting'} {d}: "
+              f"{plan['files']} file(s), {size_text}", file=sys.stderr)
+        if plan["removed"]:
+            shown = ", ".join(plan["removed"][:12])
+            extra = len(plan["removed"]) - 12
+            print(f"  remove: {shown}" + (f" (+{extra} more)" if extra > 0 else ""),
+                  file=sys.stderr)
+        if plan["kept"]:
+            print(f"  keep  : {', '.join(plan['kept'])}", file=sys.stderr)
+        if running:
+            print(f"  {'stop' if dry_run else 'stopping'}: "
+                  + ", ".join(str(r.get("name")) for r in running),
+                  file=sys.stderr)
+        if wts:
+            print(f"  {'remove' if dry_run else 'removing'} worktree(s): "
+                  + ", ".join(name for name, _ in wts), file=sys.stderr)
+
+        if not dry_run and not getattr(args, "yes", False) \
+                and sys.stdin.isatty():
+            try:
+                ans = input("Delete this state? Code is untouched. [y/N] "
+                            ).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            if ans not in ("y", "yes"):
+                print("Nothing reset.", file=sys.stderr)
+                return 1
+
+        if dry_run:
+            print("Dry run: nothing was deleted.", file=sys.stderr)
+            return 0
+
+        for rec in running:
+            msg = processes.stop(root, str(rec.get("name") or ""))
+            if msg.startswith("ERROR"):
+                print(f"  warning: {msg}", file=sys.stderr)
+            else:
+                print(f"  {msg}", file=sys.stderr)
+        for name, _branch in wts:
+            worktree.remove(root, name, force=True)
+            print(f"  removed worktree {name}", file=sys.stderr)
+        try:
+            result = workspace.reset(root, keep_memory=keep_memory,
+                                     keep_config=keep_config)
+        except OSError as e:
+            print(f"reset: {e}", file=sys.stderr)
+            return 1
+        print(f"  cleared {result['files']} file(s) under {d}", file=sys.stderr)
+        if getattr(args, "reindex", False):
+            return _reset_reindex(args, root)
+    finally:
+        if lock_held:
+            workspace.release_lock(root)
+
+    print("Code and project config were left untouched. "
+          "Run `pedacito index PROJ` when you want a fresh map.",
+          file=sys.stderr)
+    return 0
+
+
+def _cmd_checkpoints(args) -> int:
+    """`pedacito checkpoints`: list the time-travel tree for a project."""
+    root = _root(args)
+    if not root.is_dir():
+        print(f"checkpoints: no such project directory: {root}",
+              file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        items = checkpoints_mod.list_checkpoints(root)
+        payload = {
+            "head_id": checkpoints_mod.head_id(root),
+            "checkpoints": [dict(cp) for cp in items],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    limit = int(getattr(args, "limit", 0) or 0)
+    print(checkpoints_mod.render_list(root, limit=limit))
+    return 0
+
+
+def _cmd_export(args) -> int:
+    """`pedacito export`: one session log, redacted, as md, json or html."""
+    from .. import export as export_mod
+    root = _root(args)
+    if not root.is_dir():
+        print(f"export: no such project directory: {root}", file=sys.stderr)
+        return 2
+    out = getattr(args, "out", None)
+    try:
+        body, meta = export_mod.export_session(
+            root, getattr(args, "session", "last") or "last",
+            fmt=getattr(args, "format", "md") or "md",
+            out_path=Path(out) if out else None)
+    except export_mod.ExportError as e:
+        print(f"export: {e}", file=sys.stderr)
+        return 2
+    if out:
+        red = meta["redactions"]
+        print(f"exported {meta['session']} -> {meta['path']} "
+              f"({red['redacted']} redacted, {red['masked']} masked)",
+              file=sys.stderr)
+    else:
+        sys.stdout.write(body)
+    return 0
+
+
+def _context_task_paths(root: Path, idx, task: str) -> list[str]:
+    """Project-relative paths a task names, in index spelling when possible."""
+    from .. import fileio as fileio_mod
+    if not task:
+        return []
+    targets: list[str] = []
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for match in _CONTEXT_PATH_RE.finditer(task):
+        token = match.group(1).replace("\\", "/").strip("`\"'")
+        normalized = fileio_mod.normalise_rel(token).lower()
+        if normalized and normalized not in tokens:
+            tokens.append(normalized)
+        rel = idx.resolve_file(token) if idx is not None else None
+        if rel is None:
+            candidate = fileio_mod.normalise_rel(token)
+            parts = candidate.split("/")
+            if candidate and ".." not in parts:
+                try:
+                    exists = security.resolve_safe_path(
+                        root, candidate).exists()
+                except security.SecurityError:
+                    exists = False
+                if exists:
+                    rel = candidate
+        if rel and rel not in seen:
+            seen.add(rel)
+            targets.append(rel)
+    if idx is not None and tokens:
+        for rel in idx.files:
+            if rel in seen:
+                continue
+            key = rel.lower()
+            # Same direction as the agent's coverage matcher: a bare
+            # `app.py` may name `web/app.py`, but `web/app.py` must not add a
+            # separate root `app.py` (and its unrelated nested instructions).
+            if any(key == token or key.endswith("/" + token)
+                   for token in tokens):
+                seen.add(rel)
+                targets.append(rel)
+    return targets
+
+
+def _context_nested_instructions(root: Path, idx, cfg,
+                                 task: str) -> list[dict[str, object]]:
+    """Nested instruction files that apply to the task's target paths."""
+    from .. import instructions as instructions_mod
+    if cfg is not None and not getattr(cfg, "use_project_instructions", True):
+        return []
+    root_rel, _ = instructions_mod.find(root)
+    rows: dict[str, int] = {}
+    for target in _context_task_paths(root, idx, task):
+        for rel, text in instructions_mod.find_for_path(root, target):
+            # The root file already rides the system prompt and is reported
+            # separately as `instructions`; only nested files belong here.
+            if rel == root_rel or rel in rows:
+                continue
+            stripped = (text or "").strip()
+            if stripped:
+                rows[rel] = estimate_tokens(stripped)
+    return [{"file": rel, "tokens": rows[rel]} for rel in sorted(rows)]
+
+
+def _cmd_context(args) -> int:
+    """`pedacito context`: what the next task would load, with token counts.
+    Offline: no model call is made."""
+    from .. import brief as brief_mod, instructions as instructions_mod
+    from .. import memory as memory_mod, prompts as prompts_mod
+    from .. import skills as skills_mod
+    from ..export import scrub
+    root = _root(args)
+    if not root.is_dir():
+        print(f"context: no such project directory: {root}", file=sys.stderr)
+        return 2
+    cfg = _light_config(args)
+    task = str(getattr(args, "task", "") or "").strip()
+    idx = _get_index(args, cfg, None, rebuild=False, summarise=False)
+    brief_text = brief_mod.build_brief(idx, cfg)
+    map_text, tier = idx.map_for_prompt(cfg, task=task)
+    instr_rel, _ = instructions_mod.find(root)
+    instr_text = instructions_mod.render(root, cfg)
+    rules_text = prompts_mod.project_rules_block(cfg, root)
+    memory_text = memory_mod.render(root, cfg)
+    nested = _context_nested_instructions(root, idx, cfg, task)
+    nested_tokens = sum(int(row["tokens"]) for row in nested)
+    matched = [s["name"] for s in skills_mod.select_skills(root, task, cfg)] \
+        if task else []
+    available = skills_mod.names(root, cfg)
+    profile = str(getattr(cfg, "prompt_profile", "standard") or "standard")
+    tokens = {
+        "brief": estimate_tokens(brief_text) if brief_text else 0,
+        "map": estimate_tokens(map_text) if map_text else 0,
+        "instructions": estimate_tokens(instr_text) if instr_text else 0,
+        "rules": estimate_tokens(rules_text) if rules_text else 0,
+        "memory": estimate_tokens(memory_text) if memory_text else 0,
+    }
+    report = {
+        "project": root.as_posix(),
+        "prompt_profile": profile,
+        "task": scrub(task),
+        "brief": scrub(brief_text or ""),
+        "map": {"tier": tier, "tokens": tokens["map"]},
+        "instructions": {"file": instr_rel, "tokens": tokens["instructions"]},
+        "nested_instructions": nested,
+        "rules": {"file": ".pedacito/rules.md" if rules_text else "",
+                  "tokens": tokens["rules"]},
+        "skills": {"matched": matched, "available": available},
+        "memory": {"tokens": tokens["memory"]},
+        "tokens_total": sum(tokens.values()) + nested_tokens,
+        "safe_mode": bool(getattr(cfg, "safe_mode", False)),
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Project: {report['project']}")
+    print(f"Prompt profile: {profile}")
+    print(f"\nRepo brief (~{tokens['brief']} tokens):")
+    print(report["brief"] or "  (none)")
+    print(f"\nMap tier: {tier} (~{tokens['map']} tokens in every prompt)")
+    print(f"Instructions: {instr_rel or 'none'} (~{tokens['instructions']} tokens)")
+    if task:
+        shown_nested = ", ".join(
+            f"{row['file']} (~{row['tokens']} tokens)" for row in nested)
+        print(f"Nested instructions: {shown_nested or 'none for task targets'}")
+    print(f"Rules: {report['rules']['file'] or 'none'} "
+          f"(~{tokens['rules']} tokens)")
+    if not task:
+        print("Skills: pass --task TEXT to see which skills match; available: "
+              + (", ".join(available) or "none"))
+    else:
+        print("Skills matched: " + (", ".join(matched) or "none")
+              + f"; available: {', '.join(available) or 'none'}")
+    print(f"Memory: ~{tokens['memory']} tokens")
+    print(f"\nEstimated context from these sections: ~{report['tokens_total']} tokens")
+    return 0
+
+
+def _cmd_history(args) -> int:
+    """`pedacito history`: session logs, checkpoints and usage totals, redacted."""
+    from .. import sessions as sessions_mod
+    root = _root(args)
+    if not root.is_dir():
+        print(f"history: no such project directory: {root}", file=sys.stderr)
+        return 2
+    rows = sessions_mod.timeline(
+        root, limit=int(getattr(args, "limit", 0) or 0),
+        query=str(getattr(args, "search", "") or ""))
+    totals = sessions_mod.usage_totals(root)
+    if getattr(args, "json", False):
+        print(json.dumps({"project": root.as_posix(), "timeline": rows,
+                          "totals": totals,
+                          "safe_mode": bool(getattr(args, "safe_mode", False))},
+                         indent=2, ensure_ascii=False))
+        return 0
+    if not rows:
+        print("No sessions or checkpoints recorded for this project.")
+    for r in rows:
+        print(f"{r['time'][:26]:<26} {r['kind']:<10} {r['id']:<28} "
+              f"{r['title']}  [{r['detail']}]")
+    print(f"\nLLM usage: {totals['calls']} call(s), "
+          f"{totals['prompt_tokens']:,} prompt / "
+          f"{totals['completion_tokens']:,} completion tokens, "
+          f"cost ${totals['cost']:.4f}")
+    return 0
+
+
+def _cmd_checkout(args) -> int:
+    """`pedacito checkout <id>`: restore a whole checkpoint or one file."""
+    root = _root(args)
+    if not root.is_dir():
+        print(f"checkout: no such project directory: {root}", file=sys.stderr)
+        return 2
+    ok, reason = workspace.check_maintenance_safe(
+        root, action="checkout", force=bool(getattr(args, "force", False)))
+    if not ok:
+        print(f"ERROR: {reason}", file=sys.stderr)
+        return 2
+    try:
+        checkpoint_id = checkpoints_mod.resolve_id(root, args.id)
+    except checkpoints_mod.CheckpointError as e:
+        print(f"checkout: {e}", file=sys.stderr)
+        print(f"  known ids: try `pedacito checkpoints {root}`.",
+              file=sys.stderr)
+        return 2
+    files = list(getattr(args, "files", None) or []) or None
+    try:
+        result = checkpoints_mod.restore_checkpoint(
+            root, checkpoint_id, files=files)
+    except (checkpoints_mod.CheckpointError, OSError) as e:
+        print(f"checkout: {e}", file=sys.stderr)
+        return 1
+    for rel in result["restored"]:
+        print(f"  restored {rel}", file=sys.stderr)
+    for rel in result["deleted"]:
+        print(f"  deleted  {rel}", file=sys.stderr)
+    for rel in result["skipped"]:
+        print(f"  skipped  {rel}", file=sys.stderr)
+    for rel in result.get("identical") or []:
+        print(f"  unchanged {rel} (already byte-identical on disk)", file=sys.stderr)
+    print(f"checkout: {result['files']} file(s) restored from "
+          f"{checkpoint_id}; head is now {checkpoint_id}", file=sys.stderr)
+    if result.get("safety_id"):
+        print(f"  safety snapshot: {result['safety_id']}", file=sys.stderr)
+    return 0
+
+
+def _cmd_undo(args) -> int:
+    """`pedacito undo`: restore the state immediately before the last run.
+
+    Prefers the checkpoint tree (the active checkpoint's parent). A project
+    from before the checkpoint system falls back to its newest backup
+    snapshot, exactly like `pedacito restore`.
+    """
+    root = _root(args)
+    if not root.is_dir():
+        print(f"undo: no such project directory: {root}", file=sys.stderr)
+        return 2
+    if getattr(args, "list", False):
+        return _cmd_checkpoints(args)
+    ok, reason = workspace.check_maintenance_safe(
+        root, action="undo", force=bool(getattr(args, "force", False)))
+    if not ok:
+        print(f"ERROR: {reason}", file=sys.stderr)
+        return 2
+    result = checkpoints_mod.undo_last_run(root,
+                                           force=bool(getattr(args, "force",
+                                                              False)))
+    if not result.get("ok"):
+        if result.get("clobber"):
+            print(f"undo refused: {result.get('detail')}", file=sys.stderr)
+            print(f"  {result.get('hint')}", file=sys.stderr)
+            return 1
+        # Old workspaces only have .pedacito/backups/<stamp>/ snapshots.
+        snapshots = workspace.list_backups(root)
+        if not snapshots:
+            print(f"undo: {result.get('detail') or 'nothing to undo.'}",
+                  file=sys.stderr)
+            return 1
+        snapshot = snapshots[0]
+        restored = workspace.restore(root, snapshot)
+        for rel in restored:
+            print(f"  restored {rel}", file=sys.stderr)
+        print(f"undo: restored {len(restored)} file(s) from "
+              f"{snapshot.name}", file=sys.stderr)
+        return 0
+    # R2-BUG-08: `restore_checkpoint` copies every file in the snapshot and
+    # reports the whole snapshot total as "restored", while also listing the
+    # byte-identical files separately -- so a 2-file change in a 13-file
+    # project printed 13 "restored" lines and 13 "unchanged" lines. Only the
+    # genuinely changed paths deserve a line; unchanged files fold into the
+    # one-line summary.
+    identical = set(result.get("identical") or [])
+    restored = [rel for rel in result["restored"] if rel not in identical]
+    for rel in restored:
+        print(f"  restored {rel}", file=sys.stderr)
+    for rel in result["deleted"]:
+        print(f"  deleted  {rel}", file=sys.stderr)
+    summary = f"undo: back to {result['undone_to']} " \
+              f"({len(restored)} file(s) restored"
+    if identical:
+        summary += f", {len(identical)} unchanged"
+    summary += ")"
+    print(summary, file=sys.stderr)
+    if result.get("safety_id"):
+        print(f"  safety snapshot: {result['safety_id']}", file=sys.stderr)
+    return 0
+
+
+def _recover_root(args) -> Path:
+    """The project root for a recover command, without creating any state."""
+    raw = (getattr(args, "root", None)
+           or getattr(args, "project", None) or ".")
+    return Path(str(raw)).expanduser().resolve()
+
+
+def _recover_status_text(status: str) -> str:
+    key = _RECOVER_STATUS_KEYS.get(str(status or ""))
+    if key:
+        return i18n.t(key)
+    return i18n.t("cli.recover.status.unknown", status=str(status or ""))
+
+
+def _recover_candidate_reason(candidate) -> str:
+    key = _RECOVER_REASON_KEYS.get(str(candidate.status or ""))
+    return i18n.t(key) if key else str(candidate.reason or "")
+
+
+def _recover_code_reason(result: dict, root: Path) -> str:
+    """Localize a `journal.recover` refusal, falling back to its English detail."""
+    code = str(result.get("code") or "")
+    if code == "resume_unavailable":
+        key = _RECOVER_REASON_KEYS.get(str(result.get("status") or ""))
+        if key:
+            return i18n.t(key)
+    key = _RECOVER_CODE_KEYS.get(code)
+    if key:
+        kwargs: dict = {"project": str(root)}
+        if result.get("error") is not None:
+            kwargs["error"] = str(result.get("error"))
+        if result.get("skipped") is not None:
+            kwargs["count"] = result.get("skipped")
+        return i18n.t(key, **kwargs)
+    detail = str(result.get("detail") or "")
+    return detail or i18n.t("cli.recover.codes.unknown")
+
+
+def _recover_journal_display(root: Path, path: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _cmd_recover_list(root: Path) -> int:
+    """Read-only list of recovery candidates (never creates or writes state)."""
+    from .. import journal
+
+    candidates = journal.list_recovery(root)
+    if not candidates:
+        print(i18n.t("cli.recover.list.empty", project=str(root)))
+        return 0
+    print(i18n.t("cli.recover.list.header", project=str(root)))
+    rollback_ready = False
+    for candidate in candidates:
+        print()
+        if candidate.wal_id:
+            print(i18n.t("cli.recover.list.identity", wal_id=candidate.wal_id))
+            print(i18n.t("cli.recover.list.title", title=candidate.task_id))
+        else:
+            print(i18n.t("cli.recover.list.identity_legacy",
+                         title=candidate.task_id))
+            print(i18n.t("cli.recover.list.legacy_note"))
+        print(i18n.t("cli.recover.list.status",
+                     status=_recover_status_text(candidate.status)))
+        print(i18n.t("cli.recover.list.session",
+                     session=candidate.session_id
+                     or i18n.t("cli.recover.list.none")))
+        print(i18n.t("cli.recover.list.checkpoint",
+                     checkpoint=candidate.checkpoint_id
+                     or i18n.t("cli.recover.list.none")))
+        print(i18n.t("cli.recover.list.journal",
+                     journal=_recover_journal_display(root,
+                                                      candidate.journal_path)))
+        print(i18n.t("cli.recover.list.resume",
+                     reason=_recover_candidate_reason(candidate)))
+        identity = candidate.wal_id or candidate.task_id
+        preview = journal.recover(root, identity, action="rollback",
+                                  dry_run=True)
+        if preview.get("ok"):
+            rollback_ready = True
+            print(i18n.t("cli.recover.list.rollback_ready",
+                         checkpoint=preview.get("restored_checkpoint")
+                         or candidate.checkpoint_id))
+        else:
+            print(i18n.t("cli.recover.list.rollback_refused",
+                         reason=_recover_code_reason(preview, root)))
+    if rollback_ready:
+        print()
+        print(i18n.t("cli.recover.list.hint", project=str(root)))
+    return 0
+
+
+def _cmd_recover(args) -> int:
+    """`pedacito recover list|resume|rollback|cleanup` (preview by default).
+
+    Recover never needs a model, config or index. `list` and every preview are
+    read-only; only `rollback --apply` mutates files, and then only through the
+    journal's project lock, checkpoint ownership checks and a safety snapshot.
+    Resume and cleanup always report their refusal instead of pretending.
+    """
+    from .. import journal
+
+    action = str(getattr(args, "recover_action", "") or "").strip().lower()
+    root = _recover_root(args)
+    if not root.is_dir():
+        print(i18n.t("cli.recover.error.project", path=str(root)),
+              file=sys.stderr)
+        return 2
+    if action == "list":
+        return _cmd_recover_list(root)
+
+    task_id = str(getattr(args, "task_id", "") or "").strip()
+    if not task_id:
+        print(i18n.t("cli.recover.error.task_required", action=action),
+              file=sys.stderr)
+        return 2
+    apply = bool(getattr(args, "apply", False))
+
+    # A destructive recovery obeys the same maintenance gate as undo/reset.
+    # Preview never takes a lock, so a read-only inspection stays available
+    # while another run is active.
+    if action == "rollback" and apply:
+        try:
+            ok, reason = workspace.check_maintenance_safe(
+                root, action="recover rollback")
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            ok, reason = False, f"{type(exc).__name__}: {exc}"
+        if not ok:
+            blocked = {"code": "maintenance_blocked", "error": reason}
+            print(i18n.t("cli.recover.header", action=action, task=task_id,
+                         project=str(root)), file=sys.stderr)
+            print(i18n.t("cli.recover.refused",
+                         reason=_recover_code_reason(blocked, root)),
+                  file=sys.stderr)
+            print(i18n.t("cli.recover.no_changes"), file=sys.stderr)
+            return 1
+
+    result = journal.recover(root, task_id, action=action,
+                             dry_run=not apply)
+    header = i18n.t("cli.recover.header", action=action, task=task_id,
+                    project=str(root))
+
+    if action == "rollback" and result.get("ok"):
+        if result.get("dry_run"):
+            print(header)
+            print(i18n.t("cli.recover.rollback_preview",
+                         checkpoint=result.get("restored_checkpoint") or ""))
+            print(i18n.t("cli.recover.rollback_safety"))
+            print(i18n.t("cli.recover.rollback_apply_hint"))
+            return 0
+        print(header)
+        print(i18n.t("cli.recover.rollback_applied", task=task_id,
+                     checkpoint=result.get("restored_checkpoint") or ""))
+        if result.get("safety_id"):
+            print(i18n.t("cli.recover.safety_snapshot",
+                         checkpoint=result["safety_id"]))
+        return 0
+
+    # Everything else is a refusal; keep the exit status distinct from usage.
+    print(header, file=sys.stderr)
+    reason = _recover_code_reason(result, root)
+    if action == "resume":
+        print(i18n.t("cli.recover.resume_refused", reason=reason),
+              file=sys.stderr)
+    elif action == "cleanup":
+        print(i18n.t("cli.recover.cleanup_refused", reason=reason),
+              file=sys.stderr)
+    else:
+        print(i18n.t("cli.recover.refused", reason=reason), file=sys.stderr)
+    if str(result.get("code") or "") in _RECOVER_MAY_HAVE_MUTATED:
+        print(i18n.t("cli.recover.incomplete"), file=sys.stderr)
+    else:
+        print(i18n.t("cli.recover.no_changes"), file=sys.stderr)
+    if action == "rollback":
+        print(i18n.t("cli.recover.refusal_hint", project=str(root)),
+              file=sys.stderr)
+    return 1
+
+
+
+__all__ = ['_cmd_prune', '_reset_worktrees', '_reset_reindex', '_cmd_reset', '_cmd_checkpoints', '_cmd_export', '_context_task_paths', '_context_nested_instructions', '_cmd_context', '_cmd_history', '_cmd_checkout', '_cmd_undo', '_recover_root', '_recover_status_text', '_recover_candidate_reason', '_recover_code_reason', '_recover_journal_display', '_cmd_recover_list', '_cmd_recover']
+
+_common.forward_handlers(globals(), __all__)

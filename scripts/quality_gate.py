@@ -107,7 +107,9 @@ def _dotted_name(node: ast.AST) -> str | None:
     return None
 
 
-def _pyproject_entry_targets(root: Path) -> tuple[set[str], set[tuple[str, str]]]:
+def _pyproject_entry_targets(
+    root: Path, mod_to_rel: dict[str, str] | None = None
+) -> tuple[set[str], set[tuple[str, str]]]:
     """Read [project.scripts] module and symbol entrypoints from pyproject.toml."""
     entry_mods: set[str] = set()
     entry_syms: set[tuple[str, str]] = set()
@@ -129,7 +131,9 @@ def _pyproject_entry_targets(root: Path) -> tuple[set[str], set[tuple[str, str]]
             if mod_name.startswith("pedacito"):
                 entry_mods.add(mod_name)
                 if attr:
-                    rel = mod_name.replace(".", "/") + ".py"
+                    rel = (mod_to_rel or {}).get(
+                        mod_name, mod_name.replace(".", "/") + ".py"
+                    )
                     entry_syms.add((rel, attr))
     return entry_mods, entry_syms
 
@@ -244,7 +248,7 @@ def check_dead_code(
         defs_by_rel[rel] = defs
 
     # 1. Module reachability from package entrypoints + allowlisted modules
-    entry_mods, entry_syms = _pyproject_entry_targets(root)
+    entry_mods, entry_syms = _pyproject_entry_targets(root, mod_to_rel)
     mod_seeds = {pkg_name, f"{pkg_name}.__main__", f"{pkg_name}.cli"} | entry_mods | allow_modules
     mod_deps: dict[str, set[str]] = {}
     file_sym_imports: dict[str, dict[str, set[tuple[str, str]]]] = {}
@@ -291,13 +295,24 @@ def check_dead_code(
                             sym_map.setdefault(local, set()).add((trel, alias.name))
             elif (
                 isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "import_module"
+                and (
+                    (isinstance(node.func, ast.Attribute)
+                     and node.func.attr == "import_module")
+                    or (isinstance(node.func, ast.Name)
+                        and node.func.id == "import_module")
+                )
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
                 and isinstance(node.args[0].value, str)
             ):
                 target = node.args[0].value
+                if target.startswith("."):
+                    level = len(target) - len(target.lstrip("."))
+                    suffix = target[level:]
+                    package_parts = cur_mod.split(".")[:-1]
+                    if level > 1:
+                        package_parts = package_parts[: -(level - 1)]
+                    target = ".".join(package_parts + ([suffix] if suffix else []))
                 if target in mod_to_rel:
                     deps.add(target)
         mod_deps[cur_mod] = deps
@@ -383,7 +398,7 @@ def check_dead_code(
     for sym_key in entry_syms:
         if sym_key[1] in defs_by_rel.get(sym_key[0], {}):
             sym_queue.append(sym_key)
-    default_cli = f"{pkg_name}/cli.py"
+    default_cli = mod_to_rel.get(f"{pkg_name}.cli", f"{pkg_name}/cli.py")
     if "main" in defs_by_rel.get(default_cli, {}):
         sym_queue.append((default_cli, "main"))
     # Module-level statements run when reachable modules are imported
