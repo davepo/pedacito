@@ -7,11 +7,12 @@ import hmac
 import json
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 
 from pedacito import daemon, security
+from pedacito.local_server import LocalHTTPServer
 from pedacito.channels import (
     CHANNEL_ADAPTERS,
     PermissionRelay,
@@ -181,7 +182,7 @@ class _CapturingHandler(BaseHTTPRequestHandler):
 @pytest.fixture
 def loopback_server():
     _CapturingHandler.captured = []
-    server = HTTPServer(("127.0.0.1", 0), _CapturingHandler)
+    server = LocalHTTPServer(("127.0.0.1", 0), _CapturingHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
