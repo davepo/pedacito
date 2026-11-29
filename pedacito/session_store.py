@@ -367,11 +367,11 @@ class SessionStore:
             if mode:
                 row = self._conn.execute(
                     "SELECT * FROM sessions WHERE mode = ?"
-                    " ORDER BY updated_at DESC LIMIT 1", (mode,)).fetchone()
+                    " ORDER BY updated_at DESC, rowid DESC LIMIT 1", (mode,)).fetchone()
             else:
                 row = self._conn.execute(
                     "SELECT * FROM sessions"
-                    " ORDER BY updated_at DESC LIMIT 1").fetchone()
+                    " ORDER BY updated_at DESC, rowid DESC LIMIT 1").fetchone()
             return self._session_from_row(row)
 
     def list_sessions(self, *, limit: int = 20, mode: str = "") -> list[SessionRecord]:
@@ -381,10 +381,10 @@ class SessionStore:
             if mode:
                 rows = self._conn.execute(
                     "SELECT * FROM sessions WHERE mode = ?"
-                    " ORDER BY updated_at DESC LIMIT ?", (mode, limit)).fetchall()
+                    " ORDER BY updated_at DESC, rowid DESC LIMIT ?", (mode, limit)).fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?",
+                    "SELECT * FROM sessions ORDER BY updated_at DESC, rowid DESC LIMIT ?",
                     (limit,)).fetchall()
         return [s for s in (self._session_from_row(r) for r in rows) if s is not None]
 
