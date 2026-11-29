@@ -3,7 +3,7 @@
   "description": "Known dynamic entrypoints, public APIs, platform-specific hooks, and legacy items slated for WP-4206C.",
   "modules": {},
   "symbols": {
-    "pedacito/agent.py::_first_seen_spans": "public_api / test helper (tests/test_fuzz_invariants.py)",
+    "pedacito/loop/context.py::_first_seen_spans": "public_api / test helper (tests/test_fuzz_invariants.py)",
     "pedacito/checkpoint.py::render_list": "public_api / legacy checkpoint renderer (tests/test_checkpoint.py; WP-4206C candidate)",
     "pedacito/chunker_ts.py::_clear_parsers": "test_helper (tests/test_wp3306_reliability.py)",
     "pedacito/config.py::kv_quant_bits": "public_api / compat re-export (tests/test_smoke.py)",
