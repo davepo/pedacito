@@ -183,7 +183,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito models scan` | Find local servers, pick models, write profiles, and measure them |
 | `pedacito models pull MODEL [--runtime ollama\|lemonade\|llama.cpp] [--yes] [--dry-run] [--json]` | Consent-gated, argv-only model download (`--dry-run` prints the exact argv/endpoint; refuses without `--yes` in non-interactive mode) |
 | `pedacito models serve MODEL [--runtime ollama\|lemonade\|llama.cpp] [--port PORT] [--yes] [--dry-run] [--json]` | Consent-gated, argv-only model server launch via `processes.start` or native runtime load (`--dry-run` prints the exact argv/endpoint; refuses without `--yes` in non-interactive mode) |
-| `pedacito models [--profile NAME] [--model ID]` | Print the active (or a named) profile's tuned numbers; `--model` names the model id for that view |
+| `pedacito models [list\|show] [--profile NAME] [--model ID] [--json]` | Print the active (or a named) profile's tuned numbers; `list` is an alias for the default `show`; `--model` names the model id for that view |
 | `pedacito models refresh` | Refresh the cached models.dev catalog (hosted context windows and prices) now; a failed fetch keeps the old cache |
 | `pedacito config --check` | Test the connection and generation. `--doctor` also probes structured output and reports the resolved project environment. `--setup` runs first-time setup; `--upgrade [--dry-run]` adds newly documented options to your file |
 | `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]]` | Alias of `pedacito config --doctor`: model/structured-output probes plus the sandbox, detected test command and offline-resolved environment (interpreter, PATH, package manager, evidence). Detection never runs an environment manager. `--bundle` writes a deterministic, redacted diagnostic ZIP and exits without connecting; no source, `.env` or raw secret is included |
@@ -211,8 +211,8 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito how "..."` | Built-in help for the CLI, the GUI, and settings |
 | `pedacito undo PROJ` | Restore the workspace to the state immediately before the last run; `--list` shows the checkpoint tree |
 | `pedacito checkpoints` | List time-travel checkpoints and the active head; `--limit` and `--json` shape the output |
-| `pedacito tree [PROJ] [--session ID] [--ascii]` | Render the branching session tree (SessionStore): every session, its branches, turn ids and checkpoint links. `--session` shows one session; `--ascii` uses cp1252-safe connectors |
-| `pedacito export [SESSION\|last] [PROJ] [--format html\|md\|json] [--out FILE] [--include-artifacts]` | Export one session log with secrets masked, as Markdown, JSON or a self-contained HTML page (no scripts or external resources). `--out` writes inside the project only. TUI: `/export [html\|md\|json] [FILE]` |
+| `pedacito tree [PROJ] [--session ID] [--ascii] [--json]` | Render the branching session tree (SessionStore): every session, its branches, turn ids and checkpoint links. `--session` shows one session; `--ascii` uses cp1252-safe connectors; `--json` prints the tree and sessions as JSON. Before the first `ask`/`chat` run (no `sessions.db` yet) it lists the legacy `.pedacito/sessions/*.md` logs and the checkpoint count instead of claiming no history |
+| `pedacito export [SESSION\|last] [PROJ] [--format\|--fmt html\|md\|json] [--out FILE] [--include-artifacts]` | Export one session log with secrets masked, as Markdown, JSON or a self-contained HTML page (no scripts or external resources). `--fmt` is an alias for `--format`. `--out` writes inside the project only. TUI: `/export [html\|md\|json] [FILE]` |
 | `pedacito context [PROJ] [--task TEXT] [--json]` | Show what the next task would load: repo brief, map tier, instructions, path-scoped nested instructions, rules, matched skills, memory, token estimates and the active `prompt_profile`. With `--task`, paths it names contribute their nested `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` files as `nested_instructions`. Offline; no model call |
 | `pedacito history [PROJ] [--limit N] [--search QUERY] [--json]` | One timeline of session logs and checkpoints, newest first, with redacted token and cost totals |
 | `pedacito checkout ID` | Restore the whole workspace or one `--file` from a checkpoint id (a unique prefix works) |
@@ -905,8 +905,11 @@ verification command (see [the three tiers](#the-three-verification-tiers-as-shi
 
 Task transcripts and branches are stored in the local SQLite database
 `.pedacito/sessions.db` (WAL mode); turns are redacted before they are stored.
-The CLI `pdc tree [PROJECT] [--session ID] [--ascii]` and TUI `/tree` show
-branches, turn ids and checkpoint links. In the TUI, `/fork NAME [TURN_ID]`
+The CLI `pdc tree [PROJECT] [--session ID] [--ascii] [--json]` and TUI `/tree` show
+branches, turn ids and checkpoint links. Until the first `ask`/`chat` run creates
+`.pedacito/sessions.db`, `pdc tree` lists the legacy `.pedacito/sessions/*.md`
+logs (and the checkpoint count) and says when branching history starts. In the
+TUI, `/fork NAME [TURN_ID]`
 starts a branch at the current or named turn, `/clone [TURN_ID]` copies a
 lineage into a new session, and `/rewind TURN_ID` restores the matching
 checkpoint and transcript head together. Use `pdc chat PROJECT --resume [ID]`

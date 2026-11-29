@@ -222,11 +222,62 @@ def _cmd_checkpoints(args) -> int:
     return 0
 
 
+def _tree_legacy(root: Path | None, *, ascii_only: bool, as_json: bool) -> int:
+    """Render legacy `.pedacito/sessions/*.md` logs when SessionStore is empty.
+
+    BUG-005: right after `pdc new` the checkpoint tree and the markdown
+    session logs already exist, but the SQLite SessionStore (`.pedacito/
+    sessions.db`) is only created by the next `ask`/`chat` run. Reporting "no
+    sessions recorded yet" then hid real history, so list the legacy logs
+    (newest first) and the checkpoint count instead, and say plainly when
+    branching history starts.
+    """
+    from .. import sessions as sessions_mod
+    rows = [row for row in sessions_mod.timeline(root)
+            if row.get("kind") == "session"]
+    if not rows:
+        print(f"tree: {i18n.t('cli.tree.empty')}", file=sys.stderr)
+        return 0
+    try:
+        checkpoint_count = len(checkpoints_mod.list_checkpoints(root))
+    except (OSError, ValueError, checkpoints_mod.CheckpointError):
+        checkpoint_count = 0
+    if as_json:
+        payload = {
+            "session_id": "",
+            "project_root": str(root) if root is not None else "",
+            "tree": "",
+            "sessions": [],
+            "count": 0,
+            "legacy_sessions": [
+                {"file": row.get("id", ""), "time": row.get("time", ""),
+                 "task": row.get("title", ""), "detail": row.get("detail", "")}
+                for row in rows
+            ],
+            "checkpoints": checkpoint_count,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    print(i18n.t("cli.tree.legacy.title", count=len(rows)))
+    marker = "*" if ascii_only else "\u25cf"
+    for row in rows[:sessions_mod.MAX_LIST]:
+        print(i18n.t("cli.tree.legacy.entry", marker=marker,
+                     name=row.get("id", ""), task=row.get("title", ""),
+                     detail=row.get("detail", "")))
+    if len(rows) > sessions_mod.MAX_LIST:
+        print(i18n.t("cli.tree.legacy.more",
+                     count=len(rows) - sessions_mod.MAX_LIST))
+    if checkpoint_count:
+        print(i18n.t("cli.tree.legacy.checkpoints", count=checkpoint_count))
+    return 0
+
+
 def _cmd_tree(args) -> int:
     """`pedacito tree`: render the branching session tree from SessionStore."""
     from .. import session_store
     root = _root(args)
     ascii_only = bool(getattr(args, "ascii", False))
+    as_json = bool(getattr(args, "json", False))
     if root is None or not root.is_dir():
         root = None
     try:
@@ -235,17 +286,38 @@ def _cmd_tree(args) -> int:
             if sid:
                 record = store.get_session(sid)
                 if record is None:
-                    print(f"tree: no session matches {sid!r}", file=sys.stderr)
+                    print(f"tree: {i18n.t('cli.tree.no_match', id=sid)}",
+                          file=sys.stderr)
                     return 2
                 target = record.session_id
             else:
                 latest = store.latest_session()
                 if latest is None:
-                    print("tree: no sessions recorded yet.", file=sys.stderr)
-                    return 0
+                    # No SessionStore history yet: show the legacy markdown
+                    # logs (and checkpoints) instead of a false empty state.
+                    return _tree_legacy(root, ascii_only=ascii_only,
+                                        as_json=as_json)
                 target = latest.session_id
-            sys.stdout.write(store.render_tree(target, ascii_only=ascii_only))
-            sys.stdout.write("\n")
+            tree_text = store.render_tree(target, ascii_only=ascii_only)
+            if as_json:
+                records = store.list_sessions(limit=100)
+                payload = {
+                    "session_id": target,
+                    "project_root": str(root) if root is not None else "",
+                    "tree": tree_text,
+                    "sessions": [
+                        {"session_id": rec.session_id, "title": rec.title,
+                         "mode": rec.mode, "active_branch": rec.active_branch,
+                         "head_turn_id": rec.head_turn_id,
+                         "updated_at": rec.updated_at}
+                        for rec in records
+                    ],
+                    "count": len(records),
+                }
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+            else:
+                sys.stdout.write(tree_text)
+                sys.stdout.write("\n")
     except Exception as exc:  # never let a read-only view crash the CLI
         print(f"tree: {exc}", file=sys.stderr)
         return 1

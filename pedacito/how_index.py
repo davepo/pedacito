@@ -1404,22 +1404,26 @@ CLI_COMMANDS = [
     },
     {
         "name": "models show",
-        "usage": "pedacito models [show] [--json]",
+        "usage": "pedacito models [show|list] [--json]",
         "summary": "Print the active model's tuned numbers next to its "
                    "profile info: hardware snapshot, footprint confidence, "
                    "last speed probe, context/timeout/max_concurrency and the "
                    "per-field auto-tune sources. The default when no action "
-                   "is given; `models scan` is unchanged.",
-        "keywords": ["models", "show models", "tuned numbers", "auto tune",
-                     "context tokens", "timeout", "vram", "profile info"],
+                   "is given; `models list` is an alias; `models scan` is "
+                   "unchanged.",
+        "keywords": ["models", "show models", "list models", "tuned numbers",
+                     "auto tune", "context tokens", "timeout", "vram",
+                     "profile info"],
         "examples": [
             "pedacito models",
             "pedacito models show",
+            "pedacito models list",
             "pedacito models --json",
         ],
         "flags": [
             {"flag": "show", "help": "print the active profile's tuning "
                                      "(the default)"},
+            {"flag": "list", "help": "alias for show"},
             {"flag": "--json", "help": "print structured JSON"},
             {"flag": "--config FILE", "help": "use this config file"},
             {"flag": "--profile NAME", "help": "apply a profile block"},
@@ -1835,22 +1839,28 @@ CLI_COMMANDS = [
     },
     {
         "name": "tree",
-        "usage": "pedacito tree [PROJECT] [--session ID] [--ascii]",
+        "usage": "pedacito tree [PROJECT] [--session ID] [--ascii] [--json]",
         "summary": "Render the branching session tree (SessionStore): every "
                    "session, its branches, turn ids and checkpoint links. "
                    "--session shows one session; --ascii uses cp1252-safe "
-                   "connectors.",
+                   "connectors; --json prints the tree and sessions as JSON. "
+                   "Before the first ask/chat run (no sessions.db yet) it "
+                   "lists the legacy .pedacito/sessions/*.md logs and the "
+                   "checkpoint count instead of claiming no history.",
         "keywords": ["session tree", "branching session", "sessions",
-                     "session store", "resume session", "fork branch"],
+                     "session store", "resume session", "fork branch",
+                     "legacy sessions"],
         "examples": [
             "pedacito tree .",
             "pedacito tree . --session ses_abc123",
             "pedacito tree . --ascii",
+            "pedacito tree . --json",
         ],
         "flags": [
             {"flag": "PATH...", "help": "the project (default: .)"},
             {"flag": "--session ID", "help": "show one session (default: newest)"},
             {"flag": "--ascii", "help": "ASCII-only tree connectors (Windows cp1252)"},
+            {"flag": "--json", "help": "print the tree and sessions as JSON"},
         ],
         "notes": [
             "TUI /tree renders the active tree; /fork, /clone and /rewind "
@@ -1861,10 +1871,11 @@ CLI_COMMANDS = [
     },
     {
         "name": "export",
-        "usage": "pedacito export [SESSION|last] [PROJECT] [--format html|md|json] [--out FILE] [--include-artifacts]",
+        "usage": "pedacito export [SESSION|last] [PROJECT] [--format|--fmt html|md|json] [--out FILE] [--include-artifacts]",
         "summary": "Export one session log with secrets masked, as Markdown, JSON "
                    "or a self-contained HTML page (no scripts, no external "
-                   "resources). --out writes inside the project only. "
+                   "resources). --fmt is an alias for --format. --out writes "
+                   "inside the project only. "
                    "--include-artifacts embeds the project's saved review "
                    "artifacts: SVG as data: images, HTML as escaped source.",
         "keywords": ["export", "share session", "session report", "html export",
@@ -1872,12 +1883,13 @@ CLI_COMMANDS = [
         "examples": [
             "pedacito export last .",
             "pedacito export last . --format html --out session.html",
+            "pedacito export last . --fmt html --out session.html",
             "pedacito export 20260101-120000 . --format json",
         ],
         "flags": [
             {"flag": "SESSION", "help": "session log name, or last (default)"},
             {"flag": "PATH", "help": "the project (default: .)"},
-            {"flag": "--format FMT", "help": "html, md or json (default md)"},
+            {"flag": "--format FMT, --fmt FMT", "help": "html, md or json (default md)"},
             {"flag": "--out FILE", "help": "write to FILE inside the project instead of printing"},
             {"flag": "--include-artifacts", "help": "embed saved review artifacts (html or json only)"},
             {"flag": "--root DIR", "help": "project root"},
@@ -5652,7 +5664,7 @@ _ES_SUMMARIES = {
     "cli:daemon": "Daemon sin interfaz y solo de loopback: índice caliente, concesiones de modelo compartidas, Blackboard con alcance y Permission Relay opcional. Cada endpoint exige el token de portador y nada queda expuesto fuera de 127.0.0.1.",
     "cli:chat": "Sesión interactiva que mantiene caliente el índice; --resume reanuda la sesión SessionStore más reciente o una seleccionada por id/prefijo.",
     "cli:goal": "Ciclo continuo /goal: itera hasta cumplir la condición, con comprobaciones deterministas y verificación opcional de scout; por defecto, hasta 10 iteraciones o 30 minutos.",
-    "cli:tree": "Muestra el árbol de sesiones SessionStore con ramas, ids de turnos y enlaces a checkpoints; --session selecciona una sesión y --ascii usa conectores compatibles con Windows.",
+    "cli:tree": "Muestra el árbol de sesiones SessionStore con ramas, ids de turnos y enlaces a checkpoints; --session selecciona una sesión, --ascii usa conectores compatibles con Windows y --json imprime el árbol y las sesiones como JSON. Sin sessions.db todavía, lista los registros heredados de .pedacito/sessions/*.md y los puntos de control.",
     "cli:config": "Muestra cada ajuste resuelto y de dónde viene; crea, prueba, imprime o añade opciones documentadas al archivo de configuración.",
     "cli:trust": "Aprueba el .pedacito.toml de este proyecto para que sus hooks, servidores MCP y comandos de verificación puedan ejecutarse.",
     "cli:how": "Pregunta cómo usar Pedacito. Busca en la referencia integrada de la CLI, la GUI y los ajustes; funciona sin modelo con --offline.",
