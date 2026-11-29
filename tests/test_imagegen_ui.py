@@ -341,7 +341,10 @@ def test_gui_jobs_calibrate_all_handles_image_profile(tmp_path, monkeypatch):
 
 def test_frontend_static_assets_handle_is_image_model():
     root = Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"
-    app_js = (root / "app.js").read_text(encoding="utf-8")
+    app_js = ((root / "app.js").read_text(encoding="utf-8") + "\n"
+              + (root / "views" / "plan.js").read_text(encoding="utf-8")
+              + "\n"
+              + (root / "views" / "chat.js").read_text(encoding="utf-8"))
     settings_js = (root / "settings.js").read_text(encoding="utf-8")
     app_css = (root / "app.css").read_text(encoding="utf-8")
 

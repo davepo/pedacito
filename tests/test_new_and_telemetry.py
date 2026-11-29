@@ -424,8 +424,9 @@ def test_gui_state_heartbeat_lifecycle():
 
 
 def test_frontend_heartbeat_and_one_shot_complex_reset():
-    js = (Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"
-          / "app.js").read_text(encoding="utf-8")
+    static = Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"
+    js = ((static / "app.js").read_text(encoding="utf-8") + "\n"
+          + (static / "views" / "plan.js").read_text(encoding="utf-8"))
     # the pulsing indicator + its 1s elapsed timer
     assert "function LlmHeartbeat()" in js
     assert "setInterval(() => tick((x) => x + 1), 1000)" in js

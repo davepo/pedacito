@@ -260,7 +260,7 @@ def test_crafted_gui_theme_survives_the_engine_and_repaints(page, gui):
     pg.evaluate("""() => localStorage.setItem('pedacito_theme_css',
         JSON.stringify({'--bg': '#1e1e2e', '--term-bg': '#1e1e2e',
                         '--ansi-5': '#cba6f7'}))""")
-    pg.reload()
+    pg.reload(wait_until="networkidle")
     _wait_scheme(pg, "jazz_solo")
     v = pg.evaluate(_READ_VARS)
     assert v["inlineBg"] == ""
@@ -292,7 +292,7 @@ def test_crafted_gui_theme_survives_the_engine_and_repaints(page, gui):
     assert v["inlineBg"] == "#1a1b26"
     assert v["bg"] == "#1a1b26"
     assert v["attr"] is None
-    pg.reload()
+    pg.reload(wait_until="networkidle")
     _wait_scheme(pg, "tokyo-custom")
     v = pg.evaluate(_READ_VARS)
     assert v["bg"] == "#1a1b26"

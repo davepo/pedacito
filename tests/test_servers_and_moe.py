@@ -1046,9 +1046,9 @@ def test_list_server_states_surfaces_loading_models(monkeypatch):
     # The GUI's Servers dialog renders the same distinction and does not
     # offer a model that is already loading for another load.
     src = (Path(__file__).resolve().parents[1] / "pedacito" / "gui"
-           / "static" / "app.js").read_text(encoding="utf-8")
+           / "static" / "views" / "agents.js").read_text(encoding="utf-8")
     dialog = src[src.index("function serversDialog"):
-                 src.index("\n// -------------------------------------------------",
+                 src.index("\nfunction procsDialog",
                            src.index("function serversDialog"))]
     assert "s.loading_models" in dialog
     assert "loading: ' + loading.join" in dialog
@@ -1303,7 +1303,7 @@ def test_gui_refused_action_still_paints_the_server_registry(gui, monkeypatch):
     assert j["memory"]["vram"]["total_gb"] == 24.0
 
     src = (Path(__file__).resolve().parents[1] / "pedacito" / "gui" /
-           "static" / "app.js").read_text(encoding="utf-8")
+           "static" / "views" / "agents.js").read_text(encoding="utf-8")
     dialog = src[src.index("function serversDialog"):]
     paint = dialog[dialog.index("function paint(j)"):
                    dialog.index("function refresh()")]

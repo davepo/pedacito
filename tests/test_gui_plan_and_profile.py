@@ -87,8 +87,10 @@ def test_profile_switch_never_claims_the_job_slot(gui, monkeypatch):
 
 
 def test_composer_draft_is_persisted_to_localstorage():
-    src = (Path(__file__).resolve().parents[1] / "pedacito" / "gui"
-           / "static" / "app.js").read_text(encoding="utf-8")
+    static = (Path(__file__).resolve().parents[1] / "pedacito" / "gui"
+              / "static")
+    src = ((static / "app.js").read_text(encoding="utf-8") + "\n"
+           + (static / "views" / "chat.js").read_text(encoding="utf-8"))
     assert "pedacito_draft_prompt" in src
     assert "localStorage.setItem(DRAFT_KEY, text)" in src
     assert "localStorage.removeItem(DRAFT_KEY)" in src

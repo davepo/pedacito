@@ -110,6 +110,10 @@ def test_gui_static_has_lang_switch_and_i18n_hooks():
 def test_gui_scan_collapse_close_and_topbar_row2_layout():
     static_dir = Path(gui_server.STATIC)
     app_js = (static_dir / "app.js").read_text(encoding="utf-8")
+    app_js += "\n" + (static_dir / "views" / "chat.js").read_text(
+        encoding="utf-8")
+    app_js += "\n" + (static_dir / "views" / "agents.js").read_text(
+        encoding="utf-8")
     settings_js = (static_dir / "settings.js").read_text(encoding="utf-8")
     app_css = (static_dir / "app.css").read_text(encoding="utf-8")
 

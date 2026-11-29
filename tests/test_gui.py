@@ -1499,11 +1499,13 @@ def test_eviction_pushes_a_hardware_event(gui, monkeypatch):
 
 
 def test_frontend_wires_live_hardware_updates():
-    """app.js: one reactive S.memory store fed by the fast /api/hardware
-    poll (guarded, paused when hidden, immediate on visibilitychange), the
-    SSE push, and the Servers dialog's actions."""
-    js = (Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"
-          / "app.js").read_text(encoding="utf-8")
+    """app.js + views/agents.js: one reactive S.memory store fed by the fast
+    /api/hardware poll (guarded, paused when hidden, immediate on
+    visibilitychange), the SSE push, and the Servers dialog's actions."""
+    static = (Path(__file__).resolve().parents[1] / "pedacito" / "gui"
+              / "static")
+    js = ((static / "app.js").read_text(encoding="utf-8") + "\n"
+          + (static / "views" / "agents.js").read_text(encoding="utf-8"))
     assert "memory: null," in js
     assert ("PDC.setMemory = (mem) => { if (mem) { S.memory = mem; emit(); } };"
             in js)
