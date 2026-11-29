@@ -17,6 +17,14 @@
       "max_ms": 40,
       "median_of": 5
     },
+    "session_store_query_ms": {
+      "max_ms": 150,
+      "median_of": 3
+    },
+    "read_batch_overhead_ms": {
+      "max_ms": 100,
+      "median_of": 3
+    },
     "lean_prompt_max_tokens": {
       "max_tokens": 1450
     },

@@ -191,20 +191,20 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito calibrate` | Mide el modelo activo (o los perfiles locales con `--all`) y guarda una tarjeta de modelo que ajusta los valores por defecto. Los modelos alojados se rechazan |
 | `pedacito profiles [--recommend]` | Lista los perfiles con sus puntuaciones y sugiere enrutamiento de roles |
 | `pedacito profile [--show\|--run\|--reset]` | Muestra la instantánea de hardware, la última sonda de velocidad y el auto-ajuste activo; `--run` fuerza una sonda, `--reset` descarta las mediciones en caché |
-| `pedacito ask PROJ -t "..."` | Ejecuta una tarea. Simulación por defecto. Agrega `--review`, `--apply`, `--plan`, `--refine`, `--jsonl` o `--json` |
+| `pedacito ask PROJ -t "..."` | Ejecuta una tarea. Simulación por defecto. Agrega `--review`, `--apply`, `--plan`, `--refine`, `--continue` (reanuda la sesión ask más reciente), `--jsonl` o `--json` |
 | `pedacito explain PROJ -q "..."` | Responde una pregunta sobre el código. Nunca edita |
 | `pedacito auto PROJ -t "..."` | Convierte una meta en una lista de verificación y luego la implementa tarea por tarea |
-| `pedacito goal [PROJ] -c "..."` | Ciclo continuo `/goal`: itera hasta que se cumpla la condición, con puertas deterministas y una comprobación opcional de scout/verificador, limitado por `--max-iterations`, `--max-cost` y `--max-minutes`. `--verify CMD` se ejecuta tras cada iteración; `--no-verifier` omite la comprobación del modelo; `--json` imprime un objeto resumen |
+| `pedacito goal [PROJ] -c "..."` | Ciclo continuo `/goal`: itera hasta que se cumpla la condición, con puertas deterministas y una comprobación opcional de scout/verificador, limitado por `--max-iterations` (por defecto 10), `--max-cost` y `--max-minutes` (por defecto 30). `--verify CMD` se ejecuta tras cada iteración; `--no-verifier` omite la comprobación del modelo; `--json` imprime un objeto resumen |
 | `pedacito autopsy --last [PROJECT]` | Clasifica por qué falló la última ejecución, a partir de sus eventos tipados registrados; solo lectura, sin llamar al modelo. Sale siempre con 0 |
 | `pedacito tools [PROJECT] [--task TEXTO]` | Muestra qué herramientas se ofrecen al modelo para una tarea, el motivo de cada una (activa o no) y su permiso; solo lectura. `--allow-tool NAME` en `ask`/`auto` restaura una herramienta podada solo para esa tarea |
 | `pedacito plan --check [PLAN] [PROJECT]` | Valida una lista de tareas contra el índice antes de una ejecución Auto o Complex; `--impact` previsualiza llamadores y pruebas. Sale con 0 si está limpio o solo hay advertencias, 1 ante errores definitivos y 2 si el plan no es válido. `pedacito plan --init [PROJECT]` escribe un `PLAN.md` inicial (no sobrescribe sin `--force`), y un plan ausente sugiere tanto `--plan FILE` como `--init` |
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Muestra el presupuesto y la procedencia del prompt de una ejecución: orden de secciones, conteos de tokens, método de conteo, hashes y disposiciones. `--compare` compara ids/hashes/conteos con una ejecución anterior; nunca muestra texto del prompt |
 | `pedacito new DIR -t "..."` | Inicia un proyecto desde cero |
-| `pedacito chat PROJ` | Sesión interactiva que mantiene caliente el índice (`--rpc` convierte la sesión en un protocolo de máquina) |
-| `pedacito tui PROJ` | TUI en pantalla dividida: transcripción, barra lateral de actividad/plan en vivo y un pie de telemetría con Context Meter / consumo de tokens / tok/s. Suite completa de comandos slash; `--headless` es programable |
+| `pedacito chat PROJ [--resume [ID]]` | Sesión interactiva que mantiene caliente el índice; reanuda la sesión SessionStore más reciente o una coincidente. (`--rpc` convierte la sesión en un protocolo de máquina) |
+| `pedacito tui PROJ` | TUI en pantalla dividida: transcripción, barra lateral de actividad/plan en vivo y un pie de telemetría con Context Meter / consumo de tokens / tok/s. `Shift+Tab` activa Plan Mode; están disponibles `/tree`, `/fork`, `/clone`, `/rewind`, `/plan` y `/goal`; `--headless` permite usarla en scripts |
 | `pedacito rpc [PROJ]` | JSONL-RPC por stdin/stdout para editores y otros agentes: una petición por línea, eventos en streaming, dirección, avisos de permiso, cancelación; el índice, los perfiles y la sesión permanecen calientes todo el tiempo |
 | `pedacito acp [PROJ]` | Protocolo Agent Client Protocol (JSON-RPC 2.0) por stdin/stdout: `initialize` (anuncia el protocolo `0.4.0` y sus capacidades), `session/new`, `session/prompt` con bloques de texto, `@file` e imagen, notificaciones `session/update` y respuestas de `session/request_permission`; el mismo motor caliente que `rpc` |
-| `pedacito daemon [start\|stop\|status\|sessions]` | Daemon headless solo en loopback: un índice caliente y leases de modelo compartidos por sesiones de espacio de trabajo aisladas, con endpoints HTTP/SSE para adjuntar, separar, enviar prompts, cancelar, permisos y revisión. Autenticado con bearer token; `status` sale con código 0 limpiamente cuando no hay daemon |
+| `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Daemon headless solo en loopback: un índice caliente y leases de modelo compartidos por sesiones de espacio de trabajo aisladas, con control HTTP/SSE, Blackboard y endpoints opcionales de Permission Relay. Autenticado con bearer token; `--channels` selecciona canales de retransmisión configurados |
 | `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervisa sesiones vivas de daemon/en segundo plano: listarlas, adjuntar un cliente, encolar un mensaje de dirección, cancelar una o mostrar su diff redactado. `list` sale con código 0 y lista vacía cuando no hay daemon |
 | `pedacito sessions [--json]` | Alias de `pedacito agents list`: lista las sesiones vivas de daemon/en segundo plano (vacío cuando no hay daemon) |
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Tareas cron locales (sin registro en el sistema). `add --id NAME --cron '0 3 * * *' --project . -t '...'`; cada ejecución queda aislada en un worktree, protegida por la compuerta D14 de sandbox y limitada por presupuesto (`--max-cost`, `--max-minutes`) |
@@ -905,6 +905,46 @@ la persona Builder en cada tarea, `auto` (el valor por defecto) detecta las tare
 (consulta [los tres niveles](#los-tres-niveles-de-verificación-tal-como-se-entregan));
 `/status` muestra el estado actual.
 
+### SessionStore, ramas y reanudación
+
+Las transcripciones y ramas de tareas se guardan en la base de datos SQLite
+local `.pedacito/sessions.db` (modo WAL); los turnos se redactan antes de
+guardarse. `pdc tree [PROJECT] [--session ID] [--ascii]` y TUI `/tree` muestran
+ramas, ids de turnos y enlaces a checkpoints. En la TUI, `/fork NAME [TURN_ID]`
+crea una rama desde el turno actual o uno indicado, `/clone [TURN_ID]` copia
+una línea de conversación a una sesión nueva y `/rewind TURN_ID` restaura
+juntos el checkpoint correspondiente y el final de la transcripción. Usa
+`pdc chat PROJECT --resume [ID]` para reanudar la sesión de chat más reciente
+o una coincidente, o `pdc ask PROJECT -t "..." --continue` para usar como
+contexto la sesión ask más reciente. Los JSON de checkpoint heredados siguen
+siendo una alternativa si no hay un registro SessionStore. La GUI también
+ofrece **Send to Task** / **Send to Auto** desde Ask y Scratchpad.
+
+### Plan Mode interactivo, contexto y lotes de lectura
+
+`Shift+Tab` alterna la TUI entre su modo de permiso de código actual y Plan
+Mode de solo lectura. Usa `/plan` para crear o revisar un plan y
+`/plan execute` para salir de Plan Mode y ejecutar los pasos aprobados. La GUI
+ofrece el control equivalente Plan Mode en su panel Plan. En ejecuciones
+intercaladas, las llamadas contiguas de solo lectura (`read`, `grep`, `find`,
+`outline`, `callers`, `context`, `usages`, `lsp`, `api`, `diff` y `git`) pueden
+ejecutarse en paralelo; una escritura, un comando de shell u otra llamada
+mutadora actúa como barrera de serialización. `max_read_batch_workers = 4`
+controla el conjunto acotado de trabajadores (limitado a 1..8). El
+`ContextManager` compartido compacta turnos antiguos en
+`context_compaction_ratio = 0.78`, preservando el prefijo cacheable del prompt
+y los controles de caché específicos del proveedor.
+
+### Ciclo continuo de objetivos
+
+`pdc goal [PROJECT] -c "CONDITION"` y TUI `/goal CONDITION` continúan con
+iteraciones de tarea/verificación hasta que se cumpla la condición o se alcance
+un límite. Cada iteración crea un checkpoint y pasa por puertas deterministas
+(`--verify` explícito, pruebas afectadas y diagnósticos); un scout/verificador
+opcional puede confirmar que terminó. `goal_max_iterations = 10` y
+`goal_max_minutes = 30.0` son los límites por defecto. Fallos idénticos
+repetidos, límites de tiempo, iteraciones o costo detienen el ciclo.
+
 ### `rpc`: maneja pedacito desde un editor u otro agente
 
 ```bash
@@ -950,6 +990,20 @@ notificaciones `session/update` (`agent_message_chunk`, `agent_thought_chunk`, `
 `session/request_permission`. `session/cancel` equivale a la cancelación de rpc y mantiene vivo el
 proceso. stdout es JSON-RPC puro; cada línea humana va a stderr, y el fin de stdin vacía la tarea
 activa y sale con 0.
+
+### Blackboard del daemon y Permission Relay
+
+El daemon de loopback expone coordinación con alcance mediante
+`/v1/blackboard/publish`, `/v1/blackboard/messages` y
+`/v1/blackboard/locks`. Cada solicitud sigue necesitando el token bearer del
+daemon. Las sesiones en segundo plano pueden retransmitir avisos de permiso
+pendientes por canales `ntfy`, `pushover`, `slack`, `telegram` o `pwa`
+configurados en `permission_relay_channels`; selecciónalos al iniciar con
+`--channels`. Una decisión remota necesita el id de solicitud de un solo uso y
+una firma HMAC-SHA256 válida. Las URL de retransmisión pasan controles SSRF y
+fijación de IP; se desactivan las redirecciones, los secretos se escanean y
+redactan, y un timeout o callback no válido falla cerrado. Consulta
+[Seguridad](SECURITY.md).
 
 ### `plan`: comprueba una lista de tareas antes de ejecutarla
 

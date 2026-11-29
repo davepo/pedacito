@@ -1,6 +1,6 @@
 [project]
 name = "pedacito"
-version = "0.5.0"
+version = "0.5.1-dev"
 description = "Local-first AI coding harness and multi-model specialist orchestrator"
 readme = "README.md"
 requires-python = ">=3.11"   # tomllib

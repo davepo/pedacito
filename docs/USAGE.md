@@ -190,20 +190,20 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito calibrate` | Measure the active model (or `--all` local profiles) and save a model card that tunes defaults. Hosted models are refused |
 | `pedacito profiles [--recommend]` | List profiles with their scores, and suggest role routing |
 | `pedacito profile [--show\|--run\|--reset]` | Show the hardware snapshot, last speed probe and active auto-tune; `--run` forces one probe, `--reset` drops cached measurements |
-| `pedacito ask PROJ -t "..."` | Run one task. Dry run by default. Add `--review`, `--apply`, `--plan`, `--refine`, `--jsonl`, or `--json` |
+| `pedacito ask PROJ -t "..."` | Run one task. Dry run by default. Add `--review`, `--apply`, `--plan`, `--refine`, `--continue` (resume the newest ask session), `--jsonl`, or `--json` |
 | `pedacito explain PROJ -q "..."` | Answer a question about the code. Never edits |
 | `pedacito auto PROJ -t "..."` | Turn a goal into a checklist, then implement it task by task |
-| `pedacito goal [PROJ] -c "..."` | Continuous `/goal` loop: iterate until the condition holds, with deterministic gates and an optional scout/verifier check, bounded by `--max-iterations`, `--max-cost` and `--max-minutes`. `--verify CMD` runs after each iteration; `--no-verifier` skips the model check; `--json` prints one summary object |
+| `pedacito goal [PROJ] -c "..."` | Continuous `/goal` loop: iterate until the condition holds, with deterministic gates and an optional scout/verifier check, bounded by `--max-iterations` (default 10), `--max-cost` and `--max-minutes` (default 30). `--verify CMD` runs after each iteration; `--no-verifier` skips the model check; `--json` prints one summary object |
 | `pedacito plan --check [PLAN] [PROJECT]` | Validate a checklist against the index before an Auto or Complex run; `--impact` previews callers and tests. Exit 0 clean/warnings, 1 definite errors, 2 invalid. `pedacito plan --init [PROJECT]` writes a starter `PLAN.md` (refuses to overwrite without `--force`), and a missing checklist hints at both `--plan FILE` and `--init` |
 | `pedacito autopsy --last [PROJECT]` | Classify why the last run failed, from its recorded typed events; read-only, no model call. Exit 0 always |
 | `pedacito tools [PROJECT] [--task TEXT]` | Show which tools the model is offered for a task, the reason each is on or off, and its permission; read-only. `--allow-tool NAME` on `ask`/`auto` restores one pruned tool for that task only |
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Show a run's prompt budget and provenance: section order, token counts, counting method, hashes and dispositions. `--compare` diffs ids/hashes/counts against an earlier run; never prompt text |
 | `pedacito new DIR -t "..."` | Start a project from scratch |
-| `pedacito chat PROJ` | Interactive session that keeps the index warm (`--rpc` turns the session into a machine protocol) |
-| `pedacito tui PROJ` | Split-screen terminal UI: transcript, live activity/plan sidebar, and a Context Meter / token burn / tok/s telemetry footer. Full slash-command suite; `--headless` is scriptable |
+| `pedacito chat PROJ [--resume [ID]]` | Interactive session that keeps the index warm; resume the newest or a matching SessionStore session. (`--rpc` turns the session into a machine protocol) |
+| `pedacito tui PROJ` | Split-screen terminal UI: transcript, live activity/plan sidebar, and a Context Meter / token burn / tok/s telemetry footer. `Shift+Tab` toggles Plan Mode; `/tree`, `/fork`, `/clone`, `/rewind`, `/plan`, and `/goal` are available; `--headless` is scriptable |
 | `pedacito rpc [PROJ]` | JSONL-RPC over stdin/stdout for editors and other agents: one request per line, streamed events, steering, permission prompts, cancel -- index, profiles and session warm the whole time. `--events off` keeps only terminal frames; `--describe` prints the protocol and exits |
 | `pedacito acp [PROJ]` | Agent Client Protocol (JSON-RPC 2.0) over stdin/stdout: `initialize` (advertising protocol `0.4.0` and its capabilities), `session/new`, `session/prompt` with text/`@file`/image blocks, streamed `session/update` notifications and `session/request_permission` round-trips; the same warm engine as `rpc` |
-| `pedacito daemon [start\|stop\|status\|sessions]` | Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions, with HTTP/SSE attach, detach, prompt, cancel, permission and review endpoints. Bearer-token authenticated; `status` exits 0 cleanly when no daemon runs |
+| `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions, with HTTP/SSE control, Blackboard and optional Permission Relay endpoints. Bearer-token authenticated; `--channels` selects configured relay channels |
 | `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervise live daemon/background sessions: list them, attach a client, queue a steering message, cancel one, or show its redacted diff. `list` exits 0 with an empty list when no daemon runs |
 | `pedacito sessions [--json]` | Alias of `pedacito agents list`: list the live daemon/background sessions (empty when no daemon runs) |
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Local cron tasks (no OS registration). `add --id NAME --cron '0 3 * * *' --project . -t '...'`; every triggered run is worktree-isolated, D14 sandbox-gated and budget-capped (`--max-cost`, `--max-minutes`) |
@@ -894,6 +894,44 @@ the Builder persona for every task, `auto` (the default) detects design tasks,
 verification command (see [the three tiers](#the-three-verification-tiers-as-shipped));
 `/status` shows the current state.
 
+### SessionStore, branching and resume
+
+Task transcripts and branches are stored in the local SQLite database
+`.pedacito/sessions.db` (WAL mode); turns are redacted before they are stored.
+The CLI `pdc tree [PROJECT] [--session ID] [--ascii]` and TUI `/tree` show
+branches, turn ids and checkpoint links. In the TUI, `/fork NAME [TURN_ID]`
+starts a branch at the current or named turn, `/clone [TURN_ID]` copies a
+lineage into a new session, and `/rewind TURN_ID` restores the matching
+checkpoint and transcript head together. Use `pdc chat PROJECT --resume [ID]`
+to resume the newest or a matching chat session, or `pdc ask PROJECT -t "..."
+--continue` to use the newest ask session as context. Legacy checkpoint JSON
+remains a fallback when no SessionStore record is available. The GUI also
+offers **Send to Task** / **Send to Auto** handoff from Ask and Scratchpad.
+
+### Interactive Plan Mode, context and read batching
+
+`Shift+Tab` toggles the TUI between its current code permission mode and
+read-only Plan Mode. Use `/plan` to create or review a plan and `/plan execute`
+to leave Plan Mode and run the approved steps. The GUI exposes the equivalent
+Plan Mode control in its Plan panel. During interleaved runs, adjacent
+read-only calls (`read`, `grep`, `find`, `outline`, `callers`, `context`,
+`usages`, `lsp`, `api`, `diff`, and `git`) can run concurrently; a write,
+shell command or other mutating call is a serialization barrier.
+`max_read_batch_workers = 4` controls the bounded pool (clamped to 1..8).
+The shared `ContextManager` compacts older turns at
+`context_compaction_ratio = 0.78` while preserving the cacheable prompt
+prefix and provider-specific cache controls.
+
+### Continuous goal loop
+
+`pdc goal [PROJECT] -c "CONDITION"` and TUI `/goal CONDITION` keep running
+task/verify iterations until the stated condition is met or a bound is reached.
+Each iteration is snapshotted and checked by deterministic gates (explicit
+`--verify`, impacted tests and diagnostics); an optional scout/verifier can
+confirm completion. `goal_max_iterations = 10` and `goal_max_minutes = 30.0`
+are the default limits. Repeated identical failures, time, iteration or cost
+limits stop the loop rather than letting it run indefinitely.
+
 ### `rpc`: drive pedacito from an editor or another agent
 
 ```bash
@@ -940,6 +978,18 @@ and symlink escapes are refused. Tasks stream `session/update` notifications
 `session/cancel` maps to the rpc cancel and keeps the process alive. stdout is
 pure JSON-RPC; every human line goes to stderr, and stdin EOF drains the active
 task and exits 0.
+
+### Daemon Blackboard and Permission Relay
+
+The loopback daemon exposes scoped coordination at `/v1/blackboard/publish`,
+`/v1/blackboard/messages`, and `/v1/blackboard/locks`. Every request still
+requires the daemon bearer token. Background sessions can relay parked
+permission prompts through `ntfy`, `pushover`, `slack`, `telegram`, or `pwa`
+channels configured in `permission_relay_channels`; select them at startup
+with `--channels`. A remote decision must include the one-time request id and a
+valid HMAC-SHA256 signature. Relay URLs are SSRF-checked and IP-pinned,
+redirects are disabled, secrets are scanned/redacted, and timeout or invalid
+callbacks fail closed. See [Security](SECURITY.md#v051-automation-and-relay-boundaries).
 
 ### `plan`: check a checklist before it runs
 

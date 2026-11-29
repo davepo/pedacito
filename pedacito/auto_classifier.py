@@ -118,13 +118,6 @@ def session_tainted() -> bool:
     return bool(expiry is not None and time.monotonic() < expiry)
 
 
-def _taint_source() -> str:
-    slot = _session_taint_slot()
-    if slot is not None:
-        return str(slot.get("source") or "")
-    return ""
-
-
 # --------------------------------------------------------------------------- #
 # Layer 1 — input probe                                                      #
 # --------------------------------------------------------------------------- #

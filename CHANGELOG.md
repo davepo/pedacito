@@ -2,6 +2,10 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.5.1-dev — 2026-11-29
+
+Development work in progress.
+
 ## v0.5.0 — 2026-11-29
 
 Strictly behavior-preserving core module decomposition, dead-code cleanup, and runtime efficiency release. Zero new user-facing features, CLI flags, config fields, or prompt changes.
