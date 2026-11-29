@@ -129,7 +129,7 @@ def test_validate_drop_paths(tmp_path, monkeypatch):
     from pedacito.gui.desktop import validate_drop_paths
 
     a = tmp_path / "a.txt"
-    a.write_text("x")
+    a.write_text("x", encoding="utf-8")
     # Paths are canonicalised (.. collapsed, symlinks resolved) and deduped.
     resolved = validate_drop_paths([str(a), str(tmp_path / "sub" / ".." / "a.txt"),
                                     str(a)])
@@ -148,7 +148,7 @@ def test_validate_drop_paths_accepts_dict_and_dedupes(tmp_path):
     from pedacito.gui.desktop import validate_drop_paths
 
     a = tmp_path / "a.txt"
-    a.write_text("x")
+    a.write_text("x", encoding="utf-8")
     out = validate_drop_paths({"files": [str(a), str(a)]})
     assert out == [str(a.resolve())]
 

@@ -288,3 +288,25 @@ def test_revoke_invalidates_token(remote_client):
     status, _h, _payload = remote_client.req(
         "GET", "/api/remote/status", headers=_auth_headers(token))
     assert status == 401
+
+
+def test_rate_limiter_buckets_stay_bounded_under_ip_churn():
+    rl = rs.RateLimiter(5, 1.0)
+    for i in range(4200):
+        rl.allow(f"10.0.{i // 256}.{i % 256}")
+    assert len(rl._buckets) <= 4096
+
+
+def test_revoked_tokens_evict_when_expired(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(rs.time, "time", lambda: now[0])
+    store = rs.RemoteTokenStore(default_ttl_s=10)
+    t1 = store.issue(10)
+    assert store.revoke(t1["token"]) is True
+    assert len(store._revoked) == 1
+    # After t1 expires, revoking a fresh token prunes the expired entry.
+    now[0] = 1020.0
+    t2 = store.issue(10)
+    assert store.revoke(t2["token"]) is True
+    assert t1["token_id"] not in store._revoked
+    assert t2["token_id"] in store._revoked

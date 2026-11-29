@@ -274,8 +274,8 @@ def test_list_mcp_tools_descriptors():
     tools_ = mcp.list_mcp_tools(cfg)
     assert any(d["server"] == "fake" and d["name"] == "echo" for d in tools_)
     d = tools_[0]
-    assert set(d) == {"server", "name", "description", "input_schema",
-                      "trusted"}
+    assert set(d) >= {"server", "name", "description", "input_schema",
+                      "trusted", "risk_level", "annotations"}
     assert d["trusted"] is False
     assert isinstance(d["input_schema"], dict)
 

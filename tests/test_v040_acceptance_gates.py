@@ -1008,7 +1008,7 @@ class TestGate12BilingualDocsAndI18nParity:
         assert __version__ == match.group(1)
         assert tuple(int(p) for p in __version__.split(".")[:2]) >= (0, 4)
         assert rpc.PROTOCOL_VERSION == "0.5.2"
-        assert daemon.DAEMON_PROTOCOL_VERSION == "0.5.1"
+        assert daemon.DAEMON_PROTOCOL_VERSION == "0.5.2"
 
     def test_locale_keys_and_placeholders_match(self):
         en = json.loads((REPO / "pedacito" / "locales" / "en.json").read_text(encoding="utf-8"))

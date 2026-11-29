@@ -170,6 +170,11 @@ class RateLimiter:
                  if now - last > 3600.0]
         for k in stale:
             self._buckets.pop(k, None)
+        if len(self._buckets) > 4096:
+            overflow = len(self._buckets) - 4096
+            oldest = sorted(self._buckets.items(), key=lambda item: item[1][0])
+            for k, _ in oldest[:overflow]:
+                self._buckets.pop(k, None)
 
 
 # -----------------------------------------------------------------------------
@@ -225,6 +230,16 @@ class RemoteTokenStore:
             return None
         return parts[0], parts[1], parts[2]
 
+    def _prune_revoked_locked(self, now: float) -> None:
+        expired = [tid for tid, exp in self._revoked.items() if exp <= now]
+        for tid in expired:
+            self._revoked.pop(tid, None)
+        if len(self._revoked) > 16384:
+            overflow = len(self._revoked) - 16384
+            earliest = sorted(self._revoked.items(), key=lambda item: item[1])
+            for tid, _ in earliest[:overflow]:
+                self._revoked.pop(tid, None)
+
     def validate(self, token: str) -> bool:
         parsed = self._parse(token)
         if parsed is None:
@@ -236,12 +251,15 @@ class RemoteTokenStore:
             return False
         if not hmac.compare_digest(self._sign(token_id, expiry_s), sig):
             return False
-        if time.time() > expiry:
+        now = time.time()
+        if now > expiry:
             return False
         with self._lock:
             revoked_at = self._revoked.get(token_id)
-            if revoked_at is not None and revoked_at > time.time():
-                return False
+            if revoked_at is not None:
+                if revoked_at > now:
+                    return False
+                self._revoked.pop(token_id, None)
         return True
 
     def validate_csrf(self, token: str, csrf: str | None) -> bool:
@@ -263,8 +281,11 @@ class RemoteTokenStore:
             expiry = int(expiry_s)
         except ValueError:
             return False
+        now = time.time()
         with self._lock:
-            self._revoked[token_id] = float(expiry)
+            self._prune_revoked_locked(now)
+            if expiry > now:
+                self._revoked[token_id] = float(expiry)
         return True
 
 

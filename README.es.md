@@ -2,7 +2,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.3.3-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.5.2-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -60,23 +60,21 @@ Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para
 
 ## Novedades de la v0.5.2
 
-| Función | Qué obtienes | Más información |
-|---|---|---|
-| **SDK de Python y JS** | `pedacito.sdk` incluye un `PedacitoClient` síncrono y un `AsyncPedacitoClient` de asyncio sobre la sesión caliente de `pedacito rpc`; `sdks/js/` es un cliente ESM opcional y sin dependencias para Node 18+. El protocolo `0.5.2` conserva todos los frames de 0.4.0 y añade la capacidad `sdk_conformance`, verificada por una fixture compartida y versionada. | [Ayudantes de CI y SDK](docs/es/USAGE.md#ayudantes-de-ci-vigilancia-de-pr-y-los-sdk) |
-| **Ayudantes de CI** | `pdc issue`, `pdc review` y `pdc fix-ci` convierten una incidencia, un diff de PR o un registro de CI fallido en trabajo acotado. Se escriben propuestas redactadas para revisión; nunca se hace push. | [Ayudantes de CI](docs/es/USAGE.md#ayudantes-de-ci-vigilancia-de-pr-y-los-sdk) |
-| **Vigilante posterior al PR** | `pdc pr --watch` sondea las comprobaciones de CI y los comentarios de revisión, prepara una corrección acotada en un worktree de git aislado y escribe `.pedacito/pr_watch/<pr>/proposal_<id>.json`. Nunca ejecuta `git push` ni `git push --force`. | [Recetas de CI](docs/ci/github-actions/fix-ci.yml) |
-| **Aplicación de escritorio autónoma** | `pip install "pedacito[desktop]"` y `pdc gui` abren el shell nativo pywebview (Windows WebView2 / macOS WKWebView / Linux GTK-Qt) con selectores nativos de archivos/carpetas, rutas de arrastrar y soltar y ventanas emergentes; `pdc gui --browser` fuerza la interfaz del navegador, y el shell de escritorio vuelve automáticamente a él si no está disponible. | [INSTALLATION.md](docs/es/INSTALLATION.md) |
-| **Espacio de trabajo remoto seguro y PWA móvil** | `pdc serve --host DIR --allow-remote --tls-self-signed` sirve la GUI web por TLS con vinculación de dispositivos, tokens HMAC de corta duración, CSRF y revisión de solo lectura por defecto; `pdc connect usuario@host:/proyecto` abre un túnel SSH solo con argv hacia él. | [SECURITY.md](docs/es/SECURITY.md#espacio-de-trabajo-remoto-seguro-y-pwa-móvil) |
-
-## Novedades de la v0.5.0
+Lanzamiento consolidado que reúne **v0.5.0** (arquitectura modular y rendimiento de arranque), **v0.5.1** (sesiones persistentes, Plan Mode, ciclo de objetivos, blackboard y compuertas multi-lenguaje) y **v0.5.2** (SDKs, flujos de CI, MCP 2.0, búsqueda web, modo taint, registros estáticos, artefactos de revisión, app de escritorio, PWA remoto seguro, adaptación de modelos y scorecard estratificado):
 
 | Función | Qué obtienes | Más información |
 |---|---|---|
-| **Subpaquetes centrales modulares** | `config`, `llm`, `loop`, `cli` y `tui` se dividen en subpaquetes internos enfocados detrás de shims de re-exportación 100% compatibles, y `gui/static/app.js` se divide en vistas nativas de módulos ES (`chat`, `plan`, `review`, `agents`) sin paso de compilación ni Node.js. | [CONTRIBUTING.md](docs/es/CONTRIBUTING.md#mapa-del-código) |
-| **Carga diferida estricta y arranque más rápido** | `tree-sitter`, `requests`, `playwright`, `Pillow` y `keyring` se cargan bajo demanda, reduciendo el arranque en frío de `import pedacito.cli` en ~75% con prompts idénticos byte por byte. | [CONTRIBUTING.md](docs/es/CONTRIBUTING.md#controles-continuos-de-calidad) |
-| **Caché en rutas calientes y checkpoints en un solo paso** | Los checkpoints copian y calculan el hash en una sola pasada con diffs respaldados por manifiesto, la indexación calcula el hash desde una sola lectura y `/api/state` de la GUI usa caché por metadatos de archivo. | [CHANGELOG.md](CHANGELOG.md#v050--2026-11-29) |
+| **Núcleo modular y arranque más rápido (v0.5.0)** | `config`, `llm`, `loop`, `cli` y `tui` divididos en subpaquetes internos detrás de shims 100% compatibles, más vistas nativas ES en `gui/static/views/` sin compilación ni Node.js. Carga diferida estricta (`tree-sitter`, `requests`, `playwright`, `Pillow`, `keyring`, `pywebview`), caché en rutas calientes, checkpoints en un solo paso, puertas de calidad y techos de `perf_budget.json`. | [CONTRIBUTING.md](docs/es/CONTRIBUTING.md#mapa-del-código) |
+| **SessionStore, Plan Mode y ciclo de objetivos (v0.5.1)** | `SessionStore` persistente en SQLite con ramas y árbol, Plan Mode interactivo (`pdc plan`, `/plan`, panel Plan en GUI), plegado en `context_manager`, lotes de lectura concurrentes, `goal_loop` (`pdc goal`), aprobaciones `auto-classified`, blackboard del daemon, retransmisión de permisos `--channels` y compuertas deterministas multi-lenguaje (Python, TS/JS, Rust, Go). | [USAGE.md](docs/es/USAGE.md#sessionstore-ramas-y-reanudación) |
+| **SDK de Python y JS + conformidad (v0.5.2)** | `pedacito.sdk` incluye `PedacitoClient` síncrono y `AsyncPedacitoClient` asyncio sobre `pedacito rpc`; `sdks/js/` es un cliente ESM externo sin dependencias para Node 18+. El protocolo `0.5.2` conserva todos los frames de 0.4.0 y añade `sdk_conformance`, verificado con una fixture compartida y versionada. | [USAGE.md](docs/es/USAGE.md#ayudantes-de-ci-vigilancia-de-pr-y-los-sdk) |
+| **Ayudantes de CI y vigilante de PR (v0.5.2)** | `pdc issue`, `pdc review`, `pdc fix-ci` y `pdc pr --watch` junto con recetas para GitHub Actions y GitLab CI. `pr --watch` sondea comprobaciones y comentarios de revisión, prepara correcciones acotadas en un worktree aislado y escribe `.pedacito/pr_watch/<pr>/proposal_<id>.json` sin ejecutar nunca `git push`. | [USAGE.md](docs/es/USAGE.md#ayudantes-de-ci-vigilancia-de-pr-y-los-sdk) |
+| **MCP 2.0, búsqueda web y modo taint (v0.5.2)** | MCP `2025-03-26` con OAuth 2.1 + PKCE y refresco en keyring, carga diferida `tool_search` (≤4 herramientas activas), anotaciones de riesgo, sampling/elicitation opcionales y `pdc mcp serve`. `web_search` conectable (`searxng`, `brave`, `tavily`, `exa`, `google`, `deepseek`, `ddg`) con fijación SSRF + citas y cuarentena `taint_mode` para observaciones no confiables. | [SECURITY.md](docs/es/SECURITY.md#mcp-20-búsqueda-web-conectable-y-cuarentena-de-contaminación-v052) |
+| **Registros estáticos y artefactos de revisión (v0.5.2)** | `pdc pkg search` y `pdc pkg registry list\|add\|remove\|sync` verifican el SHA-256 del árbol y la auditoría de capacidades antes de instalar. Los artefactos interactivos HTML/SVG (`diff_heatmap`, `coverage`, `diagram`) se renderizan en un iframe con origen opaco en la GUI y se incrustan con `pdc export --include-artifacts`. | [USAGE.md](docs/es/USAGE.md#registros-de-paquetes) |
+| **Aplicación de escritorio autónoma (v0.5.2)** | `pip install "pedacito[desktop]"` y `pdc gui` abren el shell nativo `pywebview` (Windows WebView2 / macOS WKWebView / Linux GTK-Qt) con selectores nativos de archivos/carpetas, rutas de arrastrar y soltar y ventanas emergentes; `pdc gui --browser` fuerza el navegador y hace fallback automático si no está disponible. | [INSTALLATION.md](docs/es/INSTALLATION.md#instalar) |
+| **Espacio de trabajo remoto seguro y PWA móvil (v0.5.2)** | `pdc serve --host DIR --allow-remote --tls-self-signed` sirve la GUI/PWA web por TLS con vinculación de 8 caracteres de un solo uso, tokens HMAC de corta duración, CSRF, límite de tasa por IP y solo lectura por defecto; `pdc connect usuario@host:/proyecto` abre un túnel SSH solo con argv. | [SECURITY.md](docs/es/SECURITY.md#espacio-de-trabajo-remoto-seguro-y-pwa-móvil) |
+| **Adaptación de modelos y scorecard estratificado (v0.5.2)** | `pdc tune --from-traces` analiza trayectorias redactadas para proponer diffs en `.md`/`.txt` de skills o prompts (sin mutar código `.py`) protegidos por validación estadística holdout; `pdc bench --scorecard` y `pdc scorecard render` generan `scorecard.json` estratificado por niveles (`4b-9b`, `24b-32b-moe`, `hosted-frontier`) en Python, TS/JS, Rust y Go. | [USAGE.md](docs/es/USAGE.md#adaptación-de-modelos-y-el-scorecard-estratificado) |
 
-Notas completas: [CHANGELOG.md](CHANGELOG.md#v050--2026-11-29).
+Notas completas: [CHANGELOG.md](CHANGELOG.md#v052--2026-11-29).
 
 ## Novedades de la v0.4.2
 

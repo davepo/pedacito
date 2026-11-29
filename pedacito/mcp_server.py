@@ -192,3 +192,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--read-only", action="store_true", default=True)
     args = parser.parse_args(argv)
     return serve_stdio(args.root, read_only=args.read_only)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

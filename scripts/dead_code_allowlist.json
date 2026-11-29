@@ -1,7 +1,10 @@
 {
   "schema_version": 1,
   "description": "Documented public APIs, test helpers, platform hooks, and dynamic command entrypoints.",
-  "modules": {},
+  "modules": {
+    "pedacito.sdk": "public_api / standalone Python JSONL-RPC SDK (intentionally lazy / not imported by CLI)",
+    "pedacito.sdk.conformance": "public_api / versioned RPC conformance suite (tests/test_sdk_conformance.py)"
+  },
   "symbols": {
     "pedacito/loop/context.py::_first_seen_spans": "public_api / test helper (tests/test_fuzz_invariants.py)",
     "pedacito/checkpoint.py::render_list": "public_api / conversation-checkpoint listing (tests/test_checkpoint.py::test_save_latest_render_and_list)",
@@ -20,7 +23,9 @@
     "pedacito/index.py::_chunk_file": "test_helper / legacy wrapper (tests/test_chunker.py, test_golden_chunkers.py)",
     "pedacito/journal.py::read_journal": "public_api (tests/test_recovery_v041.py, test_task_journal.py)",
     "pedacito/journal.py::rollback_incomplete_task": "public_api (tests/test_task_journal.py, test_v040_acceptance_gates.py)",
-    "pedacito/proc.py::allocate_loopback_ports": "public_api (tests/test_shadow_quota_v041.py)",
+    "pedacito/mcp.py::set_elicitation_handler": "public_api / MCP 2.0 elicitation hook (tests/test_mcp_v2.py)",
+    "pedacito/mcp.py::set_sampling_handler": "public_api / MCP 2.0 sampling hook (tests/test_mcp_v2.py)",
+    "pedacito/mcp.py::tool_search": "public_api / MCP 2.0 deferred tool loader (tests/test_mcp_v2.py)",
     "pedacito/proc.py::kill_tree": "platform_api / test helper (tests/test_windows_portability.py)",
     "pedacito/processes.py::_windows_descendants": "platform_api / test helper (tests/test_windows_portability.py)",
     "pedacito/prompt_inspect.py::clear_current": "public_api (tests/test_prompt_inspect_v041.py)",
@@ -33,8 +38,6 @@
     "pedacito/sandbox.py::reset_win_probe": "platform_api / test helper (tests/test_sandbox_windows.py)",
     "pedacito/sandbox_win.py::JOBOBJECT_BASIC_UI_RESTRICTIONS": "platform_api / ctypes structure",
     "pedacito/sandbox_win.py::run_sandboxed": "platform_api (tests/test_sandbox_windows.py)",
-    "pedacito/secrets_store.py::delete_secret": "public_api (tests/test_model_catalog_and_keyring.py)",
-    "pedacito/secrets_store.py::set_secret": "public_api (tests/test_model_catalog_and_keyring.py)",
     "pedacito/semantic.py::search": "public_api / documented full-index retrieval mode (module Usage docstring; hybrid_search is the candidate-first caller)",
     "pedacito/skills.py::render_selected": "public_api (tests/test_skills_and_consolidation.py)",
     "pedacito/subagent.py::run_parallel_subagents": "public_api (tests/test_parallel_subagents.py)",
@@ -49,7 +52,6 @@
     "pedacito/importers.py::apply_import": "CLI shared namespace / import command",
     "pedacito/importers.py::plan_to_dict": "CLI shared namespace / import command",
     "pedacito/loop/planner.py::archive_plan": "CLI shared namespace / plan state helpers",
-    "pedacito/loop/planner.py::read_plan_goal": "CLI shared namespace / plan state helpers",
     "pedacito/profiles.py::apply_roles": "CLI shared namespace / profile role routing",
     "pedacito/roles.py::describe": "CLI shared namespace / profile role display"
   }

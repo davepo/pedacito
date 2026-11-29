@@ -330,6 +330,17 @@ def _search_ddg(cfg, query: str, max_results: int):
     return _cite(out, "ddg", max_results)
 
 
+_PROVIDERS = {
+    "searxng": _search_searxng,
+    "brave": _search_brave,
+    "tavily": _search_tavily,
+    "exa": _search_exa,
+    "google": _search_google,
+    "deepseek": _search_deepseek,
+    "ddg": _search_ddg,
+}
+
+
 def _choose_provider(cfg, provider) -> str:
     """The provider to try first, falling back to `ddg` when unconfigured."""
     if provider:
@@ -373,7 +384,7 @@ def search_web(
     for name in order:
         # Resolve dynamically so tests (and future provider swaps) can monkeypatch
         # the per-provider function through the module namespace.
-        fn = globals().get(f"_search_{name}")
+        fn = globals().get(f"_search_{name}") or _PROVIDERS.get(name)
         if fn is None:
             continue
         try:

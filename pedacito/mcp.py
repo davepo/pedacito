@@ -51,6 +51,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
 from . import proc, safety, security
@@ -425,34 +426,34 @@ def _live_session(cmd: str, timeout: int) -> "_Session":
     return s
 
 
-def _drop_session(cmd: str) -> None:
-    """Close and forget `cmd`'s cached session after a failure."""
-    key = _key(_sid(), cmd)
+def _drop_cached_session(store: dict[str, Any], target: str) -> None:
+    """Close and forget one cached session after a failure."""
+    key = _key(_sid(), target)
     with _SESSIONS_LOCK:
-        s = _SESSIONS.pop(key, None)
+        s = store.pop(key, None)
     if s is not None:
         s.close()
+
+
+def _drop_session(cmd: str) -> None:
+    """Close and forget `cmd`'s cached session after a failure."""
+    _drop_cached_session(_SESSIONS, cmd)
 
 
 def close_all() -> None:
     """Close every cached MCP session. Registered with atexit so a kept-alive
     server never outlives the process; tests call it between cases."""
+    to_close: list[Any] = []
     with _SESSIONS_LOCK:
-        legacy = list(_SESSIONS.values())
-        _SESSIONS.clear()
+        for store in (_SESSIONS, _NAMED_SESSIONS):
+            to_close.extend(store.values())
+            store.clear()
         _COOLDOWN.clear()
-        named = list(_NAMED_SESSIONS.values())
-        _NAMED_SESSIONS.clear()
     with _CATALOG_LOCK:
-        _EXTRA_CACHE.clear()
-        _EXTRA_TIME.clear()
-        _CATALOG_CACHE.clear()
-        _CATALOG_TIME.clear()
-        _NAMED_TOOLS.clear()
-        _NAMED_TOOLS_TIME.clear()
-    for s in legacy:
-        s.close()
-    for s in named:
+        for cache in (_EXTRA_CACHE, _EXTRA_TIME, _CATALOG_CACHE,
+                      _CATALOG_TIME, _NAMED_TOOLS, _NAMED_TOOLS_TIME):
+            cache.clear()
+    for s in to_close:
         s.close()
 
 
@@ -460,23 +461,29 @@ def close_session(session_id: str) -> None:
     """Close and forget every MCP session owned by one session (legacy and
     named), leaving sibling sessions' servers completely untouched."""
     prefix = f"{str(session_id)}\x00"
+    to_close: list[Any] = []
     with _SESSIONS_LOCK:
-        legacy = [s for k, s in _SESSIONS.items() if k.startswith(prefix)]
-        for k in [k for k in _SESSIONS if k.startswith(prefix)]:
-            _SESSIONS.pop(k, None)
-        named = [s for k, s in _NAMED_SESSIONS.items() if k.startswith(prefix)]
-        for k in [k for k in _NAMED_SESSIONS if k.startswith(prefix)]:
-            _NAMED_SESSIONS.pop(k, None)
+        for store in (_SESSIONS, _NAMED_SESSIONS):
+            for k in [k for k in store if k.startswith(prefix)]:
+                to_close.append(store.pop(k))
         for k in [k for k in _COOLDOWN if k.startswith(prefix)]:
             _COOLDOWN.pop(k, None)
     _REGISTERED_SESSIONS.discard(str(session_id))
-    for s in legacy:
-        s.close()
-    for s in named:
+    for s in to_close:
         s.close()
 
 
 atexit.register(close_all)
+
+
+def _ephemeral_stdio_request(cmd: str, timeout: int, method: str) -> dict:
+    """Open one throwaway stdio session, run `method`, and reap it."""
+    s = _Session(cmd, timeout)
+    try:
+        s.initialize()
+        return s.request(method)
+    finally:
+        s.close()
 
 
 def _servers(cfg) -> tuple[str, ...]:
@@ -505,16 +512,10 @@ def catalog(cfg) -> list[tuple[str, str, str]]:
                 return cached
             _CATALOG_CACHE.pop(key, None)
     out: list[tuple[str, str, str]] = []
+    timeout = int(getattr(cfg, "mcp_timeout", 30) or 30)
     for name, cmd in server_names(servers).items():
         try:
-            s = _Session(cmd, int(getattr(cfg, "mcp_timeout", 30) or 30))
-        except (OSError, ValueError) as e:
-            out.append((f"{name}/(unavailable)",
-                        f"server failed: {str(e)[:200]}", "{}"))
-            continue
-        try:
-            s.initialize()
-            result = s.request("tools/list")
+            result = _ephemeral_stdio_request(cmd, timeout, "tools/list")
             for tool in result.get("tools") or []:
                 tname = _clean_tool_name(tool.get("name"))
                 if not tname:
@@ -526,8 +527,6 @@ def catalog(cfg) -> list[tuple[str, str, str]]:
         except Exception as e:
             out.append((f"{name}/(unavailable)",
                         f"server failed: {str(e)[:200]}", "{}"))
-        finally:
-            s.close()
     with _CATALOG_LOCK:
         _CATALOG_CACHE[key] = out
         _CATALOG_TIME[key] = time.time()
@@ -636,17 +635,11 @@ def _extra(cfg, kind: str, method: str, parse) -> list[tuple[str, str, str]]:
     out: list[tuple[str, str, str]] = []
     timeout = int(getattr(cfg, "mcp_timeout", 30) or 30)
     for name, cmd in server_names(servers).items():
-        s = None
         try:
-            s = _Session(cmd, timeout)
-            s.initialize()
-            result = s.request(method)
+            result = _ephemeral_stdio_request(cmd, timeout, method)
             out.extend(parse(name, result))
         except Exception:
             pass                    # method unsupported or server unavailable
-        finally:
-            if s is not None:
-                s.close()
     with _CATALOG_LOCK:
         _EXTRA_CACHE[key] = out
         _EXTRA_TIME[key] = time.time()
@@ -870,23 +863,9 @@ def call(cfg, target: str, args: dict | None = None) -> str:
             _drop_session(cmd)
             if attempt == 2 or _cooling(cmd):
                 return f"ERROR: MCP call failed: {str(e)[:400]}"
-    content = result.get("content") or []
-    bits = []
-    for item in content:
-        if isinstance(item, dict) and item.get("type") == "text":
-            bits.append(str(item.get("text") or ""))
-        elif isinstance(item, dict):
-            bits.append(json.dumps(item, ensure_ascii=True)[:2000])
-    text = "\n".join(b for b in bits if b).strip()
     cap = max(500, int(getattr(cfg, "max_shell_output_chars", 8000) or 8000))
-    if len(text) > cap:
-        text = text[:cap] + f"\n[MCP result truncated at {cap} chars]"
-    if result.get("isError"):
-        return safety.frame(
-            "mcp",
-            "ERROR: MCP tool reported failure:\n" + (text or "(no detail)"),
-            cfg, force=True)
-    return text or "(MCP tool returned no text content)"
+    return _format_tool_result(
+        result, cfg, "mcp", cap, "\n[MCP result truncated at {limit} chars]")
 
 
 # ---------------------------------------------------------------------------
@@ -1367,11 +1346,29 @@ def _named_session(name: str, spec: dict, timeout: int):
 
 def _drop_named_session(name: str) -> None:
     """Close and forget one named server's session after a failure."""
-    key = _key(_sid(), name)
-    with _SESSIONS_LOCK:
-        s = _NAMED_SESSIONS.pop(key, None)
-    if s is not None:
-        s.close()
+    _drop_cached_session(_NAMED_SESSIONS, name)
+
+
+def _format_tool_result(result: dict, cfg, source: str,
+                        limit_chars: int, limit_note_fmt: str) -> str:
+    """Extract text/JSON content from an MCP tools/call result, cap its size,
+    and frame errors as untrusted external data."""
+    bits = []
+    for item in result.get("content") or []:
+        if isinstance(item, dict) and item.get("type") == "text":
+            bits.append(str(item.get("text") or ""))
+        elif isinstance(item, dict):
+            bits.append(json.dumps(item, ensure_ascii=True)[:2000])
+    text = "\n".join(b for b in bits if b).strip()
+    if len(text) > limit_chars:
+        text = text[:limit_chars] + limit_note_fmt.format(
+            limit=limit_chars, excess=len(text) - limit_chars)
+    if result.get("isError"):
+        return safety.frame(
+            source,
+            "ERROR: MCP tool reported failure:\n" + (text or "(no detail)"),
+            cfg, force=True)
+    return text or "(MCP tool returned no text content)"
 
 
 def _named_tools(cfg, name: str, spec: dict) -> list[dict]:
@@ -1589,21 +1586,9 @@ def call_mcp_tool(cfg, server_name: str, tool_name: str,
             _drop_named_session(name)
             if attempt == 2:
                 return f"ERROR: MCP call failed: {str(e)[:400]}"
-    bits = []
-    for item in result.get("content") or []:
-        if isinstance(item, dict) and item.get("type") == "text":
-            bits.append(str(item.get("text") or ""))
-        elif isinstance(item, dict):
-            bits.append(json.dumps(item, ensure_ascii=True)[:2000])
-    text = "\n".join(b for b in bits if b).strip()
     tokens = max(200, int(getattr(cfg, "max_read_tokens", 1200) or 1200))
     cap = int(tokens * 3.5)      # chars per token, as in the other tool caps
-    if len(text) > cap:
-        text = text[:cap] + (f"\n[MCP result capped at about {tokens} tokens;"
-                             f" {len(text) - cap} more characters dropped]")
-    if result.get("isError"):
-        return safety.frame(
-            "mcp_call",
-            "ERROR: MCP tool reported failure:\n" + (text or "(no detail)"),
-            cfg, force=True)
-    return text or "(MCP tool returned no text content)"
+    return _format_tool_result(
+        result, cfg, "mcp_call", cap,
+        f"\n[MCP result capped at about {tokens} tokens;"
+        " {excess} more characters dropped]")

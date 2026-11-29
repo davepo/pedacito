@@ -4,13 +4,13 @@ This is the checklist for cutting a Pedacito (`pdc`) release. It covers the
 two-file version contract, the pre-flight gates, and the merge → tag → build →
 publish sequence.
 
-## Current release: v0.4.0
+## Current release: v0.5.2
 
 | Item | State |
 |---|---|
-| Release branch | `v0.4.0-dev` (Session Foundation, isolation contract, policy engine, Windows sandbox, daemon, parallel subagents and package manifest; the acceptance gates in `tests/test_v040_acceptance_gates.py` and the bilingual docs are complete, release verification pending) |
-| Version in the tree | `0.4.0` in `pyproject.toml` and `pedacito/__init__.py` |
-| CHANGELOG | `## v0.4.0 — 2026-11-26` lists every v0.4.0 feature |
+| Release branch | `v0.5.2-dev` (consolidated v0.5.0–v0.5.2 release: modular core subpackages, SessionStore & Plan Mode, Python/JS SDKs, MCP 2.0, pluggable search & taint mode, static registries & review artifacts, `pywebview` desktop shell, secure remote workspace + PWA, model adaptation & stratified scorecard) |
+| Version in the tree | `0.5.2` in `pyproject.toml` and `pedacito/__init__.py` |
+| CHANGELOG | `## v0.5.2 — 2026-11-29` consolidates v0.5.0, v0.5.1, and v0.5.2 |
 | Merged to `main`, tagged, built for upload, or published | No. Each of these happens only after the release is approved (steps 1, 5, 6 and 9 below) |
 
 Check PyPI and `git tag --list` before quoting what is published. This file
