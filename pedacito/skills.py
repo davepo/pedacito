@@ -13,9 +13,18 @@ A skill is a markdown file with frontmatter:
     name: add-a-test
     description: Add a focused test for a function that has none
     triggers: test, coverage, pytest
+    tiers: tiny, small       # optional: only auto-select for these model tiers
     context: fork            # optional: run as a sub-agent (needs allow_subagents)
     ---
     1. `callers` the target ... (the procedure)
+
+``tiers:`` (WP-5205) is optional capability-tier metadata: a list
+(``tiers: [tiny, small]``) or comma-separated names from ``SKILL_TIERS``.
+Automatic selection (``select_skills`` and the ``catalog`` block) skips a
+skill whose tiers exclude the active model tier, so 4B-9B models receive
+concise procedural guardrails while larger/hosted models skip redundant
+scaffolding. A skill without ``tiers:`` applies to every tier, and an
+explicit ``load`` always works regardless of tier.
 
 Search order (first name wins): `<root>/.pedacito/skills/<name>/SKILL.md` or
 `<root>/.pedacito/skills/<name>.md`, the same two layouts under
@@ -45,6 +54,50 @@ MAX_BUILTIN_BODY_CHARS = 550
 # characters of skill text in total -- the prompt-size contract.
 MAX_SELECTED_SKILLS = 2
 MAX_SELECTED_CHARS = 1200
+
+# Capability tiers a skill's optional `tiers:` frontmatter may name (WP-5205).
+# These are the config/profile preset tiers (config.endpoints.effective_tier),
+# not the scorecard's stratified model classes.
+SKILL_TIERS = ("tiny", "small", "medium", "large", "local-moe", "hosted")
+
+
+def _parse_tiers(raw) -> tuple[str, ...]:
+    """Normalise `tiers:` frontmatter to known tier names, in written order.
+
+    Accepts a bracketed list (``[tiny, small]``), a comma-separated string
+    (``tiny, small``) or a single name. Unknown names are ignored (a newer
+    skill must not break an older harness); an empty value means every tier.
+    """
+    text = str(raw or "").strip().strip("[]")
+    out: list[str] = []
+    for part in re.split(r"[,\s]+", text):
+        name = part.strip().strip("\"'").lower()
+        if name in SKILL_TIERS and name not in out:
+            out.append(name)
+    return tuple(out)
+
+
+def _tier_of(cfg) -> str:
+    """The active model tier for skill filtering ('' when none is set).
+
+    Resolved through the config package at call time so monkeypatched
+    collaborators keep working; a plain namespace with `tier`/`active_tier`
+    also works (tests, the GUI)."""
+    if cfg is None:
+        return ""
+    try:
+        from .config import endpoints as _endpoints
+        return str(_endpoints.effective_tier(cfg) or "").strip().lower()
+    except Exception:
+        return str(getattr(cfg, "active_tier", "")
+                   or getattr(cfg, "tier", "") or "").strip().lower()
+
+
+def _applies_to_tier(info: dict, tier: str) -> bool:
+    """A skill with no `tiers:` applies everywhere; an unknown/empty active
+    tier keeps every skill (backwards compatibility)."""
+    tiers = info.get("tiers") or ()
+    return not tiers or not tier or tier in tiers
 
 # name -> (description, checklist body, trigger keywords). Triggers are matched
 # against the task text by select_skills; the catalog stays one line per skill.
@@ -396,7 +449,8 @@ def _scan(root, cfg) -> dict[str, dict]:
             found[name] = {"description": meta.get("description", "")[:120],
                            "body": body, "meta": meta,
                            "triggers": _parse_triggers(meta.get("triggers", "")),
-                            "source": str(p)}
+                           "tiers": _parse_tiers(meta.get("tiers", "")),
+                           "source": str(p)}
     # Package assets are prompt text only; package Python modules are never
     # imported. Resolution and containment are enforced by packages.py.
     try:
@@ -425,13 +479,14 @@ def _scan(root, cfg) -> dict[str, dict]:
                         "description": meta.get("description", "")[:120],
                         "body": body, "meta": meta,
                         "triggers": _parse_triggers(meta.get("triggers", "")),
+                        "tiers": _parse_tiers(meta.get("tiers", "")),
                         "source": str(p),
                     }
     except (OSError, ValueError):
         pass
     for name, (desc, body, triggers) in BUILTIN_SKILLS.items():
         found.setdefault(name, {"description": desc, "body": body, "meta": {},
-                                "triggers": list(triggers),
+                                "triggers": list(triggers), "tiers": (),
                                 "source": "bundled"})
     return found
 
@@ -464,22 +519,27 @@ def list_skills(root, cfg=None) -> list[dict]:
         rows.append({"name": name,
                      "description": info["description"],
                      "triggers": list(info.get("triggers") or []),
+                     "tiers": list(info.get("tiers") or ()),
                      "body": info["body"],
                      "scope": _scope_of(info, root),
                      "source": info["source"]})
     return rows
 
 
-def catalog(root, cfg=None, limit: int | None = None, task: str = "") -> str:
+def catalog(root, cfg=None, limit: int | None = None, task: str = "",
+            tier: str | None = None) -> str:
     """The skills block ('' when disabled): names with one-line descriptions,
     skills whose name or description share words with `task` listed first, and
-    capped to `max_skill_catalog_chars`."""
+    capped to `max_skill_catalog_chars`. Skills whose `tiers:` frontmatter
+    excludes the active model tier are left out (WP-5205); `tier` overrides
+    the tier resolved from cfg."""
     if cfg is not None and not getattr(cfg, "use_skills", True):
         return ""
     limit = int(limit or getattr(cfg, "max_skill_catalog_chars", 900) or 900)
     found = _scan(root, cfg)
     if not found:
         return ""
+    active = (tier if tier is not None else _tier_of(cfg)).strip().lower()
     words = set(re.findall(r"[a-z]{4,}", (task or "").lower()))
 
     def rel(item):
@@ -491,6 +551,8 @@ def catalog(root, cfg=None, limit: int | None = None, task: str = "") -> str:
     head = "SKILLS (load one with the `skill` action when the task matches)"
     used = len(head)
     for name, info in sorted(found.items(), key=lambda it: (rel(it), it[0])):
+        if not _applies_to_tier(info, active):
+            continue
         row = f"- {name}: {info['description']}"
         if used + len(row) + 1 > limit:
             break
@@ -521,18 +583,24 @@ def _trigger_score(triggers, text: str) -> float:
 
 
 def select_skills(root, task, cfg=None, limit: int = MAX_SELECTED_SKILLS,
-                  max_chars: int = MAX_SELECTED_CHARS) -> list[dict]:
+                  max_chars: int = MAX_SELECTED_CHARS,
+                  tier: str | None = None) -> list[dict]:
     """The best trigger matches for one task, capped so the prompt never
     bloats: at most `limit` skills (default 2) and `max_chars` characters of
     body text in total (default 1,200). Highest score first; ties by name.
-    Skills with no trigger match are never returned."""
+    Skills with no trigger match are never returned. A skill whose `tiers:`
+    frontmatter excludes the active model tier is skipped (WP-5205); skills
+    without `tiers:` apply to every tier. `tier` overrides the cfg tier."""
     if cfg is not None and not getattr(cfg, "use_skills", True):
         return []
     text = " ".join((task or "").lower().split())
     if not text:
         return []
+    active = (tier if tier is not None else _tier_of(cfg)).strip().lower()
     scored = []
     for name, info in _scan(root, cfg).items():
+        if not _applies_to_tier(info, active):
+            continue
         score = _trigger_score(info.get("triggers"), text)
         if score > 0:
             scored.append((score, name, info))
@@ -550,6 +618,7 @@ def select_skills(root, task, cfg=None, limit: int = MAX_SELECTED_SKILLS,
             body = body[:room].rsplit("\n", 1)[0].rstrip() or body[:room]
         picked.append({"name": name, "description": info["description"],
                        "triggers": list(info.get("triggers") or []),
+                       "tiers": list(info.get("tiers") or ()),
                        "body": body, "source": info["source"],
                        "score": score})
         used += len(body)
@@ -655,26 +724,31 @@ def _validate_slug(name: str) -> str:
 
 
 def _skill_text(name: str, description: str, triggers: list[str],
-                body: str) -> str:
+                body: str, tiers: tuple[str, ...] = ()) -> str:
     trig = ", ".join(_parse_triggers(", ".join(triggers or [])))
+    tier_line = f"tiers: {', '.join(tiers)}\n" if tiers else ""
     return ("---\n"
             f"name: {name}\n"
             f"description: {description}\n"
             f"triggers: {trig}\n"
+            + tier_line +
             "---\n\n"
             + body.strip() + "\n")
 
 
 def save_skill(root: Path | None, *, name: str, description: str,
                triggers: list[str], body: str,
-               scope: str = "project") -> Path:
+               scope: str = "project",
+               tiers: list[str] | None = None) -> Path:
     """Write a custom skill file and return its path.
 
     `scope="project"` writes `<root>/.pedacito/skills/<name>.md`;
     `scope="user"` (or "global") writes `~/.config/pedacito/skills/<name>.md`.
     An existing folder-form skill (`<name>/SKILL.md`) in the same scope is
     updated in place so edits keep their layout. The name must be a safe
-    slug; description and body must be non-empty.
+    slug; description and body must be non-empty. Optional `tiers` names the
+    capability tiers (SKILL_TIERS) the skill auto-selects for; omitted means
+    every tier.
     """
     key = _validate_slug(name)
     description = " ".join((description or "").split())[:120]
@@ -686,12 +760,17 @@ def save_skill(root: Path | None, *, name: str, description: str,
     if len(body) > MAX_SKILL_CHARS:
         raise ValueError(f"skill body is {len(body)} chars; the cap is "
                          f"{MAX_SKILL_CHARS}")
+    parsed_tiers = _parse_tiers(", ".join(str(t) for t in (tiers or [])))
+    if tiers and not parsed_tiers:
+        raise ValueError(
+            f"unknown skill tiers {tiers!r}: choose from "
+            f"{', '.join(SKILL_TIERS)}")
     path = _skill_path(root, scope, key)
     path.parent.mkdir(parents=True, exist_ok=True)
     fileio.write_bytes(
         path,
-        _skill_text(key, description, list(triggers or []), body).encode(
-            "utf-8"))
+        _skill_text(key, description, list(triggers or []), body,
+                    parsed_tiers).encode("utf-8"))
     return path
 
 

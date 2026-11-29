@@ -2212,11 +2212,324 @@ def recent_runs(base_dir: Path | str, limit: int = 8) -> list[dict]:
     return [row for _mtime, row in found[:max(0, int(limit))]]
 
 
+# --------------------------------------------------------------------------- #
+# Stratified multi-language rubrics (WP-5205)
+# --------------------------------------------------------------------------- #
+# Small, deterministic edit/question tasks per scorecard language. They are
+# scored on the final disk state (substring contracts) exactly like the eval
+# corpus, so no Node.js, cargo or go toolchain is needed to run them: the
+# harness edits files and the rubric checks the result offline. The Python
+# tasks mirror the eval fixtures' failure modes; TS/Rust/Go carry the classic
+# small-model mistakes (string formatting, panic-on-zero, zero-value returns).
+
+@dataclass(frozen=True)
+class LanguageRubric:
+    """One multi-language scorecard task: a fixture, a prompt and the
+    deterministic checks (human-readable `checks`, machine `expect`) that
+    grade the result without any language toolchain."""
+
+    id: str
+    language: str
+    title: str
+    description: str
+    checks: tuple[str, ...]
+    task: str
+    fixture: dict
+    expect: dict
+    gold_files: tuple[str, ...] = ()
+    kind: str = "edit"
+    answer_has: tuple[str, ...] = ()
+    answer_lacks: tuple[str, ...] = ()
+    test_cmd: str = ""
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "language": self.language, "title": self.title,
+                "description": self.description, "checks": list(self.checks),
+                "kind": self.kind, "deliverables": list(self.gold_files)}
+
+
+_PY_THRESHOLD_FIXTURE = {
+    "pricing.py": (
+        '"""Price helpers."""\n\n\n'
+        "def bulk_discount(quantity):\n"
+        '    """Percent discount: 10% off for 10 or more items."""\n'
+        "    if quantity > 10:\n"
+        "        return 10\n"
+        "    return 0\n"),
+}
+
+_PY_TAX_FIXTURE = {
+    "cart.py": (
+        '"""Cart totals."""\n\n'
+        "TAX_RATE = 0.08\n\n\n"
+        "def total(subtotal):\n"
+        '    """Return the subtotal with sales tax added, rounded to cents."""\n'
+        "    return subtotal\n"),
+}
+
+_TS_FORMAT_FIXTURE = {
+    "src/format.ts": (
+        "export function formatPrice(cents: number): string {\n"
+        '  // 150 cents should render as "$1.50"\n'
+        '  return "$" + cents / 100;\n'
+        "}\n"),
+}
+
+_RUST_DIV_FIXTURE = {
+    "src/lib.rs": (
+        "/// Divide two integers.\n"
+        "pub fn divide(a: i64, b: i64) -> i64 {\n"
+        "    a / b\n"
+        "}\n"),
+}
+
+_GO_STORE_FIXTURE = {
+    "go.mod": "module example.com/store\n\ngo 1.21\n",
+    "store.go": (
+        "package store\n\n"
+        'import "errors"\n\n'
+        'var ErrNotFound = errors.New("not found")\n\n'
+        "type Store struct{ data map[string]string }\n\n"
+        "func New() *Store { return &Store{data: map[string]string{}} }\n\n"
+        "func (s *Store) Set(key, value string) { s.data[key] = value }\n\n"
+        "// Get returns the value stored under key.\n"
+        "func (s *Store) Get(key string) (string, error) {\n"
+        "\treturn s.data[key], nil\n"
+        "}\n"),
+}
+
+LANGUAGE_RUBRICS: dict[str, tuple[LanguageRubric, ...]] = {
+    "python": (
+        LanguageRubric(
+            id="py-threshold-fix", language="python",
+            title="Inclusive bulk-discount threshold",
+            description=("Fix an off-by-one threshold so the discount applies "
+                         "at exactly the documented boundary."),
+            checks=("The discount applies at exactly 10 items (>= threshold)",
+                    "The code matches the docstring contract"),
+            task=("bulk_discount should give the 10% discount for 10 or more "
+                  "items, not only for more than 10. Fix the threshold in "
+                  "pricing.py."),
+            fixture=_PY_THRESHOLD_FIXTURE,
+            expect={"pricing.py": [">= 10"]},
+            gold_files=("pricing.py",)),
+        LanguageRubric(
+            id="py-tax-total", language="python",
+            title="Sales tax in the cart total",
+            description=("Make total() apply the module's TAX_RATE and round "
+                         "to cents, as its docstring promises."),
+            checks=("total() multiplies by (1 + TAX_RATE)",
+                    "The result is rounded to cents"),
+            task=("total() in cart.py must add TAX_RATE sales tax to the "
+                  "subtotal and round to cents. Fix it."),
+            fixture=_PY_TAX_FIXTURE,
+            expect={"cart.py": ["TAX_RATE", "round("]},
+            gold_files=("cart.py",)),
+    ),
+    "typescript": (
+        LanguageRubric(
+            id="ts-format-price", language="typescript",
+            title="Two-decimal price formatting",
+            description=("formatPrice must render cents with exactly two "
+                         "decimal places ($1.50, not $1.5)."),
+            checks=("Cents render with exactly two decimal places",
+                    "The fix uses toFixed(2)"),
+            task=('formatPrice(150) in src/format.ts returns "$1.5"; it must '
+                  'return "$1.50". Use toFixed(2).'),
+            fixture=_TS_FORMAT_FIXTURE,
+            expect={"src/format.ts": ["toFixed(2)"]},
+            gold_files=("src/format.ts",)),
+    ),
+    "rust": (
+        LanguageRubric(
+            id="rust-checked-div", language="rust",
+            title="Checked integer division",
+            description=("divide() must not panic on a zero divisor: return "
+                         "Option<i64> with None for b == 0."),
+            checks=("The signature returns Option<i64>",
+                    "A zero divisor yields None instead of a panic",
+                    "A normal division yields Some(quotient)"),
+            task=("divide() in src/lib.rs panics on a zero divisor. Change it "
+                  "to return Option<i64>: None when b == 0, Some(a / b) "
+                  "otherwise. Update the signature and the doc comment."),
+            fixture=_RUST_DIV_FIXTURE,
+            expect={"src/lib.rs": ["Option<i64>", "None", "Some("]},
+            gold_files=("src/lib.rs",)),
+    ),
+    "go": (
+        LanguageRubric(
+            id="go-store-notfound", language="go",
+            title="Missing-key error in Store.Get",
+            description=("Get must return ErrNotFound for a missing key "
+                         "instead of the zero value and a nil error."),
+            checks=("A missing key returns ErrNotFound",
+                    "The zero value is not reported as a found result"),
+            task=("Store.Get in store.go must return ErrNotFound when the key "
+                  "is missing instead of an empty string and a nil error."),
+            fixture=_GO_STORE_FIXTURE,
+            expect={"store.go": ["ErrNotFound"]},
+            gold_files=("store.go",)),
+    ),
+}
+
+
+def language_rubrics(language: str | None = None) -> list[LanguageRubric]:
+    """The scorecard rubrics for one language, or every language in canonical
+    order (python, typescript, rust, go). Unknown language -> []."""
+    if language is None:
+        return [r for lang in LANGUAGE_RUBRICS for r in LANGUAGE_RUBRICS[lang]]
+    return list(LANGUAGE_RUBRICS.get(str(language).strip().lower(), ()))
+
+
+def rubric_descriptors() -> list[dict]:
+    """Every multi-language rubric as a JSON-ready descriptor (no fixtures)."""
+    return [r.to_dict() for r in language_rubrics()]
+
+
+def _files_ok(root: Path, expect: dict, forbid: dict | None = None) -> bool:
+    """The eval-style disk contract: every `expect` substring present, every
+    `forbid` substring absent."""
+    for rel, needles in (expect or {}).items():
+        try:
+            text = (root / rel).read_text(encoding="utf-8")
+        except OSError:
+            return False
+        if not all(n in text for n in needles):
+            return False
+    for rel, needles in (forbid or {}).items():
+        try:
+            text = (root / rel).read_text(encoding="utf-8")
+        except OSError:
+            return False
+        if any(n in text for n in needles):
+            return False
+    return True
+
+
+def _rubric_tests_ok(root: Path, test_cmd: str):
+    """True/False for a rubric's pytest command, None when it has none or the
+    run could not happen (mirrors evalrun._run_tests)."""
+    if not test_cmd:
+        return None
+    from . import proc
+    rc, out, stopped, _el = proc.run(
+        [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
+         test_cmd], cwd=root, timeout=120, max_output=4000)
+    if stopped or rc is None or "No module named pytest" in out:
+        return None
+    return rc == 0
+
+
+def run_rubric_task(task, cfg, client, *, files: dict,
+                    extra_skill_text: str | None = None,
+                    workdir: Path | str | None = None) -> dict:
+    """Run one rubric/eval task against `client` in a fresh fixture copy and
+    return its scorecard row: {id, passed, first_apply_clean, tokens, seconds,
+    kv_cache_hit_pct, repair_calls, error}.
+
+    `task` is any object with prompt/task, expect, kind, answer_has,
+    answer_lacks and test_cmd attributes (a LanguageRubric or an
+    evalrun.EvalTask); `files` is the fixture's rel-path -> text mapping.
+    `extra_skill_text` installs a candidate skill in the fixture's
+    `.pedacito/skills/` so the normal skill catalog surfaces it -- the
+    eval-gated optimizer's "candidate" variant. Scoring is offline: the disk
+    contract (and optionally pytest), never a language toolchain.
+    """
+    import copy
+    import shutil
+
+    from . import index as index_mod
+    from . import loop
+    from . import skills as skills_mod
+    from .agent import Agent
+
+    prompt = str(getattr(task, "prompt", "") or getattr(task, "task", "") or "")
+    kind = str(getattr(task, "kind", "edit") or "edit")
+    expect = getattr(task, "expect", {}) or {}
+    forbid = getattr(task, "forbid", {}) or {}
+    answer_has = getattr(task, "answer_has", ()) or ()
+    answer_lacks = getattr(task, "answer_lacks", ()) or ()
+    test_cmd = str(getattr(task, "test_cmd", "") or "")
+    row = {"id": str(getattr(task, "id", "") or ""), "passed": False,
+           "first_apply_clean": False, "tokens": 0, "seconds": 0.0,
+           "kv_cache_hit_pct": 0.0, "repair_calls": 0, "error": ""}
+    tmp = Path(tempfile.mkdtemp(prefix="pdc-rubric-", dir=workdir))
+    try:
+        for rel, text in (files or {}).items():
+            p = tmp / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(str(text), encoding="utf-8")
+        if extra_skill_text and str(extra_skill_text).strip():
+            words = list(dict.fromkeys(re.findall(r"[a-z]{4,}", prompt.lower())))
+            skills_mod.save_skill(
+                tmp, name="tune-candidate",
+                description="Candidate guardrails under evaluation",
+                triggers=words[:8] or ["task"],
+                body=str(extra_skill_text).strip()[:skills_mod.MAX_SKILL_CHARS])
+        c = copy.copy(cfg)
+        c.backup = True
+        c.review = False
+        c.allow_shell = bool(test_cmd)
+        c.verify_tests = bool(test_cmd)
+        c.log_sessions = False
+        c.refresh_summaries = 0
+        c.sources = dict(getattr(cfg, "sources", {}) or {})
+        c.post_edit_check = False
+        c.auto_diagnostics = False
+        idx = index_mod.build([str(tmp)], c, client=None, summarise=False,
+                              root=tmp, verbose=False)
+        agent = Agent(idx, client, c)
+        before = dict(getattr(client, "stats", {}) or {})
+
+        def site_calls(site: str) -> int:
+            by_site = (getattr(client, "stats", {}) or {}).get("by_site", {})
+            if not isinstance(by_site, dict):
+                return 0
+            return int((by_site.get(site) or {}).get("calls", 0) or 0)
+
+        repair_before = site_calls("repair")
+        t0 = time.time()
+        if kind == "question":
+            from . import explain as explain_mod
+            reply = explain_mod.answer(agent, prompt, verbose=False,
+                                       stream=False)
+            low = (reply or "").lower()
+            row["passed"] = (all(x.lower() in low for x in answer_has)
+                             and not any(x.lower() in low for x in answer_lacks))
+            row["first_apply_clean"] = bool(row["passed"])
+        else:
+            tr = loop.run_task(tmp, c, client, agent, idx, prompt, apply=True)
+            blocks_ok = all(r.ok for r in (tr.results or []))
+            ok_edit = bool(tr.applied and blocks_ok
+                           and _files_ok(tmp, expect, forbid))
+            tests_ok = _rubric_tests_ok(tmp, test_cmd) if ok_edit else None
+            row["passed"] = bool(ok_edit and tests_ok is not False)
+            row["repair_calls"] = max(0, site_calls("repair") - repair_before)
+            fuzzy = sum(1 for r in (tr.results or [])
+                        if getattr(r, "fuzzy", False))
+            row["first_apply_clean"] = bool(
+                row["passed"] and row["repair_calls"] == 0 and fuzzy == 0)
+        row["seconds"] = round(time.time() - t0, 2)
+        after = dict(getattr(client, "stats", {}) or {})
+        pt = int(after.get("prompt_tokens", 0) or 0) - int(before.get("prompt_tokens", 0) or 0)
+        ct = int(after.get("completion_tokens", 0) or 0) - int(before.get("completion_tokens", 0) or 0)
+        cached = int(after.get("cached_tokens", 0) or 0) - int(before.get("cached_tokens", 0) or 0)
+        row["tokens"] = max(0, pt) + max(0, ct)
+        row["kv_cache_hit_pct"] = round(100.0 * cached / pt, 1) if pt > 0 else 0.0
+        return row
+    except Exception as exc:                     # a crash is a failed row
+        row["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        return row
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 __all__ = [
     "BENCHMARKS", "Benchmark", "BenchmarkResult", "BenchmarkRun", "CheckResult",
-    "RubricCheck", "SuiteResult", "benchmark_catalog", "benchmark_project_dir",
-    "default_benchmarks_root", "generate_report", "get_benchmark",
-    "holdout_source", "list_benchmarks", "project_dir_name", "recent_runs",
-    "run_benchmark", "run_holdout", "run_model_tests", "run_rubric",
-    "sanitize_svg", "svg_preview", "write_report",
+    "LANGUAGE_RUBRICS", "LanguageRubric", "RubricCheck", "SuiteResult",
+    "benchmark_catalog", "benchmark_project_dir", "default_benchmarks_root",
+    "generate_report", "get_benchmark", "holdout_source", "language_rubrics",
+    "list_benchmarks", "project_dir_name", "recent_runs", "rubric_descriptors",
+    "run_benchmark", "run_holdout", "run_model_tests", "run_rubric_task",
+    "run_rubric", "sanitize_svg", "svg_preview", "write_report",
 ]

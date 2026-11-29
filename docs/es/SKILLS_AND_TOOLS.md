@@ -62,6 +62,16 @@ pedacito skills list | show NAME | rm NAME
 Los archivos se guardan como `.pedacito/skills/NAME.md` (proyecto) o en la carpeta `skills/` junto a tu
 configuración (usuario), con frontmatter YAML (`name`, `description` y, opcionalmente, `triggers`).
 
+El frontmatter opcional `tiers:` restringe una skill a ciertos niveles de capacidad del modelo
+(`tiny`, `small`, `medium`, `large`, `local-moe`, `hosted`), como lista entre corchetes
+(`tiers: [tiny, small]`) o nombres separados por comas. La selección automática omite una skill
+cuyos niveles excluyen el nivel del modelo activo, así los modelos de 4B–9B reciben guardrails
+procedimentales concisos mientras los mayores/alojados omiten andamiaje redundante; una skill sin
+`tiers:` se aplica a todos los niveles, y una carga explícita con `skill` siempre funciona.
+`pedacito tune --from-traces --tier TIER` genera una skill etiquetada por nivel a partir de
+trayectorias registradas (diff de simulacro por defecto; `--apply` escribe). Consulta
+[USAGE.md](USAGE.md#adaptación-de-modelos-y-el-scorecard-estratificado).
+
 En la GUI abre **Project ▾ → Skills library & creator…**, completa el formulario o presiona
 **✦ Auto-Draft from Description**. Para forzar una skill en la siguiente tarea sin esperar una
 coincidencia de disparador, usa **Use in next task** en ese diálogo o, en la TUI, `/skill NAME`. Una skill
@@ -186,3 +196,7 @@ Cualquier sección de prompt integrada puede reemplazarse por completo con un ar
 (por ejemplo `gather.md`, `edit_format.md`, `answer.md`). Una sobrescritura omite la guía integrada de la
 sección, así que conserva las instrucciones de formato en las que se apoya el motor. Consulta
 [ARCHITECTURE.md](ARCHITECTURE.md) para ver cómo se ensambla el prompt.
+
+`pedacito tune --from-traces` también puede proponer archivos de texto de guardrails (`.md`/`.txt`)
+bajo `.pedacito/skills/` o `.pedacito/prompts/` a partir de trayectorias registradas. Solo propone
+texto de prompt — nunca `.py` ni código de ejecución — y no escribe nada sin un `--apply` explícito.

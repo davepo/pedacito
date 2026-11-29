@@ -1559,6 +1559,44 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     for flag in ("--url", "--model", "--config", "--profile"):
         p_bench.add_argument(flag)
     p_bench.add_argument("--root", default=None)
+    # WP-5205: the stratified multi-language scorecard mode.
+    p_bench.add_argument("--scorecard", action="store_true",
+                         help=i18n.t("cli.bench.opt.scorecard"))
+    p_bench.add_argument("--out", metavar="FILE", default=None,
+                         help=i18n.t("cli.bench.opt.out"))
+    p_bench.add_argument("--tiers", metavar="LIST", default="",
+                         help=i18n.t("cli.bench.opt.tiers"))
+    p_bench.add_argument("--languages", metavar="LIST", default="",
+                         help=i18n.t("cli.bench.opt.languages"))
+    p_bench.add_argument("--dry-run", dest="dry_run", action="store_true",
+                         help=i18n.t("cli.bench.opt.dry_run"))
+
+    p_tune = sub.add_parser("tune", help=t("cli.cmd.tune"))
+    p_tune.add_argument("project", nargs="?", default=None,
+                        help=t("cli.tune.opt.project"))
+    p_tune.add_argument("--from-traces", dest="from_traces",
+                        action="store_true", help=t("cli.tune.opt.from_traces"))
+    p_tune.add_argument("--optimize", action="store_true",
+                        help=t("cli.tune.opt.optimize"))
+    p_tune.add_argument("--apply", action="store_true",
+                        help=t("cli.tune.opt.apply"))
+    p_tune.add_argument("--tier", metavar="TIER", default="",
+                        help=t("cli.tune.opt.tier"))
+    p_tune.add_argument("--min-delta", dest="min_delta",
+                        type=_finite_fraction, default=0.05, metavar="FLOAT",
+                        help=t("cli.tune.opt.min_delta"))
+    p_tune.add_argument("--json", action="store_true",
+                        help=t("cli.tune.opt.json"))
+    for flag in ("--url", "--model", "--config", "--profile"):
+        p_tune.add_argument(flag)
+    p_tune.add_argument("--root", default=None)
+
+    p_scorecard = sub.add_parser("scorecard", help=t("cli.cmd.scorecard"))
+    scorecard_sub = p_scorecard.add_subparsers(dest="action", required=True)
+    p_sc_render = scorecard_sub.add_parser(
+        "render", help=t("cli.scorecard.render"))
+    p_sc_render.add_argument("file", metavar="FILE",
+                             help=t("cli.scorecard.opt.file"))
 
     p_gui = sub.add_parser("gui", help=t("cli.cmd.gui"))
     p_gui.add_argument("project", nargs="?", default=None,

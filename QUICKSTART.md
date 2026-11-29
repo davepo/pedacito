@@ -957,6 +957,27 @@ need no model server or `vram_gb`.
 The CLI also measures a model with `pedacito calibrate` and `pedacito eval`,
 which are described in the [model guide](MODEL_GUIDE.md#how-to-measure).
 
+### B11b. Tune from trajectories and the stratified scorecard
+
+```bash
+pedacito tune . --from-traces                    # offline insights + dry-run skill diff
+pedacito tune . --from-traces --tier small --apply   # write a tier-tagged guardrail skill
+pedacito tune . --from-traces --optimize         # dev/holdout eval gate before applying
+pedacito bench --scorecard --dry-run --json      # stratified plan, no model needed
+pedacito bench --scorecard --out scorecard.json  # measure python/typescript/rust/go
+pedacito scorecard render scorecard.json         # Markdown summary table, offline
+```
+
+`pedacito tune` reads the redacted trajectories under `.pedacito/trajectories/`
+and proposes guardrails as a diff for one `.md`/`.txt` skill/prompt file — never
+`.py` or any runtime code. It is a dry run by default; `--apply` writes, and
+`--optimize` additionally requires a dev improvement of `--min-delta` (default
+0.05) with no holdout regression. Skills can carry `tiers:` frontmatter so they
+auto-select only for certain model tiers. `pedacito bench --scorecard` writes the
+stratified multi-language `scorecard.json` (tiers `4b-9b`, `24b-32b-moe`,
+`hosted-frontier`); `pedacito scorecard render` prints it. Details:
+[model guide](MODEL_GUIDE.md#capability-tiers-and-the-stratified-scorecard).
+
 ### B12. Rename a symbol (no model call)
 
 ```bash
