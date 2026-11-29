@@ -410,6 +410,27 @@ def _ask_verify_outcome(root, cfg, command: str, tr, *,
     return bool(ok), True
 
 
+def _tests_status(tr) -> str:
+    """BUG-003: the impacted-test verdict for CI consumers, distinct from the
+    explicit `--verify-cmd` outcome (`verify_passed`). One of:
+
+    * ``"passed"``           -- impacted tests ran and were green;
+    * ``"failed"``           -- impacted tests ran and this task left them red;
+    * ``"preexisting_only"`` -- the suite was red before this task touched it;
+    * ``"not_run"``          -- no impacted-test check ran at all.
+    """
+    if tr is None:
+        return "not_run"
+    ok = getattr(tr, "tests_ok", None)
+    if ok is None:
+        return "not_run"
+    if ok:
+        return "passed"
+    if getattr(tr, "tests_preexisting_only", False):
+        return "preexisting_only"
+    return "failed"
+
+
 def _strict_task_error(args, tr) -> str:
     """The --strict failure text for one task result, or '' when the gate
     passes or is disabled: a failed edit block (a partial application) or
@@ -967,6 +988,6 @@ def _prepare_recipe_run(args):
 
 
 
-__all__ = ['_switch_profile', '_chat_command', 'prompts_pack', 'prompts_fingerprint', '_confirm_plan', '_auto_mode_nudge', '_wants_review', '_strict_replay_error', '_ask_verify_command', '_ask_workspace_snapshot', '_ask_result_changes', '_ask_diff_since', '_ask_task_ok', '_safe_mode_policy_refusal', '_ask_verify_outcome', '_strict_task_error', '_refine_task_text', '_cmd_auto', '_looks_like_plan_arg', '_plan_cli_targets', '_load_plan_index', '_init_plan', '_cmd_plan', '_cmd_explain', '_recipe_payload', '_recipe_variables', '_cmd_recipe', '_prepare_recipe_run']
+__all__ = ['_switch_profile', '_chat_command', 'prompts_pack', 'prompts_fingerprint', '_confirm_plan', '_auto_mode_nudge', '_wants_review', '_strict_replay_error', '_ask_verify_command', '_ask_workspace_snapshot', '_ask_result_changes', '_ask_diff_since', '_ask_task_ok', '_safe_mode_policy_refusal', '_ask_verify_outcome', '_tests_status', '_strict_task_error', '_refine_task_text', '_cmd_auto', '_looks_like_plan_arg', '_plan_cli_targets', '_load_plan_index', '_init_plan', '_cmd_plan', '_cmd_explain', '_recipe_payload', '_recipe_variables', '_cmd_recipe', '_prepare_recipe_run']
 
 _common.forward_handlers(globals(), __all__)

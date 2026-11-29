@@ -437,16 +437,25 @@ def _cmd_checkout(args) -> int:
     except (checkpoints_mod.CheckpointError, OSError) as e:
         print(f"checkout: {e}", file=sys.stderr)
         return 1
-    for rel in result["restored"]:
+    # BUG-001: parity with `_cmd_undo`. `restore_checkpoint` copies every file
+    # in the snapshot and lists the byte-identical ones separately, so printing
+    # `result["restored"]` verbatim (and the whole-snapshot `result["files"]`
+    # total) reported a 2-file change in a 13-file project as 13 restored lines.
+    # Only genuinely changed paths deserve a line; unchanged files fold into the
+    # one-line summary.
+    identical = set(result.get("identical") or [])
+    restored = [rel for rel in result["restored"] if rel not in identical]
+    for rel in restored:
         print(f"  restored {rel}", file=sys.stderr)
     for rel in result["deleted"]:
         print(f"  deleted  {rel}", file=sys.stderr)
     for rel in result["skipped"]:
         print(f"  skipped  {rel}", file=sys.stderr)
-    for rel in result.get("identical") or []:
-        print(f"  unchanged {rel} (already byte-identical on disk)", file=sys.stderr)
-    print(f"checkout: {result['files']} file(s) restored from "
-          f"{checkpoint_id}; head is now {checkpoint_id}", file=sys.stderr)
+    summary = f"checkout: {len(restored)} file(s) restored"
+    if identical:
+        summary += f", {len(identical)} unchanged"
+    summary += f" from {checkpoint_id}; head is now {checkpoint_id}"
+    print(summary, file=sys.stderr)
     if result.get("safety_id"):
         print(f"  safety snapshot: {result['safety_id']}", file=sys.stderr)
     return 0

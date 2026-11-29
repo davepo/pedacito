@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -1196,8 +1197,28 @@ def _render_timestamp(ts) -> str:
         return str(ts or "")
 
 
+def _stdout_supports_unicode() -> bool:
+    """Whether the active stdout encoding can represent box-drawing glyphs.
+
+    BUG-014 / BUG-010: a Windows `cp1252` console cannot encode ``├──``/``●``;
+    emitting them bare raises UnicodeEncodeError (or garbles the tree). The
+    tree falls back to pure-ASCII connectors when the encoding cannot carry
+    them, so `pedacito checkpoints` stays readable on every console."""
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        "\u251c\u2500\u25cf\u25cb\u2502".encode(enc)
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
 def render_list(root, limit: int = 0) -> str:
-    """Human-readable checkpoint tree for the CLI and the TUI."""
+    """Human-readable checkpoint DAG for the CLI and the TUI.
+
+    BUG-014: a flat list hid the branching parent/child relationships. Render
+    a tree (branch forks, active HEAD marker, parent link, mode badge,
+    timestamp and file count) with an ASCII fallback for consoles that cannot
+    encode box-drawing characters. The ``--json`` schema is untouched."""
     items = list_checkpoints(root)
     if not items:
         return ("No checkpoints yet. One is recorded before and after every "
@@ -1205,14 +1226,51 @@ def render_list(root, limit: int = 0) -> str:
     if limit and limit > 0:
         items = items[-limit:]
     lines = [f"Checkpoints for {root} (head: {head_id(root) or 'none'})"]
-    for cp in items:
-        mark = "\u25cf" if cp.get("head") else "\u25cb"
-        parent = f" <- {cp.get('parent_id')}" if cp.get("parent_id") else ""
-        n = len(cp.get("files_changed") or [])
+    if _stdout_supports_unicode():
+        tee, elbow, pipe, blank = "\u251c\u2500\u2500 ", "\u2514\u2500\u2500 ", "\u2502   ", "    "
+        head_mark, rest_mark = "\u25cf", "\u25cb"
+    else:
+        tee, elbow, pipe, blank = "|-- ", "\\-- ", "|   ", "    "
+        head_mark, rest_mark = "*", "o"
+
+    entries = list(items)
+    by_id = {str(c.get("id")): c for c in entries}
+    children: dict[str, list] = {}
+    roots: list = []
+    for cp in entries:
+        pid = str(cp.get("parent_id") or "")
+        if pid and pid in by_id:
+            children.setdefault(pid, []).append(cp)
+        else:
+            roots.append(cp)
+
+    seen: set[str] = set()
+
+    def walk(node, prefix: str, connector: str) -> None:
+        cid = str(node.get("id"))
+        if cid in seen:
+            return
+        seen.add(cid)
+        mark = head_mark if node.get("head") else rest_mark
+        parent = f" <- {node.get('parent_id')}" if node.get("parent_id") else ""
+        n = len(node.get("files_changed") or [])
         lines.append(
-            f"  {mark} {cp.get('id')}  [{cp.get('mode')}] "
-            f"{_render_timestamp(cp.get('timestamp'))}  {n} file(s){parent}")
-        lines.append(f"      {cp.get('label')}")
+            f"{prefix}{connector}{mark} {cid}  [{node.get('mode')}] "
+            f"{_render_timestamp(node.get('timestamp'))}  {n} file(s){parent}")
+        if connector == elbow:
+            ext = blank
+        elif connector == tee:
+            ext = pipe
+        else:
+            ext = ""
+        sub = prefix + ext
+        lines.append(f"{sub}      {node.get('label')}")
+        kids = children.get(cid, [])
+        for i, kid in enumerate(kids):
+            walk(kid, sub, elbow if i == len(kids) - 1 else tee)
+
+    for root_cp in roots:
+        walk(root_cp, "", "")
     return "\n".join(lines)
 
 

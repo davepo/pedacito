@@ -118,6 +118,23 @@ def _package_scripts(root: Path) -> dict:
         return {}
 
 
+def _ruff_check_argv(targets, *, quiet: bool = False) -> list[str]:
+    """The project-configured ``ruff check`` argv shared by `detect` (the
+    `pedacito diagnose` gate) and `_quick_python` (the post-edit lint).
+
+    BUG-005: both must use the SAME rule selection -- the project's ruff config
+    (I001, F401, ... included), never an isolated `--select` subset -- so a green
+    `ask --apply` cannot leave `pedacito diagnose` red on a rule the post-edit
+    lint never ran. The post-edit path baseline-diffs these findings, so only
+    problems an edit introduces fail it. `--quiet` only suppresses ruff's
+    "All checks passed!" banner; it changes no rules."""
+    argv = ["ruff", "check"]
+    if quiet:
+        argv.append("--quiet")
+    argv += ["--output-format", "concise", *targets]
+    return argv
+
+
 def detect(root, files: list[str] | None = None, *,
            environment=None) -> list[Check]:
     """The checks applicable to this project (or these files)."""
@@ -134,8 +151,7 @@ def detect(root, files: list[str] | None = None, *,
     if python_project:
         targets = py_targets or _project_py_files(root)
         if targets and _which_in("ruff", environment):
-            checks.append(Check("ruff", ["ruff", "check", "--output-format",
-                                         "concise", *targets]))
+            checks.append(Check("ruff", _ruff_check_argv(targets)))
         elif targets and _which_in("pyflakes", environment):
             checks.append(Check("pyflakes", ["pyflakes", *targets]))
         elif targets and _which_in("flake8", environment):
@@ -492,15 +508,18 @@ def _quick_python(root: Path, rel: str, *, environment=None) -> list[str]:
     Finding lines keep their `rel:line:col:` prefix."""
     if environment is None:
         environment = env_resolve.resolve_environment(root)
-    # --quiet suppresses ruff's "All checks passed!" banner: only diagnostics
-    # belong in the result, and a clean file must produce zero findings.
-    for argv in (("ruff", "check", "--quiet", "--output-format", "concise"),
-                 ("pyflakes",),
-                 ("flake8",)):
-        if not _which(argv[0], environment=environment):
+    # BUG-005: ruff uses the SAME project-configured rule selection as
+    # `detect()` (`pedacito diagnose`), via the shared `_ruff_check_argv`, so
+    # the post-edit lint and diagnose can never disagree on which rules run.
+    # --quiet only suppresses ruff's "All checks passed!" banner: a clean file
+    # must produce zero findings.
+    for name, argv in (("ruff", _ruff_check_argv([rel], quiet=True)),
+                       ("pyflakes", ["pyflakes", rel]),
+                       ("flake8", ["flake8", rel])):
+        if not _which(name, environment=environment):
             continue
         rc, out, stopped, _secs = proc.run(
-            [*argv, rel], cwd=root, timeout=_QUICK_TIMEOUT,
+            argv, cwd=root, timeout=_QUICK_TIMEOUT,
             idle_timeout=0, max_output=20000,
             env=env_resolve.command_env(environment, None),
             bin_dirs=environment.bin_dirs)

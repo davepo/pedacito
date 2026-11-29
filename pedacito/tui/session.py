@@ -20,7 +20,7 @@ from .. import workspace
 from .. import agent as agent_mod
 from .. import config as config_mod
 from .. import llm as llm_mod
-from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _SWAP_ARROW, _as_float, _as_int, _isatty, _screen_size, _untrusted_text, enable_vt_mode
+from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _SWAP_ARROW, _as_float, _as_int, _isatty, _safe_glyph, _screen_size, _untrusted_text, enable_vt_mode
 from .commands import CommandsMixin
 from .input import InputMixin
 from .render import RenderMixin
@@ -402,15 +402,15 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             model = str(fields.get("model") or "")
             tail = f" ({specialty})" if specialty else ""
             self.activity.append(
-                f"specialist_routed {_SWAP_ARROW} {profile}{tail} "
-                f"{model}".strip())
+                f"specialist_routed {_safe_glyph(_SWAP_ARROW, '->')} "
+                f"{profile}{tail} {model}".strip())
             detail = f" ({specialty})" if specialty else ""
             self._event_active = f"{profile}{detail}"
         elif kind == "model_swap":
             old = str(fields.get("unloaded") or fields.get("from") or "?")
             new = str(fields.get("loaded") or fields.get("to") or "?")
             self.activity.append(
-                f"model_swap: {old} {_SWAP_ARROW} {new}")
+                f"model_swap: {old} {_safe_glyph(_SWAP_ARROW, '->')} {new}")
             if new and new != "?":
                 self._event_active = new
         elif kind == "hybrid_stage":

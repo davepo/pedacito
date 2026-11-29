@@ -48,6 +48,7 @@ import json
 import keyword
 import os
 import re
+import sys
 import tokenize
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -618,7 +619,7 @@ def _prepare(root: Path, request: CodemodRequest, *, cfg, for_write: bool,
             "-- nothing was written")
     tree = (_parse_python(loaded.text, loaded.rel)
             if loaded.text.strip() else ast.parse("", filename=loaded.rel))
-    source = _Source(loaded.text, tree, loaded.rel)
+    source = _Source(loaded.text, tree, loaded.rel, loaded.root)
 
     if recipe_id in _MULTI_HANDLERS:
         multi = _MULTI_HANDLERS[recipe_id](
@@ -733,6 +734,41 @@ class _Loaded:
     raw_sha: str
 
 
+def _outside_root_hint(root_resolved: Path, file: str) -> str:
+    """BUG-009: an actionable refusal when ``--file`` is an ABSOLUTE path that
+    lies outside the active project root. Without a positional PROJECT argument
+    the root defaults to the current directory, so a bare path-escape message
+    left the user guessing; name the resolved file, the active root, and how to
+    pass the project directory. Returns "" for relative paths (the ordinary
+    traversal/symlink refusals own those)."""
+    raw = fileio.normalise_rel(file)
+    if not raw:
+        return ""
+    try:
+        cand = Path(raw).expanduser()
+    except (OSError, ValueError):
+        return ""
+    if not cand.is_absolute():
+        return ""
+    try:
+        resolved = cand.resolve()
+    except OSError:
+        resolved = cand
+    try:
+        inside = resolved.is_relative_to(root_resolved)
+    except (OSError, ValueError):
+        inside = False
+    if inside:
+        return ""
+    return (
+        f"refused: --file '{raw}' is an absolute path outside the active "
+        f"project root '{root_resolved.as_posix()}'. The project root defaults "
+        "to the current directory when no PROJECT argument is given. Pass the "
+        "project directory that contains the file, then a project-relative "
+        "path, e.g. `pdc codemod preview <recipe> <project> --file "
+        "rel/path.py` -- nothing was written")
+
+
 def _load(root: Path, file: str, symbol: str, *, cfg,
           for_write: bool) -> _Loaded:
     del symbol                         # recipe handlers validate their own
@@ -749,7 +785,8 @@ def _load(root: Path, file: str, symbol: str, *, cfg,
     try:
         path = security.resolve_safe_path(root_resolved, raw)
     except security.SecurityError as exc:
-        raise _Refuse(f"refused: {exc}; nothing was written")
+        raise _Refuse(_outside_root_hint(root_resolved, file)
+                      or f"refused: {exc}; nothing was written")
     try:
         rel = path.relative_to(root_resolved).as_posix()
     except ValueError:
@@ -839,6 +876,10 @@ class _Source:
     text: str
     tree: ast.Module
     rel: str
+    # BUG-004: the project root, when known, lets add_import classify a module
+    # as first-party (local) for ruff I001 import grouping. Optional so the
+    # many three-argument constructions stay valid.
+    root: Path | None = None
 
     @property
     def lines(self) -> list[str]:
@@ -1053,6 +1094,112 @@ def _insert_future(source: _Source, lines: list[str]) -> str:
     statement (the only place Python accepts it)."""
     offset, kind = _future_anchor(source)
     return _insert_at(source, lines, offset, kind, purpose="import")
+
+
+# ---------------------------------------------------------------------------
+# BUG-004: ruff I001 import grouping (future -> stdlib -> third-party -> local)
+# ---------------------------------------------------------------------------
+def _is_first_party(top: str, root) -> bool:
+    """Whether a top-level package name is a local (first-party) module of the
+    project: a package directory with ``__init__.py`` or a sibling ``.py``."""
+    if not top or root is None:
+        return False
+    try:
+        base = Path(root)
+        if (base / top / "__init__.py").is_file():
+            return True
+        if (base / (top + ".py")).is_file():
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _import_group(module: str, level: int, root) -> int:
+    """The I001 section of an import: 0 future, 1 stdlib, 2 third-party,
+    3 local (relative or first-party)."""
+    if int(level or 0) > 0:
+        return 3
+    top = (module or "").split(".")[0]
+    if top == "__future__":
+        return 0
+    if top in sys.stdlib_module_names:
+        return 1
+    if _is_first_party(top, root):
+        return 3
+    return 2
+
+
+def _stmt_group_key(stmt: ast.stmt, root) -> tuple[int, str]:
+    """(group, alphabetical sort key) for one leading import statement."""
+    if isinstance(stmt, ast.ImportFrom):
+        module = stmt.module or ""
+        return _import_group(module, int(stmt.level or 0), root), module.lower()
+    first = stmt.names[0].name if getattr(stmt, "names", None) else ""
+    return _import_group(first, 0, root), first.lower()
+
+
+def _insert_import_before(source: _Source, line: str, stmt: ast.stmt,
+                          info: list, new_grp: int) -> str:
+    """Insert ``line`` immediately before ``stmt`` with I001 blank-line group
+    separation. ``info`` is the ordered [(stmt, group, key)] leading imports."""
+    offset = source.line_start(stmt.lineno)
+    before, after = source.text[:offset], source.text[offset:]
+    if before and not before.endswith("\n"):
+        before += "\n"
+    idx = next(i for i, (s, _g, _k) in enumerate(info) if s is stmt)
+    prev_grp = info[idx - 1][1] if idx > 0 else None
+    need_blank_before = (prev_grp is not None and prev_grp != new_grp
+                         and not before.endswith("\n\n"))
+    stmt_grp = info[idx][1]
+    need_blank_after = stmt_grp != new_grp and not after.startswith("\n")
+    block = ("\n" if need_blank_before else "") + line + "\n" \
+        + ("\n" if need_blank_after else "")
+    return before + block + after
+
+
+def _insert_import_after(source: _Source, line: str, stmt: ast.stmt,
+                         info: list, new_grp: int) -> str:
+    """Insert ``line`` immediately after ``stmt`` with I001 blank-line group
+    separation."""
+    offset = source.line_end(stmt.end_lineno or stmt.lineno)
+    before, after = source.text[:offset], source.text[offset:]
+    if before and not before.endswith("\n"):
+        before += "\n"
+    idx = next(i for i, (s, _g, _k) in enumerate(info) if s is stmt)
+    stmt_grp = info[idx][1]
+    need_blank_before = stmt_grp != new_grp and not before.endswith("\n\n")
+    next_grp = info[idx + 1][1] if idx + 1 < len(info) else None
+    need_blank_after = (next_grp is not None and next_grp != new_grp
+                        and not after.startswith("\n"))
+    block = ("\n" if need_blank_before else "") + line + "\n" \
+        + ("\n" if need_blank_after else "")
+    return before + block + after
+
+
+def _insert_import_grouped(source: _Source, line: str, module: str) -> str:
+    """Insert a new import into its I001 group in alphabetical order, preserving
+    blank-line group separators (BUG-004). With no leading imports, falls back
+    to the ordinary top-of-file insertion."""
+    imports = _leading_imports(source.tree)
+    if not imports:
+        return _insert_top(source, [line], purpose="import")
+    root = source.root
+    new_grp = _import_group(module, 0, root)
+    new_key = (module or "").lower()
+    info = [(s, *_stmt_group_key(s, root)) for s in imports]
+    same = [(s, g, k) for (s, g, k) in info if g == new_grp]
+    if same:
+        before = next((s for (s, _g, k) in same if k > new_key), None)
+        if before is not None:
+            return _insert_import_before(source, line, before, info, new_grp)
+        return _insert_import_after(source, line, same[-1][0], info, new_grp)
+    higher = next((s for (s, g, _k) in info if g > new_grp), None)
+    if higher is not None:
+        return _insert_import_before(source, line, higher, info, new_grp)
+    lower = [s for (s, g, _k) in info if g < new_grp]
+    anchor = lower[-1] if lower else imports[-1]
+    return _insert_import_after(source, line, anchor, info, new_grp)
 
 
 def _scope_bindings(stmts: list[ast.stmt]) -> dict[str, str]:
@@ -1497,7 +1644,10 @@ def _recipe_add_import(source: _Source, _symbol: str,
     if module == "__future__":
         new_text = _insert_future(source, [line])
     else:
-        new_text = _insert_top(source, [line], purpose="import")
+        # BUG-004: place the import in its ruff I001 group (future -> stdlib ->
+        # third-party -> local) in alphabetical order, not appended at the end
+        # of the import block.
+        new_text = _insert_import_grouped(source, line, module)
     return _Outcome(new_text)
 
 
@@ -2341,7 +2491,8 @@ def _resolve_project_path(root: Path, file: str, cfg, for_write: bool, *,
     try:
         path = security.resolve_safe_path(root_resolved, raw)
     except security.SecurityError as exc:
-        raise _Refuse(f"refused: {exc}; nothing was written")
+        raise _Refuse(_outside_root_hint(root_resolved, file)
+                      or f"refused: {exc}; nothing was written")
     try:
         rel = path.relative_to(root_resolved).as_posix()
     except ValueError:

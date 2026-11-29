@@ -1932,20 +1932,51 @@ def _environment_issue(output: str) -> bool:
     return any(h in low for h in _ENV_ISSUE_HINTS)
 
 
-def smoke_run(root: Path, entry: str = "main.py",
-              timeout: int = 20) -> tuple[bool, str]:
-    """Run the entry point once. Returns (passed, output). A crash is a failure;
-    a process still running at the timeout counts as started (games and servers
-    never exit) and its process group is killed."""
+def _smoke_run_detail(root: Path, entry: str = "main.py",
+                      timeout: int = 20) -> tuple[bool, str, bool, int | None]:
+    """Run the entry point once, returning ``(passed, output, timed_out, rc)``.
+
+    BUG-007: the structured detail lets the check label distinguish a real
+    timeout (``timed_out=True``, ``rc=None``) from a normal exit (``rc`` set).
+    A crash is a failure; a process still running at the timeout counts as
+    started (games and servers never exit) and its process group is killed."""
     from . import proc as proc_mod
     rc, out, stopped, _ = proc_mod.run(
         [sys.executable, entry], cwd=root, timeout=timeout,
         max_output=200_000)
     if stopped == "timeout":
-        return True, f"(still running after {timeout}s -- treated as started)"
+        return True, f"(still running after {timeout}s -- treated as started)", \
+            True, None
     if stopped == "error":
-        return False, f"(could not run {entry}: {out})"
-    return rc == 0, out.strip()
+        return False, f"(could not run {entry}: {out})", False, None
+    return rc == 0, out.strip(), False, rc
+
+
+def smoke_run(root: Path, entry: str = "main.py",
+              timeout: int = 20) -> tuple[bool, str]:
+    """Run the entry point once. Returns (passed, output) -- the stable public
+    contract callers and tests rely on. A normal exit's output carries a
+    trailing ``(exit N)`` marker so the check label can report the real exit
+    code (BUG-007) instead of the old literal ``(timeout = started)``."""
+    ok, out, timed_out, rc = _smoke_run_detail(root, entry, timeout)
+    if not timed_out and rc is not None:
+        out = f"{out}\n(exit {rc})" if out else f"(exit {rc})"
+    return ok, out
+
+
+def _smoke_check_label(out: str, timeout: int) -> str:
+    """The honest smoke-check label: ``(timed out after Ns = started)`` for a
+    real timeout, ``(exit <code>)`` for a normal exit, ``(could not run)`` when
+    the entry point never launched (BUG-007)."""
+    text = out or ""
+    if "still running after" in text:
+        return f"smoke run: python main.py (timed out after {timeout}s = started)"
+    if text.startswith("(could not run"):
+        return "smoke run: python main.py (could not run)"
+    m = re.search(r"\(exit (-?\d+)\)\s*$", text)
+    if m:
+        return f"smoke run: python main.py (exit {m.group(1)})"
+    return "smoke run: python main.py (exit unknown)"
 
 
 def _fix_from_output(client, cfg, idx: Index, py_rels, project_name: str,
@@ -2002,7 +2033,7 @@ def verify_and_fix(client, cfg, idx: Index, py_rels, project_name: str,
             yield f"$ {explicit_cmd}", ok, out
         if smoke and (idx.root / "main.py").is_file():
             ok, out = smoke_run(idx.root, "main.py", smoke_timeout)
-            yield "smoke run: python main.py (timeout = started)", ok, out
+            yield _smoke_check_label(out, smoke_timeout), ok, out
 
     last = ""
     for attempt in range(rounds + 1):

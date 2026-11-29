@@ -1154,13 +1154,13 @@ def coverage_pass(agent, task: str, gathered: str, results: list,
         if getattr(r, "ok", False) and getattr(r, "file", "")]
     findings.extend(verify_mod.check_coverage(
         clean_task, reply, results, tracker=tracker,
-        gather_edits=gather_evidence))
+        gather_edits=gather_evidence, root=agent.index.root))
     # A half-answered multi-clause task used to end with an advisory
     # coverage warning. The requirement state machine seeds one bounded
     # follow-up pass from the clauses no edit addressed.
     seeds = verify_mod.coverage_seeds(
         clean_task, reply, results, tracker=tracker,
-        gather_edits=gather_evidence)
+        gather_edits=gather_evidence, root=agent.index.root)
     # A removal whose file was never touched leaves its copy on disk even
     # though no after-text carries it: re-check the real files and merge
     # those clauses in, annotated with the exact line still to delete.
@@ -1208,7 +1208,7 @@ def coverage_pass(agent, task: str, gathered: str, results: list,
             still_evidence = list(results) + still_gather
             still = verify_mod.coverage_seeds(
                 clean_task, reply, results, tracker=tracker,
-                gather_edits=still_gather)
+                gather_edits=still_gather, root=agent.index.root)
             still = verify_mod.merge_unmet(
                 still, verify_mod.unmet_requirements(
                     agent.index.root, clean_task, still_evidence,
