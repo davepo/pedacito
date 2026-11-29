@@ -430,7 +430,8 @@ def _main(argv=None) -> int:
     if args.cmd == "gui":
         from .. import gui as gui_mod
         gui_mod.run(port=args.port, open_browser=args.open_browser,
-                    project=args.project, profile=args.profile)
+                    project=args.project, profile=args.profile,
+                    browser_only=getattr(args, "browser_only", False))
         return 0
 
     if args.cmd == "worktree":
@@ -485,6 +486,7 @@ def _main(argv=None) -> int:
              "history": _cmd_history,
              "parsers": _cmd_parsers,
              "serve": _cmd_serve, "procs": _cmd_procs, "lsp": _cmd_lsp,
+             "connect": _cmd_connect,
              "mcp": _cmd_mcp, "image": _cmd_image, "commit": _cmd_commit,
              "schedule": _cmd_schedule, "watch": _cmd_watch,
              "pr": _cmd_pr, "issue": _cmd_issue, "review": _cmd_review,

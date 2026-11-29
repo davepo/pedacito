@@ -55,6 +55,13 @@ navegador headless (playwright). O elige una: `pip install -e ".[vision]"` o
 
 `pip install -e ".[keyring]"` agrega soporte del llavero del sistema: `api_key = "keyring:<servicio>/<cuenta>"` y `api_key_keyring` leen la clave desde tu llavero en lugar de un archivo.
 
+`pip install -e ".[desktop]"` agrega el shell de escritorio nativo pywebview para
+`pedacito gui` (Windows WebView2 / macOS WKWebView / Linux GTK-Qt), con selectores
+nativos de archivos/carpetas, rutas de arrastrar y soltar y ventanas emergentes.
+`pedacito gui` vuelve automáticamente a la interfaz del navegador cuando el extra
+(o su runtime WebView) no está disponible, y `pdc gui --browser` fuerza la
+interfaz del navegador.
+
 <details>
 <summary>Instalar desde el código fuente (desarrollo)</summary>
 

@@ -1256,6 +1256,30 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_serve.add_argument("--root", default=None)
     p_serve.add_argument("--config", metavar="FILE")
     p_serve.add_argument("--profile", metavar="NAME")
+    # Secure remote workspace mode: these flags (or a missing positional
+    # command) dispatch `pdc serve` to remote_server.run_remote instead of the
+    # background dev-server launcher.
+    p_serve.add_argument("--host", default=None, metavar="ADDR",
+                         help="bind address for the remote workspace "
+                              "(default 127.0.0.1)")
+    p_serve.add_argument("--port", type=int, default=None, metavar="N",
+                         help="port for the remote workspace (default: "
+                              "OS-chosen)")
+    p_serve.add_argument("--allow-remote", action="store_true",
+                         help="permit a non-loopback bind (requires TLS)")
+    p_serve.add_argument("--tls-cert", metavar="FILE", default=None,
+                         help="TLS certificate chain for the remote workspace")
+    p_serve.add_argument("--tls-key", metavar="FILE", default=None,
+                         help="TLS private key for the remote workspace")
+    p_serve.add_argument("--tls-self-signed", action="store_true",
+                         help="mint an ephemeral self-signed certificate "
+                              "(needs openssl on PATH)")
+    p_serve.add_argument("--insecure-lan-http", action="store_true",
+                         help="allow plain-HTTP on a non-loopback bind "
+                              "(trusted VPN/SSH tunnel only)")
+    p_serve.add_argument("--remote-write", action="store_true",
+                         help="let remote/PWA sessions write files and run "
+                              "commands (default is read-only review)")
 
     p_procs = sub.add_parser("procs", help=t("cli.cmd.procs"))
     p_procs.add_argument("action", nargs="?", default="list",
@@ -1268,6 +1292,20 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_procs.add_argument("--root", default=None)
     p_procs.add_argument("--config", metavar="FILE")
     p_procs.add_argument("--profile", metavar="NAME")
+
+    p_connect = sub.add_parser("connect", help=t("cli.cmd.connect"))
+    p_connect.add_argument("target", help="user@host:/project to tunnel to")
+    p_connect.add_argument("--port", type=int, default=None, metavar="N",
+                           help="remote workspace port (default 8756)")
+    p_connect.add_argument("--local-port", type=int, default=None, metavar="N",
+                           help="local tunnel port (default: OS-chosen)")
+    p_connect.add_argument("--browser", action="store_true",
+                           help="open the tunneled URL in the browser "
+                                "(the default)")
+    p_connect.add_argument("--no-browser", action="store_true",
+                           help="do not open a browser; print the URL only")
+    p_connect.add_argument("--dry-run", action="store_true",
+                           help="print the ssh command without running it")
 
     p_lsp = sub.add_parser("lsp", help=t("cli.cmd.lsp"))
     p_lsp.add_argument("--file", required=True, help="project-relative file")
@@ -1640,6 +1678,12 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                        help="model profile for that project")
     p_gui.add_argument("--port", type=int, default=0)
     p_gui.add_argument("--no-open", dest="open_browser", action="store_false")
+    p_gui.add_argument("--browser", dest="browser_only", action="store_true",
+                       help="open the legacy browser GUI even when the "
+                            "pywebview desktop shell is installed")
+    p_gui.add_argument("--desktop", dest="desktop", action="store_true",
+                       help="request the native pywebview desktop shell "
+                            "(falls back to the browser GUI if unavailable)")
     p_gui.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
                        default=argparse.SUPPRESS, help=t("cli.opt.lang"))
 

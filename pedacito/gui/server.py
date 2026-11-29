@@ -60,7 +60,8 @@ STATIC_TYPES = {".html": "text/html", ".css": "text/css",
                 ".js": "application/javascript", ".mjs": "application/javascript",
                 ".json": "application/json", ".svg": "image/svg+xml",
                 ".woff2": "font/woff2", ".png": "image/png",
-                ".ico": "image/x-icon"}
+                ".ico": "image/x-icon",
+                ".webmanifest": "application/manifest+json"}
 
 CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; "
        "script-src 'self'; connect-src 'self'; img-src 'self' data:; "
@@ -609,6 +610,23 @@ def _engine(q, body=None):
 @get("/api/snapshot")
 def _snapshot(q, body=None):
     return 200, STATE.snapshot()
+
+
+# --- desktop shell capabilities (WP-5204) --------------------------------------
+# `run(..., desktop)` sets this when the native pywebview shell is active; the
+# page reads GET /api/desktop/capabilities to show native pickers and pop-outs
+# only when they exist (a browser tab reports the all-false fallback).
+DESKTOP_ACTIVE = False
+
+
+@get("/api/desktop/capabilities")
+def _desktop_capabilities(q, body=None):
+    """The native-desktop capabilities for the page (all-false in a browser)."""
+    if DESKTOP_ACTIVE:
+        return 200, {"desktop": True, "native_pickers": True,
+                     "drag_drop_paths": True, "popouts": True}
+    return 200, {"desktop": False, "native_pickers": False,
+                 "drag_drop_paths": False, "popouts": False}
 
 
 # --- optional extras (pedacito.deps): status and confirmation-gated install ---
@@ -3693,7 +3711,28 @@ class _Handler(BaseHTTPRequestHandler):
         data = p.read_bytes()
         if name == "index.html":
             data = index_html(data)
+        if name in ("sw.js", "manifest.webmanifest"):
+            self._send_pwa_asset(data, ctype, name)
+            return
         self._send(200, data, ctype)
+
+    def _send_pwa_asset(self, data: bytes, ctype: str, name: str) -> None:
+        """Serve the PWA service worker / manifest without `no-store`, so a
+        browser can register the worker and cache the static shell (the worker
+        itself only ever caches static assets, never API responses or tokens)."""
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            if name == "sw.js":
+                self.send_header("Service-Worker-Allowed", "/")
+            self.end_headers()
+            self.wfile.write(data)
+        except _CLIENT_DISCONNECT:
+            return
 
     def _preview(self, rel: str) -> None:
         """Serve one project file for the Live Preview iframe: read-only and
@@ -3803,9 +3842,34 @@ class _Handler(BaseHTTPRequestHandler):
         sends 100 Continue to a request we have already refused."""
         review_mod.discard_request_body(self)
 
+    def _request_allowed(self, post: bool) -> bool:
+        """Loopback Host/Origin guard. Overridden by the remote-workspace
+        handler (which enforces bearer + CSRF instead of a loopback bind)."""
+        return review_mod.request_allowed(self, post=post)
+
+    def _post_origin_allowed(self) -> bool:
+        """Loopback Origin/Referer CSRF guard for state-mutating POSTs."""
+        bound = (getattr(self.server, "server_address", ("127.0.0.1", 0))
+                 or ("127.0.0.1", 0))[0]
+        return security.post_origin_allowed(self.headers, bound_host=bound)
+
+    def _pre_dispatch_guard(self, method: str):
+        """An optional per-request gate that runs BEFORE the loopback guard.
+
+        Returns ``(status, body)`` to refuse, or ``None`` to continue. The
+        loopback GUI leaves it a no-op; the remote-workspace handler uses it
+        for bearer-token auth, rate limiting and the read-only default.
+        """
+        return None
+
     def do_GET(self):
         try:
-            if not review_mod.request_allowed(self, post=False):
+            guard = self._pre_dispatch_guard("GET")
+            if guard is not None:
+                self._discard_request_body()
+                self._json(*guard)
+                return
+            if not self._request_allowed(False):
                 self._discard_request_body()
                 self._json(403, {"ok": False})
                 return
@@ -3857,16 +3921,19 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            if not review_mod.request_allowed(self, post=True):
+            guard = self._pre_dispatch_guard("POST")
+            if guard is not None:
+                self._discard_request_body()
+                self._json(*guard)
+                return
+            if not self._request_allowed(True):
                 self._discard_request_body()
                 self._json(403, {"ok": False})
                 return
             # CSRF: a browser-driven POST carries Origin/Referer -- both must name
             # a loopback host (or this server's bound address). Foreign values
             # mean some website is trying to drive the local agent: refuse.
-            bound = (getattr(self.server, "server_address", ("127.0.0.1", 0)) or
-                     ("127.0.0.1", 0))[0]
-            if not security.post_origin_allowed(self.headers, bound_host=bound):
+            if not self._post_origin_allowed():
                 self._discard_request_body()
                 self._json(403, {"ok": False,
                                  "detail": "Origin/Referer is not loopback"})
@@ -4007,10 +4074,15 @@ def create_server(port: int = 0) -> LocalHTTPServer:
 
 
 def run(port: int = 0, open_browser: bool = True, project: str | None = None,
-        profile: str | None = None) -> None:
+        profile: str | None = None, browser_only: bool = False) -> None:
     """Start the GUI server; block until Ctrl-C or the page's Exit button.
-    `project` (and `profile`) open that folder as soon as the server is up."""
-    global _RUN_ARGS
+    `project` (and `profile`) open that folder as soon as the server is up.
+
+    Unless `browser_only` is set, a native pywebview desktop shell is attempted
+    (when `pedacito[desktop]` is installed); if it is unavailable or fails to
+    initialise, the legacy browser GUI opens instead with a one-line notice.
+    """
+    global _RUN_ARGS, DESKTOP_ACTIVE
     srv = create_server(port)
     _RUN_ARGS = SimpleNamespace(port=srv.server_address[1],
                                 open_browser=open_browser,
@@ -4028,6 +4100,25 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         STATE.set_root(path)     # report any existing index before the open job
         jobs.spawn("project", "opening project",
                    lambda job: jobs.open_project(path, profile or ""))
+    if not browser_only:
+        from . import desktop as desktop_mod
+        available, reason = desktop_mod.desktop_available()
+        if available:
+            DESKTOP_ACTIVE = True
+            try:
+                result = desktop_mod.launch(srv, url, project=project,
+                                            profile=profile)
+            finally:
+                DESKTOP_ACTIVE = False
+            if result == "started":
+                uninstall_permission_broker()
+                uninstall_runner()
+                uninstall_tee(originals)
+                STATE.bus.close()
+                return
+            print(_desktop_notice(), file=sys.stderr)
+        else:
+            print(_desktop_notice(reason), file=sys.stderr)
     if open_browser:
         try:
             webbrowser.open(url)
@@ -4044,3 +4135,14 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         STATE.bus.close()
         srv.shutdown()
         srv.server_close()
+
+
+def _desktop_notice(reason: str = "") -> str:
+    """The one-line localized notice for a desktop -> browser fallback."""
+    try:
+        lang = STATE.user_language()
+    except Exception:
+        lang = "en"
+    if reason:
+        return i18n.t("gui.desktop.unavailable", lang=lang, reason=reason)
+    return i18n.t("gui.desktop.fallback", lang=lang)
