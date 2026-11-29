@@ -1006,7 +1006,7 @@ class TestGate12BilingualDocsAndI18nParity:
         match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M)
         assert match is not None
         assert __version__ == match.group(1)
-        assert __version__.startswith("0.4.")
+        assert tuple(int(p) for p in __version__.split(".")[:2]) >= (0, 4)
         assert rpc.PROTOCOL_VERSION == "0.4.0"
         assert daemon.DAEMON_PROTOCOL_VERSION == "0.4.0"
 

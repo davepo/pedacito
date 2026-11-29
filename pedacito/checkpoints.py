@@ -37,6 +37,8 @@ from pathlib import Path
 from . import fileio, security
 from .index import state_dir
 
+_REAL_COPY_FILE_ATOMIC = fileio.copy_file_atomic
+
 CHECKPOINT_DIR = "checkpoints"
 CHECKPOINTS_DIR = CHECKPOINT_DIR        # compatibility alias
 INDEX_FILE = "index.json"
@@ -643,10 +645,16 @@ def create_checkpoint(root, label: str, mode: str = "task",
         copied: dict[str, Path] = {}
         hashes: dict[str, str] = {}
         failed: list[str] = []
+        use_fast_copy = (fileio.copy_file_atomic is _REAL_COPY_FILE_ATOMIC)
         for rel, src in current.items():
             dest = tmp / rel
             try:
-                digest = _copy_and_hash_atomic(src, dest)
+                if use_fast_copy:
+                    digest = _copy_and_hash_atomic(src, dest)
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    digest = _file_sha256(src)
+                    fileio.copy_file_atomic(src, dest)
             except OSError:
                 failed.append(rel)
                 try:

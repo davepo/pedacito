@@ -37,12 +37,12 @@ Run `python scripts/quality_gate.py --all --json` for a machine-readable report 
 
 | Path | Role |
 |---|---|
-| `pedacito/cli.py` | Argument parser and every `pedacito` subcommand |
+| `pedacito/cli/` | Argument parser and every `pedacito` subcommand (lazy command dispatch) |
 | `pedacito/config/` | The `Config` dataclass, defaults, TOML loading, presets, endpoint classification and templates |
 | `pedacito/index.py`, `chunker*.py` | Project parsing into units with exact line ranges |
-| `pedacito/agent.py`, `loop.py`, `tools.py` | Gather loop, actions and the answer phase |
+| `pedacito/loop/`, `agent.py`, `tools.py` | Gather loop, actions, answer/repair/verify orchestration and `agent.py` compat shim |
 | `pedacito/edits.py`, `verify.py` | Edit blocks, repair and verification |
-| `pedacito/llm.py`, `providers.py`, `servers.py` | Model clients, hosted provider table, server lifecycle |
+| `pedacito/llm/`, `providers.py`, `servers.py` | Model clients, streaming/caching/routing, hosted provider table, server lifecycle |
 | `pedacito/security.py`, `safety.py`, `sandbox.py` | Secret scanning, redaction, OS sandbox |
 | `pedacito/skills.py`, `mcp.py`, `hooks.py`, `prompts.py` | Skills, MCP bridge, hooks, prompt overrides |
 | `pedacito/tui/`, `pedacito/gui/` | Terminal UI package and browser control panel (native ES-module views) |

@@ -37,12 +37,12 @@ Ejecuta `python scripts/quality_gate.py --all --json` para obtener un informe le
 
 | Ruta | Función |
 |---|---|
-| `pedacito/cli.py` | Analizador de argumentos y cada subcomando de `pedacito` |
+| `pedacito/cli/` | Analizador de argumentos y cada subcomando de `pedacito` (carga diferida de comandos) |
 | `pedacito/config/` | El dataclass `Config`, valores por defecto, carga de TOML, preajustes, clasificación de endpoints y plantillas |
 | `pedacito/index.py`, `chunker*.py` | Análisis del proyecto en unidades con rangos de línea exactos |
-| `pedacito/agent.py`, `loop.py`, `tools.py` | Ciclo de recolección, acciones y fase de respuesta |
+| `pedacito/loop/`, `agent.py`, `tools.py` | Ciclo de recolección, acciones, orquestación de respuesta/reparación/verificación y shim `agent.py` |
 | `pedacito/edits.py`, `verify.py` | Bloques de edición, reparación y verificación |
-| `pedacito/llm.py`, `providers.py`, `servers.py` | Clientes de modelos, tabla de proveedores alojados, ciclo de vida de servidores |
+| `pedacito/llm/`, `providers.py`, `servers.py` | Clientes de modelos, streaming/caché/enrutamiento, tabla de proveedores alojados, ciclo de vida de servidores |
 | `pedacito/security.py`, `safety.py`, `sandbox.py` | Escaneo de secretos, redacción, sandbox del sistema operativo |
 | `pedacito/skills.py`, `mcp.py`, `hooks.py`, `prompts.py` | Skills, puente MCP, hooks, sobrescritura de prompts |
 | `pedacito/tui/`, `pedacito/gui/` | Paquete de la interfaz de terminal y panel de control en el navegador (vistas nativas de módulos ES) |
