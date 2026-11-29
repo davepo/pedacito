@@ -91,6 +91,23 @@ define servers until you run `pedacito trust`. Manage them in **⚙ Settings →
 check the pruned view with `pedacito mcp list`. Full reference:
 [CONFIG.md](CONFIG.md#named-mcp-servers).
 
+MCP 2.0 servers may also carry `scopes`, an `oauth` table (`client_id`,
+`authorization_url`, `token_url`) for OAuth 2.1 + PKCE with keyring-stored tokens, and
+`allow_sampling` / `allow_elicitation` (both off by default). Tool `annotations`
+(`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) become a `risk_level`;
+destructive or open-world tools always ask first. When a server exposes more than four tools,
+the catalog is replaced by a single `tool_search` action that fetches the top-K matches on
+demand. Manage the lifecycle with `pedacito mcp status|login|logout|restart`, and serve
+Pedacito's own read-only tools (`find`, `outline`, `callers`, `context`, `read`) with
+`pedacito mcp serve --root .`.
+
+## Pluggable web search
+
+`web_search` runs a pluggable provider stack (`searxng` by default when `searxng_url` is set,
+plus `brave`, `tavily`, `exa`, `google`, `deepseek`, and a DuckDuckGo fallback). Every request
+is SSRF-pinned, results are filtered by `web_search_allow_domains` / `web_search_deny_domains`
+and carry numbered citations `[1]`…`[N]`. See [CONFIG.md](CONFIG.md#pluggable-web-search-web_search).
+
 ## JSON hooks
 
 Hooks run your own argv (never a shell) at events such as `pre_task`, `post_edit`, `pre_run`

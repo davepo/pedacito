@@ -966,6 +966,35 @@ in a daemon URL.
   project trust, the policy engine or the permission broker. An allowed tool still asks for
   each permission it needs.
 
+## MCP 2.0, pluggable web search and taint quarantine (v0.5.2)
+
+- **MCP 2.0** speaks protocol `2025-03-26` (accepting `2024-11-05`). Named servers may add
+  `scopes`, an `oauth` table (`client_id`, `authorization_url`, `token_url`), and
+  `allow_sampling` / `allow_elicitation` (both default false). OAuth uses **OAuth 2.1 + PKCE
+  S256** with a constant-time `state` check, a loopback callback, and an HTTPS-only token
+  exchange with `allow_redirects=False` and an SSRF check; tokens live in the OS keyring
+  (service `pedacito-mcp-oauth`) and refresh automatically. Tool `annotations`
+  (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) fold into a
+  `risk_level`; a `destructiveHint`/`openWorldHint` tool, or a tool on an untrusted server,
+  always requires the permission broker and can never be auto-approved.
+- **Server-initiated sampling/elicitation** (`sampling/createMessage`, `elicitation/create`)
+  are denied unless the server opts in *and* the broker approves; sampled text is capped
+  (`max_tokens <= 1024`), scanned for secrets, redacted, and tagged untrusted.
+- **Pluggable web search** (`web_search_provider`, `searxng_url`, `web_search_api_key_env`,
+  `web_search_allow_domains`, `web_search_deny_domains`) pins every provider request through
+  `webfetch._PinnedAdapter` with `trust_env=False` and `allow_redirects=False`, refuses
+  loopback/private/metadata targets unless explicitly listed in `fetch_allowed_hosts`, and
+  falls back to DuckDuckGo when a provider is unconfigured or unreachable. All of these are
+  `EXEC_FIELDS`, so an untrusted `.pedacito.toml` cannot enable them.
+- **Taint quarantine** (`taint_mode`, default `warn`) records untrusted observations on the
+  active session. Under `strict` (or `warn` with a detected injection) the turn is
+  quarantined: mutating capabilities (`shell`, `write`, network exfiltration, destructive MCP)
+  cannot be auto-approved by `auto-safe`/`auto-classified` and must pass the human broker, or
+  fail closed unattended with a `taint_quarantined` event.
+- **`pdc mcp serve`** exposes only read-only Pedacito tools (`find`, `outline`, `callers`,
+  `context`, `read`) over stdio, all behind `resolve_safe_path` and the sensitive-file
+  exclusions, with UTF-8 stdio on every platform.
+
 ## Reporting a vulnerability
 
 Please open a private security advisory on the GitHub repository, or email
