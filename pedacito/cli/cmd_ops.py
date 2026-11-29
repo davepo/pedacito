@@ -565,8 +565,10 @@ def _cmd_agents(args) -> int:
         info = daemon_mod.read_daemon_info(state_dir)
         if info is None:
             if json_out:
-                print(json.dumps({"sessions": [],
-                                  "state_dir": str(checked_dir)}))
+                out_obj: dict[str, Any] = {"sessions": []}
+                if state_dir:
+                    out_obj["state_dir"] = str(checked_dir)
+                print(json.dumps(out_obj))
             else:
                 print(f"daemon not running (state dir: {checked_dir})")
             return 0
