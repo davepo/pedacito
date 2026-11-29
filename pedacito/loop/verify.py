@@ -51,11 +51,24 @@ def run_verify(root: Path, command: str, timeout: int = 600, cfg=None
             memory.observe_command(root, command, rc == 0, cfg, kind="test")
         except Exception:
             pass
-    if rc == 5 and _loop_attr("_pytest_no_tests_ran", _pytest_no_tests_ran)(out) and not _loop_attr("_project_has_tests", _project_has_tests)(root):
-        # pytest exit code 5 means "no tests collected". During early scaffold
-        # tasks the test files do not exist yet, so this is not a product
-        # failure and must not trigger a green-ratchet rollback of valid code.
-        return True, "(pytest collected no tests yet -- nothing to verify)"
+    if rc == 5 and _loop_attr("_pytest_no_tests_ran", _pytest_no_tests_ran)(out):
+        if not _loop_attr("_project_has_tests", _project_has_tests)(root):
+            # pytest exit code 5 means "no tests collected". During early
+            # scaffold tasks no test files exist yet, so this is not a product
+            # failure and must not trigger a green-ratchet rollback of valid
+            # code.
+            return True, "(pytest collected no tests yet -- nothing to verify)"
+        # BUG-003 (v0.5.2 dogfood): test files exist -- possibly rolled back
+        # to one-line stubs -- but pytest collected nothing. That is never a
+        # green pass: surface it explicitly as RED / unverified.
+        from .. import ratchet as ratchet_mod
+        stubs = ratchet_mod.empty_test_files(root)
+        detail = ""
+        if stubs:
+            detail = (f"; {len(stubs)} test file(s) contain no executable "
+                      f"tests ({', '.join(stubs[:3])})")
+        return False, ("pytest collected 0 tests (exit 5): test files exist "
+                       "but none were collected -- RED / unverified" + detail)
     return rc == 0, out.strip()
 
 
@@ -67,8 +80,16 @@ def _pytest_no_tests_ran(output: str) -> bool:
 
 
 def _project_has_tests(root: Path) -> bool:
-    """True when any .py file under `root` defines a `def test_` function
-    (bounded walk, so a large tree cannot stall verification)."""
+    """True when any test file exists under `root` (test_*.py / *_test.py by
+    naming convention, even a content-free stub) or any .py file defines a
+    `def test_` function or a `class Test` (bounded walk, so a large tree
+    cannot stall verification).
+
+    BUG-003 (v0.5.2 dogfood): a green-ratchet rollback left the test file as
+    a one-line docstring; the old `def test_`-only scan saw no tests and let
+    pytest exit 5 pass as green. A stub test file still means tests were
+    requested, so it counts."""
+    from .. import ratchet as ratchet_mod
     try:
         root = Path(root)
         count = 0
@@ -81,6 +102,8 @@ def _project_has_tests(root: Path) -> bool:
             for name in filenames:
                 if not name.endswith(".py"):
                     continue
+                if ratchet_mod.is_test_file(name):
+                    return True
                 count += 1
                 if count > 200:
                     return False
@@ -89,7 +112,8 @@ def _project_has_tests(root: Path) -> bool:
                     text = p.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
-                if re.search(r"^\s*def\s+test_", text, re.MULTILINE):
+                if re.search(r"^\s*(?:def\s+test_|class\s+Test)", text,
+                             re.MULTILINE):
                     return True
         return False
     except OSError:
