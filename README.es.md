@@ -58,6 +58,14 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp).
 
 Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
 
+## Novedades de la v0.5.2
+
+| Función | Qué obtienes | Más información |
+|---|---|---|
+| **SDK de Python y JS** | `pedacito.sdk` incluye un `PedacitoClient` síncrono y un `AsyncPedacitoClient` de asyncio sobre la sesión caliente de `pedacito rpc`; `sdks/js/` es un cliente ESM opcional y sin dependencias para Node 18+. El protocolo `0.5.2` conserva todos los frames de 0.4.0 y añade la capacidad `sdk_conformance`, verificada por una fixture compartida y versionada. | [Ayudantes de CI y SDK](docs/es/USAGE.md#ayudantes-de-ci-vigilancia-de-pr-y-los-sdk) |
+| **Ayudantes de CI** | `pdc issue`, `pdc review` y `pdc fix-ci` convierten una incidencia, un diff de PR o un registro de CI fallido en trabajo acotado. Se escriben propuestas redactadas para revisión; nunca se hace push. | [Ayudantes de CI](docs/es/USAGE.md#ayudantes-de-ci-vigilancia-de-pr-y-los-sdk) |
+| **Vigilante posterior al PR** | `pdc pr --watch` sondea las comprobaciones de CI y los comentarios de revisión, prepara una corrección acotada en un worktree de git aislado y escribe `.pedacito/pr_watch/<pr>/proposal_<id>.json`. Nunca ejecuta `git push` ni `git push --force`. | [Recetas de CI](docs/ci/github-actions/fix-ci.yml) |
+
 ## Novedades de la v0.5.0
 
 | Función | Qué obtienes | Más información |

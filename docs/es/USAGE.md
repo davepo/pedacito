@@ -203,7 +203,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito chat PROJ [--resume [ID]]` | Sesión interactiva que mantiene caliente el índice; reanuda la sesión SessionStore más reciente o una coincidente. (`--rpc` convierte la sesión en un protocolo de máquina) |
 | `pedacito tui PROJ` | TUI en pantalla dividida: transcripción, barra lateral de actividad/plan en vivo y un pie de telemetría con Context Meter / consumo de tokens / tok/s. `Shift+Tab` activa Plan Mode; están disponibles `/tree`, `/fork`, `/clone`, `/rewind`, `/plan` y `/goal`; `--headless` permite usarla en scripts |
 | `pedacito rpc [PROJ]` | JSONL-RPC por stdin/stdout para editores y otros agentes: una petición por línea, eventos en streaming, dirección, avisos de permiso, cancelación; el índice, los perfiles y la sesión permanecen calientes todo el tiempo |
-| `pedacito acp [PROJ]` | Protocolo Agent Client Protocol (JSON-RPC 2.0) por stdin/stdout: `initialize` (anuncia el protocolo `0.4.0` y sus capacidades), `session/new`, `session/prompt` con bloques de texto, `@file` e imagen, notificaciones `session/update` y respuestas de `session/request_permission`; el mismo motor caliente que `rpc` |
+| `pedacito acp [PROJ]` | Protocolo Agent Client Protocol (JSON-RPC 2.0) por stdin/stdout: `initialize` (anuncia el protocolo `0.5.2` y sus capacidades), `session/new`, `session/prompt` con bloques de texto, `@file` e imagen, notificaciones `session/update` y respuestas de `session/request_permission`; el mismo motor caliente que `rpc` |
 | `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Daemon headless solo en loopback: un índice caliente y leases de modelo compartidos por sesiones de espacio de trabajo aisladas, con control HTTP/SSE, Blackboard y endpoints opcionales de Permission Relay. Autenticado con bearer token; `--channels` selecciona canales de retransmisión configurados |
 | `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervisa sesiones vivas de daemon/en segundo plano: listarlas, adjuntar un cliente, encolar un mensaje de dirección, cancelar una o mostrar su diff redactado. `list` sale con código 0 y lista vacía cuando no hay daemon |
 | `pedacito sessions [--json]` | Alias de `pedacito agents list`: lista las sesiones vivas de daemon/en segundo plano (vacío cuando no hay daemon) |
@@ -230,6 +230,10 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito parsers prefetch [--languages ...]` | Precarga las gramáticas de tree-sitter para uso sin conexión o aislado, e informa ok o failed por lenguaje |
 | `pedacito commit [--all] [-m MSG] [-y]` | Escanea el diff preparado en busca de secretos y luego crea un commit local. Nunca hace push; `--no-model` redacta el mensaje sin conexión y `--allow-secrets` es la excepción explícita |
 | `pedacito pr [--base main] [--draft] [--dry-run] [-y]` | Redacta título y cuerpo a partir del diff de la rama, el registro de commits y los checkpoints recientes, y luego abre el pull request con `gh`. Nunca hace push de la rama |
+| `pedacito pr --watch [--pr NUM] [--interval 30] [--max-cycles 20] [--max-cost USD] [--once] [--json]` | Sondea las comprobaciones de CI y los comentarios de revisión de un PR. Ante un fallo prepara una corrección acotada en un worktree aislado y escribe una propuesta redactada en `.pedacito/pr_watch/<pr>/`. Nunca hace push ni force-push |
+| `pedacito issue REF [PROJECT] [--apply] [--branch NAME] [--draft] [--dry-run] [--json]` | Lee una incidencia de GitHub con `gh`, la convierte en una tarea acotada, opcionalmente crea una rama local y ejecuta una tarea de implementación. `--draft` prepara título y cuerpo del PR; nunca lo abre ni hace push |
+| `pedacito review [PROJECT] [--base main] [--pr NUM] [--post] [--dry-run] [--json]` | Revisa el diff de un PR o de una rama: conteo de archivos y líneas, escaneo de secretos y una lista de comprobación. `--post` añade un comentario redactado; nunca aprueba, solicita cambios ni fusiona |
+| `pedacito fix-ci [PROJECT] [--pr NUM] [--run-id ID] [--log FILE] [--worktree] [--dry-run] [--json]` | Lee un registro de CI fallido, lo diagnostica y con `--worktree` prepara una corrección acotada en un worktree aislado y una propuesta redactada. Nunca confirma ni hace push |
 | `pedacito index`, `map`, `files`, `cost` | Construyen e inspeccionan el índice. No necesitan llamada al modelo, salvo los resúmenes de `index` |
 | `pedacito eval` | Puntúa el arnés sobre repositorios de prueba. Usa `--baseline` como compuerta de regresión |
 | `pedacito bench [BENCHMARK\|all]` | Ejecuta la suite de benchmarks de diagnóstico de seis proyectos y la rúbrica oculta de evaluación. `--list` y `--recent` no necesitan modelo; `--json` y `--strict` encajan en CI |
@@ -1288,6 +1292,55 @@ y el botón **Git** de la GUI (o **Proyecto → Git: commit y pull request…**)
 preparar y quitar cambios, un cuadro de mensaje con **Draft message** y **Commit**, y un banner de
 advertencia del escaneo de secretos. Ambas usan las mismas funciones de `gitops` y se niegan ante hallazgos.
 El cajón Git de la GUI tampoco hace push nunca.
+
+### Ayudantes de CI, vigilancia de PR y los SDK
+
+Cuatro comandos cubren el ciclo de CI. Todos usan argv (`gh`, `glab` y `git` con
+`shell=False`), escanean y redactan el texto de CI antes de que llegue a un modelo o al
+disco, y **nunca** ejecutan `git push` ni `git push --force`. El trabajo se prepara en un
+worktree de git aislado para que una persona lo revise y lo publique.
+
+```bash
+pedacito issue 42 . --branch fix-42 --apply   # incidencia -> rama local + tarea
+pedacito issue 42 . --dry-run                 # imprime la tarea, no escribe nada
+pedacito review . --pr 17 --post              # comentario redactado (sin aprobar)
+pedacito review . --base main --dry-run       # revisa la rama local sin conexión
+pedacito fix-ci . --run-id 123456 --worktree  # prepara una corrección acotada
+pedacito pr --watch --pr 17 --once            # un sondeo, prepara si hace falta
+```
+
+`pedacito pr --watch` sondea `gh pr checks` y `gh pr view --json reviews,comments`.
+Cuando falla una comprobación o una revisión pide un cambio, crea un worktree
+`pedacito/pr-watch-<pr>`, ejecuta una tarea acotada dentro y escribe
+`proposal_<id>.json` con el diff redactado en `.pedacito/pr_watch/<pr>/`. El resumen
+enumera los comandos `git` exactos que puedes ejecutar tú. El vigilante se detiene
+tras el primer sondeo sano, con `--once`, o con los límites `--max-cycles` /
+`--max-cost`.
+
+Las recetas de CI se copian de `docs/ci/github-actions/` (`issue-to-pr.yml`,
+`review-pr.yml`, `fix-ci.yml`, `docs-sync.yml`) y de
+`docs/ci/gitlab-ci/pedacito-ci.yml`. Conceden acceso de solo lectura al repositorio,
+suben las propuestas como artefactos y no contienen ningún paso de push.
+
+Los clientes máquina pueden controlar una sesión caliente desde Python o Node:
+
+```python
+from pedacito.sdk import PedacitoClient
+
+with PedacitoClient(".", on_permission=lambda req: "allow_once") as client:
+    result = client.ask("¿dónde se gestiona el inicio de sesión?")
+    print(result.reply, result.changed)
+```
+
+`pedacito.sdk` incluye un `PedacitoClient` síncrono y un `AsyncPedacitoClient` de
+asyncio (`ask`, `ask_stream`, `explain`, `steer`, `permission_reply`, `cancel`,
+`consolidate`, `switch_profile`). El cliente ESM externo y sin dependencias vive en
+`sdks/js/` y funciona con Node 18+; el paquete de Python y sus pruebas nunca lo
+requieren. La versión del protocolo es `0.5.2` (los mismos frames y métodos de
+0.4.0, más la capacidad `sdk_conformance`).
+`tests/fixtures/rpc_conformance_v052.json` es la fixture de conformidad compartida,
+ejecutada por `tests/test_sdk_conformance.py` y, opcionalmente, por
+`sdks/js/test/conformance.test.mjs`.
 
 ### Analizadores sin conexión: `parsers prefetch` y `diag`
 

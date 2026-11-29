@@ -92,6 +92,14 @@ Full notes: [CHANGELOG.md](CHANGELOG.md#v050--2026-11-29).
 | **Export, context & history** | `pdc export --format html\|md\|json` writes redacted exports; `pdc context` and `pdc history` are new commands. | [SECURITY.md](docs/SECURITY.md#trajectory-export) |
 | **Quality gates & supply chain** | `python scripts/quality_gate.py --all` checks dead code, startup time and prompt budgets in CI. `pdc redteam` runs a deterministic red-team suite. Releases ship a CycloneDX SBOM through a Sigstore/SLSA workflow. | [CONTRIBUTING.md](docs/CONTRIBUTING.md#continuous-quality-gates) |
 
+## What's new in v0.5.2
+
+| Feature | What you get | Read more |
+|---|---|---|
+| **Python & JS SDKs** | `pedacito.sdk` ships a synchronous `PedacitoClient` and an asyncio `AsyncPedacitoClient` over the warm `pedacito rpc` session; `sdks/js/` is an optional zero-dependency ESM client for Node 18+. Protocol `0.5.2` keeps every 0.4.0 frame and adds the `sdk_conformance` capability, verified by a shared versioned fixture. | [CI helpers and SDKs](docs/USAGE.md#ci-helpers-pr-watching-and-the-sdks) |
+| **CI helpers** | `pdc issue`, `pdc review` and `pdc fix-ci` turn an issue, a PR diff or a failing CI log into bounded work. Redacted proposals are written for review; nothing is pushed. | [CI helpers](docs/USAGE.md#ci-helpers-pr-watching-and-the-sdks) |
+| **Post-PR watcher** | `pdc pr --watch` polls CI checks and review comments, stages a bounded fix in an isolated git worktree, and writes `.pedacito/pr_watch/<pr>/proposal_<id>.json`. It never runs `git push` or `git push --force`. | [CI recipes](docs/ci/github-actions/fix-ci.yml) |
+
 ## What's new in v0.4.0
 
 | Feature | What you get | Read more |

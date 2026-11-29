@@ -510,6 +510,65 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                       help="use this config file as well")
     p_pr.add_argument("--profile", metavar="NAME",
                       help="apply a [profiles.NAME] block from your config")
+    p_pr.add_argument("--watch", action="store_true",
+                      help=t("cli.pr.opt.watch"))
+    p_pr.add_argument("--pr", dest="pr", default=None, metavar="NUM",
+                      help=t("cli.pr.opt.pr"))
+    p_pr.add_argument("--interval", type=float, default=30.0, metavar="SECONDS",
+                      help=t("cli.pr.opt.interval"))
+    p_pr.add_argument("--max-cycles", dest="max_cycles", type=int, default=20,
+                      metavar="N", help=t("cli.pr.opt.max_cycles"))
+    p_pr.add_argument("--max-cost", dest="max_cost", type=float, default=0.0,
+                      metavar="USD", help=t("cli.pr.opt.max_cost"))
+    p_pr.add_argument("--once", action="store_true",
+                      help=t("cli.pr.opt.once"))
+    p_pr.add_argument("--json", action="store_true", help=t("cli.help.json"))
+
+    p_issue = sub.add_parser("issue", help=t("cli.cmd.issue"))
+    p_issue.add_argument("ref", help=t("cli.issue.help.ref"))
+    p_issue.add_argument("project", nargs="?", default=".",
+                         help=t("cli.issue.help.project"))
+    p_issue.add_argument("--apply", action="store_true",
+                         help=t("cli.issue.opt.apply"))
+    p_issue.add_argument("--branch", default=None, metavar="NAME",
+                         help=t("cli.issue.opt.branch"))
+    p_issue.add_argument("--draft", action="store_true",
+                         help=t("cli.issue.opt.draft"))
+    p_issue.add_argument("--dry-run", dest="dry_run", action="store_true",
+                         help=t("cli.issue.opt.dry_run"))
+    p_issue.add_argument("--no-model", dest="no_model", action="store_true",
+                         help=t("cli.issue.opt.no_model"))
+    p_issue.add_argument("--json", action="store_true", help=t("cli.help.json"))
+
+    p_review = sub.add_parser("review", help=t("cli.cmd.review"))
+    p_review.add_argument("project", nargs="?", default=".",
+                          help=t("cli.review.help.project"))
+    p_review.add_argument("--base", default="main", metavar="BRANCH",
+                          help=t("cli.review.opt.base"))
+    p_review.add_argument("--pr", dest="pr", default=None, metavar="NUM",
+                          help=t("cli.review.opt.pr"))
+    p_review.add_argument("--post", action="store_true",
+                          help=t("cli.review.opt.post"))
+    p_review.add_argument("--dry-run", dest="dry_run", action="store_true",
+                          help=t("cli.review.opt.dry_run"))
+    p_review.add_argument("--no-model", dest="no_model", action="store_true",
+                          help=t("cli.review.opt.no_model"))
+    p_review.add_argument("--json", action="store_true", help=t("cli.help.json"))
+
+    p_fix_ci = sub.add_parser("fix-ci", help=t("cli.cmd.fix_ci"))
+    p_fix_ci.add_argument("project", nargs="?", default=".",
+                          help=t("cli.fix_ci.help.project"))
+    p_fix_ci.add_argument("--pr", dest="pr", default=None, metavar="NUM",
+                          help=t("cli.fix_ci.opt.pr"))
+    p_fix_ci.add_argument("--run-id", dest="run_id", default=None,
+                          metavar="ID", help=t("cli.fix_ci.opt.run_id"))
+    p_fix_ci.add_argument("--log", dest="log", default=None, metavar="FILE",
+                          help=t("cli.fix_ci.opt.log"))
+    p_fix_ci.add_argument("--worktree", action="store_true",
+                          help=t("cli.fix_ci.opt.worktree"))
+    p_fix_ci.add_argument("--dry-run", dest="dry_run", action="store_true",
+                          help=t("cli.fix_ci.opt.dry_run"))
+    p_fix_ci.add_argument("--json", action="store_true", help=t("cli.help.json"))
 
     p_diag = sub.add_parser(
         "diagnose", aliases=["diag"],

@@ -156,6 +156,8 @@ def _cmd_commit(args) -> int:
 def _cmd_pr(args) -> int:
     """`pedacito pr`: draft (and with gh, open) a pull request; never pushes."""
     from .. import gitops
+    if getattr(args, "watch", False):
+        return _cmd_pr_watch(args)
     root = _root(args)
     client, cfg = _gitops_client(args)
     title = str(getattr(args, "title", None) or "").strip()
@@ -186,6 +188,205 @@ def _cmd_pr(args) -> int:
     print("Pedacito did not push the branch; gh opened the PR from the "
           "branch as published.", file=sys.stderr)
     return 0
+
+
+# --- CI and PR-watch workflows (WP-5201) ----------------------------------
+
+def _ci_root(args) -> Path:
+    """The project directory for `issue`/`review`/`fix-ci` (positional)."""
+    raw = getattr(args, "project", None) or "."
+    return Path(str(raw)).expanduser().resolve()
+
+
+def _ci_sandbox_gate(args, *, writes: bool) -> bool:
+    """Apply the D14 unattended gate before a CI workflow can write.
+
+    The isolated worktree is git isolation, not an OS sandbox; an unattended
+    fix that writes or runs commands still needs an active sandbox backend.
+    Analysis-only and dry runs skip the gate.
+    """
+    if not writes:
+        return True
+    from .. import sandbox as sandbox_mod
+    try:
+        cfg = _light_config(args)
+        sandbox_mod.enforce_unattended_gate(cfg, requires_sandbox=True)
+    except sandbox_mod.SandboxRefused as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
+def _print_ci_result(result: dict, *, json_out: bool) -> None:
+    import json as _json
+    if json_out:
+        print(_json.dumps(result, ensure_ascii=False, default=str))
+        return
+    action = result.get("action") or "ci"
+    if action == "issue-to-pr":
+        issue = result.get("issue") or {}
+        print(f"Issue #{issue.get('number') or issue.get('ref')}: "
+              f"{issue.get('title') or ''}")
+        if result.get("dry_run"):
+            print("Dry run: no branch, model call or write.")
+            print(result.get("task") or "")
+            return
+        if result.get("branch"):
+            print(f"Branch: {result['branch']}")
+        if result.get("draft"):
+            print("Draft PR title: " + str(result["draft"].get("title") or ""))
+        runner = result.get("runner") or {}
+        if runner.get("skipped"):
+            print("Task prepared only (--no-model).")
+        elif result.get("ok"):
+            print("Implementation task finished. Review the diff, run the "
+                  "tests, then commit and push yourself.")
+        else:
+            print(f"Task failed: {result.get('error') or runner.get('error')}",
+                  file=sys.stderr)
+        return
+    if action == "review-pr":
+        target = result.get("pr") or "(branch against "\
+            + str(result.get("base")) + ")"
+        print(f"PR: {target}")
+        print(f"Files: {len(result.get('files') or [])}  "
+              f"+{result.get('added', 0)} / -{result.get('removed', 0)}")
+        findings = result.get("secret_findings") or []
+        if findings:
+            print(f"Secret scan: {len(findings)} possible finding(s)")
+        print()
+        print(result.get("body") or "")
+        if result.get("posted"):
+            print("\nPosted as a PR comment (never approves or merges).")
+        elif result.get("dry_run"):
+            print("\nDry run: no comment was posted.")
+        return
+    if action == "fix-ci":
+        print(f"CI source: {result.get('log_source')}")
+        for key in ("proposal", "worktree", "branch"):
+            if result.get(key):
+                print(f"{key.capitalize()}: {result[key]}")
+        if result.get("needs_worktree"):
+            print("Re-run with --worktree to stage a bounded fix in an "
+                  "isolated worktree.")
+        elif result.get("worktree"):
+            print("Fix staged locally. Pedacito never pushes; review and "
+                  "publish it yourself.")
+        return
+    if action == "pr-watch":
+        print(f"PR #{result.get('pr')}: {len(result.get('failures') or [])} "
+              f"failed check(s), "
+              f"{len(result.get('actionable_reviews') or [])} actionable "
+              f"review(s) after {result.get('cycles', 0)} cycle(s)")
+        for item in result.get("proposals") or []:
+            if item.get("proposal"):
+                print(f"  proposal: {item['proposal']}")
+            if item.get("worktree"):
+                print(f"  worktree: {item['worktree']}")
+            if item.get("error"):
+                print(f"  error: {item['error']}", file=sys.stderr)
+        print("Nothing was pushed; review the proposal and push yourself.")
+        return
+    print(str(result))
+
+
+def _cmd_issue(args) -> int:
+    """`pedacito issue`: turn an issue into a bounded local implementation."""
+    from .. import ci_workflows
+    json_out = bool(getattr(args, "json", False))
+    runner = None
+    if getattr(args, "no_model", False):
+        def runner(*_a, **_kw):  # noqa: ANN001 - local sentinel
+            return {"ok": True, "skipped": True}
+    writes = (bool(getattr(args, "apply", False))
+              and not bool(getattr(args, "dry_run", False))
+              and not bool(getattr(args, "no_model", False)))
+    if writes and not _ci_sandbox_gate(args, writes=True):
+        return 2
+    try:
+        result = ci_workflows.run_issue_to_pr(
+            _ci_root(args), args.ref,
+            apply=bool(getattr(args, "apply", False)),
+            branch=getattr(args, "branch", None),
+            draft=bool(getattr(args, "draft", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            json_out=json_out, runner=runner)
+    except ci_workflows.CiError as exc:
+        print(f"issue: {exc}", file=sys.stderr)
+        return 1
+    _print_ci_result(result, json_out=json_out)
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_review(args) -> int:
+    """`pedacito review`: a redacted PR/branch review, with optional post."""
+    from .. import ci_workflows
+    json_out = bool(getattr(args, "json", False))
+    runner = None if getattr(args, "no_model", False) else \
+        ci_workflows._default_agent_runner
+    try:
+        result = ci_workflows.run_review_pr(
+            _ci_root(args), base=str(getattr(args, "base", "main") or "main"),
+            pr=getattr(args, "pr", None),
+            post=bool(getattr(args, "post", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            json_out=json_out,
+            no_model=bool(getattr(args, "no_model", False)),
+            runner=runner)
+    except ci_workflows.CiError as exc:
+        print(f"review: {exc}", file=sys.stderr)
+        return 1
+    _print_ci_result(result, json_out=json_out)
+    return 0
+
+
+def _cmd_fix_ci(args) -> int:
+    """`pedacito fix-ci`: diagnose failing CI and stage a bounded fix."""
+    from .. import ci_workflows
+    json_out = bool(getattr(args, "json", False))
+    writes = (bool(getattr(args, "worktree", False))
+              and not bool(getattr(args, "dry_run", False)))
+    if writes and not _ci_sandbox_gate(args, writes=True):
+        return 2
+    try:
+        result = ci_workflows.run_fix_ci(
+            _ci_root(args),
+            pr=getattr(args, "pr", None),
+            run_id=getattr(args, "run_id", None),
+            log_file=getattr(args, "log", None),
+            worktree=bool(getattr(args, "worktree", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            json_out=json_out)
+    except ci_workflows.CiError as exc:
+        print(f"fix-ci: {exc}", file=sys.stderr)
+        return 1
+    _print_ci_result(result, json_out=json_out)
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_pr_watch(args) -> int:
+    """`pedacito pr --watch`: poll one PR and stage bounded fixes."""
+    from .. import pr_watch
+    json_out = bool(getattr(args, "json", False))
+    if not bool(getattr(args, "dry_run", False)) \
+            and not _ci_sandbox_gate(args, writes=True):
+        return 2
+    try:
+        result = pr_watch.watch_pr(
+            _root(args),
+            pr=getattr(args, "pr", None),
+            interval=float(getattr(args, "interval", 30.0) or 30.0),
+            max_cycles=int(getattr(args, "max_cycles", 20) or 20),
+            max_cost=float(getattr(args, "max_cost", 0.0) or 0.0),
+            once=bool(getattr(args, "once", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            json_out=json_out)
+    except (pr_watch.PrWatchError, pr_watch.ci.CiError) as exc:
+        print(f"pr --watch: {exc}", file=sys.stderr)
+        return 1
+    _print_ci_result(result, json_out=json_out)
+    return 0 if result.get("ok") else 1
+
 
 
 def _cmd_daemon(args) -> int:
@@ -827,6 +1028,6 @@ def _cmd_procs(args) -> int:
 
 
 
-__all__ = ['_cmd_worktree', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_submit_background', '_cmd_serve', '_cmd_procs']
+__all__ = ['_cmd_worktree', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_submit_background', '_cmd_serve', '_cmd_procs']
 
 _common.forward_handlers(globals(), __all__)
