@@ -293,7 +293,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_how.add_argument("--profile", metavar="NAME",
                        help="apply a [profiles.NAME] block from your config")
 
-    p_rest = sub.add_parser("restore", help="undo an --apply run from its backup snapshot")
+    p_rest = sub.add_parser("restore", help=t("cli.cmd.restore"))
     p_rest.add_argument("paths", nargs="*", default=["."],
                         help="the project (default: current directory)")
     p_rest.add_argument("--snapshot", metavar="NAME",
@@ -310,8 +310,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                              "have no original to restore)")
     p_rest.add_argument("--config", metavar="FILE")
 
-    p_undo = sub.add_parser(
-        "undo", help="restore the state immediately before the last run")
+    p_undo = sub.add_parser("undo", help=t("cli.cmd.undo"))
     p_undo.add_argument("paths", nargs="*", default=["."],
                         help="the project (default: current directory)")
     p_undo.add_argument("--root", default=None)
@@ -321,8 +320,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                         help="revert anyway even when the working tree changed "
                              "outside the run's own edits")
 
-    p_cps = sub.add_parser(
-        "checkpoints", help="list time-travel checkpoints (and the active head)")
+    p_cps = sub.add_parser("checkpoints", help=t("cli.cmd.checkpoints"))
     p_cps.add_argument("paths", nargs="*", default=["."],
                        help="the project (default: current directory)")
     p_cps.add_argument("--root", default=None)
@@ -331,18 +329,16 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_cps.add_argument("--json", action="store_true",
                        help="print structured metadata")
 
-    p_tree = sub.add_parser(
-        "tree", help="render the branching session tree (SessionStore)")
+    p_tree = sub.add_parser("tree", help=t("cli.cmd.tree"))
     p_tree.add_argument("paths", nargs="*", default=["."],
-                        help="the project (default: current directory)")
-    p_tree.add_argument("--root", default=None)
+                        help=t("cli.tree.opt.project"))
+    p_tree.add_argument("--root", default=None, help=t("cli.tree.opt.root"))
     p_tree.add_argument("--session", dest="session_id", default="",
-                        help="show one session (default: the newest)")
+                        help=t("cli.tree.opt.session"))
     p_tree.add_argument("--ascii", action="store_true",
-                        help="use ASCII-only tree connectors (Windows cp1252)")
+                        help=t("cli.tree.opt.ascii"))
 
-    p_checkout = sub.add_parser(
-        "checkout", help="restore the whole workspace or one file from a checkpoint")
+    p_checkout = sub.add_parser("checkout", help=t("cli.cmd.checkout"))
     p_checkout.add_argument("id", help="checkpoint id (a unique prefix works)")
     p_checkout.add_argument("paths", nargs="*", default=["."],
                             help="the project (default: current directory)")
@@ -449,7 +445,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
 
     p_wt = sub.add_parser(
         "worktree",
-        help="create/list/remove an isolated git worktree for risky runs")
+        help=t("cli.cmd.worktree"))
     p_wt.add_argument("action", choices=["create", "list", "remove"])
     p_wt.add_argument("name", nargs="?", default="")
     p_wt.add_argument("--root", default=None,
@@ -468,7 +464,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                       help="with remove: keep the pedacito/<name> branch")
 
     p_commit = sub.add_parser(
-        "commit", help="review the staged diff and create a local git commit")
+        "commit", help=t("cli.cmd.commit"))
     p_commit.add_argument("paths", nargs="*", default=["."],
                           help="the project (default: current directory)")
     p_commit.add_argument("--root", default=None)
@@ -491,7 +487,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                           help="apply a [profiles.NAME] block from your config")
 
     p_pr = sub.add_parser(
-        "pr", help="draft and open a pull request with the GitHub CLI")
+        "pr", help=t("cli.cmd.pr"))
     p_pr.add_argument("paths", nargs="*", default=["."],
                       help="the project (default: current directory)")
     p_pr.add_argument("--root", default=None)
@@ -517,7 +513,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
 
     p_diag = sub.add_parser(
         "diagnose", aliases=["diag"],
-        help="run the project's detected linter/typechecker")
+        help=t("cli.cmd.diagnose"))
     p_diag.add_argument("path", nargs="?", default=None,
                         help="the project (default: current directory)")
     p_diag.add_argument("--root", default=None,
@@ -525,21 +521,19 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_diag.add_argument("--file", default="",
                         help="restrict to one project-relative file")
 
-    p_files = sub.add_parser("files", help="show which files would be indexed, and why")
+    p_files = sub.add_parser("files", help=t("cli.cmd.files"))
     _add_common(p_files)
 
-    p_cost = sub.add_parser("cost", help="estimate indexing cost without spending it")
+    p_cost = sub.add_parser("cost", help=t("cli.cmd.cost"))
     _add_common(p_cost)
     p_cost.add_argument("--tps", type=float, default=25.0, help="your tokens/sec")
 
     p_parsers = sub.add_parser(
-        "parsers", help="tree-sitter parser tools (prefetch grammars for "
-                        "offline/air-gapped use)")
+        "parsers", help=t("cli.cmd.parsers"))
     p_parsers_sub = p_parsers.add_subparsers(dest="parsers_action",
                                              required=True)
     p_prefetch = p_parsers_sub.add_parser(
-        "prefetch", help="pre-warm the tree-sitter grammars and report "
-                         "ok/failed per language")
+        "prefetch", help=t("cli.parsers.prefetch"))
     p_prefetch.add_argument("--languages", nargs="*", default=None,
                             metavar="LANG",
                             help="grammar names to fetch (default: the common "
@@ -585,7 +579,8 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                             "on stdout at run end (all human output moves to "
                             "stderr); implies --no-review and never prompts. "
                             "turns = model calls from the run's telemetry")
-    p_ask.add_argument("--verify-cmd", metavar="COMMAND", default=None,
+    p_ask.add_argument("--verify-cmd", "--verify", dest="verify_cmd",
+                       metavar="COMMAND", default=None,
                        help="run this verification command once after an "
                             "applied task; overrides auto_verify for this run "
                             "only (in memory, never written to a config file)")
@@ -606,8 +601,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_explain.add_argument("-q", "--question", dest="question_opt", metavar="TEXT",
                            help="your question; omit for an interactive prompt")
 
-    p_new = sub.add_parser(
-        "new", help="start a project from scratch: plan, scaffold, build")
+    p_new = sub.add_parser("new", help=t("cli.cmd.new"))
     p_new.add_argument("project", help="directory for the new project "
                                        "(created if missing; must be empty)")
     p_new.add_argument("-t", "--task", default=None,
@@ -682,9 +676,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     _add_execution_mode(p_new)
     _add_background_flags(p_new)
 
-    p_auto = sub.add_parser(
-        "auto", help="autonomous loop: plan a goal, then implement its tasks "
-                     "one at a time in fresh contexts")
+    p_auto = sub.add_parser("auto", help=t("cli.cmd.auto"))
     _add_common(p_auto)
     p_auto.add_argument("-t", "--task", default=None,
                         help="one-line goal to break into tasks")
@@ -861,9 +853,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                        help="frame height for scripted/headless runs "
                             "(default: the real terminal size)")
 
-    p_rpc = sub.add_parser(
-        "rpc", help="interactive JSONL-RPC over stdio for editors and other "
-                    "machine clients (index and profiles stay warm)")
+    p_rpc = sub.add_parser("rpc", help=t("cli.cmd.rpc"))
     _add_common(p_rpc, paths_nargs="?")
     _PT = 120.0
     p_rpc.add_argument("--permission-timeout", type=float, default=None,
@@ -883,9 +873,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                        refine=False, plan=False, no_plan=False,
                        resume=False, jsonl=False, rpc=True)
 
-    p_acp = sub.add_parser(
-        "acp", help="Agent Client Protocol (JSON-RPC 2.0) over stdio for "
-                    "editor/agent hosts; wraps the rpc engine")
+    p_acp = sub.add_parser("acp", help=t("cli.cmd.acp"))
     _add_common(p_acp, paths_nargs="?")
     _PT_ACP = 120.0
     p_acp.add_argument("--permission-timeout", type=float, default=None,
@@ -917,9 +905,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                           refine=False, plan=False, no_plan=True,
                           resume=False, jsonl=False, rpc=False)
 
-    p_agents = sub.add_parser(
-        "agents", help="supervise live daemon/background sessions "
-                       "(list, attach, steer, cancel, diff)")
+    p_agents = sub.add_parser("agents", help=t("cli.cmd.agents"))
     p_agents.add_argument("action", nargs="?", default="list",
                           choices=("list", "attach", "steer", "cancel", "diff"),
                           help="list (default), attach, steer, cancel or diff")
@@ -937,9 +923,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                            refine=False, plan=False, no_plan=True,
                            resume=False, jsonl=False, rpc=False)
 
-    p_sessions = sub.add_parser(
-        "sessions", help="alias of `pedacito agents list` (live daemon "
-                         "sessions)")
+    p_sessions = sub.add_parser("sessions", help=t("cli.cmd.sessions"))
     p_sessions.add_argument("--json", action="store_true",
                             help="print one JSON object")
     p_sessions.add_argument("--state-dir", default=None,
@@ -1010,10 +994,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                          refine=False, plan=False, no_plan=True,
                          resume=False, jsonl=False, rpc=False)
 
-    p_cal = sub.add_parser(
-        "calibrate", help="measure the configured model (tool choice, edit "
-                          "format, honesty, long context, ...) and save a "
-                          "model card that tunes the defaults")
+    p_cal = sub.add_parser("calibrate", help=t("cli.cmd.calibrate"))
     p_cal.add_argument("--recalibrate", action="store_true",
                        help="measure again even if a fresh card exists")
     p_cal.add_argument("--all", action="store_true",
@@ -1151,8 +1132,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_profiles.add_argument("--profile", metavar="NAME")
 
     p_profile = sub.add_parser(
-        "profile",
-        help="show the hardware snapshot, speed probe and active auto-tune")
+        "profile", help=t("cli.cmd.profile"))
     prof_action = p_profile.add_mutually_exclusive_group()
     prof_action.add_argument("--show", action="store_true",
                              help="print the snapshot, last probe and tuning "
@@ -1168,9 +1148,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_profile.add_argument("--config", metavar="FILE")
     p_profile.add_argument("--profile", metavar="NAME")
 
-    p_reset = sub.add_parser(
-        "reset", help="wipe this project's Pedacito state (index, plans, "
-                      "caches, sessions); code is untouched")
+    p_reset = sub.add_parser("reset", help=t("cli.cmd.reset"))
     p_reset.add_argument("paths", nargs="*", default=["."],
                          help=argparse.SUPPRESS)
     p_reset.add_argument("--root", default=None)
@@ -1197,8 +1175,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_reset.add_argument("--config", metavar="FILE")
     p_reset.add_argument("--profile", metavar="NAME")
 
-    p_prune = sub.add_parser(
-        "prune", help="delete old sessions/backups/events, trim log.txt")
+    p_prune = sub.add_parser("prune", help=t("cli.cmd.prune"))
     p_prune.add_argument("paths", nargs="*", default=["."])
     p_prune.add_argument("--keep-sessions", type=int, default=None, metavar="N")
     p_prune.add_argument("--keep-backups", type=int, default=None, metavar="N")
@@ -1207,9 +1184,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_prune.add_argument("--config", metavar="FILE")
     p_prune.add_argument("--profile", metavar="NAME")
 
-    p_serve = sub.add_parser(
-        "serve", help="start a background dev server (registered under "
-                      ".pedacito/procs/)")
+    p_serve = sub.add_parser("serve", help=t("cli.cmd.serve"))
     p_serve.add_argument("command", nargs=argparse.REMAINDER,
                          help="the command to run; use `-- COMMAND...`")
     p_serve.add_argument("--name", default="",
@@ -1220,8 +1195,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_serve.add_argument("--config", metavar="FILE")
     p_serve.add_argument("--profile", metavar="NAME")
 
-    p_procs = sub.add_parser(
-        "procs", help="list, show logs from, or stop background servers")
+    p_procs = sub.add_parser("procs", help=t("cli.cmd.procs"))
     p_procs.add_argument("action", nargs="?", default="list",
                          choices=["list", "logs", "stop"])
     p_procs.add_argument("name", nargs="?", default="")
@@ -1233,9 +1207,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_procs.add_argument("--config", metavar="FILE")
     p_procs.add_argument("--profile", metavar="NAME")
 
-    p_lsp = sub.add_parser(
-        "lsp", help="exact symbols/diagnostics through an optional language "
-                    "server (allow_lsp)")
+    p_lsp = sub.add_parser("lsp", help=t("cli.cmd.lsp"))
     p_lsp.add_argument("--file", required=True, help="project-relative file")
     p_lsp.add_argument("--op", default="definition",
                        choices=["definition", "references", "hover",
@@ -1246,16 +1218,13 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_lsp.add_argument("--config", metavar="FILE")
     p_lsp.add_argument("--profile", metavar="NAME")
 
-    p_mcp = sub.add_parser(
-        "mcp", help="inspect named MCP servers ([mcp_servers.<name>]): "
-                    "list the tools they expose and their trust flag")
+    p_mcp = sub.add_parser("mcp", help=t("cli.cmd.mcp"))
     p_mcp.add_argument("action", nargs="?", default="list", choices=["list"])
     p_mcp.add_argument("--root", default=None)
     p_mcp.add_argument("--config", metavar="FILE")
     p_mcp.add_argument("--profile", metavar="NAME")
 
-    p_mem = sub.add_parser(
-        "memory", help="list, add or forget the facts Pedacito remembers")
+    p_mem = sub.add_parser("memory", help=t("cli.cmd.memory"))
     p_mem.add_argument("paths", nargs="*", default=["."])
     p_mem.add_argument("--add", metavar="TEXT")
     p_mem.add_argument("--forget", metavar="TEXT")
@@ -1269,9 +1238,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_mem.add_argument("--config", metavar="FILE")
     p_mem.add_argument("--profile", metavar="NAME")
 
-    p_trust = sub.add_parser(
-        "trust", help="approve this project's .pedacito.toml to run hooks, "
-                      "MCP servers and verify commands")
+    p_trust = sub.add_parser("trust", help=t("cli.cmd.trust"))
     p_trust.add_argument("paths", nargs="*", default=["."])
     p_trust.add_argument("--yes", action="store_true")
     p_trust.add_argument("--root", default=None)
@@ -1333,30 +1300,21 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_import.add_argument("--json", action="store_true",
                           help="print the plan and result as JSON")
 
-    p_tests = sub.add_parser(
-        "tests", help="show the detected test command and the tests a change "
-                      "to FILES can break")
+    p_tests = sub.add_parser("tests", help=t("cli.cmd.tests"))
     p_tests.add_argument("paths", nargs="*", default=["."])
     p_tests.add_argument("--files", nargs="*", default=[], metavar="FILE")
     p_tests.add_argument("--root", default=None)
     p_tests.add_argument("--config", metavar="FILE")
     p_tests.add_argument("--profile", metavar="NAME")
 
-    p_web = sub.add_parser(
-        "webcheck", help="static contract checks for a web project: DOM id "
-                         "references, ESM syntax in classic scripts, duplicate "
-                         "globals, undeclared imports, undefined members")
+    p_web = sub.add_parser("webcheck", help=t("cli.cmd.webcheck"))
     p_web.add_argument("paths", nargs="*", default=["."])
     p_web.add_argument("--files", nargs="*", default=[], metavar="FILE")
     p_web.add_argument("--root", default=None)
     p_web.add_argument("--config", metavar="FILE")
     p_web.add_argument("--profile", metavar="NAME")
 
-    p_dom = sub.add_parser(
-        "domcheck", help="headless DOM smoke check: load the entry page in "
-                         "Chromium, prove the module graph mounts, report "
-                         "page errors, failed loads and unbound controls "
-                         "(needs Playwright)")
+    p_dom = sub.add_parser("domcheck", help=t("cli.cmd.domcheck"))
     p_dom.add_argument("paths", nargs="*", default=["."])
     p_dom.add_argument("--entry", default="", metavar="FILE",
                        help="entry HTML to load (default: detected index "
@@ -1372,9 +1330,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_dom.add_argument("--config", metavar="FILE")
     p_dom.add_argument("--profile", metavar="NAME")
 
-    p_skills = sub.add_parser(
-        "skills", help="list, show, add, draft or rm skills (built-in, user "
-                       "and project)")
+    p_skills = sub.add_parser("skills", help=t("cli.cmd.skills"))
     p_skills.add_argument("words", nargs="*", default=[],
                           help="[list | show NAME | add NAME | draft "
                                "\"PROMPT\" | rm NAME] [PROJECT]")
@@ -1393,10 +1349,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_skills.add_argument("--config", metavar="FILE")
     p_skills.add_argument("--profile", metavar="NAME")
 
-    p_rename = sub.add_parser(
-        "rename", help="deterministic multi-file symbol rename via the AST "
-                       "and the tokenizer (no LLM calls; comments are never "
-                       "touched, strings only with --strings)")
+    p_rename = sub.add_parser("rename", help=t("cli.cmd.rename"))
     p_rename.add_argument("old", help="the existing identifier")
     p_rename.add_argument("new", help="the new identifier")
     p_rename.add_argument("--file", default="", metavar="PATH",
@@ -1455,9 +1408,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                                  default=argparse.SUPPRESS,
                                  help=t("cli.opt.lang"))
 
-    p_eval = sub.add_parser(
-        "eval", help="score the harness on built-in fixture repos (locate "
-                     "precision, edit success, tokens, cache hits)")
+    p_eval = sub.add_parser("eval", help=t("cli.cmd.eval"))
     p_eval.add_argument("--task", action="append", default=[], metavar="ID",
                         help="run only this task id; repeatable")
     p_eval.add_argument("--out", metavar="FILE", help="write the JSON report here")
@@ -1492,9 +1443,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     _add_execution_mode(p_eval)
     p_eval.add_argument("paths", nargs="*", default=["."], help=argparse.SUPPRESS)
 
-    p_bench = sub.add_parser(
-        "bench", help="run the built-in 6-project diagnostic benchmark suite "
-                      "and holdout rubric")
+    p_bench = sub.add_parser("bench", help=t("cli.cmd.bench"))
     p_bench.add_argument(
         "benchmark", nargs="?", default="",
         help="benchmark id to run, or 'all' to run all six sequentially "

@@ -73,10 +73,9 @@ def _ask_json_report(cfg, summary, *, ok: bool, files_changed, diff: str,
     redaction as logs/session files, so a secret the task text carried into
     an applied edit cannot come back out on stdout.
 
-    BUG-003: `verify_passed` is the explicit `--verify-cmd` outcome (``None``
-    when no verify command ran); `tests_status` is the separate impacted-test
-    verdict (``passed``/``failed``/``preexisting_only``/``not_run``) so a CI
-    consumer can tell an unverified run from a verified-clean one."""
+    `verify_passed` is the explicit `--verify-cmd` outcome (``None`` when no
+    verify command ran); `tests_status` uses that outcome when it ran and falls
+    back to impacted tests otherwise."""
     summary = summary or {}
 
     def clean(value) -> str:

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from . import common as _common  # noqa: F401
 from .common import *  # noqa: F401, F403
 globals().update({key: value for key, value in vars(_common).items()
@@ -433,13 +435,28 @@ def _cmd_history(args) -> int:
     if not rows:
         print("No sessions or checkpoints recorded for this project.")
     for r in rows:
-        print(f"{r['time'][:26]:<26} {r['kind']:<10} {r['id']:<28} "
+        print(f"{_history_local_time(r['time']):<25} {r['kind']:<10} "
+              f"{r['id']:<28} "
               f"{r['title']}  [{r['detail']}]")
     print(f"\nLLM usage: {totals['calls']} call(s), "
           f"{totals['prompt_tokens']:,} prompt / "
           f"{totals['completion_tokens']:,} completion tokens, "
           f"cost ${totals['cost']:.4f}")
     return 0
+
+
+def _history_local_time(value: str) -> str:
+    """Format ISO checkpoint times and legacy session-file times locally."""
+    text = str(value or "")
+    parsed = None
+    try:
+        if len(text) >= 19 and text[4:5] == "-" and "T" in text:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        else:
+            parsed = datetime.strptime(text, "%Y%m%d-%H%M%S")
+    except ValueError:
+        return text[:25]
+    return parsed.astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
 
 
 def _cmd_checkout(args) -> int:
