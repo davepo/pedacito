@@ -31,10 +31,12 @@ from .verify import (
     _dom_wanted,
     _failure_score,
     _frontend_enabled,
+    _lang_gates_enabled,
     _merge_repair_results,
     _new_contract_errors,
     _new_dom_errors,
     _new_frontend_errors,
+    _new_lang_errors,
     _new_static_errors,
     _note_tests_not_run,
     _run_shadow_tests,
@@ -1001,7 +1003,8 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
              or _loop_attr("_test_run_consent", _test_run_consent)(cfg))
     gates_wanted = (_loop_attr("_static_enabled", _static_enabled)(cfg) or _loop_attr("_frontend_enabled", _frontend_enabled)(cfg)
                     or bool(getattr(cfg, "interface_lock", True))
-                    or _loop_attr("_dom_wanted", _dom_wanted)(cfg) or bool(lsp))
+                    or _loop_attr("_dom_wanted", _dom_wanted)(cfg) or bool(lsp)
+                    or _loop_attr("_lang_gates_enabled", _lang_gates_enabled)(cfg))
     if not (tests_wanted or gates_wanted):
         _loop_attr("_note_tests_not_run", _note_tests_not_run)(root, cfg, task)
         return results, reply, None, False
@@ -1273,6 +1276,52 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             new = agent._apply_once(fixed, False, backup_dir)
             if not any(r.ok for r in new):
                 unresolved('contract', ce)
+                break
+            results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
+            reply = (reply.rstrip() + "\n\n" + fixed)
+            changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+            continue
+
+        # Non-Python deterministic gates (WP-5105): NEW tsc/biome/eslint,
+        # cargo check or go vet diagnostics on the changed TS/JS/Rust/Go files
+        # are repaired like any gate finding. Only diagnostics absent from the
+        # pre-edit baseline reach here, so pre-existing rot is not blamed on
+        # the task; a missing toolchain is unavailable, never a blocker.
+        le = _loop_attr("_new_lang_errors", _new_lang_errors)(root, cfg, changed)
+        if le:
+            tests_ok = False
+            _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "lang gate",
+                                 "\n".join(le), seen=lesson_kinds,
+                                 recordable=round_ < max_rounds)
+            print(f"  [lang gate: {len(le)} new non-Python diagnostic(s) -- "
+                  f"tests/lint subprocess skipped until they are fixed]",
+                  file=sys.stderr)
+            workspace.log_event(
+                root, "non-Python gate found new diagnostics in the applied "
+                      "edits; test/lint subprocess skipped", "ERROR")
+            events_mod.get(root, cfg).emit(
+                "tests", ok=False, score=len(le), baseline=base_score,
+                round=round_, lang_gate=True, new=len(le), fixed=0,
+                still_failing=0, pre_existing=len(base_failures),
+                violations=[str(e)[:200] for e in le[:10]])
+            if round_ >= max_rounds:
+                unresolved('lang gate', le)
+                break
+            finding = verify_mod.Finding(
+                "lang gate", "error", "",
+                "after your edits the changed TS/JS/Rust/Go files fail the "
+                "project's own deterministic checker (tsc/biome/eslint, cargo "
+                "check or go vet). These are NEW problems the edits "
+                "introduced. Fix these first:\n"
+                + "\n".join(f"- {e}" for e in le[:20]))
+            fixed = agent._repair_from_findings(task, reply, [finding],
+                                                results)
+            if not fixed:
+                unresolved('lang gate', le)     # BUG-311: keep the blocker
+                break
+            new = agent._apply_once(fixed, False, backup_dir)
+            if not any(r.ok for r in new):
+                unresolved('lang gate', le)
                 break
             results = _loop_attr("_merge_repair_results", _merge_repair_results)(results, new)
             reply = (reply.rstrip() + "\n\n" + fixed)
