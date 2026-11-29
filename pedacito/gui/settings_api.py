@@ -14,17 +14,19 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-import requests
-
 from .. import config as config_mod
 from .. import config_editor
 from .. import fileio
 from .. import i18n
 from .. import imagegen
 from .. import providers
+from .._lazy import LazyModule
 from ..config import USER_CONFIG, ConfigError
 from . import settings
 from .core import STATE
+
+# `requests` is deferred to first use so importing this module never loads it.
+requests = LazyModule("requests")
 
 SECRET_MASK_KEYS = settings.SECRET_KEYS
 _CONFIG_WRITE_LOCK = threading.Lock()

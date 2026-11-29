@@ -28,11 +28,13 @@ def test_perf_budget_schema_is_valid():
     data = quality_gate.load_perf_budget(REPO_ROOT / "perf_budget.json")
     assert data["schema_version"] == 1
     budgets = data["budgets"]
-    assert budgets["cold_import_pedacito_ms"]["max_ms"] == 900
+    assert budgets["cold_import_pedacito_ms"]["max_ms"] == 250
     assert budgets["cold_import_pedacito_ms"]["median_of"] == 5
-    assert budgets["index_fixture_50_files_ms"]["max_ms"] == 1500
+    assert budgets["cold_import_cli_ms"]["max_ms"] == 300
+    assert budgets["cold_import_cli_ms"]["median_of"] == 5
+    assert budgets["index_fixture_50_files_ms"]["max_ms"] == 600
     assert budgets["index_fixture_50_files_ms"]["median_of"] == 3
-    assert budgets["gui_api_state_poll_ms"]["max_ms"] == 150
+    assert budgets["gui_api_state_poll_ms"]["max_ms"] == 40
     assert budgets["gui_api_state_poll_ms"]["median_of"] == 5
     assert budgets["lean_prompt_max_tokens"]["max_tokens"] == 1450
     assert budgets["standard_gather_prompt_max_tokens"]["max_tokens"] == 3600
@@ -47,8 +49,9 @@ def test_perf_budget_schema_is_valid():
             "schema_version": 1,
             "budgets": {
                 "cold_import_pedacito_ms": {"max_ms": 0, "median_of": 5},
-                "index_fixture_50_files_ms": {"max_ms": 1500, "median_of": 3},
-                "gui_api_state_poll_ms": {"max_ms": 150, "median_of": 5},
+                "cold_import_cli_ms": {"max_ms": 300, "median_of": 5},
+                "index_fixture_50_files_ms": {"max_ms": 600, "median_of": 3},
+                "gui_api_state_poll_ms": {"max_ms": 40, "median_of": 5},
                 "lean_prompt_max_tokens": {"max_tokens": 1450},
                 "standard_gather_prompt_max_tokens": {"max_tokens": 3600},
             },
@@ -56,9 +59,10 @@ def test_perf_budget_schema_is_valid():
         {
             "schema_version": 1,
             "budgets": {
-                "cold_import_pedacito_ms": {"max_ms": 900, "median_of": 5},
-                "index_fixture_50_files_ms": {"max_ms": 1500, "median_of": 3},
-                "gui_api_state_poll_ms": {"max_ms": 150, "median_of": 5},
+                "cold_import_pedacito_ms": {"max_ms": 250, "median_of": 5},
+                "cold_import_cli_ms": {"max_ms": 300, "median_of": 5},
+                "index_fixture_50_files_ms": {"max_ms": 600, "median_of": 3},
+                "gui_api_state_poll_ms": {"max_ms": 40, "median_of": 5},
                 "lean_prompt_max_tokens": {"max_tokens": -1},
                 "standard_gather_prompt_max_tokens": {"max_tokens": 3600},
             },
@@ -258,19 +262,20 @@ def test_perf_multiplier_scales_ceilings_and_rejects_nonpositive(monkeypatch):
     with pytest.raises(ValueError):
         quality_gate.check_perf(REPO_ROOT, REPO_ROOT / "perf_budget.json", multiplier=0)
 
-    monkeypatch.setattr(quality_gate, "_measure_cold_import_ms", lambda _r, _n: (1000.0, [1000.0]))
+    monkeypatch.setattr(quality_gate, "_measure_cold_import_ms", lambda _r, _n: (300.0, [300.0]))
+    monkeypatch.setattr(quality_gate, "_measure_cold_import_cli_ms", lambda _r, _n: (50.0, [50.0]))
     monkeypatch.setattr(quality_gate, "_measure_index_fixture_ms", lambda _n: (200.0, [200.0]))
     monkeypatch.setattr(quality_gate, "_measure_gui_api_state_ms", lambda _n: (2.0, [2.0]))
 
     res_1x = quality_gate.check_perf(REPO_ROOT, REPO_ROOT / "perf_budget.json", multiplier=1.0)
     assert res_1x["ok"] is False
     assert res_1x["metrics"]["cold_import_pedacito_ms"]["ok"] is False
-    assert res_1x["metrics"]["cold_import_pedacito_ms"]["scaled_max_ms"] == 900.0
+    assert res_1x["metrics"]["cold_import_pedacito_ms"]["scaled_max_ms"] == 250.0
 
     res_2x = quality_gate.check_perf(REPO_ROOT, REPO_ROOT / "perf_budget.json", multiplier=2.0)
     assert res_2x["ok"] is True
     assert res_2x["metrics"]["cold_import_pedacito_ms"]["ok"] is True
-    assert res_2x["metrics"]["cold_import_pedacito_ms"]["scaled_max_ms"] == 1800.0
+    assert res_2x["metrics"]["cold_import_pedacito_ms"]["scaled_max_ms"] == 500.0
 
 
 def test_ci_workflow_wires_quality_gates_job():

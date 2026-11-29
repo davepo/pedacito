@@ -266,7 +266,7 @@ def backup_snapshots() -> list:
     out = []
     if root is None:
         return out
-    for d in workspace.list_backups(root)[:MAX_BACKUPS]:
+    for d in STATE.list_backups_cached(root)[:MAX_BACKUPS]:
         try:
             n = sum(1 for p in d.rglob("*") if p.is_file())
             when = d.stat().st_mtime
@@ -274,6 +274,10 @@ def backup_snapshots() -> list:
             n, when = 0, 0.0
         out.append({"name": d.name, "files": n, "time": when})
     return out
+
+
+_plan_cache: dict[tuple, dict] = {}
+_plan_cache_lock = threading.Lock()
 
 
 def plan_payload() -> dict:
@@ -285,20 +289,32 @@ def plan_payload() -> dict:
     if path is None:
         return {"path": "", "exists": False, "text": "", "tasks": [],
                 "mtime": 0}
+    resolved = Path(path).resolve()
     try:
-        text = Path(path).read_text(encoding="utf-8", errors="replace")
-        mtime = Path(path).stat().st_mtime_ns
+        st = resolved.stat()
+        key = (str(resolved), st.st_mtime_ns, st.st_size)
+        with _plan_cache_lock:
+            hit = _plan_cache.get(key)
+        if hit is not None:
+            return dict(hit)          # shallow copy; callers never mutate it
+        text = resolved.read_text(encoding="utf-8", errors="replace")
+        mtime = st.st_mtime_ns
     except OSError:
         return {"path": str(path), "exists": False, "text": "", "tasks": [],
                 "mtime": 0}
     shown = str(path)
     if root is not None:
         try:
-            shown = Path(path).resolve().relative_to(root.resolve()).as_posix()
+            shown = resolved.relative_to(root.resolve()).as_posix()
         except ValueError:
             pass
-    return {"path": shown, "exists": True, "text": text,
-            "tasks": jobs.parse_plan(text), "mtime": mtime}
+    payload = {"path": shown, "exists": True, "text": text,
+               "tasks": jobs.parse_plan(text), "mtime": mtime}
+    with _plan_cache_lock:
+        _plan_cache[key] = payload
+        if len(_plan_cache) > 8:
+            _plan_cache.clear()
+    return dict(payload)
 
 
 # --- routes ---------------------------------------------------------------------

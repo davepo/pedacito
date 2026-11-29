@@ -31,6 +31,7 @@ DEFAULT_ALLOWLIST_PATH = REPO_ROOT / "scripts" / "dead_code_allowlist.json"
 
 _REQUIRED_PERF_KEYS = (
     "cold_import_pedacito_ms",
+    "cold_import_cli_ms",
     "index_fixture_50_files_ms",
     "gui_api_state_poll_ms",
     "lean_prompt_max_tokens",
@@ -56,6 +57,7 @@ def load_perf_budget(path: Path = DEFAULT_BUDGET_PATH) -> dict[str, Any]:
             raise ValueError(f"perf_budget.json missing budget entry: {key}")
     for key in (
         "cold_import_pedacito_ms",
+        "cold_import_cli_ms",
         "index_fixture_50_files_ms",
         "gui_api_state_poll_ms",
     ):
@@ -475,6 +477,23 @@ def _measure_cold_import_ms(root: Path, median_of: int) -> tuple[float, list[flo
     return statistics.median(samples), samples
 
 
+def _measure_cold_import_cli_ms(root: Path, median_of: int) -> tuple[float, list[float]]:
+    samples: list[float] = []
+    for _ in range(median_of):
+        t0 = time.perf_counter()
+        subprocess.run(
+            [sys.executable, "-c", "import pedacito.cli"],
+            cwd=str(root),
+            shell=False,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    return statistics.median(samples), samples
+
+
 def _measure_index_fixture_ms(median_of: int) -> tuple[float, list[float]]:
     from pedacito import index as index_mod
     from pedacito.config import Config
@@ -540,6 +559,12 @@ def check_perf(
     )
     import_limit = float(import_cfg["max_ms"]) * multiplier
 
+    cli_cfg = budgets["cold_import_cli_ms"]
+    cli_med, cli_samples = _measure_cold_import_cli_ms(
+        root, int(cli_cfg["median_of"])
+    )
+    cli_limit = float(cli_cfg["max_ms"]) * multiplier
+
     index_cfg = budgets["index_fixture_50_files_ms"]
     index_med, index_samples = _measure_index_fixture_ms(int(index_cfg["median_of"]))
     index_limit = float(index_cfg["max_ms"]) * multiplier
@@ -555,6 +580,13 @@ def check_perf(
             "base_max_ms": float(import_cfg["max_ms"]),
             "scaled_max_ms": round(import_limit, 2),
             "ok": import_med <= import_limit,
+        },
+        "cold_import_cli_ms": {
+            "median_ms": round(cli_med, 2),
+            "samples_ms": [round(x, 2) for x in cli_samples],
+            "base_max_ms": float(cli_cfg["max_ms"]),
+            "scaled_max_ms": round(cli_limit, 2),
+            "ok": cli_med <= cli_limit,
         },
         "index_fixture_50_files_ms": {
             "median_ms": round(index_med, 2),

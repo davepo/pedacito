@@ -93,29 +93,74 @@ def ts_guarded(fn):
 
 
 _TS_DISABLED_REASON = ""
-try:
-    from tree_sitter_language_pack import get_parser
-    try:
-        from tree_sitter_language_pack import DownloadError as _DownloadError
-    except ImportError:                                   # pragma: no cover
-        _DownloadError = OSError
-    _ts_version = ""
-    try:
-        _ts_version = _dist_version("tree-sitter")
-    except PackageNotFoundError:                       # pragma: no cover
-        pass
-    if _ts_version and not _tree_sitter_is_safe(_ts_version):
-        get_parser = None
-        TS_AVAILABLE = False
-        _TS_DISABLED_REASON = (
-            f"tree-sitter {_ts_version} is unsafe (py-tree-sitter#472: "
-            "segfault on live Node objects); install tree-sitter<0.26")
-    else:
-        TS_AVAILABLE = True
-except ImportError:                                    # pragma: no cover
-    get_parser = None
-    TS_AVAILABLE = False
-    _TS_DISABLED_REASON = "tree-sitter-language-pack is not installed"
+_ts_version = ""
+# The language pack's `DownloadError` (replaced on load); `OSError` is the
+# safe fallback so callers can still catch a failed grammar download.
+_DownloadError = OSError
+
+# Tree-sitter is imported lazily (see `_ensure_ts_loaded`), so `import
+# pedacito.index` -- and any Python-only project -- never pays for
+# `tree_sitter` / `tree_sitter_language_pack`. `TS_AVAILABLE` and `get_parser`
+# are resolved through the module `__getattr__` below, so existing callers
+# (`from .chunker_ts import TS_AVAILABLE`) still work and trigger the load on
+# first use.
+_TS_INIT_LOCK = threading.Lock()
+_TS_INITIALIZED = False
+
+
+def _ensure_ts_loaded() -> None:
+    """Import tree-sitter once, under a lock, and publish the result as module
+    globals (`get_parser`, `_DownloadError`, `_ts_version`, `TS_AVAILABLE`,
+    `_TS_DISABLED_REASON`). Idempotent: later calls are a single flag check.
+    Never raises -- an unimportable or unsafe tree-sitter simply sets
+    `TS_AVAILABLE = False` with a reason, exactly as the old module-scope
+    import did."""
+    global _TS_INITIALIZED, _TS_DISABLED_REASON, _ts_version, _DownloadError
+    if _TS_INITIALIZED:
+        return
+    with _TS_INIT_LOCK:
+        if _TS_INITIALIZED:
+            return
+        reason = ""
+        version = ""
+        parser = None
+        download_error = OSError
+        try:
+            from tree_sitter_language_pack import get_parser as _gp
+            parser = _gp
+            try:
+                from tree_sitter_language_pack import DownloadError as _de
+                download_error = _de
+            except ImportError:                           # pragma: no cover
+                pass
+            try:
+                version = _dist_version("tree-sitter")
+            except PackageNotFoundError:                 # pragma: no cover
+                pass
+            if version and not _tree_sitter_is_safe(version):
+                parser = None
+                reason = (
+                    f"tree-sitter {version} is unsafe (py-tree-sitter#472: "
+                    "segfault on live Node objects); install tree-sitter<0.26")
+        except ImportError:                              # pragma: no cover
+            reason = "tree-sitter-language-pack is not installed"
+        globals()["get_parser"] = parser
+        _DownloadError = download_error
+        globals()["TS_AVAILABLE"] = parser is not None
+        _ts_version = version
+        globals()["_ts_version"] = version
+        _TS_DISABLED_REASON = reason
+        _TS_INITIALIZED = True
+
+
+def __getattr__(name: str):
+    """Resolve the tree-sitter-dependent module attributes lazily, so any
+    `from .chunker_ts import TS_AVAILABLE` (or a bare `chunker_ts.get_parser`)
+    loads tree-sitter only at first use."""
+    if name in ("TS_AVAILABLE", "get_parser"):
+        _ensure_ts_loaded()
+        return globals().get(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # File extension -> tree-sitter grammar name. The "typescript" grammar rejects
 # JSX, hence the separate "tsx".
@@ -200,10 +245,11 @@ def _get_parser(language: str):
     language pack fetches the grammar), so it retries twice with a short
     backoff before raising :class:`TreeSitterUnavailableError` -- which the
     callers catch and degrade gracefully to whole-file chunking."""
+    _ensure_ts_loaded()
     parsers = _thread_parsers()
     p = parsers.get(language)
     if p is None:
-        if get_parser is None:
+        if get_parser is None:  # noqa: F821  (set by _ensure_ts_loaded)
             raise TreeSitterUnavailableError(
                 "tree-sitter is unavailable"
                 + (f" ({_TS_DISABLED_REASON})" if _TS_DISABLED_REASON else ""))
@@ -214,7 +260,7 @@ def _get_parser(language: str):
                 last: BaseException | None = None
                 for attempt, wait in enumerate((0.0, 0.5, 1.0), 1):
                     try:
-                        p = get_parser(language)
+                        p = get_parser(language)  # noqa: F821
                         break
                     except (OSError, _DownloadError) as e:
                         last = e
@@ -832,7 +878,7 @@ def chunk_source_ts(rel_path: str, src: str, language: str,
     Never raises on malformed source: tree-sitter is error-tolerant, so a
     broken file just degrades to fewer/coarser chunks.
     """
-    if not TS_AVAILABLE:
+    if not TS_AVAILABLE:  # noqa: F821  (resolved via __getattr__)
         raise RuntimeError(
             "tree-sitter and tree-sitter-language-pack are required for "
             "JS/TS indexing; install the 'js' extra or fall back to "
@@ -1329,7 +1375,7 @@ def chunk_source_ruby(rel_path: str, src: str, class_split_lines: int = 60,
     Top-level `require`/`require_relative`/`load` calls stand in for
     `imports`, since Ruby's grammar has no import-statement node.
     """
-    if not TS_AVAILABLE:
+    if not TS_AVAILABLE:  # noqa: F821  (resolved via __getattr__)
         raise RuntimeError(
             "tree-sitter and tree-sitter-language-pack are required for "
             "Ruby indexing; install the 'js' extra or fall back to "
@@ -2043,6 +2089,7 @@ def chunk_file_ts(rel_path: str, src: str, ext: str,
     The cyclic garbage collector is paused by `ts_nodes` while the
     tree-sitter nodes are alive (py-tree-sitter#472); nodes are freed by
     reference counting when the call returns, so nothing accumulates."""
+    _ensure_ts_loaded()
     lang = LANG_BY_EXT[ext.lower()]
     if lang == "ruby":
         return chunk_source_ruby(rel_path, src, class_split_lines,
@@ -2062,7 +2109,8 @@ def has_syntax_error(text: str, language: str) -> tuple[bool, int | None]:
     """Return (has_error, line) for `text` parsed as `language`; line is the
     1-based line of the first ERROR node, else None. edits.py's post-edit
     syntax check, the counterpart of `ast.parse` for Python."""
-    if not TS_AVAILABLE:
+    _ensure_ts_loaded()
+    if not TS_AVAILABLE:  # noqa: F821  (resolved via __getattr__)
         # callers must skip the check when unavailable
         raise RuntimeError("tree-sitter is not installed; cannot check syntax")
     parser = _get_parser(language)
