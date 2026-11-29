@@ -55,6 +55,12 @@ headless browser (playwright). Or pick one: `pip install -e ".[vision]"` or
 
 `pip install -e ".[keyring]"` adds OS keychain support: `api_key = "keyring:<service>/<account>"` and `api_key_keyring` read the key from your keychain instead of a file.
 
+`pip install -e ".[desktop]"` adds the native pywebview desktop shell for
+`pedacito gui` (Windows WebView2 / macOS WKWebView / Linux GTK-Qt), with native
+file/folder pickers, drag-and-drop paths and pop-out windows. `pedacito gui`
+falls back to the browser GUI automatically when the extra (or its WebView
+runtime) is unavailable, and `pdc gui --browser` forces the browser GUI.
+
 <details>
 <summary>Install from source (development)</summary>
 

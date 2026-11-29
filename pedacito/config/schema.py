@@ -1245,6 +1245,22 @@ class Config:
     # reminding users to run `pedacito update` regularly. false opts out.
     show_update_reminder: bool = True
 
+    # --- Secure remote workspace & mobile PWA (WP-5204) ------------------------
+    # Whether `pdc serve --host <addr>` may bind a non-loopback address at all.
+    # Off by default: enabling it (or passing --allow-remote) only takes effect
+    # with TLS configured. This is an execution/network field, so a project's
+    # own `.pedacito.toml` cannot enable it until `pedacito trust`.
+    remote_allow: bool = False
+    # Lifetime, in seconds, of the HMAC-signed bearer token a paired remote
+    # device receives at POST /api/remote/pair. Default 3600 (1 hour), capped
+    # at 86400 (24 hours) regardless of config.
+    remote_token_ttl_s: int = 3600
+    # Remote/PWA sessions are read-only by default: they may inspect diffs,
+    # status, logs and approve/deny `--channels` permission prompts, but cannot
+    # write files or run shell commands unless --remote-write is explicitly
+    # passed. An execution field: trust-gated like remote_allow.
+    remote_read_only: bool = True
+
     # Bookkeeping for `pedacito config`; not settings.
     sources: dict = None
     profiles: dict = None
@@ -1599,7 +1615,8 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "daemon_auto_start", "max_parallel_sessions",
                "notify_webhook_url", "notify_webhook_events",
                "permission_relay_channels", "permission_relay_timeout_s",
-               "schedules", "watch_rules")
+               "schedules", "watch_rules",
+               "remote_allow", "remote_token_ttl_s", "remote_read_only")
 
 
 # Events the notifiers understand (pedacito/notify.py): run finished, run

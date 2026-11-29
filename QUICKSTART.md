@@ -1230,6 +1230,8 @@ only the map is stale.
 | `pedacito pkg install|uninstall|list|audit|reload` | Manage local/Git packages, the SHA-256 lockfile and package capability audits |
 | `pedacito worktree create\|list\|remove NAME` | Manage isolated git worktrees |
 | `pedacito serve --root PROJ --name web -- npm run dev` | Start a named background server for the project |
+| `pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed` | Serve the secure remote workspace + mobile PWA (device pairing, TLS, read-only review) |
+| `pedacito connect user@host:/project [--port N] [--dry-run]` | Open an argv-only SSH tunnel to a remote workspace |
 | `pedacito procs --root PROJ [logs\|stop NAME] [--all]` | List, tail or stop the project's background servers. The list hides superseded stopped entries; `--all` shows them |
 | `pedacito lsp --root PROJ --file F --line N --op definition` | Ask the project's language server for definitions, references or hover |
 
