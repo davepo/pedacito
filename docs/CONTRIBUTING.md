@@ -38,7 +38,7 @@ Run `python scripts/quality_gate.py --all --json` for a machine-readable report 
 | Path | Role |
 |---|---|
 | `pedacito/cli.py` | Argument parser and every `pedacito` subcommand |
-| `pedacito/config.py` | The `Config` dataclass, defaults, TOML loading, presets |
+| `pedacito/config/` | The `Config` dataclass, defaults, TOML loading, presets, endpoint classification and templates |
 | `pedacito/index.py`, `chunker*.py` | Project parsing into units with exact line ranges |
 | `pedacito/agent.py`, `loop.py`, `tools.py` | Gather loop, actions and the answer phase |
 | `pedacito/edits.py`, `verify.py` | Edit blocks, repair and verification |

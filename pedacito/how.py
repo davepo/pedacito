@@ -469,11 +469,17 @@ def build_corpus(docs_root: Path | None = None,
             chunks.extend(_split_large(chunk))
 
     pkg = Path(__file__).resolve().parent
-    for path in sorted(pkg.glob("*.py")):
+    source_paths = sorted(pkg.glob("*.py"))
+    # The config package was split into a subpackage (WP-5001A); keep its
+    # modules searchable, including the starter/reference templates.
+    config_pkg = pkg / "config"
+    if config_pkg.is_dir():
+        source_paths.extend(sorted(config_pkg.glob("*.py")))
+    for path in source_paths:
         if path.name == "how.py":
             # Its text mentions every setting and would crowd out the real docs.
             continue
-        rel = f"pedacito/{path.name}"
+        rel = f"pedacito/{path.relative_to(pkg).as_posix()}"
         try:
             source = path.read_text(encoding="utf-8")
             found = chunk_source(rel, source)
@@ -481,7 +487,7 @@ def build_corpus(docs_root: Path | None = None,
             continue
         for chunk in found:
             chunks.extend(_split_large(chunk))
-        if path.name == "config.py":
+        if path.name == "templates.py" and path.parent == config_pkg:
             for chunk in _string_constants(rel, source):
                 chunks.extend(_split_large(chunk))
     return chunks
@@ -643,7 +649,8 @@ def select_references(question: str, chunks: list[Chunk], cfg: Config,
     if terms & _CONFIG_WORDS:
         template = next(
             (c for c in chunks
-             if c.file == "pedacito/config.py" and c.qualname == "TEMPLATE"),
+             if c.file == "pedacito/config/templates.py"
+             and c.qualname == "TEMPLATE"),
             None)
         add(template)
 

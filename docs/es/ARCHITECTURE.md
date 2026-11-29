@@ -1080,7 +1080,7 @@ respaldos y archivos de eventos más recientes y recorta `log.txt`.
   notificaciones `session/update` salen del mismo flujo de eventos que emite `rpc`.
 - **`pedacito/rpc.py`**: `params.question` en `explain`, `--events on|off` y `--describe`. El `id` del
   cliente se conserva junto a `req_id` en los eventos transmitidos.
-- **`pedacito/config.py: _endpoint_is_local`**: el único predicado de localidad (loopback, `.local`,
+- **`pedacito/config/endpoints.py: _endpoint_is_local`**: el único predicado de localidad (loopback, `.local`,
   RFC 1918, CGNAT RFC 6598 / Tailscale, link-local, ULA de IPv6, etiquetas de proveedor local).
   `config`, `llm`, `modelcard`, `servers`, `model_catalog` y `cli` delegan en él.
 - **Volcado a `pedacito/tools.py` (scratch)**: las observaciones grandes de las acciones que producen

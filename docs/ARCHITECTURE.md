@@ -1077,7 +1077,7 @@ backups and event files and trims `log.txt`.
   event stream that `rpc` emits.
 - **`pedacito/rpc.py`** — `params.question` on `explain`, `--events on|off` and
   `--describe`. The caller's `id` is kept next to `req_id` on streamed events.
-- **`pedacito/config.py: _endpoint_is_local`** — the single locality predicate
+- **`pedacito/config/endpoints.py: _endpoint_is_local`** — the single locality predicate
   (loopback, `.local`, RFC 1918, RFC 6598 CGNAT / Tailscale, link-local, IPv6
   ULA, local provider labels). `config`, `llm`, `modelcard`, `servers`,
   `model_catalog` and `cli` all delegate to it.
