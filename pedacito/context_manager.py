@@ -132,7 +132,8 @@ class ContextManager:
                 indexes.append(folded[-1])
             if len(copied) > 2:
                 indexes.append(len(copied) - 2)
-            cc = {"type": "ephemeral", "ttl": ttl if ttl in ("5m", "1h") else "5m"}
+            cc = ({"type": "ephemeral", "ttl": "1h"} if ttl == "1h"
+                  else {"type": "ephemeral"})
             for index in list(dict.fromkeys(indexes))[:4]:
                 copied[index]["cache_control"] = dict(cc)
         elif "openai" in kind or "responses" in kind:
