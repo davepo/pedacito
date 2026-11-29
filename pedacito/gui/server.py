@@ -629,6 +629,41 @@ def _desktop_capabilities(q, body=None):
                  "drag_drop_paths": False, "popouts": False}
 
 
+# --- remote workspace routes (WP-5204) ----------------------------------------
+# Statically registered so the POST route inventory and CSRF/Content-Type audit
+# always cover `/api/remote/*`; `remote_server.install_routes(manager)` binds
+# the live `RemoteManager` here without mutating `POST_ROUTES` keys at runtime.
+REMOTE_MANAGER = None
+
+
+@get("/api/remote/status")
+def _remote_status(q, body=None):
+    if REMOTE_MANAGER is None:
+        return 404, {"ok": False, "detail": "remote workspace mode is not active"}
+    return REMOTE_MANAGER.handle_status()
+
+
+@post("/api/remote/pair")
+def _remote_pair(q, body=None):
+    if REMOTE_MANAGER is None:
+        return 404, {"ok": False, "detail": "remote workspace mode is not active"}
+    return REMOTE_MANAGER.handle_pair(body or {})
+
+
+@post("/api/remote/revoke")
+def _remote_revoke(q, body=None):
+    if REMOTE_MANAGER is None:
+        return 404, {"ok": False, "detail": "remote workspace mode is not active"}
+    return REMOTE_MANAGER.handle_revoke(body or {})
+
+
+@post("/api/remote/permission")
+def _remote_permission(q, body=None):
+    if REMOTE_MANAGER is None:
+        return 404, {"ok": False, "detail": "remote workspace mode is not active"}
+    return REMOTE_MANAGER.handle_permission(body or {})
+
+
 # --- optional extras (pedacito.deps): status and confirmation-gated install ---
 
 @get("/api/deps")
