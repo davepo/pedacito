@@ -963,6 +963,9 @@ CLI_COMMANDS = [
              "help": "loopback port; 0 lets the OS choose an ephemeral one"},
             {"flag": "--foreground",
              "help": "keep the daemon in this process instead of detaching"},
+            {"flag": "--channels NAME[,NAME...]",
+             "help": "enable permission-relay channels (ntfy, pushover, slack, "
+                     "telegram, pwa) already listed in permission_relay_channels"},
             {"flag": "--json", "help": "print one JSON object"},
         ],
         "notes": [
@@ -1003,6 +1006,9 @@ CLI_COMMANDS = [
             {"flag": "cancel SESSION_ID", "help": "cancel a running session"},
             {"flag": "diff SESSION_ID", "help": "show a session's redacted diff"},
             {"flag": "--message TEXT", "help": "steering message (with steer)"},
+            {"flag": "--channels NAME[,NAME...]",
+             "help": "filter the session list to those using the named relay "
+                     "channels (and show each session's relay status)"},
             {"flag": "--json", "help": "print one JSON object"},
         ],
         "notes": [

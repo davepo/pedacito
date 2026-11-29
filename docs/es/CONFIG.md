@@ -955,6 +955,8 @@ de política por proyecto puede endurecerla:
 | `daemon_auto_start` | bool | false | Iniciar automáticamente el daemon en segundo plano para una ejecución. Es un interruptor de ejecución: la configuración de un proyecto no puede activarlo hasta `pedacito trust`. |
 | `subagent_max_parallel` | entero | `3` | Límite de subagentes que pueden ejecutarse en paralelo. |
 | `max_parallel_sessions` | entero | `3` | Límite (validado 1–16) de sesiones en segundo plano (`--background`) que el daemon loopback ejecuta a la vez; un envío por encima del límite se rechaza hasta que una termine o se cancele. Sujeto a confianza como `daemon_auto_start`. |
+| `permission_relay_channels` | lista de tablas | `[]` | Canales de webhook (`ntfy`, `pushover`, `slack`, `telegram`, `pwa`) que reciben avisos de permiso aparcados de sesiones en segundo plano/sin cabeza del daemon para aprobar/denegar a distancia. Cada entrada es una tabla con `name`, `kind`, `url` y los opcionales `token_env` / `secret_env` / `timeout_s`. Es un interruptor de red/retransmisión: la configuración de un proyecto no puede apuntar avisos de permiso a un host hasta `pedacito trust` (ver las reglas de retransmisión más abajo). |
+| `permission_relay_timeout_s` | float | `120.0` | Segundos máximos que una sesión en segundo plano espera una aprobación/denegación remota antes de fallar en cerrado (denegar). Acota tanto la expiración del aviso de retransmisión como el tiempo de espera del intermediario de permisos. |
 
 Los cinco modos forman una retícula estricta: `plan` ⊂ `ask` ⊂ `accept-edits` ⊂
 `workspace-write` ⊂ `danger`, y un subagente solo puede *intersectar* (nunca
