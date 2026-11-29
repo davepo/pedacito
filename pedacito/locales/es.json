@@ -88,6 +88,7 @@
   "cli.tools.off": "no",
   "cli.allow_tool.unknown": "Nombre de herramienta desconocido para --allow-tool: {name}. Nombres conocidos: {known}.",
   "cli.opt.allow_tool": "restaura una herramienta que la poda dinámica quitó, solo para esta tarea (repetible); la configuración, el consentimiento y la política siguen aplicando",
+  "cli.opt.channels": "canales de retransmisión de permisos separados por coma para habilitar (ntfy, pushover, slack, telegram, pwa), por nombre o tipo; solo se usan los canales ya listados en permission_relay_channels",
   "autopsy.category.unread_edit": "una edición apuntó a un archivo que la tarea nunca leyó",
   "autopsy.category.format_error": "una edición generada no superó la comprobación de sintaxis",
   "autopsy.category.truncation": "un contenido o una observación se cortó",

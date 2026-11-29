@@ -88,6 +88,7 @@
   "cli.tools.off": "off",
   "cli.allow_tool.unknown": "Unknown tool name for --allow-tool: {name}. Known names: {known}.",
   "cli.opt.allow_tool": "restore one tool that dynamic pruning removed, for this task only (repeatable); config, consent and policy still apply",
+  "cli.opt.channels": "comma-separated permission-relay channels to enable (ntfy, pushover, slack, telegram, pwa), by name or kind; only channels already in permission_relay_channels are used",
   "autopsy.category.unread_edit": "an edit targeted a file this task never read",
   "autopsy.category.format_error": "a generated edit failed its syntax check",
   "autopsy.category.truncation": "a payload or observation was cut off",

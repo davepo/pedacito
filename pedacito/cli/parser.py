@@ -142,6 +142,16 @@ def _add_background_flags(p):
                         "instead of an isolated git worktree")
 
 
+def _add_channels_flag(p):
+    """--channels NAME[,NAME...]: select configured permission-relay channels
+    (ntfy, pushover, slack, telegram, pwa) by name or kind. Only channels that
+    are already listed in `permission_relay_channels` (an EXEC_FIELDS setting)
+    are enabled; the flag can never point a permission prompt at a host the
+    trusted config does not already name."""
+    p.add_argument("--channels", metavar="NAME[,NAME...]", default=None,
+                   help=i18n.t("cli.opt.channels"))
+
+
 def _add_allow_tool(p):
     """--allow-tool NAME: restore one action dynamic pruning removed, for this
     task only. Never overrides config, capability, consent or policy."""
@@ -578,6 +588,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     _add_execution_mode(p_ask)
     _add_allow_tool(p_ask)
     _add_background_flags(p_ask)
+    _add_channels_flag(p_ask)
 
     p_explain = sub.add_parser(
         "explain", help=t("cli.cmd.explain"))
@@ -871,6 +882,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                                "per-user state folder)")
     p_daemon.add_argument("--json", action="store_true",
                           help="print one JSON object")
+    _add_channels_flag(p_daemon)
     p_daemon.set_defaults(apply=False, review=False, no_review=True,
                           refine=False, plan=False, no_plan=True,
                           resume=False, jsonl=False, rpc=False)
@@ -887,6 +899,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                           help="steering message (with steer)")
     p_agents.add_argument("--json", action="store_true",
                           help="print one JSON object")
+    _add_channels_flag(p_agents)
     p_agents.set_defaults(apply=False, review=False, no_review=True,
                            refine=False, plan=False, no_plan=True,
                            resume=False, jsonl=False, rpc=False)
@@ -1562,6 +1575,6 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
 
 
 __all__ = ["_add_common", "_add_execution_mode", "_add_background_flags",
-           "_add_allow_tool", "_finite_fraction", "_reject_nonfinite",
-           "build_parser"]
+           "_add_allow_tool", "_add_channels_flag", "_finite_fraction",
+           "_reject_nonfinite", "build_parser"]
 
