@@ -599,6 +599,7 @@ class AcpServer:
             "params": {
                 "task": text,
                 "apply": rpc._flag(params.get("apply"), default=False),
+                "plan": params.get("plan"),
                 "events": True,
             },
         }
@@ -792,10 +793,110 @@ class AcpServer:
         if not sid:
             return
         path = str(frame.get("path") or "")
-        entries = [{"content": path or "plan updated", "priority": "medium",
-                    "status": "in_progress"}]
+        entries = []
+        if path:
+            try:
+                for line in Path(path).read_text(
+                        encoding="utf-8", errors="replace").splitlines():
+                    text = line.strip()
+                    if not text.startswith("- [") or len(text) < 6:
+                        continue
+                    mark = text[3:4].lower()
+                    status = ("completed" if mark == "x" else
+                              "failed" if mark in ("!", "-") else "pending")
+                    entries.append({
+                        "content": text[5:].strip(), "priority": "medium",
+                        "status": status,
+                    })
+                if entries and all(e["status"] == "pending" for e in entries):
+                    entries[0]["status"] = "in_progress"
+            except OSError:
+                entries = []
+        if not entries:
+            entries = [{"content": path or "plan updated",
+                        "priority": "medium", "status": "in_progress"}]
         self._session_update(sid, {"sessionUpdate": "plan",
                                    "entries": entries})
+
+    def _session_set_mode(self, req_id: Any, params: dict) -> dict | None:
+        session = self._session(params)
+        cfg = session.get("cfg")
+        mode = str(params.get("mode") or "").strip().lower()
+        if mode not in ("plan", "code"):
+            raise AcpError(-32602, "mode must be 'plan' or 'code'")
+        current = str(getattr(cfg, "permission_mode", "ask") or "ask")
+        if cfg is not None:
+            if mode == "plan":
+                if current != "plan":
+                    cfg._permission_mode_before_plan = current
+                cfg.permission_mode = "plan"
+            elif current == "plan":
+                cfg.permission_mode = str(
+                    getattr(cfg, "_permission_mode_before_plan", "") or "ask")
+        permission_mode = str(getattr(cfg, "permission_mode", "ask") or "ask")
+        self._session_update(session["id"], {
+            "sessionUpdate": "current_mode_update",
+            "currentModeId": mode,
+        })
+        if mode == "plan":
+            self._plan_update({"path": self._current_plan_path(session)})
+        if bool(params.get("execute")):
+            if mode != "code":
+                raise AcpError(-32602, "plan execution requires mode 'code'")
+            if params.get("confirmed") is not True:
+                raise AcpError(
+                    -32602, "plan execution requires confirmed=true")
+            self._execute_plan(req_id, session)
+            return None
+        return {"sessionId": session["id"], "mode": mode,
+                "permission_mode": permission_mode}
+
+    @staticmethod
+    def _current_plan_path(session: dict) -> Path | None:
+        root = Path(session["root"])
+        plans = root / ".pedacito" / "plans"
+        try:
+            candidates = sorted(
+                (p for p in plans.glob("*.md") if p.is_file()),
+                key=lambda p: p.stat().st_mtime_ns,
+            )
+        except OSError:
+            candidates = []
+        if candidates:
+            return candidates[-1]
+        cfg = session.get("cfg")
+        raw = str(getattr(cfg, "auto_plan_file", "") or "PLAN.md")
+        path = Path(raw)
+        return path if path.is_absolute() else root / path
+
+    def _execute_plan(self, req_id: Any, session: dict) -> None:
+        root = Path(session["root"])
+        candidate = self._current_plan_path(session)
+        if candidate is None:
+            raise AcpError(-32002, "there is no plan artifact to execute")
+        try:
+            from . import security as security_mod
+            path = security_mod.resolve_safe_path(root, candidate)
+        except (OSError, ValueError, security.SecurityError) as exc:
+            raise AcpError(-32602, f"invalid plan path: {exc}") from exc
+        if security.is_sensitive_path(path):
+            raise AcpError(-32602, "sensitive files cannot be used as plans")
+        try:
+            plan_text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise AcpError(-32002, f"cannot read plan: {exc}") from exc
+        task = (
+            "Execute the following user-approved plan in its listed order. "
+            "Use the existing checklist as the source of truth, verify each "
+            "step, and do not replace it with a newly generated plan.\n\n"
+            + plan_text
+        )
+        self._prompt(req_id, {
+            "sessionId": session["id"],
+            "prompt": [{"type": "text", "text": task}],
+            "apply": True,
+            "plan": False,
+        })
 
     # ------------------------------------------------------------------ #
     # permissions (agent -> client request, client response back to RPC)
@@ -893,6 +994,17 @@ class AcpServer:
                 if notify:
                     return
                 self._prompt(req_id, params)
+                return
+            elif method == "session/set_mode":
+                result = self._session_set_mode(req_id, params)
+                if result is None:
+                    return
+            elif method == "session/execute_plan":
+                if notify:
+                    return
+                self._session_set_mode(req_id, {
+                    **params, "mode": "code", "execute": True,
+                })
                 return
             elif method == "session/cancel":
                 self._cancel(req_id, params, notify=notify)

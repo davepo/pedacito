@@ -1133,6 +1133,8 @@ config --reference` prints the annotated template. Key settings:
 | `answer_mode` | `""` | `rebuild` / `continue` / `auto`; empty = model card, then `auto` (hosted) or `rebuild` (local). |
 | `compaction` | `"deterministic"` | How folded lookups are summarised: `deterministic`, `model`, or `off` (legacy per-turn clipping). |
 | `idle_compact_seconds` | `0` | Wall-clock seconds of idle before an interactive session compacts its stored conversation into a STATE digest (preserving the byte-identical `messages[0:2]` KV prefix). `0` = disabled. |
+| `context_compaction_ratio` | `0.78` | Fraction of the context window at which unified conversation compaction is triggered; valid range is greater than 0 and at most 1. |
+| `max_read_batch_workers` | `4` | Bounded worker count for contiguous read-only interleaved tool batches; clamped to `1..8`. Mutating tools remain serial. |
 | `rank_map` | true | Rank the map for the task when it doesn't all fit. |
 | `repo_brief` / `max_brief_tokens` | true / 500 | Deterministic orientation block above the map. |
 | `verify_answer` | `"deterministic"` | `off` / `deterministic` / `full`: check edits before writing them. |

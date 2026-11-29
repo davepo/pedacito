@@ -280,6 +280,14 @@ _plan_cache: dict[tuple, dict] = {}
 _plan_cache_lock = threading.Lock()
 
 
+def _plan_message(key: str, **values) -> str:
+    try:
+        lang = STATE.user_language()
+    except Exception:
+        lang = "en"
+    return i18n.t(f"gui.plan.api.{key}", lang=lang, **values)
+
+
 def plan_payload() -> dict:
     with STATE.lock:
         path, root = STATE.plan_path, STATE.root
@@ -1509,6 +1517,48 @@ def _review_file(q, body=None):
 @get("/api/plan")
 def _plan(q, body=None):
     return 200, plan_payload()
+
+
+@get("/api/plan/diff")
+def _plan_diff(q, body=None):
+    from .. import plan as plan_mod
+    info = plan_payload()
+    if not info.get("exists"):
+        return 404, {"ok": False, "detail": _plan_message("missing")}
+    old = (q.get("old") or [""])[0]
+    new = (q.get("new") or [info.get("text", "")])[0]
+    if len(str(old)) + len(str(new)) > 1_000_000:
+        return 413, {"ok": False, "detail": _plan_message("diff_too_large")}
+    return 200, {"ok": True, "diff": plan_mod.diff_plan_text(old, new)}
+
+
+@post("/api/plan/toggle-mode")
+def _plan_toggle_mode(q, body):
+    with STATE.lock:
+        cfg = STATE.cfg
+        busy = STATE.job is not None and STATE.job.active
+    if cfg is None:
+        return 409, {"ok": False, "detail": _plan_message("no_project")}
+    if busy:
+        return 409, {"ok": False, "detail": _plan_message("busy")}
+    requested = str(body.get("mode") or "").strip().lower()
+    current = str(getattr(cfg, "permission_mode", "ask") or "ask").lower()
+    if requested not in ("plan", "code", "toggle", ""):
+        return 400, {"ok": False,
+                     "detail": _plan_message("invalid_mode")}
+    if requested == "toggle" or not requested:
+        requested = "code" if current == "plan" else "plan"
+    if requested == "plan":
+        if current != "plan":
+            cfg._permission_mode_before_plan = current
+        cfg.permission_mode = "plan"
+    else:
+        cfg.permission_mode = (
+            str(getattr(cfg, "_permission_mode_before_plan", "") or "ask")
+            if current == "plan" else current)
+    mode = str(getattr(cfg, "permission_mode", "ask") or "ask")
+    STATE.bus.publish("plan_mode", permission_mode=mode)
+    return 200, {"ok": True, "permission_mode": mode}
 
 
 @get("/api/prompt/report")
@@ -2945,6 +2995,100 @@ def _plan_save(q, body):
         path = STATE.plan_path or (STATE.root / STATE.cfg.auto_plan_file)
     Path(path).write_text(str(body.get("text", "")), encoding="utf-8")
     return 200, {"ok": True}
+
+
+@post("/api/plan/revise")
+def _plan_revise(q, body):
+    from .. import plan as plan_mod
+    from .. import workspace as workspace_mod
+    with STATE.lock:
+        root = STATE.root
+        busy = STATE.job is not None and STATE.job.active
+        old_path = STATE.plan_path
+    if root is None:
+        return 409, {"ok": False, "detail": _plan_message("no_project")}
+    if busy:
+        return 409, {"ok": False, "detail": _plan_message("busy")}
+    text = str(body.get("text") or "")
+    if len(text) > 1_000_000:
+        return 413, {"ok": False, "detail": _plan_message("too_large")}
+    old_text = ""
+    if old_path is not None:
+        try:
+            old_text = Path(old_path).read_text(encoding="utf-8")
+        except OSError:
+            pass
+    stamp = workspace_mod.stamp()
+    rel = Path(".pedacito") / "plans" / f"{stamp}.md"
+    suffix = 1
+    while (root / rel).exists():
+        rel = Path(".pedacito") / "plans" / f"{stamp}-{suffix}.md"
+        suffix += 1
+    try:
+        path = security.resolve_safe_path(root, rel)
+    except (security.SecurityError, OSError, ValueError) as exc:
+        return 400, {"ok": False,
+                     "detail": _plan_message("invalid_path", reason=exc)}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        return 500, {"ok": False,
+                     "detail": _plan_message("save_failed", reason=exc)}
+    with STATE.lock:
+        STATE.plan_path = path
+    return 200, {
+        "ok": True, "path": path.relative_to(root).as_posix(),
+        "diff": plan_mod.diff_plan_text(old_text, text),
+        "plan": plan_payload(),
+    }
+
+
+@post("/api/plan/execute")
+def _plan_execute(q, body):
+    with STATE.lock:
+        root, cfg, path = STATE.root, STATE.cfg, STATE.plan_path
+        busy = STATE.job is not None and STATE.job.active
+    if root is None or cfg is None:
+        return 409, {"ok": False, "detail": _plan_message("no_project")}
+    if busy:
+        return 409, {"ok": False, "detail": _plan_message("busy")}
+    info = plan_payload()
+    if not info.get("exists"):
+        return 404, {"ok": False, "detail": _plan_message("missing")}
+    target = Path(path or (root / info["path"]))
+    try:
+        target = security.resolve_safe_path(root, target)
+    except (security.SecurityError, OSError, ValueError) as exc:
+        return 400, {"ok": False,
+                     "detail": _plan_message("invalid_path", reason=exc)}
+    if security.is_sensitive_path(target):
+        return 400, {"ok": False, "detail": _plan_message("sensitive")}
+    current = str(getattr(cfg, "permission_mode", "ask") or "ask")
+    if current == "plan":
+        cfg.permission_mode = str(
+            getattr(cfg, "_permission_mode_before_plan", "") or "ask")
+    opts = {
+        "text": "", "plan_file": str(target), "plan_only": False,
+        "apply": True, "run": "apply", "write": "apply",
+        "verify": "", "repair": "", "creative": bool(
+            getattr(cfg, "creative_mode", False)),
+    }
+    job = jobs.spawn(
+        "auto", "executing reviewed plan",
+        lambda current_job: jobs.run_auto(current_job, opts),
+        echo=lambda: jobs.echo_submission("auto", {
+            "text": _plan_message("execute_user"),
+            "plan_file": info["path"],
+        }),
+    )
+    if job is None:
+        return 409, {"ok": False, "detail": _plan_message("busy")}
+    STATE.bus.publish("plan_mode", permission_mode=str(
+        getattr(cfg, "permission_mode", "ask") or "ask"))
+    return 200, {"ok": True, "job": job.id,
+                 "permission_mode": str(getattr(cfg, "permission_mode", "ask")
+                                        or "ask")}
 
 
 @post("/api/spec/refine")

@@ -6,6 +6,7 @@ import { html, useEffect, useMemo, useState } from '../vendor.js';
 import { LiveStreamDrawer, PDC, S, callSettings, consolidateSession, emit, job, stop } from '../app.js';
 
 const planEdit = { current: null };
+let planDiff = '';
 
 
 function applyPlanPayload(j) {
@@ -78,9 +79,31 @@ function loadPromptReport(force) {
 
 function savePlan() {
   const text = planEdit.current ? planEdit.current.value : '';
-  PDC.api('/api/plan', { text: text }).then((j) => {
-    if (j.ok) { PDC.toast('Plan saved.'); S.ui.planEditing = false; loadPlan(); }
+  PDC.api('/api/plan/revise', { text: text }).then((j) => {
+    if (j.ok) {
+      planDiff = j.diff || '';
+      if (j.plan) applyPlanPayload(j.plan);
+      PDC.toast(PDC.t('gui.plan.saved', null, 'Plan saved; review the diff below.'));
+      S.ui.planEditing = false;
+      emit();
+      loadPlan();
+    }
     else PDC.toast(j.detail || 'could not save', true);
+  });
+}
+
+
+function togglePlanMode() {
+  const current = String((S.status || {}).permission_mode || 'ask');
+  const mode = current === 'plan' ? 'code' : 'plan';
+  PDC.api('/api/plan/toggle-mode', { mode: mode }).then((j) => {
+    if (!j.ok) {
+      PDC.toast(j.detail || PDC.t(
+        'gui.plan.mode_error', null, 'Could not change permission mode.'), true);
+      return;
+    }
+    S.status.permission_mode = j.permission_mode || mode;
+    emit();
   });
 }
 
@@ -425,6 +448,10 @@ function PlanPane() {
     <section class="panel" id="planPanel">
       <div class="panel-head">
         <h2>${PDC.t('gui.panel.plan', null, 'Plan')}</h2>
+        <button class="small" disabled=${running}
+                onClick=${() => togglePlanMode()}>
+          ${PDC.t((S.status || {}).permission_mode === 'plan' ? 'gui.plan.mode_code' : 'gui.plan.mode_plan',
+            null, (S.status || {}).permission_mode === 'plan' ? 'Code Mode' : 'Plan Mode')}</button>
         ${S.ui.planGenerating ? html`<span class="badge">${PDC.t('gui.plan.new_plan', null, 'new plan\u2026')}</span>`
           : tasks.length ? html`<span class="badge">${done}/${tasks.length}</span>` : null}
         <span class="muted small-text grow mono" id="planPath">${p.exists ? p.path : ''}</span>
@@ -436,6 +463,7 @@ function PlanPane() {
                   onClick=${() => PDC.runPlan()}>${PDC.t('gui.run', null, 'Run')}</button>` : null}
       </div>
       <div id="planBody" hidden=${S.ui.planEditing}>
+        ${planDiff ? html`<details class="plan-diff"><summary>${PDC.t('gui.plan.diff', null, 'Plan revision diff')}</summary><pre>${planDiff}</pre></details>` : null}
         ${S.ui.planGenerating ? html`
           <div class="tip"><b>${PDC.t('gui.plan.generating', null, 'Generating new plan\u2026')}</b><br>${PDC.t('gui.plan.generating_desc', null, 'The previous checklist is complete; the planner is replacing it for this goal.')}</div>`
         : !p.exists ? html`
@@ -456,4 +484,4 @@ function PlanPane() {
 }
 
 
-export { planEdit, applyPlanPayload, loadPlan, loadPromptReport, savePlan, calChoicesTip, tuneTip, CalibrationBadge, LlmHeartbeat, TelemetryBar, actParts, ilvBrief, InterleavedFeed, ActivityPane, PlanPane };
+export { planEdit, applyPlanPayload, loadPlan, loadPromptReport, savePlan, togglePlanMode, calChoicesTip, tuneTip, CalibrationBadge, LlmHeartbeat, TelemetryBar, actParts, ilvBrief, InterleavedFeed, ActivityPane, PlanPane };

@@ -886,6 +886,8 @@ class InputMixin:
             self._toggle_mouse()
         elif key == "F3":
             self._toggle_lang()
+        elif key == "SHIFT_TAB":
+            self._toggle_plan_mode()
         elif key == "CTRL_O":
             self.toggle_tool_card()
         elif key == "MOUSE_CLICK":

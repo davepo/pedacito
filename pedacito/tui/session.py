@@ -66,6 +66,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                  lang: str | None = None):
         self.root = Path(str(root)).expanduser().resolve()
         self.cfg = cfg if cfg is not None else config_mod.Config()
+        self._active_plan_path: Path | None = None
+        self._permission_mode_before_plan = str(
+            getattr(self.cfg, "_permission_mode_before_plan", "") or "ask")
         self.lang = i18n.detect_lang(lang, self.cfg)
         i18n.set_current_lang(self.lang)
         # The active palette is shared with the GUI. Loading is tolerant:

@@ -803,6 +803,13 @@ class LLMClient:
 
     def __init__(self, cfg):
         self.cfg = cfg
+        from .. import context_manager as context_manager_mod
+        self.context_manager = context_manager_mod.ContextManager(
+            cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
+        self.cache_metrics: dict[str, float] = {
+            "cache_hit_ratio": 0.0, "cache_hit_tokens": 0.0,
+            "cache_input_tokens": 0.0, "cache_write_tokens": 0.0,
+        }
         # Tiered local-MoE execution (Strata/Avalon): floor the output budget
         # so a reasoning block is not cut mid-thought, pin a single stream,
         # and keep the long timeout that covers weight loading and a 30k
@@ -2042,6 +2049,10 @@ class LLMClient:
         """Fold one response's usage into the stats; returns the call record
         handed to `on_call`."""
         usage = usage or {}
+        try:
+            self.cache_metrics = self.context_manager.record_cache_metrics(usage)
+        except Exception:
+            pass
         pt = int(usage.get("prompt_tokens") or 0)
         ct = int(usage.get("completion_tokens") or 0)
         reported_prompt = pt
@@ -2393,6 +2404,18 @@ class LLMClient:
                         "\n\nReply with one JSON object only, no prose. "
                         f"Fields: {fields}.\nExample of a well-formed "
                         "reply:\n" + _schema_example(fmt_schema))
+        cache_provider = ("openai" if _is_remote(self.cfg.base_url) else "local")
+        cached_msgs = self.context_manager.apply_cache_breakpoints(
+            msgs, provider=cache_provider,
+            ttl=str(getattr(self.cfg, "prompt_cache_ttl", "5m") or "5m"))
+        cache_hint = {}
+        if cached_msgs:
+            cache_hint = dict(cached_msgs[0].pop("_pedacito_cache", {}) or {})
+        for message in cached_msgs:
+            message.pop("_pedacito_cache", None)
+            message.pop("cache_control", None)
+        msgs = cached_msgs
+        payload["messages"] = msgs
         key = getattr(self.cfg, "prompt_cache_key", "") or ""
         if key:
             from ..providers import cache_key, provider_for
@@ -2401,6 +2424,12 @@ class LLMClient:
                                     self.cfg.model).cache_key_ok \
                     and _is_remote(self.cfg.base_url):
                 payload["prompt_cache_key"] = key
+        elif cache_hint.get("prompt_cache_key"):
+            from ..providers import provider_for
+            if provider_for(self.cfg.base_url,
+                            self.cfg.model).cache_key_ok \
+                    and _is_remote(self.cfg.base_url):
+                payload["prompt_cache_key"] = cache_hint["prompt_cache_key"]
         self._apply_acceleration(payload)
 
         prompt_est = estimate_messages(msgs, self.estimate_tokens)
@@ -2986,6 +3015,9 @@ class LLMClient:
                      or "5m").strip().lower()
         if cache_ttl not in ("5m", "1h"):
             cache_ttl = "5m"
+        if cache_enabled:
+            msgs = self.context_manager.apply_cache_breakpoints(
+                msgs, provider="anthropic", ttl=cache_ttl)
 
         # Hosted sampling: omit temperature unless opted in, and never send
         # below 1.0 to Claude 4.7+ (the provider table's omit_temperature).
@@ -3537,6 +3569,14 @@ class LLMClient:
                 resp_schema = fmt_schema
 
         msgs = self._apply_outbound_guard({"messages": msgs}).get("messages", msgs)
+        tagged_msgs = self.context_manager.apply_cache_breakpoints(
+            msgs, provider="gemini")
+        self.last_gemini_prefix_tag = str(
+            (tagged_msgs[0].get("_pedacito_cache") or {}).get(
+                "prefix_segment", "")) if tagged_msgs else ""
+        msgs = tagged_msgs
+        for message in msgs:
+            message.pop("_pedacito_cache", None)
 
         hosted, pinned_temp = _hosted_sampling(self.cfg)
         omit_temp = _omit_hosted_temp(self.cfg, hosted, pinned_temp)
@@ -3737,8 +3777,26 @@ class LLMClient:
             temp = None
 
         pkey = ""
+        cache_provider = (str(getattr(self.cfg, "provider", "") or "")
+                         or ("openai" if _is_remote(self.cfg.base_url)
+                             else "local"))
+        tagged_msgs = self.context_manager.apply_cache_breakpoints(
+            msgs, provider=cache_provider,
+            ttl=str(getattr(self.cfg, "prompt_cache_ttl", "5m") or "5m"))
+        cache_hint = dict(
+            tagged_msgs[0].get("_pedacito_cache") or {}) if tagged_msgs else {}
+        msgs = tagged_msgs
+        for message in msgs:
+            message.pop("_pedacito_cache", None)
+            message.pop("cache_control", None)
         if getattr(self.cfg, "prompt_cache_key", "") and _is_remote(self.cfg.base_url):
             pkey = cache_key(self.cfg)
+        elif cache_hint.get("prompt_cache_key") \
+                and _is_remote(self.cfg.base_url):
+            from ..providers import provider_for
+            if provider_for(self.cfg.base_url,
+                            self.cfg.model).cache_key_ok:
+                pkey = str(cache_hint["prompt_cache_key"])
 
         payload = transport_openai.build_request(
             self.cfg, msgs, max_tokens, stream=stream, disable_thinking=want_off,
