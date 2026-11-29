@@ -645,11 +645,15 @@ class Agent:
     def _repair_source(self, failures, prev_blocks: str = "") -> str:
         return _repair_mod.repair_source(self, failures, prev_blocks=prev_blocks)
 
-    def _apply_counted(self, reply: str, dry_run: bool, backup_dir=None) -> list:
-        return _answer_mod.apply_counted(self, reply, dry_run, backup_dir=backup_dir)
+    def _apply_counted(self, reply: str, dry_run: bool, backup_dir=None,
+                       allow_whole_file: bool = False) -> list:
+        return _answer_mod.apply_counted(self, reply, dry_run, backup_dir=backup_dir,
+                                         allow_whole_file=allow_whole_file)
 
-    def _apply_once(self, reply: str, dry_run: bool, backup_dir=None) -> list:
-        return _answer_mod.apply_once(self, reply, dry_run, backup_dir=backup_dir)
+    def _apply_once(self, reply: str, dry_run: bool, backup_dir=None,
+                    allow_whole_file: bool = False) -> list:
+        return _answer_mod.apply_once(self, reply, dry_run, backup_dir=backup_dir,
+                                      allow_whole_file=allow_whole_file)
 
     def _write_allowlist(self):
         return _answer_mod.write_allowlist(self)

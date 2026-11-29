@@ -691,7 +691,8 @@ def check_incremental_hunk(agent, task: str, gathered: str, rel: str,
                     f">>>>>>> END_SYMBOL\n"
                     f"Never copy a whole file into a reply: it runs past the "
                     f"output limit and is cut off mid-line.")], []
-    results = agent._apply_once(reply, dry_run=True)
+    results = agent._apply_once(reply, dry_run=True,
+                                allow_whole_file=not symbol)
     # Run the syntax gate explicitly (verify.check also invokes it; the
     # duplicate is cheap and keeps this microloop's contract self-evident).
     # Coverage is a BATCH verdict: mid-batch, every clause the later
@@ -976,7 +977,8 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                     pre_bytes = (agent.index.root / rel).read_bytes()
                 except OSError:
                     pre_bytes = None
-                applied = agent._apply_once(reply, False, backup_dir)
+                applied = agent._apply_once(reply, False, backup_dir,
+                                            allow_whole_file=not symbol)
                 if applied and all(getattr(r, "ok", False) for r in applied):
                     try:
                         index_mod.reindex_file(agent.index, rel, agent.cfg,
@@ -1989,7 +1991,10 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
     baseline: dict[str, list[str]] = {}
     if post_check:
         agent._baseline_findings(baseline, _agent_attr("parse_edits", parse_edits)(reply))
-    results = agent._apply_counted(reply, dry_run, backup_dir)
+    # A first reply cut off before any block completed is re-asked for a whole
+    # file; the re-emitted empty-SEARCH whole-file form is deliberate.
+    results = agent._apply_counted(reply, dry_run, backup_dir,
+                                   allow_whole_file=cont_rounds > 0)
     # Captured before the repair loop reassigns `reply`; used by the
     # completion loop below.
     delivered = {_norm_key(b.file) for b in _agent_attr("parse_edits", parse_edits)(reply)}
@@ -2001,6 +2006,11 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
     # cap every round. Floor 2048 keeps one real block possible.
     full_answer = max(512, int(getattr(agent.cfg, "max_tokens_answer",
                                        40000) or 40000))
+    # A repair reply that was cut off and re-asked with the explicit
+    # "empty-SEARCH whole-file" instruction is a deliberate whole-file rewrite:
+    # its empty SEARCH is the point, not an accident (BUG-008's guard is for
+    # the un-asked empty-SEARCH the model invents on its own).
+    allow_whole = False
     for _round in range(repair_rounds):
         failures = [r for r in results if not r.ok]
         if not failures:
@@ -2110,6 +2120,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             # (empty-SEARCH whole-file form) can fit under the cap.
             print("[repair reply was cut off mid-block; re-asking for "
                   "one small block]", file=sys.stderr)
+            allow_whole = True
             reply = agent._chat_at(
                 "temperature_repair",
                 [
@@ -2141,7 +2152,8 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
         good = [r for r in results if r.ok]
         if post_check:
             agent._baseline_findings(baseline, _agent_attr("parse_edits", parse_edits)(reply))
-        results = good + agent._apply_counted(reply, dry_run, backup_dir)
+        results = good + agent._apply_counted(reply, dry_run, backup_dir,
+                                              allow_whole_file=allow_whole)
 
     # Completion loop: the answer prompt lets the model split a multi-file
     # task across turns. When a cleanly finished reply defers the rest, run
@@ -2346,16 +2358,19 @@ def baseline_findings(agent, baseline: dict, edits) -> None:
     for rel in fresh:
         baseline[rel] = found.get(rel, [])
 
-def apply_counted(agent, reply: str, dry_run: bool, backup_dir=None) -> list:
+def apply_counted(agent, reply: str, dry_run: bool, backup_dir=None,
+                  allow_whole_file: bool = False) -> list:
     """`_apply_once` for apply()'s rounds, counting SEARCH blocks that
     matched nowhere (the eval's `search_mismatches`)."""
-    results = agent._apply_once(reply, dry_run, backup_dir)
+    results = agent._apply_once(reply, dry_run, backup_dir,
+                                allow_whole_file=allow_whole_file)
     agent.search_mismatches += sum(
         1 for r in results
         if not r.ok and "search block not found" in r.message)
     return results
 
-def apply_once(agent, reply: str, dry_run: bool, backup_dir=None) -> list:
+def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
+               allow_whole_file: bool = False) -> list:
     """One parse-and-apply pass, with no repair round-trip. Duplicate FILE
     headers are not merged: apply_edits groups blocks by path and needs
     them separate to detect renames. SYMBOL anchors are resolved to line
@@ -2450,13 +2465,15 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None) -> list:
         return failed + _agent_attr("apply_edits_atomic", apply_edits_atomic)(
             agent.index.root, edits, backup=agent.cfg.backup,
             backup_dir=backup_dir, cfg=agent.cfg,
-            allowlist=agent._write_allowlist())
+            allowlist=agent._write_allowlist(),
+            allow_whole_file=allow_whole_file)
     if edits:
         failed += _agent_attr("apply_edits", apply_edits)(agent.index.root, edits,
                               backup=agent.cfg.backup, dry_run=dry_run,
                               backup_dir=backup_dir, cfg=agent.cfg,
                               allowlist=None if dry_run
-                              else agent._write_allowlist())
+                              else agent._write_allowlist(),
+                              allow_whole_file=allow_whole_file)
     return failed
 
 def write_allowlist(agent):
