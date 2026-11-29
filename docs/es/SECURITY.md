@@ -983,6 +983,39 @@ colocarlos en una URL del daemon.
   y consentimiento, la confianza del proyecto, el motor de políticas ni el corredor de
   permisos. Una herramienta permitida sigue pidiendo cada permiso que necesite.
 
+## MCP 2.0, búsqueda web conectable y cuarentena de contaminación (v0.5.2)
+
+- **MCP 2.0** habla el protocolo `2025-03-26` (aceptando `2024-11-05`). Los servidores con
+  nombre pueden añadir `scopes`, una tabla `oauth` (`client_id`, `authorization_url`,
+  `token_url`) y `allow_sampling` / `allow_elicitation` (ambos false por defecto). OAuth usa
+  **OAuth 2.1 + PKCE S256** con verificación en tiempo constante del `state`, un callback de
+  loopback y un intercambio de token solo-HTTPS con `allow_redirects=False` y comprobación
+  SSRF; los tokens viven en el llavero del sistema (servicio `pedacito-mcp-oauth`) y se
+  refrescan automáticamente. Las `annotations` de herramienta (`readOnlyHint`,
+  `destructiveHint`, `idempotentHint`, `openWorldHint`) se pliegan en un `risk_level`; una
+  herramienta con `destructiveHint`/`openWorldHint`, o una herramienta de un servidor no
+  confiable, siempre requiere el corredor de permisos y nunca puede aprobarse automáticamente.
+- **El muestreo/elicitación iniciados por el servidor** (`sampling/createMessage`,
+  `elicitation/create`) se deniegan salvo que el servidor lo permita *y* el corredor lo
+  apruebe; el texto muestreado se limita (`max_tokens <= 1024`), se escanea en busca de
+  secretos, se redacta y se etiqueta como no confiable.
+- **La búsqueda web conectable** (`web_search_provider`, `searxng_url`,
+  `web_search_api_key_env`, `web_search_allow_domains`, `web_search_deny_domains`) ancla cada
+  petición de proveedor mediante `webfetch._PinnedAdapter` con `trust_env=False` y
+  `allow_redirects=False`, rechaza destinos loopback/privados/metadata salvo que estén
+  explícitamente en `fetch_allowed_hosts`, y cae a DuckDuckGo cuando un proveedor no está
+  configurado o es inalcanzable. Todas son `EXEC_FIELDS`, así que un `.pedacito.toml` no
+  confiable no puede habilitarlas.
+- **La cuarentena de contaminación** (`taint_mode`, predeterminado `warn`) registra las
+  observaciones no confiables en la sesión activa. Bajo `strict` (o `warn` con inyección
+  detectada) el turno queda en cuarentena: las capacidades que mutan (`shell`, `write`,
+  exfiltración de red, MCP destructivo) no pueden aprobarse por `auto-safe`/`auto-classified`
+  y deben pasar por el corredor humano, o fallar cerrado en modo desatendido con un evento
+  `taint_quarantined`.
+- **`pdc mcp serve`** expone solo herramientas de solo lectura de Pedacito (`find`,
+  `outline`, `callers`, `context`, `read`) por stdio, todas detrás de `resolve_safe_path` y
+  las exclusiones de archivos sensibles, con stdio UTF-8 en toda plataforma.
+
 ## Reportar una vulnerabilidad
 
 Por favor abre un aviso de seguridad privado en el repositorio de GitHub, o escribe a

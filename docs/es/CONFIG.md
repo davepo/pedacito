@@ -362,28 +362,41 @@ enabled = true                          # false: park this server
 
 [mcp_servers.jira]
 url = "http://127.0.0.1:8000/mcp"       # Streamable HTTP instead of stdio
+
+# Extras de MCP 2.0 (opcionales, sujetos a confianza con la tabla del servidor):
+# scopes = ["docs:read"]                 # scopes OAuth para este servidor
+# oauth = { client_id = "...", authorization_url = "...",
+#           token_url = "...", keyring_account = "mcp-jira" }
+# allow_sampling = false                 # muestreo iniciado por el servidor, opcional
+# allow_elicitation = false              # elicitación iniciada por el servidor, opcional
 ```
 
-Todo se **poda por tarea**. Una vez por sesión el puente lista las herramientas de cada
-servidor habilitado (un presupuesto de 5 segundos por servidor; un servidor caído
-simplemente no aporta nada), puntúa los nombres y descripciones de las herramientas contra el
-texto de la tarea e inyecta como máximo cuatro coincidencias como firmas de una línea en el
-prompt de recolección. `mcp_call` se ofrece en el esquema de acciones solo cuando al menos
-una herramienta coincide, y el modelo solo puede llamar a lo que se le mostró: las herramientas
-irrelevantes de un servidor concurrido son invisibles, y el esquema por defecto para quienes
-no configuran nada permanece idéntico byte a byte.
+Los servidores MCP 2.0 también pueden anunciar **anotaciones de riesgo de herramienta** —
+`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` — que el puente pliega en un
+`risk_level` de `low`/`medium`/`high`. Una herramienta anotada con
+`destructiveHint` u `openWorldHint` (o que corre en un servidor no marcado como `trusted`)
+siempre consulta al intermediario de permisos antes de ejecutarse; `auto-safe` jamás puede
+aprobarla automáticamente.
 
-Todo está **sujeto a permiso por llamada**. Un servidor marcado como `trusted = true`
-se ejecuta en silencio; en cualquier otro servidor cada llamada consulta al intermediario de permisos con
-el servidor, la herramienta y los argumentos exactos en el diálogo (categoría **MCP Tool**),
-y un rechazo devuelve un texto fijo que le dice al modelo que continúe solo con las herramientas
-locales del repositorio. El texto devuelto se limita a unos `max_read_tokens`
-tokens con una nota de truncamiento. Los archivos `.pedacito.toml` de proyecto no pueden definir
-servidores en absoluto (la misma compuerta de confianza que `hooks` y los ajustes de shell): los servidores
-con nombre provienen de tu configuración de usuario, o de un proyecto en el que confiaste explícitamente.
+Para servidores HTTP Streamable, **OAuth 2.1 + PKCE** (`client_id`, `authorization_url`,
+`token_url`) guarda el token en tu llavero del sistema (servicio `pedacito-mcp-oauth`, vía el extra
+opcional `keyring`) y lo refresca automáticamente antes de cada petición. `pdc mcp login
+<nombre>` / `pdc mcp logout <nombre>` dirigen el flujo. El `sampling/createMessage` y el
+`elicitation/create` iniciados por el servidor se deniegan salvo que ese servidor ponga
+`allow_sampling = true` / `allow_elicitation = true` *y* el intermediario de permisos lo apruebe.
+
+Cuando un servidor expone más de cuatro herramientas, el puente cambia el catálogo por una única
+acción ligera `tool_search` que devuelve las mejores coincidencias a demanda, preservando el
+presupuesto de ≤4 herramientas activas para modelos 4B–9B sin mutar jamás los dos primeros
+mensajes de la conversación. El texto devuelto por cada llamada se limita a unos
+`max_read_tokens` tokens con una nota de truncamiento.
 
 ```bash
 pedacito mcp list        # what the bridge sees for this project, pruned view
+pedacito mcp status      # transporte, confianza, scopes, oauth, muestreo por servidor
+pedacito mcp login docs  # OAuth login para un servidor con tabla oauth
+pedacito mcp restart docs  # descarta la sesión y el listado en caché de un conector
+pedacito mcp serve --root .   # expone las herramientas de solo lectura de Pedacito por stdio
 ```
 
 En la GUI, **⚙ Settings → MCP Servers** agrega, edita, prueba, habilita, confía
@@ -392,6 +405,50 @@ configuración de usuario (un archivo de proyecto necesita confianza primero). E
 se sirve en `GET /api/mcp/tools`. Consulta
 [Técnicas §30](../../TECHNIQUES.es.md)
 para saber por qué la poda tiene esta forma.
+
+## Búsqueda web conectable (`web_search`)
+
+`web_search` corre sobre una pila de proveedores conectables en vez de un único motor fijo:
+
+| Ajuste | Predeterminado | Significado |
+|---|---|---|
+| `web_search_provider` | `searxng` | `searxng`, `brave`, `tavily`, `exa`, `google`, `deepseek` o `ddg`. |
+| `searxng_url` | `""` | Endpoint JSON de SearXNG autohospedado (`http://host:8888`). Debe pasar la protección SSRF salvo que esté en `fetch_allowed_hosts`. |
+| `web_search_api_key_env` | `""` | Variable de entorno con la clave de brave/tavily/exa/google/deepseek. |
+| `web_search_allow_domains` | `[]` | Restringe los resultados a estos dominios (coincidencia por sufijo). |
+| `web_search_deny_domains` | `[]` | Nunca devuelve resultados de estos dominios. |
+
+```toml
+web_search_provider = "searxng"
+searxng_url = "http://127.0.0.1:8888"   # o un proveedor hospedado + env de api key
+web_search_allow_domains = ["docs.python.org"]
+web_search_deny_domains = ["example.com"]
+```
+
+`searxng` es el predeterminado cuando `searxng_url` está configurado; sin él (y sin una clave
+de API para otro proveedor) la búsqueda cae a DuckDuckGo. Cada petición se ancla contra SSRF
+(`webfetch._PinnedAdapter`, `trust_env=False`, `allow_redirects=False`), los resultados llevan
+citas numeradas `[1]`…`[N]`, y el turno que los lee queda marcado como contaminado para la
+política de cuarentena. Todas estas claves son sumideros de ejecución/red, así que el
+`.pedacito.toml` de un proyecto no confiable no puede establecerlas hasta `pedacito trust`.
+
+## Modo de contaminación / cuarentena (`taint_mode`)
+
+`taint_mode` (`"off"` | `"warn"` | `"strict"`, predeterminado `"warn"`) controla qué ocurre
+después de que un turno observa contenido externo no confiable — un `web_search`, un `fetch`
+o la respuesta de un servidor MCP no confiable:
+
+* `"off"` — nunca poner en cuarentena.
+* `"warn"` — poner el turno en cuarentena solo cuando la observación dispara la detección de
+  inyección (frases con forma de instrucción dirigidas al asistente).
+* `"strict"` — cuarentena después de *cualquier* observación externa.
+
+Un turno en cuarentena no puede aprobar automáticamente una capacidad que muta (`shell`,
+`write`, exfiltración de red, herramientas MCP destructivas): se omiten `auto-safe` /
+`auto-classified` y la acción debe pasar por la aprobación explícita del intermediario de
+permisos, o fallar cerrado en modo desatendido con un evento `taint_quarantined`. `taint_mode`
+es un interruptor de ejecución, así que un archivo de proyecto necesita `pedacito trust` para cambiarlo.
+
 
 ## Oráculo de API sin conexión (`api_oracle_exec`)
 
