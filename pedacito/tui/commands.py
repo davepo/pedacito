@@ -45,6 +45,8 @@ Pedacito TUI commands
                             first; Enter/y accepts, n keeps Auto)
   /auto! GOAL               force the multi-step Auto loop (skip the
                             Task-mode suggestion)
+  /goal <condition>         continuous /goal loop: iterate until the condition
+                            holds, with deterministic gates and a bounded budget
   /plan [GOAL|execute]      review a diffable plan, or execute the reviewed plan
   /consolidate /compact     compact the live context and save a handoff
   /profile [NAME]           list profiles, or switch to NAME
@@ -206,6 +208,8 @@ Comandos de Pedacito TUI
   /new DIR PROMPT           crear un proyecto nuevo en DIR y cambiar a él
   /auto OBJETIVO            planificar OBJETIVO y ejecutar cada tarea en vivo
   /auto! OBJETIVO           forzar el ciclo multi-paso Auto sin sugerencia
+  /goal <condición>         ciclo continuo /goal: iterar hasta que la condición
+                            se cumpla, con puertas deterministas y presupuesto
   /plan [OBJETIVO|execute]  revisar el diff del plan o ejecutar el plan revisado
   /consolidate /compact     compactar el contexto y guardar un traspaso
   /profile [NOMBRE]         listar perfiles o cambiar a NOMBRE
@@ -1007,6 +1011,49 @@ class CommandsMixin:
         self._sync_telemetry()
         self._redraw(force=True)
 
+    def run_goal(self, arg: str) -> None:
+        """`/goal <condition>`: continuous loop with deterministic gates and a
+        bounded budget (max_iterations, max_cost, max_minutes, stall cap)."""
+        condition = " ".join(str(arg or "").split())
+        if not condition:
+            self._append("Usage: /goal <condition>", "error")
+            return
+        self._evict_servers()
+        client, agent, idx = self._ensure_backend()
+        cfg = self.cfg
+        self._append(f"\u00bb /goal {condition}", "user")
+        if not self._security_outbound_guard(condition):
+            self._redraw(force=True)
+            return
+        self._refresh_warmup(client)
+
+        def work():
+            from .. import goal_loop
+            spec = goal_loop.GoalSpec(
+                condition=condition,
+                max_iterations=int(cfg.goal_max_iterations or 10),
+                max_minutes=float(cfg.goal_max_minutes or 30.0),
+                use_scout_verifier=True,
+            )
+            return goal_loop.run_goal_loop(self.root, cfg, client, idx, spec)
+
+        holder = self._run_in_worker(work)
+        error = holder.get("error")
+        if error is not None:
+            self._append(f"ERROR: {error}", "error")
+        else:
+            result = holder.get("result")
+            if result is not None:
+                verb = "met" if result.met else result.stop_reason
+                self._append(
+                    f"goal: {verb} after {len(result.iterations)} iteration(s), "
+                    f"${result.total_cost_usd:.4f}, {result.total_elapsed_s:.1f}s",
+                    "system")
+        self._security_notice()
+        self._report_run_telemetry(holder)
+        self._sync_telemetry()
+        self._redraw(force=True)
+
     def run_new(self, arg: str) -> None:
         """`/new DIR PROMPT`: scaffold a brand-new project, switching this
         session's active root into DIR BEFORE the first LLM call -- the same
@@ -1425,6 +1472,9 @@ class CommandsMixin:
             return
         if cmd == "auto!":
             self.run_auto(arg)
+            return
+        if cmd == "goal":
+            self.run_goal(arg)
             return
         if cmd == "plan":
             if arg.strip().lower() == "execute":

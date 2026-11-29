@@ -657,6 +657,73 @@ def _cmd_auto(args, cfg, client, idx, root: Path) -> int:
     return code
 
 
+def _cmd_goal(args, cfg, client, idx, root: Path) -> int:
+    """`pedacito goal`: continuous `/goal` loop with deterministic gates and an
+    optional fast scout/verifier check, bounded by iterations/cost/minutes."""
+    from .. import goal_loop
+
+    condition = str(getattr(args, "condition", "") or "").strip()
+    if not condition:
+        print("ERROR: -c/--condition is required.", file=sys.stderr)
+        return 2
+
+    spec = goal_loop.GoalSpec(
+        condition=condition,
+        verify_cmd=str(getattr(args, "verify", None) or "").strip(),
+        max_iterations=(args.max_iterations
+                        if getattr(args, "max_iterations", None) is not None
+                        else int(cfg.goal_max_iterations or 10)),
+        max_cost_usd=(args.max_cost
+                      if getattr(args, "max_cost", None) is not None else 0.0),
+        max_minutes=(args.max_minutes
+                     if getattr(args, "max_minutes", None) is not None
+                     else float(cfg.goal_max_minutes or 30.0)),
+        use_scout_verifier=not bool(getattr(args, "no_verifier", False)),
+    )
+
+    try:
+        result = goal_loop.run_goal_loop(root, cfg, client, idx, spec)
+    except Exception as exc:  # SandboxRefused and other fail-closed errors
+        print(f"goal error: {exc}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "json", False):
+        import json as _json
+        payload = {
+            "met": result.met,
+            "stop_reason": result.stop_reason,
+            "iterations": [
+                {"iteration": i.iteration, "task_ok": i.task_ok,
+                 "deterministic_green": i.deterministic_green,
+                 "verifier_met": i.verifier_met,
+                 "verifier_reason": i.verifier_reason,
+                 "changed_files": list(i.changed_files),
+                 "cost_usd": i.cost_usd, "elapsed_s": i.elapsed_s,
+                 "failure_fingerprint": i.failure_fingerprint}
+                for i in result.iterations
+            ],
+            "total_cost_usd": result.total_cost_usd,
+            "total_elapsed_s": result.total_elapsed_s,
+            "final_checkpoint_id": result.final_checkpoint_id,
+        }
+        sys.stdout.write(_json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    else:
+        print(f"goal: {'MET' if result.met else result.stop_reason} "
+              f"after {len(result.iterations)} iteration(s), "
+              f"${result.total_cost_usd:.4f}, "
+              f"{result.total_elapsed_s:.1f}s", file=sys.stderr)
+        for it in result.iterations:
+            gate = "green" if it.deterministic_green else "red"
+            verifier = ("verifier "
+                        f"{'met' if it.verifier_met else 'not met'}"
+                        if it.verifier_met is not None else "verifier skipped")
+            print(f"  [{it.iteration}] gates {gate}, {verifier}, "
+                  f"{len(it.changed_files)} file(s) changed",
+                  file=sys.stderr)
+    return 0 if result.met else 1
+
+
 def _looks_like_plan_arg(path: Path) -> bool:
     """Whether the first positional names a checklist rather than a project."""
     try:
@@ -988,6 +1055,6 @@ def _prepare_recipe_run(args):
 
 
 
-__all__ = ['_switch_profile', '_chat_command', 'prompts_pack', 'prompts_fingerprint', '_confirm_plan', '_auto_mode_nudge', '_wants_review', '_strict_replay_error', '_ask_verify_command', '_ask_workspace_snapshot', '_ask_result_changes', '_ask_diff_since', '_ask_task_ok', '_safe_mode_policy_refusal', '_ask_verify_outcome', '_tests_status', '_strict_task_error', '_refine_task_text', '_cmd_auto', '_looks_like_plan_arg', '_plan_cli_targets', '_load_plan_index', '_init_plan', '_cmd_plan', '_cmd_explain', '_recipe_payload', '_recipe_variables', '_cmd_recipe', '_prepare_recipe_run']
+__all__ = ['_switch_profile', '_chat_command', 'prompts_pack', 'prompts_fingerprint', '_confirm_plan', '_auto_mode_nudge', '_wants_review', '_strict_replay_error', '_ask_verify_command', '_ask_workspace_snapshot', '_ask_result_changes', '_ask_diff_since', '_ask_task_ok', '_safe_mode_policy_refusal', '_ask_verify_outcome', '_tests_status', '_strict_task_error', '_refine_task_text', '_cmd_auto', '_cmd_goal', '_looks_like_plan_arg', '_plan_cli_targets', '_load_plan_index', '_init_plan', '_cmd_plan', '_cmd_explain', '_recipe_payload', '_recipe_variables', '_cmd_recipe', '_prepare_recipe_run']
 
 _common.forward_handlers(globals(), __all__)
