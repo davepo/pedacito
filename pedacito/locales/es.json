@@ -958,5 +958,19 @@
   "how.when_choices": "Elige el valor que corresponda a este proyecto; deja el valor por defecto salvo que necesites una de estas opciones: {choices}.",
   "how.when_bool": "Déjalo activado salvo que el comportamiento te cueste tiempo o tokens; desactívalo si la ruta por defecto es más predecible en este proyecto.",
   "how.when_number": "Súbelo cuando una tarea necesite más margen; bájalo para gastar menos tokens o tiempo. El valor integrado sirve para la mayoría de los proyectos.",
-  "how.when_other": "Cámbialo cuando el valor integrado no coincida con el servidor, el hardware o el flujo de trabajo de este proyecto; si no, déjalo sin definir."
+  "how.when_other": "Cámbialo cuando el valor integrado no coincida con el servidor, el hardware o el flujo de trabajo de este proyecto; si no, déjalo sin definir.",
+  "cli.cmd.tree": "mostrar el árbol de sesiones con ramas (SessionStore)",
+  "cli.tree.empty": "Aún no hay sesiones registradas.",
+  "cli.tree.no_match": "Ninguna sesión coincide con {id}.",
+  "tui.tree.empty": "Aún no hay sesiones registradas.",
+  "tui.tree.no_match": "Ninguna sesión coincide con {id}.",
+  "tui.fork.usage": "Uso: /fork <rama> [turno]",
+  "tui.fork.done": "Rama bifurcada {branch} (cabeza {head}).",
+  "tui.clone.done": "Clonado a {id} ({title}).",
+  "tui.rewind.usage": "Uso: /rewind <turno>",
+  "tui.rewind.done": "Rebobinado a {turn}: {restored} archivo(s) restaurados, {unchanged} sin cambios.",
+  "tui.rewind.failed": "rewind: {detail}",
+  "gui.sessions.handoff.to_task": "Enviar a Tarea",
+  "gui.sessions.handoff.to_auto": "Enviar a Auto",
+  "gui.sessions.handoff.failed": "Error en el envío."
 }

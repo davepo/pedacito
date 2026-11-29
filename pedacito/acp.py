@@ -93,7 +93,7 @@ class _Prompt:
     """One in-flight ``session/prompt`` request."""
 
     __slots__ = ("jsonrpc_id", "session_id", "rpc_id", "event", "frame",
-                 "streamed")
+                 "streamed", "task")
 
     def __init__(self, jsonrpc_id: Any, session_id: str, rpc_id: str):
         self.jsonrpc_id = jsonrpc_id
@@ -102,6 +102,7 @@ class _Prompt:
         self.event = threading.Event()
         self.frame: Optional[dict] = None
         self.streamed = False
+        self.task = ""
 
 
 class AcpOut(rpc.RpcOut):
@@ -334,8 +335,23 @@ class AcpServer:
                 "event_bus": ctx.event_bus,
             }
             self._last_session = sid
-        return {"sessionId": sid, "_meta": {"pedacitoProtocolVersion":
-                                           rpc.PROTOCOL_VERSION}}
+        result: dict = {"sessionId": sid, "_meta": {"pedacitoProtocolVersion":
+                                                   rpc.PROTOCOL_VERSION}}
+        # Optional resume: return the prior session's redacted lineage so a
+        # client can seed a continuation, without mutating the new session.
+        resume_ref = str(params.get("resume")
+                         or params.get("resumeSessionId") or "").strip()
+        if resume_ref:
+            from . import session_store
+            try:
+                with session_store.SessionStore(root) as store:
+                    prior = store.get_session(resume_ref)
+                    if prior is not None:
+                        result["resume"] = store.handoff_payload(
+                            prior.session_id, target_mode="task")
+            except Exception:
+                pass
+        return result
 
     def _new_session_context(self, sid: str, root: Path, profile: str,
                              mode: str) -> session_ctx.SessionContext:
@@ -573,6 +589,7 @@ class AcpServer:
             self._req_seq += 1
             rpc_id = f"acp-{session['id'][:8]}-{self._req_seq}"
             prompt = _Prompt(req_id, session["id"], rpc_id)
+            prompt.task = text
             self._prompts[rpc_id] = prompt
             if self._active is None:
                 self._active = prompt
@@ -608,6 +625,30 @@ class AcpServer:
         prompt.event.wait()
         self._finish_prompt(prompt)
 
+    def _persist_acp_turn(self, prompt: _Prompt, task: str, reply: str) -> None:
+        """Best-effort mirror of one ACP turn into the SessionStore.
+
+        Never raises: an ACP host must not have its protocol stream broken by
+        a local store write.
+        """
+        from . import session_store
+        try:
+            session = self._sessions.get(prompt.session_id)
+            root = session["root"] if session else None
+            with session_store.SessionStore(root) as store:
+                sid = prompt.session_id
+                record = store.get_session(sid)
+                if record is None:
+                    first = (task.splitlines() or [""])[0][:200]
+                    record = store.create_session(session_id=sid, mode="acp",
+                                                  title=first)
+                if task:
+                    store.append_turn(sid, "user", task)
+                if reply:
+                    store.append_turn(sid, "assistant", reply)
+        except Exception:
+            pass
+
     def _finish_prompt(self, prompt: _Prompt) -> None:
         with self._lock:
             self._prompts.pop(prompt.rpc_id, None)
@@ -622,6 +663,7 @@ class AcpServer:
         stop, error = _stop_reason(frame)
         result = frame.get("result") if isinstance(frame.get("result"),
                                                    dict) else {}
+        reply = ""
         if stop == "end_turn" and not prompt.streamed:
             reply = str(result.get("reply") or "")
             if reply:
@@ -630,6 +672,7 @@ class AcpServer:
                     "content": {"type": "text", "text": reply},
                 })
         payload: dict = {"stopReason": stop}
+        self._persist_acp_turn(prompt, prompt.task or "", reply)
         meta: dict = {}
         if error:
             meta["error"] = error
