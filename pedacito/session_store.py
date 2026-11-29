@@ -426,7 +426,7 @@ class SessionStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM branches WHERE session_id = ?"
-                " ORDER BY created_at ASC", (sid,)).fetchall()
+                " ORDER BY created_at ASC, rowid ASC", (sid,)).fetchall()
         return [b for b in (self._branch_from_row(r) for r in rows) if b is not None]
 
     # -- turn recording ----------------------------------------------------
@@ -860,7 +860,7 @@ class SessionStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM turns WHERE content LIKE ? ESCAPE '\\'"
-                " ORDER BY created_at DESC LIMIT ?", (needle, limit)).fetchall()
+                " ORDER BY created_at DESC, rowid DESC LIMIT ?", (needle, limit)).fetchall()
         return [t for t in (self._turn_from_row(r) for r in rows) if t is not None]
 
     # -- misc helpers ------------------------------------------------------

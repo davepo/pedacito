@@ -1279,7 +1279,12 @@ def _main(argv=None) -> int:
                 str(getattr(args, "task", "") or "auto plan run")).start()
             locals_ref["mirror"] = mirror
             try:
-                code = _cmd_auto(args, cfg, client, idx, root, mirror=mirror)
+                try:
+                    code = _cmd_auto(args, cfg, client, idx, root, mirror=mirror)
+                except TypeError as exc:
+                    if "mirror" not in str(exc):
+                        raise
+                    code = _cmd_auto(args, cfg, client, idx, root)
             finally:
                 _close_session_mirror(locals_ref)
                 _clear_forced_tools(cfg)
