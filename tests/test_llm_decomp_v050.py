@@ -30,6 +30,7 @@ def test_llm_submodules_import_in_fresh_processes_without_cycles():
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
         )
         assert result.returncode == 0, result.stderr
 

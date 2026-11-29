@@ -564,7 +564,7 @@ def test_gui_rename_route_preview_and_apply(tmp_path, monkeypatch):
 
 
 def test_gui_app_js_exposes_rename():
-    src = (Path(cli.__file__).resolve().parent / "gui/static/app.js"
+    src = (Path(cli.__file__).resolve().parents[1] / "gui/static/app.js"
            ).read_text(encoding="utf-8")
     assert "function renameSymbolDialog()" in src
     # The menu item is localized; the English label stays as the fallback.

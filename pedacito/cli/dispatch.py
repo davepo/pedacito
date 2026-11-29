@@ -1,4 +1,4 @@
-# ruff: noqa: F821
+# ruff: noqa: F405, F821
 """CLI entrypoint and lazy command dispatch."""
 
 from __future__ import annotations
@@ -6,21 +6,33 @@ from __future__ import annotations
 import sys
 from importlib import import_module
 
+from .common import *  # noqa: F401, F403
+
 _RUNTIME = None
 _RUNTIME_DEFAULTS = None
 _RUNTIME_MODULES = ()
+_SKIP_OVERRIDE_NAMES = frozenset({
+    "main", "_main", "build_parser", "_compat", "common", "parser",
+    "formatters", "cmd_run", "cmd_models", "cmd_state", "cmd_ops",
+    "cmd_tools", "dispatch",
+})
 
 
 def _sync_runtime_overrides():
     if _RUNTIME is None:
         return
     import pedacito.cli as package
-    for name in ("LLMClient", "_get_index", "USER_CONFIG", "load_config",
-                 "auto_fit", "_ask", "_scan_hosted", "_scan_calibrate"):
-        if name in vars(package):
-            _RUNTIME[name] = vars(package)[name]
-        elif _RUNTIME_DEFAULTS is not None and name in _RUNTIME_DEFAULTS:
-            _RUNTIME[name] = _RUNTIME_DEFAULTS[name]
+    pkg_vars = vars(package)
+    defaults = _RUNTIME_DEFAULTS or {}
+    for name in set(defaults) | set(pkg_vars):
+        if name.startswith("__") and name.endswith("__"):
+            continue
+        if name in _SKIP_OVERRIDE_NAMES:
+            continue
+        if name in pkg_vars:
+            _RUNTIME[name] = pkg_vars[name]
+        elif name in defaults:
+            _RUNTIME[name] = defaults[name]
     for module in _RUNTIME_MODULES:
         vars(module).update(_RUNTIME)
     globals().update(_RUNTIME)
@@ -56,18 +68,11 @@ def _load_runtime():
     for module in runtime_modules:
         vars(module).update(namespace)
     globals().update(namespace)
-    import pedacito.cli as package
     # Preserve overrides applied to the legacy public module surface.
-    for name in ("LLMClient", "_get_index", "USER_CONFIG", "load_config",
-                 "auto_fit", "_ask", "_scan_hosted", "_scan_calibrate"):
-        if name in vars(package):
-            namespace[name] = vars(package)[name]
-    for module in runtime_modules:
-        vars(module).update(namespace)
-    globals().update(namespace)
     _RUNTIME = namespace
     _RUNTIME_MODULES = tuple(runtime_modules)
-    return namespace
+    _sync_runtime_overrides()
+    return _RUNTIME
 
 
 def main(argv=None) -> int:

@@ -916,7 +916,7 @@ def test_shell_true_only_in_user_auto_verify():
             hits.append((p, m.start(), text))
     assert len(hits) == 1, [(str(p), pos) for p, pos, _ in hits]
     p, pos, text = hits[0]
-    assert p.name == "loop.py"
+    assert p.name == "verify.py" and p.parent.name == "loop"
     last_def = None
     for m in re.finditer(r"^def (\w+)", text[:pos], re.M):
         last_def = m.group(1)
