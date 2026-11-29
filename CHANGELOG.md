@@ -6,6 +6,15 @@ All notable changes to Pedacito (`pdc`) are documented here.
 
 Development work in progress.
 
+### Dogfood fixes, Batch B
+
+- **`auto-classified` accepts `python -m <runner>`** for `pytest`, `unittest`, `ruff`, `mypy`, `pyflakes` and `flake8` (also `py -m`). `-c`, other `-m` modules and bare `-` stay denied.
+- **Windows sandbox pytest temp:** pytest's `--basetemp` is now a child of a Low-Integrity scratch dir that does not exist yet, so pytest no longer fails with `WinError 5` on `%TEMP%\pdc-pytest-*`. Generated `.gitignore` files ignore `pytest-of-*/`.
+- **`new` exit reasons:** every exit 1 prints `new: N issue(s) -- <gate: reason>` and writes a `run_end` event.
+- **`new` runs `diagnose` as a post-build gate**, with one bounded repair round.
+- **`goal --json`** writes exactly one JSON object to stdout; the loop's prose goes to stderr, as with `ask --json`.
+- **`diagnose` reports missing TS/JS, Rust and Go checkers** as `CHECK <tool>: UNAVAILABLE (not installed)`. The exit code stays 0.
+
 ## v0.5.0 — 2026-11-29
 
 Strictly behavior-preserving core module decomposition, dead-code cleanup, and runtime efficiency release. Zero new user-facing features, CLI flags, config fields, or prompt changes.

@@ -735,8 +735,9 @@ def _cmd_goal(args, cfg, client, idx, root: Path, *, mirror=None) -> int:
             "total_elapsed_s": result.total_elapsed_s,
             "final_checkpoint_id": result.final_checkpoint_id,
         }
-        sys.stdout.write(_json.dumps(payload, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+        out = getattr(args, "_json_stdout", None) or sys.stdout
+        out.write(_json.dumps(payload, ensure_ascii=False) + "\n")
+        out.flush()
     else:
         print(f"goal: {'MET' if result.met else result.stop_reason} "
               f"after {len(result.iterations)} iteration(s), "
