@@ -831,6 +831,152 @@ def _cmd_profiles_apply(args, recs) -> int:
 
 
 
-__all__ = ['_cmd_profile', '_disable_auto_tune_opt_in', '_cmd_models_refresh', '_cmd_models_show', '_cmd_models_pull', '_cmd_models_serve', '_cmd_image', '_cmd_calibrate', '_calibrate_all', '_profile_base_urls', '_scan_auth', '_ask_vram', '_scan_filter', '_interactive_pick', '_read_config_text', '_write_config_backup', '_scan_cfg', '_scan_calibrate', '_is_hosted_url', '_host_label', '_scan_hosted', '_to_scan_entry', '_cmd_models_scan', '_profiles_empty_note', '_cmd_profiles', '_cmd_profiles_apply']
+def _tune_payload(insights, candidate, result=None, applied=False, path=None):
+    """The --json shape of `pedacito tune` (insights, candidate, gate, write)."""
+    data = {
+        "insights": [
+            {"category": i.category, "count": i.count,
+             "sample_files": list(i.sample_files),
+             "suggested_rule": i.suggested_rule} for i in insights],
+        "candidate": {
+            "candidate_id": candidate.candidate_id,
+            "target_path": candidate.target_path,
+            "unified_diff": candidate.unified_diff,
+            "rationale": candidate.rationale},
+        "applied": bool(applied),
+    }
+    if result is not None:
+        data["evaluation"] = {
+            "accepted": result.accepted,
+            "baseline_pass_rate": result.baseline_pass_rate,
+            "candidate_pass_rate": result.candidate_pass_rate,
+            "holdout_pass_rate": result.holdout_pass_rate,
+            "p_value_or_margin": result.p_value_or_margin,
+            "reason": result.reason}
+    if path is not None:
+        data["written_path"] = Path(path).as_posix()
+    return data
+
+
+def _cmd_tune(args) -> int:
+    """`pedacito tune [project] --from-traces [--optimize] [--apply]
+    [--tier TIER] [--min-delta FLOAT] [--json]`.
+
+    Offline trace insights plus a dry-run skill diff by default; --optimize
+    adds the dev/holdout eval gate (needs the configured model); --apply is
+    the explicit consent to write the proposed .md/.txt file. Never mutates
+    runtime code. Exit 0 ok, 1 the gate rejected the candidate, 2 usage or
+    config error."""
+    import json as _json
+
+    from .. import adaptation, skills, trajectories
+
+    if not getattr(args, "from_traces", False):
+        print(i18n.t("cli.tune.needs_from_traces"), file=sys.stderr)
+        return 2
+    root = _root(args)
+    tier = str(getattr(args, "tier", "") or "").strip().lower()
+    if tier and tier not in skills.SKILL_TIERS:
+        print(i18n.t("cli.tune.bad_tier", tier=tier,
+                     allowed=", ".join(skills.SKILL_TIERS)), file=sys.stderr)
+        return 2
+    insights = adaptation.analyze_traces(root)
+    target = (f".pedacito/skills/tier_{tier}.md" if tier
+              else ".pedacito/skills/tune_rules.md")
+    existing = ""
+    try:
+        existing_path = security.resolve_safe_path(root, target)
+        if existing_path.is_file():
+            existing = existing_path.read_text(encoding="utf-8")
+    except (security.SecurityError, OSError, ValueError):
+        existing = ""
+    try:
+        candidate = adaptation.propose_skill_diff(
+            insights, target, existing, root=root, tier=tier)
+    except (ValueError, security.SecurityError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    result = None
+    if getattr(args, "optimize", False):
+        cfg = _config(args)                     # ConfigError -> dispatch (2)
+        try:
+            from .. import llm as llm_mod
+            client = llm_mod.LLMClient(cfg)
+            dev_fn, holdout_fn = adaptation.make_eval_functions(
+                cfg, client, candidate, root=root)
+            result = adaptation.evaluate_candidate(
+                candidate, dev_fn, holdout_fn,
+                min_delta=float(getattr(args, "min_delta", 0.05)))
+        except LLMError as exc:
+            print(i18n.t("cli.tune.eval_error", message=str(exc)),
+                  file=sys.stderr)
+            return 1
+        if not result.accepted:
+            if getattr(args, "json", False):
+                print(_json.dumps(_tune_payload(insights, candidate, result),
+                                  indent=2, ensure_ascii=False))
+            else:
+                print(i18n.t("cli.tune.rejected", reason=result.reason))
+                if candidate.unified_diff:
+                    print(candidate.unified_diff)
+            return 1
+
+    if not getattr(args, "apply", False):
+        if getattr(args, "json", False):
+            print(_json.dumps(_tune_payload(insights, candidate, result),
+                              indent=2, ensure_ascii=False))
+        else:
+            if not insights:
+                print(i18n.t("cli.tune.no_traces",
+                             path=trajectories.directory(root).as_posix()))
+            else:
+                for insight in insights:
+                    files = ", ".join(insight.sample_files) or "(no files)"
+                    print(f"{insight.category} x{insight.count}  [{files}]")
+                print()
+                print(candidate.rationale)
+                if candidate.unified_diff:
+                    print(candidate.unified_diff)
+                print(i18n.t("cli.tune.dry_run_note"))
+        return 0
+
+    if not candidate.unified_diff.strip():
+        print(i18n.t("cli.tune.nothing_to_apply"))
+        return 0
+    try:
+        path = adaptation.apply_candidate(candidate, root)
+    except (ValueError, security.SecurityError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(_json.dumps(_tune_payload(insights, candidate, result,
+                                        applied=True, path=path),
+                          indent=2, ensure_ascii=False))
+    else:
+        print(i18n.t("cli.tune.written", path=path.as_posix()))
+    return 0
+
+
+def _cmd_scorecard(args) -> int:
+    """`pedacito scorecard render FILE`: print the Markdown summary of a
+    stratified scorecard.json, fully offline. Exit 0 ok, 2 unreadable or
+    invalid card."""
+    from .. import scorecard
+
+    if getattr(args, "action", "") != "render":
+        print("usage: pedacito scorecard render FILE", file=sys.stderr)
+        return 2
+    try:
+        data = scorecard.load_scorecard(args.file)
+    except scorecard.ScorecardError as exc:
+        print(i18n.t("cli.scorecard.unreadable", path=str(args.file),
+                     error=str(exc)), file=sys.stderr)
+        return 2
+    print(scorecard.render_scorecard_markdown(data), end="")
+    return 0
+
+
+__all__ = ['_cmd_profile', '_disable_auto_tune_opt_in', '_cmd_models_refresh', '_cmd_models_show', '_cmd_models_pull', '_cmd_models_serve', '_cmd_image', '_cmd_calibrate', '_calibrate_all', '_profile_base_urls', '_scan_auth', '_ask_vram', '_scan_filter', '_interactive_pick', '_read_config_text', '_write_config_backup', '_scan_cfg', '_scan_calibrate', '_is_hosted_url', '_host_label', '_scan_hosted', '_to_scan_entry', '_cmd_models_scan', '_profiles_empty_note', '_cmd_profiles', '_cmd_profiles_apply', '_cmd_tune', '_cmd_scorecard']
 
 _common.forward_handlers(globals(), __all__)

@@ -779,6 +779,68 @@ def _cmd_bench_compare(args) -> int:
     return 1 if regressions else 0
 
 
+def _cmd_bench_scorecard(args) -> int:
+    """`pedacito bench --scorecard`: the stratified multi-language scorecard
+    (WP-5205). --dry-run prints the tier/language plan offline without a
+    model or any write; a real run measures the active model's tier across
+    the selected languages' rubrics and writes --out (default scorecard.json).
+    Exit 0 ok, 1 model error, 2 usage/selection/schema error."""
+    import json
+
+    from .. import scorecard
+
+    if str(args.benchmark or "").strip() or getattr(args, "bench_args", None):
+        print(i18n.t("cli.bench.scorecard.no_id"), file=sys.stderr)
+        return 2
+    try:
+        tiers = scorecard.parse_selection(
+            getattr(args, "tiers", ""), scorecard.SCORECARD_TIERS, "tier")
+        languages = scorecard.parse_selection(
+            getattr(args, "languages", ""), scorecard.SCORECARD_LANGUAGES,
+            "language")
+    except scorecard.ScorecardError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    if getattr(args, "dry_run", False):
+        cfg = _light_config(args)
+        data = scorecard.plan_scorecard(
+            tiers, languages, model=str(getattr(cfg, "model", "") or ""),
+            active_tier=scorecard.scorecard_tier(cfg))
+        print(i18n.t("cli.bench.scorecard.dry_run_note"), file=sys.stderr)
+        if args.json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+        else:
+            print(scorecard.render_scorecard_markdown(data), end="")
+        return 0
+
+    out = Path(getattr(args, "out", None) or "scorecard.json")
+    try:
+        cfg = _config(args)
+        from .. import llm as llm_mod
+        client = llm_mod.LLMClient(cfg)
+
+        def log(line: str) -> None:
+            print(line, file=sys.stderr, flush=True)
+
+        data = scorecard.run_scorecard(cfg, client, tiers=tiers,
+                                       languages=languages, log=log)
+        scorecard.write_scorecard(out, data)
+    except scorecard.ScorecardError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except LLMError as exc:
+        print(f"\nERROR: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(scorecard.render_scorecard_markdown(data), end="")
+    print(i18n.t("cli.bench.scorecard.written", path=out.as_posix()),
+          file=sys.stderr)
+    return 0
+
+
 def _cmd_bench(args) -> int:
     """`pedacito bench`: run the built-in diagnostic benchmarks and holdout."""
     import json
@@ -788,6 +850,8 @@ def _cmd_bench(args) -> int:
     wanted_compare = str(args.benchmark or "").strip() == "compare"
     if wanted_compare:
         return _cmd_bench_compare(args)
+    if getattr(args, "scorecard", False):
+        return _cmd_bench_scorecard(args)
     if getattr(args, "bench_args", None):
         print(i18n.t("cli.bench.extra_args"), file=sys.stderr)
         return 2

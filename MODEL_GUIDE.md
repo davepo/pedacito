@@ -791,6 +791,83 @@ Benchmarks need a model that can build a small project from a spec in one run,
 so they say more about the whole loop than about a model's raw knowledge. Use
 them to compare candidate models on the same job, not as a leaderboard.
 
+## Capability tiers and the stratified scorecard
+
+Different model classes need different scaffolding. A 4B–9B model benefits from
+concise procedural guardrails ("read before you edit", "never repeat an identical
+tool call"); a 24B–32B/MoE or hosted frontier model usually does not need them and
+should not spend prompt budget on them. Pedacito expresses this with capability
+tiers on skills and a stratified scorecard across model classes.
+
+### Tier-tagged skills
+
+A skill's frontmatter may name the tiers it applies to:
+
+```markdown
+---
+name: tier_small
+description: Procedural guardrails tuned from recorded trajectories
+triggers: edit, search, replace, anchor
+tiers: [tiny, small]
+---
+1. Before editing, `read` the exact target region ...
+```
+
+`tiers:` accepts a bracketed list or comma-separated names: `tiny`, `small`,
+`medium`, `large`, `local-moe`, `hosted` (the profile preset tiers). Automatic
+selection — the top-2 trigger matches and the catalog block — skips a skill whose
+tiers exclude the active model tier. A skill without `tiers:` applies to every
+tier, and loading a skill explicitly with the `skill` action always works.
+
+### Tune from trajectories
+
+`pedacito tune` mines the redacted trajectories a project already records
+(`--save-trajectory` or `record_trajectories = true`) and proposes guardrails as a
+reviewable diff:
+
+```bash
+pedacito tune . --from-traces                    # offline insights + dry-run diff
+pedacito tune . --from-traces --tier small       # a tier-tagged skill for small models
+pedacito tune . --from-traces --optimize         # dev/holdout eval gate (uses the model)
+pedacito tune . --from-traces --optimize --apply # write only an accepted candidate
+```
+
+It counts edit mismatches, tool loops, import errors, syntax errors and timeouts,
+and proposes a bounded unified diff for one `.md`/`.txt` file under
+`.pedacito/skills/` or `.pedacito/prompts/`. It can never edit `.py` source or any
+path outside those directories. The default is a dry run; `--apply` is the
+explicit consent to write. With `--optimize` the candidate must improve the dev
+pass rate by at least `--min-delta` (default 0.05) and not regress the holdout
+pass rate; a rejected candidate is never written.
+
+### The stratified multi-language scorecard
+
+`pedacito bench --scorecard` produces one `scorecard.json` (schema v1) stratified
+by model class and language:
+
+- **Tiers:** `4b-9b`, `24b-32b-moe`, `hosted-frontier`. The active profile's tier
+  selects the stratum: tiny/small → `4b-9b`; medium/large/local-moe →
+  `24b-32b-moe`; hosted → `hosted-frontier`.
+- **Languages:** `python`, `typescript`, `rust`, `go`. Each language has small
+  deterministic rubric tasks scored on the final disk state, so no Node.js, cargo
+  or go toolchain is needed.
+
+Each entry reports tasks passed/total, pass rate, first-apply-clean rate, median
+tokens, median seconds and KV-cache hit percentage. Entries sort canonically, so
+regenerating a card is diff-friendly.
+
+```bash
+pedacito bench --scorecard --dry-run --json      # the plan: no model, no write
+pedacito bench --scorecard --out scorecard.json  # measure the active model
+pedacito bench --scorecard --tiers 4b-9b --languages python,go
+pedacito scorecard render scorecard.json         # Markdown summary, offline
+```
+
+To compare model classes, run the scorecard once per profile (each model needs its
+own profile) and render the cards side by side. This is separate from the eval A/B
+scorecard (`pedacito eval --scorecard` / `pedacito bench compare`), which gates two
+runs of the same corpus rather than stratifying across classes and languages.
+
 ---
 
 ## How to measure
