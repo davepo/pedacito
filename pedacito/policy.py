@@ -807,13 +807,51 @@ class PolicyEngine:
                               f"capability {cap!r} allowed in danger mode",
                               False)
 
+    def _taint_gate(self, req: PolicyRequest) -> tuple[bool, str]:
+        """A quarantined turn may not auto-approve a mutating capability."""
+        if req.capability not in _MUTATING_CAPABILITIES:
+            return False, ""
+        try:
+            from . import taint
+            return taint.quarantine_gate(req.capability, req.target)
+        except Exception:
+            return False, ""
+
+    def _emit_taint(self, req: PolicyRequest, reason: str) -> None:
+        """Surface a `taint_quarantined` event on the session event bus."""
+        bus = self.event_bus
+        if bus is None:
+            sess = session_ctx.current_session()
+            if sess is not None:
+                bus = getattr(sess, "event_bus", None)
+        if bus is None:
+            return
+        emit = getattr(bus, "emit", None)
+        if not callable(emit):
+            return
+        try:
+            emit("taint_quarantined",
+                 session_id=req.session_id or "",
+                 capability=req.capability,
+                 target=req.target,
+                 reason=reason)
+        except Exception:
+            pass
+
     def _apply_approval_policy(self, req: PolicyRequest,
                                d: PolicyDecision) -> PolicyDecision:
         if d.decision != "ask":
             return d
+        taint_need, taint_reason = self._taint_gate(req)
         if self.approval_policy == "never" or req.is_background:
+            if taint_need:
+                self._emit_taint(req, taint_reason)
             return PolicyDecision("deny", "approval_policy:never",
                                   "unattended/never policy refuses any ask",
+                                  d.requires_sandbox)
+        if taint_need:
+            self._emit_taint(req, taint_reason)
+            return PolicyDecision("ask", "taint:quarantined", taint_reason,
                                   d.requires_sandbox)
         if self.approval_policy == "auto-safe" and req.capability == "run":
             if self._is_safe_command(req.target):

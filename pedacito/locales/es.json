@@ -1045,7 +1045,7 @@
   "cli.cmd.serve": "iniciar un servidor de desarrollo en segundo plano (registrado en .pedacito/procs/)",
   "cli.cmd.procs": "listar, ver registros o detener servidores en segundo plano",
   "cli.cmd.lsp": "símbolos y diagnósticos exactos mediante un servidor de lenguaje opcional (allow_lsp)",
-  "cli.cmd.mcp": "inspeccionar servidores MCP con nombre ([mcp_servers.<name>]): listar las herramientas disponibles y su estado de confianza",
+  "cli.cmd.mcp": "inspeccionar y gestionar servidores MCP con nombre ([mcp_servers.<name>]): listar sus herramientas, mostrar estado, iniciar/cerrar sesión OAuth, reiniciar un conector o servir las herramientas de solo lectura de Pedacito por stdio",
   "cli.cmd.memory": "listar, añadir u olvidar los datos que Pedacito recuerda",
   "cli.cmd.trust": "autorizar el .pedacito.toml de este proyecto para ejecutar hooks, servidores MCP y comandos de verificación",
   "cli.cmd.tests": "mostrar el comando de pruebas detectado y qué pruebas podrían verse afectadas por cambios en FILES",

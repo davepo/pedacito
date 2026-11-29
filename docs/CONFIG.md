@@ -361,6 +361,41 @@ enabled = true                          # false: park this server
 
 [mcp_servers.jira]
 url = "http://127.0.0.1:8000/mcp"       # Streamable HTTP instead of stdio
+
+# MCP 2.0 extras (all optional, all trust-gated with the server table):
+# scopes = ["docs:read"]                 # OAuth scopes for this server
+# oauth = { client_id = "...", authorization_url = "...",
+#           token_url = "...", keyring_account = "mcp-jira" }
+# allow_sampling = false                 # server-initiated sampling, opt-in
+# allow_elicitation = false              # server-initiated elicitation, opt-in
+```
+
+MCP 2.0 servers may also advertise **tool risk annotations** —
+`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` — which the
+bridge folds into a `risk_level` of `low`/`medium`/`high`. A tool annotated
+`destructiveHint` or `openWorldHint` (or running on a server not marked
+`trusted`) always asks the permission broker before it runs; `auto-safe` can
+never auto-approve it.
+
+For Streamable HTTP servers, **OAuth 2.1 + PKCE** (`client_id`,
+`authorization_url`, `token_url`) stores the token in your OS keyring (service
+`pedacito-mcp-oauth`, via the optional `keyring` extra) and refreshes it
+automatically before each request. `pdc mcp login <name>` / `pdc mcp logout
+<name>` drive the flow. Server-initiated `sampling/createMessage` and
+`elicitation/create` are denied unless that server sets `allow_sampling =
+true` / `allow_elicitation = true` *and* the permission broker approves.
+
+When a server exposes more than four tools, the bridge swaps the catalog for
+one lightweight `tool_search` action that returns the top-K matches on demand,
+preserving the ≤4 active-tool budget for 4B–9B models without ever mutating
+the first two messages of the conversation.
+
+```bash
+pedacito mcp list        # what the bridge sees for this project, pruned view
+pedacito mcp status      # transport, trust, scopes, oauth, sampling per server
+pedacito mcp login docs  # OAuth login for a server with an oauth table
+pedacito mcp restart docs  # drop a connector's cached session + tool listing
+pedacito mcp serve --root .   # expose Pedacito's read-only tools over stdio
 ```
 
 Everything is **pruned per task**. Once per session the bridge lists each
@@ -391,6 +426,53 @@ user config (a project file needs trust first). The same tool listing is
 served at `GET /api/mcp/tools`. See
 [Techniques §30](../TECHNIQUES.md#30-pruned-permission-gated-mcp-bridges-named-servers--mcp_call)
 for why the pruning is shaped this way.
+
+## Pluggable web search (`web_search`)
+
+`web_search` runs through a pluggable provider stack instead of a single hard
+coded engine:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `web_search_provider` | `searxng` | `searxng`, `brave`, `tavily`, `exa`, `google`, `deepseek`, or `ddg`. |
+| `searxng_url` | `""` | Self-hosted SearXNG JSON endpoint (`http://host:8888`). Must pass the SSRF guard unless listed in `fetch_allowed_hosts`. |
+| `web_search_api_key_env` | `""` | Environment variable holding the key for brave/tavily/exa/google/deepseek. |
+| `web_search_allow_domains` | `[]` | Restrict results to these domains (suffix match). |
+| `web_search_deny_domains` | `[]` | Never return results from these domains. |
+
+```toml
+web_search_provider = "searxng"
+searxng_url = "http://127.0.0.1:8888"   # or a hosted provider + api key env
+web_search_allow_domains = ["docs.python.org"]
+web_search_deny_domains = ["example.com"]
+```
+
+`searxng` is the default when `searxng_url` is set; without it (and without an
+API key for another provider) the search falls back to DuckDuckGo. Every
+request is SSRF-pinned (`webfetch._PinnedAdapter`, `trust_env=False`,
+`allow_redirects=False`), results carry numbered citations `[1]`…`[N]`, and a
+turn that reads them is marked tainted for the quarantine policy. All of these
+keys are execution/network sinks, so an untrusted project's `.pedacito.toml`
+cannot set them until `pedacito trust`.
+
+## Taint / quarantine mode (`taint_mode`)
+
+`taint_mode` (`"off"` | `"warn"` | `"strict"`, default `"warn"`) controls what
+happens after a turn observes untrusted external content — a `web_search`, a
+`fetch`, or an untrusted MCP server reply:
+
+* `"off"` — never quarantine.
+* `"warn"` — quarantine the turn only when the observation trips injection
+  detection (instruction-like wording aimed at the assistant).
+* `"strict"` — quarantine after *any* external observation.
+
+A quarantined turn may not auto-approve a mutating capability (`shell`,
+`write`, network exfiltration, destructive MCP tools): `auto-safe` /
+`auto-classified` are skipped and the action must go through explicit human
+permission-broker approval, or fail closed unattended with a
+`taint_quarantined` event. `taint_mode` is an execution switch, so a project
+config needs `pedacito trust` to change it.
+
 
 ## Offline API oracle (`api_oracle_exec`)
 
