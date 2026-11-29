@@ -921,6 +921,15 @@ class Config:
     wrap_observations: bool = True
     # Mask secret-looking values in prompts, logs, and session files.
     redact_secrets: bool = True
+    # Taint / quarantine policy for untrusted external observations (web_search,
+    # fetch, untrusted MCP). "off" never quarantines, "warn" quarantines a turn
+    # only when an observation trips injection detection, "strict" quarantines
+    # after ANY external observation. A quarantined turn may not auto-approve
+    # mutating capabilities (shell/write/network/destructive MCP); they need
+    # explicit human approval (or fail closed unattended with a
+    # taint_quarantined event). A project config cannot lower this without
+    # `pedacito trust` (EXEC_FIELDS).
+    taint_mode: str = "warn"
     # Outbound cloud-provider guard: before a request leaves for a hosted
     # endpoint, scan its messages for unacknowledged secrets.
     #   "warn"   -- GUI/TUI ask Acknowledge & send / Redact & send / Cancel
@@ -1149,6 +1158,23 @@ class Config:
     allow_fetch: bool = False
     fetch_allowed_hosts: tuple[str, ...] = ()
     max_fetch_chars: int = 6000
+    # Pluggable web search (`web_search` action, via pedacito/websearch.py).
+    # provider picks the backend; "searxng" (default) needs searxng_url, and
+    # any other non-ddg provider needs web_search_api_key_env; without either
+    # the search falls back to DuckDuckGo. Every request is SSRF-pinned and
+    # results carry numbered citations plus domain allow/deny filtering.
+    web_search_provider: str = "searxng"
+    # Self-hosted SearXNG JSON endpoint (e.g. "http://127.0.0.1:8888"). Must
+    # pass the SSRF guard unless listed in fetch_allowed_hosts. A network
+    # sink, so a project config needs `pedacito trust` (EXEC_FIELDS).
+    searxng_url: str = ""
+    # Environment variable holding the API key for brave/tavily/exa/google/
+    # deepseek search. A network/credential sink: trust-gated (EXEC_FIELDS).
+    web_search_api_key_env: str = ""
+    # Domains search results are restricted to (suffix match; empty = none).
+    web_search_allow_domains: tuple[str, ...] = ()
+    # Domains search results must never include (suffix match; empty = none).
+    web_search_deny_domains: tuple[str, ...] = ()
     # In `chat`, a line typed while the model is working is delivered to it at
     # the next step ("stop reading tests, it's in sync.py").
     allow_steering: bool = True
@@ -1271,7 +1297,8 @@ _TABLE_FIELDS = ("sampler", "roles", "hooks", "lsp_servers", "mcp_servers",
 _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
                  "env_passthrough", "protected_paths", "shell_deny",
                  "browser_eval_hosts", "fetch_allowed_hosts",
-                 "sandbox_writable", "specialties")
+                 "sandbox_writable", "specialties",
+                 "web_search_allow_domains", "web_search_deny_domains")
 
 
 # Settings that are a bool or a number, or None when the model card (or the
@@ -1372,6 +1399,9 @@ _ENUM_FIELDS = {
     "permission_mode": ("plan", "ask", "accept-edits", "workspace-write",
                         "danger"),
     "approval_policy": ("ask", "never", "auto-safe", "auto-classified"),
+    "taint_mode": ("off", "warn", "strict"),
+    "web_search_provider": ("searxng", "brave", "tavily", "exa", "google",
+                            "deepseek", "ddg"),
 }
 
 
@@ -1557,6 +1587,9 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "browser_eval_hosts",
                "allow_fetch", "fetch_allowed_hosts",
                "enable_web", "wrap_observations", "redact_secrets",
+               "taint_mode",
+               "web_search_provider", "searxng_url", "web_search_api_key_env",
+               "web_search_allow_domains", "web_search_deny_domains",
                "security_outbound_mode", "protected_paths", "auto_plan_file",
                "allow_image_gen",
                "packages_enabled", "allow_package_hooks",

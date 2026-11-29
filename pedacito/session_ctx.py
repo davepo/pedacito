@@ -335,6 +335,7 @@ class SessionContext:
     review_queue: Any = None
     resource_registry: Any = None
     run_telemetry: Any = None
+    taint: Any = None
     tool_caches: dict[str, dict[Any, Any]] = field(default_factory=dict)
     parent_session_id: str = ""
     mode: str = "interactive"  # interactive | rpc | acp | daemon | subagent | headless
@@ -362,6 +363,14 @@ class SessionContext:
                 self.review_queue = review_mod.ReviewQueue(self.session_id)
             except Exception:           # pragma: no cover - import cycle guard
                 self.review_queue = None
+        if self.taint is None:
+            # Lazy import: taint reads current_session() from this module, so
+            # building the tracker here keeps first-import cycle-free.
+            try:
+                from . import taint
+                self.taint = taint.TaintTracker()
+            except Exception:           # pragma: no cover - import cycle guard
+                self.taint = None
 
     def cache(self, namespace: str) -> dict[Any, Any]:
         """Return a session-scoped cache dict for `namespace`."""

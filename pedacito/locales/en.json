@@ -1073,7 +1073,7 @@
   "cli.cmd.serve": "start a background dev server (registered under .pedacito/procs/)",
   "cli.cmd.procs": "list, show logs from, or stop background servers",
   "cli.cmd.lsp": "exact symbols/diagnostics through an optional language server (allow_lsp)",
-  "cli.cmd.mcp": "inspect named MCP servers ([mcp_servers.<name>]): list the tools they expose and their trust flag",
+  "cli.cmd.mcp": "inspect and manage named MCP servers ([mcp_servers.<name>]): list their tools, show status, run OAuth login/logout, restart a connector, or serve Pedacito's own read-only tools over stdio",
   "cli.cmd.memory": "list, add or forget the facts Pedacito remembers",
   "cli.cmd.trust": "approve this project's .pedacito.toml to run hooks, MCP servers and verify commands",
   "cli.cmd.tests": "show the detected test command and the tests a change to FILES can break",

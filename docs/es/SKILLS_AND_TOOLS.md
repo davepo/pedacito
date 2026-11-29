@@ -91,6 +91,24 @@ definir servidores hasta que ejecutes `pedacito trust`. Adminístralos en **⚙ 
 revisa la vista podada con `pedacito mcp list`. Referencia completa:
 [CONFIG.md](CONFIG.md#servidores-mcp-con-nombre).
 
+Los servidores MCP 2.0 también pueden llevar `scopes`, una tabla `oauth` (`client_id`,
+`authorization_url`, `token_url`) para OAuth 2.1 + PKCE con tokens en el llavero, y
+`allow_sampling` / `allow_elicitation` (ambos desactivados por defecto). Las `annotations` de
+herramienta (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) se convierten
+en un `risk_level`; las herramientas destructivas o de mundo abierto siempre preguntan antes.
+Cuando un servidor expone más de cuatro herramientas, el catálogo se reemplaza por una única
+acción `tool_search` que trae las mejores coincidencias a demanda. Gestiona el ciclo de vida
+con `pedacito mcp status|login|logout|restart`, y sirve las herramientas de solo lectura de
+Pedacito (`find`, `outline`, `callers`, `context`, `read`) con `pedacito mcp serve --root .`.
+
+## Búsqueda web conectable
+
+`web_search` corre una pila de proveedores conectables (`searxng` por defecto cuando
+`searxng_url` está configurado, más `brave`, `tavily`, `exa`, `google`, `deepseek` y una caída
+a DuckDuckGo). Cada petición se ancla contra SSRF, los resultados se filtran por
+`web_search_allow_domains` / `web_search_deny_domains` y llevan citas numeradas `[1]`…`[N]`.
+Consulta [CONFIG.md](CONFIG.md#búsqueda-web-conectable-web_search).
+
 ## Hooks JSON
 
 Los hooks ejecutan tu propio argv (nunca un shell) en eventos como `pre_task`, `post_edit`, `pre_run`

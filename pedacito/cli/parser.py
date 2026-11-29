@@ -1278,8 +1278,17 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_lsp.add_argument("--profile", metavar="NAME")
 
     p_mcp = sub.add_parser("mcp", help=t("cli.cmd.mcp"))
-    p_mcp.add_argument("action", nargs="?", default="list", choices=["list"])
+    p_mcp.add_argument("action", nargs="?", default="list",
+                       choices=["list", "status", "login", "logout",
+                                "restart", "serve"])
+    p_mcp.add_argument("name", nargs="?", default="",
+                       help="server name for login/logout/restart")
     p_mcp.add_argument("--root", default=None)
+    p_mcp.add_argument("--read-only", action="store_true",
+                       help="with serve: expose read-only tools only "
+                            "(the default)")
+    p_mcp.add_argument("--json", action="store_true",
+                       help="print machine-readable output")
     p_mcp.add_argument("--config", metavar="FILE")
     p_mcp.add_argument("--profile", metavar="NAME")
 

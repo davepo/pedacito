@@ -304,4 +304,9 @@ def tool_fetch(index, cfg, url: str) -> str:
         path.write_text(out, encoding="utf-8")
     except OSError:
         pass
+    try:
+        from . import taint
+        taint.mark_from_text("fetch", raw, out)
+    except Exception:
+        pass
     return out

@@ -2561,18 +2561,33 @@ CLI_COMMANDS = [
     },
     {
         "name": "mcp",
-        "usage": "pedacito mcp [list]",
-        "summary": "List every tool the named MCP servers "
-                   "([mcp_servers.<name>] tables) expose, with the trust "
-                   "flag each call would ask about.",
+        "usage": "pedacito mcp [list|status|login NAME|logout NAME|restart NAME|serve]",
+        "summary": "Inspect and manage the named MCP servers "
+                   "([mcp_servers.<name>] tables): list every tool they "
+                   "expose with its trust and risk flag, show connector "
+                   "status, run the OAuth login/logout lifecycle, restart a "
+                   "connector, or serve Pedacito's own read-only tools "
+                   "(find, outline, callers, context, read) over stdio.",
         "keywords": ["mcp", "model context protocol", "external tools",
-                     "mcp servers", "mcp tools"],
+                     "mcp servers", "mcp tools", "mcp oauth", "mcp login",
+                     "mcp logout", "mcp serve", "mcp status",
+                     "connector", "risk annotation", "destructive tool",
+                     "tool_search"],
         "examples": [
             "pedacito mcp list",
-            "pedacito mcp list --root ~/projects/app",
+            "pedacito mcp status",
+            "pedacito mcp login docs",
+            "pedacito mcp logout docs",
+            "pedacito mcp restart docs",
+            "pedacito mcp serve --root ~/projects/app",
         ],
         "flags": [
-            {"flag": "list", "help": "the only action (default)"},
+            {"flag": "list|status|login|logout|restart|serve",
+             "help": "the action (default: list)"},
+            {"flag": "NAME", "help": "server name for login/logout/restart"},
+            {"flag": "--read-only",
+             "help": "with serve: expose read-only tools only (the default)"},
+            {"flag": "--json", "help": "print machine-readable output"},
             {"flag": "--root DIR", "help": "project root"},
             {"flag": "--config FILE", "help": "use this config file"},
             {"flag": "--profile NAME", "help": "apply a profile block"},
@@ -5009,6 +5024,16 @@ _SETTING_KEYWORDS = {
                                  "speculation size"],
     "enable_mcp": ["mcp", "model context protocol", "mcp_call",
                    "external tools", "mcp servers"],
+    "taint_mode": ["taint", "quarantine", "untrusted content", "injection",
+                   "web search taint", "strict taint"],
+    "web_search_provider": ["web search provider", "searxng", "brave",
+                            "tavily", "exa", "google search", "deepseek",
+                            "duckduckgo", "search engine"],
+    "searxng_url": ["searxng", "self hosted search", "search endpoint"],
+    "web_search_api_key_env": ["search api key", "web search key",
+                               "brave key", "tavily key"],
+    "web_search_allow_domains": ["search allow domains", "search allowlist"],
+    "web_search_deny_domains": ["search deny domains", "search blocklist"],
     "temperature": ["temperature", "sampling", "creativity"],
     "max_output_tokens": ["output limit", "reply cap", "hosted limit"],
     "context_tokens": ["context window", "window size", "context length"],

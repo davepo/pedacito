@@ -418,37 +418,110 @@ def _cmd_lsp(args) -> int:
 
 
 def _cmd_mcp(args) -> int:
-    """`pedacito mcp list`: every tool the named MCP servers expose, with the
-    trust flag each call would show or skip."""
+    """`pedacito mcp list|status|login|logout|restart|serve`: inspect and manage
+    the named MCP servers, run the OAuth login/logout lifecycle, and serve
+    Pedacito's own read-only tools over stdio."""
     from .. import mcp
     cfg = _light_config(args)
-    if args.action != "list":
-        print(f"unknown mcp action: {args.action}", file=sys.stderr)
+    action = getattr(args, "action", "list") or "list"
+    if action == "serve":
+        from .. import mcp_server
+        root = _root(args)
+        return mcp_server.serve_stdio(root, read_only=bool(args.read_only))
+    if action == "list":
+        servers = mcp.named_servers(cfg)
+        if not servers:
+            if not getattr(cfg, "enable_mcp", True):
+                print("MCP is disabled (config enable_mcp = false).")
+                return 0
+            print("No named MCP servers. Add [mcp_servers.<name>] tables "
+                  "(command + args for a stdio server, or url for a Streamable "
+                  "HTTP one) to the config. A plain mcp_servers command list "
+                  "serves the legacy `mcp` action instead.")
+            return 0
+        tools = mcp.list_mcp_tools(cfg)
+        if getattr(args, "json", False):
+            print(json.dumps(tools, ensure_ascii=False, indent=2))
+            return 0
+        if not tools:
+            print(f"No tools listed by {len(servers)} server(s): they are down, "
+                  "slow, or expose none.")
+            return 1
+        for d in tools:
+            line = mcp.compact_line(d)
+            risk = str(d.get("risk_level") or "medium")
+            line += f"   [risk:{risk}]"
+            if not d["trusted"]:
+                line += "   [asks permission]"
+            print(line)
+        print(f"\n{len(tools)} tool(s) on {len(servers)} server(s). Gather "
+              "injects only the tools matching the current task; the model calls "
+              "them with the `mcp_call` action.")
+        return 0
+    if action == "status":
+        servers = mcp.named_servers(cfg)
+        if getattr(args, "json", False):
+            print(json.dumps(
+                [{"name": n, "transport": ("http" if s.get("url") else "stdio"),
+                  "trusted": bool(s.get("trusted")),
+                  "scopes": list(s.get("scopes") or ()),
+                  "oauth": bool(s.get("oauth")),
+                  "allow_sampling": bool(s.get("allow_sampling")),
+                  "allow_elicitation": bool(s.get("allow_elicitation"))}
+                 for n, s in servers.items()], ensure_ascii=False, indent=2))
+            return 0
+        if not servers:
+            print("No named MCP servers configured.")
+            return 0
+        for n, s in servers.items():
+            transport = "http" if s.get("url") else "stdio"
+            print(f"{n}: {transport} trusted={bool(s.get('trusted'))} "
+                  f"sampling={bool(s.get('allow_sampling'))} "
+                  f"elicitation={bool(s.get('allow_elicitation'))} "
+                  f"oauth={'yes' if s.get('oauth') else 'no'}")
+        return 0
+    name = (getattr(args, "name", "") or "").strip()
+    if not name:
+        print(f"mcp {action} needs a server name.", file=sys.stderr)
         return 2
     servers = mcp.named_servers(cfg)
-    if not servers:
-        if not getattr(cfg, "enable_mcp", True):
-            print("MCP is disabled (config enable_mcp = false).")
-            return 0
-        print("No named MCP servers. Add [mcp_servers.<name>] tables "
-              "(command + args for a stdio server, or url for a Streamable "
-              "HTTP one) to the config. A plain mcp_servers command list "
-              "serves the legacy `mcp` action instead.")
+    spec = servers.get(name)
+    if action == "restart":
+        mcp.forget_server(name)
+        print(f"Restarted {name} (cached session and tool listing dropped).")
         return 0
-    tools = mcp.list_mcp_tools(cfg)
-    if not tools:
-        print(f"No tools listed by {len(servers)} server(s): they are down, "
-              "slow, or expose none.")
-        return 1
-    for d in tools:
-        line = mcp.compact_line(d)
-        if not d["trusted"]:
-            line += "   [asks permission]"
-        print(line)
-    print(f"\n{len(tools)} tool(s) on {len(servers)} server(s). Gather "
-          "injects only the tools matching the current task; the model calls "
-          "them with the `mcp_call` action.")
-    return 0
+    if action == "login":
+        if spec is None:
+            print(f"Unknown MCP server '{name}'.", file=sys.stderr)
+            return 2
+        oauth = spec.get("oauth") or {}
+        if not oauth.get("client_id") or not oauth.get("authorization_url") \
+                or not oauth.get("token_url"):
+            print(f"Server '{name}' has no OAuth config (client_id, "
+                  "authorization_url, token_url).", file=sys.stderr)
+            return 2
+        from .. import mcp_oauth
+        try:
+            token = mcp_oauth.authorize_pkce(cfg, name, oauth)
+        except mcp_oauth.OAuthError as exc:
+            print(f"OAuth login failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"Logged in to {name} (scopes: "
+              f"{', '.join(token.scopes) or 'none'}).")
+        return 0
+    if action == "logout":
+        from .. import mcp_oauth
+        oauth = (spec or {}).get("oauth") or {}
+        account = str(oauth.get("keyring_account") or name or "default")
+        try:
+            mcp_oauth.TokenStore().delete(account)
+        except Exception as exc:
+            print(f"Logout failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"Logged out of {name}.")
+        return 0
+    print(f"unknown mcp action: {action}", file=sys.stderr)
+    return 2
 
 
 def _cmd_memory(args) -> int:
