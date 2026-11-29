@@ -1159,6 +1159,8 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `use_memory` / `use_skills` | true | Empuja la memoria, las reglas y el catálogo de skills. |
 | `allow_git` / `git_context` | true | Acción `git` de solo lectura; preámbulo de rama/sucio/commits recientes. |
 | `allow_subagents` | false | La acción `task` (auxiliar de solo lectura con una ventana nueva). |
+| `fork_subagents` | true | Subagentes de bifurcación de solo lectura (`task` / `explore`) activados por defecto; `safe_mode` lo fuerza a `false`. |
+| `session_worktree_per_branch` | false | Crea automáticamente un worktree de git cuando `/fork` crea una rama de sesión. |
 | `allow_fetch` / `fetch_allowed_hosts` | false / `[]` | La acción `fetch` y los hosts que puede leer. |
 | `roles` | `{}` | Perfiles por trabajo: `planner`, `verifier`, `summarizer`, `repair`, `escalate`, `fallback`. |
 | `proactive_escalation` | false | Opción (v0.3.3) de enrutado de dos vías que se ejecuta una vez por tarea. Una compuerta estructural sin tokens (fan-out de importaciones, archivos tocados, límites de módulo, palabras de arquitectura abiertas) envía una tarea difícil directamente al rol `escalate`; un clasificador Scout de pocos ejemplos en la frontera mantiene las tareas bien definidas de un solo archivo en local. Necesita `roles.escalate`; `false` deja la escalada reactiva sin cambios. |

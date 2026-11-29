@@ -75,6 +75,65 @@ def _load_runtime():
     return _RUNTIME
 
 
+def _resume_from_session_store(root, mode: str, ref: str) -> str:
+    """Resume context from SessionStore ('' when no SQLite record exists).
+
+    `ref` is ``"latest"`` or a session id/prefix. Returns the redacted
+    conversation as a prompt fragment, or '' so the caller can fall back to
+    the legacy `checkpoint.py` JSON store.
+    """
+    from .. import session_store
+    try:
+        with session_store.SessionStore(root) as store:
+            if ref and ref != "latest":
+                sess = store.get_session(ref)
+            else:
+                sess = store.latest_session(mode=mode)
+            if sess is None:
+                return ""
+            payload = store.handoff_payload(sess.session_id, target_mode="task")
+            prompt = str(payload.get("prompt") or "").strip()
+            if not prompt:
+                return ""
+            return ("PRIOR CONVERSATION (resume/continue; verify current "
+                    "source before editing):\n" + prompt)
+    except Exception:
+        return ""
+
+
+def _persist_session_store(root, cmd: str, task: str, tr, msgs) -> None:
+    """Best-effort mirror of the finished task into the SessionStore.
+
+    Never raises: the legacy checkpoint already succeeded, and a SessionStore
+    write failure must not fail the run.
+    """
+    from .. import session_store
+    mode = str(cmd or "ask")
+    if mode not in ("ask", "chat", "auto", "tui", "goal"):
+        mode = "ask"
+    try:
+        with session_store.SessionStore(root) as store:
+            sess = store.create_session(title=(str(task or "").splitlines()[:1]
+                                                or [""])[0][:200], mode=mode)
+            store.append_turn(sess.session_id, "user", str(task or ""))
+            for m in list(msgs or [])[-40:]:
+                if not isinstance(m, dict):
+                    continue
+                role = str(m.get("role") or "")
+                content = m.get("content")
+                if isinstance(content, list):
+                    content = "\n".join(
+                        str(p.get("text") or "") for p in content
+                        if isinstance(p, dict))
+                if content and role in ("user", "assistant"):
+                    store.append_turn(sess.session_id, role, str(content))
+            reply = str(getattr(tr, "reply", "") or "")
+            if reply:
+                store.append_turn(sess.session_id, "assistant", reply)
+    except Exception:
+        pass
+
+
 def main(argv=None) -> int:
     """Parse arguments and dispatch to the subcommand; returns the exit code."""
     _load_runtime()
@@ -285,7 +344,7 @@ def _main(argv=None) -> int:
              "redteam": _cmd_redteam, "artifacts": _cmd_artifacts,
              "rename": _cmd_rename,
              "undo": _cmd_undo, "checkpoints": _cmd_checkpoints,
-             "checkout": _cmd_checkout,
+             "checkout": _cmd_checkout, "tree": _cmd_tree,
              "export": _cmd_export, "context": _cmd_context,
              "history": _cmd_history,
              "parsers": _cmd_parsers,
@@ -721,18 +780,23 @@ def _main(argv=None) -> int:
         from .. import checkpoint
         resume_context = ""
         if args.cmd == "ask" and getattr(args, "continue_", False):
-            cp = checkpoint.latest(root, "ask")
-            if cp is None:
-                print("No ask checkpoint to continue. Run `pedacito ask` "
-                      "once first, or omit --continue.", file=sys.stderr)
-                return 2
-            resume_context = checkpoint.render(cp)
-        elif args.cmd == "chat" and getattr(args, "resume", False):
-            cp = checkpoint.latest(root, "chat")
-            if cp is None:
-                print("No chat checkpoint to resume.", file=sys.stderr)
-                return 2
-            resume_context = checkpoint.render(cp)
+            resume_context = _resume_from_session_store(root, "ask", "latest")
+            if not resume_context:
+                cp = checkpoint.latest(root, "ask")
+                if cp is None:
+                    print("No ask checkpoint to continue. Run `pedacito ask` "
+                          "once first, or omit --continue.", file=sys.stderr)
+                    return 2
+                resume_context = checkpoint.render(cp)
+        elif args.cmd == "chat" and getattr(args, "resume", None):
+            resume_context = _resume_from_session_store(
+                root, "chat", args.resume or "latest")
+            if not resume_context:
+                cp = checkpoint.latest(root, "chat")
+                if cp is None:
+                    print("No chat checkpoint to resume.", file=sys.stderr)
+                    return 2
+                resume_context = checkpoint.render(cp)
             print("\n" + resume_context, file=sys.stderr)
         if args.cmd in ("ask", "chat", "auto") and getattr(args, "apply", False):
             try:
@@ -839,6 +903,7 @@ def _main(argv=None) -> int:
                 getattr(tr, "reply", "") if tr is not None else "", cfg,
                 extra={"steps": list(getattr(tr, "steps", []) or [])[:60],
                        "applied": bool(getattr(tr, "applied", False))})
+            _persist_session_store(root, args.cmd, task, tr, msgs)
 
         if args.cmd == "acp":
             # Agent Client Protocol bridge over the exact same warm engine.

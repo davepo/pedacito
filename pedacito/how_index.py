@@ -1770,6 +1770,26 @@ CLI_COMMANDS = [
         ],
     },
     {
+        "name": "tree",
+        "usage": "pedacito tree [PROJECT] [--session ID] [--ascii]",
+        "summary": "Render the branching session tree (SessionStore): every "
+                   "session, its branches, turn ids and checkpoint links. "
+                   "--session shows one session; --ascii uses cp1252-safe "
+                   "connectors.",
+        "keywords": ["session tree", "branching session", "sessions",
+                     "session store", "resume session", "fork branch"],
+        "examples": [
+            "pedacito tree .",
+            "pedacito tree . --session ses_abc123",
+            "pedacito tree . --ascii",
+        ],
+        "flags": [
+            {"flag": "PATH...", "help": "the project (default: .)"},
+            {"flag": "--session ID", "help": "show one session (default: newest)"},
+            {"flag": "--ascii", "help": "ASCII-only tree connectors (Windows cp1252)"},
+        ],
+    },
+    {
         "name": "export",
         "usage": "pedacito export [SESSION|last] [PROJECT] [--format html|md|json] [--out FILE]",
         "summary": "Export one session log with secrets masked, as Markdown, JSON "
