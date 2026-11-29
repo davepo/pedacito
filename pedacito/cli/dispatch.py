@@ -487,7 +487,8 @@ def _main(argv=None) -> int:
              "serve": _cmd_serve, "procs": _cmd_procs, "lsp": _cmd_lsp,
              "mcp": _cmd_mcp, "image": _cmd_image, "commit": _cmd_commit,
              "schedule": _cmd_schedule, "watch": _cmd_watch,
-             "pr": _cmd_pr}
+             "pr": _cmd_pr, "issue": _cmd_issue, "review": _cmd_review,
+             "fix-ci": _cmd_fix_ci}
     if args.cmd in light:
         try:
             return light[args.cmd](args)

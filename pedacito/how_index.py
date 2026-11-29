@@ -2262,13 +2262,15 @@ CLI_COMMANDS = [
     {
         "name": "pr",
         "usage": "pedacito pr [PATH] [--base BRANCH] [--draft] [--title T] "
-                 "[--body B] [--dry-run] [-y] [--no-model]",
+                 "[--body B] [--dry-run] [-y] [--no-model] [--watch [--pr NUM]]",
         "summary": "Draft a pull request title and body from the branch's commits "
                    "and open it with the GitHub CLI (gh). It never pushes the "
                    "branch itself and never force-pushes; --dry-run prints the "
-                   "draft and never calls gh.",
+                   "draft and never calls gh. --watch polls CI checks and review "
+                   "comments and stages bounded fixes in an isolated worktree.",
         "keywords": ["pr", "pull request", "gh", "github", "draft pr", "open pr",
-                     "merge request", "review request", "guided git"],
+                     "merge request", "review request", "guided git",
+                     "pr watch", "ci watch", "auto fix"],
         "examples": [
             "pedacito pr . --base main --draft",
             "pedacito pr . --dry-run",
@@ -2286,6 +2288,15 @@ CLI_COMMANDS = [
             {"flag": "-y, --yes", "help": "open the pull request without confirming"},
             {"flag": "--no-model",
              "help": "draft the title and body deterministically, no model call"},
+            {"flag": "--watch",
+             "help": "poll CI checks and review comments; stage fixes in an "
+                     "isolated worktree (never pushes)"},
+            {"flag": "--pr NUM", "help": "pull request for --watch"},
+            {"flag": "--interval SECONDS", "help": "seconds between --watch polls"},
+            {"flag": "--max-cycles N", "help": "bound the --watch poll/fix cycles"},
+            {"flag": "--max-cost USD", "help": "spend cap for each --watch fix"},
+            {"flag": "--once", "help": "with --watch: poll exactly once"},
+            {"flag": "--json", "help": "print the result as JSON"},
             {"flag": "--config FILE", "help": "use this config file as well"},
             {"flag": "--profile NAME", "help": "apply a profile block"},
         ],
@@ -2293,6 +2304,98 @@ CLI_COMMANDS = [
             "push the branch first yourself: pr opens the pull request, it does "
             "not publish your commits",
             "the TUI twin is /git; the GUI twin is the Git drawer",
+            "--watch never pushes: it stages fixes in an isolated worktree "
+            "and writes a redacted proposal under .pedacito/pr_watch/",
+        ],
+    },
+    {
+        "name": "issue",
+        "usage": "pedacito issue REF [PROJECT] [--apply] [--branch NAME] "
+                 "[--draft] [--dry-run] [--json]",
+        "summary": "Read a GitHub issue with gh, turn it into a bounded task, "
+                   "optionally create a local branch, and run one implementation "
+                   "task. It never pushes and never opens a pull request; "
+                   "--draft only prepares a PR title and body for you.",
+        "keywords": ["issue", "github issue", "issue to pr", "triage",
+                     "ci", "automation", "gh", "branch", "implementation task"],
+        "examples": [
+            "pedacito issue 42 . --dry-run",
+            "pedacito issue 42 . --branch fix-42 --apply",
+            "pedacito issue 42 . --draft --json",
+        ],
+        "flags": [
+            {"flag": "REF", "help": "issue number or URL"},
+            {"flag": "PROJECT", "help": "the project (default: .)"},
+            {"flag": "--apply", "help": "apply the implementation edits"},
+            {"flag": "--branch NAME", "help": "create or switch to this branch"},
+            {"flag": "--draft", "help": "prepare a draft PR title and body "
+                                        "(never opens it)"},
+            {"flag": "--dry-run", "help": "print the task; no branch, model "
+                                          "call or write"},
+            {"flag": "--no-model", "help": "prepare the task without a model run"},
+            {"flag": "--json", "help": "print the result as JSON"},
+        ],
+        "notes": [
+            "every gh/git call is argv-only with no shell",
+            "nothing is pushed: the branch and edits stay local for review",
+        ],
+    },
+    {
+        "name": "review",
+        "usage": "pedacito review [PROJECT] [--base BRANCH] [--pr NUM] "
+                 "[--post] [--dry-run] [--json]",
+        "summary": "Review a pull-request or branch diff: count changes, scan "
+                   "for secrets, build a deterministic checklist, and optionally "
+                   "add a model review. --post adds a redacted PR comment; it "
+                   "never approves, requests changes or merges.",
+        "keywords": ["review", "pull request review", "pr review", "diff",
+                     "secret scan", "checklist", "code review", "ci review"],
+        "examples": [
+            "pedacito review . --base main --dry-run",
+            "pedacito review . --pr 17 --json",
+            "pedacito review . --pr 17 --post",
+        ],
+        "flags": [
+            {"flag": "PROJECT", "help": "the project (default: .)"},
+            {"flag": "--base BRANCH", "help": "base branch for a local review"},
+            {"flag": "--pr NUM", "help": "pull-request number"},
+            {"flag": "--post", "help": "post the redacted review as a comment"},
+            {"flag": "--dry-run", "help": "print the review; never post"},
+            {"flag": "--no-model", "help": "deterministic offline review only"},
+            {"flag": "--json", "help": "print the result as JSON"},
+        ],
+        "notes": [
+            "PR diffs and logs are redacted before they reach a model or disk",
+            "a human keeps the approve/merge decision",
+        ],
+    },
+    {
+        "name": "fix-ci",
+        "usage": "pedacito fix-ci [PROJECT] [--pr NUM] [--run-id ID] "
+                 "[--log FILE] [--worktree] [--dry-run] [--json]",
+        "summary": "Read a failing CI log with gh (or a saved --log file), "
+                   "diagnose it, and with --worktree stage one bounded fix in an "
+                   "isolated git worktree. It writes a redacted proposal and "
+                   "never commits, pushes or force-pushes.",
+        "keywords": ["fix ci", "failing tests", "ci failure", "github actions",
+                     "workflow", "log", "worktree", "automation", "gh"],
+        "examples": [
+            "pedacito fix-ci . --pr 17 --dry-run",
+            "pedacito fix-ci . --run-id 123456 --worktree",
+            "pedacito fix-ci . --log ci-failure.txt --worktree --json",
+        ],
+        "flags": [
+            {"flag": "PROJECT", "help": "the project (default: .)"},
+            {"flag": "--pr NUM", "help": "read this PR's failed checks"},
+            {"flag": "--run-id ID", "help": "read this Actions run's log"},
+            {"flag": "--log FILE", "help": "read a saved project-relative log"},
+            {"flag": "--worktree", "help": "stage the fix in an isolated worktree"},
+            {"flag": "--dry-run", "help": "diagnose only; never write source"},
+            {"flag": "--json", "help": "print the result as JSON"},
+        ],
+        "notes": [
+            "without --worktree it is analysis only and writes no source",
+            "the proposal is under .pedacito/pr_watch/<pr>/proposal_<id>.json",
         ],
     },
     {
@@ -4621,6 +4724,33 @@ GUI_TOPICS = [
                      "scoped conventions", "repository instructions"],
         "settings": ["use_project_instructions", "max_instruction_chars"],
         "cli": ["ask", "auto", "chat"],
+    },
+    {
+        "id": "ci-pr-automation",
+        "title": "Automate issues, PR reviews and failing CI without auto-push",
+        "summary": "The CI helpers run from your terminal or a recipe: pdc issue "
+                   "turns an issue into a bounded task, pdc review scans a PR "
+                   "diff and optionally posts a redacted comment, pdc fix-ci "
+                   "diagnoses a failing log, and pdc pr --watch polls checks and "
+                   "review comments. Fixes are staged in an isolated git "
+                   "worktree and written as a redacted proposal; Pedacito never "
+                   "runs git push or force-push.",
+        "steps": [
+            "Issue: pdc issue 42 . --branch fix-42 --apply (add --dry-run to "
+            "preview the task)",
+            "Review: pdc review . --pr 17 --post (the comment is redacted; it "
+            "never approves or merges)",
+            "Failing CI: pdc fix-ci . --pr 17 --worktree",
+            "Watch: pdc pr --watch --pr 17 --once; proposals land under "
+            ".pedacito/pr_watch/<pr>/proposal_<id>.json",
+            "Recipes: copy docs/ci/github-actions/*.yml or "
+            "docs/ci/gitlab-ci/pedacito-ci.yml; they never push",
+        ],
+        "keywords": ["ci", "github actions", "gitlab ci", "issue to pr",
+                     "review pr", "fix ci", "pr watch", "automation", "no push",
+                     "worktree", "proposal"],
+        "settings": [],
+        "cli": ["issue", "review", "fix-ci", "pr"],
     },
 ]
 

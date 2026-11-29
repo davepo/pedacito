@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "protocol_version": "0.5.2",
+  "capabilities": [
+    "sessions",
+    "event_seq_replay",
+    "permission_session_keyed",
+    "policy_engine",
+    "sdk_conformance"
+  ],
+  "cases": [
+    {
+      "name": "hello",
+      "request": {"id": "hello-1", "method": "hello", "params": {}},
+      "expect": [
+        {
+          "kind": "rpc_response",
+          "id": "hello-1",
+          "ok": true,
+          "result": {
+            "protocol_version": "0.5.2",
+            "capabilities": {"sdk_conformance": true, "sessions": true}
+          }
+        }
+      ],
+      "expect_kinds": ["rpc_response"]
+    },
+    {
+      "name": "status",
+      "request": {"id": "status-1", "method": "status", "params": {}},
+      "expect": [
+        {
+          "kind": "rpc_response",
+          "id": "status-1",
+          "ok": true,
+          "result": {"busy": false, "protocol_version": "0.5.2"}
+        }
+      ],
+      "expect_kinds": ["rpc_response"]
+    },
+    {
+      "name": "ask-stream",
+      "request": {
+        "id": "ask-1",
+        "method": "ask",
+        "params": {"task": "say hello", "apply": false, "events": true}
+      },
+      "expect": [
+        {"kind": "step", "id": "ask-1", "action": "read"},
+        {"kind": "result", "id": "ask-1", "reply": "all done", "applied": false},
+        {"kind": "rpc_response", "id": "ask-1", "ok": true}
+      ],
+      "expect_kinds": ["step", "result", "rpc_response"]
+    },
+    {
+      "name": "ask-permission",
+      "request": {
+        "id": "perm-ask",
+        "method": "ask",
+        "params": {"task": "needs permission", "events": false}
+      },
+      "permission": {"decision": "allow_once"},
+      "expect": [
+        {"kind": "permission_request", "request_id": "perm-1",
+         "category": "shell", "key": "ls"},
+        {"kind": "result", "id": "perm-ask", "reply": "permission:allow_once"},
+        {"kind": "rpc_response", "id": "perm-ask", "ok": true}
+      ],
+      "expect_kinds": ["permission_request", "result", "rpc_response"]
+    },
+    {
+      "name": "explain",
+      "request": {
+        "id": "explain-1",
+        "method": "explain",
+        "params": {"question": "auth"}
+      },
+      "expect": [
+        {"kind": "reply", "id": "explain-1", "reply": "about auth"},
+        {
+          "kind": "rpc_response",
+          "id": "explain-1",
+          "ok": true,
+          "result": {"reply": "about auth"}
+        }
+      ],
+      "expect_kinds": ["reply", "rpc_response"]
+    },
+    {
+      "name": "steer",
+      "request": {"id": "steer-1", "method": "steer",
+                  "params": {"text": "focus"}},
+      "expect": [
+        {"kind": "rpc_response", "id": "steer-1", "ok": true,
+         "result": {"queued": true}}
+      ],
+      "expect_kinds": ["rpc_response"]
+    },
+    {
+      "name": "consolidate",
+      "request": {"id": "consolidate-1", "method": "consolidate",
+                  "params": {}},
+      "expect": [
+        {"kind": "rpc_response", "id": "consolidate-1", "ok": true,
+         "result": {"summary": "handoff"}}
+      ],
+      "expect_kinds": ["rpc_response"]
+    },
+    {
+      "name": "switch-profile",
+      "request": {"id": "switch-1", "method": "switch_profile",
+                  "params": {"profile": "fast", "kind": "main"}},
+      "expect": [
+        {"kind": "rpc_response", "id": "switch-1", "ok": true,
+         "result": {"profile": "fast", "kind": "main"}}
+      ],
+      "expect_kinds": ["rpc_response"]
+    },
+    {
+      "name": "cancel",
+      "request": {"id": "cancel-1", "method": "cancel", "params": {}},
+      "expect": [
+        {"kind": "rpc_response", "id": "cancel-1", "ok": true,
+         "result": {"cancelled": true, "active": false}}
+      ],
+      "expect_kinds": ["rpc_response"]
+    },
+    {
+      "name": "unknown-method",
+      "request": {"id": "bad-1", "method": "no_such_method", "params": {}},
+      "expect_error": true,
+      "expect": [
+        {"kind": "rpc_response", "id": "bad-1", "ok": false}
+      ],
+      "expect_kinds": ["rpc_response"]
+    },
+    {
+      "name": "invalid-json",
+      "raw": "this line is not json",
+      "expect_error": true,
+      "expect": [
+        {"kind": "rpc_response", "ok": false}
+      ],
+      "expect_kinds": ["rpc_response"]
+    },
+    {
+      "name": "eof-flush",
+      "request": {"id": "eof-1", "method": "ask",
+                  "params": {"task": "eof", "events": false}},
+      "eof": true,
+      "expect": [
+        {"kind": "result", "id": "eof-1", "reply": "eof flushed"},
+        {"kind": "rpc_response", "id": "eof-1", "ok": true}
+      ],
+      "expect_kinds": ["result", "rpc_response"]
+    }
+  ],
+  "sdk": {
+    "protocol_version": "0.5.2",
+    "ask_task": "say hello",
+    "ask_reply": "all done",
+    "permission_task": "needs permission",
+    "permission_decision": "allow_once",
+    "permission_reply": "permission:allow_once",
+    "explain_question": "auth",
+    "explain_reply": "about auth",
+    "profile": "fast",
+    "consolidate_summary": "handoff"
+  }
+}

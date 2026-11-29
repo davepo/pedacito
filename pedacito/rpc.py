@@ -76,12 +76,17 @@ MAX_LINE = 10_000_000
 
 # WP-4006 / D11-D12: the Pedacito session protocol version and the features a
 # client may rely on across `rpc`, `acp` and the daemon.
-PROTOCOL_VERSION = "0.4.0"
+PROTOCOL_VERSION = "0.5.2"
 CAPABILITIES = {
     "sessions": True,
     "event_seq_replay": True,
     "permission_session_keyed": True,
     "policy_engine": True,
+    # Additive 0.5.2 capability: `pedacito.sdk` ships a versioned conformance
+    # suite (tests/fixtures/rpc_conformance_v052.json) that exercises every
+    # method and frame below. Older 0.4.0 clients keep working unchanged
+    # because only this capability key was added; no envelope or method changed.
+    "sdk_conformance": True,
 }
 
 # How long a worker waits for a permission decision before the request is

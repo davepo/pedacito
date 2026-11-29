@@ -202,7 +202,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito chat PROJ [--resume [ID]]` | Interactive session that keeps the index warm; resume the newest or a matching SessionStore session. (`--rpc` turns the session into a machine protocol) |
 | `pedacito tui PROJ` | Split-screen terminal UI: transcript, live activity/plan sidebar, and a Context Meter / token burn / tok/s telemetry footer. `Shift+Tab` toggles Plan Mode; `/tree`, `/fork`, `/clone`, `/rewind`, `/plan`, and `/goal` are available; `--headless` is scriptable |
 | `pedacito rpc [PROJ]` | JSONL-RPC over stdin/stdout for editors and other agents: one request per line, streamed events, steering, permission prompts, cancel -- index, profiles and session warm the whole time. `--events off` keeps only terminal frames; `--describe` prints the protocol and exits |
-| `pedacito acp [PROJ]` | Agent Client Protocol (JSON-RPC 2.0) over stdin/stdout: `initialize` (advertising protocol `0.4.0` and its capabilities), `session/new`, `session/prompt` with text/`@file`/image blocks, streamed `session/update` notifications and `session/request_permission` round-trips; the same warm engine as `rpc` |
+| `pedacito acp [PROJ]` | Agent Client Protocol (JSON-RPC 2.0) over stdin/stdout: `initialize` (advertising protocol `0.5.2` and its capabilities), `session/new`, `session/prompt` with text/`@file`/image blocks, streamed `session/update` notifications and `session/request_permission` round-trips; the same warm engine as `rpc` |
 | `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions, with HTTP/SSE control, Blackboard and optional Permission Relay endpoints. Bearer-token authenticated; `--channels` selects configured relay channels |
 | `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervise live daemon/background sessions: list them, attach a client, queue a steering message, cancel one, or show its redacted diff. `list` exits 0 with an empty list when no daemon runs |
 | `pedacito sessions [--json]` | Alias of `pedacito agents list`: list the live daemon/background sessions (empty when no daemon runs) |
@@ -224,6 +224,10 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito pkg install|uninstall|list|audit|reload` | Manage offline-first local packages, their SHA-256 lockfile, and package audits. `list` and `reload` inspect BOTH the user store and the current project's `.pedacito/packages/` unless `--scope user|project` narrows them; every row is tagged with its scope. An untrusted audit prints the `pdc trust --package NAME` hint |
 | `pedacito commit [--all] [-m MSG] [-y]` | Scan the staged diff for secrets, then create a local commit. Never pushes; `--no-model` drafts the message offline and `--allow-secrets` is the explicit override |
 | `pedacito pr [--base main] [--draft] [--dry-run] [-y]` | Draft a grounded title/body from the branch diff, commit log and recent checkpoints, then open the pull request with `gh`. Never pushes the branch |
+| `pedacito pr --watch [--pr NUM] [--interval 30] [--max-cycles 20] [--max-cost USD] [--once] [--json]` | Poll a PR's CI checks and review comments. On a failure it stages one bounded fix in an isolated worktree and writes a redacted proposal under `.pedacito/pr_watch/<pr>/`. Never pushes or force-pushes |
+| `pedacito issue REF [PROJECT] [--apply] [--branch NAME] [--draft] [--dry-run] [--json]` | Read a GitHub issue with `gh`, turn it into a bounded task, optionally create a local branch, and run one implementation task. `--draft` prepares a PR title/body; it never opens or pushes one |
+| `pedacito review [PROJECT] [--base main] [--pr NUM] [--post] [--dry-run] [--json]` | Review a PR or branch diff: file/line counts, a secret scan and a checklist. `--post` adds a redacted PR comment; it never approves, requests changes or merges |
+| `pedacito fix-ci [PROJECT] [--pr NUM] [--run-id ID] [--log FILE] [--worktree] [--dry-run] [--json]` | Read a failing CI log, diagnose it, and with `--worktree` stage one bounded fix in an isolated worktree plus a redacted proposal. Never commits or pushes |
 | `pedacito rename OLD NEW` | Multi-file symbol rename through the AST and the tokenizer, no model call. `--file` scopes it, `--strings` also renames whole-word string literals, `--include-labels` only test-label strings, `--apply` writes (default: diff preview) |
 | `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | List, preview or apply one deterministic codemod recipe (13 ids: imports, print→logger, extract constant, annotation, parameter, wrap try/context, move symbol/file, deprecated, re-export). `--file`, `--symbol` and repeatable `--option KEY=VALUE`; preview is the default; apply needs `allow_write` (or the explicit `--allow-write` opt-in, like `ask --apply`) and lands one atomic, snapshotted transaction. The agent's `codemod` action exposes the same catalog through `operation=list\|preview\|apply` |
 | `pedacito recipe list\|show\|run NAME` | List bundled, user (config-dir `recipes/*.toml`) and project (`.pedacito/recipes/*.toml`) prompt recipes; `show` prints one prompt, and `run NAME [PROJECT] --var K=V ...` renders it and runs the ordinary `ask` engine. `--dry-run` prints the rendered prompt offline; `--json` is machine-readable. Bundled: `review-pr`, `add-tests`, `fix-lint`, `explain-arch` |
@@ -1272,6 +1276,55 @@ pull request…**) offers stage/unstage rows, a message box with **Draft message
 and **Commit**, and a secret-scan warning banner. Both call the same `gitops`
 functions and refuse on findings. The GUI Git drawer and `/git` never push, and
 `commit` and `pr` refuse to proceed on a secret-scan match.
+
+### CI helpers, PR watching and the SDKs
+
+Four commands cover the CI loop. Every one is argv-only (`gh`, `glab` and `git`
+run with `shell=False`), scans and redacts CI text before it reaches a model or
+disk, and **never** runs `git push` or `git push --force`. Work is staged in an
+isolated git worktree for a human to review and publish.
+
+```bash
+pedacito issue 42 . --branch fix-42 --apply   # issue -> local branch + task
+pedacito issue 42 . --dry-run                 # print the task, write nothing
+pedacito review . --pr 17 --post              # redacted PR comment (no approve)
+pedacito review . --base main --dry-run       # review the local branch offline
+pedacito fix-ci . --run-id 123456 --worktree  # stage a bounded fix
+pedacito pr --watch --pr 17 --once            # one poll, stage if needed
+```
+
+`pedacito pr --watch` polls `gh pr checks` and `gh pr view --json
+reviews,comments`. When a check fails or a review asks for a change it cuts a
+`pedacito/pr-watch-<pr>` worktree, runs one bounded task inside it, and writes
+`proposal_<id>.json` plus the redacted diff under
+`.pedacito/pr_watch/<pr>/`. The summary lists the exact `git` commands you can
+run yourself. The watcher stops after the first healthy poll, `--once`, or the
+`--max-cycles` / `--max-cost` bounds.
+
+CI recipes are ready to copy from `docs/ci/github-actions/` (`issue-to-pr.yml`,
+`review-pr.yml`, `fix-ci.yml`, `docs-sync.yml`) and
+`docs/ci/gitlab-ci/pedacito-ci.yml`. They grant read-only repository access,
+upload proposals as artifacts, and contain no push step.
+
+Machine clients can drive one warm session from Python or Node:
+
+```python
+from pedacito.sdk import PedacitoClient
+
+with PedacitoClient(".", on_permission=lambda req: "allow_once") as client:
+    result = client.ask("where is login handled?")
+    print(result.reply, result.changed)
+```
+
+`pedacito.sdk` ships a synchronous `PedacitoClient` and an asyncio
+`AsyncPedacitoClient` (`ask`, `ask_stream`, `explain`, `steer`,
+`permission_reply`, `cancel`, `consolidate`, `switch_profile`). The external,
+zero-dependency ESM client lives in `sdks/js/` and works with Node 18+; it is
+never required by the Python package or its tests. The wire version is
+`0.5.2` (unchanged 0.4.0 frames and methods, plus the `sdk_conformance`
+capability). `tests/fixtures/rpc_conformance_v052.json` is the shared
+versioned conformance fixture, run by `tests/test_sdk_conformance.py` and,
+optionally, by `sdks/js/test/conformance.test.mjs`.
 
 ### Offline parsers: `parsers prefetch` and `diag`
 
