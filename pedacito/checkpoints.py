@@ -1246,11 +1246,19 @@ def render_list(root, limit: int = 0) -> str:
 
     seen: set[str] = set()
 
-    def walk(node, prefix: str, connector: str) -> None:
+    max_visual_depth = 4
+
+    def walk(node, prefix: str, connector: str, depth: int = 0) -> None:
         cid = str(node.get("id"))
         if cid in seen:
             return
         seen.add(cid)
+        # A `--limit` window can begin well below the DAG's true root; the
+        # sliced entries already normalize that root to depth zero. Keep visual
+        # indentation bounded for long linear histories and mark collapsed
+        # descendants so their relationship remains apparent.
+        if depth >= max_visual_depth:
+            prefix = blank * (max_visual_depth - 1) + "... "
         mark = head_mark if node.get("head") else rest_mark
         parent = f" <- {node.get('parent_id')}" if node.get("parent_id") else ""
         n = len(node.get("files_changed") or [])
@@ -1263,11 +1271,11 @@ def render_list(root, limit: int = 0) -> str:
             ext = pipe
         else:
             ext = ""
-        sub = prefix + ext
+        sub = (prefix if depth >= max_visual_depth else prefix + ext)
         lines.append(f"{sub}      {node.get('label')}")
         kids = children.get(cid, [])
         for i, kid in enumerate(kids):
-            walk(kid, sub, elbow if i == len(kids) - 1 else tee)
+            walk(kid, sub, elbow if i == len(kids) - 1 else tee, depth + 1)
 
     for root_cp in roots:
         walk(root_cp, "", "")

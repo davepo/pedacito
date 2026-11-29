@@ -997,7 +997,8 @@ def _main(argv=None) -> int:
                             diff=diff,
                             verify_passed=(state["verify"]
                                            if state["verify_ran"] else None),
-                            tests_status=_tests_status(tr_now))
+                            tests_status=_tests_status(
+                                tr_now, state["verify"], state["verify_ran"]))
                         json_stdout.write(
                             json.dumps(payload, ensure_ascii=False) + "\n")
                         json_stdout.flush()
