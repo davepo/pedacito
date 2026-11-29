@@ -2714,13 +2714,19 @@ CLI_COMMANDS = [
         "name": "bench",
         "usage": "pedacito bench [BENCHMARK|all] [--list | --recent] "
                  "[--dir DIR] [--json] [--strict] | pedacito bench compare "
-                 "BASELINE CURRENT [--json] [--tolerance FLOAT] [--strict]",
+                 "BASELINE CURRENT [--json] [--tolerance FLOAT] [--strict] "
+                 "| pedacito bench --scorecard [--out FILE] [--tiers LIST] "
+                 "[--languages LIST] [--dry-run] [--json]",
         "summary": "Run the six-project diagnostic benchmark suite with its "
                    "hidden holdout rubric, or list the benchmarks and recent "
                    "runs. A run builds the project through the normal loop, "
-                   "then grades the model's own tests and 71 holdout checks.",
+                   "then grades the model's own tests and 71 holdout checks. "
+                   "--scorecard measures the stratified multi-language "
+                   "rubrics (python, typescript, rust, go) for the active "
+                   "model's tier and writes scorecard.json.",
         "keywords": ["benchmark", "bench", "suite", "holdout", "rubric",
-                     "score", "compare models", "recent runs"],
+                     "score", "compare models", "recent runs", "scorecard",
+                     "stratified", "tiers", "languages"],
         "examples": [
             "pedacito bench --list",
             "pedacito bench --recent",
@@ -2729,6 +2735,8 @@ CLI_COMMANDS = [
             "pedacito bench rpn_expression_calc --dir ~/benchmarks --json",
             "pedacito bench compare before.json after.json",
             "pedacito bench compare before.json after.json --strict",
+            "pedacito bench --scorecard --dry-run --json",
+            "pedacito bench --scorecard --out scorecard.json",
         ],
         "flags": [
             {"flag": "BENCHMARK",
@@ -2736,6 +2744,22 @@ CLI_COMMANDS = [
             {"flag": "compare BASELINE CURRENT",
              "help": "gate two eval scorecards: exit 0 pass, 1 regression, "
                      "2 invalid or incomparable"},
+            {"flag": "--scorecard",
+             "help": "stratified multi-language scorecard mode (no "
+                     "benchmark id); render it with `pedacito scorecard "
+                     "render FILE`"},
+            {"flag": "--out FILE",
+             "help": "with --scorecard: write the card here (default "
+                     "scorecard.json)"},
+            {"flag": "--tiers LIST",
+             "help": "with --scorecard: 4b-9b,24b-32b-moe,hosted-frontier "
+                     "(default all)"},
+            {"flag": "--languages LIST",
+             "help": "with --scorecard: python,typescript,rust,go "
+                     "(default all)"},
+            {"flag": "--dry-run",
+             "help": "with --scorecard: print the stratified plan offline; "
+                     "no model run, no write"},
             {"flag": "--max-prompt-growth FRAC",
              "help": "compare: allowed prompt-token growth (default 0)"},
             {"flag": "--max-time-growth FRAC",
@@ -2808,7 +2832,80 @@ CLI_COMMANDS = [
             "shadows a bundled one of the same name",
             "select_skills injects the top-2 trigger matches for a task, "
             "capped at 1,200 chars of checklist text",
+            "optional `tiers:` frontmatter (tiny, small, medium, large, "
+            "local-moe, hosted) restricts automatic selection to those "
+            "model tiers; skills without it apply to every tier",
             "the GUI twin is Project ▾ → Skills library & creator…",
+        ],
+    },
+    {
+        "name": "tune",
+        "usage": "pedacito tune [PROJECT] --from-traces [--optimize] "
+                 "[--apply] [--tier TIER] [--min-delta FLOAT] [--json]",
+        "summary": "Analyze the project's redacted trajectories offline and "
+                   "propose procedural guardrails as a human-readable skill "
+                   "diff. Dry-run by default; --optimize gates the candidate "
+                   "through dev/holdout evals (dev improvement >= "
+                   "--min-delta and no holdout regression); --apply writes "
+                   "the .md/.txt file. Never mutates runtime code.",
+        "keywords": ["tune", "trajectories", "optimize", "guardrails",
+                     "adaptation", "skill diff", "eval gate", "holdout",
+                     "tiers", "prompt optimizer"],
+        "examples": [
+            "pedacito tune . --from-traces",
+            "pedacito tune . --from-traces --tier small",
+            "pedacito tune . --from-traces --optimize --min-delta 0.05",
+            "pedacito tune . --from-traces --optimize --apply",
+            "pedacito tune . --from-traces --json",
+        ],
+        "flags": [
+            {"flag": "PROJECT", "help": "the project (default: .)"},
+            {"flag": "--from-traces",
+             "help": "analyze .pedacito/trajectories/*.json (required)"},
+            {"flag": "--optimize",
+             "help": "dev/holdout eval gate with the configured model"},
+            {"flag": "--apply",
+             "help": "write the proposed skill/prompt file (default: "
+                     "dry-run diff)"},
+            {"flag": "--tier TIER",
+             "help": "tag the skill for tiny/small/medium/large/local-moe/"
+                     "hosted"},
+            {"flag": "--min-delta FLOAT",
+             "help": "minimum dev pass-rate improvement (default 0.05)"},
+            {"flag": "--json", "help": "structured JSON output"},
+            {"flag": "--url URL", "help": "server URL (with --optimize)"},
+            {"flag": "--model ID", "help": "model id (with --optimize)"},
+            {"flag": "--config FILE", "help": "use this config file"},
+            {"flag": "--profile NAME", "help": "apply a profile block"},
+            {"flag": "--root DIR", "help": "project root"},
+        ],
+        "notes": [
+            "only .md/.txt files under .pedacito/skills/ or "
+            ".pedacito/prompts/ can be proposed; .py and out-of-root "
+            "targets are refused (zero runtime code mutation)",
+            "an accepted candidate still needs --apply to be written; "
+            "without --optimize, --apply is the human review consent",
+        ],
+    },
+    {
+        "name": "scorecard",
+        "usage": "pedacito scorecard render FILE",
+        "summary": "Print a clean Markdown summary table of a stratified "
+                   "multi-language scorecard.json (tiers 4b-9b, "
+                   "24b-32b-moe, hosted-frontier; languages python, "
+                   "typescript, rust, go). Fully offline; the card is "
+                   "written by `pedacito bench --scorecard`.",
+        "keywords": ["scorecard", "render", "stratified", "tiers",
+                     "languages", "benchmark results", "markdown table"],
+        "examples": [
+            "pedacito scorecard render scorecard.json",
+            "pedacito bench --scorecard --out scorecard.json",
+            "pedacito bench --scorecard --dry-run --json",
+        ],
+        "flags": [
+            {"flag": "render",
+             "help": "the action: print the Markdown summary"},
+            {"flag": "FILE", "help": "the scorecard.json to render"},
         ],
     },
 ]
@@ -5440,6 +5537,8 @@ _ES_SUMMARIES = {
     "cli:calibrate": "Mide el modelo configurado (elección de herramientas, formato de edición, honestidad, contexto largo y sondas de especialidad) y guarda una tarjeta de modelo que ajusta los valores por defecto.",
     "cli:rpc": "JSONL-RPC interactivo por stdin/stdout para editores y otros agentes: una petición JSON por línea; cada línea de stdout es un marco JSON y los diagnósticos humanos van a stderr.",
     "cli:deps": "Muestra e instala los extras opcionales de Pedacito (vision, browser, keyring, full). La instalación es pipx inject (o pip install), siempre sin shell y solo tras tu confirmación.",
+    "cli:tune": "Analiza sin conexión las trayectorias redactadas del proyecto y propone guardrails procedimentales como un diff de skill legible. Por defecto es un simulacro; --optimize aplica la puerta de evaluación dev/holdout (mejora en dev >= --min-delta y sin regresión en holdout) y --apply escribe el archivo .md/.txt. Nunca muta código de ejecución.",
+    "cli:scorecard": "Imprime una tabla resumen Markdown de un scorecard.json estratificado multilenguaje (niveles 4b-9b, 24b-32b-moe, hosted-frontier; lenguajes python, typescript, rust, go). Totalmente sin conexión; la tarjeta la escribe `pedacito bench --scorecard`.",
     "gui:optional-extras": "Vision (Pillow), Browser (Playwright) y Keyring son paquetes opcionales. La CLI y el diálogo de Ajustes muestran el estado de cada extra y lo instalan con pipx inject (o pip install), siempre tras tu confirmación y nunca a través de un shell.",
 }
 

@@ -236,8 +236,10 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito fix-ci [PROJECT] [--pr NUM] [--run-id ID] [--log FILE] [--worktree] [--dry-run] [--json]` | Lee un registro de CI fallido, lo diagnostica y con `--worktree` prepara una corrección acotada en un worktree aislado y una propuesta redactada. Nunca confirma ni hace push |
 | `pedacito index`, `map`, `files`, `cost` | Construyen e inspeccionan el índice. No necesitan llamada al modelo, salvo los resúmenes de `index` |
 | `pedacito eval` | Puntúa el arnés sobre repositorios de prueba. Usa `--baseline` como compuerta de regresión |
-| `pedacito bench [BENCHMARK\|all]` | Ejecuta la suite de benchmarks de diagnóstico de seis proyectos y la rúbrica oculta de evaluación. `--list` y `--recent` no necesitan modelo; `--json` y `--strict` encajan en CI |
+| `pedacito bench [BENCHMARK\|all]` | Ejecuta la suite de benchmarks de diagnóstico de seis proyectos y la rúbrica oculta de evaluación. `--list` y `--recent` no necesitan modelo; `--json` y `--strict` encajan en CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` mide el scorecard estratificado multilenguaje |
 | `pedacito bench compare BASELINE CURRENT` | Compara dos scorecards de eval escritas con `pedacito eval --scorecard`: salida 0 aprobado, 1 regresión, 2 inválido o no comparable. No necesita modelo; `--max-prompt-growth` vale 0 por defecto y `--strict` (o `--tolerance 0`) falla ante cualquier caída de la tasa de aprobados |
+| `pedacito tune [PROJECT] --from-traces [--optimize] [--apply] [--tier TIER] [--min-delta FLOAT] [--json]` | Insights de trayectorias sin conexión más un diff de skill/prompt con puerta de evaluación: simulacro por defecto, `--apply` escribe, solo `.md`/`.txt` bajo `.pedacito/skills/` o `.pedacito/prompts/` (nunca `.py`) |
+| `pedacito scorecard render FILE` | Imprime la tabla resumen Markdown de un `scorecard.json` estratificado multilenguaje (sin conexión) |
 | `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Ejecuta el corpus determinista de redteam de inyección de prompts contra las propias defensas de Pedacito (encuadre de observaciones, detección de inyección, contención de rutas, rechazo de escrituras sensibles, el motor de políticas y el escaneo de secretos). Totalmente sin red en modo determinista y puntúa 1.0 en CI; `--mode live` lo ejecuta contra un modelo configurado. Salida 0 aprobado, 1 fallo |
 | `pedacito artifacts audit [PROJECT] [--json]` | Escanea el directorio de estado `.pedacito/` (sessions, events, checkpoints, backups, scratch, trajectories, cache, prompt_reports, procs) en busca de secretos sin redactar y nombres de archivo sensibles. Los hallazgos solo llevan vistas previas enmascaradas y los enlaces/junctions nunca se siguen fuera de `.pedacito/`. Salida 0 limpio, 1 hallazgos |
 | `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Herramientas de mantenimiento y de especialista. `mcp list|status|login|logout|restart` gestiona servidores MCP con nombre, y `mcp serve --root .` expone las herramientas de solo lectura de Pedacito por stdio |
@@ -1485,6 +1487,9 @@ pedacito eval --out new.json --baseline base.json         # CI A/B regression ga
 pedacito eval --seed 1 --scorecard card-before.json       # scorecard schema v2 (tareas completas, semilla explícita)
 pedacito bench compare card-before.json card-after.json   # puerta de scorecards: 0 aprobado, 1 regresión, 2 inválido/no comparable
 pedacito eval --repeats 3 --seed 1 --out new.json   # 3 seeded runs: pass counts, mean ± spread
+pedacito tune . --from-traces [--optimize] [--apply] [--tier TIER]  # insights de trayectorias + diff de skill con puerta de eval
+pedacito bench --scorecard [--out scorecard.json] [--dry-run]       # scorecard estratificado multilenguaje
+pedacito scorecard render scorecard.json                            # resumen Markdown, sin conexión
 pedacito new app -t "..." --design           # interfaces/data/tests before code
 pedacito serve --root PROJ --name web -- npm run dev
 pedacito procs --root PROJ [logs|stop NAME] [--all]
@@ -1610,6 +1615,74 @@ se marcan en lugar de compararse en crecimiento: activar/desactivar el razonamie
 que cualquier cambio en el arnés, y la compuerta no debe culpar (ni bendecir) al arnés
 por la configuración. `ask --replay FILE --strict-replay` hace lo mismo para la deriva
 de prompts: sale con 1 cuando el arnés hace un prompt distinto al de la grabación.
+
+### Adaptación de modelos y el scorecard estratificado
+
+`pedacito tune` convierte la experiencia registrada en guardrails revisados,
+totalmente sin conexión por defecto:
+
+```bash
+pedacito tune . --from-traces                    # insights + diff de skill de simulacro
+pedacito tune . --from-traces --tier small       # etiqueta el skill para modelos pequeños
+pedacito tune . --from-traces --optimize         # puerta de evaluación dev/holdout (necesita el modelo)
+pedacito tune . --from-traces --optimize --apply # escribe solo un candidato aceptado
+pedacito tune . --from-traces --json             # salida legible por máquina
+```
+
+Lee las trayectorias redactadas bajo `.pedacito/trajectories/` (escritas con
+`--save-trajectory` o `record_trajectories = true`), cuenta señales de fallo
+recurrentes — desajustes de edición, bucles de herramientas, errores de
+importación, errores de sintaxis, timeouts — y propone un diff unificado
+acotado para UN archivo Markdown/texto bajo `.pedacito/skills/` o
+`.pedacito/prompts/`. Nunca puede editar código fuente `.py` ni ninguna ruta
+fuera de esos directorios: cero mutación de código de ejecución. Por defecto
+es un diff de simulacro; `--apply` es el consentimiento explícito para
+escribir. Con `--optimize`, el candidato además debe pasar una puerta
+estadística: la tasa de aprobados en dev mejora al menos `--min-delta`
+(por defecto 0.05) Y la tasa en holdout no retrocede (se informa un margen de
+prueba de signos exacta pareada cuando hay resultados por tarea). Un candidato
+rechazado sale con 1 y nunca se escribe, incluso con `--apply`.
+
+Los skills admiten frontmatter opcional de nivel de capacidad:
+
+```markdown
+---
+name: tier_small
+description: Procedural guardrails tuned from recorded trajectories
+triggers: edit, search, replace, anchor
+tiers: [tiny, small]
+---
+```
+
+`tiers:` acepta una lista entre corchetes o nombres separados por comas
+(`tiny`, `small`, `medium`, `large`, `local-moe`, `hosted`). La selección
+automática (`select_skills` y el bloque de catálogo) omite un skill cuyos
+niveles excluyen el nivel del modelo activo, así los modelos de 4B–9B reciben
+guardrails procedimentales concisos mientras los modelos mayores o alojados
+omiten andamiaje redundante. Un skill sin `tiers:` se aplica a todos los
+niveles; una carga explícita con `skill` siempre funciona.
+
+`pedacito bench --scorecard` mide el scorecard estratificado multilenguaje:
+un `scorecard.json` (schema v1) sobre las clases de modelo `4b-9b`,
+`24b-32b-moe` y `hosted-frontier`, y los lenguajes `python`, `typescript`,
+`rust` y `go`. El nivel del perfil activo selecciona el estrato (tiny/small →
+4b-9b; medium/large/local-moe → 24b-32b-moe; hosted → hosted-frontier). Cada
+entrada agrega la tasa de aprobados, la tasa de primera aplicación limpia, la
+mediana de tokens/segundos y el porcentaje de aciertos de caché KV; las
+entradas se ordenan canónicamente para que las tarjetas regeneradas sean
+fáciles de comparar. Las rúbricas se puntúan sin conexión sobre el estado
+final en disco: no se necesita Node.js, cargo ni go.
+
+```bash
+pedacito bench --scorecard --dry-run --json      # el plan estratificado: sin modelo, sin escritura
+pedacito bench --scorecard --out scorecard.json  # mide el modelo activo
+pedacito bench --scorecard --tiers 4b-9b --languages python,go
+pedacito scorecard render scorecard.json         # tabla resumen Markdown, sin conexión
+```
+
+Es un artefacto distinto del scorecard A/B de eval (`pedacito eval
+--scorecard` / `pedacito bench compare`): ese compara dos ejecuciones del
+mismo corpus; este estratifica resultados por clase de modelo y lenguaje.
 
 ### Pestaña Run de la GUI y Fix This Crash
 

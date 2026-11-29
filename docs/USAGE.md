@@ -236,8 +236,10 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito diag [PATH]` | Alias of `pedacito diagnose`: run the project's detected linter or typechecker |
 | `pedacito parsers prefetch [--languages ...]` | Pre-warm the tree-sitter grammars for offline or air-gapped use and report ok or failed per language |
 | `pedacito eval` | Score the harness on fixture repositories. Use `--baseline` as a regression gate |
-| `pedacito bench [BENCHMARK\|all]` | Run the six-project diagnostic benchmark suite and hidden holdout rubric. `--list` and `--recent` need no model; `--json` and `--strict` fit CI |
+| `pedacito bench [BENCHMARK\|all]` | Run the six-project diagnostic benchmark suite and hidden holdout rubric. `--list` and `--recent` need no model; `--json` and `--strict` fit CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` measures the stratified multi-language scorecard |
 | `pedacito bench compare BASELINE CURRENT` | Gate two eval scorecards written by `pedacito eval --scorecard`: exit 0 pass, 1 regression, 2 invalid or incomparable. Needs no model; `--max-prompt-growth` defaults to 0, and `--strict` (or `--tolerance 0`) gates any pass-rate drop |
+| `pedacito tune [PROJECT] --from-traces [--optimize] [--apply] [--tier TIER] [--min-delta FLOAT] [--json]` | Offline trajectory insights plus an eval-gated skill/prompt diff: dry-run by default, `--apply` writes, only `.md`/`.txt` under `.pedacito/skills/` or `.pedacito/prompts/` (never `.py`) |
+| `pedacito scorecard render FILE` | Print the Markdown summary table of a stratified multi-language `scorecard.json` (offline) |
 | `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Run the deterministic prompt-injection redteam corpus against Pedacito's own guards (observation framing, injection flagging, path containment, sensitive-write refusal, the policy engine and secret scanning). Fully offline in deterministic mode and scores 1.0 in CI; `--mode live` runs it against a configured model. Exit 0 pass, 1 failure |
 | `pedacito artifacts audit [PROJECT] [--json]` | Scan the `.pedacito/` state directory (sessions, events, checkpoints, backups, scratch, trajectories, cache, prompt_reports, procs) for unredacted secrets and sensitive filenames. Findings carry masked previews only, and symlinks/junctions are never followed outside `.pedacito/`. Exit 0 clean, 1 findings |
 | `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Upkeep and specialist tools. `trust --package NAME_OR_PATH` pins reviewed package content; `mcp list|status|login|logout|restart` manages named MCP servers, and `mcp serve --root .` exposes Pedacito's read-only tools over stdio |
@@ -1468,6 +1470,9 @@ pedacito eval --out new.json --baseline base.json         # CI A/B regression ga
 pedacito eval --seed 1 --scorecard card-before.json       # schema-v2 scorecard (full task set, explicit seed)
 pedacito bench compare card-before.json card-after.json   # scorecard gate: 0 pass, 1 regression, 2 invalid/incomparable
 pedacito eval --repeats 3 --seed 1 --out new.json   # 3 seeded runs: pass counts, mean ± spread
+pedacito tune . --from-traces [--optimize] [--apply] [--tier TIER]  # trajectory insights + eval-gated skill diff
+pedacito bench --scorecard [--out scorecard.json] [--dry-run]       # stratified multi-language scorecard
+pedacito scorecard render scorecard.json                            # Markdown summary, offline
 pedacito new app -t "..." --design           # interfaces/data/tests before code
 pedacito serve --root PROJ --name web -- npm run dev
 pedacito procs --root PROJ [logs|stop NAME] [--all]
@@ -1599,6 +1604,71 @@ are flagged instead of compared on growth: thinking on/off moves tokens more
 than any harness change, and the gate must not blame (or bless) the harness
 for the config. `ask --replay FILE --strict-replay` does the same for prompt
 drift: it exits 1 when the harness asks a different prompt than the recording.
+
+### Model adaptation and the stratified scorecard
+
+`pedacito tune` turns recorded experience into reviewed guardrails, fully
+offline by default:
+
+```bash
+pedacito tune . --from-traces                    # insights + dry-run skill diff
+pedacito tune . --from-traces --tier small       # tag the skill for small models
+pedacito tune . --from-traces --optimize         # dev/holdout eval gate (needs the model)
+pedacito tune . --from-traces --optimize --apply # write only an accepted candidate
+pedacito tune . --from-traces --json             # machine-readable output
+```
+
+It reads the redacted trajectories under `.pedacito/trajectories/` (written by
+`--save-trajectory` or `record_trajectories = true`), counts recurring failure
+signals — edit mismatches, tool loops, import errors, syntax errors, timeouts —
+and proposes a bounded unified diff for ONE Markdown/text file under
+`.pedacito/skills/` or `.pedacito/prompts/`. It can never edit `.py` source or
+any path outside those directories: zero runtime code mutation. The default is
+a dry-run diff; `--apply` is the explicit consent to write. With `--optimize`,
+the candidate must also pass a statistical gate: the dev pass rate improves by
+at least `--min-delta` (default 0.05) AND the holdout pass rate does not regress
+(a paired exact sign-test margin is reported when per-task results are
+available). A rejected candidate exits 1 and is never written, even with
+`--apply`.
+
+Skills support optional capability-tier frontmatter:
+
+```markdown
+---
+name: tier_small
+description: Procedural guardrails tuned from recorded trajectories
+triggers: edit, search, replace, anchor
+tiers: [tiny, small]
+---
+```
+
+`tiers:` accepts a bracketed list or comma-separated names (`tiny`, `small`,
+`medium`, `large`, `local-moe`, `hosted`). Automatic selection (`select_skills`
+and the catalog block) skips a skill whose tiers exclude the active model tier,
+so 4B–9B models receive concise procedural guardrails while larger or hosted
+models skip redundant scaffolding. A skill without `tiers:` applies to every
+tier; an explicit `skill` load always works.
+
+`pedacito bench --scorecard` measures the stratified multi-language scorecard:
+one `scorecard.json` (schema v1) across the model classes `4b-9b`,
+`24b-32b-moe` and `hosted-frontier`, and the languages `python`, `typescript`,
+`rust` and `go`. The active profile's tier selects the stratum (tiny/small →
+4b-9b; medium/large/local-moe → 24b-32b-moe; hosted → hosted-frontier). Each
+entry aggregates pass rate, first-apply-clean rate, median tokens/seconds and
+KV-cache hit percentage; entries sort canonically so regenerated cards are
+diff-friendly. The rubrics are scored offline on the final disk state — no
+Node.js, cargo or go toolchain is required.
+
+```bash
+pedacito bench --scorecard --dry-run --json      # the stratified plan: no model, no write
+pedacito bench --scorecard --out scorecard.json  # measure the active model
+pedacito bench --scorecard --tiers 4b-9b --languages python,go
+pedacito scorecard render scorecard.json         # Markdown summary table, offline
+```
+
+This is a different artifact from the eval A/B scorecard (`pedacito eval
+--scorecard` / `pedacito bench compare`): that one gates two runs of the same
+corpus; this one stratifies results across model classes and languages.
 
 ### GUI Run tab and Fix This Crash
 
