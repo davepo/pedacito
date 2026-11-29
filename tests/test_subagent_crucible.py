@@ -193,5 +193,6 @@ def test_task_gates_disabled_empty_and_no_client(tmp_path):
         .startswith("ERROR")
     assert subagent.tool_task(idx, cfg, None, "q?").startswith("ERROR")
     cfg.allow_subagents = False
+    cfg.fork_subagents = False
     assert subagent.tool_task(idx, cfg, Scripted([]), "q?")\
         .startswith("ERROR")

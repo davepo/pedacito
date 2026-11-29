@@ -1150,6 +1150,8 @@ config --reference` prints the annotated template. Key settings:
 | `use_memory` / `use_skills` | true | Push memory, rules, and the skills catalog. |
 | `allow_git` / `git_context` | true | Read-only `git` action; branch/dirty/recent-commits preamble. |
 | `allow_subagents` | false | The `task` action (read-only helper with a fresh window). |
+| `fork_subagents` | true | Read-only fork-subagents (`task` / `explore` children) enabled by default; `safe_mode` forces it `false`. |
+| `session_worktree_per_branch` | false | Automatically create a git worktree when `/fork` creates a session branch. |
 | `allow_fetch` / `fetch_allowed_hosts` | false / `[]` | The `fetch` action and the hosts it may read. |
 | `roles` | `{}` | Per-job profiles: `planner`, `verifier`, `summarizer`, `repair`, `escalate`, `fallback`. |
 | `proactive_escalation` | false | Opt-in (v0.3.3) two-path router that runs once per task. A zero-token structural gate (import fan-out, files touched, module boundaries, open-ended architecture words) sends a hard task straight to the `escalate` role; a boundary-fewshot Scout classifier keeps well-defined single-file tasks local. Needs `roles.escalate`; `false` leaves reactive escalation unchanged. |

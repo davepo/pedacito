@@ -8,6 +8,37 @@ import { $, HowPane, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex
 let inputEl = null;
 
 
+// SessionStore: the branching-session tree and the Ask/Scratchpad 1-click
+// handoff ("Send to Task" / "Send to Auto"). Backed by gui/server.py routes:
+// GET /api/sessions (tree/list) and POST /api/sessions/<id>/handoff.
+// These are plain functions (not top-level `PDC.*` assignments) so the bodies
+// defer the `PDC` reference: app.js and chat.js import each other in a cycle,
+// and a top-level reference here would hit `PDC` before it initialises.
+function sessionsTree() { return PDC.api('/api/sessions', undefined, 'GET'); }
+
+function sessionsHandoff(sessionId, targetMode) {
+  return PDC.api('/api/sessions/' + encodeURIComponent(sessionId || '') + '/handoff',
+    { session_id: sessionId || '', target_mode: targetMode || 'task' }, 'POST');
+}
+
+function HandoffButtons(sessionId) {
+  const toTask = () => sessionsHandoff(sessionId, 'task').then((p) => {
+    if (p && p.ok && p.prompt) { writeDraft(p.prompt); switchToTaskMode(); }
+    else PDC.toast(PDC.t('gui.sessions.handoff.failed', null, 'Handoff failed.'), true);
+  });
+  const toAuto = () => sessionsHandoff(sessionId, 'auto').then((p) => {
+    if (p && p.ok && p.prompt) { writeDraft(p.prompt); runAutoAnyway(); }
+    else PDC.toast(PDC.t('gui.sessions.handoff.failed', null, 'Handoff failed.'), true);
+  });
+  if (!sessionId) return null;
+  return html`
+    <div class="row" style="gap:6px; margin-top:4px">
+      <button class="small" onClick=${toTask}>${PDC.t('gui.sessions.handoff.to_task', null, 'Send to Task')}</button>
+      <button class="small" onClick=${toAuto}>${PDC.t('gui.sessions.handoff.to_auto', null, 'Send to Auto')}</button>
+    </div>`;
+}
+
+
 const stick = { current: true };
 
 
@@ -830,4 +861,4 @@ function OptField(props) {
 }
 
 
-export { inputEl, stick, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, QuestionCard, ReviewCard, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, openRulesDialog, Composer, OptField };
+export { inputEl, stick, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, QuestionCard, ReviewCard, HandoffButtons, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, openRulesDialog, Composer, OptField };

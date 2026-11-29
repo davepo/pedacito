@@ -113,6 +113,12 @@ Pedacito TUI commands
                             newest .pedacito/backups snapshot on old projects)
   /checkout ID              restore the whole workspace from a checkpoint
                             (a unique id prefix works)
+  /tree [ID]                render the branching session tree (SessionStore)
+  /fork BRANCH [TURN]       fork a new session branch (optionally with a
+                            worktree when session_worktree_per_branch is on)
+  /clone [TURN]             copy a session's lineage up to TURN into a new id
+  /rewind TURN              restore the workspace + transcript to TURN
+                            (lockstep with its checkpoint)
   /run [CMD]                run the detected entrypoint or CMD, show output
   /fix                      send the last /run crash traceback into a repair
                             task
@@ -244,6 +250,12 @@ Comandos de Pedacito TUI
                             el motivo de cada una (activa o no) y su permiso
   /undo                     restaurar el estado anterior a la última ejecución
   /checkout ID              restaurar el espacio de trabajo desde un checkpoint
+  /tree [ID]                mostrar el árbol de sesiones con ramas (SessionStore)
+  /fork RAMA [TURNO]        bifurcar una nueva rama de sesión (con worktree si
+                            session_worktree_per_branch está activo)
+  /clone [TURNO]            copiar el linaje de una sesión hasta TURNO en un id nuevo
+  /rewind TURNO             restaurar el espacio de trabajo y la transcripción
+                            hasta TURNO (en sincronía con su checkpoint)
   /run [CMD]                ejecutar el punto de entrada detectado o CMD
   /fix                      enviar el último error de /run para repararlo
   /update [run]             buscar actualizaciones en PyPI y actualizar
@@ -1412,6 +1424,18 @@ class CommandsMixin:
             return
         if cmd == "undo":
             self._undo()
+            return
+        if cmd == "tree":
+            self._tree(arg)
+            return
+        if cmd == "fork":
+            self._fork(arg)
+            return
+        if cmd == "clone":
+            self._clone(arg)
+            return
+        if cmd == "rewind":
+            self._rewind(arg)
             return
         if cmd == "tools":
             self._tools_command(arg)
@@ -2703,6 +2727,89 @@ class CommandsMixin:
                      f"{snapshot.name}", "system")
         for rel in files:
             self._append(f"  restored {rel}", "system")
+
+    # -- SessionStore branching (/tree, /fork, /clone, /rewind) ----------------
+    def _tree(self, arg: str = "") -> None:
+        from .. import session_store
+        sid = str(arg or "").strip()
+        try:
+            with session_store.SessionStore(self.root) as store:
+                if sid:
+                    record = store.get_session(sid)
+                    if record is None:
+                        self._append(f"tree: no session matches {sid!r}", "error")
+                        return
+                    target = record.session_id
+                else:
+                    latest = store.latest_session()
+                    if latest is None:
+                        self._append("tree: no sessions recorded yet.", "system")
+                        return
+                    target = latest.session_id
+                self._append(store.render_tree(target, ascii_only=True), "system")
+        except Exception as exc:
+            self._append(f"tree: {exc}", "error")
+
+    def _fork(self, arg: str) -> None:
+        from .. import session_store
+        parts = str(arg or "").split()
+        if not parts:
+            self._append("Usage: /fork <branch> [turn_id]", "error")
+            return
+        branch = parts[0]
+        turn_id = parts[1] if len(parts) > 1 else ""
+        create_wt = bool(getattr(self.cfg, "session_worktree_per_branch", False))
+        try:
+            with session_store.SessionStore(self.root) as store:
+                latest = store.latest_session()
+                if latest is None:
+                    self._append("fork: no sessions recorded yet.", "system")
+                    return
+                rec = store.fork_branch(
+                    latest.session_id, branch, from_turn_id=turn_id or None,
+                    create_worktree=create_wt)
+                self._append(f"forked branch {rec.branch_name} (head "
+                             f"{rec.head_turn_id or 'none'})", "system")
+        except Exception as exc:
+            self._append(f"fork: {exc}", "error")
+
+    def _clone(self, arg: str) -> None:
+        from .. import session_store
+        turn_id = str(arg or "").strip()
+        try:
+            with session_store.SessionStore(self.root) as store:
+                latest = store.latest_session()
+                if latest is None:
+                    self._append("clone: no sessions recorded yet.", "system")
+                    return
+                rec = store.clone_session(latest.session_id,
+                                          from_turn_id=turn_id or None)
+                self._append(f"cloned to {rec.session_id} ({rec.title})", "system")
+        except Exception as exc:
+            self._append(f"clone: {exc}", "error")
+
+    def _rewind(self, arg: str) -> None:
+        from .. import session_store
+        turn_id = str(arg or "").strip()
+        if not turn_id:
+            self._append("Usage: /rewind <turn_id>", "error")
+            return
+        try:
+            with session_store.SessionStore(self.root) as store:
+                latest = store.latest_session()
+                if latest is None:
+                    self._append("rewind: no sessions recorded yet.", "system")
+                    return
+                result = store.rewind(latest.session_id, turn_id)
+                if not result.ok:
+                    self._append(f"rewind: {result.detail}", "error")
+                    return
+                self._append(
+                    f"rewound to {result.target_turn_id}: "
+                    f"{result.files_restored} file(s) restored, "
+                    f"{result.files_unchanged} unchanged", "system")
+        except Exception as exc:
+            self._append(f"rewind: {exc}", "error")
 
     def _run_command(self, arg: str) -> None:
         cmd = str(arg or "").strip() or None

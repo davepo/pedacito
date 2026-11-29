@@ -961,5 +961,19 @@
   "how.when_choices": "Choose the value that matches this project; leave the default unless you specifically need one of {choices}.",
   "how.when_bool": "Leave it on unless the behaviour costs you time or tokens; turn it off when the default path is more predictable for this project.",
   "how.when_number": "Raise it when a task needs more headroom; lower it to spend fewer tokens/time. The built-in default suits most projects.",
-  "how.when_other": "Change it when the built-in default does not match this project's server, hardware or workflow; otherwise leave it unset."
+  "how.when_other": "Change it when the built-in default does not match this project's server, hardware or workflow; otherwise leave it unset.",
+  "cli.cmd.tree": "render the branching session tree (SessionStore)",
+  "cli.tree.empty": "No sessions recorded yet.",
+  "cli.tree.no_match": "No session matches {id}.",
+  "tui.tree.empty": "No sessions recorded yet.",
+  "tui.tree.no_match": "No session matches {id}.",
+  "tui.fork.usage": "Usage: /fork <branch> [turn_id]",
+  "tui.fork.done": "Forked branch {branch} (head {head}).",
+  "tui.clone.done": "Cloned to {id} ({title}).",
+  "tui.rewind.usage": "Usage: /rewind <turn_id>",
+  "tui.rewind.done": "Rewound to {turn}: {restored} file(s) restored, {unchanged} unchanged.",
+  "tui.rewind.failed": "rewind: {detail}",
+  "gui.sessions.handoff.to_task": "Send to Task",
+  "gui.sessions.handoff.to_auto": "Send to Auto",
+  "gui.sessions.handoff.failed": "Handoff failed."
 }

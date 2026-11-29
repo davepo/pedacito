@@ -1079,6 +1079,12 @@ class Config:
     # `task` action: a child agent with a fresh window and read-only tools
     # researches a question and returns a short digest.
     allow_subagents: bool = False
+    # Read-only fork-subagents (`task` / `explore` children) enabled by default.
+    # Unlike `allow_subagents` (which also unlocks writing `general` workers),
+    # this only ever spawns READ-ONLY helpers; `safe_mode` forces it False.
+    fork_subagents: bool = True
+    # Automatically create a git worktree when `/fork` creates a session branch.
+    session_worktree_per_branch: bool = False
     subagent_max_steps: int = 8
     # Read-only `git` action and a branch/dirty/recent-commits preamble.
     allow_git: bool = True
@@ -1452,6 +1458,7 @@ _SAFE_MODE_FORCED: tuple[tuple[str, object], ...] = (
     ("allow_screenshots", False),
     ("allow_lsp", False),
     ("allow_subagents", False),
+    ("fork_subagents", False),
     ("api_oracle_exec", False),
     ("autofix_enabled", False),
     ("shadow_tests", False),

@@ -480,6 +480,82 @@ def _agents_route(method: str, path: str, query, body):
     return 404, {"ok": False, "detail": f"unknown agent action {action!r}"}
 
 
+def _sessions_tree(q, body=None):
+    """`GET /api/sessions`: the SessionStore session tree (or list)."""
+    from .. import session_store
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            sid = str((q.get("id") or q.get("session") or [""])[0] or "")
+            sessions = store.list_sessions(limit=100)
+            tree = ""
+            target = ""
+            if sid:
+                rec = store.get_session(sid)
+                if rec is not None:
+                    target = rec.session_id
+                    tree = store.render_tree(target, ascii_only=True)
+            elif sessions:
+                latest = sessions[0]
+                target = latest.session_id
+                tree = store.render_tree(target, ascii_only=True)
+            return 200, {
+                "ok": True,
+                "root": "" if root is None else str(root),
+                "session_id": target,
+                "tree": tree,
+                "sessions": [
+                    {"session_id": s.session_id, "title": s.title,
+                     "mode": s.mode, "active_branch": s.active_branch,
+                     "head_turn_id": s.head_turn_id, "updated_at": s.updated_at}
+                    for s in sessions
+                ],
+                "count": len(sessions),
+            }
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _sessions_handoff(sid: str, body: dict):
+    """`POST /api/sessions/<id>/handoff`: build the Ask/Scratchpad handoff."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    target_mode = str(body.get("target_mode") or "task").strip().lower()
+    if target_mode not in ("task", "auto"):
+        return 400, {"ok": False,
+                     "detail": "target_mode must be 'task' or 'auto'."}
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            rec = store.get_session(sid)
+            if rec is None:
+                return 404, {"ok": False, "detail": f"no such session {sid!r}"}
+            payload = store.handoff_payload(rec.session_id,
+                                            target_mode=target_mode)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+    payload["ok"] = True
+    return 200, payload
+
+
+def _sessions_route(method: str, path: str, query, body):
+    """Dispatch `/api/sessions` (tree) and `/api/sessions/<id>/handoff`."""
+    parts = [p for p in path.split("/") if p]
+    if method == "GET":
+        if len(parts) == 2 or (len(parts) == 3 and parts[2] == "tree"):
+            return _sessions_tree(query, body)
+        return 404, {"ok": False, "detail": "not found"}
+    if method == "POST":
+        if len(parts) == 3 and parts[2] == "handoff":
+            return _sessions_handoff(str((body or {}).get("session_id") or ""),
+                                     body or {})
+        if len(parts) == 4 and parts[3] == "handoff":
+            return _sessions_handoff(parts[2], body or {})
+        return 404, {"ok": False, "detail": "not found"}
+    return 404, {"ok": False, "detail": "not found"}
+
+
 @post("/api/reload")
 def _reload_packages(q, body=None):
     """Refresh the current package inventory without executing package code."""
@@ -3579,6 +3655,10 @@ class _Handler(BaseHTTPRequestHandler):
                 code, obj = _agents_route("GET", url.path, query, None)
                 self._json(code, obj)
                 return
+            if url.path == "/api/sessions" or url.path.startswith("/api/sessions/"):
+                code, obj = _sessions_route("GET", url.path, query, None)
+                self._json(code, obj)
+                return
             if url.path == "/favicon.ico":
                 self._send(200, FAVICON_SVG, "image/svg+xml")
                 return
@@ -3627,6 +3707,21 @@ class _Handler(BaseHTTPRequestHandler):
                         body = {}
                 code, obj = _agents_route("POST", url.path, parse_qs(url.query),
                                           body)
+                self._json(code, obj)
+                return
+            if url.path.startswith("/api/sessions/"):
+                try:
+                    raw = review_mod.read_request_body(self, limit=MAX_BODY)
+                    body = json.loads(raw) if raw.strip() else {}
+                    if not isinstance(body, dict):
+                        body = {}
+                except review_mod.RequestBodyError as e:
+                    self._json(e.status, {"ok": False, "detail": e.detail})
+                    return
+                except ValueError:
+                    body = {}
+                code, obj = _sessions_route("POST", url.path,
+                                            parse_qs(url.query), body)
                 self._json(code, obj)
                 return
             route = POST_ROUTES.get(url.path)

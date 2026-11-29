@@ -331,6 +331,16 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_cps.add_argument("--json", action="store_true",
                        help="print structured metadata")
 
+    p_tree = sub.add_parser(
+        "tree", help="render the branching session tree (SessionStore)")
+    p_tree.add_argument("paths", nargs="*", default=["."],
+                        help="the project (default: current directory)")
+    p_tree.add_argument("--root", default=None)
+    p_tree.add_argument("--session", dest="session_id", default="",
+                        help="show one session (default: the newest)")
+    p_tree.add_argument("--ascii", action="store_true",
+                        help="use ASCII-only tree connectors (Windows cp1252)")
+
     p_checkout = sub.add_parser(
         "checkout", help="restore the whole workspace or one file from a checkpoint")
     p_checkout.add_argument("id", help="checkpoint id (a unique prefix works)")
@@ -801,9 +811,11 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_chat.add_argument("--apply", action="store_true")
     p_chat.add_argument("--review", action="store_true")
     p_chat.add_argument("--no-review", dest="no_review", action="store_true")
-    p_chat.add_argument("--resume", action="store_true",
-                        help="seed the first task with the newest chat "
-                             "checkpoint")
+    p_chat.add_argument("--resume", nargs="?", const="latest", default=None,
+                        metavar="ID",
+                        help="seed the first task with a prior session: the "
+                             "newest (no argument), or the session with this "
+                             "id/prefix")
     p_chat.add_argument("--rpc", action="store_true",
                         help="drive the session over stdin/stdout as "
                              "newline-delimited JSON (see `pedacito rpc`)")

@@ -791,6 +791,7 @@ single file or the whole workspace, and branch a new run from any node:
 ```bash
 pedacito undo ~/code/anki                    # state immediately before the last run
 pedacito checkpoints ~/code/anki             # ids, parents, modes, changed files
+pedacito tree ~/code/anki                    # branching session tree (SessionStore)
 pedacito checkout cp_0003_a1b2c3 ~/code/anki # restore the whole workspace
 pedacito checkout cp_0003 ~/code/anki --file app.py
 ```
@@ -805,8 +806,9 @@ pedacito history ~/code/anki --limit 10
 
 The GUI header's **Checkpoints / Undo** button previews each checkpoint's
 unified diff and offers **Restore Entire Workspace**, **Restore Selected File**
-and **Branch Prompt From Here**. The TUI exposes `/checkpoints`, `/undo` and
-`/checkout ID`.
+and **Branch Prompt From Here**. The TUI exposes `/checkpoints`, `/undo`,
+`/checkout ID`, and the branching-session commands `/tree`, `/fork`,
+`/clone` and `/rewind`.
 
 The GUI's **Run** tab previews a static `index.html` live and runs detected
 entrypoints (`python main.py`, `pytest -q`, ...) or a custom command. A crash

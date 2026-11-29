@@ -93,6 +93,7 @@ def child_config(cfg):
                  "semantic_search", "verify_tests", "auto_allowlist"):
         setattr(child, flag, False)
     child.allow_subagents = depth < max_depth(cfg)
+    child.fork_subagents = False          # a child never auto-spawns helpers
     child.max_steps = max(1, int(getattr(cfg, "subagent_max_steps", 8) or 8))
     child.answer_mode = "rebuild"
     child.git_context = False
@@ -137,8 +138,9 @@ def tool_task(index, cfg, client, brief: str, parent=None) -> str:
     The digest observation is extended with the bounded numbered spans so the
     parent can edit them without paying for a second `read`.
     """
-    if not getattr(cfg, "allow_subagents", False):
-        return ("ERROR: `task` is disabled (config allow_subagents = false). "
+    if not getattr(cfg, "allow_subagents", False) \
+            and not getattr(cfg, "fork_subagents", True):
+        return ("ERROR: `task` is disabled (config fork_subagents = false). "
                 "Research the question yourself with `read`/`grep`/`callers`.")
     brief = (brief or "").strip()
     if not brief:
