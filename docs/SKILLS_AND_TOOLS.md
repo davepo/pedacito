@@ -62,6 +62,16 @@ pedacito skills list | show NAME | rm NAME
 Files are saved as `.pedacito/skills/NAME.md` (project) or in the `skills/` folder next to your
 config (user), with YAML frontmatter (`name`, `description`, optional `triggers`).
 
+Optional `tiers:` frontmatter restricts a skill to certain model capability tiers
+(`tiny`, `small`, `medium`, `large`, `local-moe`, `hosted`), as a bracketed list
+(`tiers: [tiny, small]`) or comma-separated names. Automatic selection skips a skill
+whose tiers exclude the active model tier, so 4B–9B models get concise procedural
+guardrails while larger/hosted models skip redundant scaffolding; a skill without
+`tiers:` applies to every tier, and an explicit `skill` load always works.
+`pedacito tune --from-traces --tier TIER` generates such a tier-tagged skill from
+recorded trajectories (dry-run diff by default; `--apply` writes). See
+[USAGE.md](USAGE.md#model-adaptation-and-the-stratified-scorecard).
+
 In the GUI open **Project ▾ → Skills library & creator…**, fill the form or press
 **✦ Auto-Draft from Description**. To force a skill into the next task without waiting for a
 trigger match, use **Use in next task** in that dialog or, in the TUI, `/skill NAME`. A pinned
@@ -169,3 +179,8 @@ Any built-in prompt section can be replaced wholesale by a markdown file named a
 (for example `gather.md`, `edit_format.md`, `answer.md`). An override bypasses the section's
 built-in guidance, so keep the format instructions the engine relies on. See
 [ARCHITECTURE.md](ARCHITECTURE.md) for how the prompt is assembled.
+
+`pedacito tune --from-traces` may also propose guardrail text files (`.md`/`.txt`)
+under `.pedacito/skills/` or `.pedacito/prompts/` from recorded trajectories. It
+only ever proposes prompt text — never `.py` or any runtime code — and writes
+nothing without an explicit `--apply`.

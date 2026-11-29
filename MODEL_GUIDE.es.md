@@ -786,6 +786,88 @@ Los benchmarks necesitan un modelo que pueda construir un proyecto pequeño a pa
 así que dicen más sobre todo el ciclo que sobre el conocimiento bruto de un modelo. Úsalos
 para comparar modelos candidatos en el mismo trabajo, no como una tabla de clasificación.
 
+## Niveles de capacidad y el scorecard estratificado
+
+Distintas clases de modelo necesitan distinto andamiaje. Un modelo de 4B–9B se
+beneficia de guardrails procedimentales concisos («lee antes de editar», «nunca
+repitas una llamada idéntica a una herramienta»); un modelo de 24B–32B/MoE o un
+frontier alojado normalmente no los necesita y no debería gastar presupuesto de
+prompt en ellos. Pedacito expresa esto con niveles de capacidad en las skills y un
+scorecard estratificado por clase de modelo.
+
+### Skills etiquetadas por nivel
+
+El frontmatter de una skill puede nombrar los niveles a los que se aplica:
+
+```markdown
+---
+name: tier_small
+description: Procedural guardrails tuned from recorded trajectories
+triggers: edit, search, replace, anchor
+tiers: [tiny, small]
+---
+1. Before editing, `read` the exact target region ...
+```
+
+`tiers:` acepta una lista entre corchetes o nombres separados por comas: `tiny`,
+`small`, `medium`, `large`, `local-moe`, `hosted` (los niveles de preset del
+perfil). La selección automática — las 2 mejores coincidencias de disparador y el
+bloque de catálogo — omite una skill cuyos niveles excluyen el nivel del modelo
+activo. Una skill sin `tiers:` se aplica a todos los niveles, y cargar una skill
+explícitamente con la acción `skill` siempre funciona.
+
+### Ajustar desde trayectorias
+
+`pedacito tune` mina las trayectorias redactadas que un proyecto ya registra
+(`--save-trajectory` o `record_trajectories = true`) y propone guardrails como un
+diff revisable:
+
+```bash
+pedacito tune . --from-traces                    # insights sin conexión + diff de simulacro
+pedacito tune . --from-traces --tier small       # una skill por nivel para modelos pequeños
+pedacito tune . --from-traces --optimize         # puerta de evaluación dev/holdout (usa el modelo)
+pedacito tune . --from-traces --optimize --apply # escribe solo un candidato aceptado
+```
+
+Cuenta desajustes de edición, bucles de herramientas, errores de importación,
+errores de sintaxis y timeouts, y propone un diff unificado acotado para un archivo
+`.md`/`.txt` bajo `.pedacito/skills/` o `.pedacito/prompts/`. Nunca puede editar
+código fuente `.py` ni ninguna ruta fuera de esos directorios. Por defecto es un
+simulacro; `--apply` es el consentimiento explícito para escribir. Con `--optimize`
+el candidato debe mejorar la tasa de aprobados en dev al menos `--min-delta`
+(por defecto 0.05) y no retroceder en holdout; un candidato rechazado nunca se
+escribe.
+
+### El scorecard estratificado multilenguaje
+
+`pedacito bench --scorecard` produce un `scorecard.json` (schema v1) estratificado
+por clase de modelo y lenguaje:
+
+- **Niveles:** `4b-9b`, `24b-32b-moe`, `hosted-frontier`. El nivel del perfil activo
+  selecciona el estrato: tiny/small → `4b-9b`; medium/large/local-moe →
+  `24b-32b-moe`; hosted → `hosted-frontier`.
+- **Lenguajes:** `python`, `typescript`, `rust`, `go`. Cada lenguaje tiene tareas
+  de rúbrica pequeñas y deterministas puntuadas sobre el estado final en disco, así
+  que no se necesita Node.js, cargo ni go.
+
+Cada entrada informa tareas aprobadas/total, tasa de aprobados, tasa de primera
+aplicación limpia, mediana de tokens, mediana de segundos y porcentaje de aciertos
+de caché KV. Las entradas se ordenan canónicamente, así que regenerar una tarjeta
+es fácil de comparar.
+
+```bash
+pedacito bench --scorecard --dry-run --json      # el plan: sin modelo, sin escritura
+pedacito bench --scorecard --out scorecard.json  # mide el modelo activo
+pedacito bench --scorecard --tiers 4b-9b --languages python,go
+pedacito scorecard render scorecard.json         # resumen Markdown, sin conexión
+```
+
+Para comparar clases de modelo, ejecuta el scorecard una vez por perfil (cada
+modelo necesita su propio perfil) y renderiza las tarjetas lado a lado. Es distinto
+del scorecard A/B de eval (`pedacito eval --scorecard` / `pedacito bench compare`),
+que compara dos ejecuciones del mismo corpus en lugar de estratificar por clase y
+lenguaje.
+
 ---
 
 ## Cómo medir
