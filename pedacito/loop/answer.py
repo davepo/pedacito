@@ -44,6 +44,16 @@ from .types import _agent_attr, _clause_names_file, _is_prose_doc, _norm_key, _s
 # local validation before the run accepts the explicit no-change object.
 _MAX_STRUCTURED_REASKS = 2
 
+# BUG-002 (v0.5.2 dogfood): a degenerate local-model reply started 1,965
+# incomplete REPLACE blocks; each became its own failed Result and the repair
+# prompt echoed every one. Malformed-block reports are deduplicated, and a
+# flood (more than this cap in ONE reply) collapses into a single concise
+# diagnostic naming the count; the repair loop treats that as one
+# malformed-format failure and aborts re-anchoring instead of feeding thousands
+# of block errors back to the model. The same cap bounds the failure feedback
+# list and the hypothesis ledger on ordinary repair rounds.
+MALFORMED_BLOCK_CAP = 20
+
 _MORE_TO_DO_RE = re.compile(
     r"next turn|will follow|following turn|still to do|left to do|"
     r"remaining after|remaining work|remains to|to be done|not yet done",
@@ -2014,15 +2024,38 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                                 obs_code="permission_denial",
                                 file=r.file, failed=len(failures))
             break
+        flood = next((r for r in failures
+                      if str(r.message or "").startswith("malformed edit blocks:")),
+                     None)
+        if flood is not None:
+            # BUG-002: a degenerate reply is ONE malformed-format failure.
+            # Re-anchoring cannot fix thousands of incomplete blocks; abort
+            # the repair loop with the concise diagnostic instead of echoing
+            # every block error into the next prompt.
+            print(f"\n[{flood.message}]", file=sys.stderr)
+            print("[malformed-format failure: aborting re-anchor repair for "
+                  "this reply]", file=sys.stderr)
+            break
         if agent._task_budget_exceeded("repair"):
             break
         repair_tokens = max(2048, full_answer // (2 * (_round + 1)))
         print(f"\n[{len(failures)} block(s) failed; asking the model to re-anchor]", file=sys.stderr)
-        fb = "\n".join(f"- {r.file}: {r.message}" for r in failures)
+        # BUG-002: the repair prompt stays tiny even when many blocks fail:
+        # dedupe identical (file, message) reports and cap the list.
+        fb_pairs = list(dict.fromkeys(
+            (r.file, str(r.message or "")) for r in failures))
+        fb = "\n".join(f"- {f}: {m}"
+                       for f, m in fb_pairs[:MALFORMED_BLOCK_CAP])
+        if len(fb) > 4000:
+            fb = fb[:4000].rsplit("\n", 1)[0]   # cap on whole lines
+        if len(fb_pairs) > MALFORMED_BLOCK_CAP:
+            fb += (f"\n- ... (+{len(fb_pairs) - MALFORMED_BLOCK_CAP} "
+                   "more failure(s) omitted)")
         # Ground the repair prompt in the files on disk (the region around
         # the fuzzy-matched anchor), not the gathered buffer.
         prev_blocks = agent._failed_block_texts(reply, failures)
-        src_slice = agent._repair_source(failures, prev_blocks)
+        src_slice = agent._repair_source(failures[:MALFORMED_BLOCK_CAP],
+                                         prev_blocks)
         # A placeholder-creation refusal is a rename-protocol problem, not
         # an anchor problem; the generic "copy the SEARCH text" wording
         # would invite doomed full-content re-typing.
@@ -2075,7 +2108,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 "in those bytes (a mangled character, a tab, a CR) is "
                 "not what it shows. Never re-emit a SEARCH that already "
                 "failed unchanged.")
-        for r in failures:
+        for r in failures[:MALFORMED_BLOCK_CAP]:
             agent._record_failed_hypothesis(r.file or "(edit)", r.message)
         ledger = agent._format_hypothesis_ledger()
         extra = ("\n\n" + "\n\n".join(extras)) if extras else ""
@@ -2414,9 +2447,27 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None) -> list:
                    "Node tooling]", file=sys.stderr)
     # A block the model started but never finished is not silently
     # ignored: it becomes a failed result the repair loop reports back.
+    # BUG-002: identical (file, hint) reports are deduplicated, and a
+    # degenerate reply that starts more than MALFORMED_BLOCK_CAP blocks
+    # collapses into ONE diagnostic naming the count -- never thousands of
+    # separate failures exploding the repair prompt.
     if not getattr(agent.client, "stream_truncated", False):
-        for f, hint in _agent_attr("malformed_blocks", malformed_blocks)(reply, len(parsed) + len(discards)):
-            failed.append(Result(False, f, f"malformed edit block: {hint}"))
+        bad_blocks = _agent_attr("malformed_blocks", malformed_blocks)(
+            reply, len(parsed) + len(discards))
+        if len(bad_blocks) > MALFORMED_BLOCK_CAP:
+            names = sorted({f for f, _hint in bad_blocks})
+            shown = ", ".join(names[:5])
+            if len(names) > 5:
+                shown += f" (+{len(names) - 5} more file(s))"
+            failed.append(Result(
+                False, names[0] if names else "(unknown file)",
+                f"malformed edit blocks: {len(bad_blocks)} incomplete "
+                f"block(s) in one reply (files: {shown}). This is a single "
+                "malformed-format failure, not an anchor problem -- re-emit "
+                "a few small, complete search/replace blocks."))
+        else:
+            for f, hint in dict.fromkeys(bad_blocks):
+                failed.append(Result(False, f, f"malformed edit block: {hint}"))
     if edits and not dry_run:
         # never edit a file that is mid-merge: the conflict markers are
         # the user's to resolve, and an edit would bury them
