@@ -929,6 +929,9 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                           help="steering message (with steer)")
     p_agents.add_argument("--json", action="store_true",
                           help="print one JSON object")
+    p_agents.add_argument("--state-dir", default=None,
+                          help="daemon state directory to read (default: the "
+                               "per-user state folder)")
     _add_channels_flag(p_agents)
     p_agents.set_defaults(apply=False, review=False, no_review=True,
                            refine=False, plan=False, no_plan=True,
@@ -939,6 +942,9 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                          "sessions)")
     p_sessions.add_argument("--json", action="store_true",
                             help="print one JSON object")
+    p_sessions.add_argument("--state-dir", default=None,
+                            help="daemon state directory to read (default: "
+                                 "the per-user state folder)")
     p_sessions.set_defaults(apply=False, review=False, no_review=True,
                             refine=False, plan=False, no_plan=True,
                             resume=False, jsonl=False, rpc=False)

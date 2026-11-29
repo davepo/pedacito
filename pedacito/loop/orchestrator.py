@@ -1370,6 +1370,19 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
                           "max_total_model_calls")))
 
 
+def _bind_task_checkpoints(tr, pre_entry, post_entry) -> None:
+    """Attach cp ids to a TaskResult so the CLI's SessionStore can mirror them
+    (BUG-5107). Best-effort: a test double or an odd checkpoint shape must
+    never fail the task."""
+    try:
+        if isinstance(pre_entry, dict) and pre_entry.get("id"):
+            tr.pre_checkpoint_id = str(pre_entry["id"])
+        if isinstance(post_entry, dict) and post_entry.get("id"):
+            tr.checkpoint_id = str(post_entry["id"])
+    except Exception:
+        pass
+
+
 def run_task(root: Path, cfg, client, agent, idx, task: str, *,
              apply: bool = True, review: bool = False,
              answer_system: str | None = None,
@@ -1418,13 +1431,15 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             _loop_attr("_emit_run_cancelled", _emit_run_cancelled)(root, cfg, "task", task=(task or "")[:200])
             raise CancelledError("Stopped by user; no further work was done.")
         writes = bool(apply) and not review
+        pre_entry = None
         if apply or review:
             # A review task writes only after a human sign-off, but the state
             # before the proposal is exactly what an undo must restore, so the
             # baseline is recorded here and the accepted review adds its child.
             if writes:
                 _loop_attr("_recover_atomic", _recover_atomic)(root, cfg)
-            _loop_attr("_checkpoint_task", _checkpoint_task)(root, cfg, task, "pre")
+            pre_entry = _loop_attr("_checkpoint_task", _checkpoint_task)(
+                root, cfg, task, "pre")
         if not getattr(cfg, "_auto_step", 0):
             # Standalone task (ask/chat/eval): no outer loop owns the static or
             # contract baseline, so drop any leftover one and let _run_task_once
@@ -1515,7 +1530,9 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
                      is_repair=is_repair))
         if answer_system is not None or review or not getattr(cfg, "use_memory", True):
             if writes:
-                _loop_attr("_checkpoint_task", _checkpoint_task)(root, cfg, task, "post")
+                post_entry = _loop_attr("_checkpoint_task", _checkpoint_task)(
+                    root, cfg, task, "post")
+                _bind_task_checkpoints(tr, pre_entry, post_entry)
             _finish_capture(tr)
             return tr
         try:
@@ -1549,7 +1566,9 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
         except Exception:
             pass
         if writes:
-            _loop_attr("_checkpoint_task", _checkpoint_task)(root, cfg, task, "post")
+            post_entry = _loop_attr("_checkpoint_task", _checkpoint_task)(
+                root, cfg, task, "post")
+            _bind_task_checkpoints(tr, pre_entry, post_entry)
         _finish_capture(tr)
         return tr
     finally:

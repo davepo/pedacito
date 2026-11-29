@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sys
 from importlib import import_module
+from pathlib import Path
 
 from .common import *  # noqa: F401, F403
 
@@ -101,11 +102,15 @@ def _resume_from_session_store(root, mode: str, ref: str) -> str:
         return ""
 
 
-def _persist_session_store(root, cmd: str, task: str, tr, msgs) -> None:
+def _persist_session_store(root, cmd: str, task: str, tr, msgs, *,
+                           checkpoint_id: str = "",
+                           pre_checkpoint_id: str = "") -> None:
     """Best-effort mirror of the finished task into the SessionStore.
 
     Never raises: the legacy checkpoint already succeeded, and a SessionStore
-    write failure must not fail the run.
+    write failure must not fail the run. The user turn carries the pre-run
+    baseline and the assistant turn the post-run checkpoint, so `/rewind`
+    restores files in lockstep (BUG-5107).
     """
     from .. import session_store
     mode = str(cmd or "ask")
@@ -115,7 +120,8 @@ def _persist_session_store(root, cmd: str, task: str, tr, msgs) -> None:
         with session_store.SessionStore(root) as store:
             sess = store.create_session(title=(str(task or "").splitlines()[:1]
                                                 or [""])[0][:200], mode=mode)
-            store.append_turn(sess.session_id, "user", str(task or ""))
+            store.append_turn(sess.session_id, "user", str(task or ""),
+                              checkpoint_id=str(pre_checkpoint_id or ""))
             for m in list(msgs or [])[-40:]:
                 if not isinstance(m, dict):
                     continue
@@ -126,10 +132,135 @@ def _persist_session_store(root, cmd: str, task: str, tr, msgs) -> None:
                         str(p.get("text") or "") for p in content
                         if isinstance(p, dict))
                 if content and role in ("user", "assistant"):
-                    store.append_turn(sess.session_id, role, str(content))
+                    store.append_turn(
+                        sess.session_id, role, str(content),
+                        checkpoint_id=(str(checkpoint_id or "")
+                                       if role == "assistant" else ""))
             reply = str(getattr(tr, "reply", "") or "")
             if reply:
-                store.append_turn(sess.session_id, "assistant", reply)
+                store.append_turn(sess.session_id, "assistant", reply,
+                                  checkpoint_id=str(checkpoint_id or ""))
+    except Exception:
+        pass
+
+
+def _tr_checkpoints(tr) -> tuple[str, str]:
+    """`(post, pre)` checkpoint ids carried by a TaskResult."""
+    return (str(getattr(tr, "checkpoint_id", "") or ""),
+            str(getattr(tr, "pre_checkpoint_id", "") or ""))
+
+
+class _SessionMirror:
+    """Incremental SessionStore transcript for one CLI run (BUG-5106/5107).
+
+    The store is opened once and each turn is committed as produced, so an
+    interrupted run (Ctrl-C, SIGTERM between calls, an exception) keeps the
+    prompt and every answer already on disk.  The user turn is written before
+    the model is called; `task_done` records each completed `auto` task; and
+    `capture` appends the assistant messages the run produced.  Never raises:
+    a SessionStore failure must not fail the task.
+    """
+
+    def __init__(self, root, cmd: str, task: str) -> None:
+        self.root = Path(root)
+        mode = str(cmd or "ask")
+        if mode not in ("ask", "chat", "auto", "tui", "goal"):
+            mode = "ask"
+        self.mode = mode
+        self.task = str(task or "")
+        self.store = None
+        self.session_id = ""
+        self.user_turn_id = ""
+        self._seen_assistant: set[str] = set()
+
+    def _title(self) -> str:
+        first = (self.task.splitlines() or [""])[0].strip()
+        return first[:200]
+
+    def start(self) -> "_SessionMirror":
+        try:
+            from .. import session_store
+            self.store = session_store.SessionStore(self.root)
+            sess = self.store.create_session(title=self._title(), mode=self.mode)
+            self.session_id = sess.session_id
+            turn = self.store.append_turn(self.session_id, "user", self.task)
+            self.user_turn_id = turn.turn_id
+        except Exception:
+            self.close()
+        return self
+
+    def __enter__(self) -> "_SessionMirror":
+        return self.start()
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def turn(self, role: str, content: str, *, checkpoint_id: str = "",
+             metadata: dict | None = None) -> None:
+        if self.store is None:
+            return
+        content = str(content or "")
+        if not content:
+            return
+        role = str(role or "user")
+        if role == "assistant":
+            if content in self._seen_assistant:
+                return
+            self._seen_assistant.add(content)
+        try:
+            self.store.append_turn(self.session_id, role, content,
+                                   checkpoint_id=str(checkpoint_id or ""),
+                                   metadata=metadata)
+        except Exception:
+            pass
+
+    def task_done(self, title: str, checkpoint_id: str = "") -> None:
+        """Record one completed `auto`/plan task as it lands."""
+        self.turn("assistant", f"task done: {title}", checkpoint_id=checkpoint_id)
+
+    def set_user_checkpoint(self, checkpoint_id: str) -> None:
+        if self.store is None or not self.user_turn_id or not checkpoint_id:
+            return
+        try:
+            self.store.set_turn_checkpoint(self.user_turn_id, checkpoint_id)
+        except Exception:
+            pass
+
+    def capture(self, messages, reply: str = "", *,
+                checkpoint_id: str = "", pre_checkpoint_id: str = "") -> None:
+        """Flush the assistant turns produced so far (also on interruption)."""
+        self.set_user_checkpoint(pre_checkpoint_id)
+        if reply:
+            self.turn("assistant", reply, checkpoint_id=checkpoint_id)
+        for m in list(messages or []):
+            if not isinstance(m, dict):
+                continue
+            if str(m.get("role") or "") != "assistant":
+                continue
+            content = m.get("content")
+            if isinstance(content, list):
+                content = "\n".join(
+                    str(p.get("text") or "") for p in content
+                    if isinstance(p, dict))
+            self.turn("assistant", str(content or ""),
+                      checkpoint_id=checkpoint_id)
+
+    def close(self) -> None:
+        store, self.store = self.store, None
+        if store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
+
+
+def _close_session_mirror(locals_ref) -> None:
+    mirror = locals_ref.get("mirror")
+    if mirror is None:
+        return
+    locals_ref["mirror"] = None
+    try:
+        mirror.close()
     except Exception:
         pass
 
@@ -903,7 +1034,18 @@ def _main(argv=None) -> int:
                 getattr(tr, "reply", "") if tr is not None else "", cfg,
                 extra={"steps": list(getattr(tr, "steps", []) or [])[:60],
                        "applied": bool(getattr(tr, "applied", False))})
-            _persist_session_store(root, args.cmd, task, tr, msgs)
+            post_cp, pre_cp = _tr_checkpoints(tr)
+            mirror = locals_ref.get("mirror")
+            if mirror is not None:
+                # The incremental mirror already owns this session; just
+                # flush what the task produced (BUG-5106/5107).
+                mirror.capture(msgs, str(getattr(tr, "reply", "") or ""),
+                               checkpoint_id=post_cp,
+                               pre_checkpoint_id=pre_cp)
+            else:
+                _persist_session_store(
+                    root, args.cmd, task, tr, msgs,
+                    checkpoint_id=post_cp, pre_checkpoint_id=pre_cp)
 
         if args.cmd == "acp":
             # Agent Client Protocol bridge over the exact same warm engine.
@@ -1004,11 +1146,20 @@ def _main(argv=None) -> int:
                     finally:
                         if snapshot is not None:
                             snapshot.cleanup()
+                _close_session_mirror(locals_ref)
                 return code
+
+            # BUG-5106: write the user turn NOW, before the first model call,
+            # and stream each turn into the store as it is produced. An
+            # interrupted run then still has its transcript for --continue,
+            # tree, export and rewind.
+            mirror = _SessionMirror(root, "ask", str(ask_task or "")).start()
+            locals_ref["mirror"] = mirror
 
             try:
                 outcome = run(ask_task)
             except KeyboardInterrupt:
+                mirror.capture(getattr(agent, "_messages", None) or [])
                 if json_mode:
                     run_summary.update(events_mod.end_run())
                 print("\nCancelled. Nothing further was applied; "
@@ -1016,10 +1167,16 @@ def _main(argv=None) -> int:
                       file=sys.stderr)
                 return _finish(130, ok=False)
             except LLMError:
+                mirror.capture(getattr(agent, "_messages", None) or [])
                 if json_mode:
                     run_summary.update(events_mod.end_run())
                 elog.emit("exit", code=1)
                 _finish(1, ok=False)
+                raise
+            except BaseException:
+                # Unexpected failure: keep whatever turns happened.
+                mirror.capture(getattr(agent, "_messages", None) or [])
+                _close_session_mirror(locals_ref)
                 raise
             else:
                 if json_mode:
@@ -1029,6 +1186,7 @@ def _main(argv=None) -> int:
             except (OSError, ValueError):
                 pass                 # checkpointing must not lose the task
             except KeyboardInterrupt:
+                mirror.capture(getattr(agent, "_messages", None) or [])
                 print("\nCancelled. Nothing further was applied; "
                       "`pedacito restore` undoes anything already written.",
                       file=sys.stderr)
@@ -1108,9 +1266,14 @@ def _main(argv=None) -> int:
             events_mod.begin_run()
             if cli_images:
                 cfg._task_images = list(cli_images)
+            mirror = _SessionMirror(
+                root, "auto",
+                str(getattr(args, "task", "") or "auto plan run")).start()
+            locals_ref["mirror"] = mirror
             try:
-                code = _cmd_auto(args, cfg, client, idx, root)
+                code = _cmd_auto(args, cfg, client, idx, root, mirror=mirror)
             finally:
+                _close_session_mirror(locals_ref)
                 _clear_forced_tools(cfg)
                 if cli_images and hasattr(cfg, "_task_images"):
                     delattr(cfg, "_task_images")
@@ -1126,9 +1289,14 @@ def _main(argv=None) -> int:
 
         if args.cmd == "goal":
             events_mod.begin_run()
+            mirror = _SessionMirror(
+                root, "goal",
+                str(getattr(args, "condition", "") or "goal")).start()
+            locals_ref["mirror"] = mirror
             try:
-                code = _cmd_goal(args, cfg, client, idx, root)
+                code = _cmd_goal(args, cfg, client, idx, root, mirror=mirror)
             finally:
+                _close_session_mirror(locals_ref)
                 run_summary = events_mod.end_run()
             line = events_mod.run_line(run_summary)
             if line:

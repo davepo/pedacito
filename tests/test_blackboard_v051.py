@@ -246,9 +246,14 @@ def test_daemon_blackboard_locks_release_on_close(tmp_path):
             info, "GET", "/v1/blackboard/locks?scope=global", token=info["token"])
         assert code == 200 and len(payload["locks"]) == 1
         # A competing session cannot acquire the same advisory lock.
+        code, second = _daemon_request(
+            info, "POST", "/v1/sessions",
+            {"root": str(root)}, token=info["token"])
+        other_sid = second["session_id"]
         code, payload = _daemon_request(
             info, "POST", "/v1/blackboard/locks",
-            {"scope": "global", "rel_path": "app.py", "session_id": "other"},
+            {"scope": "global", "rel_path": "app.py",
+             "session_id": other_sid},
             token=info["token"])
         assert code == 409 and payload["ok"] is False
         # Closing the session releases its advisory locks.

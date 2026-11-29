@@ -284,6 +284,14 @@ def _cmd_daemon(args) -> int:
         return 0
     port = int(getattr(args, "port", 0) or 0)
     channels_arg = getattr(args, "channels", None)
+    cfg = (_light_config(args)
+           if (channels_arg or getattr(args, "foreground", False)) else None)
+    if channels_arg and cfg is not None:
+        # BUG-5109: say why a `--channels` selection is a no-op instead of
+        # silently starting with an empty relay.
+        warning = _channels_warning(cfg, channels_arg)
+        if warning:
+            print(f"warning: {warning}", file=sys.stderr)
     if not getattr(args, "foreground", False):
         import subprocess
         cmd = [sys.executable, "-m", "pedacito", "daemon", "start",
@@ -324,7 +332,8 @@ def _cmd_daemon(args) -> int:
               file=sys.stderr)
         return 1
 
-    cfg = _light_config(args)
+    if cfg is None:
+        cfg = _light_config(args)
     relay_channels = _channels_for(args, cfg)
     server = daemon_mod.DaemonServer(port=port, state_dir=state_dir,
                                      runner=daemon_mod.run_task_in_session,
@@ -550,16 +559,19 @@ def _cmd_agents(args) -> int:
     action = str(getattr(args, "action", "list") or "list").lower()
     sid = str(getattr(args, "session_id", "") or "").strip()
     json_out = bool(getattr(args, "json", False))
+    state_dir = getattr(args, "state_dir", None)
+    checked_dir = daemon_mod.state_dir_path(state_dir)
     if action == "list":
-        info = daemon_mod.read_daemon_info()
+        info = daemon_mod.read_daemon_info(state_dir)
         if info is None:
             if json_out:
-                print(json.dumps({"sessions": []}))
+                print(json.dumps({"sessions": [],
+                                  "state_dir": str(checked_dir)}))
             else:
-                print("daemon not running")
+                print(f"daemon not running (state dir: {checked_dir})")
             return 0
         code, body = daemon_mod.daemon_request(
-            "GET", "/v1/sessions", timeout=3.0)
+            "GET", "/v1/sessions", state_dir=state_dir, timeout=3.0)
         sessions = (body.get("sessions") or []) if code == 200 else []
         # `--channels` narrows the list to sessions using the named relay
         # channels (empty = show every live session).
@@ -579,7 +591,7 @@ def _cmd_agents(args) -> int:
                   file=sys.stderr)
             return 1
         if not sessions:
-            print("no active sessions")
+            print(f"no active sessions (state dir: {checked_dir})")
             return 0
         for ws in sessions:
             branch = ws.get("worktree_branch") or ""
@@ -598,7 +610,8 @@ def _cmd_agents(args) -> int:
     if action == "attach":
         code, body = daemon_mod.daemon_request(
             "POST", "/v1/sessions",
-            {"session_id": sid, "client_id": "cli"}, timeout=3.0)
+            {"session_id": sid, "client_id": "cli"}, state_dir=state_dir,
+            timeout=3.0)
     elif action == "steer":
         message = str(getattr(args, "message", "") or "").strip()
         if not message:
@@ -607,18 +620,21 @@ def _cmd_agents(args) -> int:
             return 2
         code, body = daemon_mod.daemon_request(
             "POST", f"/v1/sessions/{sid}/steer",
-            {"message": message}, timeout=3.0)
+            {"message": message}, state_dir=state_dir, timeout=3.0)
     elif action == "cancel":
         code, body = daemon_mod.daemon_request(
-            "POST", f"/v1/sessions/{sid}/cancel", {}, timeout=3.0)
+            "POST", f"/v1/sessions/{sid}/cancel", {}, state_dir=state_dir,
+            timeout=3.0)
     elif action == "diff":
         code, body = daemon_mod.daemon_request(
-            "GET", f"/v1/sessions/{sid}/diff", timeout=3.0)
+            "GET", f"/v1/sessions/{sid}/diff", state_dir=state_dir,
+            timeout=3.0)
     else:
         print(f"unknown agents action: {action}", file=sys.stderr)
         return 2
     if code == 0:
-        print("daemon not running", file=sys.stderr)
+        print(f"daemon not running (state dir: {checked_dir})",
+              file=sys.stderr)
         return 1
     if json_out:
         print(json.dumps(body, default=str))
@@ -636,6 +652,12 @@ def _cmd_agents(args) -> int:
         print(f"{action} {sid}: {body.get('error') or body.get('detail') or 'failed'}",
               file=sys.stderr)
     return 0 if code in (200, 202) else 1
+
+
+def _channels_warning(cfg, names) -> str:
+    """BUG-5109: the one-line reason a `--channels` selection is inactive."""
+    from .. import channels as channels_mod
+    return channels_mod.selection_warning(cfg, names)
 
 
 def _channels_for(args, cfg) -> list:

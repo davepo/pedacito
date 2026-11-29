@@ -41,6 +41,7 @@ import os
 import secrets
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -54,11 +55,16 @@ __all__ = [
     "PermissionRelay",
     "build_channels",
     "canonical_callback_body",
+    "coerce_prompt",
+    "select_channels",
+    "selection_report",
+    "selection_warning",
     "RELAY_SEND_TIMEOUT_S",
 ]
 
 CHANNEL_ADAPTERS = ("ntfy", "pushover", "slack", "telegram", "pwa")
 RELAY_SEND_TIMEOUT_S = 5.0
+_DEFAULT_PROMPT_TTL_S = 120.0
 _TARGET_MAX = 240
 _REASON_MAX = 300
 _ALLOWED_DECISIONS = ("allow", "allow_once", "allow_always", "deny")
@@ -83,6 +89,39 @@ class RelayPrompt:
     reason: str                          # redacted + bounded <= 300 chars
     callback_token: str                  # one-time nonce
     expires_at: float
+
+
+def coerce_prompt(prompt: Any) -> RelayPrompt:
+    """Coerce a JSON-style mapping into a `RelayPrompt` (BUG-5117).
+
+    ``send_prompt``/``register`` accept either a `RelayPrompt` or a plain
+    ``Mapping`` (the wire format used by the daemon's HTTP API). Any other
+    type raises a `TypeError` naming `RelayPrompt` -- never the raw
+    ``AttributeError`` the old callers produced on a dict."""
+    if isinstance(prompt, RelayPrompt):
+        return prompt
+    if isinstance(prompt, Mapping):
+        try:
+            expires_raw = prompt.get("expires_at")
+            expires_at = (float(expires_raw) if expires_raw not in (None, "")
+                          else time.time() + _DEFAULT_PROMPT_TTL_S)
+        except (TypeError, ValueError):
+            expires_at = time.time() + _DEFAULT_PROMPT_TTL_S
+        return RelayPrompt(
+            request_id=str(prompt.get("request_id")
+                           or prompt.get("id") or ""),
+            session_id=str(prompt.get("session_id") or ""),
+            capability=str(prompt.get("capability") or ""),
+            target=str(prompt.get("target") or ""),
+            reason=str(prompt.get("reason") or ""),
+            callback_token=str(prompt.get("callback_token") or ""),
+            expires_at=expires_at,
+        )
+    raise TypeError(
+        "expected RelayPrompt or a Mapping, got "
+        f"{type(prompt).__name__}: build a RelayPrompt(request_id=..., "
+        "session_id=..., capability=..., target=..., reason=..., "
+        "callback_token=..., expires_at=...)")
 
 
 def build_channels(entries: Any) -> list[RelayChannel]:
@@ -144,6 +183,78 @@ def select_channels(cfg: Any, names: Any) -> list[dict]:
     return out
 
 
+def selection_report(cfg: Any, names: Any) -> dict[str, Any]:
+    """Why `--channels` selected what it did (BUG-5109).
+
+    Returns ``selected`` (configured entries that matched), ``requested``
+    (the de-duplicated names in the flag, in order), ``unknown`` (names that
+    are neither a configured name/kind nor a known adapter) and
+    ``unconfigured`` (known adapters such as ``ntfy`` that the config does
+    not define)."""
+    configured = [e for e in
+                  (getattr(cfg, "permission_relay_channels", None) or [])
+                  if isinstance(e, dict)]
+    if names is None or names == "" or names == ():
+        requested = [str(e.get("name") or e.get("kind") or "").strip().lower()
+                     for e in configured]
+        requested = [n for n in requested if n]
+    elif isinstance(names, str):
+        requested = [n.strip().lower() for n in names.split(",") if n.strip()]
+    else:
+        requested = [str(n).strip().lower() for n in (names or ())
+                     if str(n).strip()]
+    seen: set[str] = set()
+    requested = [n for n in requested if not (n in seen or seen.add(n))]
+
+    matched: set[int] = set()
+    unknown: list[str] = []
+    unconfigured: list[str] = []
+    for wanted in requested:
+        hit = False
+        for idx, entry in enumerate(configured):
+            name = str(entry.get("name") or "").strip().lower()
+            kind = str(entry.get("kind") or "").strip().lower()
+            if wanted == name or wanted == kind:
+                matched.add(idx)
+                hit = True
+        if hit:
+            continue
+        if wanted in CHANNEL_ADAPTERS:
+            unconfigured.append(wanted)
+        else:
+            unknown.append(wanted)
+    selected = [configured[i] for i in sorted(matched)]
+    return {
+        "selected": selected,
+        "requested": requested,
+        "unknown": unknown,
+        "unconfigured": unconfigured,
+    }
+
+
+def selection_warning(cfg: Any, names: Any) -> str:
+    """One clear line for an unknown/unconfigured `--channels` selection.
+
+    Empty when every requested name selected a configured channel (or when no
+    names were given). Shape (BUG-5109)::
+
+        relay: 0 of 3 channels active (unknown: nosuchchannel; unconfigured: ntfy, telegram)
+    """
+    if not names:
+        return ""
+    report = selection_report(cfg, names)
+    if not report["unknown"] and not report["unconfigured"]:
+        return ""
+    details: list[str] = []
+    if report["unknown"]:
+        details.append("unknown: " + ", ".join(report["unknown"]))
+    if report["unconfigured"]:
+        details.append("unconfigured: " + ", ".join(report["unconfigured"]))
+    return (f"relay: {len(report['selected'])} of "
+            f"{len(report['requested'])} channels active "
+            f"({'; '.join(details)})")
+
+
 def canonical_callback_body(request_id: str, decision: str) -> bytes:
     """The exact bytes a callback signature covers (stable, sorted JSON)."""
     return json.dumps(
@@ -187,8 +298,12 @@ class PermissionRelay:
     # ------------------------------------------------------------------ #
     # callback registration / verification
     # ------------------------------------------------------------------ #
-    def register(self, prompt: RelayPrompt) -> None:
-        """Register a one-time callback slot synchronously (idempotent)."""
+    def register(self, prompt: RelayPrompt | Mapping) -> None:
+        """Register a one-time callback slot synchronously (idempotent).
+
+        Accepts a ``Mapping`` too (BUG-5117); any other type raises a
+        `TypeError` naming `RelayPrompt` instead of an ``AttributeError``."""
+        prompt = coerce_prompt(prompt)
         with self._lock:
             self._pending.setdefault(
                 prompt.request_id,
@@ -246,13 +361,16 @@ class PermissionRelay:
     # ------------------------------------------------------------------ #
     # outbound dispatch
     # ------------------------------------------------------------------ #
-    def send_prompt(self, prompt: RelayPrompt, *,
+    def send_prompt(self, prompt: RelayPrompt | Mapping, *,
                     callback_url: str = "") -> dict[str, str]:
         """Send `prompt` to every channel; returns ``{channel.name: outcome}``.
 
-        ``outcome`` is ``"sent"``, ``"skipped"`` (no URL) or ``"error"``. The
-        callback slot is registered first so a fast approve/deny can race the
-        network send safely. Never raises."""
+        ``prompt`` may be a `RelayPrompt` or a JSON-style ``Mapping`` (BUG-5117;
+        an invalid type raises `TypeError` naming `RelayPrompt`). ``outcome``
+        is ``"sent"``, ``"skipped"`` (no URL) or ``"error"``. The callback
+        slot is registered first so a fast approve/deny can race the network
+        send safely. Network failures never raise."""
+        prompt = coerce_prompt(prompt)
         self.register(prompt)
         results: dict[str, str] = {}
         for channel in self._channels:

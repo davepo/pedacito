@@ -353,6 +353,11 @@ class TaskResult:
     # `rollback_info` holds that rollback's report (restored/deleted/skipped).
     rolled_back: bool = False
     rollback_info: dict = field(default_factory=dict)
+    # BUG-5107: the checkpoint recorded after this task's writes and the
+    # pre-run baseline it started from. The CLI mirrors both onto the
+    # SessionStore turns so `/rewind` restores files in lockstep.
+    checkpoint_id: str = ""
+    pre_checkpoint_id: str = ""
 
 
 def _snapshot_stats(client) -> dict:
