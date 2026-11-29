@@ -369,6 +369,28 @@ def test_git_push_is_refused_by_the_shared_guard():
         "git", "status", "--porcelain"]
 
 
+def test_guard_refuses_force_with_lease():
+    # Any argument starting with `--force` (not just the exact `--force`)
+    # rewrites history and must be refused.
+    with pytest.raises(ci.CiError):
+        ci._guard(["git", "push", "--force-with-lease", "origin", "main"])
+    with pytest.raises(ci.CiError):
+        ci._guard(["git", "--force-with-lease=refs/heads/main"])
+    with pytest.raises(ci.CiError):
+        ci._guard(["git", "--force"])
+
+
+def test_review_pr_refuses_an_option_injection_base(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    with pytest.raises(ci.CiError):
+        ci.run_review_pr(root, base="--force", no_model=True, dry_run=True,
+                         diff_reader=lambda _root, _pr, _base: "")
+    with pytest.raises(ci.CiError):
+        ci.run_review_pr(root, base="main\n--force", no_model=True, dry_run=True,
+                         diff_reader=lambda _root, _pr, _base: "")
+
+
 def test_sources_do_not_contain_a_git_push_invocation():
     for path in (Path(ci.__file__), Path(pr_watch.__file__)):
         source = path.read_text(encoding="utf-8")

@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 
 from . import index as index_mod
+from . import security
 
 PROTOCOL_VERSION = "2025-03-26"
 _ACCEPTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
@@ -105,6 +106,27 @@ class _McpServer:
         self._cfg = cfg
         return idx, cfg
 
+    def _file_error(self, file) -> str:
+        """'' when `file` is a safe, non-sensitive project path; else an ERROR
+        string to return instead of dispatching to `tools.*`.
+
+        The stdio server is read-only but still MUST apply the same containment
+        every other Pedacito read uses: a `file` argument is resolved through
+        `security.resolve_safe_path` (traversal and symlink escapes refused)
+        and rejected when it names a sensitive/credential path, before any
+        tool reads it.
+        """
+        text = str(file or "").strip()
+        if not text:
+            return ""
+        try:
+            safe = security.resolve_safe_path(self.root, text)
+        except security.SecurityError as exc:
+            return f"ERROR: refusing path: {exc}"
+        if security.is_sensitive_path(safe):
+            return f"ERROR: refusing sensitive path: {text}"
+        return ""
+
     def call_tool(self, name: str, args: dict) -> str:
         from . import tools as tools_mod
         idx, cfg = self._load()
@@ -112,14 +134,23 @@ class _McpServer:
         if name == "find":
             return tools_mod.tool_find(idx, str(a.get("pattern") or ""))
         if name == "outline":
+            err = self._file_error(a.get("file"))
+            if err:
+                return err
             return tools_mod.tool_outline(idx, cfg, str(a.get("file") or ""))
         if name == "callers":
             return tools_mod.tool_callers(idx, str(a.get("symbol") or ""))
         if name == "context":
+            err = self._file_error(a.get("file"))
+            if err:
+                return err
             return tools_mod.tool_context(idx, cfg,
                                           symbol=str(a.get("symbol") or ""),
                                           file=str(a.get("file") or ""))
         if name == "read":
+            err = self._file_error(a.get("file"))
+            if err:
+                return err
             return tools_mod.tool_read(idx, cfg, str(a.get("file") or ""),
                                        int(a.get("start") or 1),
                                        int(a.get("end") or 0),

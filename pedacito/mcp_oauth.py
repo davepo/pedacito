@@ -38,6 +38,10 @@ SERVICE = "pedacito-mcp-oauth"
 _TOKEN_TTL_SLACK = 30.0          # refresh this many seconds before expiry
 _CALLBACK_TIMEOUT = 120.0
 
+# The stdlib opener, captured once so `_post_form` can tell a real opener from
+# a monkeypatched stand-in (tests patch `urllib.request.urlopen`).
+_REAL_URLOPEN = urllib.request.urlopen
+
 
 @dataclass
 class OAuthToken:
@@ -151,23 +155,44 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def _post_form(url: str, data: dict, allow_hosts: tuple[str, ...] = ()) -> dict:
     """One SSRF-checked HTTPS form POST with `allow_redirects=False`.
 
-    The token endpoint must be https, and its host must pass the SSRF guard
-    unless named in `allow_hosts`. Returns the parsed JSON body."""
+    The token endpoint must be https, and its host must pass the DNS-rebinding
+    guard (`security.resolve_checked`, which resolves the name once and judges
+    EVERY returned IP). The connection is then pinned to a validated address
+    (Host/SNI keep the name), and no redirect is followed. A monkeypatched
+    `urllib.request.urlopen` (tests) is honoured through the same seam.
+    """
     raw = str(url or "").strip()
     if not raw.lower().startswith("https://"):
         raise OAuthError(f"OAuth token endpoint must be https (got {raw!r})")
-    blocked = security.ssrf_error(raw, allow_hosts)
-    if blocked:
-        raise OAuthError(blocked)
+    u = urllib.parse.urlparse(raw)
+    host = (u.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        raise OAuthError(f"OAuth token endpoint has no hostname: {raw!r}")
+    err, ips = security.resolve_checked(host, allow_hosts)
+    if err:
+        raise OAuthError(err)
     body = urllib.parse.urlencode(data).encode("utf-8")
     req = urllib.request.Request(
         raw, data=body, method="POST",
         headers={"Content-Type": "application/x-www-form-urlencoded",
                  "Accept": "application/json",
                  "User-Agent": "pedacito-mcp-oauth/1.0"})
-    opener = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+    if urllib.request.urlopen is not _REAL_URLOPEN:
+        # A test (or the sandbox story) stands in for the opener.
+        def _open(request, timeout=30):
+            return urllib.request.urlopen(request, timeout=timeout)
+    else:
+        from . import tools as tools_mod
+        host_header = tools_mod._pin_host_header(u)
+        opener = urllib.request.build_opener(
+            _NoRedirect, urllib.request.ProxyHandler({}),
+            tools_mod._PinnedHTTPHandler(ips[0], host_header),
+            tools_mod._PinnedHTTPSHandler(host, ips[0], host_header))
+
+        def _open(request, timeout=30):
+            return opener.open(request, timeout=timeout)
     try:
-        with opener.open(req, timeout=30) as resp:
+        with _open(req, 30) as resp:
             text = resp.read(65536).decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         try:
@@ -249,6 +274,15 @@ def authorize_pkce(cfg, server_name: str, oauth: dict, *,
     account = str((oauth or {}).get("keyring_account") or server_name or "default")
     if not authorization_url or not token_url or not client_id:
         raise OAuthError("oauth needs client_id, authorization_url and token_url")
+
+    # The authorization endpoint must be https: it is opened in the user's
+    # browser, and an http://, file:// or javascript: URL is a redirection
+    # / credential-theft vector, never a legitimate OAuth server.
+    auth_scheme = urllib.parse.urlparse(authorization_url).scheme.lower()
+    if auth_scheme != "https":
+        raise OAuthError(
+            f"OAuth authorization endpoint must be https "
+            f"(got {authorization_url!r})")
 
     verifier, challenge = generate_pkce_pair()
     state = secrets.token_urlsafe(32)

@@ -1606,7 +1606,10 @@ def read_scratch_log(root, rel: str, start: int = 1, end: int = 0,
     """Line-numbered content of a `.pedacito/scratch/*.log` file, read-only."""
     if not is_scratch_log(rel):
         return f"ERROR: not a scratch log: {rel}"
-    path = Path(root) / rel
+    try:
+        path = security.resolve_safe_path(root, rel)
+    except security.SecurityError as exc:
+        return f"ERROR: refusing scratch log: {exc}"
     if not path.is_file():
         return f"ERROR: scratch log not found: {rel}"
     try:
@@ -2248,6 +2251,7 @@ def tool_read(index, cfg, file: str, start: int, end: int,
     if file.strip() and is_scratch_log(file):
         return read_scratch_log(index.root, file, start, end, max_lines)
     rel = None
+    sensitive_approved = False
     if file.strip():
         cand = _root_rel(index, file)
         if cand and security.is_sensitive_path(Path(index.root) / cand):
@@ -2258,6 +2262,7 @@ def tool_read(index, cfg, file: str, start: int, end: int,
             # never in the index, so skip index/symbol resolution for it).
             rel = cand
             file = ""
+            sensitive_approved = True
         else:
             rel = index.resolve_file(file)
         if file.strip() and rel is None:
@@ -2302,7 +2307,17 @@ def tool_read(index, cfg, file: str, start: int, end: int,
 
     if rel is None:
         return _file_hint(index, file)
-    path = index.root / rel
+    # Re-validate the FINAL resolved path before reading from disk: a file
+    # reached through the index or a symbol could have become a symlink to
+    # outside the project (or to a sensitive path) since the index was built.
+    try:
+        path = security.resolve_safe_path(index.root, rel)
+    except security.SecurityError:
+        return f"ERROR: refusing to read outside the project root: {rel}"
+    if security.is_sensitive_path(path) and not sensitive_approved:
+        blocked = _sensitive_read_gate(cfg, rel)
+        if blocked:
+            return blocked
     if not path.is_file():
         return f"ERROR: {rel} is missing on disk (or is not a file)."
     try:
@@ -2965,6 +2980,17 @@ def tool_context(index, cfg, symbol: str = "", file: str = "") -> str:
         rel = index.resolve_file(file) or adopt_if_on_disk(index, cfg, file)
         if rel is None:
             return _file_hint(index, file)
+        # Validate the final resolved file path before any disk/index read: a
+        # file adopted or resolved here must stay inside the project and must
+        # not be a sensitive/credential path.
+        try:
+            safe = security.resolve_safe_path(index.root, rel)
+        except security.SecurityError:
+            return f"ERROR: refusing to read outside the project root: {file}"
+        if security.is_sensitive_path(safe):
+            blocked = _sensitive_read_gate(cfg, rel)
+            if blocked:
+                return blocked
         parts = [f"FILE CONTEXT {rel}", index.render_cards([rel])]
         imp = index.importers_of(rel)
         if imp:
@@ -3624,36 +3650,32 @@ def tool_mcp_call(index, cfg, server: str, tool_name: str,
                 return f"ERROR: mcp_call arguments must be a JSON object ({e})."
             if not isinstance(args, dict):
                 return "ERROR: mcp_call arguments must be a JSON object."
-    if not spec.get("trusted"):
-        allowed, _msg = security.request_permission(
-            category=security.CAT_MCP_TOOL,
-            action_summary=f"Run MCP tool {sname}.{tname}",
-            detail=json.dumps({"server": sname, "tool": tname,
-                               "arguments": args}, ensure_ascii=True)[:4000],
-            risk_level="medium",
-            reason=f"MCP server '{sname}' is not marked trusted",
-            key=f"{sname}.{tname}",
-            setting_key="enable_mcp")
-        if not allowed:
-            return security.MCP_DENIED_MESSAGE
-    # A destructive/open-world tool always needs explicit approval, even on a
-    # trusted server: `auto-safe` must never auto-approve it.
+    # Compute the tool's risk FIRST: a destructive/openWorld tool must never
+    # be silently auto-approved via a medium-risk cached grant, so it gets a
+    # DISTINCT key (and `risk_level="high"`) from the untrusted-server prompt.
     try:
         from . import mcp as _mcp_mod
         tool_risk = _mcp_mod.tool_risk(sname, tname, cfg)
     except Exception:
         tool_risk = ""
-    if tool_risk == "high":
+    high_risk = tool_risk == "high"
+
+    if not spec.get("trusted") or high_risk:
+        # A single prompt: high-risk for a destructive/openWorld tool (whether
+        # the server is trusted or not), otherwise the untrusted-server prompt.
         allowed, _msg = security.request_permission(
             category=security.CAT_MCP_TOOL,
-            action_summary=f"Run destructive MCP tool {sname}.{tname}",
+            action_summary=(f"Run destructive MCP tool {sname}.{tname}"
+                            if high_risk else f"Run MCP tool {sname}.{tname}"),
             detail=json.dumps({"server": sname, "tool": tname,
                                "arguments": args,
-                               "risk": "high"}, ensure_ascii=True)[:4000],
-            risk_level="high",
-            reason=f"MCP tool '{sname}.{tname}' is annotated destructive or "
-                   "open-world",
-            key=f"{sname}.{tname}",
+                               **({"risk": "high"} if high_risk else {})},
+                              ensure_ascii=True)[:4000],
+            risk_level="high" if high_risk else "medium",
+            reason=(f"MCP tool '{sname}.{tname}' is annotated destructive or "
+                    "open-world" if high_risk
+                    else f"MCP server '{sname}' is not marked trusted"),
+            key=f"{sname}.{tname}:high" if high_risk else f"{sname}.{tname}",
             setting_key="enable_mcp")
         if not allowed:
             return security.MCP_DENIED_MESSAGE
@@ -3810,6 +3832,17 @@ def _task_allowlist_error(index, cfg, rel: str, verb: str) -> str:
             "change it; creating new files is always allowed.")
 
 
+# Broker category for a taint-quarantined mutating capability (the policy
+# capability taxonomy maps onto the broker's category labels for the prompt).
+_TAINT_CATEGORY = {
+    "run": security.CAT_SHELL,
+    "hook": security.CAT_SHELL,
+    "mcp": security.CAT_MCP_TOOL,
+    "network": security.CAT_WEB_ACCESS,
+    "sensitive_write": security.CAT_SENSITIVE_FILE,
+}
+
+
 def _policy_denied(cfg, capability: str, target: str, root=None) -> str:
     """The refusal text when the unified policy engine hard-denies this
     capability, or "" when it is allowed/asked (legacy flow) or inactive."""
@@ -3823,6 +3856,24 @@ def _policy_denied(cfg, capability: str, target: str, root=None) -> str:
         if capability in ("write", "delete"):
             _note_refusal(cfg, target)
         return (f"ERROR: denied by policy ({d.matched_rule}): {d.reason}")
+    if d is not None and d.decision == "ask" \
+            and d.matched_rule == "taint:quarantined":
+        # A quarantined turn may not auto-approve a mutating capability. Route
+        # through the human broker when one is live; fail closed otherwise.
+        category = _TAINT_CATEGORY.get(capability, security.CAT_SHELL)
+        if security.permission_broker_active():
+            allowed, msg = security.request_permission(
+                category=category,
+                action_summary=f"Approve quarantined {capability}: {target}",
+                detail=d.reason,
+                risk_level="high",
+                reason=d.reason,
+                key=f"taint:{capability}:{target}")
+            if allowed:
+                return ""
+            return msg or security.DENIED_MESSAGE
+        return (f"ERROR: denied by policy ({d.matched_rule}): {d.reason} "
+                "(headless: a quarantined turn needs explicit human approval)")
     return ""
 
 

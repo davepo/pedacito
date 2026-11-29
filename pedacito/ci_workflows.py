@@ -39,7 +39,10 @@ __all__ = [
 
 _TIMEOUT = 120
 _MAX_CONTEXT = 12000
-_FORBIDDEN = ("push", "--force", "-f")
+_FORBIDDEN = ("push", "-f")
+# Any argument starting with `--force` (e.g. `--force-with-lease`) also
+# rewrites history or force-publishes, so it is refused too.
+_FORBIDDEN_PREFIXES = ("--force",)
 
 
 class CiError(RuntimeError):
@@ -50,11 +53,11 @@ class CiError(RuntimeError):
 
 def _guard(argv: list[str]) -> list[str]:
     """Refuse argv that could publish or rewrite history autonomously."""
-    lowered = [str(item).lower() for item in argv]
-    for bad in _FORBIDDEN:
-        if bad in lowered:
+    for item in (str(a).lower() for a in argv):
+        if item in _FORBIDDEN or any(
+                item.startswith(p) for p in _FORBIDDEN_PREFIXES):
             raise CiError(
-                f"refusing to run {bad!r}: Pedacito never pushes or "
+                f"refusing to run {item!r}: Pedacito never pushes or "
                 "force-pushes on its own")
     return [str(item) for item in argv]
 
@@ -399,8 +402,9 @@ def run_review_pr(
     """
     root = _root(project)
     pr_ref = _clean_ref(pr) if pr else None
+    base_ref = _clean_ref(base)
     reader = diff_reader or _gh_pr_diff
-    diff = reader(root, pr_ref, base)
+    diff = reader(root, pr_ref, base_ref)
     findings = security.scan_text_for_secrets(diff, "<pull request diff>")
     safe_diff = _bounded(_redacted(diff, root))
     files, added, removed = _diff_stats(safe_diff)
@@ -429,7 +433,7 @@ def run_review_pr(
         "ok": True,
         "action": "review-pr",
         "pr": pr_ref,
-        "base": base,
+        "base": base_ref,
         "files": files,
         "added": added,
         "removed": removed,

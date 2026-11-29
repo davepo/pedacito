@@ -215,6 +215,42 @@ def test_apply_refuses_py_and_empty_diff(proj):
         adaptation.apply_candidate(empty, proj)
 
 
+# ------------------------------------------------------- symlink/junction guard
+
+def _make_symlink(link, target):
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform")
+
+
+def test_validate_target_refuses_symlink_to_py(proj):
+    # A symlink `.pedacito/skills/tune.md -> ../../app.py` stays inside the
+    # project but resolves to a `.py` file: the optimizer must refuse it.
+    (proj / "app.py").write_text("x = 1\n", encoding="utf-8")
+    skills = proj / ".pedacito" / "skills"
+    skills.mkdir(parents=True)
+    _make_symlink(skills / "tune.md", "../../app.py")
+    with pytest.raises((ValueError, Exception)):
+        adaptation.propose_skill_diff([_insight()], ".pedacito/skills/tune.md",
+                                      "", root=proj)
+    with pytest.raises((ValueError, Exception)):
+        adaptation._validate_target(".pedacito/skills/tune.md", root=proj)
+
+
+def test_validate_target_refuses_intermediate_symlink(proj):
+    # `.pedacito/skills` itself is a symlink: every component under .pedacito/
+    # must be rejected, not just the final file.
+    outside = proj.parent / "outside_skills"
+    outside.mkdir(exist_ok=True)
+    (outside / "tune.md").write_text("# ok\n", encoding="utf-8")
+    ped = proj / ".pedacito"
+    ped.mkdir(parents=True, exist_ok=True)
+    _make_symlink(ped / "skills", outside)
+    with pytest.raises((ValueError, Exception)):
+        adaptation._validate_target(".pedacito/skills/tune.md", root=proj)
+
+
 # --------------------------------------------------------- evaluate_candidate
 
 def _cand():

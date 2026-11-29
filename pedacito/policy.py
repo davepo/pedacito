@@ -840,18 +840,25 @@ class PolicyEngine:
 
     def _apply_approval_policy(self, req: PolicyRequest,
                                d: PolicyDecision) -> PolicyDecision:
-        if d.decision != "ask":
-            return d
+        # The taint gate runs FIRST, before any early return on `allow`: in
+        # accept-edits / workspace-write / danger modes a mutating capability
+        # is `allow` straight out of `_mode_decision`, and a quarantined turn
+        # must still downgrade it to `ask` (or `deny` in unattended/never
+        # mode) rather than silently auto-approving.
         taint_need, taint_reason = self._taint_gate(req)
-        if self.approval_policy == "never" or req.is_background:
-            if taint_need:
-                self._emit_taint(req, taint_reason)
-            return PolicyDecision("deny", "approval_policy:never",
-                                  "unattended/never policy refuses any ask",
-                                  d.requires_sandbox)
         if taint_need:
+            if self.approval_policy == "never" or req.is_background:
+                self._emit_taint(req, taint_reason)
+                return PolicyDecision("deny", "taint:quarantined", taint_reason,
+                                      d.requires_sandbox)
             self._emit_taint(req, taint_reason)
             return PolicyDecision("ask", "taint:quarantined", taint_reason,
+                                  d.requires_sandbox)
+        if d.decision != "ask":
+            return d
+        if self.approval_policy == "never" or req.is_background:
+            return PolicyDecision("deny", "approval_policy:never",
+                                  "unattended/never policy refuses any ask",
                                   d.requires_sandbox)
         if self.approval_policy == "auto-safe" and req.capability == "run":
             if self._is_safe_command(req.target):

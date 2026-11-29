@@ -151,3 +151,58 @@ def test_search_web_falls_back_to_ddg_on_error(monkeypatch):
 def test_search_web_empty_query():
     out, err = websearch.search_web(Config(), "   ")
     assert out == [] and "query" in err
+
+
+# ----------------------------------------------------- DuckDuckGo SSRF contract
+
+def test_ddg_uses_pinned_request_by_default(monkeypatch):
+    """DDG must go through `_pinned_request` (SSRF-pinned, no redirect) with
+    `allow_hosts=()`, exactly like the other six providers."""
+    captured = {}
+
+    class _FakeResp:
+        status_code = 200
+        text = ('<a class="result__a" href="https://example.com/x">Title</a>')
+
+        def close(self):
+            pass
+
+    def fake_pinned(method, url, allowed_hosts=(), **kw):
+        captured["method"] = method
+        captured["url"] = url
+        captured["allowed_hosts"] = allowed_hosts
+        return _FakeResp()
+
+    monkeypatch.setattr(websearch, "_pinned_request", fake_pinned)
+    out = websearch._search_ddg(_cfg(), "python", 5)
+    assert captured["method"] == "GET"
+    assert captured["allowed_hosts"] == ()
+    assert "duckduckgo" in captured["url"]
+    assert out and out[0].url == "https://example.com/x"
+    assert out[0].provider == "ddg"
+
+
+def test_ddg_uses_monkeypatched_web_open(monkeypatch):
+    """A monkeypatched `tools._web_open` (the legacy test seam) must still be
+    honoured by the DDG provider."""
+    from pedacito import tools as tools_mod
+    seen = []
+
+    class _FakeResp:
+        status = 200
+        headers = {"Content-Type": "text/html; charset=utf-8"}
+
+        def read(self, n=-1):
+            return b'<a class="result__a" href="https://example.com/y">T</a>'
+
+        def close(self):
+            pass
+
+    def fake_web_open(url, allowed_hosts=()):
+        seen.append((url, allowed_hosts))
+        return _FakeResp()
+
+    monkeypatch.setattr(tools_mod, "_web_open", fake_web_open)
+    out = websearch._search_ddg(_cfg(), "q", 5)
+    assert seen and seen[0][0].startswith("https://html.duckduckgo.com")
+    assert out and out[0].url == "https://example.com/y"
