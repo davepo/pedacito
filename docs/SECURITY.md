@@ -966,6 +966,19 @@ in a daemon URL.
   project trust, the policy engine or the permission broker. An allowed tool still asks for
   each permission it needs.
 
+## Package registries and review artifacts (v0.5.2)
+
+**Registries.** A registry is only an index, and its entries are inert metadata. `pdc pkg install NAME` from a registry:
+
+1. stages the package in a temporary directory (Git uses argv-only `git` with `shell=False`; local sources refuse links and reparse points);
+2. checks the staged tree digest against the entry's `sha256` and refuses on any mismatch, including a single changed byte;
+3. checks the manifest's name and version against the entry;
+4. runs `packages.audit_package` and refuses high-risk packages unless `--allow-untrusted` confirms them.
+
+Only then does the package enter the normal install path, where it stays untrusted until `pdc trust --package`. HTTPS indexes go through the SSRF-pinned adapter: the host is resolved once, every returned address is judged, the connection is pinned to the validated IP, and redirects are refused. An index that contains credential-like text is never cached. `package_registries` is in `EXEC_FIELDS`, so a project file cannot add a registry without `pedacito trust`.
+
+**Review artifacts.** Artifacts are generated deterministically, with no model call and no network. Each body loses external `<script src>`, `<link>`, embed tags, `@import` and remote `http(s)://` subresources, then goes through the export redactor and is capped at 512 KB before it is stored. Artifact IDs must match `^[A-Za-z0-9._-]+$` and may not be Windows device names or contain traversal. The GUI serves artifacts with the opaque-origin preview CSP (`sandbox allow-scripts allow-forms allow-modals`, no `allow-same-origin`) and frames them with `sandbox="allow-scripts"`, so a panel cannot reach the GUI origin. `pdc export --include-artifacts` embeds SVG as `data:` images and HTML as escaped source, under `default-src 'none'; style-src 'unsafe-inline'; img-src data:`, so no artifact body runs in an export.
+
 ## Reporting a vulnerability
 
 Please open a private security advisory on the GitHub repository, or email

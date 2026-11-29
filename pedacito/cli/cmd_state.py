@@ -264,7 +264,8 @@ def _cmd_export(args) -> int:
         body, meta = export_mod.export_session(
             root, getattr(args, "session", "last") or "last",
             fmt=getattr(args, "format", "md") or "md",
-            out_path=Path(out) if out else None)
+            out_path=Path(out) if out else None,
+            include_artifacts=bool(getattr(args, "include_artifacts", False)))
     except export_mod.ExportError as e:
         print(f"export: {e}", file=sys.stderr)
         return 2
