@@ -2023,3 +2023,19 @@ def run(page: str, nonce: str, writer, port: int = 0, open_browser: bool = True,
 def new_nonce() -> str:
     """A fresh token authorising one review's Apply request."""
     return secrets.token_urlsafe(16)
+
+
+def diff_stats(diffs: list[FileDiff]) -> list[dict]:
+    """Per-file and per-hunk added/removed counts, as plain data."""
+    out: list[dict] = []
+    for diff in diffs:
+        out.append({
+            "rel": diff.rel,
+            "added": int(diff.added),
+            "removed": int(diff.removed),
+            "deleted": bool(diff.deleted),
+            "hunks": [{"index": int(h.index), "a_start": int(h.a_start),
+                       "added": int(h.added), "removed": int(h.removed)}
+                      for h in diff.hunks],
+        })
+    return out

@@ -10,7 +10,7 @@ import { html, render, useState, useEffect, useRef, useMemo, useCallback } from 
 
 import { ALLOWED_IMAGE_MIMES, AssistantMsg, Composer, FoldMsg, Hello, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_ATTACH_BYTES, MessageList, MessageView, OptField, QuestionCard, ReviewCard, SystemMsg, UserMsg, attachFiles, clearContextSuggest, contextMention, ctxSuggestTimer, handlePromptPaste, inputEl, insertPinned, makeImageThumb, openRulesDialog, refinePrompt, removePinned, requestContextSuggest, stick, toggleCreative, undoRefine } from './views/chat.js';
 import { ActivityPane, CalibrationBadge, InterleavedFeed, LlmHeartbeat, PlanPane, TelemetryBar, actParts, applyPlanPayload, calChoicesTip, ilvBrief, loadPlan, loadPromptReport, planEdit, savePlan, tuneTip } from './views/plan.js';
-import { DiffPane, branchFromCheckpoint, codeLine, cpTime, decide, editBox, fetchCheckpoints, fileHunks, hselOf, loadCheckpoints, loadDiffFile, loadReview, markedCells, openArena, openCheckpointsDialog, openGitDialog, restoreCheckpoint, setDiffMode, toggleEdit, toggleFileSel, toggleHunk, uniLine } from './views/review.js';
+import { ReviewPane, branchFromCheckpoint, codeLine, cpTime, decide, editBox, fetchCheckpoints, fileHunks, hselOf, loadCheckpoints, loadDiffFile, loadReview, markedCells, openArena, openCheckpointsDialog, openGitDialog, restoreCheckpoint, setDiffMode, toggleEdit, toggleFileSel, toggleHunk, uniLine } from './views/review.js';
 import { AGENT_ACTIVE, HardwareBadge, _gb, _gbShort, _memCompact, _memText, agentsDialog, procsDialog, serversDialog } from './views/agents.js';
 
 // ------------------------------------------------------------------ helpers ---
@@ -499,6 +499,7 @@ const S = {
   pinned: [],                              // explicit @file/@symbol picks (session)
   opts: (() => { try { return JSON.parse(localStorage.getItem('pedacito_opts') || '{}'); } catch (e) { return {}; } })(),
   ui: { diffOpen: false, wsCollapsed: false, termFollow: true, optsOpen: false,
+        reviewTab: 'diff',
         diffMode: localStorage.getItem('pedacito_diff_mode') || 'split',
         view: 'chat', folds: {}, planEditing: false, pendingProfile: null,
         refining: false, previousPrompt: null, switchingProfile: false,
@@ -4162,7 +4163,7 @@ function App() {
         </section>
         <div class="splitter" title="drag to resize" onMousedown=${dragChat(appRef)}></div>
         <section class="panel" id="diffPanel">
-          <${DiffPane} />
+          <${ReviewPane} />
         </section>
         <div class="splitter" title="drag to resize" onMousedown=${dragRight(appRef)}></div>
         <aside class="panelcol" id="rightPane" ref=${rightRef}>
