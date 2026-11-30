@@ -31,8 +31,8 @@ jobs:
 
       - name: Generate CycloneDX SBOM
         run: |
-          cyclonedx-py environment --format json -o dist/sbom.cyclonedx.json
-          cyclonedx-py environment --format xml -o dist/sbom.cyclonedx.xml
+          cyclonedx-py environment --of JSON -o dist/sbom.cyclonedx.json
+          cyclonedx-py environment --of XML -o dist/sbom.cyclonedx.xml
 
       - name: Publish build provenance (SLSA attestation)
         uses: actions/attest-build-provenance@v2
@@ -57,3 +57,4 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
+          skip-existing: true
