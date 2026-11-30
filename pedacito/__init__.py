@@ -8,4 +8,4 @@ of fitting the whole project in context.
 See pedacito/cli/ for the command-line entry point and usage examples.
 """
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"

@@ -2322,6 +2322,6 @@ def _cmd_config(args, cfg) -> int:
     return 0
 
 
-__all__ = ['_cmd_autopsy', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_skills', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_config']
+__all__ = ['_cmd_autopsy', '_cmd_debug_report', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_skills', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_config']
 
 _common.forward_handlers(globals(), __all__)
