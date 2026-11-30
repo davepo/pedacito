@@ -823,7 +823,11 @@ def test_run_loop_fails_verify_task_that_gathered_no_evidence(tmp_path,
     monkeypatch.setattr(loop, "run_investigation_task", fake_investigate)
     # repair_rounds=0 isolates the gate: with a budget, a failed check now
     # gets a remediation task first (pinned in the remediation tests below).
-    code = loop.run_loop(tmp_path, _cfg(), None, idx, plan, apply=True,
+    # WP-5303: the hint only promises ENABLED live tools, so this legacy
+    # evidence flow needs shell access on its config.
+    cfg = _cfg()
+    cfg.allow_shell = True
+    code = loop.run_loop(tmp_path, cfg, None, idx, plan, apply=True,
                          repair_rounds=0)
     assert code == 1
     assert [kind for kind, _ in calls] == \

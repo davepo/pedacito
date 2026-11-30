@@ -272,6 +272,7 @@ from .orchestrator import (
     _declares_incomplete as _declares_incomplete,
     _edit_refusal_head as _edit_refusal_head,
     _emit_model_swap as _emit_model_swap,
+    _enabled_live_tools as _enabled_live_tools,
     _evidence_failure as _evidence_failure,
     _evidence_hint as _evidence_hint,
     _evidence_miss_is_procedural as _evidence_miss_is_procedural,

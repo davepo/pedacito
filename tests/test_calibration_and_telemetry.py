@@ -655,7 +655,10 @@ def test_plan_tasks_guides_no_live_tools_and_small_model_cap():
     assert "TOOL AVAILABILITY NOTE" in seen_sys[-1]
     assert "SMALL-MODEL PLAN CAP" in seen_sys[-1]
 
-    cfg_full = Config(allow_shell=True, tier="large")
+    # WP-5303: shell alone is no longer "full tools" -- the planner also
+    # demands a visual tool before it stops warning about visual tasks.
+    cfg_full = Config(allow_shell=True, allow_browser=True,
+                      allow_screenshots=True, tier="large")
     loop_mod.generate_tasks("Build an arcade game", _FakePlanner(), cfg_full)
     assert "TOOL AVAILABILITY NOTE" not in seen_sys[-1]
     assert "SMALL-MODEL PLAN CAP" not in seen_sys[-1]
