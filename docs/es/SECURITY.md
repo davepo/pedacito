@@ -983,6 +983,29 @@ colocarlos en una URL del daemon.
   y consentimiento, la confianza del proyecto, el motor de políticas ni el corredor de
   permisos. Una herramienta permitida sigue pidiendo cada permiso que necesite.
 
+## Informe de depuración: redacción local y envío manual
+
+- `pedacito debug-report`, `pdc debug-report`, el modal "Informe de depuración…" de la GUI
+  y `POST /api/debug-report` generan el mismo informe en Markdown. La redacción se hace en
+  local, antes de mostrar o escribir nada. Enmascara claves API y tokens de proveedor, los
+  valores de las cabeceras HTTP `Authorization`, `Proxy-Authorization`, `Cookie` y
+  `x-api-key`, los nombres de usuario del sistema (`<USER>`), los directorios de inicio
+  (`<HOME>`) y las rutas del proyecto (`<PROJECT>`). El informe incluye recuentos de
+  redacción para que veas qué se enmascaró.
+- **Cero envío automático.** Un informe de depuración nunca se sube. Ninguna ruta de código
+  llama a la API de GitHub, abre un canal en segundo plano ni envía telemetría, y el informe
+  no genera ninguna petición de red. El modal de la GUI solo ofrece **Copiar Markdown** y
+  **Guardar .md**, y ambos son manuales. Revisa el informe antes de pegarlo en una
+  incidencia, un chat o un correo.
+- El diagnóstico del modelo es el único paso que puede salir de la máquina: envía el paquete
+  ya redactado al modelo que tengas configurado, que puede ser un endpoint alojado. Desactívalo
+  con `--no-model`, o desmarca "Incluir diagnóstico del modelo" en el modal, para un informe
+  totalmente sin conexión. Si el modelo falla, se usa el diagnóstico determinista.
+- `--out` sigue la misma contención que otras escrituras. Una ruta relativa debe quedarse
+  dentro del proyecto, el sufijo debe ser `.md` (o `.json` con `--json`), y la escritura pasa
+  por la barrera de archivos sensibles. La ruta de la GUI solo acepta loopback y rechaza un
+  `Origin` ajeno.
+
 ## MCP 2.0, búsqueda web conectable y cuarentena de contaminación (v0.5.2)
 
 - **MCP 2.0** habla el protocolo `2025-03-26` (aceptando `2024-11-05`). Los servidores con

@@ -966,6 +966,26 @@ in a daemon URL.
   project trust, the policy engine or the permission broker. An allowed tool still asks for
   each permission it needs.
 
+## Debug Report: local redaction and manual share
+
+- `pedacito debug-report`, `pdc debug-report`, the GUI "Debug Report…" modal and
+  `POST /api/debug-report` build the same Markdown report. Redaction happens locally,
+  before anything is shown or written. It masks API keys and provider tokens, HTTP
+  `Authorization`, `Proxy-Authorization`, `Cookie` and `x-api-key` header values, OS
+  usernames (`<USER>`), home directories (`<HOME>`) and project paths (`<PROJECT>`).
+  The report carries redaction counts so you can see what was masked.
+- **Zero auto-send.** A Debug Report is never uploaded. No code path calls the GitHub API,
+  opens a background channel, or sends telemetry, and no network request is made for the
+  report. The GUI modal offers only **Copy Markdown** and **Save .md**, and both are
+  manual. Review the report before you paste it into an issue, chat or email.
+- The model diagnosis is the one step that can leave the machine: it sends the already
+  redacted packet to the model you configured, which may be a hosted endpoint. Turn it off
+  with `--no-model`, or untick "Include model diagnosis" in the modal, for a fully offline
+  report. A model failure falls back to the deterministic diagnosis.
+- `--out` follows the same containment as other writes. A relative path must stay inside
+  the project, the suffix must be `.md` (or `.json` with `--json`), and the write passes
+  the sensitive-file gate. The GUI route is loopback-only and refuses a foreign `Origin`.
+
 ## MCP 2.0, pluggable web search and taint quarantine (v0.5.2)
 
 - **MCP 2.0** speaks protocol `2025-03-26` (accepting `2024-11-05`). Named servers may add

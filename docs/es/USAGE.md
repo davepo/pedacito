@@ -196,6 +196,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito auto PROJ -t "..."` | Convierte una meta en una lista de verificación y luego la implementa tarea por tarea |
 | `pedacito goal [PROJ] -c "..."` | Ciclo continuo `/goal`: itera hasta que se cumpla la condición, con puertas deterministas y una comprobación opcional de scout/verificador, limitado por `--max-iterations` (por defecto 10), `--max-cost` y `--max-minutes` (por defecto 30). `--verify CMD` se ejecuta tras cada iteración; `--no-verifier` omite la comprobación del modelo; `--json` imprime un objeto resumen |
 | `pedacito autopsy --last [PROJECT]` | Clasifica por qué falló la última ejecución, a partir de sus eventos tipados registrados; solo lectura, sin llamar al modelo. Sale siempre con 0 |
+| `pedacito debug-report [PROJECT]` | Escribe un informe de depuración estandarizado y redactado para compartir a mano (`--run ID`, `--out FILE`, `--no-model`, `--json`). No se sube nada; consulta [`debug-report`](#debug-report-un-informe-redactado-y-listo-para-compartir) |
 | `pedacito tools [PROJECT] [--task TEXTO]` | Muestra qué herramientas se ofrecen al modelo para una tarea, el motivo de cada una (activa o no) y su permiso; solo lectura. `--allow-tool NAME` en `ask`/`auto` restaura una herramienta podada solo para esa tarea |
 | `pedacito plan --check [PLAN] [PROJECT]` | Valida una lista de tareas contra el índice antes de una ejecución Auto o Complex; `--impact` previsualiza llamadores y pruebas. Sale con 0 si está limpio o solo hay advertencias, 1 ante errores definitivos y 2 si el plan no es válido. `pedacito plan --init [PROJECT]` escribe un `PLAN.md` inicial (no sobrescribe sin `--force`), y un plan ausente sugiere tanto `--plan FILE` como `--init` |
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Muestra el presupuesto y la procedencia del prompt de una ejecución: orden de secciones, conteos de tokens, método de conteo, hashes y disposiciones. `--compare` compara ids/hashes/conteos con una ejecución anterior; nunca muestra texto del prompt |
@@ -1063,6 +1064,55 @@ Códigos de salida: `0` limpio o solo advertencias, `1` errores definitivos, `2`
 plan inválido (ilegible, demasiado grande, sin tareas de lista o fuera de su
 proyecto). Auto y Complex se detienen solo con `1` o `2`; las advertencias no
 bloquean una ejecución.
+
+### `debug-report`: un informe redactado y listo para compartir
+
+```bash
+pedacito debug-report .                                  # Markdown por la salida estándar
+pedacito debug-report . --no-model --out .pedacito/debug-report.md
+pedacito debug-report . --run SESSION_ID --json          # paquete e informe en JSON
+pdc debug-report .                                       # el mismo comando, con el nombre corto
+```
+
+`debug-report` escribe un único informe Markdown con una estructura fija, listo
+para pegarlo en una incidencia, un chat o un correo. Tiene cinco secciones:
+**Entorno y configuración** (SO, Python, cadena de herramientas, modelo y
+proveedor, indicadores de capacidad), **Cronología del fallo** (la categoría de
+la autopsia, los recuentos del plan y la cola del registro, redactada),
+**Hallazgos clasificados** (cada uno con su cita y evidencia), **Causas
+sospechosas: arnés frente a entorno** (un grupo sospechoso y próximas acciones)
+y **Extractos de evidencia redactados** (la evidencia tipada de la autopsia y
+los recuentos de redacción). El campo `model_status` indica qué diagnóstico
+obtuviste: `ok` (el modelo lo clasificó), `fallback` (el modelo falló o su
+respuesta no era válida, así que se usó el diagnóstico determinista) o
+`skipped` (`--no-model`).
+
+El paquete determinista siempre se construye sin conexión. El diagnóstico del
+modelo se intenta salvo que uses `--no-model`, y usa el modelo que tengas
+configurado. Si ese modelo es un endpoint alojado, el paquete redactado se envía
+a él; usa `--no-model` para un informe totalmente sin conexión.
+
+La redacción se ejecuta en local antes de escribir nada. Enmascara claves API y
+tokens, los valores de las cabeceras HTTP `Authorization`, `Cookie` y
+`x-api-key`, los nombres de usuario del sistema (`<USER>`), los directorios de
+inicio (`<HOME>`) y las rutas del proyecto (`<PROJECT>`). Con `--out`, una ruta
+relativa debe quedarse dentro del proyecto, se espera `.md` (o `.json` con
+`--json`) y la escritura pasa por la barrera de archivos sensibles. El comando
+sale con `0` si escribe el informe, con `2` si se rechaza `--out` o su sufijo no
+es el esperado, y con `1` si la escritura falla.
+
+**Compartir es siempre manual.** El informe nunca contacta con GitHub ni con
+ningún otro servicio, y no se envía telemetría. Revisa el archivo antes de
+compartirlo.
+
+En la GUI, el elemento **Proyecto ▾ → Informe de depuración…** (también desde el
+diálogo "¿Por qué falló?" y la tarjeta de fin del Informe de ejecución) abre el
+mismo informe en un modal. El aviso indica que está redactado en local y que no
+se envía nada automáticamente. La casilla **Incluir diagnóstico del modelo (usa
+el modelo activo)** viene marcada por defecto; desmárcala para un informe sin
+conexión y pulsa **Regenerar**. Una línea de estado muestra el estado del modelo
+y los recuentos de redacción. Usa **Copiar Markdown** para copiarlo, o **Guardar
+.md** para descargarlo. El modal escribe el texto solo con `textContent`.
 
 ### `autopsy` y `tools`: por qué falló una ejecución y qué herramientas se ofrecieron
 

@@ -3072,8 +3072,74 @@ function autopsyDialog() {
   }, () => { out.textContent = 'The GUI server did not answer.'; });
   PDC.modal('Why did this fail?', h('div', {},
     h('p', { class: 'small-text', text: PDC.t('gui.autopsy.intro', null, 'Classified from the last run\u2019s recorded events. Nothing is re-run and no model is asked.') }),
-    out, lines), [{ label: 'Close' }], { wide: true });
+    out, lines), [
+    { label: PDC.t('gui.menu.debug_report', null, 'Debug Report\u2026'), onclick: (close) => { close(); debugReportDialog(); return false; } },
+    { label: 'Close' },
+  ], { wide: true });
 }
+
+// "Debug Report": the shareable, redacted report `pdc debug-report` writes. The
+// server builds it locally and this page shows it as plain text only
+// (textContent). Strictly manual share: Copy and Save are the only exits; the
+// report is never uploaded, and no GitHub or telemetry call is made.
+function debugReportDialog() {
+  if (!_needRoot()) return;
+  let markdown = '';
+  let filename = 'pedacito-debug-report.md';
+  let seq = 0;
+  const useModel = h('input', { type: 'checkbox', checked: true });
+  const status = h('div', { class: 'muted small-text', style: 'margin-top:6px' });
+  const out = h('pre', { class: 'diffwrap', style: 'max-height:52vh;overflow:auto;margin:8px 0 0' });
+  function generate() {
+    const mine = ++seq;
+    status.textContent = PDC.t('gui.debug_report.generating', null, 'Generating\u2026');
+    PDC.api('/api/debug-report', { use_model: useModel.checked }).then((j) => {
+      if (mine !== seq) return;
+      if (!j.ok) { status.textContent = j.detail || PDC.t('gui.debug_report.failed', null, 'The debug report could not be generated.'); return; }
+      markdown = j.markdown || '';
+      filename = j.filename || filename;
+      out.textContent = markdown;
+      const st = j.redaction_stats || {};
+      status.textContent = PDC.t('gui.debug_report.status', {
+        model: j.model_status || 'skipped',
+        redacted: st.redacted || 0,
+        masked: st.masked || 0,
+        home_paths: st.home_paths || 0,
+        usernames: st.usernames || 0,
+        headers: st.headers || 0,
+      }, 'model: {model}');
+    }, () => { if (mine === seq) status.textContent = PDC.t('gui.debug_report.no_server', null, 'The GUI server did not answer.'); });
+  }
+  function copy() {
+    if (!markdown) return false;
+    copyText(markdown);
+    return false;
+  }
+  function save() {
+    if (!markdown) return false;
+    const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }));
+    const link = h('a', { href: url, download: filename, style: 'display:none' });
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return false;
+  }
+  const body = h('div', {},
+    h('div', { class: 'note-box small-text', text: PDC.t('gui.debug_report.privacy', null, 'Redacted locally. Nothing is sent automatically: review the report, then share it yourself.') }),
+    h('div', { class: 'row', style: 'margin:8px 0;gap:10px;flex-wrap:wrap;align-items:center' },
+      h('label', { class: 'small-text', style: 'display:flex;gap:6px;align-items:center' }, useModel,
+        h('span', { text: PDC.t('gui.debug_report.include_model', null, 'Include model diagnosis (uses active model)') })),
+      h('button', { class: 'small', text: PDC.t('gui.debug_report.regenerate', null, 'Regenerate'), onclick: generate })),
+    status, out);
+  PDC.modal(PDC.t('gui.debug_report.title', null, 'Debug Report'), body, [
+    { label: PDC.t('gui.debug_report.copy', null, 'Copy Markdown'), stay: true, onclick: copy },
+    { label: PDC.t('gui.debug_report.save', null, 'Save .md'), stay: true, onclick: save },
+    { label: PDC.t('gui.debug_report.close', null, 'Close') },
+  ], { wide: true });
+  generate();
+}
+PDC.openDebugReport = debugReportDialog;
 
 // On-demand project checks: diagnose (linter/typecheck), webcheck (static web
 // contracts) and domcheck (headless DOM smoke). The server runs the check
@@ -3445,6 +3511,8 @@ function TopBar() {
                        title=${PDC.t('gui.menu.procs_title', null, 'servers live in the scratchpad while no project is open')} />
             <${MenuItem} label=${PDC.t('gui.menu.autopsy', null, 'Why did this fail?\u2026')} disabled=${!s.root} action=${autopsyDialog}
                         title=${PDC.t('gui.menu.autopsy_title', null, 'classify the last run from its recorded events; read-only, no model call')} />
+            <${MenuItem} label=${PDC.t('gui.menu.debug_report', null, 'Debug Report\u2026')} disabled=${!s.root} action=${debugReportDialog}
+                        title=${PDC.t('gui.menu.debug_report_title', null, 'a redacted, shareable report you copy or save yourself; nothing is sent')} />
              <${MenuItem} label=${PDC.t('gui.menu.checks', null, 'Run project checks\u2026')} disabled=${!s.root} action=${checksDialog} />
             <${MenuItem} label=${PDC.t('gui.menu.prune', null, 'Prune old sessions/backups\u2026')} action=${pruneDialog}
                        title=${PDC.t('gui.menu.prune_title', null, 'prunes the scratchpad while no project is open')} />
