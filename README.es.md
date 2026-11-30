@@ -2,7 +2,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.5.2-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.5.3-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -57,6 +57,16 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp).
 **Propiedad de la documentación.** `docs/` (INSTALLATION, ARCHITECTURE, USAGE, CONFIG, SKILLS_AND_TOOLS, SECURITY y CONTRIBUTING) es la referencia canónica de ajustes, comandos y garantías. Las tres guías de la raíz, [QUICKSTART.es.md](QUICKSTART.es.md), [MODEL_GUIDE.es.md](MODEL_GUIDE.es.md) y [TECHNIQUES.es.md](TECHNIQUES.es.md), siguen siendo las guías canónicas orientadas a tareas: primeras ejecuciones, combinación y ajuste de modelos, y técnicas para modelos pequeños. Este README es el índice, y [CHANGELOG.md](CHANGELOG.md) es el historial. La nueva prosa de referencia va en `docs/`, los nuevos tutoriales van en las guías de la raíz, y cada conjunto enlaza al otro en lugar de copiar texto.
 
 Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
+
+## Novedades de la v0.5.3
+
+Fiabilidad de verificación en el bucle autónomo, diagnósticos del sandbox de Windows y reportes de depuración compartibles estandarizados:
+
+| Área | Qué cambió | Referencia |
+|---|---|---|
+| **Diagnósticos del sandbox en Windows** | `_run_windows_sandboxed()` propaga ahora los errores de arranque (`_err`) y nombra el binario faltante o builtin de shell en `CreateProcessAsUserW` `winerror 2`, respetando los plazos de ejecución antes de despachar. | [SECURITY.md](docs/es/SECURITY.md#el-sandbox-del-sistema-operativo) |
+| **Fiabilidad de verificación en `auto`** | `_infer_task_checks()` ignora la prosa arrastrada de investigaciones/fallos previos y restaura `verify_tests`/`verify_dom` tras cada tarea; `_evidence_hint()` y `planner.generate_tasks()` restringen tareas visuales cuando `allow_browser`/`allow_screenshots` están apagados; los fallos de evidencia post-edición pasan por `procedural_rerun()` y retiran bloqueos de entorno como no verificados. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#visión-general-del-motor) |
+| **Reporte de depuración compartible (`pdc debug-report` y GUI)** | Recolecta estado acotado de `.pedacito/` y sondeo local de herramientas, redacta secretos, cabeceras de autenticación, usuarios y rutas de inicio, ejecuta una rúbrica opcional segura para modelos 4B en 4 categorías y exporta un Markdown estandarizado de 5 secciones por CLI o desde el modal **Reporte de depuración** en la GUI (**Copiar Markdown** / **Guardar .md** — envío estrictamente manual, cero auto-envío). | [USAGE.md](docs/es/USAGE.md#debug-report-un-informe-redactado-y-listo-para-compartir) |
 
 ## Novedades de la v0.5.2
 

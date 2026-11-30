@@ -73,7 +73,8 @@ def _link_dir(target: Path, link: Path) -> bool:
     try:
         result = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(link), str(target)],
-            capture_output=True, text=True, timeout=20)
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=20)
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0

@@ -2,7 +2,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.5.2-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.5.3-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -60,6 +60,16 @@ Run `pdc --help` for every command, or `pdc how "your question"` for built-in he
 Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
+
+## What's new in v0.5.3
+
+Auto-loop verification reliability, Windows sandbox diagnostics, and standardized shareable Debug Reports:
+
+| Area | What changed | Reference |
+|---|---|---|
+| **Windows sandbox diagnostics** | `_run_windows_sandboxed()` now propagates spawn errors (`_err`) and names the missing binary or shell builtin on `CreateProcessAsUserW` `winerror 2`, while clamping run deadlines before dispatch. | [SECURITY.md](docs/SECURITY.md#the-os-sandbox) |
+| **Auto-loop verification reliability** | `_infer_task_checks()` ignores carried-over investigation/failure prose and restores inferred `verify_tests`/`verify_dom` flags after each task; `_evidence_hint()` and `planner.generate_tasks()` gate visual/browser tasks when `allow_browser`/`allow_screenshots` are off; post-edit evidence misses route through `procedural_rerun()` and retire environment blockers cleanly as unverified. | [ARCHITECTURE.md](docs/ARCHITECTURE.md#engine-overview) |
+| **Shareable Debug Report (`pdc debug-report` & GUI)** | Collects bounded `.pedacito/` state + offline toolchain probe, redacts secrets, auth headers, usernames and home paths, runs an optional 4B-safe 4-category diagnosis rubric, and exports a standardized 5-section Markdown report via CLI or the GUI **Debug Report** modal (**Copy Markdown** / **Save .md** — strictly manual share, zero auto-send). | [USAGE.md](docs/USAGE.md#debug-report-a-shareable-redacted-report) |
 
 ## What's new in v0.5.2
 

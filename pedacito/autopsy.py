@@ -189,10 +189,6 @@ def typed_category(ev: dict) -> str:
     return ""
 
 
-def _events_dir(root: Path) -> Path:
-    return Path(root) / ".pedacito" / events_mod.EVENT_DIR
-
-
 def _read_file(path: Path) -> list[dict]:
     out: list[dict] = []
     try:
@@ -584,9 +580,9 @@ def _tool_version(argv: list[str]) -> str:
     """Run one argv-only version probe (never a shell) and return its line."""
     try:
         result = subprocess.run(
-            argv, capture_output=True, text=True, errors="replace",
-            timeout=2, shell=False, stdin=subprocess.DEVNULL,
-            check=False)
+            argv, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=2, shell=False,
+            stdin=subprocess.DEVNULL, check=False)
     except (OSError, subprocess.SubprocessError, ValueError):
         return "not found"
     text = (result.stdout or result.stderr or "").strip().splitlines()
@@ -1081,9 +1077,12 @@ def _validate_diagnosis(data: Any, *, root: Path,
         summary = str(raw.get("summary") or "").strip()
         if not summary:
             continue
+        raw_ev = raw.get("evidence")
+        ev_text = (", ".join(str(x).strip() for x in raw_ev if str(x).strip())
+                   if isinstance(raw_ev, list) else str(raw_ev or ""))
         findings.append(_finding(
             category, summary, str(raw.get("citation") or ""),
-            str(raw.get("evidence") or ""), root=root, stats=stats))
+            ev_text, root=root, stats=stats))
     if raw_findings and not findings:
         return None
     bucket = str(data.get("suspected_cause_bucket") or "").strip()

@@ -2,6 +2,23 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.5.3 — 2026-11-30
+
+Auto-loop verification reliability, Windows sandbox diagnostics, and standardized shareable Debug Reports (Milestone 5b).
+
+### Auto-Loop Verification Reliability & Windows Sandbox Fixes
+
+- **Windows sandbox spawn error propagation & deadline clamping (`pedacito/proc.py`, `pedacito/sandbox_win.py`)**: `_run_windows_sandboxed()` now preserves and returns `_err` from `sandbox_win._run_nt()` when `_spawn_child()` fails (`stopped == "error"`), and `CreateProcessAsUserW` `winerror 2` failures name the missing executable or Windows shell builtin (`echo`/`dir`) instead of returning empty output. `proc.run()` now clamps run deadlines before Windows sandbox dispatch.
+- **Task-scoped verification inference (`pedacito/loop/verify.py`, `pedacito/loop/orchestrator.py`)**: `_infer_task_checks()` strips carried-over `CONTEXT FROM PRIOR INVESTIGATION`, `### FAILED LIVE TEST:`, `### RETRY --`, `EVIDENCE:`, and `[INTERFACE CONTRACTS]` blocks before matching test/DOM triggers, and `_run_ladder()` restores inferred `verify_tests` / `verify_dom` flags in a `finally` block after every task.
+- **Capability-aware evidence hints & planner visual-tool gating (`pedacito/loop/orchestrator.py`, `pedacito/loop/planner.py`)**: `_evidence_hint(task, cfg)` references only tools enabled in `tools.schema_action_names(tools.schema_for(cfg))` (never promising `browser` or `screenshot` when disabled). `planner.generate_tasks()` instructs the planner not to emit visual/browser-observation tasks when `allow_browser` and `allow_screenshots` are both `False`, even when `allow_shell=True`.
+- **Post-edit evidence gate & environment-blocker retirement (`pedacito/loop/orchestrator.py`)**: Post-edit verification evidence misses now route through `procedural_rerun()` before `offer_remediation()`, retry notes name only enabled tools, and environment/tooling blockers (disabled visual/live tools, missing runtime binaries such as `winerror 2` or `command not found`) retire cleanly as unverified with a redacted `verification_retired` event instead of burning repair rounds or aborting downstream auto tasks.
+
+### Standardized Shareable Debug Report (`pdc debug-report` & GUI Modal)
+
+- **Deterministic diagnostic collector & multi-layer redactor (`pedacito/autopsy.py`)**: Collects bounded `.pedacito/` state (`log.txt`, `PLAN.md`, sessions, `prompt_reports`, `tool_stats.json`, `micro_facts.json`, typed autopsy, active capability flags, and an offline argv-only toolchain probe) through `security.resolve_safe_path()` and scrubs API keys/tokens (`safety.redact`), HTTP auth headers (`Authorization`, `x-api-key`, `Cookie`), local usernames/home paths (`<HOME>`, `<USER>`), and residual findings (`security.scan_text_for_secrets`).
+- **4B-model-safe standardized rubric & CLI (`pdc debug-report`)**: Single schema-constrained diagnosis pass (`DEBUG_DIAGNOSIS_SCHEMA`) classifying findings into four fixed categories (`Environment Blocker`, `Capability/Config Mismatch`, `Harness Bug`, `Project Code Defect`) with exact packet citations (`unverified` when absent), rendering a fixed 5-section GitHub/email-ready Markdown report with clean offline fallback (`--no-model` or when no model is loaded).
+- **GUI Debug Report modal — strictly manual share (`pedacito/gui/server.py`, `app.js`, `views/plan.js`)**: Added `POST /api/debug-report`, **Project ▾ → Debug Report…**, **Why did this fail?** shortcut, and Run Report finish-card button with XSS-safe `textContent` preview, **Copy Markdown**, and local Blob **Save .md** download (zero auto-send, zero telemetry, zero GitHub API calls), with full EN/ES i18n and documentation parity.
+
 ## v0.5.2 — 2026-11-29
 
 Consolidated release shipping the **v0.5.0** modular core & performance pass, the **v0.5.1** session/planning/blackboard/reliability foundation, and all **v0.5.2** SDK, CI workflow, MCP 2.0, web search, taint, registry, artifact, desktop, remote PWA, adaptation, and scorecard features together.
