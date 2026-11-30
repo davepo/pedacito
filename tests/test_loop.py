@@ -1686,6 +1686,11 @@ def _result(idx, applied=True, ok=True):
 def _cfg():
     c = Config()
     c.log_sessions = False
+    # Most loop tests use fake run/browser results, so their shared config
+    # should model the capabilities those simulated actions require.
+    c.allow_shell = True
+    c.allow_browser = True
+    c.allow_screenshots = True
     return c
 
 
