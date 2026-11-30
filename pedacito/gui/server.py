@@ -4094,8 +4094,18 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def shutdown_server() -> None:
-    """Stop serve_forever() from a thread other than the one running it."""
+    """Stop serve_forever() from a thread other than the one running it.
+
+    When the native pywebview desktop shell is active, also destroy its
+    windows so pressing Exit closes the whole desktop app cleanly."""
     STATE.bus.close()
+    if DESKTOP_ACTIVE:
+        time.sleep(0.08)
+        try:
+            from . import desktop as desktop_mod
+            desktop_mod.close_windows()
+        except Exception:
+            pass
     if _SERVER is not None:
         _SERVER.shutdown()
 

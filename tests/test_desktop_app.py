@@ -160,3 +160,47 @@ def test_desktop_capabilities_endpoint_reports_browser_fallback(gui):  # noqa: F
     assert status == 200
     assert j == {"desktop": False, "native_pickers": False,
                  "drag_drop_paths": False, "popouts": False}
+
+
+def test_close_windows_destroys_all_open_windows(monkeypatch):
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    destroyed: list[str] = []
+    fake_webview = SimpleNamespace(windows=[
+        SimpleNamespace(destroy=lambda: destroyed.append("main")),
+        SimpleNamespace(destroy=lambda: destroyed.append("popout")),
+    ])
+    monkeypatch.setitem(sys.modules, "webview", fake_webview)
+    assert desktop.close_windows() == 2
+    assert destroyed == ["main", "popout"]
+
+    bridge = desktop.DesktopBridge("http://127.0.0.1:9999")
+    res = bridge.close_app()
+    assert res == {"ok": True, "closed": 2}
+
+
+def test_shutdown_server_closes_desktop_windows_when_active(monkeypatch):
+    from pedacito.gui import desktop, server
+
+    calls: list[str] = []
+    monkeypatch.setattr(server, "DESKTOP_ACTIVE", True)
+    monkeypatch.setattr(server, "_SERVER", None)
+    monkeypatch.setattr(server.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(desktop, "close_windows",
+                        lambda: (calls.append("close"), 1)[1])
+    server.shutdown_server()
+    assert calls == ["close"]
+
+
+def test_settings_modal_is_wide_resizable_and_profile_names_wrap():
+    from pathlib import Path
+    static = Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"
+    css = (static / "app.css").read_text(encoding="utf-8")
+    js = (static / "settings.js").read_text(encoding="utf-8")
+    assert ".modal.settings-modal" in css
+    assert "resize: both" in css
+    assert "white-space: normal" in css
+    assert "settings-modal" in js
+    assert "{ wide: true }" in js
+    assert "class: 'pname grow'" in js

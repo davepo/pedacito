@@ -390,7 +390,9 @@ def test_execution_deadline_is_clamped(tmp_path, monkeypatch):
         tmp_path, "github.com/gin-gonic/gin", environment=_env(tmp_path),
         cfg=cfg, deadline=time.monotonic() + 0.4)
     assert index.status == "ok"
-    assert seen and seen[0] is not None and seen[0] <= 0.4
+    # On Windows, coarse time.monotonic() ticks can produce (t + 0.4) - t ==
+    # 0.4000000000000057 due to IEEE-754 rounding when both calls land in one tick.
+    assert seen and seen[0] is not None and seen[0] <= 0.4 + 1e-6
 
 
 # ------------------------------------------------------------- containment ---
