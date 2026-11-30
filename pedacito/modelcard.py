@@ -38,6 +38,7 @@ import json
 import re
 import statistics
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
@@ -49,6 +50,11 @@ from .llm import LLMError, _api_key, estimate_tokens
 
 CARD_VERSION = 2
 CARD_TTL_DAYS = 30
+
+# (card-file (mtime_ns, size), cfg) -> per-profile badge map, so the GUI state
+# poll reuses the last calibration map until the card file is saved/cleared.
+_calibration_map_cache: dict = {}
+_calibration_map_lock = threading.Lock()
 
 
 def hosted_calibration_error(name: str, model: str) -> str:
@@ -248,16 +254,34 @@ def calibration_map(cfg) -> dict:
     """Per-profile badge metadata for every profile in `cfg.profiles`,
     keyed by profile name: `card_meta` of the raw card plus endpoint-based
     `is_hosted`. One card-file read for the whole map; shared by the GUI
-    state poll and the settings payload."""
+    state poll and the settings payload.
+
+    Cached by the card file's ``(mtime_ns, size)`` stat signature (keyed with
+    the config object, so a project/profile switch never serves stale badges);
+    a card save/clear changes the file's stat and invalidates it."""
     from . import roles
+    p = _path()
+    try:
+        st = p.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = (0, 0)
+    # `Config` is an unhashable dataclass, so key by its identity; the config
+    # object is held in the cache value so its id cannot be reused while the
+    # entry lives.
+    key = (stamp, id(cfg))
+    with _calibration_map_lock:
+        hit = _calibration_map_cache.get(key)
+    if hit is not None:
+        return dict(hit[1])
     cards = _load_all()
     out: dict = {}
     for name, body in (getattr(cfg, "profiles", None) or {}).items():
         body = body if isinstance(body, dict) else {}
         model = body.get("model") or getattr(cfg, "model", "")
         base_url = body.get("base_url") or getattr(cfg, "base_url", "")
-        key = f"{(base_url or '').rstrip('/')}|{model}"
-        card = cards.get(key) if model else None
+        card_key = f"{(base_url or '').rstrip('/')}|{model}"
+        card = cards.get(card_key) if model else None
         meta = card_meta(card if isinstance(card, dict) else None)
         try:
             meta["is_hosted"] = roles.profile_is_hosted(cfg, name)
@@ -270,7 +294,11 @@ def calibration_map(cfg) -> dict:
             meta["is_image_model"] = meta.get("is_image_model", False)
         meta["modality"] = "image" if meta["is_image_model"] else "text"
         out[name] = meta
-    return out
+    with _calibration_map_lock:
+        _calibration_map_cache[key] = (cfg, out)
+        if len(_calibration_map_cache) > 16:
+            _calibration_map_cache.clear()
+    return dict(out)
 
 
 def apply(cfg) -> dict | None:

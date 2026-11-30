@@ -143,7 +143,8 @@ _JS_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts",
 
 
 def _one_language(changed: list[str]) -> str:
-    """'py', 'js', or '' when the change is mixed or has no clear language."""
+    """'py', 'js', 'rs', 'go', or '' when the change is mixed or has no clear
+    language."""
     if not changed:
         return ""
     exts = {Path(f).suffix.lower() for f in changed}
@@ -151,6 +152,10 @@ def _one_language(changed: list[str]) -> str:
         return "py"
     if exts and exts <= _JS_SUFFIXES:
         return "js"
+    if exts == {".rs"}:
+        return "rs"
+    if exts == {".go"}:
+        return "go"
     return ""
 
 
@@ -298,6 +303,24 @@ def _js_tests(tests: list[str]) -> list[str]:
     return [t for t in tests if t.lower().endswith(_JS_TEST_SUFFIXES)]
 
 
+def _js_runner(root: Path) -> str:
+    """'vitest' | 'jest' | '' -- the JS test runner package.json names.
+
+    Detection only (reads the manifest, runs nothing): a `vitest`/`jest`
+    mention in the test script or dependencies lets `run_impacted` narrow to
+    that runner directly instead of forwarding files through `npm test`."""
+    try:
+        text = (root / "package.json").read_text(
+            encoding="utf-8", errors="replace").lower()
+    except OSError:
+        return ""
+    if "vitest" in text:
+        return "vitest"
+    if "jest" in text:
+        return "jest"
+    return ""
+
+
 def narrow_command(command: str, tests: list[str],
                    changed: list[str] | None = None) -> tuple[str, bool]:
     """(command, narrowed) -- `command` restricted to `tests` when the runner
@@ -316,6 +339,22 @@ def narrow_command(command: str, tests: list[str],
         if js:
             return f"{command} " + " ".join(shlex.quote(t) for t in js), True
         return command, False
+    if "vitest" in low:
+        # `vitest run FILE...` runs exactly those files (the `run` subcommand
+        # keeps it out of watch mode). Non-JS entries would error, so filter.
+        js = _js_tests(tests)
+        if not js:
+            return command, False
+        base = command if re.search(r"\brun\b", low) else f"{command} run"
+        return base + " " + " ".join(shlex.quote(t) for t in js), True
+    if "jest" in low:
+        # `jest --findRelatedTests FILE...` runs the suites related to the
+        # given files. Non-JS entries would error, so filter.
+        js = _js_tests(tests)
+        if not js:
+            return command, False
+        return (command + " --findRelatedTests "
+                + " ".join(shlex.quote(t) for t in js), True)
     if low.startswith(("npm test", "pnpm test", "yarn test")):
         # What runs behind `npm test` is whatever package.json declares, and
         # for a JS project that is a JS runner. Forwarding a Python or Rust
@@ -382,6 +421,14 @@ def _is_pytest_command(command: str) -> bool:
     return bool(_PYTEST_RE.search(str(command or "")))
 
 
+def _pytest_basetemp(scratch: str) -> str:
+    """The `--basetemp` pytest gets inside a run's private scratch dir. It must
+    NOT exist yet: pytest removes and recreates an existing basetemp, and a
+    Windows Low-Integrity child cannot create anything in the Medium-Integrity
+    temp root that holds the scratch dir (BUG-5108)."""
+    return str(Path(scratch) / "basetemp")
+
+
 def _pytest_temp_args(base: str) -> list[str]:
     """pytest flags that keep its `pytest-of-<user>` tree out of the project
     root: a private basetemp (in the system temp dir) and no retained tmp_path
@@ -389,11 +436,11 @@ def _pytest_temp_args(base: str) -> list[str]:
     return [f"--basetemp={base}", "-o", "tmp_path_retention_policy=none"]
 
 
-def _pytest_temp_env(base: str) -> dict[str, str]:
-    """Point the child's temp environment at the private basetemp, so a test
-    that reaches for `tempfile` directly also lands outside the project root
-    (on Windows the sandbox child can only write Low-Integrity paths)."""
-    return {"TMPDIR": base, "TMP": base, "TEMP": base}
+def _pytest_temp_env(scratch: str) -> dict[str, str]:
+    """Point the child's temp environment at the run's private scratch dir, so a
+    test that reaches for `tempfile` directly also lands outside the project
+    root (on Windows the sandbox child can only write Low-Integrity paths)."""
+    return {"TMPDIR": scratch, "TMP": scratch, "TEMP": scratch}
 
 
 def run_command(root, cfg, command: str, timeout: int | None = None, *,
@@ -420,18 +467,18 @@ def run_command(root, cfg, command: str, timeout: int | None = None, *,
     resolved = env_resolve.resolve_environment(root)
     # BUG-009: give pytest a private basetemp OUTSIDE the project root, so its
     # `pytest-of-<user>` tree never lands in the project (and never gets
-    # indexed/checkpointed). The basetemp is also a Windows sandbox writable
+    # indexed/checkpointed). The scratch dir is also a Windows sandbox writable
     # dir and the child's temp env, so the Low-Integrity child can write it.
-    basetemp = ""
+    scratch = ""
     writable: tuple[Path, ...] = ()
     if _is_pytest_command(command):
-        basetemp = tempfile.mkdtemp(prefix="pdc-pytest-")
-        writable = (Path(basetemp),)
-        argv += _pytest_temp_args(basetemp)
+        scratch = tempfile.mkdtemp(prefix="pdc-pytest-")
+        writable = (Path(scratch),)
+        argv += _pytest_temp_args(_pytest_basetemp(scratch))
     child_env = dict(env) if env is not None else \
         env_resolve.command_env(resolved, cfg)
-    if basetemp:
-        child_env.update(_pytest_temp_env(basetemp))
+    if scratch:
+        child_env.update(_pytest_temp_env(scratch))
     try:
         rc, out, stopped, _el = proc.run(
             argv, cwd=Path(root), timeout=timeout, idle_timeout=0,
@@ -441,8 +488,8 @@ def run_command(root, cfg, command: str, timeout: int | None = None, *,
             writable_dirs=writable,
             bin_dirs=resolved.bin_dirs)
     finally:
-        if basetemp:
-            shutil.rmtree(basetemp, ignore_errors=True)
+        if scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
     # BUG-011: type the run outcome so autopsy can classify a test failure
     # (the auto/recipe `run_impacted` path never emitted `test_result` before).
     try:
@@ -493,6 +540,20 @@ def run_impacted(index, cfg, changed: list[str], *,
     elif base.lower().startswith(("node --test", "npm test", "pnpm test",
                                  "yarn test")):
         kept = _js_tests(files)
+    # A generic JS runner (`npm test` / `node --test`) forwards files to
+    # whatever package.json declares. When that manifest names Vitest or Jest,
+    # narrow through the runner directly (`npx --no-install vitest run ...` /
+    # `npx --no-install jest --findRelatedTests ...`) so the files actually
+    # select tests. An explicit `test_command` is the user's decision and is
+    # never overridden.
+    if (kept and not (getattr(cfg, "test_command", "") or "").strip()
+            and base.lower().startswith(("node --test", "npm test",
+                                         "pnpm test", "yarn test"))):
+        runner = _js_runner(Path(index.root))
+        if runner == "vitest":
+            base = "npx --no-install vitest"
+        elif runner == "jest":
+            base = "npx --no-install jest"
     cmd, narrowed = narrow_command(base, kept, changed=changed)
     why = ", ".join(f"{t} ({w})" for t, w in picked[:4])
     desc = (f"`{cmd}` -- impacted tests: {why}" if narrowed

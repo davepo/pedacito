@@ -67,7 +67,7 @@ def test_schema_hides_disabled_actions_and_fields():
     assert plain["properties"]["action"]["enum"] == [
         "read", "grep", "find", "callers", "context", "outline", "usages",
         "sessions", "todo", "diff", "git", "git_diff", "remember", "skill",
-        "done"]
+        "task", "done"]
     # a tiny pack keeps the small core (+ context) and never sees the rest
     tiny = Config()
     tiny.prompt_pack = "tiny"

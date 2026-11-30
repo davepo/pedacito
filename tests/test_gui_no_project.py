@@ -400,8 +400,12 @@ def test_session_memory_reset_and_procs_fall_back_to_the_scratchpad(
 
 def test_refine_and_workspace_controls_are_not_project_gated():
     """Static guard: the controls unlocked above must not regain a root gate."""
-    src = (Path(__file__).resolve().parents[1] / "pedacito" / "gui"
-           / "static" / "app.js").read_text(encoding="utf-8")
+    static = (Path(__file__).resolve().parents[1] / "pedacito" / "gui"
+              / "static")
+    src = ((static / "app.js").read_text(encoding="utf-8") + "\n"
+           + (static / "views" / "agents.js").read_text(encoding="utf-8")
+           + "\n"
+           + (static / "views" / "chat.js").read_text(encoding="utf-8"))
     for anchor in ("function memoryDialog()", "function procsDialog()",
                    "function pruneDialog()", "function resetDialog()"):
         start = src.index(anchor)

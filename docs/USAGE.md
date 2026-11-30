@@ -176,33 +176,34 @@ commands. Run `pedacito <command> --help` for every flag.
 
 | Command | What it does |
 |---|---|
-| `pedacito gui [PROJECT]` | Open the browser control panel |
+| `pedacito gui [PROJECT]` | Open the browser control panel (or the native pywebview desktop shell when `pedacito[desktop]` is installed; `--browser` forces the browser, `--desktop` requests the shell) |
 | `pedacito setup [--offline BUNDLE_DIR] [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]` | Guided first-run wizard: probe hardware (labeling unknown VRAM `"unknown"`), recommend offline `tiny`/`small`/`medium` models, run consent-gated `models pull`/`serve`, write config, auto-calibrate, and run an optional smoke task. `--offline` verifies a bundle first, uses no server discovery, skips pull/serve/calibration, and pins `check_for_updates = false` plus `auto_refresh_model_catalog = false` for zero network calls |
 | `pedacito bundle create OUT_DIR [--include-wheels] [--json]` | Build an air-gapped bundle: docs, EN/ES locales, parser grammar metadata, prompt/model pack metadata and optional local wheels, with a SHA-256 `bundle-manifest.json` |
 | `pedacito bundle verify BUNDLE_DIR [--json]` | Verify a bundle's schema, path containment, symlink/junction refusal, file set and every SHA-256 digest. Exit 0 valid, 1 invalid |
 | `pedacito models scan` | Find local servers, pick models, write profiles, and measure them |
 | `pedacito models pull MODEL [--runtime ollama\|lemonade\|llama.cpp] [--yes] [--dry-run] [--json]` | Consent-gated, argv-only model download (`--dry-run` prints the exact argv/endpoint; refuses without `--yes` in non-interactive mode) |
 | `pedacito models serve MODEL [--runtime ollama\|lemonade\|llama.cpp] [--port PORT] [--yes] [--dry-run] [--json]` | Consent-gated, argv-only model server launch via `processes.start` or native runtime load (`--dry-run` prints the exact argv/endpoint; refuses without `--yes` in non-interactive mode) |
-| `pedacito models [--profile NAME] [--model ID]` | Print the active (or a named) profile's tuned numbers; `--model` names the model id for that view |
+| `pedacito models [list\|show] [--profile NAME] [--model ID] [--json]` | Print the active (or a named) profile's tuned numbers; `list` is an alias for the default `show`; `--model` names the model id for that view |
 | `pedacito models refresh` | Refresh the cached models.dev catalog (hosted context windows and prices) now; a failed fetch keeps the old cache |
 | `pedacito config --check` | Test the connection and generation. `--doctor` also probes structured output and reports the resolved project environment. `--setup` runs first-time setup; `--upgrade [--dry-run]` adds newly documented options to your file |
 | `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]]` | Alias of `pedacito config --doctor`: model/structured-output probes plus the sandbox, detected test command and offline-resolved environment (interpreter, PATH, package manager, evidence). Detection never runs an environment manager. `--bundle` writes a deterministic, redacted diagnostic ZIP and exits without connecting; no source, `.env` or raw secret is included |
 | `pedacito calibrate` | Measure the active model (or `--all` local profiles) and save a model card that tunes defaults. Hosted models are refused |
 | `pedacito profiles [--recommend]` | List profiles with their scores, and suggest role routing |
 | `pedacito profile [--show\|--run\|--reset]` | Show the hardware snapshot, last speed probe and active auto-tune; `--run` forces one probe, `--reset` drops cached measurements |
-| `pedacito ask PROJ -t "..."` | Run one task. Dry run by default. Add `--review`, `--apply`, `--plan`, `--refine`, `--jsonl`, or `--json` |
+| `pedacito ask PROJ -t "..."` | Run one task. Dry run by default. Add `--review`, `--apply`, `--plan`, `--refine`, `--continue` (resume the newest ask session), `--jsonl`, or `--json` |
 | `pedacito explain PROJ -q "..."` | Answer a question about the code. Never edits |
 | `pedacito auto PROJ -t "..."` | Turn a goal into a checklist, then implement it task by task |
+| `pedacito goal [PROJ] -c "..."` | Continuous `/goal` loop: iterate until the condition holds, with deterministic gates and an optional scout/verifier check, bounded by `--max-iterations` (default 10), `--max-cost` and `--max-minutes` (default 30). `--verify CMD` runs after each iteration; `--no-verifier` skips the model check; `--json` prints one summary object |
 | `pedacito plan --check [PLAN] [PROJECT]` | Validate a checklist against the index before an Auto or Complex run; `--impact` previews callers and tests. Exit 0 clean/warnings, 1 definite errors, 2 invalid. `pedacito plan --init [PROJECT]` writes a starter `PLAN.md` (refuses to overwrite without `--force`), and a missing checklist hints at both `--plan FILE` and `--init` |
 | `pedacito autopsy --last [PROJECT]` | Classify why the last run failed, from its recorded typed events; read-only, no model call. Exit 0 always |
 | `pedacito tools [PROJECT] [--task TEXT]` | Show which tools the model is offered for a task, the reason each is on or off, and its permission; read-only. `--allow-tool NAME` on `ask`/`auto` restores one pruned tool for that task only |
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Show a run's prompt budget and provenance: section order, token counts, counting method, hashes and dispositions. `--compare` diffs ids/hashes/counts against an earlier run; never prompt text |
 | `pedacito new DIR -t "..."` | Start a project from scratch |
-| `pedacito chat PROJ` | Interactive session that keeps the index warm (`--rpc` turns the session into a machine protocol) |
-| `pedacito tui PROJ` | Split-screen terminal UI: transcript, live activity/plan sidebar, and a Context Meter / token burn / tok/s telemetry footer. Full slash-command suite; `--headless` is scriptable |
+| `pedacito chat PROJ [--resume [ID]]` | Interactive session that keeps the index warm; resume the newest or a matching SessionStore session. (`--rpc` turns the session into a machine protocol) |
+| `pedacito tui PROJ` | Split-screen terminal UI: transcript, live activity/plan sidebar, and a Context Meter / token burn / tok/s telemetry footer. `Shift+Tab` toggles Plan Mode; `/tree`, `/fork`, `/clone`, `/rewind`, `/plan`, and `/goal` are available; `--headless` is scriptable |
 | `pedacito rpc [PROJ]` | JSONL-RPC over stdin/stdout for editors and other agents: one request per line, streamed events, steering, permission prompts, cancel -- index, profiles and session warm the whole time. `--events off` keeps only terminal frames; `--describe` prints the protocol and exits |
-| `pedacito acp [PROJ]` | Agent Client Protocol (JSON-RPC 2.0) over stdin/stdout: `initialize` (advertising protocol `0.4.0` and its capabilities), `session/new`, `session/prompt` with text/`@file`/image blocks, streamed `session/update` notifications and `session/request_permission` round-trips; the same warm engine as `rpc` |
-| `pedacito daemon [start\|stop\|status\|sessions]` | Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions, with HTTP/SSE attach, detach, prompt, cancel, permission and review endpoints. Bearer-token authenticated; `status` exits 0 cleanly when no daemon runs |
+| `pedacito acp [PROJ]` | Agent Client Protocol (JSON-RPC 2.0) over stdin/stdout: `initialize` (advertising protocol `0.5.2` and its capabilities), `session/new`, `session/prompt` with text/`@file`/image blocks, streamed `session/update` notifications and `session/request_permission` round-trips; the same warm engine as `rpc` |
+| `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions, with HTTP/SSE control, Blackboard and optional Permission Relay endpoints. Bearer-token authenticated; `--channels` selects configured relay channels |
 | `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervise live daemon/background sessions: list them, attach a client, queue a steering message, cancel one, or show its redacted diff. `list` exits 0 with an empty list when no daemon runs |
 | `pedacito sessions [--json]` | Alias of `pedacito agents list`: list the live daemon/background sessions (empty when no daemon runs) |
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Local cron tasks (no OS registration). `add --id NAME --cron '0 3 * * *' --project . -t '...'`; every triggered run is worktree-isolated, D14 sandbox-gated and budget-capped (`--max-cost`, `--max-minutes`) |
@@ -210,18 +211,24 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito how "..."` | Built-in help for the CLI, the GUI, and settings |
 | `pedacito undo PROJ` | Restore the workspace to the state immediately before the last run; `--list` shows the checkpoint tree |
 | `pedacito checkpoints` | List time-travel checkpoints and the active head; `--limit` and `--json` shape the output |
-| `pedacito export [SESSION\|last] [PROJ] [--format html\|md\|json] [--out FILE]` | Export one session log with secrets masked, as Markdown, JSON or a self-contained HTML page (no scripts or external resources). `--out` writes inside the project only. TUI: `/export [html\|md\|json] [FILE]` |
+| `pedacito tree [PROJ] [--session ID] [--ascii] [--json]` | Render the branching session tree (SessionStore): every session, its branches, turn ids and checkpoint links. `--session` shows one session; `--ascii` uses cp1252-safe connectors; `--json` prints the tree and sessions as JSON. Before the first `ask`/`chat` run (no `sessions.db` yet) it lists the legacy `.pedacito/sessions/*.md` logs and the checkpoint count instead of claiming no history |
+| `pedacito export [SESSION\|last] [PROJ] [--format\|--fmt html\|md\|json] [--out FILE] [--include-artifacts]` | Export one session log with secrets masked, as Markdown, JSON or a self-contained HTML page (no scripts or external resources). `--fmt` is an alias for `--format`. `--out` writes inside the project only. TUI: `/export [html\|md\|json] [FILE]` |
 | `pedacito context [PROJ] [--task TEXT] [--json]` | Show what the next task would load: repo brief, map tier, instructions, path-scoped nested instructions, rules, matched skills, memory, token estimates and the active `prompt_profile`. With `--task`, paths it names contribute their nested `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` files as `nested_instructions`. Offline; no model call |
 | `pedacito history [PROJ] [--limit N] [--search QUERY] [--json]` | One timeline of session logs and checkpoints, newest first, with redacted token and cost totals |
 | `pedacito checkout ID` | Restore the whole workspace or one `--file` from a checkpoint id (a unique prefix works) |
 | `pedacito recover ACTION ...` | `list [PROJECT]` shows unfinished journals by UUID; `rollback TASK_ID [PROJECT] [--apply]` previews the bound pre-run checkpoint and writes only with `--apply`. `resume` and `cleanup` refuse when safety cannot be proved |
 | `pedacito import {claude,opencode,pi,cursor} [PROJECT]` | Preview imported instructions, commands, skills and rules; writes only with `--apply`, skips existing files unless `--overwrite`, and never activates hooks |
 | `pedacito update [--run]` | Check PyPI for a newer Pedacito and optionally upgrade this install |
-| `pedacito deps [status\|install EXTRA]` | Show the optional extras' installed/version state and install one (`vision`, `browser`, `keyring`, `full`) via `pipx inject` or `pip install`, always after `--yes` confirmation or a `--dry-run` preview; never through a shell |
+| `pedacito deps [status\|install EXTRA]` | Show the optional extras' installed/version state and install one (`vision`, `browser`, `keyring`, `desktop`, `full`) via `pipx inject` or `pip install`, always after `--yes` confirmation or a `--dry-run` preview; never through a shell |
+| `pedacito connect user@host:/project [--port N] [--local-port N] [--browser] [--dry-run]` | Open an argv-only SSH tunnel (`ssh -N -L 127.0.0.1:<local>:127.0.0.1:<remote> user@host`) to a remote workspace and (by default) the local browser at the tunneled loopback port, with clean teardown on exit. The target is strictly validated: leading `-` is refused, so SSH option injection is impossible |
 | `pedacito restore PROJ` | Undo the last write |
 | `pedacito pkg install|uninstall|list|audit|reload` | Manage offline-first local packages, their SHA-256 lockfile, and package audits. `list` and `reload` inspect BOTH the user store and the current project's `.pedacito/packages/` unless `--scope user|project` narrows them; every row is tagged with its scope. An untrusted audit prints the `pdc trust --package NAME` hint |
 | `pedacito commit [--all] [-m MSG] [-y]` | Scan the staged diff for secrets, then create a local commit. Never pushes; `--no-model` drafts the message offline and `--allow-secrets` is the explicit override |
 | `pedacito pr [--base main] [--draft] [--dry-run] [-y]` | Draft a grounded title/body from the branch diff, commit log and recent checkpoints, then open the pull request with `gh`. Never pushes the branch |
+| `pedacito pr --watch [--pr NUM] [--interval 30] [--max-cycles 20] [--max-cost USD] [--once] [--json]` | Poll a PR's CI checks and review comments. On a failure it stages one bounded fix in an isolated worktree and writes a redacted proposal under `.pedacito/pr_watch/<pr>/`. Never pushes or force-pushes |
+| `pedacito issue REF [PROJECT] [--apply] [--branch NAME] [--draft] [--dry-run] [--json]` | Read a GitHub issue with `gh`, turn it into a bounded task, optionally create a local branch, and run one implementation task. `--draft` prepares a PR title/body; it never opens or pushes one |
+| `pedacito review [PROJECT] [--base main] [--pr NUM] [--post] [--dry-run] [--json]` | Review a PR or branch diff: file/line counts, a secret scan and a checklist. `--post` adds a redacted PR comment; it never approves, requests changes or merges |
+| `pedacito fix-ci [PROJECT] [--pr NUM] [--run-id ID] [--log FILE] [--worktree] [--dry-run] [--json]` | Read a failing CI log, diagnose it, and with `--worktree` stage one bounded fix in an isolated worktree plus a redacted proposal. Never commits or pushes |
 | `pedacito rename OLD NEW` | Multi-file symbol rename through the AST and the tokenizer, no model call. `--file` scopes it, `--strings` also renames whole-word string literals, `--include-labels` only test-label strings, `--apply` writes (default: diff preview) |
 | `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | List, preview or apply one deterministic codemod recipe (13 ids: imports, print→logger, extract constant, annotation, parameter, wrap try/context, move symbol/file, deprecated, re-export). `--file`, `--symbol` and repeatable `--option KEY=VALUE`; preview is the default; apply needs `allow_write` (or the explicit `--allow-write` opt-in, like `ask --apply`) and lands one atomic, snapshotted transaction. The agent's `codemod` action exposes the same catalog through `operation=list\|preview\|apply` |
 | `pedacito recipe list\|show\|run NAME` | List bundled, user (config-dir `recipes/*.toml`) and project (`.pedacito/recipes/*.toml`) prompt recipes; `show` prints one prompt, and `run NAME [PROJECT] --var K=V ...` renders it and runs the ordinary `ask` engine. `--dry-run` prints the rendered prompt offline; `--json` is machine-readable. Bundled: `review-pr`, `add-tests`, `fix-lint`, `explain-arch` |
@@ -230,11 +237,13 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito diag [PATH]` | Alias of `pedacito diagnose`: run the project's detected linter or typechecker |
 | `pedacito parsers prefetch [--languages ...]` | Pre-warm the tree-sitter grammars for offline or air-gapped use and report ok or failed per language |
 | `pedacito eval` | Score the harness on fixture repositories. Use `--baseline` as a regression gate |
-| `pedacito bench [BENCHMARK\|all]` | Run the six-project diagnostic benchmark suite and hidden holdout rubric. `--list` and `--recent` need no model; `--json` and `--strict` fit CI |
+| `pedacito bench [BENCHMARK\|all]` | Run the six-project diagnostic benchmark suite and hidden holdout rubric. `--list` and `--recent` need no model; `--json` and `--strict` fit CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` measures the stratified multi-language scorecard |
 | `pedacito bench compare BASELINE CURRENT` | Gate two eval scorecards written by `pedacito eval --scorecard`: exit 0 pass, 1 regression, 2 invalid or incomparable. Needs no model; `--max-prompt-growth` defaults to 0, and `--strict` (or `--tolerance 0`) gates any pass-rate drop |
+| `pedacito tune [PROJECT] --from-traces [--optimize] [--apply] [--tier TIER] [--min-delta FLOAT] [--json]` | Offline trajectory insights plus an eval-gated skill/prompt diff: dry-run by default, `--apply` writes, only `.md`/`.txt` under `.pedacito/skills/` or `.pedacito/prompts/` (never `.py`) |
+| `pedacito scorecard render FILE` | Print the Markdown summary table of a stratified multi-language `scorecard.json` (offline) |
 | `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Run the deterministic prompt-injection redteam corpus against Pedacito's own guards (observation framing, injection flagging, path containment, sensitive-write refusal, the policy engine and secret scanning). Fully offline in deterministic mode and scores 1.0 in CI; `--mode live` runs it against a configured model. Exit 0 pass, 1 failure |
 | `pedacito artifacts audit [PROJECT] [--json]` | Scan the `.pedacito/` state directory (sessions, events, checkpoints, backups, scratch, trajectories, cache, prompt_reports, procs) for unredacted secrets and sensitive filenames. Findings carry masked previews only, and symlinks/junctions are never followed outside `.pedacito/`. Exit 0 clean, 1 findings |
-| `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Upkeep and specialist tools. `trust --package NAME_OR_PATH` pins reviewed package content; `mcp list` shows the named MCP servers' tools and trust flags |
+| `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Upkeep and specialist tools. `trust --package NAME_OR_PATH` pins reviewed package content; `mcp list|status|login|logout|restart` manages named MCP servers, and `mcp serve --root .` exposes Pedacito's read-only tools over stdio. `serve -- COMMAND...` runs a background dev server; `serve --host ADDR --allow-remote` serves the secure remote workspace + mobile PWA |
 
 Benchmarks also run from the GUI through the **Benchmarks** button; the CLI
 command builds the same projects and writes the same reports.
@@ -892,6 +901,47 @@ the Builder persona for every task, `auto` (the default) detects design tasks,
 verification command (see [the three tiers](#the-three-verification-tiers-as-shipped));
 `/status` shows the current state.
 
+### SessionStore, branching and resume
+
+Task transcripts and branches are stored in the local SQLite database
+`.pedacito/sessions.db` (WAL mode); turns are redacted before they are stored.
+The CLI `pdc tree [PROJECT] [--session ID] [--ascii] [--json]` and TUI `/tree` show
+branches, turn ids and checkpoint links. Until the first `ask`/`chat` run creates
+`.pedacito/sessions.db`, `pdc tree` lists the legacy `.pedacito/sessions/*.md`
+logs (and the checkpoint count) and says when branching history starts. In the
+TUI, `/fork NAME [TURN_ID]`
+starts a branch at the current or named turn, `/clone [TURN_ID]` copies a
+lineage into a new session, and `/rewind TURN_ID` restores the matching
+checkpoint and transcript head together. Use `pdc chat PROJECT --resume [ID]`
+to resume the newest or a matching chat session, or `pdc ask PROJECT -t "..."
+--continue` to use the newest ask session as context. Legacy checkpoint JSON
+remains a fallback when no SessionStore record is available. The GUI also
+offers **Send to Task** / **Send to Auto** handoff from Ask and Scratchpad.
+
+### Interactive Plan Mode, context and read batching
+
+`Shift+Tab` toggles the TUI between its current code permission mode and
+read-only Plan Mode. Use `/plan` to create or review a plan and `/plan execute`
+to leave Plan Mode and run the approved steps. The GUI exposes the equivalent
+Plan Mode control in its Plan panel. During interleaved runs, adjacent
+read-only calls (`read`, `grep`, `find`, `outline`, `callers`, `context`,
+`usages`, `lsp`, `api`, `diff`, and `git`) can run concurrently; a write,
+shell command or other mutating call is a serialization barrier.
+`max_read_batch_workers = 4` controls the bounded pool (clamped to 1..8).
+The shared `ContextManager` compacts older turns at
+`context_compaction_ratio = 0.78` while preserving the cacheable prompt
+prefix and provider-specific cache controls.
+
+### Continuous goal loop
+
+`pdc goal [PROJECT] -c "CONDITION"` and TUI `/goal CONDITION` keep running
+task/verify iterations until the stated condition is met or a bound is reached.
+Each iteration is snapshotted and checked by deterministic gates (explicit
+`--verify`, impacted tests and diagnostics); an optional scout/verifier can
+confirm completion. `goal_max_iterations = 10` and `goal_max_minutes = 30.0`
+are the default limits. Repeated identical failures, time, iteration or cost
+limits stop the loop rather than letting it run indefinitely.
+
 ### `rpc`: drive pedacito from an editor or another agent
 
 ```bash
@@ -938,6 +988,18 @@ and symlink escapes are refused. Tasks stream `session/update` notifications
 `session/cancel` maps to the rpc cancel and keeps the process alive. stdout is
 pure JSON-RPC; every human line goes to stderr, and stdin EOF drains the active
 task and exits 0.
+
+### Daemon Blackboard and Permission Relay
+
+The loopback daemon exposes scoped coordination at `/v1/blackboard/publish`,
+`/v1/blackboard/messages`, and `/v1/blackboard/locks`. Every request still
+requires the daemon bearer token. Background sessions can relay parked
+permission prompts through `ntfy`, `pushover`, `slack`, `telegram`, or `pwa`
+channels configured in `permission_relay_channels`; select them at startup
+with `--channels`. A remote decision must include the one-time request id and a
+valid HMAC-SHA256 signature. Relay URLs are SSRF-checked and IP-pinned,
+redirects are disabled, secrets are scanned/redacted, and timeout or invalid
+callbacks fail closed. See [Security](SECURITY.md#v051-automation-and-relay-boundaries).
 
 ### `plan`: check a checklist before it runs
 
@@ -1221,6 +1283,55 @@ and **Commit**, and a secret-scan warning banner. Both call the same `gitops`
 functions and refuse on findings. The GUI Git drawer and `/git` never push, and
 `commit` and `pr` refuse to proceed on a secret-scan match.
 
+### CI helpers, PR watching and the SDKs
+
+Four commands cover the CI loop. Every one is argv-only (`gh`, `glab` and `git`
+run with `shell=False`), scans and redacts CI text before it reaches a model or
+disk, and **never** runs `git push` or `git push --force`. Work is staged in an
+isolated git worktree for a human to review and publish.
+
+```bash
+pedacito issue 42 . --branch fix-42 --apply   # issue -> local branch + task
+pedacito issue 42 . --dry-run                 # print the task, write nothing
+pedacito review . --pr 17 --post              # redacted PR comment (no approve)
+pedacito review . --base main --dry-run       # review the local branch offline
+pedacito fix-ci . --run-id 123456 --worktree  # stage a bounded fix
+pedacito pr --watch --pr 17 --once            # one poll, stage if needed
+```
+
+`pedacito pr --watch` polls `gh pr checks` and `gh pr view --json
+reviews,comments`. When a check fails or a review asks for a change it cuts a
+`pedacito/pr-watch-<pr>` worktree, runs one bounded task inside it, and writes
+`proposal_<id>.json` plus the redacted diff under
+`.pedacito/pr_watch/<pr>/`. The summary lists the exact `git` commands you can
+run yourself. The watcher stops after the first healthy poll, `--once`, or the
+`--max-cycles` / `--max-cost` bounds.
+
+CI recipes are ready to copy from `docs/ci/github-actions/` (`issue-to-pr.yml`,
+`review-pr.yml`, `fix-ci.yml`, `docs-sync.yml`) and
+`docs/ci/gitlab-ci/pedacito-ci.yml`. They grant read-only repository access,
+upload proposals as artifacts, and contain no push step.
+
+Machine clients can drive one warm session from Python or Node:
+
+```python
+from pedacito.sdk import PedacitoClient
+
+with PedacitoClient(".", on_permission=lambda req: "allow_once") as client:
+    result = client.ask("where is login handled?")
+    print(result.reply, result.changed)
+```
+
+`pedacito.sdk` ships a synchronous `PedacitoClient` and an asyncio
+`AsyncPedacitoClient` (`ask`, `ask_stream`, `explain`, `steer`,
+`permission_reply`, `cancel`, `consolidate`, `switch_profile`). The external,
+zero-dependency ESM client lives in `sdks/js/` and works with Node 18+; it is
+never required by the Python package or its tests. The wire version is
+`0.5.2` (unchanged 0.4.0 frames and methods, plus the `sdk_conformance`
+capability). `tests/fixtures/rpc_conformance_v052.json` is the shared
+versioned conformance fixture, run by `tests/test_sdk_conformance.py` and,
+optionally, by `sdks/js/test/conformance.test.mjs`.
+
 ### Offline parsers: `parsers prefetch` and `diag`
 
 ```bash
@@ -1363,6 +1474,9 @@ pedacito eval --out new.json --baseline base.json         # CI A/B regression ga
 pedacito eval --seed 1 --scorecard card-before.json       # schema-v2 scorecard (full task set, explicit seed)
 pedacito bench compare card-before.json card-after.json   # scorecard gate: 0 pass, 1 regression, 2 invalid/incomparable
 pedacito eval --repeats 3 --seed 1 --out new.json   # 3 seeded runs: pass counts, mean ± spread
+pedacito tune . --from-traces [--optimize] [--apply] [--tier TIER]  # trajectory insights + eval-gated skill diff
+pedacito bench --scorecard [--out scorecard.json] [--dry-run]       # stratified multi-language scorecard
+pedacito scorecard render scorecard.json                            # Markdown summary, offline
 pedacito new app -t "..." --design           # interfaces/data/tests before code
 pedacito serve --root PROJ --name web -- npm run dev
 pedacito procs --root PROJ [logs|stop NAME] [--all]
@@ -1495,6 +1609,71 @@ than any harness change, and the gate must not blame (or bless) the harness
 for the config. `ask --replay FILE --strict-replay` does the same for prompt
 drift: it exits 1 when the harness asks a different prompt than the recording.
 
+### Model adaptation and the stratified scorecard
+
+`pedacito tune` turns recorded experience into reviewed guardrails, fully
+offline by default:
+
+```bash
+pedacito tune . --from-traces                    # insights + dry-run skill diff
+pedacito tune . --from-traces --tier small       # tag the skill for small models
+pedacito tune . --from-traces --optimize         # dev/holdout eval gate (needs the model)
+pedacito tune . --from-traces --optimize --apply # write only an accepted candidate
+pedacito tune . --from-traces --json             # machine-readable output
+```
+
+It reads the redacted trajectories under `.pedacito/trajectories/` (written by
+`--save-trajectory` or `record_trajectories = true`), counts recurring failure
+signals — edit mismatches, tool loops, import errors, syntax errors, timeouts —
+and proposes a bounded unified diff for ONE Markdown/text file under
+`.pedacito/skills/` or `.pedacito/prompts/`. It can never edit `.py` source or
+any path outside those directories: zero runtime code mutation. The default is
+a dry-run diff; `--apply` is the explicit consent to write. With `--optimize`,
+the candidate must also pass a statistical gate: the dev pass rate improves by
+at least `--min-delta` (default 0.05) AND the holdout pass rate does not regress
+(a paired exact sign-test margin is reported when per-task results are
+available). A rejected candidate exits 1 and is never written, even with
+`--apply`.
+
+Skills support optional capability-tier frontmatter:
+
+```markdown
+---
+name: tier_small
+description: Procedural guardrails tuned from recorded trajectories
+triggers: edit, search, replace, anchor
+tiers: [tiny, small]
+---
+```
+
+`tiers:` accepts a bracketed list or comma-separated names (`tiny`, `small`,
+`medium`, `large`, `local-moe`, `hosted`). Automatic selection (`select_skills`
+and the catalog block) skips a skill whose tiers exclude the active model tier,
+so 4B–9B models receive concise procedural guardrails while larger or hosted
+models skip redundant scaffolding. A skill without `tiers:` applies to every
+tier; an explicit `skill` load always works.
+
+`pedacito bench --scorecard` measures the stratified multi-language scorecard:
+one `scorecard.json` (schema v1) across the model classes `4b-9b`,
+`24b-32b-moe` and `hosted-frontier`, and the languages `python`, `typescript`,
+`rust` and `go`. The active profile's tier selects the stratum (tiny/small →
+4b-9b; medium/large/local-moe → 24b-32b-moe; hosted → hosted-frontier). Each
+entry aggregates pass rate, first-apply-clean rate, median tokens/seconds and
+KV-cache hit percentage; entries sort canonically so regenerated cards are
+diff-friendly. The rubrics are scored offline on the final disk state — no
+Node.js, cargo or go toolchain is required.
+
+```bash
+pedacito bench --scorecard --dry-run --json      # the stratified plan: no model, no write
+pedacito bench --scorecard --out scorecard.json  # measure the active model
+pedacito bench --scorecard --tiers 4b-9b --languages python,go
+pedacito scorecard render scorecard.json         # Markdown summary table, offline
+```
+
+This is a different artifact from the eval A/B scorecard (`pedacito eval
+--scorecard` / `pedacito bench compare`): that one gates two runs of the same
+corpus; this one stratifies results across model classes and languages.
+
 ### GUI Run tab and Fix This Crash
 
 The GUI's **Run** tab previews `index.html` / `public/index.html` /
@@ -1560,6 +1739,27 @@ In the TUI use `/image PROMPT [--out FILE] [--size WxH] [--steps N] [--seed N] [
 **Project ▾ → 🎨 Generate image…**. Without `--out` the file is written to `.pedacito/images/`. To let the agent
 call the `generate_image` action itself, turn on `allow_image_gen`
 ([details](CONFIG.md#local-image-generation-image_profile-allow_image_gen)).
+
+## Package registries
+
+A registry is a static `registry.json` index (`schema_version: 1`) that lists installable packages with their source and `sha256`. Point Pedacito at one with a local path, a Git repository (`git+https://...`) or an `https://` URL:
+
+```bash
+pdc pkg registry add ./registry/registry.json
+pdc pkg registry add git+https://example.com/pedacito-registry.git
+pdc pkg registry list
+pdc pkg registry sync                  # refresh remote indexes now
+pdc pkg search python --tag python
+pdc pkg search --capability skills --json
+pdc pkg install pedacito-python --scope project
+pdc pkg install some-pack --registry https://example.com/registry.json --allow-untrusted
+```
+
+`pkg install NAME` looks in this order: bundled starter packs, then the configured registries (`package_registries` in config first, then the ones you added), then a path or Git source. A registry install stages the package, refuses it when the staged tree's SHA-256 differs from the listed `sha256`, checks the manifest's name and version, and runs the capability audit. A package with high-risk capabilities (`write_workspace`, `run_commands`, `network`, `mcp_server`, `hooks`, `codemods`) or an execution-oriented kind needs `--allow-untrusted`. Installed packages stay untrusted unless you pass `--trust` or run `pdc trust --package NAME`. Remote indexes are cached under your user state directory and refreshed only by `pdc pkg registry sync`. Credentials inside a registry URL are refused.
+
+## Review artifacts
+
+Review artifacts are self-contained SVG or HTML panels: a diff heatmap of added and removed lines per file and hunk, and coverage bars per module. They are built deterministically with no model call and no network, then redacted, capped at 512 KB and stored under `.pedacito/artifacts/` (the newest 30 are kept). Open the Review pane and switch from **Diff** to **Artifacts** to view them; each panel renders in a sandboxed frame. `pdc export last . --format html --include-artifacts` embeds them in an export: SVG as `data:` images, HTML as escaped source.
 
 ## Review page
 

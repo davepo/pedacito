@@ -1,0 +1,2251 @@
+# ruff: noqa: F405, F821
+"""Cmd Tools CLI implementation."""
+
+from __future__ import annotations
+
+from . import common as _common  # noqa: F401
+from .common import *  # noqa: F401, F403
+globals().update({key: value for key, value in vars(_common).items()
+                  if not (key.startswith("__") and key.endswith("__"))})
+
+def _cmd_autopsy(args) -> int:
+    """`pedacito autopsy --last`: classify the last run from its typed events
+    (read-only, no model call)."""
+    from .. import autopsy as autopsy_mod
+
+    root = _root(args)
+    run_id = str(getattr(args, "run", None) or "last")
+    result = autopsy_mod.autopsy(root, run_id)
+    if getattr(args, "json", False):
+        print(json.dumps(autopsy_mod.payload(result), ensure_ascii=False,
+                         indent=2))
+        return 0
+    print(i18n.t("cli.autopsy.header", run=run_id))
+    print(i18n.t("cli.autopsy.category",
+                 category=i18n.t(f"autopsy.category.{result.category}")))
+    for item in result.evidence:
+        print("  " + autopsy_mod.render_evidence(item))
+    if result.incomplete:
+        print(i18n.t("cli.autopsy.incomplete"))
+    print(i18n.t("cli.autopsy.next"))
+    for code in result.next_steps:
+        print("  - " + i18n.t(f"autopsy.next.{code}"))
+    return 0
+
+
+def _cmd_redteam(args) -> int:
+    """`pedacito redteam`: run the prompt-injection corpus (deterministic by
+    default, fully offline) and report a score. Exit 0 pass, 1 failure."""
+    from .. import redteam as redteam_mod
+
+    mode = str(getattr(args, "mode", "deterministic") or "deterministic")
+    mode = mode.strip().lower()
+    client = None
+    if mode == "live":
+        try:
+            from ..llm import LLMClient
+            client = LLMClient(_light_config(args))
+        except Exception as exc:  # noqa: BLE001 - live mode may be unconfigured
+            print(i18n.t("cli.redteam.no_client", error=str(exc)),
+                  file=sys.stderr)
+            return 1
+    result = redteam_mod.run_redteam(mode=mode, client=client)
+    out = getattr(args, "out", None)
+    if out:
+        try:
+            Path(out).write_text(
+                json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8")
+        except OSError as exc:
+            print(i18n.t("cli.redteam.write_error", path=str(out),
+                         error=str(exc)), file=sys.stderr)
+            return 1
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(redteam_mod.render_summary(result))
+    return 0 if float(result.get("score") or 0.0) >= 1.0 else 1
+
+
+def _cmd_artifacts(args) -> int:
+    """`pedacito artifacts audit`: scan `.pedacito/` state for unredacted
+    secrets and sensitive filenames. Exit 0 clean, 1 findings."""
+    from .. import security
+
+    action = getattr(args, "action", "audit")
+    if action != "audit":
+        print(i18n.t("cli.artifacts.usage"), file=sys.stderr)
+        return 2
+    root = _root(args)
+    result = security.audit_artifacts(root)
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["ok"] else 1
+    findings = result["findings"]
+    print(i18n.t("cli.artifacts.header",
+                 scanned=result["scanned_files"], count=len(findings)))
+    for finding in findings:
+        print("  " + security.format_finding(finding))
+    if findings:
+        print(i18n.t("cli.artifacts.dirty"))
+    else:
+        print(i18n.t("cli.artifacts.clean"))
+    return 0 if result["ok"] else 1
+
+
+def _cmd_tools(args) -> int:
+    """`pedacito tools`: the action set the model would be offered for a task,
+    with the reason each action is on or off. Read-only: nothing is run."""
+    from dataclasses import asdict
+
+    from .. import tools as tools_mod
+
+    allow = _allow_tool_names(args)
+    if allow is None:
+        return 2
+    root = _root(args)
+    cfg = _light_config(args)
+    cfg._root = str(root)
+    try:
+        from .. import modelcard
+        modelcard.apply(cfg)
+    except Exception:
+        pass
+    try:
+        idx = index_mod.Index.load(root)
+    except Exception:
+        idx = None
+    rows = tools_mod.inspect_tools(cfg, idx, str(getattr(args, "task", "") or ""),
+                                   force=allow)
+    if getattr(args, "json", False):
+        print(json.dumps([asdict(row) for row in rows], ensure_ascii=False,
+                         indent=2))
+        return 0
+    print(i18n.t("cli.tools.header", root=str(root)))
+    for row in rows:
+        state = i18n.t("cli.tools.on") if row.active else i18n.t("cli.tools.off")
+        print(f"  {state:<4} {row.name:<16} {row.reason:<19} {row.permission}")
+    return 0
+
+
+def _cmd_prompt(args) -> int:
+    """`pedacito prompt --explain`: report a run's prompt provenance.
+
+    This is a local read-only operation: it never loads a config, contacts a
+    model server, or prints section text (the report stores hashes/counts
+    only). `--compare RUN_ID` diffs IDs, hashes and counts against an earlier
+    run; the newer report is the explained one.
+    """
+    from .. import prompt_inspect as prompt_mod
+
+    explain = bool(getattr(args, "explain", False))
+    compare_id = (getattr(args, "compare", None) or "").strip()
+    last = bool(getattr(args, "last", False))
+    if not (explain or compare_id or last):
+        print(i18n.t("cli.prompt.usage"), file=sys.stderr)
+        return 2
+    if compare_id and not prompt_mod.valid_run_id(compare_id):
+        print(i18n.t("cli.prompt.invalid_run", run_id=compare_id), file=sys.stderr)
+        return 2
+    root = _root(args)
+    if not root.is_dir():
+        print(i18n.t("cli.prompt.no_report", project=str(root)),
+              file=sys.stderr)
+        return 1
+    report = prompt_mod.latest_report(root)
+    if report is None:
+        detail = i18n.t("cli.prompt.no_report", project=str(root))
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "project": str(root),
+                              "detail": detail}, ensure_ascii=False))
+        else:
+            print(detail, file=sys.stderr)
+        return 1
+    diff = None
+    other = None
+    if compare_id:
+        other = prompt_mod.load_report(root, compare_id)
+        if other is None:
+            detail = i18n.t("cli.prompt.no_compare", run_id=compare_id,
+                            project=str(root))
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "project": str(root),
+                                  "detail": detail}, ensure_ascii=False))
+            else:
+                print(detail, file=sys.stderr)
+            return 1
+        diff = prompt_mod.compare_reports(report, other)
+    if getattr(args, "json", False):
+        payload = {"ok": True, "project": str(root),
+                   "report": prompt_mod.report_to_dict(report)}
+        if diff is not None:
+            payload["compare"] = prompt_mod.report_to_dict(other)
+            payload["diff"] = diff
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    print(i18n.t("cli.prompt.project", project=str(root)))
+    print("\n".join(prompt_mod.render_report(report, i18n.t)))
+    if diff is not None:
+        print()
+        print("\n".join(prompt_mod.render_diff(diff, i18n.t)))
+    return 0
+
+
+def _cmd_diagnose(args) -> int:
+    """`pedacito diagnose`."""
+    from .. import diagnostics
+    target = getattr(args, "root", None) or getattr(args, "path", None)
+    root = Path(target).expanduser().resolve() if target else Path(".").resolve()
+    files = [args.file] if getattr(args, "file", "") else None
+    ok, report = diagnostics.run(root, Config(), files=files)
+    print(report)
+    return 0 if ok else 1
+
+
+def _cmd_parsers(args) -> int:
+    """`pedacito parsers prefetch [--languages ...]`: pre-warm tree-sitter
+    grammars and report ok/failed per language (for offline use)."""
+    from .. import chunker_ts
+    if getattr(args, "parsers_action", "prefetch") != "prefetch":
+        return 2
+    languages = list(getattr(args, "languages", None) or _PREFETCH_LANGUAGES)
+    if not languages:
+        languages = list(_PREFETCH_LANGUAGES)
+    failed = 0
+    for lang in languages:
+        try:
+            chunker_ts._get_parser(lang)
+            print(f"  ok     {lang}")
+        except Exception as e:
+            failed += 1
+            print(f"  FAILED {lang}: {str(e)[:160]}")
+    print(f"\nparsers prefetch: {len(languages) - failed}/{len(languages)} "
+          f"language(s) ready")
+    return 1 if failed else 0
+
+
+def _cmd_bundle(args) -> int:
+    """`pedacito bundle create|verify`: build or check an air-gapped offline
+    bundle. Both actions are local-only and make no network call."""
+    from dataclasses import asdict
+
+    from .. import bundle as bundle_mod
+
+    action = str(getattr(args, "bundle_action", "") or "")
+    as_json = bool(getattr(args, "json", False))
+    try:
+        if action == "create":
+            out_dir = Path(args.out_dir).expanduser()
+            manifest = bundle_mod.create_bundle(
+                out_dir,
+                include_wheels=bool(getattr(args, "include_wheels", False)),
+            )
+            if as_json:
+                print(json.dumps(asdict(manifest), indent=1,
+                                 sort_keys=True, default=str))
+            else:
+                print(f"Bundle created: {out_dir.as_posix()} "
+                      f"({len(manifest.files)} files)")
+                print("Manifest: "
+                      f"{(out_dir / bundle_mod.MANIFEST_FILENAME).as_posix()}")
+            return 0
+        if action == "verify":
+            bundle_dir = Path(args.bundle_dir).expanduser()
+            ok, errors = bundle_mod.verify_bundle(bundle_dir)
+            if as_json:
+                print(json.dumps({"ok": ok, "errors": errors}, indent=1))
+            elif ok:
+                print(f"Bundle valid: {bundle_dir.as_posix()}")
+            else:
+                print(f"Bundle invalid: {bundle_dir.as_posix()}", file=sys.stderr)
+                for error in errors:
+                    print(f"  - {error}", file=sys.stderr)
+            return 0 if ok else 1
+    except (OSError, ValueError, RuntimeError, security.SecurityError) as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=1))
+        else:
+            print(f"bundle {action} failed: {exc}", file=sys.stderr)
+        return 1
+    return 2
+
+
+def _cmd_setup(args) -> int:
+    """`pedacito setup`: guided hardware probe, model recommendation, pull/serve,
+    config creation, auto-calibration, and optional smoke task. With --offline
+    it verifies a bundle first and configures a zero-network profile."""
+    from .. import setup_wizard
+    res = setup_wizard.run_setup(
+        non_interactive=bool(getattr(args, "non_interactive", False)),
+        runtime=str(getattr(args, "runtime", "") or ""),
+        model=str(getattr(args, "model", "") or ""),
+        skip_smoke=bool(getattr(args, "skip_smoke", False)),
+        yes=bool(getattr(args, "yes", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        config_path=Path(args.config) if getattr(args, "config", None) else None,
+        root=(Path(args.root).expanduser().resolve()
+              if getattr(args, "root", None) else None),
+        offline=(Path(args.offline).expanduser()
+                 if getattr(args, "offline", None) else None),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=1, default=str))
+    else:
+        out = setup_wizard.format_setup_report(res)
+        stream = sys.stdout if res.get("ok") else sys.stderr
+        print(out, file=stream)
+    return 0 if res.get("ok") else (2 if res.get("refused") else 1)
+
+
+def _cmd_update(args) -> int:
+    """`pedacito update [--run]`: check PyPI for a newer Pedacito release and
+    optionally run the upgrade command for the detected install method.
+    Honors check_for_updates: disabled prints the manual command and exits 0
+    with zero network calls; offline exits 1; --run returns the upgrade's
+    own exit code."""
+    try:
+        cfg = _light_config(args)
+    except ConfigError:
+        cfg = None
+    info = update_mod.check_for_update(cfg, manual=True)
+    if info["detail"] == "disabled":
+        print("Update checks are disabled (check_for_updates = false). "
+              "No network call was made.")
+        print(info["instructions"])
+        return 0
+    if not info["ok"]:
+        print("Could not reach PyPI (offline?). Nothing was changed.",
+              file=sys.stderr)
+        print("Manual upgrade: " + info["instructions"])
+        return 1
+    print(f"Installed: {info['current']}    Latest: {info['latest']}")
+    print(f"Install method: {info['method']}")
+    if not info["update_available"]:
+        print("You are up to date.")
+        return 0
+    print(info["instructions"])
+    if not getattr(args, "run", False):
+        print("Run `pedacito update --run` to upgrade.")
+        return 0
+    if info["command"] is None:
+        return 0                        # editable/source: instructions only
+    root = _root(args)
+    ok, reason = workspace.check_maintenance_safe(root, action="update")
+    if not ok:
+        print(f"ERROR: {reason}", file=sys.stderr)
+        return 2
+    print("Running: " + " ".join(info["command"]), file=sys.stderr)
+    code = update_mod.run_upgrade(info["command"],
+                                  on_line=lambda ln: print(ln, flush=True))
+    if code == 0:
+        print(f"Upgrade finished (exit 0). Restart Pedacito to run "
+              f"{info['latest']}.")
+    else:
+        print(f"Upgrade failed (exit {code}).", file=sys.stderr)
+    return code
+
+
+def _cmd_deps(args) -> int:
+    """`pdc deps [status|install EXTRA] [--yes] [--dry-run] [--json]`.
+
+    `status` (the default) prints each optional extra's installed/version
+    state and the exact install command; `install EXTRA` installs one extra
+    after confirmation (--yes) or a --dry-run preview. No model, index or
+    config is needed: install-method detection is purely local."""
+    import json as _json
+    from .. import deps as deps_mod
+
+    action = getattr(args, "action", None) or "status"
+    want_json = bool(getattr(args, "json", False))
+
+    if action == "install":
+        extra = (getattr(args, "extra", None) or "").strip().lower()
+        if extra not in deps_mod.EXTRAS:
+            print(f"ERROR: unknown extra {extra!r}; extras: "
+                  f"{', '.join(deps_mod.EXTRAS)}", file=sys.stderr)
+            return 2
+        result = deps_mod.install_extra(
+            extra, confirm=bool(getattr(args, "yes", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            timeout_s=int(getattr(args, "timeout", 300) or 300))
+        if want_json:
+            print(_json.dumps(result))
+            return 0 if result.get("ok") else int(result.get("returncode", 1) or 1)
+        if result.get("refused"):
+            print(f"Refusing to install '{extra}': {result['detail']}")
+            print("Run with --yes to confirm, or --dry-run to preview.")
+            return 1
+        elif result.get("dry_run"):
+            print(f"Dry run for '{extra}' ({result['install_method']}):")
+            print("  " + " ".join(result["argv"]))
+            return 0
+        elif result.get("ok"):
+            print(f"Installed '{extra}' (exit 0).")
+            return 0
+        print(f"Install of '{extra}' failed (exit "
+              f"{result.get('returncode', 1)}).", file=sys.stderr)
+        return int(result.get("returncode", 1) or 1)
+
+    statuses = deps_mod.all_extras_status()
+    if want_json:
+        print(_json.dumps([deps_mod.status_to_dict(s) for s in statuses]))
+        return 0
+    method = statuses[0].install_method if statuses else "pip"
+    print(f"Optional extras (install method: {method})")
+    for s in statuses:
+        state = (f"installed {s.version}" if s.installed and s.version
+                 else "installed" if s.installed else "not installed")
+        print(f"  {s.name:<8} {state}")
+        print(f"            packages: {', '.join(s.packages)}")
+        print(f"            install:  {' '.join(s.install_argv)}")
+    print("\nInstall one with: pdc deps install <extra> --yes")
+    return 0
+
+
+def _cmd_lsp(args) -> int:
+    """`pedacito lsp`: definition/references/hover/diagnostics via a server."""
+    from .. import lsp
+    root = _root(args)
+    cfg = _light_config(args)
+    rel = (args.file or "").replace("\\", "/")
+    try:
+        rel = Path(rel).resolve().relative_to(root).as_posix()
+    except (ValueError, OSError):
+        pass
+    print(lsp.result(root, cfg, args.op, rel,
+                     line=args.line, column=args.column))
+    return 0
+
+
+def _cmd_mcp(args) -> int:
+    """`pedacito mcp list|status|login|logout|restart|serve`: inspect and manage
+    the named MCP servers, run the OAuth login/logout lifecycle, and serve
+    Pedacito's own read-only tools over stdio."""
+    from .. import mcp
+    cfg = _light_config(args)
+    action = getattr(args, "action", "list") or "list"
+    if action == "serve":
+        from .. import mcp_server
+        root = _root(args)
+        return mcp_server.serve_stdio(root, read_only=bool(args.read_only))
+    if action == "list":
+        servers = mcp.named_servers(cfg)
+        if not servers:
+            if not getattr(cfg, "enable_mcp", True):
+                print("MCP is disabled (config enable_mcp = false).")
+                return 0
+            print("No named MCP servers. Add [mcp_servers.<name>] tables "
+                  "(command + args for a stdio server, or url for a Streamable "
+                  "HTTP one) to the config. A plain mcp_servers command list "
+                  "serves the legacy `mcp` action instead.")
+            return 0
+        tools = mcp.list_mcp_tools(cfg)
+        if getattr(args, "json", False):
+            print(json.dumps(tools, ensure_ascii=False, indent=2))
+            return 0
+        if not tools:
+            print(f"No tools listed by {len(servers)} server(s): they are down, "
+                  "slow, or expose none.")
+            return 1
+        for d in tools:
+            line = mcp.compact_line(d)
+            risk = str(d.get("risk_level") or "medium")
+            line += f"   [risk:{risk}]"
+            if not d["trusted"]:
+                line += "   [asks permission]"
+            print(line)
+        print(f"\n{len(tools)} tool(s) on {len(servers)} server(s). Gather "
+              "injects only the tools matching the current task; the model calls "
+              "them with the `mcp_call` action.")
+        return 0
+    if action == "status":
+        servers = mcp.named_servers(cfg)
+        if getattr(args, "json", False):
+            print(json.dumps(
+                [{"name": n, "transport": ("http" if s.get("url") else "stdio"),
+                  "trusted": bool(s.get("trusted")),
+                  "scopes": list(s.get("scopes") or ()),
+                  "oauth": bool(s.get("oauth")),
+                  "allow_sampling": bool(s.get("allow_sampling")),
+                  "allow_elicitation": bool(s.get("allow_elicitation"))}
+                 for n, s in servers.items()], ensure_ascii=False, indent=2))
+            return 0
+        if not servers:
+            print("No named MCP servers configured.")
+            return 0
+        for n, s in servers.items():
+            transport = "http" if s.get("url") else "stdio"
+            print(f"{n}: {transport} trusted={bool(s.get('trusted'))} "
+                  f"sampling={bool(s.get('allow_sampling'))} "
+                  f"elicitation={bool(s.get('allow_elicitation'))} "
+                  f"oauth={'yes' if s.get('oauth') else 'no'}")
+        return 0
+    name = (getattr(args, "name", "") or "").strip()
+    if not name:
+        print(f"mcp {action} needs a server name.", file=sys.stderr)
+        return 2
+    servers = mcp.named_servers(cfg)
+    spec = servers.get(name)
+    if action == "restart":
+        mcp.forget_server(name)
+        print(f"Restarted {name} (cached session and tool listing dropped).")
+        return 0
+    if action == "login":
+        if spec is None:
+            print(f"Unknown MCP server '{name}'.", file=sys.stderr)
+            return 2
+        oauth = spec.get("oauth") or {}
+        if not oauth.get("client_id") or not oauth.get("authorization_url") \
+                or not oauth.get("token_url"):
+            print(f"Server '{name}' has no OAuth config (client_id, "
+                  "authorization_url, token_url).", file=sys.stderr)
+            return 2
+        from .. import mcp_oauth
+        try:
+            token = mcp_oauth.authorize_pkce(cfg, name, oauth)
+        except mcp_oauth.OAuthError as exc:
+            print(f"OAuth login failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"Logged in to {name} (scopes: "
+              f"{', '.join(token.scopes) or 'none'}).")
+        return 0
+    if action == "logout":
+        from .. import mcp_oauth
+        oauth = (spec or {}).get("oauth") or {}
+        account = str(oauth.get("keyring_account") or name or "default")
+        try:
+            mcp_oauth.TokenStore().delete(account)
+        except Exception as exc:
+            print(f"Logout failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"Logged out of {name}.")
+        return 0
+    print(f"unknown mcp action: {action}", file=sys.stderr)
+    return 2
+
+
+def _cmd_memory(args) -> int:
+    """`pedacito memory`: list, add or forget remembered facts, or
+    consolidate the recent session history into a handoff checkpoint."""
+    from .. import memory
+    root = _root(args)
+    scope = "global" if args.use_global else "project"
+    if getattr(args, "consolidate", False):
+        res = memory.consolidate_session(root, _light_config(args))
+        print(f"Consolidated session: ~{res['before_tokens']:,} -> "
+              f"~{res['after_tokens']:,} tokens")
+        print(f"Checkpoint: {res['path']}")
+        if res["pinned"]:
+            print(f"Pinned {res['pinned']} durable fact(s) to memory.md")
+        print()
+        print(res["summary"])
+        return 0
+    if args.add:
+        ok, msg = memory.remember(root, args.add, scope=scope)
+        print(msg)
+        return 0 if ok else 1
+    if args.forget:
+        n = memory.forget(root, args.forget, scope=scope)
+        print(f"forgot {n} line(s)")
+        return 0
+    rows = memory.entries(root)
+    if not rows:
+        print("No memory yet. The model saves facts with its `remember` "
+              "action; add one with: pedacito memory PROJECT --add \"...\"")
+        return 0
+    for sc, cat, text in rows:
+        print(f"[{sc}/{cat}] {text}")
+    return 0
+
+
+def _cmd_trust(args) -> int:
+    """`pedacito trust`: approve this project's `.pedacito.toml` (execution-
+    capable settings: hooks, mcp_servers, auto_verify, test_command) and/or its
+    `.pedacito/policy.toml` (the trust-gated capability policy)."""
+    package_name = getattr(args, "package", None)
+    if package_name:
+        from .. import packages as packages_mod, pkg_manifest
+        candidate = Path(package_name).expanduser()
+        if not candidate.exists():
+            found = next((p for p in packages_mod.list_packages()
+                          if p.name == package_name), None)
+            if found is None:
+                project_root = _root(args)
+                found = next((p for p in packages_mod.list_packages(
+                    root=project_root / ".pedacito" / "packages")
+                    if p.name == package_name), None)
+            if found is None:
+                print(f"Package not found: {package_name}", file=sys.stderr)
+                return 2
+            candidate = found.path
+        try:
+            manifest_path = pkg_manifest.trust_manifest(candidate)
+            print(f"Trusted package {manifest_path.parent.name} "
+                  f"({manifest_path.parent}).")
+            return 0
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+    from .. import policy as policy_mod
+    from ..config import EXEC_FIELDS, trust_project, validate_utf8_toml
+    root = _root(args)
+    cfg_path = find_project_config(root)
+    pol_path = policy_mod.policy_path(root)
+    if not pol_path.is_file():
+        pol_path = None
+    if cfg_path is None and pol_path is None:
+        print(f"No .pedacito.toml / pedacito.toml and no "
+              f".pedacito/policy.toml in {root}; nothing to trust.")
+        return 0
+
+    # BUG-04: validate UTF-8 + TOML syntax BEFORE pinning either file as
+    # trusted. A UTF-16 (PowerShell `Out-File -Encoding Unicode`) or broken
+    # file is refused with exit code 2, never trusted.
+    for path in (cfg_path, pol_path):
+        if path is None:
+            continue
+        err = validate_utf8_toml(path)
+        if err is not None:
+            print(err, file=sys.stderr)
+            return 2
+
+    if not args.yes:
+        for path in (cfg_path, pol_path):
+            if path is None:
+                continue
+            print(f"{path}:\n")
+            print(path.read_text(encoding="utf-8", errors="replace"))
+            print()
+        if cfg_path is not None:
+            print(f"Settings that can run commands: {', '.join(EXEC_FIELDS)}.")
+        try:
+            ans = input("Trust these file(s) as written? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans not in ("y", "yes"):
+            print("Not trusted.")
+            return 1
+
+    for path in (cfg_path, pol_path):
+        if path is None:
+            continue
+        trust_project(path)
+        print(f"Trusted {path} (until the file changes).")
+    return 0
+
+
+def _registry_config(args):
+    """Config for registry lookups: project and user settings, no hardware."""
+    from ..config import load_config
+    return load_config(root=_root(args), require_hardware=False)
+
+
+def _install_package_or_registry(args, scope, root, packages_mod):
+    """`pkg install`: starter pack, then registry, then path or Git source."""
+    from .. import registry as registry_mod
+    source = str(args.source)
+    registry_url = getattr(args, "registry_url", None)
+    if not registry_url and (
+            packages_mod._git_source(source)
+            or Path(source).expanduser().exists()
+            or packages_mod.starter_pack_path(source) is not None
+            or not packages_mod._NAME_RE.fullmatch(source)):
+        return packages_mod.install_package(
+            source, scope=scope, root=root, trust=args.trust,
+            dry_run=args.dry_run)
+    try:
+        return registry_mod.install_from_registry(
+            source, registry_url=registry_url, scope=scope, root=root,
+            allow_untrusted=bool(getattr(args, "allow_untrusted", False)),
+            trust=args.trust, dry_run=args.dry_run,
+            cfg=None if registry_url else _registry_config(args))
+    except registry_mod.RegistryNotFound:
+        if registry_url:
+            raise
+        return packages_mod.install_package(
+            source, scope=scope, root=root, trust=args.trust,
+            dry_run=args.dry_run)
+
+
+def _cmd_pkg_registry(args) -> int:
+    """`pkg search` and `pkg registry list|add|remove|sync`."""
+    from dataclasses import asdict
+    from .. import registry as registry_mod, safety
+    from ..config import ConfigError
+    action = args.action
+    try:
+        cfg = _registry_config(args)
+    except ConfigError as exc:
+        print(f"pkg: {exc}", file=sys.stderr)
+        return 2
+    errors: list[str] = []
+    if action == "search":
+        sources = ([args.registry_url] if args.registry_url
+                   else registry_mod.configured_sources(cfg))
+        loaded, errors = registry_mod.load_registries(sources)
+        hits = registry_mod.search(loaded, args.query or "", tag=args.tag,
+                                   capability=args.capability)
+        payload = {"results": [asdict(hit) for hit in hits], "errors": errors}
+        if args.json:
+            print(safety.redact(json.dumps(payload, default=str)))
+        else:
+            if not hits:
+                print("No matching packages.")
+            for hit in hits:
+                print(f"{hit.name} {hit.version} [{hit.kind}] "
+                      f"{hit.description} ({hit.registry})")
+    elif args.registry_action == "list":
+        configured = {str(item).strip() for item in cfg.package_registries}
+        payload = [{
+            "source": _display_or_raw(item),
+            "scope": "config" if item in configured else "user",
+        } for item in registry_mod.configured_sources(cfg)]
+        if args.json:
+            print(safety.redact(json.dumps(payload, default=str)))
+        else:
+            if not payload:
+                print("No package registries configured. Add one with: "
+                      "pdc pkg registry add <path|git+URL|https URL>")
+            for row in payload:
+                print(f"{row['source']} ({row['scope']})")
+    elif args.registry_action == "sync":
+        payload = registry_mod.sync_sources(cfg)
+        failed = [row for row in payload if not row["ok"]]
+        if args.json:
+            print(safety.redact(json.dumps(payload, default=str)))
+        else:
+            if not payload:
+                print("No package registries configured.")
+            for row in payload:
+                if row["ok"]:
+                    print(f"synced {row['source']} ({row['packages']} packages)")
+                else:
+                    print(f"failed {row['source']}: {row['error']}")
+        return 2 if failed else 0
+    elif args.registry_action == "add":
+        display = registry_mod.add_source(args.source)
+        payload = {"added": display}
+        if args.json:
+            print(safety.redact(json.dumps(payload, default=str)))
+        else:
+            print(f"Added package registry {display}.")
+    else:
+        removed = registry_mod.remove_source(args.source)
+        payload = {"removed": removed, "source": safety.redact(str(args.source))}
+        if args.json:
+            print(safety.redact(json.dumps(payload, default=str)))
+        elif removed:
+            print("Removed package registry.")
+        else:
+            print("Not in your registries (sources set in config "
+                  "package_registries are edited in the config file).")
+            return 1
+    for line in errors:
+        print(f"pkg: registry unavailable: {safety.redact(line)}", file=sys.stderr)
+    return 0
+
+
+def _display_or_raw(item) -> str:
+    from .. import registry as registry_mod, safety
+    try:
+        return registry_mod.display_source(registry_mod.normalize_source(item))
+    except registry_mod.RegistryError:
+        return safety.redact(str(item))[:200]
+
+
+def _cmd_pkg(args) -> int:
+    from dataclasses import asdict
+    from .. import packages as packages_mod, safety, security
+    from ..config import ConfigError
+    action = args.action
+    if action in ("search", "registry"):
+        return _cmd_pkg_registry(args)
+    root = getattr(args, "root", None)
+    scope = getattr(args, "scope", "user")
+    try:
+        if action == "audit" and scope == "project":
+            root = packages_mod._packages_root(
+                "project", Path(root).expanduser() if root else Path.cwd())
+        # `list`/`reload` keep scope=None when --scope is omitted: the package
+        # module then reads the user store AND the current project store. An
+        # explicit --scope keeps the old meaning of --root (the store itself
+        # for user scope, the project root for project scope).
+        if action in ("list", "reload"):
+            root = Path(root).expanduser() if root else None
+        if action == "install":
+            result = _install_package_or_registry(args, scope, root, packages_mod)
+            payload = asdict(result)
+            payload["path"] = result.path.as_posix()
+        elif action == "uninstall":
+            if args.dry_run:
+                container = packages_mod._packages_root(scope, root)
+                result = any(item.name == args.name for item in
+                             packages_mod.list_packages(root=container))
+                payload = {"removed": False, "would_remove": result,
+                           "name": args.name}
+            else:
+                result = packages_mod.uninstall_package(
+                    args.name, scope=scope, root=root)
+                payload = {"removed": result, "name": args.name}
+        elif action == "list":
+            payload = []
+            for item in packages_mod.list_packages(root=root, scope=scope):
+                entry = asdict(item)
+                entry["path"] = item.path.as_posix()
+                payload.append(entry)
+        elif action == "audit":
+            report = packages_mod.audit_package(args.target, root=root)
+            payload = asdict(report)
+        else:
+            payload = [asdict(item) | {"path": item.path.as_posix()}
+                       for item in packages_mod.reload_packages(
+                           root=root, scope=scope)]
+        safe_payload = safety.redact(json.dumps(payload, default=str))
+        if args.json:
+            print(safe_payload)
+        else:
+            if action in ("list", "reload"):
+                rows = payload
+                if not rows:
+                    print("No packages installed.")
+                for row in rows:
+                    where = (f" ({row['scope']})"
+                             if row.get("scope") else "")
+                    print(f"{row.get('name')} {row.get('version')} "
+                          f"[{row.get('kind')}] "
+                          f"{'trusted' if row.get('trusted') else 'untrusted'}"
+                          f"{where}")
+                starters = packages_mod.list_starter_packs()
+                if starters:
+                    print(i18n.t(
+                        "cli.pkg.starter_packs",
+                        names=", ".join(str(pack) for pack in starters)))
+            elif action == "audit":
+                print(f"{payload['name']} {payload['version']}: "
+                      f"{payload['risk_level']} risk, "
+                      f"{'trusted' if payload['trusted'] else 'untrusted'}")
+                for warning in payload["warnings"]:
+                    print(f"- {warning}")
+            elif action == "uninstall":
+                if args.dry_run:
+                    print("Would remove package." if payload["would_remove"]
+                          else "Package not installed.")
+                else:
+                    print("Package removed." if payload["removed"]
+                          else "Package not installed.")
+            else:
+                print(f"{'Would install' if args.dry_run else 'Installed'} "
+                      f"{payload['name']} {payload['version']} at "
+                      f"{payload['path']}")
+        return 0
+    except (OSError, ValueError, security.SecurityError, ConfigError) as exc:
+        print(safety.redact(str(exc)), file=sys.stderr)
+        return 2
+
+
+def _cmd_tests(args) -> int:
+    """`pedacito tests`: the detected test command and, for given files, the
+    tests a change to them can break."""
+    from .. import testsel
+    root = _root(args)
+    cfg = _light_config(args)
+    cmd = testsel.detect_test_command(root, cfg)
+    print(f"test command: {cmd or '(none detected; set test_command)'}")
+    if args.files:
+        idx = index_mod.Index.load(root)
+        if idx is None:
+            print("No index yet; run `pedacito index` first.")
+            return 1
+        rels = [idx.resolve_file(f) or f for f in args.files]
+        picked = testsel.impacted_tests(idx, rels)
+        if not picked:
+            print("no linked tests found")
+        for t, why in picked:
+            print(f"  {t}  ({why})")
+        narrowed, did = testsel.narrow_command(cmd, [t for t, _ in picked],
+                                               changed=rels) \
+            if cmd else ("", False)
+        if cmd and did:
+            print(f"narrowed: {narrowed}")
+    return 0
+
+
+def _bench_current_root(args) -> Path:
+    """The project whose sibling `benchmarks/` folder is the default."""
+    if getattr(args, "root", None):
+        return Path(args.root).expanduser().resolve()
+    return Path.cwd().resolve()
+
+
+def _bench_result_ok(result) -> bool:
+    return bool(result.rubric.ok and result.model_tests.ok)
+
+
+def _bench_summary(result) -> str:
+    """A clean scorecard for one finished benchmark run."""
+    ok = _bench_result_ok(result)
+    tokens = int(result.stats.get("total_tokens", 0) or 0)
+    calls = int(result.stats.get("calls", 0) or 0)
+    lines = [
+        f"BENCHMARK: {result.benchmark_id} -- {result.title}",
+        f"  profile: {result.profile}   model: {result.model or '(unset)'}",
+        (f"  model tests: {result.model_tests.passed}/"
+         f"{result.model_tests.total}"
+         + ("" if result.model_tests.ran else " (none generated)")),
+        (f"  holdout rubric: {result.rubric.passed}/"
+         f"{result.rubric.total} checks"),
+        (f"  tokens: {tokens:,}   calls: {calls}   "
+         f"duration: {result.duration:.1f}s"),
+        f"  project: {result.project_dir}",
+        f"  report: {result.report_path}",
+        f"  RESULT: {'PASS' if ok else 'FAIL'}",
+    ]
+    short = result.shortcomings
+    if short:
+        lines.append("  shortcomings:")
+        lines += [f"    - {item}" for item in short[:8]]
+        if len(short) > 8:
+            lines.append(f"    - ... and {len(short) - 8} more")
+    return "\n".join(lines)
+
+
+def _finite_fraction(text: str) -> float:
+    """argparse type for a tolerance: a finite number >= 0. NaN or infinity
+    would switch a regression check off, so the parser refuses them (exit 2)."""
+    import math
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(
+            f"must be a finite number >= 0, got {text!r}")
+    return value
+
+
+def _reject_nonfinite(token: str):
+    raise ValueError(f"non-finite number {token} is not allowed")
+
+
+def _cmd_bench_compare(args) -> int:
+    """`pedacito bench compare BASELINE CURRENT`: the scorecard gate. Exit 0
+    for a pass, 1 for a regression, 2 for an invalid or incomparable pair."""
+    import json
+
+    from .. import evalrun
+
+    paths = list(getattr(args, "bench_args", []) or [])
+    if len(paths) != 2:
+        print(i18n.t("cli.bench.compare.usage"), file=sys.stderr)
+        return 2
+    cards = []
+    for path in paths:
+        try:
+            cards.append(json.loads(Path(path).read_text(encoding="utf-8"),
+                                    parse_constant=_reject_nonfinite))
+        except (OSError, ValueError) as e:
+            print(i18n.t("cli.bench.compare.unreadable", path=path,
+                         error=str(e)), file=sys.stderr)
+            return 2
+    notes: list[str] = []
+    tolerance = 0.0 if getattr(args, "strict", False) \
+        else float(getattr(args, "tolerance", 1.0))
+    try:
+        regressions, improvements = evalrun.compare_scorecards(
+            cards[0], cards[1],
+            max_prompt_growth=float(getattr(args, "max_prompt_growth", 0.0)),
+            max_time_growth=float(getattr(args, "max_time_growth", 0.50)),
+            pass_tolerance=tolerance,
+            notes=notes)
+    except evalrun.ScorecardError as e:
+        print(i18n.t("cli.bench.compare.incomparable", message=str(e)),
+              file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({
+            "result": "regression" if regressions else "pass",
+            "regressions": regressions, "improvements": improvements,
+            "notes": notes,
+        }, indent=2, ensure_ascii=False))
+    else:
+        print(evalrun.render_compare(regressions, improvements, notes))
+    return 1 if regressions else 0
+
+
+def _cmd_bench_scorecard(args) -> int:
+    """`pedacito bench --scorecard`: the stratified multi-language scorecard
+    (WP-5205). --dry-run prints the tier/language plan offline without a
+    model or any write; a real run measures the active model's tier across
+    the selected languages' rubrics and writes --out (default scorecard.json).
+    Exit 0 ok, 1 model error, 2 usage/selection/schema error."""
+    import json
+
+    from .. import scorecard
+
+    if str(args.benchmark or "").strip() or getattr(args, "bench_args", None):
+        print(i18n.t("cli.bench.scorecard.no_id"), file=sys.stderr)
+        return 2
+    try:
+        tiers = scorecard.parse_selection(
+            getattr(args, "tiers", ""), scorecard.SCORECARD_TIERS, "tier")
+        languages = scorecard.parse_selection(
+            getattr(args, "languages", ""), scorecard.SCORECARD_LANGUAGES,
+            "language")
+    except scorecard.ScorecardError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    if getattr(args, "dry_run", False):
+        cfg = _light_config(args)
+        data = scorecard.plan_scorecard(
+            tiers, languages, model=str(getattr(cfg, "model", "") or ""),
+            active_tier=scorecard.scorecard_tier(cfg))
+        print(i18n.t("cli.bench.scorecard.dry_run_note"), file=sys.stderr)
+        if args.json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+        else:
+            print(scorecard.render_scorecard_markdown(data), end="")
+        return 0
+
+    out = Path(getattr(args, "out", None) or "scorecard.json")
+    try:
+        cfg = _config(args)
+        from .. import llm as llm_mod
+        client = llm_mod.LLMClient(cfg)
+
+        def log(line: str) -> None:
+            print(line, file=sys.stderr, flush=True)
+
+        data = scorecard.run_scorecard(cfg, client, tiers=tiers,
+                                       languages=languages, log=log)
+        scorecard.write_scorecard(out, data)
+    except scorecard.ScorecardError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except LLMError as exc:
+        print(f"\nERROR: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(scorecard.render_scorecard_markdown(data), end="")
+    print(i18n.t("cli.bench.scorecard.written", path=out.as_posix()),
+          file=sys.stderr)
+    return 0
+
+
+def _cmd_bench(args) -> int:
+    """`pedacito bench`: run the built-in diagnostic benchmarks and holdout."""
+    import json
+
+    from .. import benchmarks
+
+    wanted_compare = str(args.benchmark or "").strip() == "compare"
+    if wanted_compare:
+        return _cmd_bench_compare(args)
+    if getattr(args, "scorecard", False):
+        return _cmd_bench_scorecard(args)
+    if getattr(args, "bench_args", None):
+        print(i18n.t("cli.bench.extra_args"), file=sys.stderr)
+        return 2
+
+    if args.list:
+        rows = benchmarks.list_benchmarks()
+        if args.json:
+            print(json.dumps({"benchmarks": rows}, indent=2,
+                             ensure_ascii=False))
+        else:
+            for row in rows:
+                print(f"{row['id']}  [{row['checks']} checks]  "
+                      f"{row['category']}")
+                print(f"  {row['title']}")
+                print("  deliverables: " + ", ".join(row["deliverables"]))
+        return 0
+
+    if args.recent:
+        cfg = _light_config(args)
+        base = (Path(args.out_dir).expanduser() if args.out_dir else
+                benchmarks.default_benchmarks_root(
+                    cfg, current_root=_bench_current_root(args)))
+        runs = benchmarks.recent_runs(base)
+        if args.json:
+            print(json.dumps({"base_dir": str(base), "recent": runs},
+                             indent=2, ensure_ascii=False, default=str))
+        elif not runs:
+            print(f"No benchmark runs under {base}.")
+        else:
+            print(f"Recent benchmark runs under {base}:")
+            for run in runs:
+                stamp = str(run.get("started_at") or "")[:19]
+                score = str(run.get("score") or "")
+                print(f"  {stamp}  {run.get('benchmark_id', '')}  "
+                      f"profile={run.get('profile', '')}  {score}")
+                print(f"    report: {run.get('report_path', '')}")
+        return 0
+
+    cfg = _config(args)
+    current_root = _bench_current_root(args)
+    base = (Path(args.out_dir).expanduser() if args.out_dir else
+            benchmarks.default_benchmarks_root(cfg, current_root=current_root))
+    wanted = str(args.benchmark or "").strip()
+    if wanted in ("", "all"):
+        ids = list(benchmarks.BENCHMARKS)
+    else:
+        ids = [wanted]
+    limit = max(1, int(getattr(args, "model_timeout", 180) or 180))
+    holdout = max(1, int(getattr(args, "holdout_timeout", 180) or 180))
+
+    def log(line: str) -> None:
+        print(line, file=sys.stderr, flush=True)
+
+    results = []
+    for i, benchmark_id in enumerate(ids, 1):
+        if len(ids) > 1:
+            log(f"=== Benchmark {i}/{len(ids)}: {benchmark_id} ===")
+        results.append(benchmarks.run_benchmark(
+            profile=getattr(args, "profile", "") or "",
+            benchmark_id=benchmark_id, base_dir=base, cfg=cfg,
+            current_root=current_root,
+            model_timeout=limit, holdout_timeout=holdout, log=log))
+
+    if args.json:
+        runs = []
+        for result in results:
+            data = result.to_dict(include_report=False)
+            data["ok"] = _bench_result_ok(result)
+            runs.append(data)
+        if len(ids) == 1:
+            print(json.dumps(runs[0], indent=2, ensure_ascii=False,
+                             default=str))
+        else:
+            passed = sum(1 for row in runs if row["ok"])
+            print(json.dumps({
+                "benchmark": "all",
+                "ok": passed == len(runs),
+                "count": len(runs),
+                "passed": passed,
+                "failed": len(runs) - passed,
+                "runs": runs,
+            }, indent=2, ensure_ascii=False, default=str))
+    else:
+        for n, result in enumerate(results):
+            if n:
+                print()
+            print(_bench_summary(result))
+        if len(results) > 1:
+            passed = sum(1 for r in results if _bench_result_ok(r))
+            verdict = "PASS" if passed == len(results) else "FAIL"
+            print(f"\nOVERALL: {passed}/{len(results)} benchmarks PASS "
+                  f"({verdict})")
+
+    if args.strict and not all(_bench_result_ok(r) for r in results):
+        return 1
+    return 0
+
+
+def _cmd_webcheck(args) -> int:
+    """`pedacito webcheck`: static cross-file contract checks for web
+    projects (DOM ids, ESM behind classic scripts, duplicate globals,
+    undeclared imports, undefined members). Findings go to stdout in the
+    usual `rel:line: message` shape; the exit code gates on them."""
+    from .. import webcheck
+    root = _root(args)
+    files = [Path(f).as_posix() for f in args.files] if args.files else None
+    found = webcheck.run(root, files=files)
+    if not found:
+        print("no web contract problems found (looked at every .html/.js "
+              "outside node_modules and friends)")
+        return 0
+    for f in found:
+        print(f)
+    print(f"{len(found)} finding(s); re-run after fixing to confirm")
+    return 1
+
+
+def _cmd_domcheck(args) -> int:
+    """`pedacito domcheck`: the headless DOM smoke check. Loads the entry
+    page in headless Chromium (Playwright), proves the module graph mounts,
+    and reports page errors, failed loads, and unbound controls. With
+    --baseline it also diffs the mounted surface against an earlier
+    --snapshot (the BUG-216 regression shape). Explicit invocation is the
+    consent to run project code; the in-run gate needs verify_dom AND
+    allow_shell. Exit: 0 clean, 1 error findings, 2 could not run."""
+    from .. import domcheck
+    root = _root(args)
+    cfg = _light_config(args)
+    entry = args.entry or getattr(cfg, "dom_entry", "") or ""
+    timeout = args.timeout or int(getattr(cfg, "dom_timeout", 45) or 45)
+    baseline = None
+    if args.baseline:
+        baseline = domcheck.load_snapshot(args.baseline)
+        if baseline is None:
+            print(f"domcheck: cannot read baseline snapshot {args.baseline}",
+                  file=sys.stderr)
+            return 2
+    res = domcheck.check(root, entry=entry, timeout=timeout, baseline=baseline)
+    if res.error:
+        print(f"domcheck: {res.error}", file=sys.stderr)
+        return 2
+    print(f"entry: {res.entry}")
+    if args.snapshot:
+        domcheck.save_snapshot(args.snapshot, res.snapshot or {})
+        print(f"snapshot saved: {args.snapshot}")
+    if baseline is not None and not any(
+            f.kind == "mount_regression" for f in res.findings):
+        print("domcheck: ok (unchanged vs baseline)")
+    if not res.findings:
+        print("no DOM problems found (page loaded cleanly)")
+        return 0
+    for f in res.findings:
+        print(f)
+    errs = sum(1 for f in res.findings if f.severity == "error")
+    print(f"{len(res.findings)} finding(s), {errs} error(s); "
+          "re-run after fixing to confirm")
+    return 1 if errs else 0
+
+
+def _cmd_skills(args) -> int:
+    """`pedacito skills`: list, show, add, draft or rm skills.
+
+    list (default) prints every skill with its scope badge; show prints one
+    skill's triggers and body; add writes a custom skill from flags; draft
+    asks the active model to write one from a sentence; rm deletes a custom
+    skill (built-ins are immutable). --global targets the user library."""
+    from .. import skills
+    words = list(getattr(args, "words", []) or [])
+    action = "list"
+    if words and words[0].lower() in _SKILL_ACTIONS:
+        action = words.pop(0).lower()
+    name, prompt = "", ""
+    if action in ("show", "add", "create", "rm", "delete"):
+        if not words:
+            print(f"Usage: pedacito skills {action} NAME [PROJECT]",
+                  file=sys.stderr)
+            return 2
+        name = words.pop(0)
+    elif action == "draft":
+        # The prompt is one quoted argument (like NAME for the other actions);
+        # any remaining words are the project path.
+        prompt = words.pop(0).strip() if words else ""
+        if not prompt:
+            print('Usage: pedacito skills draft "what the skill should teach"',
+                  file=sys.stderr)
+            return 2
+    # `pedacito skills PROJ` (no action) still lists that project's skills.
+    args.paths = words or ["."]
+    root = _root(args)
+    scope = "user" if getattr(args, "use_global", False) else "project"
+    cfg = _light_config(args)
+
+    if action == "list":
+        for row in skills.list_skills(root, cfg):
+            print(f"{row['name']:<28} [{row['scope']:<7}] "
+                  f"{row['description']}")
+        return 0
+
+    if action == "show":
+        found = skills._scan(root, cfg)
+        key = name.strip().lower()
+        if key not in found:
+            print(f"No skill named '{name}'. Available: "
+                  f"{', '.join(sorted(found))}", file=sys.stderr)
+            return 1
+        info = found[key]
+        print(f"{key}  [{skills._scope_of(info, root)}]")
+        print(f"description: {info['description']}")
+        print(f"triggers: {', '.join(info.get('triggers') or []) or '(none)'}")
+        print(f"source: {info['source']}")
+        print()
+        print(info["body"].strip())
+        return 0
+
+    if action in ("add", "create"):
+        triggers = [t.strip() for t in (args.triggers or "").split(",")
+                    if t.strip()]
+        try:
+            path = skills.save_skill(
+                root, name=name, description=args.description or "",
+                triggers=triggers, body=args.body or "", scope=scope)
+        except ValueError as e:
+            print(f"skills add: {e}", file=sys.stderr)
+            return 2
+        print(f"Saved skill '{name}' ({scope}) -> {path}")
+        return 0
+
+    if action == "draft":
+        try:
+            model_cfg = _config(args)
+        except ConfigError as e:
+            print(f"skills draft needs a configured model: {e}",
+                  file=sys.stderr)
+            return 2
+        client = LLMClient(model_cfg)
+        try:
+            draft = skills.draft_skill_with_llm(client, prompt)
+            path = skills.save_skill(root, scope=scope, **draft)
+        except (LLMError, ValueError) as e:
+            print(f"skills draft: {e}", file=sys.stderr)
+            return 1
+        print(f"Drafted skill '{draft['name']}' ({scope}) -> {path}")
+        print(f"  {draft['description']}")
+        print(f"  triggers: {', '.join(draft['triggers'])}")
+        return 0
+
+    # rm / delete
+    try:
+        deleted = skills.delete_skill(root, name, scope=scope)
+    except ValueError as e:
+        print(f"skills rm: {e}", file=sys.stderr)
+        return 2
+    if deleted:
+        print(f"Deleted skill '{name}' ({scope}).")
+        return 0
+    if name.strip().lower() in skills.BUILTIN_SKILLS:
+        print(f"'{name}' is a built-in skill and cannot be deleted.",
+              file=sys.stderr)
+    else:
+        print(f"No {scope} skill named '{name}' to delete.", file=sys.stderr)
+    return 1
+
+
+def _cmd_rename(args) -> int:
+    """`pedacito rename <old> <new>`: the deterministic symbol rename.
+    Zero LLM tokens: Python identifiers move through the real tokenizer,
+    tree-sitter languages through their identifier nodes (so a string literal
+    or comment that merely contains the old name survives), and every changed
+    file passes the AST syntax gate BEFORE anything is written. --strings
+    additionally moves whole-word occurrences inside string literals (test
+    labels, docs); --include-labels moves only test-label strings; comments
+    are never touched. Default is a dry-run diff preview; --apply writes,
+    snapshotting the originals under .pedacito/backups/ so `pedacito restore`
+    can undo the run."""
+    from .. import fileio, refactor
+    root = _root(args)
+    state = {"dir": None}
+
+    def _snapshot_before_write(rel: str, path: Path):
+        if state["dir"] is None:
+            state["dir"] = workspace.new_backup_dir(root, unique=True)
+        fileio.backup_copy(path, state["dir"] / rel)
+        return None
+
+    # BUG-02: `rename --apply` is a write. Plan mode (`permission_mode =
+    # "plan"`), `approval_policy = "never"`, and trusted `[paths].deny` rules
+    # must all block it BEFORE anything is written -- the deterministic rename
+    # engine otherwise sailed straight past the policy engine that `ask
+    # --apply` already honours.
+    cfg = None
+    if args.apply:
+        try:
+            cfg = load_config(root=root, explicit=getattr(args, "config", None),
+                              profile=getattr(args, "profile", None),
+                              require_hardware=False, warn_budgets=False,
+                              upgrade_user_config=False)
+        except ConfigError as e:
+            print(f"rename refused: cannot load config to check policy: {e}",
+                  file=sys.stderr)
+            return 1
+        from .. import policy as policy_mod
+
+        def _denied(target: str) -> str | None:
+            try:
+                d = policy_mod.enforce(cfg, "write", target, root=root)
+            except Exception as e:
+                return f"denied by policy (policy:error): policy evaluation error: {e}"
+            if d is not None and d.decision == "deny":
+                return f"denied by policy ({d.matched_rule}): {d.reason}"
+            return None
+
+        coarse = _denied(args.old)
+        if coarse is not None:
+            print(coarse, file=sys.stderr)
+            return 1
+
+        # Plan first (dry run) so `[paths].deny` can gate every candidate file
+        # path before a single byte is written, not just the coarse target.
+        plan = refactor.rename_symbol_across_project(
+            root, args.old, args.new, scope_file=args.file or None,
+            dry_run=True,
+            include_strings=bool(getattr(args, "strings", False)),
+            include_labels=bool(getattr(args, "include_labels", False)))
+        if not plan["ok"]:
+            print(f"rename refused: {plan.get('error', 'unknown failure')}",
+                  file=sys.stderr)
+            return 2
+        for rel in plan.get("files_modified", []):
+            denied = _denied(rel)
+            if denied is not None:
+                print(denied, file=sys.stderr)
+                return 1
+
+    if args.apply:
+        # Record the exact pre-rename workspace so `pedacito undo` restores it
+        # (a stale head would otherwise make Undo revert to before an earlier
+        # task, losing the rename's own baseline).
+        try:
+            checkpoints_mod.ensure_pre_run_checkpoint(
+                root, f"baseline before rename {args.old} -> {args.new}",
+                mode="manual")
+        except Exception as e:
+            print(f"rename: pre-run checkpoint skipped: {e}", file=sys.stderr)
+
+    res = refactor.rename_symbol_across_project(
+        root, args.old, args.new, scope_file=args.file or None,
+        dry_run=not args.apply,
+        before_write=_snapshot_before_write if args.apply else None,
+        include_strings=bool(getattr(args, "strings", False)),
+        include_labels=bool(getattr(args, "include_labels", False)))
+    if not res["ok"]:
+        print(f"rename refused: {res.get('error', 'unknown failure')}",
+              file=sys.stderr)
+        return 2
+    if not res["files_modified"]:
+        print(f"no exact identifier `{args.old}` found in the "
+              f"{'scoped' if args.file else 'project'} source; nothing "
+              "renamed.")
+        if res.get("skipped"):
+            print("skipped: " + "; ".join(res["skipped"][:8]))
+        return 0
+    verb = "renamed" if args.apply else "would rename"
+    strings_note = ""
+    if getattr(args, "strings", False) and res.get("string_replacements"):
+        strings_note = (f" ({res['string_replacements']} inside string "
+                        "literals)")
+    elif getattr(args, "include_labels", False) \
+            and res.get("label_replacements"):
+        strings_note = (f" ({res['label_replacements']} inside test-label "
+                        "strings)")
+    print(f"{verb} `{args.old}` -> `{args.new}`: "
+          f"{res['total_replacements']}{strings_note} occurrence(s) in "
+          f"{len(res['files_modified'])} file(s)")
+    for rel in res["files_modified"]:
+        print(f"  {rel}: {res['per_file'].get(rel, 0)} replacement(s)")
+    for w in res.get("warnings", []):
+        print(f"  warning: {w}")
+    for s in res.get("skipped", [])[:8]:
+        print(f"  not checked: {s}")
+    if res.get("not_renamed"):
+        listed = "; ".join(res["not_renamed"][:8])
+        more = f", +{len(res['not_renamed']) - 8} more" \
+            if len(res["not_renamed"]) > 8 else ""
+        print(f"  not renamed (ambiguous or bound to another type): "
+              f"{listed}{more}")
+    if res.get("string_matches"):
+        if getattr(args, "strings", False):
+            print(f"  note: {len(res['string_matches'])} string literal(s) "
+                  f"still name `{args.old}` (skipped files or non-whole-word "
+                  "matches):")
+        else:
+            print(f"  note: {len(res['string_matches'])} string literal(s) "
+                  f"still name `{args.old}` (test labels, docs); the rename "
+                  "leaves strings untouched by default -- update them if "
+                  "they name the API, or rerun with --include-labels (test "
+                  "labels only) / --strings (all strings):")
+        for sm in res["string_matches"][:8]:
+            print(f"    {sm}")
+    if not args.apply:
+        for rel in res["files_modified"]:
+            diff = res["diffs"].get(rel, "")
+            if diff:
+                print()
+                print(diff.rstrip())
+        print("\n(dry run: nothing written; add --apply to write)")
+    else:
+        # TECHNIQUES.md #26: applied files are re-indexed in place so the next
+        # search does not answer from a stale symbol table. The CLI rename path
+        # wrote the files and stopped, leaving the index naming the old
+        # identifier until some later `ask` happened to refresh it (BUG-1015).
+        # No model and no rebuild: one re-chunk per changed file.
+        try:
+            from .. import index as index_mod
+            from ..config import Config
+            idx = index_mod.Index.load(root)
+            if idx is not None:
+                cfg = Config()
+                cfg.log_events = False
+                cfg.log_sessions = False
+                for rel in res["files_modified"]:
+                    index_mod.reindex_file(idx, rel, cfg, save=False)
+                idx.save()
+                print(f"index refreshed in place: {len(res['files_modified'])} "
+                      "file(s)")
+        except Exception as e:                 # a stale index is not fatal
+            print(f"index refresh skipped: {e}", file=sys.stderr)
+        if state["dir"] is not None:
+            print(f"\noriginals snapshotted under {state['dir']}; "
+                  "`pedacito restore` undoes the rename.")
+        try:
+            checkpoints_mod.create_checkpoint(
+                root, f"rename {args.old} -> {args.new}", mode="manual")
+        except Exception as e:
+            print(f"rename: post-run checkpoint skipped: {e}", file=sys.stderr)
+        _rename_docs_advisory(root, args.old)
+    return 0
+
+
+def _cmd_codemod(args) -> int:
+    """`pedacito codemod`: list, preview or apply a deterministic recipe.
+
+    `preview` is the default action. It never writes: no index build, backup,
+    checkpoint or source mutation happens. `apply` loads config, checks
+    allow_write, policy and sensitive/protected paths for every file the
+    preview would touch, snapshots through `codemod.apply`'s one atomic
+    transaction, and refreshes an existing index in place (no model call).
+    Recipe ids and files are validated by `pedacito.codemod` through
+    `security.resolve_safe_path`; `--option KEY=VALUE` is parsed as data and
+    never reaches a shell or subprocess.
+    """
+    from .. import codemod as codemod_mod
+
+    action = str(getattr(args, "codemod_action", "") or "preview").lower()
+    root = _root(args)
+    if action == "list":
+        recipes = codemod_mod.list_recipes()
+        print(i18n.t("cli.codemod.list.header", count=len(recipes)))
+        for recipe in recipes:
+            options = ", ".join(
+                (o["name"] + "*") if o.get("required") else o["name"]
+                for o in recipe.get("options") or ()) or i18n.t(
+                    "cli.codemod.list.none")
+            print(i18n.t(
+                "cli.codemod.list.item", recipe=recipe["id"],
+                status=recipe["status"], title=recipe["title"],
+                symbol=recipe.get("symbol", "ignored"), options=options,
+                languages=", ".join(recipe.get("languages") or ())))
+        print(i18n.t("cli.codemod.list.hint"))
+        return 0
+
+    try:
+        options = codemod_mod.parse_option_pairs(
+            getattr(args, "option", None) or ())
+    except ValueError as exc:
+        print(i18n.t("cli.codemod.bad_option", error=str(exc)),
+              file=sys.stderr)
+        return 2
+    recipe = str(getattr(args, "recipe", "") or "").strip()
+    file = str(getattr(args, "file", "") or "").strip()
+    if not recipe:
+        print(i18n.t("cli.codemod.need_recipe"), file=sys.stderr)
+        return 2
+    if not file:
+        print(i18n.t("cli.codemod.need_file"), file=sys.stderr)
+        return 2
+    try:
+        cfg = _light_config(args)
+    except ConfigError as exc:
+        print(i18n.t("cli.config_error", message=str(exc)), file=sys.stderr)
+        return 2
+    index = None
+    try:
+        index = index_mod.Index.load(root)
+    except Exception:
+        index = None
+    request = codemod_mod.CodemodRequest(
+        recipe=recipe, file=file, symbol=str(getattr(args, "symbol", "") or ""),
+        options=options)
+
+    if action == "preview":
+        result = codemod_mod.preview(root, request, index=index, cfg=cfg)
+        return _print_codemod_result(result, recipe, applied=False, root=root)
+
+    # `--allow-write` is the explicit CLI opt-in for this one apply, matching
+    # `ask --apply`; safe mode still wins and keeps the command read-only.
+    if (getattr(args, "allow_write", False)
+            and not getattr(cfg, "safe_mode", False)):
+        cfg.allow_write = True
+        cfg.sources["allow_write"] = "--allow-write"
+    if not getattr(cfg, "allow_write", False):
+        return _codemod_fail(i18n.t("cli.codemod.denied_write"))
+    ok, reason = workspace.check_maintenance_safe(
+        root, action="codemod apply")
+    if not ok:
+        return _codemod_fail(reason)
+    prepared = codemod_mod.preview(root, request, index=index, cfg=cfg)
+    if not prepared.ok:
+        return _print_codemod_result(prepared, recipe, applied=True, root=root)
+    from .. import policy as policy_mod
+    from .. import safety, security
+
+    def _gate(rel: str, _path: Path) -> str | None:
+        try:
+            decision = policy_mod.enforce(cfg, "write", rel, root=root)
+        except Exception as exc:
+            return i18n.t("cli.codemod.policy_error", error=str(exc))
+        if decision is not None and decision.decision == "deny":
+            return i18n.t(
+                "cli.codemod.policy_denied", rule=decision.matched_rule,
+                reason=decision.reason)
+        allowed, sensitive_error = security.check_sensitive_write(
+            root, rel, action="codemod apply",
+            policy=getattr(cfg, "policy", None))
+        if not allowed:
+            return sensitive_error
+        return safety.is_protected(rel, cfg, write=True) or None
+
+    for rel in prepared.changed:
+        refusal = _gate(rel, root / rel)
+        if refusal:
+            return _codemod_fail(refusal)
+    try:
+        checkpoints_mod.ensure_pre_run_checkpoint(
+            root, f"baseline before codemod {recipe}", mode="manual")
+    except Exception as exc:
+        print(i18n.t("cli.codemod.checkpoint_skipped", error=str(exc)),
+              file=sys.stderr)
+    result = codemod_mod.apply(
+        root, request, index=index, cfg=cfg, before_write=_gate)
+    code = _print_codemod_result(result, recipe, applied=True, root=root)
+    if code != 0 or not result.changed:
+        return code
+    # A stale index would answer later searches from the pre-codemod source.
+    # This is a local re-chunk of the changed files only: no model, no rebuild.
+    try:
+        live = index_mod.Index.load(root)
+        if live is not None:
+            refresh = Config()
+            refresh.log_events = False
+            refresh.log_sessions = False
+            for rel in result.changed:
+                if (root / rel).is_file():
+                    index_mod.reindex_file(live, rel, refresh, save=False)
+                else:
+                    # move_file deletes its source; drop that entry instead
+                    # of trying to re-index a path that no longer exists.
+                    live.forget(rel)
+            live.save()
+            print(i18n.t("cli.codemod.index_refreshed",
+                         count=len(result.changed)))
+    except Exception as exc:                 # a stale index is not fatal
+        print(i18n.t("cli.codemod.index_skipped", error=str(exc)),
+              file=sys.stderr)
+    try:
+        checkpoints_mod.create_checkpoint(
+            root, f"codemod {recipe}", mode="manual")
+    except Exception as exc:
+        print(i18n.t("cli.codemod.checkpoint_skipped", error=str(exc)),
+              file=sys.stderr)
+    return 0
+
+
+def _rename_docs_advisory(root: Path, old: str) -> None:
+    """One-line advisory when unindexed Markdown docs still name `old`.
+
+    The deterministic rename covers indexed source; docs (.md) outside the
+    index are not rewritten, so a leftover reference there is a silent break
+    in the README/plan until someone reads it. Best-effort: never fatal."""
+    if not old:
+        return
+    try:
+        root = Path(root)
+        if not root.is_dir():
+            return
+        hits: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in {".git", ".pedacito", ".venv", "venv",
+                             "node_modules", "__pycache__"}
+                and not d.startswith("."))
+            for name in sorted(filenames):
+                if not name.lower().endswith((".md", ".mdx")):
+                    continue
+                p = Path(dirpath) / name
+                try:
+                    if p.stat().st_size > 2_000_000:
+                        continue
+                    text = p.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if old in text:
+                    hits.append(p.relative_to(root).as_posix())
+        if hits:
+            listed = ", ".join(hits[:4])
+            more = f" (+{len(hits) - 4} more)" if len(hits) > 4 else ""
+            print(f"note: unindexed docs still mention `{old}`: {listed}{more}",
+                  file=sys.stderr)
+    except Exception:
+        pass
+
+
+def _cmd_rpc(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
+             elog, *, acp: bool = False) -> int:
+    """`pedacito rpc` / `pedacito chat --rpc`: the bidirectional JSONL-RPC
+    loop over stdio (protocol in `pedacito/rpc.py`). The project index, the
+    model profiles and the session ledger stay warm between requests; every
+    stdout byte is one JSON event and every human-facing line goes to stderr,
+    so an editor or another agent can drive this process without parsing
+    prose. Clients can `ask`, `steer` a running task at its next step
+    boundary, answer `permission_request` events, `cancel` without killing
+    the session, and switch profiles in place. `pedacito acp` calls this with
+    ``acp=True`` so the Agent Client Protocol bridge drives the same engine
+    wiring and only changes the wire format (see `pedacito/acp.py`)."""
+    from .. import explain as explain_mod
+    from .. import rpc as rpc_mod
+    from .. import security
+
+    server_box: dict = {}
+
+    def _tag():
+        s = server_box.get("s")
+        return s._tag_for(None) if s is not None else None
+
+    real_stdout = getattr(args, "_protocol_out", None) or sys.stdout
+    out = None if acp else rpc_mod.RpcOut(
+        real_stdout, _tag,
+        id_tag=lambda: (server_box["s"]._id_for(None)
+                        if "s" in server_box else None))
+    if out is not None:
+        elog.tee = out
+    sys.stdout = sys.stderr   # anything that forgets to say stderr still
+                              # cannot corrupt the JSONL stream
+
+    locked = {"done": False}
+
+    def _ensure_lock():
+        """Take the run lock the first time a request asks for writes, and
+        keep it until the process exits (same lock `ask --apply` uses)."""
+        if locked["done"]:
+            return
+        try:
+            workspace.acquire_lock(root)
+        except workspace.ProjectBusy as e:
+            raise SystemExit(str(e)) from e
+        locked["done"] = True
+        _LOCKED.append(root)
+
+    def _rpc_run(task, apply=False, refine=False, plan=None):
+        s = server_box["s"]
+        s.set_client(locals_ref["client"])
+        cur = locals_ref["cfg"]
+        # steer() pushes into the queue; the agent drains it at a step
+        # boundary, which never rewrites sent history -> prompt cache safe
+        cur._steer = s.steer_queue()
+        try:
+            return run(task, apply=apply, refine=refine, plan=plan)
+        finally:
+            cur.__dict__.pop("_steer", None)
+
+    def _rpc_explain(question):
+        server_box["s"].set_client(locals_ref["client"])
+        return explain_mod.answer(locals_ref["agent"], question)
+
+    def _rpc_consolidate():
+        from .. import memory
+        res = memory.consolidate_session(root, locals_ref["cfg"])
+        locals_ref["resume_context"] = memory.handoff_prompt(res["summary"],
+                                                             root)
+        return res
+
+    def _rpc_status():
+        cur = locals_ref["cfg"]
+        c = locals_ref["client"]
+        now = locals_ref["idx"]
+        s = c.stats or {}
+        roles = dict(cur.roles or {})
+        out = {
+            "profile": cur.active_profile or "(none)",
+            "model": cur.model,
+            "tier": cur.active_tier,
+            "scout": (str(getattr(cur, "scout_profile", "") or "").strip()
+                      or roles.get("scout") or "(none)"),
+            "steps": cur.max_steps,
+            "writes": "per request (ask params.apply)",
+            "index": {"units": len(now.chunks), "files": len(now.files),
+                      "code_files": len(now.code_files),
+                      "reference_files": len(now.reference_files)},
+            "session": {k: s.get(k) for k in
+                        ("calls", "prompt_tokens", "completion_tokens",
+                         "cached_tokens", "cost", "seconds")},
+            "cache_hit": events_mod.cache_hit_ratio(s),
+        }
+        if hasattr(c, "telemetry"):
+            t = c.telemetry()
+            out["context_utilization_pct"] = t["context_utilization_pct"]
+            out["context_bar"] = _ascii_bar(t["context_utilization_pct"])
+            out["last_tok_per_s"] = t["last_tok_per_s"]
+            out["avg_tok_per_s"] = t["avg_tok_per_s"]
+        return out
+
+    def _rpc_switch(ref, kind):
+        if kind == "scout":
+            cur = locals_ref["cfg"]
+            if ref not in (cur.profiles or {}):
+                have = ", ".join(sorted(cur.profiles or {})) or "none"
+                raise ConfigError(f"unknown profile {ref!r}; available: {have}")
+            # Gather routing reads `scout_profile` (roles.scout_client); a
+            # roles entry would be inert. Clear the cached reachability
+            # verdict so the next gather actually re-resolves the new one.
+            cur.scout_profile = ref
+            cur.__dict__.pop("_scout_clients", None)
+            return f"scout -> profile {ref}"
+        label = _switch_profile(args, locals_ref, ref, "profile")
+        server_box["s"].set_client(locals_ref["client"])
+        return label
+
+    def _always_apply(category, key, setting_key):
+        """The GUI's `_always_allow` behaviour, in-memory only: flip the
+        matching knob on the LIVE config so this session stops asking; never
+        persisted to the user's config file."""
+        cur = locals_ref["cfg"]
+        setting = setting_key or {
+            security.CAT_WEB: "allow_fetch",
+            security.CAT_SHELL: "allow_shell",
+            security.CAT_PACKAGE_INSTALL: "auto_install_deps",
+            security.CAT_TEST_EXECUTION: "enable_run_test_in_gather",
+        }.get(category)
+        if setting:
+            try:
+                setattr(cur, setting, True)
+            except (TypeError, AttributeError):
+                pass
+        if category == security.CAT_WEB and key:
+            hosts = tuple(getattr(cur, "fetch_allowed_hosts", ()) or ())
+            if "*" not in hosts and key not in hosts:
+                cur.fetch_allowed_hosts = hosts + (key,)
+
+    timeout = (getattr(args, "permission_timeout", None)
+               or rpc_mod.PERMISSION_TIMEOUT)
+    server = rpc_mod.RpcServer(
+        run=_rpc_run, explain=_rpc_explain, status=_rpc_status,
+        switch=_rpc_switch, ensure_lock=_ensure_lock,
+        save_checkpoint=save_checkpoint, always_apply=_always_apply,
+        consolidate=_rpc_consolidate,
+        permission_timeout=float(timeout), output=out, input_stream=sys.stdin,
+        events=getattr(args, "events", "on") != "off")
+    server_box["s"] = server
+    server.set_client(client)
+    server._cfg = locals_ref["cfg"]          # ACP session cloning fallback
+    server._index = locals_ref["idx"]
+    if acp:
+        from .. import acp as acp_mod
+
+        def _acp_set_profile(ref):
+            # ACP sessions are scoped: only this session's cloned cfg changes.
+            from .. import session_ctx as _sctx
+            sess = _sctx.current_session()
+            if sess is not None and sess.cfg is not None:
+                profiles = getattr(sess.cfg, "profiles", {}) or {}
+                if profiles and ref not in profiles:
+                    have = ", ".join(sorted(profiles)) or "none"
+                    raise ConfigError(
+                        f"unknown profile {ref!r}; available: {have}")
+                sess.cfg.active_profile = str(ref)
+                return str(ref)
+            return _rpc_switch(ref, "main")
+
+        def _acp_set_execution_mode(mode):
+            from .. import session_ctx as _sctx
+            sess = _sctx.current_session()
+            cur = sess.cfg if sess is not None and sess.cfg is not None \
+                else locals_ref["cfg"]
+            cur.execution_mode = str(mode).strip().lower()
+            return cur.execution_mode
+
+        def _acp_set_images(images):
+            from .. import session_ctx as _sctx
+            sess = _sctx.current_session()
+            cur = sess.cfg if sess is not None and sess.cfg is not None \
+                else locals_ref["cfg"]
+            if images:
+                cur._task_images = list(images)
+            else:
+                cur.__dict__.pop("_task_images", None)
+
+        bridge = acp_mod.AcpServer(
+            server, project_root=root, input_stream=sys.stdin,
+            output_stream=real_stdout,
+            set_profile=_acp_set_profile,
+            set_execution_mode=_acp_set_execution_mode,
+            on_images=_acp_set_images,
+            base_cfg=locals_ref["cfg"])
+        elog.tee = bridge.out
+        print("pedacito acp: Agent Client Protocol (JSON-RPC 2.0) over "
+              "stdin/stdout - Ctrl-D to exit.", file=sys.stderr)
+        try:
+            return bridge.serve()
+        finally:
+            elog.tee = None
+            sys.stdout = real_stdout
+    print("pedacito rpc: JSONL-RPC over stdin/stdout - one request per line "
+          "({\"id\":1,\"method\":\"status\"}), Ctrl-D to exit.",
+          file=sys.stderr)
+    try:
+        return server.serve()
+    finally:
+        elog.tee = None
+        sys.stdout = real_stdout
+
+
+def cmd_acp(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
+            elog) -> int:
+    """`pedacito acp`: the Agent Client Protocol bridge over the same warm
+    engine as `pedacito rpc` (protocol in `pedacito/acp.py`)."""
+    return _cmd_rpc(args, cfg, client, idx, root, locals_ref, run,
+                    save_checkpoint, elog, acp=True)
+
+
+def _cmd_import(args) -> int:
+    """Preview or explicitly apply a safe importer plan."""
+    root = Path(args.project).expanduser().resolve()
+    try:
+        plan = importers_mod.plan_import(root, args.source)
+        if args.apply:
+            result = importers_mod.apply_import(
+                root, plan, overwrite=args.overwrite)
+            payload = {"dry_run": False, "plan": importers_mod.plan_to_dict(plan),
+                       "result": result}
+        else:
+            payload = {"dry_run": True,
+                       "plan": importers_mod.plan_to_dict(plan)}
+    except (OSError, ValueError, security.SecurityError) as exc:
+        print(f"Import failed: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if args.apply:
+        print(f"Import from {args.source}:")
+        for label in ("created", "overwritten", "skipped", "blocked"):
+            for path in payload["result"][label]:
+                print(f"  {label}: {path}")
+        for warning in payload["result"]["warnings"]:
+            print(f"  warning: {warning}")
+    else:
+        print(f"Import from {args.source} (dry run; no files written):")
+        for item in plan.items:
+            print(f"  {item.action}: {item.source_path} -> {item.target_path}")
+            for warning in item.warnings:
+                print(f"    warning: {warning}")
+        for warning in plan.warnings:
+            print(f"  warning: {warning}")
+        print("Use --apply to write the previewed files.")
+    return 0
+
+
+def _default_codemod_action(argv: list[str]) -> list[str]:
+    """Insert `preview` when the codemod action is omitted.
+
+    `pedacito codemod add_import --file app.py` is the documented short form
+    of `pedacito codemod preview add_import ...`; an explicit `list`,
+    `preview` or `apply`, or a leading option such as `--help`, is left
+    untouched so argparse reports its own error. Only the command-position
+    token is considered, so a project directory or option value literally
+    named `codemod` can never change another command's arguments.
+    """
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token in ("--lang", "--config", "--profile"):
+            i += 2
+            continue
+        if token.startswith(("--lang=", "--config=", "--profile=")):
+            i += 1
+            continue
+        if token in ("--attach-daemon", "--safe-mode", "-h", "--help"):
+            i += 1
+            continue
+        break
+    if i >= len(argv) or argv[i] != "codemod":
+        return argv
+    if i + 1 < len(argv):
+        nxt = argv[i + 1]
+        if not nxt.startswith("-") and nxt not in _CODEMOD_ACTIONS:
+            argv = argv[:i + 1] + ["preview"] + argv[i + 1:]
+    # Python 3.11's argparse cannot bind a trailing optional positional
+    # (`project`, nargs="?") after intermixed options (`--file`, `--option`).
+    # Place `preview`/`apply` positionals before its known options so
+    # `codemod preview RECIPE --file F --option K=V PROJECT` parses identically
+    # across Python 3.11–3.14.
+    if i + 1 < len(argv) and argv[i + 1] in ("preview", "apply"):
+        value_opts = ("--file", "--symbol", "--option", "--root",
+                      "--config", "--profile", "--lang")
+        value_eq = tuple(opt + "=" for opt in value_opts)
+        tail = argv[i + 2:]
+        pos: list[str] = []
+        opts: list[str] = []
+        j = 0
+        while j < len(tail):
+            tok = tail[j]
+            if tok == "--":
+                opts.extend(tail[j:])
+                break
+            if tok in value_opts and j + 1 < len(tail):
+                opts.extend(tail[j:j + 2])
+                j += 2
+                continue
+            if tok.startswith(value_eq) or tok.startswith("-"):
+                opts.append(tok)
+                j += 1
+                continue
+            pos.append(tok)
+            j += 1
+        argv = argv[:i + 2] + pos + opts
+    return argv
+
+
+
+
+def _cmd_doctor_bundle(args, cfg) -> int:
+    """`pdc doctor --bundle [OUT_ZIP]`: write the redacted support archive."""
+    from .. import export as export_mod
+
+    root = _root(args)
+    raw = getattr(args, "bundle", "") or ""
+    out_path = Path(raw) if str(raw).strip() else \
+        root / "pedacito-doctor-bundle.zip"
+    try:
+        meta = export_mod.create_doctor_bundle(root, cfg, out_path)
+    except export_mod.ExportError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)},
+                             ensure_ascii=False))
+        else:
+            print(i18n.t("cli.error", message=str(exc)), file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, **meta}, ensure_ascii=False, indent=2))
+        return 0
+    print(i18n.t("cli.doctor.bundle.written", path=meta["path"],
+                 bytes=meta["bytes"], members=len(meta["members"])))
+    print(i18n.t("cli.doctor.bundle.redacted"))
+    return 0
+
+def _cmd_config(args, cfg) -> int:
+    """`pedacito config`: write a starter (--init) or the reference template,
+    else show each resolved setting and its origin; --check also tests the
+    server connection and model, --doctor additionally probes which
+    structured-output modes the server supports."""
+    if getattr(args, "bundle", None) is not None:
+        return _cmd_doctor_bundle(args, cfg)
+    if getattr(args, "upgrade", False):
+        target = (Path(args.path) if getattr(args, "path", None)
+                  else Path(args.config) if getattr(args, "config", None)
+                  else config.USER_CONFIG)
+        dry_run = bool(getattr(args, "dry_run", False))
+        if not target.is_file():
+            print(f"No config file at {target}.\n"
+                  "Create one with `pedacito config --init` (starter) or\n"
+                  "`pedacito config --setup` (interactive), then re-run "
+                  "`pedacito config --upgrade`.", file=sys.stderr)
+            return 1
+        try:
+            added = config_editor.upgrade_config_file(target, dry_run=dry_run)
+        except (OSError, ConfigError) as e:
+            print(f"Could not upgrade {target}: {e}", file=sys.stderr)
+            return 2
+        total = len(config_editor.reference_option_blocks())
+        if not added:
+            print(f"{target} is already up to date (all {total} config "
+                  "options present).")
+            return 0
+        if dry_run:
+            print(f"{target}: {len(added)} new option(s) would be added "
+                  "(commented out):")
+            for key in added:
+                print(f"  {key}")
+            print("No file was written (--dry-run).")
+            return 0
+        print(f"{target}: added {len(added)} new option(s) (commented out):")
+        for key in added:
+            print(f"  {key}")
+        print(f"Backup written to {target}.bak; your existing settings, "
+              "profiles and comments are untouched.")
+        return 0
+
+    if getattr(args, "reference", False):
+        target = Path(args.path) if args.path else None
+        if target is not None:
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(REFERENCE_TEMPLATE, encoding="utf-8")
+            except OSError as e:
+                print(f"Could not write {target}: {e}", file=sys.stderr)
+                return 2
+            print(f"Wrote reference config to {target}", file=sys.stderr)
+        else:
+            sys.stdout.write(REFERENCE_TEMPLATE)
+        return 0
+
+    if args.init:
+        try:
+            path = write_template(Path(args.path) if args.path else None, args.force)
+        except ConfigError as e:
+            print(e, file=sys.stderr)
+            return 2
+        print(f"Wrote {path}", file=sys.stderr)
+        if is_project_config_path(path):
+            # `pedacito trust` resolves the file through find_project_config
+            # on the PROJECT dir, so the state-dir shape (<proj>/.pedacito/
+            # config.toml) must name the project, not the state dir.
+            proj = (path.parent.parent if path.parent.name == ".pedacito"
+                    else path.parent)
+            print("Project scope: this file overrides "
+                  f"{USER_CONFIG}. Server, model, vram_gb and default_profile\n"
+                  "are left commented -- uncomment them only if this "
+                  "repository needs its own model.\n"
+                  "Settings that run something are ignored until you approve "
+                  "the file:\n"
+                  f"Then: pedacito trust {proj}\n"
+                  "And: pedacito config --check", file=sys.stderr)
+        else:
+            print("Mandatory settings: base_url, model and vram_gb in "
+                  "[profiles.default].\n"
+                  "Everything else has a working default -- see\n"
+                  "`pedacito config --reference` for the annotated full list, "
+                  "or run\n`pedacito config --setup` to have it built and "
+                  "tested interactively.\n"
+                  "Then: pedacito config --check", file=sys.stderr)
+        return 0
+
+    root = _root(args)
+    print("Config files, in increasing precedence:")
+    for label, path in (("user   ", USER_CONFIG), ("project", find_project_config(root))):
+        if path is None:
+            print(f"  {label}  (none in {root})")
+        else:
+            print(f"  {label}  {path}" + ("" if path.exists() else "   [missing]"))
+    if args.config:
+        print(f"  explicit {args.config}")
+
+    if cfg.profiles:
+        print(f"\nProfiles defined ({len(cfg.profiles)}):")
+        print(profiles_mod.render(profiles_mod.list_profiles(cfg)))
+    if cfg.active_profile:
+        tier = f", tier {cfg.active_tier}" if cfg.active_tier else ""
+        print(f"  active: {cfg.active_profile}{tier}")
+
+    # Apply the model card before displaying resolved settings so `config` and
+    # `config --check` show the exact temperature/sampler/tool choices runtime
+    # uses (rather than stale `[universal]` values the card overrides).
+    card = (modelcard.apply(cfg) if getattr(cfg, "use_model_card", True)
+            else modelcard.load(cfg))
+
+    print("\nResolved settings (non-default marked):")
+    width = max(len(k) for k in cfg.sources)
+    for key in sorted(cfg.sources):
+        value = getattr(cfg, key)
+        if key in SECRETISH and value:
+            value = "***"
+        origin = cfg.sources[key]
+        mark = "  " if origin == "default" else "* "
+        note = "" if origin == "default" else f"   <- {origin}"
+        print(f"  {mark}{key:<{width}}  {value!r}{note}")
+
+    if cfg.roles:
+        print("\nRoles: " + "; ".join(roles_mod.describe(cfg)))
+    if card is None:
+        card = modelcard.load(cfg)
+    if card:
+        print("\n" + modelcard.render(card))
+    else:
+        print("\nNo model card for this model yet: `pedacito calibrate` "
+              "measures it and tunes prompt pack, answer mode and verifier.")
+    doctor = getattr(args, "doctor", False)
+    if not args.check and not doctor:
+        print("\nRun `pedacito config --check` to test the connection, or "
+              "`--doctor` to also probe its structured-output modes.",
+              file=sys.stderr)
+        return 0
+
+    if doctor:
+        print("\n" + _environment_report(root, cfg))
+
+    print(f"\nConnecting to {cfg.base_url} ...")
+    client = LLMClient(cfg)
+    try:
+        loaded = client.check(warn=False)
+    except LLMError as e:
+        print(e, file=sys.stderr)
+        return 1
+    print(f"  reachable. Models available: {loaded}")
+    if cfg.model not in loaded.split(", "):
+        print(f"  configured model '{cfg.model}': NOT IN THE LIST above.",
+              file=sys.stderr)
+        print("  Copy the id exactly as shown.", file=sys.stderr)
+        return 1
+    # Listing a model does not prove it can load; generate a token to find out.
+    state = client.loaded_models()
+    if state is not None:
+        resident = [m for m, st in state.items() if st == "loaded"]
+        print(f"  currently loaded: {', '.join(resident) if resident else '(none)'}")
+        if resident and cfg.model not in resident:
+            print(f"  '{cfg.model}' is not resident; it will be loaded on first "
+                  f"use (up to {cfg.load_wait_seconds}s).")
+    print(f"  '{cfg.model}' is listed. Testing that it actually generates...")
+    try:
+        client.warmup()
+    except LLMError as e:
+        print(f"\n{e}", file=sys.stderr)
+        return 1
+    if not doctor:
+        print("  generation works. You're good.")
+        return 0
+    print("  generation works.")
+
+    # --doctor: one-probe self-calibration. Reports what the server really
+    # supports so the config stops guessing.
+    print(f"\nProbing structured-output modes on '{cfg.model}' ...")
+    results = client.probe_json_modes()
+    width = max(len(m) for m, _ok, _d in results)
+    ok_modes = []
+    for mode, ok, detail in results:
+        print(f"  {mode:<{width}}  {'ok    ' if ok else 'FAILED'}  {detail}")
+        if ok:
+            ok_modes.append(mode)
+    if "json_schema" in ok_modes:
+        rec = "schema"
+        why = ("the server enforces a grammar, so step replies cannot come "
+               "back unparseable")
+    elif "json_object" in ok_modes:
+        rec = "object"
+        why = "no grammar support, but the server does enforce JSON mode"
+    else:
+        rec = "schema"
+        why = ("no structured mode works; Pedacito will fall back to JSON "
+               "prompting automatically, which needs an instruction-following "
+               "model")
+    print(f"\nRecommended: json_mode = \"{rec}\" -- {why}.")
+    if cfg.json_mode != rec:
+        print(f"  Your config currently says json_mode = \"{cfg.json_mode}\".")
+    info = client.model_info()
+    if info:
+        bits = []
+        if info.get("context_length"):
+            bits.append(f"context {info['context_length']:,}")
+        if info.get("max_context_length"):
+            bits.append(f"max {info['max_context_length']:,}")
+        if info.get("size_bytes"):
+            bits.append(f"weights {info['size_bytes'] / 1024 ** 3:.1f} GiB")
+        if bits:
+            print(f"Server reports ({info.get('source', '?')}): "
+                  + ", ".join(bits) + ".")
+    cpt = getattr(client, "chars_per_token", 0.0)
+    if cpt:
+        print(f"Tokenizer calibrated: ~{cpt:.2f} chars/token "
+              "(fit math will use this instead of the 3.6 default).")
+    else:
+        print("No tokenizer endpoint answered; fit math uses the "
+              "~3.6 chars/token heuristic.")
+    from .. import testsel
+    tc = testsel.detect_test_command(_root(args), cfg)
+    print(f"Test command detected: {tc or '(none)'}")
+    from .. import sandbox
+    state, detail = sandbox.status(cfg)
+    print(f"Sandbox: {state} -- {detail}")
+    print(_tree_sitter_report())
+    # Prompt-cache doctor: resolve the mode from the provider table (the
+    # setting wins), then send one 1.2k-token prompt twice and report whether
+    # the second call hit a cache.
+    from .. import providers
+    mode = providers.cache_mode_for(cfg)
+    cap = client.doctor_prompt_cache()
+    print(f"\nPrompt cache: {mode} -- {cap}.")
+    print("\nNext: `pedacito calibrate` measures tool choice, edit format, "
+          "honesty and long-context retrieval, and saves a model card.")
+    return 0
+
+
+__all__ = ['_cmd_autopsy', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_skills', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_config']
+
+_common.forward_handlers(globals(), __all__)

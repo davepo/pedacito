@@ -62,6 +62,16 @@ pedacito skills list | show NAME | rm NAME
 Los archivos se guardan como `.pedacito/skills/NAME.md` (proyecto) o en la carpeta `skills/` junto a tu
 configuración (usuario), con frontmatter YAML (`name`, `description` y, opcionalmente, `triggers`).
 
+El frontmatter opcional `tiers:` restringe una skill a ciertos niveles de capacidad del modelo
+(`tiny`, `small`, `medium`, `large`, `local-moe`, `hosted`), como lista entre corchetes
+(`tiers: [tiny, small]`) o nombres separados por comas. La selección automática omite una skill
+cuyos niveles excluyen el nivel del modelo activo, así los modelos de 4B–9B reciben guardrails
+procedimentales concisos mientras los mayores/alojados omiten andamiaje redundante; una skill sin
+`tiers:` se aplica a todos los niveles, y una carga explícita con `skill` siempre funciona.
+`pedacito tune --from-traces --tier TIER` genera una skill etiquetada por nivel a partir de
+trayectorias registradas (diff de simulacro por defecto; `--apply` escribe). Consulta
+[USAGE.md](USAGE.md#adaptación-de-modelos-y-el-scorecard-estratificado).
+
 En la GUI abre **Project ▾ → Skills library & creator…**, completa el formulario o presiona
 **✦ Auto-Draft from Description**. Para forzar una skill en la siguiente tarea sin esperar una
 coincidencia de disparador, usa **Use in next task** en ese diálogo o, en la TUI, `/skill NAME`. Una skill
@@ -90,6 +100,24 @@ está sujeta a permiso a menos que el servidor sea `trusted`. Los archivos `.ped
 definir servidores hasta que ejecutes `pedacito trust`. Adminístralos en **⚙ Settings → MCP Servers** o
 revisa la vista podada con `pedacito mcp list`. Referencia completa:
 [CONFIG.md](CONFIG.md#servidores-mcp-con-nombre).
+
+Los servidores MCP 2.0 también pueden llevar `scopes`, una tabla `oauth` (`client_id`,
+`authorization_url`, `token_url`) para OAuth 2.1 + PKCE con tokens en el llavero, y
+`allow_sampling` / `allow_elicitation` (ambos desactivados por defecto). Las `annotations` de
+herramienta (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) se convierten
+en un `risk_level`; las herramientas destructivas o de mundo abierto siempre preguntan antes.
+Cuando un servidor expone más de cuatro herramientas, el catálogo se reemplaza por una única
+acción `tool_search` que trae las mejores coincidencias a demanda. Gestiona el ciclo de vida
+con `pedacito mcp status|login|logout|restart`, y sirve las herramientas de solo lectura de
+Pedacito (`find`, `outline`, `callers`, `context`, `read`) con `pedacito mcp serve --root .`.
+
+## Búsqueda web conectable
+
+`web_search` corre una pila de proveedores conectables (`searxng` por defecto cuando
+`searxng_url` está configurado, más `brave`, `tavily`, `exa`, `google`, `deepseek` y una caída
+a DuckDuckGo). Cada petición se ancla contra SSRF, los resultados se filtran por
+`web_search_allow_domains` / `web_search_deny_domains` y llevan citas numeradas `[1]`…`[N]`.
+Consulta [CONFIG.md](CONFIG.md#búsqueda-web-conectable-web_search).
 
 ## Hooks JSON
 
@@ -168,3 +196,7 @@ Cualquier sección de prompt integrada puede reemplazarse por completo con un ar
 (por ejemplo `gather.md`, `edit_format.md`, `answer.md`). Una sobrescritura omite la guía integrada de la
 sección, así que conserva las instrucciones de formato en las que se apoya el motor. Consulta
 [ARCHITECTURE.md](ARCHITECTURE.md) para ver cómo se ensambla el prompt.
+
+`pedacito tune --from-traces` también puede proponer archivos de texto de guardrails (`.md`/`.txt`)
+bajo `.pedacito/skills/` o `.pedacito/prompts/` a partir de trayectorias registradas. Solo propone
+texto de prompt — nunca `.py` ni código de ejecución — y no escribe nada sin un `--apply` explícito.

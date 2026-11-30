@@ -190,7 +190,7 @@ Cada ruta de herramienta pasa por `security.resolve_safe_path(root, target)`:
    llamada lanza `SecurityError`.
 
 Los llamadores incluyen las herramientas de lectura, edición, escritura y renombrado (`pedacito/tools.py`,
-`pedacito/edits.py`, `pedacito/loop.py`, `pedacito/workspace.py`), la superficie de codemods
+`pedacito/edits.py`, `pedacito/loop/`, `pedacito/workspace.py`), la superficie de codemods
 deterministas (`pedacito/codemod.py`, que también aplica la misma contención a cada archivo
 que una receta añadiría o actualizaría), el comprobador de planes
 (`pedacito/plan.py`, que resuelve la ruta del plan y cada mención de archivo antes de que se ejecute
@@ -939,6 +939,35 @@ modificados y el diff se redactan antes de llegar a la página, y la página los
 nunca como HTML. Los identificadores de sesión se comprueban con un patrón simple antes de
 colocarlos en una URL del daemon.
 
+## Límites de automatización y retransmisión de v0.5.1
+
+- **`auto-classified` no omite la política.** Su sonda de entrada marca
+  observaciones sospechosas y la capa de salida aplica reglas deterministas
+  antes de un clasificador opcional de modelo rápido. Una clasificación
+  ambigua, con timeout o fallida deniega la acción. Siguen aplicándose
+  `EXEC_FIELDS`, la confianza del proyecto, las rutas seguras, las decisiones
+  de permisos y la compuerta de sandbox D14; el modo seguro sigue siendo de
+  solo lectura.
+- **El Blackboard coordina; no autoriza.** Las rutas `/v1/blackboard/*` solo
+  las sirve el daemon de loopback y requieren su token bearer. Los mensajes
+  tienen alcance de proyecto o global, y los bloqueos de rutas son avisos de
+  coordinación: no conceden acceso a archivos ni reemplazan
+  `security.resolve_safe_path` y los controles de escritura.
+- **Permission Relay es optativo y requiere confianza.**
+  `permission_relay_channels` está en `config.EXEC_FIELDS`; una configuración
+  de proyecto no confiable no puede elegir un destino de retransmisión externa.
+  Antes de enviar, cada URL pasa por `security.ssrf_error` y
+  `security.resolve_checked`; la petición se fija a la IP validada, se
+  desactivan los proxies del entorno y no se siguen redirecciones. Los cuerpos
+  se redactan y se escanean con `security.scan_text_for_secrets`; un secreto
+  residual cancela el envío.
+- **Las decisiones remotas fallan cerradas.** El callback debe coincidir con
+  un id de solicitud vigente y de un solo uso, y con una firma HMAC-SHA256 del
+  cuerpo canónico de solicitud/decisión. Los callbacks vencidos, repetidos,
+  desconocidos o inválidos, los timeouts y errores del relay deniegan el
+  permiso en vez de aprobarlo. `permission_relay_timeout_s` es de 120 segundos
+  por defecto; el envío del relay tiene un límite de cinco segundos.
+
 ## Autopsia, inspector de herramientas y `--allow-tool`
 
 - `pedacito autopsy`, el elemento de la GUI "¿Por qué falló?" y `GET /api/autopsy`
@@ -953,6 +982,82 @@ colocarlos en una URL del daemon.
   que la poda dinámica quitó. Nunca anula los ajustes `allow_*`, las puertas de capacidad
   y consentimiento, la confianza del proyecto, el motor de políticas ni el corredor de
   permisos. Una herramienta permitida sigue pidiendo cada permiso que necesite.
+
+## MCP 2.0, búsqueda web conectable y cuarentena de contaminación (v0.5.2)
+
+- **MCP 2.0** habla el protocolo `2025-03-26` (aceptando `2024-11-05`). Los servidores con
+  nombre pueden añadir `scopes`, una tabla `oauth` (`client_id`, `authorization_url`,
+  `token_url`) y `allow_sampling` / `allow_elicitation` (ambos false por defecto). OAuth usa
+  **OAuth 2.1 + PKCE S256** con verificación en tiempo constante del `state`, un callback de
+  loopback y un intercambio de token solo-HTTPS con `allow_redirects=False` y comprobación
+  SSRF; los tokens viven en el llavero del sistema (servicio `pedacito-mcp-oauth`) y se
+  refrescan automáticamente. Las `annotations` de herramienta (`readOnlyHint`,
+  `destructiveHint`, `idempotentHint`, `openWorldHint`) se pliegan en un `risk_level`; una
+  herramienta con `destructiveHint`/`openWorldHint`, o una herramienta de un servidor no
+  confiable, siempre requiere el corredor de permisos y nunca puede aprobarse automáticamente.
+- **El muestreo/elicitación iniciados por el servidor** (`sampling/createMessage`,
+  `elicitation/create`) se deniegan salvo que el servidor lo permita *y* el corredor lo
+  apruebe; el texto muestreado se limita (`max_tokens <= 1024`), se escanea en busca de
+  secretos, se redacta y se etiqueta como no confiable.
+- **La búsqueda web conectable** (`web_search_provider`, `searxng_url`,
+  `web_search_api_key_env`, `web_search_allow_domains`, `web_search_deny_domains`) ancla cada
+  petición de proveedor mediante `webfetch._PinnedAdapter` con `trust_env=False` y
+  `allow_redirects=False`, rechaza destinos loopback/privados/metadata salvo que estén
+  explícitamente en `fetch_allowed_hosts`, y cae a DuckDuckGo cuando un proveedor no está
+  configurado o es inalcanzable. Todas son `EXEC_FIELDS`, así que un `.pedacito.toml` no
+  confiable no puede habilitarlas.
+- **La cuarentena de contaminación** (`taint_mode`, predeterminado `warn`) registra las
+  observaciones no confiables en la sesión activa. Bajo `strict` (o `warn` con inyección
+  detectada) el turno queda en cuarentena: las capacidades que mutan (`shell`, `write`,
+  exfiltración de red, MCP destructivo) no pueden aprobarse por `auto-safe`/`auto-classified`
+  y deben pasar por el corredor humano, o fallar cerrado en modo desatendido con un evento
+  `taint_quarantined`.
+- **`pdc mcp serve`** expone solo herramientas de solo lectura de Pedacito (`find`,
+  `outline`, `callers`, `context`, `read`) por stdio, todas detrás de `resolve_safe_path` y
+  las exclusiones de archivos sensibles, con stdio UTF-8 en toda plataforma.
+
+## Registros de paquetes y artefactos de revisión (v0.5.2)
+
+**Registros.** Un registro es solo un índice, y sus entradas son metadatos inertes. `pdc pkg install NOMBRE` desde un registro:
+
+1. prepara el paquete en un directorio temporal (Git usa `git` solo con argv y `shell=False`; los orígenes locales rechazan enlaces y puntos de reparse);
+2. compara el digest del árbol preparado con el `sha256` de la entrada y rechaza cualquier diferencia, incluso un solo byte cambiado;
+3. compara el nombre y la versión del manifiesto con la entrada;
+4. ejecuta `packages.audit_package` y rechaza los paquetes de alto riesgo salvo que `--allow-untrusted` los confirme.
+
+Solo entonces el paquete entra en la ruta de instalación normal, donde sigue sin confianza hasta `pdc trust --package`. Los índices HTTPS pasan por el adaptador con anclaje SSRF: el host se resuelve una vez, se evalúa cada dirección devuelta, la conexión queda anclada a la IP validada y las redirecciones se rechazan. Un índice que contenga texto con apariencia de credenciales nunca se guarda en caché. `package_registries` está en `EXEC_FIELDS`, así que un archivo del proyecto no puede añadir un registro sin `pedacito trust`.
+
+**Artefactos de revisión.** Los artefactos se generan de forma determinista, sin llamadas al modelo ni red. Cada cuerpo pierde `<script src>` externos, `<link>`, etiquetas de incrustación, `@import` y subrecursos remotos `http(s)://`; después pasa por el redactor de exportación y se limita a 512 KB antes de guardarse. Los IDs de artefacto deben cumplir `^[A-Za-z0-9._-]+$` y no pueden ser nombres de dispositivo de Windows ni contener recorridos de ruta. La GUI sirve los artefactos con la CSP de vista previa de origen opaco (`sandbox allow-scripts allow-forms allow-modals`, sin `allow-same-origin`) y los enmarca con `sandbox="allow-scripts"`, de modo que un panel no puede llegar al origen de la GUI. `pdc export --include-artifacts` incrusta SVG como imágenes `data:` y HTML como código escapado, bajo `default-src 'none'; style-src 'unsafe-inline'; img-src data:`, así que ningún cuerpo de artefacto se ejecuta en una exportación.
+
+## Espacio de trabajo remoto seguro y PWA móvil
+
+`pdc serve --host DIR --allow-remote` expone la GUI web por la red como una PWA de
+revisión móvil, estrictamente opcional y de solo lectura por defecto. Las invariantes
+duras:
+
+- **Se rechaza el enlace no loopback** salvo que se pase `--allow-remote` **y** se
+  configure TLS (`--tls-cert` + `--tls-key`, o `--tls-self-signed` creando un certificado
+  autofirmado efímero mediante `openssl` solo con argv), o se pase un `--insecure-lan-http`
+  explícito para una VPN/túnel SSH de confianza (con una advertencia clara).
+- **Vinculación de dispositivos** (`PairingManager`): un código de un solo uso de 8
+  caracteres (TTL de 5 min, `hmac.compare_digest` en tiempo constante) se intercambia en
+  `POST /api/remote/pair` por un token portador HMAC-SHA256 de corta duración
+  (`remote_token_ttl_s`, por defecto 1 h, máximo 24 h), revocable en
+  `POST /api/remote/revoke`.
+- **CSRF y limitación de velocidad**: las peticiones que mutan requieren
+  `Authorization: Bearer <token>` y un `X-Pedacito-CSRF` coincidente; un token bucket por
+  IP limita la vinculación (5 / 5 min) y las peticiones de API (120 / min), devolviendo
+  HTTP 429.
+- **Solo lectura por defecto** (`remote_read_only = true`): las sesiones remotas/PWA
+  inspeccionan diffs, estado y registros y aprueban/deniegan avisos de permiso mediante
+  `POST /api/remote/permission`, pero no pueden escribir archivos ni ejecutar comandos de
+  shell salvo que se pase `--remote-write`.
+- `remote_allow`, `remote_token_ttl_s` y `remote_read_only` son `EXEC_FIELDS`, por lo que
+  una `.pedacito.toml` no confiable no puede habilitar un enlace remoto.
+  `pdc connect usuario@host:/proyecto` abre un túnel `ssh -N -L` solo con argv y rechaza
+  destinos con `-` inicial, por lo que la inyección de opciones SSH es imposible. El
+  service worker de la PWA cachea solo el shell estático de la interfaz, nunca las
+  respuestas de API ni los tokens.
 
 ## Reportar una vulnerabilidad
 

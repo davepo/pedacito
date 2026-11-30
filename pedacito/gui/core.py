@@ -39,6 +39,10 @@ from ..index import INDEX_VERSION
 
 RECENT_FILE = USER_CONFIG.parent / "gui_recent.json"
 MAX_RECENT = 8
+# (mtime_ns, size) -> recent list, so the /api/state poll never re-reads the
+# recents file; `remember_recent` refreshes it after a write.
+_recent_cache: tuple | None = None
+_recent_lock = threading.Lock()
 MAX_MESSAGES = 600
 MAX_TERM_CHARS = 200_000
 # Live reasoning/content buffers for the stream drawer: keep the newest tail
@@ -301,21 +305,40 @@ def detect_index_meta(root) -> dict:
 
 
 def load_recent() -> list[str]:
-    """The most-recently-opened project paths, newest first."""
+    """The most-recently-opened project paths, newest first. Cached by
+    `(mtime_ns, size)` so the once-a-second `/api/state` poll never re-reads
+    the file; `remember_recent` refreshes the cache when it writes."""
+    global _recent_cache
+    try:
+        st = RECENT_FILE.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return []
+    with _recent_lock:
+        hit = _recent_cache
+        if hit is not None and hit[0] == stamp:
+            return list(hit[1])
     try:
         data = json.loads(RECENT_FILE.read_text(encoding="utf-8",
                                                 errors="replace"))
-        return [str(p) for p in data][:MAX_RECENT]
+        result = [str(p) for p in data][:MAX_RECENT]
     except (OSError, ValueError):
         return []
+    with _recent_lock:
+        _recent_cache = (stamp, result)
+    return list(result)
 
 
 def remember_recent(root: str) -> None:
+    global _recent_cache
     recent = [root] + [r for r in load_recent() if r != root]
+    recent = recent[:MAX_RECENT]
     try:
         RECENT_FILE.parent.mkdir(parents=True, exist_ok=True)
-        RECENT_FILE.write_text(json.dumps(recent[:MAX_RECENT]),
-                               encoding="utf-8")
+        RECENT_FILE.write_text(json.dumps(recent), encoding="utf-8")
+        st = RECENT_FILE.stat()
+        with _recent_lock:
+            _recent_cache = ((st.st_mtime_ns, st.st_size), recent)
     except OSError:
         pass  # a lost recents list is not worth failing a request over
 
@@ -666,6 +689,10 @@ class State:
 
         self.last_backup_dir: Path | None = None
         self.last_auto: dict = {}
+        # Backup-list cache for the /api/state poll: (root, backups-dir
+        # mtime_ns) -> [Path]. A backup/restore/prune changes the dir's mtime
+        # and therefore invalidates it.
+        self._backups_cache: tuple[tuple, list] | None = None
         self.plan_path: Path | None = None
         # Most recent built-in benchmark result (see pedacito.benchmarks and
         # gui.jobs.run_benchmark). Kept in memory so the Benchmarks dialog can
@@ -976,6 +1003,27 @@ class State:
         with self.lock:
             self._detect_test = (key[0], key[1], cmd, now)
         return cmd
+
+    def list_backups_cached(self, root: Path | None) -> list:
+        """The workspace's backup snapshots, cached by the backups dir's
+        `mtime_ns` so the once-a-second `/api/state` poll does not re-walk it.
+        A backup/restore/prune changes the dir's mtime and invalidates it."""
+        if root is None:
+            return []
+        d = workspace.state_dir(root, workspace.BACKUP_DIR)
+        try:
+            st = d.stat()
+            stamp = (str(root), st.st_mtime_ns)
+        except OSError:
+            return []
+        with self.lock:
+            cached = self._backups_cache
+            if cached is not None and cached[0] == stamp:
+                return list(cached[1])
+        snaps = workspace.list_backups(root)
+        with self.lock:
+            self._backups_cache = (stamp, list(snaps))
+        return snaps
 
     def scratchpad_path(self) -> Path:
         """A per-user, project-less workspace for New-mode prompt refinement.
@@ -2285,8 +2333,8 @@ class State:
                 calibration = {}
         details = profile_catalog(cfg, calibration)
         recent = load_recent()
-        snapshots = [p.name for p in
-                     (workspace.list_backups(root)[:8] if root else [])]
+        snapshots = [p.name for p in (self.list_backups_cached(root)[:8]
+                                      if root else [])]
         needs_setup = not USER_CONFIG.exists()
         engine_payload = self.engine()
         # Resolving "auto" may read the model card from disk: outside the lock.
@@ -2451,6 +2499,8 @@ class State:
                 "execution_mode": (str(getattr(cfg, "execution_mode",
                                                "two_phase") or "two_phase")
                                    if cfg else "two_phase"),
+                "permission_mode": (str(getattr(cfg, "permission_mode", "ask")
+                                         or "ask") if cfg else "ask"),
                 "resolved_execution_mode": resolved_mode,
                 "reasoning_capable": bool(cfg) and (
                     config_mod.is_local_moe(cfg)

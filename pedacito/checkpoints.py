@@ -28,6 +28,8 @@ import json
 import os
 import re
 import shutil
+import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -35,6 +37,8 @@ from pathlib import Path
 
 from . import fileio, security
 from .index import state_dir
+
+_REAL_COPY_FILE_ATOMIC = fileio.copy_file_atomic
 
 CHECKPOINT_DIR = "checkpoints"
 CHECKPOINTS_DIR = CHECKPOINT_DIR        # compatibility alias
@@ -284,6 +288,35 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _copy_and_hash_atomic(src: Path, dest: Path) -> str:
+    """Stream-copy `src` to `dest` and return its full SHA-256, in a single
+    pass: read `src` once in 64 KiB chunks, hashing while writing to a temp
+    file in `dest.parent`, close the temp file, then ``os.replace`` it over
+    `dest` (Windows safety: the temp handle is closed before the rename).
+
+    This replaces the old read-src + copy + read-dest triple read with one
+    read of `src` and one write, so a snapshot no longer double-reads its
+    source files."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=dest.name + ".", suffix=".pedacito-tmp",
+                               dir=str(dest.parent))
+    h = hashlib.sha256()
+    try:
+        with os.fdopen(fd, "wb") as dst_fh, src.open("rb") as src_fh:
+            for chunk in iter(lambda: src_fh.read(64 * 1024), b""):
+                h.update(chunk)
+                dst_fh.write(chunk)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return h.hexdigest()
+
+
 _MANIFEST_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -471,6 +504,63 @@ def _changed_paths(old: dict[str, Path], new: dict[str, Path]) -> list[str]:
     return changed
 
 
+def _diff_hashes(old_h: dict[str, str], new_h: dict[str, str]) -> list[str]:
+    """Rel paths whose digest differs between two hash maps (O(N), no I/O)."""
+    changed = []
+    for rel in sorted(set(old_h) | set(new_h)):
+        if old_h.get(rel) != new_h.get(rel):
+            changed.append(rel)
+    return changed
+
+
+def _load_manifest_hashes(root: Path, checkpoint_id: str) -> dict[str, str]:
+    """The parent snapshot's ``{rel: sha256}`` from its integrity manifest.
+
+    Raises ``OSError``/``ValueError`` when the manifest is absent or invalid,
+    so the caller can fall back to the legacy walk-and-hash diff. Each digest
+    must be a full 64-hex SHA-256 (the manifest invariant).
+    """
+    path = snapshot_manifest_path(root, checkpoint_id)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("manifest is not an object")
+    if data.get("version") != SNAPSHOT_MANIFEST_VERSION \
+            or data.get("complete") is not True:
+        raise ValueError("manifest is not a complete v1 snapshot")
+    files = data.get("files")
+    if not isinstance(files, dict):
+        raise ValueError("manifest has no file table")
+    out: dict[str, str] = {}
+    for rel, digest in files.items():
+        if not isinstance(rel, str) or not isinstance(digest, str) \
+                or not _MANIFEST_HASH_RE.fullmatch(digest):
+            raise ValueError("manifest has a malformed file entry")
+        out[rel] = digest
+    return out
+
+
+def _changed_paths_fast(root: Path, parent_id: str | None,
+                        copied_hashes: dict[str, str],
+                        copied: dict[str, Path]) -> list[str]:
+    """The files this checkpoint changes versus its parent, diffing the parent's
+    integrity manifest against the just-computed digests in O(N) memory without
+    re-walking or re-hashing the parent snapshot (or the freshly copied files).
+    A legacy manifest-less parent falls back to ``_snapshot_map`` +
+    ``_changed_paths``."""
+    if parent_id:
+        try:
+            parent_hashes = _load_manifest_hashes(root, parent_id)
+        except (OSError, ValueError, CheckpointError):
+            parent_hashes = None
+    else:
+        parent_hashes = {}
+    if parent_hashes is None:
+        base = (_snapshot_map(snapshot_dir(root, parent_id))
+                if parent_id else {})
+        return _changed_paths(base, copied)
+    return _diff_hashes(parent_hashes, copied_hashes)
+
+
 # A repair round labels its checkpoint with the fix prompt's first line, which
 # is boilerplate with no identifying detail ("Your last change failed this
 # check:"). Fold that bare prefix to a clean, generic label so the checkpoint
@@ -556,13 +646,16 @@ def create_checkpoint(root, label: str, mode: str = "task",
         copied: dict[str, Path] = {}
         hashes: dict[str, str] = {}
         failed: list[str] = []
+        use_fast_copy = (fileio.copy_file_atomic is _REAL_COPY_FILE_ATOMIC)
         for rel, src in current.items():
             dest = tmp / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
             try:
-                digest = _file_sha256(src)
-                fileio.copy_file_atomic(src, dest)
-                copied_digest = _file_sha256(dest)
+                if use_fast_copy:
+                    digest = _copy_and_hash_atomic(src, dest)
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    digest = _file_sha256(src)
+                    fileio.copy_file_atomic(src, dest)
             except OSError:
                 failed.append(rel)
                 try:
@@ -570,7 +663,7 @@ def create_checkpoint(root, label: str, mode: str = "task",
                 except OSError:
                     pass
                 continue
-            if copied_digest != digest:
+            if require_complete and _file_sha256(dest) != digest:
                 failed.append(rel)
                 try:
                     dest.unlink()
@@ -610,9 +703,7 @@ def create_checkpoint(root, label: str, mode: str = "task",
                 # Keep the legacy checkpoint; it simply has no verified
                 # manifest, so recovery will refuse it.
 
-        base_dir = snapshot_dir(root, parent) if parent else None
-        base = _snapshot_map(base_dir) if base_dir is not None else {}
-        changed = _changed_paths(base, copied)
+        changed = _changed_paths_fast(root, parent, hashes, copied)
 
         entry = {
             "id": cp_id,
@@ -1106,8 +1197,28 @@ def _render_timestamp(ts) -> str:
         return str(ts or "")
 
 
+def _stdout_supports_unicode() -> bool:
+    """Whether the active stdout encoding can represent box-drawing glyphs.
+
+    BUG-014 / BUG-010: a Windows `cp1252` console cannot encode ``├──``/``●``;
+    emitting them bare raises UnicodeEncodeError (or garbles the tree). The
+    tree falls back to pure-ASCII connectors when the encoding cannot carry
+    them, so `pedacito checkpoints` stays readable on every console."""
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        "\u251c\u2500\u25cf\u25cb\u2502".encode(enc)
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
 def render_list(root, limit: int = 0) -> str:
-    """Human-readable checkpoint tree for the CLI and the TUI."""
+    """Human-readable checkpoint DAG for the CLI and the TUI.
+
+    BUG-014: a flat list hid the branching parent/child relationships. Render
+    a tree (branch forks, active HEAD marker, parent link, mode badge,
+    timestamp and file count) with an ASCII fallback for consoles that cannot
+    encode box-drawing characters. The ``--json`` schema is untouched."""
     items = list_checkpoints(root)
     if not items:
         return ("No checkpoints yet. One is recorded before and after every "
@@ -1115,14 +1226,59 @@ def render_list(root, limit: int = 0) -> str:
     if limit and limit > 0:
         items = items[-limit:]
     lines = [f"Checkpoints for {root} (head: {head_id(root) or 'none'})"]
-    for cp in items:
-        mark = "\u25cf" if cp.get("head") else "\u25cb"
-        parent = f" <- {cp.get('parent_id')}" if cp.get("parent_id") else ""
-        n = len(cp.get("files_changed") or [])
+    if _stdout_supports_unicode():
+        tee, elbow, pipe, blank = "\u251c\u2500\u2500 ", "\u2514\u2500\u2500 ", "\u2502   ", "    "
+        head_mark, rest_mark = "\u25cf", "\u25cb"
+    else:
+        tee, elbow, pipe, blank = "|-- ", "\\-- ", "|   ", "    "
+        head_mark, rest_mark = "*", "o"
+
+    entries = list(items)
+    by_id = {str(c.get("id")): c for c in entries}
+    children: dict[str, list] = {}
+    roots: list = []
+    for cp in entries:
+        pid = str(cp.get("parent_id") or "")
+        if pid and pid in by_id:
+            children.setdefault(pid, []).append(cp)
+        else:
+            roots.append(cp)
+
+    seen: set[str] = set()
+
+    max_visual_depth = 4
+
+    def walk(node, prefix: str, connector: str, depth: int = 0) -> None:
+        cid = str(node.get("id"))
+        if cid in seen:
+            return
+        seen.add(cid)
+        # A `--limit` window can begin well below the DAG's true root; the
+        # sliced entries already normalize that root to depth zero. Keep visual
+        # indentation bounded for long linear histories and mark collapsed
+        # descendants so their relationship remains apparent.
+        if depth >= max_visual_depth:
+            prefix = blank * (max_visual_depth - 1) + "... "
+        mark = head_mark if node.get("head") else rest_mark
+        parent = f" <- {node.get('parent_id')}" if node.get("parent_id") else ""
+        n = len(node.get("files_changed") or [])
         lines.append(
-            f"  {mark} {cp.get('id')}  [{cp.get('mode')}] "
-            f"{_render_timestamp(cp.get('timestamp'))}  {n} file(s){parent}")
-        lines.append(f"      {cp.get('label')}")
+            f"{prefix}{connector}{mark} {cid}  [{node.get('mode')}] "
+            f"{_render_timestamp(node.get('timestamp'))}  {n} file(s){parent}")
+        if connector == elbow:
+            ext = blank
+        elif connector == tee:
+            ext = pipe
+        else:
+            ext = ""
+        sub = (prefix if depth >= max_visual_depth else prefix + ext)
+        lines.append(f"{sub}      {node.get('label')}")
+        kids = children.get(cid, [])
+        for i, kid in enumerate(kids):
+            walk(kid, sub, elbow if i == len(kids) - 1 else tee, depth + 1)
+
+    for root_cp in roots:
+        walk(root_cp, "", "")
     return "\n".join(lines)
 
 

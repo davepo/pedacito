@@ -50,10 +50,12 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-import requests
-
 from . import safety
+from ._lazy import LazyModule
 from .session_ctx import ContextThreadPoolExecutor
+
+# `requests` is deferred to first use so importing this module never loads it.
+requests = LazyModule("requests")
 
 GIB = 1024 ** 3
 MEMINFO_PATH = Path("/proc/meminfo")

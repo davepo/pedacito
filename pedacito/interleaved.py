@@ -44,6 +44,8 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import contextvars
+import concurrent.futures
 import fnmatch
 import inspect
 import io
@@ -74,6 +76,10 @@ STOP_ERROR = "error"
 
 MAX_CALLS_PER_TURN = 8
 MAX_OBSERVATION_CHARS = 12000
+READ_ONLY_INTERLEAVED_TOOLS = frozenset({
+    "read", "grep", "find", "outline", "callers", "context", "usages",
+    "lsp", "api", "diff", "git",
+})
 FRONTEND_EXTS = (".html", ".htm", ".js", ".mjs", ".cjs", ".jsx", ".ts",
                  ".tsx", ".mts", ".cts", ".css")
 
@@ -1059,6 +1065,7 @@ class _ToolRunner:
         self.last_test_revision = -1       # ws.revision at the last test run
         self.turn = 0
         self.read_files: set[str] = set()
+        self._read_files_lock = threading.RLock()
         self._named: set[str] | None = None
 
     # ------------------------------------------------------------ routing
@@ -1124,7 +1131,8 @@ class _ToolRunner:
                 return ToolOutcome(blocked, ok=False)
             text = self.ws.read(file, allow_sensitive=True)
         rel = self.ws.resolve(file, allow_sensitive=True)
-        self.read_files.add(rel)
+        with self._read_files_lock:
+            self.read_files.add(rel)
         lines = text.split("\n")
         if lines and lines[-1] == "":
             lines.pop()
@@ -1682,6 +1690,9 @@ class _Loop:
         self.t0 = time.time()
         self._user0 = ""
         self._system: str | None = None
+        from . import context_manager as context_manager_mod
+        self.context_manager = context_manager_mod.ContextManager(
+            self.cfg, provider_kind=str(getattr(self.cfg, "provider", "") or ""))
 
     # ----------------------------------------------------------- events
     def emit(self, kind: str, **fields) -> None:
@@ -1772,17 +1783,77 @@ class _Loop:
         except Exception:
             return schema_tokens + estimate_messages(self.messages)
 
+    def _compact_json_history(self, keep_pairs: int) -> bool:
+        """Use the unified digester for JSON-mode tool/result conversations."""
+        if self.io.mode != "json" or len(self.messages) < 6:
+            return False
+        from . import fold as fold_mod
+        original = [dict(message) for message in self.messages]
+        candidate = [dict(message) for message in original]
+        keep_pairs = max(1, int(keep_pairs))
+        max_chars = max(500, min(2500, int(self._window() * 3.6 * 0.10)))
+        compacted = self.context_manager.compact(
+            candidate, mode="fold_middle", keep_pairs=keep_pairs,
+            max_chars=max_chars,
+        )
+        if not compacted.compacted or not compacted.prefix_preserved \
+                or len(candidate) < 4:
+            return False
+        state = candidate[3].get("content")
+        if not isinstance(state, str) or not state.startswith(fold_mod.STATE_HEAD):
+            return False
+
+        end = len(original) - 2 * keep_pairs
+        while end > 2 and original[end].get("role") != "assistant":
+            end -= 1
+        starts: list[int] = []
+        cursor = 2
+        for record in self.records:
+            starts.append(cursor)
+            cursor += len(self._render_record(record))
+        if end not in starts:
+            return False
+        folded_start = next(
+            (i for i, start in enumerate(starts) if start == 2), None)
+        folded_end = starts.index(end)
+        if folded_start is None or folded_end <= folded_start:
+            return False
+        folded_record = {
+            "turn": ModelTurn(),
+            "calls": [],
+            "results": [],
+            "content": fold_mod._FOLDED_ACTION,
+            "nudge": state,
+        }
+        self.records = (self.records[:folded_start] + [folded_record]
+                        + self.records[folded_end:])
+        prefix_before = self.context_manager.prefix_hash(original)
+        self.folds += 1
+        self._rerender()
+        if self.context_manager.prefix_hash(self.messages) != prefix_before:
+            raise RuntimeError("interleaved compaction changed the prompt prefix")
+        return True
+
     def _fold_if_needed(self, force: bool = False) -> bool:
         """One fold point: when the window is nearly full, shrink OLDER tool
         results to one-line stubs (keeping the newest few verbatim). The
         system prompt, tool schema, first user turn and the assistant/tool
         call structure are never touched."""
         window = self._window()
-        if not force and (window <= 0 or self._estimate() < 0.85 * window):
+        ratio = float(getattr(self.cfg, "context_compaction_ratio", 0.78)
+                      or 0.78)
+        schema_tokens = _estimate_tokens(json.dumps(self.schemas))
+        if not force and (
+                window <= 0 or not self.context_manager.should_compact(
+                    self.messages, window_tokens=max(1, window - schema_tokens),
+                    pressure_ratio=ratio)):
             return False
+        prefix_before = self.context_manager.prefix_hash(self.messages)
         keep = 2 if force else 4
         est = self._estimate()
         target = 0.6 * window
+        if self._compact_json_history(keep):
+            return True
         changed = False
         candidates = [r for r in self.records if r["calls"]]
         for rec in (candidates[:-keep] if keep else candidates):
@@ -1800,6 +1871,11 @@ class _Loop:
         if changed:
             self.folds += 1
             self._rerender()
+            # The two-message prefix is never part of an interleaved fold.
+            if self.context_manager.prefix_hash(self.messages) != prefix_before:
+                self._system = None
+                self._rerender()
+                raise RuntimeError("interleaved compaction changed the prompt prefix")
         return changed
 
     # ------------------------------------------------------------ leases
@@ -1932,49 +2008,126 @@ class _Loop:
         res = self.result
         self.text_nudges = 0
         self.runner.turn = res.turns
-        results: list[str] = []
+        results: list[str | None] = [None] * len(calls)
         progressed = False
         finished = False
         stop = ""
-        for call in calls:
-            if finished or stop:
-                results.append("[cancelled before this call ran]"
-                               if stop == STOP_CANCELLED else
-                               "[skipped: the run already ended this turn]")
-                continue
-            if _cancelled(self.cancel_event, self.agent):
-                stop = STOP_CANCELLED
-                results.append("[cancelled before this call ran]")
-                continue
+        workers = max(1, min(8, int(getattr(
+            self.cfg, "max_read_batch_workers", 4) or 1)))
+
+        def is_batchable(call: ToolCall) -> bool:
+            if call.name not in READ_ONLY_INTERLEAVED_TOOLS:
+                return False
+            # A sensitive read may trigger an interactive permission request;
+            # such calls must stay on the main loop thread.
+            if call.name == "read":
+                file = _as_text(_arg(call.arguments, "file", "path", "filename"))
+                if file and security.is_sensitive_path(file):
+                    return False
+            return True
+
+        def emit_call(call: ToolCall) -> None:
             res.tool_calls += 1
             self.emit("tool_call", name=call.name, id=call.id,
                       args=_brief(call.arguments))
+
+        def merge_outcome(index: int, call: ToolCall,
+                          outcome: ToolOutcome) -> None:
+            nonlocal progressed, finished, stop
             sig = _signature(call, self.ws.revision)
-            if call.name == "finish":
-                outcome = self._finish(call)
-                finished = outcome.finish
-            else:
-                outcome = self.runner.run(call)
             novel = sig not in self.seen
             self.seen.add(sig)
             if outcome.staged or (outcome.ok and novel):
                 progressed = True
-            results.append(outcome.text)
+            results[index] = outcome.text
             self.emit("tool_result", name=call.name, id=call.id, ok=outcome.ok,
                       chars=len(outcome.text), preview=outcome.text[:300],
                       novel=novel, gate_errors=len(outcome.gate_errors),
                       obs_code=autopsy_mod.classify_observation(outcome.text))
-            if finished:
+            if outcome.finish:
+                finished = True
                 res.summary = outcome.summary
             max_sec = float(getattr(self.cfg, "max_task_seconds", 0) or 0)
             if not stop and max_sec and time.time() - self.t0 >= max_sec \
                     and not finished:
                 stop = STOP_SECONDS
+
+        def cancelled_or_skipped(index: int) -> None:
+            results[index] = (
+                "[cancelled before this call ran]" if stop == STOP_CANCELLED
+                else "[skipped: the run already ended this turn]")
+
+        def invoke(call: ToolCall) -> ToolOutcome:
+            if call.name == "finish":
+                return self._finish(call)
+            return self.runner.run(call)
+
+        index = 0
+        while index < len(calls):
+            if finished or stop:
+                cancelled_or_skipped(index)
+                index += 1
+                continue
+            if _cancelled(self.cancel_event, self.agent):
+                stop = STOP_CANCELLED
+                cancelled_or_skipped(index)
+                index += 1
+                continue
+
+            end = index + 1
+            if is_batchable(calls[index]):
+                while end < len(calls) and is_batchable(calls[end]):
+                    end += 1
+            batch = end - index >= 2
+            if batch:
+                batch_calls = calls[index:end]
+                for call in batch_calls:
+                    emit_call(call)
+                with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=min(len(batch_calls), workers),
+                        thread_name_prefix="pedacito-read") as executor:
+                    futures = []
+                    for call in batch_calls:
+                        ctx = contextvars.copy_context()
+                        futures.append(executor.submit(
+                            ctx.run, self.runner.run, call))
+                    outcomes = []
+                    for call, future in zip(batch_calls, futures):
+                        try:
+                            outcomes.append(future.result())
+                        except Exception as exc:
+                            outcomes.append(ToolOutcome(
+                                f"ERROR: `{call.name}` failed unexpectedly "
+                                f"({type(exc).__name__}: {str(exc)[:200]}).",
+                                ok=False))
+                # Shared transcript, seen-set and events are touched only here,
+                # on the main thread and in original model-call order.
+                for offset, (call, outcome) in enumerate(
+                        zip(batch_calls, outcomes)):
+                    merge_outcome(index + offset, call, outcome)
+                if not stop and _cancelled(self.cancel_event, self.agent):
+                    stop = STOP_CANCELLED
+                index = end
+                continue
+
+            call = calls[index]
+            emit_call(call)
+            try:
+                outcome = invoke(call)
+            except Exception as exc:
+                outcome = ToolOutcome(
+                    f"ERROR: `{call.name}` failed unexpectedly "
+                    f"({type(exc).__name__}: {str(exc)[:200]}).", ok=False)
+            merge_outcome(index, call, outcome)
+            index += 1
+
+        full_calls = list(calls)
         for extra in turn.tool_calls[MAX_CALLS_PER_TURN:]:
-            calls = calls + [extra]
+            full_calls.append(extra)
             results.append(f"[skipped: at most {MAX_CALLS_PER_TURN} tool calls "
                            "per turn]")
-        self._append({"turn": turn, "calls": calls, "results": results,
+        self._append({"turn": turn, "calls": full_calls,
+                      "results": [str(r or "") for r in results],
                       "content": turn.content})
         if finished:
             return STOP_FINISH

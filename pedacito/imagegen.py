@@ -26,9 +26,11 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-import requests
-
 from . import fileio, security
+from ._lazy import LazyModule
+
+# `requests` is deferred to first use so importing this module never loads it.
+requests = LazyModule("requests")
 
 
 class ImageGenError(RuntimeError):

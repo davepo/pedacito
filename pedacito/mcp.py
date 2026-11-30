@@ -51,13 +51,16 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
 from . import proc, safety, security
 
 _REAL_URLOPEN = urllib.request.urlopen
 
-PROTOCOL_VERSION = "2024-11-05"
+PROTOCOL_VERSION = "2025-03-26"
+_ACCEPTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+MCP_MAX_ACTIVE_TOOLS = 4
 _CATALOG_LOCK = threading.Lock()
 _SESSIONS_LOCK = threading.RLock()
 _EOF = object()
@@ -78,6 +81,24 @@ _RETRY_UNAVAILABLE_AFTER = 30.0
 # ITS servers, never a sibling's.
 _SESSIONS: dict[str, "_Session"] = {}
 _REGISTERED_SESSIONS: set[str] = set()
+
+# Server-initiated sampling/elicitation callbacks. None = the request is denied
+# (MCP sampling/elicitation is opt-in AND permission-gated). Register one via
+# `set_sampling_handler` / `set_elicitation_handler`; the callback returns
+# (allowed: bool, text: str). Sampling text is capped and redacted before it is
+# echoed back to the server.
+_SAMPLING_HANDLER = None
+_ELICITATION_HANDLER = None
+
+
+def set_sampling_handler(fn) -> None:
+    global _SAMPLING_HANDLER
+    _SAMPLING_HANDLER = fn
+
+
+def set_elicitation_handler(fn) -> None:
+    global _ELICITATION_HANDLER
+    _ELICITATION_HANDLER = fn
 
 
 def _sid() -> str:
@@ -161,9 +182,13 @@ def _split_command(cmd: str) -> list[str]:
 
 class _Session:
     def __init__(self, command: str, timeout: int = 30, *, argv=None,
-                 env: dict | None = None):
+                 env: dict | None = None, allow_sampling: bool = False,
+                 allow_elicitation: bool = False, name: str = ""):
         self.command = command
+        self.name = name or _server_name(command)
         self.timeout = max(1, timeout)
+        self.allow_sampling = bool(allow_sampling)
+        self.allow_elicitation = bool(allow_elicitation)
         self._q: queue.Queue = queue.Queue()
         self._io_lock = threading.Lock()
         self._req_lock = threading.Lock()
@@ -199,11 +224,81 @@ class _Session:
                 except ValueError:
                     continue
                 if isinstance(msg, dict):
-                    self._q.put(msg)
+                    if msg.get("id") is not None and msg.get("method"):
+                        # A server-initiated request (sampling/elicitation/...)
+                        # is answered inline so `request()` never sees it.
+                        self._handle_server_request(msg)
+                    else:
+                        self._q.put(msg)
         except Exception:
             pass
         finally:
             self._q.put(_EOF)
+
+    def _reply_error(self, rid, code: int, message: str):
+        self._send({"jsonrpc": "2.0", "id": rid,
+                    "error": {"code": code, "message": message}})
+
+    def _reply_result(self, rid, result):
+        self._send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+    def _handle_server_request(self, msg):
+        rid = msg.get("id")
+        if rid is None:
+            return
+        method = str(msg.get("method") or "")
+        params = msg.get("params") or {}
+        if not isinstance(params, dict):
+            params = {}
+        if method == "sampling/createMessage":
+            if not self.allow_sampling:
+                self._reply_error(rid, -32601,
+                                  "sampling denied: allow_sampling = false")
+                return
+            handler = _SAMPLING_HANDLER
+            if handler is None:
+                self._reply_error(rid, -32601,
+                                  "sampling denied: no handler registered")
+                return
+            try:
+                allowed, text = handler(self.name, method, params)
+            except Exception:
+                allowed, text = False, ""
+            if not allowed:
+                self._reply_error(rid, -32601,
+                                  "sampling denied by the permission broker")
+                return
+            # Cap the sampled reply and redact any secret it might contain.
+            text = safety.redact(str(text or ""))[:4096]
+            self._reply_result(rid, {
+                "role": "assistant",
+                "content": {"type": "text", "text": text},
+                "model": "pedacito",
+                "stopReason": "endTurn",
+            })
+            return
+        if method == "elicitation/create":
+            if not self.allow_elicitation:
+                self._reply_error(rid, -32601,
+                                  "elicitation denied: allow_elicitation = false")
+                return
+            handler = _ELICITATION_HANDLER
+            if handler is None:
+                self._reply_error(rid, -32601,
+                                  "elicitation denied: no handler registered")
+                return
+            try:
+                allowed, text = handler(self.name, method, params)
+            except Exception:
+                allowed, text = False, ""
+            if not allowed:
+                self._reply_error(rid, -32601,
+                                  "elicitation denied by the permission broker")
+                return
+            self._reply_result(rid, {"action": "accept",
+                                     "content": safety.redact(str(text or ""))[:4096]})
+            return
+        self._reply_error(rid, -32601, f"method not supported: {method}")
 
     def _send(self, obj: dict):
         with self._io_lock:
@@ -331,34 +426,34 @@ def _live_session(cmd: str, timeout: int) -> "_Session":
     return s
 
 
-def _drop_session(cmd: str) -> None:
-    """Close and forget `cmd`'s cached session after a failure."""
-    key = _key(_sid(), cmd)
+def _drop_cached_session(store: dict[str, Any], target: str) -> None:
+    """Close and forget one cached session after a failure."""
+    key = _key(_sid(), target)
     with _SESSIONS_LOCK:
-        s = _SESSIONS.pop(key, None)
+        s = store.pop(key, None)
     if s is not None:
         s.close()
+
+
+def _drop_session(cmd: str) -> None:
+    """Close and forget `cmd`'s cached session after a failure."""
+    _drop_cached_session(_SESSIONS, cmd)
 
 
 def close_all() -> None:
     """Close every cached MCP session. Registered with atexit so a kept-alive
     server never outlives the process; tests call it between cases."""
+    to_close: list[Any] = []
     with _SESSIONS_LOCK:
-        legacy = list(_SESSIONS.values())
-        _SESSIONS.clear()
+        for store in (_SESSIONS, _NAMED_SESSIONS):
+            to_close.extend(store.values())
+            store.clear()
         _COOLDOWN.clear()
-        named = list(_NAMED_SESSIONS.values())
-        _NAMED_SESSIONS.clear()
     with _CATALOG_LOCK:
-        _EXTRA_CACHE.clear()
-        _EXTRA_TIME.clear()
-        _CATALOG_CACHE.clear()
-        _CATALOG_TIME.clear()
-        _NAMED_TOOLS.clear()
-        _NAMED_TOOLS_TIME.clear()
-    for s in legacy:
-        s.close()
-    for s in named:
+        for cache in (_EXTRA_CACHE, _EXTRA_TIME, _CATALOG_CACHE,
+                      _CATALOG_TIME, _NAMED_TOOLS, _NAMED_TOOLS_TIME):
+            cache.clear()
+    for s in to_close:
         s.close()
 
 
@@ -366,23 +461,29 @@ def close_session(session_id: str) -> None:
     """Close and forget every MCP session owned by one session (legacy and
     named), leaving sibling sessions' servers completely untouched."""
     prefix = f"{str(session_id)}\x00"
+    to_close: list[Any] = []
     with _SESSIONS_LOCK:
-        legacy = [s for k, s in _SESSIONS.items() if k.startswith(prefix)]
-        for k in [k for k in _SESSIONS if k.startswith(prefix)]:
-            _SESSIONS.pop(k, None)
-        named = [s for k, s in _NAMED_SESSIONS.items() if k.startswith(prefix)]
-        for k in [k for k in _NAMED_SESSIONS if k.startswith(prefix)]:
-            _NAMED_SESSIONS.pop(k, None)
+        for store in (_SESSIONS, _NAMED_SESSIONS):
+            for k in [k for k in store if k.startswith(prefix)]:
+                to_close.append(store.pop(k))
         for k in [k for k in _COOLDOWN if k.startswith(prefix)]:
             _COOLDOWN.pop(k, None)
     _REGISTERED_SESSIONS.discard(str(session_id))
-    for s in legacy:
-        s.close()
-    for s in named:
+    for s in to_close:
         s.close()
 
 
 atexit.register(close_all)
+
+
+def _ephemeral_stdio_request(cmd: str, timeout: int, method: str) -> dict:
+    """Open one throwaway stdio session, run `method`, and reap it."""
+    s = _Session(cmd, timeout)
+    try:
+        s.initialize()
+        return s.request(method)
+    finally:
+        s.close()
 
 
 def _servers(cfg) -> tuple[str, ...]:
@@ -411,16 +512,10 @@ def catalog(cfg) -> list[tuple[str, str, str]]:
                 return cached
             _CATALOG_CACHE.pop(key, None)
     out: list[tuple[str, str, str]] = []
+    timeout = int(getattr(cfg, "mcp_timeout", 30) or 30)
     for name, cmd in server_names(servers).items():
         try:
-            s = _Session(cmd, int(getattr(cfg, "mcp_timeout", 30) or 30))
-        except (OSError, ValueError) as e:
-            out.append((f"{name}/(unavailable)",
-                        f"server failed: {str(e)[:200]}", "{}"))
-            continue
-        try:
-            s.initialize()
-            result = s.request("tools/list")
+            result = _ephemeral_stdio_request(cmd, timeout, "tools/list")
             for tool in result.get("tools") or []:
                 tname = _clean_tool_name(tool.get("name"))
                 if not tname:
@@ -432,8 +527,6 @@ def catalog(cfg) -> list[tuple[str, str, str]]:
         except Exception as e:
             out.append((f"{name}/(unavailable)",
                         f"server failed: {str(e)[:200]}", "{}"))
-        finally:
-            s.close()
     with _CATALOG_LOCK:
         _CATALOG_CACHE[key] = out
         _CATALOG_TIME[key] = time.time()
@@ -542,17 +635,11 @@ def _extra(cfg, kind: str, method: str, parse) -> list[tuple[str, str, str]]:
     out: list[tuple[str, str, str]] = []
     timeout = int(getattr(cfg, "mcp_timeout", 30) or 30)
     for name, cmd in server_names(servers).items():
-        s = None
         try:
-            s = _Session(cmd, timeout)
-            s.initialize()
-            result = s.request(method)
+            result = _ephemeral_stdio_request(cmd, timeout, method)
             out.extend(parse(name, result))
         except Exception:
             pass                    # method unsupported or server unavailable
-        finally:
-            if s is not None:
-                s.close()
     with _CATALOG_LOCK:
         _EXTRA_CACHE[key] = out
         _EXTRA_TIME[key] = time.time()
@@ -776,23 +863,9 @@ def call(cfg, target: str, args: dict | None = None) -> str:
             _drop_session(cmd)
             if attempt == 2 or _cooling(cmd):
                 return f"ERROR: MCP call failed: {str(e)[:400]}"
-    content = result.get("content") or []
-    bits = []
-    for item in content:
-        if isinstance(item, dict) and item.get("type") == "text":
-            bits.append(str(item.get("text") or ""))
-        elif isinstance(item, dict):
-            bits.append(json.dumps(item, ensure_ascii=True)[:2000])
-    text = "\n".join(b for b in bits if b).strip()
     cap = max(500, int(getattr(cfg, "max_shell_output_chars", 8000) or 8000))
-    if len(text) > cap:
-        text = text[:cap] + f"\n[MCP result truncated at {cap} chars]"
-    if result.get("isError"):
-        return safety.frame(
-            "mcp",
-            "ERROR: MCP tool reported failure:\n" + (text or "(no detail)"),
-            cfg, force=True)
-    return text or "(MCP tool returned no text content)"
+    return _format_tool_result(
+        result, cfg, "mcp", cap, "\n[MCP result truncated at {limit} chars]")
 
 
 # ---------------------------------------------------------------------------
@@ -902,6 +975,16 @@ def normalise_named_spec(body: dict) -> dict | None:
     else:
         args = []
     env = body.get("env")
+    scopes = body.get("scopes")
+    if isinstance(scopes, (list, tuple)):
+        scopes = tuple(str(s) for s in scopes if str(s).strip())
+    else:
+        scopes = ()
+    oauth = body.get("oauth")
+    if isinstance(oauth, dict):
+        oauth = dict(oauth)
+    else:
+        oauth = {}
     return {
         "command": command,
         "args": args,
@@ -909,6 +992,10 @@ def normalise_named_spec(body: dict) -> dict | None:
         "env": dict(env) if isinstance(env, dict) else {},
         "enabled": True,
         "trusted": bool(body.get("trusted", False)),
+        "scopes": scopes,
+        "oauth": oauth,
+        "allow_sampling": bool(body.get("allow_sampling", False)),
+        "allow_elicitation": bool(body.get("allow_elicitation", False)),
     }
 
 
@@ -982,16 +1069,40 @@ class _HttpSession:
     POST, the server's `Mcp-Session-Id` echoed back on every later request,
     and an SSE body reduced to the message carrying our request id."""
 
-    def __init__(self, url: str, timeout: int = 30, env: dict | None = None):
+    def __init__(self, url: str, timeout: int = 30, env: dict | None = None,
+                 *, allow_sampling: bool = False,
+                 allow_elicitation: bool = False, name: str = "",
+                 oauth: dict | None = None):
         bad = http_url_error(url)
         if bad:
             raise MCPError(bad)
         self.url = url
+        self.name = name or (urlparse(url).hostname or "")
         self.timeout = max(1, timeout)
         self.env = env or {}
+        self.allow_sampling = bool(allow_sampling)
+        self.allow_elicitation = bool(allow_elicitation)
+        self.oauth = dict(oauth) if isinstance(oauth, dict) else {}
+        self._oauth_token = None
+        self._oauth_lock = threading.Lock()
+        self._cfg = None
         self._lock = threading.Lock()
         self._next_id = 1
         self.session_id = ""
+
+    def _ensure_oauth_token(self, cfg) -> None:
+        """Load (and refresh) the OAuth token for this server, failing cleanly
+        when unconfigured or the keyring backend is unavailable."""
+        if not self.oauth:
+            return
+        with self._oauth_lock:
+            try:
+                from . import mcp_oauth
+                token = mcp_oauth.resolve_token(
+                    cfg, self.oauth, self.name)
+            except Exception:
+                token = None
+            self._oauth_token = token
 
     @staticmethod
     def _origin(url: str) -> tuple[str, str, int]:
@@ -1015,6 +1126,14 @@ class _HttpSession:
             sid_cur = self.session_id
         if sid_cur:
             headers["Mcp-Session-Id"] = sid_cur
+        # OAuth 2.1: resolve/refresh the keyring token before every request so
+        # an expired access token is transparently renewed (fail cleanly when
+        # unconfigured or the keyring backend is unavailable).
+        if self.oauth:
+            cfg = getattr(self, "_cfg", None)
+            self._ensure_oauth_token(cfg)
+            if self._oauth_token is not None and self._oauth_token.access_token:
+                headers["Authorization"] = f"Bearer {self._oauth_token.access_token}"
         # A server table's env is the natural place for an auth token; the two
         # conventional spellings become headers, everything else is ignored.
         for k, v in self.env.items():
@@ -1146,6 +1265,22 @@ class _HttpSession:
         pass
 
 
+def _risk_level(tool: dict) -> str:
+    """MCP 2.0 `annotations` -> ``"low" | "medium" | "high"``.
+
+    destructiveHint/openWorldHint imply ``high`` (they mutate or touch the
+    outside world); readOnlyHint/idempotentHint imply ``low`` (safe to repeat);
+    everything else is ``medium``."""
+    ann = tool.get("annotations")
+    if not isinstance(ann, dict):
+        ann = {}
+    if bool(ann.get("destructiveHint")) or bool(ann.get("openWorldHint")):
+        return "high"
+    if bool(ann.get("readOnlyHint")) or bool(ann.get("idempotentHint")):
+        return "low"
+    return "medium"
+
+
 def _parse_named_tools(result: dict) -> list[dict]:
     out: list[dict] = []
     for tool in (result or {}).get("tools") or []:
@@ -1155,9 +1290,13 @@ def _parse_named_tools(result: dict) -> list[dict]:
         if not tname:
             continue
         schema = tool.get("inputSchema")
+        annotations = tool.get("annotations")
         out.append({"name": tname,
                     "description": clean_description(tool.get("description")),
-                    "input_schema": schema if isinstance(schema, dict) else {}})
+                    "input_schema": schema if isinstance(schema, dict) else {},
+                    "risk_level": _risk_level(tool),
+                    "annotations": dict(annotations)
+                    if isinstance(annotations, dict) else {}})
     return out
 
 
@@ -1179,11 +1318,18 @@ def _named_session(name: str, spec: dict, timeout: int):
                 return s
     if stale is not None:
         stale.close()
+    allow_sampling = bool(spec.get("allow_sampling", False))
+    allow_elicitation = bool(spec.get("allow_elicitation", False))
     if spec.get("url"):
-        s = _HttpSession(spec["url"], timeout, spec.get("env"))
+        s = _HttpSession(spec["url"], timeout, spec.get("env"),
+                         allow_sampling=allow_sampling,
+                         allow_elicitation=allow_elicitation, name=name,
+                         oauth=spec.get("oauth"))
     else:
         argv = [spec["command"], *spec.get("args", [])]
-        s = _Session(f"mcp:{name}", timeout, argv=argv, env=spec.get("env"))
+        s = _Session(f"mcp:{name}", timeout, argv=argv, env=spec.get("env"),
+                     allow_sampling=allow_sampling,
+                     allow_elicitation=allow_elicitation, name=name)
     try:
         s.initialize()
     except Exception:
@@ -1200,11 +1346,29 @@ def _named_session(name: str, spec: dict, timeout: int):
 
 def _drop_named_session(name: str) -> None:
     """Close and forget one named server's session after a failure."""
-    key = _key(_sid(), name)
-    with _SESSIONS_LOCK:
-        s = _NAMED_SESSIONS.pop(key, None)
-    if s is not None:
-        s.close()
+    _drop_cached_session(_NAMED_SESSIONS, name)
+
+
+def _format_tool_result(result: dict, cfg, source: str,
+                        limit_chars: int, limit_note_fmt: str) -> str:
+    """Extract text/JSON content from an MCP tools/call result, cap its size,
+    and frame errors as untrusted external data."""
+    bits = []
+    for item in result.get("content") or []:
+        if isinstance(item, dict) and item.get("type") == "text":
+            bits.append(str(item.get("text") or ""))
+        elif isinstance(item, dict):
+            bits.append(json.dumps(item, ensure_ascii=True)[:2000])
+    text = "\n".join(b for b in bits if b).strip()
+    if len(text) > limit_chars:
+        text = text[:limit_chars] + limit_note_fmt.format(
+            limit=limit_chars, excess=len(text) - limit_chars)
+    if result.get("isError"):
+        return safety.frame(
+            source,
+            "ERROR: MCP tool reported failure:\n" + (text or "(no detail)"),
+            cfg, force=True)
+    return text or "(MCP tool returned no text content)"
 
 
 def _named_tools(cfg, name: str, spec: dict) -> list[dict]:
@@ -1220,6 +1384,7 @@ def _named_tools(cfg, name: str, spec: dict) -> list[dict]:
             _NAMED_TOOLS.pop(name, None)
     try:
         s = _named_session(name, spec, int(_NAMED_LIST_TIMEOUT))
+        s._cfg = cfg
         result = s.request("tools/list")
     except Exception:
         _drop_named_session(name)
@@ -1235,9 +1400,10 @@ def _named_tools(cfg, name: str, spec: dict) -> list[dict]:
 
 
 def list_mcp_tools(cfg) -> list[dict]:
-    """Descriptors {server, name, description, input_schema, trusted} for every
-    enabled named server. Tool listings run with a 5s budget per server and
-    are cached for the session; an unreachable server lists nothing."""
+    """Descriptors {server, name, description, input_schema, trusted,
+    risk_level, annotations} for every enabled named server. Tool listings run
+    with a 5s budget per server and are cached for the session; an unreachable
+    server lists nothing."""
     out: list[dict] = []
     for name, spec in named_servers(cfg).items():
         trusted = bool(spec.get("trusted"))
@@ -1245,7 +1411,41 @@ def list_mcp_tools(cfg) -> list[dict]:
             out.append({"server": name, "name": tool["name"],
                         "description": tool["description"],
                         "input_schema": tool["input_schema"],
-                        "trusted": trusted})
+                        "trusted": trusted,
+                        "risk_level": tool.get("risk_level", "medium"),
+                        "annotations": tool.get("annotations", {})})
+    return out
+
+
+def tool_risk(server: str, tool: str, cfg) -> str:
+    """The risk level ("low"/"medium"/"high") of one listed tool, or "" when
+    the server/tool is unknown."""
+    for d in list_mcp_tools(cfg):
+        if d.get("server") == server and d.get("name") == tool:
+            return str(d.get("risk_level") or "medium")
+    return ""
+
+
+def tool_search(cfg, query: str, limit: int = MCP_MAX_ACTIVE_TOOLS) -> list[dict]:
+    """Deferred MCP tool loader for the <=4 active-tool budget (4B-9B models).
+
+    When configured servers expose more tools than the prompt may carry, the
+    gather prompt shows one lightweight `tool_search` action instead of the
+    full catalog. This returns the top-K matching descriptors
+    ``{server, name, description, risk, signature}`` on demand, so only the
+    chosen tool is ever activated -- never mutating messages[0:2]."""
+    descriptors = list_mcp_tools(cfg)
+    ranked = relevant_tools(descriptors, str(query or ""),
+                            limit=max(1, int(limit or MCP_MAX_ACTIVE_TOOLS)))
+    out: list[dict] = []
+    for d in ranked:
+        out.append({
+            "server": d["server"],
+            "name": d["name"],
+            "description": d["description"],
+            "risk": d.get("risk_level", "medium"),
+            "signature": signature(json.dumps(d.get("input_schema") or {})),
+        })
     return out
 
 
@@ -1379,27 +1579,16 @@ def call_mcp_tool(cfg, server_name: str, tool_name: str,
     for attempt in (1, 2):
         try:
             s = _named_session(name, spec, t)
+            s._cfg = cfg
             result = s.request("tools/call", params)
             break
         except Exception as e:
             _drop_named_session(name)
             if attempt == 2:
                 return f"ERROR: MCP call failed: {str(e)[:400]}"
-    bits = []
-    for item in result.get("content") or []:
-        if isinstance(item, dict) and item.get("type") == "text":
-            bits.append(str(item.get("text") or ""))
-        elif isinstance(item, dict):
-            bits.append(json.dumps(item, ensure_ascii=True)[:2000])
-    text = "\n".join(b for b in bits if b).strip()
     tokens = max(200, int(getattr(cfg, "max_read_tokens", 1200) or 1200))
     cap = int(tokens * 3.5)      # chars per token, as in the other tool caps
-    if len(text) > cap:
-        text = text[:cap] + (f"\n[MCP result capped at about {tokens} tokens;"
-                             f" {len(text) - cap} more characters dropped]")
-    if result.get("isError"):
-        return safety.frame(
-            "mcp_call",
-            "ERROR: MCP tool reported failure:\n" + (text or "(no detail)"),
-            cfg, force=True)
-    return text or "(MCP tool returned no text content)"
+    return _format_tool_result(
+        result, cfg, "mcp_call", cap,
+        f"\n[MCP result capped at about {tokens} tokens;"
+        " {excess} more characters dropped]")

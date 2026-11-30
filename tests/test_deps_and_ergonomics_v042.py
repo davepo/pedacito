@@ -28,10 +28,13 @@ from test_gui import gui, project, fake_port  # noqa: F401
 # ---------------------------------------------------------------- deps module --
 
 def test_extras_match_pyproject_specs():
-    assert deps.EXTRAS == ("vision", "browser", "keyring", "full")
+    assert deps.EXTRAS == ("vision", "browser", "keyring", "desktop", "full")
     assert deps._EXTRA_SPECS["vision"] == ("Pillow>=10",)
     assert deps._EXTRA_SPECS["browser"] == ("playwright>=1.40",)
     assert deps._EXTRA_SPECS["keyring"] == ("keyring>=25",)
+    assert deps._EXTRA_SPECS["desktop"] == ("pywebview>=5.0",)
+    assert deps._EXTRA_MODULES["desktop"] == ("webview",)
+    assert deps._EXTRA_VERSION_DIST["desktop"] == "pywebview"
     assert deps._EXTRA_SPECS["full"] == (
         "Pillow>=10", "playwright>=1.40", "keyring>=25")
 

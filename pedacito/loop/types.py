@@ -1,0 +1,674 @@
+"""Core types, dataclasses, evidence store, and shared low-level helpers."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .. import checkpoints as checkpoints_mod
+from .. import events as events_mod
+from .. import fileio
+from .. import hooks as hooks_mod
+from .. import index as index_mod
+from .. import safety, workspace
+
+
+def _loop_attr(name: str, default: Any) -> Any:
+    """Resolve a potentially monkeypatched attribute on pedacito.loop."""
+    mod = sys.modules.get("pedacito.loop")
+    if mod is not None and name in mod.__dict__:
+        return mod.__dict__[name]
+    return default
+
+
+def _agent_attr(name: str, default: Any) -> Any:
+    """Resolve a potentially monkeypatched attribute on pedacito.agent or pedacito.loop."""
+    agent_mod = sys.modules.get("pedacito.agent")
+    if agent_mod is not None and name in agent_mod.__dict__:
+        val = agent_mod.__dict__[name]
+        if val is not default:
+            return val
+    loop_mod = sys.modules.get("pedacito.loop")
+    if loop_mod is not None and name in loop_mod.__dict__:
+        val = loop_mod.__dict__[name]
+        if val is not default:
+            return val
+    return default
+
+
+# Lines of slack when a repair finding is matched to a recorded evidence span
+# (Guiding Constraint #1: hand back only what is relevant, not the file).
+_EVIDENCE_WINDOW = 30
+# `read_step` value recorded for spans the harness re-fetched (during NEED
+# rehydration or repair auto-rehydration) rather than a gather step showed.
+_READ_STEP_REFETCH = -1
+# `NEED` lines honoured per round; keeps one reply's tail small (#1).
+
+_MAX_HYPOTHESIS_LEDGER = 5
+
+def _norm_key(path: str) -> str:
+    """Normalise a read-ledger path. Models alternate between `pkg/a.py` and
+    `./pkg/a.py`; the ledger, eviction pass and coverage must share one key."""
+    return fileio.path_key(path)
+
+def fileio_norm(name: str) -> str:
+    from .. import fileio
+    return fileio.normalise_rel(name)
+
+# First line of a successful tool_read observation: "prep/index.html lines 315-325:".
+_READ_HEAD_RX = re.compile(r"^(.+?) lines (\d+)-(\d+):")
+# File-mode `context` header (tools.tool_context): "FILE CONTEXT prep/app.js".
+_FILE_CTX_RX = re.compile(r"^FILE CONTEXT (\S+)", re.M)
+# A numbered source line in a read observation: "  42 | text".
+_NUMBERED_LINE_RX = re.compile(r"\s*(\d+) \|")
+_FILE_TOKEN_RX = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./\-]*")
+_FILE_EXT_RX = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")
+
+@dataclass(frozen=True)
+class EvidenceSpan:
+    """One piece of exact source the harness actually showed the model.
+
+    `start`/`end` are 1-based inclusive lines as delivered (post token-clip),
+    `content_sha` is the SHA-256 of `exact_text`, and `read_step` is the
+    gather step that displayed it: 0 for a harness prefetch, a positive step
+    number during the lookup loop, or `_READ_STEP_REFETCH` (-1) when the
+    harness re-read the range for a NEED rehydration or a repair hint. The
+    hash is what makes the span *addressable*: a `NEED` line or a repair
+    re-fetch can prove the text now on disk is still the text the model read."""
+
+    file: str
+    start: int
+    end: int
+    content_sha: str
+    exact_text: str
+    read_step: int
+
+
+def sha256_text(text: str) -> str:
+    """Content hash of one evidence span's exact text."""
+    return hashlib.sha256((text or "").encode("utf-8", "replace")).hexdigest()
+
+
+# Prose documents: a task's own words usually appear in them verbatim (the
+# plan, a bug report, notes), so phrase matching cannot tell "this clause is
+# about this document" from "this document merely quotes the clause".
+_PROSE_DOC_EXTS = {".md", ".rst", ".txt"}
+
+
+def _is_prose_doc(rel: str) -> bool:
+    ext = rel.lower().rpartition(".")[2]
+    return f".{ext}" in _PROSE_DOC_EXTS if ext != rel.lower() else False
+
+
+def _clause_names_file(rel: str, clause: str) -> bool:
+    """Whether the clause text names this file (full path or basename with
+    its extension): 'update README.md' owes a README.md edit; 'reduced-motion
+    behavior' does not owe an edit to whichever note quotes that phrase."""
+    low = clause.lower()
+    name = rel.rsplit("/", 1)[-1].lower()
+    return rel.lower() in low or name in low
+
+
+@dataclass
+class EvidenceStore:
+    """Append-only, content-addressed record of the source spans displayed.
+
+    Lookups are tolerant of the two ways a small model writes a path
+    (`pkg/a.py` and `./pkg/a.py`), matching `_norm_key`. A span records what
+    *was* shown; it is never a promise about what is on disk now, so every
+    rehydration reads afresh and compares hashes instead of serving the
+    stored text back. `record_displayed` is how the gather loop feeds this
+    store from a post-clip observation."""
+
+    spans: list[EvidenceSpan] = field(default_factory=list)
+
+    def record(self, file: str, start: int, end: int, exact_text: str,
+               read_step: int) -> EvidenceSpan:
+        """Append one displayed span; returns what was recorded."""
+        span = EvidenceSpan(fileio.normalise_rel(file), int(start), int(end),
+                            sha256_text(exact_text), exact_text,
+                            int(read_step))
+        self.spans.append(span)
+        return span
+
+    def record_displayed(self, obs: str, read_step: int) -> EvidenceSpan | None:
+        """Record the numbered source lines a delivered `read`/`context`
+        observation actually shows, stripping the `NNN | ` prefixes.
+
+        Called after the token clip, so the range and the hashed text are what
+        the model saw -- not what was requested. Returns None when the text is
+        not a numbered read (an outline, an ERROR line, a compacted
+        duplicate-range note): those display no quotable source."""
+        m = _READ_HEAD_RX.match(obs or "")
+        if not m:
+            return None
+        head_len = obs.index("\n") + 1 if "\n" in obs else len(obs)
+        lines = obs[head_len:].split("\n")
+        # The char-budget tail can cut the final numbered line mid-text; a
+        # half line is not addressable source, so it is not credited.
+        if lines and lines[-1].startswith("[truncated: context budget"):
+            while lines and lines[-1].startswith("["):
+                lines.pop()
+            while lines and not _NUMBERED_LINE_RX.match(lines[-1]):
+                lines.pop()
+            if lines:
+                lines.pop()           # the possibly-cut last line
+        lo = int(m.group(2))
+        shown: list[str] = []
+        n = lo
+        for ln in lines:
+            pm = _NUMBERED_LINE_RX.match(ln)
+            if not pm:
+                # A mid-file read shows a `[context: enclosing signature;
+                # module imports]` preamble before its first numbered line:
+                # navigation, not source -- step over it, stop at real prose.
+                if not shown and ln.startswith("["):
+                    continue
+                break             # notes / trailing text: the display ends
+            if int(pm.group(1)) != n:
+                break
+            rest = ln[pm.end():]      # everything after the `|`
+            shown.append(rest[1:] if rest.startswith(" ") else rest)
+            n += 1
+        if not shown:
+            return None
+        start, end = lo, lo + len(shown) - 1
+        return self.record(m.group(1).strip(), start, end,
+                           "\n".join(shown), read_step)
+
+    def _match(self, want: str) -> list[EvidenceSpan]:
+        key = _norm_key(want)
+        return [s for s in self.spans
+                if _norm_key(s.file) == key
+                or _norm_key(s.file).endswith("/" + key)
+                or key.endswith("/" + _norm_key(s.file))]
+
+    def for_file(self, file: str) -> list[EvidenceSpan]:
+        return self._match(file)
+
+    def covering(self, file: str, start: int, end: int) -> list[EvidenceSpan]:
+        """Spans inside `file` that already show every line of `start`-`end`."""
+        lo, hi = int(start), int(end)
+        return [s for s in self._match(file) if s.start <= lo and hi <= s.end]
+
+    def nearby(self, file: str, start: int, end: int,
+               window: int = _EVIDENCE_WINDOW) -> list[EvidenceSpan]:
+        """Spans in `file` overlapping `start`-`end` or within `window` lines
+        of it: the proximity rule the repair auto-rehydration is gated on."""
+        lo, hi = int(start), int(end)
+        return [s for s in self._match(file)
+                if not (s.end < lo - window or s.start > hi + window)]
+
+    def exact(self, file: str, start: int, end: int) -> EvidenceSpan | None:
+        """The newest span recorded for exactly this range, or None."""
+        hits = [s for s in self._match(file)
+                if (s.start, s.end) == (int(start), int(end))]
+        return hits[-1] if hits else None
+
+    def digest(self) -> str:
+        """One line per recorded span: `rel a-b sha=…`. A cheap durable
+        record of what was displayed, hash-pinned so a later `NEED` or a
+        repair can address exactly the text the model saw -- even after the
+        conversation itself has been folded or evicted."""
+        return "\n".join(
+            f"{s.file} {s.start}-{s.end} sha={s.content_sha[:12]}"
+            for s in self.spans)[:2000]
+
+@dataclass
+class _PackItem:
+    """One gathered SOURCE item plus the metadata the packer scores."""
+    text: str
+    order: int
+    kind: str = ""
+    file: str = ""
+    start: int = 0
+    end: int = 0
+    tokens: set = field(default_factory=set)
+    lower: str = ""
+
+@dataclass
+class FailureIdentity:
+    """One failing test, stable across runs by node id + assertion signature."""
+    test_id: str
+    signature: str = ""
+    kind: str = "failed"          # "failed" | "error"
+    file: str = ""                # location line from the traceback block
+    line: int = 0
+    block: str = ""
+    frames: list[tuple[str, int, str]] = field(default_factory=list)
+
+
+@dataclass
+class FailureDiff:
+    """Identity-level comparison of a pre-edit and post-edit test run.
+
+    `new` drives repair. `fixed`, `still_failing` and `pre_existing` are kept
+    for the packet and the run log: `pre_existing` is every failure the suite
+    already had before the edit, and `still_failing` is the subset still red.
+    """
+    new: list[FailureIdentity] = field(default_factory=list)
+    fixed: list[FailureIdentity] = field(default_factory=list)
+    pre_existing: list[FailureIdentity] = field(default_factory=list)
+    still_failing: list[FailureIdentity] = field(default_factory=list)
+
+    @property
+    def has_new(self) -> bool:
+        return bool(self.new)
+
+def _project_rel(root: Path, name: str) -> str:
+    """Project-relative path for a traceback frame, or "" for a path outside
+    the project or inside an environment directory (`.venv`, site-packages,
+    node_modules...). Those frames are never sent to repair."""
+    if not name:
+        return ""
+    path = Path(name)
+    if not path.is_absolute():
+        path = Path(root) / path
+    try:
+        rel = path.resolve().relative_to(Path(root).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return ""
+    parts = [part.lower() for part in rel.parts]
+    if any(part in {".venv", "venv", ".tox", "node_modules", "site-packages",
+                    "dist-packages"} for part in parts):
+        return ""
+    if any("site-packages" in part or "dist-packages" in part
+           for part in parts):
+        return ""
+    return rel.as_posix()
+
+
+def _same_rel(a: str, b: str) -> bool:
+    ka, kb = fileio.path_key(a or ""), fileio.path_key(b or "")
+    return bool(ka and kb and (ka == kb or ka.endswith("/" + kb)
+                               or kb.endswith("/" + ka)))
+
+@dataclass
+class TaskResult:
+    """What one task run produced: the edit results, the reply, whether any
+    writes landed, the files re-indexed, and the (possibly refreshed) index.
+    `steps` is the lookup phase's action log ("4. browser ..."), which lets
+    the outer loop tell objectively whether a verification task drove the app."""
+    results: list
+    reply: str
+    applied: bool
+    changed: list[str]
+    idx: index_mod.Index
+    session: Path | None = None
+    steps: list[str] = field(default_factory=list)
+    # True when the reply's only edit blocks were null edits (SEARCH ==
+    # REPLACE) and the reply did not itself declare the work complete; the
+    # outer loop treats that as a failed attempt, not "already done".
+    fabricated: bool = False
+    # The run's backup snapshot dir (when cfg.backup is on): what the
+    # rollback-if-worse guard restores to undo a repair that made the check
+    # worse.
+    backup_dir: Path | None = None
+    # Whether a run/browser/screenshot action actually executed and produced
+    # a non-error observation. None means the caller predates the flag; the
+    # steps log is then used as the fallback. A merely ATTEMPTED live step
+    # (bad URL, missing server) is not evidence.
+    live_ok: bool | None = None
+    # WHICH live actions produced an observation ("run", "run_test",
+    # "browser", "screenshot"). A title that asks what the page/canvas showed
+    # is not satisfied by a `run` that only started the process, so the gate
+    # reads the kinds, not just the flag. None means the caller predates the
+    # field; the steps log is then used as the fallback.
+    live_kinds: tuple[str, ...] | None = None
+    # Deterministic/verifier findings on the proposed edits (verify.Finding).
+    findings: list = field(default_factory=list)
+    # R8 provenance (BUG-215): file -> clause ids each result's patch serves,
+    # the clause id -> text legend, and the edit clauses no patch evidenced
+    # ("unaccepted"). The JSONL result frame and the RPC summary carry these
+    # so machine clients can show what the review page shows.
+    clauses: dict = field(default_factory=dict)
+    clause_texts: dict = field(default_factory=dict)
+    unaccepted: list = field(default_factory=list)
+    # Exit-code verdict overriding a clean finish: False when a protected,
+    # sensitive or policy guard refused a gather-phase write (BUG-03). None means
+    # no objection was recorded.
+    ok: bool | None = None
+    # Per-task usage: tokens, cache-hit ratio, seconds, cost (see _task_stats).
+    stats: dict = field(default_factory=dict)
+    # True when the task stopped early because it hit max_task_seconds or
+    # max_task_completion_tokens (partial/aborted work).
+    budget_hit: bool = False
+    # The post-edit impacted-tests verdict: None when the tests did not run
+    # (verification off / no test command), else True/False from the last
+    # verification round. `ask --strict` exits nonzero on False.
+    tests_ok: bool | None = None
+    # True when the impacted suite is red but EVERY remaining failure predates
+    # this task (R2): no new identity and no worse count. `ask --strict` then
+    # treats the run as clean -- a recorded pre-existing failure is not a task
+    # failure (BUG-220). False whenever a gate or a new test failure is red.
+    tests_preexisting_only: bool = False
+    # Green-ratchet bookkeeping (`auto` only): True when this task's step
+    # failed its check after all repair rounds and was UNDONE -- files
+    # restored from the step's snapshot, step-created files removed -- and
+    # `rollback_info` holds that rollback's report (restored/deleted/skipped).
+    rolled_back: bool = False
+    rollback_info: dict = field(default_factory=dict)
+    # BUG-5107: the checkpoint recorded after this task's writes and the
+    # pre-run baseline it started from. The CLI mirrors both onto the
+    # SessionStore turns so `/rewind` restores files in lockstep.
+    checkpoint_id: str = ""
+    pre_checkpoint_id: str = ""
+
+
+def _snapshot_stats(client) -> dict:
+    """Copy of a client's cumulative usage counters (test doubles may have
+    none)."""
+    st = getattr(client, "stats", None)
+    if not isinstance(st, dict):
+        return {}
+    return {k: v for k, v in st.items() if isinstance(v, (int, float))}
+
+
+def _task_stats(client, before: dict, started: float) -> dict:
+    """Usage consumed since `before`: calls, tokens, cached share, dollars."""
+    now = _snapshot_stats(client)
+    d = {k: now.get(k, 0) - before.get(k, 0) for k in now}
+    pt = d.get("prompt_tokens", 0)
+    return {"calls": d.get("calls", 0), "prompt_tokens": pt,
+            "completion_tokens": d.get("completion_tokens", 0),
+            "cached_tokens": d.get("cached_tokens", 0),
+            "cache_write_tokens": d.get("cache_write_tokens", 0),
+            "cache_hit": round(d.get("cached_tokens", 0) / pt, 3) if pt else 0.0,
+            "cost": round(d.get("cost", 0.0), 6),
+            "seconds": round(time.time() - started, 2)}
+
+
+def safe_text(text: str, cfg=None) -> str:
+    """`text` with secret-looking values masked when redaction is on (log
+    lines and session files must not become a secret store)."""
+    if cfg is not None and not getattr(cfg, "redact_secrets", True):
+        return text
+    return safety.redact(text)
+
+
+def _fire(cfg, root, event: str, **fields):
+    """Fire a user hook; a HookResult that allows when none is configured."""
+    if not hooks_mod.has_hooks(cfg, event, root):
+        return hooks_mod.HookResult()
+    return hooks_mod.fire(cfg, root, event, **fields)
+
+@dataclass(frozen=True)
+class _RedRun:
+    """Routing verdict for one red test run (WP-4105D). `real` is what repair
+    may see; `unverified` means the run stays red and is not repaired."""
+    real: tuple[FailureIdentity, ...]
+    unverified: bool
+    category: str
+    summary: str
+
+_LSP_GATE_MAX_BYTES = 1_048_576
+
+
+@dataclass(frozen=True)
+class _LSPGate:
+    """Baseline state of the opt-in LSP diagnostics gate for one symbol batch.
+    `texts` holds each file's pre-edit text ("" for a file the edit creates,
+    None when it could not be read or is too large to compare)."""
+    rels: tuple[str, ...]
+    env: Any
+    texts: dict
+    before_status: str
+    before: tuple
+    remaining: float
+
+# ---------------------------------------------------------------- task journal
+def _journal_root(journal) -> Path | None:
+    """The project root a journal lives under (``<root>/.pedacito/journal/``),
+    or None when it cannot be derived."""
+    try:
+        p = Path(journal.path)
+        if not p.is_absolute():
+            return None
+        # <root>/.pedacito/journal/<stem>.jsonl  ->  up three levels
+        parent = p
+        for _ in range(3):
+            parent = parent.parent
+        return parent
+    except Exception:
+        return None
+
+
+def _journal_surface_error(root, message: str) -> None:
+    """Surface a journal disk error to the run log and stderr; never raise."""
+    try:
+        if root is not None:
+            workspace.log_event(Path(root), message, "ERROR")
+    except Exception:
+        pass
+    try:
+        print(f"  [task journal] {message}", file=sys.stderr)
+    except Exception:
+        pass
+
+
+def _journal_open(root, cfg, task: str):
+    """Best-effort `TaskJournal` for this task, stored on ``cfg._task_journal``
+    (and on the bound session, so subprocess helpers can append too). Returns
+    the journal or None when the root is absent / read-only. A lost durability
+    guarantee is surfaced, never swallowed."""
+    try:
+        from .. import journal as journal_mod
+        sid = ""
+        try:
+            from .. import session_ctx
+            sess = session_ctx.current_session()
+            if sess is not None:
+                sid = str(sess.session_id)
+        except Exception:
+            pass
+        journal = journal_mod.TaskJournal(root, task, session_id=sid)
+        journal.append("task_start", task=(task or "")[:400])
+        if getattr(journal, "durable", True) is False:
+            _journal_surface_error(root, journal.error)
+        try:
+            from .. import session_ctx
+            sess = session_ctx.current_session()
+            if sess is not None:
+                sess._task_journal = journal
+        except Exception:
+            pass
+        return journal
+    except Exception as exc:
+        _journal_surface_error(root, f"could not open task journal: {exc}")
+        return None
+
+
+def _journal_append(cfg, kind: str, **data) -> None:
+    """Append one journal record, surfacing (not swallowing) durability loss."""
+    journal = getattr(cfg, "_task_journal", None)
+    if journal is None:
+        return
+    try:
+        journal.append(kind, **data)
+    except Exception as exc:
+        _journal_surface_error(_journal_root(journal),
+                               f"journal append failed: {exc}")
+        return
+    if getattr(journal, "durable", True) is False:
+        _journal_surface_error(
+            _journal_root(journal),
+            f"task journal lost its durability guarantee: {journal.error}")
+
+
+def _journal_close(cfg, status: str = "completed") -> None:
+    """Close (append task_end with `status`) and detach the task journal, best
+    effort. A non-durable journal is surfaced, never silently claimed as a
+    durable terminal outcome."""
+    journal = getattr(cfg, "_task_journal", None)
+    if journal is not None:
+        try:
+            journal.close(status=status)
+            if getattr(journal, "durable", True) is False:
+                _journal_surface_error(
+                    _journal_root(journal),
+                    f"task journal is not durable; terminal outcome "
+                    f"'{status}' is unrecoverable: {journal.error}")
+        except Exception as exc:
+            _journal_surface_error(_journal_root(journal),
+                                   f"could not close task journal: {exc}")
+    try:
+        cfg._task_journal = None
+    except Exception:
+        pass
+    try:
+        from .. import session_ctx
+        sess = session_ctx.current_session()
+        if sess is not None:
+            sess._task_journal = None
+    except Exception:
+        pass
+
+
+def _recover_atomic(root, cfg) -> None:
+    """Roll back any atomic edit transaction a previous run left mid-commit.
+
+    Runs before this run snapshots or writes anything, so the pre-run
+    checkpoint captures the rolled-back state. Best effort and surfaced: a
+    leftover transaction that cannot be recovered must not stop the run, but
+    it is reported."""
+    try:
+        from .. import journal as journal_mod
+        restored = journal_mod.recover_atomic(root)
+        if restored:
+            print(f"  [recovered {len(restored)} file(s) from an interrupted "
+                  f"atomic edit transaction]", file=sys.stderr)
+    except Exception as exc:
+        try:
+            print(f"  [could not recover a leftover atomic edit transaction: "
+                  f"{exc}]", file=sys.stderr)
+        except Exception:
+            pass
+
+def _cancel_requested(cfg, client=None) -> bool:
+    """True when the GUI/TUI cancellation token for this run is set.
+
+    Accepts a threading.Event, any object with `is_set()`, or a callable
+    predicate. Checked between tasks so a Stop never starts another worker
+    session, even when the abort landed between LLM calls.
+    """
+    sources = [getattr(cfg, "_cancel_event", None)]
+    if client is not None:
+        sources.append(getattr(client, "cancel_event", None))
+    for source in sources:
+        if source is None:
+            continue
+        checker = getattr(source, "is_set", None)
+        try:
+            if callable(checker):
+                if checker():
+                    return True
+            elif callable(source):
+                if source():
+                    return True
+            elif source:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _emit_run_cancelled(root, cfg, stage: str, **fields) -> None:
+    """Record a user Stop in the event log (GUI activity + TUI status)."""
+    try:
+        events_mod.get(root, cfg).emit("run_cancelled", stage=stage, **fields)
+    except Exception:
+        pass
+
+def _task_title(task: str) -> str:
+    """The title line out of a possibly-assembled worker prompt (ORIGINAL USER
+    GOAL block + CURRENT TASK + notes). Title-keyed decisions must not read
+    the goal block: its spec prose can contain words that change the verdict.
+    With no goal block the title is the first line."""
+    body = task or ""
+    marker = "\nCURRENT TASK\n"
+    if marker in body:
+        body = body.split(marker, 1)[1]
+    return body.split("\n", 1)[0]
+
+
+def checkpoint_mode(cfg) -> str:
+    """`auto` for a step owned by the outer loop, else `task`."""
+    return "auto" if getattr(cfg, "_auto_step", 0) else "task"
+
+
+def _transport_outage(e: Exception) -> bool:
+    """True when an LLMError is a model-server reachability problem (a dropped
+    connection, a timeout, a refused connection) rather than a code or content
+    defect. Such failures must never roll back valid applied edits."""
+    low = str(e or "").lower()
+    return any(p in low for p in (
+        "could not connect", "connection", "did not answer", "timed out",
+        "unreachable", "connection refused", "connect", "failed to connect",
+    ))
+
+
+def _checkpoint_task(root: Path, cfg, task: str, phase: str) -> dict | None:
+    """Record the pre-run baseline or the post-run checkpoint for one task.
+
+    Checkpointing is best-effort: a full disk or a racing process must never
+    turn a working task into a failed one.  Dry runs leave the tree untouched;
+    a review task records its pre-sign-off baseline here and its accepted
+    write in `_review`. The checkpoint is bound to the task's WAL UUID so
+    recovery can verify the exact association before restoring.
+    """
+    try:
+        mode = _loop_attr("checkpoint_mode", checkpoint_mode)(cfg)
+        title = _loop_attr("_task_title", _task_title)(task).strip()[:200] or "task"
+        wal_id = ""
+        journal = getattr(cfg, "_task_journal", None)
+        if journal is not None:
+            wal_id = str(getattr(journal, "wal_id", "") or "")
+        if phase == "pre":
+            entry = checkpoints_mod.ensure_pre_run_checkpoint(
+                root, f"baseline before {title}", mode=mode, wal_id=wal_id)
+        else:
+            entry = checkpoints_mod.create_checkpoint(
+                root, title, mode=mode, wal_id=wal_id)
+        if isinstance(entry, dict) and entry.get("id"):
+            _loop_attr("_journal_append", _journal_append)(cfg, "checkpoint", checkpoint_id=str(entry["id"]),
+                            phase=phase, mode=mode)
+        return entry
+    except Exception as e:
+        try:
+            workspace.log_event(root, f"checkpoint skipped: {e}", "WARN")
+        except Exception:
+            pass
+        return None
+
+def _suggest_escalation(root, cfg, reason: str, *, pending: bool = False) -> None:
+    """Record ONE escalation reason (the first wins) and surface it as an
+    `escalation_suggested` event even when no `escalate` role is configured --
+    the signal is useful to a human or an outer orchestrator either way.
+    `pending` stores the reason for the NEXT task (the per-profile zero-edit
+    statistic is only known after this task's ladder has finished)."""
+    slot = "_pending_escalation_reason" if pending else "_task_escalation_reason"
+    if getattr(cfg, slot, ""):
+        return
+    setattr(cfg, slot, reason)
+    try:
+        events_mod.get(root, cfg).emit(
+            "escalation_suggested", reason=reason,
+            profile=getattr(cfg, "active_profile", "") or "")
+    except Exception:
+        pass
+    print(f"  [escalation suggested: {reason}]", file=sys.stderr)
+
+
+# Runtime/semantic failure shapes in test output: the patch PARSES but does
+# not WORK (wrong types, missing names, failed assertions, a loop that never
+# ends). SyntaxError is deliberately absent -- that is the syntax gate's job,
+# and a parse failure is a different repair skill, not a stronger-model case.
+_SEMANTIC_FAILURE_RE = re.compile(
+    r"\bTypeError\b|\bReferenceError\b|\bRangeError\b|\bRecursionError\b"
+    r"|\bAssertionError\b|\bassertion failed\b|\binfinite loop\b"
+    r"|\bmaximum call stack\b|\bstack overflow\b", re.IGNORECASE)

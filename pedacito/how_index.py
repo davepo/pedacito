@@ -290,20 +290,29 @@ COMMON_FLAGS = [
 CLI_COMMANDS = [
     {
         "name": "pkg",
-        "usage": "pdc pkg install|uninstall|list|audit|reload ...",
+        "usage": "pdc pkg install|uninstall|list|audit|reload|search|registry ...",
         "summary": "Install and audit local/Git packages or bundled starter "
                    "packs, inspect the package lockfile, or refresh the inert "
                    "package inventory. list and reload inspect BOTH the user "
                    "store and the current project's .pedacito/packages/ unless "
-                   "--scope narrows them; each row carries its scope.",
+                   "--scope narrows them; each row carries its scope. search "
+                   "and registry manage static registry.json indexes (local, "
+                   "git+ or https); install <name> tries starter packs, then "
+                   "registries, then a path or Git source. Registry packages "
+                   "must match their listed sha256 and pass the capability audit.",
         "keywords": ["package", "plugin", "custom command", "install package",
                      "package trust", "reload", "starter pack",
                      "bundled starter pack", "pedacito-python",
                      "pedacito-web", "pedacito-git",
-                     "pedacito-small-model-pack"],
+                     "pedacito-small-model-pack", "registry", "package registry",
+                     "search packages", "registry.json"],
         "examples": [
             "pdc pkg install pedacito-python --scope project",
             "pdc pkg install ./my-package --scope project",
+            "pdc pkg registry add ./registry/registry.json",
+            "pdc pkg search python --tag python --json",
+            "pdc pkg install pedacito-python --registry ./registry/registry.json",
+            "pdc pkg registry sync",
             "pdc pkg list",
             "pdc pkg list --scope project --json",
             "pdc pkg audit my-package",
@@ -313,6 +322,12 @@ CLI_COMMANDS = [
             {"flag": "--scope user|project",
              "help": "list only that store; omitted means user AND current "
                      "project for list/reload, user for install/uninstall"},
+            {"flag": "--registry URL",
+             "help": "search or install from this one registry index"},
+            {"flag": "--allow-untrusted",
+             "help": "confirm installing a package with high-risk capabilities"},
+            {"flag": "--tag TAG / --capability NAME",
+             "help": "narrow pkg search to one tag or declared capability"},
             {"flag": "--dry-run", "help": "validate without installing"},
             {"flag": "--json", "help": "print machine-readable package data"},
         ],
@@ -455,6 +470,40 @@ CLI_COMMANDS = [
             "Auto. --force-auto (or --yes) bypasses the check; prompts that "
             "say 'multi-step plan', 'create a plan', 'from scratch', or "
             "name >=4 new files/modules always keep Auto.",
+        ],
+        "common": True,
+    },
+    {
+        "name": "goal",
+        "usage": 'pedacito goal [PROJECT] -c "CONDITION" [--verify CMD] '
+                 '[--max-iterations N] [--max-cost USD] [--max-minutes M] '
+                 '[--no-verifier] [--json]',
+        "summary": "Continuous /goal loop: iterate until the condition holds "
+                   "(goal_max_iterations defaults to 10 and goal_max_minutes "
+                   "to 30.0); each iteration is snapshotted, run as a task, gated by "
+                   "deterministic checks (the explicit --verify command, "
+                   "impacted tests, diagnostics), then optionally confirmed by "
+                   "a fast scout/verifier. Bounded by iterations, cost and "
+                   "minutes; a stall cap stops repeated identical failures.",
+        "keywords": ["goal loop", "until condition", "continuous", "verify",
+                     "loop", "iterate", "scout verifier", "converge"],
+        "examples": [
+            'pedacito goal . -c "all auth tests pass and ruff is clean"',
+            'pedacito goal . -c "make the build green" --verify "pytest -q"',
+            'pedacito goal . -c "all tests pass" --max-iterations 5 '
+            '--max-minutes 10 --json',
+        ],
+        "flags": [
+            {"flag": "-c, --condition TEXT", "help": "the condition (required)"},
+            {"flag": "--verify CMD",
+             "help": "deterministic command after each iteration; failures "
+                     "feed repair"},
+            {"flag": "--max-iterations N", "help": "stop after N iterations"},
+            {"flag": "--max-cost USD", "help": "stop at this estimated spend"},
+            {"flag": "--max-minutes M", "help": "wall-clock minute cap"},
+            {"flag": "--no-verifier",
+             "help": "skip the optional fast scout/verifier check"},
+            {"flag": "--json", "help": "one JSON summary object at loop end"},
         ],
         "common": True,
     },
@@ -718,7 +767,7 @@ CLI_COMMANDS = [
     },
     {
         "name": "chat",
-        "usage": "pedacito chat PROJECT [--apply] [--resume]",
+        "usage": "pedacito chat PROJECT [--apply] [--resume [ID]]",
         "summary": "Interactive session: keep the index warm and switch "
                    "profiles without reloading the project.",
         "keywords": ["interactive", "repl", "session", "slash commands"],
@@ -726,13 +775,14 @@ CLI_COMMANDS = [
             "pedacito chat . --apply",
             "pedacito chat . --review",
             "pedacito chat . --resume",
+            "pedacito chat . --resume ses_abc123",
         ],
         "flags": [
             {"flag": "--apply", "help": "write edits to disk"},
             {"flag": "--review", "help": "open the review page before writing"},
             {"flag": "--no-review", "help": "never open the reviewer"},
-            {"flag": "--resume",
-             "help": "seed the first task with the newest chat checkpoint"},
+            {"flag": "--resume [ID]",
+             "help": "resume the newest chat session, or select one by id/prefix"},
             {"flag": "--rpc", "help": "speak the JSONL-RPC protocol instead "
                                       "of prose (see `pedacito rpc`)"},
         ],
@@ -753,7 +803,7 @@ CLI_COMMANDS = [
         "name": "tui",
         "usage": "pedacito tui [PROJECT] [-t \"task\"] [--no-apply] "
                  "[--headless]",
-        "summary": "Split-screen terminal UI: a transcript pane, a live "
+        "summary": "Split-screen terminal UI backed by SessionStore: a transcript pane, a live "
                    "activity/plan sidebar, a two-row telemetry footer with "
                    "the Context Meter, Burn Rate (token burn rate) and "
                    "tok/s, plus PgUp/PgDn and mouse-wheel scrollback with "
@@ -799,7 +849,9 @@ CLI_COMMANDS = [
             "cache, folds and Active model/role",
             "Slash commands: /help, /keys, /status (/telemetry), /auto GOAL, "
             "/auto! GOAL (force the multi-step loop, skipping the Task-mode "
-            "suggestion), /plan, /consolidate (/compact), /profile, /model ID, "
+            "suggestion), /plan, /plan execute, /goal CONDITION, /tree, "
+            "/fork NAME [TURN_ID], /clone [TURN_ID], /rewind TURN_ID, "
+            "/consolidate (/compact), /profile, /model ID, "
             "/auto-route, /think, /creative, /apply, /verify on|off|status, "
             "/skills, /memory, /procs, /diff, /undo, /image, /attach, "
             "/update, /reset, /sidebar, /scroll, /mouse, /lang, /picard, /clear, /quit",
@@ -810,6 +862,14 @@ CLI_COMMANDS = [
             "a multi-line paste as one block; Enter submits",
             "/lang [en|es] switches the interface language; F3 toggles "
             "EN/ES",
+            "Shift+Tab toggles read-only Plan Mode; /plan reviews a plan and "
+            "/plan execute returns to code mode for approved steps",
+            "SessionStore persists redacted turns and branches in "
+            ".pedacito/sessions.db; CLI chat --resume [ID] and ask --continue "
+            "resume prior context",
+            "Adjacent read-only tool calls batch concurrently, up to "
+            "max_read_batch_workers (default 4, clamped 1..8); mutations and "
+            "execution calls remain serial barriers",
             "/auto GOAL nudges single-pass edits: when the goal looks like a "
             "one-pass Task (existing-file tweaks, localized edit verbs, a "
             "tiny project), the TUI asks 'Run as a single-pass Task instead? "
@@ -942,13 +1002,14 @@ CLI_COMMANDS = [
     {
         "name": "daemon",
         "usage": "pedacito daemon [start|stop|status|sessions] [--port N] "
-                 "[--foreground] [--json]",
+                 "[--foreground] [--channels NAME[,NAME...]] [--json]",
         "summary": "Headless loopback-only daemon: a warm index and model "
                    "leases shared by isolated workspace sessions. Every "
                    "endpoint requires the per-run bearer token and nothing "
                    "is exposed beyond 127.0.0.1. `status` (the default) exits "
                    "0 cleanly when no daemon is running, and `sessions` "
-                   "lists attached clients.",
+                   "lists attached clients. Also serves the scoped Blackboard "
+                   "and an optional Permission Relay.",
         "keywords": ["daemon", "background", "sessions", "workspace sessions",
                      "http", "sse", "attach", "detach", "bearer token",
                      "loopback", "warm index", "shared lease"],
@@ -963,6 +1024,9 @@ CLI_COMMANDS = [
              "help": "loopback port; 0 lets the OS choose an ephemeral one"},
             {"flag": "--foreground",
              "help": "keep the daemon in this process instead of detaching"},
+            {"flag": "--channels NAME[,NAME...]",
+             "help": "enable permission-relay channels (ntfy, pushover, slack, "
+                     "telegram, pwa) already listed in permission_relay_channels"},
             {"flag": "--json", "help": "print one JSON object"},
         ],
         "notes": [
@@ -970,7 +1034,10 @@ CLI_COMMANDS = [
             "where the platform honours it), removed on stop when its pid "
             "matches",
             "HTTP/SSE control surface: /v1/health, /v1/sessions, "
-            "/v1/sessions/<id>/events, /v1/quiesce and /v1/shutdown",
+            "/v1/sessions/<id>/events, /v1/quiesce, /v1/shutdown and "
+            "/v1/blackboard/{publish,messages,locks}",
+            "--channels selects configured relay channels; callbacks require "
+            "a one-time request id and HMAC-SHA256 signature",
             "every request needs X-Pedacito-Token or Authorization: Bearer",
             "remote/WAN binding is refused by construction (loopback only)",
         ],
@@ -1003,6 +1070,9 @@ CLI_COMMANDS = [
             {"flag": "cancel SESSION_ID", "help": "cancel a running session"},
             {"flag": "diff SESSION_ID", "help": "show a session's redacted diff"},
             {"flag": "--message TEXT", "help": "steering message (with steer)"},
+            {"flag": "--channels NAME[,NAME...]",
+             "help": "filter the session list to those using the named relay "
+                     "channels (and show each session's relay status)"},
             {"flag": "--json", "help": "print one JSON object"},
         ],
         "notes": [
@@ -1334,22 +1404,44 @@ CLI_COMMANDS = [
     },
     {
         "name": "models show",
-        "usage": "pedacito models [show] [--json]",
+        "usage": "pedacito models [show|list] [--json]",
         "summary": "Print the active model's tuned numbers next to its "
                    "profile info: hardware snapshot, footprint confidence, "
                    "last speed probe, context/timeout/max_concurrency and the "
                    "per-field auto-tune sources. The default when no action "
-                   "is given; `models scan` is unchanged.",
-        "keywords": ["models", "show models", "tuned numbers", "auto tune",
-                     "context tokens", "timeout", "vram", "profile info"],
+                   "is given; `models list` is an alias; `models scan` is "
+                   "unchanged.",
+        "keywords": ["models", "show models", "list models", "tuned numbers",
+                     "auto tune", "context tokens", "timeout", "vram",
+                     "profile info"],
         "examples": [
             "pedacito models",
             "pedacito models show",
+            "pedacito models list",
             "pedacito models --json",
         ],
         "flags": [
             {"flag": "show", "help": "print the active profile's tuning "
                                      "(the default)"},
+            {"flag": "list", "help": "alias for show"},
+            {"flag": "--json", "help": "print structured JSON"},
+            {"flag": "--config FILE", "help": "use this config file"},
+            {"flag": "--profile NAME", "help": "apply a profile block"},
+        ],
+    },
+    {
+        "name": "models list",
+        "usage": "pedacito models list [--json]",
+        "summary": "Alias for `pedacito models show`: print the active "
+                   "model's profile info, hardware snapshot, tuned context/"
+                   "timeout/concurrency budgets and auto-tune sources.",
+        "keywords": ["models list", "list models", "models show",
+                     "tuned numbers", "profile info"],
+        "examples": [
+            "pedacito models list",
+            "pedacito models list --json",
+        ],
+        "flags": [
             {"flag": "--json", "help": "print structured JSON"},
             {"flag": "--config FILE", "help": "use this config file"},
             {"flag": "--profile NAME", "help": "apply a profile block"},
@@ -1764,23 +1856,60 @@ CLI_COMMANDS = [
         ],
     },
     {
+        "name": "tree",
+        "usage": "pedacito tree [PROJECT] [--session ID] [--ascii] [--json]",
+        "summary": "Render the branching session tree (SessionStore): every "
+                   "session, its branches, turn ids and checkpoint links. "
+                   "--session shows one session; --ascii uses cp1252-safe "
+                   "connectors; --json prints the tree and sessions as JSON. "
+                   "Before the first ask/chat run (no sessions.db yet) it "
+                   "lists the legacy .pedacito/sessions/*.md logs and the "
+                   "checkpoint count instead of claiming no history.",
+        "keywords": ["session tree", "branching session", "sessions",
+                     "session store", "resume session", "fork branch",
+                     "legacy sessions"],
+        "examples": [
+            "pedacito tree .",
+            "pedacito tree . --session ses_abc123",
+            "pedacito tree . --ascii",
+            "pedacito tree . --json",
+        ],
+        "flags": [
+            {"flag": "PATH...", "help": "the project (default: .)"},
+            {"flag": "--session ID", "help": "show one session (default: newest)"},
+            {"flag": "--ascii", "help": "ASCII-only tree connectors (Windows cp1252)"},
+            {"flag": "--json", "help": "print the tree and sessions as JSON"},
+        ],
+        "notes": [
+            "TUI /tree renders the active tree; /fork, /clone and /rewind "
+            "branch, copy a lineage or restore a linked checkpoint",
+            "chat --resume [ID] resumes a matching SessionStore chat; "
+            "ask --continue resumes the newest ask context",
+        ],
+    },
+    {
         "name": "export",
-        "usage": "pedacito export [SESSION|last] [PROJECT] [--format html|md|json] [--out FILE]",
+        "usage": "pedacito export [SESSION|last] [PROJECT] [--format|--fmt html|md|json] [--out FILE] [--include-artifacts]",
         "summary": "Export one session log with secrets masked, as Markdown, JSON "
                    "or a self-contained HTML page (no scripts, no external "
-                   "resources). --out writes inside the project only.",
+                   "resources). --fmt is an alias for --format. --out writes "
+                   "inside the project only. "
+                   "--include-artifacts embeds the project's saved review "
+                   "artifacts: SVG as data: images, HTML as escaped source.",
         "keywords": ["export", "share session", "session report", "html export",
                      "redacted export", "session log", "save session"],
         "examples": [
             "pedacito export last .",
             "pedacito export last . --format html --out session.html",
+            "pedacito export last . --fmt html --out session.html",
             "pedacito export 20260101-120000 . --format json",
         ],
         "flags": [
             {"flag": "SESSION", "help": "session log name, or last (default)"},
             {"flag": "PATH", "help": "the project (default: .)"},
-            {"flag": "--format FMT", "help": "html, md or json (default md)"},
+            {"flag": "--format FMT, --fmt FMT", "help": "html, md or json (default md)"},
             {"flag": "--out FILE", "help": "write to FILE inside the project instead of printing"},
+            {"flag": "--include-artifacts", "help": "embed saved review artifacts (html or json only)"},
             {"flag": "--root DIR", "help": "project root"},
         ],
     },
@@ -2007,14 +2136,20 @@ CLI_COMMANDS = [
     },
     {
         "name": "gui",
-        "usage": "pedacito gui [PROJECT] [--profile NAME] [--port N] [--no-open]",
-        "summary": "Open the local browser control panel (127.0.0.1 only).",
-        "keywords": ["browser", "interface", "ui", "control panel", "web"],
+        "usage": "pedacito gui [PROJECT] [--profile NAME] [--port N] [--no-open] "
+                 "[--browser | --desktop]",
+        "summary": "Open the local browser control panel (127.0.0.1 only), or the "
+                   "optional native pywebview desktop shell when `pedacito[desktop]` "
+                   "is installed (falls back to the browser GUI automatically).",
+        "keywords": ["browser", "interface", "ui", "control panel", "web",
+                     "desktop", "pywebview", "native window", "webview"],
         "examples": [
             "pedacito gui",
             "pedacito gui .",
             "pedacito gui /path/to/project --profile qwen --port 8756",
             "pedacito gui . --no-open",
+            "pedacito gui . --desktop",
+            "pedacito gui . --browser",
         ],
         "flags": [
             {"flag": "PROJECT",
@@ -2023,6 +2158,12 @@ CLI_COMMANDS = [
             {"flag": "--port N", "help": "fixed port (default: OS-chosen)"},
             {"flag": "--no-open",
              "help": "print the URL instead of opening a browser"},
+            {"flag": "--browser",
+             "help": "open the legacy browser GUI even when pywebview is "
+                     "installed"},
+            {"flag": "--desktop",
+             "help": "request the native pywebview desktop shell (falls back "
+                     "to the browser GUI if unavailable)"},
             {"flag": "--lang {en,es}",
              "help": "interface language for the GUI (also the EN | ES "
                      "top-bar switcher)"},
@@ -2181,13 +2322,15 @@ CLI_COMMANDS = [
     {
         "name": "pr",
         "usage": "pedacito pr [PATH] [--base BRANCH] [--draft] [--title T] "
-                 "[--body B] [--dry-run] [-y] [--no-model]",
+                 "[--body B] [--dry-run] [-y] [--no-model] [--watch [--pr NUM]]",
         "summary": "Draft a pull request title and body from the branch's commits "
                    "and open it with the GitHub CLI (gh). It never pushes the "
                    "branch itself and never force-pushes; --dry-run prints the "
-                   "draft and never calls gh.",
+                   "draft and never calls gh. --watch polls CI checks and review "
+                   "comments and stages bounded fixes in an isolated worktree.",
         "keywords": ["pr", "pull request", "gh", "github", "draft pr", "open pr",
-                     "merge request", "review request", "guided git"],
+                     "merge request", "review request", "guided git",
+                     "pr watch", "ci watch", "auto fix"],
         "examples": [
             "pedacito pr . --base main --draft",
             "pedacito pr . --dry-run",
@@ -2205,6 +2348,15 @@ CLI_COMMANDS = [
             {"flag": "-y, --yes", "help": "open the pull request without confirming"},
             {"flag": "--no-model",
              "help": "draft the title and body deterministically, no model call"},
+            {"flag": "--watch",
+             "help": "poll CI checks and review comments; stage fixes in an "
+                     "isolated worktree (never pushes)"},
+            {"flag": "--pr NUM", "help": "pull request for --watch"},
+            {"flag": "--interval SECONDS", "help": "seconds between --watch polls"},
+            {"flag": "--max-cycles N", "help": "bound the --watch poll/fix cycles"},
+            {"flag": "--max-cost USD", "help": "spend cap for each --watch fix"},
+            {"flag": "--once", "help": "with --watch: poll exactly once"},
+            {"flag": "--json", "help": "print the result as JSON"},
             {"flag": "--config FILE", "help": "use this config file as well"},
             {"flag": "--profile NAME", "help": "apply a profile block"},
         ],
@@ -2212,6 +2364,98 @@ CLI_COMMANDS = [
             "push the branch first yourself: pr opens the pull request, it does "
             "not publish your commits",
             "the TUI twin is /git; the GUI twin is the Git drawer",
+            "--watch never pushes: it stages fixes in an isolated worktree "
+            "and writes a redacted proposal under .pedacito/pr_watch/",
+        ],
+    },
+    {
+        "name": "issue",
+        "usage": "pedacito issue REF [PROJECT] [--apply] [--branch NAME] "
+                 "[--draft] [--dry-run] [--json]",
+        "summary": "Read a GitHub issue with gh, turn it into a bounded task, "
+                   "optionally create a local branch, and run one implementation "
+                   "task. It never pushes and never opens a pull request; "
+                   "--draft only prepares a PR title and body for you.",
+        "keywords": ["issue", "github issue", "issue to pr", "triage",
+                     "ci", "automation", "gh", "branch", "implementation task"],
+        "examples": [
+            "pedacito issue 42 . --dry-run",
+            "pedacito issue 42 . --branch fix-42 --apply",
+            "pedacito issue 42 . --draft --json",
+        ],
+        "flags": [
+            {"flag": "REF", "help": "issue number or URL"},
+            {"flag": "PROJECT", "help": "the project (default: .)"},
+            {"flag": "--apply", "help": "apply the implementation edits"},
+            {"flag": "--branch NAME", "help": "create or switch to this branch"},
+            {"flag": "--draft", "help": "prepare a draft PR title and body "
+                                        "(never opens it)"},
+            {"flag": "--dry-run", "help": "print the task; no branch, model "
+                                          "call or write"},
+            {"flag": "--no-model", "help": "prepare the task without a model run"},
+            {"flag": "--json", "help": "print the result as JSON"},
+        ],
+        "notes": [
+            "every gh/git call is argv-only with no shell",
+            "nothing is pushed: the branch and edits stay local for review",
+        ],
+    },
+    {
+        "name": "review",
+        "usage": "pedacito review [PROJECT] [--base BRANCH] [--pr NUM] "
+                 "[--post] [--dry-run] [--json]",
+        "summary": "Review a pull-request or branch diff: count changes, scan "
+                   "for secrets, build a deterministic checklist, and optionally "
+                   "add a model review. --post adds a redacted PR comment; it "
+                   "never approves, requests changes or merges.",
+        "keywords": ["review", "pull request review", "pr review", "diff",
+                     "secret scan", "checklist", "code review", "ci review"],
+        "examples": [
+            "pedacito review . --base main --dry-run",
+            "pedacito review . --pr 17 --json",
+            "pedacito review . --pr 17 --post",
+        ],
+        "flags": [
+            {"flag": "PROJECT", "help": "the project (default: .)"},
+            {"flag": "--base BRANCH", "help": "base branch for a local review"},
+            {"flag": "--pr NUM", "help": "pull-request number"},
+            {"flag": "--post", "help": "post the redacted review as a comment"},
+            {"flag": "--dry-run", "help": "print the review; never post"},
+            {"flag": "--no-model", "help": "deterministic offline review only"},
+            {"flag": "--json", "help": "print the result as JSON"},
+        ],
+        "notes": [
+            "PR diffs and logs are redacted before they reach a model or disk",
+            "a human keeps the approve/merge decision",
+        ],
+    },
+    {
+        "name": "fix-ci",
+        "usage": "pedacito fix-ci [PROJECT] [--pr NUM] [--run-id ID] "
+                 "[--log FILE] [--worktree] [--dry-run] [--json]",
+        "summary": "Read a failing CI log with gh (or a saved --log file), "
+                   "diagnose it, and with --worktree stage one bounded fix in an "
+                   "isolated git worktree. It writes a redacted proposal and "
+                   "never commits, pushes or force-pushes.",
+        "keywords": ["fix ci", "failing tests", "ci failure", "github actions",
+                     "workflow", "log", "worktree", "automation", "gh"],
+        "examples": [
+            "pedacito fix-ci . --pr 17 --dry-run",
+            "pedacito fix-ci . --run-id 123456 --worktree",
+            "pedacito fix-ci . --log ci-failure.txt --worktree --json",
+        ],
+        "flags": [
+            {"flag": "PROJECT", "help": "the project (default: .)"},
+            {"flag": "--pr NUM", "help": "read this PR's failed checks"},
+            {"flag": "--run-id ID", "help": "read this Actions run's log"},
+            {"flag": "--log FILE", "help": "read a saved project-relative log"},
+            {"flag": "--worktree", "help": "stage the fix in an isolated worktree"},
+            {"flag": "--dry-run", "help": "diagnose only; never write source"},
+            {"flag": "--json", "help": "print the result as JSON"},
+        ],
+        "notes": [
+            "without --worktree it is analysis only and writes no source",
+            "the proposal is under .pedacito/pr_watch/<pr>/proposal_<id>.json",
         ],
     },
     {
@@ -2272,19 +2516,20 @@ CLI_COMMANDS = [
         "usage": "pedacito deps [status | install EXTRA] [--yes] [--dry-run] "
                  "[--json]",
         "summary": "Show and install Pedacito's optional extras (vision, "
-                   "browser, keyring, full). `status` (the default) reports "
+                   "browser, keyring, desktop, full). `status` (the default) reports "
                    "each extra's installed/version state and the exact install "
                    "command; `install EXTRA` installs one extra after "
                    "confirmation (--yes) or a --dry-run preview. The install "
                    "is pipx inject (or pip install) always run without a "
                    "shell.",
         "keywords": ["extras", "optional", "vision", "browser", "playwright",
-                     "keyring", "pillow", "install extra", "pipx inject",
-                     "deps"],
+                     "keyring", "pillow", "desktop", "pywebview",
+                     "install extra", "pipx inject", "deps"],
         "examples": [
             "pedacito deps",
             "pedacito deps status",
             "pedacito deps install vision --yes",
+            "pedacito deps install desktop --yes",
             "pedacito deps install browser --dry-run",
             "pedacito deps --json",
         ],
@@ -2292,7 +2537,7 @@ CLI_COMMANDS = [
             {"flag": "status", "help": "show each extra's state and install "
                                        "command (the default)"},
             {"flag": "install EXTRA",
-             "help": "install vision, browser, keyring or full"},
+             "help": "install vision, browser, keyring, desktop or full"},
             {"flag": "--yes", "help": "confirm the install without prompting"},
             {"flag": "--dry-run", "help": "print the install command without "
                                           "running it"},
@@ -2308,23 +2553,83 @@ CLI_COMMANDS = [
     },
     {
         "name": "serve",
-        "usage": "pedacito serve [--name NAME] [--wait SECONDS] -- COMMAND...",
-        "summary": "Start a background dev server, keep it alive, capture its "
-                   "log, and stop it later with procs.",
-        "keywords": ["dev server", "background process", "run server"],
+        "usage": "pedacito serve [--name NAME] [--wait SECONDS] -- COMMAND... "
+                 "| pedacito serve [--host ADDR] [--allow-remote] [--tls-*]",
+        "summary": "Two modes. With `-- COMMAND...` it starts a background dev "
+                   "server, keeps it alive, captures its log and stops it later "
+                   "with procs. With a remote flag (--host/--allow-remote/--port/"
+                   "--tls-*) or no command at all, it serves the secure remote "
+                   "workspace + mobile PWA behind device pairing, TLS and "
+                   "read-only review.",
+        "keywords": ["dev server", "background process", "run server",
+                     "remote workspace", "mobile", "pwa", "pairing",
+                     "allow-remote", "tls"],
         "examples": [
             'pedacito serve --name web -- python -m http.server 8000',
             "pedacito serve -- npm run dev",
+            "pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed",
+            "pedacito serve --host 0.0.0.0 --allow-remote --remote-write",
         ],
         "flags": [
-            {"flag": "COMMAND...", "help": "the command to run"},
+            {"flag": "COMMAND...", "help": "the command to run (dev-server mode)"},
             {"flag": "--name NAME",
              "help": "registry name (default: derived from the command)"},
             {"flag": "--wait SECONDS",
              "help": "seconds to wait for a printed URL"},
+            {"flag": "--host ADDR",
+             "help": "remote-workspace bind address (default 127.0.0.1)"},
+            {"flag": "--port N",
+             "help": "remote-workspace port (default: OS-chosen)"},
+            {"flag": "--allow-remote",
+             "help": "permit a non-loopback bind (requires TLS)"},
+            {"flag": "--tls-cert FILE / --tls-key FILE",
+             "help": "TLS certificate chain and key for the remote workspace"},
+            {"flag": "--tls-self-signed",
+             "help": "mint an ephemeral self-signed certificate (openssl)"},
+            {"flag": "--insecure-lan-http",
+             "help": "plain HTTP on a non-loopback bind (trusted VPN/SSH only)"},
+            {"flag": "--remote-write",
+             "help": "let remote sessions write files/run commands (default: "
+                     "read-only)"},
             {"flag": "--root DIR", "help": "project root"},
             {"flag": "--config FILE", "help": "use this config file"},
             {"flag": "--profile NAME", "help": "apply a profile block"},
+        ],
+        "notes": [
+            "Remote mode is opt-in and read-only by default: a remote/PWA "
+            "session can review diffs, status and logs and approve/deny "
+            "permission prompts, but cannot write files or run commands "
+            "without --remote-write.",
+        ],
+    },
+    {
+        "name": "connect",
+        "usage": "pedacito connect user@host:/project [--port N] "
+                 "[--local-port N] [--browser] [--dry-run]",
+        "summary": "Open an argv-only SSH tunnel (`ssh -N -L 127.0.0.1:<local>:"
+                   "127.0.0.1:<remote> user@host`) to a remote workspace and "
+                   "(by default) the local browser at the tunneled loopback "
+                   "port, with clean teardown on exit.",
+        "keywords": ["ssh", "tunnel", "remote", "connect", "port forward",
+                     "remote workspace", "mobile", "phone"],
+        "examples": [
+            "pedacito connect dev@mybox.local:/home/dev/app",
+            "pedacito connect dev@mybox.local:/home/dev/app --port 8756",
+            "pedacito connect dev@mybox.local:/home/dev/app --dry-run",
+        ],
+        "flags": [
+            {"flag": "user@host:/project",
+             "help": "the remote workspace to tunnel to (strictly validated; "
+                     "no leading `-`)"},
+            {"flag": "--port N", "help": "remote workspace port (default 8756)"},
+            {"flag": "--local-port N",
+             "help": "local tunnel port (default: OS-chosen)"},
+            {"flag": "--browser",
+             "help": "open the tunneled URL in the browser (the default)"},
+            {"flag": "--no-browser",
+             "help": "do not open a browser; print the URL only"},
+            {"flag": "--dry-run",
+             "help": "print the ssh command without running it"},
         ],
     },
     {
@@ -2377,18 +2682,33 @@ CLI_COMMANDS = [
     },
     {
         "name": "mcp",
-        "usage": "pedacito mcp [list]",
-        "summary": "List every tool the named MCP servers "
-                   "([mcp_servers.<name>] tables) expose, with the trust "
-                   "flag each call would ask about.",
+        "usage": "pedacito mcp [list|status|login NAME|logout NAME|restart NAME|serve]",
+        "summary": "Inspect and manage the named MCP servers "
+                   "([mcp_servers.<name>] tables): list every tool they "
+                   "expose with its trust and risk flag, show connector "
+                   "status, run the OAuth login/logout lifecycle, restart a "
+                   "connector, or serve Pedacito's own read-only tools "
+                   "(find, outline, callers, context, read) over stdio.",
         "keywords": ["mcp", "model context protocol", "external tools",
-                     "mcp servers", "mcp tools"],
+                     "mcp servers", "mcp tools", "mcp oauth", "mcp login",
+                     "mcp logout", "mcp serve", "mcp status",
+                     "connector", "risk annotation", "destructive tool",
+                     "tool_search"],
         "examples": [
             "pedacito mcp list",
-            "pedacito mcp list --root ~/projects/app",
+            "pedacito mcp status",
+            "pedacito mcp login docs",
+            "pedacito mcp logout docs",
+            "pedacito mcp restart docs",
+            "pedacito mcp serve --root ~/projects/app",
         ],
         "flags": [
-            {"flag": "list", "help": "the only action (default)"},
+            {"flag": "list|status|login|logout|restart|serve",
+             "help": "the action (default: list)"},
+            {"flag": "NAME", "help": "server name for login/logout/restart"},
+            {"flag": "--read-only",
+             "help": "with serve: expose read-only tools only (the default)"},
+            {"flag": "--json", "help": "print machine-readable output"},
             {"flag": "--root DIR", "help": "project root"},
             {"flag": "--config FILE", "help": "use this config file"},
             {"flag": "--profile NAME", "help": "apply a profile block"},
@@ -2515,13 +2835,19 @@ CLI_COMMANDS = [
         "name": "bench",
         "usage": "pedacito bench [BENCHMARK|all] [--list | --recent] "
                  "[--dir DIR] [--json] [--strict] | pedacito bench compare "
-                 "BASELINE CURRENT [--json] [--tolerance FLOAT] [--strict]",
+                 "BASELINE CURRENT [--json] [--tolerance FLOAT] [--strict] "
+                 "| pedacito bench --scorecard [--out FILE] [--tiers LIST] "
+                 "[--languages LIST] [--dry-run] [--json]",
         "summary": "Run the six-project diagnostic benchmark suite with its "
                    "hidden holdout rubric, or list the benchmarks and recent "
                    "runs. A run builds the project through the normal loop, "
-                   "then grades the model's own tests and 71 holdout checks.",
+                   "then grades the model's own tests and 71 holdout checks. "
+                   "--scorecard measures the stratified multi-language "
+                   "rubrics (python, typescript, rust, go) for the active "
+                   "model's tier and writes scorecard.json.",
         "keywords": ["benchmark", "bench", "suite", "holdout", "rubric",
-                     "score", "compare models", "recent runs"],
+                     "score", "compare models", "recent runs", "scorecard",
+                     "stratified", "tiers", "languages"],
         "examples": [
             "pedacito bench --list",
             "pedacito bench --recent",
@@ -2530,6 +2856,8 @@ CLI_COMMANDS = [
             "pedacito bench rpn_expression_calc --dir ~/benchmarks --json",
             "pedacito bench compare before.json after.json",
             "pedacito bench compare before.json after.json --strict",
+            "pedacito bench --scorecard --dry-run --json",
+            "pedacito bench --scorecard --out scorecard.json",
         ],
         "flags": [
             {"flag": "BENCHMARK",
@@ -2537,6 +2865,22 @@ CLI_COMMANDS = [
             {"flag": "compare BASELINE CURRENT",
              "help": "gate two eval scorecards: exit 0 pass, 1 regression, "
                      "2 invalid or incomparable"},
+            {"flag": "--scorecard",
+             "help": "stratified multi-language scorecard mode (no "
+                     "benchmark id); render it with `pedacito scorecard "
+                     "render FILE`"},
+            {"flag": "--out FILE",
+             "help": "with --scorecard: write the card here (default "
+                     "scorecard.json)"},
+            {"flag": "--tiers LIST",
+             "help": "with --scorecard: 4b-9b,24b-32b-moe,hosted-frontier "
+                     "(default all)"},
+            {"flag": "--languages LIST",
+             "help": "with --scorecard: python,typescript,rust,go "
+                     "(default all)"},
+            {"flag": "--dry-run",
+             "help": "with --scorecard: print the stratified plan offline; "
+                     "no model run, no write"},
             {"flag": "--max-prompt-growth FRAC",
              "help": "compare: allowed prompt-token growth (default 0)"},
             {"flag": "--max-time-growth FRAC",
@@ -2609,7 +2953,80 @@ CLI_COMMANDS = [
             "shadows a bundled one of the same name",
             "select_skills injects the top-2 trigger matches for a task, "
             "capped at 1,200 chars of checklist text",
+            "optional `tiers:` frontmatter (tiny, small, medium, large, "
+            "local-moe, hosted) restricts automatic selection to those "
+            "model tiers; skills without it apply to every tier",
             "the GUI twin is Project ▾ → Skills library & creator…",
+        ],
+    },
+    {
+        "name": "tune",
+        "usage": "pedacito tune [PROJECT] --from-traces [--optimize] "
+                 "[--apply] [--tier TIER] [--min-delta FLOAT] [--json]",
+        "summary": "Analyze the project's redacted trajectories offline and "
+                   "propose procedural guardrails as a human-readable skill "
+                   "diff. Dry-run by default; --optimize gates the candidate "
+                   "through dev/holdout evals (dev improvement >= "
+                   "--min-delta and no holdout regression); --apply writes "
+                   "the .md/.txt file. Never mutates runtime code.",
+        "keywords": ["tune", "trajectories", "optimize", "guardrails",
+                     "adaptation", "skill diff", "eval gate", "holdout",
+                     "tiers", "prompt optimizer"],
+        "examples": [
+            "pedacito tune . --from-traces",
+            "pedacito tune . --from-traces --tier small",
+            "pedacito tune . --from-traces --optimize --min-delta 0.05",
+            "pedacito tune . --from-traces --optimize --apply",
+            "pedacito tune . --from-traces --json",
+        ],
+        "flags": [
+            {"flag": "PROJECT", "help": "the project (default: .)"},
+            {"flag": "--from-traces",
+             "help": "analyze .pedacito/trajectories/*.json (required)"},
+            {"flag": "--optimize",
+             "help": "dev/holdout eval gate with the configured model"},
+            {"flag": "--apply",
+             "help": "write the proposed skill/prompt file (default: "
+                     "dry-run diff)"},
+            {"flag": "--tier TIER",
+             "help": "tag the skill for tiny/small/medium/large/local-moe/"
+                     "hosted"},
+            {"flag": "--min-delta FLOAT",
+             "help": "minimum dev pass-rate improvement (default 0.05)"},
+            {"flag": "--json", "help": "structured JSON output"},
+            {"flag": "--url URL", "help": "server URL (with --optimize)"},
+            {"flag": "--model ID", "help": "model id (with --optimize)"},
+            {"flag": "--config FILE", "help": "use this config file"},
+            {"flag": "--profile NAME", "help": "apply a profile block"},
+            {"flag": "--root DIR", "help": "project root"},
+        ],
+        "notes": [
+            "only .md/.txt files under .pedacito/skills/ or "
+            ".pedacito/prompts/ can be proposed; .py and out-of-root "
+            "targets are refused (zero runtime code mutation)",
+            "an accepted candidate still needs --apply to be written; "
+            "without --optimize, --apply is the human review consent",
+        ],
+    },
+    {
+        "name": "scorecard",
+        "usage": "pedacito scorecard render FILE",
+        "summary": "Print a clean Markdown summary table of a stratified "
+                   "multi-language scorecard.json (tiers 4b-9b, "
+                   "24b-32b-moe, hosted-frontier; languages python, "
+                   "typescript, rust, go). Fully offline; the card is "
+                   "written by `pedacito bench --scorecard`.",
+        "keywords": ["scorecard", "render", "stratified", "tiers",
+                     "languages", "benchmark results", "markdown table"],
+        "examples": [
+            "pedacito scorecard render scorecard.json",
+            "pedacito bench --scorecard --out scorecard.json",
+            "pedacito bench --scorecard --dry-run --json",
+        ],
+        "flags": [
+            {"flag": "render",
+             "help": "the action: print the Markdown summary"},
+            {"flag": "FILE", "help": "the scorecard.json to render"},
         ],
     },
 ]
@@ -2638,6 +3055,46 @@ GUI_TOPICS = [
                      "/attach", "--image"],
         "settings": [],
         "cli": ["ask", "new", "tui"],
+    },
+    {
+        "id": "session-branches",
+        "title": "Resume or branch a coding session",
+        "summary": "Use SessionStore to inspect and continue durable conversation "
+                   "history, branch from a turn, clone a lineage or rewind the "
+                   "transcript with its linked filesystem checkpoint.",
+        "steps": [
+            "CLI: run pdc tree . (or --session ID) to inspect branches, turns "
+            "and checkpoint links",
+            "TUI: /tree, then /fork NAME [TURN_ID], /clone [TURN_ID] or "
+            "/rewind TURN_ID",
+            "Resume with pdc chat . --resume [ID] or pdc ask . -t TASK "
+            "--continue; GUI Ask/Scratchpad offers Send to Task and Send to Auto",
+        ],
+        "keywords": ["SessionStore", "session tree", "branch session",
+                     "resume session", "clone session", "rewind session",
+                     "/tree", "/fork", "/clone", "/rewind", "--resume",
+                     "--continue", "handoff"],
+        "settings": ["fork_subagents", "session_worktree_per_branch"],
+        "cli": ["tree", "chat", "ask", "tui"],
+    },
+    {
+        "id": "interactive-plan-mode",
+        "title": "Use interactive Plan Mode and concurrent reads",
+        "summary": "Review a plan in a read-only permission mode, then explicitly "
+                   "switch to code mode to execute it. Contiguous read-only "
+                   "interleaved calls can batch concurrently.",
+        "steps": [
+            "GUI: use Plan Mode / Code Mode in the Plan panel",
+            "TUI: Shift+Tab toggles Plan Mode; /plan reviews and /plan execute "
+            "returns to code mode for the approved work",
+            "Adjacent read-only calls batch up to max_read_batch_workers; "
+            "mutations and execution calls remain serial barriers",
+        ],
+        "keywords": ["interactive plan", "plan mode", "Shift+Tab",
+                     "/plan execute", "read-only plan", "read batch",
+                     "concurrent reads", "context compaction"],
+        "settings": ["max_read_batch_workers", "context_compaction_ratio"],
+        "cli": ["tui", "plan"],
     },
     {
         "id": "prompt-inspector",
@@ -4475,6 +4932,44 @@ GUI_TOPICS = [
         "cli": ["pkg", "trust", "skills"],
     },
     {
+        "id": "plugin-registry",
+        "title": "Install packages from a static registry",
+        "summary": "A registry is one registry.json index (schema_version 1) that "
+                   "lists packages with their source and sha256. It can be a local "
+                   "path, a git+ repository or an https URL; remote indexes are "
+                   "cached and refreshed with sync, so installs work offline. "
+                   "Registry installs verify the staged tree against sha256 and "
+                   "run the capability audit before anything is written.",
+        "steps": [
+            "pdc pkg registry add ./registry/registry.json (or git+https://... / https://...)",
+            "pdc pkg search python --tag python searches names, tags and capabilities",
+            "pdc pkg install NAME checks starter packs, then registries, then a path or Git source",
+            "A checksum mismatch refuses the install; high-risk capabilities need --allow-untrusted",
+        ],
+        "keywords": ["registry", "package registry", "registry.json", "search packages",
+                     "plugin marketplace", "install from registry", "sha256 pin"],
+        "settings": ["package_registries", "packages_enabled"],
+        "cli": ["pkg"],
+    },
+    {
+        "id": "review-artifacts",
+        "title": "Review artifacts: diff heatmap and coverage visuals",
+        "summary": "Self-contained SVG panels built without a model call: a diff "
+                   "heatmap of added and removed lines per file and hunk, and "
+                   "coverage bars per module. Artifacts are redacted, capped at 512 KB, "
+                   "kept per project (newest 30) and shown in an isolated frame "
+                   "with no access to the GUI.",
+        "steps": [
+            "Open the review pane and switch from Diff to Artifacts",
+            "Pick an artifact in the list; it renders in a sandboxed frame",
+            "pdc export last . --format html --include-artifacts embeds them in an export",
+        ],
+        "keywords": ["artifact", "heatmap", "diff heatmap", "coverage visual",
+                     "review artifact", "svg panel", "artifacts tab"],
+        "settings": [],
+        "cli": ["export"],
+    },
+    {
         "id": "nested-instructions",
         "title": "Scope instructions to part of the repository",
         "summary": "A nested AGENTS.md, CLAUDE.md or GEMINI.md applies to the "
@@ -4500,6 +4995,33 @@ GUI_TOPICS = [
                      "scoped conventions", "repository instructions"],
         "settings": ["use_project_instructions", "max_instruction_chars"],
         "cli": ["ask", "auto", "chat"],
+    },
+    {
+        "id": "ci-pr-automation",
+        "title": "Automate issues, PR reviews and failing CI without auto-push",
+        "summary": "The CI helpers run from your terminal or a recipe: pdc issue "
+                   "turns an issue into a bounded task, pdc review scans a PR "
+                   "diff and optionally posts a redacted comment, pdc fix-ci "
+                   "diagnoses a failing log, and pdc pr --watch polls checks and "
+                   "review comments. Fixes are staged in an isolated git "
+                   "worktree and written as a redacted proposal; Pedacito never "
+                   "runs git push or force-push.",
+        "steps": [
+            "Issue: pdc issue 42 . --branch fix-42 --apply (add --dry-run to "
+            "preview the task)",
+            "Review: pdc review . --pr 17 --post (the comment is redacted; it "
+            "never approves or merges)",
+            "Failing CI: pdc fix-ci . --pr 17 --worktree",
+            "Watch: pdc pr --watch --pr 17 --once; proposals land under "
+            ".pedacito/pr_watch/<pr>/proposal_<id>.json",
+            "Recipes: copy docs/ci/github-actions/*.yml or "
+            "docs/ci/gitlab-ci/pedacito-ci.yml; they never push",
+        ],
+        "keywords": ["ci", "github actions", "gitlab ci", "issue to pr",
+                     "review pr", "fix ci", "pr watch", "automation", "no push",
+                     "worktree", "proposal"],
+        "settings": [],
+        "cli": ["issue", "review", "fix-ci", "pr"],
     },
 ]
 
@@ -4758,6 +5280,16 @@ _SETTING_KEYWORDS = {
                                  "speculation size"],
     "enable_mcp": ["mcp", "model context protocol", "mcp_call",
                    "external tools", "mcp servers"],
+    "taint_mode": ["taint", "quarantine", "untrusted content", "injection",
+                   "web search taint", "strict taint"],
+    "web_search_provider": ["web search provider", "searxng", "brave",
+                            "tavily", "exa", "google search", "deepseek",
+                            "duckduckgo", "search engine"],
+    "searxng_url": ["searxng", "self hosted search", "search endpoint"],
+    "web_search_api_key_env": ["search api key", "web search key",
+                               "brave key", "tavily key"],
+    "web_search_allow_domains": ["search allow domains", "search allowlist"],
+    "web_search_deny_domains": ["search deny domains", "search blocklist"],
     "temperature": ["temperature", "sampling", "creativity"],
     "max_output_tokens": ["output limit", "reply cap", "hosted limit"],
     "context_tokens": ["context window", "window size", "context length"],
@@ -4768,8 +5300,16 @@ _SETTING_KEYWORDS = {
                         "accept edits", "workspace write", "danger",
                         "permission", "permissions", "politica"],
     "approval_policy": ["approval policy", "approval", "auto-safe",
-                        "auto safe", "never ask", "unattended", "headless",
-                        "approve"],
+                        "auto safe", "auto-classified", "auto classified",
+                        "dual layer", "classifier", "injection probe",
+                        "never ask", "unattended", "headless", "approve"],
+    "goal_max_iterations": ["goal loop", "goal iterations", "max iterations",
+                             "continuous goal", "loop cap"],
+    "goal_max_minutes": ["goal minutes", "goal deadline", "max minutes",
+                          "continuous goal", "loop time cap"],
+    "auto_classifier_model": ["auto classifier", "classifier model",
+                               "safety classifier", "auto-classified model",
+                               "layer 2", "verifier model"],
     "policy_file": ["policy file", "policy.toml", "capability policy",
                     "permission policy", "trust", "politica"],
     "subagent_max_parallel": ["parallel subagents", "subagent parallel",
@@ -4810,6 +5350,12 @@ _SETTING_KEYWORDS = {
     "default_projects_dir": ["projects folder", "projects directory",
                              "where new projects go", "default projects dir",
                              "new project location", "workspace folder"],
+    "remote_allow": ["remote workspace", "remote bind", "allow remote",
+                     "remote access", "network bind"],
+    "remote_token_ttl_s": ["remote token lifetime", "pairing token ttl",
+                           "remote session timeout", "token expiry"],
+    "remote_read_only": ["remote read only", "remote review", "read only "
+                         "remote", "remote write", "remote_write"],
 }
 
 
@@ -5090,17 +5636,6 @@ def topics() -> list[dict]:
     return [{"label": label, "query": query} for label, query in TOPICS]
 
 
-def build_reference_index() -> dict:
-    """The complete deterministic reference (handy for tests and tooling)."""
-    return {
-        "cli": CLI_COMMANDS,
-        "gui": GUI_TOPICS,
-        "settings": settings_dictionary(),
-        "common_flags": COMMON_FLAGS,
-        "topics": topics(),
-    }
-
-
 # ---------------------------------------------------------------- formatting --
 
 def _first_sentence(text: str, limit: int = 280) -> str:
@@ -5124,6 +5659,8 @@ _ES_SUMMARIES = {
     "gui:find-settings": "Todos los ajustes es un formulario con búsqueda para cada clave de configuración, aplicado globalmente o a un solo perfil.",
     "gui:language-switch": "La GUI, la TUI y la CLI funcionan en inglés y español. Cambia el idioma en vivo en la GUI o la TUI, por ejecución en la CLI, o de forma permanente con el ajuste language; llm_reply_language controla por separado el idioma de las respuestas del modelo.",
     "gui:plan-only": "Marca Solo plan en las opciones de Auto, u omite --apply en la CLI; edita la lista de tareas en el panel Plan.",
+    "gui:session-branches": "Usa SessionStore para inspeccionar y continuar el historial durable de conversación, crear una rama desde un turno, clonar una línea o rebobinar la transcripción junto con el checkpoint de archivos enlazado.",
+    "gui:interactive-plan-mode": "Revisa un plan en un modo de permisos de solo lectura y luego cambia explícitamente al modo de código para ejecutarlo. Las llamadas contiguas de solo lectura pueden agruparse en paralelo.",
     "gui:run-auto": "Dale a Auto un objetivo; escribe una lista de tareas y las trabaja una por una, con verificación opcional de cada tarea.",
     "gui:switch-model": "Elige otro perfil en la barra superior y pulsa Cambiar; el proyecto abierto se recarga con ese modelo.",
     "gui:reset-config": "Restablece la configuración del usuario a los valores recomendados de Pedacito; antes se respalda el archivo anterior.",
@@ -5142,11 +5679,14 @@ _ES_SUMMARIES = {
     "gui:named-mcp-servers": "Las tablas [mcp_servers.<nombre>] describen un servidor stdio (command + args) o uno Streamable HTTP (url). La fase de recopilación solo muestra al modelo las herramientas que coinciden con la tarea actual.",
     "gui:agent-view": "El panel Agentes lista las sesiones vivas del daemon y en segundo plano: estado, tarea, progreso, tokens, coste y archivos modificados. Desde cada tarjeta puedes adjuntar, dirigir, cancelar o abrir un diff redactado.",
     "gui:notifications": "Notificaciones de escritorio, campana de terminal, avisos en la GUI y un webhook opcional avisan de ejecuciones terminadas, fallidas, permisos y presupuesto. Cada canal es opcional, salvo el aviso en la GUI; los secretos se redactan antes de enviar nada.",
-    "cli:daemon": "Daemon sin interfaz y solo de loopback: un índice caliente y concesiones de modelo compartidas por sesiones de espacio de trabajo aisladas. Cada endpoint exige el token de portador de cada ejecución y nada queda expuesto fuera de 127.0.0.1.",
+    "cli:daemon": "Daemon sin interfaz y solo de loopback: índice caliente, concesiones de modelo compartidas, Blackboard con alcance y Permission Relay opcional. Cada endpoint exige el token de portador y nada queda expuesto fuera de 127.0.0.1.",
+    "cli:chat": "Sesión interactiva que mantiene caliente el índice; --resume reanuda la sesión SessionStore más reciente o una seleccionada por id/prefijo.",
+    "cli:goal": "Ciclo continuo /goal: itera hasta cumplir la condición, con comprobaciones deterministas y verificación opcional de scout; por defecto, hasta 10 iteraciones o 30 minutos.",
+    "cli:tree": "Muestra el árbol de sesiones SessionStore con ramas, ids de turnos y enlaces a checkpoints; --session selecciona una sesión, --ascii usa conectores compatibles con Windows y --json imprime el árbol y las sesiones como JSON. Sin sessions.db todavía, lista los registros heredados de .pedacito/sessions/*.md y los puntos de control.",
     "cli:config": "Muestra cada ajuste resuelto y de dónde viene; crea, prueba, imprime o añade opciones documentadas al archivo de configuración.",
     "cli:trust": "Aprueba el .pedacito.toml de este proyecto para que sus hooks, servidores MCP y comandos de verificación puedan ejecutarse.",
     "cli:how": "Pregunta cómo usar Pedacito. Busca en la referencia integrada de la CLI, la GUI y los ajustes; funciona sin modelo con --offline.",
-    "cli:tui": "Interfaz de terminal dividida: panel de transcripción, barra lateral de actividad y plan, pie de telemetría y desplazamiento con PgUp/PgDn o la rueda del ratón.",
+    "cli:tui": "Interfaz de terminal dividida respaldada por SessionStore: panel de transcripción, barra lateral de actividad y plan, pie de telemetría y desplazamiento con PgUp/PgDn o la rueda del ratón.",
     "cli:index": "Construye o actualiza el índice del proyecto (mapa y resúmenes) que usan ask, explain y auto.",
     "cli:map": "Imprime el índice o mapa exactamente como lo recibiría el modelo.",
     "cli:files": "Muestra qué archivos se indexarían y por qué, incluidos los archivos ignorados y sus motivos.",
@@ -5162,6 +5702,8 @@ _ES_SUMMARIES = {
     "cli:calibrate": "Mide el modelo configurado (elección de herramientas, formato de edición, honestidad, contexto largo y sondas de especialidad) y guarda una tarjeta de modelo que ajusta los valores por defecto.",
     "cli:rpc": "JSONL-RPC interactivo por stdin/stdout para editores y otros agentes: una petición JSON por línea; cada línea de stdout es un marco JSON y los diagnósticos humanos van a stderr.",
     "cli:deps": "Muestra e instala los extras opcionales de Pedacito (vision, browser, keyring, full). La instalación es pipx inject (o pip install), siempre sin shell y solo tras tu confirmación.",
+    "cli:tune": "Analiza sin conexión las trayectorias redactadas del proyecto y propone guardrails procedimentales como un diff de skill legible. Por defecto es un simulacro; --optimize aplica la puerta de evaluación dev/holdout (mejora en dev >= --min-delta y sin regresión en holdout) y --apply escribe el archivo .md/.txt. Nunca muta código de ejecución.",
+    "cli:scorecard": "Imprime una tabla resumen Markdown de un scorecard.json estratificado multilenguaje (niveles 4b-9b, 24b-32b-moe, hosted-frontier; lenguajes python, typescript, rust, go). Totalmente sin conexión; la tarjeta la escribe `pedacito bench --scorecard`.",
     "gui:optional-extras": "Vision (Pillow), Browser (Playwright) y Keyring son paquetes opcionales. La CLI y el diálogo de Ajustes muestran el estado de cada extra y lo instalan con pipx inject (o pip install), siempre tras tu confirmación y nunca a través de un shell.",
 }
 
@@ -5185,6 +5727,30 @@ _ES_CARD_TEXT = {
         "Denegar y redirigir: rechaza la solicitud y se le indica al modelo que continúe solo con los archivos locales del proyecto. Detener, o dejar que el diálogo expire, también deniega",
     "The CLI has no dialog: a gated tool returns its 'disabled in config' error unless the matching setting is on":
         "La CLI no tiene diálogo: una herramienta restringida devuelve su error 'disabled in config' salvo que el ajuste correspondiente esté activado",
+    "resume the newest chat session, or select one by id/prefix":
+        "reanuda la sesión de chat más reciente o selecciona una por id/prefijo",
+    "enable permission-relay channels (ntfy, pushover, slack, telegram, pwa) already listed in permission_relay_channels":
+        "activa canales de retransmisión de permisos (ntfy, pushover, slack, telegram, pwa) ya incluidos en permission_relay_channels",
+    "--channels selects configured relay channels; callbacks require a one-time request id and HMAC-SHA256 signature":
+        "--channels selecciona canales de retransmisión configurados; los callbacks requieren un id de solicitud de un solo uso y una firma HMAC-SHA256",
+    "Shift+Tab toggles read-only Plan Mode; /plan reviews a plan and /plan execute returns to code mode for approved steps":
+        "Shift+Tab activa o desactiva Plan Mode de solo lectura; /plan revisa un plan y /plan execute vuelve al modo de código para los pasos aprobados",
+    "SessionStore persists redacted turns and branches in .pedacito/sessions.db; CLI chat --resume [ID] and ask --continue resume prior context":
+        "SessionStore guarda turnos redactados y ramas en .pedacito/sessions.db; CLI chat --resume [ID] y ask --continue reanudan el contexto anterior",
+    "Adjacent read-only tool calls batch concurrently, up to max_read_batch_workers (default 4, clamped 1..8); mutations and execution calls remain serial barriers":
+        "Las llamadas contiguas de herramientas de solo lectura se agrupan en paralelo, hasta max_read_batch_workers (por defecto 4, limitado a 1..8); las mutaciones y ejecuciones siguen siendo barreras secuenciales",
+    "CLI: run pdc tree . (or --session ID) to inspect branches, turns and checkpoint links":
+        "CLI: ejecuta pdc tree . (o --session ID) para inspeccionar ramas, turnos y enlaces a checkpoints",
+    "TUI: /tree, then /fork NAME [TURN_ID], /clone [TURN_ID] or /rewind TURN_ID":
+        "TUI: usa /tree y luego /fork NAME [TURN_ID], /clone [TURN_ID] o /rewind TURN_ID",
+    "Resume with pdc chat . --resume [ID] or pdc ask . -t TASK --continue; GUI Ask/Scratchpad offers Send to Task and Send to Auto":
+        "Reanuda con pdc chat . --resume [ID] o pdc ask . -t TASK --continue; Ask/Scratchpad en la GUI ofrece Send to Task y Send to Auto",
+    "GUI: use Plan Mode / Code Mode in the Plan panel":
+        "GUI: usa Plan Mode / Code Mode en el panel Plan",
+    "TUI: Shift+Tab toggles Plan Mode; /plan reviews and /plan execute returns to code mode for the approved work":
+        "TUI: Shift+Tab alterna Plan Mode; /plan revisa y /plan execute vuelve al modo de código para el trabajo aprobado",
+    "Adjacent read-only calls batch up to max_read_batch_workers; mutations and execution calls remain serial barriers":
+        "Las llamadas contiguas de solo lectura se agrupan hasta max_read_batch_workers; las mutaciones y ejecuciones siguen siendo barreras secuenciales",
     "Allow shell, write, browser or screenshot tools":
         "Permitir herramientas de shell, escritura, navegador o capturas de pantalla",
     "⚙ Settings → All settings → search for allow_shell / allow_write / allow_browser / allow_screenshots":

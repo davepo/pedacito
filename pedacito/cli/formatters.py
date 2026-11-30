@@ -1,0 +1,195 @@
+# ruff: noqa: F405, F821
+"""Formatters CLI implementation."""
+
+from __future__ import annotations
+
+from . import common as _common  # noqa: F401
+from .common import *  # noqa: F401, F403
+globals().update({key: value for key, value in vars(_common).items()
+                  if not (key.startswith("__") and key.endswith("__"))})
+
+def _usage_line(client) -> str:
+    """The closing `[N calls ...]` line: tokens, cache hit, cost."""
+    s = client.stats
+    bits = [f"{s['calls']} calls", f"{s['completion_tokens']} tokens out"]
+    if s.get("prompt_tokens"):
+        bits.append(f"{s['prompt_tokens']:,} in")
+        if s.get("cached_tokens"):
+            bits.append(f"cache hit "
+                        f"{events_mod.cache_hit_ratio(s):.0%}")
+        if s.get("cache_write_tokens"):
+            bits.append(f"{s['cache_write_tokens']:,} written to cache")
+    if s.get("cost"):
+        bits.append(f"${s['cost']:.4f}")
+    bits.append(f"{s['seconds']:.0f}s")
+    return "[" + ", ".join(bits) + "]"
+
+
+def _ascii_bar(pct: float, width: int = 10) -> str:
+    """ASCII context-utilization bar for `/status` and rpc: [####------]."""
+    filled = max(0, min(width, int(round(float(pct) / 100 * width))))
+    return "[" + "#" * filled + "-" * (width - filled) + "]"
+
+
+def _telemetry_ribbon(client) -> str:
+    """The one-line stderr ribbon printed after each task: context bar,
+    turn tokens, generation speed, session cache hit."""
+    t = client.telemetry()
+    pct = t["context_utilization_pct"]
+    filled = max(0, min(10, int(round(pct / 10))))
+    bar = "\u2588" * filled + "\u2591" * (10 - filled)
+    return (f"[telemetry | ctx: {bar} {pct:.0f}% "
+            f"({t['last_prompt_tokens']:,}/{t['context_tokens']:,}) | turn: "
+            f"{t['last_prompt_tokens']:,} in / "
+            f"{t['last_completion_tokens']:,} out | "
+            f"{t['last_tok_per_s']:.1f} tok/s | "
+            f"cache: {t['cache_hit_pct']:.0f}%]")
+
+
+def _print_telemetry_ribbon(args, locals_ref: dict) -> None:
+    """Print the ribbon unless the user turned it off (`show_telemetry`)
+    or the transport is machine-facing (--jsonl / rpc). Never raises:
+    telemetry must not break a finished task."""
+    try:
+        cfg = locals_ref.get("cfg")
+        client = locals_ref.get("client")
+        if cfg is None or client is None:
+            return
+        if not getattr(cfg, "show_telemetry", True):
+            return
+        if getattr(args, "jsonl", False) or getattr(args, "rpc", False) \
+                or getattr(args, "cmd", "") in ("rpc", "acp"):
+            return
+        if not hasattr(client, "telemetry"):
+            return
+        print(_telemetry_ribbon(client), file=sys.stderr)
+    except Exception:
+        pass
+
+
+def _ask_json_report(cfg, summary, *, ok: bool, files_changed, diff: str,
+                     verify_passed, tests_status: str = "not_run") -> dict:
+    """The exact `pdc ask --json` object. Every string passes the same
+    redaction as logs/session files, so a secret the task text carried into
+    an applied edit cannot come back out on stdout.
+
+    `verify_passed` is the explicit `--verify-cmd` outcome (``None`` when no
+    verify command ran); `tests_status` uses that outcome when it ran and falls
+    back to impacted tests otherwise."""
+    summary = summary or {}
+
+    def clean(value) -> str:
+        return loop.safe_text(str(value or ""), cfg)
+
+    diff_text = clean(diff)
+    truncated = len(diff_text) > ASK_JSON_DIFF_LIMIT
+    provider = (summary.get("provider")
+                or getattr(cfg, "active_profile", "")
+                or str(getattr(cfg, "provider", "") or ""))
+    sandbox_effective = False
+    try:
+        from .. import sandbox
+        sandbox_effective = sandbox.status(cfg)[0] == "active"
+    except Exception:
+        pass
+    payload = {
+        "ok": bool(ok),
+        "model": clean(summary.get("model") or getattr(cfg, "model", "")),
+        "provider": clean(provider),
+        "sandbox_effective": bool(sandbox_effective),
+        # Turns = model calls, exactly `events.RunTelemetry.summary()["calls"]`:
+        # every gather step, answer, planning and repair request counts once.
+        "turns": int(summary.get("calls") or 0),
+        "elapsed_sec": float(summary.get("elapsed_s") or 0.0),
+        "tokens": {
+            "prompt": int(summary.get("prompt_tokens") or 0),
+            "completion": int(summary.get("completion_tokens") or 0),
+            "tok_per_sec": float(summary.get("tok_per_sec") or 0.0),
+        },
+        "files_changed": sorted({clean(f) for f in (files_changed or [])
+                                 if str(f).strip()}),
+        "verify_passed": None if verify_passed is None
+        else bool(verify_passed),
+        "tests_status": tests_status if tests_status in (
+            "passed", "failed", "preexisting_only", "not_run") else "not_run",
+        "diff": diff_text[:ASK_JSON_DIFF_LIMIT],
+        "diff_truncated": truncated,
+    }
+    if getattr(cfg, "safe_mode", False):
+        # Only present when the run really is in safe mode, so the ordinary
+        # --json contract keeps its exact key set.
+        payload["safe_mode"] = True
+    return payload
+
+
+def _red_verdict_note(args, tr) -> str:
+    """BUG-808: without --strict, an `ask --apply` that ended with the last
+    verification gate RED exits 0 by contract -- but silence made the run
+    read as clean while the page could not even link. The gate lines above
+    said "skipped until they are fixed"; nothing ever said whether they were
+    fixed. Say what the last round ended on, naming the blockers the repair
+    could not clear (the same honesty RPC got via findings in BUG-322/323).
+    A purely pre-existing red suite is not this task's verdict (BUG-220),
+    and --strict already fails the exit code with its own ERROR line."""
+    if getattr(args, "strict", False) or tr is None:
+        return ""
+    if getattr(tr, "tests_ok", None) is not False:
+        return ""
+    if getattr(tr, "tests_preexisting_only", False):
+        return ""
+    errs = [f for f in (getattr(tr, "findings", None) or [])
+            if getattr(f, "severity", "error") == "error"]
+    parts = []
+    for f in errs[:3]:
+        head = str(getattr(f, "message", f)).strip().splitlines()
+        kind = getattr(f, "kind", "") or "check"
+        parts.append(f"{kind}: {head[0][:160] if head else ''}")
+    more = f" (+{len(errs) - 3} more blocker(s))" if len(errs) > 3 else ""
+    detail = f" What the run ended on -- {'; '.join(parts)}{more}." if parts \
+        else " No test or gate subprocess reported green."
+    return ("[verification: RED -- the last gate round ended red. Without "
+            "--strict this does not fail the exit code, but the task is NOT "
+            "verified clean and the edits stand as written." + detail +
+            " Re-run the same ask to keep repairing, or `pedacito domcheck`"
+            " / the project's own tests to see the current state.]")
+
+
+def _codemod_fail(message: str, code: int = 1) -> int:
+    """Print a codemod refusal on stderr and return its exit code."""
+    print(i18n.t("cli.codemod.refused", error=message), file=sys.stderr)
+    return code
+
+
+def _print_codemod_result(result, recipe: str, *, applied: bool,
+                          root: Path) -> int:
+    """Print one codemod result as a bounded human report."""
+    if not result.ok:
+        return _codemod_fail(result.error or i18n.t("cli.codemod.unknown"))
+    if not result.changed:
+        detail = "; ".join(result.warnings) or i18n.t("cli.codemod.no_change")
+        print(i18n.t("cli.codemod.noop", recipe=recipe, detail=detail))
+        return 0
+    header = ("cli.codemod.apply.header" if applied
+              else "cli.codemod.preview.header")
+    print(i18n.t(header, recipe=recipe, project=str(root)))
+    print(i18n.t("cli.codemod.changed", count=len(result.changed),
+                 files=", ".join(result.changed)))
+    if result.warnings:
+        print(i18n.t("cli.codemod.warnings",
+                     warnings="; ".join(result.warnings)))
+    for rel in result.changed:
+        diff = result.diffs.get(rel, "")
+        if diff:
+            print()
+            print(diff.rstrip())
+    if not applied:
+        print(i18n.t("cli.codemod.preview_note"))
+    else:
+        print(i18n.t("cli.codemod.apply_note"))
+    return 0
+
+
+
+__all__ = ['_usage_line', '_ascii_bar', '_telemetry_ribbon', '_print_telemetry_ribbon', '_ask_json_report', '_red_verdict_note', '_codemod_fail', '_print_codemod_result']
+
+_common.forward_handlers(globals(), __all__)

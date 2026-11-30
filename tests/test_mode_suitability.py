@@ -477,7 +477,9 @@ def test_gui_html_serves_the_mode_helpers_and_recommendation_handler(gui):
     assert b"/static/app.js" in html
     status, _h, js = gui.req("GET", "/static/app.js")
     assert status == 200
-    text = js.decode("utf-8")
+    status, _h, chat_js = gui.req("GET", "/static/views/chat.js")
+    assert status == 200
+    text = js.decode("utf-8") + "\n" + chat_js.decode("utf-8")
     # The four mode helper descriptions (Task/ask, Auto, Plan, New).
     assert "Single-pass edit" in text
     assert "reads & applies all parts of your prompt together in 1 turn" \

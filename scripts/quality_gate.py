@@ -31,8 +31,11 @@ DEFAULT_ALLOWLIST_PATH = REPO_ROOT / "scripts" / "dead_code_allowlist.json"
 
 _REQUIRED_PERF_KEYS = (
     "cold_import_pedacito_ms",
+    "cold_import_cli_ms",
     "index_fixture_50_files_ms",
     "gui_api_state_poll_ms",
+    "session_store_query_ms",
+    "read_batch_overhead_ms",
     "lean_prompt_max_tokens",
     "standard_gather_prompt_max_tokens",
 )
@@ -56,8 +59,11 @@ def load_perf_budget(path: Path = DEFAULT_BUDGET_PATH) -> dict[str, Any]:
             raise ValueError(f"perf_budget.json missing budget entry: {key}")
     for key in (
         "cold_import_pedacito_ms",
+        "cold_import_cli_ms",
         "index_fixture_50_files_ms",
         "gui_api_state_poll_ms",
+        "session_store_query_ms",
+        "read_batch_overhead_ms",
     ):
         entry = budgets[key]
         if float(entry.get("max_ms", 0)) <= 0 or int(entry.get("median_of", 0)) < 1:
@@ -107,7 +113,9 @@ def _dotted_name(node: ast.AST) -> str | None:
     return None
 
 
-def _pyproject_entry_targets(root: Path) -> tuple[set[str], set[tuple[str, str]]]:
+def _pyproject_entry_targets(
+    root: Path, mod_to_rel: dict[str, str] | None = None
+) -> tuple[set[str], set[tuple[str, str]]]:
     """Read [project.scripts] module and symbol entrypoints from pyproject.toml."""
     entry_mods: set[str] = set()
     entry_syms: set[tuple[str, str]] = set()
@@ -129,7 +137,9 @@ def _pyproject_entry_targets(root: Path) -> tuple[set[str], set[tuple[str, str]]
             if mod_name.startswith("pedacito"):
                 entry_mods.add(mod_name)
                 if attr:
-                    rel = mod_name.replace(".", "/") + ".py"
+                    rel = (mod_to_rel or {}).get(
+                        mod_name, mod_name.replace(".", "/") + ".py"
+                    )
                     entry_syms.add((rel, attr))
     return entry_mods, entry_syms
 
@@ -244,7 +254,7 @@ def check_dead_code(
         defs_by_rel[rel] = defs
 
     # 1. Module reachability from package entrypoints + allowlisted modules
-    entry_mods, entry_syms = _pyproject_entry_targets(root)
+    entry_mods, entry_syms = _pyproject_entry_targets(root, mod_to_rel)
     mod_seeds = {pkg_name, f"{pkg_name}.__main__", f"{pkg_name}.cli"} | entry_mods | allow_modules
     mod_deps: dict[str, set[str]] = {}
     file_sym_imports: dict[str, dict[str, set[tuple[str, str]]]] = {}
@@ -291,13 +301,24 @@ def check_dead_code(
                             sym_map.setdefault(local, set()).add((trel, alias.name))
             elif (
                 isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "import_module"
+                and (
+                    (isinstance(node.func, ast.Attribute)
+                     and node.func.attr == "import_module")
+                    or (isinstance(node.func, ast.Name)
+                        and node.func.id == "import_module")
+                )
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
                 and isinstance(node.args[0].value, str)
             ):
                 target = node.args[0].value
+                if target.startswith("."):
+                    level = len(target) - len(target.lstrip("."))
+                    suffix = target[level:]
+                    package_parts = cur_mod.split(".")[:-1]
+                    if level > 1:
+                        package_parts = package_parts[: -(level - 1)]
+                    target = ".".join(package_parts + ([suffix] if suffix else []))
                 if target in mod_to_rel:
                     deps.add(target)
         mod_deps[cur_mod] = deps
@@ -383,7 +404,7 @@ def check_dead_code(
     for sym_key in entry_syms:
         if sym_key[1] in defs_by_rel.get(sym_key[0], {}):
             sym_queue.append(sym_key)
-    default_cli = f"{pkg_name}/cli.py"
+    default_cli = mod_to_rel.get(f"{pkg_name}.cli", f"{pkg_name}/cli.py")
     if "main" in defs_by_rel.get(default_cli, {}):
         sym_queue.append((default_cli, "main"))
     # Module-level statements run when reachable modules are imported
@@ -460,6 +481,23 @@ def _measure_cold_import_ms(root: Path, median_of: int) -> tuple[float, list[flo
     return statistics.median(samples), samples
 
 
+def _measure_cold_import_cli_ms(root: Path, median_of: int) -> tuple[float, list[float]]:
+    samples: list[float] = []
+    for _ in range(median_of):
+        t0 = time.perf_counter()
+        subprocess.run(
+            [sys.executable, "-c", "import pedacito.cli"],
+            cwd=str(root),
+            shell=False,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    return statistics.median(samples), samples
+
+
 def _measure_index_fixture_ms(median_of: int) -> tuple[float, list[float]]:
     from pedacito import index as index_mod
     from pedacito.config import Config
@@ -505,6 +543,138 @@ def _measure_gui_api_state_ms(median_of: int) -> tuple[float, list[float]]:
     return statistics.median(samples), samples
 
 
+def _measure_session_store_query_ms(
+    median_of: int,
+) -> tuple[float, list[float]]:
+    """Measure a 100-turn, five-branch SessionStore query/tree workload."""
+    from pedacito.session_store import SessionStore
+
+    samples: list[float] = []
+    for run_idx in range(median_of):
+        with tempfile.TemporaryDirectory(prefix="pdc-session-perf-") as td:
+            project = Path(td) / f"project_{run_idx}"
+            project.mkdir(parents=True)
+            started = time.perf_counter()
+            # Keep the SQLite connection lifetime inside the temporary
+            # directory lifetime; this also releases WAL/SHM files on Windows.
+            with SessionStore(project) as store:
+                session = store.create_session(
+                    title="quality-gate benchmark", mode="chat")
+                root_turn = store.append_turn(
+                    session.session_id, "user", "benchmark root",
+                    branch_name="main")
+                for turn_idx in range(19):
+                    store.append_turn(
+                        session.session_id, "assistant",
+                        f"main turn {turn_idx}", branch_name="main")
+
+                branches = ["main"]
+                for branch_idx in range(1, 5):
+                    branch_name = f"branch-{branch_idx}"
+                    store.fork_branch(
+                        session.session_id, branch_name,
+                        from_turn_id=root_turn.turn_id,
+                        summary=f"benchmark branch {branch_idx}")
+                    branches.append(branch_name)
+                    for turn_idx in range(20):
+                        store.append_turn(
+                            session.session_id, "assistant",
+                            f"{branch_name} turn {turn_idx}",
+                            branch_name=branch_name)
+
+                # There are 20 main turns and 20 new turns on each of four
+                # children: exactly 100 persisted turns across five branches.
+                lineages = [
+                    store.lineage(session.session_id, branch_name=name)
+                    for name in branches
+                ]
+                rendered = store.render_tree(session.session_id)
+                if (len(store.list_branches(session.session_id)) != 5
+                        or sum(len(lineage) for lineage in lineages) < 100
+                        or not rendered):
+                    raise RuntimeError("SessionStore benchmark did not build its fixture")
+            samples.append((time.perf_counter() - started) * 1000.0)
+    return statistics.median(samples), samples
+
+
+def _measure_read_batch_overhead_ms(
+    median_of: int,
+) -> tuple[float, list[float], float, list[float]]:
+    """Time four small read calls through the actual concurrent batch runner.
+
+    A serial pass over the same fixture is reported alongside the batch
+    latency, so the metric shows both bounded executor overhead and its
+    comparison point.
+    """
+    from types import SimpleNamespace
+
+    from pedacito.interleaved import ModelTurn, ToolCall, ToolOutcome, _Loop
+
+    batch_samples: list[float] = []
+    serial_samples: list[float] = []
+    for run_idx in range(median_of):
+        with tempfile.TemporaryDirectory(prefix="pdc-read-batch-perf-") as td:
+            files = []
+            for file_idx in range(4):
+                path = Path(td) / f"read_{file_idx}.txt"
+                path.write_text(f"small read fixture {file_idx}\n", encoding="utf-8")
+                files.append(path)
+
+            calls = [
+                ToolCall(
+                    f"read-{idx}", "read", {"file": str(path)})
+                for idx, path in enumerate(files)
+            ]
+
+            class ReadRunner:
+                turn = 1
+
+                @staticmethod
+                def run(call):
+                    text = Path(call.arguments["file"]).read_text(
+                        encoding="utf-8")
+                    return ToolOutcome(text)
+
+            runner = ReadRunner()
+            serial_started = time.perf_counter()
+            serial_results = [runner.run(call).text for call in calls]
+            serial_samples.append(
+                (time.perf_counter() - serial_started) * 1000.0)
+
+            loop = object.__new__(_Loop)
+            loop.result = SimpleNamespace(
+                turns=1, tool_calls=0, summary="", gate_errors=[])
+            loop.runner = runner
+            loop.cfg = SimpleNamespace(
+                max_read_batch_workers=4, max_task_seconds=0,
+                max_no_progress_steps=0)
+            loop.agent = None
+            loop.cancel_event = None
+            loop.ws = SimpleNamespace(revision=0)
+            loop.seen = set()
+            loop.text_nudges = 0
+            loop.no_progress = 0
+            loop.t0 = time.time()
+            loop.emit = lambda *_args, **_kwargs: None
+            records: list[dict[str, Any]] = []
+            loop._append = records.append
+            loop._progress_stop = lambda: ""
+
+            batch_started = time.perf_counter()
+            loop._run_calls(ModelTurn(tool_calls=calls), calls)
+            batch_samples.append(
+                (time.perf_counter() - batch_started) * 1000.0)
+            if not records or records[-1]["results"] != serial_results:
+                raise RuntimeError("read batch runner changed read results or order")
+
+    return (
+        statistics.median(batch_samples),
+        batch_samples,
+        statistics.median(serial_samples),
+        serial_samples,
+    )
+
+
 def check_perf(
     root: Path = REPO_ROOT,
     budget_path: Path = DEFAULT_BUDGET_PATH,
@@ -525,6 +695,12 @@ def check_perf(
     )
     import_limit = float(import_cfg["max_ms"]) * multiplier
 
+    cli_cfg = budgets["cold_import_cli_ms"]
+    cli_med, cli_samples = _measure_cold_import_cli_ms(
+        root, int(cli_cfg["median_of"])
+    )
+    cli_limit = float(cli_cfg["max_ms"]) * multiplier
+
     index_cfg = budgets["index_fixture_50_files_ms"]
     index_med, index_samples = _measure_index_fixture_ms(int(index_cfg["median_of"]))
     index_limit = float(index_cfg["max_ms"]) * multiplier
@@ -533,6 +709,16 @@ def check_perf(
     state_med, state_samples = _measure_gui_api_state_ms(int(state_cfg["median_of"]))
     state_limit = float(state_cfg["max_ms"]) * multiplier
 
+    session_cfg = budgets["session_store_query_ms"]
+    session_med, session_samples = _measure_session_store_query_ms(
+        int(session_cfg["median_of"]))
+    session_limit = float(session_cfg["max_ms"]) * multiplier
+
+    batch_cfg = budgets["read_batch_overhead_ms"]
+    batch_med, batch_samples, serial_med, serial_samples = (
+        _measure_read_batch_overhead_ms(int(batch_cfg["median_of"])))
+    batch_limit = float(batch_cfg["max_ms"]) * multiplier
+
     metrics = {
         "cold_import_pedacito_ms": {
             "median_ms": round(import_med, 2),
@@ -540,6 +726,13 @@ def check_perf(
             "base_max_ms": float(import_cfg["max_ms"]),
             "scaled_max_ms": round(import_limit, 2),
             "ok": import_med <= import_limit,
+        },
+        "cold_import_cli_ms": {
+            "median_ms": round(cli_med, 2),
+            "samples_ms": [round(x, 2) for x in cli_samples],
+            "base_max_ms": float(cli_cfg["max_ms"]),
+            "scaled_max_ms": round(cli_limit, 2),
+            "ok": cli_med <= cli_limit,
         },
         "index_fixture_50_files_ms": {
             "median_ms": round(index_med, 2),
@@ -554,6 +747,24 @@ def check_perf(
             "base_max_ms": float(state_cfg["max_ms"]),
             "scaled_max_ms": round(state_limit, 2),
             "ok": state_med <= state_limit,
+        },
+        "session_store_query_ms": {
+            "median_ms": round(session_med, 2),
+            "samples_ms": [round(x, 2) for x in session_samples],
+            "base_max_ms": float(session_cfg["max_ms"]),
+            "scaled_max_ms": round(session_limit, 2),
+            "ok": session_med <= session_limit,
+        },
+        "read_batch_overhead_ms": {
+            "median_ms": round(batch_med, 3),
+            "samples_ms": [round(x, 3) for x in batch_samples],
+            "serial_baseline_median_ms": round(serial_med, 3),
+            "serial_baseline_samples_ms": [
+                round(x, 3) for x in serial_samples
+            ],
+            "base_max_ms": float(batch_cfg["max_ms"]),
+            "scaled_max_ms": round(batch_limit, 2),
+            "ok": batch_med <= batch_limit,
         },
     }
     return {

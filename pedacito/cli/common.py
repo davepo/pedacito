@@ -1,0 +1,669 @@
+"""CLI implementation helpers, loaded only when a command is dispatched."""
+# ruff: noqa: F401
+
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import functools
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+from .. import __version__
+from .. import checkpoints as checkpoints_mod
+from .. import config
+from .. import config_editor
+from .. import discovery
+from .. import events as events_mod
+from .. import fileio
+from .. import hooks as hooks_mod
+from .. import i18n
+from .. import index as index_mod
+from .. import importers as importers_mod
+from .. import llm as llm_mod
+from .. import loop
+from .. import modelcard
+from .. import profiles as profiles_mod
+from .. import roles as roles_mod
+from .. import security
+from .. import update as update_mod
+from .. import workspace
+from ..agent import Agent
+from ..config import (Config, ConfigError, REFERENCE_TEMPLATE, TEMPLATE,
+                     USER_CONFIG, _ask, _guess_tier, apply_safe_mode,
+                     auto_fit, cost_blind_warning, fill_default_prices,
+                     find_project_config, interactive_setup,
+                     is_project_config_path, load as load_config,
+                     write_template)
+from ..llm import LLMClient, LLMError, estimate_tokens
+from ..select import CODE_EXTS, REFERENCE_EXTS, Matcher, is_venv_dir, select
+
+
+
+_PROCESS_START = time.time()
+_LOCKED: list = []
+_CODEMOD_ACTIONS = ("list", "preview", "apply")
+
+def _load_cli_images(args) -> list[dict]:
+    """Load and validate any --image paths passed on the CLI."""
+    paths = list(getattr(args, "image", None) or ())
+    if not paths:
+        return []
+    from .. import imagegen
+    if len(paths) > imagegen.MAX_IMAGE_ATTACHMENTS:
+        raise ValueError(
+            f"Too many --image attachments ({len(paths)}; max {imagegen.MAX_IMAGE_ATTACHMENTS})."
+        )
+    return [imagegen.load_image_attachment(p) for p in paths]
+
+
+def _root(args) -> Path:
+    """--root if given, otherwise inferred from the paths."""
+    if getattr(args, "root", None):
+        return Path(args.root).resolve()
+    paths = getattr(args, "paths", None) or getattr(args, "project", None) \
+        or ["."]
+    if isinstance(paths, str):
+        paths = [paths]
+    return index_mod.infer_root(list(paths))
+
+
+def _new_project_path(project, cfg) -> Path:
+    """The directory `pdc new PROJECT` scaffolds into.
+
+    A bare name (no path separators, not absolute) resolves against
+    `cfg.default_projects_dir` when it is set, so ``pdc new my-app`` lands in
+    the configured projects folder instead of the caller's current directory.
+    `~` is always expanded via ``Path.expanduser()``."""
+    raw = str(project or "").strip() or "."
+    p = Path(raw).expanduser()
+    default_dir = str(getattr(cfg, "default_projects_dir", "") or "").strip()
+    if default_dir and not p.is_absolute() and p.name == raw:
+        p = Path(default_dir).expanduser() / p
+    return p.resolve()
+
+
+def _project_paths(args, root: Path) -> list[str]:
+    """Positional targets resolved against `root`, never the caller's CWD.
+
+    `_main` already fills an omitted optional positional with `[str(root)]`
+    and resolves explicit relative paths when `--root` is given; this helper
+    is the belt-and-braces for direct callers (`_get_index`/`_refresh`) so a
+    relative path can never make a run index the current directory's files
+    into a different project (R2-BUG-02)."""
+    paths = (getattr(args, "paths", None)
+             or getattr(args, "project", None) or [str(root)])
+    if isinstance(paths, str):
+        paths = [paths]
+    out: list[str] = []
+    for p in paths:
+        if isinstance(p, Path) or Path(str(p)).is_absolute():
+            out.append(str(p))
+        else:
+            out.append(str((root / str(p)).resolve()))
+    return out
+
+
+def _matcher(args, root: Path) -> Matcher:
+    """File-selection Matcher: ignore files plus --exclude/--include flags."""
+    names = (".pedacitoignore",) if getattr(args, "no_gitignore", False) \
+        else (".pedacitoignore", ".gitignore")
+    m = Matcher.from_files(root, names=names)
+    m.extend(getattr(args, "exclude", []))
+    # Last match wins, so includes go last.
+    m.extend("!" + p for p in getattr(args, "include", []))
+    return m
+
+
+def _fallback_profile_for_tui(root: Path, explicit: str | None) -> str:
+    """When `default_profile` points at a deleted profile, pick a valid
+    remaining profile (preferring a non-image profile) so `pedacito tui` can
+    still launch and let the user switch profiles interactively."""
+    import tomllib
+    from .. import imagegen
+
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    proj = find_project_config(root) if root else None
+    if proj is not None:
+        candidates.append(proj)
+    candidates.append(config.USER_CONFIG)
+
+    profiles: dict[str, dict] = {}
+    order: list[str] = []
+    for path in candidates:
+        if not path or not path.is_file():
+            continue
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        raw = data.get("profiles") if isinstance(data, dict) else None
+        if isinstance(raw, dict):
+            for pname, body in raw.items():
+                if isinstance(body, dict) and pname not in profiles:
+                    profiles[pname] = body
+                    order.append(pname)
+    if not order:
+        return ""
+    for pname in order:
+        body = profiles[pname]
+        if not imagegen.is_image_model(
+            str(body.get("model", "") or ""),
+            modality=str(body.get("modality", "") or "") or None,
+        ):
+            return pname
+    return order[0]
+
+
+def _config(args) -> Config:
+    """Load the Config from files/profile, then apply command-line overrides."""
+    # `config` must be able to inspect a file that lacks the mandatory vram_gb.
+    cmd = getattr(args, "cmd", "")
+    root_dir = _root(args)
+    explicit = getattr(args, "config", None)
+    requested_profile = getattr(args, "profile", None)
+    try:
+        cfg = load_config(root=root_dir, explicit=explicit,
+                          profile=requested_profile,
+                          require_hardware=(cmd not in ("config", "tui")))
+    except ConfigError as exc:
+        if (cmd == "tui" and not requested_profile
+                and not os.environ.get("PEDACITO_PROFILE")
+                and "(from default_profile)" in str(exc)):
+            fallback = _fallback_profile_for_tui(root_dir, explicit)
+            if fallback:
+                print(f"[warning] default_profile no longer exists; "
+                      f"using '{fallback}' instead (run /profile to switch)",
+                      file=sys.stderr)
+                cfg = load_config(root=root_dir, explicit=explicit,
+                                  profile=fallback, require_hardware=False)
+            else:
+                raise
+        else:
+            raise
+    # BUG-1007: "pre-existing" means "red before THIS run started" — a
+    # failure the run itself just wrote into the ledger must never come back
+    # labelled a baseline. Process start, not config-load time, so an
+    # in-chat config reload cannot launder the run's own fresh failures.
+    cfg._run_started = _PROCESS_START
+    cli_lang = getattr(args, "lang", None)
+    if cli_lang:
+        cfg.language = i18n.normalize_lang(cli_lang)
+        cfg.sources["language"] = "--lang"
+    i18n.set_current_lang(i18n.detect_lang(cli_lang, cfg))
+    if getattr(args, "no_refs", False):
+        cfg.include_references = False
+    if getattr(args, "jsonl", False) or getattr(args, "rpc", False) or \
+            getattr(args, "cmd", "") in ("rpc", "acp"):
+        # Event tee is the RPC transport itself; the log must be alive.
+        cfg.log_events = True
+    for spec in getattr(args, "role", None) or []:
+        role, _eq, prof = spec.partition("=")
+        if role.strip() not in roles_mod.ROLES or not prof.strip():
+            raise ConfigError(f"--role {spec!r}: use ROLE=PROFILE with ROLE "
+                              f"one of {', '.join(roles_mod.ROLES)}")
+        cfg.roles = {**(cfg.roles or {}), role.strip(): prof.strip()}
+    worker_profile = (cfg.roles or {}).get("worker")
+    if worker_profile:
+        # The worker is the default client, not a side client: derive its
+        # config before anything builds the LLMClient, or --role worker=
+        # would be parsed and then silently ignored.
+        derived = roles_mod.derive_config(cfg, worker_profile)
+        if derived is None:
+            print(f"[roles] role 'worker' names unknown profile "
+                  f"'{worker_profile}'; using the active profile",
+                  file=sys.stderr)
+        else:
+            derived.roles = dict(cfg.roles or {})
+            derived.sources["active_profile"] = (
+                f"--role worker={worker_profile}")
+            cfg = derived
+    if getattr(args, "auto_route", False):
+        cfg.auto_route_specialties = True
+        cfg.sources["auto_route_specialties"] = "--auto-route"
+    if getattr(args, "no_auto_route", False):
+        cfg.auto_route_specialties = False
+        cfg.sources["auto_route_specialties"] = "--no-auto-route"
+    if getattr(args, "creative", False):
+        cfg.creative_mode = True
+        cfg.sources["creative_mode"] = "--creative"
+    if getattr(args, "ext", None):
+        cfg.extra_extensions = tuple(args.ext)
+    if getattr(args, "url", None):
+        cfg.base_url = args.url
+        cfg.sources["base_url"] = "--url"
+    if getattr(args, "model", None):
+        cfg.model = args.model
+        cfg.sources["model"] = "--model"
+    if getattr(args, "url", None) or getattr(args, "model", None):
+        # load() priced the config file's endpoint; --url/--model may point
+        # somewhere else. Defaults only -- explicit prices still win.
+        fill_default_prices(cfg)
+    if getattr(args, "steps", None) is not None:
+        cfg.max_steps = args.steps
+        cfg.sources["max_steps"] = "--steps"
+    if getattr(args, "execution_mode", None):
+        cfg.execution_mode = str(args.execution_mode).strip().lower()
+        cfg.sources["execution_mode"] = "--execution-mode"
+    if getattr(args, "max_tokens_budget", None) is not None:
+        cfg.max_total_tokens = args.max_tokens_budget
+        cfg.sources["max_total_tokens"] = "--max-tokens-budget"
+    if getattr(args, "max_cost", None) is not None:
+        cfg.max_cost = args.max_cost
+        cfg.sources["max_cost"] = "--max-cost"
+        blind = cost_blind_warning(cfg)
+        if blind:
+            print(f"[config warning] {blind}", file=sys.stderr)
+    if getattr(args, "strict_cost", False):
+        cfg.strict_cost_budget = True
+        cfg.sources["strict_cost_budget"] = "--strict-cost"
+    if getattr(args, "safe_mode", False):
+        apply_safe_mode(cfg)
+    # Fit token budgets to the server's real context window before any request;
+    # `config` skips this so it reports the true sources. `tui` starts before
+    # any model connection and fits lazily when its first task runs.
+    if getattr(args, "cmd", "") not in ("config", "tui"):
+        # BUG-013: only an actual model-run command may print the `[auto-fit]`
+        # hardware banner. An explicit allowlist (rather than a denylist that
+        # every new non-run command has to remember to join) keeps `diagnose`,
+        # `how`, `checkpoints`, `codemod`, `plan --check` and friends quiet.
+        auto_fit(cfg, verbose=getattr(args, "cmd", "") in _MODEL_RUN_COMMANDS)
+    # A measured model card (`pedacito calibrate`) fills settings the user
+    # left at their defaults; explicit values always win.
+    if getattr(args, "cmd", "") not in ("config", "calibrate"):
+        modelcard.apply(cfg)
+    cfg._root = str(_root(args)) \
+        if (getattr(args, "paths", None) or getattr(args, "project", None)) \
+        else ""
+    return cfg
+
+
+def _light_config(args) -> Config:
+    """Config for commands that never talk to a model (no vram_gb needed)."""
+    cfg = load_config(root=_root(args),
+                      explicit=getattr(args, "config", None),
+                      profile=getattr(args, "profile", None),
+                      require_hardware=False, warn_budgets=False)
+    if getattr(args, "safe_mode", False):
+        apply_safe_mode(cfg)
+    return cfg
+
+
+def _refresh(idx, args, cfg, root: Path, verbose: bool = True):
+    """Bring a loaded index back in line with what is on disk.
+
+    Files edited between sessions are re-chunked (fast, local); summaries
+    survive by content hash, so only changed parts lose theirs.
+    """
+    changed, missing = idx.stale()
+    # stale() may refresh recorded [mtime, size] entries; persist them so the
+    # next run can skip the hashes.
+    stats_dirty = idx.stats_refreshed
+    for rel in missing:
+        idx.forget(rel)
+    for rel in changed:
+        idx = index_mod.reindex_file(idx, rel, cfg, save=False)
+
+    # Files added since the last index.
+    exts = set(CODE_EXTS)
+    if cfg.include_references:
+        exts |= set(REFERENCE_EXTS)
+    exts |= {e if e.startswith(".") else "." + e for e in cfg.extra_extensions}
+    on_disk = set()
+    for f in select(_project_paths(args, root), root,
+                    _matcher(args, root), exts):
+        try:
+            on_disk.add(f.resolve().relative_to(root).as_posix())
+        except ValueError:
+            on_disk.add(f.name)
+    added = sorted(on_disk - set(idx.files))
+
+    if verbose and (changed or missing or added):
+        bits = []
+        if changed:
+            bits.append(f"{len(changed)} changed")
+        if missing:
+            bits.append(f"{len(missing)} removed")
+        if added:
+            bits.append(f"{len(added)} new")
+        print(f"  index refreshed ({', '.join(bits)})", file=sys.stderr)
+
+    # Splice new files in rather than rebuilding, which would discard every
+    # cached summary.
+    for rel in added:
+        idx = index_mod.reindex_file(idx, rel, cfg, save=False)
+    if verbose and added:
+        print("  new files need summaries: run `pedacito index` when convenient",
+              file=sys.stderr)
+
+    if changed or missing or added or stats_dirty:
+        idx.save()
+    return idx
+
+
+def _evict_other_local_servers(cfg) -> bool:
+    """Auto-evict resident models on OTHER configured local servers before a
+    CLI run loads this profile (matching GUI jobs.py and TUI tui.py). Returns
+    True when at least one other local server was unloaded (VRAM freed)."""
+    if not bool(getattr(cfg, "auto_evict_servers", True)):
+        return False
+    base = str(getattr(cfg, "base_url", "") or "")
+    if not base:
+        return False
+    try:
+        from .. import servers as servers_mod
+        if not servers_mod.is_local_url(base):
+            return False
+        configured = servers_mod.configured_local_servers(cfg)
+        target_key = servers_mod.normalize_url(base)
+        others = [s for s in configured
+                  if servers_mod.normalize_url(s.get("base_url", "")) != target_key]
+        if not others:
+            return False
+        res = servers_mod.evict_other_local_servers(base, cfg)
+        evicted = [r for r in (res.get("evicted") or []) if r.get("ok")]
+        failed = [r for r in (res.get("evicted") or []) if not r.get("ok")]
+        if evicted:
+            names = ", ".join(str(r.get("server") or r.get("model") or "server")
+                              for r in evicted)
+            print(f"[auto-evict: unloaded {names} before switching to "
+                  f"{cfg.active_profile or cfg.model}]", file=sys.stderr)
+        if failed:
+            for r in failed:
+                print(f"[auto-evict warning: could not unload "
+                      f"{r.get('server') or 'server'}: {r.get('detail', '')}]",
+                      file=sys.stderr)
+        return bool(evicted)
+    except Exception:
+        return False
+
+
+def _refit_after_evict(args, cfg) -> object:
+    """When auto-evict freed VRAM from another local server (e.g. Strata ->
+    Lemonade), reload `cfg` so `auto_fit` queries the target server's real
+    post-eviction context window instead of the pre-eviction clamp."""
+    try:
+        fresh = _config(args)
+        if getattr(fresh, "use_model_card", True):
+            modelcard.apply(fresh)
+        return fresh
+    except Exception:
+        return cfg
+
+
+def _get_index(args, cfg, client, rebuild: bool, summarise: bool = True):
+    """Load and refresh the project's index, or build it if none exists or
+    `rebuild` is set."""
+    root = _root(args)
+    if not rebuild:
+        existing = index_mod.Index.load(root)
+        if existing is not None:
+            return _refresh(existing, args, cfg, root)
+    workspace.ensure(root, cfg.manage_gitignore, cfg.create_ignore_file)
+    print("Indexing...", file=sys.stderr)
+    return index_mod.build(_project_paths(args, root), cfg,
+                           client=client if summarise else None,
+                           root=root, summarise=summarise,
+                           matcher=_matcher(args, root))
+
+
+def _tree_sitter_report() -> str:
+    """One `config --doctor` probe line: whether tree-sitter powers the exact
+    syntax checks, and when it does not, why not. An unsafe tree-sitter
+    (>=0.26, py-tree-sitter#472) silently disables the chunker and every
+    edit then gets only regex-level syntax feedback -- the probe makes that
+    degradation visible where the user can fix it."""
+    from .. import chunker_ts
+    ver = getattr(chunker_ts, "_ts_version", "") or ""
+    if chunker_ts.TS_AVAILABLE:
+        tail = f" (tree-sitter {ver})" if ver else ""
+        return (f"Tree-sitter: active{tail} -- exact syntax gate for edits "
+                "and per-language chunking.")
+    why = getattr(chunker_ts, "_TS_DISABLED_REASON", "") or "not importable"
+    return (f"Tree-sitter: INACTIVE -- {why}. Edit syntax checks fall back "
+            "to regex-level heuristics (weaker); fix the install to get "
+            "them back.")
+
+
+def _environment_report(root, cfg) -> str:
+    """The `--doctor` environment block: detected kind, interpreter, PATH
+    directories and bounded evidence. Detection only; nothing is executed."""
+    from .. import env_resolve
+    resolved = env_resolve.resolve_environment(Path(root))
+    none = i18n.t("cli.doctor.env.none")
+
+    def display(path: Path) -> str:
+        try:
+            return path.relative_to(resolved.root).as_posix()
+        except ValueError:
+            return str(path)
+
+    python = display(resolved.python) if resolved.python is not None else none
+    bins = ", ".join(display(d) for d in resolved.bin_dirs) or none
+    evidence = "; ".join(resolved.evidence) or none
+    return "\n".join((
+        i18n.t("cli.doctor.env.header", kind=resolved.kind,
+               package_manager=resolved.package_manager or none),
+        i18n.t("cli.doctor.env.interpreter", python=python),
+        i18n.t("cli.doctor.env.bins", bins=bins),
+        i18n.t("cli.doctor.env.evidence", evidence=evidence),
+    ))
+
+
+
+
+
+
+def _allow_tool_names(args) -> tuple[str, ...] | None:
+    """The validated `--allow-tool NAME` values (repeatable), or None after
+    printing why one is not an action name."""
+    from .. import tools as tools_mod
+    names: list[str] = []
+    for raw in getattr(args, "allow_tool", None) or ():
+        name = str(raw or "").strip()
+        if name not in tools_mod.ACTION_PERMISSION:
+            known = ", ".join(sorted(tools_mod.ACTION_PERMISSION))
+            print(i18n.t("cli.allow_tool.unknown", name=name, known=known),
+                  file=sys.stderr)
+            return None
+        if name not in names:
+            names.append(name)
+    return tuple(names)
+
+
+def _clear_forced_tools(cfg_obj) -> None:
+    """Reset the task-local `--allow-tool` overrides once the task ends."""
+    if cfg_obj is not None:
+        cfg_obj._force_tools = ()
+
+
+def _configure_stdio() -> None:
+    """Make stdout/stderr UTF-8 with replacement so non-ASCII output cannot
+    raise UnicodeEncodeError on Windows code pages. Streams without
+    `reconfigure` (StringIO harnesses) are skipped."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+def _preparse_lang(argv=None) -> str:
+    """Resolve the active CLI language before `build_parser()` runs, so
+    `pdc --lang es --help` and `pdc <subcmd> --lang es --help` print
+    localized descriptions and help text."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    cli_lang = None
+    i = 0
+    while i < len(raw_argv):
+        tok = str(raw_argv[i])
+        if tok == "--lang" and i + 1 < len(raw_argv):
+            cli_lang = raw_argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--lang="):
+            cli_lang = tok.split("=", 1)[1]
+        i += 1
+    cfg_stub = None
+    if cli_lang is None and not os.environ.get("PEDACITO_LANG") \
+            and not os.environ.get("PEDACITO_LANGUAGE"):
+        try:
+            if USER_CONFIG.is_file():
+                cfg_stub = load_config(root=None, require_hardware=False,
+                                       warn_budgets=False,
+                                       upgrade_user_config=False)
+        except Exception:
+            cfg_stub = None
+    lang = i18n.detect_lang(cli_lang, cfg=cfg_stub)
+    i18n.set_current_lang(lang)
+    return lang
+
+
+
+_NON_MODEL_COMMANDS = frozenset({
+    "restore", "checkpoints", "checkout", "undo", "history", "context",
+    "export", "doctor", "pkg", "redteam", "artifacts", "agents", "schedule",
+    "deps", "bundle", "tools", "autopsy", "prompt", "plan", "codemod",
+    "import", "tests", "webcheck", "domcheck", "parsers", "models", "profile",
+    "profiles", "skills", "memory", "trust", "prune", "reset", "worktree",
+    "daemon", "recover", "lsp", "mcp", "procs", "serve", "update", "setup",
+    "diagnose", "how",
+})
+
+# BUG-013: the commands that actually drive a model run and may therefore print
+# the `[auto-fit]` hardware banner on stderr. Everything else stays quiet.
+_MODEL_RUN_COMMANDS = frozenset({
+    "ask", "chat", "auto", "new", "goal", "eval", "calibrate", "bench",
+    "review",
+})
+
+
+SECRETISH = {"api_key"}
+
+
+CHAT_HELP = """\
+  /profile NAME   switch model profile (loads it, waits if needed)
+  /model ID       switch to a model id directly
+  /apply on|off   enable or disable writing edits
+  /steps N        how many lookups the model gets per task
+  /status         current profile, model, write mode, prompt pack, budgets
+  /cost           tokens, cache-hit ratio and spend so far, by call site
+  /memory         what Pedacito remembers about this project
+  /skills         the available skills
+  /consolidate    compact the session into a handoff (alias: /compact)
+  /profiles       list the profiles in your config
+  /quit           leave
+  Ctrl-C          cancel the running task (the session stays open)"""
+
+
+ASK_JSON_DIFF_LIMIT = 200_000
+
+
+PLAN_STARTER = """# Plan
+
+Goal: describe the change in one or two lines.
+
+- [ ] Read the files and tests this change touches.
+- [ ] Implement the change in the smallest coherent step.
+- [ ] Add or update the tests that prove the change.
+- [ ] Run the tests and the project checks, then fix any regression.
+"""
+
+
+_PREFETCH_LANGUAGES = (
+    "python", "javascript", "typescript", "tsx", "html", "css",
+    "go", "rust", "json", "yaml",
+)
+
+
+_CONTEXT_PATH_RE = re.compile(
+    r"(?<![\w./\\-])((?:[\w.-]+[/\\])*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7})"
+    r"(?![\w/\\-])")
+
+
+_RECOVER_STATUS_KEYS = {
+    "incomplete": "cli.recover.status.incomplete",
+    "torn": "cli.recover.status.torn",
+    "corrupt": "cli.recover.status.corrupt",
+    "fsync_error": "cli.recover.status.fsync_error",
+    "non_durable": "cli.recover.status.non_durable",
+    "no_checkpoint": "cli.recover.status.no_checkpoint",
+}
+
+
+_RECOVER_REASON_KEYS = {
+    "incomplete": "cli.recover.reason.resume_unavailable",
+    "torn": "cli.recover.reason.torn",
+    "corrupt": "cli.recover.reason.corrupt",
+    "fsync_error": "cli.recover.reason.fsync_error",
+    "non_durable": "cli.recover.reason.non_durable",
+    "no_checkpoint": "cli.recover.reason.no_checkpoint",
+}
+
+
+_RECOVER_CODE_KEYS = {
+    "unknown_action": "cli.recover.codes.unknown_action",
+    "no_journal": "cli.recover.codes.no_journal",
+    "journal_empty": "cli.recover.codes.journal_empty",
+    "terminal": "cli.recover.codes.terminal",
+    "journal_not_intact": "cli.recover.codes.journal_not_intact",
+    "no_pre_run_boundary": "cli.recover.codes.no_pre_run_boundary",
+    "ambiguous_pre_run_boundary": "cli.recover.codes.ambiguous_pre_run_boundary",
+    "project_busy": "cli.recover.codes.project_busy",
+    "journal_changed_empty": "cli.recover.codes.journal_changed_empty",
+    "checkpoint_unverified": "cli.recover.codes.checkpoint_unverified",
+    "checkpoint_unbound": "cli.recover.codes.checkpoint_unbound",
+    "checkpoint_snapshot_missing": "cli.recover.codes.checkpoint_snapshot_missing",
+    "restore_unavailable": "cli.recover.codes.restore_unavailable",
+    "restore_failed": "cli.recover.codes.restore_failed",
+    "restore_partial": "cli.recover.codes.restore_partial",
+    "terminal_not_durable": "cli.recover.codes.terminal_not_durable",
+    "cleanup_unavailable": "cli.recover.reason.cleanup",
+    "maintenance_blocked": "cli.recover.codes.maintenance_blocked",
+}
+
+
+_RECOVER_MAY_HAVE_MUTATED = frozenset({
+    "restore_failed", "restore_partial", "terminal_not_durable",
+})
+
+
+_SKILL_ACTIONS = ("list", "show", "add", "create", "draft", "rm", "delete")
+
+
+def _sync_cli_overrides(target_globals: dict) -> None:
+    package = sys.modules.get("pedacito.cli")
+    if package is None:
+        return
+    names = ("LLMClient", "_get_index", "USER_CONFIG", "load_config",
+             "auto_fit", "_ask", "_scan_hosted", "_scan_calibrate")
+    for namespace in (globals(), target_globals):
+        for name in names:
+            if name in vars(package):
+                namespace[name] = vars(package)[name]
+
+
+def forward_handlers(namespace: dict, names: list[str]) -> None:
+    """Keep direct submodule handler calls compatible with CLI monkeypatches."""
+    for name in names:
+        handler = namespace[name]
+
+        @functools.wraps(handler)
+        def forwarded(*args, __handler=handler, **kwargs):
+            _sync_cli_overrides(namespace)
+            return __handler(*args, **kwargs)
+
+        namespace[name] = forwarded
+
+
+
+__all__ = ['_load_cli_images', '_root', '_new_project_path', '_project_paths', '_matcher', '_fallback_profile_for_tui', '_config', '_light_config', '_refresh', '_evict_other_local_servers', '_refit_after_evict', '_get_index', '_tree_sitter_report', '_environment_report', '_allow_tool_names', '_clear_forced_tools', '_configure_stdio', '_preparse_lang', '_sync_cli_overrides', 'forward_handlers']

@@ -791,6 +791,7 @@ single file or the whole workspace, and branch a new run from any node:
 ```bash
 pedacito undo ~/code/anki                    # state immediately before the last run
 pedacito checkpoints ~/code/anki             # ids, parents, modes, changed files
+pedacito tree ~/code/anki                    # branching session tree (SessionStore)
 pedacito checkout cp_0003_a1b2c3 ~/code/anki # restore the whole workspace
 pedacito checkout cp_0003 ~/code/anki --file app.py
 ```
@@ -805,8 +806,9 @@ pedacito history ~/code/anki --limit 10
 
 The GUI header's **Checkpoints / Undo** button previews each checkpoint's
 unified diff and offers **Restore Entire Workspace**, **Restore Selected File**
-and **Branch Prompt From Here**. The TUI exposes `/checkpoints`, `/undo` and
-`/checkout ID`.
+and **Branch Prompt From Here**. The TUI exposes `/checkpoints`, `/undo`,
+`/checkout ID`, and the branching-session commands `/tree`, `/fork`,
+`/clone` and `/rewind`.
 
 The GUI's **Run** tab previews a static `index.html` live and runs detected
 entrypoints (`python main.py`, `pytest -q`, ...) or a custom command. A crash
@@ -954,6 +956,27 @@ need no model server or `vram_gb`.
 
 The CLI also measures a model with `pedacito calibrate` and `pedacito eval`,
 which are described in the [model guide](MODEL_GUIDE.md#how-to-measure).
+
+### B11b. Tune from trajectories and the stratified scorecard
+
+```bash
+pedacito tune . --from-traces                    # offline insights + dry-run skill diff
+pedacito tune . --from-traces --tier small --apply   # write a tier-tagged guardrail skill
+pedacito tune . --from-traces --optimize         # dev/holdout eval gate before applying
+pedacito bench --scorecard --dry-run --json      # stratified plan, no model needed
+pedacito bench --scorecard --out scorecard.json  # measure python/typescript/rust/go
+pedacito scorecard render scorecard.json         # Markdown summary table, offline
+```
+
+`pedacito tune` reads the redacted trajectories under `.pedacito/trajectories/`
+and proposes guardrails as a diff for one `.md`/`.txt` skill/prompt file — never
+`.py` or any runtime code. It is a dry run by default; `--apply` writes, and
+`--optimize` additionally requires a dev improvement of `--min-delta` (default
+0.05) with no holdout regression. Skills can carry `tiers:` frontmatter so they
+auto-select only for certain model tiers. `pedacito bench --scorecard` writes the
+stratified multi-language `scorecard.json` (tiers `4b-9b`, `24b-32b-moe`,
+`hosted-frontier`); `pedacito scorecard render` prints it. Details:
+[model guide](MODEL_GUIDE.md#capability-tiers-and-the-stratified-scorecard).
 
 ### B12. Rename a symbol (no model call)
 
@@ -1193,6 +1216,7 @@ only the map is stale.
 | `pedacito mcp list` | Show the tools of the named MCP servers and their trust flags |
 | `pedacito new DIR -t "..."` | Start a project from scratch (or `--spec FILE`); `--no-complex` (alias `--single`) turns off the automatic Complex escalation |
 | `pedacito auto PROJ -t "..."` | Plan a goal, then implement it task by task |
+| `pedacito goal [PROJ] -c "..."` | Continuous `/goal` loop: iterate until the condition holds, bounded by iterations/cost/minutes |
 | `pedacito plan --check PLAN.md PROJ` | Validate a checklist against the index before Auto or Complex runs (`--impact` previews callers and tests; exit 0 clean/warnings, 1 errors, 2 invalid) |
 | `pedacito autopsy --last PROJ` | Classify why the last run failed, from its recorded typed events (read-only, no model call; `--json` for scripts) |
 | `pedacito tools PROJ [--task "..."] [--allow-tool NAME]` | Show which tools the model is offered for a task, the reason each is on or off, and its permission; `--allow-tool` restores one pruned tool for that task only |
@@ -1201,6 +1225,10 @@ only the map is stale.
 | `pedacito recover list [PROJ]` | Show unfinished task journals by UUID. `recover rollback ID PROJ` previews a safely bound rollback; add `--apply` to perform it |
 | `pedacito commit [--all] [-m MSG] [-y]` | Secret-scan the staged diff, then create a local commit. Never pushes; `--no-model` drafts offline and `--allow-secrets` is the explicit override |
 | `pedacito pr [--base main] [--draft] [--dry-run] [-y]` | Draft a PR title/body from the branch diff and commits, then open it with `gh`. Never pushes the branch |
+| `pedacito pr --watch [--pr NUM] [--once]` | Poll CI checks and review comments; stage a bounded fix in an isolated worktree and write a redacted proposal. Never pushes |
+| `pedacito issue REF [PROJECT] [--apply] [--branch NAME] [--dry-run]` | Turn a GitHub issue into a bounded local task (and optional branch). `--draft` prepares a PR body; it never opens or pushes one |
+| `pedacito review [PROJECT] [--pr NUM] [--post] [--dry-run]` | Review a PR or branch diff: file/line counts, secret scan, checklist. `--post` adds a redacted comment and never approves or merges |
+| `pedacito fix-ci [PROJECT] [--run-id ID] [--worktree] [--dry-run]` | Diagnose a failing CI log and, with `--worktree`, stage a bounded fix plus a redacted proposal. Never commits or pushes |
 | `pedacito rename OLD NEW [--file F] [--strings] [--include-labels] [--apply]` | Rename a symbol across the project. No model call; preview by default; `--strings` also renames whole-word string literals, `--include-labels` only test-label strings |
 | `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | List, preview or apply one deterministic recipe (imports, print→logger, constant, annotation, parameter, try/context, move symbol/file, deprecated, re-export). `--file`, `--symbol`, repeatable `--option KEY=VALUE`; preview by default (no writes); `apply` needs `allow_write` and one atomic snapshotted transaction |
 | `pedacito recipe list\|show\|run NAME` | List, show or run a parameterised prompt recipe. Bundled `review-pr`, `add-tests`, `fix-lint`, `explain-arch`; project recipes in `.pedacito/recipes/*.toml`. `--var K=V` fills placeholders, `--dry-run` prints the rendered prompt offline, `--json` is machine-readable |
@@ -1223,6 +1251,8 @@ only the map is stale.
 | `pedacito pkg install|uninstall|list|audit|reload` | Manage local/Git packages, the SHA-256 lockfile and package capability audits |
 | `pedacito worktree create\|list\|remove NAME` | Manage isolated git worktrees |
 | `pedacito serve --root PROJ --name web -- npm run dev` | Start a named background server for the project |
+| `pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed` | Serve the secure remote workspace + mobile PWA (device pairing, TLS, read-only review) |
+| `pedacito connect user@host:/project [--port N] [--dry-run]` | Open an argv-only SSH tunnel to a remote workspace |
 | `pedacito procs --root PROJ [logs\|stop NAME] [--all]` | List, tail or stop the project's background servers. The list hides superseded stopped entries; `--all` shows them |
 | `pedacito lsp --root PROJ --file F --line N --op definition` | Ask the project's language server for definitions, references or hover |
 

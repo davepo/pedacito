@@ -1,0 +1,362 @@
+"""Continuous `/goal` loop (WP-5103, §3.3A).
+
+``run_goal_loop`` drives a goal to completion in bounded iterations: each
+iteration snapshots via ``checkpoints.create_checkpoint``, runs
+``loop.run_task`` with the goal plus the prior iteration's failure digest,
+executes deterministic gates (the explicit ``verify_cmd`` / impacted tests /
+diagnostics), and only then optionally consults a fast scout/verifier model
+when the deterministic gates are green and ``spec.use_scout_verifier`` is set.
+
+Every iteration is bounded by ``max_iterations``, a strict ``max_cost_usd``
+(``RunBudget``), a ``max_minutes`` deadline, a stall-fingerprint cap
+(``stop_on_stall``) and the caller's ``cancel_event``. The D14 unattended
+OS-sandbox gate is enforced before the first iteration.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from . import session_ctx
+
+__all__ = [
+    "GoalSpec",
+    "GoalIteration",
+    "GoalResult",
+    "run_goal_loop",
+]
+
+
+@dataclass(frozen=True)
+class GoalSpec:
+    condition: str                       # e.g. "all auth tests pass and ruff is clean"
+    verify_cmd: str = ""                 # optional explicit deterministic command
+    max_iterations: int = 10
+    max_cost_usd: float = 0.0            # 0 = inherit cfg.max_cost
+    max_minutes: float = 30.0
+    use_scout_verifier: bool = True      # optional fast scout/verifier check
+    stop_on_stall: int = 2               # stop after N consecutive identical fingerprints
+
+
+@dataclass(frozen=True)
+class GoalIteration:
+    iteration: int
+    task_ok: bool
+    deterministic_green: bool
+    verifier_met: bool | None            # None if skipped or gate was red
+    verifier_reason: str
+    changed_files: tuple[str, ...]
+    cost_usd: float
+    elapsed_s: float
+    failure_fingerprint: str = ""
+
+
+@dataclass(frozen=True)
+class GoalResult:
+    met: bool
+    stop_reason: str  # goal_met | max_iterations | budget_exceeded | deadline |
+                      # stalled | cancelled | sandbox_refused
+    iterations: tuple[GoalIteration, ...] = field(default_factory=tuple)
+    total_cost_usd: float = 0.0
+    total_elapsed_s: float = 0.0
+    final_checkpoint_id: str = ""
+
+
+def _fingerprint(material: str) -> str:
+    """A short stable digest for stall detection (never the raw output)."""
+    return hashlib.sha256(str(material or "").encode("utf-8",
+                                                     errors="replace")).hexdigest()[:16]
+
+
+def _task_ok(tr) -> bool:
+    """Did the task land work without an explicit refusal? A clean finish is
+    ``ok`` not False and (edits applied or no objection recorded)."""
+    if tr is None:
+        return False
+    if getattr(tr, "ok", None) is False:
+        return False
+    return bool(getattr(tr, "applied", False) or getattr(tr, "changed", None))
+
+
+def _iteration_cost(tr, client) -> float:
+    """Per-iteration cost from the task stats, else the client's cumulative
+    cost delta is unavailable — the RunBudget still enforces the strict cap."""
+    stats = getattr(tr, "stats", None) if tr is not None else None
+    if isinstance(stats, dict):
+        try:
+            return max(0.0, float(stats.get("cost") or 0.0))
+        except (TypeError, ValueError):
+            pass
+    return 0.0
+
+
+def _run_deterministic_gates(root, cfg, idx, spec: GoalSpec,
+                             changed: list[str]) -> tuple[bool, str]:
+    """Deterministic gates: explicit verify command, then impacted tests /
+    diagnostics. Returns ``(green, digest)``."""
+    from . import diagnostics
+    from . import testsel
+
+    reasons: list[str] = []
+
+    # AST/syntax + static + diagnostics on the changed files.
+    try:
+        diag_ok, diag_report = diagnostics.run_changed(root, cfg, changed)
+    except Exception as exc:  # pragma: no cover - defensive
+        diag_ok, diag_report = False, f"diagnostics error: {exc}"
+    if not diag_ok:
+        reasons.append(f"diagnostics:\n{diag_report[:800]}")
+
+    if spec.verify_cmd:
+        try:
+            ok, out = testsel.run_command(root, cfg, spec.verify_cmd)
+        except Exception as exc:  # pragma: no cover - defensive
+            ok, out = False, f"verify command error: {exc}"
+        if not ok:
+            reasons.append(f"verify (`{spec.verify_cmd}`):\n{out[:800]}")
+    else:
+        # No explicit command: fall back to impacted tests.
+        try:
+            ok, out, desc = testsel.run_impacted(idx, cfg, changed)
+        except Exception as exc:  # pragma: no cover - defensive
+            ok, out, desc = False, f"impacted tests error: {exc}", ""
+        if desc and desc != "no test command detected":
+            reasons.append(f"tests: {desc[:800]}")
+        if not ok:
+            reasons.append(f"tests:\n{out[:800]}")
+
+    green = not reasons
+    digest = _fingerprint("\n".join(reasons))
+    report = "\n\n".join(reasons)
+    return green, ("" if green else report), digest
+
+
+def _run_verifier(client, condition: str, *, timeout_s: float = 5.0):
+    """Optional fast scout/verifier check that ``condition`` holds.
+
+    Only called when deterministic gates are green. Returns ``(met, reason)``;
+    any timeout/error reports not-met but never marks the loop failed (the
+    deterministic gates already passed).
+    """
+    if client is None:
+        return None, "no verifier configured"
+    messages = [
+        {"role": "system",
+         "content": "You are a verifier. Reply YES if the condition is met, "
+                    "NO otherwise, then one short reason."},
+        {"role": "user",
+         "content": f"Condition: {condition}\nDid the workspace now satisfy "
+                    "this condition?"},
+    ]
+    chat = getattr(client, "chat", None)
+    if not callable(chat):
+        return None, "verifier client exposes no chat()"
+    import threading as _threading
+    result: list[str] = []
+
+    def _call():
+        try:
+            result.append(str(chat(messages, max_tokens=64, stream=False) or ""))
+        except Exception as exc:
+            result.append(f"__error__:{exc}")
+
+    t = _threading.Thread(target=_call, daemon=True)
+    t.start()
+    t.join(timeout_s)
+    if t.is_alive():
+        return None, "verifier timed out"
+    reply = result[0] if result else "__error__:no reply"
+    if reply.startswith("__error__:"):
+        return None, reply
+    lowered = reply.strip().lower()
+    met = lowered.startswith("yes") or lowered.startswith("sí")
+    return met, reply[:200]
+
+
+def run_goal_loop(
+    root: Path, cfg: Any, client: Any, idx: Any, spec: GoalSpec, *,
+    session_store: Any = None, session_id: str = "",
+    cancel_event: threading.Event | None = None,
+    on_iteration: Callable[[GoalIteration], None] | None = None,
+) -> GoalResult:
+    """Run the continuous `/goal` loop and return a bounded :class:`GoalResult`.
+
+    Raises ``sandbox.SandboxRefused`` when unattended execution has no active
+    OS sandbox (D14). Budget, deadline, stall and cancellation caps are strict.
+    """
+    from . import sandbox
+
+    root = Path(root)
+
+    # D14: unattended execution requires an active OS sandbox.
+    sandbox.enforce_unattended_gate(
+        cfg,
+        background=bool(getattr(cfg, "_goal_background", False)),
+        requires_sandbox=(str(getattr(cfg, "permission_mode", "ask") or "ask")
+                          in ("workspace-write", "danger")),
+    )
+
+    max_iterations = max(1, int(spec.max_iterations or 1))
+    max_minutes = max(0.0, float(spec.max_minutes or 0.0))
+    max_cost = float(spec.max_cost_usd or 0.0)
+    if max_cost <= 0.0:
+        try:
+            max_cost = float(getattr(cfg, "max_cost", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            max_cost = 0.0
+    stop_on_stall = max(1, int(spec.stop_on_stall or 1))
+
+    deadline = time.monotonic() + (max_minutes * 60.0 if max_minutes > 0 else 0.0)
+    perf_deadline = (time.perf_counter() + max_minutes * 60.0) if max_minutes > 0 else 0.0
+    budget = session_ctx.RunBudget(deadline_monotonic=deadline or None,
+                                   max_cost_usd=max_cost)
+    session_ctx.set_run_budget(budget, cfg)
+
+    started = time.monotonic()
+    iterations: list[GoalIteration] = []
+    total_cost = 0.0
+    final_checkpoint_id = ""
+    failure_digest = ""
+    last_fingerprint = ""
+    stall_count = 0
+    stop_reason = "goal_met"
+
+    from . import checkpoints
+    from . import loop
+    from .agent import Agent
+
+    if idx is None:
+        from . import index as index_mod
+        idx = index_mod.Index.load(root)
+
+    for it in range(1, max_iterations + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            stop_reason = "cancelled"
+            break
+        if max_minutes > 0 and (
+                time.monotonic() >= deadline
+                or time.perf_counter() >= perf_deadline):
+            stop_reason = "deadline"
+            break
+        try:
+            budget.check()
+        except session_ctx.RunBudgetError:
+            stop_reason = "budget_exceeded"
+            break
+
+        # Ratchet snapshot before each attempt.
+        try:
+            cp = checkpoints.create_checkpoint(root, f"goal-iteration-{it}",
+                                               mode="auto")
+            final_checkpoint_id = cp.get("id") or cp.get("checkpoint_id") or ""
+        except Exception:
+            final_checkpoint_id = ""
+
+        task = spec.condition
+        if failure_digest:
+            task = (f"{spec.condition}\n\n[Prior iteration failed with: "
+                    f"{failure_digest[:600]} — fix it and re-run the gates.]")
+
+        agent = Agent(idx, client, cfg)
+        try:
+            tr = loop.run_task(root, cfg, client, agent, idx, task, apply=True)
+        except (KeyboardInterrupt, SystemExit):
+            stop_reason = "cancelled"
+            break
+        except Exception as exc:
+            tr = None
+            failure_digest = f"task error: {exc}"
+
+        changed = list(getattr(tr, "changed", None) or []) if tr is not None else []
+        task_ok = _task_ok(tr)
+        green, gate_report, gate_fingerprint = _run_deterministic_gates(
+            root, cfg, idx, spec, changed)
+
+        verifier_met: bool | None = None
+        verifier_reason = ""
+        if green and spec.use_scout_verifier:
+            from . import roles
+            verifier_client = roles.client_for(cfg, "verifier", client)
+            verifier_met, verifier_reason = _run_verifier(
+                verifier_client, spec.condition)
+
+        cost = _iteration_cost(tr, client)
+        total_cost += cost
+        elapsed = time.monotonic() - started
+
+        # Stall detection: consecutive identical failure fingerprints.
+        if not (green and task_ok):
+            fingerprint = gate_fingerprint or _fingerprint(failure_digest or gate_report)
+            if fingerprint and fingerprint == last_fingerprint:
+                stall_count += 1
+            else:
+                stall_count = 1
+            last_fingerprint = fingerprint
+        else:
+            stall_count = 0
+            last_fingerprint = ""
+
+        iteration = GoalIteration(
+            iteration=it, task_ok=task_ok, deterministic_green=green,
+            verifier_met=verifier_met, verifier_reason=verifier_reason,
+            changed_files=tuple(changed), cost_usd=cost, elapsed_s=elapsed,
+            failure_fingerprint=last_fingerprint if not green else "",
+        )
+        iterations.append(iteration)
+        if on_iteration is not None:
+            try:
+                on_iteration(iteration)
+            except Exception:
+                pass
+
+        if session_store is not None and session_id:
+            try:
+                store_id = session_id
+                if hasattr(session_store, "get_session"):
+                    rec = session_store.get_session(session_id)
+                    if rec is not None:
+                        store_id = rec.session_id
+                session_store.append_turn(
+                    store_id, "summary",
+                    (f"goal iteration {it}: "
+                     f"{'green' if green else 'red'} "
+                     f"(verifier {verifier_met})"),
+                    checkpoint_id=final_checkpoint_id,
+                    cost_usd=cost,
+                    metadata={"goal_iteration": it, "deterministic_green": green,
+                              "verifier_met": verifier_met,
+                              "changed_files": list(changed)})
+            except Exception:
+                pass
+
+        if green and task_ok and (verifier_met is not False):
+            stop_reason = "goal_met"
+            break
+        if green and not task_ok:
+            failure_digest = "deterministic gates passed but no work landed"
+        elif not green:
+            failure_digest = gate_report
+        else:
+            failure_digest = ""
+
+        if stall_count >= stop_on_stall:
+            stop_reason = "stalled"
+            break
+    else:
+        # The loop exhausted every iteration without meeting the goal.
+        stop_reason = "max_iterations"
+
+    total_elapsed = time.monotonic() - started
+    return GoalResult(
+        met=(stop_reason == "goal_met"),
+        stop_reason=stop_reason,
+        iterations=tuple(iterations),
+        total_cost_usd=total_cost,
+        total_elapsed_s=total_elapsed,
+        final_checkpoint_id=final_checkpoint_id,
+    )

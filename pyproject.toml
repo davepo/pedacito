@@ -1,6 +1,6 @@
 [project]
 name = "pedacito"
-version = "0.4.2"
+version = "0.5.2"
 description = "Local-first AI coding harness and multi-model specialist orchestrator"
 readme = "README.md"
 requires-python = ">=3.11"   # tomllib
@@ -52,6 +52,10 @@ browser = ["playwright>=1.40"]
 # Optional OS keychain support for `api_key = "keyring:<service>/<account>"`
 # and `api_key_keyring`.
 keyring = ["keyring>=25"]
+# Optional native desktop shell (pywebview) for `pedacito gui`: wraps the same
+# local web GUI in an OS WebView window with native file pickers and pop-outs.
+# Lazy-imported; `pedacito gui` falls back to the browser GUI when unavailable.
+desktop = ["pywebview>=5.0"]
 # Every optional feature in one step: vision + browser + keyring.
 full = ["Pillow>=10", "playwright>=1.40", "keyring>=25"]
 
@@ -90,12 +94,12 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["pedacito", "pedacito.gui"]
+packages = ["pedacito", "pedacito.cli", "pedacito.config", "pedacito.gui", "pedacito.llm", "pedacito.loop", "pedacito.sdk", "pedacito.tui"]
 include-package-data = false
 
 # The browser GUI's page, stylesheet and scripts are served from the package.
 [tool.setuptools.package-data]
-"pedacito.gui" = ["static/*"]
+"pedacito.gui" = ["static/*", "static/views/*"]
 "pedacito" = ["locales/*.json", "starter_packs/**/*"]
 
 # `pedacito how` reads these files at runtime. Keep them in a normal

@@ -1100,10 +1100,3 @@ def codemod_apply(root, request, *, index=None, cfg=None):
     from .codemod import apply
 
     return apply(root, request, index=index, cfg=cfg)
-
-
-def codemod_list():
-    """The codemod catalog, in stable documented order (a deep copy)."""
-    from .codemod import list_recipes
-
-    return list_recipes()

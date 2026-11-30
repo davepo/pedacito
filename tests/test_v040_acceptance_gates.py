@@ -1006,9 +1006,9 @@ class TestGate12BilingualDocsAndI18nParity:
         match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M)
         assert match is not None
         assert __version__ == match.group(1)
-        assert __version__.startswith("0.4.")
-        assert rpc.PROTOCOL_VERSION == "0.4.0"
-        assert daemon.DAEMON_PROTOCOL_VERSION == "0.4.0"
+        assert tuple(int(p) for p in __version__.split(".")[:2]) >= (0, 4)
+        assert rpc.PROTOCOL_VERSION == "0.5.2"
+        assert daemon.DAEMON_PROTOCOL_VERSION == "0.5.2"
 
     def test_locale_keys_and_placeholders_match(self):
         en = json.loads((REPO / "pedacito" / "locales" / "en.json").read_text(encoding="utf-8"))
@@ -1040,7 +1040,7 @@ class TestGate12BilingualDocsAndI18nParity:
         assert {"permission_mode", "approval_policy"} & keys
         assert "I could not match" not in result["answer"]
 
-    def test_cli_rpc_describe_and_version_report_040(self):
+    def test_cli_rpc_describe_and_version_report_current(self):
         for argv in (["--version"], ["rpc", "--describe"]):
             res = subprocess.run([sys.executable, "-m", "pedacito", *argv],
                                  capture_output=True, text=True, timeout=120,
@@ -1051,4 +1051,4 @@ class TestGate12BilingualDocsAndI18nParity:
                                    capture_output=True, text=True, timeout=120,
                                    encoding="utf-8", errors="replace",
                                    cwd=str(REPO), env=_child_env(), shell=False)
-        assert json.loads(described.stdout)["protocol_version"] == "0.4.0"
+        assert json.loads(described.stdout)["protocol_version"] == "0.5.2"

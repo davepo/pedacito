@@ -29,7 +29,7 @@ from typing import Any
 from . import session_ctx
 
 PERMISSION_MODES = ("plan", "ask", "accept-edits", "workspace-write", "danger")
-APPROVAL_POLICIES = ("ask", "never", "auto-safe")
+APPROVAL_POLICIES = ("ask", "never", "auto-safe", "auto-classified")
 
 # Capabilities that mutate state or execute something: the budget gate and the
 # `plan` mode hard-deny apply to exactly these.
@@ -58,7 +58,7 @@ _STRICTNESS = {"deny": 3, "ask": 2, "allow": 1}
 _MODE_STRICTNESS = {
     "plan": 0, "ask": 1, "accept-edits": 2, "workspace-write": 3, "danger": 4,
 }
-_APPROVAL_STRICTNESS = {"never": 0, "ask": 1, "auto-safe": 2}
+_APPROVAL_STRICTNESS = {"never": 0, "ask": 1, "auto-safe": 2, "auto-classified": 3}
 
 # The `[policy]`, `[paths]`, `[commands]`, `[network]`, `[mcp]` and `[budget]`
 # tables must each be a dict; these list fields must be lists of strings.
@@ -807,8 +807,53 @@ class PolicyEngine:
                               f"capability {cap!r} allowed in danger mode",
                               False)
 
+    def _taint_gate(self, req: PolicyRequest) -> tuple[bool, str]:
+        """A quarantined turn may not auto-approve a mutating capability."""
+        if req.capability not in _MUTATING_CAPABILITIES:
+            return False, ""
+        try:
+            from . import taint
+            return taint.quarantine_gate(req.capability, req.target)
+        except Exception:
+            return False, ""
+
+    def _emit_taint(self, req: PolicyRequest, reason: str) -> None:
+        """Surface a `taint_quarantined` event on the session event bus."""
+        bus = self.event_bus
+        if bus is None:
+            sess = session_ctx.current_session()
+            if sess is not None:
+                bus = getattr(sess, "event_bus", None)
+        if bus is None:
+            return
+        emit = getattr(bus, "emit", None)
+        if not callable(emit):
+            return
+        try:
+            emit("taint_quarantined",
+                 session_id=req.session_id or "",
+                 capability=req.capability,
+                 target=req.target,
+                 reason=reason)
+        except Exception:
+            pass
+
     def _apply_approval_policy(self, req: PolicyRequest,
                                d: PolicyDecision) -> PolicyDecision:
+        # The taint gate runs FIRST, before any early return on `allow`: in
+        # accept-edits / workspace-write / danger modes a mutating capability
+        # is `allow` straight out of `_mode_decision`, and a quarantined turn
+        # must still downgrade it to `ask` (or `deny` in unattended/never
+        # mode) rather than silently auto-approving.
+        taint_need, taint_reason = self._taint_gate(req)
+        if taint_need:
+            if self.approval_policy == "never" or req.is_background:
+                self._emit_taint(req, taint_reason)
+                return PolicyDecision("deny", "taint:quarantined", taint_reason,
+                                      d.requires_sandbox)
+            self._emit_taint(req, taint_reason)
+            return PolicyDecision("ask", "taint:quarantined", taint_reason,
+                                  d.requires_sandbox)
         if d.decision != "ask":
             return d
         if self.approval_policy == "never" or req.is_background:
@@ -820,6 +865,22 @@ class PolicyEngine:
                 return PolicyDecision("allow", "approval_policy:auto-safe",
                                       "known safe read-only/test command",
                                       True)
+        if self.approval_policy == "auto-classified":
+            from . import auto_classifier
+            verdict = auto_classifier.classify_action_output(
+                req.capability, req.target, cfg=self.cfg)
+            sandbox_needed = (req.capability == "run"
+                              or self.mode == "workspace-write"
+                              or d.requires_sandbox)
+            if verdict.allow:
+                return PolicyDecision(
+                    "allow", "auto-classified:safe", verdict.reason,
+                    requires_sandbox=sandbox_needed)
+            return PolicyDecision(
+                "deny", "auto-classified:blocked",
+                verdict.reason
+                + (f" — {verdict.redirect_hint}" if verdict.redirect_hint else ""),
+                requires_sandbox=sandbox_needed)
         return d
 
     def _is_safe_command(self, command: str) -> bool:

@@ -32,6 +32,7 @@ from __future__ import annotations
 import ast
 import builtins
 import json
+import os
 import re
 import shutil
 from dataclasses import dataclass
@@ -118,6 +119,23 @@ def _package_scripts(root: Path) -> dict:
         return {}
 
 
+def _ruff_check_argv(targets, *, quiet: bool = False) -> list[str]:
+    """The project-configured ``ruff check`` argv shared by `detect` (the
+    `pedacito diagnose` gate) and `_quick_python` (the post-edit lint).
+
+    BUG-005: both must use the SAME rule selection -- the project's ruff config
+    (I001, F401, ... included), never an isolated `--select` subset -- so a green
+    `ask --apply` cannot leave `pedacito diagnose` red on a rule the post-edit
+    lint never ran. The post-edit path baseline-diffs these findings, so only
+    problems an edit introduces fail it. `--quiet` only suppresses ruff's
+    "All checks passed!" banner; it changes no rules."""
+    argv = ["ruff", "check"]
+    if quiet:
+        argv.append("--quiet")
+    argv += ["--output-format", "concise", *targets]
+    return argv
+
+
 def detect(root, files: list[str] | None = None, *,
            environment=None) -> list[Check]:
     """The checks applicable to this project (or these files)."""
@@ -134,8 +152,7 @@ def detect(root, files: list[str] | None = None, *,
     if python_project:
         targets = py_targets or _project_py_files(root)
         if targets and _which_in("ruff", environment):
-            checks.append(Check("ruff", ["ruff", "check", "--output-format",
-                                         "concise", *targets]))
+            checks.append(Check("ruff", _ruff_check_argv(targets)))
         elif targets and _which_in("pyflakes", environment):
             checks.append(Check("pyflakes", ["pyflakes", *targets]))
         elif targets and _which_in("flake8", environment):
@@ -176,12 +193,18 @@ def detect(root, files: list[str] | None = None, *,
 def run(root, cfg=None, files: list[str] | None = None, *,
         environment=None) -> tuple[bool, str]:
     """Run every detected check. Returns (passed, report). No detected
-    checker is a pass: absence of a linter must not fail a task."""
+    checker is a pass: absence of a linter must not fail a task.
+
+    The structured TS/JS/Rust/Go checks (tsc, eslint, cargo check, go vet) are
+    delegated to :mod:`pedacito.lang_gates` (WP-5105), which parses their
+    output into normalized diagnostics; the `detect`/`run` contract (labels,
+    (passed, report) shape, output cap) is preserved."""
     root = Path(root)
     if environment is None:
         environment = env_resolve.resolve_environment(root)
     checks = detect(root, files, environment=environment)
-    if not checks:
+    missing = _missing_lang_tools(root, files, environment=environment)
+    if not checks and not missing:
         return True, ("No linter/type checker detected (looked for ruff, "
                       "pyflakes, flake8, mypy, pyright, npm lint, tsc, cargo, go vet, "
                       "rubocop).")
@@ -190,7 +213,9 @@ def run(root, cfg=None, files: list[str] | None = None, *,
     child_env = env_resolve.command_env(environment, cfg)
     ok = True
     chunks: list[str] = []
-    for check in checks:
+    raw_checks = [c for c in checks if c.label not in _LANG_CHECK_LABELS]
+    lang_checks = [c for c in checks if c.label in _LANG_CHECK_LABELS]
+    for check in raw_checks:
         rc, out, stopped, secs = proc.run(
             check.argv, cwd=root, timeout=timeout, idle_timeout=0,
             max_output=cap, env=child_env,
@@ -206,10 +231,135 @@ def run(root, cfg=None, files: list[str] | None = None, *,
             chunks.append(body)
         if bad and stopped == "timeout":
             chunks.append(f"(stopped after {timeout}s)")
+    if lang_checks:
+        lang_ok, lang_chunks = _run_lang_checks(
+            root, cfg, files, environment=environment, cap=cap)
+        ok = ok and lang_ok
+        chunks.extend(lang_chunks)
+    reported = {c.split(":", 1)[0] for c in chunks if c.startswith("CHECK ")}
+    for tool in missing:
+        label = _LANG_TOOL_LABELS.get(tool, tool)
+        if f"CHECK {label}" not in reported:
+            chunks.append(f"CHECK {label}: UNAVAILABLE (not installed)")
     report = "\n".join(chunks).strip()
     if len(report) > cap:
         report = report[:cap].rstrip() + "\n[... diagnostics truncated]"
     return ok, report
+
+
+# The structured non-Python checks `detect` names that `run` delegates to
+# lang_gates (WP-5105). `npm lint` and `rubocop` stay on the raw path.
+_LANG_CHECK_LABELS = frozenset({"tsc", "eslint", "cargo check", "go vet"})
+_LANG_TOOL_LABELS = {"tsc": "tsc", "biome": "biome", "eslint": "eslint",
+                     "cargo": "cargo check", "go_vet": "go vet"}
+_LANG_GATE_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts",
+                   ".cts", ".rs", ".go")
+
+
+def _project_lang_files(root: Path, cap: int = 500) -> list[str]:
+    """A bounded walk of the project's non-Python source files, for a
+    whole-project structured check when no explicit files were given."""
+    skip = {".git", ".venv", "venv", "node_modules", "__pycache__",
+            ".pedacito", ".tox", ".nox", "target", "dist", "build", "vendor"}
+    out: list[str] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames
+                                 if d not in skip and not d.startswith("."))
+            for fname in sorted(filenames):
+                if fname.lower().endswith(_LANG_GATE_EXTS):
+                    out.append((Path(dirpath) / fname)
+                               .relative_to(root).as_posix())
+                    if len(out) >= cap:
+                        return out
+    except OSError:
+        return out
+    return out
+
+
+def _run_lang_checks(root, cfg, files, *, environment=None,
+                     cap: int = 8000) -> tuple[bool, list[str]]:
+    """Delegate the structured TS/JS/Rust/Go checks to lang_gates and render
+    them in the same `CHECK label: STATUS` shape `run` uses. A missing or
+    broken toolchain is reported, never raised; unavailable is not a failure."""
+    try:
+        from . import lang_gates
+    except Exception:
+        return True, []
+    changed = [str(f) for f in (files or [])
+               if str(f).lower().endswith(_LANG_GATE_EXTS)]
+    if not changed:
+        changed = _project_lang_files(Path(root))
+    if not changed:
+        return True, []
+    try:
+        results = lang_gates.run_lang_gates(
+            Path(root), changed, cfg=cfg, environment=environment)
+    except Exception:
+        return True, []
+    ok = True
+    chunks: list[str] = []
+    for res in results:
+        label = _LANG_TOOL_LABELS.get(res.tool, res.tool)
+        if res.status == "passed":
+            status = "PASS"
+        elif res.status == "unavailable":
+            status = ("UNAVAILABLE (not installed)"
+                      if "not found" in (res.raw_summary or "")
+                      else "UNAVAILABLE")
+        elif res.status == "timeout":
+            status = "TIMEOUT"
+            ok = False
+        else:
+            status = "FAIL"
+            ok = False
+        chunks.append(f"CHECK {label}: {status} ({res.elapsed_s:.1f}s)")
+        if res.status == "failed":
+            lines = [f"{d.file}:{d.line}:{d.col}: "
+                     + (f"[{d.code}] " if d.code else "") + d.message
+                     for d in res.diagnostics]
+            body = "\n".join(lines).strip()
+            if body:
+                chunks.append(body[:cap])
+        elif res.status == "unavailable" and res.raw_summary:
+            chunks.append(f"({res.raw_summary})")
+    return ok, chunks
+
+
+
+_LANG_TOOL_BINARIES = {"tsc": "tsc", "biome": "biome", "eslint": "eslint",
+                       "cargo": "cargo", "go_vet": "go"}
+_JS_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+
+
+def _missing_lang_tools(root: Path, files: list[str] | None, *,
+                        environment=None) -> list[str]:
+    """The TS/JS, Rust and Go checkers the project's sources call for whose
+    binary is not installed (BUG-5119). Resolves the same tools `lang_gates`
+    would and never runs one, so an absent toolchain shows up in `diagnose` as
+    an informational line instead of silence. Keys are `_LANG_TOOL_LABELS`."""
+    from . import lang_gates
+    if files is None:
+        changed = _project_lang_files(root)
+    else:
+        changed = [str(f) for f in files
+                   if str(f).lower().endswith(_LANG_GATE_EXTS)]
+    suffixes = {Path(f).suffix.lower() for f in changed}
+    wanted: list[str] = []
+    if suffixes & set(_JS_EXTS):
+        if (root / "tsconfig.json").is_file():
+            wanted.append("tsc")
+        if (root / "biome.json").is_file() or (root / "biome.jsonc").is_file():
+            wanted.append("biome")
+        else:
+            wanted.append("eslint")
+    if ".rs" in suffixes and (root / "Cargo.toml").is_file():
+        wanted.append("cargo")
+    if ".go" in suffixes and (root / "go.mod").is_file():
+        wanted.append("go_vet")
+    return [tool for tool in wanted
+            if lang_gates._resolve_cmd(_LANG_TOOL_BINARIES[tool],
+                                       environment) is None]
 
 
 def run_changed(root, cfg, changed: list[str] | None = None, *,
@@ -492,15 +642,18 @@ def _quick_python(root: Path, rel: str, *, environment=None) -> list[str]:
     Finding lines keep their `rel:line:col:` prefix."""
     if environment is None:
         environment = env_resolve.resolve_environment(root)
-    # --quiet suppresses ruff's "All checks passed!" banner: only diagnostics
-    # belong in the result, and a clean file must produce zero findings.
-    for argv in (("ruff", "check", "--quiet", "--output-format", "concise"),
-                 ("pyflakes",),
-                 ("flake8",)):
-        if not _which(argv[0], environment=environment):
+    # BUG-005: ruff uses the SAME project-configured rule selection as
+    # `detect()` (`pedacito diagnose`), via the shared `_ruff_check_argv`, so
+    # the post-edit lint and diagnose can never disagree on which rules run.
+    # --quiet only suppresses ruff's "All checks passed!" banner: a clean file
+    # must produce zero findings.
+    for name, argv in (("ruff", _ruff_check_argv([rel], quiet=True)),
+                       ("pyflakes", ["pyflakes", rel]),
+                       ("flake8", ["flake8", rel])):
+        if not _which(name, environment=environment):
             continue
         rc, out, stopped, _secs = proc.run(
-            [*argv, rel], cwd=root, timeout=_QUICK_TIMEOUT,
+            argv, cwd=root, timeout=_QUICK_TIMEOUT,
             idle_timeout=0, max_output=20000,
             env=env_resolve.command_env(environment, None),
             bin_dirs=environment.bin_dirs)

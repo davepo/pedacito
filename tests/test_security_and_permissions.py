@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import config as config_mod  # noqa: E402
 from pedacito import index as index_mod  # noqa: E402
-from pedacito import security, tools, webfetch  # noqa: E402
+from pedacito import security, tools, webfetch, websearch  # noqa: E402
 from pedacito.config import Config  # noqa: E402
 from pedacito.gui import core, server, settings_api  # noqa: E402
 
@@ -715,7 +715,20 @@ def test_web_search_broker_then_top_results(bare_broker, monkeypatch):
       <a class="result__a" href="https://example.org/guide">A guide</a>
       <td class="result__snippet">Second &amp; snippet.</td>
     </div>"""
-    _serve(monkeypatch, lambda u: _FakeResp(page, u))
+    class _PinnedResp:
+        def __init__(self, text):
+            self.text = text
+            self.status_code = 200
+
+        def close(self):
+            pass
+
+    # DDG now fetches through websearch._pinned_request (SSRF-pinned, no
+    # redirect), so stand in for it rather than the legacy _web_open opener.
+    monkeypatch.setattr(
+        websearch, "_pinned_request",
+        lambda method, url, allowed_hosts=(), **kw: _PinnedResp(page))
+
     q = "pytest fixture scopes"
     t, box = _run_in_thread(st, lambda: tools.web_search(cfg, q))
     pp = _wait_pending(st)

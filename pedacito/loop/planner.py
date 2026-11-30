@@ -1,0 +1,1012 @@
+"""Plan file management, task generation, mode suitability, and split-stage hybrid architect."""
+
+from __future__ import annotations
+
+import copy as _copy
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from .. import events as events_mod
+from .. import fileio
+from .. import instructions as instructions_mod
+from .. import prompts as prompts_mod
+from .. import workspace
+from ..llm import LLMError
+from .types import TaskResult, _loop_attr, _snapshot_stats, _task_stats
+
+
+_TASK_LINE = re.compile(r"^(\s*[-*]\s*)\[([ xX])\]\s*(.*)$")
+
+PLAN_HEADER = "# Plan\n\n"
+
+_INVESTIGATE_START = (
+    "reproduce", "investigate", "diagnose", "analyze", "analyse", "inspect",
+    "trace", "locate", "find", "confirm", "check", "verify", "review",
+    "profile", "explain", "identify", "determine", "observe", "test",
+    "run",
+    "audit", "assess", "evaluate", "report", "summarize", "summarise",
+    "list", "enumerate",
+)
+# Any of these anywhere in the title keeps it on the edit path ("Reproduce and
+# fix the crash", "Run the build and update the docs"). The right-hand bound
+# excludes a hyphen on purpose: the first half of a compound NOUN ("add-on",
+# "create-react-app", "wire-frame", "patch-notes", "fix-up") names a thing, it
+# does not ask for an edit, and a verification title built around one must
+# keep its evidence gate instead of being routed to the edit path. A LEADING
+# hyphen still counts ("re-add the null check"), so a title that really wants
+# an edit is never misrouted the other way.
+_EDIT_WORDS_RE = re.compile(r"(?<!\w)(?:" + "|".join((
+    "fix", "implement", "add", "remove", "delete", "rename", "move",
+    "update", "change", "refactor", "write", "replace", "create", "patch",
+    "correct", "repair", "build", "wire", "integrate", "migrate",
+)) + r")(?![\w-])")
+
+
+def _is_investigation_task(task: str) -> bool:
+    """True for a task whose deliverable is evidence, not a code change: a
+    leading investigation verb and no edit verb anywhere in the title."""
+    low = (task or "").strip().lower()
+    first = re.match(r"[a-z]+", low)
+    if not first or not first.group(0).startswith(_INVESTIGATE_START):
+        return False
+    return not _EDIT_WORDS_RE.search(low)
+
+
+def _lint_plan_titles(root: Path, plan_path: Path) -> None:
+    """Advisory check at loop start: a title bundling 2+ distinct edit verbs
+    usually means several changes in one task, which blurs verification and
+    rollback. Warns on stderr and in the run log; never edits the plan."""
+    for ln in _loop_attr("read_plan", read_plan)(plan_path):
+        m = _loop_attr("_is_unchecked", _is_unchecked)(ln)
+        if not m:
+            continue
+        title = m.group(3).strip()
+        verbs = sorted(set(_EDIT_WORDS_RE.findall(title.lower())))
+        if len(verbs) >= 2:
+            print(f"  [plan title bundles {len(verbs)} changes "
+                  f"({', '.join(verbs)}): \"{title[:70]}\" -- one change per "
+                  f"title keeps verification and rollback honest]",
+                  file=sys.stderr)
+            workspace.log_event(
+                root, f"plan title bundles edits ({', '.join(verbs)}): "
+                      f"{title[:80]}", "WARN")
+
+
+# ------------------------------------------- Task-vs-Auto suitability ------
+# A deterministic, zero-LLM check that keeps a one-pass edit out of the
+# multi-step Auto loop. The CLI/TUI ask before converting; the GUI shows a
+# live banner and a pre-run choice. Deliberately conservative: only obvious
+# single-pass work is flagged, and an explicit planning/architecture ask
+# always keeps Auto.
+
+_MODE_OVERRIDE_PHRASES = ("multi-step plan", "multi step plan",
+                          "create a plan", "from scratch")
+
+# Localized edit verbs: a prompt built around these is one cohesive pass,
+# not a plan-and-verify loop. Bare "add" is too broad (scaffolding asks use
+# it constantly), so only the content-level phrases count.
+_MODE_EDIT_VERBS_RE = re.compile(
+    r"(?<!\w)(?:remove|delete|change|replace|stack|move|rename|tweak|fix|"
+    r"hide|update|restyle|convert)(?![\w-])"
+    r"|(?<!\w)add\s+(?:a|an|the\s+)?(?:heading|link)(?![\w-])")
+
+# Words naming a module/subsystem of a NEW application. Two or more next to
+# a build verb read as an architecture ask; four or more override the nudge
+# outright.
+_MODE_MODULE_WORDS = (
+    "backend", "frontend", "middleware", "database", "migration", "auth",
+    "authentication", "cli", "api", "endpoint", "service", "worker",
+    "scheduler", "dashboard", "plugin", "microservice", "module",
+    "test suite", "pytest suite", "unittest suite",
+)
+_MODE_BUILD_VERBS_RE = re.compile(
+    r"(?<!\w)(?:build|create|scaffold|implement|develop|architect|design|"
+    r"set\s+up|write)(?![\w-])")
+
+# A filename-shaped token: `index.html`, `src/app.py`, `input.css`.
+_MODE_FILE_TOKEN_RE = re.compile(r"[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,6}")
+_MODE_FILE_EXTS = {
+    ".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".html", ".htm",
+    ".css", ".scss", ".sass", ".less", ".vue", ".svelte", ".json", ".toml",
+    ".yaml", ".yml", ".md", ".sql", ".sh", ".rb", ".go", ".rs", ".java",
+    ".c", ".cpp", ".h", ".txt",
+}
+# Source files counted for the tiny-project rule (docs/config alone do not
+# make a project "big").
+_MODE_SOURCE_EXTS = {
+    ".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".html", ".htm",
+    ".css", ".scss", ".sass", ".less", ".vue", ".svelte", ".rb", ".go",
+    ".rs", ".java", ".c", ".cpp", ".h", ".sh",
+}
+_MODE_CONTENT_WORDS_RE = re.compile(
+    r"(?<!\w)(?:content|styling|style|styles|css|color|colors|colour|"
+    r"colours|font|fonts|heading|headings|layout|wording|copy|margin|"
+    r"padding|palette|theme|spacing|typography)(?![\w-])")
+_MODE_SCAFFOLD_RE = re.compile(
+    r"(?<!\w)(?:scaffold|backend|test\s+suite|pytest|unittest|boilerplate|"
+    r"new\s+project|api\s+server|database\s+schema|from\s+scratch)(?![\w-])")
+
+
+def _mode_check_files(root: Path | None) -> list[str]:
+    """Non-ignored source files under root (relative paths, bounded)."""
+    if root is None:
+        return []
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    from .. import spec as spec_mod      # lazy: shared skip-list, no cycle
+    out: list[str] = []
+    stack = [root]
+    while stack and len(out) < 400:
+        d = stack.pop()
+        try:
+            entries = sorted(d.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for e in entries:
+            if e.is_dir():
+                if not spec_mod._skip_dir(e.name):
+                    stack.append(e)
+            elif e.is_file() and e.suffix.lower() in _MODE_SOURCE_EXTS:
+                out.append(e.relative_to(root).as_posix())
+                if len(out) >= 400:
+                    break
+    return sorted(out)
+
+
+def _mode_file_mentions(text: str) -> list[str]:
+    """Distinct filename-shaped tokens with a known source/doc extension."""
+    seen: list[str] = []
+    for m in _MODE_FILE_TOKEN_RE.finditer(text):
+        tok = m.group(0).strip("./\\")
+        if "." not in tok:
+            continue
+        ext = "." + tok.rsplit(".", 1)[-1].lower()
+        if ext in _MODE_FILE_EXTS and tok not in seen:
+            seen.append(tok)
+    return seen
+
+
+def _mode_module_hits(low: str) -> set[str]:
+    hits: set[str] = set()
+    for word in _MODE_MODULE_WORDS:
+        if " " in word:
+            if word in low:
+                hits.add(word)
+        elif re.search(rf"(?<!\w){re.escape(word)}(?![\w-])", low):
+            hits.add(word)
+    return hits
+
+
+# Multi-module phrasing: "multi-module", "across four files", "split into
+# three modules", "spanning 5 files" -- an architecture ask in words even
+# when no filenames are spelled out.
+_COMPLEX_COUNT_WORDS = "three|four|five|six|seven|eight|nine|ten"
+_COMPLEX_PHRASE_RE = re.compile(
+    r"(?<!\w)multi[-\s]?module(?![\w-])"
+    rf"|(?<!\w)(?:across|in|into|over|spanning)\s+"
+    rf"(?:{_COMPLEX_COUNT_WORDS}|[3-9]|\d{{2,}})\s+(?:files|modules)(?![\w-])"
+    rf"|(?<!\w)(?:{_COMPLEX_COUNT_WORDS})\s+(?:files|modules)(?![\w-])",
+    re.IGNORECASE)
+
+
+def detect_complex_scaffold(text: str) -> bool:
+    """True when a New/Auto prompt describes a multi-module architecture:
+    explicit multi-module phrasing, >=3 distinct source files named, or a
+    build verb with >=3 module words. Deterministic, zero LLM calls; used to
+    auto-enable Complex scaffolding (an explicit user choice always wins)."""
+    low = str(text or "").lower()
+    if not low.strip():
+        return False
+    if _COMPLEX_PHRASE_RE.search(low):
+        return True
+    names = {t.rsplit("/", 1)[-1] for t in _loop_attr("_mode_file_mentions", _mode_file_mentions)(low)
+             if "." + t.rsplit(".", 1)[-1] in _MODE_SOURCE_EXTS}
+    if len(names) >= 3:
+        return True
+    return bool(_MODE_BUILD_VERBS_RE.search(low)) \
+        and len(_loop_attr("_mode_module_hits", _mode_module_hits)(low)) >= 3
+
+
+def evaluate_mode_suitability(
+    task: str,
+    root: Path | None,
+    requested_mode: str = "auto",
+) -> dict[str, Any]:
+    """Deterministic Task-vs-Auto suitability check (zero LLM calls).
+
+    Returns ``{"recommended_mode": "ask"|"auto", "mismatch": bool,
+    "reason": str}``. ``mismatch`` is True only when Auto was requested but
+    the prompt reads as a single-pass Task edit: it targets 1-2 existing
+    files or uses localized edit verbs without an architecture ask, or the
+    project is tiny (<=5 non-ignored source files) and the prompt modifies
+    existing content/styling rather than scaffolding. An explicit planning
+    ask ("multi-step plan", "create a plan", "from scratch") or >=4 distinct
+    new files/modules always keeps Auto.
+    """
+    requested = "ask" if str(requested_mode).lower() in ("ask", "task") \
+        else "auto"
+    verdict: dict[str, Any] = {"recommended_mode": requested,
+                               "mismatch": False, "reason": ""}
+    text = str(task or "").strip()
+    if requested != "auto" or not text:
+        return verdict
+    low = text.lower()
+    files = _loop_attr("_mode_check_files", _mode_check_files)(root)
+    basenames = {f.rsplit("/", 1)[-1] for f in files}
+    mentions = _loop_attr("_mode_file_mentions", _mode_file_mentions)(text)
+    existing = [t for t in mentions
+                if t in files or t.rsplit("/", 1)[-1] in basenames]
+    new_files = [t for t in mentions if t not in existing]
+    modules = _loop_attr("_mode_module_hits", _mode_module_hits)(low)
+    builds = bool(_MODE_BUILD_VERBS_RE.search(low))
+    # Explicit overrides: the user asked for planning or a big new build.
+    if any(p in low for p in _MODE_OVERRIDE_PHRASES):
+        return verdict
+    # A multi-module architecture ask keeps Auto -- but naming >=3 files
+    # that ALL already exist is a multi-file edit, not a new scaffold: the
+    # upgrade needs new files, architecture phrasing or a build verb.
+    if _loop_attr("detect_complex_scaffold", detect_complex_scaffold)(text) and (
+            new_files or not existing
+            or _COMPLEX_PHRASE_RE.search(low) or builds):
+        return verdict
+    if len(new_files) >= 4 or (builds and len(modules) >= 4):
+        return verdict
+    architecture = builds and len(modules) >= 2
+    reason = ""
+    if not architecture:
+        if 1 <= len(existing) <= 2:
+            reason = ("This prompt targets existing files and can be "
+                      "applied in one cohesive pass (~20s) in Task mode "
+                      "instead of spinning up a multi-step PLAN.md.")
+        elif _MODE_EDIT_VERBS_RE.search(low):
+            reason = ("This looks like a localized edit that Task mode can "
+                      "apply in one cohesive pass (~20s), instead of "
+                      "spinning up a multi-step PLAN.md.")
+    if not reason and len(files) <= 5 \
+            and not _MODE_SCAFFOLD_RE.search(low) \
+            and (_MODE_EDIT_VERBS_RE.search(low)
+                 or _MODE_CONTENT_WORDS_RE.search(low)):
+        reason = (f"This project has only {len(files)} source file(s), so a "
+                  "single-pass Task edit (~20s) fits better than a "
+                  "multi-step PLAN.md loop.")
+    if reason:
+        verdict.update(recommended_mode="ask", mismatch=True, reason=reason)
+    return verdict
+
+
+def read_plan(path: Path) -> list[str]:
+    """Return the plan file's lines (empty list if it does not exist)."""
+    if path.exists():
+        return path.read_text(encoding="utf-8").split("\n")
+    return []
+
+
+def _is_unchecked(line: str) -> re.Match[str] | None:
+    m = _TASK_LINE.match(line)
+    return m if m and m.group(2).strip() == "" else None
+
+
+def _find_unchecked(lines: list[str], task: str) -> int | None:
+    """Index of the first unchecked line whose task text is `task`."""
+    for i, ln in enumerate(lines):
+        m = _loop_attr("_is_unchecked", _is_unchecked)(ln)
+        if m and m.group(3).strip() == task:
+            return i
+    return None
+
+
+def next_task(lines: list[str]) -> tuple[int, str] | None:
+    """Return (line_index, task_text) of the first unchecked task, or None.
+    File order is priority order (the plan is written dependencies-first)."""
+    for i, ln in enumerate(lines):
+        m = _loop_attr("_is_unchecked", _is_unchecked)(ln)
+        if m:
+            return i, m.group(3).strip()
+    return None
+
+
+def _set_box(path: Path, task: str, box: str, notify=None) -> bool:
+    """Set the checkbox of the first unchecked task matching `task` to `box`
+    ("x" = done, "!" = failed). Matching by text rather than line index means
+    a plan file the model edited mid-run still resolves. Returns False if the
+    task could not be found. `notify(path, reason)`, when given, fires right
+    after the file lands so a live GUI can refresh the checklist."""
+    changed = [False]
+
+    def updater(text: str) -> str:
+        lines = text.split("\n") if text else []
+        i = _loop_attr("_find_unchecked", _find_unchecked)(lines, task)
+        if i is None:
+            return text
+        m = _TASK_LINE.match(lines[i])
+        lines[i] = f"{m.group(1)}[{box}] {m.group(3)}"
+        changed[0] = True
+        return "\n".join(lines)
+
+    workspace.atomic_update_text(path, updater)
+    if not changed[0]:
+        return False
+    if notify is not None:
+        try:
+            notify(path, "done" if box == "x" else "failed")
+        except Exception:
+            pass
+    return True
+
+
+def mark_done(path: Path, task: str, notify=None) -> bool:
+    """Tick the first unchecked task whose text matches `task` as done."""
+    return _loop_attr("_set_box", _set_box)(path, task, "x", notify=notify)
+
+
+def mark_failed(path: Path, task: str, notify=None) -> bool:
+    """Flag the first unchecked task matching `task` as failed (`[!]`).
+
+    A failed box is neither unchecked (so the loop never re-picks it and
+    spins) nor done (so a human can see what to revisit)."""
+    return _loop_attr("_set_box", _set_box)(path, task, "!", notify=notify)
+
+
+def insert_task_before(path: Path, task: str, new_title: str,
+                       notify=None) -> bool:
+    """Insert an unchecked ``- [ ] new_title`` line immediately before the
+    first unchecked occurrence of ``task`` (the remediation path: the failed
+    check stays unchecked and retries after the repair). Returns False when
+    the anchor task is not found."""
+    changed = [False]
+
+    def updater(text: str) -> str:
+        lines = text.split("\n") if text else []
+        i = _loop_attr("_find_unchecked", _find_unchecked)(lines, task)
+        if i is None:
+            return text
+        lines.insert(i, f"- [ ] {new_title}")
+        changed[0] = True
+        return "\n".join(lines)
+
+    workspace.atomic_update_text(path, updater)
+    if not changed[0]:
+        return False
+    if notify is not None:
+        try:
+            notify(path, "remediation")
+        except Exception:
+            pass
+    return True
+
+
+def emit_plan_updated(path: Path, root: Path | None = None, cfg=None,
+                      reason: str = "updated") -> None:
+    """Tell listeners (the GUI's live Plan panel) that the checklist changed.
+
+    Written right after `PLAN.md` is created or a box is ticked, so the page
+    can render the checklist while Task 1 is still starting instead of waiting
+    for the whole Auto run to finish."""
+    try:
+        events_mod.get(root, cfg).emit("plan_updated", path=str(path),
+                                       reason=reason)
+    except Exception:
+        pass
+
+
+# Title of the repair task inserted when a live verification fails its
+# evidence gate. It must route to the EDIT branch (no investigation start
+# word) and contain no verify/confirm/observe/validate/check words, so the
+# evidence gate does not demand browser work from the repair itself. The
+# diagnosis travels in the FAILED LIVE TEST context note, never in the title
+# (titles are mined for forced file reads). The final clause stops a repair
+# from passing the check by breaking behavior the goal freezes.
+_REMEDIATION_TITLE = (
+    "Repair the defect described in the FAILED LIVE TEST note in your "
+    "context: apply the smallest code fix that resolves it, keeping every "
+    "other constraint from the goal -- if the fix would change behavior the "
+    "goal freezes, do not edit; report the conflict instead")
+
+
+def _prune_notes(notes: list[str]) -> None:
+    """Trim the context-note window IN PLACE: keep the FIRST note (the run's
+    reproduce/observe report, whose live-path findings anchor later tasks)
+    plus the latest two."""
+    if len(notes) > 3:
+        del notes[1:-2]
+
+
+def archive_plan(path: Path, root: Path, reason: str = "superseded") -> Path | None:
+    """Copy a superseded plan into `.pedacito/sessions/` before replacing it.
+
+    A finished plan is the record of what the previous Auto run did; starting
+    a new goal must not silently erase it. Returns the archive path (or None
+    when there was no plan / the copy failed). The live `PLAN.md` is left for
+    the caller to overwrite.
+    """
+    path = Path(path)
+    if not path.is_file():
+        return None
+    dest_dir = Path(root) / ".pedacito" / "sessions"
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    stem = f"{workspace.stamp()}-plan-{path.name}"
+    dest = dest_dir / stem
+    n = 1
+    while dest.exists():
+        dest = dest_dir / f"{stem.removesuffix('.md')}-{n}.md"
+        n += 1
+    try:
+        shutil.copy2(path, dest)
+    except OSError:
+        return None
+    try:
+        events_mod.get(Path(root)).emit("plan_archived", path=str(dest),
+                                        reason=reason)
+    except Exception:
+        pass
+    return dest
+
+
+def write_plan(path: Path, goal: str, titles: list[str]) -> None:
+    """Write a fresh plan file: the goal text plus one unchecked task per
+    title.
+
+    A multi-line goal is persisted WHOLE: the first line rides the `Goal:`
+    line, continuation lines get a `> ` quote prefix so they can never parse
+    as task lines. The resume path reads it back with ``read_plan_goal`` --
+    workers on a resumed run otherwise see no goal at all.
+    """
+    body = [PLAN_HEADER.rstrip()]
+    gl = (goal or "").strip()
+    if gl:
+        first, *rest = gl.splitlines()
+        body += ["", f"Goal: {first}"]
+        body += [f"> {ln}" if ln else ">" for ln in rest]
+    body += ["", *(f"- [ ] {t}" for t in titles)]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fileio.write_bytes(path, ("\n".join(body) + "\n").encode("utf-8"))
+
+
+def read_plan_goal(path: Path) -> str:
+    """The full goal text stored in a plan file, or "" when absent/legacy.
+
+    Continuation lines are the `> `-prefixed lines that follow `Goal:`; the
+    first task line (or any other content) ends the block. Quote-prefixed
+    lines never match `_TASK_LINE`, so ticking boxes is unaffected.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    out: list[str] = []
+    seen = False
+    for ln in lines:
+        if not seen:
+            if ln.startswith("Goal: "):
+                out.append(ln[len("Goal: "):])
+                seen = True
+            continue
+        if ln.startswith("> "):
+            out.append(ln[2:])
+        elif ln == ">":
+            out.append("")
+        else:
+            break
+    return "\n".join(out).strip() if seen else ""
+
+
+TASK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "goal": {"type": "string", "maxLength": 400},
+        "tasks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    # Grammar-constrained sampling force-closes a string AT
+                    # maxLength (valid JSON, no truncation flag), which can cut
+                    # a title mid-sentence or derail the planner into ending
+                    # the list early; generate_tasks re-asks when a title
+                    # arrives at the cap.
+                    "title": {"type": "string", "maxLength": 800},
+                },
+                "required": ["title"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["tasks"],
+    "additionalProperties": False,
+}
+
+PLAN_SCHEMA = _copy.deepcopy(TASK_SCHEMA)
+PLAN_SCHEMA["properties"]["tasks"]["items"]["properties"]["depends_on"] = {
+    "type": "array", "items": {"type": "integer"},
+    "description": "1-based numbers of EARLIER tasks this one depends on "
+                   "(task 1 is the first); omit when none"}
+
+_SIMPLE_WEB_GOAL_RE = re.compile(
+    r"\b(?:website|webpage|web page|landing page|personal site|bio|"
+    r"portfolio|static site|index\.html|styles?\.css|stylesheet|hero|"
+    r"card|theme|layout|css|styling|restyle|redesign)\b", re.IGNORECASE)
+_BUILD_STACK_GOAL_RE = re.compile(
+    r"\b(?:react|next\.js|nuxt|sveltekit|vite|webpack|rollup|parcel|"
+    r"angular|vue cli|django|flask|fastapi|express|backend|database|"
+    r"api endpoint)\b", re.IGNORECASE)
+
+
+def _simple_web_goal(text: str) -> bool:
+    """A static page brief: visual polish, not an enterprise feature build."""
+    text = text or ""
+    return bool(_SIMPLE_WEB_GOAL_RE.search(text)) \
+        and not _BUILD_STACK_GOAL_RE.search(text)
+
+
+WEB_PLAN_NOTE = """\
+STATIC WEB PAGE MODE -- the goal is a hand-authored page. Task titles must
+preserve the user's exact requested copy, links and section order VERBATIM;
+plan only visual craft (typography, spacing, colour, cards, buttons, link
+badges, responsive layout). Forbid invented sections and boilerplate: no fake
+contact forms, no mobile hamburger toggle on a one-page bio with two links, no
+dummy JavaScript, no unrequested README.md deployment manual, no rigid
+accessibility-test checklist, and no trailing "Run tests / Verify the page"
+item -- the loop already runs webcheck and verification after every edit
+task. A no-build site gets complete browser-valid CSS -- never raw
+`@tailwind` build directives in a linked stylesheet (write real CSS, or use
+the Tailwind CDN script with utility classes)."""
+
+
+GREENFIELD_PLAN_NOTE = """\
+GREENFIELD PROJECT -- the workspace has no source files yet; this goal builds
+it from scratch. The one exception to the no-documentation-chores rule: include
+exactly one task that writes a real README.md, placed AFTER the code tasks so
+it documents what was actually built. That README must contain an Overview &
+Architecture section, a Quick Start with exact copy-pasteable commands for
+every CLI subcommand (concrete example arguments and the real flags), and a
+Running Tests section with the exact test command (e.g. `python -m unittest
+-v`). Any command-line entry point must print its help (`parser.print_help()`)
+when run with no arguments instead of crashing with a traceback."""
+
+
+PLAN_SYSTEM = """\
+You break a software goal into a small, ordered list of single-focus
+implementation tasks for an autonomous coding loop. The loop will implement
+them one at a time, each in a fresh context window that sees only the goal,
+the current task, and whatever source it looks up.
+
+Rules:
+- Order matters: foundations and dependencies first, integration last.
+- Each task must be small enough to finish in one focused session and to
+  verify by running a command (tests, a linter, an import, a script).
+- Each title is a clear, imperative instruction ("Implement the markdown
+  parser"), not a wish ("there should be a parser").
+- One title, one change: never bundle distinct edits into one task ("Remove
+  the old header and update the CSS" is two tasks). A bundled task cannot be
+  verified or rolled back selectively when one of its changes breaks
+  something.
+- A title that hits its length cap is CUT mid-sentence and loses criteria:
+  compress the goal's wording instead of copying long passages, and split a
+  check with sub-items (a/b/c/d) into one task per sub-item.
+- Use as many tasks as the work genuinely needs. Do not cap the count at a
+  fixed number; a large repair may need a dozen or more real steps, while a
+  small fix may need one. Do not pad the plan with tiny stub tasks.
+- Do not include meta-tasks (planning, documentation-only chores, git work).
+- Do not end the plan with a standalone re-check item ("Run the tests",
+  "Verify the page renders", "Check that everything works"): the loop
+  already runs verification (webcheck, the configured verify command,
+  impacted tests) after EVERY edit task, so a trailing no-op checklist item
+  adds no work. Where the rules above demand a live checkpoint, title it
+  with the specific behavior to observe -- never a generic
+  "verify everything" closer.
+- If the goal is a BUG or a broken program (a traceback, a wrong result), do
+  not return an empty list: produce concrete repair steps -- reproduce the
+  failure, locate the cause, fix it, then verify. "Fix the bug" is a valid
+  task title when that is genuinely all there is to do.
+- If the goal describes observable behavior -- a UI, a game, rendering, or a
+  complaint like "X was added but is not showing / still looks wrong" -- the
+  FIRST task must run the program and observe the actual current behavior,
+  and the LAST task must run the program and observe that the change took
+  visible effect. Title them with how to observe and, for a size/layout
+  claim, the number to measure ("Run the game and verify the canvas is at
+  most 480x360 and scrollHeight equals innerHeight"): the loop FAILS a
+  verification task that never drove the app.
+- If the goal lists several independent visible changes, put a live
+  verification checkpoint after EACH one, not a single checkpoint at the
+  end: when one big final check fails, the failure cannot be attributed to
+  a single change and the loop cannot repair selectively.
+- A checkpoint that confirms a DEFECT ("observe the timing to confirm the
+  12-second delay") asserts the BEFORE state: once the plan's own change
+  lands, it can never pass again, and the loop will keep failing and
+  repairing it. Title pre-change observations "Reproduce..." or
+  "Investigate..." (they report findings; the loop does not gate them);
+  phrase every Verify/Confirm/Observe checkpoint as the AFTER-change
+  expectation ("Verify spawning begins 3 seconds into a round").
+- If the goal says an earlier change never took effect, treat WHICH FILE the
+  program actually runs as unknown: include a task to confirm which code is
+  really loaded (who imports or instantiates it) before any edit task --
+  dead or duplicated definitions are the usual culprit.
+- Carry every concrete constraint from the goal into the titles of the tasks
+  that must honour it ("Remove the mid-body head block, KEEPING the doubled
+  30-row height and the width unchanged"): a worker's attention goes to its
+  title, and a numeric or visible constraint that lives only in the goal
+  prose is easily lost mid-edit.
+- A task may be investigation-only ("Reproduce...", "Locate the cause...",
+  "Check..."). Keep such a title free of edit verbs and put the actual code
+  change in a later task; the loop treats it as a checkpoint and does not
+  expect edits.
+- NEVER return zero tasks. Every goal has at least one concrete step."""
+
+
+def deps_from(raw, n: int) -> list[list[int]]:
+    """Per-task `depends_on` lists (0-based indexes of EARLIER tasks), aligned
+    with `_titles_from(raw)`; [] entries where none were given. The plan's
+    `depends_on` values are 1-based task numbers, converted to indexes here."""
+    entries = raw.get("tasks") if isinstance(raw, dict) else raw
+    out: list[list[int]] = []
+    for i, entry in enumerate(entries or []):
+        deps: list[int] = []
+        if isinstance(entry, dict):
+            for d in entry.get("depends_on") or []:
+                try:
+                    k = int(d) - 1
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= k < n and k != i:
+                    deps.append(k)
+        out.append(deps)
+    return out[:n] + [[] for _ in range(max(0, n - len(out)))]
+
+
+def order_by_dependencies(titles: list[str], deps: list[list[int]]) -> list[str]:
+    """Titles in an order that respects `deps` (stable: ties keep the
+    planner's order; a cycle is broken by keeping the original order)."""
+    n = len(titles)
+    placed: list[int] = []
+    left = list(range(n))
+    while left:
+        for i in left:
+            if all(d in placed for d in deps[i] if d < n):
+                placed.append(i)
+                left.remove(i)
+                break
+        else:                       # a cycle: give up on ordering the rest
+            placed.extend(left)
+            break
+    return [titles[i] for i in placed]
+
+
+def replace_unchecked(path: Path, titles: list[str]) -> None:
+    """Replace every still-unchecked task in a plan file with `titles`, keeping
+    done/failed lines and the header (used when the planner revises the rest)."""
+    def updater(text: str) -> str:
+        lines = text.split("\n") if text else []
+        out: list[str] = []
+        inserted = False
+        for ln in lines:
+            if _loop_attr("_is_unchecked", _is_unchecked)(ln):
+                if not inserted:
+                    out += [f"- [ ] {t}" for t in titles]
+                    inserted = True
+                continue
+            out.append(ln)
+        if not inserted:
+            out += [f"- [ ] {t}" for t in titles]
+        return "\n".join(out) + "\n"
+
+    workspace.atomic_update_text(path, updater)
+
+
+def _titles_from(raw) -> list[str]:
+    """Pull task titles out of a planning reply, tolerating a bare list or a
+    list of plain strings as well as the schema's [{title: ...}] shape."""
+    if isinstance(raw, dict):
+        entries = raw.get("tasks") or []
+    elif isinstance(raw, list):
+        entries = raw
+    else:
+        return []
+    titles = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            title = str(entry.get("title", "")).strip()
+            if title:
+                titles.append(title)
+        elif isinstance(entry, str) and entry.strip():
+            titles.append(entry.strip())
+    return titles
+
+
+def generate_tasks(spec_text: str, client, cfg,
+                   root: Path | None = None, with_deps: bool = False):
+    """Ask the model to break `spec_text` into an ordered task list.
+
+    Re-asks once when a title arrives at exactly the schema's length cap
+    (force-closed mid-sentence), retries once with a "you returned zero
+    tasks" nudge on an empty reply, and finally falls back to one task built
+    from the goal. When `root` is given, the project's instruction file is
+    added to the planner prompt."""
+    schema = PLAN_SCHEMA if with_deps else TASK_SCHEMA
+    budget = getattr(cfg, "max_spec_chars", 60_000)
+    body = spec_text.strip()[:budget]
+    max_tokens = getattr(cfg, "max_tokens_plan", 2000)
+    plan_system = PLAN_SYSTEM
+    if _loop_attr("_simple_web_goal", _simple_web_goal)(body):
+        plan_system += "\n\n" + WEB_PLAN_NOTE
+    if root is not None and not _loop_attr("_mode_check_files", _mode_check_files)(root):
+        plan_system += "\n\n" + GREENFIELD_PLAN_NOTE
+    if not (getattr(cfg, "allow_shell", False)
+            or getattr(cfg, "allow_browser", False)
+            or getattr(cfg, "allow_screenshots", False)):
+        plan_system += (
+            "\n\nTOOL AVAILABILITY NOTE: No interactive shell (`run`), "
+            "headless browser (`browser`), or screenshot tool is enabled in "
+            "this run. Do NOT emit live-observation tasks that ask the agent "
+            "to launch or visually inspect the running app/game; verify every "
+            "change with unit tests (`run_test`) and code/static checks "
+            "instead.")
+    try:
+        from ..config import effective_tier
+        if effective_tier(cfg) in ("tiny", "small"):
+            plan_system += (
+                "\n\nSMALL-MODEL PLAN CAP: Keep the plan compact (at most "
+                "6-8 concrete, single-file tasks). Do not explode one feature "
+                "into dozens of tiny micro-steps.")
+    except Exception:
+        pass
+    notes = instructions_mod.render(root, cfg) if root is not None else ""
+    if notes:
+        plan_system += "\n\n" + notes
+    rules = prompts_mod.project_rules_block(cfg, root=root)
+    if rules:
+        plan_system += "\n\n" + rules
+    base_user = (f"GOAL\n\n{body}\n\n"
+                 "Break this into an ordered task list. Each task title must be "
+                 "a single imperative sentence a coding agent can implement and "
+                 "verify in isolation.")
+    from .. import roles as roles_mod
+    specialty_note = roles_mod.specialty_planner_note(cfg)
+    if specialty_note:
+        base_user += "\n\n" + specialty_note
+    raw = client.chat_json(
+        [{"role": "system", "content": plan_system},
+         {"role": "user", "content": base_user}],
+        schema, max_tokens=max_tokens, disable_thinking=True)
+    titles = _loop_attr("_titles_from", _titles_from)(raw)
+    cap = TASK_SCHEMA["properties"]["tasks"]["items"]["properties"][
+        "title"]["maxLength"]
+    cut = [t for t in titles if len(t) >= cap]
+    if titles and cut:
+        # One bounded re-ask; titles still cut afterwards are accepted (the
+        # full goal rides along in every task's background context).
+        print(f"  [planner returned {len(cut)} title(s) at exactly the "
+              f"{cap}-char schema cap (cut mid-sentence); re-asking]",
+              file=sys.stderr)
+        retry = (base_user + "\n\nYour previous reply was CUT: "
+                 f"{len(cut)} task title(s) arrived at exactly the {cap}-"
+                 "character schema cap, truncated mid-sentence"
+                 + (" -- your reply ended right after this task; the rest "
+                    "of the list was lost" if len(titles) == 1 else "")
+                 + ". Re-emit the COMPLETE task list now. Compress each "
+                   "title well under the cap (paraphrase the goal; never "
+                   "copy a long passage), and split any check with "
+                   "sub-items into one task per sub-item.")
+        raw = client.chat_json(
+            [{"role": "system", "content": plan_system},
+             {"role": "user", "content": retry}],
+            schema, max_tokens=max_tokens, disable_thinking=True)
+        retried = _loop_attr("_titles_from", _titles_from)(raw)
+        if retried:
+            titles = retried
+        if any(len(t) >= cap for t in titles):
+            print("  [planner titles still at the cap after the re-ask; "
+                  "accepting -- the full goal rides along with every task]",
+                  file=sys.stderr)
+    if not titles:
+        nudge = (base_user + "\n\nYou returned ZERO tasks. Every goal has at "
+                 "least one concrete step. For a bug, list the steps to "
+                 "reproduce, locate, fix, and verify it. Return the tasks now.")
+        raw = client.chat_json(
+            [{"role": "system", "content": plan_system},
+             {"role": "user", "content": nudge}],
+            schema, max_tokens=max_tokens, disable_thinking=True)
+        titles = _loop_attr("_titles_from", _titles_from)(raw)
+    if not titles:
+        first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
+        only = [f"Address: {first[:200] or 'the requested change'}"]
+        return (only, [[]]) if with_deps else only
+    if with_deps:
+        return titles, _loop_attr("deps_from", deps_from)(raw, len(titles))
+    return titles
+
+_HYBRID_SYSTEM = """\
+You are the ARCHITECT in a split-stage coding pipeline. A faster editor model
+will implement your plan verbatim in the next stage; it cannot ask you
+questions, so the plan must be complete and precise. Do not write code edits
+and do not use tools -- reason from the task text and the project map.
+
+Reply with exactly one blueprint block in this shape:
+
+HYBRID_BLUEPRINT
+1. ROOT CAUSE / GOAL: what is actually wrong (or what must exist), in 1-3
+   sentences.
+2. TARGET FILES: the exact paths to change or create, and why each.
+3. EXACT SIGNATURES & CONTRACTS: function/class signatures, argument and
+   return types, and the invariants the edit must preserve.
+4. EDGE CASES: failure modes, empty/None inputs, concurrency, encoding,
+   backwards compatibility -- anything the editor could get wrong.
+END_BLUEPRINT
+
+Name real files and symbols from the map. Be specific enough that an editor
+who has never seen this codebase can implement the change correctly."""
+
+
+def hybrid_active(cfg) -> bool:
+    """True when a distinct architect model is armed for split-stage runs:
+    the toggle is on AND an architect model is selected that differs from
+    the editor's (same-model 'hybrid' would just pay twice for one brain)."""
+    model = str(getattr(cfg, "architect_model", "") or "").strip()
+    return (bool(getattr(cfg, "hybrid_routing", False)) and bool(model)
+            and model != str(getattr(cfg, "model", "") or "").strip())
+
+
+def _architect_client(cfg, editor):
+    """The cached Stage-1 architect client for (architect_provider,
+    architect_model). Unreachable servers cache None and warn once, exactly
+    like the scout: a dead architect degrades to a plain editor run, never a
+    failed task. The architect keeps its OWN stats ledger (clean per-stage
+    deltas) but reports calls into the editor's sink so run telemetry sees
+    both stages."""
+    from .. import roles as roles_mod
+    provider = str(getattr(cfg, "architect_provider", "") or "").strip()
+    model = str(getattr(cfg, "architect_model", "") or "").strip()
+    key = (provider, model)
+    cache = cfg.__dict__.setdefault("_architect_clients", {})
+    if key in cache:
+        return cache[key]
+    new_cfg = roles_mod.resolve_model_config(cfg, provider, model)
+    if new_cfg is None:
+        cache[key] = None
+        return None
+    from ..llm import LLMClient
+    try:
+        client = LLMClient(new_cfg)
+        client.check(warn=False)
+        client.warmup()
+    except LLMError as e:
+        print(f"[hybrid] architect '{model}' is unavailable "
+              f"({str(e).splitlines()[0][:100]}); the editor runs alone",
+              file=sys.stderr)
+        cache[key] = None
+        return None
+    client.active_model_role = {"profile": provider, "model": new_cfg.model,
+                                "role": "architect", "specialty": ""}
+    if hasattr(editor, "on_call"):
+        client.on_call = editor.on_call
+    cache[key] = client
+    return client
+
+
+def _hybrid_evict(cfg, from_url: str, to_url: str) -> None:
+    """The VRAM handoff between two stages: when BOTH endpoints are local
+    servers on different ports and auto_evict_servers is on, unload the
+    outgoing server before the incoming model loads. Never raises."""
+    from .. import servers as servers_mod
+    try:
+        if not getattr(cfg, "auto_evict_servers", True):
+            return
+        if not (servers_mod.is_local_url(from_url)
+                and servers_mod.is_local_url(to_url)):
+            return
+        if servers_mod.normalize_url(from_url) == servers_mod.normalize_url(to_url):
+            return
+        servers_mod.evict_other_local_servers(to_url, cfg)
+    except Exception:
+        pass
+
+
+def _extract_blueprint(reply: str) -> str:
+    """The blueprint body between the markers; a reply without markers is
+    taken whole (a small architect that forgot the fence still planned)."""
+    m = re.search(r"HYBRID_BLUEPRINT\s*\n(.*?)\n\s*END_BLUEPRINT",
+                  reply or "", re.DOTALL)
+    return (m.group(1) if m else (reply or "")).strip()
+
+
+def _hybrid_stage1(root, cfg, client, agent, idx, task):
+    """Stage 1: the architect writes the blueprint. Returns a dict with the
+    blueprint text, the architect client and its per-stage usage, or None
+    when the architect is unavailable/empty -- the caller then runs the
+    ordinary single-model path."""
+    arch = _loop_attr("_architect_client", _architect_client)(cfg, client)
+    if arch is None:
+        return None
+    # The architect is built and cached raw; wrap only this run's use so its
+    # planning exchange enters the transcript without giving a later run a
+    # proxy bound to this run's (finished) capture.
+    capture = getattr(client, "_capture", None)
+    if capture is not None:
+        arch = capture.wrap(arch)
+    acfg = arch.cfg
+    _loop_attr("_hybrid_evict", _hybrid_evict)(cfg, str(getattr(cfg, "base_url", "") or ""),
+                  str(getattr(acfg, "base_url", "") or ""))
+    label = f"Hybrid Stage 1 (Architect): {acfg.model}"
+    print(f"\n[{label}]", file=sys.stderr)
+    workspace.log_event(root, label)
+    try:
+        events_mod.get(root, cfg).emit(
+            "hybrid_stage", stage=1, role="architect", model=acfg.model,
+            provider=str(getattr(cfg, "architect_provider", "") or ""),
+            label=label)
+    except Exception:
+        pass
+    try:
+        if agent is not None:
+            map_text, _tier = agent._map(task)
+        else:
+            map_text, _tier = idx.map_for_prompt(cfg, task=task)
+    except Exception:
+        map_text = ""
+    user = (f"TASK:\n{task}\n\nPROJECT MAP:\n{map_text}\n\n"
+            "Write the HYBRID_BLUEPRINT for this task now.")
+    arch.site = "plan"
+    before = _loop_attr("_snapshot_stats", _snapshot_stats)(arch)      # after warmup: only the plan counts
+    started = time.time()
+    try:
+        reply = arch.chat(
+            [{"role": "system", "content": _HYBRID_SYSTEM},
+             {"role": "user", "content": user}],
+            max_tokens=int(getattr(cfg, "max_tokens_plan", 2000) or 2000),
+            stream=False, cancel_event=getattr(cfg, "_cancel_event", None))
+    except LLMError as e:
+        print(f"[hybrid] architect planning failed "
+              f"({str(e).splitlines()[0][:100]}); the editor runs alone",
+              file=sys.stderr)
+        return None
+    blueprint = _loop_attr("_extract_blueprint", _extract_blueprint)(reply)
+    if not blueprint:
+        print("[hybrid] architect returned an empty blueprint; the editor "
+              "runs alone", file=sys.stderr)
+        return None
+    return {"blueprint": blueprint, "client": arch,
+            "stats": _loop_attr("_task_stats", _task_stats)(arch, before, started),
+            "model": str(acfg.model),
+            "provider": str(getattr(cfg, "architect_provider", "") or "")}
+
+
+def _hybrid_finish(root, cfg, client, hybrid: dict, tr: TaskResult) -> None:
+    """Fold the architect's usage into the task's combined telemetry and
+    emit the per-stage breakdown (the GUI result card and TUI receipt read
+    tr.stats['hybrid'])."""
+    a = hybrid.get("stats") or {}
+    e = tr.stats or {}
+    merged = dict(e)
+    for k in ("calls", "prompt_tokens", "completion_tokens", "cached_tokens",
+              "cache_write_tokens"):
+        merged[k] = int(e.get(k, 0) or 0) + int(a.get(k, 0) or 0)
+    merged["cost"] = round(float(e.get("cost", 0.0) or 0.0)
+                           + float(a.get("cost", 0.0) or 0.0), 6)
+    merged["seconds"] = round(float(e.get("seconds", 0.0) or 0.0)
+                              + float(a.get("seconds", 0.0) or 0.0), 2)
+    pt = merged.get("prompt_tokens", 0)
+    merged["cache_hit"] = (round(merged.get("cached_tokens", 0) / pt, 3)
+                           if pt else 0.0)
+    merged["hybrid"] = {
+        "architect": {"model": hybrid.get("model", ""),
+                      "provider": hybrid.get("provider", ""), **a},
+        "editor": {"model": str(getattr(cfg, "model", "") or ""),
+                   "provider": str(getattr(cfg, "active_profile", "") or ""),
+                   **{k: v for k, v in e.items() if k != "hybrid"}},
+    }
+    tr.stats = merged
+    try:
+        events_mod.get(root, cfg).emit("hybrid", **merged["hybrid"],
+                                       calls=merged.get("calls", 0),
+                                       prompt_tokens=merged.get("prompt_tokens", 0),
+                                       completion_tokens=merged.get("completion_tokens", 0),
+                                       cost=merged.get("cost", 0.0))
+    except Exception:
+        pass

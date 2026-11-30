@@ -1,0 +1,63 @@
+# Turn a GitHub issue into a bounded implementation task.
+#
+# Safety contract:
+#   * argv-only calls through `python -m pedacito` (no shell interpolation);
+#   * the job has read-only repository permissions and never runs `git push`
+#     or `git push --force`;
+#   * the proposed change is uploaded as an artifact for a human to review,
+#     commit and publish.
+#
+# To let Pedacito call a model, add the model server URL and key as repository
+# secrets and uncomment the `env:` block. Without them the step runs
+# `--dry-run` and still writes a redacted task artifact.
+name: Pedacito issue-to-pr
+
+on:
+  issues:
+    types: [opened, labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.issue.labels.*.name, 'pedacito')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install Pedacito
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+      - name: Prepare the issue task (no writes)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PEDACITO_BASE_URL: ${{ secrets.PEDACITO_BASE_URL }}
+          PEDACITO_API_KEY: ${{ secrets.PEDACITO_API_KEY }}
+        run: |
+          ISSUE="${{ github.event.issue.number || inputs.issue }}"
+          python -m pedacito issue "$ISSUE" . --dry-run --json > pedacito-issue.json
+          cat pedacito-issue.json
+      - name: Upload the redacted task
+        uses: actions/upload-artifact@v4
+        with:
+          name: pedacito-issue-task
+          path: pedacito-issue.json
+          if-no-files-found: error
+
+# A human (or a separate, explicitly approved job) creates the branch, runs the
+# model, commits and pushes. This recipe intentionally has no push step.

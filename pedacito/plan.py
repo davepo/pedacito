@@ -40,11 +40,23 @@ from __future__ import annotations
 import os
 import re
 import sys
+import difflib
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import fileio, loop, rank, safety, security, testlinks, verify, workspace
 from .select import CODE_EXTS, REFERENCE_EXTS
+
+
+def diff_plan_text(old_md: str, new_md: str) -> str:
+    """Return a unified, line-oriented diff between plan revisions."""
+    old_lines = str(old_md or "").splitlines(keepends=True)
+    new_lines = str(new_md or "").splitlines(keepends=True)
+    diff = difflib.unified_diff(
+        old_lines, new_lines, fromfile="plan (before)", tofile="plan (after)",
+        lineterm="\n",
+    )
+    return "".join(diff)
 
 
 def _sparse_moe(cfg) -> bool:
@@ -77,9 +89,19 @@ def requirement_titles(task: str, limit: int = 16) -> list[str]:
     (BUG-312). Drop it when concrete clauses follow; the full goal still
     rides along as background context for every step.
 
+    A task that targets a SINGLE file is never split into sentence fragments
+    (BUG-009): its sentences ("Use tmp_path...", "Keep the file under 80
+    lines...") are instructions for that one edit, not separate plan steps.
+    An explicitly BULLETED single-file brief still splits: those markers are
+    the author saying "these are separate requirements" (raise LIMIT ... /
+    keep check() working). Only a genuinely multi-file or multi-deliverable
+    brief fragments into one step per requirement.
+
     The cap matches the requirement ledger's (BUG-203/205/212): a six-step
     ceiling truncated a five-file repair to its head clauses and marked the
     dropped tail done. Sixteen slots hold a realistic multi-file brief."""
+    if len(_distinct_file_mentions(task)) == 1 and not _is_bulleted(task):
+        return []
     # One extra slot: the umbrella clause must not eat a concrete step's
     # place under the cap (the src/main.js step lost to it in BUG-312).
     reqs = verify.requirement_ledger(task, limit=limit + 1)
@@ -157,6 +179,11 @@ def make_plan(task: str, idx, client, cfg, root: Path
     titles = requirement_titles(task)
     if titles:
         return titles, "requirements"
+    if len(_distinct_file_mentions(task)) == 1 and not _is_bulleted(task):
+        # A single-file task never needs the planner to break it up (BUG-009):
+        # its sentences are one edit, and the planner would fragment them into
+        # sentence steps that re-read and re-write the same file.
+        return [task.strip()], "requirements"
     compact = " ".join((task or "").split())
     if (len(compact) <= 220 and not re.search(r"[\n.!?]\s+\S", compact)
             and len(verify.requirement_ledger(task, limit=8)) >= 4):
@@ -531,13 +558,64 @@ def _edit_marker(title: str, start: int) -> bool:
     return bool(_EDIT_VERB_RE.search(before))
 
 
+# A literal URL (`http://`, `https://`, `ftp://`, `file://`, ...) is prose, not
+# a project path. `_FILE_TOKEN_RE` still matches the `//` after the scheme as
+# an absolute path, which made Plan Mode abort a URL-related task with
+# "path escapes the project root: //" (BUG-012). Strip both full URLs and bare
+# scheme prefixes BEFORE extracting path mentions.
+_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>)\]]+")
+_BARE_SCHEME_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://(?=\s|$)")
+
+
+def _strip_urls(text: str) -> str:
+    """URLs and bare `scheme://` prefixes blanked out so path-token extraction
+    never mistakes their `//` for an absolute path. The replacement keeps the
+    character count so later offsets stay meaningful for the caller."""
+    out = _URL_RE.sub(lambda m: " " * len(m.group(0)), text or "")
+    return _BARE_SCHEME_RE.sub(lambda m: " " * len(m.group(0)), out)
+
+
+def _is_bulleted(task: str) -> bool:
+    """True when `task` starts with an explicit bullet/numbered marker, the
+    author's signal that its clauses are separate requirements."""
+    return bool(re.match(r"^\s*(?:[-*]|\d+[.)])\s+", (task or "").strip()))
+
+
+def _distinct_file_mentions(task: str) -> list[str]:
+    """Distinct file-like tokens in `task` (URLs stripped first), for deciding
+    whether a task targets a single file and so must not be split into
+    sentence-fragment steps (BUG-009).
+
+    Only concrete file spellings count -- a path with a separator or a name
+    carrying a known extension. A bare extensionless noun ("README",
+    "the theory") is prose, not a file the task targets, so a bulleted list
+    that says "document it in the README" never reads as a single-file task."""
+    seen: list[str] = []
+    for match in _FILE_TOKEN_RE.finditer(_strip_urls(task or "")):
+        raw, _start, _end = _trim_mention(task, match)
+        if not _looks_like_file_token(raw):
+            continue
+        clean = raw.replace("\\", "/")
+        if "://" in clean or clean in ("//", "/"):
+            continue
+        name = clean.rsplit("/", 1)[-1]
+        if "/" not in clean and "." not in name:
+            continue                # bare extensionless word: prose, not a path
+        if clean not in seen:
+            seen.append(clean)
+    return seen
+
+
 def _mentions_in(root: Path, title: str
                  ) -> tuple[list[_Mention], list[PlanIssue]]:
     """Every contained file mention in one task title."""
     mentions: list[_Mention] = []
     escapes: list[PlanIssue] = []
     seen: set[tuple] = set()
-    for match in _FILE_TOKEN_RE.finditer(title or ""):
+    # BUG-012: strip URLs BEFORE extracting path mentions so `http://` /
+    # `https://` never contribute an escaping `//` token.
+    title = _strip_urls(title)
+    for match in _FILE_TOKEN_RE.finditer(title):
         raw, start, end = _trim_mention(title, match)
         if not _looks_like_file_token(raw):
             continue

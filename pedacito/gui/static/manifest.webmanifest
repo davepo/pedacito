@@ -1,0 +1,20 @@
+{
+  "name": "Pedacito",
+  "short_name": "Pedacito",
+  "description": "Local-first AI coding harness and multi-model specialist orchestrator",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "/favicon.ico",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

@@ -33,7 +33,6 @@ from pathlib import Path
 
 from . import fileio, testlinks
 from .chunker import Chunk, chunk_source
-from .chunker_ts import chunk_file_ts, LANG_BY_EXT, TS_AVAILABLE
 from .imports import raw_imports
 from .llm import LLMError, ModelLoadError, estimate_tokens
 from .references import chunk_reference
@@ -77,9 +76,44 @@ def state_dir(root: Path, *parts: str) -> Path:
     return d
 
 
+# Files/folders that mark a project root when walking upward from a path that
+# lives inside the current working directory (BUG-007). A `.pedacito` state
+# dir counts too: once a project has been indexed it must keep anchoring there.
+_PROJECT_MARKERS = (
+    ".git", ".pedacito", ".pedacito.toml", ".pedacitoignore",
+    "pyproject.toml", "package.json", "Cargo.toml", "go.mod",
+)
+
+
+def _has_project_marker(d: Path) -> bool:
+    """True when directory `d` contains a file/folder that marks a project root."""
+    try:
+        return any((d / name).exists() for name in _PROJECT_MARKERS)
+    except OSError:
+        return False
+
+
+def _cwd_has_files(d: Path) -> bool:
+    """True when `d` holds at least one regular file directly (a markerless
+    project root: source files at the top level, even without `.git` etc.)."""
+    try:
+        return any(p.is_file() for p in d.iterdir())
+    except OSError:
+        return False
+
+
 def infer_root(paths: list[str]) -> Path:
-    """Project root when --root wasn't given: the common ancestor of the
-    given paths (so `pedacito ask ~/code/anki` doesn't use the cwd)."""
+    """Project root when --root wasn't given.
+
+    A path that lives inside the current working directory walks upward to the
+    nearest enclosing project root (a folder carrying `.git`, `.pedacito`,
+    `.pedacito.toml`, `pyproject.toml`, `package.json`, `Cargo.toml` or
+    `go.mod`) -- so `pedacito ask tests/test_bookmarks.py` anchors at the repo
+    root instead of re-rooting the project at `tests/` (BUG-007). With no
+    marker anywhere (a standalone file in a temp dir), the old common-ancestor
+    rule still applies, and a path OUTSIDE the CWD keeps that rule too, so
+    `pedacito ask ~/code/anki` still uses that project, not the caller's CWD.
+    """
     if isinstance(paths, str):
         # A command whose positional is optional (`rpc`) hands one string;
         # iterating it as a sequence of characters resolved the root to `/`.
@@ -90,6 +124,45 @@ def infer_root(paths: list[str]) -> Path:
         resolved.append(q if q.is_dir() else q.parent)
     if not resolved:
         return Path.cwd().resolve()
+
+    cwd = Path.cwd().resolve()
+
+    def _inside_cwd(path: Path) -> bool:
+        try:
+            path.relative_to(cwd)
+            return True
+        except ValueError:
+            return False
+
+    # Every given path inside the CWD shares the CWD's enclosing project root:
+    # walk up from each one to the nearest marker, then use the deepest such
+    # root (the one closest to the paths, never shallower than the CWD itself).
+    if all(_inside_cwd(r) for r in resolved):
+        candidates: list[Path] = []
+        for r in resolved:
+            cur = r
+            while True:
+                if _has_project_marker(cur):
+                    candidates.append(cur)
+                    break
+                if cur == cwd:
+                    break
+                nxt = cur.parent
+                if nxt == cur:
+                    break
+                cur = nxt
+        if candidates:
+            # The deepest marker is the tightest enclosing project.
+            return max(candidates, key=lambda c: len(c.parts))
+        # No marker anywhere up to the CWD. If the CWD itself looks like a
+        # project (it has source files at the top level, even without a
+        # recognised marker), anchor there -- `pdc ask tests/foo.py` from a
+        # markerless project root must not re-root at `tests/`. Otherwise (a
+        # standalone file in an empty temp dir) fall through to the original
+        # common-ancestor / single-path-parent rule below.
+        if _cwd_has_files(cwd):
+            return cwd
+
     if len(resolved) == 1:
         return resolved[0]
     try:
@@ -1097,6 +1170,16 @@ def _chunk_file(rel: str, path: Path, cfg) -> list[Chunk]:
     return _chunk_with_imports(rel, path, cfg)[0]
 
 
+def _ts_available_for(suffix: str) -> bool:
+    """True when `suffix` is a tree-sitter language this build can chunk.
+
+    Importing `chunker_ts` (and probing tree-sitter) is deferred until a
+    non-Python extension is actually encountered, so a Python-only project
+    never loads tree-sitter while indexing."""
+    from . import chunker_ts
+    return suffix in chunker_ts.LANG_BY_EXT and chunker_ts.TS_AVAILABLE
+
+
 def _decode_bytes(raw: bytes) -> str:
     """LF-normalised UTF-8 text from raw file bytes (matches `fileio.read`)."""
     style = fileio.detect(raw)
@@ -1122,10 +1205,11 @@ def _chunk_with_imports(rel: str, path: Path, cfg, raw: bytes | None = None
             cfg.max_unit_tokens, cfg.unit_overlap_lines,
             tree=tree)),
             raw_imports(rel, src, tree=tree))
-    if suffix in LANG_BY_EXT and TS_AVAILABLE:
+    if _ts_available_for(suffix):
+        from . import chunker_ts
         src = _decode_bytes(raw) if raw is not None else fileio.read_text(path)
         try:
-            return (_unique_qualnames(chunk_file_ts(
+            return (_unique_qualnames(chunker_ts.chunk_file_ts(
                 rel, src, suffix, cfg.class_split_lines,
                 cfg.max_unit_lines, cfg.max_unit_chars,
                 cfg.max_unit_tokens, cfg.unit_overlap_lines)),
@@ -1346,6 +1430,8 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
     rels: list[str] = []
     files_kept: list[Path] = []
     imports_by_file: dict[str, list[str]] = {}
+    hashes_by_rel: dict[str, str] = {}
+    stats_by_rel: dict[str, list] = {}
     for f in files:
         try:
             rel = f.resolve().relative_to(root).as_posix()
@@ -1358,19 +1444,29 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
             continue
         rels.append(rel)
         files_kept.append(f)
+        raw: bytes | None = None
         try:
-            got, imps = _chunk_with_imports(rel, f, cfg)
+            # One read per code file: Python and tree-sitter files are fully
+            # read anyway, so read them once here and reuse the bytes for both
+            # chunking and the content hash (the reference path hashes on
+            # demand). Matches `reindex_file`'s single-read pattern.
+            if f.suffix.lower() in PY_EXTS or _ts_available_for(f.suffix.lower()):
+                raw = f.read_bytes()
+            got, imps = _chunk_with_imports(rel, f, cfg, raw=raw)
             chunks.extend(got)
             imports_by_file[rel] = imps
         except SyntaxError as e:
             print(f"[skip] {rel}: syntax error line {e.lineno}", file=sys.stderr)
-
-    idx = Index(root, chunks, file_imports=imports_by_file)
-    for rel, f in zip(rels, files_kept):
-        idx.file_hashes[rel] = file_hash(f)
+        hashes_by_rel[rel] = (
+            hashlib.sha256(raw).hexdigest()[:16] if raw is not None
+            else file_hash(f)
+        )
         st = file_stat(f)
         if st is not None:
-            idx.file_stats[rel] = st
+            stats_by_rel[rel] = st
+
+    idx = Index(root, chunks, file_imports=imports_by_file,
+                file_hashes=hashes_by_rel, file_stats=stats_by_rel)
 
     # apply cached summaries even when summarise=False, so static rebuilds
     # don't write an index.json with blank summaries
@@ -1468,7 +1564,7 @@ def reindex_file(index: Index, rel: str, cfg, save: bool = True) -> Index:
     suffix = path.suffix.lower()
     raw: bytes | None = None
     try:
-        if suffix in PY_EXTS or (suffix in LANG_BY_EXT and TS_AVAILABLE):
+        if suffix in PY_EXTS or _ts_available_for(suffix):
             raw = path.read_bytes()
         new, imports = _chunk_with_imports(rel, path, cfg, raw=raw)
     except (SyntaxError, OSError) as e:

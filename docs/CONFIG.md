@@ -361,6 +361,41 @@ enabled = true                          # false: park this server
 
 [mcp_servers.jira]
 url = "http://127.0.0.1:8000/mcp"       # Streamable HTTP instead of stdio
+
+# MCP 2.0 extras (all optional, all trust-gated with the server table):
+# scopes = ["docs:read"]                 # OAuth scopes for this server
+# oauth = { client_id = "...", authorization_url = "...",
+#           token_url = "...", keyring_account = "mcp-jira" }
+# allow_sampling = false                 # server-initiated sampling, opt-in
+# allow_elicitation = false              # server-initiated elicitation, opt-in
+```
+
+MCP 2.0 servers may also advertise **tool risk annotations** —
+`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` — which the
+bridge folds into a `risk_level` of `low`/`medium`/`high`. A tool annotated
+`destructiveHint` or `openWorldHint` (or running on a server not marked
+`trusted`) always asks the permission broker before it runs; `auto-safe` can
+never auto-approve it.
+
+For Streamable HTTP servers, **OAuth 2.1 + PKCE** (`client_id`,
+`authorization_url`, `token_url`) stores the token in your OS keyring (service
+`pedacito-mcp-oauth`, via the optional `keyring` extra) and refreshes it
+automatically before each request. `pdc mcp login <name>` / `pdc mcp logout
+<name>` drive the flow. Server-initiated `sampling/createMessage` and
+`elicitation/create` are denied unless that server sets `allow_sampling =
+true` / `allow_elicitation = true` *and* the permission broker approves.
+
+When a server exposes more than four tools, the bridge swaps the catalog for
+one lightweight `tool_search` action that returns the top-K matches on demand,
+preserving the ≤4 active-tool budget for 4B–9B models without ever mutating
+the first two messages of the conversation.
+
+```bash
+pedacito mcp list        # what the bridge sees for this project, pruned view
+pedacito mcp status      # transport, trust, scopes, oauth, sampling per server
+pedacito mcp login docs  # OAuth login for a server with an oauth table
+pedacito mcp restart docs  # drop a connector's cached session + tool listing
+pedacito mcp serve --root .   # expose Pedacito's read-only tools over stdio
 ```
 
 Everything is **pruned per task**. Once per session the bridge lists each
@@ -391,6 +426,53 @@ user config (a project file needs trust first). The same tool listing is
 served at `GET /api/mcp/tools`. See
 [Techniques §30](../TECHNIQUES.md#30-pruned-permission-gated-mcp-bridges-named-servers--mcp_call)
 for why the pruning is shaped this way.
+
+## Pluggable web search (`web_search`)
+
+`web_search` runs through a pluggable provider stack instead of a single hard
+coded engine:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `web_search_provider` | `searxng` | `searxng`, `brave`, `tavily`, `exa`, `google`, `deepseek`, or `ddg`. |
+| `searxng_url` | `""` | Self-hosted SearXNG JSON endpoint (`http://host:8888`). Must pass the SSRF guard unless listed in `fetch_allowed_hosts`. |
+| `web_search_api_key_env` | `""` | Environment variable holding the key for brave/tavily/exa/google/deepseek. |
+| `web_search_allow_domains` | `[]` | Restrict results to these domains (suffix match). |
+| `web_search_deny_domains` | `[]` | Never return results from these domains. |
+
+```toml
+web_search_provider = "searxng"
+searxng_url = "http://127.0.0.1:8888"   # or a hosted provider + api key env
+web_search_allow_domains = ["docs.python.org"]
+web_search_deny_domains = ["example.com"]
+```
+
+`searxng` is the default when `searxng_url` is set; without it (and without an
+API key for another provider) the search falls back to DuckDuckGo. Every
+request is SSRF-pinned (`webfetch._PinnedAdapter`, `trust_env=False`,
+`allow_redirects=False`), results carry numbered citations `[1]`…`[N]`, and a
+turn that reads them is marked tainted for the quarantine policy. All of these
+keys are execution/network sinks, so an untrusted project's `.pedacito.toml`
+cannot set them until `pedacito trust`.
+
+## Taint / quarantine mode (`taint_mode`)
+
+`taint_mode` (`"off"` | `"warn"` | `"strict"`, default `"warn"`) controls what
+happens after a turn observes untrusted external content — a `web_search`, a
+`fetch`, or an untrusted MCP server reply:
+
+* `"off"` — never quarantine.
+* `"warn"` — quarantine the turn only when the observation trips injection
+  detection (instruction-like wording aimed at the assistant).
+* `"strict"` — quarantine after *any* external observation.
+
+A quarantined turn may not auto-approve a mutating capability (`shell`,
+`write`, network exfiltration, destructive MCP tools): `auto-safe` /
+`auto-classified` are skipped and the action must go through explicit human
+permission-broker approval, or fail closed unattended with a
+`taint_quarantined` event. `taint_mode` is an execution switch, so a project
+config needs `pedacito trust` to change it.
+
 
 ## Offline API oracle (`api_oracle_exec`)
 
@@ -618,6 +700,16 @@ Pedacito reads one conventions file into every prompt: the first found of
 Put build/test commands, style rules, and off-limits directories there. It is
 capped by `max_instruction_chars` (2000) and disabled with
 `use_project_instructions = false`.
+
+## Package registries (`package_registries`)
+
+`package_registries` lists static registry indexes that `pdc pkg search` and `pdc pkg install NAME` consult, in order. Each entry is a local path to `registry.json` (or a directory that holds it), a Git repository (`git+https://...`, `git@host:...`, `ssh://`, `git://`), or an `https://` URL. Plain `http://` and credentials inside the URL are refused. The default is `()`, meaning none.
+
+```toml
+package_registries = ["~/registries/pedacito/registry.json", "git+https://example.com/pedacito-registry.git"]
+```
+
+The field is execution-capable, so a project's `.pedacito.toml` cannot add a registry until you run `pedacito trust`. `pdc pkg registry add` keeps a separate list in your user state directory (`registries.json`) and does not edit this file. Remote indexes are cached under `registry_cache/` in the user state directory and refreshed only by `pdc pkg registry sync`. See [SECURITY.md - Package registries and review artifacts](SECURITY.md#package-registries-and-review-artifacts-v052) for the verification rules.
 
 ## Profiles, tiers, and token budgets
 
@@ -944,12 +1036,20 @@ Two keys set the default stance, and a per-project policy file can tighten it:
 | Setting | Values | Default | Meaning |
 |---|---|---|---|
 | `permission_mode` | `"plan"` \| `"ask"` \| `"accept-edits"` \| `"workspace-write"` \| `"danger"` | `"ask"` | The five-mode capability matrix. `plan` is read-only (reads + read-only subagents only); `ask` prompts for every mutation/execution; `accept-edits` auto-approves workspace writes/edits but still asks to run; `workspace-write` adds sandboxed `run` and configured hooks/subagents; `danger` allows everything the deny rules, safe-path and budget guards still permit. |
-| `approval_policy` | `"ask"` \| `"never"` \| `"auto-safe"` | `"ask"` | How an `ask` verdict resolves: ask the human, refuse (unattended-safe), or auto-approve known safe read-only/test commands (`pytest`, `ruff`, `git status`, `git diff`, or a trusted `[commands].allow`). |
+| `approval_policy` | `"ask"` \| `"never"` \| `"auto-safe"` \| `"auto-classified"` | `"ask"` | How an `ask` verdict resolves: ask the human, refuse (unattended-safe), auto-approve known safe read-only/test commands (`pytest`, `ruff`, `git status`, `git diff`, or a trusted `[commands].allow`), or dual-layer auto mode (`auto-classified`): an input-layer injection probe plus a deterministic + optional fast-model output safety classifier. Any classifier ambiguity, timeout or error fails closed (block). |
+| `goal_max_iterations` | integer | `10` | Default max iterations for the continuous `pdc goal` / `/goal` loop. |
+| `goal_max_minutes` | float | `30.0` | Default wall-clock minute cap for the continuous `pdc goal` / `/goal` loop. |
+| `auto_classifier_model` | string | `""` | Optional fast model/profile for Layer-2 ambiguous-action classification in `auto-classified` mode (a profile name or a model id). Empty = no model classifier, so ambiguous actions fail closed. Trust-gated (an `EXEC_FIELDS` setting). |
 | `policy_file` | a path | `.pedacito/policy.toml` | The trust-gated capability policy file. Its `[policy]`, `[paths]`, `[commands]`, `[network]`, `[mcp]` and `[budget]` rules apply only after `pedacito trust`; an untrusted file can never widen permissions. |
 | `daemon_port` | integer | `0` | Loopback port for the optional background daemon; `0` lets the OS choose an ephemeral one. |
 | `daemon_auto_start` | bool | false | Auto-start the background daemon for a run. An execution switch: a project config cannot turn it on until `pedacito trust`. |
 | `subagent_max_parallel` | integer | `3` | Cap on subagents that may run in parallel. |
 | `max_parallel_sessions` | integer | `3` | Cap (validated 1–16) on concurrent background sessions (`--background`) the loopback daemon runs at once; a submission over the cap is refused until one finishes or is cancelled. Trust-gated like `daemon_auto_start`. |
+| `permission_relay_channels` | list of tables | `[]` | Webhook channels (`ntfy`, `pushover`, `slack`, `telegram`, `pwa`) that receive parked permission prompts from background/headless daemon sessions for remote approve/deny. Each entry is a table with `name`, `kind`, `url` and optional `token_env` / `secret_env` / `timeout_s`. A network/relay switch: a project config cannot point permission prompts at a host until `pedacito trust` (see the relay rules below). |
+| `permission_relay_timeout_s` | float | `120.0` | Max seconds a background session waits for a remote approve/deny before failing closed (deny). Bounds both the relay prompt expiry and the permission broker's own timeout. |
+| `remote_allow` | bool | false | Whether `pdc serve --host <addr>` may bind a non-loopback address for the secure remote workspace + mobile PWA. Off by default; enabling it (or passing `--allow-remote`) only takes effect with TLS configured (`--tls-cert`/`--tls-key` or `--tls-self-signed`), or an explicit `--insecure-lan-http`. An execution/network field: a project's own `.pedacito.toml` cannot enable it until `pedacito trust`. |
+| `remote_token_ttl_s` | integer | `3600` | Lifetime, in seconds, of the HMAC-signed bearer token a paired remote device receives at `POST /api/remote/pair`. Capped at `86400` (24 h) regardless of config. |
+| `remote_read_only` | bool | true | Remote/PWA sessions are read-only by default: they can inspect diffs, status and logs, and approve/deny permission prompts, but cannot write files or run shell commands unless `--remote-write` is passed. Trust-gated like `remote_allow`. |
 
 The five modes are a strict lattice: `plan` ⊂ `ask` ⊂ `accept-edits` ⊂
 `workspace-write` ⊂ `danger`, and a subagent can only ever *intersect* (never
@@ -965,7 +1065,7 @@ A `.pedacito/policy.toml` looks like:
 ```toml
 [policy]
 permission_mode = "ask"               # plan | ask | accept-edits | workspace-write | danger
-approval_policy = "ask"               # ask | never | auto-safe
+approval_policy = "ask"               # ask | never | auto-safe | auto-classified
 subagent_inheritance = "narrow_only"  # narrow_only | inherit_readonly
 
 [paths]
@@ -1131,6 +1231,8 @@ config --reference` prints the annotated template. Key settings:
 | `answer_mode` | `""` | `rebuild` / `continue` / `auto`; empty = model card, then `auto` (hosted) or `rebuild` (local). |
 | `compaction` | `"deterministic"` | How folded lookups are summarised: `deterministic`, `model`, or `off` (legacy per-turn clipping). |
 | `idle_compact_seconds` | `0` | Wall-clock seconds of idle before an interactive session compacts its stored conversation into a STATE digest (preserving the byte-identical `messages[0:2]` KV prefix). `0` = disabled. |
+| `context_compaction_ratio` | `0.78` | Fraction of the context window at which unified conversation compaction is triggered; valid range is greater than 0 and at most 1. |
+| `max_read_batch_workers` | `4` | Bounded worker count for contiguous read-only interleaved tool batches; clamped to `1..8`. Mutating tools remain serial. |
 | `rank_map` | true | Rank the map for the task when it doesn't all fit. |
 | `repo_brief` / `max_brief_tokens` | true / 500 | Deterministic orientation block above the map. |
 | `verify_answer` | `"deterministic"` | `off` / `deterministic` / `full`: check edits before writing them. |
@@ -1141,6 +1243,7 @@ config --reference` prints the annotated template. Key settings:
 | `auto_verify_final` | false | Run `auto_verify` once after the plan's last unchecked task instead of after every task (useful when the whole suite cannot pass mid-plan). |
 | `auto_repair_rounds` / `auto_verify_rounds` | 2 / 2 | Repair rounds per failing per-task check; runtime-verification rounds after an `auto --apply` run. |
 | `static_gate` / `static_gate_timeout` | true / 3.0 | Changed Python files get a ruff-or-AST static check (new errors only) before any test subprocess; seconds allowed for one ruff run. |
+| `lang_gates` | true | Non-Python deterministic gates (WP-5105): when TS/JS/Rust/Go files change, run the project's own installed checkers — `tsc --noEmit --incremental` plus `biome`/`eslint` (TS/JS), `cargo check --message-format=json` (Rust), package-scoped `go vet` (Go) — and feed only NEW diagnostics (diffed against a pre-edit baseline) into repair. Read-only checkers that reuse the existing toolchain detection; a missing tool is reported unavailable, never a crash or a failed green Python run. |
 | `auto_green_ratchet` / `auto_keep_checkpoints` | true / 25 | Snapshot each Auto step and roll a step that still fails after repair back to the last verified-green workspace; verified-green snapshots kept per project. |
 | `interface_lock` | true | Inject public signatures into Auto tasks and gate each edit on local import existence and call arity. |
 | `verify_dom` / `dom_entry` / `dom_timeout` | false / `""` / 45 | Headless DOM smoke check after applied web edits (needs `allow_shell` and the optional Playwright install): load the entry page in headless Chromium, prove the module graph mounts, and diff the mounted surface against a pre-edit snapshot. `dom_entry` overrides the detected entry HTML; `dom_timeout` caps one page load in seconds. `ask --verify-dom` flips it per run; `pedacito domcheck` runs it on demand. |
@@ -1148,6 +1251,8 @@ config --reference` prints the annotated template. Key settings:
 | `use_memory` / `use_skills` | true | Push memory, rules, and the skills catalog. |
 | `allow_git` / `git_context` | true | Read-only `git` action; branch/dirty/recent-commits preamble. |
 | `allow_subagents` | false | The `task` action (read-only helper with a fresh window). |
+| `fork_subagents` | true | Read-only fork-subagents (`task` / `explore` children) enabled by default; `safe_mode` forces it `false`. |
+| `session_worktree_per_branch` | false | Automatically create a git worktree when `/fork` creates a session branch. |
 | `allow_fetch` / `fetch_allowed_hosts` | false / `[]` | The `fetch` action and the hosts it may read. |
 | `roles` | `{}` | Per-job profiles: `planner`, `verifier`, `summarizer`, `repair`, `escalate`, `fallback`. |
 | `proactive_escalation` | false | Opt-in (v0.3.3) two-path router that runs once per task. A zero-token structural gate (import fan-out, files touched, module boundaries, open-ended architecture words) sends a hard task straight to the `escalate` role; a boundary-fewshot Scout classifier keeps well-defined single-file tasks local. Needs `roles.escalate`; `false` leaves reactive escalation unchanged. |

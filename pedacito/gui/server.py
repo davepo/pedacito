@@ -30,6 +30,7 @@ from .. import checkpoints as checkpoints_mod
 from .. import gitops
 from .. import i18n
 from .. import prompt_inspect as prompt_inspect_mod
+from .. import artifacts as artifacts_mod
 from .. import review as review_mod
 from .. import prompts as prompts_mod
 from .. import runner as runner_mod
@@ -59,7 +60,8 @@ STATIC_TYPES = {".html": "text/html", ".css": "text/css",
                 ".js": "application/javascript", ".mjs": "application/javascript",
                 ".json": "application/json", ".svg": "image/svg+xml",
                 ".woff2": "font/woff2", ".png": "image/png",
-                ".ico": "image/x-icon"}
+                ".ico": "image/x-icon",
+                ".webmanifest": "application/manifest+json"}
 
 CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; "
        "script-src 'self'; connect-src 'self'; img-src 'self' data:; "
@@ -266,7 +268,7 @@ def backup_snapshots() -> list:
     out = []
     if root is None:
         return out
-    for d in workspace.list_backups(root)[:MAX_BACKUPS]:
+    for d in STATE.list_backups_cached(root)[:MAX_BACKUPS]:
         try:
             n = sum(1 for p in d.rglob("*") if p.is_file())
             when = d.stat().st_mtime
@@ -274,6 +276,18 @@ def backup_snapshots() -> list:
             n, when = 0, 0.0
         out.append({"name": d.name, "files": n, "time": when})
     return out
+
+
+_plan_cache: dict[tuple, dict] = {}
+_plan_cache_lock = threading.Lock()
+
+
+def _plan_message(key: str, **values) -> str:
+    try:
+        lang = STATE.user_language()
+    except Exception:
+        lang = "en"
+    return i18n.t(f"gui.plan.api.{key}", lang=lang, **values)
 
 
 def plan_payload() -> dict:
@@ -285,20 +299,32 @@ def plan_payload() -> dict:
     if path is None:
         return {"path": "", "exists": False, "text": "", "tasks": [],
                 "mtime": 0}
+    resolved = Path(path).resolve()
     try:
-        text = Path(path).read_text(encoding="utf-8", errors="replace")
-        mtime = Path(path).stat().st_mtime_ns
+        st = resolved.stat()
+        key = (str(resolved), st.st_mtime_ns, st.st_size)
+        with _plan_cache_lock:
+            hit = _plan_cache.get(key)
+        if hit is not None:
+            return dict(hit)          # shallow copy; callers never mutate it
+        text = resolved.read_text(encoding="utf-8", errors="replace")
+        mtime = st.st_mtime_ns
     except OSError:
         return {"path": str(path), "exists": False, "text": "", "tasks": [],
                 "mtime": 0}
     shown = str(path)
     if root is not None:
         try:
-            shown = Path(path).resolve().relative_to(root.resolve()).as_posix()
+            shown = resolved.relative_to(root.resolve()).as_posix()
         except ValueError:
             pass
-    return {"path": shown, "exists": True, "text": text,
-            "tasks": jobs.parse_plan(text), "mtime": mtime}
+    payload = {"path": shown, "exists": True, "text": text,
+               "tasks": jobs.parse_plan(text), "mtime": mtime}
+    with _plan_cache_lock:
+        _plan_cache[key] = payload
+        if len(_plan_cache) > 8:
+            _plan_cache.clear()
+    return dict(payload)
 
 
 # --- routes ---------------------------------------------------------------------
@@ -464,6 +490,82 @@ def _agents_route(method: str, path: str, query, body):
     return 404, {"ok": False, "detail": f"unknown agent action {action!r}"}
 
 
+def _sessions_tree(q, body=None):
+    """`GET /api/sessions`: the SessionStore session tree (or list)."""
+    from .. import session_store
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            sid = str((q.get("id") or q.get("session") or [""])[0] or "")
+            sessions = store.list_sessions(limit=100)
+            tree = ""
+            target = ""
+            if sid:
+                rec = store.get_session(sid)
+                if rec is not None:
+                    target = rec.session_id
+                    tree = store.render_tree(target, ascii_only=True)
+            elif sessions:
+                latest = sessions[0]
+                target = latest.session_id
+                tree = store.render_tree(target, ascii_only=True)
+            return 200, {
+                "ok": True,
+                "root": "" if root is None else str(root),
+                "session_id": target,
+                "tree": tree,
+                "sessions": [
+                    {"session_id": s.session_id, "title": s.title,
+                     "mode": s.mode, "active_branch": s.active_branch,
+                     "head_turn_id": s.head_turn_id, "updated_at": s.updated_at}
+                    for s in sessions
+                ],
+                "count": len(sessions),
+            }
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _sessions_handoff(sid: str, body: dict):
+    """`POST /api/sessions/<id>/handoff`: build the Ask/Scratchpad handoff."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    target_mode = str(body.get("target_mode") or "task").strip().lower()
+    if target_mode not in ("task", "auto"):
+        return 400, {"ok": False,
+                     "detail": "target_mode must be 'task' or 'auto'."}
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            rec = store.get_session(sid)
+            if rec is None:
+                return 404, {"ok": False, "detail": f"no such session {sid!r}"}
+            payload = store.handoff_payload(rec.session_id,
+                                            target_mode=target_mode)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+    payload["ok"] = True
+    return 200, payload
+
+
+def _sessions_route(method: str, path: str, query, body):
+    """Dispatch `/api/sessions` (tree) and `/api/sessions/<id>/handoff`."""
+    parts = [p for p in path.split("/") if p]
+    if method == "GET":
+        if len(parts) == 2 or (len(parts) == 3 and parts[2] == "tree"):
+            return _sessions_tree(query, body)
+        return 404, {"ok": False, "detail": "not found"}
+    if method == "POST":
+        if len(parts) == 3 and parts[2] == "handoff":
+            return _sessions_handoff(str((body or {}).get("session_id") or ""),
+                                     body or {})
+        if len(parts) == 4 and parts[3] == "handoff":
+            return _sessions_handoff(parts[2], body or {})
+        return 404, {"ok": False, "detail": "not found"}
+    return 404, {"ok": False, "detail": "not found"}
+
+
 @post("/api/reload")
 def _reload_packages(q, body=None):
     """Refresh the current package inventory without executing package code."""
@@ -508,6 +610,58 @@ def _engine(q, body=None):
 @get("/api/snapshot")
 def _snapshot(q, body=None):
     return 200, STATE.snapshot()
+
+
+# --- desktop shell capabilities (WP-5204) --------------------------------------
+# `run(..., desktop)` sets this when the native pywebview shell is active; the
+# page reads GET /api/desktop/capabilities to show native pickers and pop-outs
+# only when they exist (a browser tab reports the all-false fallback).
+DESKTOP_ACTIVE = False
+
+
+@get("/api/desktop/capabilities")
+def _desktop_capabilities(q, body=None):
+    """The native-desktop capabilities for the page (all-false in a browser)."""
+    if DESKTOP_ACTIVE:
+        return 200, {"desktop": True, "native_pickers": True,
+                     "drag_drop_paths": True, "popouts": True}
+    return 200, {"desktop": False, "native_pickers": False,
+                 "drag_drop_paths": False, "popouts": False}
+
+
+# --- remote workspace routes (WP-5204) ----------------------------------------
+# Statically registered so the POST route inventory and CSRF/Content-Type audit
+# always cover `/api/remote/*`; `remote_server.install_routes(manager)` binds
+# the live `RemoteManager` here without mutating `POST_ROUTES` keys at runtime.
+REMOTE_MANAGER = None
+
+
+@get("/api/remote/status")
+def _remote_status(q, body=None):
+    if REMOTE_MANAGER is None:
+        return 404, {"ok": False, "detail": "remote workspace mode is not active"}
+    return REMOTE_MANAGER.handle_status()
+
+
+@post("/api/remote/pair")
+def _remote_pair(q, body=None):
+    if REMOTE_MANAGER is None:
+        return 404, {"ok": False, "detail": "remote workspace mode is not active"}
+    return REMOTE_MANAGER.handle_pair(body or {})
+
+
+@post("/api/remote/revoke")
+def _remote_revoke(q, body=None):
+    if REMOTE_MANAGER is None:
+        return 404, {"ok": False, "detail": "remote workspace mode is not active"}
+    return REMOTE_MANAGER.handle_revoke(body or {})
+
+
+@post("/api/remote/permission")
+def _remote_permission(q, body=None):
+    if REMOTE_MANAGER is None:
+        return 404, {"ok": False, "detail": "remote workspace mode is not active"}
+    return REMOTE_MANAGER.handle_permission(body or {})
 
 
 # --- optional extras (pedacito.deps): status and confirmation-gated install ---
@@ -1414,9 +1568,61 @@ def _review_file(q, body=None):
     return (200, out) if out else (404, {"ok": False, "detail": "no such file"})
 
 
+@get("/api/artifacts")
+def _artifacts_list(q, body=None):
+    root = STATE.root
+    if root is None:
+        return 200, {"ok": True, "artifacts": []}
+    items = artifacts_mod.list_artifacts(root)
+    return 200, {"ok": True,
+                 "artifacts": [artifacts_mod.summary(a) for a in items]}
+
+
 @get("/api/plan")
 def _plan(q, body=None):
     return 200, plan_payload()
+
+
+@get("/api/plan/diff")
+def _plan_diff(q, body=None):
+    from .. import plan as plan_mod
+    info = plan_payload()
+    if not info.get("exists"):
+        return 404, {"ok": False, "detail": _plan_message("missing")}
+    old = (q.get("old") or [""])[0]
+    new = (q.get("new") or [info.get("text", "")])[0]
+    if len(str(old)) + len(str(new)) > 1_000_000:
+        return 413, {"ok": False, "detail": _plan_message("diff_too_large")}
+    return 200, {"ok": True, "diff": plan_mod.diff_plan_text(old, new)}
+
+
+@post("/api/plan/toggle-mode")
+def _plan_toggle_mode(q, body):
+    with STATE.lock:
+        cfg = STATE.cfg
+        busy = STATE.job is not None and STATE.job.active
+    if cfg is None:
+        return 409, {"ok": False, "detail": _plan_message("no_project")}
+    if busy:
+        return 409, {"ok": False, "detail": _plan_message("busy")}
+    requested = str(body.get("mode") or "").strip().lower()
+    current = str(getattr(cfg, "permission_mode", "ask") or "ask").lower()
+    if requested not in ("plan", "code", "toggle", ""):
+        return 400, {"ok": False,
+                     "detail": _plan_message("invalid_mode")}
+    if requested == "toggle" or not requested:
+        requested = "code" if current == "plan" else "plan"
+    if requested == "plan":
+        if current != "plan":
+            cfg._permission_mode_before_plan = current
+        cfg.permission_mode = "plan"
+    else:
+        cfg.permission_mode = (
+            str(getattr(cfg, "_permission_mode_before_plan", "") or "ask")
+            if current == "plan" else current)
+    mode = str(getattr(cfg, "permission_mode", "ask") or "ask")
+    STATE.bus.publish("plan_mode", permission_mode=mode)
+    return 200, {"ok": True, "permission_mode": mode}
 
 
 @get("/api/prompt/report")
@@ -2855,6 +3061,100 @@ def _plan_save(q, body):
     return 200, {"ok": True}
 
 
+@post("/api/plan/revise")
+def _plan_revise(q, body):
+    from .. import plan as plan_mod
+    from .. import workspace as workspace_mod
+    with STATE.lock:
+        root = STATE.root
+        busy = STATE.job is not None and STATE.job.active
+        old_path = STATE.plan_path
+    if root is None:
+        return 409, {"ok": False, "detail": _plan_message("no_project")}
+    if busy:
+        return 409, {"ok": False, "detail": _plan_message("busy")}
+    text = str(body.get("text") or "")
+    if len(text) > 1_000_000:
+        return 413, {"ok": False, "detail": _plan_message("too_large")}
+    old_text = ""
+    if old_path is not None:
+        try:
+            old_text = Path(old_path).read_text(encoding="utf-8")
+        except OSError:
+            pass
+    stamp = workspace_mod.stamp()
+    rel = Path(".pedacito") / "plans" / f"{stamp}.md"
+    suffix = 1
+    while (root / rel).exists():
+        rel = Path(".pedacito") / "plans" / f"{stamp}-{suffix}.md"
+        suffix += 1
+    try:
+        path = security.resolve_safe_path(root, rel)
+    except (security.SecurityError, OSError, ValueError) as exc:
+        return 400, {"ok": False,
+                     "detail": _plan_message("invalid_path", reason=exc)}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        return 500, {"ok": False,
+                     "detail": _plan_message("save_failed", reason=exc)}
+    with STATE.lock:
+        STATE.plan_path = path
+    return 200, {
+        "ok": True, "path": path.relative_to(root).as_posix(),
+        "diff": plan_mod.diff_plan_text(old_text, text),
+        "plan": plan_payload(),
+    }
+
+
+@post("/api/plan/execute")
+def _plan_execute(q, body):
+    with STATE.lock:
+        root, cfg, path = STATE.root, STATE.cfg, STATE.plan_path
+        busy = STATE.job is not None and STATE.job.active
+    if root is None or cfg is None:
+        return 409, {"ok": False, "detail": _plan_message("no_project")}
+    if busy:
+        return 409, {"ok": False, "detail": _plan_message("busy")}
+    info = plan_payload()
+    if not info.get("exists"):
+        return 404, {"ok": False, "detail": _plan_message("missing")}
+    target = Path(path or (root / info["path"]))
+    try:
+        target = security.resolve_safe_path(root, target)
+    except (security.SecurityError, OSError, ValueError) as exc:
+        return 400, {"ok": False,
+                     "detail": _plan_message("invalid_path", reason=exc)}
+    if security.is_sensitive_path(target):
+        return 400, {"ok": False, "detail": _plan_message("sensitive")}
+    current = str(getattr(cfg, "permission_mode", "ask") or "ask")
+    if current == "plan":
+        cfg.permission_mode = str(
+            getattr(cfg, "_permission_mode_before_plan", "") or "ask")
+    opts = {
+        "text": "", "plan_file": str(target), "plan_only": False,
+        "apply": True, "run": "apply", "write": "apply",
+        "verify": "", "repair": "", "creative": bool(
+            getattr(cfg, "creative_mode", False)),
+    }
+    job = jobs.spawn(
+        "auto", "executing reviewed plan",
+        lambda current_job: jobs.run_auto(current_job, opts),
+        echo=lambda: jobs.echo_submission("auto", {
+            "text": _plan_message("execute_user"),
+            "plan_file": info["path"],
+        }),
+    )
+    if job is None:
+        return 409, {"ok": False, "detail": _plan_message("busy")}
+    STATE.bus.publish("plan_mode", permission_mode=str(
+        getattr(cfg, "permission_mode", "ask") or "ask"))
+    return 200, {"ok": True, "job": job.id,
+                 "permission_mode": str(getattr(cfg, "permission_mode", "ask")
+                                        or "ask")}
+
+
 @post("/api/spec/refine")
 def _spec_refine(q, body):
     """Prompt/Spec Architect: expand a brief composer prompt into a concrete,
@@ -3446,7 +3746,28 @@ class _Handler(BaseHTTPRequestHandler):
         data = p.read_bytes()
         if name == "index.html":
             data = index_html(data)
+        if name in ("sw.js", "manifest.webmanifest"):
+            self._send_pwa_asset(data, ctype, name)
+            return
         self._send(200, data, ctype)
+
+    def _send_pwa_asset(self, data: bytes, ctype: str, name: str) -> None:
+        """Serve the PWA service worker / manifest without `no-store`, so a
+        browser can register the worker and cache the static shell (the worker
+        itself only ever caches static assets, never API responses or tokens)."""
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            if name == "sw.js":
+                self.send_header("Service-Worker-Allowed", "/")
+            self.end_headers()
+            self.wfile.write(data)
+        except _CLIENT_DISCONNECT:
+            return
 
     def _preview(self, rel: str) -> None:
         """Serve one project file for the Live Preview iframe: read-only and
@@ -3522,6 +3843,29 @@ class _Handler(BaseHTTPRequestHandler):
         except _CLIENT_DISCONNECT:
             return
 
+    def _artifact_view(self, artifact_id: str) -> None:
+        """One stored review artifact, under the opaque-origin preview CSP."""
+        root = STATE.root
+        art = None
+        if root is not None:
+            art = artifacts_mod.load_artifact(root, unquote(artifact_id))
+        if art is None:
+            self._send(404, b"not found", "text/plain")
+            return
+        data = art.body.encode("utf-8")
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", f"{art.content_type}; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("Content-Security-Policy", PREVIEW_CSP)
+            self.end_headers()
+            self.wfile.write(data)
+        except _CLIENT_DISCONNECT:
+            return
+
     def _discard_request_body(self) -> None:
         """Consume a request body we refuse before parsing it.
 
@@ -3533,9 +3877,34 @@ class _Handler(BaseHTTPRequestHandler):
         sends 100 Continue to a request we have already refused."""
         review_mod.discard_request_body(self)
 
+    def _request_allowed(self, post: bool) -> bool:
+        """Loopback Host/Origin guard. Overridden by the remote-workspace
+        handler (which enforces bearer + CSRF instead of a loopback bind)."""
+        return review_mod.request_allowed(self, post=post)
+
+    def _post_origin_allowed(self) -> bool:
+        """Loopback Origin/Referer CSRF guard for state-mutating POSTs."""
+        bound = (getattr(self.server, "server_address", ("127.0.0.1", 0))
+                 or ("127.0.0.1", 0))[0]
+        return security.post_origin_allowed(self.headers, bound_host=bound)
+
+    def _pre_dispatch_guard(self, method: str):
+        """An optional per-request gate that runs BEFORE the loopback guard.
+
+        Returns ``(status, body)`` to refuse, or ``None`` to continue. The
+        loopback GUI leaves it a no-op; the remote-workspace handler uses it
+        for bearer-token auth, rate limiting and the read-only default.
+        """
+        return None
+
     def do_GET(self):
         try:
-            if not review_mod.request_allowed(self, post=False):
+            guard = self._pre_dispatch_guard("GET")
+            if guard is not None:
+                self._discard_request_body()
+                self._json(*guard)
+                return
+            if not self._request_allowed(False):
                 self._discard_request_body()
                 self._json(403, {"ok": False})
                 return
@@ -3559,8 +3928,15 @@ class _Handler(BaseHTTPRequestHandler):
             if url.path.startswith("/preview/"):
                 self._preview(url.path[len("/preview/"):])
                 return
+            if url.path.startswith("/api/artifacts/") and url.path.endswith("/view"):
+                self._artifact_view(url.path[len("/api/artifacts/"):-len("/view")])
+                return
             if url.path == "/api/agents" or url.path.startswith("/api/agents/"):
                 code, obj = _agents_route("GET", url.path, query, None)
+                self._json(code, obj)
+                return
+            if url.path == "/api/sessions" or url.path.startswith("/api/sessions/"):
+                code, obj = _sessions_route("GET", url.path, query, None)
                 self._json(code, obj)
                 return
             if url.path == "/favicon.ico":
@@ -3580,16 +3956,19 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            if not review_mod.request_allowed(self, post=True):
+            guard = self._pre_dispatch_guard("POST")
+            if guard is not None:
+                self._discard_request_body()
+                self._json(*guard)
+                return
+            if not self._request_allowed(True):
                 self._discard_request_body()
                 self._json(403, {"ok": False})
                 return
             # CSRF: a browser-driven POST carries Origin/Referer -- both must name
             # a loopback host (or this server's bound address). Foreign values
             # mean some website is trying to drive the local agent: refuse.
-            bound = (getattr(self.server, "server_address", ("127.0.0.1", 0)) or
-                     ("127.0.0.1", 0))[0]
-            if not security.post_origin_allowed(self.headers, bound_host=bound):
+            if not self._post_origin_allowed():
                 self._discard_request_body()
                 self._json(403, {"ok": False,
                                  "detail": "Origin/Referer is not loopback"})
@@ -3611,6 +3990,21 @@ class _Handler(BaseHTTPRequestHandler):
                         body = {}
                 code, obj = _agents_route("POST", url.path, parse_qs(url.query),
                                           body)
+                self._json(code, obj)
+                return
+            if url.path.startswith("/api/sessions/"):
+                try:
+                    raw = review_mod.read_request_body(self, limit=MAX_BODY)
+                    body = json.loads(raw) if raw.strip() else {}
+                    if not isinstance(body, dict):
+                        body = {}
+                except review_mod.RequestBodyError as e:
+                    self._json(e.status, {"ok": False, "detail": e.detail})
+                    return
+                except ValueError:
+                    body = {}
+                code, obj = _sessions_route("POST", url.path,
+                                            parse_qs(url.query), body)
                 self._json(code, obj)
                 return
             route = POST_ROUTES.get(url.path)
@@ -3700,8 +4094,18 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def shutdown_server() -> None:
-    """Stop serve_forever() from a thread other than the one running it."""
+    """Stop serve_forever() from a thread other than the one running it.
+
+    When the native pywebview desktop shell is active, also destroy its
+    windows so pressing Exit closes the whole desktop app cleanly."""
     STATE.bus.close()
+    if DESKTOP_ACTIVE:
+        time.sleep(0.08)
+        try:
+            from . import desktop as desktop_mod
+            desktop_mod.close_windows()
+        except Exception:
+            pass
     if _SERVER is not None:
         _SERVER.shutdown()
 
@@ -3715,10 +4119,15 @@ def create_server(port: int = 0) -> LocalHTTPServer:
 
 
 def run(port: int = 0, open_browser: bool = True, project: str | None = None,
-        profile: str | None = None) -> None:
+        profile: str | None = None, browser_only: bool = False) -> None:
     """Start the GUI server; block until Ctrl-C or the page's Exit button.
-    `project` (and `profile`) open that folder as soon as the server is up."""
-    global _RUN_ARGS
+    `project` (and `profile`) open that folder as soon as the server is up.
+
+    Unless `browser_only` is set, a native pywebview desktop shell is attempted
+    (when `pedacito[desktop]` is installed); if it is unavailable or fails to
+    initialise, the legacy browser GUI opens instead with a one-line notice.
+    """
+    global _RUN_ARGS, DESKTOP_ACTIVE
     srv = create_server(port)
     _RUN_ARGS = SimpleNamespace(port=srv.server_address[1],
                                 open_browser=open_browser,
@@ -3736,6 +4145,25 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         STATE.set_root(path)     # report any existing index before the open job
         jobs.spawn("project", "opening project",
                    lambda job: jobs.open_project(path, profile or ""))
+    if not browser_only:
+        from . import desktop as desktop_mod
+        available, reason = desktop_mod.desktop_available()
+        if available:
+            DESKTOP_ACTIVE = True
+            try:
+                result = desktop_mod.launch(srv, url, project=project,
+                                            profile=profile)
+            finally:
+                DESKTOP_ACTIVE = False
+            if result == "started":
+                uninstall_permission_broker()
+                uninstall_runner()
+                uninstall_tee(originals)
+                STATE.bus.close()
+                return
+            print(_desktop_notice(), file=sys.stderr)
+        else:
+            print(_desktop_notice(reason), file=sys.stderr)
     if open_browser:
         try:
             webbrowser.open(url)
@@ -3752,3 +4180,14 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         STATE.bus.close()
         srv.shutdown()
         srv.server_close()
+
+
+def _desktop_notice(reason: str = "") -> str:
+    """The one-line localized notice for a desktop -> browser fallback."""
+    try:
+        lang = STATE.user_language()
+    except Exception:
+        lang = "en"
+    if reason:
+        return i18n.t("gui.desktop.unavailable", lang=lang, reason=reason)
+    return i18n.t("gui.desktop.fallback", lang=lang)

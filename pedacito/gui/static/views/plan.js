@@ -1,0 +1,487 @@
+// pedacito gui view -- extracted from app.js; native ES module, no build.
+// Shared state and actions live in ../app.js (one store, one PDC surface).
+// Activity & plan panel, checklist and engine V2 telemetry.
+
+import { html, useEffect, useMemo, useState } from '../vendor.js';
+import { LiveStreamDrawer, PDC, S, callSettings, consolidateSession, emit, job, stop } from '../app.js';
+
+const planEdit = { current: null };
+let planDiff = '';
+
+
+function applyPlanPayload(j) {
+  if (!j || typeof j !== 'object') return false;
+  const prev = S.plan || {};
+  const changed = j.path !== prev.path || j.text !== prev.text
+    || !!j.exists !== !!prev.exists || j.mtime !== prev.mtime;
+  if (S.ui.planGenerating && j.exists) {
+    const from = S.ui.planGenFrom;
+    // The planner replaced the old checklist: stop the placeholder and show
+    // the brand-new plan right away. `mtime` catches a rewrite whose text
+    // happens to be identical.
+    if (!from || j.path !== from.path || j.text !== from.text
+        || (j.mtime && from.mtime && j.mtime !== from.mtime)) {
+      S.ui.planGenerating = false;
+      S.ui.planGenFrom = null;
+    }
+  }
+  if (changed) {
+    S.plan = j;
+    emit();
+  }
+  return changed;
+}
+
+
+function loadPlan() {
+  return PDC.api('/api/plan').then((j) => {
+    if (j._status !== 200) return;
+    applyPlanPayload(j);
+  });
+}
+
+
+function loadPromptReport(force) {
+  if (!S.status.root) {
+    S.prompt.report = null;
+    S.prompt.reports = [];
+    S.prompt.diff = null;
+    S.prompt.error = '';
+    emit();
+    return Promise.resolve();
+  }
+  if (S.prompt.loading && !force) return Promise.resolve();
+  S.prompt.loading = true;
+  emit();
+  const parts = [];
+  if (S.prompt.runId) parts.push('run_id=' + encodeURIComponent(S.prompt.runId));
+  if (S.prompt.compare) parts.push('compare=' + encodeURIComponent(S.prompt.compare));
+  const url = '/api/prompt/report' + (parts.length ? '?' + parts.join('&') : '');
+  return PDC.api(url).then((j) => {
+    S.prompt.loading = false;
+    if (j._status !== 200 || !j.ok) {
+      S.prompt.error = j.detail || 'Could not load the prompt report.';
+      emit();
+      return;
+    }
+    S.prompt.report = j.report || null;
+    S.prompt.reports = j.reports || [];
+    S.prompt.diff = j.diff || null;
+    S.prompt.error = j.report ? '' : (j.detail || '');
+    emit();
+  }, () => {
+    S.prompt.loading = false;
+    S.prompt.error = 'Could not load the prompt report.';
+    emit();
+  });
+}
+
+
+function savePlan() {
+  const text = planEdit.current ? planEdit.current.value : '';
+  PDC.api('/api/plan/revise', { text: text }).then((j) => {
+    if (j.ok) {
+      planDiff = j.diff || '';
+      if (j.plan) applyPlanPayload(j.plan);
+      PDC.toast(PDC.t('gui.plan.saved', null, 'Plan saved; review the diff below.'));
+      S.ui.planEditing = false;
+      emit();
+      loadPlan();
+    }
+    else PDC.toast(j.detail || 'could not save', true);
+  });
+}
+
+
+function togglePlanMode() {
+  const current = String((S.status || {}).permission_mode || 'ask');
+  const mode = current === 'plan' ? 'code' : 'plan';
+  PDC.api('/api/plan/toggle-mode', { mode: mode }).then((j) => {
+    if (!j.ok) {
+      PDC.toast(j.detail || PDC.t(
+        'gui.plan.mode_error', null, 'Could not change permission mode.'), true);
+      return;
+    }
+    S.status.permission_mode = j.permission_mode || mode;
+    emit();
+  });
+}
+
+
+function calChoicesTip(ch) {
+  if (!ch) return '';
+  const keys = ['arch_family', 'prompt_pack', 'answer_mode', 'best_of',
+                'temperature', 'temperature_answer', 'context_tokens'];
+  const bits = keys.filter((k) => ch[k] !== undefined && ch[k] !== null)
+                   .map((k) => k + ': ' + ch[k]);
+  return bits.length ? '\n' + bits.join('\n') : '';
+}
+
+
+function tuneTip() {
+  const s = S.status || {};
+  if (!s.auto_tune) return '';
+  const src = (s.tuning_sources || {}).context_tokens;
+  return '\nauto-tune: ' + PDC.fmtInt(s.context_tokens || 0) + ' context tokens, '
+    + Number(s.timeout || 0).toFixed(0) + 's timeout, max_concurrency '
+    + (s.max_concurrency || 0) + (src && src !== 'default' ? '\ncontext: ' + src : '');
+}
+
+
+function CalibrationBadge(props) {
+  const s = S.status;
+  const name = props.name || '';
+  if (!name && !s.root) return null;
+  const cal = (s.calibration || {})[name] || {};
+  const openProfiles = () => callSettings({ tab: 'discovery' });
+  if (cal.is_image_model) {
+    const verified = !!(cal.calibrated && (cal.image_ok || cal.card_score > 0));
+    const lat = cal.image_latency_s ? ' (' + Number(cal.image_latency_s).toFixed(1) + 's)' : '';
+    const badgeText = verified
+      ? PDC.t('gui.cal.image_verified', { latency: lat }, '\uD83C\uDFA8 Image \u00B7 \u2713 Verified' + lat)
+      : PDC.t('gui.cal.image_badge', null, '\uD83C\uDFA8 Image');
+    const tip = verified
+      ? PDC.t('gui.cal.image_verified_tip', { at: cal.calibrated_at || '' },
+          'Image generation model \u2014 verified ' + (cal.calibrated_at || '') + '.\nClick to open Settings \u2192 Model discovery')
+      : PDC.t('gui.cal.image_tip', null,
+          'Image generation model \u2014 run Probe image to verify endpoint readiness.\nClick to open Settings \u2192 Model discovery');
+    return html`<span class=${'chip cal-chip image' + (verified ? ' ok' : '')} id="calChip" onClick=${openProfiles}
+      title=${tip}>
+      <b>${badgeText}</b></span>`;
+  }
+  if (cal.is_hosted) {
+    return html`<span class="chip cal-chip hosted" id="calChip"
+      title=${'Hosted provider model \u2014 uses provider-table defaults automatically.\nCalibration disabled for hosted models.'}>
+      <b>\u2601 Hosted API</b></span>`;
+  }
+  if (cal.calibrated && !cal.calibrated_stale) {
+    const age = cal.calibrated_age_days || 0;
+    const ago = age <= 0 ? 'today' : age + 'd ago';
+    return html`<span class="chip cal-chip ok" id="calChip" onClick=${openProfiles}
+      title=${'Calibrated ' + (cal.calibrated_at || '') + '\nscore: '
+        + Number(cal.card_score || 0).toFixed(2) + calChoicesTip(cal.card_choices)
+        + tuneTip()
+        + '\nClick to open Settings \u2192 Model discovery'}>
+      <b>\u2713 Calibrated (${ago})</b></span>`;
+  }
+  if (cal.calibrated && cal.calibrated_stale) {
+    return html`<span class="chip cal-chip stale" id="calChip" onClick=${openProfiles}
+      title=${'The model card is older than 30 days (or from an older calibrate version).\nRe-calibrate to refresh the tuned defaults.'
+        + tuneTip() + '\nClick to open Settings \u2192 Model discovery'}>
+      <b>\u26A0 Calibration stale (${(cal.calibrated_age_days || 0) + 'd ago'})</b></span>`;
+  }
+  return html`<span class="chip cal-chip none" id="calChip" onClick=${openProfiles}
+    title=${'No model card yet \u2014 calibrate to measure this model and tune its defaults.'
+      + tuneTip() + '\nClick to open Settings \u2192 Model discovery'}>
+    <b>\u25CB Not calibrated</b></span>`;
+}
+
+
+function LlmHeartbeat() {
+  const call = S.status.llm_call;
+  const started = call && call.started;
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!started) return undefined;
+    const id = setInterval(() => tick((x) => x + 1), 1000);
+    return () => clearInterval(id);
+  }, [started]);
+  if (!started) return null;
+  const secs = Math.max(0, Math.floor(Date.now() / 1000 - started));
+  const who = call.provider || 'The model';
+  const model = call.model ? ' (' + call.model + ')' : '';
+  return html`<span class="llm-heartbeat" id="llmHeartbeat"
+                    title=${'phase: ' + (call.phase || 'call')}>
+    <i class="llm-pulse"></i>\u{1F9E0} ${who}${model} is thinking & generating... (${secs}s elapsed)</span>`;
+}
+
+
+function TelemetryBar() {
+  const s = S.status;
+  const [open, setOpen] = useState(false);
+  const t = s.telemetry || {};
+  // Visible during any live run or in-flight LLM call even before the first
+  // usage lands (a fresh New project has no context window reported yet).
+  const live = !!s.job || !!(s.llm_call && s.llm_call.started);
+  if ((!s.root || !t.context_tokens) && !live) return null;
+  const pct = Number(t.context_utilization_pct || 0);
+  const heat = pct > 85 ? 'hot' : pct >= 70 ? 'warm' : 'cool';
+  const role = t.active_model_role || {};
+  const activeName = role.profile || role.model || s.model || '\u2014';
+  const activeTag = role.specialty || role.role || 'worker';
+  const u = s.usage || {};
+  const fmt1 = (n) => Number(n || 0).toFixed(1);
+  const drawer = open ? html`
+    <div class="tele-drawer" id="teleDrawer">
+      <div class="tele-grid">
+        <div><span class="muted">${PDC.t('gui.tele.last_turn', null, 'Last turn')}</span><b>${PDC.fmtInt(t.last_prompt_tokens)} in / ${PDC.fmtInt(t.last_completion_tokens)} out</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.last_turn_total', null, 'Last turn total')}</span><b>${PDC.fmtInt(t.last_total_tokens)} tokens \u00B7 ${PDC.fmtInt(t.last_reasoning_tokens)} reasoning</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.latency', null, 'Latency')}</span><b>${fmt1(t.last_elapsed_s)} s</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.speed', null, 'Speed (last / avg)')}</span><b>${fmt1(t.last_tok_per_s)} / ${fmt1(t.avg_tok_per_s)} tok/s</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.context_window', null, 'Context window')}</span><b>${PDC.fmtInt(t.context_tokens)} tokens (${s.context_origin || 'default'})</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.session', null, 'Session')}</span><b>${PDC.fmtInt(u.calls)} calls \u00B7 ${PDC.fmtTokens(u.tokens_in)} in / ${PDC.fmtTokens(u.tokens_out)} out \u00B7 ${Math.round(u.seconds || 0)}s</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.session_total', null, 'Session total')}</span><b>${PDC.fmtInt(t.session_total_tokens)} tokens \u00B7 ${PDC.fmtInt(t.session_reasoning_tokens)} reasoning</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.kv_cache', null, 'KV cache hit')}</span><b>${fmt1(t.cache_hit_pct)}%</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.folds', null, 'Context folds')}</span><b>${s.folds || 0}</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.cost', null, 'Cost')}</span><b>${u.cost ? '$' + Number(u.cost).toFixed(4) : '\u2014'}</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.provider', null, 'Provider')}</span><b>${t.provider || '\u2014'}</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.active_model', null, 'Active model')}</span><b>${activeName} (${activeTag})</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.orchestrator', null, 'Orchestrator')}</span><b>${s.planner_profile || '\u2014'}</b></div>
+        ${s.scout_profile ? html`<div><span class="muted">${PDC.t('gui.tele.scout', null, 'Scout')}</span><b>${s.scout_profile}</b></div>` : null}
+      </div>
+    </div>` : null;
+  return html`
+    <footer id="telemetryBar" class=${open ? 'open' : ''}>
+      ${drawer}
+      <div class="tele-row" onClick=${() => setOpen(!open)}
+           title=${PDC.t('gui.tele.toggle_title', { action: open ? PDC.t('gui.collapse', null, 'collapse') : PDC.t('gui.expand', null, 'expand') }, 'Live model telemetry \u2014 click to ' + (open ? 'collapse' : 'expand'))}>
+        <span class=${'tele-bar ' + heat} title=${PDC.t('gui.tele.ctx_util', { pct: pct }, 'context utilization ' + pct + '%')}>
+          <i style=${'width:' + Math.max(0, Math.min(100, pct)) + '%'}></i>
+        </span>
+        <span class="tele-item">${PDC.t('gui.tele.context', null, 'Context')}: <b>${PDC.fmtInt(t.last_prompt_tokens)} / ${PDC.fmtInt(t.context_tokens)}</b> (${pct}%)</span>
+        <span class="tele-item">${PDC.t('gui.tele.turn', null, 'Turn')}: <b>${PDC.fmtInt(t.last_prompt_tokens)} in / ${PDC.fmtInt(t.last_completion_tokens)} out</b></span>
+        <span class="tele-item">${PDC.t('gui.tele.session', null, 'Session')}: <b>${PDC.fmtTokens(t.session_prompt_tokens)} in / ${PDC.fmtTokens(t.session_completion_tokens)} out</b></span>
+        <span class="tele-item">${PDC.t('gui.tele.speed_short', null, 'Speed')}: <b>${fmt1(t.last_tok_per_s)} tok/s</b> (avg ${fmt1(t.avg_tok_per_s)} tok/s) \u00B7 ${fmt1(t.last_elapsed_s)}s</span>
+        <span class="tele-item">${PDC.t('gui.tele.kv_cache_short', null, 'KV Cache Hit')}: <b>${Math.round(t.cache_hit_pct || 0)}%</b> | ${PDC.t('gui.tele.folds_short', null, 'Folds')}: <b>${s.folds || 0}</b></span>
+        <span class="tele-item">${PDC.t('gui.tele.active', null, 'Active')}: <b>${activeName}</b> (${activeTag})</span>
+        ${s.planner_profile ? html`<span class="tele-item">${PDC.t('gui.tele.orchestrator', null, 'Orchestrator')}: <b>${s.planner_profile}</b></span>` : null}
+        <button id="consolidateBtn" class="small ghost"
+                title=${PDC.t('gui.tele.consolidate_title', null, 'Compact this session into a handoff checkpoint; the next turn starts from it alone')}
+                onClick=${(e) => { e.stopPropagation(); consolidateSession(); }}>${PDC.t('gui.tele.consolidate', null, 'Consolidate Session')}</button>
+        <i class="tele-caret">${open ? '\u25BE' : '\u25B4'}</i>
+      </div>
+    </footer>`;
+}
+
+
+function actParts(a) {                 // "app.py L12-40" -> file + line badges
+  const d = String(a.detail || '');
+  const m = /^(.+?)\s+L(\d+)\s*-\s*(\d+)(.*)$/.exec(d);
+  if (m) {
+    return [html`<span key="f" class="tx">${m[1]}</span>`,
+            html`<span key="l" class="aline">L${m[2]}-${m[3]}</span>`,
+            m[4].trim() ? html`<span key="r" class="tx2">${m[4].trim()}</span>` : null];
+  }
+  return [html`<span key="f" class="tx">${d}</span>`];
+}
+
+
+function ilvBrief(args) {
+  if (!args || typeof args !== 'object') return '';
+  const v = args.file || args.path || args.pattern || args.command || args.query || '';
+  return String(v).slice(0, 80);
+}
+
+
+function InterleavedFeed({ items }) {
+  const cards = [];
+  const byId = {};
+  for (const e of items) {
+    if (e.kind === 'tool_call') {
+      const c = { kind: 'tool', name: e.name, id: e.id, args: e.args,
+                  turn: e.turn, pending: true };
+      if (e.id) byId[e.id] = c;
+      cards.push(c);
+    } else if (e.kind === 'tool_result') {
+      const c = e.id && byId[e.id];
+      if (c) Object.assign(c, { ok: e.ok, preview: e.preview, chars: e.chars,
+                                gate_errors: e.gate_errors, pending: false });
+      else cards.push({ kind: 'tool', name: e.name, id: e.id, ok: e.ok,
+                        preview: e.preview, chars: e.chars,
+                        gate_errors: e.gate_errors, turn: e.turn, pending: false });
+    } else if (e.kind === 'edit_staged' || e.kind === 'gate_error'
+               || e.kind === 'finish' || e.kind === 'interleaved_turn') {
+      cards.push({ ...e, kind: e.kind === 'edit_staged' ? 'edit'
+                   : e.kind === 'gate_error' ? 'gate'
+                   : e.kind === 'interleaved_turn' ? 'turn' : 'finish' });
+    }
+  }
+  if (!cards.length) return null;
+  return html`
+    <div class="eng-sec ilv-sec">
+      <b>${PDC.t('gui.activity.interleaved', null, 'Interleaved run')}</b>
+      <div class="ilv">
+        ${cards.map((c, i) => {
+          if (c.kind === 'turn') {
+            const names = Array.isArray(c.calls) ? c.calls : [];
+            return html`<div key=${i} class="ilv-turn">
+              ${PDC.t('gui.activity.turn', null, 'turn')} ${c.turn}
+              ${names.length ? ' \u00B7 ' + names.join(', ') : ''}
+              ${c.note ? html`<span class="ilv-note">${c.note}</span>` : null}</div>`;
+          }
+          if (c.kind === 'tool') return html`
+            <details key=${i} class=${'ilv-card' + (c.pending ? ' pending' : (c.ok === false ? ' bad' : ' ok'))}>
+              <summary>
+                <span class="ilv-name">${c.name}</span>
+                <span class="ilv-args">${ilvBrief(c.args)}</span>
+                <span class=${'ilv-state' + (c.pending ? ' pending' : (c.ok === false ? ' bad' : ''))}>
+                  ${c.pending ? '\u2026' : (c.ok === false ? '\u2717' : '\u2713')}</span>
+              </summary>
+              ${c.preview ? html`<pre class="ilv-pre">${c.preview}</pre>` : null}
+              ${c.gate_errors ? html`<div class="ilv-gates">${c.gate_errors} ${PDC.t('gui.activity.gate_errors', null, 'gate error(s)')}</div>` : null}
+            </details>`;
+          if (c.kind === 'edit') return html`
+            <details key=${i} class=${'ilv-card edit' + (c.applied ? ' ok' : '')}>
+              <summary>
+                <span class="ilv-name">${c.deleted ? PDC.t('gui.activity.delete', null, 'delete') : PDC.t('gui.activity.edit', null, 'edit')}</span>
+                <span class="ilv-args">${c.file}</span>
+                <span class="ilv-diffstat">+${c.added || 0} \u2212${c.removed || 0}</span>
+                <span class="ilv-state">${c.applied ? PDC.t('gui.activity.applied', null, 'applied') : PDC.t('gui.activity.staged', null, 'staged')}</span>
+              </summary>
+              ${c.message ? html`<div class="ilv-msg">${c.message}</div>` : null}
+              ${c.diff ? html`<pre class="ilv-pre diff">${c.diff}</pre>` : null}
+            </details>`;
+          if (c.kind === 'gate') return html`
+            <details key=${i} class="ilv-card bad" open>
+              <summary>
+                <span class="ilv-name">${PDC.t('gui.activity.gate_error', null, 'gate error')}</span>
+                <span class="ilv-args">${c.file}</span>
+              </summary>
+              <div class="ilv-msg">${c.gate ? c.gate + ': ' : ''}${c.message}${c.rolled_back ? ' (' + PDC.t('gui.activity.rolled_back', null, 'rolled back') + ')' : ''}</div>
+            </details>`;
+          if (c.kind === 'finish') return html`
+            <div key=${i} class=${'ilv-card finish ' + (c.ok ? 'ok' : 'bad')}>
+              <b>${c.ok ? PDC.t('gui.activity.finish_ok', null, 'Finished') : PDC.t('gui.activity.finish_bad', null, 'Stopped')} \u00B7 ${c.stop_reason}</b>
+              ${c.summary ? html`<div class="ilv-msg">${c.summary}</div>` : null}
+              <div class="ilv-meta">${c.turns || 0} ${PDC.t('gui.activity.turns', null, 'turns')} \u00B7 ${c.tool_calls || 0} ${PDC.t('gui.activity.tool_calls', null, 'tool calls')}${c.changed_files && c.changed_files.length ? ' \u00B7 ' + c.changed_files.join(', ') : ''}</div>
+              ${c.error ? html`<div class="ilv-msg bad">${c.error}</div>` : null}
+            </div>`;
+          return null;
+        })}
+      </div>
+    </div>`;
+}
+
+
+function ActivityPane() {
+  const s = S.status, j = s.job, eng = s.engine || {};
+  const lastActivity = useMemo(() => {
+    for (let i = S.msgs.length - 1; i >= 0; i--) {
+      const m = S.msgs[i];
+      if (m.role === 'activity' && (!j || m.job === j.id)) return m;
+    }
+    for (let i = S.msgs.length - 1; i >= 0; i--) {
+      if (S.msgs[i].role === 'activity') return S.msgs[i];
+    }
+    return null;
+  }, [S.msgTick, j && j.id]);
+  const lastStream = useMemo(() => {
+    for (let i = S.msgs.length - 1; i >= 0; i--) {
+      const m = S.msgs[i];
+      if (m.role === 'stream' && j && m.job === j.id) return m;
+    }
+    return null;
+  }, [S.msgTick, j && j.id]);
+  const lines = (lastActivity && lastActivity.text ? lastActivity.text.split('\n') : []);
+  const tail = lines.slice(-120);
+  const acts = (eng.actions || []).slice(-12).reverse();
+  const reqs = eng.requirements || [];
+  const phase = eng.phase || (j ? 'gather' : 'idle');
+  return html`
+    <section class="panel" id="activityPanel">
+      <div class="panel-head">
+        <h2>${PDC.t('gui.panel.activity', null, 'Activity')}</h2>
+        <span class="chip">
+          <i class=${'dot ' + (j ? 'busy' : 'idle')}></i><b>${phase}</b></span>
+        <span class="muted small-text grow" id="engCount">
+          ${PDC.fmtInt(eng.calls || 0)} ${PDC.t('gui.calls', null, 'calls')} \u00B7 ${PDC.fmtInt(eng.steps || 0)} ${PDC.t('gui.steps', null, 'steps')}</span>
+        ${j ? html`<button class="ghost small" disabled=${!!j.cancelled} onClick=${() => stop()}>${j.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop')}</button>` : null}
+      </div>
+      <div id="activityBody">
+        <${LiveStreamDrawer} />
+        <div class="eng-bar" title=${PDC.t('gui.activity.engine_title', null, 'Engine V2 state (during and after runs)')}>
+          <span class=${'phase ' + phase}>${phase}</span>
+          <span class="estat" title=${PDC.t('gui.activity.calls_title', null, 'model calls this session')}>${PDC.t('gui.calls', null, 'calls')}
+            <b>${PDC.fmtInt(eng.calls || 0)}</b></span>
+          <span class="estat" title=${PDC.t('gui.activity.step_title', null, 'gather steps in the last run')}>${PDC.t('gui.activity.step', null, 'step')}
+            <b>${PDC.fmtInt(eng.steps || 0)}</b></span>
+          <span class="estat" title=${PDC.t('gui.activity.spans_title', null, 'read spans recorded in the ledger')}>${PDC.t('gui.activity.read_spans', null, 'read spans')}
+            <b>${PDC.fmtInt(eng.read_spans || 0)}</b></span>
+          ${eng.specialist && eng.specialist.profile ? html`
+            <span class="estat" title=${'specialist routed: ' + eng.specialist.profile
+              + ' (' + (eng.specialist.model || '?') + ') for specialty \''
+              + (eng.specialist.specialty || '?') + '\''}>${PDC.t('gui.activity.specialist', null, 'specialist')}
+              <b>${eng.specialist.profile}</b></span>` : null}
+        </div>
+        <${InterleavedFeed} items=${(eng.interleaved || []).slice(-40)} />
+        ${reqs.length ? html`
+          <div class="eng-sec"><b>${PDC.t('gui.activity.req_ledger', null, 'Requirement ledger')}</b><ol class="reqs">
+            ${reqs.map((rq, i) => html`
+              <li key=${i} class="reqrow" title=${rq.text}>
+                <span class=${'rq st-' + String(rq.state || 'UNLOCATED').toLowerCase()}>${rq.state}</span>
+                <span class="tx">${rq.text}</span>
+                <span class="muted small-text">${rq.reads || 0}r${rq.edits ? ' \u00B7 ' + rq.edits + 'e' : ''}${rq.anchors ? ' \u00B7 ' + rq.anchors + 'a' : ''}</span>
+              </li>`)}
+          </ol></div>` : null}
+        ${acts.length ? html`
+          <div class="eng-sec"><b>${PDC.t('gui.activity.recent_actions', null, 'Recent actions')}</b><ul class="acts">
+            ${acts.map((a, i) => html`
+              <li key=${i} class=${'actrow' + (a.ok === false ? ' bad' : '')}>
+                <span class=${'atool k-' + String(a.tool || 'step').toLowerCase().replace(/[^a-z0-9-]+/g, '')}>${a.tool}</span>
+                ${actParts(a)}</li>`)}
+          </ul></div>` : null}
+        ${tail.length ? html`<ol class="steps" hidden=${!!acts.length}>
+            ${tail.map((l, i) => html`<li key=${'l' + (lines.length - tail.length + i)}>
+              <span class="tx">${l}</span></li>`)}
+          </ol>` : (acts.length ? null : html`<div class="tip">${PDC.t('gui.activity.empty', null, 'No lookups yet \u2014 run something.')}</div>`)}
+        ${lastStream && lastStream.text ? html`
+          <div class="streamtail" title=${PDC.t('gui.activity.live_output', null, 'live model output')}><b>${lastStream.site || 'answer'}</b>
+          <pre>${lastStream.text.slice(-2000)}</pre></div>` : null}
+      </div>
+    </section>`;
+}
+
+
+function PlanPane() {
+  const p = S.plan;
+  const tasks = p.tasks || [];
+  const done = tasks.filter((t) => t.status === 'done').length;
+  const openN = tasks.filter((t) => t.status === 'todo').length;
+  const pct = tasks.length ? Math.round(100 * done / tasks.length) : 0;
+  const running = !!job();
+  const icons = { todo: '\u25CB', done: '\u2713', failed: '\u2717', skipped: '\u2013' };
+  useEffect(() => {
+    if (S.ui.planEditing && planEdit.current) planEdit.current.value = p.text || '';
+  }, [S.ui.planEditing]);
+  let firstTodo = true;
+  return html`
+    <section class="panel" id="planPanel">
+      <div class="panel-head">
+        <h2>${PDC.t('gui.panel.plan', null, 'Plan')}</h2>
+        <button class="small" disabled=${running}
+                onClick=${() => togglePlanMode()}>
+          ${PDC.t((S.status || {}).permission_mode === 'plan' ? 'gui.plan.mode_code' : 'gui.plan.mode_plan',
+            null, (S.status || {}).permission_mode === 'plan' ? 'Code Mode' : 'Plan Mode')}</button>
+        ${S.ui.planGenerating ? html`<span class="badge">${PDC.t('gui.plan.new_plan', null, 'new plan\u2026')}</span>`
+          : tasks.length ? html`<span class="badge">${done}/${tasks.length}</span>` : null}
+        <span class="muted small-text grow mono" id="planPath">${p.exists ? p.path : ''}</span>
+        ${p.exists && !S.ui.planGenerating ? html`
+          <button class="small" onClick=${() => { S.ui.planEditing = !S.ui.planEditing; emit(); }}>
+            ${S.ui.planEditing ? PDC.t('common.cancel', null, 'Cancel') : PDC.t('gui.edit', null, 'Edit')}</button>
+          ${S.ui.planEditing ? html`<button class="small primary" onClick=${() => savePlan()}>${PDC.t('common.save', null, 'Save')}</button>` : null}
+          <button class="small primary" disabled=${running || !openN} title=${PDC.t('gui.plan.run_title', null, 'run this plan now')}
+                  onClick=${() => PDC.runPlan()}>${PDC.t('gui.run', null, 'Run')}</button>` : null}
+      </div>
+      <div id="planBody" hidden=${S.ui.planEditing}>
+        ${planDiff ? html`<details class="plan-diff"><summary>${PDC.t('gui.plan.diff', null, 'Plan revision diff')}</summary><pre>${planDiff}</pre></details>` : null}
+        ${S.ui.planGenerating ? html`
+          <div class="tip"><b>${PDC.t('gui.plan.generating', null, 'Generating new plan\u2026')}</b><br>${PDC.t('gui.plan.generating_desc', null, 'The previous checklist is complete; the planner is replacing it for this goal.')}</div>`
+        : !p.exists ? html`
+          <div class="tip">${PDC.t('gui.plan.empty', null, 'No plan yet. Use Auto to turn a goal into a checklist; its progress shows here as it runs.')}</div>` : html`
+          <div class="muted small-text">${PDC.t('gui.plan.progress', { done: done, total: tasks.length }, done + ' of ' + tasks.length + ' tasks done')}</div>
+          <div class="progress"><div style=${'width:' + pct + '%'}></div></div>
+          ${tasks.map((t, i) => {
+            const cur = t.status === 'todo' && firstTodo && running;
+            if (t.status === 'todo') firstTodo = false;
+            return html`<div key=${i} class=${'ptask ' + t.status + (cur ? ' current' : '')}>
+              <span class="st">${cur ? '\u25B6' : (icons[t.status] || '\u25CB')}</span>
+              <span>${t.title}</span></div>`;
+          })}`}
+      </div>
+      <textarea id="planEdit" spellcheck="false" hidden=${!S.ui.planEditing}
+                ref=${(el) => { planEdit.current = el; }}></textarea>
+    </section>`;
+}
+
+
+export { planEdit, applyPlanPayload, loadPlan, loadPromptReport, savePlan, togglePlanMode, calChoicesTip, tuneTip, CalibrationBadge, LlmHeartbeat, TelemetryBar, actParts, ilvBrief, InterleavedFeed, ActivityPane, PlanPane };

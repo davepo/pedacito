@@ -1989,17 +1989,35 @@ def _replace_pairs(text: str) -> tuple[list[str], list[str]]:
     return froms, tos
 
 
+def _norm_copy(text: str) -> str:
+    """Quote/whitespace-normalised copy for literal comparison (BUG-002): curly
+    quotes/dashes fold to their ASCII forms and runs of whitespace collapse, so
+    a page carrying ``Here’s`` or a double space still satisfies a clause that
+    quotes ``Here's``. Content words are untouched -- an insertion stays exact
+    (fuzzy stem tolerance remains removal-only)."""
+    folded = (text or "")
+    for a, b in (("\u2018", "'"), ("\u2019", "'"), ("\u201c", '"'),
+                 ("\u201d", '"'), ("\u2013", "-"), ("\u2014", "-"),
+                 ("\u00a0", " ")):
+        folded = folded.replace(a, b)
+    return " ".join(folded.split())
+
+
 def _literal_in(text: str, literal: str) -> bool:
-    """True when `literal` appears in `text` (HTML entities normalised)."""
+    """True when `literal` appears in `text` (HTML entities normalised, and
+    quote/whitespace variants folded -- BUG-002)."""
     if not literal:
         return False
     if literal in (text or ""):
         return True
     try:
         import html
-        return literal in html.unescape(text or "")
+        if literal in html.unescape(text or ""):
+            return True
     except Exception:
-        return False
+        pass
+    norm = _norm_copy(literal)
+    return bool(norm) and norm in _norm_copy(text)
 
 
 # A removal clause quotes the copy from memory ("remove the 'lifelong tinker'
@@ -2892,8 +2910,62 @@ def clean_task_for_coverage(task: str) -> str:
     return text.strip()
 
 
+def _clause_candidate_files(root: Path, req: Requirement) -> list[str]:
+    """Existing on-disk files a clause names or anchors (BUG-002): its located
+    anchors/read/edit spans plus any file token in its text that exists."""
+    root = Path(root)
+    cands: list[str] = []
+    seen: set[str] = set()
+    for rel, _a, _b in req.anchors + req.read_spans + req.edit_spans:
+        rel = fileio.normalise_rel(rel or "")
+        if rel and rel not in seen and (root / rel).is_file():
+            seen.add(rel)
+            cands.append(rel)
+    for m in _FILE_TOKEN_RE.finditer(req.text):
+        rel = fileio.normalise_rel(m.group(0))
+        if rel and rel not in seen and (root / rel).is_file():
+            seen.add(rel)
+            cands.append(rel)
+    return cands
+
+
+def _insertion_literal_on_disk(root: Path, req: Requirement, lit: str) -> bool:
+    """Whether an insertion literal already exists in a file the clause names
+    (BUG-002). A clause whose quoted copy is already on disk needed no edit and
+    must not seed a wasted repair round."""
+    for rel in _clause_candidate_files(root, req):
+        try:
+            text, _sty = fileio.read(Path(root) / rel, errors="replace")
+        except OSError:
+            continue
+        if _literal_in(text, lit):
+            return True
+    return False
+
+
+def _test_clause_on_disk(root: Path, req: Requirement) -> bool:
+    """Whether a test-author clause names an existing test file that already
+    carries test declarations (BUG-002): the tests are implemented, so the
+    clause is addressed even though no edit touched the file this batch."""
+    for m in _FILE_TOKEN_RE.finditer(req.text):
+        rel = fileio.normalise_rel(m.group(0))
+        if not rel or "test" not in rel.lower():
+            continue
+        p = Path(root) / rel
+        if not p.is_file():
+            continue
+        try:
+            text, _sty = fileio.read(p, errors="replace")
+        except OSError:
+            continue
+        if _TEST_DECL_RE.search(text):
+            return True
+    return False
+
+
 def _unaddressed(task: str, reply: str, edits,
-                 tracker: RequirementTracker | None = None) -> list[Requirement]:
+                 tracker: RequirementTracker | None = None,
+                 root: Path | None = None) -> list[Requirement]:
     """The requirement clauses no edit or sentence addresses: their key terms
     appear nowhere in the edits, the edits' file names, or (for report
     clauses) the reply's prose, and the evidence state machine has not
@@ -2978,9 +3050,28 @@ def _unaddressed(task: str, reply: str, edits,
                     missing.append(lit)
                 elif not _literal_in(after_text, lit):
                     missing.append(lit)
+            # BUG-002: an insertion literal already present on disk in a file
+            # the clause names needed no edit -- do not flag it missing (or seed
+            # a repair round) just because no hunk carried it. Removal literals
+            # stay owed here; `unmet_requirements` owns their disk re-check.
+            insertion_on_disk = False
+            if missing and root is not None:
+                owed: list[str] = []
+                for lit in missing:
+                    if req.literal_must_go(lit):
+                        owed.append(lit)
+                    elif _insertion_literal_on_disk(root, req, lit):
+                        insertion_on_disk = True
+                    else:
+                        owed.append(lit)
+                missing = owed
             if missing:
                 req.missing_literals = missing
                 hit = 0
+            elif insertion_on_disk:
+                # Every insertion literal the clause owes is already on disk:
+                # the clause is satisfied even though no edit touched it.
+                continue
         if is_test_clause and any(
                 getattr(e, "ok", True)
                 and "test" in (getattr(e, "file", "") or "").lower()
@@ -2988,6 +3079,11 @@ def _unaddressed(task: str, reply: str, edits,
                     getattr(e, "replace", "") or getattr(e, "after", "")
                     or "")
                 for e in edits):
+            continue
+        # BUG-002: the tests are already implemented on disk in a test file the
+        # clause names -- an already-satisfied clause is not unaddressed.
+        if is_test_clause and root is not None \
+                and _test_clause_on_disk(root, req):
             continue
         if req.state in (REQ_EDITED, REQ_VERIFIED, REQ_REPORTED) \
                 and not req.missing_literals:
@@ -3009,15 +3105,17 @@ def _unaddressed(task: str, reply: str, edits,
 
 def check_coverage(task: str, reply: str, edits,
                    tracker: RequirementTracker | None = None, *,
-                   gather_edits=()) -> list[Finding]:
+                   gather_edits=(), root: Path | None = None) -> list[Finding]:
     """Requirements whose key terms appear nowhere in the edits, their file
     names, or the reply's prose. When a live RequirementTracker is supplied,
     its states are authoritative for what counts as addressed. `gather_edits`
     adds Result-shaped evidence for files a gather action already mutated
-    (`gather_edit_evidence`), so those writes count like answer-phase edits."""
+    (`gather_edit_evidence`), so those writes count like answer-phase edits.
+    `root` (BUG-002) lets the matcher confirm required literals / test symbols
+    already on disk, so an already-satisfied clause never raises a warning."""
     out: list[Finding] = []
     evidence = list(edits or ()) + list(gather_edits or ())
-    for req in _unaddressed(task, reply, evidence, tracker):
+    for req in _unaddressed(task, reply, evidence, tracker, root=root):
         if getattr(req, "missing_literals", None):
             # One verb per literal: the from-side of a replace (or a removal)
             # is "still present", an insertion that never landed is "missing"
@@ -3048,14 +3146,16 @@ def check_coverage(task: str, reply: str, edits,
 
 def coverage_seeds(task: str, reply: str, edits,
                    tracker: RequirementTracker | None = None, *,
-                   gather_edits=()) -> list[Requirement]:
+                   gather_edits=(), root: Path | None = None) -> list[Requirement]:
     """The unaddressed EDIT clauses of `task` after a batch: the deterministic
     trigger for one coverage-seeded follow-up pass. Report clauses are left to
     the answer prose; only edit clauses can seed another edit intent.
     `gather_edits` carries gather-phase write evidence, exactly as in
-    `check_coverage`."""
+    `check_coverage`. `root` (BUG-002) suppresses seeds for clauses whose
+    literals / tests are already satisfied on disk."""
     evidence = list(edits or ()) + list(gather_edits or ())
-    return [req for req in _unaddressed(task, reply, evidence, tracker)
+    return [req for req in _unaddressed(task, reply, evidence, tracker,
+                                        root=root)
             if req.is_edit]
 
 

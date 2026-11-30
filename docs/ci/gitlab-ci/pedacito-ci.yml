@@ -1,0 +1,63 @@
+# Pedacito for GitLab CI.
+#
+# Every call is argv-only (`python -m pedacito ...`); the pipeline never runs
+# `git push` or `git push --force`. Fix proposals are artifacts for a human.
+stages:
+  - test
+  - review
+  - diagnose
+
+variables:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONUNBUFFERED: "1"
+
+default:
+  image: python:3.11-slim
+  before_script:
+    - python -m pip install --upgrade pip
+    - python -m pip install -e .
+
+lint-and-docs:
+  stage: test
+  script:
+    - python -m pytest tests/test_i18n_and_docs_integrity.py tests/test_doc_sync.py -x -q
+    - ruff check pedacito tests
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+review-merge-request:
+  stage: review
+  script:
+    - |
+      python -m pedacito review . --no-model --dry-run --json \
+        > pedacito-review.json
+      cat pedacito-review.json
+  artifacts:
+    when: always
+    paths:
+      - pedacito-review.json
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+diagnose-failure:
+  stage: diagnose
+  when: manual
+  allow_failure: true
+  script:
+    - |
+      python -m pedacito fix-ci . --log ci-failure.txt --worktree --json \
+        > pedacito-fix-ci.json || true
+      cat pedacito-fix-ci.json
+  artifacts:
+    when: always
+    paths:
+      - pedacito-fix-ci.json
+      - .pedacito/pr_watch/
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: manual
+
+# Set PEDACITO_BASE_URL and PEDACITO_API_KEY as masked CI/CD variables to let
+# review or fix-ci call a model. The review/comment body is redacted first.
+# To post to GitLab, run `glab mr note` yourself; this recipe never pushes.

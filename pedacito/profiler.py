@@ -55,10 +55,12 @@ import threading
 import time
 from pathlib import Path
 
-import requests
-
 from . import kvcache as kv_cache_mod
 from . import servers
+from ._lazy import LazyModule
+
+# `requests` is deferred to first use so importing this module never loads it.
+requests = LazyModule("requests")
 
 __all__ = [
     "CACHE_NAME", "PROBE_TTL", "GIB", "MEMORYSTATUSEX", "SNAPSHOT_TTL",

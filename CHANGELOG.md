@@ -2,6 +2,51 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.5.2 — 2026-11-29
+
+Consolidated release shipping the **v0.5.0** modular core & performance pass, the **v0.5.1** session/planning/blackboard/reliability foundation, and all **v0.5.2** SDK, CI workflow, MCP 2.0, web search, taint, registry, artifact, desktop, remote PWA, adaptation, and scorecard features together.
+
+### Core Modularity, Lazy-Loading & Runtime Performance (v0.5.0)
+
+- **Core module decomposition behind 100% compatible shims**:
+  - `pedacito/config/` (`paths`, `schema`, `endpoints`, `budgets`, `loader`, `templates`)
+  - `pedacito/llm/` (`errors`, `tokens`, `streaming`, `caching`, `routing`, `client`)
+  - `pedacito/loop/` (`types`, `context`, `gather`, `answer`, `repair`, `verify`, `planner`, `agent_core`, `orchestrator`) + thin `pedacito/agent.py` shim
+  - `pedacito/cli/` (`common`, `formatters`, `parser`, `cmd_run`, `cmd_models`, `cmd_state`, `cmd_ops`, `cmd_tools`, `dispatch`)
+  - `pedacito/tui/` (`common`, `input`, `diff`, `render`, `commands`, `session`) and native ES module GUI views (`pedacito/gui/static/views/{chat,plan,review,agents}.js`) with zero build step and zero Node.js.
+- **Strict lazy-loading & hot-path optimization**: Deferred `tree_sitter`, `requests`, `playwright`, `Pillow`, `keyring`, and `pywebview` imports; single-pass streaming hash+copy checkpoints; single-read code indexing; stat-keyed caching for `/api/state`; dead-code and allowlist sweeps (`scripts/quality_gate.py`, `perf_budget.json`).
+
+### SessionStore, Plan Mode, Goal Loop, Blackboard & Multi-Language Gates (v0.5.1)
+
+- **Persistent `SessionStore` (`pedacito/session_store.py`)**: SQLite-backed session history, turn lineages, branch forking, resume, and tree rendering.
+- **Structured Plan Mode & `context_manager`**: Interactive `pdc plan`, `/plan`, and GUI Plan pane; `context_manager` folding and token budgeting; concurrent read batching in the interleaved loop; continuous `goal_loop` (`pdc goal --json`).
+- **Auto-classified approvals & daemon blackboard**: `auto-classified` accepts `python -m <runner>` (`pytest`, `unittest`, `ruff`, `mypy`, `pyflakes`, `flake8`); daemon blackboard pub/sub messages and advisory file locks (`pedacito/blackboard.py`); `--channels` signed permission relay (`pedacito/channels.py`); multi-language deterministic verification gates (`pedacito/lang_gates.py` for Python, TS/JS, Rust, Go); Windows sandbox `--basetemp` isolation and `new` post-build `diagnose` gate.
+
+### Python/JS SDKs, Conformance, CI Workflows & Post-PR Watcher (v0.5.2)
+
+- **Python & external JS/TS SDKs**: `pedacito.sdk` provides `PedacitoClient` (sync) and `AsyncPedacitoClient` (asyncio) over `pedacito rpc` (`shell=False`, argv-only); external `sdks/js/` provides a zero-dependency ESM client for Node 18+. Unified `PROTOCOL_VERSION = "0.5.2"` across `rpc.py` and `daemon.py` with additive `sdk_conformance` capability and shared `tests/fixtures/rpc_conformance_v052.json`.
+- **CI workflows & `pdc pr --watch`**: `pdc issue`, `pdc review`, `pdc fix-ci`, `pdc pr --watch`, and pinned GitHub Actions / GitLab CI templates (`docs/ci/`). `pr --watch` stages fixes in isolated git worktrees inside the OS sandbox and writes redacted proposals to `.pedacito/pr_watch/` — never running `git push` or `git push --force`.
+
+### MCP 2.0, Pluggable Web Search & Taint Quarantine (v0.5.2)
+
+- **MCP 2.0 (`pedacito/mcp.py`, `pedacito/mcp_oauth.py`, `pedacito/mcp_server.py`)**: Bumped MCP protocol to `"2025-03-26"` (backward-compatible with `"2024-11-05"`), added OAuth 2.1 + PKCE with keyring refresh (`pdc mcp login|logout|status|restart`), deferred `tool_search` preserving the `<=4` active-tool budget, tool risk annotations (`low`/`medium`/`high`), opt-in sampling/elicitation handlers (denied by default), unified legacy/named cleanup helpers, and `pdc mcp serve` read-only stdio server.
+- **Pluggable web search (`pedacito/websearch.py`) & taint quarantine (`pedacito/taint.py`)**: SSRF-pinned providers (`searxng`, `brave`, `tavily`, `exa`, `google`, `deepseek`, `ddg` fallback) with domain allow/deny filters and numbered citations; `taint_mode` (`off`/`warn`/`strict`) quarantines mutating capabilities after untrusted external content or prompt-injection detection.
+
+### Static Plugin Registry & Interactive Review Artifacts (v0.5.2)
+
+- **Static plugin registry (`pedacito/registry.py`)**: `pdc pkg search` and `pdc pkg registry list|add|remove|sync` over local, git, or SSRF-pinned HTTPS indexes with mandatory tree SHA-256 verification and `audit_package` capability checks (`package_registries` in `EXEC_FIELDS`).
+- **Interactive review artifacts (`pedacito/artifacts.py`)**: Deterministic SVG/HTML generators (`build_diff_heatmap`, `build_coverage_visual`), sanitization (`sanitize_artifact`), opaque-origin sandboxed iframe rendering (`PREVIEW_CSP` without `allow-same-origin`) in the GUI Review pane, and `pdc export --include-artifacts`.
+
+### Standalone Desktop Shell, Secure Remote Workspace & Mobile PWA (v0.5.2)
+
+- **Optional `pywebview` desktop shell (`pedacito/gui/desktop.py`)**: Added `desktop = ["pywebview>=5.0"]` extra with strictly lazy `webview` import (zero core startup overhead), native file/folder pickers, drag-and-drop path validation, pop-out windows, `--browser` / `--desktop` CLI flags, and automatic fallback to browser GUI.
+- **Secure remote workspace (`pedacito/remote_server.py`, `pedacito/remote_connect.py`, `manifest.webmanifest`, `sw.js`)**: `pdc serve --host <addr> --allow-remote` enforces TLS (or explicit `--insecure-lan-http`), single-use 8-char device pairing, short-lived HMAC-signed bearer tokens with bounded revocation pruning, `X-Pedacito-CSRF`, bounded per-IP token-bucket rate limiting, read-only review default, and `--channels` permission approval; `pdc connect user@host:/project` establishes an argv-only SSH tunnel; mobile PWA caches only static shell assets (never API responses, previews, or tokens).
+
+### Model Adaptation & Stratified Multi-Language Scorecard (v0.5.2)
+
+- **Model adaptation & eval-gated optimizer (`pedacito/adaptation.py`)**: `pdc tune --from-traces` analyzes redacted `.pedacito/trajectories/` logs and proposes human-readable unified diffs strictly for `.md`/`.txt` skill or prompt files (never mutating `.py` code), gated by a dev + statistical holdout guard (`--min-delta`) and explicit `--apply`; `pedacito/skills.py` adds capability-tier `tiers:` filtering.
+- **Stratified multi-language scorecard (`pedacito/scorecard.py`)**: `pdc bench --scorecard` and `pdc scorecard render` emit and format deterministic `scorecard.json` reports across `4b-9b`, `24b-32b-moe`, and `hosted-frontier` tiers on Python, TypeScript/JS, Rust, and Go.
+
 ## v0.4.2 — 2026-11-28
 
 v0.4.1 was never released. Its engine, reliability, tooling and eval work ships in

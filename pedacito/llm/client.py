@@ -31,119 +31,95 @@ from __future__ import annotations
 
 import base64
 import json
-import os
 import random
 import re
 import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-import requests
+from .errors import (
+    BudgetExceeded,
+    CircuitOpenError,
+    ContextOverflowError,
+    LLMError,
+    ModelLoadError,
+    RunCancelledError,
+    SecretConfirmationRequired,
+    TemplateError,
+    _Transient,
+)
+from .tokens import (
+    CHARS_PER_TOKEN,
+    _PROBE_SCHEMA,
+    _TOKENIZER_SAMPLE,
+    _content_plain_text,
+    _cut_field,
+    _reasoning_payload_texts,
+    _reasoning_text,
+    _schema_example,
+    _strip_reasoning_payload,
+    _tool_call_arguments,
+    estimate_messages,
+    estimate_tokens,
+    extract_content,
+    fold_system,
+    merge_consecutive,
+    repair_truncated_json,
+    schema_example_with,
+    strip_reasoning,
+)
+from .streaming import (
+    CallTiming,
+    _STREAM_LIVE_BUFFER,
+    _StreamLoopGuard,
+    _StreamThinkSplitter,
+    _retry_after,
+)
+from .caching import (
+    _ACCEL_CACHE_KEY,
+    _ACCEL_LOOKUP_KEY,
+    _accel_caps,
+    _deny_accel_cap,
+    _deny_json_cap,
+    _json_caps,
+    _load_mode_cache,
+    _save_mode_cache,
+)
+from .routing import (
+    _api_key,
+    _is_local_moe,
+    _is_local_server,
+    _is_remote,
+    _native_transport,
+    _server_root,
+    is_external_provider,
+    requests,
+)
 
-from . import security as security_mod
-
-
-class LLMError(RuntimeError):
-    """Base class for any failure talking to the model server. `kind` is a
-    short taxonomy label used in logs and events."""
-
-    kind = "error"
-
-
-class ModelLoadError(LLMError):
-    """The server could not load the model. Retrying rarely helps."""
-
-    kind = "load"
-
-
-class TemplateError(LLMError):
-    """The model's chat template rejected the message sequence."""
-
-    kind = "template"
-
-
-class ContextOverflowError(LLMError):
-    """The prompt is bigger than the server's context window. `chat()` trims
-    the conversation and retries before giving up."""
-
-    kind = "context"
-
-
-class BudgetExceeded(LLMError):
-    """A configured token or cost budget is spent; no further call is made."""
-
-    kind = "budget"
-
-
-class CancelledError(LLMError):
-    """The caller cancelled the in-flight call (`client.cancel()`); partial
-    output is kept in `client.partial_text`."""
-
-    kind = "cancelled"
-
-
-class RunCancelledError(CancelledError):
-    """A streaming call stopped because its cancellation token was set.
-
-    This is the stream-level spelling of `CancelledError`: the HTTP socket is
-    closed immediately and the partial reply stays in `partial_text`, so a
-    GUI Stop or a TUI Ctrl-C never waits for the remaining generated tokens.
-    """
-
-    kind = "cancelled"
-
-
-class CircuitOpenError(LLMError):
-    """Repeated transport/server failures opened the circuit breaker; callers
-    get a fast, actionable error instead of another timeout."""
-
-    kind = "circuit"
-
-
-class SecretConfirmationRequired(LLMError):
-    """The request targets an external provider and carries secrets the user
-    has not acknowledged yet.
-
-    Raised only by an interactive surface (the GUI/TUI permission broker is
-    active) that did not make an explicit choice. The message lists masked
-    findings only; callers can inspect `.findings` for fingerprints. Plain
-    non-interactive runs auto-redact instead, so a script never blocks.
-    """
-
-    kind = "secrets"
-
-    def __init__(self, findings, provider: str = ""):
-        self.findings = list(findings or ())
-        lines = [security_mod.format_finding(f) for f in self.findings[:8]]
-        where = f" to {provider}" if provider else " to an external provider"
-        super().__init__(
-            "Secrets were detected in the outbound prompt" + where + ".\n"
-            + "\n".join(f"  - {line}" for line in lines)
-            + ("\n  - ..." if len(self.findings) > 8 else "")
-            + "\nChoose Acknowledge & send as-is, Redact & send, or Cancel "
-              "before this request can leave the machine.")
+from .. import security as security_mod
 
 
-class _Transient(LLMError):
-    """Worth retrying: model still loading, or the server is busy.
 
-    `rate_limited` separates "provider says slow down" (429, a hosted 503)
-    from "local model is still loading": the two have separate wait budgets so
-    a hosted 429 never burns the 240 s model-load deadline."""
 
-    kind = "transient"
 
-    def __init__(self, message: str, retry_after: float | None = None,
-                 rate_limited: bool = False):
-        super().__init__(message)
-        self.retry_after = retry_after
-        self.rate_limited = rate_limited
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 # Rate-limit retries (429/hosted 503) before giving up; separate from the
@@ -226,57 +202,10 @@ def _usage_tokens(usage: dict, *names: str) -> int:
     return 0
 
 
-def _is_remote(base_url: str) -> bool:
-    try:
-        host = (urlparse(base_url).hostname or "").lower()
-    except ValueError:
-        return False
-    return host not in ("localhost", "127.0.0.1", "0.0.0.0", "::1", "")
 
 
-def _server_root(base_url: str) -> str:
-    """Strip a `/v1` or `/api/v1` suffix from base_url, leaving the server root
-    where the native endpoints (`/api/v0/models`, `/api/show`, ...) live."""
-    base = base_url.rstrip("/")
-    for suffix in ("/api/v1", "/v1"):
-        if base.endswith(suffix):
-            return base[:-len(suffix)]
-    return base
 
 
-def _api_key(cfg) -> str:
-    """The API key for a request: ``api_key_env`` (the name of an environment
-    variable) beats ``api_key_keyring`` and ``api_key`` (including
-    ``keyring:<service>/<account>``), so a secret never has to be written to
-    the config file. Strata/Avalon/local-MoE profiles fall back to the
-    conventional ``STRATA_API_KEY``/``AVALON_API_KEY`` variables when no
-    explicit key is set (the built-in default is LM Studio's dummy
-    "lm-studio"), matching ``servers._headers_for`` and
-    ``settings_api._endpoint_auth``."""
-    env = getattr(cfg, "api_key_env", "") or ""
-    if env:
-        return os.environ.get(env, "")
-    kr_ref = getattr(cfg, "api_key_keyring", "") or ""
-    raw_key = getattr(cfg, "api_key", "") or ""
-    if kr_ref or (isinstance(raw_key, str)
-                  and raw_key.strip().lower().startswith("keyring:")):
-        from . import secrets_store
-        key = secrets_store.resolve_api_key(
-            api_key=raw_key,
-            api_key_env="",
-            api_key_keyring=kr_ref,
-        )
-    else:
-        key = raw_key
-    provider = str(getattr(cfg, "provider", "") or "").lower()
-    if not (_is_local_moe(cfg) or provider in (
-            "strata", "avalon", "local-moe", "local_moe", "localmoe")):
-        return key
-    if key and key != "lm-studio":
-        return key
-    for name in ("STRATA_API_KEY", "AVALON_API_KEY"):
-        key = os.environ.get(name, "") or key
-    return key
 
 
 # --------------------------------------------------------------- thinking off
@@ -461,45 +390,12 @@ def thinking_off_fields(cfg) -> tuple[dict, dict]:
 
 # A constrained-JSON verdict costs one round-trip to probe; remembering it per
 # server+model keeps repeat runs consistent and skips the probe.
-_MODE_CACHE_TTL = 7 * 24 * 3600
 
 
-def _mode_cache_key(base_url: str, model: str) -> str:
-    return f"{base_url.rstrip('/')}|{model}"
 
 
-def _load_mode_cache(base_url: str, model: str) -> bool | None:
-    """Cached `_schema_supported` verdict, or None when absent/stale/corrupt."""
-    try:
-        from . import config
-        path = config.USER_CONFIG.parent / "server_modes.json"
-        entry = json.loads(path.read_text(encoding="utf-8")).get(
-            _mode_cache_key(base_url, model))
-        if isinstance(entry, dict) and \
-                isinstance(entry.get("schema_supported"), bool) and \
-                time.time() - float(entry.get("ts", 0)) < _MODE_CACHE_TTL:
-            return entry["schema_supported"]
-    except Exception:
-        pass
-    return None
 
 
-def _save_mode_cache(base_url: str, model: str, supported: bool) -> None:
-    """Persist a probed verdict; an unwritable config dir never kills a run."""
-    try:
-        from . import config, fileio
-        path = config.USER_CONFIG.parent / "server_modes.json"
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                data = {}
-        except Exception:
-            data = {}
-        data[_mode_cache_key(base_url, model)] = {
-            "schema_supported": supported, "ts": time.time()}
-        fileio.write_bytes(path, json.dumps(data, indent=1).encode("utf-8"))
-    except OSError:
-        pass
 
 
 # Engine-level JSON enforcement needs to know, per endpoint, which
@@ -509,27 +405,12 @@ def _save_mode_cache(base_url: str, model: str, supported: bool) -> None:
 # the server can honour: json_schema -> json_object -> plain prompt.
 # (server_modes.json above remembers the probed grammar verdict across runs;
 # this cache learns it mid-run, from live traffic, without any probe.)
-_JSON_CAPS: dict[tuple[str, str], dict[str, bool]] = {}
-_JSON_CAPS_LOCK = threading.Lock()
 
 
-def _json_cap_key(base_url: str, model: str) -> tuple[str, str]:
-    return (base_url.rstrip("/"), model)
 
 
-def _json_caps(base_url: str, model: str) -> dict[str, bool]:
-    """A copy of the {schema: bool, object: bool} tier table for an endpoint."""
-    with _JSON_CAPS_LOCK:
-        return dict(_JSON_CAPS.setdefault(
-            _json_cap_key(base_url, model), {"schema": True, "object": True}))
 
 
-def _deny_json_cap(base_url: str, model: str, tier: str) -> None:
-    """Remember that this endpoint refused one structured-output tier."""
-    with _JSON_CAPS_LOCK:
-        _JSON_CAPS.setdefault(
-            _json_cap_key(base_url, model),
-            {"schema": True, "object": True})[tier] = False
 
 
 # Local-inference payload acceleration. `cache_prompt` tells a
@@ -540,50 +421,16 @@ def _deny_json_cap(base_url: str, model: str, tier: str) -> None:
 # arriving with one of them attached flips that capability off for
 # (base_url, model) for the rest of the process and the request is re-sent
 # without it (same learn-from-live-traffic shape as _JSON_CAPS above).
-_ACCEL_CAPS: dict[tuple[str, str], dict[str, bool]] = {}
-_ACCEL_CAPS_LOCK = threading.Lock()
 
 # The two extension keys, and the capability name each one maps to.
-_ACCEL_CACHE_KEY = "cache_prompt"
-_ACCEL_LOOKUP_KEY = "prompt_lookup_num_tokens"
 
 
-def _accel_cap_key(base_url: str, model: str) -> tuple[str, str]:
-    return (base_url.rstrip("/"), model)
 
 
-def _accel_caps(base_url: str, model: str) -> dict[str, bool]:
-    """A copy of the {cache: bool, lookup: bool} capability table for an endpoint."""
-    with _ACCEL_CAPS_LOCK:
-        return dict(_ACCEL_CAPS.setdefault(
-            _accel_cap_key(base_url, model), {"cache": True, "lookup": True}))
 
 
-def _deny_accel_cap(base_url: str, model: str, cap: str) -> None:
-    """Remember that this endpoint refused one acceleration key."""
-    with _ACCEL_CAPS_LOCK:
-        _ACCEL_CAPS.setdefault(
-            _accel_cap_key(base_url, model),
-            {"cache": True, "lookup": True})[cap] = False
 
 
-def runtime_capability_evidence(base_url: str, model: str) -> dict[str, bool]:
-    """Read-only bridge from the live refusal tables to `providers`.
-
-    Only *refusals* are evidence.  A missing entry means "not tried", not
-    "supported", so the adapter never upgrades an unknown capability to True.
-    Both locks are held briefly and copied, keeping the existing discipline.
-    """
-    with _JSON_CAPS_LOCK:
-        json_caps = dict(_JSON_CAPS.get(_json_cap_key(base_url, model)) or {})
-    with _ACCEL_CAPS_LOCK:
-        accel_caps = dict(_ACCEL_CAPS.get(_accel_cap_key(base_url, model)) or {})
-    from .providers import (capabilities_from_accel_caps,
-                            capabilities_from_json_caps)
-    evidence: dict[str, bool] = {}
-    evidence.update(capabilities_from_json_caps(json_caps))
-    evidence.update(capabilities_from_accel_caps(accel_caps))
-    return evidence
 
 
 # Real self-host ranges: RFC1918 plus carrier-grade NAT (a homelab behind a
@@ -591,37 +438,10 @@ def runtime_capability_evidence(base_url: str, model: str) -> dict[str, bool]:
 # The canonical predicate lives in config._endpoint_is_local; this module just
 # delegates so every caller agrees on what "local" means.
 
-def _is_local_server(cfg) -> bool:
-    """True for endpoints the user self-hosts, where the acceleration keys make
-    sense: loopback, private-LAN/CGNAT/mDNS addresses, or a provider table
-    entry that names a local runtime. Delegates to the one canonical predicate
-    in config.py so the acceleration/sampling keys, hosted detection, tier
-    heuristics and server discovery never disagree."""
-    from .config import _endpoint_is_local
-    return _endpoint_is_local(
-        str(getattr(cfg, "base_url", "") or ""),
-        str(getattr(cfg, "provider", "") or ""))
 
 
-def is_external_provider(cfg) -> bool:
-    """True when this config targets a hosted/cloud provider rather than
-    loopback or the user's LAN. This is the one predicate the outbound
-    secret guard, the GUI preflight and the TUI warning share."""
-    try:
-        return not _is_local_server(cfg)
-    except Exception:
-        return False
 
 
-def _is_local_moe(cfg) -> bool:
-    """True for a tiered local-MoE config (Strata/Avalon or a matching model
-    on a self-hosted endpoint). Kept here as the single check the transport
-    and the GUI/TUI read; the classification itself lives in config.py."""
-    try:
-        from .config import is_local_moe
-        return bool(is_local_moe(cfg))
-    except Exception:
-        return False
 
 
 def _supports_reasoning_effort(cfg) -> bool:
@@ -658,7 +478,7 @@ def _hosted_sampling(cfg) -> tuple[bool, float | None]:
     temperature is omitted unless the user opts in or pins one. `pinned` is a
     temperature the profile fixed for hosted endpoints; it wins over phase
     overrides. Local servers answer (False, None) and keep every value."""
-    from . import roles
+    from .. import roles
     try:
         hosted = roles.profile_is_hosted(
             cfg, getattr(cfg, "active_profile", "") or "")
@@ -700,7 +520,7 @@ def unload_model(client) -> str:
         return ""
     root = _server_root(cfg.base_url)
     headers = getattr(client, "headers", None) or {}
-    from . import servers as servers_mod
+    from .. import servers as servers_mod
     server = {"base_url": str(getattr(cfg, "base_url", "") or ""),
               "provider": str(getattr(cfg, "provider", "") or ""),
               "api_key": str(getattr(cfg, "api_key", "") or ""),
@@ -727,67 +547,14 @@ def unload_model(client) -> str:
     return ""
 
 
-def _schema_example(schema: dict) -> str:
-    """One well-formed dummy object for `schema`: the few-shot example shown
-    when structured output degrades to plain JSON prompting."""
-    ex = {}
-    for k, p in (schema or {}).get("properties", {}).items():
-        t = p.get("type")
-        if p.get("enum"):
-            ex[k] = p["enum"][0]
-        elif t in ("integer", "number"):
-            ex[k] = 0
-        elif t == "boolean":
-            ex[k] = False
-        elif t == "array":
-            ex[k] = []
-        elif t == "object":
-            ex[k] = {}
-        else:
-            ex[k] = ""
-    return json.dumps(ex)
 
 
-def schema_example_with(schema: dict, **overrides) -> str:
-    """A well-formed object for `schema` with some fields filled in (used to
-    build worked examples from the real project for servers without grammar
-    support)."""
-    ex = json.loads(_schema_example(schema))
-    for k, v in overrides.items():
-        if k in ex:
-            ex[k] = v
-    return json.dumps(ex)
 
 
 # Tiny step-shaped schema for `config --doctor`'s structured-output probes.
-_PROBE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "action": {"type": "string", "enum": ["read", "done"]},
-        "file": {"type": "string"},
-        "reasoning": {"type": "string", "maxLength": 40},
-    },
-    "required": ["action", "file", "reasoning"],
-    "additionalProperties": False,
-}
 
 # Representative prose+code sample for tokenizer calibration; token density
 # differs per model family, so the server's own count beats a fixed 3.6.
-_TOKENIZER_SAMPLE = (
-    "def gather(self, task, verbose=True):\n"
-    '    """Run the tool-calling loop until the model says done."""\n'
-    "    budget = self.cfg.max_gathered_chars\n"
-    "    while budget > 0:\n"
-    "        step = self.client.chat_json(messages, schema, max_tokens=500)\n"
-    "        if step.get('action') == 'read':\n"
-    "            obs = tool_read(self.index, step['file'], step['start'])\n"
-    "            budget -= len(obs)\n"
-    "The quick brown fox jumps over the lazy dog. Structured output keeps "
-    "tool calls parseable: a small model cannot emit unparseable JSON when "
-    "the server constrains decoding with a grammar. Estimates matter too, "
-    "because prompt plus reply must fit the context window or the server "
-    "silently truncates the middle of the conversation.\n"
-)
 
 
 # Reasoning models emit a thinking block before the answer. Some runtimes move
@@ -803,89 +570,43 @@ _TOKENIZER_SAMPLE = (
 #   <|channel>thought...           Gemma 4 (handled separately)
 # The content may also arrive in reasoning_content / reasoning / thinking
 # fields; extract_content() and the stream collector read those.
-_THINK_PAIR_RE = re.compile(
-    r"<(think|thinking|reasoning)>.*?</\1>", re.DOTALL | re.IGNORECASE)
 # An unterminated block: the model ran out of tokens mid-thought. Drop from
 # the opening tag to EOF, keeping any prose before it.
-_THINK_UNCLOSED_RE = re.compile(
-    r"<(think|thinking|reasoning)>.*", re.DOTALL | re.IGNORECASE)
 # Some templates emit only the closing marker when the runtime already routed
 # the thinking text to a separate field.
-_STRAY_THINK_CLOSE_RE = re.compile(
-    r"</(think|thinking|reasoning)>", re.IGNORECASE)
 
 # Magistral uses literal [THINK] special tokens; Seed-OSS uses XML-ish tags
 # and may add a self-reflection marker inside the block.
-_BRACKET_THINK_PAIR_RE = re.compile(
-    r"\[THINK\].*?\[/THINK\]", re.DOTALL | re.IGNORECASE)
-_BRACKET_THINK_UNCLOSED_RE = re.compile(
-    r"\[THINK\].*", re.DOTALL | re.IGNORECASE)
-_BRACKET_THINK_CLOSE_RE = re.compile(r"\[/THINK\]", re.IGNORECASE)
-_SEED_THINK_PAIR_RE = re.compile(
-    r"<seed:think>.*?</seed:think>", re.DOTALL | re.IGNORECASE)
-_SEED_THINK_UNCLOSED_RE = re.compile(
-    r"<seed:think>.*", re.DOTALL | re.IGNORECASE)
-_SEED_REFLECT_PAIR_RE = re.compile(
-    r"<seed:cot_budget_reflect>.*?</seed:cot_budget_reflect>",
-    re.DOTALL | re.IGNORECASE)
-_SEED_REFLECT_CLOSE_RE = re.compile(
-    r"</seed:cot_budget_reflect>", re.IGNORECASE)
 
 # Some chat templates (LFM2.5 on Lemonade) emit a tool-call attempt as plain
 # text wrapped in pipe sentinels: <|tool_call_start|>[read(...)]<|tool_call_end|>.
 # It is neither an answer nor an edit block; left in, it is stored and echoed
 # as the assistant reply and fed into the next turn (BUG-317). Drop the whole
 # span, then an unterminated start (cut mid-call), then any stray sentinel.
-_TOOL_CALL_BLOCK_RE = re.compile(
-    r"<\|tool_call_start\|>.*?<\|tool_call_end\|>", re.DOTALL | re.IGNORECASE)
-_TOOL_CALL_UNCLOSED_RE = re.compile(
-    r"<\|tool_call_start\|>.*", re.DOTALL | re.IGNORECASE)
-_TOOL_CALL_SENTINEL_RE = re.compile(r"<\|tool_call_[a-z_]*\|>", re.IGNORECASE)
 
 # GPT-OSS harmony: <|channel|>analysis<|message|>...<|end|>. Servers with a
 # reasoning parser move the analysis channel to reasoning_content; a raw
 # llama.cpp stream leaves it in content, so pull out the final channel.
-_HARMONY_CHANNEL_RE = re.compile(
-    r"<\|channel\|>(analysis|commentary|final)<\|message\|>"
-    r"(.*?)(?=<\|end\|>|$)", re.DOTALL | re.IGNORECASE)
-_HARMONY_TOKEN_RE = re.compile(r"<\|[^|>]{1,40}\|>")
 
 # Gemma 4's thought channel uses <|channel>thought ... <channel|> (note the
 # pipes differ from GPT-OSS harmony). A server without a Gemma parser leaves
 # the whole block in content, and even non-thinking 12B/26B/31B models emit an
 # empty one.
-_GEMMA_THOUGHT_RE = re.compile(
-    r"<\|channel>\s*thought\b.*?<channel\|>", re.DOTALL | re.IGNORECASE)
-_GEMMA_THOUGHT_OPEN_RE = re.compile(
-    r"<\|channel>\s*thought\b.*", re.DOTALL | re.IGNORECASE)
-_GEMMA_ROLE_RE = re.compile(
-    r"<\|turn>\s*(?:model|assistant|user|system)\s*", re.IGNORECASE)
 # Gemma's delimiters are <|turn>/<turn|>, <|channel>/<channel|>, and
 # <|think|>; do NOT use a generic angle-tag reasoning pattern here -- that is
 # a separate, fully paired tag handled later.
-_GEMMA_TOKEN_RE = re.compile(
-    r"<\|(?:turn|channel|think)\|?>"
-    r"|<(?:turn|channel)\|>|<eos>|<bos>", re.IGNORECASE)
 
 # Native tool-call syntax in the answer phase means the model ignored "no
 # tools here". A few are tolerated (recovery honours up to four reads), but a
 # stream that keeps emitting them is a degenerate loop; stop it at six.
-_NATIVE_TOOL_OPEN_RE = re.compile(
-    r"<(?:tool_call|invoke|read)\b|<function\s*=", re.IGNORECASE)
-_MAX_STREAM_TOOL_OPENS = 6
 
 # Degenerate answer loops repeat a whole paragraph verbatim until the context
 # dies (the reported "same answer over and over" defect). A KMP period test on
 # the whitespace-collapsed stream tail catches it while the reply is still
 # cheap to discard. The 80-char cycle floor keeps legitimate short refrains
 # (list markers, repeated JSON keys) out; the pacing bounds the cost.
-_STREAM_REPEAT_WINDOW = 4000        # chars of tail the cycle test inspects
-_STREAM_REPEAT_MIN_CYCLE = 80       # shorter repeats may be real style
-_STREAM_REPEAT_MIN_TIMES = 3        # 2 copies is quoting; 3 is a loop
-_STREAM_REPEAT_CHECK_CHARS = 512    # re-test only after this much new text
 # Cap on the live reasoning/content buffers handed to the GUI drawer and the
 # TUI status line: a runaway reply must not grow process memory without bound.
-_STREAM_LIVE_BUFFER = 200_000
 
 # Degenerate edit loops re-emit the SAME completed edit block under changing
 # `--- FILE: ... L<n>-<m>` headers, so the verbatim tail test never trips
@@ -893,669 +614,65 @@ _STREAM_LIVE_BUFFER = 200_000
 # stream tail and stop once one substantial block has been delivered three
 # times. Short blocks are exempt -- the same one-line import landing in three
 # files is a legitimate refactor, not a loop.
-_STREAM_BLOCK_WINDOW = 24000        # chars of tail kept for the block census
-_STREAM_BLOCK_MIN_CHARS = 80        # normalized body floor; short blocks may repeat
-_MAX_STREAM_DUP_BLOCKS = 3          # 2 copies can be real; 3 is a loop
-_STREAM_BLOCK_DONE_RE = re.compile(
-    r"<{5,}[ \t]*SEARCH\b.*?^[ \t]*>{5,}[ \t]*REPLACE"
-    r"|<{5,}[ \t]*(?:AFTER_|INSERT_AFTER_)?SYMBOL\b.*?"
-    r"^[ \t]*>{5,}[ \t]*(?:END_SYMBOL|INSERT_AFTER_SYMBOL|AFTER_SYMBOL|SYMBOL)",
-    re.DOTALL | re.MULTILINE,
-)
 
 
-def _repeat_run(text: str) -> tuple[int, int]:
-    """(cycle, copies) when the whitespace-collapsed tail of `text` is one
-    exact cycle repeated >= ``_STREAM_REPEAT_MIN_TIMES`` times back to back;
-    (0, 0) otherwise.
-
-    The cycle length is the KMP failure-function period of the whole tail
-    window, so varied prose (even verbose prose) reports no run: only a
-    loop that has FILLED the window trips the guard.
-    """
-    s = " ".join(text.split())[-_STREAM_REPEAT_WINDOW:]
-    n = len(s)
-    if n < _STREAM_REPEAT_MIN_CYCLE * _STREAM_REPEAT_MIN_TIMES:
-        return 0, 0
-    pi = [0] * n
-    for i in range(1, n):
-        j = pi[i - 1]
-        while j and s[i] != s[j]:
-            j = pi[j - 1]
-        if s[i] == s[j]:
-            j += 1
-        pi[i] = j
-    cycle = n - pi[-1]
-    if cycle < _STREAM_REPEAT_MIN_CYCLE or cycle > n // _STREAM_REPEAT_MIN_TIMES:
-        return 0, 0
-    return cycle, n // cycle
 
 
-def _strip_harmony(text: str) -> str:
-    """Text of the last `final` harmony channel, or "" when the reply contains
-    only analysis/commentary. Plain text passes through unchanged."""
-    if "<|channel|>" not in text.lower():
-        return text
-    finals = [m.group(2) for m in _HARMONY_CHANNEL_RE.finditer(text)
-              if m.group(1).lower() == "final"]
-    if not finals:
-        return ""
-    return _HARMONY_TOKEN_RE.sub("", finals[-1])
 
 
-def _strip_gemma4(text: str) -> str:
-    """Remove Gemma 4's `<|channel>thought ... <channel|>` block and the
-    structural turn/channel tokens a raw server may leave behind."""
-    out = _GEMMA_ROLE_RE.sub("", text)
-    out = _GEMMA_THOUGHT_RE.sub("", out)
-    out = _GEMMA_THOUGHT_OPEN_RE.sub("", out)
-    return _GEMMA_TOKEN_RE.sub("", out)
 
 
-def strip_reasoning(text: str) -> str:
-    """Remove reasoning blocks from model output, whatever their family
-    spelling. Text that is only an unterminated opening tag (cut mid-thought)
-    becomes ""."""
-    if not text:
-        return ""
-    out = _strip_harmony(text)
-    out = _strip_gemma4(out)
-    out = _THINK_PAIR_RE.sub("", out)
-    out = _THINK_UNCLOSED_RE.sub("", out)
-    out = _STRAY_THINK_CLOSE_RE.sub("", out)
-    out = _BRACKET_THINK_PAIR_RE.sub("", out)
-    out = _BRACKET_THINK_UNCLOSED_RE.sub("", out)
-    out = _BRACKET_THINK_CLOSE_RE.sub("", out)
-    out = _SEED_THINK_PAIR_RE.sub("", out)
-    out = _SEED_THINK_UNCLOSED_RE.sub("", out)
-    out = _SEED_REFLECT_PAIR_RE.sub("", out)
-    out = _SEED_REFLECT_CLOSE_RE.sub("", out)
-    out = _TOOL_CALL_BLOCK_RE.sub("", out)
-    out = _TOOL_CALL_UNCLOSED_RE.sub("", out)
-    out = _TOOL_CALL_SENTINEL_RE.sub("", out)
-    return out.strip()
 
 
-def _reasoning_text(message: dict) -> str:
-    """Reasoning text from the separate fields providers use (a string or a
-    list of `{text: ...}` parts)."""
-    for key in ("reasoning_content", "reasoning", "thinking",
-                "analysis", "reasoning_details"):
-        value = message.get(key)
-        if isinstance(value, str) and value.strip():
-            return value
-        if isinstance(value, list):
-            parts = [p.get("text") for p in value
-                     if isinstance(p, dict) and isinstance(p.get("text"), str)]
-            if parts:
-                return "".join(parts)
-    return ""
 
 
 # Opaque reasoning is replayed to the provider on the next tool-call turn, so
 # it is an outbound path like any other.  These helpers keep the existing
 # secret guard covering it without ever writing the text to a log.
-_REASONING_MESSAGE_KEYS = (
-    "reasoning_content", "reasoning", "thinking", "analysis",
-    "reasoning_details", "reasoning_items", "encrypted_reasoning",
-)
-
-
-def _reasoning_payload_texts(messages) -> list[str]:
-    def item_text(item) -> str:
-        inner = _reasoning_text(item)
-        if inner:
-            return inner
-        direct = item.get("text")
-        if isinstance(direct, str) and direct:
-            return direct
-        summary = item.get("summary")
-        if isinstance(summary, list):
-            parts = [part.get("text") for part in summary
-                     if isinstance(part, dict)
-                     and isinstance(part.get("text"), str)]
-            if parts:
-                return "".join(parts)
-        return ""
-
-    texts: list[str] = []
-    for message in messages or ():
-        if not isinstance(message, dict):
-            continue
-        for key in _REASONING_MESSAGE_KEYS:
-            value = message.get(key)
-            text = _reasoning_text({key: value})
-            if text:
-                texts.append(text)
-            elif isinstance(value, list):
-                for item in value:
-                    if isinstance(item, dict):
-                        inner = item_text(item)
-                        if inner:
-                            texts.append(inner)
-    return texts
-
-
-def _strip_reasoning_payload(messages) -> list[dict]:
-    out: list[dict] = []
-    for message in messages or ():
-        if not isinstance(message, dict):
-            out.append(message)
-            continue
-        copy_msg = dict(message)
-        for key in _REASONING_MESSAGE_KEYS:
-            copy_msg.pop(key, None)
-        out.append(copy_msg)
-    return out
-
-
 # Streaming inline-reasoning support. A token stream can split `<think>` (or
 # `<thinking>` / `<reasoning>`) across arbitrary chunk boundaries, so a plain
 # regex on each delta would leak half a tag into the visible answer. The
 # splitter below holds only a possible partial tag suffix between chunks and
 # returns (reasoning, content) text for every delta.
-_STREAM_THINK_OPEN = ("<think>", "<thinking>", "<reasoning>",
-                      "[think]", "<seed:think>")
-_STREAM_THINK_CLOSE = ("</think>", "</thinking>", "</reasoning>",
-                       "[/think]", "</seed:think>")
-_STREAM_THINK_OPEN_RE = re.compile(
-    "|".join(re.escape(t) for t in _STREAM_THINK_OPEN), re.IGNORECASE)
-_STREAM_THINK_CLOSE_RE = re.compile(
-    "|".join(re.escape(t) for t in _STREAM_THINK_CLOSE), re.IGNORECASE)
-_STREAM_THINK_TAGS = _STREAM_THINK_OPEN + _STREAM_THINK_CLOSE
-_STREAM_THINK_MAX_TAG = max(len(t) for t in _STREAM_THINK_TAGS)
-
-
-class _StreamThinkSplitter:
-    """Incrementally separate inline reasoning tags from answer content.
-
-    `feed(text)` returns `(reasoning_delta, content_delta)`; `flush()` returns
-    whatever remains when the stream ends. Text that merely looks like the
-    beginning of a tag is held until the next chunk decides it.
-    """
-
-    def __init__(self):
-        self._pending = ""
-        self._inside = False
-
-    def _hold_len(self, tags) -> int:
-        text = self._pending
-        low = text.lower()
-        for n in range(min(len(text), _STREAM_THINK_MAX_TAG - 1), 0, -1):
-            suffix = low[-n:]
-            if any(tag.startswith(suffix) for tag in tags):
-                return n
-        return 0
-
-    def feed(self, text: str) -> tuple[str, str]:
-        self._pending += text or ""
-        reasoning: list[str] = []
-        content: list[str] = []
-        while self._pending:
-            if self._inside:
-                match = _STREAM_THINK_CLOSE_RE.search(self._pending)
-                if match:
-                    if match.start():
-                        reasoning.append(self._pending[:match.start()])
-                    self._pending = self._pending[match.end():]
-                    self._inside = False
-                    continue
-                hold = self._hold_len(_STREAM_THINK_CLOSE)
-                if hold:
-                    reasoning.append(self._pending[:-hold])
-                    self._pending = self._pending[-hold:]
-                else:
-                    reasoning.append(self._pending)
-                    self._pending = ""
-                break
-            opening = _STREAM_THINK_OPEN_RE.search(self._pending)
-            closing = _STREAM_THINK_CLOSE_RE.search(self._pending)
-            if closing and (opening is None or closing.start() < opening.start()):
-                # A stray close marker when the runtime already moved the
-                # thinking to a separate field: drop it, keep the answer.
-                if closing.start():
-                    content.append(self._pending[:closing.start()])
-                self._pending = self._pending[closing.end():]
-                continue
-            if opening:
-                if opening.start():
-                    content.append(self._pending[:opening.start()])
-                self._pending = self._pending[opening.end():]
-                self._inside = True
-                continue
-            hold = self._hold_len(_STREAM_THINK_TAGS)
-            if hold:
-                content.append(self._pending[:-hold])
-                self._pending = self._pending[-hold:]
-            else:
-                content.append(self._pending)
-                self._pending = ""
-            break
-        return "".join(reasoning), "".join(content)
-
-    def flush(self) -> tuple[str, str]:
-        text, self._pending = self._pending, ""
-        if not text:
-            return "", ""
-        return (text, "") if self._inside else ("", text)
 
 
 
-def extract_content(message: dict) -> str:
-    """Answer text of a response message (from `content`, else a reasoning
-    field), with any thinking block stripped."""
-    content = message.get("content") or ""
-    if not content.strip():
-        # Some runtimes put everything in a reasoning field; better than none.
-        content = _reasoning_text(message)
-    return strip_reasoning(content)
 
 
-def _tool_call_arguments(message: dict) -> str:
-    """The JSON arguments of the first native tool call in a response message
-    ('' when the model answered in plain content)."""
-    for call in message.get("tool_calls") or []:
-        fn = (call or {}).get("function") or {}
-        args = fn.get("arguments")
-        if isinstance(args, dict):
-            return json.dumps(args)
-        if isinstance(args, str) and args.strip():
-            return args
-    return ""
 
 
-def _cut_field(text: str, obj: dict, schema: dict | None) -> str:
-    """Which schema field a truncated reply died inside, or "" when benign.
-
-    With `reasoning` last (the default step schema) the last opened key is the
-    answer; callers treat "reasoning" as benign and refuse to run steps whose
-    payload field was cut. With `reasoning` first, a reply can also die between
-    arguments, inside a half-typed key that `_last_key_cut` never sees, so the
-    first required argument missing from the salvage is the cut field.
-    """
-    field = _last_key_cut(text, obj, schema)
-    props = (schema or {}).get("properties") or {}
-    if field or next(iter(props), "") != "reasoning":
-        return field
-    required = set((schema or {}).get("required") or [])
-    for key in props:
-        if key in required and key != "reasoning" and key not in obj:
-            return key
-    return ""
 
 
-def _last_key_cut(text: str, obj: dict, schema: dict | None) -> str:
-    """The field the LAST opened `"key":` of a truncated reply names, when the
-    salvage dropped it whole or kept an unterminated string fragment.
-
-    An unescaped `"key":` in the raw reply is a real key opening, never payload
-    text (quotes inside string values are escaped). The LAST opened key is where
-    generation stopped; it counts as cut when repair_truncated_json dropped it
-    whole (absent from obj) or kept an unterminated string fragment.
-    """
-    props = sorted((schema or {}).get("properties") or {})
-    if not props:
-        return ""
-    rx = re.compile(r'(?<!\\)"(' + "|".join(re.escape(p) for p in props)
-                    + r')"\s*:')
-    matches = list(rx.finditer(text))
-    if not matches:
-        return ""
-    last = matches[-1]
-    if last.group(1) not in obj:
-        return last.group(1)         # dropped whole by the salvage
-    # Fragment-kept case: no closing quote before EOF means a partial payload.
-    k = last.end()
-    while k < len(text) and text[k] in " \t\r\n":
-        k += 1
-    if k < len(text) and text[k] == '"':
-        j = k + 1
-        while j < len(text):
-            if text[j] == "\\":
-                j += 2
-                continue
-            if text[j] == '"':
-                return ""            # value completed; the cut landed later
-            j += 1
-        return last.group(1)         # unterminated: kept as a fragment
-    return ""                        # number/bool present in obj: complete
 
 
-def repair_truncated_json(text: str) -> str | None:
-    """Salvage the complete top-level keys of a JSON object cut off mid-
-    generation.
-
-    Everything from the first incomplete token onward (unterminated string,
-    bare key, dangling colon/comma, half-typed number) is dropped and the
-    surviving pairs are closed into an object; nothing partial is guessed at,
-    except that an unterminated string VALUE is kept as a fragment (see
-    `_cut_field`). The default step schema puts `action` and its arguments
-    before `reasoning`, so a cut inside the trailing explanation still yields a
-    usable step; with `reasoning` first, a cut inside it yields no action and
-    chat_json re-asks.
-
-    Returns the repaired JSON text, or None if nothing salvageable survived.
-    """
-    start = text.find("{")
-    if start == -1:
-        return None
-    buf = text[start:]
-    n = len(buf)
-
-    def _complete_value_end(i: int) -> int | None:
-        """Index just after the value starting at i, or None if it is missing
-        or cut off."""
-        while i < n and buf[i] in " \t\r\n":
-            i += 1
-        if i >= n:
-            return None
-        ch = buf[i]
-        if ch == '"':
-            j = i + 1
-            while j < n:
-                if buf[j] == "\\":
-                    j += 2
-                    continue
-                if buf[j] == '"':
-                    return j + 1
-                j += 1
-            return None                      # string never closed
-        if ch in "{[":
-            depth, k, instr, esc = 0, i, False, False
-            while k < n:
-                c = buf[k]
-                if esc:
-                    esc = False
-                elif instr:
-                    if c == "\\":
-                        esc = True
-                    elif c == '"':
-                        instr = False
-                elif c == '"':
-                    instr = True
-                elif c in "{[":
-                    depth += 1
-                elif c in "}]":
-                    depth -= 1
-                    if depth == 0:
-                        return k + 1         # nested structure survived whole
-                    if depth < 0:
-                        return None
-                k += 1
-            return None                      # container left open
-        m = re.match(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?", buf[i:])
-        if m:
-            tok = m.group(0)
-            j = i + len(tok)
-            # A digit followed by '.', 'e', or an exponent sign was cut
-            # mid-token; '.' or '-' can never legally follow a complete number.
-            if j < n and (buf[j] == "." or (tok[-1].isdigit() and buf[j] in "eE+-")):
-                return None
-            # A bare integer at the very end of the buffer may be unfinished.
-            if j == n and tok[-1].isdigit():
-                return None
-            return j
-        for lit in ("true", "false", "null"):
-            if buf.startswith(lit, i):
-                return i + len(lit)
-        return None
-
-    # Keep only key:value pairs that arrived complete; stop at the first
-    # fragment, the object's own close, or the end of the buffer.
-    kept: list[str] = []
-    i = 1                                      # past the opening brace
-    while True:
-        while i < n and buf[i] in " \t\r\n,":
-            i += 1
-        if i >= n or buf[i] == "}":
-            break
-        if buf[i] != '"':
-            break                              # malformed; salvage what we have
-        kend = _complete_value_end(i)
-        if kend is None:
-            break                              # dangling key
-        j = kend
-        while j < n and buf[j] in " \t\r\n":
-            j += 1
-        if j >= n or buf[j] != ":":
-            break                              # key with no colon yet
-        vend = _complete_value_end(j + 1)
-        if vend is None:
-            # An unterminated string value (reply hit max_tokens inside e.g. a
-            # 'content' block) is kept as a fragment so callers can salvage
-            # partial content; the quote and object are closed below.
-            k = j + 1
-            while k < n and buf[k] in " \t\r\n":
-                k += 1
-            if k < n and buf[k] == '"' and _complete_value_end(k) is None:
-                # Keep the opening quote; preserve valid JSON escapes while
-                # escaping any stray backslashes, unescaped quotes, or raw
-                # control characters in the surviving fragment.
-                frag = buf[k + 1:]
-                out_chars: list[str] = []
-                idx = 0
-                flen = len(frag)
-                while idx < flen:
-                    c = frag[idx]
-                    if c == "\\":
-                        if idx + 1 < flen:
-                            nxt = frag[idx + 1]
-                            if nxt in '"\\/bfnrt':
-                                out_chars.append(c + nxt)
-                                idx += 2
-                                continue
-                            if nxt == "u" and idx + 6 <= flen and all(
-                                    h in "0123456789abcdefABCDEF"
-                                    for h in frag[idx + 2:idx + 6]):
-                                out_chars.append(frag[idx:idx + 6])
-                                idx += 6
-                                continue
-                        # Trailing lone backslash or incomplete/invalid escape.
-                        out_chars.append("\\\\")
-                        idx += 1
-                    elif c == '"':
-                        out_chars.append('\\"')
-                        idx += 1
-                    elif c == "\n":
-                        out_chars.append("\\n")
-                        idx += 1
-                    elif c == "\r":
-                        out_chars.append("\\r")
-                        idx += 1
-                    elif c == "\t":
-                        out_chars.append("\\t")
-                        idx += 1
-                    elif ord(c) < 0x20:
-                        out_chars.append(f"\\u{ord(c):04x}")
-                        idx += 1
-                    else:
-                        out_chars.append(c)
-                        idx += 1
-                kept.append(buf[i:k] + '"' + "".join(out_chars) + '"')
-                break                          # nothing after the cut survives
-            break                              # value missing or cut off
-        kept.append(buf[i:vend])
-        i = vend
-    if not kept:
-        return None
-    return "{" + ",".join(kept) + "}"
 
 
-def _content_parts(content) -> list[dict]:
-    """Normalize str or list content into a shallow-copied list of part dicts."""
-    if isinstance(content, list):
-        return [dict(p) if isinstance(p, dict) else {"type": "text", "text": str(p)}
-                for p in content]
-    text = str(content or "")
-    return [{"type": "text", "text": text}] if text else []
 
 
-def _merge_content(left, right):
-    """Join two message contents with a blank line, preserving multimodal parts."""
-    if isinstance(left, str) and isinstance(right, str):
-        return f"{left}\n\n{right}"
-    if left is None:
-        return right
-    if right is None:
-        return left
-    parts = _content_parts(left)
-    rparts = _content_parts(right)
-    if (parts and rparts
-            and parts[-1].get("type") == "text"
-            and rparts[0].get("type") == "text"):
-        parts[-1] = dict(parts[-1])
-        parts[-1]["text"] = f"{parts[-1].get('text') or ''}\n\n{rparts[0].get('text') or ''}"
-        parts.extend(rparts[1:])
-    else:
-        parts.extend(rparts)
-    return parts
 
 
-def _content_plain_text(content) -> str:
-    """Extract plain text from str or multimodal list content."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(
-            str(p.get("text") or "") for p in content
-            if isinstance(p, dict) and p.get("type") == "text"
-        )
-    return str(content or "")
 
 
-def merge_consecutive(messages: list[dict]) -> list[dict]:
-    """Collapse adjacent same-role messages into one; a stray repeat would
-    otherwise surface as an opaque Jinja error from the server."""
-    out: list[dict] = []
-    for m in messages:
-        if out and out[-1]["role"] == m["role"]:
-            merged = dict(out[-1])
-            merged["content"] = _merge_content(out[-1].get("content", ""),
-                                               m.get("content", ""))
-            out[-1] = merged
-        else:
-            out.append(dict(m))
-    return out
 
 
-def fold_system(messages: list[dict]) -> list[dict]:
-    """Move system content into the first user turn, for templates without a
-    system role (Gemma being the common one)."""
-    system = "\n\n".join(
-        _content_plain_text(m.get("content", ""))
-        for m in messages if m.get("role") == "system"
-    )
-    rest = [dict(m) for m in messages if m.get("role") != "system"]
-    if not system:
-        return rest
-    if rest and rest[0].get("role") == "user":
-        rest[0]["content"] = _merge_content(system, rest[0].get("content", ""))
-    else:
-        rest.insert(0, {"role": "user", "content": system})
-    return merge_consecutive(rest)
+
+
 
 
 # One density constant for every estimate in the package (fit math, config
 # warnings, chunk token guards); a calibrated client overrides it per model.
-CHARS_PER_TOKEN = 3.6
 # Chat templates wrap every message in role markers; ~4 tokens each plus a
 # few for the reply primer. Counting only `len(content)` undercounts a long
 # agent conversation by hundreds of tokens.
-MESSAGE_OVERHEAD_TOKENS = 4
 # Conservative per-image token estimate for context-window budgeting.
-IMAGE_TOKENS_ESTIMATE = 1000
 
 
-def estimate_tokens(text: str) -> int:
-    """Rough token estimate (~3.6 chars/token for source code)."""
-    return int(len(text) / CHARS_PER_TOKEN) + 1
 
 
-def _estimate_content(content, est) -> int:
-    if isinstance(content, list):
-        total = 0
-        for part in content:
-            if isinstance(part, dict):
-                ptype = part.get("type")
-                if ptype == "text":
-                    total += est(str(part.get("text") or ""))
-                elif ptype in ("image_url", "image"):
-                    total += IMAGE_TOKENS_ESTIMATE
-            elif isinstance(part, str):
-                total += est(part)
-        return total
-    return est(str(content or ""))
 
 
-def estimate_messages(messages: list[dict], est=None) -> int:
-    """Token estimate for a whole conversation, including per-message framing
-    overhead and ~1,000 tokens per attached image. `est` is a text estimator
-    (a client's calibrated one)."""
-    est = est or estimate_tokens
-    return sum(_estimate_content(m.get("content") or "", est)
-               + MESSAGE_OVERHEAD_TOKENS
-               for m in messages) + 3
 
 
-@dataclass(frozen=True)
-class CallTiming:
-    """Public timing record for one completion request.
-
-    Get one from :meth:`LLMClient.timing_record` (or the module-level
-    :func:`timing_record`) after a call. All timestamps are monotonic seconds
-    from `time.monotonic()`; they are only meaningful as differences inside
-    this process, never as wall-clock dates.
-
-    Attributes
-    ----------
-    request_started_at:
-        Monotonic time immediately before the HTTP request was sent. None
-        before the first request or when no request was made.
-    first_token_at:
-        Monotonic time of the first streamed content or reasoning delta.
-        None when the reply was buffered or no token arrived.
-    last_timings:
-        The last server-reported ``timings`` block, when the endpoint sends
-        one (llama.cpp/LM Studio style: ``prompt_per_second``,
-        ``predicted_per_second``, ...). Empty otherwise.
-    prompt_tokens:
-        Prompt tokens reported by the server, or the client's estimate when
-        the server reported none.
-    completion_tokens:
-        Completion tokens reported by the server, or the client's estimate.
-    elapsed_s:
-        Wall-clock seconds spent in the last request.
-    stream_tok_per_s:
-        The last streamed reply's token rate, as surfaced by telemetry.
-    chars_per_token:
-        Calibrated characters per token for this model; 0.0 means the
-        package heuristic (~3.6) is used by :meth:`estimate_tokens`.
-    """
-
-    request_started_at: float | None = None
-    first_token_at: float | None = None
-    last_timings: dict = field(default_factory=dict)
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    elapsed_s: float = 0.0
-    stream_tok_per_s: float = 0.0
-    chars_per_token: float = 0.0
-
-    @property
-    def prefill_s(self) -> float | None:
-        """Seconds from request start to first token, or None when either
-        anchor is missing (a buffered reply has no first-token anchor)."""
-        if self.first_token_at is None or not self.request_started_at:
-            return None
-        return max(0.0, float(self.first_token_at)
-                   - float(self.request_started_at))
-
-    def estimate_tokens(self, text: str) -> int:
-        """Token count for `text` using this model's calibrated ratio, else
-        the package heuristic."""
-        if self.chars_per_token:
-            return int(len(text) / self.chars_per_token) + 1
-        return estimate_tokens(text)
 
 
 def one_shot_completion(client, messages: list[dict], max_tokens: int,
@@ -1576,28 +693,6 @@ def one_shot_completion(client, messages: list[dict], max_tokens: int,
                              disable_thinking=disable_thinking)
 
 
-def timing_record(client) -> CallTiming:
-    """The public timing record for `client`'s last completion.
-
-    `LLMClient` supplies it directly; duck-typed test doubles that expose the
-    same timing fields are accepted so callers never read stream internals.
-    """
-    getter = getattr(client, "timing_record", None)
-    if callable(getter):
-        return getter()
-    started = getattr(client, "request_started_at", None)
-    return CallTiming(
-        request_started_at=float(started) if started else None,
-        first_token_at=getattr(client, "first_token_at", None),
-        last_timings=dict(getattr(client, "last_timings", {}) or {}),
-        prompt_tokens=int(getattr(client, "last_prompt_tokens", 0) or 0),
-        completion_tokens=int(
-            getattr(client, "last_completion_tokens", 0) or 0),
-        elapsed_s=float(getattr(client, "last_elapsed_s", 0.0) or 0.0),
-        stream_tok_per_s=float(
-            getattr(client, "last_stream_tok_per_s", 0.0) or 0.0),
-        chars_per_token=float(getattr(client, "chars_per_token", 0.0) or 0.0),
-    )
 
 
 # Structural request keys a user `sampler` table must never override: they
@@ -1620,9 +715,25 @@ _CONTEXT_OVERFLOW_RE = re.compile(
     re.IGNORECASE)
 
 # Pool one connection set per client; tests (and users) may monkeypatch
-# `requests.post` / `time.sleep`, so patched functions are honoured.
-_REAL_POST = requests.post
+# `requests.post` / `time.sleep`, so patched functions are honoured. The
+# `requests` package is resolved lazily (through routing._LiveRequests), so
+# importing this module never loads it; `_real_post()` captures the genuine
+# `requests.post` once, on first use.
+_REAL_POST = None
 _REAL_SLEEP = time.sleep
+
+
+def _real_post():
+    """The genuine `requests.post` function, resolved lazily so importing this
+    module never loads the `requests` package. `requests.api.post` is immune to
+    the common ``monkeypatch.setattr("...requests.post", ...)`` trick (which
+    replaces the package's re-export), so this stays the real function while
+    the live `requests.post` name reads the patched one."""
+    global _REAL_POST
+    if _REAL_POST is None:
+        import requests.api as _api
+        _REAL_POST = _api.post
+    return _REAL_POST
 
 _OOM_MARKERS = (
     "cudamalloc",
@@ -1663,63 +774,6 @@ def _append_message_text(msg: dict, addition: str) -> None:
         msg["content"] = addition.lstrip("\n")
 
 
-class _StreamLoopGuard:
-    """Detect degenerate tool-syntax, verbatim, and duplicate-edit loops."""
-
-    def __init__(self):
-        self.tool_opens = 0
-        self.probe_tail = ""
-        self.rep_acc = ""
-        self.rep_since = 0
-        self.block_acc = ""
-        self.block_tail = ""
-
-    def feed(self, client: "LLMClient", delta: str) -> bool:
-        """Feed one content delta; return True when the stream must stop."""
-        probe = self.probe_tail + delta
-        self.tool_opens += len(_NATIVE_TOOL_OPEN_RE.findall(probe))
-        self.probe_tail = probe[-4:]
-        if self.tool_opens >= _MAX_STREAM_TOOL_OPENS:
-            print("\n[stopped the reply: the model is repeating "
-                  "tool-call syntax instead of answering; no tools "
-                  "can run in this phase]", file=sys.stderr)
-            return True
-        self.rep_acc += delta
-        self.rep_since += len(delta)
-        if self.rep_since >= _STREAM_REPEAT_CHECK_CHARS:
-            self.rep_since = 0
-            self.rep_acc = self.rep_acc[-_STREAM_REPEAT_WINDOW:]
-            if _repeat_run(self.rep_acc)[0]:
-                client.stream_repetition = True
-                client._nudge_presence = True
-                client.stream_truncated = True
-                print("\n[stopped the reply: the model is "
-                      "repeating the same text verbatim -- a "
-                      "degenerate loop; treating the answer as "
-                      "cut off]", file=sys.stderr)
-                return True
-        self.block_acc += delta
-        if len(self.block_acc) > _STREAM_BLOCK_WINDOW:
-            self.block_acc = self.block_acc[-_STREAM_BLOCK_WINDOW:]
-        block_probe = self.block_tail + delta
-        self.block_tail = block_probe[-20:]
-        if ">>>>>" in block_probe:
-            counts: dict[str, int] = {}
-            for m in _STREAM_BLOCK_DONE_RE.finditer(self.block_acc):
-                body = " ".join(m.group(0).split())
-                if len(body) < _STREAM_BLOCK_MIN_CHARS:
-                    continue
-                counts[body] = counts.get(body, 0) + 1
-            if max(counts.values(), default=0) >= _MAX_STREAM_DUP_BLOCKS:
-                client.stream_repetition = True
-                client._nudge_presence = True
-                client.stream_truncated = True
-                print("\n[stopped the reply: the model is "
-                      "re-emitting the same edit block over and "
-                      "over -- a degenerate loop; treating the "
-                      "answer as cut off]", file=sys.stderr)
-                return True
-        return False
 
 
 def _close(response) -> None:
@@ -1730,143 +784,12 @@ def _close(response) -> None:
         pass
 
 
-def _retry_after(response) -> float | None:
-    """Seconds from a `Retry-After` header, clamped.
-
-    Parses both the delta-seconds form (``"3"``) and the HTTP-date form
-    (``"Wed, 21 Oct 2015 07:28:00 GMT"``); an unparseable or absent value
-    returns None."""
-    try:
-        raw = (getattr(response, "headers", None) or {}).get("Retry-After")
-    except (TypeError, AttributeError):
-        raw = None
-    if raw is None:
-        return None
-    parsed = parse_retry_after(raw)
-    if parsed is None:
-        return None
-    return min(parsed, 120.0)
 
 
-def parse_retry_after(value, *, now_utc: datetime | None = None) -> float | None:
-    """Parse a ``Retry-After`` value into a non-negative delay in seconds.
-
-    Accepts the delta-seconds form (an integer/float string) and the HTTP-date
-    form (RFC 1123, as produced by ``email.utils``). Returns None for a blank
-    or unparseable value; an HTTP-date in the past yields 0.0.
-    """
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    # Delta-seconds form first: a bare numeric string.
-    try:
-        return max(0.0, min(float(text), 86400.0))
-    except ValueError:
-        pass
-    # HTTP-date form.
-    try:
-        date = parsedate_to_datetime(text)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if date is None:
-        return None
-    if date.tzinfo is None:
-        date = date.replace(tzinfo=timezone.utc)
-    now = now_utc if now_utc is not None else datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    return max(0.0, min((date - now).total_seconds(), 86400.0))
 
 
-@dataclass(frozen=True)
-class RetryPolicy:
-    """Bounded exponential backoff with ``Retry-After`` (delta or HTTP-date).
-
-    Frozen, so a policy is a small, shareable, hashable value object. A
-    ``Retry-After`` value from the server is honoured as a floor; otherwise the
-    delay is ``base_s * 2**(attempt-1)`` (plus rng jitter) capped at ``cap_s``.
-    ``sleep`` applies the delay cancellably, clamped to a remaining deadline.
-    """
-
-    max_attempts: int = 5
-    base_s: float = 2.0
-    cap_s: float = 120.0
-
-    def retry_delay(self, attempt: int, retry_after: str | None, *,
-                    now_utc: datetime | None = None, rng=None) -> float:
-        """Delay in seconds before the next attempt (1-based `attempt`).
-
-        ``retry_after`` is the raw ``Retry-After`` header (delta-seconds or
-        HTTP-date); when present and parseable it is the whole delay (clamped
-        to ``cap_s``). Otherwise an exponential backoff with bounded jitter is
-        returned. ``rng`` must expose ``uniform(a, b)`` (``random.Random`` or a
-        deterministic fake); a missing rng skips jitter for full determinism.
-        """
-        cap = max(0.0, float(self.cap_s or 0.0))
-        if retry_after:
-            server = parse_retry_after(retry_after, now_utc=now_utc)
-            if server is not None:
-                return min(max(0.0, float(server)), cap) if cap else \
-                    max(0.0, float(server))
-        backoff = float(self.base_s or 0.0) * (2 ** max(0, int(attempt) - 1))
-        delay = min(backoff, cap) if cap else backoff
-        if rng is not None:
-            try:
-                jitter = float(rng.uniform(0.0, 0.25 * max(delay, 1.0)))
-            except Exception:
-                jitter = 0.0
-            delay = min(delay + jitter, cap) if cap else delay + jitter
-        return max(0.0, delay)
-
-    def sleep(self, delay: float, *, cancel_event=None,
-              deadline_monotonic: float | None = None) -> float:
-        """Sleep ``delay`` seconds cancellably, clamped to a remaining deadline.
-
-        Sleeps in small slices; aborts early when ``cancel_event`` is set or the
-        ``deadline_monotonic`` (a ``time.monotonic()`` timestamp) arrives.
-        Returns the seconds actually slept (>= 0), so the caller can re-check
-        cancellation/deadline and decide whether to retry. Never raises.
-        """
-        remaining = max(0.0, float(delay or 0.0))
-        if deadline_monotonic is not None:
-            remaining = min(remaining,
-                            max(0.0, float(deadline_monotonic) - time.monotonic()))
-        slept = 0.0
-        while remaining > 0:
-            if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
-                break
-            chunk = min(0.25, remaining)
-            time.sleep(chunk)
-            slept += chunk
-            remaining -= chunk
-            if deadline_monotonic is not None \
-                    and time.monotonic() >= float(deadline_monotonic):
-                break
-        return slept
 
 
-def dedupe_stream_chunks(chunks, seen_ids=None):
-    """Drop already-seen stream chunks by opaque resume cursor/event id.
-
-    ``chunks`` is an iterable of ``(id, text)`` tuples; ``id`` is the opaque
-    resume cursor/event ID the adapter exposes (``""`` for a chunk that carries
-    none -- such chunks are always kept, since they cannot be deduplicated).
-    Returns ``(new_chunks, seen_ids)`` where ``seen_ids`` is the updated set, so
-    a resumed stream replays no already-delivered chunk and each distinct chunk
-    is accounted once. Purely functional and transport-agnostic.
-    """
-    seen = set(seen_ids or ())
-    new: list[tuple[str, str]] = []
-    for cid, text in chunks or ():
-        key = str(cid or "")
-        if key and key in seen:
-            continue
-        if key:
-            seen.add(key)
-        new.append((key, text))
-    return new, seen
 
 
 class LLMClient:
@@ -1880,12 +803,19 @@ class LLMClient:
 
     def __init__(self, cfg):
         self.cfg = cfg
+        from .. import context_manager as context_manager_mod
+        self.context_manager = context_manager_mod.ContextManager(
+            cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
+        self.cache_metrics: dict[str, float] = {
+            "cache_hit_ratio": 0.0, "cache_hit_tokens": 0.0,
+            "cache_input_tokens": 0.0, "cache_write_tokens": 0.0,
+        }
         # Tiered local-MoE execution (Strata/Avalon): floor the output budget
         # so a reasoning block is not cut mid-thought, pin a single stream,
         # and keep the long timeout that covers weight loading and a 30k
         # prefill. apply_local_moe_defaults is idempotent per model/server.
         try:
-            from . import config as config_mod
+            from .. import config as config_mod
             self.local_moe = bool(config_mod.apply_local_moe_defaults(cfg))
         except Exception:
             self.local_moe = False
@@ -2102,7 +1032,7 @@ class LLMClient:
 
     def provider_label(self) -> str:
         """Friendly name of this client's endpoint (heartbeat / telemetry)."""
-        from .providers import provider_label
+        from ..providers import provider_label
         return provider_label(self.cfg.base_url,
                               str(getattr(self.cfg, "provider", "") or ""))
 
@@ -2175,7 +1105,7 @@ class LLMClient:
         """A typed event for autopsy: codes and scalars only, never a server
         body or prompt text. Never raises."""
         try:
-            from . import events as events_mod
+            from .. import events as events_mod
             events_mod.get(self._outbound_root(), self.cfg).emit(kind, **fields)
         except Exception:
             pass
@@ -2236,7 +1166,7 @@ class LLMClient:
             # client (after the outbound secret guard for the OpenAI path and
             # after native translation elsewhere). Nothing is stored.
             try:
-                from . import prompt_inspect
+                from .. import prompt_inspect
                 messages = (payload.get("messages")
                             if isinstance(payload, dict) else None)
                 prompt_inspect.note_transport(
@@ -2245,7 +1175,7 @@ class LLMClient:
             except Exception:
                 pass
         fn = requests.post
-        if fn is not _REAL_POST:
+        if fn is not _real_post():
             return fn(url, **kw)
         with self._session_lock:
             sess = self._session
@@ -2270,7 +1200,7 @@ class LLMClient:
         """The C0 provider entry for this client's server+model (cached)."""
         prov = getattr(self, "_prov", None)
         if prov is None:
-            from .providers import provider_for
+            from ..providers import provider_for
             prov = provider_for(self.cfg.base_url, self.cfg.model)
             self._prov = prov
         return prov
@@ -2279,7 +1209,7 @@ class LLMClient:
         """Known ``ProviderCapabilities`` for this endpoint (cached)."""
         caps = getattr(self, "_caps", None)
         if caps is None:
-            from .providers import get_capabilities
+            from ..providers import get_capabilities
             caps = get_capabilities(
                 self.cfg.base_url, self.cfg.model, cfg=self.cfg)
             self._caps = caps
@@ -2367,7 +1297,7 @@ class LLMClient:
         cancel_event. Never raises."""
         sess_cancel = None
         try:
-            from . import session_ctx
+            from .. import session_ctx
             sess = session_ctx.current_session()
             if sess is not None:
                 sess_cancel = sess.cancel_event
@@ -2400,7 +1330,7 @@ class LLMClient:
             except Exception:
                 pass
         try:
-            from . import events as events_mod
+            from .. import events as events_mod
             events_mod.get(self._outbound_root(), self.cfg).emit(
                 "llm_stream", _full=True,
                 **{k: v for k, v in event.items() if k != "kind"})
@@ -2484,7 +1414,7 @@ class LLMClient:
         if root:
             return root
         try:
-            from . import session_ctx
+            from .. import session_ctx
             sess = session_ctx.current_session()
             if sess is not None and sess.root is not None:
                 return str(sess.root)
@@ -2499,7 +1429,7 @@ class LLMClient:
         print(f"[security] {message}", file=sys.stderr)
         root = self._outbound_root()
         try:
-            from . import events as events_mod
+            from .. import events as events_mod
             events_mod.get(root, self.cfg).emit(
                 "security_redacted", count=count, message=message,
                 mode=mode, findings=[f.to_dict() for f in findings])
@@ -2574,7 +1504,7 @@ class LLMClient:
     def _run_budget(self):
         """The active run's ``RunBudget``, or None when none is bound."""
         try:
-            from . import session_ctx
+            from .. import session_ctx
             return session_ctx.current_run_budget(self.cfg)
         except Exception:
             return None
@@ -2983,7 +1913,7 @@ class LLMClient:
                 # so escalating past it would just be lowered again). When no
                 # room is left, report a model-fit error instead of retrying a
                 # known-futile call.
-                from .config import is_hosted
+                from ..config import is_hosted
                 if is_hosted(self.cfg):
                     mot = int(getattr(self.cfg, "max_output_tokens", 0) or 0)
                     cap = (max(mot, max_tokens) if mot > 0 else
@@ -3078,7 +2008,7 @@ class LLMClient:
         if budget is None or not budget.strict:
             self._active_reservation = None
             return None
-        from .session_ctx import RunBudgetError
+        from ..session_ctx import RunBudgetError
         if self._active_reservation is not None:
             leftover = self._active_reservation
             self._active_reservation = None
@@ -3108,7 +2038,7 @@ class LLMClient:
         self._active_reservation = None
         if budget is None or token is None:
             return
-        from .session_ctx import RunBudgetError
+        from ..session_ctx import RunBudgetError
         try:
             budget.settle_call(token, actual_usd)
         except RunBudgetError as e:
@@ -3119,6 +2049,10 @@ class LLMClient:
         """Fold one response's usage into the stats; returns the call record
         handed to `on_call`."""
         usage = usage or {}
+        try:
+            self.cache_metrics = self.context_manager.record_cache_metrics(usage)
+        except Exception:
+            pass
         pt = int(usage.get("prompt_tokens") or 0)
         ct = int(usage.get("completion_tokens") or 0)
         reported_prompt = pt
@@ -3192,19 +2126,19 @@ class LLMClient:
                   "provider": self.provider_label(),
                   "finish": self.last_finish_reason}
         try:
-            from . import prompt_inspect
+            from .. import prompt_inspect
             # Only a provider-reported input count is exact; the estimate
             # fallback above must stay labelled as an estimate.
             prompt_inspect.note_exact_usage(reported_prompt)
         except Exception:
             pass
         try:
-            from . import events
+            from .. import events
             events.note_call(record)
         except Exception:
             pass          # run aggregation is best-effort
         try:
-            from . import session_ctx
+            from .. import session_ctx
             sess = session_ctx.current_session()
             if sess is not None and sess.budget_ledger is not None:
                 sess.budget_ledger.record(cost_usd=cost, tokens=total)
@@ -3227,7 +2161,7 @@ class LLMClient:
                     or int(usage.get("completion_tokens") or 0))
                 self._settle_call(cost if reported else None)
                 try:
-                    from . import events as events_mod
+                    from .. import events as events_mod
                     events_mod.note_budget(
                         self._outbound_root(), self.cfg, budget.snapshot())
                 except Exception:
@@ -3269,7 +2203,7 @@ class LLMClient:
         # request actually uses. No message is copied or modified; outside an
         # Agent run the capture is absent and this is a no-op.
         try:
-            from . import prompt_inspect
+            from .. import prompt_inspect
             prompt_inspect.note_request(messages, schema)
         except Exception:
             pass
@@ -3277,8 +2211,8 @@ class LLMClient:
         # /v1/messages, and Google Gemini /v1beta generateContent. The outbound
         # secret guard, replay digest, telemetry and cost accounting still run
         # on the OpenAI-shaped messages before they are translated.
-        from . import transport_anthropic, transport_gemini, transport_openai
-        if transport_openai.is_openai_responses(self.cfg):
+        native_transport = _native_transport(self.cfg)
+        if native_transport == "openai_responses":
             # The Responses transport honours json_schema strictly when a schema
             # is attached; Anthropic/Gemini below have no structured-output rung.
             if json_schema is not None or (schema is not None
@@ -3289,13 +2223,13 @@ class LLMClient:
                 disable_thinking=disable_thinking, json_schema=json_schema,
                 cancel_event=cancel_event, on_stream=on_stream,
                 _count_call=_count_call, trip_circuit=trip_circuit)
-        if transport_anthropic.is_anthropic_native(self.cfg):
+        if native_transport == "anthropic":
             return self._chat_once_anthropic(
                 messages, max_tokens, schema=schema, stream=stream,
                 disable_thinking=disable_thinking, json_schema=json_schema,
                 cancel_event=cancel_event, on_stream=on_stream,
                 _count_call=_count_call, trip_circuit=trip_circuit)
-        if transport_gemini.is_gemini_native(self.cfg):
+        if native_transport == "gemini":
             return self._chat_once_gemini(
                 messages, max_tokens, schema=schema, stream=stream,
                 disable_thinking=disable_thinking, json_schema=json_schema,
@@ -3470,14 +2404,32 @@ class LLMClient:
                         "\n\nReply with one JSON object only, no prose. "
                         f"Fields: {fields}.\nExample of a well-formed "
                         "reply:\n" + _schema_example(fmt_schema))
+        cache_provider = ("openai" if _is_remote(self.cfg.base_url) else "local")
+        cached_msgs = self.context_manager.apply_cache_breakpoints(
+            msgs, provider=cache_provider,
+            ttl=str(getattr(self.cfg, "prompt_cache_ttl", "5m") or "5m"))
+        cache_hint = {}
+        if cached_msgs:
+            cache_hint = dict(cached_msgs[0].pop("_pedacito_cache", {}) or {})
+        for message in cached_msgs:
+            message.pop("_pedacito_cache", None)
+            message.pop("cache_control", None)
+        msgs = cached_msgs
+        payload["messages"] = msgs
         key = getattr(self.cfg, "prompt_cache_key", "") or ""
         if key:
-            from .providers import cache_key, provider_for
+            from ..providers import cache_key, provider_for
             key = cache_key(self.cfg)
             if key and provider_for(self.cfg.base_url,
                                     self.cfg.model).cache_key_ok \
                     and _is_remote(self.cfg.base_url):
                 payload["prompt_cache_key"] = key
+        elif cache_hint.get("prompt_cache_key"):
+            from ..providers import provider_for
+            if provider_for(self.cfg.base_url,
+                            self.cfg.model).cache_key_ok \
+                    and _is_remote(self.cfg.base_url):
+                payload["prompt_cache_key"] = cache_hint["prompt_cache_key"]
         self._apply_acceleration(payload)
 
         prompt_est = estimate_messages(msgs, self.estimate_tokens)
@@ -3931,7 +2883,7 @@ class LLMClient:
         subclasses as `_post` (connection, timeout, transient/rate limit --
         including Anthropic's 529 overloaded -- context overflow, and clear
         auth diagnostics on 401/403)."""
-        from . import transport_anthropic
+        from .. import transport_anthropic
         url = transport_anthropic.messages_endpoint(self.cfg.base_url)
         self._check_circuit()
 
@@ -4031,8 +2983,8 @@ class LLMClient:
         disabling markers; 429/529 surface as transient for the `chat()`
         retry loop and a context-overflow 400 as `ContextOverflowError`.
         """
-        from . import transport_anthropic
-        from .providers import cache_mode_for
+        from .. import transport_anthropic
+        from ..providers import cache_mode_for
 
         external_cancel = (cancel_event if cancel_event is not None
                            else getattr(self, "cancel_event", None))
@@ -4063,6 +3015,9 @@ class LLMClient:
                      or "5m").strip().lower()
         if cache_ttl not in ("5m", "1h"):
             cache_ttl = "5m"
+        if cache_enabled:
+            msgs = self.context_manager.apply_cache_breakpoints(
+                msgs, provider="anthropic", ttl=cache_ttl)
 
         # Hosted sampling: omit temperature unless opted in, and never send
         # below 1.0 to Claude 4.7+ (the provider table's omit_temperature).
@@ -4307,7 +3262,7 @@ class LLMClient:
     def _consume_anthropic_data(self, data: dict, *, native: bool,
                                 prompt_est: int, t0: float) -> str:
         """Parse one buffered /v1/messages body into text + telemetry."""
-        from . import transport_anthropic
+        from .. import transport_anthropic
         parsed = transport_anthropic.parse_json_response(data)
         self.last_finish_reason = parsed["finish_reason"]
         if parsed["finish_reason"] == "length":
@@ -4587,7 +3542,7 @@ class LLMClient:
                           _count_call: bool = True,
                           trip_circuit: bool = True) -> str:
         """One native Google Gemini ``/v1beta`` request."""
-        from . import transport_gemini
+        from .. import transport_gemini
 
         external_cancel = (cancel_event if cancel_event is not None
                            else getattr(self, "cancel_event", None))
@@ -4614,6 +3569,14 @@ class LLMClient:
                 resp_schema = fmt_schema
 
         msgs = self._apply_outbound_guard({"messages": msgs}).get("messages", msgs)
+        tagged_msgs = self.context_manager.apply_cache_breakpoints(
+            msgs, provider="gemini")
+        self.last_gemini_prefix_tag = str(
+            (tagged_msgs[0].get("_pedacito_cache") or {}).get(
+                "prefix_segment", "")) if tagged_msgs else ""
+        msgs = tagged_msgs
+        for message in msgs:
+            message.pop("_pedacito_cache", None)
 
         hosted, pinned_temp = _hosted_sampling(self.cfg)
         omit_temp = _omit_hosted_temp(self.cfg, hosted, pinned_temp)
@@ -4684,7 +3647,7 @@ class LLMClient:
 
     def _consume_gemini_data(self, data: dict, *, native: bool,
                              prompt_est: int, t0: float) -> str:
-        from . import transport_gemini
+        from .. import transport_gemini
         parsed = transport_gemini.parse_response(data)
         self.last_finish_reason = parsed["finish_reason"]
         if parsed["finish_reason"] == "length":
@@ -4779,8 +3742,8 @@ class LLMClient:
         trip_circuit: bool = True,
     ) -> str:
         """One OpenAI ``/v1/responses`` request."""
-        from . import transport_openai
-        from .providers import cache_key
+        from .. import transport_openai
+        from ..providers import cache_key
 
         external_cancel = (cancel_event if cancel_event is not None
                            else getattr(self, "cancel_event", None))
@@ -4814,8 +3777,26 @@ class LLMClient:
             temp = None
 
         pkey = ""
+        cache_provider = (str(getattr(self.cfg, "provider", "") or "")
+                         or ("openai" if _is_remote(self.cfg.base_url)
+                             else "local"))
+        tagged_msgs = self.context_manager.apply_cache_breakpoints(
+            msgs, provider=cache_provider,
+            ttl=str(getattr(self.cfg, "prompt_cache_ttl", "5m") or "5m"))
+        cache_hint = dict(
+            tagged_msgs[0].get("_pedacito_cache") or {}) if tagged_msgs else {}
+        msgs = tagged_msgs
+        for message in msgs:
+            message.pop("_pedacito_cache", None)
+            message.pop("cache_control", None)
         if getattr(self.cfg, "prompt_cache_key", "") and _is_remote(self.cfg.base_url):
             pkey = cache_key(self.cfg)
+        elif cache_hint.get("prompt_cache_key") \
+                and _is_remote(self.cfg.base_url):
+            from ..providers import provider_for
+            if provider_for(self.cfg.base_url,
+                            self.cfg.model).cache_key_ok:
+                pkey = str(cache_hint["prompt_cache_key"])
 
         payload = transport_openai.build_request(
             self.cfg, msgs, max_tokens, stream=stream, disable_thinking=want_off,
@@ -4880,7 +3861,7 @@ class LLMClient:
 
     def _consume_openai_responses_data(self, data: dict, *, native: bool,
                                        prompt_est: int, t0: float) -> str:
-        from . import transport_openai
+        from .. import transport_openai
         parsed = transport_openai.parse_response(data)
         self.last_finish_reason = parsed["finish_reason"]
         if parsed["finish_reason"] == "length":
@@ -5323,7 +4304,7 @@ class LLMClient:
         disabled markers for this server+model."""
         if self._cache_markers_rejected:
             return False
-        from .providers import cache_mode_for, provider_for
+        from ..providers import cache_mode_for, provider_for
         if cache_mode_for(self.cfg) != "explicit":
             return False
         prov = provider_for(self.cfg.base_url, self.cfg.model)
@@ -5397,7 +4378,7 @@ class LLMClient:
         # "whole budget spent on a preamble, no JSON at all".
         trunc_nudged = False
         # Ceiling for budget escalation, derived from the caller's config.
-        from .config import is_hosted
+        from ..config import is_hosted
         if is_hosted(self.cfg):
             # Hosted APIs have a provider-side output ceiling (~8k tokens on
             # deepseek-chat) that escalation cannot beat; honour it when known.
@@ -6015,7 +4996,7 @@ class LLMClient:
         'explicit-only' (the provider table says explicit markers are the only
         path). Never 'unsupported': DeepSeek-style caches persist
         asynchronously, so a single miss proves nothing."""
-        from .providers import provider_for
+        from ..providers import provider_for
         text = "\n".join(
             f"Line {i:03d}: the quick brown fox jumps over the lazy dog."
             for i in range(130))
@@ -6091,7 +5072,7 @@ class LLMClient:
     def check(self, warn: bool = True) -> str:
         """Verify the server is reachable and return its comma-joined model ids;
         with `warn`, print a warning if the configured model is not listed."""
-        from . import transport_anthropic, transport_gemini, transport_openai
+        from .. import transport_anthropic, transport_gemini, transport_openai
         native_anth = transport_anthropic.is_anthropic_native(self.cfg)
         native_gem = transport_gemini.is_gemini_native(self.cfg)
         native_resp = transport_openai.is_openai_responses(self.cfg)
