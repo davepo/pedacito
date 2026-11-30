@@ -17,6 +17,7 @@ from .. import index as index_mod
 from .. import ratchet as ratchet_mod
 from .. import review as review_mod
 from .. import security as security_mod
+from .. import safety
 from .. import todo as todo_mod
 from .. import tools as tools_mod
 from .. import fileio, trajectories, workspace
@@ -586,6 +587,137 @@ def _evidence_miss_is_procedural(task: str, tr) -> bool:
     repair task after a product nobody measured."""
     return (not _loop_attr("_used_live_evidence", _used_live_evidence)(getattr(tr, "steps", ()))
             or (_needs_visual_evidence(task) and not _observed_the_app(tr)))
+
+
+_DISABLED_TOOL_BLOCKER_RES = (
+    re.compile(r"\ballow_browser is off\b", re.IGNORECASE),
+    re.compile(r"\ballow_screenshots is off\b", re.IGNORECASE),
+    re.compile(r"\ballow_shell is off\b", re.IGNORECASE),
+    re.compile(r"\bbrowser tool is disabled\b", re.IGNORECASE),
+    re.compile(r"\bscreenshot tool is disabled\b", re.IGNORECASE),
+)
+_MISSING_BINARY_BLOCKER_RES = (
+    re.compile(r"\bCreateProcessAsUserW failed\s*\(winerror\s*2\)", re.IGNORECASE),
+    re.compile(r"\bexecutable\s+not\s+found\b", re.IGNORECASE),
+    re.compile(r"\bcommand\s+not\s+found\b", re.IGNORECASE),
+    re.compile(
+        r"\bis not recognized as an internal or external command\b",
+        re.IGNORECASE),
+    re.compile(r"\bExecutable doesn['’]t exist\b", re.IGNORECASE),
+)
+_FILE_NOT_FOUND_RE = re.compile(r"\bFileNotFoundError\b", re.IGNORECASE)
+_LAUNCH_CONTEXT_RE = re.compile(
+    r"\b(?:subprocess|Popen|CreateProcess|spawn|executable|command|"
+    r"launch(?:er|ing)?|browser binary|playwright)\b",
+    re.IGNORECASE)
+
+
+def _environment_blocker_reason(task: str, tr, cfg=None) -> str:
+    """Return a short, redacted explanation for an environmental evidence gap.
+
+    A genuine FAILED verdict with live evidence is deliberately not treated as
+    a blocker. Capability checks run first, followed by deterministic tool or
+    executable launch errors from the result's report, steps, or blockers.
+    """
+    if cfg is not None:
+        needs_visual = _loop_attr(
+            "_needs_visual_evidence", _needs_visual_evidence)(task)
+        needs_live = _loop_attr(
+            "_needs_live_evidence", _needs_live_evidence)(task)
+        if (needs_visual
+                and not (getattr(cfg, "allow_browser", False)
+                         or getattr(cfg, "allow_screenshots", False))):
+            return safety.redact(
+                "disabled visual tools (allow_browser and allow_screenshots are off)")
+        if (needs_live
+                and not (getattr(cfg, "allow_shell", False)
+                         or getattr(cfg, "allow_browser", False)
+                         or getattr(cfg, "allow_screenshots", False))):
+            return safety.redact(
+                "disabled live execution tools (allow_shell, allow_browser, "
+                "and allow_screenshots are off)")
+
+    pieces = [str(getattr(tr, "reply", "") or "")]
+    steps = getattr(tr, "steps", ()) or ()
+    if isinstance(steps, str):
+        pieces.append(steps)
+    else:
+        pieces.extend(str(step) for step in steps if step is not None)
+    blockers = getattr(tr, "blockers", ()) or ()
+    if isinstance(blockers, str):
+        pieces.append(blockers)
+    elif isinstance(blockers, dict):
+        pieces.extend(str(item) for item in (*blockers.keys(),
+                                             *blockers.values())
+                      if item is not None)
+    else:
+        try:
+            pieces.extend(str(blocker) for blocker in blockers
+                          if blocker is not None)
+        except TypeError:
+            pieces.append(str(blockers))
+
+    text = "\n".join(pieces)
+    if any(pattern.search(text) for pattern in _DISABLED_TOOL_BLOCKER_RES):
+        return safety.redact("a required live tool is disabled")
+    if any(pattern.search(text) for pattern in _MISSING_BINARY_BLOCKER_RES):
+        if re.search(r"\bExecutable doesn['’]t exist\b", text, re.IGNORECASE):
+            return safety.redact("the Playwright browser executable is missing")
+        return safety.redact("a required runtime or tool executable is missing")
+
+    # FileNotFoundError is common in product tests too. Only retire it when
+    # the same local passage identifies an external command/process launch;
+    # a test's missing fixture or application data remains a real failure.
+    for match in _FILE_NOT_FOUND_RE.finditer(text):
+        context = text[max(0, match.start() - 180):match.end() + 260]
+        if _LAUNCH_CONTEXT_RE.search(context):
+            return safety.redact(
+                "a required runtime or tool executable is missing")
+    return ""
+
+
+def _build_procedural_retry_note(drove: bool, cfg=None) -> str:
+    """Build a procedural retry note that only promises enabled live tools."""
+    if cfg is None:
+        return _VISUAL_RETRY_NOTE if drove else _VERIFY_RETRY_NOTE
+
+    enabled = _loop_attr("_enabled_live_tools", _enabled_live_tools)(cfg)
+    tools = set(enabled)
+    listed = ", ".join(f"`{name}`" for name in enabled)
+    if drove:
+        visual = [name for name in ("browser", "screenshot")
+                  if name in tools]
+        if visual:
+            if len(visual) == 2:
+                observe = ("Open the URL with `browser` or capture the "
+                           "desktop window with `screenshot`.")
+            elif visual[0] == "browser":
+                observe = "Open the URL with `browser`."
+            else:
+                observe = "Capture the desktop window with `screenshot`."
+        else:
+            observe = ("No visual-observation tool is enabled; use the "
+                       "available evidence sources without claiming a visual "
+                       "observation.")
+        return (
+            "### RETRY -- THE PREVIOUS ATTEMPT RAN THE APP BUT NEVER LOOKED "
+            "AT IT\n"
+            "The previous attempt drove the app but did not observe the "
+            "requested result. "
+            + observe
+            + (" Use only enabled lookup tools: " + listed + "."
+               if listed else " No live lookup tools are enabled.")
+            + " Report the observed evidence and its VERDICT line; if an "
+              "enabled tool fails, quote its exact error.")
+
+    return (
+        "### RETRY -- THE PREVIOUS ATTEMPT NEVER RAN THE CHECK\n"
+        "The previous attempt did not drive the app, so it gathered no live "
+        "evidence. Use only enabled lookup tools: "
+        + (listed if listed else "none are enabled")
+        + ". Run the check during lookup and report its evidence with a "
+          "VERDICT line. If an enabled tool fails, quote its exact error.")
+
 
 def install_modules(packages: list[str], root: Path) -> tuple[bool, str]:
     """pip-install the distributions for `packages` into THIS interpreter's
@@ -2883,6 +3015,22 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
         the same, still-unchecked task up again, "retire" when the caller must
         count and mark the failure, and "" when the miss is NOT procedural
         and the normal remediation/failure path applies."""
+        blocker = _loop_attr(
+            "_environment_blocker_reason",
+            _environment_blocker_reason)(task, tr, cfg)
+        if blocker:
+            events_mod.get(root, cfg).emit(
+                "verification_retired",
+                reason=safety.redact("environment_blocker")[:120],
+                detail=safety.redact(blocker)[:120],
+                task=safety.redact(task)[:120])
+            print("  [verification check blocked by the environment: "
+                  f"{blocker} -- retiring as unverified and continuing]",
+                  file=sys.stderr)
+            workspace.log_event(
+                root, f"verification check retired (environment blocker): "
+                      f"{blocker}", "WARN")
+            return "retire"
         if not _loop_attr("_evidence_miss_is_procedural", _evidence_miss_is_procedural)(task, tr):
             return ""
         drove = _loop_attr("_used_live_evidence", _used_live_evidence)(tr.steps)
@@ -2891,8 +3039,9 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
         tries = retried.get(task, 0)
         if tries < _MAX_TASK_RETRIES:
             retried[task] = tries + 1
-            retry_note[:] = [_VISUAL_RETRY_NOTE if drove
-                             else _VERIFY_RETRY_NOTE]
+            retry_note[:] = [_loop_attr(
+                "_build_procedural_retry_note",
+                _build_procedural_retry_note)(drove, cfg)]
             print(f"  [verification task failed: {miss} -- but {gap}, so the "
                   f"failure describes the check run, not the product; "
                   f"re-running it once]", file=sys.stderr)
@@ -3683,6 +3832,15 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
 
         miss = _loop_attr("_evidence_failure", _evidence_failure)(task, tr)
         if miss:
+            outcome = procedural_rerun(task, tr, miss)
+            if outcome == "rerun":
+                continue
+            if outcome == "retire":
+                failed += 1
+                _loop_attr("mark_failed", mark_failed)(
+                    plan_path, task, notify=plan_changed)
+                repair_outcome.pop(task, None)
+                continue
             if offer_remediation(task, tr, miss):
                 continue        # the check stays unchecked; the repair
                                 # task runs next, then it retries
