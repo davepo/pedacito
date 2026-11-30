@@ -369,3 +369,124 @@ def test_packet_fields_cover_required_contract(tmp_path):
     assert packet.plan_progress["open"] == 1
     assert isinstance(packet.redaction_stats, dict)
     assert all(isinstance(v, int) for v in packet.redaction_stats.values())
+
+
+# ------------------------------------------------- WP-5309: polish fixes ----
+
+def test_fallback_reason_is_recorded_redacted_and_rendered(tmp_path):
+    root = _project(tmp_path)
+    packet = autopsy.collect_debug_packet(root)
+    secret = "sk-" + "d" * 40
+    error = RuntimeError(f"authorization failed for {secret}")
+    report = autopsy.synthesize_debug_report(packet, client=_Client(error=error))
+    assert report.model_status == "fallback"
+    assert report.model_fallback_reason
+    assert report.model_fallback_reason.startswith("RuntimeError:")
+    assert secret not in report.model_fallback_reason
+    assert secret not in report.markdown
+    assert len(report.model_fallback_reason) <= 160
+    assert "- Fallback reason: " in report.markdown
+    assert report.model_fallback_reason in report.markdown
+    payload = autopsy.debug_report_payload(report)
+    assert payload["model_fallback_reason"] == report.model_fallback_reason
+
+
+def test_schema_mismatch_reason_is_named(tmp_path):
+    root = _project(tmp_path)
+    packet = autopsy.collect_debug_packet(root)
+    report = autopsy.synthesize_debug_report(
+        packet, client=_Client(reply="{not valid json"))
+    assert report.model_status == "fallback"
+    assert report.model_fallback_reason == (
+        "model reply did not match diagnosis schema")
+    assert "- Fallback reason: model reply did not match diagnosis schema" \
+        in report.markdown
+
+
+def test_provider_falls_back_to_the_base_url_host(tmp_path):
+    root = _project(tmp_path)
+    cfg = Config()
+    cfg.provider = ""
+    cfg.base_url = "http://127.0.0.1:1234/v1"
+    packet = autopsy.collect_debug_packet(root, cfg)
+    assert packet.capabilities["provider"] == "127.0.0.1"
+    report = autopsy.synthesize_debug_report(packet, use_model=False)
+    assert "Provider: (unset)" not in report.markdown
+    assert "Provider: 127.0.0.1" in report.markdown
+
+
+def test_budget_stop_is_a_capability_config_mismatch(tmp_path):
+    root = _project(tmp_path)
+    _write_event_log(root, [
+        _ev("task_budget", 1, phase="gather"),
+        _ev("exit", 2, code=1),
+    ])
+    packet = autopsy.collect_debug_packet(root)
+    assert packet.autopsy["category"] == "budget_stop"
+    report = autopsy.synthesize_debug_report(packet, use_model=False)
+    buckets = {finding.category for finding in report.findings}
+    assert "Capability/Config Mismatch" in buckets
+    assert "Environment Blocker" not in {
+        finding.category for finding in report.findings
+        if finding.citation == "autopsy:budget_stop"}
+
+
+def test_verification_retired_log_line_surfaces_environment_blocker(tmp_path):
+    root = _project(tmp_path)
+    log = root / ".pedacito" / "log.txt"
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write(
+            "2026-01-01 12:00:00 WARN verification check retired "
+            "(environment blocker): no browser driver installed\n")
+    packet = autopsy.collect_debug_packet(root)
+    assert any("verification check retired (environment blocker):" in line
+               for line in packet.log_tail)
+    report = autopsy.synthesize_debug_report(packet, use_model=False)
+    cited = [finding for finding in report.findings
+             if finding.category == "Environment Blocker"
+             and finding.citation.startswith("log:")]
+    assert cited
+    assert "environment blocker" in cited[0].evidence.lower()
+
+
+def test_recent_session_extracts_the_current_task_title(tmp_path):
+    root = _project(tmp_path)
+    sessions = root / ".pedacito" / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    (sessions / "20260101-000000.md").write_text(
+        "# 20260101-000000\n\n"
+        "**Task:** ORIGINAL USER GOAL (background -- the CURRENT TASK below "
+        "is the step to do now; every constraint in the goal still binds "
+        "it):\n"
+        "Build a small game\n\n"
+        "CURRENT TASK\n"
+        "[specialty: coding] Add sound effects\n\n"
+        "## Lookups\n\n- none\n",
+        encoding="utf-8")
+    packet = autopsy.collect_debug_packet(root)
+    assert packet.recent_sessions
+    task = packet.recent_sessions[0]["task"]
+    assert task == "[specialty: coding] Add sound effects"
+    assert "ORIGINAL USER GOAL" not in task
+
+
+def test_log_tail_strips_interface_contract_dumps(tmp_path):
+    root = _project(tmp_path)
+    (root / ".pedacito" / "log.txt").write_text(
+        "[PROJECT INTERFACE CONTRACTS - DO NOT BREAK SIGNATURES]\n"
+        "ERROR: def build(a, b) -> int\n"
+        "many signature lines that are not run evidence\n"
+        "[END INTERFACE CONTRACTS]\n"
+        "Earlier notes predate these writes; their line numbers changed.\n"
+        "ORIGINAL USER GOAL (background -- the CURRENT TASK below is the "
+        "step to do now)\n"
+        "2026-01-01 12:00:00 WARN the real timestamped log line\n",
+        encoding="utf-8")
+    packet = autopsy.collect_debug_packet(root)
+    blob = "\n".join(packet.log_tail)
+    assert "[PROJECT INTERFACE CONTRACTS" not in blob
+    assert "[END INTERFACE CONTRACTS]" not in blob
+    assert "many signature lines" not in blob
+    assert "Earlier notes predate" not in blob
+    assert "ORIGINAL USER GOAL" not in blob
+    assert "the real timestamped log line" in blob
