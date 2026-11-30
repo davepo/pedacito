@@ -18,6 +18,7 @@ from .. import ratchet as ratchet_mod
 from .. import review as review_mod
 from .. import security as security_mod
 from .. import todo as todo_mod
+from .. import tools as tools_mod
 from .. import fileio, trajectories, workspace
 from ..edits import Result, parse_edits
 from ..llm import CancelledError, CircuitOpenError, LLMError
@@ -382,26 +383,86 @@ _EVIDENCE_WORDS = re.compile(
     r"game)\b")
 
 
-def _evidence_hint(task: str) -> str:
-    """A task-text addendum for live-evidence tasks; empty for code tasks."""
+def _enabled_live_tools(cfg) -> tuple[str, ...]:
+    """Live-action tools this run can actually offer, in a stable order.
+
+    None keeps the legacy three-tool promise, so a 1-arg caller that
+    predates capability awareness never loses the hint. With a cfg, read the
+    SAME narrowed schema the model sees, so the hint can never promise an
+    action that is disabled for this run. A cfg too small for `schema_for`
+    (a test stub) falls back to its capability flags.
+    """
+    if cfg is None:
+        return ("run", "screenshot", "browser")
+    try:
+        named = set(tools_mod.schema_action_names(
+            tools_mod.schema_for(cfg)))
+    except Exception:
+        enabled = []
+        if getattr(cfg, "allow_shell", False):
+            enabled.append("run")
+        if getattr(cfg, "enable_run_test_in_gather", False):
+            enabled.append("run_test")
+        if getattr(cfg, "allow_screenshots", False):
+            enabled.append("screenshot")
+        if getattr(cfg, "allow_browser", False):
+            enabled.append("browser")
+        return tuple(enabled)
+    caps = {
+        "run": bool(getattr(cfg, "allow_shell", False)),
+        "run_test": True,
+        "screenshot": bool(getattr(cfg, "allow_screenshots", False)),
+        "browser": bool(getattr(cfg, "allow_browser", False)),
+    }
+    return tuple(name for name in ("run", "run_test", "screenshot", "browser")
+                 if name in named and caps[name])
+
+
+def _evidence_hint(task: str, cfg=None) -> str:
+    """A task-text addendum for live-evidence tasks; empty for code tasks.
+
+    `cfg=None` preserves the legacy three-tool hint. With a cfg, the hint
+    names ONLY the live tools this run enables: a task is never told to open
+    the browser when `browser` is disabled.
+    """
     low = (task or "").lower()
     if not _EVIDENCE_WORDS.search(low):
         return ""
-    hint = ("\n\nEVIDENCE: this task is about live behavior. The `run`, "
-            "`screenshot`, and `browser` tools exist ONLY in the lookup "
-            "phase; the final answer phase has no tools. Launch the app and "
-            "capture the evidence while gathering, before you answer -- a "
-            "verification postponed to the answer phase cannot happen, and "
-            "reporting the task done without that evidence fails it.")
-    if _VISUAL_TITLE.search(low):
+    enabled = _loop_attr("_enabled_live_tools", _enabled_live_tools)(cfg)
+    if not enabled:
+        return ""
+    listed = ", ".join(f"`{name}`" for name in enabled)
+    hint = (f"\n\nEVIDENCE: this task is about live behavior. The {listed} "
+            "tool(s) exist ONLY in the lookup phase; the final answer phase "
+            "has no tools. Launch the app and capture the evidence while "
+            "gathering, before you answer -- a verification postponed to the "
+            "answer phase cannot happen, and reporting the task done without "
+            "that evidence fails it.")
+    visual = [name for name in ("browser", "screenshot") if name in enabled]
+    if _VISUAL_TITLE.search(low) and visual:
         # The gate below demands an OBSERVATION for these titles, so say so
         # up front: models otherwise start the server with `run`, see it come
-        # up, and report the page verified.
-        hint += (" This title asks what the page/canvas SHOWED, so a `run` "
-                 "that only starts the process is not the evidence: open the "
-                 "URL with `browser` (or `screenshot` a desktop window) and "
-                 "quote what it returned -- page text, canvas size, console "
-                 "or network errors.")
+        # up, and report the page verified. Name only an enabled tool.
+        if "browser" in visual and "screenshot" in visual:
+            observe = ("open the URL with `browser` (or `screenshot` a "
+                       "desktop window) ")
+        elif "browser" in visual:
+            observe = "open the URL with `browser` "
+        else:
+            observe = "`screenshot` the app window "
+        started = ("a `run` that only starts the process"
+                   if "run" in enabled else "starting the process")
+        hint += (f" This title asks what the page/canvas SHOWED, so {started} "
+                 f"is not the evidence: {observe}and quote what it returned "
+                 "-- page text, canvas size, console or network errors.")
+    elif _VISUAL_TITLE.search(low):
+        # The title asks about rendered output, but no visual-observation
+        # tool exists in this run: never promise one. Keep the task scoped
+        # to the enabled tools and static/unit-test verification.
+        hint += (" This title asks about rendered output, but no visual-"
+                 "observation tool is enabled in this run; gather what you "
+                 "can with the tools above and with static checks or unit "
+                 "tests instead.")
     return hint
 
 
@@ -3008,7 +3069,14 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
         _loop_attr("_capture_lang_baseline", _capture_lang_baseline)(root, cfg)
 
         investigate = _loop_attr("_is_investigation_task", _is_investigation_task)(task)
-        task_for_agent = task + _loop_attr("_evidence_hint", _evidence_hint)(task)
+        # Pass cfg so the hint never promises a disabled live tool; a 1-arg
+        # monkeypatched _evidence_hint keeps working through the fallback.
+        _eh = _loop_attr("_evidence_hint", _evidence_hint)
+        try:
+            _hint = _eh(task, cfg)
+        except TypeError:
+            _hint = _eh(task)
+        task_for_agent = task + _hint
         if goal:
             task_for_agent = (
                 "ORIGINAL USER GOAL (background -- the CURRENT TASK below is "
