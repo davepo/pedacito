@@ -139,3 +139,22 @@ def test_terminal_batches_lines_and_caps_replay():
 def test_foldmsg_memoizes_line_count():
     chat = _read("views/chat.js")
     assert "useMemo(() => (m.text ? m.text.split('\\n').length : 0), [m.rev])" in chat
+
+
+def test_reload_shortcut_handles_f5_and_ctrl_r():
+    app = _read("app.js")
+    start = app.index("document.addEventListener('keydown', (e) => {\n  const reloadKey")
+    body = app[start:start + 400]
+    assert "e.key === 'F5'" in body
+    assert "(e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey" in body
+    assert "e.preventDefault();" in body
+    assert "window.location.reload();" in body
+
+
+def test_foldmsg_scroll_is_frame_throttled():
+    chat = _read("views/chat.js")
+    start = chat.index("function FoldMsg(props)")
+    body = chat[start:start + 1200]
+    assert "const scrollRafRef = useRef(0);" in body
+    assert "scrollRafRef.current = requestAnimationFrame(() => {" in body
+    assert "cancelAnimationFrame(scrollRafRef.current)" in body

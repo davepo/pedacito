@@ -4329,6 +4329,15 @@ loadI18n();
 loadActiveTheme();
 loadSnapshot();
 setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
+// pywebview (debug=False) disables the native reload shortcuts: F5 and
+// Ctrl/Cmd+R reload the UI in place; the desktop window and running jobs stay.
+document.addEventListener('keydown', (e) => {
+  const reloadKey = e.key === 'F5'
+    || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R'));
+  if (!reloadKey) return;
+  e.preventDefault();
+  window.location.reload();
+});
 
 // --------------------------------------------------- remote workspace / PWA ---
 // Register the offline-shell service worker (static assets only; the worker

@@ -298,12 +298,21 @@ function AssistantMsg(props) {
 function FoldMsg(props) {                 // stream / activity transcripts
   const m = props.m;
   const preRef = useRef(null);
+  const scrollRafRef = useRef(0);
   if (m.uiOpen === undefined) m.uiOpen = jobActive(m.job);
   const open = m.uiOpen;
   useEffect(() => {
-    const el = preRef.current;
-    if (el && open) el.scrollTop = el.scrollHeight;
+    if (!open || scrollRafRef.current) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = 0;
+      const el = preRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
   }, [m.rev, open]);
+  useEffect(() => () => {
+    if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+    scrollRafRef.current = 0;
+  }, []);
   const lineCount = useMemo(() => (m.text ? m.text.split('\n').length : 0), [m.rev]);
   const summary = m.role === 'stream'
     ? 'Model output \u00B7 ' + (m.site || 'answer')
