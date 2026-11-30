@@ -594,7 +594,13 @@ def _state(q, body=None):
     # (`messages` is the same field name /api/snapshot uses.) `plan` is the
     # live checklist: an Auto/Plan run ticks boxes on disk mid-job, and the
     # page must see those ticks immediately instead of waiting for the run's
-    # final SSE transition.
+    # final SSE transition. `?lite=1` (the page's routine poll during a run)
+    # drops the transcript for a count and caps the live buffers instead.
+    lite = str((q.get("lite") or [""])[0]).lower() in ("1", "true", "yes")
+    if lite:
+        return 200, {**STATE.status(lite=True),
+                     "messages_count": STATE.messages_count(),
+                     "plan": plan_payload()}
     return 200, {**STATE.status(),
                  "messages": STATE.messages_snapshot(),
                  "plan": plan_payload()}

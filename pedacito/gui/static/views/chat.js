@@ -304,9 +304,10 @@ function FoldMsg(props) {                 // stream / activity transcripts
     const el = preRef.current;
     if (el && open) el.scrollTop = el.scrollHeight;
   }, [m.rev, open]);
+  const lineCount = useMemo(() => (m.text ? m.text.split('\n').length : 0), [m.rev]);
   const summary = m.role === 'stream'
     ? 'Model output \u00B7 ' + (m.site || 'answer')
-    : 'Lookups \u00B7 ' + (m.text ? m.text.split('\n').length : 0);
+    : 'Lookups \u00B7 ' + lineCount;
   return html`
     <div class=${'msg ' + m.role}>
       <details class=${m.role} open=${open} ontoggle=${(e) => { m.uiOpen = e.target.open; }}>
