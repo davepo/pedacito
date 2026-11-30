@@ -48,6 +48,9 @@ MAX_TERM_CHARS = 200_000
 # Live reasoning/content buffers for the stream drawer: keep the newest tail
 # only, so a runaway generation cannot grow process memory without bound.
 MAX_LIVE_CHARS = 200_000
+# The `?lite=1` status poll ships only this newest tail of the live buffers;
+# the drawer shows less than this, so the poll stays small during long runs.
+MAX_LITE_LIVE_CHARS = 32_768
 # Cap for the upgrade drawer's subprocess output (pedacito.update): keep the
 # newest tail so a chatty pip/pipx cannot grow process memory without bound.
 MAX_UPDATE_OUTPUT = 100_000
@@ -339,8 +342,36 @@ def remember_recent(root: str) -> None:
         st = RECENT_FILE.stat()
         with _recent_lock:
             _recent_cache = ((st.st_mtime_ns, st.st_size), recent)
+        _drop_status_extras()
     except OSError:
         pass  # a lost recents list is not worth failing a request over
+
+
+# Short-lived memo for the status poll's disk-backed extras (recent projects
+# and model-card calibration). Keys carry (root, active profile, model), so a
+# project or profile switch misses at once; the TTL bounds staleness otherwise.
+STATUS_EXTRAS_TTL = 5.0
+_status_extras: dict = {}
+_status_extras_lock = threading.Lock()
+
+
+def _drop_status_extras() -> None:
+    with _status_extras_lock:
+        _status_extras.clear()
+
+
+def _cached_status_extra(key: tuple, build):
+    now = time.monotonic()
+    with _status_extras_lock:
+        hit = _status_extras.get(key)
+        if hit is not None and now - hit[0] < STATUS_EXTRAS_TTL:
+            return hit[1]
+    value = build()
+    with _status_extras_lock:
+        if len(_status_extras) > 32:
+            _status_extras.clear()
+        _status_extras[key] = (time.monotonic(), value)
+    return value
 
 
 class Job:
@@ -1094,6 +1125,11 @@ class State:
         """A consistent, JSON-safe copy of the chat transcript."""
         with self.lock:
             return [dict(m) for m in self.messages]
+
+    def messages_count(self) -> int:
+        """How many transcript rows the chat holds, without copying them."""
+        with self.lock:
+            return len(self.messages)
 
     def clear_messages(self) -> None:
         """Empty the current conversation. The thread file stays (this is the
@@ -2298,8 +2334,9 @@ class State:
             "seconds": stats.get("seconds", 0.0),
         }
 
-    def status(self) -> dict:
-        """The JSON payload the page polls to update itself."""
+    def status(self, *, lite: bool = False) -> dict:
+        """The JSON payload the page polls to update itself. `lite` caps the
+        live job buffers to their newest `MAX_LITE_LIVE_CHARS` tail."""
         theme = self.user_theme()       # disk read/cache outside the lock
         lang = self.user_language()     # disk read/cache outside the lock
         with self.lock:
@@ -2309,6 +2346,9 @@ class State:
             # No project open: the topbar still offers every global profile,
             # the selected model, and the auto-route/thinking toggles.
             cfg = self.global_config()
+        extras_key = (str(root) if root else "",
+                      (cfg.active_profile or "") if cfg else "",
+                      (getattr(cfg, "model", "") or "") if cfg else "")
         # Workspace security is a disk scan, so it stays outside the state
         # lock and behind a short cache; a run/ack/fix clears the cache.
         try:
@@ -2323,16 +2363,21 @@ class State:
         # config existence are disk reads -- run them outside `self.lock`.
         calibration: dict = {}
         if cfg is not None:
-            try:
-                from .. import modelcard
-                calibration = modelcard.calibration_map(cfg)
-                active = cfg.active_profile or ""
-                if active not in calibration:
-                    calibration[active] = modelcard.profile_calibration(cfg)
-            except Exception:
-                calibration = {}
+            def _build_calibration() -> dict:
+                try:
+                    from .. import modelcard
+                    cal = modelcard.calibration_map(cfg)
+                    active = cfg.active_profile or ""
+                    if active not in cal:
+                        cal[active] = modelcard.profile_calibration(cfg)
+                    return cal
+                except Exception:
+                    return {}
+            calibration = dict(_cached_status_extra(
+                ("calibration",) + extras_key, _build_calibration))
         details = profile_catalog(cfg, calibration)
-        recent = load_recent()
+        recent = list(_cached_status_extra(("recent",) + extras_key,
+                                           load_recent))
         snapshots = [p.name for p in (self.list_backups_cached(root)[:8]
                                       if root else [])]
         needs_setup = not USER_CONFIG.exists()
@@ -2437,8 +2482,12 @@ class State:
                          "project_root": job.project_root,
                          # Live reasoning/output drawer snapshot. Fields stay
                          # present (empty/0) when the job has not streamed yet.
-                         "live_reasoning": job.live_reasoning,
-                         "live_content": job.live_content,
+                         "live_reasoning": (
+                             job.live_reasoning[-MAX_LITE_LIVE_CHARS:]
+                             if lite else job.live_reasoning),
+                         "live_content": (
+                             job.live_content[-MAX_LITE_LIVE_CHARS:]
+                             if lite else job.live_content),
                          "live_tokens": job.live_tokens,
                          "live_tok_per_sec": round(job.live_tok_per_sec, 1),
                          "stream_phase": job.stream_phase,

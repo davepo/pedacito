@@ -537,8 +537,15 @@ const S = {
 PDC.S = S;
 
 let subs = new Set();
-function emit() {                         // Preact batches these per frame
-  subs.forEach((f) => f());
+let emitQueued = false;
+// Client-side tail cap for the live drawer's reasoning/output buffers.
+const MAX_LIVE_DISPLAY = 32768;
+function emit() {                         // one repaint per frame, however many events
+  if (emitQueued) return;
+  emitQueued = true;
+  const flush = () => { emitQueued = false; subs.forEach((f) => f()); };
+  if (typeof requestAnimationFrame === 'function' && !document.hidden) requestAnimationFrame(flush);
+  else setTimeout(flush, 16);
 }
 
 const job = () => S.status.job || null;
@@ -562,12 +569,12 @@ PDC.getMemory = () => S.memory;
 // ----------------------------------------------------------- ANSI terminal ----
 function Term(el) {
   this.el = el; this.lines = []; this.cur = null; this.style = ''; this.fresh = false;
-  this.max = 4000; this.raf = 0; this.follow = true; this.newLine();
+  this.max = 4000; this.raf = 0; this.follow = true; this.frag = null; this.newLine();
 }
 Term.prototype.newLine = function () {
   if (!this.el) return;
   const div = h('div', { class: 'tl' });
-  this.el.appendChild(div);
+  (this.frag || this.el).appendChild(div);
   this.cur = div;
   this.lines.push(div);
   if (this.lines.length > this.max) { const old = this.lines.shift(); old.remove(); }
@@ -595,18 +602,25 @@ Term.prototype.sgr = function (codes) {
 };
 Term.prototype.write = function (text) {
   if (!this.el || !text) return;
-  if (!this.cur) this.newLine();
-  const re = /\x1b\[([0-9;?]*)([A-Za-z])|\r\n|\n|\r|\x1b[^[]/g;
-  let last = 0, m;
-  while ((m = re.exec(text))) {
-    this.span(text.slice(last, m.index));
-    last = m.index + m[0].length;
-    if (m[2] === 'm') this.sgr(m[1] ? m[1].split(';') : []);
-    else if (m[2] === 'K' || m[2] === 'J') { if (this.cur) clear(this.cur); }
-    else if (m[0] === '\n' || m[0] === '\r\n') { this.newLine(); this.fresh = false; }
-    else if (m[0] === '\r') this.fresh = true;
+  // New line rows collect in a fragment and reach the DOM in one append.
+  this.frag = document.createDocumentFragment();
+  try {
+    if (!this.cur) this.newLine();
+    const re = /\x1b\[([0-9;?]*)([A-Za-z])|\r\n|\n|\r|\x1b[^[]/g;
+    let last = 0, m;
+    while ((m = re.exec(text))) {
+      this.span(text.slice(last, m.index));
+      last = m.index + m[0].length;
+      if (m[2] === 'm') this.sgr(m[1] ? m[1].split(';') : []);
+      else if (m[2] === 'K' || m[2] === 'J') { if (this.cur) clear(this.cur); }
+      else if (m[0] === '\n' || m[0] === '\r\n') { this.newLine(); this.fresh = false; }
+      else if (m[0] === '\r') this.fresh = true;
+    }
+    this.span(text.slice(last));
+  } finally {
+    this.el.appendChild(this.frag);
+    this.frag = null;
   }
-  this.span(text.slice(last));
   this.schedule();
 };
 Term.prototype.schedule = function () {
@@ -618,6 +632,7 @@ Term.prototype.schedule = function () {
 };
 Term.prototype.reset = function (text) {
   if (!this.el) return;
+  if (text && text.length > 65536) text = text.slice(-65536);
   clear(this.el); this.lines = []; this.cur = null; this.style = ''; this.fresh = false; this.newLine();
   if (text) this.write(text);
 };
@@ -723,8 +738,22 @@ function saveOpts() { try { localStorage.setItem('pedacito_opts', JSON.stringify
 let lastErr = '', lastReviewKey = '', lastJobId = 0, lastFilesSig = '';
 let lastNewRoot = null;                 // last completed New project adopted
 
-function refreshState() {
-  return PDC.api('/api/state').then(applyStatus, () => {});
+// One /api/state request at a time: calls that arrive mid-flight coalesce into
+// a single follow-up. While the event stream is live and the transcript is
+// loaded, the poll asks for `?lite=1` (no transcript, capped live buffers).
+let refreshInFlight = null, refreshPending = false, refreshNeedFull = false;
+function refreshState(opts) {
+  if (opts && opts.full) refreshNeedFull = true;
+  if (refreshInFlight) { refreshPending = true; return refreshInFlight; }
+  const lite = !refreshNeedFull && !!es && es.readyState === 1 && S.msgs.length > 0;
+  refreshNeedFull = false;
+  refreshInFlight = PDC.api(lite ? '/api/state?lite=1' : '/api/state')
+    .then(applyStatus, () => {})
+    .finally(() => {
+      refreshInFlight = null;
+      if (refreshPending) { refreshPending = false; refreshState(); }
+    });
+  return refreshInFlight;
 }
 PDC.refreshState = refreshState;
 
@@ -758,6 +787,10 @@ function applyStatus(s) {
     S.msgTick++;                       // restart, so merging would mix threads
   }
   if (Array.isArray(s.messages)) reconcileMessages(s.messages);
+  else if (typeof s.messages_count === 'number'
+      && (s.messages_count > S.msgs.length || (s.messages_count === 0 && S.msgs.length))) {
+    refreshState({ full: true });         // a lite poll saw rows we lack: one full sync
+  }
   if (s.error && s.error !== lastErr && !s.job) PDC.toast(s.error.split('\n')[0], true);
   lastErr = s.error || '';
   const rkey = s.review ? s.review.id + ':' + s.review.outcome : '';
@@ -851,13 +884,22 @@ function LiveStreamDrawer() {
   const [open, setOpen] = useState(true);
   const [tab, setTab] = useState('reasoning');
   const paneRef = useRef(null);
+  const scrollRafRef = useRef(0);
   const reasoning = (j && j.live_reasoning) || '';
   const content = (j && j.live_content) || '';
   const text = tab === 'reasoning' ? reasoning : content;
   useEffect(() => {
-    const el = paneRef.current;
-    if (el && open) el.scrollTop = el.scrollHeight;
+    if (!open || scrollRafRef.current) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = 0;
+      const el = paneRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
   }, [text, tab, open, j && j.id]);
+  useEffect(() => () => {
+    if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+    scrollRafRef.current = 0;
+  }, []);
   if (!j) return null;
   const phase = j.stream_phase || '';
   const stopped = !!j.cancelled;
@@ -1018,8 +1060,8 @@ function connect(seq) {
     // snapshot remains authoritative after a reconnect.
     const j = S.status.job;
     if (!j || (e && e.job != null && e.job !== j.id)) return;
-    if (e.delta_reasoning) j.live_reasoning = (j.live_reasoning || '') + e.delta_reasoning;
-    if (e.delta_content) j.live_content = (j.live_content || '') + e.delta_content;
+    if (e.delta_reasoning) j.live_reasoning = ((j.live_reasoning || '') + e.delta_reasoning).slice(-MAX_LIVE_DISPLAY);
+    if (e.delta_content) j.live_content = ((j.live_content || '') + e.delta_content).slice(-MAX_LIVE_DISPLAY);
     if (e.phase) j.stream_phase = e.phase;
     if (e.tokens != null) j.live_tokens = e.tokens;
     if (e.tok_per_sec != null) j.live_tok_per_sec = e.tok_per_sec;
