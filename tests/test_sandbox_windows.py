@@ -12,13 +12,15 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import types
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pedacito import sandbox, sandbox_win  # noqa: E402
+from pedacito import proc, sandbox, sandbox_win  # noqa: E402
 from pedacito.config import Config  # noqa: E402
 from pedacito.sandbox import SandboxRefused  # noqa: E402
 
@@ -274,6 +276,124 @@ def test_run_spawn_failure_returns_error(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
+# WP-5301: sandbox spawn diagnostics + deadline clamping (mocked)             #
+# --------------------------------------------------------------------------- #
+
+def _run_windows_sandboxed(argv, monkeypatch, result):
+    def fake_run_nt(*a, **k):
+        return result
+    monkeypatch.setattr(sandbox_win, "_run_nt", fake_run_nt)
+    return proc._run_windows_sandboxed(
+        argv, cwd=Path(tempfile.mkdtemp()), timeout=5.0, idle_timeout=0.0,
+        max_output=8000, env=None, stdin_text=None, cancel_event=None)
+
+
+def test_windows_sandboxed_propagates_spawn_error(monkeypatch):
+    diagnostic = ("OSError: CreateProcessAsUserW failed (winerror 2): "
+                  "executable not found: 'echo' (missing binary on PATH, or "
+                  "a Windows shell builtin like echo/dir)")
+    rc, out, stopped, _elapsed = _run_windows_sandboxed(
+        ["echo", "hi"], monkeypatch, (None, "", diagnostic, 0.01, "error"))
+    assert rc is None
+    assert stopped == "error"
+    assert out.strip(), "spawn diagnostic must not be discarded"
+    assert "winerror 2" in out
+    assert "echo" in out
+
+
+def test_windows_sandboxed_combines_out_and_err_on_error(monkeypatch):
+    rc, out, stopped, _elapsed = _run_windows_sandboxed(
+        ["python"], monkeypatch,
+        (None, "partial output", "spawn boom", 0.01, "error"))
+    assert rc is None
+    assert stopped == "error"
+    assert "partial output" in out
+    assert "spawn boom" in out
+    assert out.index("partial output") < out.index("spawn boom")
+
+
+class _FakeKernel32:
+    """Just enough kernel32 for `_spawn_child` to reach CreateProcessAsUserW."""
+
+    def CreateJobObjectW(self, *a):
+        return 1
+
+    def SetInformationJobObject(self, *a):
+        return True
+
+    def GetCurrentProcess(self, *a):
+        return 1
+
+    def CloseHandle(self, *a):
+        return True
+
+    def LocalFree(self, *a):
+        return None
+
+    def CreateProcessAsUserW(self, *a):
+        return False
+
+    def TerminateProcess(self, *a):
+        return True
+
+
+class _FakeAdvapi32:
+    def OpenProcessToken(self, *a):
+        return True
+
+    def CreateRestrictedToken(self, *a):
+        return True
+
+    def ConvertStringSidToSidW(self, _sid, out):
+        out._obj.value = 1
+        return True
+
+    def SetTokenInformation(self, *a):
+        return True
+
+
+def test_spawn_child_winerror_2_names_executable(monkeypatch):
+    import ctypes
+
+    monkeypatch.setattr(sandbox_win, "os", types.SimpleNamespace(name="nt"))
+    monkeypatch.setattr(sandbox_win, "_label_low_integrity", lambda p: True)
+    monkeypatch.setattr(sandbox_win, "_make_pipe",
+                        lambda **k: (1, 2))
+    monkeypatch.setattr(sandbox_win, "_kernel32", lambda: _FakeKernel32())
+    monkeypatch.setattr(sandbox_win, "_advapi32", lambda: _FakeAdvapi32())
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 2, raising=False)
+
+    with pytest.raises(OSError) as excinfo:
+        sandbox_win._spawn_child(["echo", "hi"], cwd=Path(tempfile.mkdtemp()),
+                                 env={}, stdin_text=None)
+    message = str(excinfo.value)
+    assert "winerror 2" in message
+    assert "executable not found" in message
+    assert "'echo'" in message
+
+
+def test_expired_deadline_refuses_before_windows_sandbox(monkeypatch):
+    dispatched = []
+
+    def fake_windows_sandboxed(*a, **k):
+        dispatched.append(True)
+        return 0, "should not run", "", 0.0
+
+    monkeypatch.setattr(proc, "_run_deadline", lambda: time.monotonic() - 1.0)
+    monkeypatch.setattr(proc, "_run_windows_sandboxed", fake_windows_sandboxed)
+    # Force the Windows dispatch branch on every platform.
+    monkeypatch.setattr(proc, "os", types.SimpleNamespace(name="nt"))
+
+    rc, out, stopped, elapsed = proc.run(
+        ["echo", "hi"], cwd=Path(tempfile.mkdtemp()), windows_sandbox=True)
+    assert rc is None
+    assert stopped == "cancelled"
+    assert elapsed == 0.0
+    assert out.strip()
+    assert dispatched == []
+
+
+# --------------------------------------------------------------------------- #
 # live Windows probe + run (only on Windows)                                  #
 # --------------------------------------------------------------------------- #
 
@@ -315,6 +435,22 @@ def test_live_run_and_cancel():
         [sys.executable, "-c", "import time; time.sleep(30)"], cwd=cwd,
         env=env, timeout=30, cancel_event=ev)
     assert rc is None
+
+
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="Windows-only live sandbox test")
+def test_live_missing_binary_surfaces_winerror_diagnostic(tmp_path):
+    caps = sandbox_win.probe()
+    if not caps.available:
+        pytest.skip("Windows sandbox unavailable")
+    missing = "pedacito-definitely-missing-binary-xyz"
+    rc, out, stopped, _el = proc.run(
+        [missing], cwd=tmp_path, timeout=30, windows_sandbox=True)
+    assert rc is None
+    assert stopped == "error"
+    assert out.strip(), "missing-binary diagnostic must not be empty"
+    assert "winerror 2" in out
+    assert missing in out
 
 
 # --------------------------------------------------------------------------- #

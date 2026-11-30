@@ -1043,7 +1043,15 @@ def _spawn_child(argv, *, cwd: Path, env: dict[str, str],
             str(cwd), ctypes.byref(si), ctypes.byref(pi))
         if not ok:
             err = ctypes.get_last_error()
-            raise OSError(err, f"CreateProcessAsUserW failed (winerror {err})")
+            exe = str(argv[0]) if argv else ""
+            if err == 2:
+                raise OSError(
+                    err,
+                    "CreateProcessAsUserW failed (winerror 2): executable "
+                    f"not found: {exe!r} (missing binary on PATH, or a "
+                    "Windows shell builtin like echo/dir)")
+            raise OSError(
+                err, f"CreateProcessAsUserW failed (winerror {err}) for {exe!r}")
         proc = pi.hProcess
         thread = pi.hThread
 
