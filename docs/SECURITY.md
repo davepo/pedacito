@@ -186,7 +186,7 @@ Every tool path goes through `security.resolve_safe_path(root, target)`:
    call raises `SecurityError`.
 
 Callers include the read, edit, write and rename tools (`pedacito/tools.py`,
-`pedacito/edits.py`, `pedacito/loop.py`, `pedacito/workspace.py`), the
+`pedacito/edits.py`, `pedacito/loop/`, `pedacito/workspace.py`), the
 deterministic codemod surface (`pedacito/codemod.py`, which also applies the
 same containment to every file a recipe would add or update), the plan
 checker (`pedacito/plan.py`, which resolves the plan path and every file mention
@@ -926,6 +926,32 @@ are redacted before they reach the page, and the page renders them as text, neve
 HTML. Session ids are checked against a plain identifier pattern before they are placed
 in a daemon URL.
 
+## v0.5.1 automation and relay boundaries
+
+- **`auto-classified` is not a policy bypass.** Its input probe marks suspicious
+  observations, and the output layer applies deterministic rules before an
+  optional fast-model classifier. Ambiguous, timed-out or failed classification
+  denies the action. Existing `EXEC_FIELDS`, project-trust checks, safe-path
+  checks, permission decisions and the D14 sandbox gate still apply; safe mode
+  remains read-only.
+- **The Blackboard is local coordination, not authorization.** The
+  `/v1/blackboard/*` routes are served only by the loopback daemon and require
+  its bearer token. Messages are scoped to a project or global scope, and path
+  locks are advisory coordination hints; they do not grant file access or
+  replace `security.resolve_safe_path` and write checks.
+- **Permission Relay is opt-in and trust-gated.** `permission_relay_channels`
+  is in `config.EXEC_FIELDS`; an untrusted project config cannot select an
+  outbound relay destination. Before sending, each URL passes
+  `security.ssrf_error` and `security.resolve_checked`; the request is pinned
+  to the validated IP, environment proxies are disabled, and redirects are not
+  followed. Bodies are redacted and scanned with
+  `security.scan_text_for_secrets`; a residual secret aborts delivery.
+- **Remote decisions fail closed.** A callback must match a live, one-time
+  request id and an HMAC-SHA256 signature over the canonical request/decision
+  body. Expired, replayed, unknown or invalid callbacks, relay timeouts and
+  errors deny the permission rather than approving it. `permission_relay_timeout_s`
+  defaults to 120 seconds; the relay send itself is bounded to five seconds.
+
 ## Autopsy, tool inspector and `--allow-tool`
 
 - `pedacito autopsy`, the GUI "Why did this fail?" item and `GET /api/autopsy` only read
@@ -939,6 +965,73 @@ in a daemon URL.
   pruning removed. It never overrides `allow_*` settings, the capability and consent gates,
   project trust, the policy engine or the permission broker. An allowed tool still asks for
   each permission it needs.
+
+## MCP 2.0, pluggable web search and taint quarantine (v0.5.2)
+
+- **MCP 2.0** speaks protocol `2025-03-26` (accepting `2024-11-05`). Named servers may add
+  `scopes`, an `oauth` table (`client_id`, `authorization_url`, `token_url`), and
+  `allow_sampling` / `allow_elicitation` (both default false). OAuth uses **OAuth 2.1 + PKCE
+  S256** with a constant-time `state` check, a loopback callback, and an HTTPS-only token
+  exchange with `allow_redirects=False` and an SSRF check; tokens live in the OS keyring
+  (service `pedacito-mcp-oauth`) and refresh automatically. Tool `annotations`
+  (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) fold into a
+  `risk_level`; a `destructiveHint`/`openWorldHint` tool, or a tool on an untrusted server,
+  always requires the permission broker and can never be auto-approved.
+- **Server-initiated sampling/elicitation** (`sampling/createMessage`, `elicitation/create`)
+  are denied unless the server opts in *and* the broker approves; sampled text is capped
+  (`max_tokens <= 1024`), scanned for secrets, redacted, and tagged untrusted.
+- **Pluggable web search** (`web_search_provider`, `searxng_url`, `web_search_api_key_env`,
+  `web_search_allow_domains`, `web_search_deny_domains`) pins every provider request through
+  `webfetch._PinnedAdapter` with `trust_env=False` and `allow_redirects=False`, refuses
+  loopback/private/metadata targets unless explicitly listed in `fetch_allowed_hosts`, and
+  falls back to DuckDuckGo when a provider is unconfigured or unreachable. All of these are
+  `EXEC_FIELDS`, so an untrusted `.pedacito.toml` cannot enable them.
+- **Taint quarantine** (`taint_mode`, default `warn`) records untrusted observations on the
+  active session. Under `strict` (or `warn` with a detected injection) the turn is
+  quarantined: mutating capabilities (`shell`, `write`, network exfiltration, destructive MCP)
+  cannot be auto-approved by `auto-safe`/`auto-classified` and must pass the human broker, or
+  fail closed unattended with a `taint_quarantined` event.
+- **`pdc mcp serve`** exposes only read-only Pedacito tools (`find`, `outline`, `callers`,
+  `context`, `read`) over stdio, all behind `resolve_safe_path` and the sensitive-file
+  exclusions, with UTF-8 stdio on every platform.
+
+## Package registries and review artifacts (v0.5.2)
+
+**Registries.** A registry is only an index, and its entries are inert metadata. `pdc pkg install NAME` from a registry:
+
+1. stages the package in a temporary directory (Git uses argv-only `git` with `shell=False`; local sources refuse links and reparse points);
+2. checks the staged tree digest against the entry's `sha256` and refuses on any mismatch, including a single changed byte;
+3. checks the manifest's name and version against the entry;
+4. runs `packages.audit_package` and refuses high-risk packages unless `--allow-untrusted` confirms them.
+
+Only then does the package enter the normal install path, where it stays untrusted until `pdc trust --package`. HTTPS indexes go through the SSRF-pinned adapter: the host is resolved once, every returned address is judged, the connection is pinned to the validated IP, and redirects are refused. An index that contains credential-like text is never cached. `package_registries` is in `EXEC_FIELDS`, so a project file cannot add a registry without `pedacito trust`.
+
+**Review artifacts.** Artifacts are generated deterministically, with no model call and no network. Each body loses external `<script src>`, `<link>`, embed tags, `@import` and remote `http(s)://` subresources, then goes through the export redactor and is capped at 512 KB before it is stored. Artifact IDs must match `^[A-Za-z0-9._-]+$` and may not be Windows device names or contain traversal. The GUI serves artifacts with the opaque-origin preview CSP (`sandbox allow-scripts allow-forms allow-modals`, no `allow-same-origin`) and frames them with `sandbox="allow-scripts"`, so a panel cannot reach the GUI origin. `pdc export --include-artifacts` embeds SVG as `data:` images and HTML as escaped source, under `default-src 'none'; style-src 'unsafe-inline'; img-src data:`, so no artifact body runs in an export.
+
+## Secure remote workspace & mobile PWA
+
+`pdc serve --host ADDR --allow-remote` exposes the web GUI over the network as a
+mobile-review PWA, strictly opt-in and read-only by default. The hard invariants:
+
+- **Non-loopback bind is refused** unless `--allow-remote` is passed **and** TLS is
+  configured (`--tls-cert` + `--tls-key`, or `--tls-self-signed` minting an ephemeral
+  self-signed certificate via argv-only `openssl`), or an explicit `--insecure-lan-http`
+  is passed for a trusted VPN/SSH tunnel (with a loud warning).
+- **Device pairing** (`PairingManager`): a one-time 8-character code (5-min TTL,
+  constant-time `hmac.compare_digest`) exchanges at `POST /api/remote/pair` for a
+  short-lived HMAC-SHA256 bearer token (`remote_token_ttl_s`, default 1 h, capped 24 h),
+  revocable at `POST /api/remote/revoke`.
+- **CSRF & rate limiting**: mutating requests require `Authorization: Bearer <token>` and a
+  matching `X-Pedacito-CSRF`; a per-IP token bucket limits pairing (5 / 5 min) and API
+  requests (120 / min), returning HTTP 429.
+- **Read-only by default** (`remote_read_only = true`): remote/PWA sessions inspect diffs,
+  status and logs and approve/deny permission prompts via `POST /api/remote/permission`,
+  but cannot write files or run shell commands unless `--remote-write` is passed.
+- `remote_allow`, `remote_token_ttl_s` and `remote_read_only` are `EXEC_FIELDS`, so an
+  untrusted `.pedacito.toml` cannot enable a remote bind. `pdc connect user@host:/project`
+  opens an argv-only `ssh -N -L` tunnel and rejects leading `-` targets, so SSH option
+  injection is impossible. The PWA service worker caches only the static UI shell, never
+  API responses or tokens.
 
 ## Reporting a vulnerability
 

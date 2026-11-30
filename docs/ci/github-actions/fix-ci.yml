@@ -1,0 +1,65 @@
+# Diagnose a failed CI run and stage a bounded fix in an isolated worktree.
+#
+# Safety contract:
+#   * the fix is staged in `.pedacito/worktrees/fix-ci-*` on a `pedacito/*`
+#     branch and never committed or pushed by this workflow;
+#   * the redacted proposal is uploaded as an artifact for human review;
+#   * `git push` and `git push --force` never run here.
+name: Pedacito fix-ci
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: GitHub Actions run id
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: write
+
+jobs:
+  diagnose:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install Pedacito
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+      - name: Stage a bounded fix (never pushes)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PEDACITO_BASE_URL: ${{ secrets.PEDACITO_BASE_URL }}
+          PEDACITO_API_KEY: ${{ secrets.PEDACITO_API_KEY }}
+        run: |
+          RUN_ID="${{ github.event.workflow_run.id || inputs.run_id }}"
+          python -m pedacito fix-ci . --run-id "$RUN_ID" --worktree --json \
+            > pedacito-fix-ci.json || true
+          cat pedacito-fix-ci.json
+      - name: Upload the redacted proposal
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pedacito-fix-ci-proposal
+          path: |
+            pedacito-fix-ci.json
+            .pedacito/pr_watch/**
+          if-no-files-found: warn
+
+# Review the artifact and the worktree, run the project's tests, then commit
+# and push yourself. This recipe has no push step by design.

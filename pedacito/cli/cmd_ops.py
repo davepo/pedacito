@@ -1,0 +1,1070 @@
+# ruff: noqa: F405, F821
+"""Cmd Ops CLI implementation."""
+
+from __future__ import annotations
+
+from . import common as _common  # noqa: F401
+from .common import *  # noqa: F401, F403
+globals().update({key: value for key, value in vars(_common).items()
+                  if not (key.startswith("__") and key.endswith("__"))})
+
+def _cmd_worktree(args) -> int:
+    """`pedacito worktree create|list|remove`."""
+    from .. import worktree
+    root = Path(args.root).expanduser().resolve() if args.root else Path(".").resolve()
+    try:
+        if args.action == "create":
+            if not args.name:
+                print("worktree create needs a NAME", file=sys.stderr)
+                return 2
+            policy = str(getattr(args, "dirty", "refuse") or "refuse")
+            dirty = worktree.dirty_files(root)
+            if dirty and policy == "refuse":
+                listed = ", ".join(dirty[:20])
+                if len(dirty) > 20:
+                    listed += f" (+{len(dirty) - 20} more)"
+                print("worktree create: the working tree has uncommitted "
+                      f"changes: {listed}\n"
+                      "  Commit or stash them first, or pass --dirty "
+                      "carry_over (copy them into the worktree) or --dirty "
+                      "stash (stash them first).", file=sys.stderr)
+                return 2
+            dest = worktree.create(root, args.name, base=args.base,
+                                   dirty_policy=policy)
+            print(f"Worktree: {dest}")
+            if dirty and policy == "carry_over":
+                print(f"Carried {len(dirty)} uncommitted file(s) into the "
+                      "worktree; the original checkout is unchanged.")
+                print("Commit them there before removing it, or `pdc worktree "
+                      "remove` will need --force to discard them.")
+            elif dirty and policy == "stash":
+                print(f"Stashed {len(dirty)} uncommitted file(s) before "
+                      "creating the worktree.")
+            print(f"Run there with:  cd {dest} && pedacito auto ...")
+            return 0
+        if args.action == "list":
+            entries = worktree.list_paths(root)
+            for path, branch in entries:
+                print(f"{path}  [{branch}]")
+            return 0
+        if args.action == "remove":
+            if not args.name:
+                print("worktree remove needs a NAME", file=sys.stderr)
+                return 2
+            branch = worktree.branch_name(args.name)
+            deleted = worktree.remove(root, args.name, force=args.force,
+                                      delete_branch=not args.keep_branch)
+            print(f"Removed worktree {args.name}")
+            if args.keep_branch:
+                print(f"Kept branch {branch}")
+            elif deleted:
+                print(f"Deleted branch {branch}")
+            elif worktree.branch_exists(root, args.name):
+                print(f"Kept branch {branch} (still checked out elsewhere)")
+            else:
+                print(f"Branch {branch} was not present; nothing to delete")
+            return 0
+        print(f"unknown worktree action: {args.action}", file=sys.stderr)
+        return 2
+    except worktree.WorktreeError as e:
+        print(f"worktree error: {e}", file=sys.stderr)
+        return 1
+
+
+def _gitops_client(args):
+    """(client, cfg) for drafting commit/PR text; (None, None) for --no-model.
+
+    Constructing the client is local and makes no network call. Any config or
+    client problem falls back to the deterministic offline draft instead of
+    blocking the commit."""
+    if getattr(args, "no_model", False):
+        return None, None
+    try:
+        cfg = _light_config(args)
+    except ConfigError:
+        return None, None
+    if not str(getattr(cfg, "model", "") or ""):
+        return None, cfg
+    try:
+        return LLMClient(cfg), cfg
+    except Exception:
+        return None, cfg
+
+
+def _confirm_git_action(prompt: str) -> bool:
+    if not sys.stdin.isatty():
+        print("Refusing to continue without -y/--yes in a non-interactive "
+              "shell.", file=sys.stderr)
+        return False
+    try:
+        answer = input(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print(file=sys.stderr)
+        return False
+    return answer in ("y", "yes")
+
+
+def _cmd_commit(args) -> int:
+    """`pedacito commit`: stage/review, scan and commit locally (no push)."""
+    from .. import gitops
+    root = _root(args)
+    client, cfg = _gitops_client(args)
+    try:
+        if getattr(args, "all", False):
+            gitops.stage_all_files(root)
+        status = gitops.status_hunks(root)
+        if not status["staged"]:
+            print("Nothing is staged. Stage files first or pass --all.",
+                  file=sys.stderr)
+            return 1
+        findings = gitops.scan_staged_secrets(root)
+        if findings:
+            print("Secret pre-flight found possible credentials in the "
+                  "staged diff:", file=sys.stderr)
+            for finding in findings[:8]:
+                print(f"  - {finding.kind} at {finding.file}:{finding.line} "
+                      f"({finding.masked_preview})", file=sys.stderr)
+            if not getattr(args, "allow_secrets", False):
+                print("Refusing to commit. Remove the secret, or pass "
+                      "--allow-secrets only if it is not a real credential.",
+                      file=sys.stderr)
+                return 1
+            print("Continuing because --allow-secrets was given.",
+                  file=sys.stderr)
+        message = str(getattr(args, "message", None) or "").strip()
+        if not message:
+            message = gitops.draft_commit_message(root, client=client, cfg=cfg)
+        print(f"Branch: {status['branch'] or '(detached)'}")
+        for path in status["staged"]:
+            print(f"  staged {path}")
+        print(f"Message: {message}")
+        if not getattr(args, "yes", False) \
+                and not _confirm_git_action("Create this commit? [y/N] "):
+            print("Commit cancelled.", file=sys.stderr)
+            return 1
+        result = gitops.create_commit(
+            root, message, allow_secrets=getattr(args, "allow_secrets", False))
+    except gitops.GitOpsError as e:
+        print(f"commit: {e}", file=sys.stderr)
+        return 1
+    sha = str(result.get("commit") or "")
+    print(f"Committed {sha[:12]}: {result['message']}")
+    print("Nothing was pushed; push the branch yourself when ready.")
+    return 0
+
+
+def _cmd_pr(args) -> int:
+    """`pedacito pr`: draft (and with gh, open) a pull request; never pushes."""
+    from .. import gitops
+    if getattr(args, "watch", False):
+        return _cmd_pr_watch(args)
+    root = _root(args)
+    client, cfg = _gitops_client(args)
+    title = str(getattr(args, "title", None) or "").strip()
+    body = str(getattr(args, "body", None) or "").strip()
+    try:
+        if not title or not body:
+            draft = gitops.draft_pr(root, client=client, cfg=cfg,
+                                    base=args.base)
+            title = title or draft["title"]
+            body = body or draft["body"]
+        print(f"Base: {args.base}")
+        print(f"Title: {title}")
+        print("Body:")
+        print(body)
+        if getattr(args, "dry_run", False):
+            print("Dry run only: no pull request was created.", file=sys.stderr)
+            return 0
+        if not getattr(args, "yes", False) \
+                and not _confirm_git_action("Open this pull request? [y/N] "):
+            print("Pull request cancelled.", file=sys.stderr)
+            return 1
+        result = gitops.create_pr(root, title, body, base=args.base,
+                                  draft=getattr(args, "draft", False))
+    except gitops.GitOpsError as e:
+        print(f"pr: {e}", file=sys.stderr)
+        return 1
+    print(result.get("url") or result.get("output") or "Pull request created.")
+    print("Pedacito did not push the branch; gh opened the PR from the "
+          "branch as published.", file=sys.stderr)
+    return 0
+
+
+# --- CI and PR-watch workflows (WP-5201) ----------------------------------
+
+def _ci_root(args) -> Path:
+    """The project directory for `issue`/`review`/`fix-ci` (positional)."""
+    raw = getattr(args, "project", None) or "."
+    return Path(str(raw)).expanduser().resolve()
+
+
+def _ci_sandbox_gate(args, *, writes: bool) -> bool:
+    """Apply the D14 unattended gate before a CI workflow can write.
+
+    The isolated worktree is git isolation, not an OS sandbox; an unattended
+    fix that writes or runs commands still needs an active sandbox backend.
+    Analysis-only and dry runs skip the gate.
+    """
+    if not writes:
+        return True
+    from .. import sandbox as sandbox_mod
+    try:
+        cfg = _light_config(args)
+        sandbox_mod.enforce_unattended_gate(cfg, requires_sandbox=True)
+    except sandbox_mod.SandboxRefused as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
+def _print_ci_result(result: dict, *, json_out: bool) -> None:
+    import json as _json
+    if json_out:
+        print(_json.dumps(result, ensure_ascii=False, default=str))
+        return
+    action = result.get("action") or "ci"
+    if action == "issue-to-pr":
+        issue = result.get("issue") or {}
+        print(f"Issue #{issue.get('number') or issue.get('ref')}: "
+              f"{issue.get('title') or ''}")
+        if result.get("dry_run"):
+            print("Dry run: no branch, model call or write.")
+            print(result.get("task") or "")
+            return
+        if result.get("branch"):
+            print(f"Branch: {result['branch']}")
+        if result.get("draft"):
+            print("Draft PR title: " + str(result["draft"].get("title") or ""))
+        runner = result.get("runner") or {}
+        if runner.get("skipped"):
+            print("Task prepared only (--no-model).")
+        elif result.get("ok"):
+            print("Implementation task finished. Review the diff, run the "
+                  "tests, then commit and push yourself.")
+        else:
+            print(f"Task failed: {result.get('error') or runner.get('error')}",
+                  file=sys.stderr)
+        return
+    if action == "review-pr":
+        target = result.get("pr") or "(branch against "\
+            + str(result.get("base")) + ")"
+        print(f"PR: {target}")
+        print(f"Files: {len(result.get('files') or [])}  "
+              f"+{result.get('added', 0)} / -{result.get('removed', 0)}")
+        findings = result.get("secret_findings") or []
+        if findings:
+            print(f"Secret scan: {len(findings)} possible finding(s)")
+        print()
+        print(result.get("body") or "")
+        if result.get("posted"):
+            print("\nPosted as a PR comment (never approves or merges).")
+        elif result.get("dry_run"):
+            print("\nDry run: no comment was posted.")
+        return
+    if action == "fix-ci":
+        print(f"CI source: {result.get('log_source')}")
+        for key in ("proposal", "worktree", "branch"):
+            if result.get(key):
+                print(f"{key.capitalize()}: {result[key]}")
+        if result.get("needs_worktree"):
+            print("Re-run with --worktree to stage a bounded fix in an "
+                  "isolated worktree.")
+        elif result.get("worktree"):
+            print("Fix staged locally. Pedacito never pushes; review and "
+                  "publish it yourself.")
+        return
+    if action == "pr-watch":
+        print(f"PR #{result.get('pr')}: {len(result.get('failures') or [])} "
+              f"failed check(s), "
+              f"{len(result.get('actionable_reviews') or [])} actionable "
+              f"review(s) after {result.get('cycles', 0)} cycle(s)")
+        for item in result.get("proposals") or []:
+            if item.get("proposal"):
+                print(f"  proposal: {item['proposal']}")
+            if item.get("worktree"):
+                print(f"  worktree: {item['worktree']}")
+            if item.get("error"):
+                print(f"  error: {item['error']}", file=sys.stderr)
+        print("Nothing was pushed; review the proposal and push yourself.")
+        return
+    print(str(result))
+
+
+def _cmd_issue(args) -> int:
+    """`pedacito issue`: turn an issue into a bounded local implementation."""
+    from .. import ci_workflows
+    json_out = bool(getattr(args, "json", False))
+    runner = None
+    if getattr(args, "no_model", False):
+        def runner(*_a, **_kw):  # noqa: ANN001 - local sentinel
+            return {"ok": True, "skipped": True}
+    writes = (bool(getattr(args, "apply", False))
+              and not bool(getattr(args, "dry_run", False))
+              and not bool(getattr(args, "no_model", False)))
+    if writes and not _ci_sandbox_gate(args, writes=True):
+        return 2
+    try:
+        result = ci_workflows.run_issue_to_pr(
+            _ci_root(args), args.ref,
+            apply=bool(getattr(args, "apply", False)),
+            branch=getattr(args, "branch", None),
+            draft=bool(getattr(args, "draft", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            json_out=json_out, runner=runner)
+    except ci_workflows.CiError as exc:
+        print(f"issue: {exc}", file=sys.stderr)
+        return 1
+    _print_ci_result(result, json_out=json_out)
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_review(args) -> int:
+    """`pedacito review`: a redacted PR/branch review, with optional post."""
+    from .. import ci_workflows
+    json_out = bool(getattr(args, "json", False))
+    runner = None if getattr(args, "no_model", False) else \
+        ci_workflows._default_agent_runner
+    try:
+        result = ci_workflows.run_review_pr(
+            _ci_root(args), base=str(getattr(args, "base", "main") or "main"),
+            pr=getattr(args, "pr", None),
+            post=bool(getattr(args, "post", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            json_out=json_out,
+            no_model=bool(getattr(args, "no_model", False)),
+            runner=runner)
+    except ci_workflows.CiError as exc:
+        print(f"review: {exc}", file=sys.stderr)
+        return 1
+    _print_ci_result(result, json_out=json_out)
+    return 0
+
+
+def _cmd_fix_ci(args) -> int:
+    """`pedacito fix-ci`: diagnose failing CI and stage a bounded fix."""
+    from .. import ci_workflows
+    json_out = bool(getattr(args, "json", False))
+    writes = (bool(getattr(args, "worktree", False))
+              and not bool(getattr(args, "dry_run", False)))
+    if writes and not _ci_sandbox_gate(args, writes=True):
+        return 2
+    try:
+        result = ci_workflows.run_fix_ci(
+            _ci_root(args),
+            pr=getattr(args, "pr", None),
+            run_id=getattr(args, "run_id", None),
+            log_file=getattr(args, "log", None),
+            worktree=bool(getattr(args, "worktree", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            json_out=json_out)
+    except ci_workflows.CiError as exc:
+        print(f"fix-ci: {exc}", file=sys.stderr)
+        return 1
+    _print_ci_result(result, json_out=json_out)
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_pr_watch(args) -> int:
+    """`pedacito pr --watch`: poll one PR and stage bounded fixes."""
+    from .. import pr_watch
+    json_out = bool(getattr(args, "json", False))
+    if not bool(getattr(args, "dry_run", False)) \
+            and not _ci_sandbox_gate(args, writes=True):
+        return 2
+    try:
+        result = pr_watch.watch_pr(
+            _root(args),
+            pr=getattr(args, "pr", None),
+            interval=float(getattr(args, "interval", 30.0) or 30.0),
+            max_cycles=int(getattr(args, "max_cycles", 20) or 20),
+            max_cost=float(getattr(args, "max_cost", 0.0) or 0.0),
+            once=bool(getattr(args, "once", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            json_out=json_out)
+    except (pr_watch.PrWatchError, pr_watch.ci.CiError) as exc:
+        print(f"pr --watch: {exc}", file=sys.stderr)
+        return 1
+    _print_ci_result(result, json_out=json_out)
+    return 0 if result.get("ok") else 1
+
+
+
+def _cmd_daemon(args) -> int:
+    """`pedacito daemon [start|stop|status|sessions]` (loopback-only)."""
+    from .. import daemon as daemon_mod
+
+    action = str(getattr(args, "action", "status") or "status").lower()
+    json_out = bool(getattr(args, "json", False))
+    state_dir = getattr(args, "state_dir", None)
+    if action == "status":
+        status = daemon_mod.daemon_status(state_dir)
+        status.pop("token", None)
+        info = status.get("info")
+        if isinstance(info, dict):
+            info.pop("token", None)
+        if json_out:
+            print(json.dumps(status, default=str))
+            return 0
+        if not status.get("running"):
+            print("daemon not running")
+            return 0
+        health = status.get("health") or {}
+        print(f"daemon running at {info.get('url') if info else ''} "
+              f"(pid {info.get('pid') if info else '?'}, "
+              f"sessions {health.get('sessions', 0)}, "
+              f"protocol {status.get('protocol_version')})")
+        return 0
+    if action == "stop":
+        info = daemon_mod.read_daemon_info(state_dir)
+        if info is None:
+            if json_out:
+                print(json.dumps({"ok": True, "running": False}))
+            else:
+                print("daemon not running")
+            return 0
+        code, body = daemon_mod.daemon_request(
+            "POST", "/v1/shutdown", {}, state_dir=state_dir, timeout=3.0)
+        acknowledged = code in (200, 202) and bool(
+            body.get("stopping") or body.get("ok"))
+        # Poll briefly (up to 3s) for the process/health endpoint to exit. The
+        # stop request is a success the moment the daemon acknowledges it, so
+        # `ok` must not read False just because the exit takes a moment.
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if daemon_mod.read_daemon_info(state_dir) is None:
+                break
+            time.sleep(0.05)
+        stopped = daemon_mod.read_daemon_info(state_dir) is None
+        ok = acknowledged or stopped
+        if json_out:
+            print(json.dumps({"ok": ok, "running": not stopped,
+                              "response": body}))
+        else:
+            print("daemon stopped" if stopped
+                  else f"daemon stop requested (status {code})")
+        return 0 if ok else 1
+    if action == "sessions":
+        if daemon_mod.read_daemon_info(state_dir) is None:
+            if json_out:
+                print(json.dumps({"sessions": []}))
+            else:
+                print("daemon not running")
+            return 0
+        code, body = daemon_mod.daemon_request(
+            "GET", "/v1/sessions", state_dir=state_dir, timeout=3.0)
+        if json_out:
+            print(json.dumps(body, default=str))
+            return 0 if code == 200 else 1
+        if code != 200:
+            print(f"daemon error: {body.get('error') or code}",
+                  file=sys.stderr)
+            return 1
+        sessions = body.get("sessions") or []
+        if not sessions:
+            print("no active sessions")
+            return 0
+        for ws in sessions:
+            branch = ws.get("worktree_branch") or ""
+            extra = f" worktree={branch}" if branch else ""
+            print(f"{ws.get('session_id')}  {ws.get('state')}  "
+                  f"{ws.get('root')}{extra}")
+        return 0
+
+    if action != "start":
+        print(f"unknown daemon action: {action}", file=sys.stderr)
+        return 2
+    if daemon_mod.read_daemon_info(state_dir) is not None:
+        status = daemon_mod.daemon_status(state_dir)
+        info = status.get("info") or {}
+        if json_out:
+            info.pop("token", None)
+            print(json.dumps({"ok": True, "already_running": True,
+                              **status}, default=str))
+        else:
+            print(f"daemon already running at {info.get('url')}")
+        return 0
+    port = int(getattr(args, "port", 0) or 0)
+    channels_arg = getattr(args, "channels", None)
+    cfg = (_light_config(args)
+           if (channels_arg or getattr(args, "foreground", False)) else None)
+    if channels_arg and cfg is not None:
+        # BUG-5109: say why a `--channels` selection is a no-op instead of
+        # silently starting with an empty relay.
+        warning = _channels_warning(cfg, channels_arg)
+        if warning:
+            print(f"warning: {warning}", file=sys.stderr)
+    if not getattr(args, "foreground", False):
+        import subprocess
+        cmd = [sys.executable, "-m", "pedacito", "daemon", "start",
+               "--foreground"]
+        if port:
+            cmd += ["--port", str(port)]
+        if state_dir:
+            cmd += ["--state-dir", str(state_dir)]
+        if channels_arg:
+            cmd += ["--channels", str(channels_arg)]
+        kwargs: dict = {"shell": False, "stdin": subprocess.DEVNULL,
+                        "stdout": subprocess.DEVNULL,
+                        "stderr": subprocess.DEVNULL}
+        if os.name == "nt":
+            kwargs["creationflags"] = (0x00000008 | 0x00000200)  # detached
+        else:
+            kwargs["start_new_session"] = True
+        try:
+            subprocess.Popen(cmd, **kwargs)
+        except OSError as exc:
+            print(f"daemon start failed: {exc}", file=sys.stderr)
+            return 1
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            info = daemon_mod.read_daemon_info(state_dir)
+            if info is not None:
+                info = dict(info)
+                info.pop("token", "")   # the discovery file is the token carrier
+                if json_out:
+                    print(json.dumps({"ok": True, "running": True, **info},
+                                     default=str))
+                else:
+                    print(f"daemon started at {info.get('url')} "
+                          f"(pid {info.get('pid')})")
+                return 0
+            time.sleep(0.1)
+        print("daemon start timed out; no discovery file appeared",
+              file=sys.stderr)
+        return 1
+
+    if cfg is None:
+        cfg = _light_config(args)
+    relay_channels = _channels_for(args, cfg)
+    server = daemon_mod.DaemonServer(port=port, state_dir=state_dir,
+                                     runner=daemon_mod.run_task_in_session,
+                                     channels=relay_channels)
+    info = server.start()
+    if json_out:
+        payload = dict(info)
+        payload.pop("token", None)
+        print(json.dumps(payload, default=str))
+    else:
+        print(f"daemon listening at {info['url']} (pid {info['pid']})")
+        print("the bearer token is in the discovery file (daemon.json)")
+        print("Ctrl-C stops it.")
+    try:
+        while not server._stopped.wait(0.5):
+            pass
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop()
+    return 0
+
+
+def _cmd_schedule(args) -> int:
+    """`pedacito schedule list|add|remove|run-once|start`: local cron tasks."""
+    from .. import scheduler
+    from .. import sandbox as sandbox_mod
+
+    action = str(getattr(args, "action", "list") or "list")
+    json_out = bool(getattr(args, "json", False))
+    if action == "list":
+        specs = scheduler.load_schedules()
+        if json_out:
+            print(json.dumps({"schedules": [scheduler.spec_to_dict(s) for s in specs]},
+                             ensure_ascii=False))
+        else:
+            if not specs:
+                print("No schedules. Add one with `pedacito schedule add "
+                      "--id NAME --cron '0 9 * * 1-5' --task '...'`.")
+            for s in specs:
+                state = "" if s.enabled else " (disabled)"
+                print(f"{s.id}\t{s.cron}\t{s.project}\t{s.task}{state}")
+        return 0
+
+    if action == "add":
+        spec_id = str(getattr(args, "id", "") or "").strip()
+        cron = str(getattr(args, "cron", "") or "").strip()
+        task = str(getattr(args, "task", "") or "").strip()
+        if not spec_id:
+            print("ERROR: --id is required for `schedule add`", file=sys.stderr)
+            return 2
+        err = scheduler.validate_cron(cron)
+        if err:
+            print(f"ERROR: {err}", file=sys.stderr)
+            return 2
+        if not task:
+            print("ERROR: --task is required for `schedule add`", file=sys.stderr)
+            return 2
+        project = Path(getattr(args, "project", None) or ".").expanduser().resolve()
+        spec = scheduler.ScheduleSpec(
+            id=spec_id, cron=cron, project=project.as_posix(), task=task,
+            mode=str(getattr(args, "mode", "auto") or "auto"),
+            max_cost_usd=float(getattr(args, "max_cost", 0.50) or 0.0),
+            max_minutes=float(getattr(args, "max_minutes", 10.0) or 0.0),
+            enabled=True)
+        if not scheduler.add_schedule(spec):
+            print(f"ERROR: a schedule named '{spec_id}' already exists",
+                  file=sys.stderr)
+            return 2
+        try:
+            nxt = scheduler.next_run(cron, datetime.now())
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if json_out:
+            print(json.dumps({"added": scheduler.spec_to_dict(spec),
+                              "next_run": nxt.isoformat()}, ensure_ascii=False))
+        else:
+            print(f"Added schedule '{spec_id}' ({cron}); next run {nxt}.")
+        return 0
+
+    if action == "remove":
+        spec_id = str(getattr(args, "spec_id", "") or getattr(args, "id", "") or "").strip()
+        if not spec_id:
+            print("ERROR: `schedule remove` needs a schedule id", file=sys.stderr)
+            return 2
+        if not scheduler.remove_schedule(spec_id):
+            print(f"ERROR: no schedule named '{spec_id}'", file=sys.stderr)
+            return 2
+        if json_out:
+            print(json.dumps({"removed": spec_id}))
+        else:
+            print(f"Removed schedule '{spec_id}'.")
+        return 0
+
+    if action == "run-once":
+        spec_id = str(getattr(args, "spec_id", "") or "").strip()
+        if not spec_id:
+            print("ERROR: `schedule run-once` needs a schedule id", file=sys.stderr)
+            return 2
+        specs = [s for s in scheduler.load_schedules() if s.id == spec_id]
+        if not specs:
+            print(f"ERROR: no schedule named '{spec_id}'", file=sys.stderr)
+            return 2
+        cfg = _light_config(args)
+        try:
+            outcome = scheduler.run_due(specs[0], cfg, datetime.now(),
+                                        session_id=spec_id)
+        except sandbox_mod.SandboxRefused as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if json_out:
+            print(json.dumps(outcome, ensure_ascii=False))
+        else:
+            print(f"{spec_id}: {outcome['event']} (${outcome['cost_usd']:.4f})")
+        return 0 if outcome.get("ok") else 1
+
+    # action == "start"
+    cfg = _light_config(args)
+    try:
+        result = scheduler.run_scheduler(
+            cfg, poll_seconds=float(getattr(args, "poll_seconds", 15.0) or 15.0))
+    except KeyboardInterrupt:
+        result = {"ran": 0}
+    if json_out:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"Stopped after {result.get('ran', 0)} run(s).")
+    return 0
+
+
+def _cmd_watch(args) -> int:
+    """`pedacito watch [PROJECT] --glob ... -t ...`: debounced file watcher."""
+    from .. import sandbox as sandbox_mod
+    from .. import watcher
+
+    json_out = bool(getattr(args, "json", False))
+    task = str(getattr(args, "task", "") or "").strip()
+    if not task:
+        print("ERROR: --task is required for `pedacito watch`", file=sys.stderr)
+        return 2
+    wait = bool(getattr(args, "wait", False))
+    if wait and not getattr(args, "once", False):
+        print(i18n.t("cli.watch.wait_requires_once"), file=sys.stderr)
+        return 2
+    project = Path(getattr(args, "project", None) or ".").expanduser().resolve()
+    globs = tuple(getattr(args, "glob", None) or ()) or ("*",)
+    rule = watcher.WatchRule(
+        id=f"watch_{project.name or 'root'}",
+        project=project.as_posix(), patterns=tuple(globs), ignore=(),
+        task=task,
+        debounce_ms=int(getattr(args, "debounce_ms", 1500) or 1500),
+        max_cost_usd=float(getattr(args, "max_cost", 0.50) or 0.0),
+        max_minutes=float(getattr(args, "max_minutes", 5.0) or 0.0))
+    cfg = _light_config(args)
+    try:
+        if getattr(args, "once", False):
+            result = watcher.watch_once(rule, cfg, wait=wait)
+        else:
+            result = watcher.run_watcher(rule, cfg)
+    except sandbox_mod.SandboxRefused as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    if json_out:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        if result.get("fired"):
+            changed = ", ".join(result.get("changed", [])[:10])
+            print(f"fired task ({changed})")
+        elif result.get("timed_out"):
+            print(i18n.t("cli.watch.timed_out",
+                         minutes=float(getattr(args, "max_minutes", 5.0)
+                                       or 0.0)))
+        else:
+            print("no changes")
+    return 0
+
+
+def _session_summary(ws: dict) -> str:
+    """A compact human summary of one live session, for `agents attach`."""
+    lines = [f"session   {ws.get('session_id') or ''}",
+             f"state     {ws.get('state') or ''}"]
+    task = str(ws.get("task") or "").strip()
+    if task:
+        lines.append(f"task      {task}")
+    branch = str(ws.get("worktree_branch") or "")
+    root = str(ws.get("root") or "")
+    lines.append(f"root      {root}" + (f"  (worktree {branch})" if branch else ""))
+    prog = ws.get("progress") or {}
+    phase = str(prog.get("phase") or "")
+    step = int(prog.get("step") or 0)
+    max_steps = int(prog.get("max_steps") or 0)
+    if phase or step:
+        step_s = f"step {step}" + (f"/{max_steps}" if max_steps else "")
+        lines.append(f"progress  {phase} {step_s}".rstrip())
+    tokens = ws.get("tokens") or {}
+    pt = int(tokens.get("prompt") or 0)
+    ct = int(tokens.get("completion") or 0)
+    tt = int(tokens.get("total") or 0) or (pt + ct)
+    lines.append(f"tokens    {pt} in / {ct} out ({tt} total)")
+    try:
+        cost = float(ws.get("cost_usd") or 0.0)
+    except (TypeError, ValueError):
+        cost = 0.0
+    lines.append(f"cost      ${cost:.4f}")
+    changed = [str(f) for f in (ws.get("changed_files") or [])]
+    if changed:
+        lines.append(f"changed   {', '.join(changed)}")
+    error = str(ws.get("error") or "").strip()
+    if error:
+        lines.append(f"error     {error}")
+    relay = ", ".join(str(c) for c in (ws.get("relay_channels") or []))
+    if relay:
+        lines.append(f"relay     {relay}")
+    return "\n".join(lines)
+
+
+def _cmd_agents(args) -> int:
+    """`pedacito agents [list|attach|steer|cancel|diff] [SESSION_ID]` and its
+    `pedacito sessions` alias: supervise live daemon/background sessions."""
+    from .. import daemon as daemon_mod
+
+    action = str(getattr(args, "action", "list") or "list").lower()
+    sid = str(getattr(args, "session_id", "") or "").strip()
+    json_out = bool(getattr(args, "json", False))
+    state_dir = getattr(args, "state_dir", None)
+    checked_dir = daemon_mod.state_dir_path(state_dir)
+    if action == "list":
+        info = daemon_mod.read_daemon_info(state_dir)
+        if info is None:
+            if json_out:
+                out_obj: dict[str, Any] = {"sessions": []}
+                if state_dir:
+                    out_obj["state_dir"] = str(checked_dir)
+                print(json.dumps(out_obj))
+            else:
+                print(f"daemon not running (state dir: {checked_dir})")
+            return 0
+        code, body = daemon_mod.daemon_request(
+            "GET", "/v1/sessions", state_dir=state_dir, timeout=3.0)
+        sessions = (body.get("sessions") or []) if code == 200 else []
+        # `--channels` narrows the list to sessions using the named relay
+        # channels (empty = show every live session).
+        wanted = {n.strip().lower() for n in
+                  str(getattr(args, "channels", "") or "").split(",")
+                  if n.strip()}
+        if wanted:
+            sessions = [
+                ws for ws in sessions
+                if wanted & {str(c).lower() for c in (ws.get("relay_channels") or [])}
+            ]
+        if json_out:
+            print(json.dumps({"sessions": sessions}, default=str))
+            return 0 if code == 200 else 1
+        if code != 200:
+            print(f"daemon error: {body.get('error') or code}",
+                  file=sys.stderr)
+            return 1
+        if not sessions:
+            print(f"no active sessions (state dir: {checked_dir})")
+            return 0
+        for ws in sessions:
+            branch = ws.get("worktree_branch") or ""
+            task = str(ws.get("task") or "")[:40]
+            extra = f" worktree={branch}" if branch else ""
+            relay = ", ".join(str(c) for c in (ws.get("relay_channels") or []))
+            rinfo = f" relay=[{relay}]" if relay else ""
+            print(f"{ws.get('session_id')}  {ws.get('state')}  "
+                  f"{ws.get('root')}{extra}{rinfo}  {task}")
+        return 0
+    if not sid:
+        print(f"usage: pedacito agents {action} SESSION_ID", file=sys.stderr)
+        return 2
+    code = 0
+    body: dict = {}
+    if action == "attach":
+        code, body = daemon_mod.daemon_request(
+            "POST", "/v1/sessions",
+            {"session_id": sid, "client_id": "cli"}, state_dir=state_dir,
+            timeout=3.0)
+    elif action == "steer":
+        message = str(getattr(args, "message", "") or "").strip()
+        if not message:
+            print("usage: pedacito agents steer SESSION_ID --message TEXT",
+                  file=sys.stderr)
+            return 2
+        code, body = daemon_mod.daemon_request(
+            "POST", f"/v1/sessions/{sid}/steer",
+            {"message": message}, state_dir=state_dir, timeout=3.0)
+    elif action == "cancel":
+        code, body = daemon_mod.daemon_request(
+            "POST", f"/v1/sessions/{sid}/cancel", {}, state_dir=state_dir,
+            timeout=3.0)
+    elif action == "diff":
+        code, body = daemon_mod.daemon_request(
+            "GET", f"/v1/sessions/{sid}/diff", state_dir=state_dir,
+            timeout=3.0)
+    else:
+        print(f"unknown agents action: {action}", file=sys.stderr)
+        return 2
+    if code == 0:
+        print(f"daemon not running (state dir: {checked_dir})",
+              file=sys.stderr)
+        return 1
+    if json_out:
+        print(json.dumps(body, default=str))
+    elif action == "attach":
+        if body.get("ok") or body.get("session_id"):
+            print(_session_summary(body))
+        else:
+            print(f"attach {sid}: {body.get('error') or 'failed'}",
+                  file=sys.stderr)
+    elif action == "diff":
+        print(body.get("diff", "") or "(no diff)")
+    elif body.get("ok"):
+        print(f"{action} {sid}: ok")
+    else:
+        print(f"{action} {sid}: {body.get('error') or body.get('detail') or 'failed'}",
+              file=sys.stderr)
+    return 0 if code in (200, 202) else 1
+
+
+def _channels_warning(cfg, names) -> str:
+    """BUG-5109: the one-line reason a `--channels` selection is inactive."""
+    from .. import channels as channels_mod
+    return channels_mod.selection_warning(cfg, names)
+
+
+def _channels_for(args, cfg) -> list:
+    """Resolve ``--channels`` to the configured relay-channel entries it selects.
+
+    Returns the full `permission_relay_channels` list when the flag is absent,
+    or the subset matched by the given names/kinds otherwise. The flag can only
+    narrow to channels already present in the trust-gated config."""
+    from .. import channels as channels_mod
+    names = getattr(args, "channels", None)
+    if not names:
+        return list(getattr(cfg, "permission_relay_channels", None) or [])
+    return channels_mod.select_channels(cfg, names)
+
+
+def _submit_background(args, cfg) -> int:
+    """`ask`/`auto`/`new --background`: submit the task to the loopback daemon
+    (worktree-isolated by default), printing the session id immediately."""
+    from .. import daemon as daemon_mod
+    from .. import sandbox
+    from .. import worktree
+
+    json_out = bool(getattr(args, "json", False))
+    relay_channels = _channels_for(args, cfg)
+    root = _root(args)
+    if args.cmd == "new":
+        root = _new_project_path(getattr(args, "project", root) or root, cfg)
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+    wants_write = bool(getattr(args, "apply", False))
+    wants_shell = bool(getattr(cfg, "allow_shell", False))
+    if wants_write or wants_shell:
+        try:
+            sandbox.enforce_unattended_gate(
+                cfg, background=True,
+                requires_sandbox=bool(wants_shell or wants_write))
+        except sandbox.SandboxRefused as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    worktree_name = ""
+    if not getattr(args, "no_worktree", False) and args.cmd != "new":
+        branch = getattr(args, "worktree_branch", None)
+        worktree_name = str(branch) if branch else args.cmd
+        try:
+            worktree._root(root)
+        except worktree.WorktreeError:
+            worktree_name = ""          # not a git repo: run in place
+
+    if daemon_mod.read_daemon_info() is None:
+        if not getattr(cfg, "daemon_auto_start", False):
+            print("ERROR: no daemon is running. Start one with "
+                  "`pedacito daemon start`, or set daemon_auto_start = true.",
+                  file=sys.stderr)
+            return 1
+        import subprocess
+        cmd = [sys.executable, "-m", "pedacito", "daemon", "start",
+               "--foreground"]
+        kwargs: dict = {"shell": False, "stdin": subprocess.DEVNULL,
+                        "stdout": subprocess.DEVNULL,
+                        "stderr": subprocess.DEVNULL}
+        if os.name == "nt":
+            kwargs["creationflags"] = (0x00000008 | 0x00000200)
+        else:
+            kwargs["start_new_session"] = True
+        try:
+            subprocess.Popen(cmd, **kwargs)
+        except OSError as exc:
+            print(f"daemon start failed: {exc}", file=sys.stderr)
+            return 1
+        deadline = time.time() + 8.0
+        while time.time() < deadline \
+                and daemon_mod.read_daemon_info() is None:
+            time.sleep(0.1)
+    if daemon_mod.read_daemon_info() is None:
+        print("ERROR: the daemon did not start in time.", file=sys.stderr)
+        return 1
+
+    task = str(getattr(args, "task", "") or "").strip()
+    if args.cmd == "new":
+        task = task or str(getattr(args, "project", "") or "")
+
+    code, session = daemon_mod.daemon_request(
+        "POST", "/v1/sessions",
+        {"root": str(root), "worktree": worktree_name,
+         "profile": str(getattr(args, "profile", "") or ""),
+         "background": True, "client_id": "cli",
+         "channels": relay_channels})
+    if code not in (200, 201):
+        print(f"ERROR: daemon refused the session: "
+              f"{session.get('error') or code}", file=sys.stderr)
+        return 1
+    sid = session.get("session_id")
+    code, body = daemon_mod.daemon_request(
+        "POST", f"/v1/sessions/{sid}/prompt",
+        {"task": task, "apply": bool(getattr(args, "apply", False)),
+         "background": True})
+    if code not in (200, 202):
+        print(f"ERROR: daemon refused the task: {body.get('error') or code}",
+              file=sys.stderr)
+        return 1
+    if json_out:
+        print(json.dumps(
+            {"ok": True, "session_id": sid, "state": body.get("state"),
+             "root": session.get("root"),
+             "worktree_branch": session.get("worktree_branch")},
+            default=str))
+    else:
+        branch = session.get("worktree_branch") or ""
+        extra = f" worktree={branch}" if branch else ""
+        print(f"background session {sid} started{extra}")
+    return 0
+
+
+def _cmd_serve(args) -> int:
+    """`pedacito serve`: background dev-server launcher OR secure remote
+    workspace. Dispatch to remote mode when a remote flag is present (or no
+    positional command is given); otherwise keep the dev-server launcher 100%
+    backwards-compatible."""
+    command = [c for c in (getattr(args, "command", None) or []) if c != "--"]
+    remote_flags = (
+        getattr(args, "host", None) is not None
+        or getattr(args, "port", None) is not None
+        or bool(getattr(args, "allow_remote", False))
+        or getattr(args, "tls_cert", None)
+        or bool(getattr(args, "tls_self_signed", False)))
+    if remote_flags or not command:
+        from .. import remote_server
+        cfg = _light_config(args)
+        root = _root(args)
+        return remote_server.run_remote(
+            host=getattr(args, "host", None) or "127.0.0.1",
+            port=int(getattr(args, "port", None) or 0),
+            allow_remote=bool(getattr(args, "allow_remote", False)),
+            tls_cert=getattr(args, "tls_cert", None),
+            tls_key=getattr(args, "tls_key", None),
+            tls_self_signed=bool(getattr(args, "tls_self_signed", False)),
+            insecure_lan_http=bool(getattr(args, "insecure_lan_http", False)),
+            remote_write=bool(getattr(args, "remote_write", False)),
+            token_ttl_s=int(getattr(cfg, "remote_token_ttl_s", 3600) or 3600),
+            read_only=bool(getattr(cfg, "remote_read_only", True)),
+            root=str(root) if root is not None else None,
+            profile=getattr(args, "profile", None) or None)
+    from .. import processes
+    root = _root(args)
+    cfg = _light_config(args)
+    if not command:
+        print("Usage: pedacito serve --root PROJ [--name NAME] -- COMMAND...",
+              file=sys.stderr)
+        return 2
+    try:
+        rec = processes.start(
+            root, command, name=getattr(args, "name", "") or "",
+            cfg=cfg,
+            wait=(args.wait if getattr(args, "wait", None) is not None
+                  else cfg.serve_wait))
+    except (OSError, ValueError) as e:
+        print(f"serve error: {e}", file=sys.stderr)
+        return 2
+    print(f"{rec['name']} [{rec.get('status')}] pid {rec.get('pid')}")
+    if rec.get("url"):
+        print(f"url: {rec['url']}")
+    print(f"log: {rec['log']}")
+    return 0 if rec.get("status") == "running" else 1
+
+
+def _cmd_connect(args) -> int:
+    """`pedacito connect user@host:/project`: open an SSH tunnel to a remote
+    workspace and (by default) the local browser at the tunneled port."""
+    from .. import remote_connect
+    return remote_connect.connect(
+        getattr(args, "target", ""),
+        port=getattr(args, "port", None),
+        local_port=getattr(args, "local_port", None),
+        browser=not bool(getattr(args, "no_browser", False)),
+        dry_run=bool(getattr(args, "dry_run", False)))
+
+
+def _cmd_procs(args) -> int:
+    """`pedacito procs`: list, show logs from, or stop background servers."""
+    from .. import processes
+    root = _root(args)
+    action = getattr(args, "action", "list") or "list"
+    name = getattr(args, "name", "") or ""
+    if action == "list":
+        print(processes.render_list(root, all=getattr(args, "all", False)))
+        return 0
+    if not name:
+        print(f"procs {action} needs a process NAME", file=sys.stderr)
+        return 2
+    if action == "logs":
+        print(processes.logs(root, name, tail=args.tail))
+        return 0
+    if action == "stop":
+        print(processes.stop(root, name))
+        return 0
+    print(f"unknown procs action: {action}", file=sys.stderr)
+    return 2
+
+
+
+__all__ = ['_cmd_worktree', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_procs']
+
+_common.forward_handlers(globals(), __all__)

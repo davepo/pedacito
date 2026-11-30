@@ -460,7 +460,7 @@ do:
 | `run` | `allow_shell = true` | Run one command (e.g. `pytest -q`), without a shell, so `&` and `nohup` are rejected and long-lived processes go to `serve`. A quiet GUI/server is stopped after `shell_idle_seconds`. |
 | `serve` | `allow_serve = true` | Start, list, log, or stop a background dev server. The registry and logs live under `.pedacito/procs/`; also `pedacito serve` / `pedacito procs`. The list collapses superseded stopped entries (restart history) behind a count; `procs --all` shows them. |
 | `diagnose` | `allow_shell = true` | Run the detected linter/type checker (`ruff`, `pyflakes`, `flake8`, `mypy`/`pyright` when configured, `npm lint`, `tsc`, `cargo check`, `go vet`, `rubocop`). Also available as `pedacito diagnose`. |
-| `lsp` | `allow_lsp = true` | Exact definition/references/hover/diagnostics through pyright/pylsp/typescript-language-server/rust-analyzer/gopls, or commands in `lsp_servers`. Also `pedacito lsp`. The opt-in diagnostics gate (`lsp_diagnostics_gate`, which also needs `allow_lsp`) runs in `loop.py` around symbol-batch edits: a baseline before the edit and a version-matched check after it share one 2.9 s budget, and only new findings on changed lines become repair findings. `lsp.py` keeps paths contained through `security.resolve_safe_path` and converts Windows drive and UNC URIs. Status `unavailable`, `timeout`, `stale` or `denied` is never green. |
+| `lsp` | `allow_lsp = true` | Exact definition/references/hover/diagnostics through pyright/pylsp/typescript-language-server/rust-analyzer/gopls, or commands in `lsp_servers`. Also `pedacito lsp`. The opt-in diagnostics gate (`lsp_diagnostics_gate`, which also needs `allow_lsp`) runs in `pedacito/loop/` around symbol-batch edits: a baseline before the edit and a version-matched check after it share one 2.9 s budget, and only new findings on changed lines become repair findings. `lsp.py` keeps paths contained through `security.resolve_safe_path` and converts Windows drive and UNC URIs. Status `unavailable`, `timeout`, `stale` or `denied` is never green. |
 | `screenshot` | `allow_screenshots = true` | Capture the screen as text: size, brightness, blank-screen verdict, OCR, optional `vision_model` description. Needs the `vision` extra. |
 | `browser` | `allow_browser = true` | Headless browser: start a server command, open the page, click/type/hold keys, and report page text, canvas sizes, and console errors. Needs the `browser` extra. |
 | `mcp` | `allow_mcp = true` + `mcp_servers = [...]` | Call tools, prompts (`prompt:server/name`), or resources (`resource:server/uri`) from MCP servers. The catalog shows arguments, calls are validated, one live session per server is kept warm, and a server that was down at startup is retried. |
@@ -1014,8 +1014,9 @@ index.json            the map (versioned, written atomically)
 summaries.json        summary cache, keyed by content hash
 embeddings.json       semantic-search cache (if enabled)
 backups/<stamp>/      pre-write snapshots (never merged: -2, -3 on a clash)
-sessions/<stamp>.md   what was asked, looked up, and changed (secrets masked)
-checkpoints/          time-travel tree (index.json + snapshots/) and ask/chat history
+sessions.db           authoritative SessionStore turns and branches (redacted, SQLite WAL)
+sessions/<stamp>.md   legacy/exportable task logs (secrets masked)
+checkpoints/          filesystem snapshots and legacy ask/chat checkpoint JSON
 events/<stamp>.jsonl  one JSON line per step, call, fold, verify, task
 reviews/<stamp>.html  saved review pages
 screenshots/          captures (if enabled)
@@ -1077,7 +1078,7 @@ backups and event files and trims `log.txt`.
   event stream that `rpc` emits.
 - **`pedacito/rpc.py`** — `params.question` on `explain`, `--events on|off` and
   `--describe`. The caller's `id` is kept next to `req_id` on streamed events.
-- **`pedacito/config.py: _endpoint_is_local`** — the single locality predicate
+- **`pedacito/config/endpoints.py: _endpoint_is_local`** — the single locality predicate
   (loopback, `.local`, RFC 1918, RFC 6598 CGNAT / Tailscale, link-local, IPv6
   ULA, local provider labels). `config`, `llm`, `modelcard`, `servers`,
   `model_catalog` and `cli` all delegate to it.
@@ -1089,9 +1090,12 @@ backups and event files and trims `log.txt`.
 - **Router (`proactive_escalation`)** — an opt-in two-path router. A zero-token
   structural gate escalates hard tasks; a boundary-fewshot Scout keeps simple
   single-file tasks on the worker. Off by default.
-- **`pedacito/tui.py`** — the zero-dependency rich view: inline diffs, collapsible
-  tool-call cards (`Ctrl+O`, `/expand`, `/collapse`), the six-row `@` picker and
-  SGR mouse zones. It is still a stdlib-only terminal layer.
+- **`pedacito/tui/`** — the zero-dependency rich view, split into `input`,
+  `diff`, `render`, `commands` and `session` modules behind a re-export shim:
+  inline diffs, collapsible tool-call cards (`Ctrl+O`, `/expand`, `/collapse`),
+  the six-row `@` picker and SGR mouse zones. It is still a stdlib-only
+  terminal layer. The browser GUI keeps one shared `window.PDC` surface and
+  loads its native ES-module views from `pedacito/gui/static/views/`.
 - **`pedacito/i18n.py` + `pedacito/profiles.py`** — `pedacito profiles` headers
   and the recommendations title are looked up through `i18n.t`, so
   `pedacito --lang es profiles` prints Spanish labels. English stays the default.
@@ -1343,6 +1347,50 @@ and the GUI Prompt tab (`GET /api/prompt/report`) read the same files; a diff
 compares IDs, hashes and counts only. Explain never loads a model client or
 makes a network call, and the capture adds no instruction, message or prefix
 byte to any request.
+
+## v0.5.1: sessions, planning and deterministic gates
+
+`pedacito/session_store.py` unifies conversation turns and branching history
+under `.pedacito/sessions.db` (or the per-user global state directory when a
+session has no project). It uses WAL, a bounded SQLite busy timeout and explicit
+connection closing. Every stored turn passes through safety and secret
+redaction. `pdc tree` and TUI `/tree` render branch and turn lineage;
+`/fork`, `/clone` and `/rewind` create branches, copy a lineage, and restore
+the linked filesystem checkpoint in lockstep. `chat --resume [ID]` and
+`ask --continue` resume from this ledger, with the previous JSON checkpoint
+reader retained as a fallback. Read-only fork subagents default on through
+`fork_subagents`; safe mode disables them, and child policies remain narrowed.
+
+Interactive Plan Mode is a read-only permission mode, not a separate task
+engine. `Shift+Tab` toggles it in the TUI, `/plan` prepares or reviews a plan,
+and `/plan execute` explicitly switches back to code mode for execution. In
+interleaved runs, contiguous read-only tool calls can use the bounded
+`max_read_batch_workers` pool; every mutating or execution call is a serial
+barrier. `ContextManager` centralizes window-pressure compaction at
+`context_compaction_ratio` and provider-aware cache controls while preserving
+the stable KV-cache prefix.
+
+The continuous `/goal` loop (`pdc goal`) makes bounded task/verify iterations
+until a condition is met. Each iteration is snapshotted and checked by
+deterministic verification; an optional scout/verifier is an additional check,
+not a replacement for those gates. `approval_policy = "auto-classified"`
+combines an input injection probe with deterministic and optional fast-model
+output classification; ambiguity and classifier errors fail closed.
+
+The loopback daemon's Blackboard exposes scoped messages and advisory path
+locks at `/v1/blackboard/*`. Its Permission Relay can route parked background
+permission prompts to configured `ntfy`, `pushover`, `slack`, `telegram` or
+`pwa` channels. Relay URLs are SSRF-checked and pinned to a validated IP,
+redirects are disabled, payloads are redacted and secret-scanned, and remote
+decisions require a one-time request id plus an HMAC-SHA256 signature. These
+controls do not weaken the daemon bearer token, project trust, capability
+policy, safe-path checks or D14 sandbox gate.
+
+`pedacito/lang_gates.py` adds deterministic, read-only non-Python checks for
+changed TypeScript/JavaScript, Rust and Go files when `lang_gates = true`.
+It reuses detected project toolchains, compares diagnostics against a
+pre-edit baseline and sends only new findings into repair; a missing checker
+is reported as unavailable rather than green.
 
 ## Known limits
 

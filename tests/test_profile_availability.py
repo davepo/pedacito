@@ -206,12 +206,13 @@ def test_profile_switch_refuses_known_unavailable_and_fails_open(gui):
 # -------------------------------------------------------------------- picker ---
 
 def test_profile_select_disables_unavailable_and_offline_options():
-    src = (ROOT / "pedacito" / "gui" / "static" / "app.js").read_text(
-        encoding="utf-8")
+    static = ROOT / "pedacito" / "gui" / "static"
+    src = (static / "app.js").read_text(encoding="utf-8")
+    agents = (static / "views" / "agents.js").read_text(encoding="utf-8")
 
-    badge = src[src.index("function HardwareBadge"):
-                src.index("\nfunction serversDialog", src.index(
-                    "function HardwareBadge"))]
+    badge = agents[agents.index("function HardwareBadge"):
+                   agents.index("\nfunction serversDialog", agents.index(
+                       "function HardwareBadge"))]
     assert "S.profile_availability = j.profile_availability" in badge
     assert "setInterval(loadServers, 15000)" in badge
 

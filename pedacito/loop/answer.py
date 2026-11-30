@@ -1,0 +1,2611 @@
+"""Answer phase helpers, incremental edit microloop, preflight, best-of-N, and apply."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+from .. import config as config_mod
+from .. import diagnostics as diagnostics_mod
+from .. import fileio
+from .. import gitinfo
+from .. import imagegen as imagegen_mod
+from .. import instructions as instructions_mod
+from .. import mcp as mcp_mod
+from .. import memory as memory_mod
+from .. import prompt_inspect as prompt_inspect_mod
+from .. import prompts as prompts_mod
+from .. import todo as todo_mod
+from ..config import atomic_edits_enabled, is_hosted
+from ..edits import (
+    Result,
+    apply_edits,
+    apply_edits_atomic,
+    malformed_blocks,
+    parse_edits,
+)
+from ..llm import (
+    IMAGE_TOKENS_ESTIMATE,
+    CancelledError,
+    LLMError,
+    _is_local_server,
+    estimate_messages,
+    estimate_tokens,
+)
+from ..tools import mcp_injection
+from .context import _trim_gathered
+from .gather import _NEED_HINT
+from .types import _agent_attr, _clause_names_file, _is_prose_doc, _norm_key, _same_rel
+
+
+# Structured-mode (WP-4101B) re-asks after a reply fails strict JSON parsing or
+# local validation before the run accepts the explicit no-change object.
+_MAX_STRUCTURED_REASKS = 2
+
+# BUG-002 (v0.5.2 dogfood): a degenerate local-model reply started 1,965
+# incomplete REPLACE blocks; each became its own failed Result and the repair
+# prompt echoed every one. Malformed-block reports are deduplicated, and a
+# flood (more than this cap in ONE reply) collapses into a single concise
+# diagnostic naming the count; the repair loop treats that as one
+# malformed-format failure and aborts re-anchoring instead of feeding thousands
+# of block errors back to the model. The same cap bounds the failure feedback
+# list and the hypothesis ledger on ordinary repair rounds.
+MALFORMED_BLOCK_CAP = 20
+
+_MORE_TO_DO_RE = re.compile(
+    r"next turn|will follow|following turn|still to do|left to do|"
+    r"remaining after|remaining work|remains to|to be done|not yet done",
+    re.IGNORECASE,
+)
+
+EDIT_FORMAT = """\
+If the task requires changing code, output edits as search/replace blocks in
+exactly this format, and nothing else around them:
+
+--- FILE: relative/path.py
+<<<<<<< SEARCH
+(the exact original lines, copied character for character from what you read)
+=======
+(the replacement lines)
+>>>>>>> REPLACE
+
+Rules for edits:
+- The SEARCH text must match the file exactly, including indentation. Do not
+  include the line-number prefixes ("  42 | ") that you saw when reading.
+- Only quote text you saw via `read`. Lines from `grep` are trimmed and may be
+  truncated; a SEARCH block copied from grep output will never match.
+- If you did not read the code you want to change, say so and propose nothing
+  rather than guessing at an edit.
+- You are in the FINAL answer phase: no tools are available, and asking to
+  read another file cannot be fulfilled here. Emit search/replace blocks
+  only, for source you have already seen. If you lack a file you need, work
+  with what you have and note what you could not verify.
+- Include enough surrounding lines that the SEARCH text appears only once.
+- Instead of quoting old text, a block's FILE header may carry an anchor:
+  `--- FILE: path.py LINES 40-60` (a 1-based inclusive line range, copied
+  from what you read) or `--- FILE: path.py SYMBOL Class.method` (exactly one
+  definition of that file). For an anchored block leave SEARCH EMPTY and put
+  the FULL replacement text for that range in REPLACE; an empty REPLACE
+  deletes the range. Prefer an anchor when quoting the old text exactly is
+  risky, and widen a LINES range until it covers whole statements.
+- To replace a WHOLE function, method, or class without echoing any old
+  text, drop the SEARCH machinery entirely:
+
+      <<<<<<< SYMBOL path/to/file.py :: ClassName.method_name
+      def method_name(self, x):
+          return x + 1
+      >>>>>>> END_SYMBOL
+
+  No FILE header, no SEARCH, no line numbers: the AST locates the current
+  definition (decorators included), re-aligns your indentation to the file's,
+  and keeps the decorators if your new body does not repeat them. Use
+  `<<<<<<< AFTER_SYMBOL path :: symbol` (same closer) to insert your body
+  right AFTER that definition instead of replacing it.
+- Keep each block small and local. Use several blocks rather than one large one.
+- A single reply must stay short enough to finish: emit at most a few blocks
+  per reply, never a whole large file in one REPLACE/SEARCH section. If the
+  task needs changes to several files, edit ONE file (or a few small blocks)
+  this turn and say what remains; the next turn continues where you left off.
+  Long replies get cut off mid-block at the token limit and are discarded.
+- Do not output the whole file. Do not output a diff or patch format.
+- Do not wrap the blocks in triple-backtick fences; emit them as plain text.
+- When SEVERAL changes land in ONE HTML section or ONE function, combine them
+  into a SINGLE block: SEARCH the whole enclosing `<section>` (or the whole
+  function) and REPLACE it with every change applied at once. Do not emit one
+  tiny block per clause against the same section -- the first edit shifts the
+  text the later blocks quote, and they stop matching.
+- If you are adding a new function, anchor the SEARCH on an existing nearby line.
+- To CREATE a brand-new file: emit exactly one block for it with an EMPTY
+  SEARCH section (nothing between <<<<<<< SEARCH and =======) and the full
+  file contents in REPLACE.
+- To RENAME or MOVE a file: emit exactly two blocks -- (1) an empty-SEARCH
+  creation block for the NEW path whose REPLACE is just a short placeholder
+  comment; (2) a block for the OLD path whose SEARCH is its FIRST few lines
+  and whose REPLACE is EMPTY. Pedacito recognises the pair, moves the old
+  file's REAL contents to the new path itself, and removes the old file.
+  NEVER copy the old file's contents into either section -- not into REPLACE
+  (that would double them) and not into SEARCH (a whole-file SEARCH runs
+  past the output limit and gets cut off mid-block). The clearing block's
+  SEARCH text is only used to identify which file to move; three to five
+  exact opening lines are enough. Never create the placeholder without its
+  clearing block in the same reply: Pedacito refuses lone placeholders so a
+  half-finished rename cannot leave a stub file behind.
+- To DELETE a whole file: emit `DELETE_FILE: relative/path.html` on its own
+  line, or a block for it with `<<<<<<< DELETE` and `>>>>>>> DELETE` marker
+  lines under its FILE header (nothing is needed between them). Pedacito
+  backs the file up before removing it, so undo brings it back. An EMPTY
+  REPLACE is NOT a deletion -- it is refused.
+
+Before the blocks, write a short plain explanation of what you changed and why.
+If the task is a question rather than a change, just answer it and output no blocks."""
+
+ANSWER_SYSTEM = """\
+You are a code assistant. You have a map of the project and the specific
+source you asked to see. Complete the user's task.
+
+""" + EDIT_FORMAT
+
+INCREMENTAL_INTENT_SYSTEM = """\
+You plan a code change as a short sequence of symbol-sized edits. Reply with
+ONLY a JSON array, no prose and no code fences:
+[{"file": "relative/path.py", "symbol": "function_or_class",
+  "intended_change": "one sentence describing the change"}]
+
+Rules:
+- One item per definition that must change. Use the exact symbol name shown in
+  the project map or source, or "" for a whole new file.
+- Keep the list in a safe edit order (definitions before their callers when
+  the callers must be updated too).
+- Do not include files or symbols you do not intend to edit.
+- If the task needs no code change, reply exactly []."""
+
+_MAX_EDIT_INTENTS = 8
+_INTERNAL_SYMBOLS = {"", "file", "whole file", "*", "(file)", "(whole file)"}
+
+
+def parse_edit_intents(text: str) -> list[dict]:
+    """Structured `[{file, symbol, intended_change}]` intents from a reply.
+
+    Tolerates prose and code fences around one JSON array (small models add
+    both), and the common wrappers `{"edits": [...]}` / `{"intents": [...]}`.
+    Returns [] rather than raising: an unparseable plan falls back to the
+    ordinary single-reply edit path."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    if raw.startswith("```"):
+        raw = re.sub(r"^\s*```[A-Za-z0-9_-]*\s*", "", raw)
+        raw = re.sub(r"\s*```\s*$", "", raw).strip()
+    candidates: list[str] = []
+    starts = [i for i in (raw.find("["), raw.find("{")) if i >= 0]
+    if starts:
+        start = min(starts)
+        end = max(raw.rfind("]"), raw.rfind("}"))
+        if end > start:
+            candidates.append(raw[start:end + 1])
+    candidates.append(raw)
+
+    data = None
+    for cand in candidates:
+        try:
+            data = json.loads(cand)
+            break
+        except (ValueError, TypeError):
+            continue
+    if isinstance(data, dict):
+        for key in ("edits", "intents", "plan", "targets"):
+            if isinstance(data.get(key), list):
+                data = data[key]
+                break
+        else:
+            data = [data] if (data.get("file") or data.get("symbol")) else []
+    if not isinstance(data, list):
+        return []
+
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for item in data:
+        if isinstance(item, str):
+            m = re.match(r"\s*([^\s:]+)\s*:\s*([^\s]+)\s*(?:[-:]\s*(.*))?$",
+                         item)
+            if not m:
+                continue
+            item = {"file": m.group(1), "symbol": m.group(2),
+                    "intended_change": (m.group(3) or "").strip()}
+        if not isinstance(item, dict):
+            continue
+        file = str(item.get("file") or item.get("path") or "").strip()
+        symbol = str(item.get("symbol") or item.get("name") or "").strip()
+        change = str(item.get("intended_change") or item.get("change")
+                     or item.get("why") or "").strip()
+        if not file and not symbol:
+            continue
+        key = (fileio.path_key(file), fileio.path_key(symbol))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"file": file, "symbol": symbol,
+                    "intended_change": change[:300]})
+        if len(out) >= _MAX_EDIT_INTENTS:
+            break
+    return out
+
+_TOOLISH_RE = re.compile(
+    r"^\s*\{[^}]*['\"]action['\"]\s*:|<tool_call|<function\s*=|<invoke\b",
+    re.IGNORECASE)
+
+
+def _unusable_continuation(reply: str) -> bool:
+    """A continued answer that is empty or still shaped like a tool call (the
+    model imitating its own earlier JSON actions) must be rebuilt."""
+    text = (reply or "").strip()
+    return not text or bool(_TOOLISH_RE.match(text))
+
+def run_answer(agent, task: str, gathered: str, stream: bool = True,
+           system: str | None = None, max_tokens: int | None = None,
+           include_edit_format: bool = True,
+           images: list[dict] | None = None) -> str:
+    """Ask the model to answer the task, or produce search/replace edits,
+    given the project map and whatever source `gather()` collected.
+
+    `system` and `max_tokens` override the defaults for flows that need a
+    different brief (e.g. scaffold.py). `include_edit_format=False` drops
+    the search/replace format spec even when `system` is given, for
+    prose-only flows (`explain`).
+
+    Two ways to build the prompt (`answer_mode`): REBUILD sends a fresh
+    two-message conversation (map + source + task); CONTINUE appends one
+    instruction to the gather conversation so the server's prompt cache
+    covers the map and every lookup. `auto` continues and falls back to a
+    rebuild when the continued reply is empty or tool-shaped.
+
+    Samples at `temperature_answer` when set (the reply copies SEARCH text
+    character for character from what was read)."""
+    agent._creative_task = agent._creative_for(task)
+    if agent._creative_task:
+        agent._emit_creative_mode()
+    token = agent._prompt_resume()
+    try:
+        with agent._phase_temp("temperature_answer"):
+            if (agent._structured_mode() and system is None
+                    and include_edit_format):
+                return agent._answer_structured(task, gathered, max_tokens)
+            return agent._answer(task, gathered, stream, system, max_tokens,
+                                include_edit_format, images=images)
+    finally:
+        agent._prompt_finish()
+        if token is not None:
+            prompt_inspect_mod.deactivate(token)
+        else:
+            agent._prompt_rest()
+
+def structured_mode(agent) -> bool:
+    """True when the run answers with the strict structured JSON format
+    (WP-4101B). Only the default edit flow routes here: a caller-supplied
+    brief (scaffold/explain) always keeps the legacy block path."""
+    return getattr(agent.cfg, "edit_mode", "legacy") == "structured"
+
+def answer_structured(agent, task: str, gathered: str,
+                       max_tokens: int | None) -> str:
+    """Structured-mode answer: request ONE strict JSON object, re-asking a
+    bounded number of times when the reply fails strict parsing or local
+    validation. Returns the raw (already-validated) JSON text for `apply`.
+
+    Each rejection is recorded as a `schema_rejection` event without
+    persisting the raw reply; the rung the engine actually used is recorded
+    as `schema_enforcement` (strict | json_object | prompt_only), never
+    labelled sampler-enforced when it was only prompt-based."""
+    from ..edits import (STRUCTURED_SCHEMA, parse_structured_reply,
+                        StructuredReplyError)
+    from ..verify import validate_structured_reply
+    agent._set_site("answer")
+    if agent._task_budget_exceeded("answer"):
+        return '{"version":1,"intents":[],"edits":[]}'
+    system = agent._answer_sys(task)
+    repo_map, _tier = agent._map(task)
+    src = gathered or "(nothing was looked up)"
+    user = (f"PROJECT MAP\n\n{repo_map}\n\nSOURCE YOU REQUESTED\n\n{src}\n\n"
+            f"TASK\n{task}")
+    est = getattr(agent.client, "estimate_tokens", None) or estimate_tokens
+    reply_room = agent._answer_max_tokens(max_tokens)
+    limit = agent.cfg.context_tokens - reply_room - agent.cfg.reserve_tokens // 2
+    if est(user) > limit > 0 and not is_hosted(agent.cfg):
+        head = f"PROJECT MAP\n\n{repo_map}\n\nSOURCE YOU REQUESTED\n\n"
+        src, _dropped = _trim_gathered(
+            src, lambda text: est(head) + est(text) > limit,
+            requirements=getattr(agent, "requirements", None),
+            diagnostics=getattr(agent, "active_diagnostics", None),
+            index=agent.index)
+        user = (f"PROJECT MAP\n\n{repo_map}\n\nSOURCE YOU REQUESTED\n\n{src}"
+                f"\n\nTASK\n{task}")
+    messages = [{"role": "system", "content": system},
+                {"role": "user", "content": user}]
+    reasks = _MAX_STRUCTURED_REASKS
+    feedback = ""
+    for attempt in range(reasks + 1):
+        if agent._task_budget_exceeded("structured answer"):
+            break
+        msgs = list(messages)
+        if feedback:
+            msgs.append({"role": "user", "content":
+                         "Your previous reply was rejected:\n" + feedback
+                         + "\n\nReply again with ONE strict JSON object "
+                         "only, exactly the {version, intents, edits} shape."})
+        try:
+            raw = agent.client.chat(
+                msgs, max_tokens=reply_room,
+                json_schema=STRUCTURED_SCHEMA, stream=False)
+        except CancelledError:
+            raise
+        except LLMError as e:
+            agent._emit("schema_rejection",
+                       reason=f"call failed: {str(e)[:120]}")
+            feedback = f"the request failed ({str(e).splitlines()[0][:120]})"
+            continue
+        enforcement = getattr(agent.client, "last_schema_enforcement", "") \
+            or "prompt_only"
+        agent._emit("answer", mode="structured",
+                   schema_enforcement=enforcement,
+                   reply_chars=len(raw or ""))
+        try:
+            intents, edits = parse_structured_reply(raw or "")
+        except StructuredReplyError as e:
+            agent._emit("schema_rejection", reason=str(e)[:300])
+            feedback = f"it is not one strict JSON object: {e}"
+            continue
+        errors = validate_structured_reply(
+            agent.index.root, intents, edits,
+            allowed_files=agent._write_allowlist(),
+            read_spans=agent._read_spans or None, cfg=agent.cfg)
+        if errors:
+            agent._emit("schema_rejection",
+                       reason="; ".join(errors[:5])[:300])
+            feedback = "; ".join(errors[:5])
+            continue
+        return raw.strip() if raw is not None else \
+            '{"version":1,"intents":[],"edits":[]}'
+    # Exhausted the re-ask budget: an explicit no-change reply, never a
+    # half-validated partial (no salvage / no partial application).
+    return '{"version":1,"intents":[],"edits":[]}'
+
+def emit_creative_mode(agent) -> None:
+    """Record the effective answer temperature for a Creative/design task
+    (and the delta over the calibrated baseline) as a structured event."""
+    cfg = agent.cfg
+    base = float(getattr(cfg, "temperature_answer", None)
+                 if getattr(cfg, "temperature_answer", None) is not None
+                 else getattr(cfg, "temperature", 0.3))
+    try:
+        if _is_local_server(cfg):
+            effective = config_mod.effective_creative_temperature(cfg, base)
+        else:
+            effective = base
+        agent._emit(
+            "creative_mode",
+            effective_temperature=round(float(effective), 3),
+            answer_temperature=round(base, 3),
+            creative_temperature_delta=round(float(effective) - base, 3))
+    except Exception:
+        pass
+
+def answer_inner(agent, task: str, gathered: str, stream: bool,
+            system: str | None, max_tokens: int | None,
+            include_edit_format: bool,
+            images: list[dict] | None = None) -> str:
+    agent._set_site("answer")
+    if agent._task_budget_exceeded("answer"):
+        # A clear no-edit verdict, not another 24k-token draft: the
+        # outer loop reads the marker as a refusal to edit.
+        return ("[No changes: the task budget ran out before the answer "
+                "could be generated; nothing was written.]")
+    active_images = (list(images) if images is not None
+                     else list(getattr(agent, "_task_images", None)
+                               or getattr(agent.cfg, "_task_images", None)
+                               or ()))
+    brief = agent._answer_brief(system, include_edit_format, task)
+    mode = agent._answer_mode()
+    if mode in ("continue", "auto") and agent._can_continue(task, brief,
+                                                           max_tokens):
+        reply = agent._answer_continue(task, brief, stream, max_tokens)
+        if reply is not None and (mode == "continue"
+                                  or not _unusable_continuation(reply)):
+            agent.answer_mode_used = "continue"
+            agent._emit("answer", mode="continue",
+                       reply_chars=len(reply or ""))
+            return reply
+        if reply is not None:
+            print("  [the continued answer was unusable; rebuilding the "
+                  "answer prompt]", file=sys.stderr)
+    agent.answer_mode_used = "rebuild"
+    reply = agent._answer_rebuild(task, gathered, stream, brief, max_tokens,
+                                 images=active_images)
+    agent._emit("answer", mode="rebuild", reply_chars=len(reply or ""))
+    return reply
+
+# ------------------------------------------------- verify before applying
+# ----------------------------------------- incremental edit microloop
+def incremental_eligible(agent, task: str) -> bool:
+    """True when this task is multi-hunk/multi-file enough to use the
+    symbol-anchored microloop. Single-target edits keep the ordinary
+    one-reply path: the extra intent call would only add latency."""
+    if not bool(getattr(agent.cfg, "incremental_edit_loop", True)):
+        return False
+    tracker = getattr(agent, "requirements", None)
+    edits = [r for r in getattr(tracker, "items", ())
+             if getattr(r, "is_edit", False)]
+    if len(edits) >= 2:
+        return True
+    text = getattr(agent, "task_targets", None) or task or ""
+    if len(agent._task_file_targets(text)) >= 2:
+        return True
+    names: set[str] = set()
+    for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", text)[:48]:
+        if len(tok) < 3 or tok.lower() in {
+                "the", "and", "for", "with", "this", "that", "from",
+                "into", "file", "files", "code", "test", "tests"}:
+            continue
+        try:
+            if agent.index.find_symbol(tok):
+                names.add(tok)
+        except Exception:
+            pass
+    return len(names) >= 2
+
+def intent_source(agent, gathered: str) -> str:
+    """Gathered source trimmed for the intent-planner call (token-budgeted
+    by the same utility packer the answer phase uses)."""
+    est = getattr(agent.client, "estimate_tokens", None) or estimate_tokens
+    limit = max(1500, int((agent.cfg.context_tokens - 1200) * 0.55))
+    src, _dropped = _trim_gathered(
+        gathered or "(nothing was looked up)",
+        lambda t: est(t) > limit,
+        requirements=getattr(agent, "requirements", None),
+        diagnostics=getattr(agent, "active_diagnostics", None),
+        index=agent.index)
+    return src
+
+def plan_edit_intents(agent, task: str, gathered: str,
+                      verbose: bool = False) -> list[dict]:
+    """Ask for the structured `[{file, symbol, intended_change}]` plan.
+
+    One small greedy call. An empty/unparseable reply returns [] so the
+    caller can fall back to the ordinary answer path; no failure here can
+    block a task."""
+    if agent._task_budget_exceeded("edit-intent plan"):
+        return []
+    try:
+        repo_map, _tier = agent._map(task)
+    except Exception:
+        repo_map = ""
+    source = agent._intent_source(gathered)
+    messages = [
+        {"role": "system", "content": INCREMENTAL_INTENT_SYSTEM},
+        {"role": "user", "content":
+         f"PROJECT MAP\n\n{repo_map}\n\n"
+         f"SOURCE YOU REQUESTED\n\n{source}\n\n"
+         f"TASK\n{task}\n\n"
+         "List the symbol-sized edits this task needs. JSON array only."},
+    ]
+    try:
+        agent._set_site("answer")
+        text = agent._chat_at(
+            "temperature_answer", messages,
+            max_tokens=min(int(getattr(agent.cfg, "max_tokens_answer",
+                                        3000) or 3000), 1200),
+            stream=False)
+    except CancelledError:
+        raise
+    except LLMError as e:
+        if verbose:
+            print(f"  [edit-intent plan failed ({type(e).__name__}); "
+                  "using the ordinary answer path]", file=sys.stderr)
+        return []
+    intents = parse_edit_intents(text)
+    agent._emit("edit_intents", count=len(intents),
+               files=sorted({i["file"] for i in intents if i["file"]}))
+    if verbose and intents:
+        print(f"  [incremental edit plan: {len(intents)} symbol(s)]",
+              file=sys.stderr)
+    return intents
+
+def resolve_edit_intent(agent, intent: dict):
+    """Resolve one intent to (target, failure). `target` carries the file,
+    symbol, exact 1-based line range and the planner's intended change."""
+    raw_file = str(intent.get("file") or "").strip()
+    symbol = str(intent.get("symbol") or "").strip()
+    change = str(intent.get("intended_change") or "").strip()
+    rel = agent.index.resolve_file(raw_file) if raw_file else None
+    if not rel and raw_file:
+        cand = fileio.normalise_rel(raw_file)
+        if cand and ((agent.index.root / cand).exists()
+                     or not symbol
+                     or symbol.lower() in _INTERNAL_SYMBOLS):
+            rel = cand
+    if not rel and symbol:
+        hits = agent.index.find_symbol(symbol)
+        files = {c.file for c in hits if c.file}
+        if len(files) == 1:
+            rel = files.pop()
+    if not rel:
+        return None, Result(
+            False, raw_file or symbol,
+            f"edit intent cannot be resolved to a project file "
+            f"(file={raw_file!r}, symbol={symbol!r})")
+
+    path = agent.index.root / rel
+    if not symbol or symbol.lower() in _INTERNAL_SYMBOLS:
+        if path.is_file():
+            try:
+                lines = fileio.read_lines(path)
+            except OSError as e:
+                return None, Result(False, rel, f"cannot read file: {e}")
+            end = len(lines)
+            if lines and lines[-1] == "" and len(lines) > 1:
+                end -= 1
+            start = 1
+        else:
+            start, end = 1, 0          # a new file: nothing to quote
+        return {"file": rel, "symbol": "", "start": start, "end": end,
+                "intended_change": change}, None
+
+    same = [c for c in agent.index.find_symbol(symbol)
+            if _same_rel(c.file, rel)]
+    want = fileio.path_key(symbol)
+    exact = [c for c in same if fileio.path_key(c.qualname) == want
+             or fileio.path_key(c.qualname).endswith("." + want)]
+    if len(exact) == 1:
+        c = exact[0]
+    elif len(same) == 1:
+        c = same[0]                    # a method inside a whole-class chunk
+    else:
+        if path.is_file():
+            # No index chunk for the symbol (definitions nested inside a
+            # function, an IIFE or a closure are deliberately not indexed)
+            # or several match in this file. The symbol-anchored hunk
+            # cannot be positioned -- but failing the whole intent here
+            # would strand work the planner already scoped. Fall back to
+            # the WHOLE-FILE target: the model gets the file verbatim and
+            # emits a plain quoted SEARCH/REPLACE block for it.
+            agent._emit("incremental_edit_fallback", file=rel,
+                       symbol=symbol,
+                       reason=("no definition by that name in this file"
+                               if not same else
+                               f"{len(same)} definitions match"))
+            try:
+                lines = fileio.read_lines(path)
+            except OSError as e:
+                return None, Result(False, rel, f"cannot read file: {e}")
+            end = len(lines)
+            if lines and lines[-1] == "" and len(lines) > 1:
+                end -= 1
+            return {"file": rel, "symbol": "", "start": 1, "end": end,
+                    "intended_change": change}, None
+        if not same:
+            why = "no definition by that name in this file"
+        else:
+            listing = ", ".join(f"{c.qualname} L{c.start}-{c.end}"
+                                for c in same[:5])
+            why = f"{len(same)} definitions match ({listing})"
+        return None, Result(
+            False, rel, f"edit intent symbol {symbol!r}: {why}")
+    start = max(1, int(c.start or 1))
+    end = int(getattr(c, "scope_end", 0) or c.end or start)
+    return {"file": rel, "symbol": symbol, "start": start, "end": end,
+            "intended_change": change}, None
+
+def disk_line_count(agent, rel: str) -> int:
+    """Lines of `rel` as it sits on disk, 0 when it is not there (a file
+    this hunk would create) or unreadable."""
+    try:
+        path = agent.index.root / rel
+        if not path.is_file():
+            return 0
+        return len(path.read_text(encoding="utf-8",
+                                  errors="replace").splitlines())
+    except (OSError, ValueError):
+        return 0
+
+def shell_satisfied(agent, rel: str, reply: str) -> bool:
+    """BUG-207: True when a gather-phase shell mutation already made this
+    target's edit and the model CONFIRMS it by emitting only no-op blocks
+    (SEARCH == REPLACE) for this file. `tool_run` feeds the mutation ledger
+    (cfg._task_mutations) and refreshes the index, so the file on disk is
+    already correct; a no-op block is the model saying "it matches". Honor
+    that instead of failing the target for "no usable block". A reply with
+    any real block is not a confirmation and takes the normal path."""
+    muts = getattr(agent.cfg, "_task_mutations", None) or ()
+    if not any(_same_rel(m, rel) for m in muts):
+        return False
+    discards: list = []
+    if _agent_attr("parse_edits", parse_edits)(reply, discards=discards):
+        return False
+    return any(_same_rel(d, rel) for d in discards)
+
+def top_level_names(agent, rel: str) -> set:
+    """BUG-208: the definition names a file currently exposes (qualified
+    and bare). Used to reconcile that a whole-file append survives the
+    later hunks that edit the same file -- the per-hunk gate verifies the
+    hunk, not the final file contract."""
+    try:
+        units = agent.index.in_file(rel)
+    except Exception:
+        return set()
+    names: set = set()
+    for c in units:
+        if c.kind in ("module", "reference"):
+            continue
+        q = getattr(c, "qualname", "") or ""
+        if q:
+            names.add(q)
+            names.add(q.rsplit(".", 1)[-1])
+    return names
+
+def check_incremental_hunk(agent, task: str, gathered: str, rel: str,
+                            symbol: str, reply: str):
+    """Dry-apply ONE target's hunks, then run verify.py and the AST gate.
+
+    Several blocks for the SAME file are applied in order (the apply
+    path already sequences them against the evolving buffer): appending
+    tests is the commonest two-block shape, and rejecting it outright
+    stranded the feature half-implemented (BUG-206). Blocks for any
+    OTHER file still refuse -- the microloop owns one target at a time."""
+    from .. import verify as verify_mod
+    parsed = _agent_attr("parse_edits", parse_edits)(reply)
+    mine = [b for b in parsed if _same_rel(b.file, rel)]
+    others = [b for b in parsed if not _same_rel(b.file, rel)]
+    if not mine:
+        got = ", ".join(sorted({b.file for b in parsed})) or "none"
+        return [Result(
+            False, rel,
+            f"incremental edit must contain at least one block for "
+            f"{rel}:{symbol or '(file)'}; got blocks for: {got}")], []
+    if others:
+        return [Result(
+            False, rel,
+            f"incremental edit targeted {others[0].file!r}, but the "
+            f"current symbol is in {rel}")], []
+    for block in mine:
+        if symbol and block.symbol:
+            bw, tw = fileio.path_key(block.symbol), fileio.path_key(symbol)
+            if not (bw == tw or bw.endswith("." + tw) or tw.endswith("." + bw)):
+                return [Result(
+                    False, rel,
+                    f"incremental edit anchored {block.symbol!r}, but the "
+                    f"current target is {symbol!r}")], []
+        if symbol and not block.symbol and not block.lines \
+                and not block.search.strip():
+            return [Result(
+                False, rel,
+                "an empty SEARCH without a SYMBOL/LINES anchor would replace "
+                f"the WHOLE file; target {symbol!r} with a SYMBOL header")], []
+        if symbol and not block.symbol and block.lines:
+            # `LINES 1-171` of a 171-line file is a whole-file rewrite wearing
+            # a range anchor: the symbol-sized target this loop asked for is
+            # gone, and the answer token cap cuts the copied file mid-definition
+            # -- which is how one run lost a class and a factory on a retry.
+            first, last = block.lines
+            total = agent._disk_line_count(rel)
+            if (total >= 40 and first <= 2
+                    and (last - first + 1) * 4 >= total * 3):
+                return [Result(
+                    False, rel,
+                    f"this block replaces lines {first}-{last} of a {total}-"
+                    f"line file -- that is the WHOLE file, for one definition "
+                    f"({symbol!r}). Re-emit it anchored on the symbol, with "
+                    f"the full new definition as the body and no SEARCH "
+                    f"section at all:\n"
+                    f"<<<<<<< SYMBOL {rel} :: {symbol}\n"
+                    f"...the complete new {symbol}...\n"
+                    f">>>>>>> END_SYMBOL\n"
+                    f"Never copy a whole file into a reply: it runs past the "
+                    f"output limit and is cut off mid-line.")], []
+    results = agent._apply_once(reply, dry_run=True,
+                                allow_whole_file=not symbol)
+    # Run the syntax gate explicitly (verify.check also invokes it; the
+    # duplicate is cheap and keeps this microloop's contract self-evident).
+    # Coverage is a BATCH verdict: mid-batch, every clause the later
+    # targets still owe looks unaddressed, so per-hunk coverage findings
+    # are noise (and doubled the ledger, BUG-207). apply_edit_intents
+    # checks coverage once, against the whole batch's edit evidence.
+    syntax = verify_mod.check_syntax(results)
+    findings = syntax + [
+        f for f in verify_mod.check(agent, task, reply, results, gathered)
+        if getattr(f, "kind", "") not in ("syntax", "coverage")]
+    return results, findings
+
+def incremental_receipt(rel: str, symbol: str, ok: bool,
+                         reason: str = "", repairs: int = 0) -> str:
+    name = f"{rel}:{symbol}" if symbol else rel
+    if ok:
+        tail = f" (repaired {int(repairs)}x)" if repairs else ""
+        return f"[EDITED {name}{tail}]"
+    tail = f" -- {reason}" if reason else ""
+    return f"[FAILED {name}{tail}]"
+
+def coverage_intents(agent, reqs) -> list[dict]:
+    """Deterministic follow-up intents for unaddressed edit clauses: no
+    planner call. Each requirement's located anchors, its most specific
+    symbol term, then its file terms are resolved against the index --
+    first hit wins. A clause that resolves to nothing seeds nothing (its
+    coverage warning stays advisory)."""
+    intents: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(rel: str, symbol: str, change: str, clause: str) -> None:
+        # A code clause must not be "fixed" by editing a prose document.
+        # A .md/.rst/.txt file that merely QUOTES the task text (a plan,
+        # a report, notes) anchors greps and indexes its headings as
+        # qualnames, so every resolution step can hand it to the repair
+        # prompt -- which then rewrites the user's own prose to look like
+        # an implementation (BUG-807, live: a CSS clause edited the
+        # session's bug report). Only a clause that names the document
+        # itself owes a document edit.
+        if _is_prose_doc(rel) and not _clause_names_file(rel, clause):
+            return
+        if not rel:
+            return
+        key = (fileio.path_key(rel), fileio.path_key(symbol))
+        if key in seen:
+            # Several clauses can owe edits to the SAME whole page (a
+            # remove + two inserts on index.html). Merge them into one
+            # follow-up intent instead of asking the same file twice.
+            if not symbol:
+                for it in intents:
+                    same = (fileio.path_key(it["file"]),
+                            fileio.path_key(it.get("symbol") or ""))
+                    if same == key:
+                        if change and change not in it["intended_change"]:
+                            it["intended_change"] += "; " + change
+                        break
+            return
+        seen.add(key)
+        intents.append({"file": rel, "symbol": symbol,
+                        "intended_change": change})
+
+    for req in reqs:
+        before = len(intents)
+        # A clause the answer DESCRIBED but no edit implements gets the
+        # gap named in the intent itself, so the hunk prompt says exactly
+        # what is owed instead of a generic clause repeat.
+        change = (f"you described this in prose but no edit implements "
+                  f"it: {req.text}"
+                  if getattr(req, "prose_only", False) else req.text)
+        # 1. A located anchor or displayed read names an exact span: the
+        #    smallest definition covering it is the follow-up target.
+        for rel, a, _b in req.anchors + req.read_spans:
+            units = [c for c in agent.index.in_file(rel)
+                     if c.kind not in ("module", "reference")
+                     and c.start <= a <= (c.scope_end or c.end)]
+            if units:
+                unit = min(units, key=lambda c: c.nlines)
+                add(rel, unit.qualname, change, req.text)
+            else:
+                add(rel, "", change, req.text)
+            break
+        if len(intents) > before:
+            continue
+        # 2. The clause's most specific term resolves to one definition.
+        term = req.search_term()
+        if term:
+            hits = agent.index.find_symbol(term)
+            files = {c.file for c in hits if c.file}
+            if len(files) == 1:
+                unit = min(hits, key=lambda c: c.nlines)
+                add(unit.file, unit.qualname, change, req.text)
+                continue
+        # 3. A term names a file (exact reference or unique stem match):
+        #    the whole file is the target, so a brand-new symbol can land.
+        for t in req.terms:
+            rel = agent.index.resolve_file(t)
+            if not rel:
+                low = t.lower()
+                matches = [f for f in agent.index.files
+                           if f.rsplit("/", 1)[-1]
+                           .rpartition(".")[0].lower() == low]
+                rel = matches[0] if len(matches) == 1 else None
+            if rel:
+                add(rel, "", change, req.text)
+                break
+        if len(intents) > before:
+            continue
+        # 4. A literal-copy clause on a page that was just edited has no
+        #    symbol/file token to resolve, but its target is unambiguous:
+        #    the same small HTML/CSS file this batch already touched. Send
+        #    the quoted copy back to that file instead of leaving the
+        #    clause as an advisory warning that never reaches the page.
+        if req.literals:
+            edited = list(getattr(agent, "_coverage_edit_targets", []) or [])
+            web = [r for r in edited
+                   if str(r).lower().endswith((".html", ".htm", ".css"))]
+            for rel in (web or edited):
+                add(rel, "", change, req.text)
+                if len(intents) > before:
+                    break
+    return intents
+
+def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
+                       backup_dir=None, verbose: bool = False,
+                       _followup: bool = False):
+    """Apply a planned intent list one symbol at a time.
+
+    Each target is resolved against the CURRENT index/disk, its exact source
+    is appended at the prompt tail, and the model emits exactly one hunk.
+    The hunk is dry-applied and checked before anything is written; after a
+    success the temporary source is gone from the next prompt (only a
+    one-line receipt remains). Returns (results, reply, findings).
+
+    After the batch, unaddressed edit clauses from the requirement ledger
+    seed ONE bounded follow-up pass (`_followup` marks that pass so it never
+    recurses again); each follow-up hunk pays the same dry-apply/verify gate
+    and the same per-target retry ceiling, and a spent token budget stops
+    it like any other call."""
+    from .. import verify as verify_mod
+    agent._set_site("answer")
+    agent._creative_task = agent._creative_for(task)
+    system = agent._answer_sys(task) + (
+        "\n\nINCREMENTAL EDIT MODE: you are editing ONE symbol at a time. "
+        "Emit exactly ONE search/replace block and nothing else. Prefer "
+        "the SYMBOL anchor with EMPTY SEARCH and the FULL new definition "
+        "in REPLACE; otherwise quote the exact current source. Do not "
+        "repeat earlier hunks or edit any other symbol.")
+    history = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": f"TASK\n{task}"},
+    ]
+    results_all: list = []
+    findings_all: list = []
+    receipts: list[str] = []
+    attempts = 1 + max(0, min(int(getattr(agent.cfg, "repair_rounds", 2)
+                                       or 0), 3))
+    # A rejected hunk already spent its budget once: every re-ask gets a
+    # smaller one (the repair-round discipline, BUG-218), so a model
+    # re-emitting the same failing draft cannot burn the full cap each
+    # attempt. Floor 2048 keeps one real block possible.
+    full_answer = max(512, int(getattr(agent.cfg, "max_tokens_answer",
+                                       40000) or 40000))
+    total = len(intents)
+    # BUG-304: distinct intents can resolve to the SAME target -- three
+    # describe() titles that are not definitions each fall back to the
+    # whole file. Re-asking a target an earlier hunk already wrote burns
+    # calls, and the empty re-ask failed the whole batch ("3 of 4")
+    # although every intended test was green. A resolved target already
+    # applied in this batch is covered, not owed again.
+    applied_targets: set[tuple[str, str]] = set()
+    # BUG-208: definition names a whole-file hunk appended, per file. Every
+    # later hunk on that file must keep them; one that drops them is
+    # rejected and re-asked, so the batch cannot silently lose the append
+    # (the per-hunk gate verifies the hunk, not the final file contract).
+    appended: dict[str, set] = {}
+    for n, intent in enumerate(intents, 1):
+        target, failure = agent._resolve_edit_intent(intent)
+        if target is None:
+            results_all.append(failure)
+            reason = (failure.message.split(":", 1)[-1].strip()
+                      if failure and failure.message else "unresolved")
+            receipts.append(agent._incremental_receipt(
+                getattr(failure, "file", "") or str(intent.get("file")),
+                str(intent.get("symbol") or ""), False, reason[:120]))
+            agent._emit("incremental_edit", target=n, of=total, ok=False,
+                       reason=reason[:160])
+            continue
+        rel = target["file"]
+        symbol = target["symbol"]
+        target_key = (fileio.path_key(rel), fileio.path_key(symbol))
+        if target_key in applied_targets:
+            receipt = agent._incremental_receipt(rel, symbol, True)
+            receipts.append(receipt)
+            agent._emit("incremental_edit", target=n, of=total, ok=True,
+                       dedup=True)
+            if verbose:
+                print(f"  [incremental {n}/{total}: {rel}:"
+                      f"{symbol or '(file)'} already covered by an "
+                      "earlier hunk in this batch]", file=sys.stderr)
+            continue
+        start, end = target["start"], target["end"]
+        source = agent._fetch_exact_span(rel, start, end) if end >= start \
+            else ""
+        if not source:
+            source = (f"{rel} lines {start}-{end}: (this file does not "
+                      "exist yet; the REPLACE body is its full contents)")
+        already = ("\n\nEDITS ALREADY VERIFIED (their source was removed "
+                   "to save context):\n" + "\n".join(receipts)
+                   if receipts else "")
+        # Snapshot P immediately before requesting this symbol's hunk: a
+        # successful repair collapses back here, so failed drafts and
+        # diagnostic turns never poison the next symbol.
+        prefix_index = len(history)
+        target_msg = (
+            already + f"\n\nINCREMENTAL TARGET {n}/{total}\n"
+            f"file: {rel}\nsymbol: {symbol or '(whole file)'}\n"
+            f"intended change: {target['intended_change'] or task}\n\n"
+            "EXACT CURRENT SOURCE (fresh from disk, numbered like a "
+            "`read`; ignore the line-number prefixes):\n"
+            f"{source}\n\n"
+            "Emit EXACTLY ONE search/replace block for THIS target now. "
+            "Use `--- FILE: " + rel + (" SYMBOL " + symbol if symbol
+                                       else "") +
+            "` with an EMPTY SEARCH and the full new definition in "
+            "REPLACE, or quote the exact lines in SEARCH. No other text "
+            "and no other block.")
+        msgs = history + [{"role": "user", "content": target_msg}]
+        last_results: list = []
+        last_findings: list = []
+        last_reason = ""               # why the last draft was rejected
+        accepted = None
+        shell_done = False             # BUG-207: satisfied by a shell edit
+        for attempt in range(attempts):
+            if agent._task_budget_exceeded("incremental edit"):
+                last_results = [Result(
+                    False, rel, "task budget exhausted before this hunk "
+                                "was generated")]
+                break
+            hunk_tokens = full_answer if attempt == 0 else \
+                max(2048, full_answer // (2 * attempt))
+            try:
+                reply = agent._chat_at(
+                    "temperature_answer", msgs,
+                    max_tokens=hunk_tokens, stream=False)
+            except CancelledError:
+                raise
+            except LLMError as e:
+                last_results = [Result(
+                    False, rel, f"edit generation failed: {type(e).__name__}")]
+                break
+            # BUG-207: a gather-phase shell mutation may already have made
+            # this edit; the model's no-op block confirms the file matches.
+            # Accept the target without writing anything instead of failing
+            # it for "no usable block".
+            if agent._shell_satisfied(rel, reply):
+                shell_done = True
+                accepted = ([Result(
+                    True, rel,
+                    "already satisfied by a shell mutation during gather; "
+                    "the no-op block confirms the file matches")],
+                    [], reply, attempt)
+                break
+            hunk_results, hunk_findings = agent._check_incremental_hunk(
+                task, gathered, rel, symbol, reply)
+            errors = [f for f in hunk_findings if f.severity == "error"]
+            clean = bool(hunk_results) and all(
+                getattr(r, "ok", False) for r in hunk_results) and not errors
+            if clean and getattr(agent.client, "stream_truncated", False):
+                clean = False
+                hunk_results = [Result(
+                    False, rel, "the incremental hunk was truncated at the "
+                                "output limit")]
+            if clean:
+                # BUG-208: snapshot the file and its definition names before
+                # writing, so a hunk that clobbers an earlier whole-file
+                # append is rejected and re-asked instead of silently
+                # landing a file that lost the appended symbol.
+                from .. import index as index_mod
+                rel_key = fileio.path_key(rel)
+                pre_names = agent._top_level_names(rel)
+                try:
+                    pre_bytes = (agent.index.root / rel).read_bytes()
+                except OSError:
+                    pre_bytes = None
+                applied = agent._apply_once(reply, False, backup_dir,
+                                            allow_whole_file=not symbol)
+                if applied and all(getattr(r, "ok", False) for r in applied):
+                    try:
+                        index_mod.reindex_file(agent.index, rel, agent.cfg,
+                                               save=False)
+                    except Exception:
+                        pass
+                    post_names = agent._top_level_names(rel)
+                    lost = appended.get(rel_key, set()) - post_names
+                    if lost:
+                        # This hunk removed definitions an earlier whole-
+                        # file hunk appended. Restore the pre-hunk file and
+                        # reject so the retry keeps them intact.
+                        if pre_bytes is not None:
+                            try:
+                                fileio.write_bytes(agent.index.root / rel,
+                                                   pre_bytes)
+                                index_mod.reindex_file(agent.index, rel,
+                                                       agent.cfg, save=False)
+                            except Exception:
+                                pass
+                        hunk_results = [Result(
+                            False, rel,
+                            "this hunk removed " + ", ".join(sorted(lost))
+                            + " that an earlier hunk appended to this "
+                            "file; re-emit it keeping those definitions "
+                            "intact")]
+                        hunk_findings = []
+                        errors = []
+                    else:
+                        if not symbol:
+                            added = post_names - pre_names
+                            if added:
+                                appended[rel_key] = \
+                                    appended.get(rel_key, set()) | added
+                        accepted = (applied, hunk_findings, reply, attempt)
+                        break
+                else:
+                    hunk_results = applied or hunk_results
+                    errors = []
+            last_results, last_findings = hunk_results, hunk_findings
+            agent._emit("incremental_edit", target=n, of=total, ok=False,
+                       attempt=attempt + 1,
+                       errors=len(errors),
+                       failed=sum(1 for r in hunk_results
+                                  if not getattr(r, "ok", False)))
+            if attempt + 1 >= attempts:
+                break
+            problems = verify_mod.render(errors) or "\n".join(
+                f"- {r.file}: {r.message}" for r in hunk_results
+                if not getattr(r, "ok", False))
+            last_reason = (problems or "").strip().split("\n")[0][:180]
+            msgs.append({"role": "assistant", "content": reply})
+            msgs.append({"role": "user", "content":
+                f"THE HUNK FOR {rel}:{symbol or '(file)'} WAS REJECTED "
+                f"before writing:\n{problems}\n\n"
+                "Re-emit EXACTLY ONE corrected search/replace block for "
+                "this same target. Copy SEARCH text exactly from the "
+                "source shown above, or use the SYMBOL anchor with an "
+                "EMPTY SEARCH and the full new definition. No other text."})
+        if accepted:
+            applied, hunk_findings, _reply, attempt = accepted
+            results_all.extend(applied)
+            findings_all.extend(hunk_findings)
+            applied_targets.add(target_key)
+            try:
+                from .. import index as index_mod
+                index_mod.reindex_file(agent.index, rel, agent.cfg,
+                                       save=False)
+            except Exception:
+                pass
+            receipt = (f"[ALREADY DONE {rel}:{symbol or '(file)'} "
+                       "(shell mutation during gather)]" if shell_done
+                       else agent._incremental_receipt(
+                           rel, symbol, True, repairs=max(0, attempt)))
+            receipts.append(receipt)
+            # Collapse the target request and any rejected drafts back to
+            # P, leaving only the compact verified receipt in the tail.
+            agent._collapse_repair_turns(
+                msgs, prefix_index, receipt=receipt,
+                reason=(f"{rel}:{symbol or '(file)'} after "
+                        f"{max(0, attempt)} rejected draft(s): "
+                        + (last_reason or "re-anchored"))
+                if attempt else "")
+            agent._emit("incremental_edit", target=n, of=total, ok=True,
+                       attempt=attempt + 1)
+            if verbose:
+                print(f"  [incremental {n}/{total}: {rel}:{symbol or '(file)'}"
+                      + (" already satisfied by a shell mutation]"
+                         if shell_done else " applied and verified]"),
+                      file=sys.stderr)
+        else:
+            if not last_results:
+                last_results = [Result(
+                    False, rel, "no usable incremental hunk was produced")]
+            results_all.extend(last_results)
+            findings_all.extend(last_findings)
+            reason = next((r.message for r in last_results
+                           if not getattr(r, "ok", False)), "")
+            receipts.append(agent._incremental_receipt(
+                rel, symbol, False, (reason or "rejected")[:120]))
+            if verbose:
+                print(f"  [incremental {n}/{total}: {rel}:{symbol or '(file)'}"
+                      f" not applied -- {(reason or 'rejected')[:120]}]",
+                      file=sys.stderr)
+    tracker = getattr(agent, "requirements", None)
+    if tracker is not None and getattr(tracker, "task", "") == task:
+        tracker.observe_edit(results_all)
+        if results_all and all(getattr(r, "ok", False)
+                               for r in results_all):
+            tracker.observe_verified(
+                {r.file for r in results_all if r.file})
+    reply = ("Symbol-anchored incremental edits:\n" + "\n".join(receipts)
+             if receipts else "No symbol-anchored edits were applied.")
+    if not _followup and not getattr(agent, "_is_repair", False):
+        # One coverage verdict for the whole batch, from the SAME edit
+        # evidence the seeds below use (results_all, not the receipts
+        # reply): check_coverage and coverage_seeds must describe the
+        # same edit set (BUG-205). A repair prompt carries no user
+        # requirements, so it gets no coverage verdict or follow-up
+        # (BUG-314). The ordinary answer path runs the same pass (BUG-213).
+        results_all, reply, findings_all = agent._coverage_pass(
+            task, gathered, results_all, reply, findings_all,
+            backup_dir=backup_dir, verbose=verbose)
+    mixed = [r for r in results_all if not getattr(r, "ok", False)]
+    if results_all and mixed and len(mixed) < len(results_all):
+        # Half a feature is on disk and half is not. Nothing rolls back:
+        # every hunk that landed was verified landing, and silently
+        # reverting a user's working tree would be the worse surprise.
+        # What this batch owed was the honesty of its own shape -- the
+        # run that lost `MortarShell` to a rejected block reported the
+        # other ten targets as if the feature were complete.
+        failed_files = sorted({r.file for r in mixed if r.file})
+        names = ", ".join(failed_files[:6])
+        extra = (f" (+{len(failed_files) - 6} more)"
+                 if len(failed_files) > 6 else "")
+        undo = (f" restore the pre-edit backup at {backup_dir}"
+                if backup_dir else " undo the applied targets by hand")
+        agent._emit("incremental_partial", applied=len(results_all)
+                   - len(mixed), failed=len(mixed), files=names)
+        if verbose:
+            print(f"\n[INCREMENTAL BATCH PARTIALLY APPLIED: "
+                  f"{len(results_all) - len(mixed)} of "
+                  f"{len(results_all)} block(s) landed; NOT applied: "
+                  f"{names}{extra}]\n"
+                  f"  The files already written stay written -- the "
+                  f"feature is half-implemented, and a later step reading "
+                  f"them sees the mix. To start over:{undo}.",
+                  file=sys.stderr)
+    return results_all, reply, verify_mod.dedupe_findings(findings_all)
+
+def coverage_pass(agent, task: str, gathered: str, results: list,
+                   reply: str, findings: list, backup_dir=None,
+                   verbose: bool = False):
+    """One batch-level coverage verdict plus ONE bounded follow-up pass,
+    shared by the incremental microloop and the ordinary answer path
+    (BUG-213): a zero-intent answer run used to skip the coverage verdict
+    entirely because it never entered apply_edit_intents. check_coverage
+    and coverage_seeds see the SAME edit evidence (results plus the
+    gather-mutation ledger, not the prose reply): a gather `write`/`append`
+    is edit evidence, so a literal it already landed is never judged
+    missing or inserted a second time (R2-BUG-01). The follow-up hunks pay
+    the same dry-apply/verify gate via apply_edit_intents(_followup=True),
+    which never recurses again. Returns (results, reply, findings)."""
+    from .. import verify as verify_mod
+    tracker = getattr(agent, "requirements", None)
+    # Coverage mines the user's brief, not the harness-injected evidence
+    # hint / contract map / retry notes the loop appended to `task`.
+    clean_task = verify_mod.clean_task_for_coverage(task)
+    gather_files = list(getattr(agent.cfg, "_task_mutations", None) or ())
+    gather_evidence = verify_mod.gather_edit_evidence(
+        agent.index.root, gather_files)
+    evidence = list(results) + gather_evidence
+    agent._coverage_edit_targets = [
+        r.file for r in evidence
+        if getattr(r, "ok", False) and getattr(r, "file", "")]
+    findings.extend(verify_mod.check_coverage(
+        clean_task, reply, results, tracker=tracker,
+        gather_edits=gather_evidence, root=agent.index.root))
+    # A half-answered multi-clause task used to end with an advisory
+    # coverage warning. The requirement state machine seeds one bounded
+    # follow-up pass from the clauses no edit addressed.
+    seeds = verify_mod.coverage_seeds(
+        clean_task, reply, results, tracker=tracker,
+        gather_edits=gather_evidence, root=agent.index.root)
+    # A removal whose file was never touched leaves its copy on disk even
+    # though no after-text carries it: re-check the real files and merge
+    # those clauses in, annotated with the exact line still to delete.
+    seeds = verify_mod.merge_unmet(seeds, verify_mod.unmet_requirements(
+        agent.index.root, clean_task, evidence, tracker=tracker))
+    if seeds:
+        if agent._task_budget_exceeded("coverage follow-up"):
+            # The task is out of wall-clock/token budget: do not spend
+            # another model call on the follow-up pass.
+            return results, reply, verify_mod.dedupe_findings(findings)
+        followup = agent._coverage_intents(seeds)
+        # The receipt fires even when no clause resolves to a target: a
+        # silent skip is indistinguishable from "nothing was owed"
+        # (BUG-205).
+        agent._emit("coverage_followup",
+                   clauses=[r.text for r in seeds],
+                   targets=len(followup))
+        if verbose:
+            if followup:
+                print(f"  [coverage follow-up: {len(followup)} "
+                      f"target(s) for {len(seeds)} unaddressed "
+                      f"clause(s)]", file=sys.stderr)
+            else:
+                print(f"  [coverage follow-up: {len(seeds)} "
+                      "unaddressed clause(s), but none resolved to "
+                      "an edit target; the coverage warnings stand]",
+                      file=sys.stderr)
+        if followup:
+            more_results, more_reply, more_findings = \
+                agent.apply_edit_intents(
+                    task, gathered, followup, backup_dir=backup_dir,
+                    verbose=verbose, _followup=True)
+            results.extend(more_results)
+            findings.extend(more_findings)
+            reply += ("\n\nCoverage follow-up (unaddressed task clauses):"
+                      "\n" + "\n".join(more_reply.splitlines()[1:]))
+            # The follow-up was the LAST chance to land the user's quoted
+            # copy. Re-read the final edited text (and the gather files
+            # again, in case a follow-up hunk rewrote one): if a required
+            # literal is still missing (or a removed one is still present),
+            # the turn ends with a concrete finding instead of silent
+            # success.
+            still_gather = verify_mod.gather_edit_evidence(
+                agent.index.root, gather_files)
+            still_evidence = list(results) + still_gather
+            still = verify_mod.coverage_seeds(
+                clean_task, reply, results, tracker=tracker,
+                gather_edits=still_gather, root=agent.index.root)
+            still = verify_mod.merge_unmet(
+                still, verify_mod.unmet_requirements(
+                    agent.index.root, clean_task, still_evidence,
+                    tracker=tracker))
+            for req in still:
+                hits = getattr(req, "literal_hits", [])
+                where = (" -- still on disk at "
+                         + "; ".join(f"{rel}:{ln}: {txt}"
+                                     for rel, ln, txt in hits[:2])
+                         if hits else "")
+                for lit in getattr(req, "missing_literals", []):
+                    verb = ("still present" if req.literal_must_go(lit)
+                            else "missing")
+                    findings.append(verify_mod.Finding(
+                        "coverage", "error", hits[0][0] if hits else "",
+                        f'quoted literal "{lit}" is {verb} after the '
+                        f'coverage follow-up ({req.req_id or "clause"})'
+                        + where))
+    return results, reply, findings
+
+def incremental_edit(agent, task: str, gathered: str, backup_dir=None,
+                     verbose: bool = False):
+    """Plan then apply the incremental microloop, or None when the plan has
+    fewer than two targets (the caller should use the ordinary answer)."""
+    intents = agent.plan_edit_intents(task, gathered, verbose=verbose)
+    if len(intents) < 2:
+        return None
+    return agent.apply_edit_intents(task, gathered, intents,
+                                   backup_dir=backup_dir, verbose=verbose)
+
+def preflight(agent, task: str, reply: str, gathered: str = "",
+              verbose: bool = True):
+    """Check an edit reply BEFORE anything is written: dry-apply every
+    block, run the deterministic checks (verify.py), and -- when they find
+    errors -- ask the model for one corrected reply. With
+    verify_answer = "full" and a clean deterministic pass, one adversarial
+    verifier call is made too. Returns (reply, findings)."""
+    from .. import verify as verify_mod
+    mode = (getattr(agent.cfg, "verify_answer", "deterministic") or "off")
+    if mode == "off" or not _agent_attr("parse_edits", parse_edits)(reply):
+        return reply, []
+    agent._set_site("verify")
+    findings: list = []
+    for round_ in range(2):          # the check, and at most one repair
+        results = agent._apply_once(reply, dry_run=True)
+        findings = verify_mod.check(agent, task, reply, results, gathered)
+        if mode == "full" and round_ == 0 and not any(
+                f.severity == "error" for f in findings):
+            findings += agent._model_verify(task, reply, gathered)
+        errors = [f for f in findings if f.severity == "error"]
+        agent._emit("verify", round=round_, errors=len(errors),
+                   warnings=len(findings) - len(errors),
+                   kinds=sorted({f.kind for f in findings}))
+        if not errors or round_ == 1:
+            break
+        if verbose:
+            print(f"\n[preflight: {len(errors)} problem(s) in the "
+                  "proposed edits; asking for a corrected reply]",
+                  file=sys.stderr)
+            for f in errors[:4]:
+                print("  " + f.render(), file=sys.stderr)
+        fixed = agent._repair_from_findings(task, reply, errors, results,
+                                           findings=findings,
+                                           test_lock=False)
+        if not fixed:
+            break
+        reply = fixed
+    tracker = getattr(agent, "requirements", None)
+    if tracker is not None and getattr(tracker, "task", "") == task:
+        tracker.observe_edit(results)
+    if verbose:
+        for f in findings:
+            if f.severity == "warn":
+                print("  " + f.render(), file=sys.stderr)
+    return reply, findings
+
+def model_verify(agent, task: str, reply: str, gathered: str):
+    """The optional adversarial verifier call (verify_answer = "full")."""
+    from .. import verify as verify_mod
+    est = getattr(agent.client, "estimate_tokens", None) or estimate_tokens
+    limit = max(1500, int((agent.cfg.context_tokens - 900) * 0.5))
+    src, _ = _trim_gathered(
+        gathered or "(nothing was looked up)",
+        lambda t: est(t) > limit,
+        requirements=getattr(agent, "requirements", None),
+        diagnostics=getattr(agent, "active_diagnostics", None),
+        index=agent.index)
+    blocks = agent._failed_block_texts(
+        reply, [type("F", (), {"file": e.file})() for e in _agent_attr("parse_edits", parse_edits)(reply)])
+    client = agent._role_client("verifier")
+    try:
+        # The verifier may also ask: a `NEED file:120-168` line gets that
+        # exact span appended at the tail and one bounded re-ask, so its
+        # verdict judges real source instead of a trimmed summary.
+        text = agent._chat_needs(
+            lambda m: client.chat(m, max_tokens=350, stream=False),
+            [{"role": "system", "content": verify_mod.VERIFIER_SYSTEM},
+             {"role": "user", "content":
+              f"TASK\n{task}\n\nSOURCE\n{src}\n\nPROPOSED EDITS\n{blocks}"
+              + (_NEED_HINT if agent._rehydration_rounds_left() else "")}])
+    except CancelledError:
+        raise
+    except LLMError:
+        return []
+    return verify_mod.parse_verdict(text, agent.index.resolve_file,
+                                    agent.index.root)
+
+def best_of(agent, task: str, first_reply: str, gathered: str = "",
+            verbose: bool = True) -> str:
+    """Best-of-N for weak models: sample N-1 more candidate replies at a
+    higher temperature, score every candidate by staging it in a
+    `VirtualWorkspace` overlay (real deterministic gates + a narrow test
+    pass/fail when verify tests are enabled -- the real working tree is
+    never touched), and keep the best. N = cfg.best_of."""
+    from .. import verify as verify_mod
+    n = int(getattr(agent.cfg, "best_of", 1) or 1)
+    if n <= 1 or not _agent_attr("parse_edits", parse_edits)(first_reply):
+        return first_reply
+    candidates = [first_reply]
+    base = getattr(agent.cfg, "temperature_answer", None)
+    if base is None:
+        base = getattr(agent.cfg, "temperature", 0.2)
+    temp = min(1.0, float(base) + 0.4)
+    for i in range(n - 1):
+        try:
+            ctx = agent.client.temperature(temp) \
+                if hasattr(agent.client, "temperature") else None
+            if ctx is not None:
+                with ctx:
+                    cand = agent.answer(task, gathered, stream=False)
+            else:
+                cand = agent.answer(task, gathered, stream=False)
+        except CancelledError:
+            raise
+        except LLMError:
+            break
+        if cand and _agent_attr("parse_edits", parse_edits)(cand):
+            candidates.append(cand)
+    if len(candidates) == 1:
+        return first_reply
+    best, best_score = first_reply, None
+    scores = []
+    for cand in candidates:
+        shadow = agent._shadow_score(cand, task, gathered)
+        if shadow is not None:
+            score = shadow
+        else:
+            # Fall back to the dry-apply score when the overlay cannot run.
+            results = agent._apply_once(cand, dry_run=True)
+            score, _f = verify_mod.score_candidate(agent, task, cand,
+                                                   results, gathered)
+        scores.append(round(score, 1))
+        if best_score is None or score > best_score:
+            best, best_score = cand, score
+    if verbose:
+        print(f"  [best-of-{len(candidates)}: candidate scores {scores}; "
+              f"kept #{candidates.index(best) + 1}]", file=sys.stderr)
+    agent._emit("best_of", scores=scores, kept=candidates.index(best))
+    return best
+
+def shadow_score(agent, cand: str, task: str, gathered: str) -> float | None:
+    """Score `cand` by staging its edits in a `VirtualWorkspace` overlay:
+    the deterministic gates (syntax, undefined names, placeholders,
+    unread/stale citations, coverage) plus a narrow test pass/fail when
+    `verify_tests` is on. The real working tree is never touched. Returns
+    None when the overlay cannot run (the caller falls back to dry-apply)."""
+    from .. import verify as verify_mod
+    from ..workspace_overlay import VirtualWorkspace
+    edits = _agent_attr("parse_edits", parse_edits)(cand)
+    if not edits:
+        return 0.0 if cand.strip() else -5.0
+    _failed, resolved = agent._resolve_symbol_anchors(edits)
+    if not resolved:
+        return 0.0 if cand.strip() else -5.0
+    try:
+        ws = VirtualWorkspace(agent.index.root, apply=False, cfg=agent.cfg)
+    except Exception:
+        return None
+    try:
+        for e in resolved:
+            try:
+                ws.apply_edit(e)
+            except Exception:
+                pass
+        results = ws.to_edit_results()
+        findings = verify_mod.check(agent, task, cand, results, gathered)
+        ok = sum(1 for r in results if r.ok)
+        bad = sum(1 for r in results if not r.ok)
+        score = 10.0 + 4.0 * ok - 6.0 * bad
+        score -= 8.0 * sum(1 for f in findings if f.severity == "error")
+        score -= 2.0 * sum(1 for f in findings
+                           if f.severity == "warn" and f.kind != "auto_heal")
+        # Narrow test pass/fail: verify_tests runs the project's tests
+        # against a temp mirror with the staged edits laid over.
+        if getattr(agent.cfg, "verify_tests", False) and results:
+            green = agent._shadow_tests(ws)
+            if green is True:
+                score += 6.0
+            elif green is False:
+                score -= 10.0
+        return score
+    finally:
+        try:
+            ws.close()
+        except Exception:
+            pass
+
+def shadow_tests(agent, ws) -> bool | None:
+    """Run the project's tests against the staged overlay mirror. Returns
+    True/False for a definitive pass/fail, None when tests cannot run."""
+    from .. import tools as tools_mod
+
+    class _ShadowIndex:
+        def __init__(agent, root):
+            agent.root = Path(root)
+            agent.files = []
+
+    try:
+        with ws.exec_root() as root:
+            obs = tools_mod.tool_run_test(_ShadowIndex(root), agent.cfg, "",
+                                          "")
+    except Exception:
+        return None
+    m = re.search(r"^EXIT: (-?\d+)", obs or "", re.M)
+    if not m:
+        return None
+    rc = int(m.group(1))
+    if rc == 5:            # "no tests collected" says nothing about green
+        return None
+    return rc == 0
+
+# ---- answer helpers
+def answer_sys(agent, task: str = "") -> str:
+    """The default answer-phase system prompt (pack-aware, overridable;
+    a test-shaped `task` adds the value-bound test rules). A small-window
+    profile also gets the context-pressure edit discipline, naming the
+    task's files already over the whole-file ceiling. A creative/design
+    task gets the Builder persona and brief and skips that discipline --
+    whole-page rewrites are the point, not a context-pressure accident."""
+    creative = getattr(agent, "_creative_task", False)
+    text = prompts_mod.answer_system(agent.cfg, EDIT_FORMAT, task,
+                                     creative=creative)
+    if not creative:
+        note = prompts_mod.small_window_note(
+            agent.cfg, agent._large_target_files(task))
+        if note:
+            text += "\n\n" + note
+    return text
+
+def large_target_files(agent, task: str) -> list[str]:
+    """Task-named files whose on-disk size exceeds the small-window
+    whole-file ceiling ([] when the window is not small)."""
+    small = int(getattr(agent.cfg, "small_context_tokens", 0) or 0)
+    window = int(getattr(agent.cfg, "context_tokens", 0) or 0)
+    if small <= 0 or window <= 0 or window > small or not task:
+        return []
+    cap = max(20, int(getattr(agent.cfg, "max_whole_file_lines", 120)
+                      or 120))
+    wanted = agent._task_file_targets(task)
+    if not wanted:
+        return []
+    out: list[str] = []
+    for rel in sorted(agent.index.files):
+        r = _norm_key(rel)
+        if not any(agent._file_token_match(r, w) for w in wanted):
+            continue
+        lines = agent._disk_line_count(rel)
+        # A small hand-authored HTML/CSS page is a legitimate whole-file
+        # rewrite target for a layout/restyle task; do not list it as a
+        # context-pressure file (the deterministic twin in verify.py also
+        # exempts these pages from the oversized-rewrite gate).
+        if (str(rel).lower().endswith((".html", ".htm", ".css"))
+                and lines <= 300):
+            continue
+        if lines > cap:
+            out.append(rel)
+    return out
+
+def answer_brief(agent, system: str | None, include_edit_format: bool,
+                  task: str = "") -> str:
+    """The answer-phase instructions: the default edit brief, or a
+    caller's system text (plus the edit format when asked)."""
+    creative = getattr(agent, "_creative_task", False)
+    if system is None:
+        return prompts_mod.answer_system(agent.cfg, EDIT_FORMAT, task,
+                                         creative=creative)
+    brief = system.rstrip()
+    if include_edit_format:
+        brief += "\n\n" + prompts_mod.edit_format(agent.cfg, EDIT_FORMAT,
+                                                  creative=creative)
+    # A caller-supplied brief (scaffold, explain) still obeys the project's
+    # persistent rules; answer_system already carries them for the default.
+    return prompts_mod.with_project_rules(brief, agent.cfg)
+
+def answer_mode(agent) -> str:
+    """rebuild | continue | auto: the setting, else the model card, else
+    auto for hosted APIs (cheap, and well-behaved) and rebuild for local
+    models (which sometimes imitate their own tool JSON)."""
+    mode = (getattr(agent.cfg, "answer_mode", "") or "").strip().lower()
+    if mode in ("rebuild", "continue", "auto"):
+        return mode
+    card = getattr(agent.cfg, "_card", None) or {}
+    chosen = (card.get("choices") or {}).get("answer_mode")
+    if chosen in ("rebuild", "continue", "auto"):
+        return chosen
+    return "auto" if is_hosted(agent.cfg) else "rebuild"
+
+def can_continue(agent, task: str, brief: str, max_tokens: int | None
+                  ) -> bool:
+    """The gather conversation can host the answer: it exists, nothing in
+    it was folded away (the answer needs the source), and the final
+    instruction still fits the window."""
+    msgs = agent._messages
+    if len(msgs) < 2 or agent._lossy:
+        return False
+    est = getattr(agent.client, "estimate_tokens", None) or estimate_tokens
+    reply_room = min(agent._answer_max_tokens(max_tokens),
+                     agent.cfg.request_max_tokens_cap
+                     or agent.cfg.max_tokens_answer)
+    need = (estimate_messages(msgs, est) + est(brief) + est(task)
+            + 120 + reply_room)
+    window = agent.cfg.context_tokens - agent.cfg.reserve_tokens // 2
+    return need <= window if not is_hosted(agent.cfg) else True
+
+def answer_continue(agent, task: str, brief: str, stream: bool,
+                     max_tokens: int | None) -> str | None:
+    """Append the final instruction to the gather conversation and answer
+    with no grammar. The server reuses the whole warm prefix. Returns None
+    when the call itself failed in a way a rebuild might survive."""
+    msgs = [dict(m) for m in agent._messages]
+    digest = agent._read_digest(agent._read_spans) \
+        if getattr(agent, "_read_spans", None) else ""
+    if msgs[-1]["role"] == "user":
+        msgs.append({"role": "assistant", "content":
+                     "{'action': 'done', 'reasoning': 'enough'}"})
+    final = ("THE LOOKUP PHASE IS OVER. No tools are available now: do "
+             "NOT emit JSON actions, tool calls or `done`. Answer the task "
+             "below using only the source you read above.\n\n"
+             f"TASK\n{task}\n\n"
+             + (digest + "\n\n" if digest else "")
+             + "ANSWER INSTRUCTIONS\n" + brief
+             + (_NEED_HINT if agent._rehydration_rounds_left() else ""))
+    try:
+        prompt_inspect_mod.note_section(
+            "answer:system", brief, reason="continued answer brief",
+            matched=("prompt:answer",))
+        prompt_inspect_mod.note_section(
+            "answer:continue-instruction", final,
+            reason="continues the cached gather conversation")
+        prompt_inspect_mod.note_section(
+            "answer:gather-history",
+            json.dumps(msgs, ensure_ascii=False, default=str),
+            reason=f"messages={len(msgs)}; prefix reused")
+    except Exception:
+        pass
+    msgs.append({"role": "user", "content": final})
+    est = getattr(agent.client, "estimate_tokens", None) or estimate_tokens
+    print(f"[answer continues the lookup conversation, "
+          f"~{estimate_messages(msgs, est)} tokens, prefix cached]",
+          file=sys.stderr)
+    try:
+        # `NEED path:120-168` rehydration (2B): fetched spans append at
+        # this conversation's TAIL, so the cached gather prefix is never
+        # rewritten and the extra round costs a cache hit, not a miss.
+        return agent._chat_needs(
+            lambda m: agent.client.chat(
+                m, max_tokens=agent._answer_max_tokens(max_tokens),
+                stream=stream),
+            msgs)
+    except CancelledError:
+        raise
+    except LLMError as e:
+        print(f"  [continued answer failed ({str(e)[:100]}); rebuilding]",
+              file=sys.stderr)
+        return None
+
+def answer_rebuild(agent, task: str, gathered: str, stream: bool,
+                    brief: str, max_tokens: int | None,
+                    images: list[dict] | None = None) -> str:
+    """A fresh two-message answer conversation. Over budget it DEGRADES
+    (drop project notes, shrink the map, drop the oldest whole source
+    items with re-read pointers) before it ever refuses."""
+    repo_map, _tier = agent._map(task)
+    project_notes = instructions_mod.render(agent.index.root, agent.cfg)
+    nested_notes = agent._path_scoped_notes(task)
+    todo_notes = todo_mod.render(agent.index.root, agent.cfg,
+                                 limit=int(getattr(
+                                     agent.cfg, "max_todo_chars", 1500)))
+    memory_notes = memory_mod.render(agent.index.root, agent.cfg)
+    try:
+        micro_notes = memory_mod.render_micro_facts(agent.index.root, agent.cfg)
+    except Exception:
+        micro_notes = ""
+    try:
+        lesson_notes = memory_mod.render_anti_patterns(agent.index.root,
+                                                       agent.cfg)
+    except Exception:
+        lesson_notes = ""
+    notes_prefix = ""
+    if project_notes:
+        notes_prefix += project_notes + "\n\n"
+    if nested_notes:
+        notes_prefix += ("### Path-Scoped Instructions\n\n"
+                         + nested_notes + "\n\n")
+    if memory_notes:
+        notes_prefix += memory_notes + "\n\n"
+    if micro_notes:
+        notes_prefix += micro_notes + "\n\n"
+    if lesson_notes:
+        notes_prefix += lesson_notes + "\n\n"
+    if todo_notes:
+        notes_prefix += todo_notes + "\n\n"
+    mcp_notes = (mcp_mod.render(agent.cfg)
+                 if getattr(agent.cfg, "allow_mcp", False) else "")
+    named_notes = _agent_attr("mcp_injection", mcp_injection)(agent.cfg)
+    mcp_notes = "\n\n".join(x for x in (mcp_notes, named_notes) if x)
+    if mcp_notes:
+        notes_prefix += mcp_notes + "\n\n"
+    src = gathered or "(nothing was looked up)"
+    dropped = 0
+    need_hint = _NEED_HINT if agent._rehydration_rounds_left() else ""
+    # Pinned source is rendered as its own section before the map/source,
+    # so automatic packing can trim only the automatic evidence below it.
+    pinned = getattr(agent, "pinned_context", "") or ""
+    if pinned and pinned in src:
+        src = src.replace(pinned, "", 1).strip() \
+            or "(nothing was looked up)"
+    pin_section = ("### Explicitly Pinned Context\n\n" + pinned + "\n\n"
+                   if pinned else "")
+
+    def assemble(notes: str, rmap: str, source: str) -> str:
+        return (notes + pin_section + f"PROJECT MAP\n\n{rmap}\n\n"
+                f"SOURCE YOU REQUESTED\n\n{source}\n\n"
+                f"TASK\n{task}" + need_hint)
+
+    est = getattr(agent.client, "estimate_tokens", None) or estimate_tokens
+    reply_room = min(agent._answer_max_tokens(max_tokens),
+                     agent.cfg.request_max_tokens_cap or
+                     agent.cfg.max_tokens_answer)
+    hosted = is_hosted(agent.cfg)
+    if hosted:
+        # Hosted APIs have a request-size limit and bill per token.
+        limit = int(getattr(agent.cfg, "max_prompt_tokens", 0) or 60000)
+    else:
+        limit = agent.cfg.context_tokens - reply_room \
+            - agent.cfg.reserve_tokens // 2
+    user = assemble(notes_prefix, repo_map, src)
+    notices: list[str] = []
+    if est(user) > limit > 0:
+        # 1. project notes / memory / checklist are the first to go
+        if notes_prefix and not hosted:
+            notes_prefix = ""
+            notices.append("project notes omitted")
+            user = assemble(notes_prefix, repo_map, src)
+    if est(user) > limit > 0 and not hosted:
+        # 2. a smaller map (the model can `outline`/`find` for the rest)
+        import copy as _copy
+        small = _copy.copy(agent.cfg)
+        for _ in range(2):
+            if est(user) <= limit:
+                break
+            small.flat_map_token_budget = max(
+                200, int(small.flat_map_token_budget) // 2)
+            try:
+                repo_map, _t = agent.index.map_for_prompt(small, task=task)
+            except TypeError:
+                break
+            user = assemble(notes_prefix, repo_map, src)
+            notices.append(f"map shrunk to ~{small.flat_map_token_budget}"
+                           " tokens")
+    if est(user) > limit > 0:
+        # 3. pack source by evidence utility (pinned requirement anchors,
+        # diagnostics, then keyword/graph/information-per-token score)
+        head = assemble(notes_prefix, repo_map, "")
+        src, dropped = _trim_gathered(
+            src, lambda text: est(head) + est(text) > limit,
+            requirements=getattr(agent, "requirements", None),
+            diagnostics=getattr(agent, "active_diagnostics", None),
+            index=agent.index)
+        if dropped:
+            notices.append(f"{dropped} older source item(s) trimmed")
+        user = assemble(notes_prefix, repo_map, src)
+    effective_reply = agent._answer_max_tokens(max_tokens)
+    if est(user) > limit > 0 and not hosted \
+            and getattr(agent, "_creative_task", False):
+        # 4. creative mode boosts reply_room to >= 8192; on moderate-window
+        # local models (e.g. 13k context), reclaim headroom from that boost
+        # down to a 2048-token floor before failing over-budget.
+        min_reply = min(
+            reply_room, max(2048, int(max_tokens or agent.cfg.max_tokens_answer)))
+        needed = est(user) - limit
+        if reply_room - needed >= min_reply:
+            new_room = max(min_reply, reply_room - needed - 64)
+            notices.append(
+                f"creative reply budget lowered {reply_room} -> {new_room}")
+            reply_room = new_room
+            effective_reply = min(effective_reply, new_room)
+            limit = (agent.cfg.context_tokens - reply_room
+                     - agent.cfg.reserve_tokens // 2)
+    if est(user) > limit > 0 and not hosted:
+        over = est(user) - limit
+        raise LLMError(
+            f"The answer prompt would be ~{est(user)} tokens "
+            f"but this model's window only allows ~{limit} here "
+            f"(context {agent.cfg.context_tokens:,} minus a "
+            f"{reply_room:,}-token reply budget).\n"
+            "Even after dropping notes, shrinking the map and trimming "
+            "source, the TASK plus the minimum context does not fit.\n"
+            "Fix by lowering ONE of these in your active profile:\n"
+            "  * max_gathered_chars   (less source quoted into the answer)"
+            "\n  * flat_map_token_budget (smaller project map)"
+            f"\n  * context_tokens       (currently {agent.cfg.context_tokens:,};"
+            " LM Studio's stock\n    default is 8192 -- raising its runtime "
+            "'Context length' is the\n    better fix if your GPU can take it)"
+            f"\n(over-budget by ~{over} tokens)")
+    if notices:
+        print("[answer prompt over budget; degraded: "
+              + "; ".join(notices) + "]", file=sys.stderr)
+        agent._emit("degrade", notices=notices)
+    img_tokens = len(images or ()) * IMAGE_TOKENS_ESTIMATE
+    print(f"[answer context ~{est(user) + img_tokens} tokens]", file=sys.stderr)
+    # Record the final assembly (not an earlier draft): the section
+    # counts/hashes describe exactly the text built above, after any
+    # degradation. No section text is retained.
+    try:
+        brief_override = prompts_mod.override_source(agent.cfg, "answer")
+        fmt_override = prompts_mod.override_source(agent.cfg, "edit_format")
+        prompt_inspect_mod.note_section(
+            "answer:system", brief,
+            reason=(f"pack={prompts_mod.pack_for(agent.cfg)}; "
+                    f"answer_override={brief_override or 'builtin'}; "
+                    f"edit_format_override={fmt_override or 'builtin'}"),
+            matched=("prompt:answer",))
+        if notes_prefix:
+            prompt_inspect_mod.note_section(
+                "answer:notes", notes_prefix,
+                reason="project instructions, memory, todo, MCP notes",
+                matched=(prompt_inspect_mod.memory_ids(notes_prefix)
+                         + (("instructions",) if project_notes else ())
+                         + (("todo",) if todo_notes else ())
+                         + (("mcp",) if mcp_notes else ())))
+        else:
+            prompt_inspect_mod.note_section(
+                "answer:notes", None, disposition="pruned",
+                reason="omitted: answer prompt over budget")
+            for name in ("answer:notes:project-instructions",
+                         "answer:notes:memory", "answer:notes:todo",
+                         "answer:notes:mcp"):
+                prompt_inspect_mod.note_section(
+                    name, None, disposition="pruned",
+                    reason="omitted: answer prompt over budget")
+        if pin_section:
+            prompt_inspect_mod.note_section(
+                "answer:pinned", pin_section,
+                reason="explicit pins kept ahead of packed source")
+        else:
+            prompt_inspect_mod.note_disabled(
+                "answer:pinned", "no explicit pins")
+        prompt_inspect_mod.note_section(
+            "answer:map", f"PROJECT MAP\n\n{repo_map}\n\n",
+            reason=f"map_tier={_tier}")
+        prompt_inspect_mod.note_section(
+            "answer:source", f"SOURCE YOU REQUESTED\n\n{src}\n\n",
+            disposition=("truncated" if dropped else "kept"),
+            reason=(f"items_dropped={dropped}; packer=utility"
+                    if dropped else "all gathered items kept"))
+        prompt_inspect_mod.note_section(
+            "answer:task", f"TASK\n{task}" + need_hint,
+            reason="user task text")
+        if dropped:
+            prompt_inspect_mod.current_capture().set_pruned(
+                "answer:source", f"{dropped} older source item(s) trimmed")
+        for notice in notices:
+            if "omitted" in notice:
+                prompt_inspect_mod.current_capture().set_pruned(
+                    "answer:notes", notice)
+            elif "map shrunk" in notice:
+                prompt_inspect_mod.current_capture().set_pruned(
+                    "answer:map", notice)
+            elif "reply budget" in notice:
+                prompt_inspect_mod.current_capture().set_pruned(
+                    "answer:reply-budget", notice)
+    except Exception:
+        pass
+    user_content = imagegen_mod.make_multimodal_content(user, images)
+    return agent._chat_needs(
+        lambda m: agent.client.chat(
+            m, max_tokens=effective_reply,
+            stream=stream),
+        [{"role": "system", "content": brief},
+         {"role": "user", "content": user_content}])
+
+# ------------------------------------------------------------------- edits
+def apply_structured(agent, reply: str, dry_run: bool, task: str = "",
+                      gathered: str = "", backup_dir=None) -> tuple[list, str]:
+    """Apply a structured-mode reply: strict parse, local guard, materialize
+    to legacy whole-file edits, then the atomic transaction (or per-file
+    apply when atomic_edits is off). No salvage and no partial application;
+    a rejected reply yields failed results, never a half-written batch."""
+    from ..edits import (StructuredReplyError, materialize_structured_edits,
+                        parse_structured_reply)
+    from ..verify import validate_structured_reply
+    agent._set_site("repair")
+    try:
+        intents, edits = parse_structured_reply(reply or "")
+    except StructuredReplyError as e:
+        agent._emit("schema_rejection", reason=str(e)[:300])
+        return [Result(False, "*",
+                       f"structured reply rejected: {e}")], reply
+    if not intents and not edits:
+        return [], reply          # the explicit no-change object
+    allowlist = agent._write_allowlist()
+    read_spans = agent._read_spans or None
+    errors = validate_structured_reply(
+        agent.index.root, intents, edits, allowed_files=allowlist,
+        read_spans=read_spans, cfg=agent.cfg)
+    if errors:
+        agent._emit("schema_rejection", reason="; ".join(errors[:5])[:300])
+        return [Result(False, "*", "structured reply rejected: "
+                       + "; ".join(errors[:5]))], reply
+    mat = materialize_structured_edits(
+        agent.index.root, intents, edits, allowed_files=allowlist,
+        read_spans=read_spans, cfg=agent.cfg)
+    if not mat.ok:
+        agent._emit("schema_rejection",
+                   reason="; ".join(mat.errors[:5])[:300])
+        return [Result(False, "*", "structured reply rejected: "
+                       + "; ".join(mat.errors[:5]))], reply
+    if dry_run:
+        return list(mat.results), reply
+    edits_legacy = list(mat.edits)
+    if atomic_edits_enabled(agent.cfg):
+        results = _agent_attr("apply_edits_atomic", apply_edits_atomic)(
+            agent.index.root, edits_legacy, backup=agent.cfg.backup,
+            backup_dir=backup_dir, cfg=agent.cfg, allowlist=allowlist)
+    else:
+        results = _agent_attr("apply_edits", apply_edits)(
+            agent.index.root, edits_legacy, backup=agent.cfg.backup,
+            dry_run=False, backup_dir=backup_dir, cfg=agent.cfg,
+            allowlist=allowlist)
+    return results, reply
+
+def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None,
+          task: str = "", gathered: str = "",
+          backup_dir=None) -> tuple[list, str]:
+    """Parse and apply the edits in `reply`, feeding any failures back to
+    the model (up to `repair_rounds` times) so it can re-anchor its
+    search text. Returns (results, final_reply_text).
+
+    A brand-new file is created from its block as soon as the block parses;
+    only a block that must match existing text needs the repair loop."""
+    if agent._structured_mode():
+        return agent._apply_structured(reply, dry_run, task=task,
+                                      gathered=gathered,
+                                      backup_dir=backup_dir)
+    if repair_rounds is None:
+        repair_rounds = agent.cfg.repair_rounds
+    agent._set_site("repair")
+    # Files whose blocks in this reply were no-ops (SEARCH == REPLACE) and
+    # dropped by parse_edits; loop.run_task reads this to treat fabricated
+    # null edits as a refusal. Reset on every call.
+    agent.noop_discards: list[str] = []
+    _agent_attr("parse_edits", parse_edits)(reply, discards=agent.noop_discards)
+    # Truncation continuation: when the streamed reply was cut off at the
+    # output cap (`stream_truncated`; `last_finish_reason` is not set for
+    # streams), keep the complete blocks, name the files still to do, and
+    # ask for just those. Bounded by a char budget and a round cap.
+    cont_budget = 0 if dry_run else \
+        max(1, int(getattr(agent.cfg, "max_tokens_answer", 40000))) * 4
+    cont_rounds = 0
+    empty_rounds = 0
+    cont_cap = max(0, int(getattr(agent.cfg, "max_continuation_rounds", 0)
+                          or 0))
+    # Each continuation is a fresh conversation, so the source already seen
+    # rides along (most recent slice if over budget); otherwise the model
+    # asks to `read` again instead of writing blocks.
+    cont_source = (gathered or getattr(agent, "gathered_source", "") or "").strip()
+    if cont_source:
+        limit = max(4000, int(getattr(agent.cfg, "max_gathered_chars",
+                                       24000) or 24000))
+        if len(cont_source) > limit:
+            cont_source = ("[earlier gathered source trimmed]\n"
+                           + cont_source[-limit:])
+        cont_source = f"SOURCE YOU REQUESTED\n\n{cont_source}\n\n"
+    while getattr(agent.client, "stream_truncated", False) \
+            and cont_budget > 0 \
+            and not agent._task_budget_exceeded("continuation"):
+        cont_rounds += 1
+        if cont_cap and cont_rounds > cont_cap:
+            print(f"\n[continuation loop reached its {cont_cap}"
+                  "-round cap; stopping]", file=sys.stderr)
+            break
+        parsed = _agent_attr("parse_edits", parse_edits)(reply)
+        done_files = {_norm_key(b.file) for b in parsed}
+        # Drop the unfinished block at the cut-off point; the model is
+        # about to re-emit it, and it would poison later repair rounds.
+        if getattr(agent.client, "stream_truncated", False):
+            trimmed = agent._trim_dangling_block(reply)
+            if trimmed != reply:
+                print("[dropped the unfinished block at the cut-off "
+                      "point; asking for it again]", file=sys.stderr)
+                reply = trimmed
+        cont_budget -= len(reply)
+        if done_files:
+            empty_rounds = 0
+            print(f"\n[reply hit the output limit mid-way; continuing with "
+                  f"{len(done_files)} file(s) done so far]", file=sys.stderr)
+            prompt = (
+                f"TASK\n{task}\n\n{cont_source}"
+                f"EDITS ALREADY DELIVERED (do NOT repeat these):\n"
+                + "\n".join(f"- {f}" for f in sorted(done_files)) +
+                "\n\nYour previous reply was CUT OFF by the output "
+                "token limit. Emit ONLY the remaining search/replace "
+                "blocks for files not listed above -- at most two or "
+                "three files per reply, never a whole large file in "
+                "one REPLACE. If everything is already covered, reply "
+                "with a single line: NOTHING MORE.")
+        elif empty_rounds:
+            # The generic re-ask was also cut off: escalate once to a
+            # single-small-chunk demand.
+            print("\n[reply was cut off before any complete block again; "
+                  "asking for a single small chunk]", file=sys.stderr)
+            prompt = (
+                f"TASK\n{task}\n\n{cont_source}"
+                "Your replies keep getting CUT OFF by the output token "
+                "limit because they are far too long. STOP emitting the "
+                "whole file. Emit exactly ONE search/replace block that "
+                "covers only the FIRST ~30 lines of the file -- nothing "
+                "else. The remaining content is requested in later turns.")
+        else:
+            # Cut off before one block finished: re-ask, teaching the chunk
+            # protocol for files too large for one message.
+            print("\n[reply was cut off before any complete block; "
+                  "re-asking for the file]", file=sys.stderr)
+            prompt = (
+                f"TASK\n{task}\n\n{cont_source}"
+                "Your previous reply was CUT OFF by the output token "
+                "limit before it finished even one block, so nothing was "
+                "saved. Emit the search/replace blocks again now. If a "
+                "file is large, split it into chunks of at most ~80 lines "
+                "across successive blocks. Emit blocks only, no "
+                "explanation.")
+        more = agent._chat_at(
+            "temperature_answer",
+            [{"role": "system", "content": agent._answer_sys()},
+             {"role": "user", "content": prompt}],
+            max_tokens=agent._answer_max_tokens(None),
+            stream=True,
+        )
+        more_has_edits = bool(_agent_attr("parse_edits", parse_edits)(more))
+        if "NOTHING MORE" in more and not more_has_edits:
+            break
+        if not more_has_edits:
+            if getattr(agent.client, "stream_truncated", False):
+                # The re-ask was also cut off: one escalated attempt, then stop.
+                empty_rounds += 1
+                if empty_rounds >= 2:
+                    print("\n[repeatedly cut off before any complete "
+                          "block; stopping the continuation loop]",
+                          file=sys.stderr)
+                    break
+                print("[re-ask was truncated too; trying once more]",
+                      file=sys.stderr)
+                continue
+            # No blocks at all: keep the parseable original and stop.
+            break
+        empty_rounds = 0
+        reply = (reply.rstrip() + "\n\n" + more) if reply.strip() else more
+    # Trim a dangling tail the loop above did not (a truncated first
+    # reply, or the last round when the budget ran out), so repair prompts
+    # never echo half a block.
+    if getattr(agent.client, "stream_truncated", False):
+        reply = agent._trim_dangling_block(reply)
+    # Post-edit check baseline: the findings these files ALREADY had
+    # before this call touches them, so only new problems get fed back.
+    post_check = not dry_run and bool(getattr(agent.cfg, "post_edit_check",
+                                              True))
+    baseline: dict[str, list[str]] = {}
+    if post_check:
+        agent._baseline_findings(baseline, _agent_attr("parse_edits", parse_edits)(reply))
+    # A first reply cut off before any block completed is re-asked for a whole
+    # file; the re-emitted empty-SEARCH whole-file form is deliberate.
+    results = agent._apply_counted(reply, dry_run, backup_dir,
+                                   allow_whole_file=cont_rounds > 0)
+    # Captured before the repair loop reassigns `reply`; used by the
+    # completion loop below.
+    delivered = {_norm_key(b.file) for b in _agent_attr("parse_edits", parse_edits)(reply)}
+    deferred = bool(_MORE_TO_DO_RE.search(reply))
+
+    # A rejected draft already spent the full answer budget once; each
+    # repair re-ask gets a smaller one (BUG-218), so a model that keeps
+    # re-emitting the same failing whole-file draft cannot burn the full
+    # cap every round. Floor 2048 keeps one real block possible.
+    full_answer = max(512, int(getattr(agent.cfg, "max_tokens_answer",
+                                       40000) or 40000))
+    # A repair reply that was cut off and re-asked with the explicit
+    # "empty-SEARCH whole-file" instruction is a deliberate whole-file rewrite:
+    # its empty SEARCH is the point, not an accident (BUG-008's guard is for
+    # the un-asked empty-SEARCH the model invents on its own).
+    allow_whole = False
+    for _round in range(repair_rounds):
+        failures = [r for r in results if not r.ok]
+        if not failures:
+            break
+        if all("denied by policy" in str(r.message or "").lower()
+               for r in failures):
+            ev_log = getattr(agent, "events", None)
+            if ev_log is not None:
+                for r in failures:
+                    ev_log.emit("gate_error", gate="policy",
+                                obs_code="permission_denial",
+                                file=r.file, failed=len(failures))
+            break
+        flood = next((r for r in failures
+                      if str(r.message or "").startswith("malformed edit blocks:")),
+                     None)
+        if flood is not None:
+            # BUG-002: a degenerate reply is ONE malformed-format failure.
+            # Re-anchoring cannot fix thousands of incomplete blocks; abort
+            # the repair loop with the concise diagnostic instead of echoing
+            # every block error into the next prompt.
+            print(f"\n[{flood.message}]", file=sys.stderr)
+            print("[malformed-format failure: aborting re-anchor repair for "
+                  "this reply]", file=sys.stderr)
+            break
+        if agent._task_budget_exceeded("repair"):
+            break
+        repair_tokens = max(2048, full_answer // (2 * (_round + 1)))
+        print(f"\n[{len(failures)} block(s) failed; asking the model to re-anchor]", file=sys.stderr)
+        # BUG-002: the repair prompt stays tiny even when many blocks fail:
+        # dedupe identical (file, message) reports and cap the list.
+        fb_pairs = list(dict.fromkeys(
+            (r.file, str(r.message or "")) for r in failures))
+        fb = "\n".join(f"- {f}: {m}"
+                       for f, m in fb_pairs[:MALFORMED_BLOCK_CAP])
+        if len(fb) > 4000:
+            fb = fb[:4000].rsplit("\n", 1)[0]   # cap on whole lines
+        if len(fb_pairs) > MALFORMED_BLOCK_CAP:
+            fb += (f"\n- ... (+{len(fb_pairs) - MALFORMED_BLOCK_CAP} "
+                   "more failure(s) omitted)")
+        # Ground the repair prompt in the files on disk (the region around
+        # the fuzzy-matched anchor), not the gathered buffer.
+        prev_blocks = agent._failed_block_texts(reply, failures)
+        src_slice = agent._repair_source(failures[:MALFORMED_BLOCK_CAP],
+                                         prev_blocks)
+        # A placeholder-creation refusal is a rename-protocol problem, not
+        # an anchor problem; the generic "copy the SEARCH text" wording
+        # would invite doomed full-content re-typing.
+        rename_refusals = [r for r in failures
+                           if "placeholder comment" in r.message]
+        extras: list[str] = []
+        if rename_refusals:
+            names = ", ".join(sorted({r.file for r in rename_refusals}))
+            extras.append(
+                f"RENAME PROTOCOL FOR {names}: these creations were "
+                "refused because they are placeholders with no matching "
+                "clearing block. Do NOT copy any file contents into your "
+                "reply -- a whole-file SEARCH would be cut off by the "
+                "output limit and is wasted effort. Instead emit ONLY:\n"
+                "(1) one block for each NEW path: empty SEARCH section "
+                "(nothing between <<<<<<< SEARCH and =======), REPLACE "
+                "is a single short comment line;\n"
+                "(2) one block for each OLD path being renamed away: its "
+                "SEARCH may be just the FIRST 3-5 lines of the old file "
+                "and its REPLACE must be EMPTY -- Pedacito recognises the "
+                "pair and moves the entire real file itself.\n"
+                "Keep this reply tiny: four blocks total, nothing else.")
+        if any("search block not found" in r.message for r in failures):
+            # An anchor miss is often a botched whole-file rewrite; offer
+            # the empty-SEARCH form, which needs no quote of the old text.
+            extras.append(
+                "WHOLE-FILE REWRITE: if one of these edits was meant to "
+                "replace an entire file (typically implementing a stub), "
+                "do NOT re-quote its old contents -- that is what just "
+                "failed. Emit exactly one block for that file with an "
+                "EMPTY SEARCH section (nothing between <<<<<<< SEARCH "
+                "and =======) and the complete new content in REPLACE.")
+            # ... and the form that cannot miss: a line range, quoted
+            # from the numbers SOURCE already shows. Mojibake, a tab and
+            # a CRLF all break a SEARCH match while the same two lines
+            # addressed by number apply exactly.
+            extras.append(
+                "SMALL FIXES (LINES ANCHOR): when the change touches a "
+                "few lines, stop quoting them -- put the range in the "
+                "header and it replaces exactly those lines, with the "
+                "SEARCH section ignored:\n"
+                "--- FILE: path/to/file.ext LINES 40-46\n"
+                "<<<<<<< SEARCH\n=======\n"
+                "the new lines here\n"
+                ">>>>>>> REPLACE\n"
+                "The SOURCE above is numbered (`  40| text` -- those are "
+                "the real line numbers, and each header says how many "
+                "lines the file has). Use it when the SEARCH text looks "
+                "identical to the source yet will not match: something "
+                "in those bytes (a mangled character, a tab, a CR) is "
+                "not what it shows. Never re-emit a SEARCH that already "
+                "failed unchanged.")
+        for r in failures[:MALFORMED_BLOCK_CAP]:
+            agent._record_failed_hypothesis(r.file or "(edit)", r.message)
+        ledger = agent._format_hypothesis_ledger()
+        extra = ("\n\n" + "\n\n".join(extras)) if extras else ""
+        if ledger:
+            extra += "\n\n" + ledger
+        reply = agent._chat_at(
+            "temperature_repair",
+            [
+                {"role": "system", "content": agent._answer_sys()},
+                {"role": "user", "content":
+                    f"SOURCE (current contents of the files that failed)\n\n{src_slice}\n\n"
+                    f"TASK\n{task}\n\n"
+                    f"YOUR PREVIOUS EDIT BLOCKS THAT FAILED:\n{prev_blocks}\n\n"
+                    f"These edits could not be applied:\n{fb}{extra}\n\n"
+                    "Output ONLY the corrected search/replace blocks for the "
+                    "failed edits -- do not repeat edits that already worked. "
+                    "Except where a note above says otherwise, copy the "
+                    "SEARCH text exactly from the SOURCE above, byte for "
+                    "byte, keeping its real indentation (ignore the "
+                    "line-number prefixes), and keep every block small. Do "
+                    "not ask for more context -- the source you need is "
+                    "provided."},
+            ],
+            max_tokens=repair_tokens,
+            stream=True,
+        )
+        if getattr(agent.client, "stream_truncated", False):
+            reply = agent._trim_dangling_block(reply)
+        if not _agent_attr("parse_edits", parse_edits)(reply) \
+                and getattr(agent.client, "stream_truncated", False):
+            # Cut off before the first block closed: one smaller re-ask
+            # (empty-SEARCH whole-file form) can fit under the cap.
+            print("[repair reply was cut off mid-block; re-asking for "
+                  "one small block]", file=sys.stderr)
+            allow_whole = True
+            reply = agent._chat_at(
+                "temperature_repair",
+                [
+                    {"role": "system", "content": agent._answer_sys()},
+                    {"role": "user", "content":
+                        f"SOURCE (current contents of the files that failed)\n\n{src_slice}\n\n"
+                        f"TASK\n{task}\n\n"
+                        "Your previous reply was CUT OFF by the output "
+                        "token limit before it finished one edit block, "
+                        "so nothing was saved. Emit exactly ONE "
+                        "corrected block now -- nothing else. For a "
+                        "whole-file rewrite, use an EMPTY SEARCH section "
+                        "(nothing between <<<<<<< SEARCH and =======) "
+                        "and put the new content in REPLACE; never "
+                        "re-type the old content. Blocks only, no "
+                        "explanation."},
+                ],
+                max_tokens=repair_tokens,
+                stream=True,
+            )
+            if getattr(agent.client, "stream_truncated", False):
+                reply = agent._trim_dangling_block(reply)
+        if not _agent_attr("parse_edits", parse_edits)(reply):
+            # Prose instead of blocks (e.g. "I need a read first"): the
+            # same prompt will not end differently, so stop repairing.
+            print("[repair produced no edit blocks; stopping]",
+                  file=sys.stderr)
+            break
+        good = [r for r in results if r.ok]
+        if post_check:
+            agent._baseline_findings(baseline, _agent_attr("parse_edits", parse_edits)(reply))
+        results = good + agent._apply_counted(reply, dry_run, backup_dir,
+                                              allow_whole_file=allow_whole)
+
+    # Completion loop: the answer prompt lets the model split a multi-file
+    # task across turns. When a cleanly finished reply defers the rest, run
+    # the next turn until it reports NOTHING MORE or emits no blocks.
+    completion_cap = max(0, int(getattr(agent.cfg, "max_completion_rounds", 0)
+                                or 0))
+    # Token-derived budget so an endlessly deferring model stops on tokens.
+    completion_budget = 0 if dry_run else \
+        max(1, int(getattr(agent.cfg, "max_tokens_answer", 40000))) * 4
+    if not dry_run and deferred:
+        rounds_done = 0
+        while (completion_cap <= 0 or rounds_done < completion_cap) \
+                and completion_budget > 0 \
+                and not agent._task_budget_exceeded("completion"):
+            rounds_done += 1
+            src = (gathered or "").strip()
+            more = agent._chat_at(
+                "temperature_answer",
+                [
+                    {"role": "system", "content": agent._answer_sys()},
+                    {"role": "user", "content":
+                        f"TASK\n{task}\n\n"
+                        + (f"SOURCE YOU REQUESTED\n\n{gathered}\n\n"
+                           if src else "")
+                        + "EDITS ALREADY DELIVERED (do NOT repeat these):\n"
+                        + "\n".join(f"- {f}" for f in sorted(delivered))
+                        + "\n\nYou indicated there is still work to do. "
+                        "Emit ONLY the remaining search/replace blocks "
+                        "now -- a few files at most, never a whole large "
+                        "file in one block. If the task is actually "
+                        "complete, reply with a single line: NOTHING "
+                        "MORE."},
+                ],
+                max_tokens=agent.cfg.max_tokens_answer,
+                stream=True,
+            )
+            more_edits = _agent_attr("parse_edits", parse_edits)(more)
+            if not more_edits:
+                break                      # NOTHING MORE, or no blocks
+            completion_budget -= len(more)
+            reply = (reply.rstrip() + "\n\n" + more) if reply.strip() else more
+            if post_check:
+                agent._baseline_findings(baseline, more_edits)
+            results += agent._apply_counted(more, dry_run, backup_dir)
+            delivered |= {_norm_key(b.file) for b in more_edits}
+            if not _MORE_TO_DO_RE.search(more):
+                break
+        if completion_budget <= 0:
+            print("\n[completion loop token budget exhausted; stopping]",
+                  file=sys.stderr)
+
+    # Post-edit check: cheap lint of the files this call changed, diffed
+    # against their pre-edit baseline, so only problems the edits
+    # introduced are fed back. Runs last: the loops above are about
+    # applying blocks at all, this one is about what they did.
+    if post_check:
+        for _round in range(max(0, int(repair_rounds or 0))):
+            if agent._task_budget_exceeded("post-edit check"):
+                break
+            changed = sorted({fileio.normalise_rel(r.file)
+                              for r in results if r.ok and r.file})
+            if not changed:
+                break
+            try:
+                current = diagnostics_mod.quick_findings(agent.index.root,
+                                                         changed)
+            except Exception:
+                break
+            found = diagnostics_mod.new_findings(baseline, current)
+            agent.active_diagnostics = found or {}
+            if not found:
+                break
+            for rel_f, msgs_f in sorted(found.items()):
+                for msg_f in msgs_f:
+                    agent._record_failed_hypothesis(rel_f, msg_f)
+            ledger = agent._format_hypothesis_ledger()
+            n = sum(len(v) for v in found.values())
+            print(f"\n[post-edit check: {n} new finding(s) in the changed "
+                  "files; asking for a fix]", file=sys.stderr)
+            fix = agent._chat_at(
+                "temperature_repair",
+                [
+                    {"role": "system", "content": agent._answer_sys()},
+                    {"role": "user", "content":
+                        f"TASK\n{task}\n\n"
+                        "Your edits applied, but a quick lint of the "
+                        "changed files reports NEW problems they "
+                        "introduced:\n"
+                        f"{diagnostics_mod.render_findings(found)}\n\n"
+                        + (f"{ledger}\n\n" if ledger else "")
+                        + "SOURCE (current contents around each finding)\n\n"
+                        f"{agent._diagnostics_source(found)}\n\n"
+                        "Fix ONLY these problems with minimal search/"
+                        "replace blocks -- copy the SEARCH text exactly "
+                        "from the SOURCE above, byte for byte, keeping "
+                        "its real indentation (ignore the line-number "
+                        "prefixes). Do not repeat edits that already "
+                        "worked and do not refactor anything else. If a "
+                        "finding is a false positive or needs no code "
+                        "change, reply with a single line: NOTHING MORE."},
+                ],
+                max_tokens=agent.cfg.max_tokens_answer,
+                stream=True,
+            )
+            if getattr(agent.client, "stream_truncated", False):
+                fix = agent._trim_dangling_block(fix)
+            if not _agent_attr("parse_edits", parse_edits)(fix):
+                break                      # NOTHING MORE, or no blocks
+            # A file the fix touches for the first time gets its current
+            # findings as baseline; files already baselined keep the
+            # findings captured before this apply() call touched them.
+            agent._baseline_findings(baseline, _agent_attr("parse_edits", parse_edits)(fix))
+            reply = (reply.rstrip() + "\n\n" + fix) if reply.strip() else fix
+            results += agent._apply_counted(fix, dry_run, backup_dir)
+    if not dry_run and getattr(agent.cfg, "auto_heal_imports", True):
+        # Deterministic import auto-healing (TECHNIQUES.md #19): once the
+        # edits are on disk, an unambiguous missing import is a fact, not
+        # a model decision. Fix the buffer and the file here, before any
+        # test/lint subprocess or repair round can spend a call on it.
+        from .. import verify as verify_mod
+        receipts = verify_mod.auto_heal_static(
+            results, root=agent.index.root, cfg=agent.cfg, persist=True)
+        for receipt in receipts:
+            print(f"  {receipt}", file=sys.stderr)
+        if receipts:
+            # The inserted import shifts every line below it: refresh the
+            # index now so later ranges, receipts and checks name the
+            # bytes actually on disk, not the pre-heal offsets.
+            from .. import index as index_mod
+            for rel in sorted({r.file for r in results
+                               if getattr(r, "ok", False) and r.file}):
+                try:
+                    index_mod.reindex_file(agent.index, rel, agent.cfg,
+                                           save=False)
+                except Exception:
+                    pass
+    tracker = getattr(agent, "requirements", None)
+    if tracker is not None and task and getattr(tracker, "task", "") == task:
+        tracker.observe_edit(results)
+        if not dry_run and not any(not r.ok for r in results):
+            tracker.observe_verified(
+                {r.file for r in results if r.ok and r.file})
+    return results, reply
+
+# ------------------------------------------------------------- repair help
+def trim_dangling_block(reply: str) -> str:
+    """Drop a truncated reply's unfinished tail: everything from the last
+    `--- FILE:` header (or a bare `<<<<<<< SEARCH`) that has no closing
+    `>>>>>>> REPLACE`. Complete blocks are untouched."""
+    if not reply:
+        return reply
+    heads = [m.start() for m in re.finditer(r"(?m)^---\s*FILE:", reply)]
+    if not heads:
+        return reply
+    last = heads[-1]
+    tail = reply[last:]
+    if re.search(r"(?m)^>{5,}\s*REPLACE", tail):
+        return reply               # final block is complete -- keep all
+    cut = last
+    # A bare SEARCH marker without a header can also be cut mid-block.
+    m = re.search(r"(?m)^<{5,}\s*SEARCH", tail)
+    if m and not re.search(r"(?m)^>{5,}\s*REPLACE", tail[m.end():]):
+        cut = min(cut, last + m.start())
+    trimmed = reply[:cut].rstrip()
+    return trimmed + "\n" if trimmed else ""
+
+def failed_block_texts(reply: str, failures) -> str:
+    """Echo back the blocks the model wrote for the failed files, so it can
+    see which search text missed. Anchored headers keep their suffix."""
+    wanted = {_norm_key(r.file) for r in failures}
+    out = []
+    for e in _agent_attr("parse_edits", parse_edits)(reply):
+        low = _norm_key(e.file)
+        if any(low == w or low.endswith("/" + w) or
+               (w and low.endswith(w)) for w in wanted if w):
+            head = f"--- FILE: {e.file}"
+            if e.lines:
+                head += f" LINES {e.lines[0]}-{e.lines[1]}"
+            elif e.symbol:
+                head += f" SYMBOL {e.symbol}"
+            out.append(f"{head}\n<<<<<<< SEARCH\n{e.search}\n"
+                       f"=======\n{e.replace}\n>>>>>>> REPLACE")
+    return "\n\n".join(out)[:6000] or "(previous blocks unavailable)"
+
+def baseline_findings(agent, baseline: dict, edits) -> None:
+    """Capture the lint findings each not-yet-seen file in `edits` has on
+    disk right now, BEFORE any block touches it. First capture wins: a
+    later round never re-baselines a file, so problems this apply() call
+    introduces cannot launder themselves into the baseline."""
+    fresh: list[str] = []
+    for e in edits or []:
+        rel = fileio.normalise_rel(e.file or "")
+        if rel and rel not in baseline:
+            baseline[rel] = []
+            fresh.append(rel)
+    if not fresh:
+        return
+    try:
+        found = diagnostics_mod.quick_findings(agent.index.root, fresh)
+    except Exception:
+        found = {}
+    for rel in fresh:
+        baseline[rel] = found.get(rel, [])
+
+def apply_counted(agent, reply: str, dry_run: bool, backup_dir=None,
+                  allow_whole_file: bool = False) -> list:
+    """`_apply_once` for apply()'s rounds, counting SEARCH blocks that
+    matched nowhere (the eval's `search_mismatches`)."""
+    results = agent._apply_once(reply, dry_run, backup_dir,
+                                allow_whole_file=allow_whole_file)
+    agent.search_mismatches += sum(
+        1 for r in results
+        if not r.ok and "search block not found" in r.message)
+    return results
+
+def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
+               allow_whole_file: bool = False) -> list:
+    """One parse-and-apply pass, with no repair round-trip. Duplicate FILE
+    headers are not merged: apply_edits groups blocks by path and needs
+    them separate to detect renames. SYMBOL anchors are resolved to line
+    ranges here from the index when possible; anything the index misses is
+    resolved from the AST at apply time (`apply_edits` owns the fallback),
+    and zero-anchor SYMBOL/AFTER_SYMBOL blocks skip SEARCH quoting
+    entirely."""
+    discards: list = []
+    parsed = _agent_attr("parse_edits", parse_edits)(reply, discards=discards)
+    failed, edits = agent._resolve_symbol_anchors(parsed)
+    # Repair test-lock (TECHNIQUES.md #46): a gate-repair reply may not
+    # rewrite pre-existing test files unless the task asks for test
+    # changes. One-shot: armed by the repair re-ask, consumed by the
+    # first REAL apply. Dry runs filter too (so a preflight dry-apply
+    # sees exactly what the write will do) but keep the lock armed.
+    if agent._repair_lock_task is not None:
+        if not dry_run:
+            lock_task = agent._repair_lock_task
+            edits, locked = agent._filter_repair_test_edits(edits, lock_task)
+            agent._repair_lock_task = None
+            agent._repair_lock_exempt = set()
+            failed.extend(locked)
+        else:
+            edits, locked = agent._filter_repair_test_edits(
+                edits, agent._repair_lock_task)
+            failed.extend(locked)
+    # Static-site build-hijack guard: a workspace that had no
+    # package.json before the task may not gain one (nor a Tailwind /
+    # PostCSS build config) unless the task asks for Node tooling.
+    # Dry runs filter too, so a preflight sees exactly what will write.
+    if edits:
+        from .. import verify as verify_mod
+        preexisting = getattr(agent.cfg, "_task_preexisting", None)
+        if preexisting is None:
+            preexisting = {fileio.path_key(f) for f in agent.index.files}
+        refused = verify_mod.unrequested_build_creations(
+            preexisting, str(getattr(agent.cfg, "_task_text", "") or ""),
+            [e.file for e in edits])
+        if refused:
+            bad_files = {fileio.path_key(f) for f in refused}
+            edits = [e for e in edits
+                     if fileio.path_key(e.file) not in bad_files]
+            for f in refused:
+                failed.append(Result(
+                    False, f,
+                    "refused: unrequested build-tool file -- this "
+                    "workspace had no package.json before the task and "
+                    "the task does not ask for npm/Node/Tailwind "
+                    "tooling. A static site needs no build: write "
+                    "standard semantic CSS in the linked stylesheet, "
+                    "or load the Tailwind CDN script "
+                    "(https://cdn.tailwindcss.com) in <head>."))
+            print(f"  [refused {len(refused)} unrequested build-tool "
+                   f"creation(s) ({', '.join(refused)}); the workspace "
+                   "has no package.json and the task does not ask for "
+                   "Node tooling]", file=sys.stderr)
+    # A block the model started but never finished is not silently
+    # ignored: it becomes a failed result the repair loop reports back.
+    # BUG-002: identical (file, hint) reports are deduplicated, and a
+    # degenerate reply that starts more than MALFORMED_BLOCK_CAP blocks
+    # collapses into ONE diagnostic naming the count -- never thousands of
+    # separate failures exploding the repair prompt.
+    if not getattr(agent.client, "stream_truncated", False):
+        bad_blocks = _agent_attr("malformed_blocks", malformed_blocks)(
+            reply, len(parsed) + len(discards))
+        if len(bad_blocks) > MALFORMED_BLOCK_CAP:
+            names = sorted({f for f, _hint in bad_blocks})
+            shown = ", ".join(names[:5])
+            if len(names) > 5:
+                shown += f" (+{len(names) - 5} more file(s))"
+            failed.append(Result(
+                False, names[0] if names else "(unknown file)",
+                f"malformed edit blocks: {len(bad_blocks)} incomplete "
+                f"block(s) in one reply (files: {shown}). This is a single "
+                "malformed-format failure, not an anchor problem -- re-emit "
+                "a few small, complete search/replace blocks."))
+        else:
+            for f, hint in dict.fromkeys(bad_blocks):
+                failed.append(Result(False, f, f"malformed edit block: {hint}"))
+    if edits and not dry_run:
+        # never edit a file that is mid-merge: the conflict markers are
+        # the user's to resolve, and an edit would bury them
+        try:
+            conflicted = set(gitinfo.status(agent.index.root)["conflicts"]) \
+                if gitinfo.is_repo(agent.index.root) else set()
+        except Exception:
+            conflicted = set()
+        if conflicted:
+            blocked = [e for e in edits
+                       if fileio.normalise_rel(e.file) in conflicted]
+            for f in dict.fromkeys(e.file for e in blocked):
+                failed.append(Result(
+                    False, f, "refused: this file has unresolved git merge "
+                              "conflicts; resolve them first"))
+            edits = [e for e in edits if e not in blocked]
+    if edits and not dry_run and atomic_edits_enabled(agent.cfg):
+        # Staged all-or-nothing transaction (WP-4105C): every candidate is
+        # validated and snapshotted to a durable WAL before the first
+        # write; a write failure rolls back the whole batch; a crash
+        # mid-commit is recovered on the next run.
+        if failed:
+            # Some edits were already refused above (merge conflicts, the
+            # repair test lock, unrequested build files): hold everything.
+            held = [Result(False, e.file,
+                           "not written: atomic_edits is on and another "
+                           "file's edit was refused; fix that one and "
+                           "resend ALL the blocks")
+                    for e in edits]
+            return failed + held
+        return failed + _agent_attr("apply_edits_atomic", apply_edits_atomic)(
+            agent.index.root, edits, backup=agent.cfg.backup,
+            backup_dir=backup_dir, cfg=agent.cfg,
+            allowlist=agent._write_allowlist(),
+            allow_whole_file=allow_whole_file)
+    if edits:
+        failed += _agent_attr("apply_edits", apply_edits)(agent.index.root, edits,
+                              backup=agent.cfg.backup, dry_run=dry_run,
+                              backup_dir=backup_dir, cfg=agent.cfg,
+                              allowlist=None if dry_run
+                              else agent._write_allowlist(),
+                              allow_whole_file=allow_whole_file)
+    return failed
+
+def write_allowlist(agent):
+    """Normalised paths this task may modify when cfg.auto_allowlist is
+    on: the files its title names plus the files gather actually read.
+    New creations stay allowed (apply_edits only gates existing files).
+    None disables the gate."""
+    if not getattr(agent.cfg, "auto_allowlist", False):
+        return None
+    reads = getattr(agent.cfg, "_task_reads", None)
+    if reads is None:
+        return None          # no gather ever armed the ledger
+    allowed = set(getattr(agent.cfg, "_task_allowlist", None) or ())
+    allowed |= set(reads)
+    return allowed
+
+def resolve_symbol_anchors(agent, edits: list) -> tuple[list, list]:
+    """Resolve `SYMBOL` / `AFTER_SYMBOL` anchors, preferring the live AST
+    span (`chunker.locate_symbol_span` on current file bytes) over a
+    potentially stale index, and respecting `insert_after` (never
+    overwriting `e.lines` on `insert_after` edits so `apply_edits`
+    splices after the symbol instead of replacing it).
+
+    When an earlier edit in the same batch already modifies `e.file`,
+    later symbol anchors on that file stay unresolved here so
+    `apply_edits` locates them against the evolving in-memory buffer.
+    Returns `(failure Results, edits left to apply)`."""
+    from ..chunker import locate_symbol_span
+    results: list = []
+    bad: set[str] = set()
+    seen_files: set[str] = set()
+    for e in edits:
+        fkey = _norm_key(e.file)
+        prior_edit = fkey in seen_files
+        seen_files.add(fkey)
+        sym = e.symbol or e.insert_after
+        if not sym or e.lines:
+            continue
+        if prior_edit:
+            # An earlier block in this reply already mutates this file;
+            # leave the anchor for `apply_edits` to locate against the
+            # evolving in-memory text so sequential splices compose.
+            continue
+        # Prefer live AST / tree-sitter span on current disk bytes over a
+        # potentially stale index.
+        disk = locate_symbol_span(agent.index.root / e.file, sym)
+        if disk is not None:
+            if e.symbol and not e.insert_after:
+                e.lines = (disk[0], disk[1])
+            continue
+        want = _norm_key(sym)
+        same = [c for c in agent.index.find_symbol(sym)
+                if _norm_key(c.file) == fkey]
+        # find_symbol also matches via class members; only a name that
+        # really ends with the symbol may be replaced.
+        exact = [c for c in same
+                 if _norm_key(c.qualname) == want
+                 or _norm_key(c.qualname).endswith("." + want)]
+        if len(exact) == 1:
+            c = exact[0]
+            if e.symbol and not e.insert_after:
+                # A classheader chunk stands for the whole class.
+                e.lines = (c.start, c.scope_end or c.end)
+            continue
+        bad.add(fkey)
+        if not same:
+            why = ("no definition by that name in this file; check the "
+                   "spelling against an `outline`")
+        elif not exact:
+            why = ("no definition NAMED that in this file (it only "
+                   "appears inside another unit); anchor with LINES "
+                   "<start>-<end> from a `read`")
+        else:
+            listing = ", ".join(f"{c.qualname} L{c.start}-{c.end}"
+                                for c in exact[:5])
+            why = (f"{len(exact)} definitions match ({listing}); name "
+                   "one exactly or anchor with LINES <start>-<end>")
+        label = "AFTER_SYMBOL" if e.insert_after else "SYMBOL"
+        results.append(Result(
+            False, e.file,
+            f"{label} anchor '{sym}': {why}"))
+    if bad:
+        edits = [e for e in edits if _norm_key(e.file) not in bad]
+    return results, edits

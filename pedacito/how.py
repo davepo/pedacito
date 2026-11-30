@@ -22,6 +22,7 @@ completion and command history.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import math
 import os
@@ -31,15 +32,17 @@ import sys
 import sysconfig
 import unicodedata
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import lru_cache
 from pathlib import Path
 
+from . import __version__
 from . import config as config_mod
+from . import fileio
 from . import how_index, i18n, prompts
 from .chunker import Chunk, chunk_source
-from .config import (Config, ConfigError, auto_fit, find_project_config,
-                     load as load_config, missing_hardware)
+from .config import (Config, ConfigError, USER_STATE_DIR, auto_fit,
+                     find_project_config, load as load_config, missing_hardware)
 from .llm import LLMClient, LLMError, estimate_tokens
 from .references import chunk_reference
 
@@ -469,11 +472,12 @@ def build_corpus(docs_root: Path | None = None,
             chunks.extend(_split_large(chunk))
 
     pkg = Path(__file__).resolve().parent
-    for path in sorted(pkg.glob("*.py")):
-        if path.name == "how.py":
+    config_pkg = pkg / "config"
+    for path in sorted(pkg.rglob("*.py")):
+        if "__pycache__" in path.parts or path.name == "how.py":
             # Its text mentions every setting and would crowd out the real docs.
             continue
-        rel = f"pedacito/{path.name}"
+        rel = f"pedacito/{path.relative_to(pkg).as_posix()}"
         try:
             source = path.read_text(encoding="utf-8")
             found = chunk_source(rel, source)
@@ -481,10 +485,74 @@ def build_corpus(docs_root: Path | None = None,
             continue
         for chunk in found:
             chunks.extend(_split_large(chunk))
-        if path.name == "config.py":
+        if path.name == "templates.py" and path.parent == config_pkg:
             for chunk in _string_constants(rel, source):
                 chunks.extend(_split_large(chunk))
     return chunks
+
+
+# ---------------------------------------------------------------------------
+# BUG-012: disk-cached corpus so `how` does not cold-load the whole doc+code
+# tree on every invocation.
+# ---------------------------------------------------------------------------
+def _corpus_cache_path(lang: str) -> Path:
+    return Path(USER_STATE_DIR) / f"how_corpus_{lang}.json"
+
+
+def _corpus_fingerprint(docs_root: Path, lang: str) -> str:
+    """Cache key: package version + language + the mtime/size of every doc and
+    package source file the corpus is built from. Any edit invalidates it."""
+    h = hashlib.sha256()
+    h.update(__version__.encode("utf-8"))
+    h.update(b"\0")
+    h.update(lang.encode("utf-8"))
+    for name, path in _documentation_paths(docs_root, lang):
+        try:
+            st = path.stat()
+            h.update(f"\0{name}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+        except OSError:
+            h.update(f"\0{name}:missing".encode("utf-8"))
+    pkg = Path(__file__).resolve().parent
+    for path in sorted(pkg.rglob("*.py")):
+        if "__pycache__" in path.parts or path.name == "how.py":
+            continue
+        try:
+            st = path.stat()
+            rel = path.relative_to(pkg).as_posix()
+            h.update(f"\0py:{rel}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+        except OSError:
+            continue
+    return h.hexdigest()
+
+
+def cached_corpus(docs_root: Path | None = None, lang: str = "en", *,
+                  with_cache_hit: bool = False):
+    """`build_corpus` with an atomic on-disk cache under USER_STATE_DIR keyed by
+    version + docs/source fingerprint (BUG-012). A read-only or missing state
+    directory simply falls back to a fresh build; the cache never breaks help.
+
+    The CLI can request ``(chunks, cache_hit)`` to skip optional model
+    synthesis when a fresh corpus is already available."""
+    root = docs_root or find_docs_root()
+    key = _corpus_fingerprint(root, lang)
+    path = _corpus_cache_path(lang)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if payload.get("key") == key and payload.get("lang") == lang:
+            chunks = [Chunk(**rec) for rec in payload.get("chunks", [])]
+            if chunks:
+                return (chunks, True) if with_cache_hit else chunks
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    chunks = build_corpus(root, lang)
+    try:
+        data = json.dumps(
+            {"key": key, "lang": lang, "chunks": [asdict(c) for c in chunks]},
+            ensure_ascii=False).encode("utf-8")
+        fileio.write_bytes(path, data)
+    except OSError:
+        pass                       # read-only USER_STATE_DIR: help still works
+    return (chunks, False) if with_cache_hit else chunks
 
 
 def _weighted_terms(text: str) -> dict[str, float]:
@@ -636,14 +704,21 @@ def select_references(question: str, chunks: list[Chunk], cfg: Config,
     # cli.py's command list helps almost every "what command..." question.
     cli_preamble = next(
         (c for c in chunks
-         if c.file == "pedacito/cli.py" and c.qualname == "module"), None)
+         if c.file == "pedacito/cli/__init__.py" and c.qualname == "module"),
+        None,
+    )
+    if cli_preamble is None:
+        cli_preamble = next(
+            (c for c in chunks
+             if c.file == "pedacito/cli.py" and c.qualname == "module"), None)
     add(cli_preamble)
 
     # Starter config template for setup questions.
     if terms & _CONFIG_WORDS:
         template = next(
             (c for c in chunks
-             if c.file == "pedacito/config.py" and c.qualname == "TEMPLATE"),
+             if c.file == "pedacito/config/templates.py"
+             and c.qualname == "TEMPLATE"),
             None)
         add(template)
 
@@ -785,6 +860,11 @@ def _server_models(cfg: Config, timeout: float = 1.5) -> list[str] | None:
 def _model_synthesis(question: str, matches: dict, cfg: Config,
                      client=None) -> tuple[str, str]:
     """Try a fast, grounded model rewrite. Returns (answer, error)."""
+    try:
+        configured_timeout = float(getattr(cfg, "timeout", 20.0) or 20.0)
+    except (TypeError, ValueError):
+        configured_timeout = 20.0
+    synthesis_timeout = min(configured_timeout, 20.0)
     if client is None:
         ids = _server_models(cfg)
         if ids is None:
@@ -795,7 +875,7 @@ def _model_synthesis(question: str, matches: dict, cfg: Config,
         try:
             fast = replace(
                 cfg,
-                timeout=min(float(getattr(cfg, "timeout", 20.0) or 20.0), 20.0),
+                timeout=synthesis_timeout,
                 load_wait_seconds=min(
                     int(getattr(cfg, "load_wait_seconds", 5) or 5), 5),
             )
@@ -817,8 +897,25 @@ def _model_synthesis(question: str, matches: dict, cfg: Config,
             disable_thinking=True,
         ).strip()
     except LLMError as e:
-        return "", str(e)
+        message = str(e)
+        if ("did not answer within" in message.lower()
+                or "timed out" in message.lower()
+                or "timeout" in message.lower()):
+            if synthesis_timeout < 20.0:
+                return "", (
+                    f"the model did not answer within {synthesis_timeout:g}s "
+                    "(configured timeout; help synthesis cap is 20s)")
+            return "", "the model did not answer within 20s " \
+                       "(the help synthesis cap)"
+        return "", message
     except Exception as e:                    # a help answer must never crash
+        if isinstance(e, TimeoutError):
+            if synthesis_timeout < 20.0:
+                return "", (
+                    f"the model did not answer within {synthesis_timeout:g}s "
+                    "(configured timeout; help synthesis cap is 20s)")
+            return "", "the model did not answer within 20s " \
+                       "(the help synthesis cap)"
         return "", f"{type(e).__name__}: {e}"
     if not text:
         return "", "the model returned an empty help answer"
@@ -878,11 +975,6 @@ def answer_structured(question: str, cfg: Config | None = None,
     return result
 
 
-def build_reference_index() -> dict:
-    """The full structured CLI/GUI/setting index used by `how`."""
-    return how_index.build_reference_index()
-
-
 def _history_messages(history: list[tuple[str, str]]) -> list[dict]:
     out: list[dict] = []
     for question, answer in history[-2:]:
@@ -904,7 +996,9 @@ class HowSession:
 
     def _corpus(self) -> list[Chunk]:
         if self.chunks is None:
-            self.chunks = build_corpus(
+            # BUG-012: reuse the disk-cached corpus so a warm `how` session does
+            # not re-walk the docs + package ASTs on every cold start.
+            self.chunks = cached_corpus(
                 self.docs_root, i18n.detect_lang(cfg=self.cfg))
         return self.chunks
 
@@ -1016,8 +1110,23 @@ def run_cli(args) -> int:
     lang = i18n.detect_lang(getattr(args, "lang", None), cfg=cfg)
 
     def respond(question: str) -> None:
-        result = answer_structured(question, cfg=cfg, use_model=not offline,
-                                   lang=lang)
+        try:
+            _corpus, cache_hit = cached_corpus(
+                lang=lang, with_cache_hit=True)
+        except Exception:
+            # Corpus caching is an optimization; a damaged or read-only state
+            # cache must not prevent deterministic help cards from rendering.
+            cache_hit = False
+        # Explicit connection/model flags mean the caller is deliberately
+        # selecting a model for this invocation; keep that override useful even
+        # when the reference corpus is warm. Ordinary repeated `how` calls can
+        # use the instant built-in cards instead of repeating synthesis.
+        explicit_model = any(getattr(args, name, None) for name in
+                             ("url", "api_key", "model"))
+        result = answer_structured(
+            question, cfg=cfg,
+            use_model=not offline and (not cache_hit or explicit_model),
+            lang=lang)
         if result.get("model_error") and not offline:
             print(f"[how] model synthesis skipped: {result['model_error']}; "
                   "showing the built-in reference.", file=sys.stderr)

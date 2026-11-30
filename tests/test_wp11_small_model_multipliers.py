@@ -230,7 +230,8 @@ def test_empty_search_overwrite_preserves_crlf_and_bom(tmp_path):
     p = tmp_path / "win.py"
     p.write_bytes(b"\xef\xbb\xbfa = 1\r\nb = 2\r\n")
     reply = "--- FILE: win.py\n<<<<<<< SEARCH\n=======\na = 10\nb = 20\nc = 30\n>>>>>>> REPLACE\n"
-    res = edits.apply_edits(tmp_path, edits.parse_edits(reply), backup=False)
+    res = edits.apply_edits(tmp_path, edits.parse_edits(reply), backup=False,
+                            allow_whole_file=True)
     assert [r.ok for r in res] == [True]
     raw = p.read_bytes()
     assert raw.startswith(b"\xef\xbb\xbf")

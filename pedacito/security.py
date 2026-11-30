@@ -590,6 +590,20 @@ CATEGORY_LABELS = {
     CAT_IMAGE_GENERATION: "Image Generation",
 }
 
+# Broker category -> policy capability, so the taint quarantine gate can judge
+# the broker's low-risk auto-approval (e.g. `test_execution` is a mutating
+# `run`). Only mutating actions are listed: a quarantined turn must not
+# auto-approve them.
+_CATEGORY_CAPABILITY = {
+    CAT_SHELL: "run",
+    CAT_PACKAGE_INSTALL: "run",
+    CAT_TEST_EXECUTION: "run",
+    CAT_MCP_TOOL: "mcp",
+    CAT_WEB: "network",
+    CAT_WEB_ACCESS: "network",
+    CAT_IMAGE_GENERATION: "write",
+}
+
 # The exact text a gated tool returns when the human says no (or nobody is
 # there to ask). Deliberately a redirect, not a crash: the model pivots to
 # local files and the standard library instead of retrying forever.
@@ -751,16 +765,27 @@ class SessionPermissionBroker:
                 return True, ""
 
         if self.approval_policy == "auto-safe" and risk_level.strip().lower() == "low":
-            self._emit(
-                "permission_decision",
-                session_id=self.session_id,
-                request_id="",
-                category=category,
-                key=key,
-                decision="allow",
-                reason="policy_auto_safe",
-            )
-            return True, ""
+            # A quarantined turn must not auto-approve even a low-risk mutating
+            # action: consult the taint gate first, and fall through to the
+            # human prompt (or the headless deny above) when it fires.
+            capability = _CATEGORY_CAPABILITY.get(category, category)
+            try:
+                from . import taint
+                quarantined, _reason = taint.quarantine_gate(
+                    capability, key or detail)
+            except Exception:
+                quarantined = False
+            if not quarantined:
+                self._emit(
+                    "permission_decision",
+                    session_id=self.session_id,
+                    request_id="",
+                    category=category,
+                    key=key,
+                    decision="allow",
+                    reason="policy_auto_safe",
+                )
+                return True, ""
 
         with self._lock:
             self._seq += 1

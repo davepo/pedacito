@@ -62,6 +62,16 @@ pedacito skills list | show NAME | rm NAME
 Files are saved as `.pedacito/skills/NAME.md` (project) or in the `skills/` folder next to your
 config (user), with YAML frontmatter (`name`, `description`, optional `triggers`).
 
+Optional `tiers:` frontmatter restricts a skill to certain model capability tiers
+(`tiny`, `small`, `medium`, `large`, `local-moe`, `hosted`), as a bracketed list
+(`tiers: [tiny, small]`) or comma-separated names. Automatic selection skips a skill
+whose tiers exclude the active model tier, so 4B–9B models get concise procedural
+guardrails while larger/hosted models skip redundant scaffolding; a skill without
+`tiers:` applies to every tier, and an explicit `skill` load always works.
+`pedacito tune --from-traces --tier TIER` generates such a tier-tagged skill from
+recorded trajectories (dry-run diff by default; `--apply` writes). See
+[USAGE.md](USAGE.md#model-adaptation-and-the-stratified-scorecard).
+
 In the GUI open **Project ▾ → Skills library & creator…**, fill the form or press
 **✦ Auto-Draft from Description**. To force a skill into the next task without waiting for a
 trigger match, use **Use in next task** in that dialog or, in the TUI, `/skill NAME`. A pinned
@@ -90,6 +100,23 @@ is permission-gated unless the server is `trusted`. Project `.pedacito.toml` fil
 define servers until you run `pedacito trust`. Manage them in **⚙ Settings → MCP Servers** or
 check the pruned view with `pedacito mcp list`. Full reference:
 [CONFIG.md](CONFIG.md#named-mcp-servers).
+
+MCP 2.0 servers may also carry `scopes`, an `oauth` table (`client_id`,
+`authorization_url`, `token_url`) for OAuth 2.1 + PKCE with keyring-stored tokens, and
+`allow_sampling` / `allow_elicitation` (both off by default). Tool `annotations`
+(`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) become a `risk_level`;
+destructive or open-world tools always ask first. When a server exposes more than four tools,
+the catalog is replaced by a single `tool_search` action that fetches the top-K matches on
+demand. Manage the lifecycle with `pedacito mcp status|login|logout|restart`, and serve
+Pedacito's own read-only tools (`find`, `outline`, `callers`, `context`, `read`) with
+`pedacito mcp serve --root .`.
+
+## Pluggable web search
+
+`web_search` runs a pluggable provider stack (`searxng` by default when `searxng_url` is set,
+plus `brave`, `tavily`, `exa`, `google`, `deepseek`, and a DuckDuckGo fallback). Every request
+is SSRF-pinned, results are filtered by `web_search_allow_domains` / `web_search_deny_domains`
+and carry numbered citations `[1]`…`[N]`. See [CONFIG.md](CONFIG.md#pluggable-web-search-web_search).
 
 ## JSON hooks
 
@@ -169,3 +196,8 @@ Any built-in prompt section can be replaced wholesale by a markdown file named a
 (for example `gather.md`, `edit_format.md`, `answer.md`). An override bypasses the section's
 built-in guidance, so keep the format instructions the engine relies on. See
 [ARCHITECTURE.md](ARCHITECTURE.md) for how the prompt is assembled.
+
+`pedacito tune --from-traces` may also propose guardrail text files (`.md`/`.txt`)
+under `.pedacito/skills/` or `.pedacito/prompts/` from recorded trajectories. It
+only ever proposes prompt text — never `.py` or any runtime code — and writes
+nothing without an explicit `--apply`.

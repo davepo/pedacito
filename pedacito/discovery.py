@@ -32,7 +32,10 @@ import socket
 import time
 from urllib.parse import urlparse
 
-import requests
+from ._lazy import LazyModule
+
+# `requests` is deferred to first use so importing this module never loads it.
+requests = LazyModule("requests")
 
 # The well-known local ports, probed on localhost when nothing else points at a
 # server. They are hints, not identities: the fingerprint below decides the

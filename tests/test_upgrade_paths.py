@@ -79,7 +79,8 @@ def test_empty_search_overwrite_marks_whole_file(tmp_path):
     fresh = "\n".join(f"newline{i}" for i in range(200)) + "\n"
     reply = _block("big.txt", "", fresh)
     res = edits.apply_edits(tmp_path, edits.parse_edits(reply),
-                            backup=False, dry_run=True)
+                            backup=False, dry_run=True,
+                            allow_whole_file=True)
     assert res[0].ok, res[0].message
     assert res[0].whole_file
 

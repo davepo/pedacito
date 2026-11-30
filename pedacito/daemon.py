@@ -18,6 +18,11 @@ HTTP/SSE control surface:
     POST   /v1/sessions/<id>/review
     POST   /v1/sessions/<id>/steer      queue a steering message
     GET    /v1/sessions/<id>/diff       redacted unified diff
+    POST   /v1/sessions/<id>/permission/relay   signed remote permission callback
+    POST   /v1/blackboard/publish       publish a scoped message
+    GET    /v1/blackboard/messages      query scoped messages
+    POST   /v1/blackboard/locks         acquire/release an advisory file lock
+    GET    /v1/blackboard/locks         list scoped advisory locks
     POST   /v1/quiesce
     POST   /v1/shutdown
 
@@ -48,7 +53,7 @@ from urllib.parse import parse_qs, urlparse
 from . import fileio, workspace
 from .session_ctx import SessionContext, spawn_thread_with_context, use_session
 
-DAEMON_PROTOCOL_VERSION = "0.4.0"
+DAEMON_PROTOCOL_VERSION = "0.5.2"
 DISCOVERY_FILENAME = "daemon.json"
 
 # WP-4202A: the extended WorkspaceSession lifecycle states.
@@ -74,6 +79,31 @@ def _exhausted_budget(ctx: Any) -> str:
     except Exception:
         return ""
     return "" if ok else str(reason or "budget exceeded")
+
+
+def _coerce_channel_entries(channels: Any) -> list[dict[str, Any]]:
+    """Normalize a ``--channels`` value into relay-channel config dicts.
+
+    Accepts a list of dicts or of ``RelayChannel``-shaped objects. Bare strings
+    and unknown shapes are dropped (the caller resolves names against config)."""
+    if channels is None:
+        return []
+    if isinstance(channels, str):
+        channels = [c.strip() for c in channels.split(",") if c.strip()]
+    out: list[dict[str, Any]] = []
+    for entry in channels or ():
+        if isinstance(entry, dict):
+            out.append(dict(entry))
+        elif hasattr(entry, "kind") and hasattr(entry, "url"):
+            out.append({
+                "name": str(getattr(entry, "name", "") or ""),
+                "kind": str(getattr(entry, "kind", "") or ""),
+                "url": str(getattr(entry, "url", "") or ""),
+                "token_env": str(getattr(entry, "token_env", "") or ""),
+                "secret_env": str(getattr(entry, "secret_env", "") or ""),
+                "timeout_s": float(getattr(entry, "timeout_s", 120.0) or 120.0),
+            })
+    return out
 
 
 def _as_int(value: Any) -> int:
@@ -108,6 +138,14 @@ def _discovery_path(state_dir: Path | str | None = None) -> Path:
     return _state_path(state_dir) / DISCOVERY_FILENAME
 
 
+def state_dir_path(state_dir: Path | str | None = None) -> Path:
+    """The state directory `daemon`/`agents` read (BUG-5112).
+
+    Exposed so the CLI can name the directory it checked in an empty-list
+    message instead of silently talking to a different one."""
+    return _state_path(state_dir)
+
+
 def _format_url(host: str, port: int) -> str:
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
@@ -135,6 +173,9 @@ class WorkspaceSession:
     cost_usd: float = 0.0
     changed_files: list[str] = field(default_factory=list)
     background: bool = False
+    # WP-5104: the per-session webhook permission relay (None when the session
+    # has no `permission_relay_channels` configured).
+    relay: Any = None
     # Steering inbox: messages queued by POST /v1/sessions/<id>/steer are
     # drained by the worker between gather steps (see agent.py steering).
     steering_inbox: "queue.Queue[str]" = field(
@@ -167,7 +208,18 @@ class WorkspaceSession:
             "changed_files": list(self.changed_files),
             "error": self.error,
             "background": bool(self.background),
+            # --- WP-5104 additive relay supervision field ------------------
+            "relay_channels": self._relay_channel_names(),
         }
+
+    def _relay_channel_names(self) -> list[str]:
+        relay = getattr(self, "relay", None)
+        if relay is None:
+            return []
+        try:
+            return sorted({ch.name for ch in relay._channels})
+        except Exception:
+            return []
 
     def queue_steering(self, message: str) -> None:
         """Queue one steering message for the worker to drain between steps."""
@@ -187,6 +239,7 @@ class DaemonServer:
         state_dir: Path | None = None,
         cfg: Any = None,
         runner: Callable[..., Any] | None = None,
+        channels: Any = None,
     ) -> None:
         clean_host = str(host or "").strip().lower()
         if clean_host not in _LOOPBACK_SET:
@@ -208,6 +261,11 @@ class DaemonServer:
         self._stopped = threading.Event()
         self._stop_guard = threading.Lock()
         self._quiesce_hook = self._hook_active_sessions
+        # WP-5104: the cross-session blackboard and the default relay channels
+        # (from `daemon --channels` or the daemon's own config).
+        from .blackboard import BlackboardStore
+        self._blackboard = BlackboardStore()
+        self._relay_channels_default: list = _coerce_channel_entries(channels)
         from . import leases as leases_mod
         self._leases = leases_mod.default_lease_manager()
 
@@ -276,6 +334,18 @@ class DaemonServer:
         for ws in sessions:
             if ws.state != "closed":
                 ws.state = "draining"
+        # WP-5104: unblock any worker parked on a permission prompt (local or
+        # relay) immediately, so shutdown never hangs on Windows or POSIX while
+        # a headless session waits for a remote approve/deny that will never
+        # arrive. `deny_all` fails closed (deny) and wakes every waiting slot.
+        for ws in sessions:
+            broker = getattr(ws.ctx, "permission_broker", None)
+            deny = getattr(broker, "deny_all", None)
+            if callable(deny):
+                try:
+                    deny("daemon shutdown")
+                except Exception:
+                    pass
         while time.monotonic() < deadline:
             if not any(ws.state in (*_ACTIVE_STATES, "draining") and ws.workers
                        for ws in sessions):
@@ -324,6 +394,7 @@ class DaemonServer:
         permission_mode: str = "",
         worktree_name: str = "",
         dirty_policy: str = "refuse",
+        relay_channels: Any = None,
     ) -> WorkspaceSession:
         """Create an isolated session; the index and lease manager stay warm."""
         from . import events as events_mod
@@ -334,6 +405,14 @@ class DaemonServer:
         cfg = self._load_cfg(root_path, profile)
         if permission_mode:
             cfg.permission_mode = str(permission_mode).strip().lower()
+        # WP-5104: explicit `--channels` from the client overrides the session's
+        # configured relay channels (trust-gated: `permission_relay_channels` is
+        # in config.EXEC_FIELDS, and the client can only narrow to trusted ones).
+        if relay_channels is not None:
+            try:
+                cfg.permission_relay_channels = list(relay_channels)
+            except TypeError:
+                cfg.permission_relay_channels = []
         approval = str(getattr(cfg, "approval_policy", "ask") or "ask").lower()
         idx = self._index_for(root_path)
         ctx = SessionContext(root=root_path, cfg=cfg, idx=idx, mode="daemon")
@@ -342,12 +421,17 @@ class DaemonServer:
         ctx.event_bus = bus
         bus.add_listener(
             lambda env, _sid=ctx.session_id: self._on_bus_event(_sid, env))
+        # The permission broker waits up to `permission_relay_timeout_s` before
+        # failing closed (deny), matching the remote relay's own expiry.
+        relay_timeout = float(
+            getattr(cfg, "permission_relay_timeout_s", 120.0) or 120.0)
         ctx.permission_broker = security.SessionPermissionBroker(
             ctx.session_id,
             approval_policy=approval,
             cancel_event=ctx.cancel_event,
             event_bus=bus,
             interactive=approval != "never",
+            timeout_s=relay_timeout,
         )
         ctx.policy = policy_mod.PolicyEngine(
             cfg, root=root_path, event_bus=bus,
@@ -366,6 +450,7 @@ class DaemonServer:
         ws = WorkspaceSession(ctx=ctx, state="idle",
                               project_root=root_path,
                               last_activity=time.time())
+        ws.relay = self._build_relay(cfg)
         if worktree_name:
             from . import worktree as worktree_mod
             handle = worktree_mod.create_session_worktree(
@@ -412,6 +497,17 @@ class DaemonServer:
             self._leases.release_session(ws.ctx.session_id)
         except Exception:
             pass
+        # WP-5104: release every advisory file lock this session held and drop
+        # any pending relay callback slots, so a late signed callback is refused.
+        try:
+            self._blackboard.release_all_for_session(ws.ctx.session_id)
+        except Exception:
+            pass
+        if getattr(ws, "relay", None) is not None:
+            try:
+                ws.relay.release_session(ws.ctx.session_id)
+            except Exception:
+                pass
         return True
 
     def active_sessions_for(self, root: Path | str) -> list[dict[str, Any]]:
@@ -472,6 +568,22 @@ class DaemonServer:
     # ------------------------------------------------------------------ #
     # internals
     # ------------------------------------------------------------------ #
+    def _build_relay(self, cfg: Any) -> Any:
+        """A `PermissionRelay` for `cfg`, or None when no channel is configured.
+
+        The session config wins; when it lists no channels, the daemon-level
+        `--channels` default (if any) applies."""
+        entries = list(getattr(cfg, "permission_relay_channels", None) or [])
+        if not entries and self._relay_channels_default:
+            entries = list(self._relay_channels_default)
+        if not entries:
+            return None
+        from .channels import PermissionRelay
+        try:
+            return PermissionRelay(entries, cfg)
+        except Exception:
+            return None
+
     def _load_cfg(self, root: Path, profile: str) -> Any:
         from . import config as config_mod
         cfg = None
@@ -734,6 +846,9 @@ class DaemonServer:
             self._request_stop()
             return 202, {"ok": True, "stopping": True}
 
+        if path.startswith("/v1/blackboard"):
+            return self._route_blackboard(method, path, query, body)
+
         parts = [p for p in path.split("/") if p]
         if len(parts) >= 3 and parts[0] == "v1" and parts[1] == "sessions":
             sid = parts[2]
@@ -758,9 +873,199 @@ class DaemonServer:
                     return self._review(ws, body)
                 if action == "steer":
                     return self._steer(ws, body)
+            if (len(parts) == 5 and method == "POST" and parts[3] == "permission"
+                    and parts[4] == "relay"):
+                return self._permission_relay(ws, body)
             if len(parts) == 4 and method == "GET" and parts[3] == "diff":
                 return self._diff(ws)
         return 404, {"error": f"not found: {method} {path}"}
+
+    # ------------------------------------------------------------------ #
+    # WP-5104 blackboard + permission relay routes
+    # ------------------------------------------------------------------ #
+    def _route_blackboard(self, method: str, path: str,
+                          query: dict[str, list[str]],
+                          body: dict[str, Any]) -> tuple[int, Any]:
+        parts = [p for p in path.split("/") if p]
+        action = parts[2] if len(parts) >= 3 else ""
+        if action == "publish" and method == "POST":
+            # BUG-5110: never coerce an invalid publish into a "success".
+            # `payload` must be a JSON object (a list/string is a caller bug
+            # that would otherwise vanish), and an explicitly empty scope or
+            # topic is a typo, not "use the default".
+            if "scope" in body:
+                scope = body.get("scope")
+                if not isinstance(scope, str) or not scope.strip():
+                    return 400, {"error": "scope must be a non-empty string",
+                                 "field": "scope"}
+                scope = scope.strip()
+            else:
+                scope = "global"
+            if "topic" in body:
+                topic = body.get("topic")
+                if not isinstance(topic, str) or not topic.strip():
+                    return 400, {"error": "topic must be a non-empty string",
+                                 "field": "topic"}
+                topic = topic.strip()
+            else:
+                topic = "status"
+            payload = body.get("payload", {})
+            if payload is None:
+                payload = {}
+            if not isinstance(payload, dict):
+                return 400, {"error": "payload must be a JSON object",
+                             "field": "payload"}
+            sender = str(body.get("sender_session_id")
+                         or body.get("session_id") or "")
+            try:
+                ttl_s = float(body.get("ttl_s") or body.get("ttl") or 3600.0)
+            except (TypeError, ValueError):
+                ttl_s = 3600.0
+            msg = self._blackboard.publish(
+                scope, topic, sender, payload, ttl_s=ttl_s)
+            self._emit_blackboard(scope, msg)
+            return 200, {"ok": True, "message": msg.to_dict()}
+        if action == "messages" and method == "GET":
+            scope = str((query.get("scope") or ["global"])[0])
+            topic = str((query.get("topic") or [""])[0])
+            try:
+                since = float((query.get("since") or ["0"])[0] or 0.0)
+            except (TypeError, ValueError):
+                since = 0.0
+            try:
+                limit = int((query.get("limit") or ["50"])[0] or 50)
+            except (TypeError, ValueError):
+                limit = 50
+            msgs = self._blackboard.query(scope, topic=topic, since=since,
+                                          limit=limit)
+            return 200, {"messages": [m.to_dict() for m in msgs]}
+        if action == "locks" and method == "POST":
+            return self._blackboard_lock(body)
+        if action == "locks" and method == "GET":
+            scope = str((query.get("scope") or ["global"])[0])
+            return 200, {"locks": [
+                lk.to_dict() for lk in self._blackboard.list_locks(scope)]}
+        return 404, {"error": f"not found: {method} {path}"}
+
+    def _blackboard_lock(self, body: dict[str, Any]) -> tuple[int, Any]:
+        scope = str(body.get("scope") or "global")
+        rel_path = str(body.get("rel_path") or body.get("path") or "")
+        session_id = str(body.get("session_id") or "")
+        if not rel_path or not session_id:
+            return 400, {"error": "rel_path and session_id are required"}
+        action = str(body.get("action") or "acquire").strip().lower()
+        # BUG-5111: a ghost session must not hold an advisory lock for ten
+        # minutes. Validate the holder against the live registry; releasing a
+        # lock that already exists stays possible so a stale holder can be
+        # cleaned up after its session disappeared.
+        known = self.get_session(session_id) is not None
+        if not known:
+            held = any(
+                str(lk.rel_path) == rel_path
+                and str(lk.holder_session_id) == session_id
+                for lk in self._blackboard.list_locks(scope))
+            if action not in ("release", "unlock") or not held:
+                return 404, {
+                    "error": f"unknown session: {session_id}",
+                    "field": "session_id"}
+        if action in ("release", "unlock"):
+            ok = self._blackboard.release_lock(scope, rel_path, session_id)
+            return 200, {"ok": bool(ok), "released": bool(ok)}
+        reason = str(body.get("reason") or "")
+        try:
+            ttl_s = float(body.get("ttl_s") or body.get("ttl") or 600.0)
+        except (TypeError, ValueError):
+            ttl_s = 600.0
+        ok, advisory = self._blackboard.acquire_lock(
+            scope, rel_path, session_id, reason=reason, ttl_s=ttl_s)
+        return (200 if ok else 409), {
+            "ok": bool(ok), "lock": advisory.to_dict()}
+
+    def _emit_blackboard(self, scope: str, msg: Any) -> None:
+        """Emit `blackboard_message` to every session subscribed to `scope`."""
+        for ws in self._all_sessions():
+            if ws.state == "closed":
+                continue
+            base = ws.project_root or ws.ctx.root
+            same_scope = str(scope) == "global"
+            if not same_scope and base is not None:
+                try:
+                    same_scope = Path(base).as_posix() == str(scope)
+                except OSError:
+                    same_scope = False
+            if not same_scope:
+                continue
+            bus = getattr(ws.ctx, "event_bus", None)
+            emit = getattr(bus, "emit", None)
+            if callable(emit):
+                try:
+                    emit("blackboard_message", **msg.to_dict())
+                except Exception:
+                    pass
+
+    def _permission_relay(self, ws: WorkspaceSession,
+                          body: dict[str, Any]) -> tuple[int, Any]:
+        relay = getattr(ws, "relay", None)
+        if relay is None:
+            return 404, {"error": "no permission relay configured for this session"}
+        request_id = str(body.get("request_id") or body.get("requestId") or "")
+        decision = str(body.get("decision") or "")
+        signature = str(body.get("signature") or "")
+        if not request_id or not decision or not signature:
+            return 400, {"error": "request_id, decision and signature are required"}
+        from .channels import canonical_callback_body
+        canonical = canonical_callback_body(request_id, decision)
+        if not relay.verify_callback(request_id, decision, signature, canonical):
+            return 403, {"error": "invalid or expired relay callback"}
+        broker = ws.ctx.permission_broker
+        if broker is None:
+            return 404, {"error": "no permission broker for this session"}
+        ok, detail = broker.decide(ws.session_id, request_id, decision)
+        ws.last_activity = time.time()
+        return (200 if ok else 409), {"ok": bool(ok), "detail": detail}
+
+    def _relay_permission(self, ws: WorkspaceSession,
+                          payload: dict[str, Any]) -> None:
+        """Dispatch a parked permission prompt to the session's relay channels.
+
+        Only background/headless sessions relay; the callback is registered
+        synchronously so a fast approve/deny can race the network send, and the
+        send itself runs on a daemon thread so it never stalls the event bus."""
+        relay = getattr(ws, "relay", None)
+        if relay is None or not ws.background:
+            return
+        request_id = str(payload.get("request_id") or payload.get("id") or "").strip()
+        if not request_id:
+            return
+        from . import safety
+        from .channels import RelayPrompt
+        capability = str(payload.get("category") or "shell")
+        target = safety.redact(str(payload.get("detail") or ""))[:240]
+        reason = safety.redact(
+            str(payload.get("action_summary") or payload.get("reason") or ""))[:300]
+        timeout = float(getattr(ws.ctx.cfg, "permission_relay_timeout_s", 120.0)
+                        or 120.0)
+        prompt = RelayPrompt(
+            request_id=request_id,
+            session_id=ws.session_id,
+            capability=capability,
+            target=target,
+            reason=reason,
+            callback_token=secrets.token_urlsafe(16),
+            expires_at=time.time() + max(0.0, timeout),
+        )
+        relay.register(prompt)
+        callback_url = (f"{self.url.rstrip('/')}/v1/sessions/{ws.session_id}"
+                        "/permission/relay")
+
+        def _send() -> None:
+            try:
+                relay.send_prompt(prompt, callback_url=callback_url)
+            except Exception:
+                pass
+
+        spawn_thread_with_context(
+            _send, name=f"pedacito-relay-{request_id[-6:]}", daemon=True)
 
     def _steer(self, ws: WorkspaceSession,
                body: dict[str, Any]) -> tuple[int, Any]:
@@ -806,6 +1111,7 @@ class DaemonServer:
         if not str(root).strip():
             return 400, {"error": "root is required to create a session"}
         try:
+            channels = body.get("channels") or body.get("permission_relay_channels")
             ws = self.create_session(
                 Path(str(root)),
                 profile=str(body.get("profile") or ""),
@@ -814,6 +1120,7 @@ class DaemonServer:
                 worktree_name=str(body.get("worktree")
                                   or body.get("worktree_name") or ""),
                 dirty_policy=str(body.get("dirty_policy") or "refuse"),
+                relay_channels=channels,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             return 400, {"error": f"{type(exc).__name__}: {exc}"}
@@ -889,6 +1196,9 @@ class DaemonServer:
             self._notify(ws, "permission",
                          str(payload.get("action_summary")
                              or "Permission requested"))
+            # WP-5104: forward the parked prompt to the session's relay channels
+            # (a no-op for foreground sessions or when no channel is configured).
+            self._relay_permission(ws, payload)
             return
         self._on_live_event(ws, kind, payload)
 

@@ -35,8 +35,8 @@ def gui(_shared_gui):  # noqa: F811  (re-export the fixture imported above)
 
 
 def _dialog_src():
-    src = (ROOT / "pedacito" / "gui" / "static" / "app.js").read_text(
-        encoding="utf-8")
+    src = (ROOT / "pedacito" / "gui" / "static" / "views" / "agents.js"
+           ).read_text(encoding="utf-8")
     return src[src.index("function serversDialog"):
                src.index("\nfunction procsDialog")]
 

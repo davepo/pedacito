@@ -1,0 +1,664 @@
+"""Token-budget fitting and execution-mode resolution for Pedacito.
+
+Split out of the single-module `pedacito.config` in WP-5001A. Every name is
+re-exported from `pedacito.config`, so existing imports keep working.
+"""
+
+from __future__ import annotations
+
+import sys
+
+from .. import kvcache as kv_cache_mod
+from . import endpoints as _endpoints
+from .endpoints import (
+    LOCAL_MOE_MAX_TOKENS,
+    LOCAL_MOE_MAX_TOKENS_COMPLEX,
+    LOCAL_MOE_TIMEOUT,
+)
+from .schema import Config, ConfigError
+
+
+def _live(name):
+    """Resolve a collaborator on the parent package (monkeypatch parity)."""
+    import pedacito.config as _cfg_pkg
+    return getattr(_cfg_pkg, name)
+
+
+def budget_warnings(cfg: Config) -> list[str]:
+    """Check token/character budgets against `context_tokens`. Returns
+    warnings (empty = fits); never raises."""
+    w: list[str] = []
+    # Hosted APIs have no local window: context_tokens is a budget there, so
+    # the "cannot fit" warnings would only be noise.
+    if _live("is_hosted")(cfg):
+        return w
+    usable = cfg.context_tokens - cfg.reserve_tokens
+    if usable <= 0:
+        w.append(f"reserve_tokens ({cfg.reserve_tokens}) leaves nothing of "
+                 f"context_tokens ({cfg.context_tokens}) for prompts; lower "
+                 f"reserve_tokens or raise context_tokens")
+        return w
+    if cfg.max_tokens_answer > cfg.context_tokens:
+        w.append(f"max_tokens_answer ({cfg.max_tokens_answer}) exceeds "
+                 f"context_tokens ({cfg.context_tokens}); the answer will be "
+                 f"cut off by the server no matter what pedacito asks for")
+    if cfg.max_tokens_step > usable:
+        w.append(f"max_tokens_step ({cfg.max_tokens_step}) exceeds the usable "
+                 f"window (context_tokens - reserve_tokens = {usable}); a "
+                 f"gather step can never finish before the window runs out")
+    # ~4 chars/token is the BUDGETING ratio the tier presets and auto_fit are
+    # tuned with; fit checks on live prompts use the client's calibrated ratio
+    # (llm.CHARS_PER_TOKEN = 3.6 until `--doctor` measures the real one).
+    gathered_tok = cfg.max_gathered_chars // 4
+    map_tok = cfg.flat_map_token_budget
+    step_headroom = max(cfg.max_tokens_step, cfg.max_tokens_summary)
+    if map_tok + gathered_tok + step_headroom > usable:
+        w.append(f"flat_map_token_budget ({map_tok}) + gathered source "
+                 f"(~{gathered_tok} tok from max_gathered_chars="
+                 f"{cfg.max_gathered_chars}) + one step (~{step_headroom} tok) "
+                 f"overflows the usable window ({usable} tok). Lower "
+                 f"max_gathered_chars or flat_map_token_budget, or raise "
+                 f"context_tokens if your server really has more room.")
+    return w
+
+
+_GIB = 1024 ** 3
+
+
+def missing_hardware(cfg: Config) -> list[str]:
+    """Mandatory hardware settings still unset; always empty for hosted APIs.
+
+    A non-loopback LAN/Tailscale server runs on another machine, so the
+    client's `vram_gb` does not describe the GPU serving the model: auto_fit
+    already ignores it for those endpoints, and requiring it here would block
+    every command on a profile that legitimately has none. An explicitly
+    configured `context_tokens` likewise supplies the window auto_fit would
+    otherwise derive from VRAM, so VRAM is not mandatory then either.
+    """
+    if _live("is_hosted")(cfg):
+        return []
+    host = _endpoints._hostname(cfg.base_url)
+    is_loopback = host in _endpoints._LOCAL_HOSTS
+    is_lan = (not is_loopback) and _endpoints._endpoint_is_local(
+        cfg.base_url, getattr(cfg, "provider", ""))
+    if is_lan:
+        return []
+    if _is_explicit_limit(cfg.sources.get("context_tokens", "default")):
+        return []
+    return ["vram_gb"] if int(cfg.vram_gb or 0) <= 0 else []
+
+
+def hardware_context_tokens(vram_gb: int, model_size_bytes: int,
+                            k_cache_quant: str = "",
+                            v_cache_quant: str = "",
+                            kv_cache_bytes_per_token: int = 0) -> int:
+    """Estimate how many context tokens fit in VRAM beside the model weights.
+
+    System RAM is not counted (spilling is slow); 0.5 GB is kept for the
+    driver/desktop. Cache bytes per token come from the shared
+    `pedacito.kvcache` helper: an explicit `kv_cache_bytes_per_token`
+    bypasses every heuristic, otherwise the model file size (see
+    `KV_REFERENCE_TOKENS`) is scaled by the K/V quantization bits. Returns 0
+    when the model does not fit; callers then keep the fallback budgets.
+    """
+    if model_size_bytes <= 0:
+        return 0
+    vram = max(0, int(vram_gb)) * _GIB
+    free = vram - int(model_size_bytes) - (_GIB // 2)
+    if free <= 0:
+        return 0
+    try:
+        kv_per_token = kv_cache_mod.kv_bytes_per_token(
+            kv_cache_bytes_per_token=kv_cache_bytes_per_token,
+            model_size_bytes=model_size_bytes,
+            k_cache_quant=k_cache_quant,
+            v_cache_quant=v_cache_quant)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    if kv_per_token <= 0:
+        return 0
+    return int(free // kv_per_token)
+
+
+def _is_explicit_limit(source: str) -> bool:
+    """True when a budget came from a user choice (file/profile/env/CLI).
+
+    Presets, defaults and earlier auto_fit/auto-detected values are fallbacks
+    that hardware-derived budgets may replace.
+    """
+    if not source or source == "default" or "preset" in source:
+        return False
+    return not source.startswith(("auto-fit", "auto-detected"))
+
+
+def auto_fit(cfg: Config, verbose: bool = True) -> list[str]:
+    """Fit every token budget to the server's real context window.
+
+    Built-in budgets assume a roomy window, while servers often default to a
+    small one (LM Studio 8192, Ollama 4096). This shrinks budgets that do not
+    fit and grows them when there is room:
+
+      * reserve_tokens shrinks first so tiny windows keep usable space;
+      * max_tokens_answer / build are clamped to what the window can hold;
+      * max_gathered_chars and flat_map_token_budget split the rest so map +
+        source + one step fit in (context - reserve);
+      * request_max_tokens_cap clamps every max_tokens we send.
+
+    With cfg.auto_detect_context on and no explicit context_tokens, the live
+    server is probed (LM Studio native API, Lemonade /v1/models, Ollama
+    /api/show) and its configured length is used; probe failures are silent.
+
+    For local servers, `vram_gb` and the model file size feed a KV-cache
+    estimate. A server-reported or user-set context length is authoritative
+    (the estimate only warns when it is lower); otherwise the estimate caps the
+    fallback window. Tier/default budgets are kept when the whole set fits,
+    else VRAM-derived ones are used; explicit user values override both.
+
+    Returns notes about what changed (empty = nothing). Raises ConfigError if
+    `vram_gb` is missing for a local server.
+    """
+    notes: list[str] = []
+
+    # max_output_tokens is a hard provider cap, honoured even with auto_fit
+    # off. An auto-detected cap (a guess) must not rewrite explicit user
+    # budgets; one the user set themselves does.
+    mot0 = int(cfg.max_output_tokens or 0)
+    mot_explicit = _is_explicit_limit(
+        cfg.sources.get("max_output_tokens", "default"))
+    if mot0 > 0:
+        for key in ("max_tokens_answer", "max_tokens_build",
+                    "max_tokens_plan", "max_tokens_step"):
+            v = getattr(cfg, key)
+            if v <= mot0:
+                continue
+            if _is_explicit_limit(cfg.sources.get(key, "default")) \
+                    and not mot_explicit:
+                continue
+            setattr(cfg, key, mot0)
+            cfg.sources[key] = f"max_output_tokens ({mot0:,})"
+            notes.append(f"{key}: {v:,} -> {mot0:,}")
+
+    if not cfg.auto_fit:
+        if mot0 > 0 and verbose and notes:
+            print("[config] clamped to max_output_tokens: "
+                  + "; ".join(notes), file=sys.stderr)
+        return notes
+
+    # Hosted APIs have no local window: context_tokens is a declared budget,
+    # so hosted runs only ever grow budgets; shrinking is reserved for
+    # servers we can probe.
+    hosted = _live("is_hosted")(cfg)
+
+    ctx = cfg.context_tokens
+    origin = cfg.sources.get("context_tokens", "default")
+    if not hosted:
+        missing = missing_hardware(cfg)
+        if missing:
+            raise ConfigError(
+                "auto-fit needs vram_gb for local model servers; missing: "
+                + ", ".join(missing) + ".\n"
+                "Set it in whole gigabytes of VRAM on the machine running "
+                "the model, or run `pedacito config --setup`.")
+        info: dict = {}
+        # A pre-set size saves a round trip and works without a live server.
+        preset_size = int(cfg.model_size_bytes or 0)
+        need_probe = preset_size <= 0 or (
+            cfg.auto_detect_context and origin == "default")
+        if need_probe:
+            try:
+                from ..llm import LLMClient
+                info = LLMClient(cfg).model_info() or {}
+            except Exception:
+                info = {}
+        try:
+            model_bytes = int(info.get("size_bytes") or 0)
+        except (TypeError, ValueError):
+            model_bytes = 0
+        if model_bytes <= 0:
+            model_bytes = preset_size
+        cfg.model_size_bytes = model_bytes
+        if model_bytes > 0:
+            cfg.sources.setdefault("model_size_bytes",
+                                   "auto-detected from server")
+        # Only the configured/loaded length is safe to fit to, not the
+        # model's advertised maximum (max_context_length).
+        detected = info.get("context_length")
+        host = _endpoints._hostname(cfg.base_url)
+        is_loopback = host in _endpoints._LOCAL_HOSTS
+        is_lan = (not is_loopback) and _endpoints._endpoint_is_local(
+            cfg.base_url, cfg.provider)
+        vram_src = cfg.sources.get("vram_gb", "default")
+        vram_on_profile = (
+            ("profile " in vram_src and "explicit" in vram_src)
+            or vram_src.startswith(("--", "env ")))
+        # When talking to a LAN server (e.g. an 8 GB laptop targeting a 24 GB
+        # homelab box), `[universal] vram_gb` describes the CLIENT, not the
+        # server. Unless the profile itself pinned `vram_gb`, trust the LAN
+        # server's own reported context window instead of clamping with the
+        # client's VRAM.
+        use_vram_estimate = not (is_lan and not vram_on_profile)
+        hw_ctx = (hardware_context_tokens(
+                      cfg.vram_gb, model_bytes,
+                      cfg.k_cache_quant, cfg.v_cache_quant,
+                      int(cfg.kv_cache_bytes_per_token or 0))
+                  if (model_bytes > 0 and use_vram_estimate) else 0)
+        user_ctx = _is_explicit_limit(origin)
+        server_ctx = None
+        if detected and cfg.auto_detect_context and not user_ctx:
+            server_ctx = detected
+            if detected != ctx:
+                notes.append(f"context: server reports {detected:,} tokens "
+                             f"(config fallback was {ctx:,}); using it")
+                ctx = detected
+                cfg.context_tokens = ctx
+                cfg.sources["context_tokens"] = "auto-detected from server"
+
+        # The VRAM estimate caps the window only when neither the server nor
+        # the user supplied a length: it is a heuristic that can be off 2-4x
+        # (GQA, cache quantization), so a configured length below it only
+        # produces a speed warning.
+        if model_bytes > 0 and use_vram_estimate:
+            size_gb = model_bytes / _GIB
+            mem = f"{cfg.vram_gb} GB VRAM"
+            kv_hint = ""
+            if cfg.kv_cache_bytes_per_token:
+                kv_hint = (f"; KV cache assumed "
+                           f"{int(cfg.kv_cache_bytes_per_token) / 1024:.0f} "
+                           f"KiB/token")
+            elif cfg.k_cache_quant or cfg.v_cache_quant:
+                kv_hint = (f"; KV cache K={cfg.k_cache_quant or 'f16'}, "
+                           f"V={cfg.v_cache_quant or 'f16'}")
+            if hw_ctx <= 0:
+                if is_loopback and not vram_on_profile:
+                    try:
+                        from .. import servers as servers_mod
+                        hw_mem = servers_mod.get_hardware_memory()
+                        cards = (hw_mem.get("vram") or {}).get("cards") or []
+                        gpu_gb = max(
+                            (float(c.get("total_gb") or 0) for c in cards),
+                            default=float((hw_mem.get("vram") or {}).get(
+                                "total_gb") or 0))
+                        gpu_whole = int(round(gpu_gb))
+                        if gpu_whole > int(cfg.vram_gb or 0):
+                            print(
+                                f"[config warning] vram_gb is {cfg.vram_gb}, "
+                                f"but this machine's GPU reports {gpu_whole} "
+                                f"GB VRAM -- set vram_gb = {gpu_whole} in "
+                                "config.toml so auto-fit does not under-size "
+                                "context and reply budgets.",
+                                file=sys.stderr)
+                    except Exception:
+                        pass
+                # No VRAM headroom: the fallback window is a guess, not a
+                # measurement. When the server reports a real window, clamp
+                # to it (BUG-209) -- deriving 200k-char source budgets from a
+                # 262k fallback the hardware cannot hold produces oversized
+                # prompts. Budgets below are derived from the clamped value.
+                try:
+                    det = int(detected) if detected else 0
+                except (TypeError, ValueError):
+                    det = 0
+                if 0 < det < ctx:
+                    notes.append(
+                        f"memory: model is {size_gb:.1f} GB and {mem} leaves "
+                        f"no room after the 0.5 GB system reserve; clamping "
+                        f"the fallback window {ctx:,} -> {det:,} (server-"
+                        f"reported) so the budgets stay honest{kv_hint}")
+                    ctx = det
+                    cfg.context_tokens = ctx
+                    cfg.sources["context_tokens"] = (
+                        "auto-fit (no VRAM headroom; server window)")
+                else:
+                    notes.append(
+                        f"memory: model is {size_gb:.1f} GB and {mem} leaves no "
+                        f"room after the 0.5 GB system reserve; keeping the "
+                        f"configured/fallback window ({ctx:,} tokens){kv_hint}")
+            else:
+                notes.append(
+                    f"memory: model {size_gb:.1f} GB on {mem} leaves about "
+                    f"{hw_ctx:,} context tokens (0.5 GB kept for the "
+                    f"system{kv_hint})")
+                if user_ctx:
+                    new_ctx = ctx
+                    if hw_ctx < ctx:
+                        notes.append(
+                            f"warning: configured context is {ctx:,} tokens "
+                            f"but the VRAM estimate only fits about "
+                            f"{hw_ctx:,} -- the KV cache will spill to system "
+                            f"RAM and tokens/sec will drop; lower the "
+                            f"configured context or set k_cache_quant/"
+                            f"v_cache_quant to match the server")
+                    else:
+                        notes.append(
+                            f"context: keeping configured {ctx:,} (fits the "
+                            f"VRAM estimate)")
+                elif server_ctx:
+                    new_ctx = server_ctx
+                    if hw_ctx < server_ctx:
+                        notes.append(
+                            f"warning: server is configured for {server_ctx:,} "
+                            f"tokens but the VRAM estimate only fits about "
+                            f"{hw_ctx:,} -- the KV cache will spill to system "
+                            f"RAM and tokens/sec will drop; lower the server's "
+                            f"context length (LM Studio 'Context length' / "
+                            f"Ollama num_ctx / Lemonade model settings), or "
+                            f"set k_cache_quant/v_cache_quant to match the "
+                            f"server")
+                    else:
+                        notes.append(
+                            f"context: keeping {ctx:,} (fits the VRAM estimate)")
+                else:
+                    new_ctx = hw_ctx
+                    if new_ctx < ctx:
+                        notes.append(
+                            f"context: VRAM estimate {new_ctx:,} < fallback "
+                            f"{ctx:,}; using {new_ctx:,} so the KV cache stays in "
+                            f"VRAM")
+                    elif new_ctx > ctx:
+                        notes.append(
+                            f"context: VRAM estimate {new_ctx:,} > fallback "
+                            f"{ctx:,}; using {new_ctx:,}")
+                    else:
+                        notes.append(
+                            f"context: keeping {ctx:,} (fits the VRAM estimate)")
+                if new_ctx != ctx:
+                    ctx = new_ctx
+                    cfg.context_tokens = ctx
+                    cfg.sources["context_tokens"] = (
+                        f"auto-fit (VRAM: {mem}, model {size_gb:.1f} GB)")
+        elif model_bytes <= 0:
+            notes.append(
+                "memory: server did not report the model file size; using "
+                "the server/fallback window without a VRAM estimate")
+
+    def setv(key: str, value):
+        cur = getattr(cfg, key)
+        if cur == value:
+            return
+        src = cfg.sources.get(key, "default")
+        # Explicit user values are only clamped when bigger than the window.
+        if _is_explicit_limit(src) and value < cur:
+            hard_max = max(1, ctx - 1)
+            if cur <= hard_max:
+                return          # user set it and it still fits -- leave it
+        # Hosted runs are grow-only.
+        if hosted and value < cur:
+            return
+        setattr(cfg, key, value)
+        cfg.sources[key] = f"auto-fit (window {ctx:,} tok)"
+        notes.append(f"{key}: {cur:,} -> {value:,}")
+
+    # Reserve: needs at least ~512 tokens of reply room; ideally >= answer.
+    reserve = min(cfg.reserve_tokens, max(512, ctx // 4))
+    setv("reserve_tokens", reserve)
+    usable = max(ctx - cfg.reserve_tokens, ctx // 2)
+
+    # Per-request output caps must fit inside the window itself.
+    cap = max(256, min(cfg.request_max_tokens_cap, usable))
+    setv("request_max_tokens_cap", cap)
+
+    mot = int(cfg.max_output_tokens or 0)
+
+    # Hardware-derived budgets: tier/default values are floors while the whole
+    # set fits the window, else the calculated allocation wins. Explicit user
+    # values override both, subject to the window's physical cap.
+    if not hosted and model_bytes > 0:
+        # The VRAM estimate only caps the window when neither the server nor
+        # the user supplied one.
+        if server_ctx or user_ctx:
+            calc_ctx = ctx
+        else:
+            calc_ctx = min(hw_ctx, ctx) if hw_ctx > 0 else 0
+        calc_reserve = min(cfg.reserve_tokens, max(512, calc_ctx // 4))
+        calc_usable = max(calc_ctx - calc_reserve, calc_ctx // 2)
+        calc_step = max(512, min(4096, calc_usable // 8))
+        calc_summary = max(160, min(400, calc_step // 4))
+        calc_answer = max(1500, min(24000, calc_usable * 7 // 20))
+        calc_build = max(4000, min(32000, calc_usable * 6 // 10))
+        calc_plan = max(1200, min(8000, calc_usable // 6))
+        if mot > 0:
+            calc_step = min(calc_step, mot)
+            calc_answer = min(calc_answer, mot)
+            calc_build = min(calc_build, mot)
+            calc_plan = min(calc_plan, mot)
+
+        def want(key: str, calculated: int) -> int:
+            """max(tier/default, calculated); explicit user values win."""
+            cur = getattr(cfg, key)
+            if _is_explicit_limit(cfg.sources.get(key, "default")):
+                return cur
+            return max(cur, calculated)
+
+        # Calculated map/source budgets for the VRAM window.
+        calc_prompt_room = max(calc_usable - calc_answer, 256)
+        calc_map = max(1500, min(12000, calc_prompt_room // 3))
+        calc_map = min(calc_map, max(256, calc_prompt_room - 256))
+        calc_gathered = max(calc_prompt_room - calc_map, 256) * 4
+
+        want_step = want("max_tokens_step", calc_step)
+        want_summary = want("max_tokens_summary", calc_summary)
+        want_answer = want("max_tokens_answer", calc_answer)
+        want_build = want("max_tokens_build", calc_build)
+        want_plan = want("max_tokens_plan", calc_plan)
+        want_map = want("flat_map_token_budget", calc_map)
+        want_gathered = want("max_gathered_chars", calc_gathered)
+
+        # Tier/default floors are only safe if the answer prompt fits.
+        floors_fit = (want_answer + want_map + want_gathered // 4 <= usable
+                      and want_step <= max(128, usable // 2))
+        if not floors_fit:
+            def or_calculated(key: str, calculated: int) -> int:
+                cur = getattr(cfg, key)
+                if _is_explicit_limit(cfg.sources.get(key, "default")):
+                    return cur
+                return calculated
+            want_answer = or_calculated("max_tokens_answer", calc_answer)
+            want_build = or_calculated("max_tokens_build", calc_build)
+            want_plan = or_calculated("max_tokens_plan", calc_plan)
+            want_map = or_calculated("flat_map_token_budget", calc_map)
+            want_gathered = or_calculated("max_gathered_chars", calc_gathered)
+            notes.append(
+                "budgets: tier/default floors do not all fit the VRAM "
+                "window; using the calculated allocation")
+
+        step_v = min(want_step, max(128, usable // 2))
+        summary_v = min(want_summary, max(64, step_v // 3))
+        answer_v = min(want_answer, cap, max(256, usable - 256))
+        build_v = min(want_build, cap, max(256, usable - 256))
+        plan_v = min(want_plan, cap, max(256, usable - 256))
+
+        # Leave room for map + gathered source in the answer prompt.
+        prompt_room = max(usable - answer_v, 256)
+        map_v = min(want_map, max(256, prompt_room - 256))
+        gathered_cap = max(1024, (prompt_room - map_v) * 4)
+        gathered_v = min(want_gathered, gathered_cap, 200000)
+
+        targets = (
+            ("max_tokens_step", step_v),
+            ("max_tokens_summary", summary_v),
+            ("max_tokens_answer", answer_v),
+            ("max_tokens_build", build_v),
+            ("max_tokens_plan", plan_v),
+            ("flat_map_token_budget", map_v),
+            ("max_gathered_chars", gathered_v),
+        )
+        changed = False
+        for key, value in targets:
+            cur = getattr(cfg, key)
+            if cur == value:
+                continue
+            setattr(cfg, key, value)
+            cfg.sources[key] = (
+                f"auto-fit (hardware budget, window {ctx:,} tok)")
+            notes.append(f"{key}: {cur:,} -> {value:,} (hardware)")
+            changed = True
+        if changed and floors_fit:
+            notes.append(
+                "tier/default budgets were used as floors; hardware raised "
+                "them where it had room, and explicit user values won")
+    else:
+        # No model size or a hosted API: keep tier/default values and only
+        # clamp what cannot fit (setv never shrinks hosted budgets).
+        step_ceiling = max(128, usable // 2)
+        if cfg.max_tokens_step > step_ceiling:
+            setv("max_tokens_step", step_ceiling)
+        summary_ceiling = max(64, min(cfg.max_tokens_summary,
+                                      step_ceiling // 3))
+        if cfg.max_tokens_summary != summary_ceiling:
+            setv("max_tokens_summary", summary_ceiling)
+
+        # Answer/build budgets: never ask for more than fits after the prompt.
+        setv("max_tokens_answer", min(cfg.max_tokens_answer, cap,
+                                      usable - 256))
+        setv("max_tokens_build", min(cfg.max_tokens_build, cap, usable - 256))
+        setv("max_tokens_plan", min(cfg.max_tokens_plan, cap, usable - 256))
+
+        # Provider per-message output ceiling: clamp reply budgets to it
+        # (setv leaves explicit budgets alone unless the cap is user-set).
+        if mot > 0:
+            for key in ("max_tokens_answer", "max_tokens_build",
+                        "max_tokens_plan", "max_tokens_step"):
+                v = getattr(cfg, key)
+                if v > mot:
+                    before = v
+                    setv(key, mot)
+                    if getattr(cfg, key) != before:
+                        cfg.sources[key] = (
+                            f"auto-fit (max_output_tokens {mot:,})")
+
+        # Map + gathered source share the rest of the window. 4 chars/token.
+        left = max(usable - max(cfg.max_tokens_step, cfg.max_tokens_summary),
+                   512)
+        map_tok = min(cfg.flat_map_token_budget, max(400, left // 3))
+        setv("flat_map_token_budget", map_tok)
+        gathered_tok = max(left - map_tok, 256)
+        setv("max_gathered_chars", min(cfg.max_gathered_chars,
+                                       gathered_tok * 4))
+
+    if not hosted:
+        # Final pass: every reply budget must leave room for the prompt
+        # (llama.cpp 400s when prompt + max_tokens > n_ctx; Ollama truncates).
+        hard_cap = max(128, ctx - 512)
+        for key in ("max_tokens_step", "max_tokens_summary", "max_tokens_answer",
+                    "max_tokens_build", "max_tokens_plan"):
+            v = getattr(cfg, key)
+            if v > hard_cap:
+                setv(key, hard_cap)
+
+    if notes and verbose:
+        print("[auto-fit] " + "; ".join(notes), file=sys.stderr)
+    return notes
+
+
+def resolve_execution_mode(cfg) -> str:
+    """The execution engine a config actually runs: "two_phase" or
+    "interleaved". Explicit modes pass through unchanged; "auto" picks
+    interleaved for hosted APIs, local-MoE servers and calibrated large
+    local models whose card chose native tool calls, and two_phase for
+    tiny/small/medium local models and anything uncalibrated or
+    unclassifiable (the safe default)."""
+    mode = str(getattr(cfg, "execution_mode", "two_phase")
+               or "two_phase").strip().lower()
+    if mode in ("two_phase", "interleaved"):
+        return mode
+    if mode != "auto":
+        return "two_phase"
+    try:
+        if _live("is_hosted")(cfg) or _endpoints.is_local_moe(cfg):
+            return "interleaved"
+    except Exception:
+        return "two_phase"
+    tier = str(getattr(cfg, "active_tier", "") or "")
+    if not tier:
+        name = str(getattr(cfg, "active_profile", "") or "")
+        profiles = getattr(cfg, "profiles", None) or {}
+        body = dict(profiles.get(name) or {}) if isinstance(profiles, dict) else {}
+        body.setdefault("model", getattr(cfg, "model", "") or "")
+        body.setdefault("base_url", getattr(cfg, "base_url", "") or "")
+        body.setdefault("provider", getattr(cfg, "provider", "") or "")
+        tier = _endpoints._guess_tier(name, body) or ""
+    if tier != "large":
+        return "two_phase"
+    # A large local model only interleaves when calibration says its native
+    # tool-call channel works; an uncalibrated one stays on two_phase.
+    card = getattr(cfg, "_card", None)
+    if not isinstance(card, dict):
+        try:
+            from .. import modelcard
+            card = modelcard.load(cfg)
+        except Exception:
+            card = None
+    if not isinstance(card, dict) or card.get("_needs_recalibrate"):
+        return "two_phase"
+    choices = card.get("choices") or {}
+    if choices.get("tool_mode") != "native":
+        return "two_phase"
+    measured = card.get("measured") or {}
+    native = measured.get("tool_choice_native")
+    try:
+        if native is not None and float(native) < 0.85:
+            return "two_phase"
+    except (TypeError, ValueError):
+        return "two_phase"
+    return "interleaved"
+
+
+def apply_local_moe_defaults(cfg) -> bool:
+    """Apply the `local-moe` execution defaults to `cfg` in place.
+
+    Only raises budgets, never lowers one the user (or a tier preset) set:
+      * max_tokens_step/answer >= 8192; plan/build >= 16384;
+      * timeout >= 600 s (weight loading + a slow 30k-token prefill);
+      * max_concurrency pinned to 1.
+
+    Idempotent for one model/server pair, and re-applied when a role profile
+    switches to a different model. Returns True when the config is local-moe.
+    """
+    if not _endpoints.is_local_moe(cfg):
+        return False
+    key = (_endpoints._cfg_get(cfg, "model", ""), _endpoints._cfg_get(cfg, "provider", ""),
+           _endpoints._cfg_get(cfg, "base_url", ""))
+    if _endpoints._cfg_get(cfg, "_local_moe_applied", None) == key:
+        # A role/client reuses this object: still enforce the hardware rule.
+        try:
+            cfg.max_concurrency = 1
+        except Exception:
+            pass
+        return True
+    sources = getattr(cfg, "sources", None)
+    if not isinstance(sources, dict):
+        sources = {}
+        try:
+            cfg.sources = sources
+        except Exception:
+            sources = None
+
+    def raise_to(name: str, value):
+        current = getattr(cfg, name, 0) or 0
+        if current < value:
+            setattr(cfg, name, value)
+            if sources is not None:
+                sources[name] = "local-moe default"
+
+    raise_to("max_tokens_step", LOCAL_MOE_MAX_TOKENS)
+    raise_to("max_tokens_answer", LOCAL_MOE_MAX_TOKENS)
+    raise_to("max_tokens_plan", LOCAL_MOE_MAX_TOKENS_COMPLEX)
+    raise_to("max_tokens_build", LOCAL_MOE_MAX_TOKENS_COMPLEX)
+    try:
+        if float(getattr(cfg, "timeout", 0) or 0) < LOCAL_MOE_TIMEOUT:
+            cfg.timeout = LOCAL_MOE_TIMEOUT
+            if sources is not None:
+                sources["timeout"] = "local-moe default"
+    except (TypeError, ValueError):
+        pass
+    try:
+        cfg.max_concurrency = 1
+        if sources is not None:
+            sources["max_concurrency"] = "local-moe (single stream)"
+    except Exception:
+        pass
+    try:
+        cfg._local_moe_applied = key
+    except Exception:
+        pass
+    return True

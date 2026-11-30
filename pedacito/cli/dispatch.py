@@ -1,0 +1,1398 @@
+# ruff: noqa: F405, F821
+"""CLI entrypoint and lazy command dispatch."""
+
+from __future__ import annotations
+
+import sys
+from importlib import import_module
+from pathlib import Path
+
+from .common import *  # noqa: F401, F403
+
+_RUNTIME = None
+_RUNTIME_DEFAULTS = None
+_RUNTIME_MODULES = ()
+_SKIP_OVERRIDE_NAMES = frozenset({
+    "main", "_main", "build_parser", "_compat", "common", "parser",
+    "formatters", "cmd_run", "cmd_models", "cmd_state", "cmd_ops",
+    "cmd_tools", "dispatch",
+})
+
+
+def _sync_runtime_overrides():
+    if _RUNTIME is None:
+        return
+    import pedacito.cli as package
+    pkg_vars = vars(package)
+    defaults = _RUNTIME_DEFAULTS or {}
+    for name in set(defaults) | set(pkg_vars):
+        if name.startswith("__") and name.endswith("__"):
+            continue
+        if name in _SKIP_OVERRIDE_NAMES:
+            continue
+        if name in pkg_vars:
+            _RUNTIME[name] = pkg_vars[name]
+        elif name in defaults:
+            _RUNTIME[name] = defaults[name]
+    for module in _RUNTIME_MODULES:
+        vars(module).update(_RUNTIME)
+    globals().update(_RUNTIME)
+
+def _load_runtime():
+    """Import implementation only after the CLI is actually invoked."""
+    global _RUNTIME, _RUNTIME_DEFAULTS, _RUNTIME_MODULES
+    if _RUNTIME is not None:
+        _sync_runtime_overrides()
+        return _RUNTIME
+    common = import_module(".common", __package__)
+    parser = import_module(".parser", __package__)
+    modules = [
+        common,
+        parser,
+        import_module(".formatters", __package__),
+        import_module(".cmd_run", __package__),
+        import_module(".cmd_models", __package__),
+        import_module(".cmd_state", __package__),
+        import_module(".cmd_ops", __package__),
+        import_module(".cmd_tools", __package__),
+    ]
+    namespace = {}
+    for module in modules:
+        namespace.update({key: value for key, value in vars(module).items()
+                          if not (key.startswith("__") and key.endswith("__"))})
+    _RUNTIME_DEFAULTS = dict(namespace)
+    namespace.update({"_load_runtime": _load_runtime})
+    # Share the historical CLI module namespace across handler groups. This
+    # keeps old command helpers interoperable while their definitions live in
+    # focused modules.
+    runtime_modules = [common, *modules[2:]]
+    for module in runtime_modules:
+        vars(module).update(namespace)
+    globals().update(namespace)
+    # Preserve overrides applied to the legacy public module surface.
+    _RUNTIME = namespace
+    _RUNTIME_MODULES = tuple(runtime_modules)
+    _sync_runtime_overrides()
+    return _RUNTIME
+
+
+def _resume_from_session_store(root, mode: str, ref: str) -> str:
+    """Resume context from SessionStore ('' when no SQLite record exists).
+
+    `ref` is ``"latest"`` or a session id/prefix. Returns the redacted
+    conversation as a prompt fragment, or '' so the caller can fall back to
+    the legacy `checkpoint.py` JSON store.
+    """
+    from .. import session_store
+    try:
+        with session_store.SessionStore(root) as store:
+            if ref and ref != "latest":
+                sess = store.get_session(ref)
+            else:
+                sess = store.latest_session(mode=mode)
+            if sess is None:
+                return ""
+            payload = store.handoff_payload(sess.session_id, target_mode="task")
+            prompt = str(payload.get("prompt") or "").strip()
+            if not prompt:
+                return ""
+            return ("PRIOR CONVERSATION (resume/continue; verify current "
+                    "source before editing):\n" + prompt)
+    except Exception:
+        return ""
+
+
+def _persist_session_store(root, cmd: str, task: str, tr, msgs, *,
+                           checkpoint_id: str = "",
+                           pre_checkpoint_id: str = "") -> None:
+    """Best-effort mirror of the finished task into the SessionStore.
+
+    Never raises: the legacy checkpoint already succeeded, and a SessionStore
+    write failure must not fail the run. The user turn carries the pre-run
+    baseline and the assistant turn the post-run checkpoint, so `/rewind`
+    restores files in lockstep (BUG-5107).
+    """
+    from .. import session_store
+    mode = str(cmd or "ask")
+    if mode not in ("ask", "chat", "auto", "tui", "goal"):
+        mode = "ask"
+    try:
+        with session_store.SessionStore(root) as store:
+            sess = store.create_session(title=(str(task or "").splitlines()[:1]
+                                                or [""])[0][:200], mode=mode)
+            store.append_turn(sess.session_id, "user", str(task or ""),
+                              checkpoint_id=str(pre_checkpoint_id or ""))
+            for m in list(msgs or [])[-40:]:
+                if not isinstance(m, dict):
+                    continue
+                role = str(m.get("role") or "")
+                content = m.get("content")
+                if isinstance(content, list):
+                    content = "\n".join(
+                        str(p.get("text") or "") for p in content
+                        if isinstance(p, dict))
+                if content and role in ("user", "assistant"):
+                    store.append_turn(
+                        sess.session_id, role, str(content),
+                        checkpoint_id=(str(checkpoint_id or "")
+                                       if role == "assistant" else ""))
+            reply = str(getattr(tr, "reply", "") or "")
+            if reply:
+                store.append_turn(sess.session_id, "assistant", reply,
+                                  checkpoint_id=str(checkpoint_id or ""))
+    except Exception:
+        pass
+
+
+def _tr_checkpoints(tr) -> tuple[str, str]:
+    """`(post, pre)` checkpoint ids carried by a TaskResult."""
+    return (str(getattr(tr, "checkpoint_id", "") or ""),
+            str(getattr(tr, "pre_checkpoint_id", "") or ""))
+
+
+class _SessionMirror:
+    """Incremental SessionStore transcript for one CLI run (BUG-5106/5107).
+
+    The store is opened once and each turn is committed as produced, so an
+    interrupted run (Ctrl-C, SIGTERM between calls, an exception) keeps the
+    prompt and every answer already on disk.  The user turn is written before
+    the model is called; `task_done` records each completed `auto` task; and
+    `capture` appends the assistant messages the run produced.  Never raises:
+    a SessionStore failure must not fail the task.
+    """
+
+    def __init__(self, root, cmd: str, task: str) -> None:
+        self.root = Path(root)
+        mode = str(cmd or "ask")
+        if mode not in ("ask", "chat", "auto", "tui", "goal"):
+            mode = "ask"
+        self.mode = mode
+        self.task = str(task or "")
+        self.store = None
+        self.session_id = ""
+        self.user_turn_id = ""
+        self._seen_assistant: set[str] = set()
+
+    def _title(self) -> str:
+        first = (self.task.splitlines() or [""])[0].strip()
+        return first[:200]
+
+    def start(self) -> "_SessionMirror":
+        try:
+            from .. import session_store
+            self.store = session_store.SessionStore(self.root)
+            sess = self.store.create_session(title=self._title(), mode=self.mode)
+            self.session_id = sess.session_id
+            turn = self.store.append_turn(self.session_id, "user", self.task)
+            self.user_turn_id = turn.turn_id
+        except Exception:
+            self.close()
+        return self
+
+    def __enter__(self) -> "_SessionMirror":
+        return self.start()
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def turn(self, role: str, content: str, *, checkpoint_id: str = "",
+             metadata: dict | None = None) -> None:
+        if self.store is None:
+            return
+        content = str(content or "")
+        if not content:
+            return
+        role = str(role or "user")
+        if role == "assistant":
+            if content in self._seen_assistant:
+                return
+            self._seen_assistant.add(content)
+        try:
+            self.store.append_turn(self.session_id, role, content,
+                                   checkpoint_id=str(checkpoint_id or ""),
+                                   metadata=metadata)
+        except Exception:
+            pass
+
+    def task_done(self, title: str, checkpoint_id: str = "") -> None:
+        """Record one completed `auto`/plan task as it lands."""
+        self.turn("assistant", f"task done: {title}", checkpoint_id=checkpoint_id)
+
+    def set_user_checkpoint(self, checkpoint_id: str) -> None:
+        if self.store is None or not self.user_turn_id or not checkpoint_id:
+            return
+        try:
+            self.store.set_turn_checkpoint(self.user_turn_id, checkpoint_id)
+        except Exception:
+            pass
+
+    def capture(self, messages, reply: str = "", *,
+                checkpoint_id: str = "", pre_checkpoint_id: str = "") -> None:
+        """Flush the assistant turns produced so far (also on interruption)."""
+        self.set_user_checkpoint(pre_checkpoint_id)
+        if reply:
+            self.turn("assistant", reply, checkpoint_id=checkpoint_id)
+        for m in list(messages or []):
+            if not isinstance(m, dict):
+                continue
+            if str(m.get("role") or "") != "assistant":
+                continue
+            content = m.get("content")
+            if isinstance(content, list):
+                content = "\n".join(
+                    str(p.get("text") or "") for p in content
+                    if isinstance(p, dict))
+            self.turn("assistant", str(content or ""),
+                      checkpoint_id=checkpoint_id)
+
+    def close(self) -> None:
+        store, self.store = self.store, None
+        if store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
+
+
+def _close_session_mirror(locals_ref) -> None:
+    mirror = locals_ref.get("mirror")
+    if mirror is None:
+        return
+    locals_ref["mirror"] = None
+    try:
+        mirror.close()
+    except Exception:
+        pass
+
+
+def main(argv=None) -> int:
+    """Parse arguments and dispatch to the subcommand; returns the exit code."""
+    _load_runtime()
+    real_stdout = sys.stdout
+    try:
+        return _main(argv)
+    finally:
+        sys.stdout = real_stdout
+        while _LOCKED:
+            workspace.release_lock(_LOCKED.pop())
+
+
+def _main(argv=None) -> int:
+    _load_runtime()
+    _configure_stdio()
+    active_lang = _preparse_lang(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser(lang=active_lang).parse_args(
+        _default_codemod_action(raw_argv))
+    if getattr(args, "lang", None):
+        i18n.set_current_lang(args.lang)
+    # `pdc doctor` is the documented alias of `pdc config --doctor`: map it
+    # onto the config surface before path/config resolution so both share one
+    # implementation (and one set of probes).
+    if getattr(args, "cmd", "") == "doctor":
+        args.cmd = "config"
+        args.doctor = True
+        args.check = True
+        args.init = False
+        args.path = None
+        args.force = False
+        args.setup = False
+        args.reference = False
+        args.upgrade = False
+        args.dry_run = False
+    if getattr(args, "safe_mode", False):
+        print(i18n.t("cli.safe_mode.notice"), file=sys.stderr)
+    # `pdc recipe list|show` (and any --dry-run) is offline; a real run
+    # renders the prompt and continues through the ordinary ask pipeline, so
+    # it picks up the same index, permissions, budget and JSON summary.
+    if getattr(args, "cmd", "") == "recipe":
+        from .. import recipes as recipes_mod
+        if getattr(args, "recipe_action", "") in ("list", "show") \
+                or getattr(args, "dry_run", False):
+            return _cmd_recipe(args)
+        try:
+            _prepare_recipe_run(args)
+        except recipes_mod.RecipeError as exc:
+            print(i18n.t("cli.error", message=str(exc)), file=sys.stderr)
+            return 2
+    ask_json = bool(getattr(args, "cmd", "") == "ask"
+                    and getattr(args, "json", False))
+    if ask_json and getattr(args, "jsonl", False):
+        print("ERROR: --json and --jsonl are mutually exclusive: --json "
+              "prints exactly one summary object at run end, --jsonl streams "
+              "one event per line. Pick one.", file=sys.stderr)
+        return 2
+    # `ask --json` owns stdout for its single closing object. Point every
+    # human line (indexing, progress, diffs, warnings) at stderr from the
+    # start, reusing the same redirect the --jsonl path uses further down.
+    json_stdout = sys.stdout
+    if ask_json:
+        # BUG-15: only an EXPLICIT --review is a conflict worth naming; the
+        # `--json` contract already implies --no-review, and the config's
+        # `review = true` stays silent because the caller never asked for the
+        # page. stdout stays valid JSON, so the note goes to stderr.
+        if getattr(args, "review", False):
+            print("Note: --json disables interactive --review; omit --json "
+                  "to open the review page.", file=sys.stderr)
+        args.no_review = True
+        args.review = False
+        if hasattr(args, "review_plan"):
+            args.review_plan = False
+        sys.stdout = sys.stderr
+    # BUG-5118: `goal --json` owns stdout for its single summary object; the
+    # loop's prose answer goes to stderr, as `ask --json` does.
+    if getattr(args, "cmd", "") == "goal" and getattr(args, "json", False):
+        args._json_stdout = sys.stdout
+        sys.stdout = sys.stderr
+    # R2-BUG-02: resolve the project target exactly once, before any config
+    # or index work. An omitted optional positional (`rpc`/`acp`/`tui`) is
+    # NOT the same as an explicit ".": with `--root A` the target is A, never
+    # the caller's current directory. An explicit relative positional path is
+    # resolved against `--root` too, so `pdc rpc --root A` run from B can
+    # never index B's files into A's index.
+    root_arg = getattr(args, "root", None)
+    root_path = (Path(root_arg).expanduser().resolve()
+                 if root_arg else None)
+    if getattr(args, "cmd", "") == "tui":
+        project = getattr(args, "project", None)
+        if isinstance(project, (list, tuple)):
+            project = next((str(p) for p in project if p), None)
+        if not project:
+            project = str(root_path) if root_path is not None else "."
+        elif root_path is not None and not Path(str(project)).is_absolute():
+            project = str((root_path / str(project)).resolve())
+        args.project = str(project)
+        args.paths = [args.project]
+    elif hasattr(args, "paths"):
+        # An optional positional (`rpc`/`acp`) parses as one string; every
+        # consumer below expects a list of paths.
+        paths = getattr(args, "paths", None)
+        if isinstance(paths, str):
+            paths = [paths]
+        if paths is None:
+            paths = [str(root_path)] if root_path is not None else ["."]
+        elif root_path is not None:
+            paths = [p if Path(str(p)).is_absolute()
+                     else str((root_path / str(p)).resolve()) for p in paths]
+        args.paths = paths
+
+    # `pedacito rpc --describe` is a pure protocol-introspection command: no
+    # model, config or index is needed (and none must be touched to print it).
+    if args.cmd == "rpc" and getattr(args, "describe", False):
+        from .. import rpc as rpc_mod
+        print(json.dumps(rpc_mod.describe(), indent=2))
+        return 0
+
+    # Recovery is a local journal operation: no config, model or index is
+    # needed, and even the preview must work while another run holds the lock.
+    if args.cmd == "recover":
+        return _cmd_recover(args)
+
+    # Imports are offline and read-only unless the caller explicitly opts in.
+    if args.cmd == "import":
+        return _cmd_import(args)
+
+    # The daemon is loopback-only and needs no model/config/index to answer
+    # `status`, `sessions` or `stop`: it must exit 0 cleanly offline.
+    if args.cmd == "daemon":
+        return _cmd_daemon(args)
+
+    # `agents` / `sessions` supervise a live daemon over loopback and need no
+    # model, config or index (offline == empty list / "daemon not running").
+    if args.cmd in ("agents", "sessions"):
+        if args.cmd == "sessions":
+            args.action = "list"
+            args.session_id = ""
+        return _cmd_agents(args)
+
+    # `acp` owns stdout for JSON-RPC 2.0. Point every human line at stderr
+    # before config/index work starts, so not even setup chatter can corrupt
+    # the protocol stream; `_cmd_rpc` recovers the real stream from `args`.
+    if args.cmd == "acp":
+        args._protocol_out = sys.stdout
+        sys.stdout = sys.stderr
+
+    # `config --setup` repairs a broken config, so it runs before _config().
+    if args.cmd == "config" and getattr(args, "setup", False):
+        try:
+            interactive_setup(Path(args.path) if args.path else None,
+                              force=args.force)
+        except ConfigError as e:
+            print(f"Setup failed: {e}", file=sys.stderr)
+            return 2
+        except KeyboardInterrupt:
+            print("\n" + i18n.t("cli.setup_cancelled"), file=sys.stderr)
+            return 130
+        return 0
+
+    # The GUI loads config per project (and can create it), so it must start
+    # even when no valid config exists yet.
+    if args.cmd == "gui":
+        from .. import gui as gui_mod
+        gui_mod.run(port=args.port, open_browser=args.open_browser,
+                    project=args.project, profile=args.profile,
+                    browser_only=getattr(args, "browser_only", False))
+        return 0
+
+    if args.cmd == "worktree":
+        return _cmd_worktree(args)
+    if args.cmd in ("diagnose", "diag"):
+        return _cmd_diagnose(args)
+    # `update` needs no model, index or vram budget -- and must work on a
+    # machine with no config at all (the opt-out then comes from env/user cfg).
+    if args.cmd == "update":
+        return _cmd_update(args)
+    # `deps` needs no model, index or vram -- and works with no config at all
+    # (install-method detection is purely local).
+    if args.cmd == "deps":
+        return _cmd_deps(args)
+    # `models` and `profile` read hardware/measurement state and must work on
+    # a machine with no valid config (they only inspect the active profile).
+    if args.cmd == "bundle":
+        return _cmd_bundle(args)
+    if args.cmd == "setup":
+        return _cmd_setup(args)
+    if args.cmd == "models":
+        action = getattr(args, "action", "show")
+        if action == "list":  # BUG-001: `models list` is an alias of `show`
+            action = "show"
+        if action == "scan":
+            return _cmd_models_scan(args)
+        if action == "refresh":
+            return _cmd_models_refresh(args)
+        if action == "pull":
+            return _cmd_models_pull(args)
+        if action == "serve":
+            return _cmd_models_serve(args)
+        # `show` prints the available/configured models with the active
+        # profile's tuned numbers.
+        return _cmd_models_show(args)
+    if args.cmd == "profile":
+        return _cmd_profile(args)
+    if args.cmd == "profiles":
+        try:
+            return _cmd_profiles(args, _light_config(args))
+        except ConfigError as e:
+            print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
+            return 2
+    light = {"prune": _cmd_prune, "reset": _cmd_reset, "memory": _cmd_memory,
+              "trust": _cmd_trust, "pkg": _cmd_pkg, "tests": _cmd_tests,
+             "webcheck": _cmd_webcheck, "domcheck": _cmd_domcheck,
+             "skills": _cmd_skills, "plan": _cmd_plan,
+             "autopsy": _cmd_autopsy, "tools": _cmd_tools,
+             "prompt": _cmd_prompt,
+             "codemod": _cmd_codemod,
+             "redteam": _cmd_redteam, "artifacts": _cmd_artifacts,
+             "rename": _cmd_rename,
+             "undo": _cmd_undo, "checkpoints": _cmd_checkpoints,
+             "checkout": _cmd_checkout, "tree": _cmd_tree,
+             "export": _cmd_export, "context": _cmd_context,
+             "history": _cmd_history,
+             "parsers": _cmd_parsers,
+             "serve": _cmd_serve, "procs": _cmd_procs, "lsp": _cmd_lsp,
+             "connect": _cmd_connect,
+             "mcp": _cmd_mcp, "image": _cmd_image, "commit": _cmd_commit,
+             "schedule": _cmd_schedule, "watch": _cmd_watch,
+             "pr": _cmd_pr, "issue": _cmd_issue, "review": _cmd_review,
+             "fix-ci": _cmd_fix_ci, "tune": _cmd_tune,
+             "scorecard": _cmd_scorecard}
+    if args.cmd in light:
+        try:
+            return light[args.cmd](args)
+        except ConfigError as e:
+            print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
+            return 2
+
+    # `how` needs a model connection but no project, index or vram budget.
+    if args.cmd == "how":
+        from ..how import HowError, run_cli as run_how
+        try:
+            return run_how(args)
+        except (ConfigError, HowError) as e:
+            print(f"How error: {e}", file=sys.stderr)
+            return 2
+        except LLMError as e:
+            print(f"\nERROR: {e}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("\n" + i18n.t("cli.cancelled"), file=sys.stderr)
+            return 130
+
+    # `bench --list`/`--recent` need no model or vram; a real run loads the
+    # full config (and therefore the server settings) inside _cmd_bench.
+    if args.cmd == "bench":
+        try:
+            return _cmd_bench(args)
+        except ConfigError as e:
+            print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
+            return 2
+        except KeyboardInterrupt:
+            print("\n" + i18n.t("cli.cancelled"), file=sys.stderr)
+            return 130
+
+    # `explain` never builds an index; check before touching config or server.
+    if args.cmd == "explain":
+        root = _root(args)
+        if index_mod.Index.load(root) is None:
+            print(
+                f"\nNo index found for {root}.\n"
+                "`pedacito explain` answers questions about an already-indexed\n"
+                "project; it never builds an index itself.\n\n"
+                "To use it:\n"
+                "  1. navigate to a project you have indexed, or index this one\n"
+                f"     with:  pedacito index {root}\n"
+                f"  2. then run: pedacito explain {root} -q \"your question\"\n",
+                file=sys.stderr)
+            return 0
+
+    # `config --upgrade` edits one file and needs no model, hardware or even a
+    # parseable existing config (it validates and reports that itself). Run it
+    # before `_config` so a missing --config/--path gets a helpful message
+    # instead of the loader's "does not exist" error.
+    if args.cmd == "config" and getattr(args, "upgrade", False):
+        return _cmd_config(args, None)
+
+    try:
+        cfg = _config(args)
+    except ConfigError as e:
+        print(f"Config error: {e}", file=sys.stderr)
+        return 2
+
+    cfg._safe_mode_requested_apply = bool(
+        getattr(cfg, "safe_mode", False) and getattr(args, "apply", False))
+    if getattr(cfg, "safe_mode", False):
+        # Safe mode is read-only everywhere: no edits, verification command,
+        # DOM check or trajectory write can be turned back on by a subcommand.
+        if hasattr(args, "apply"):
+            args.apply = False
+        if hasattr(args, "verify_cmd"):
+            args.verify_cmd = None
+        if hasattr(args, "verify_dom"):
+            args.verify_dom = False
+        if hasattr(args, "save_trajectory"):
+            args.save_trajectory = False
+        if hasattr(args, "no_review"):
+            args.no_review = True
+        if hasattr(args, "review"):
+            args.review = False
+
+    # `ask`/`auto`/`new --background` submit to the daemon and print the
+    # session id immediately: no client, index build or model load here.
+    if getattr(args, "background", False) and args.cmd in ("ask", "auto", "new"):
+        return _submit_background(args, cfg)
+
+    try:
+        if args.cmd == "config":
+            return _cmd_config(args, cfg)
+
+        if args.cmd == "tui":
+            from .. import tui as tui_mod
+            root = _root(args)
+            try:
+                cli_images = _load_cli_images(args)
+            except (OSError, ValueError) as e:
+                print(f"ERROR: {e}", file=sys.stderr)
+                return 2
+            if getattr(args, "no_think", False):
+                cfg.disable_thinking = True
+                cfg.sources["disable_thinking"] = "--no-think"
+            if getattr(args, "apply", True):
+                try:
+                    workspace.acquire_lock(root)
+                except workspace.ProjectBusy as e:
+                    print(f"ERROR: {e}", file=sys.stderr)
+                    return 2
+                _LOCKED.append(root)
+            headless = bool(getattr(args, "headless", False)) \
+                or not sys.stdin.isatty()
+            width = getattr(args, "width", None)
+            height = getattr(args, "height", None)
+            if width or height:
+                session = tui_mod.TuiSession(
+                    root, cfg, headless=headless, stdin=sys.stdin,
+                    stdout=sys.stdout, apply=bool(getattr(args, "apply", True)),
+                    initial_task=str(getattr(args, "task", "") or ""),
+                    initial_images=cli_images,
+                    width=width, height=height,
+                    lang=getattr(args, "lang", None))
+                return session.run()
+            return tui_mod.run_tui(
+                root, cfg, initial_task=str(getattr(args, "task", "") or ""),
+                initial_images=cli_images,
+                headless=headless, stdin=sys.stdin, stdout=sys.stdout,
+                lang=getattr(args, "lang", None))
+
+        if args.cmd == "calibrate":
+            return _cmd_calibrate(args, cfg)
+
+        if args.cmd == "eval":
+            from .. import evalrun
+            return evalrun.run_cli(args, cfg)
+
+        if args.cmd == "map":
+            idx = _get_index(args, cfg, None, rebuild=False, summarise=False)
+            if args.tier == "flat":
+                text = idx.render()
+            elif args.tier == "cards":
+                text = idx.render_files(line_ranges=cfg.file_card_line_ranges)
+            elif args.tier == "dirs":
+                text = idx.render_dirs()
+            elif args.tier == "ranked":
+                budget = max(400, int(cfg.flat_map_token_budget))
+                text = idx.render_ranked(cfg, args.task, budget)
+                print(f"[tier: ranked; budget {budget}]", file=sys.stderr)
+            else:
+                text, tier = idx.map_for_prompt(cfg, task=args.task)
+                print(f"[tier: {tier}]", file=sys.stderr)
+            print(text)
+            print(f"\n[{estimate_tokens(text):,} tokens in every prompt]", file=sys.stderr)
+            return 0
+
+        if args.cmd == "restore":
+            root = _root(args)
+            if not getattr(args, "list", False) \
+                    and not getattr(args, "dry_run", False):
+                ok, reason = workspace.check_maintenance_safe(
+                    root, action="restore",
+                    force=bool(getattr(args, "force", False)))
+                if not ok:
+                    print(f"ERROR: {reason}", file=sys.stderr)
+                    return 2
+            cp_target = getattr(args, "checkpoint", None) \
+                or (getattr(args, "snapshot", None)
+                    if str(getattr(args, "snapshot", None) or "").startswith("cp_")
+                    else None)
+            if cp_target:
+                # A checkpoint id (cp_...) is accepted in addition to a backup
+                # timestamp name.
+                try:
+                    cid = checkpoints_mod.resolve_id(root, cp_target)
+                except checkpoints_mod.CheckpointError as e:
+                    print(f"restore: {e}", file=sys.stderr)
+                    return 2
+                result = checkpoints_mod.restore_checkpoint(root, cid)
+                for rel in result["restored"]:
+                    print(f"  restored {rel}", file=sys.stderr)
+                for rel in result["deleted"]:
+                    print(f"  deleted  {rel}", file=sys.stderr)
+                for rel in result.get("identical") or []:
+                    print(f"  unchanged {rel} (already byte-identical on disk)",
+                          file=sys.stderr)
+                print(f"restored {result['files']} file(s) from checkpoint "
+                      f"{cid}; head is now {cid}", file=sys.stderr)
+                if result.get("safety_id"):
+                    print(f"  safety snapshot: {result['safety_id']}",
+                          file=sys.stderr)
+                return 0
+            snaps = workspace.list_backups(root)
+            if not snaps:
+                print(f"No backups under {root}/.pedacito/backups/", file=sys.stderr)
+                return 1
+            if args.list:
+                for sdir in snaps:
+                    files = [f for f in sdir.rglob("*") if f.is_file()]
+                    print(f"  {sdir.name}   {len(files)} file(s): "
+                          + ", ".join(f.relative_to(sdir).as_posix() for f in files[:4]))
+                return 0
+            chosen = next((s2 for s2 in snaps if s2.name == args.snapshot), None) \
+                if args.snapshot else snaps[0]
+            if chosen is None:
+                print(f"No snapshot named {args.snapshot}. "
+                      f"Try `pedacito restore --list`.", file=sys.stderr)
+                return 1
+            files = workspace.restore(root, chosen, dry_run=args.dry_run)
+            verb = "would restore" if args.dry_run else "restored"
+            for f in files:
+                print(f"  {verb} {f}", file=sys.stderr)
+            print(f"{verb} {len(files)} file(s) from {chosen.name}", file=sys.stderr)
+            if getattr(args, "delete_created", False):
+                gone = workspace.delete_created(root, chosen, dry_run=args.dry_run)
+                dverb = "would delete" if args.dry_run else "deleted"
+                for f in gone:
+                    print(f"  {dverb} {f} (created by that run)", file=sys.stderr)
+                print(f"{dverb} {len(gone)} created file(s)", file=sys.stderr)
+            else:
+                made = workspace.created_files(root, chosen)
+                if made:
+                    print(f"  that run also created {len(made)} file(s) "
+                          f"({', '.join(made[:4])}); add --delete-created to "
+                          "remove them", file=sys.stderr)
+            return 0
+
+        if args.cmd == "files":
+            root = _root(args)
+            # `files` is the documented first command; bootstrap the workspace
+            # so there is a .pedacitoignore to edit.
+            workspace.ensure(root, cfg.manage_gitignore, cfg.create_ignore_file)
+            m = _matcher(args, root)
+            exts = set(CODE_EXTS)
+            if cfg.include_references:
+                exts |= set(REFERENCE_EXTS)
+            exts |= {e if e.startswith(".") else "." + e for e in cfg.extra_extensions}
+            chosen = {f.resolve() for f in select(args.paths, root, m, exts)}
+            code = ref = skip = 0
+            pruned: dict[str, int] = {}
+            for p in args.paths:
+                pp = Path(p)
+                for f in sorted(pp.rglob("*")) if pp.is_dir() else [pp]:
+                    if not f.is_file():
+                        continue
+                    try:
+                        rel = f.resolve().relative_to(root).as_posix()
+                    except ValueError:
+                        rel = f.name
+                    if f.resolve() in chosen:
+                        kind = "code " if f.suffix.lower() in CODE_EXTS else "ref  "
+                        code, ref = code + (kind == "code "), ref + (kind == "ref  ")
+                        print(f"  {kind} {rel}")
+                        continue
+                    skip += 1
+                    # Collapse ignored directories to one line.
+                    parts = rel.split("/")
+                    top = next((("/".join(parts[: i + 1]))
+                                for i in range(len(parts) - 1)
+                                if m.excluded("/".join(parts[: i + 1]) + "/x")), None)
+                    if top:
+                        pruned[top] = pruned.get(top, 0) + 1
+                        continue
+                    why = ("ignored" if m.excluded(rel) else
+                           f"extension {f.suffix or '(none)'} not indexed")
+                    print(f"  skip  {rel}   [{why}]", file=sys.stderr)
+            for d, n in sorted(pruned.items()):
+                print(f"  skip  {d}/   [ignored directory, {n} file(s)]", file=sys.stderr)
+            print(f"\n{code} code + {ref} reference indexed, {skip} skipped",
+                  file=sys.stderr)
+            return 0
+
+        if args.cmd == "cost":
+            idx = _get_index(args, cfg, None, rebuild=True, summarise=False)
+            plan = index_mod.summary_plan(idx, cfg)
+            calls = plan["unit_calls"] + plan["file_calls"]
+            mins = calls * 80 / args.tps / 60
+            flat_t = estimate_tokens(idx.render())
+            cards_t = estimate_tokens(idx.render_files(line_ranges=cfg.file_card_line_ranges))
+            dirs_t = estimate_tokens(idx.render_dirs())
+            print(f"{plan['units']} units across {len(idx.files)} files "
+                  f"({len(idx.code_files)} code, {len(idx.reference_files)} reference)")
+            print(f"  eligible for a summary : {plan['eligible']}")
+            print(f"  skipped, has docstring : {plan['skipped_documented']}")
+            print(f"  skipped, is a method   : {plan['skipped_methods']}")
+            print(f"  reference (never summ.): {plan['skipped_references']}")
+            print(f"  LLM calls              : {plan['unit_calls']} units + "
+                  f"{plan['file_calls']} files = {calls}")
+            print(f"  first index @ {args.tps:.0f} tok/s : ~{mins:.0f} min (cached after)")
+            print(f"\nmap size, flat  : {flat_t:,} tokens")
+            print(f"map size, cards : {cards_t:,} tokens"
+                  f"   <- used above {cfg.flat_map_token_budget:,}")
+            print(f"map size, dirs  : {dirs_t:,} tokens"
+                  f"   <- used when cards exceed "
+                  f"{cfg.flat_map_token_budget * 2:,}")
+            return 0
+
+        if getattr(args, "replay", None):
+            from .. import replay as replay_mod
+            try:
+                client = replay_mod.Replayer(args.replay)
+            except OSError as e:
+                print(f"Cannot read the recording: {e}", file=sys.stderr)
+                return 2
+            client.cfg = cfg
+            print(f"[replaying {args.replay}: no model server is used]",
+                  file=sys.stderr)
+        else:
+            client = LLMClient(cfg)
+            client.check()
+            if getattr(args, "record", False):
+                from .. import replay as replay_mod
+                rpath = replay_mod.record_path(_root(args))
+                client = replay_mod.Recorder(client, rpath)
+                print(f"[recording model responses to {rpath}]", file=sys.stderr)
+
+        # `new` runs before indexing: the project directory usually does not
+        # exist yet, and the skeleton gets its own in-memory index.
+        if args.cmd == "new":
+            from .. import scaffold
+            try:
+                cli_images = _load_cli_images(args)
+            except (OSError, ValueError) as e:
+                print(f"ERROR: {e}", file=sys.stderr)
+                return 2
+            root = _new_project_path(args.project, cfg)
+            spec = scaffold.load_spec(
+                prompt=args.task, spec_file=args.spec,
+                max_chars=cfg.max_spec_chars)
+            _evict_other_local_servers(cfg)
+            # One run-scoped collector covers refine + plan + skeleton +
+            # implementation, so the closing line aggregates the whole build.
+            events_mod.begin_run()
+            if cli_images:
+                cfg._task_images = cli_images
+            try:
+                if getattr(args, "refine", False):
+                    spec.text = _refine_task_text(cfg, client, root, spec.text,
+                                                  "new")
+                _new_verify = (args.verify
+                               if getattr(args, "verify", None) is not None
+                               else cfg.auto_verify)
+                if _new_verify and loop._task_named_tests(_new_verify):
+                    # BUG-1006: same consent stamp as `auto` above.
+                    cfg._tests_user_consent = True
+                code = scaffold.run_new(
+                    root, cfg, client, spec,
+                    apply=args.apply, review=args.review,
+                    plan_only=args.plan_only, force=args.force,
+                    verbose=True, complex=args.complex,
+                    verify=_new_verify,
+                    repair_rounds=args.repair if getattr(args, "repair", None) is not None
+                    else cfg.auto_repair_rounds,
+                    max_tasks=args.max_tasks if getattr(args, "max_tasks", None) is not None
+                    else cfg.auto_max_tasks,
+                    max_minutes=args.max_minutes
+                    if getattr(args, "max_minutes", None) is not None
+                    else cfg.auto_max_minutes,
+                    keep_going=args.keep_going,
+                    design=bool(getattr(args, "design", False)),
+                    no_complex=bool(getattr(args, "no_complex", False)),
+                    auto_install=bool(getattr(args, "auto_install", False)
+                                      or cfg.auto_install_deps),
+                    log_command="command: " + " ".join(sys.argv))
+            finally:
+                if cli_images and hasattr(cfg, "_task_images"):
+                    delattr(cfg, "_task_images")
+                run_summary = events_mod.end_run()
+            line = events_mod.run_line(run_summary)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            if line:
+                print("\n" + line, file=sys.stderr)
+            else:
+                s = client.stats
+                print(f"\n[{s['calls']} calls, "
+                      f"{s['completion_tokens']} tokens out, "
+                      f"{s['seconds']:.0f}s]", file=sys.stderr)
+            return code
+
+        if args.cmd == "index":
+            root = _root(args)
+            workspace.ensure(root, cfg.manage_gitignore, cfg.create_ignore_file)
+            idx = index_mod.build(args.paths, cfg,
+                                  client=None if args.no_summaries
+                                  else roles_mod.client_for(cfg, "summarizer",
+                                                            client),
+                                  root=root, summarise=not args.no_summaries,
+                                  matcher=_matcher(args, root),
+                                  resummarise=args.resummarise)
+            print(f"Indexed {len(idx.chunks)} units across {len(idx.files)} files "
+                  f"({len(idx.code_files)} code, {len(idx.reference_files)} reference) "
+                  f"-> {index_mod.state_dir(root)}", file=sys.stderr)
+            return 0
+
+        idx = _get_index(args, cfg, client, rebuild=getattr(args, "reindex", False))
+        # Evict resident models on other local servers (e.g. Strata <-> Lemonade)
+        # before loading this profile so they never fight for VRAM/RAM.
+        if _evict_other_local_servers(cfg):
+            cfg = _refit_after_evict(args, cfg)
+            client = LLMClient(cfg)
+        # Load the model here with a clear message rather than stalling
+        # silently inside the first gather step.
+        client.warmup()
+        if args.cmd in ("ask", "chat", "auto", "rpc", "acp") \
+                and cfg.refresh_summaries:
+            index_mod.refresh_summaries(
+                idx, roles_mod.client_for(cfg, "summarizer", client), cfg,
+                limit=int(cfg.refresh_summaries))
+        agent = Agent(idx, client, cfg)
+        # Quiet release check on a daemon thread (pedacito.update): warms the
+        # 24 h cache for `pdc update`; never blocks the task, silent when
+        # offline or opted out.
+        update_mod.check_for_update_async(cfg)
+        from .. import steering
+        if args.cmd in ("ask", "chat") and steering.Steering.available() \
+                and not getattr(args, "json", False):
+            cfg._interactive = True
+            cfg._ask_user = steering.terminal_question
+        elog = events_mod.get(_root(args), cfg)
+        if getattr(args, "jsonl", False):
+            elog.tee = sys.stdout
+            sys.stdout = sys.stderr
+        events_mod.attach(client, elog)
+        elog.emit("session_start", cmd=args.cmd, model=cfg.model,
+                  tier=cfg.active_tier, pack=prompts_pack(cfg),
+                  fingerprint=prompts_fingerprint(cfg))
+        hooks_mod.fire(cfg, _root(args), "session_start", cmd=args.cmd) \
+            if hooks_mod.has_hooks(cfg, "session_start", _root(args)) else None
+
+        root = _root(args)
+        from .. import checkpoint
+        resume_context = ""
+        if args.cmd == "ask" and getattr(args, "continue_", False):
+            resume_context = _resume_from_session_store(root, "ask", "latest")
+            if not resume_context:
+                cp = checkpoint.latest(root, "ask")
+                if cp is None:
+                    print("No ask checkpoint to continue. Run `pedacito ask` "
+                          "once first, or omit --continue.", file=sys.stderr)
+                    return 2
+                resume_context = checkpoint.render(cp)
+        elif args.cmd == "chat" and getattr(args, "resume", None):
+            resume_context = _resume_from_session_store(
+                root, "chat", args.resume or "latest")
+            if not resume_context:
+                cp = checkpoint.latest(root, "chat")
+                if cp is None:
+                    print("No chat checkpoint to resume.", file=sys.stderr)
+                    return 2
+                resume_context = checkpoint.render(cp)
+            print("\n" + resume_context, file=sys.stderr)
+        if args.cmd in ("ask", "chat", "auto") and getattr(args, "apply", False):
+            try:
+                workspace.acquire_lock(root)
+            except workspace.ProjectBusy as e:
+                print(f"ERROR: {e}", file=sys.stderr)
+                return 2
+            _LOCKED.append(root)
+        # Slash commands rebind these, so share them through a dict.
+        locals_ref = {"cfg": cfg, "client": client, "agent": agent, "idx": idx,
+                      "resume_context": resume_context}
+
+        try:
+            cli_images = _load_cli_images(args)
+        except (OSError, ValueError) as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 2
+
+        if args.cmd in ("ask", "auto"):
+            # --allow-tool: task-local, validated, and cleared after the run.
+            forced = _allow_tool_names(args)
+            if forced is None:
+                return 2
+            cfg._force_tools = forced
+
+        if args.cmd == "explain":
+            return _cmd_explain(args, client, agent, images=cli_images or None)
+
+        def _run_task_inner(task: str, apply=None, refine=None, plan=None):
+            """Execute one task end to end through the shared inner loop.
+            `apply`/`refine`/`plan` override the command-line defaults (the
+            `rpc` requests carry them per turn); None means "use the args"."""
+            nonlocal idx, agent, cfg, client
+            cfg, client, agent = locals_ref["cfg"], locals_ref["client"], locals_ref["agent"]
+            idx = locals_ref["idx"]
+            if refine:
+                task = _refine_task_text(cfg, client, root, task, "ask")
+            resume_context = locals_ref.get("resume_context", "")
+            if resume_context:
+                task = (resume_context + "\n\nNEW TASK\n" + task)
+                locals_ref["resume_context"] = ""
+            locals_ref["last_result"] = None
+            want_apply = bool(args.apply) if apply is None else bool(apply)
+            from .. import plan as plan_mod
+            if plan is None:
+                want_plan = getattr(args, "plan", False) or (
+                    not getattr(args, "no_plan", False)
+                    and plan_mod.should_plan(task, idx, cfg))
+            else:
+                want_plan = bool(plan)
+            if want_plan and not _wants_review(args, cfg):
+                if cli_images:
+                    cfg._task_images = list(cli_images)
+                try:
+                    code = plan_mod.run_planned(
+                        root, cfg, client, idx, task, apply=want_apply,
+                        confirm=_confirm_plan if getattr(args, "review_plan", False)
+                        else None, strict=bool(getattr(args, "strict", False)))
+                finally:
+                    if cli_images and hasattr(cfg, "_task_images"):
+                        delattr(cfg, "_task_images")
+                fresh = index_mod.Index.load(root)
+                if fresh is not None:
+                    idx = fresh
+                    agent.index = idx
+                    locals_ref["idx"] = idx
+                if isinstance(code, int):
+                    # the planned path reports an exit code; give `rpc` a
+                    # result-shaped object so its summary frame is uniform
+                    from types import SimpleNamespace
+                    tr = SimpleNamespace(reply=None, applied=False, results=[],
+                                         steps=[], stats={}, tests_ok=None,
+                                         ok=(code == 0), idx=idx)
+                    locals_ref["last_result"] = tr
+                    return tr
+                return code
+            tr = loop.run_task(root, cfg, client, agent, idx, task,
+                               apply=want_apply, review=_wants_review(args, cfg),
+                               images=cli_images or None)
+            locals_ref["last_result"] = tr
+            idx = tr.idx
+            agent.index = idx
+            locals_ref["idx"] = idx
+            return tr
+
+        def run(task: str, apply=None, refine=None, plan=None):
+            """One task end to end, then the telemetry ribbon on stderr
+            (config `show_telemetry`; suppressed in --jsonl / rpc modes)."""
+            try:
+                return _run_task_inner(task, apply=apply, refine=refine,
+                                       plan=plan)
+            finally:
+                _print_telemetry_ribbon(args, locals_ref)
+                _clear_forced_tools(locals_ref.get("cfg"))
+
+        def save_checkpoint(task: str):
+            """Persist what the last task actually said, for --continue/--resume."""
+            tr = locals_ref.get("last_result")
+            if tr is None:
+                return
+            msgs = getattr(agent, "_messages", None) or []
+            checkpoint.save(
+                root, args.cmd, task, msgs,
+                getattr(tr, "reply", "") if tr is not None else "", cfg,
+                extra={"steps": list(getattr(tr, "steps", []) or [])[:60],
+                       "applied": bool(getattr(tr, "applied", False))})
+            post_cp, pre_cp = _tr_checkpoints(tr)
+            mirror = locals_ref.get("mirror")
+            if mirror is not None:
+                # The incremental mirror already owns this session; just
+                # flush what the task produced (BUG-5106/5107).
+                mirror.capture(msgs, str(getattr(tr, "reply", "") or ""),
+                               checkpoint_id=post_cp,
+                               pre_checkpoint_id=pre_cp)
+            else:
+                _persist_session_store(
+                    root, args.cmd, task, tr, msgs,
+                    checkpoint_id=post_cp, pre_checkpoint_id=pre_cp)
+
+        if args.cmd == "acp":
+            # Agent Client Protocol bridge over the exact same warm engine.
+            return cmd_acp(args, cfg, client, idx, root, locals_ref,
+                           run, save_checkpoint, elog)
+        if args.cmd == "rpc" or getattr(args, "rpc", False):
+            # machine-client transport instead of the terminal REPL
+            return _cmd_rpc(args, cfg, client, idx, root, locals_ref,
+                            run, save_checkpoint, elog)
+
+        if args.cmd == "auto" and _auto_mode_nudge(args, root):
+            # The user accepted the nudge: run the very same prompt as a
+            # single-pass Task. `auto --plan FILE` is a checklist path, not
+            # the ask boolean, so reset the planning knobs before falling
+            # through to the ask branch (a true one-pass run, no PLAN.md).
+            args.cmd = "ask"
+            args.task = str(args.task).strip()
+            args.plan = False
+            args.no_plan = True
+            print("  [running as a single-pass Task (ask)]", file=sys.stderr)
+
+        if args.cmd == "ask":
+            json_mode = bool(getattr(args, "json", False))
+            ask_task = args.task
+            if getattr(args, "max_minutes", None) is not None:
+                # BUG-218: a per-task wall-clock cap the caller can set
+                # without editing config (0 = no limit).
+                cfg.max_task_seconds = max(0, args.max_minutes) * 60
+            if getattr(args, "verify_dom", False):
+                cfg.verify_dom = True
+                # BUG-1004: the flag is the user's per-run consent to load
+                # this project's page in the headless browser (the docs sell
+                # `ask --verify-dom` as standing alone); allow_shell stays the
+                # boundary for gates armed by config or task text instead.
+                cfg._dom_user_consent = True
+            # --verify-cmd is an in-memory `auto_verify` override for this run
+            # (source: --verify-cmd); no config file is written.
+            verify_cmd = _ask_verify_command(args, cfg)
+            if getattr(args, "save_trajectory", False):
+                # One-run override; the config key itself is untouched.
+                cfg._save_trajectory = True
+                cfg.sources["record_trajectories"] = "--save-trajectory"
+            if verify_cmd and loop._task_named_tests(verify_cmd):
+                cfg._tests_user_consent = True
+            if json_mode:
+                # One run-scoped collector covers refine + the task, so turns/
+                # elapsed/tokens are exactly this run's model calls.
+                events_mod.begin_run()
+            if getattr(args, "refine", False):
+                ask_task = _refine_task_text(cfg, client, root, ask_task,
+                                             "ask")
+            run_summary: dict = {}
+            snapshot = _ask_workspace_snapshot(root) if json_mode else None
+            state = {"changed": None, "diff": "", "verify": None,
+                     "verify_ran": False, "emitted": False}
+
+            def _changes():
+                """Applied file changes, from the edit results when the run
+                applied them and from the pre-run workspace snapshot for the
+                planned path (which returns no per-edit records)."""
+                if state["changed"] is None:
+                    snap_changed, snap_diff = _ask_diff_since(root, snapshot)
+                    tr_now = locals_ref.get("last_result")
+                    res_changed, res_diff = _ask_result_changes(
+                        tr_now, bool(getattr(tr_now, "applied", False)))
+                    state["changed"] = sorted(set(snap_changed)
+                                              | set(res_changed))
+                    state["diff"] = res_diff or snap_diff
+                return state["changed"], state["diff"]
+
+            def _finish(code, ok=None):
+                """Emit the one --json object (once) and return the exit code;
+                exit-code semantics stay exactly as they were."""
+                if json_mode and not state["emitted"]:
+                    state["emitted"] = True
+                    try:
+                        changed, diff = _changes()
+                        tr_now = locals_ref.get("last_result")
+                        if ok is None:
+                            ok = _ask_task_ok(args, cfg, tr_now,
+                                              state["verify"],
+                                              state["verify_ran"])
+                        # BUG-003: `verify_passed` reports ONLY an explicit
+                        # --verify-cmd outcome. When no verify command ran it
+                        # is null (never the impacted-test verdict, which used
+                        # to leak a false `verify_passed: false` beside
+                        # `ok: true`); the impacted-test verdict rides the
+                        # separate additive `tests_status` field instead.
+                        payload = _ask_json_report(
+                            cfg, run_summary, ok=ok, files_changed=changed,
+                            diff=diff,
+                            verify_passed=(state["verify"]
+                                           if state["verify_ran"] else None),
+                            tests_status=_tests_status(
+                                tr_now, state["verify"], state["verify_ran"]))
+                        json_stdout.write(
+                            json.dumps(payload, ensure_ascii=False) + "\n")
+                        json_stdout.flush()
+                    finally:
+                        if snapshot is not None:
+                            snapshot.cleanup()
+                _close_session_mirror(locals_ref)
+                return code
+
+            # BUG-5106: write the user turn NOW, before the first model call,
+            # and stream each turn into the store as it is produced. An
+            # interrupted run then still has its transcript for --continue,
+            # tree, export and rewind.
+            mirror = _SessionMirror(root, "ask", str(ask_task or "")).start()
+            locals_ref["mirror"] = mirror
+
+            try:
+                outcome = run(ask_task)
+            except KeyboardInterrupt:
+                mirror.capture(getattr(agent, "_messages", None) or [])
+                if json_mode:
+                    run_summary.update(events_mod.end_run())
+                print("\nCancelled. Nothing further was applied; "
+                      "`pedacito restore` undoes anything already written.",
+                      file=sys.stderr)
+                return _finish(130, ok=False)
+            except LLMError:
+                mirror.capture(getattr(agent, "_messages", None) or [])
+                if json_mode:
+                    run_summary.update(events_mod.end_run())
+                elog.emit("exit", code=1)
+                _finish(1, ok=False)
+                raise
+            except BaseException:
+                # Unexpected failure: keep whatever turns happened.
+                mirror.capture(getattr(agent, "_messages", None) or [])
+                _close_session_mirror(locals_ref)
+                raise
+            else:
+                if json_mode:
+                    run_summary.update(events_mod.end_run())
+            try:
+                save_checkpoint(ask_task)
+            except (OSError, ValueError):
+                pass                 # checkpointing must not lose the task
+            except KeyboardInterrupt:
+                mirror.capture(getattr(agent, "_messages", None) or [])
+                print("\nCancelled. Nothing further was applied; "
+                      "`pedacito restore` undoes anything already written.",
+                      file=sys.stderr)
+                return _finish(130, ok=False)
+            print("\n" + _usage_line(client), file=sys.stderr)
+            from .. import replay as replay_mod
+            replay_mod.report(client)
+            tr = locals_ref.get("last_result")
+            if _safe_mode_policy_refusal(cfg, tr):
+                print("SAFE MODE REFUSAL: the requested edit/apply was blocked "
+                      "by policy; no changes were applied.", file=sys.stderr)
+                elog.emit("exit", code=1)
+                return _finish(1, ok=False)
+            changed, diff = _changes() if snapshot is not None else ([], "")
+            applied_work = bool(
+                getattr(args, "apply", False)
+                and (bool(changed) or getattr(tr, "applied", False)
+                     or (isinstance(outcome, int) and outcome == 0)))
+            state["verify"], state["verify_ran"] = _ask_verify_outcome(
+                root, cfg, verify_cmd, tr, applied=applied_work)
+            note = _red_verdict_note(args, tr)
+            if note:
+                print("\n" + note, file=sys.stderr)
+            strict = (_strict_replay_error(args, client)
+                      or _strict_task_error(args, tr))
+            if strict:
+                print(f"ERROR: {strict}", file=sys.stderr)
+                elog.emit("exit", code=1)
+                return _finish(1, ok=False)
+            # BUG-212: reserve exit 0 for runs that landed work. An --apply
+            # run whose every edit block failed used to exit 0 with only
+            # [FAIL] lines as the signal; an autonomous caller had no cheap
+            # verdict. An honest "No changes:" declaration still passes,
+            # report-only tasks have no unaccepted edit clauses, and review
+            # sign-off stays a human decision, not a CI failure.
+            if tr is not None and not _wants_review(args, cfg):
+                if getattr(tr, "ok", None) is False:
+                    # BUG-313: the planned path can exit 1 with ZERO failed
+                    # tasks when --strict rejects a task's edits/tests; the
+                    # old "reported failed tasks" text contradicted the
+                    # loop's own "[N done, 0 failed]" summary.
+                    print("ERROR: the planned run did not finish cleanly "
+                          "(failed tasks, or --strict rejected a task's "
+                          "edits/tests)", file=sys.stderr)
+                    elog.emit("exit", code=1)
+                    return _finish(1, ok=False)
+                if getattr(tr, "budget_hit", False):
+                    # The task stopped because it exhausted its wall-clock or
+                    # output-token budget (--max-minutes / max_task_seconds):
+                    # say so plainly and exit non-zero -- a run that was cut
+                    # short is not a clean finish even when some edits landed.
+                    print("stopped: max-minutes (task budget exhausted)",
+                          file=sys.stderr)
+                    elog.emit("exit", code=1)
+                    return _finish(1, ok=False)
+                if (getattr(args, "apply", False)
+                        and not getattr(tr, "applied", False)
+                        and not loop._is_noop(getattr(tr, "reply", "") or "")):
+                    results = getattr(tr, "results", []) or []
+                    if results:
+                        print(f"ERROR: NOTHING APPLIED: {len(results)}/"
+                              f"{len(results)} edit block(s) failed; zero "
+                              "files were changed", file=sys.stderr)
+                        elog.emit("exit", code=1)
+                        return _finish(1, ok=False)
+                    if getattr(tr, "unaccepted", None):
+                        print("ERROR: NOTHING APPLIED: no task clause was "
+                              "addressed by an edit", file=sys.stderr)
+                        elog.emit("exit", code=1)
+                        return _finish(1, ok=False)
+            elog.emit("exit", code=0)
+            return _finish(0)
+
+        if args.cmd == "auto":
+            # One run-scoped collector covers refine + planning + every task
+            # + post-run verification; the closing line aggregates the run.
+            events_mod.begin_run()
+            if cli_images:
+                cfg._task_images = list(cli_images)
+            mirror = _SessionMirror(
+                root, "auto",
+                str(getattr(args, "task", "") or "auto plan run")).start()
+            locals_ref["mirror"] = mirror
+            try:
+                try:
+                    code = _cmd_auto(args, cfg, client, idx, root, mirror=mirror)
+                except TypeError as exc:
+                    if "mirror" not in str(exc):
+                        raise
+                    code = _cmd_auto(args, cfg, client, idx, root)
+            finally:
+                _close_session_mirror(locals_ref)
+                _clear_forced_tools(cfg)
+                if cli_images and hasattr(cfg, "_task_images"):
+                    delattr(cfg, "_task_images")
+                run_summary = events_mod.end_run()
+            line = events_mod.run_line(run_summary)
+            if line:
+                print("\n" + line, file=sys.stderr)
+            strict = _strict_replay_error(args, client)
+            if strict:
+                print(f"ERROR: {strict}", file=sys.stderr)
+                return 1
+            return code
+
+        if args.cmd == "goal":
+            events_mod.begin_run()
+            mirror = _SessionMirror(
+                root, "goal",
+                str(getattr(args, "condition", "") or "goal")).start()
+            locals_ref["mirror"] = mirror
+            try:
+                code = _cmd_goal(args, cfg, client, idx, root, mirror=mirror)
+            finally:
+                _close_session_mirror(locals_ref)
+                run_summary = events_mod.end_run()
+            line = events_mod.run_line(run_summary)
+            if line:
+                print("\n" + line, file=sys.stderr)
+            return code
+
+        # chat: interactive loop with the index kept warm between tasks
+        def banner():
+            """One-line status shown at the start of a chat session."""
+            bits = [f"model {cfg.model}"]
+            if cfg.active_profile:
+                bits.insert(0, f"profile {cfg.active_profile}")
+            bits.append("writes ON" if args.apply else "dry run")
+            return " | ".join(bits)
+
+        print(f"Index is warm. {banner()}", file=sys.stderr)
+        print("Type a task, or /help for commands.", file=sys.stderr)
+
+        while True:
+            try:
+                task = input("\n> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print(file=sys.stderr)
+                break
+            if not task:
+                continue
+            if task.lower() in {"quit", "exit", "q"}:
+                break
+            if task.startswith("/"):
+                if _chat_command(task, args, cfg, locals_ref) is False:
+                    break
+                cfg, client, agent = locals_ref["cfg"], locals_ref["client"], locals_ref["agent"]
+                continue
+            try:
+                if steering.Steering.available() and cfg.allow_steering:
+                    with steering.Steering() as steer:
+                        locals_ref["cfg"]._steer = steer.queue
+                        try:
+                            run(task)
+                        finally:
+                            locals_ref["cfg"].__dict__.pop("_steer", None)
+                else:
+                    run(task)
+                try:
+                    save_checkpoint(task)
+                except (OSError, ValueError):
+                    pass                 # checkpointing must not end the session
+            except KeyboardInterrupt:
+                # Ctrl-C stops the current task, never the whole session.
+                try:
+                    locals_ref["client"].cancel()
+                except Exception:
+                    pass
+                print("\n  [cancelled; the session is still open -- edits "
+                      "already written can be undone with `pedacito restore`]",
+                      file=sys.stderr)
+            except LLMError as e:
+                print(f"\nERROR: {e}", file=sys.stderr)
+        if (sys.stdin.isatty() and sys.stdout.isatty()
+                and bool(getattr(cfg, "show_update_reminder", True))):
+            reminder = update_mod.active_dev_reminder(
+                cfg, lang=getattr(cfg, "language", "en"))
+            if reminder:
+                print(reminder, file=sys.stderr)
+        strict = _strict_replay_error(args, client)
+        if strict:
+            print(f"ERROR: {strict}", file=sys.stderr)
+            return 1
+        return 0
+
+    except LLMError as e:
+        print(f"\nERROR: {e}", file=sys.stderr)
+        try:
+            workspace.log_event(_root(args), f"ERROR: {e}", "ERROR")
+        except Exception:
+            pass                       # no project root yet; nothing to log to
+        return 1
+

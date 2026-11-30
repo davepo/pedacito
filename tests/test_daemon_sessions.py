@@ -69,7 +69,7 @@ def test_requires_the_per_run_bearer_token(server):
     status, payload = _request(info, "GET", "/v1/health",
                                token=info["token"])
     assert status == 200
-    assert payload["protocol_version"] == "0.4.0"
+    assert payload["protocol_version"] == "0.5.2"
     assert payload["ok"] is True
 
 
@@ -91,7 +91,7 @@ def test_discovery_file_is_created_and_removed(tmp_path):
     path = state / "daemon.json"
     assert path.is_file()
     stored = json.loads(path.read_text(encoding="utf-8"))
-    assert stored["protocol_version"] == "0.4.0"
+    assert stored["protocol_version"] == "0.5.2"
     assert stored["pid"] == info["pid"]
     assert stored["token"] == info["token"]
     assert daemon.read_daemon_info(state)["url"] == info["url"]
@@ -370,7 +370,7 @@ def test_cli_daemon_status_is_clean_offline(tmp_path, capsys):
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["running"] is False
-    assert payload["protocol_version"] == "0.4.0"
+    assert payload["protocol_version"] == "0.5.2"
     code = cli.main(["daemon", "status", "--state-dir", str(state)])
     assert code == 0
     assert "daemon not running" in capsys.readouterr().out
@@ -380,9 +380,9 @@ def test_rpc_describe_advertises_protocol_version_and_capabilities(capsys):
     code = cli.main(["rpc", "--describe"])
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["protocol_version"] == "0.4.0"
+    assert payload["protocol_version"] == "0.5.2"
     assert payload["capabilities"]["sessions"] is True
-    assert rpc.describe()["protocol_version"] == "0.4.0"
+    assert rpc.describe()["protocol_version"] == "0.5.2"
 
 
 # --------------------------------------------------------------------------- #
@@ -404,10 +404,10 @@ def test_acp_initialize_advertises_pedacito_meta():
                            output_stream=io.StringIO())
     result = bridge._initialize({})
     assert result["protocolVersion"] == 1
-    assert result["_meta"]["pedacitoProtocolVersion"] == "0.4.0"
+    assert result["_meta"]["pedacitoProtocolVersion"] == "0.5.2"
     assert result["_meta"]["capabilities"]["event_seq_replay"] is True
     assert (result["agentCapabilities"]["experimental"]["pedacito"]
-            ["protocolVersion"] == "0.4.0")
+            ["protocolVersion"] == "0.5.2")
 
 
 def test_acp_sessions_clone_cfg_without_cross_session_mutation(tmp_path):
@@ -462,8 +462,8 @@ def test_rpc_hello_and_status_include_protocol_version():
     out = rpc.RpcOut(io.StringIO(), lambda: None)
     srv = _fake_rpc_server(out)
     hello = srv.dispatch({"id": 1, "method": "hello"})
-    assert hello["result"]["protocol_version"] == "0.4.0"
+    assert hello["result"]["protocol_version"] == "0.5.2"
     assert hello["result"]["capabilities"]["permission_session_keyed"] is True
     status = srv.dispatch({"id": 2, "method": "status"})
-    assert status["result"]["protocol_version"] == "0.4.0"
+    assert status["result"]["protocol_version"] == "0.5.2"
     assert "capabilities" in status["result"]

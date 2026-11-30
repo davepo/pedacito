@@ -46,11 +46,12 @@ def test_corpus_contains_docs_templates_and_source():
     assert "README.md" in files
     assert "QUICKSTART.md" in files
     assert "MODEL_GUIDE.md" in files
-    assert "pedacito/cli.py" in files
-    assert "pedacito/config.py" in files
+    assert "pedacito/cli/__init__.py" in files
+    assert "pedacito/config/templates.py" in files
     # The starter config template is a module-level string, not a function;
     # it is extracted specifically so config answers can quote it.
-    assert any(c.file == "pedacito/config.py" and c.qualname == "TEMPLATE"
+    assert any(c.file == "pedacito/config/templates.py"
+               and c.qualname == "TEMPLATE"
                for c in chunks)
     # Every excerpt has real text and a usable line range.
     for c in chunks:

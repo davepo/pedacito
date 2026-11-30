@@ -1,0 +1,59 @@
+# Review a pull request with Pedacito's deterministic, redacted reviewer.
+#
+# It parses the diff, scans for secrets, and posts a checklist comment. It
+# never approves, requests changes or merges, and it never pushes.
+name: Pedacito review-pr
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pedacito-review-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install Pedacito
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+      - name: Review and comment (redacted, offline)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PR="${{ github.event.pull_request.number || inputs.pr }}"
+          python -m pedacito review . --pr "$PR" --no-model --post --json \
+            > pedacito-review.json
+          cat pedacito-review.json
+      - name: Upload the review record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pedacito-review
+          path: pedacito-review.json
+          if-no-files-found: ignore
+
+# Add a model review only in a repository you trust: set PEDACITO_BASE_URL and
+# PEDACITO_API_KEY as secrets and drop `--no-model`. The posted body is always
+# redacted first.

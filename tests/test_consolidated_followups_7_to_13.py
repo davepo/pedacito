@@ -593,7 +593,8 @@ def test_item11_whole_file_flag_set_on_empty_search_overwrite(tmp_path):
     blocks = edits.parse_edits(
         "--- FILE: a.js\n<<<<<<< SEARCH\n=======\n"
         "export const N = 2;\n>>>>>>> REPLACE\n")
-    results = edits.apply_edits(tmp_path, blocks, backup=False)
+    results = edits.apply_edits(tmp_path, blocks, backup=False,
+                                allow_whole_file=True)
     assert results[0].ok and results[0].whole_file is True
 
 

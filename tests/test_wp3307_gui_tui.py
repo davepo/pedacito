@@ -223,8 +223,10 @@ def test_partial_hunk_review_persists_accepted_hunks_line_stats_and_unaccepted_c
     assert rev_msg["hunks_accepted"] == 1
     assert rev_msg["hunks_total"] == 2
 
-    # App.js displays concise partial-apply counts
-    app_js = APP_JS.read_text(encoding="utf-8")
+    # The review card lives in views/chat.js; the diff drawer in views/review.js.
+    app_js = ((STATIC_DIR / "views" / "chat.js").read_text(encoding="utf-8")
+              + "\n"
+              + (STATIC_DIR / "views" / "review.js").read_text(encoding="utf-8"))
     assert "accepted ' + acc + ' of ' + tot + ' hunks" in app_js
 
 
@@ -283,11 +285,12 @@ def test_thread_save_and_load_preserves_card_metadata_and_legacy_fallback(tmp_pa
     assert leg is not None
     assert "files" not in leg["messages"][0]
 
-    # Verify ReviewCard in app.js guards against undefined files and stale Open review
-    app_js = APP_JS.read_text(encoding="utf-8")
+    # Verify ReviewCard in views/chat.js guards against undefined files and
+    # stale Open review.
+    app_js = (STATIC_DIR / "views" / "chat.js").read_text(encoding="utf-8")
     rc_match = re.search(
         r"function ReviewCard\(props\)\s*\{([\s\S]*?)\n\}", app_js)
-    assert rc_match, "ReviewCard not found in app.js"
+    assert rc_match, "ReviewCard not found in views/chat.js"
     rc_body = rc_match.group(1)
     assert "liveMatch" in rc_body
     assert "fileCount != null" in rc_body
@@ -398,14 +401,15 @@ def test_gui_server_catches_client_disconnect_silently(capsys):
 def test_settings_profiles_list_has_ellipsis_title_and_score_chip():
     sjs = SETTINGS_JS.read_text(encoding="utf-8")
     css = APP_CSS.read_text(encoding="utf-8")
-    assert "pname grow ellip" in sjs
+    assert "pname grow" in sjs
+    assert "title: n + model" in sjs
     assert "scoreChip" in sjs
     assert "Number(cal.card_score || 0).toFixed(2)" in sjs
     pname_m = re.search(r"\.pname\s*\{([^}]*)\}", css)
     assert pname_m
     pbody = pname_m.group(1)
-    for prop in ("min-width: 0", "white-space: nowrap",
-                 "overflow: hidden", "text-overflow: ellipsis"):
+    for prop in ("min-width: 0", "white-space: normal",
+                 "overflow-wrap: anywhere"):
         assert prop in pbody
 
 

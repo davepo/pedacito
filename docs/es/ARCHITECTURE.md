@@ -458,7 +458,7 @@ hacer:
 | `run` | `allow_shell = true` | Ejecuta un comando (p. ej. `pytest -q`), sin shell, de modo que `&` y `nohup` se rechazan y los procesos de larga duración van a `serve`. Una GUI/servidor silencioso se detiene después de `shell_idle_seconds`. |
 | `serve` | `allow_serve = true` | Inicia, lista, muestra los registros de o detiene un servidor de desarrollo en segundo plano. El registro y los logs viven bajo `.pedacito/procs/`; también `pedacito serve` / `pedacito procs`. La lista colapsa las entradas detenidas reemplazadas (historial de reinicios) tras un contador; `procs --all` las muestra. |
 | `diagnose` | `allow_shell = true` | Ejecuta el linter/verificador de tipos detectado (`ruff`, `pyflakes`, `flake8`, `mypy`/`pyright` cuando están configurados, `npm lint`, `tsc`, `cargo check`, `go vet`, `rubocop`). También disponible como `pedacito diagnose`. |
-| `lsp` | `allow_lsp = true` | Definición/referencias/hover/diagnósticos exactos mediante pyright/pylsp/typescript-language-server/rust-analyzer/gopls, o comandos en `lsp_servers`. También `pedacito lsp`. La puerta de diagnósticos opcional (`lsp_diagnostics_gate`, que también requiere `allow_lsp`) se ejecuta en `loop.py` alrededor de los lotes de ediciones de símbolos: una línea base antes de la edición y una comprobación con versión coincidente después comparten un único presupuesto de 2,9 s, y solo los hallazgos nuevos en líneas cambiadas pasan a ser hallazgos de reparación. `lsp.py` mantiene las rutas contenidas mediante `security.resolve_safe_path` y convierte las URI de unidad y UNC de Windows. Los estados `unavailable`, `timeout`, `stale` o `denied` nunca se muestran como correctos. |
+| `lsp` | `allow_lsp = true` | Definición/referencias/hover/diagnósticos exactos mediante pyright/pylsp/typescript-language-server/rust-analyzer/gopls, o comandos en `lsp_servers`. También `pedacito lsp`. La puerta de diagnósticos opcional (`lsp_diagnostics_gate`, que también requiere `allow_lsp`) se ejecuta en `pedacito/loop/` alrededor de los lotes de ediciones de símbolos: una línea base antes de la edición y una comprobación con versión coincidente después comparten un único presupuesto de 2,9 s, y solo los hallazgos nuevos en líneas cambiadas pasan a ser hallazgos de reparación. `lsp.py` mantiene las rutas contenidas mediante `security.resolve_safe_path` y convierte las URI de unidad y UNC de Windows. Los estados `unavailable`, `timeout`, `stale` o `denied` nunca se muestran como correctos. |
 | `screenshot` | `allow_screenshots = true` | Captura la pantalla como texto: tamaño, brillo, veredicto de pantalla en blanco, OCR, descripción opcional con `vision_model`. Necesita el extra `vision`. |
 | `browser` | `allow_browser = true` | Navegador headless: inicia un comando de servidor, abre la página, hace clic/escribe/mantiene teclas e informa el texto de la página, los tamaños de canvas y los errores de consola. Necesita el extra `browser`. |
 | `mcp` | `allow_mcp = true` + `mcp_servers = [...]` | Llama a herramientas, prompts (`prompt:server/name`) o recursos (`resource:server/uri`) de servidores MCP. El catálogo muestra los argumentos, las llamadas se validan, se mantiene caliente una sesión activa por servidor, y se reintenta un servidor que estaba caído al iniciar. |
@@ -1019,8 +1019,9 @@ index.json            the map (versioned, written atomically)
 summaries.json        summary cache, keyed by content hash
 embeddings.json       semantic-search cache (if enabled)
 backups/<stamp>/      pre-write snapshots (never merged: -2, -3 on a clash)
-sessions/<stamp>.md   what was asked, looked up, and changed (secrets masked)
-checkpoints/          time-travel tree (index.json + snapshots/) and ask/chat history
+sessions.db           registro autoritativo de turnos y ramas SessionStore (redactado, SQLite WAL)
+sessions/<stamp>.md   registros de tareas heredados/exportables (secretos enmascarados)
+checkpoints/          instantáneas de archivos y JSON heredado de checkpoints ask/chat
 events/<stamp>.jsonl  one JSON line per step, call, fold, verify, task
 reviews/<stamp>.html  saved review pages
 screenshots/          captures (if enabled)
@@ -1080,7 +1081,7 @@ respaldos y archivos de eventos más recientes y recorta `log.txt`.
   notificaciones `session/update` salen del mismo flujo de eventos que emite `rpc`.
 - **`pedacito/rpc.py`**: `params.question` en `explain`, `--events on|off` y `--describe`. El `id` del
   cliente se conserva junto a `req_id` en los eventos transmitidos.
-- **`pedacito/config.py: _endpoint_is_local`**: el único predicado de localidad (loopback, `.local`,
+- **`pedacito/config/endpoints.py: _endpoint_is_local`**: el único predicado de localidad (loopback, `.local`,
   RFC 1918, CGNAT RFC 6598 / Tailscale, link-local, ULA de IPv6, etiquetas de proveedor local).
   `config`, `llm`, `modelcard`, `servers`, `model_catalog` y `cli` delegan en él.
 - **Volcado a `pedacito/tools.py` (scratch)**: las observaciones grandes de las acciones que producen
@@ -1091,9 +1092,12 @@ respaldos y archivos de eventos más recientes y recorta `log.txt`.
 - **Enrutador (`proactive_escalation`)**: enrutador de dos vías opcional. Una compuerta estructural sin
   tokens escala las tareas difíciles; un Scout de pocos ejemplos en la frontera mantiene en el worker las
   tareas simples de un solo archivo. Desactivado por defecto.
-- **`pedacito/tui.py`**: la vista enriquecida sin dependencias: diffs en línea, tarjetas plegables de
-  llamadas a herramientas (`Ctrl+O`, `/expand`, `/collapse`), el selector `@` de seis filas y las zonas de
-  ratón SGR. Sigue siendo una capa de terminal solo con la biblioteca estándar.
+- **`pedacito/tui/`**: la vista enriquecida sin dependencias, dividida en los módulos `input`,
+  `diff`, `render`, `commands` y `session` tras un shim de reexportación: diffs en línea, tarjetas
+  plegables de llamadas a herramientas (`Ctrl+O`, `/expand`, `/collapse`), el selector `@` de seis
+  filas y las zonas de ratón SGR. Sigue siendo una capa de terminal solo con la biblioteca estándar.
+  La GUI del navegador conserva una única superficie `window.PDC` y carga sus vistas nativas de
+  módulos ES desde `pedacito/gui/static/views/`.
 - **`pedacito/i18n.py` + `pedacito/profiles.py`**: los encabezados de `pedacito profiles` y el título de
   recomendaciones se buscan con `i18n.t`, así que `pedacito --lang es profiles` imprime etiquetas en
   español. El inglés sigue siendo el predeterminado.
@@ -1353,6 +1357,56 @@ se podan a los 40 más recientes. `pedacito prompt --explain [--last]
 los mismos archivos; una diferencia compara solo IDs, hashes y conteos. Explain
 nunca construye un cliente de modelo ni hace una llamada de red, y la captura no
 añade ninguna instrucción, mensaje ni byte de prefijo a ninguna petición.
+
+## v0.5.1: sesiones, planificación y compuertas deterministas
+
+`pedacito/session_store.py` unifica los turnos de conversación y el historial
+con ramas en `.pedacito/sessions.db` (o en el directorio de estado global del
+usuario cuando la sesión no tiene proyecto). Usa WAL, un tiempo de espera
+SQLite acotado y cierre explícito de conexiones. Cada turno almacenado pasa
+por la redacción de seguridad y secretos. `pdc tree` y TUI `/tree` muestran
+la línea de ramas y turnos; `/fork`, `/clone` y `/rewind` crean ramas, copian
+una línea y restauran el checkpoint de archivos enlazado en sincronía.
+`chat --resume [ID]` y `ask --continue` reanudan desde este registro, y se
+conserva el lector del JSON anterior como alternativa. Los subagentes
+ramificados de solo lectura están activados por defecto con
+`fork_subagents`; el modo seguro los desactiva y las políticas de hijos siguen
+siendo más restrictivas.
+
+Plan Mode interactivo es un modo de permiso de solo lectura, no un motor de
+tareas aparte. `Shift+Tab` lo alterna en la TUI, `/plan` prepara o revisa un
+plan y `/plan execute` vuelve explícitamente al modo de código para ejecutarlo.
+En ejecuciones intercaladas, las llamadas contiguas de herramientas de solo
+lectura pueden usar el conjunto acotado `max_read_batch_workers`; toda llamada
+de mutación o ejecución crea una barrera secuencial. `ContextManager` centraliza
+la compactación por presión de ventana en `context_compaction_ratio` y los
+controles de caché por proveedor, preservando el prefijo estable de caché KV.
+
+El ciclo continuo `/goal` (`pdc goal`) ejecuta iteraciones acotadas de
+tarea/verificación hasta cumplir una condición. Cada iteración crea una
+instantánea y pasa por verificación determinista; un scout/verificador opcional
+añade una comprobación, pero no reemplaza esas puertas. `approval_policy =
+"auto-classified"` combina una sonda de inyección de entrada con clasificación
+determinista y opcional mediante un modelo rápido a la salida; la ambigüedad y
+los errores del clasificador fallan cerrados.
+
+El Blackboard del daemon de loopback expone mensajes con alcance y bloqueos
+advisory de rutas mediante `/v1/blackboard/*`. Su Permission Relay puede
+enviar solicitudes de permiso pendientes de sesiones en segundo plano a
+canales configurados `ntfy`, `pushover`, `slack`, `telegram` o `pwa`. Las URL
+del relay pasan por controles SSRF y se fijan a una IP validada, se desactivan
+las redirecciones, se redactan y escanean los payloads en busca de secretos y
+las decisiones remotas necesitan un id de solicitud de un solo uso y una firma
+HMAC-SHA256. Estos controles no debilitan el token bearer del daemon, la
+confianza del proyecto, la política de capacidades, las rutas seguras ni la
+compuerta de sandbox D14.
+
+`pedacito/lang_gates.py` añade comprobaciones deterministas y de solo lectura
+para archivos TypeScript/JavaScript, Rust y Go modificados cuando
+`lang_gates = true`. Reutiliza las cadenas de herramientas detectadas del
+proyecto, compara diagnósticos con una línea base previa a la edición y envía
+solo los hallazgos nuevos a reparación; un verificador ausente se informa como
+no disponible, no como correcto.
 
 ## Límites conocidos
 

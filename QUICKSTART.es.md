@@ -954,6 +954,27 @@ no necesitan servidor de modelos ni `vram_gb`.
 La CLI también mide un modelo con `pedacito calibrate` y `pedacito eval`,
 que se describen en la [guía de modelos](MODEL_GUIDE.es.md#cómo-medir).
 
+### B11b. Ajustar desde trayectorias y el scorecard estratificado
+
+```bash
+pedacito tune . --from-traces                    # insights sin conexión + diff de skill de simulacro
+pedacito tune . --from-traces --tier small --apply   # escribe una skill de guardrails por nivel
+pedacito tune . --from-traces --optimize         # puerta de evaluación dev/holdout antes de aplicar
+pedacito bench --scorecard --dry-run --json      # plan estratificado, sin modelo
+pedacito bench --scorecard --out scorecard.json  # mide python/typescript/rust/go
+pedacito scorecard render scorecard.json         # tabla resumen Markdown, sin conexión
+```
+
+`pedacito tune` lee las trayectorias redactadas bajo `.pedacito/trajectories/` y
+propone guardrails como un diff para un archivo de skill/prompt `.md`/`.txt` — nunca
+`.py` ni código de ejecución. Por defecto es un simulacro; `--apply` escribe, y
+`--optimize` además exige una mejora en dev de `--min-delta` (por defecto 0.05) sin
+regresión en holdout. Las skills pueden llevar frontmatter `tiers:` para
+seleccionarse automáticamente solo en ciertos niveles de modelo. `pedacito bench
+--scorecard` escribe el `scorecard.json` estratificado multilenguaje (niveles
+`4b-9b`, `24b-32b-moe`, `hosted-frontier`); `pedacito scorecard render` lo imprime.
+Detalles: [guía de modelos](MODEL_GUIDE.es.md#niveles-de-capacidad-y-el-scorecard-estratificado).
+
 ### B12. Renombra un símbolo (sin llamada al modelo)
 
 ```bash
@@ -1217,6 +1238,8 @@ solo el mapa está desactualizado.
 | `pedacito pkg install|uninstall|list|audit|reload` | Administra paquetes locales/Git, el archivo de bloqueo SHA-256 y las auditorías de capacidades |
 | `pedacito worktree create\|list\|remove NAME` | Administra git worktrees aislados |
 | `pedacito serve --root PROJ --name web -- npm run dev` | Inicia un servidor en segundo plano con nombre para el proyecto |
+| `pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed` | Sirve el espacio de trabajo remoto seguro + PWA móvil (vinculación de dispositivos, TLS, revisión de solo lectura) |
+| `pedacito connect usuario@host:/proyecto [--port N] [--dry-run]` | Abre un túnel SSH solo con argv hacia un espacio de trabajo remoto |
 | `pedacito procs --root PROJ [logs\|stop NAME] [--all]` | Lista, sigue o detiene los servidores en segundo plano del proyecto. La lista oculta las entradas detenidas reemplazadas; `--all` las muestra |
 | `pedacito lsp --root PROJ --file F --line N --op definition` | Pregunta al servidor de lenguaje del proyecto por definiciones, referencias o información al pasar el cursor |
 

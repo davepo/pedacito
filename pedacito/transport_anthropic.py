@@ -265,16 +265,26 @@ def translate_messages(messages: list[dict], *, cache_enabled: bool = True,
     """
     system_texts = []
     conversation: list[dict] = []  # {"role": ..., "blocks": [...]}
+    has_explicit_markers = any(
+        isinstance(message, dict) and isinstance(message.get("cache_control"), dict)
+        for message in (messages or [])
+    )
     for message in messages or []:
         if not isinstance(message, dict):
             continue
         role = message.get("role")
         if role == "system":
-            system_texts.append(_text_of(message.get("content")))
+            system_texts.append((
+                _text_of(message.get("content")),
+                message.get("cache_control"),
+            ))
             continue
         blocks = _message_blocks(message)
         if not blocks:
             continue
+        marker = message.get("cache_control")
+        if isinstance(marker, dict):
+            blocks[-1]["cache_control"] = dict(marker)
         conv_role = "user" if role == "tool" else role
         if conversation and conversation[-1]["role"] == conv_role:
             conversation[-1]["blocks"].extend(blocks)
@@ -282,13 +292,16 @@ def translate_messages(messages: list[dict], *, cache_enabled: bool = True,
             conversation.append({"role": conv_role, "blocks": blocks})
 
     system_blocks = []
-    for i, text in enumerate(system_texts):
+    for i, (text, marker) in enumerate(system_texts):
         block = {"type": "text", "text": text}
-        if cache_enabled and i == len(system_texts) - 1:
+        if isinstance(marker, dict):
+            block["cache_control"] = dict(marker)
+        elif (cache_enabled and not has_explicit_markers
+              and i == len(system_texts) - 1):
             block["cache_control"] = _cache_control(cache_ttl)
         system_blocks.append(block)
 
-    if cache_enabled:
+    if cache_enabled and not has_explicit_markers:
         used = 1 if system_blocks else 0
         user_positions = [i for i, c in enumerate(conversation)
                           if c["role"] == "user"]

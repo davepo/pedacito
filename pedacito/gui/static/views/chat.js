@@ -1,0 +1,864 @@
+// pedacito gui view -- extracted from app.js; native ES module, no build.
+// Shared state and actions live in ../app.js (one store, one PDC surface).
+// Chat transcript, message cards and the composer.
+
+import { html, useCallback, useEffect, useMemo, useRef } from '../vendor.js';
+import { $, HowPane, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, callSettings, composerHeightNow, dismissUpdateReminder, dragComposer, emit, h, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
+
+let inputEl = null;
+
+
+// SessionStore: the branching-session tree and the Ask/Scratchpad 1-click
+// handoff ("Send to Task" / "Send to Auto"). Backed by gui/server.py routes:
+// GET /api/sessions (tree/list) and POST /api/sessions/<id>/handoff.
+// These are plain functions (not top-level `PDC.*` assignments) so the bodies
+// defer the `PDC` reference: app.js and chat.js import each other in a cycle,
+// and a top-level reference here would hit `PDC` before it initialises.
+function sessionsTree() { return PDC.api('/api/sessions', undefined, 'GET'); }
+
+function sessionsHandoff(sessionId, targetMode) {
+  return PDC.api('/api/sessions/' + encodeURIComponent(sessionId || '') + '/handoff',
+    { session_id: sessionId || '', target_mode: targetMode || 'task' }, 'POST');
+}
+
+function HandoffButtons(sessionId) {
+  const toTask = () => sessionsHandoff(sessionId, 'task').then((p) => {
+    if (p && p.ok && p.prompt) { writeDraft(p.prompt); switchToTaskMode(); }
+    else PDC.toast(PDC.t('gui.sessions.handoff.failed', null, 'Handoff failed.'), true);
+  });
+  const toAuto = () => sessionsHandoff(sessionId, 'auto').then((p) => {
+    if (p && p.ok && p.prompt) { writeDraft(p.prompt); runAutoAnyway(); }
+    else PDC.toast(PDC.t('gui.sessions.handoff.failed', null, 'Handoff failed.'), true);
+  });
+  if (!sessionId) return null;
+  return html`
+    <div class="row" style="gap:6px; margin-top:4px">
+      <button class="small" onClick=${toTask}>${PDC.t('gui.sessions.handoff.to_task', null, 'Send to Task')}</button>
+      <button class="small" onClick=${toAuto}>${PDC.t('gui.sessions.handoff.to_auto', null, 'Send to Auto')}</button>
+    </div>`;
+}
+
+
+const stick = { current: true };
+
+
+const MAX_IMAGE_ATTACH_BYTES = 10 * 1024 * 1024;
+
+
+const MAX_IMAGE_ATTACHMENTS = 4;
+
+
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+
+function makeImageThumb(dataUrl, maxDim) {
+  return new Promise((resolve) => {
+    try {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+          const w = Math.max(1, Math.round((img.width || maxDim) * scale));
+          const h = Math.max(1, Math.round((img.height || maxDim) * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) { resolve(''); return; }
+          ctx.drawImage(img, 0, 0, w, h);
+          const out = canvas.toDataURL('image/webp', 0.72) || canvas.toDataURL('image/jpeg', 0.72);
+          resolve(out && out.length <= 36000 ? out : '');
+        } catch (e) { resolve(''); }
+      };
+      img.onerror = () => resolve('');
+      img.src = dataUrl;
+    } catch (e) { resolve(''); }
+  });
+}
+
+
+function attachFiles(files) {
+  let imgCount = S.attachments.filter((a) => a && a.kind === 'image').length;
+  Array.prototype.forEach.call(files || [], (f) => {
+    const mime = String(f.type || '').toLowerCase();
+    const isImage = ALLOWED_IMAGE_MIMES.has(mime) || /\.(png|jpe?g|webp|gif)$/i.test(f.name || '');
+    if (isImage) {
+      if (imgCount >= MAX_IMAGE_ATTACHMENTS) {
+        PDC.toast(PDC.t('gui.attach.image_limit', { max: MAX_IMAGE_ATTACHMENTS },
+          'Up to ' + MAX_IMAGE_ATTACHMENTS + ' images can be attached at once.'), true);
+        return;
+      }
+      if (f.size > MAX_IMAGE_ATTACH_BYTES) {
+        PDC.toast(PDC.t('gui.attach.image_too_large', { name: f.name || 'image', max: 10 },
+          (f.name || 'image') + ' is larger than 10 MB.'), true);
+        return;
+      }
+      imgCount += 1;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        if (!dataUrl.startsWith('data:')) return;
+        const comma = dataUrl.indexOf(',');
+        const dataB64 = comma >= 0 ? dataUrl.slice(comma + 1) : '';
+        const item = {
+          kind: 'image',
+          name: f.name || ('image.' + (mime.split('/')[1] || 'png')),
+          mime: ALLOWED_IMAGE_MIMES.has(mime) ? mime : 'image/png',
+          data_url: dataUrl,
+          data_b64: dataB64,
+          bytes: f.size || 0,
+          thumb: ''
+        };
+        S.attachments.push(item);
+        emit();
+        makeImageThumb(dataUrl, 72).then((thumb) => {
+          if (thumb) { item.thumb = thumb; emit(); }
+        });
+      };
+      reader.readAsDataURL(f);
+      return;
+    }
+    if (f.size > 400000) { PDC.toast(f.name + ' is larger than 400 KB.', true); return; }
+    f.text().then((t) => {
+      if (t.indexOf('\u0000') >= 0) { PDC.toast(f.name + ' looks binary.', true); return; }
+      S.attachments.push({ name: f.name, text: t }); emit();
+    });
+  });
+}
+
+
+function handlePromptPaste(e) {
+  const cd = e.clipboardData;
+  if (!cd) return;
+  const imgs = [];
+  if (cd.items && cd.items.length) {
+    for (let i = 0; i < cd.items.length; i += 1) {
+      const it = cd.items[i];
+      if (it && it.kind === 'file' && ALLOWED_IMAGE_MIMES.has(String(it.type || '').toLowerCase())) {
+        const file = it.getAsFile();
+        if (file) imgs.push(file);
+      }
+    }
+  } else if (cd.files && cd.files.length) {
+    for (let i = 0; i < cd.files.length; i += 1) {
+      const file = cd.files[i];
+      if (file && ALLOWED_IMAGE_MIMES.has(String(file.type || '').toLowerCase())) {
+        imgs.push(file);
+      }
+    }
+  }
+  if (imgs.length) {
+    e.preventDefault();
+    attachFiles(imgs);
+  }
+}
+
+
+function MessageList() {
+  const listRef = useRef(null);
+  useEffect(() => {
+    const el = listRef.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;   // follow, but
+  }, [S.msgTick]);                                              // never hijack
+  const onscroll = () => {
+    const el = listRef.current;
+    stick.current = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 90;
+  };
+  if (S.mode === 'how') return html`<${HowPane} />`;
+  const msgs = S.msgs;
+  return html`
+    <div id="messages" ref=${listRef} onscroll=${onscroll}>
+      ${!msgs.length ? html`<${Hello}/>` : null}
+      ${msgs.map((m) => html`<${MessageView} key=${m.id} m=${m}/>`)}
+    </div>`;
+}
+
+
+function Hello() {
+  const s = S.status;
+  const info = s.update;
+  const dismissedVer = S.ui.updateDismissed;
+  const updateBannerShowing = !!(info && info.update_available
+    && (!dismissedVer || isNewerVersion(info.latest, dismissedVer)));
+  const showDevReminder = s.show_update_reminder !== false
+    && !updateBannerShowing
+    && !isReminderDismissed(S.ui.reminderDismissedAt);
+  const checkFromWelcome = () => {
+    if (S.ui.reminderChecking) return;
+    S.ui.reminderChecking = true;
+    emit();
+    PDC.api('/api/update/check', {}).then((j) => {
+      S.ui.reminderChecking = false;
+      const u = j && j.update;
+      if (u && u.detail === 'disabled') {
+        PDC.toast(PDC.t('gui.update.disabled_toast', null, 'Update checks are disabled (check_for_updates = false).'));
+      } else if (u && u.ok && u.update_available) {
+        PDC.toast(PDC.t('gui.update.available', { version: u.latest }, 'Pedacito v' + u.latest + ' is available'));
+      } else if (u && u.ok) {
+        PDC.toast(PDC.t('gui.update.up_to_date_toast', null, 'Pedacito is up to date.'));
+      } else {
+        PDC.toast(PDC.t('gui.update.offline_toast', null, 'Could not reach PyPI right now.'));
+      }
+      refreshState();
+    }, () => {
+      S.ui.reminderChecking = false;
+      emit();
+    });
+  };
+  return html`
+    <div class="hello">
+      <h3>Welcome to pedacito</h3>
+      <div>A small local model, working on a codebase bigger than its window.</div>
+      <ul>
+        <li><b>Ask</b> answers questions, read-only.</li>
+        <li><b>Task/Edit</b> changes code and stages the diff beside the chat.</li>
+        <li><b>Auto</b> plans a goal and works through the checklist.</li>
+        <li><b>New</b> starts a project from scratch.</li>
+        <li><b>How ?</b> explains CLI commands, GUI paths and settings.</li>
+      </ul>
+      ${s.needs_setup
+        ? html`<button class="primary" onClick=${() => callSettings()}>Set up your model server</button>`
+        : 'Open a project above (Browse\u2026 helps).'}
+      ${showDevReminder ? html`
+        <div class="note-box small-text" id="activeDevReminder" style="margin-top:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="grow">${PDC.t('gui.update.active_dev_tip', null,
+            'Tip: Pedacito is in active development with frequent bug fixes and updates \u2014 run `pedacito update` regularly to stay current.')}</span>
+          <button class="small" disabled=${!!S.ui.reminderChecking} onClick=${checkFromWelcome}>
+            ${S.ui.reminderChecking
+              ? PDC.t('gui.update.checking', null, 'Checking\u2026')
+              : PDC.t('gui.update.check_btn', null, 'Check for updates')}</button>
+          <button class="ghost small" title=${PDC.t('gui.update.dismiss_reminder_title', null, 'hide this reminder for 7 days')}
+                  onClick=${dismissUpdateReminder}>\u2715</button>
+        </div>` : null}
+    </div>`;
+}
+
+
+function MessageView(props) {             // pure router: hooks live in the leaves
+  const m = props.m;
+  if (m.role === 'user') return html`<${UserMsg} m=${m} />`;
+  if (m.role === 'assistant') return html`<${AssistantMsg} m=${m} />`;
+  if (m.role === 'stream' || m.role === 'activity') return html`<${FoldMsg} m=${m} />`;
+  if (m.role === 'question') return html`<div class=${'msg question'}><${QuestionCard} m=${m} /></div>`;
+  if (m.role === 'review') return html`<div class=${'msg review'}><${ReviewCard} m=${m} /></div>`;
+  if (m.role === 'error') return html`<div class="msg error"><div class="bubble">${m.text}</div></div>`;
+  return html`<div class=${'msg ' + m.role + (m.kind ? ' ' + m.kind : '')}><${SystemMsg} m=${m} /></div>`;
+}
+
+
+function UserMsg(props) {
+  const m = props.m;
+  return html`
+    <div class=${'msg user' + (m.kind === 'steer' ? ' steer' : '')}>
+      <div class="bubble">
+        <div class="tag">${m.kind === 'steer' ? 'note to the model' : (m.mode || 'task')}</div>
+        ${m.text}
+        ${(m.attachments && m.attachments.length) ? html`
+          <div class="chiprow">
+            ${m.attachments.map((a, i) => a && a.kind === 'image' ? html`
+              <span key=${i} class="fchip fchip-img">
+                ${a.thumb ? html`<img class="attach-thumb" src=${a.thumb} alt=${a.name || 'image'} />` : '\uD83D\uDDBC\uFE0F'}
+                <span>${a.name || 'image'}${a.width && a.height ? ' (' + a.width + '\u00D7' + a.height + ')' : ''}</span>
+              </span>` : html`
+              <span key=${i} class="fchip">\uD83D\uDCCE ${a.name} (${PDC.fmtInt(a.chars || 0)} chars)</span>`)}
+          </div>` : null}
+      </div>
+    </div>`;
+}
+
+
+function AssistantMsg(props) {
+  const m = props.m;
+  const parsed = useMemo(() => md(m.text), [m.rev]);
+  return html`
+    <div class=${'msg assistant' + (m.kind ? ' ' + m.kind : '')}>
+      <div class="bubble">
+        ${m.head ? html`<div class=${'head ' + (m.level || '')}>${m.head}</div>` : null}
+        ${m.text ? html`<div class="md">${parsed}</div>` : null}
+        ${(m.results && m.results.length) ? html`
+          <ul class="results">
+            ${m.results.map((x, i) => html`
+              <li key=${i} class=${x.ok ? (/^not written/.test(x.message || '') ? 'skip' : 'ok') : 'no'}>
+                ${x.file + ' \u2014 ' + x.message}</li>`)}
+          </ul>` : null}
+        ${m.kind === 'plan_ready' ? html`
+          <div class="row">
+            <button class="small" onClick=${() => setView('right')}>Open plan</button>
+            <button class="small primary" onClick=${() => PDC.runPlan()}>Implement it now</button>
+          </div>` : null}
+        ${(m.stats && m.stats.calls) ? html`
+          <div class="footer">${m.stats.calls + ' calls \u00B7 ' + PDC.fmtTokens(m.stats.tokens_in) + ' in / ' + PDC.fmtTokens(m.stats.tokens_out) + ' out'
+            + (m.stats.cost ? ' \u00B7 $' + Number(m.stats.cost).toFixed(4) : '')
+            + (m.stats.seconds ? ' \u00B7 ' + Math.round(m.stats.seconds) + 's' : '')}</div>` : null}
+      </div>
+    </div>`;
+}
+
+
+function FoldMsg(props) {                 // stream / activity transcripts
+  const m = props.m;
+  const preRef = useRef(null);
+  if (m.uiOpen === undefined) m.uiOpen = jobActive(m.job);
+  const open = m.uiOpen;
+  useEffect(() => {
+    const el = preRef.current;
+    if (el && open) el.scrollTop = el.scrollHeight;
+  }, [m.rev, open]);
+  const summary = m.role === 'stream'
+    ? 'Model output \u00B7 ' + (m.site || 'answer')
+    : 'Lookups \u00B7 ' + (m.text ? m.text.split('\n').length : 0);
+  return html`
+    <div class=${'msg ' + m.role}>
+      <details class=${m.role} open=${open} ontoggle=${(e) => { m.uiOpen = e.target.open; }}>
+        <summary>${summary}</summary>
+        <pre ref=${preRef}>${m.text}</pre>
+      </details>
+    </div>`;
+}
+
+
+function SystemMsg(props) {
+  const m = props.m;
+  const j = job();
+  if (m.kind === 'handoff') {
+    return html`<div class="md">${md(m.text)}</div>`;
+  }
+  return html`
+    <div>${m.text}</div>
+    ${m.kind === 'opened' && m.needs_index && !S.status.has_index ? html`
+      <div class="row" style="justify-content:center;margin-top:6px">
+        <button class="small primary" disabled=${!!j} onClick=${() => buildIndex(true)}>Build index (with summaries)</button>
+        <button class="small" disabled=${!!j} onClick=${() => buildIndex(false)}>Quick index (no summaries)</button>
+      </div>` : null}`;
+}
+
+
+function QuestionCard(props) {
+  const m = props.m;
+  const inpRef = useRef(null);
+  useEffect(() => { if (!m.answered && inpRef.current) inpRef.current.focus(); }, [m.answered]);
+  const answer = (t) => PDC.api('/api/answer', { qid: m.qid, text: t }).then(refreshState);
+  return html`
+    <div class=${'card' + (m.answered ? ' done' : '')}>
+      <div class="title">The model asks</div>
+      <div style="white-space:pre-wrap">${m.text}</div>
+      ${m.answered
+        ? html`<div class="muted small-text" style="margin-top:4px">
+            ${m.answer ? 'Your answer: ' + m.answer : 'No answer \u2014 the model chose.'}</div>`
+        : html`<div class="row">
+            <input type="text" class="grow" ref=${inpRef} placeholder="your answer\u2026"
+                   onkeydown=${(e) => { if (e.key === 'Enter') answer(inpRef.current.value); }} />
+            <button class="small primary" onClick=${() => answer(inpRef.current.value)}>Answer</button>
+            <button class="small" onClick=${() => answer('')}>Let it choose</button>
+          </div>`}
+    </div>`;
+}
+
+
+function ReviewCard(props) {
+  const m = props.m;
+  const activeRev = S.review || (S.status && S.status.review) || null;
+  const liveMatch = !!(activeRev && activeRev.pending
+    && (m.review_id == null || activeRev.id === m.review_id));
+  const outcome = m.outcome || (!liveMatch && activeRev && m.review_id != null
+    && activeRev.id === m.review_id && activeRev.outcome ? activeRev.outcome : '');
+  const pending = !outcome && liveMatch;
+  const fileCount = typeof m.files === 'number' && !isNaN(m.files)
+    ? m.files
+    : (Array.isArray(m.files) ? m.files.length
+       : (liveMatch && Array.isArray(activeRev.files)
+          ? activeRev.files.filter((f) => !f.source).length : null));
+  const hunkNote = (typeof m.hunks_accepted === 'number'
+    && typeof m.hunks_total === 'number'
+    && m.hunks_total > 0 && m.hunks_accepted < m.hunks_total)
+    ? ' (accepted ' + m.hunks_accepted + ' of ' + m.hunks_total + ' hunks)'
+    : '';
+  const title = pending
+    ? (fileCount != null
+       ? 'Review ready \u2014 ' + fileCount + ' file' + (fileCount === 1 ? '' : 's')
+       : 'Review ready')
+    : outcome === 'applied' ? 'Changes accepted' + hunkNote
+    : outcome === 'timeout' ? 'Review timed out'
+    : outcome === 'cancelled' || outcome === 'rejected' ? 'Changes rejected'
+    : (fileCount != null
+       ? 'Review (' + fileCount + ' file' + (fileCount === 1 ? '' : 's') + ')'
+       : 'Review');
+  const cardCls = pending ? ''
+    : (outcome === 'applied' ? 'applied' : 'rejected');
+  return html`
+    <div class=${'card ' + cardCls}>
+      <div class="title">${title}</div>
+      <div class="muted small-text">${m.detail || m.text}</div>
+      ${pending ? html`<div class="row">
+        <button class="small primary" onClick=${() => { S.ui.diffOpen = true; setView('diff'); }}>Open review</button>
+      </div>` : null}
+    </div>`;
+}
+
+
+function refinePrompt() {
+  const el = $('input');
+  const text = ((el && el.value) || '').trim();
+  if (!text || S.ui.refining) return;
+  S.ui.refining = true;
+  emit();
+  const profile = S.ui.pendingProfile !== null ? S.ui.pendingProfile : (S.status.profile || '');
+  PDC.api('/api/spec/refine', { prompt: text, mode: S.mode, profile: profile }).then((j) => {
+    S.ui.refining = false;
+    if (j._status !== 200 || !j.ok || !j.refined) {
+      PDC.toast(j.detail || 'The spec architect did not answer.', true);
+      emit();
+      return;
+    }
+    if (S.ui.previousPrompt == null && el) S.ui.previousPrompt = el.value;
+    if (el) el.value = j.refined;
+    S.drafts[S.mode] = j.refined;
+    writeDraft(j.refined);
+    // A full spec is many lines: if the composer is compact, grow it just
+    // enough to read what came back (never shrink a user's larger setting).
+    if ((j.refined.match(/\n/g) || []).length > 8 && composerHeightNow() < 220) {
+      setComposerH(260, true);
+    }
+    PDC.toast(j.contracts && j.contracts.length
+      ? 'Refined \u00b7 ' + j.contracts.length + ' interface contract(s) fixed'
+      : 'Refined into a full spec.');
+    emit();
+  }, () => {
+    S.ui.refining = false;
+    PDC.toast('The GUI server did not answer.', true);
+    emit();
+  });
+}
+
+
+function undoRefine() {
+  if (S.ui.previousPrompt == null) return;
+  const el = $('input');
+  if (el) el.value = S.ui.previousPrompt;
+  S.drafts[S.mode] = S.ui.previousPrompt;
+  writeDraft(S.ui.previousPrompt);
+  S.ui.previousPrompt = null;
+  emit();
+}
+
+
+function toggleCreative() {
+  S.creative = !S.creative;
+  try { localStorage.setItem('pedacito_creative', S.creative ? '1' : '0'); } catch (e) {}
+  emit();
+}
+
+
+let ctxSuggestTimer = 0;
+
+
+function contextMention(text, caret) {
+  const before = String(text || '').slice(0, caret == null ? String(text || '').length : caret);
+  const m = before.match(/(^|[\s([{,;:])@([A-Za-z0-9_][A-Za-z0-9_./:\\-]*)$/);
+  if (!m) return null;
+  return { query: m[2], start: m.index + m[1].length, end: caret };
+}
+
+
+function clearContextSuggest() {
+  S.ui.suggestSeq = (S.ui.suggestSeq || 0) + 1;
+  if (S.ui.suggest) { S.ui.suggest = null; emit(); }
+}
+
+
+function requestContextSuggest(text, caret) {
+  const m = contextMention(text, caret);
+  if (!m) { clearContextSuggest(); return; }
+  const seq = (S.ui.suggestSeq || 0) + 1;
+  S.ui.suggestSeq = seq;
+  clearTimeout(ctxSuggestTimer);
+  ctxSuggestTimer = setTimeout(() => {
+    PDC.api('/api/context/suggest?q=' + encodeURIComponent(m.query)).then((j) => {
+      if (seq !== S.ui.suggestSeq) return;      // a newer keystroke won
+      const items = (j.items || j.suggestions || []).slice(0, 20);
+      S.ui.suggest = items.length
+        ? { items: items, index: 0, start: m.start, end: m.end, query: m.query }
+        : null;
+      emit();
+    }, () => { if (seq === S.ui.suggestSeq) { S.ui.suggest = null; emit(); } });
+  }, 70);
+}
+
+
+function insertPinned(item) {
+  const ta = inputEl || $('input');
+  const st = S.ui.suggest;
+  if (!ta || !st) return;
+  const text = ta.value || '';
+  const token = String(item.insert || ('@' + item.label)) + ' ';
+  const before = text.slice(0, st.start), after = text.slice(st.end);
+  ta.value = before + token + after;
+  const pos = (before + token).length;
+  try { ta.setSelectionRange(pos, pos); } catch (e) {}
+  ta.focus();
+  S.drafts[S.mode] = ta.value;
+  writeDraft(ta.value);
+  S.ui.suggest = null;
+  S.ui.suggestSeq = (S.ui.suggestSeq || 0) + 1;
+  if (!S.pinned.some((p) => p.insert === item.insert)) {
+    S.pinned.push({ kind: item.kind, label: item.label,
+                    insert: item.insert, detail: item.detail || '' });
+  }
+  emit();
+}
+
+
+function removePinned(i) {
+  S.pinned.splice(i, 1);
+  emit();
+}
+
+
+function openRulesDialog() {
+  if (!S.status.root) { PDC.toast('Open a project first.', true); return; }
+  PDC.api('/api/rules').then((j) => {
+    if (j._status !== 200 || !j.ok) {
+      PDC.toast(j.detail || 'Could not read project rules.', true);
+      return;
+    }
+    const ta = h('textarea', { class: 'rules-editor', rows: '16',
+      spellcheck: false, placeholder:
+        'Project-specific rules every Task, Auto and Refine call must follow.\n' +
+        'Examples:\n- Use pathlib, never os.path\n- Tests live in tests/ and use pytest\n' +
+        '- Never edit generated files under build/',
+      value: j.text || '' });
+    const info = h('p', { class: 'muted small-text', style: 'margin:0 0 8px',
+      text: 'Saved as .pedacito/rules.md and injected into the static prompt prefix, ' +
+            'so it rides the cached KV prefix on local and local-moe servers.' });
+    const note = h('p', { class: 'muted small-text', style: 'margin:8px 0 0',
+      text: 'Empty content clears the file.' });
+    PDC.modal('Project Rules (.pedacito/rules.md)',
+      h('div', {}, info, ta, note), [
+        { label: 'Cancel' },
+        { label: 'Clear', danger: true, stay: true, onclick: () => { ta.value = ''; ta.focus(); } },
+        { label: 'Save rules', primary: true, stay: true, onclick: (close) => {
+            PDC.api('/api/rules', { text: ta.value }).then((r) => {
+              if (r._status !== 200 || !r.ok) {
+                PDC.toast(r.detail || 'Could not save rules.', true);
+                return;
+              }
+              PDC.toast(r.exists ? 'Project rules saved.' : 'Project rules cleared.');
+              close();
+            }, () => PDC.toast('The GUI server did not answer.', true));
+          } },
+      ], { wide: true });
+  });
+}
+
+
+function Composer() {
+  const s = S.status, j = job(), m = MODES[S.mode] || MODES.task;
+  const taRef = useRef(null);
+  useEffect(() => {                       // swap drafts on mode change (the DOM
+    if (taRef.current) {                   // textarea is never re-created, so its
+      taRef.current.value = S.drafts[S.mode] || '';
+      inputEl = taRef.current;
+    }
+  }, [S.mode]);
+  const needIndex = s.root && !s.has_index && S.mode !== 'new' && S.mode !== 'how';
+  const steerable = j && j.kind === 'task' && s.allow_steering;
+  const isHow = S.mode === 'how';
+  const hasImageProfile = Object.values(s.calibration || {}).some((c) => c && c.is_image_model);
+  const setMode = (k) => {
+    if (taRef.current) {
+      S.drafts[S.mode] = taRef.current.value;
+      writeDraft(taRef.current.value);
+    }
+    S.mode = k;
+    if (k === 'new' && !opt('new', 'project')) {
+      S.opts.new.project = s.suggested_new_project || '';
+    }
+    S.ui.previousPrompt = null;
+    S.ui.modeConfirm = null;               // a mode switch drops the choice
+    if (k !== 'auto') S.ui.modeCheck = null;
+    else scheduleModeCheck(S.drafts.auto || '');
+    try { localStorage.setItem('pedacito_mode', k); } catch (e) {}
+    writeDraft(S.drafts[k] || '');
+    S.ui.optsOpen = false;
+    emit();
+  };
+  const autoText = (S.drafts.auto || '').trim();
+  const nudge = S.mode === 'auto' && !j && S.ui.modeCheck
+    && S.ui.modeCheck.mismatch && S.ui.modeCheck.text === autoText
+    && S.ui.autoAck !== autoText;
+  const planning = (S.mode === 'auto' && !!opt('auto', 'plan_only'))
+    || (S.mode === 'task' && opt('task', 'plan') === 'always');
+  return html`
+    <div id="composer"
+         ondragenter=${(e) => { e.preventDefault(); e.currentTarget.classList.add('drop'); }}
+         ondragover=${(e) => { e.preventDefault(); }}
+         ondragleave=${(e) => { e.currentTarget.classList.remove('drop'); }}
+         ondrop=${(e) => { e.preventDefault(); e.currentTarget.classList.remove('drop'); if (e.dataTransfer && e.dataTransfer.files.length) attachFiles(e.dataTransfer.files); }}>
+      <div class="composer-resizer"
+           title="Drag to resize composer (double-click to toggle expand/compact)"
+           onMousedown=${dragComposer} onDblclick=${toggleComposer}></div>
+      ${S.ui.modeConfirm ? html`
+        <div id="modeConfirm" role="alertdialog" aria-label=${PDC.t('gui.mode_confirm.title', null, 'Run as a single-pass Task instead?')}>
+          <b>${PDC.t('gui.mode_confirm.title', null, 'Run as a single-pass Task instead?')}</b>
+          <span class="muted">${PDC.t('gui.mode_confirm.desc', null, 'Task mode applies all clauses in one fast pass without creating a 7-step PLAN.md.')}${S.ui.modeConfirm.reason ? ' ' + S.ui.modeConfirm.reason : ''}</span>
+          <span class="modeConfirmBtns">
+            <button class="small primary" onClick=${runAsTaskFromConfirm}>${PDC.t('gui.mode_confirm.run_task', null, 'Run as Task (Recommended)')}</button>
+            <button class="small" onClick=${runAutoAnyway}>${PDC.t('gui.mode_confirm.run_auto', null, 'Run Auto Anyway')}</button>
+          </span>
+        </div>` : (nudge ? html`
+        <div id="modeNudge" role="status">
+          <span>\uD83D\uDCA1 ${PDC.t('gui.mode_nudge.text', null, 'Looks like a single-pass edit \u2014')}</span>
+          <button class="small primary" onClick=${switchToTaskMode}>${PDC.t('gui.mode_nudge.switch', null, 'Switch to Task mode (Recommended)')}</button>
+          <button class="small ghost" title=${PDC.t('gui.mode_nudge.keep_title', null, 'Keep Auto mode for this prompt')}
+                  onClick=${() => { S.ui.autoAck = autoText; emit(); }}>${PDC.t('gui.mode_nudge.continue', null, 'Continue with Auto')}</button>
+        </div>` : null)}
+      <div id="modeTabs">
+        ${MODE_ORDER.map((k) => html`
+          <button key=${k} class=${k === S.mode ? 'on' : ''} title=${PDC.t('gui.mode.' + k + '.title', null, MODES[k].title)}
+                  onClick=${() => setMode(k)}>${PDC.t('gui.mode.' + k + '.label', null, MODES[k].label)}</button>`)}
+      </div>
+      <p id="modeHint">
+        ${!s.root && (S.mode === 'task' || S.mode === 'auto') ? PDC.t('gui.composer.open_project_first', null, 'Open a project first. ') : null}
+        ${!s.root && S.mode === 'explain'
+          ? html`${PDC.t('gui.composer.scratchpad_prefix', null, 'Workspace: ')}<b>${PDC.t('gui.composer.scratchpad_name', null, 'Scratchpad (no project open)')}</b> \u2014 ${PDC.t('gui.composer.scratchpad_runs_on', null, 'answers run on ')}<b>${s.model || PDC.t('gui.composer.selected_profile', null, 'the selected profile')}</b>. `
+          : null}
+        ${!s.root && S.mode === 'new' ? PDC.t('gui.composer.new_becomes_ws', null, 'The new project becomes your workspace when it is created. ') : null}
+        ${needIndex
+          ? html`${PDC.t('gui.composer.no_index_yet', null, 'No index yet \u2014 build one to start:')}
+              <button class="small primary" disabled=${!!j} onClick=${() => buildIndex(true)}>${PDC.t('gui.composer.build_index', null, 'Build index')}</button>
+              <button class="small" disabled=${!!j} onClick=${() => buildIndex(false)}>${PDC.t('gui.composer.quick_index', null, 'Quick (no summaries)')}</button>`
+          : PDC.t('gui.mode.' + S.mode + '.hint', null, m.hint)}
+      </p>
+      ${planning ? html`<p id="planHint" title=${PDC.t('gui.plan_hint', null, PLAN_HINT)}>${PDC.t('gui.plan_hint', null, PLAN_HINT)}</p>` : null}
+      ${S.mode === 'new' ? html`<div id="newProjectRow">
+        <label for="newProjectPath">${PDC.t('gui.composer.new_dir_label', null, 'Target directory for new project')}</label>
+        <input id="newProjectPath" type="text" spellcheck="false" autocomplete="off"
+               defaultValue=${opt('new', 'project')}
+               placeholder=${s.suggested_new_project || '/path/to/new-project'}
+               oninput=${(e) => { S.opts.new.project = e.target.value; saveOpts(); }} />
+        <button class="small" onClick=${() => PDC.browse({
+          title: PDC.t('gui.composer.new_dir_title', null, 'Choose the parent folder for the new project'),
+          files: false, pickLabel: PDC.t('gui.composer.use_folder', null, 'Use this folder'),
+          start: S.status.root || '',
+          onPick: (p) => {
+            const current = String(opt('new', 'project') || '').trim();
+            const name = (current.split(/[\\/]/).filter(Boolean).pop()) || 'my-project';
+            const target = p.replace(/[\\/]$/, '') + '/' + name;
+            S.opts.new.project = target;
+            const el = $('newProjectPath');
+            if (el) el.value = target;
+            saveOpts();
+          } })}>${PDC.t('gui.browse', null, 'Browse\u2026')}</button>
+      </div>` : null}
+      <div id="attachRow">
+        ${S.attachments.map((a, i) => a && a.kind === 'image' ? html`
+          <span key=${i} class="attach attach-img">
+            <img class="attach-thumb" src=${a.data_url || a.thumb || ''} alt=${a.name || 'image'} />
+            <span class="attach-name">${a.name}</span>
+            <button title=${PDC.t('gui.attach.remove', null, 'remove')} onClick=${() => { S.attachments.splice(i, 1); emit(); }}>\u2715</button>
+          </span>` : html`
+          <span key=${i} class="attach">\uD83D\uDCCE ${a.name} \u00B7 ${PDC.fmtInt((a.text || '').length)} chars
+            <button title=${PDC.t('gui.attach.remove', null, 'remove')} onClick=${() => { S.attachments.splice(i, 1); emit(); }}>\u2715</button>
+          </span>`)}
+      </div>
+      ${S.pinned.length ? html`
+        <div id="pinnedRow" title="Explicit context pinned for this session (also sent as request pins)">
+          <span class="pinned-title">\uD83D\uDCCC Pinned</span>
+          ${S.pinned.map((p, i) => html`
+            <span key=${'p' + i} class=${'pin ' + (p.kind === 'symbol' ? 'symbol' : 'file')}
+                  title=${p.detail || p.label}>
+              ${p.kind === 'symbol' ? '\u0192' : '\u25A4'} ${p.label}
+              <button title="unpin" onClick=${() => removePinned(i)}>\u2715</button>
+            </span>`)}
+          <button class="pin-clear" title="unpin everything" onClick=${() => { S.pinned = []; emit(); }}>clear</button>
+        </div>` : null}
+      <textarea id="input" rows="3" spellcheck="true" ref=${taRef}
+                placeholder=${isHow ? PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph) : (j ? (steerable ? PDC.t('gui.composer.steer_ph', null, 'Type a note to steer the model (Enter)\u2026') : PDC.t('gui.composer.working_ph', null, 'Working\u2026 press Stop to cancel.')) : PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph))}
+                disabled=${!!j && !steerable && !isHow}
+                onpaste=${handlePromptPaste}
+                oninput=${(e) => { S.drafts[S.mode] = e.target.value;
+                  writeDraft(e.target.value);       // F5 must not lose it
+                  scheduleModeCheck(e.target.value);
+                  requestContextSuggest(e.target.value, e.target.selectionStart);
+                  const rb = $('refineBtn');
+                  if (rb) rb.disabled = S.ui.refining || !e.target.value.trim(); }}
+                onclick=${(e) => requestContextSuggest(e.target.value, e.target.selectionStart)}
+                onblur=${() => setTimeout(() => { if (S.ui.suggest) clearContextSuggest(); }, 180)}
+                onkeydown=${(e) => {
+                  const sg = S.ui.suggest;
+                  if (sg && sg.items.length) {
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      const n = sg.items.length;
+                      sg.index = (sg.index + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
+                      emit();
+                      return;
+                    }
+                    if (e.key === 'Enter' || e.key === 'Tab') {
+                      e.preventDefault();
+                      insertPinned(sg.items[sg.index] || sg.items[0]);
+                      return;
+                    }
+                    if (e.key === 'Escape') {
+                      e.preventDefault(); clearContextSuggest(); return;
+                    }
+                  }
+                  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                    e.preventDefault(); clearContextSuggest(); send();
+                  }
+                }} />
+      ${(() => {
+        const sg = S.ui.suggest;
+        if (!sg || !sg.items.length) return null;
+        const ta = taRef.current;
+        const style = ta
+          ? ('left:' + ta.offsetLeft + 'px;width:' + ta.offsetWidth +
+             'px;bottom:calc(100% - ' + Math.max(0, ta.offsetTop - 4) + 'px)')
+          : '';
+        return html`
+          <div id="ctxMenu" role="listbox" aria-label="Pin file or symbol context" style=${style}>
+            <div class="ctx-head">Pin context \u00B7 ${sg.query ? '@' + sg.query : 'files & symbols'}</div>
+            ${sg.items.map((x, i) => html`
+              <button key=${'ctx' + i} type="button" role="option"
+                      aria-selected=${i === sg.index ? 'true' : 'false'}
+                      class=${'ctx-item' + (i === sg.index ? ' on' : '')}
+                      onMouseDown=${(ev) => ev.preventDefault()}
+                      onClick=${() => insertPinned(x)}>
+                <span class="ctx-kind">${x.kind === 'symbol' ? '\u0192' : '\u25A4'}</span>
+                <span class="ctx-label">${x.insert || ('@' + x.label)}</span>
+                <span class="ctx-detail">${x.detail || ''}</span>
+              </button>`)}
+            <div class="ctx-foot">\u2191\u2193 move \u00B7 Enter/Tab insert \u00B7 Esc dismiss</div>
+          </div>`;
+      })()}
+      <div id="optsBox" key=${S.mode} hidden=${!S.ui.optsOpen}>
+        <div class="opts-grid">${OPTS[S.mode].filter((o) => o.type !== 'check' && !(S.mode === 'new' && o.k === 'project')).map((o, idx) => html`<${OptField} key=${'g' + idx} o=${o} />`)}</div>
+        ${OPTS[S.mode].some((o) => o.type === 'check') ? html`<div class="opts-checks">${OPTS[S.mode].filter((o) => o.type === 'check').map((o, idx) => html`<${OptField} key=${'c' + idx} o=${o} />`)}</div>` : null}
+      </div>
+      <div id="composerBtns">
+        <label id="effortControl" class="effort"
+               title=${PDC.t('gui.composer.effort_title', null, 'Reasoning effort forwarded as reasoning_effort to local-moe (Strata/Avalon) and reasoning-capable hosted models. Default sends no field.')}>
+          <span>${PDC.t('gui.composer.effort', null, 'Effort')}</span>
+          <select value=${s.reasoning_effort || 'default'}
+                  onChange=${(e) => setReasoningEffort(e.target.value)}>
+            <option value="default">${PDC.t('gui.effort.default', null, 'Default')}</option>
+            <option value="low">${PDC.t('gui.effort.low', null, 'Low')}</option>
+            <option value="medium">${PDC.t('gui.effort.medium', null, 'Medium')}</option>
+            <option value="high">${PDC.t('gui.effort.high', null, 'High')}</option>
+          </select>
+        </label>
+        <button id="attachBtn" title=${PDC.t('gui.composer.attach_title', null, 'Attach text files or images (or drag/paste here)')}
+                hidden=${isHow}
+                disabled=${!!j} onClick=${() => $('filePick').click()}>\uD83D\uDCCE ${PDC.t('gui.composer.attach', null, 'Attach')}</button>
+        ${hasImageProfile ? html`
+          <button id="imageGenBtn" class="ghost" hidden=${isHow}
+                  title=${PDC.t('gui.composer.image_title', null, 'Generate an image')}
+                  onClick=${imageGenDialog}>\uD83C\uDFA8</button>` : null}
+        <button id="optsBtn" class="ghost" hidden=${!OPTS[S.mode].length}
+                onClick=${() => { S.ui.optsOpen = !S.ui.optsOpen; emit(); }}>${PDC.t('gui.composer.options', null, 'Options')} \u25BE</button>
+        <button id="refineBtn" class="ghost${S.ui.refining ? ' busy' : ''}" hidden=${isHow}
+                title=${PDC.t('gui.composer.refine_title', null, 'expand this brief into a full spec with interface contracts (one architect call)')}
+                disabled=${!!j || S.ui.refining || !(S.drafts[S.mode] || '').trim()}
+                onClick=${refinePrompt}>${S.ui.refining ? '\u2726 ' + PDC.t('gui.composer.refining', null, 'Refining\u2026') : '\u2726 ' + PDC.t('gui.composer.refine', null, 'Refine Prompt')}</button>
+        <button id="undoRefineBtn" class="ghost" hidden=${isHow || S.ui.previousPrompt == null}
+                title=${PDC.t('gui.composer.undo_refine_title', null, 'restore the prompt as it was before refining')}
+                onClick=${undoRefine}>\u21B6 ${PDC.t('gui.composer.undo_refine', null, 'Undo Refine')}</button>
+        <button id="creativeBtn" class=${'ghost' + (S.creative ? ' on' : '')}
+                hidden=${isHow || S.mode === 'explain'}
+                aria-pressed=${S.creative ? 'true' : 'false'}
+                title=${PDC.t('gui.composer.creative_title', null, 'Creative / UI-polish mode: warmer sampling, a designer persona and full-page rewrites for UI work. Off = design tasks are still auto-detected.')}
+                onClick=${toggleCreative}>${S.creative ? '\u2728 ' + PDC.t('gui.composer.creative_on', null, 'Creative: on') : '\u2728 ' + PDC.t('gui.composer.creative', null, 'Creative')}</button>
+        <label class="chip composer-toggle" id="autoRouteChip"
+              title=${PDC.t('gui.auto_route_title', null, 'Specialist auto-routing (auto_route_specialties): each task runs on the profile whose specialty tags fit it best (model-card tags, or explicit specialties in Settings \u2192 Profiles). Switches happen at task boundaries only, with a clean VRAM handoff when the profiles share one local server.')}>
+          <input type="checkbox" checked=${!!s.auto_route_specialties}
+                 onChange=${(e) => setAutoRoute(e.target.checked)} />
+          <b>\u2726 ${PDC.t('gui.auto_route', null, 'Auto-route')}</b>
+        </label>
+        <label class="chip composer-toggle" id="postEditVerifyChip"
+              title=${'Post-edit verification (auto_verify): '
+                + (s.auto_verify ? 'ON \u2014 ' + s.auto_verify : 'off')
+                + '. Detected test command: '
+                + (s.detected_test_command || 'none detected')
+                + '. The syntax, static and interface-contract gates and the scoped'
+                + ' impacted tests always run on every edit; the full suite is this'
+                + ' verify command.'}>
+          <input type="checkbox" checked=${!!s.auto_verify}
+                 onChange=${(e) => setPostEditVerify(e.target.checked)} />
+          <b>${PDC.t('gui.post_edit_verify', null, 'Post-edit verify')}</b>
+        </label>
+        <span class="grow muted small-text" id="sendHint">${isHow ? PDC.t('gui.composer.how_hint', null, 'answers stay out of this chat thread') : (steerable ? PDC.t('gui.composer.steer_hint', null, 'delivered at the next lookup step') : '')}</span>
+        ${(() => {
+          const sendSem = isHow ? (S.how.loading ? PDC.t('gui.composer.asking', null, 'Asking\u2026') : PDC.t('gui.mode.explain.send', null, 'Ask'))
+            : (j ? (j.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop'))
+            : (S.mode === 'auto' ? (opt('auto', 'plan_only') ? PDC.t('gui.composer.plan_only', null, 'Plan only') : PDC.t('gui.mode.auto.send', null, 'Apply & run')) : PDC.t('gui.mode.' + S.mode + '.send', null, m.send)));
+          const usePicard = !j && !(isHow && S.how.loading);
+          const sendLabel = usePicard ? PDC.picardText(sendSem) : sendSem;
+          const sendTitle = usePicard ? PDC.picardTitle(sendSem) : '';
+          return html`<button id="sendBtn" class=${isHow ? 'primary' : (j ? 'danger' : 'primary')}
+                  title=${sendTitle || null}
+                  disabled=${!!(j && j.cancelled && !isHow)}
+                  onClick=${() => { if (isHow) send(); else if (j) stop(); else send(); }}>
+            ${sendLabel}
+          </button>`;
+        })()}
+        <input type="file" id="filePick" multiple hidden
+               onchange=${(e) => { attachFiles(e.target.files); e.target.value = ''; }} />
+      </div>
+    </div>`;
+}
+
+
+function OptField(props) {
+  const o = props.o, mode = S.mode;
+  const val = opt(mode, o.k);
+  const set = useCallback((v) => { S.opts[mode][o.k] = v; saveOpts(); emit(); }, [o.k, mode]);
+  let el;
+  if (o.k === 'architect_provider') {
+    // Hybrid Stage-1 planner: the choices are the live profile list (the
+    // static OPTS table cannot know them), each labeled with its model.
+    const s = S.status || {};
+    const names = s.profiles || [];
+    const models = s.profile_models || {};
+    const cur = val || s.architect_provider || '';
+    el = html`<select value=${cur} onchange=${(e) => set(e.target.value)}>
+      <option value="">None (single-model runs)</option>
+      ${names.map((n) => html`<option key=${n} value=${n}>${n + (models[n] ? ' \u00b7 ' + models[n] : '')}</option>`)}
+    </select>`;
+  } else if (o.type === 'select') {
+    el = html`<select value=${val} onchange=${(e) => set(e.target.value)}>
+      ${o.opts.map((x) => html`<option key=${x[0]} value=${x[0]}>${x[1]}</option>`)}
+    </select>`;
+  } else if (o.type === 'check') {
+    return html`<label class="chk" title=${o.k === 'plan_only' ? PLAN_HINT : null}><input type="checkbox" checked=${!!val}
+                   onchange=${(e) => set(e.target.checked)} />${o.label}</label>`;
+  } else if (o.type === 'number') {
+    el = html`<input type="number" min="0" defaultValue=${String(val == null ? '' : val)}
+              oninput=${(e) => set(e.target.value)} />`;
+  } else {
+    el = html`<input type="text" defaultValue=${String(val == null ? '' : val)} placeholder=${o.ph || ''}
+              spellcheck="false" oninput=${(e) => set(e.target.value)} />`;
+    if (o.browse) {
+      el = html`<div class="row" style="flex-wrap:nowrap">
+        <div class="grow">${el}</div>
+        <button class="small" onClick=${() => PDC.browse({
+          title: o.browse === 'file' ? 'Choose a plan file' : 'Choose the parent folder',
+          files: o.browse === 'file', pickLabel: 'Use this folder', start: S.status.root || '',
+          onPick: (p) => {
+            if (o.browse === 'dir') {
+              const name = (String(S.opts[mode][o.k] || '').split(/[\\/]/).pop()) || 'my-project';
+              p = p.replace(/[\\/]$/, '') + '/' + name;
+            }
+            set(p);
+          } })}>Browse\u2026</button>
+      </div>`;
+    }
+  }
+  return html`
+    <label class=${'f' + (o.span2 ? ' span2' : '')}>${o.label}
+      ${el}
+      ${o.note && mode === 'task' && (S.opts.task || {}).write === 'review' ? html`<span class="muted">${o.note}</span>` : null}
+    </label>`;
+}
+
+
+export { inputEl, stick, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, QuestionCard, ReviewCard, HandoffButtons, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, openRulesDialog, Composer, OptField };

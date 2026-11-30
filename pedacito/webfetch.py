@@ -22,9 +22,11 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
-import requests
-
 from . import security
+from ._lazy import LazyModule
+
+# `requests` is deferred to first use so importing this module never loads it.
+requests = LazyModule("requests")
 
 _MAX_BYTES = 600_000
 _TTL = 3600
@@ -98,40 +100,62 @@ def _is_private(host: str) -> bool:
     return security.is_private_host(host)
 
 
-class _PinnedAdapter(requests.adapters.HTTPAdapter):
-    """Connect to the SSRF-validated IP; Host, SNI and the certificate check
-    keep the original name.
+_PinnedAdapterClass = None
 
-    The connection pool is keyed by the pinned IP, so urllib3's connect-time
-    resolution can only ever use the address `security.resolve_checked`
-    approved -- a second DNS answer (rebinding) never enters the request."""
 
-    def __init__(self, name: str, ip: str):
-        super().__init__()
-        self._pin_name = name
-        self._pin_ip = ip
+def _pinned_adapter_class():
+    """The SSRF-pinning adapter class, built once on first use so importing
+    `webfetch` never loads `requests`. `webfetch._PinnedAdapter` resolves to
+    this through the module `__getattr__` below."""
+    global _PinnedAdapterClass
+    if _PinnedAdapterClass is not None:
+        return _PinnedAdapterClass
 
-    def send(self, request, **kwargs):
-        u = urlparse(request.url)
-        name = u.hostname or ""
-        if ":" in name:                          # an IPv6 literal keeps []
-            name = f"[{name}]"
-        if u.port:
-            name = f"{name}:{u.port}"
-        request.headers["Host"] = name
-        return super().send(request, **kwargs)
+    class _Adapter(requests.adapters.HTTPAdapter):
+        """Connect to the SSRF-validated IP; Host, SNI and the certificate
+        check keep the original name.
 
-    def get_connection_with_tls_context(self, request, verify, proxies=None,
-                                        cert=None):
-        host_params, pool_kwargs = self.build_connection_pool_key_attributes(
-            request, verify, cert)
-        host_params["host"] = self._pin_ip
-        if host_params.get("scheme") == "https":
-            # TLS identity stays the NAME even though TCP goes to the IP.
-            pool_kwargs["assert_hostname"] = self._pin_name
-            pool_kwargs["server_hostname"] = self._pin_name
-        return self.poolmanager.connection_from_host(
-            **host_params, pool_kwargs=pool_kwargs)
+        The connection pool is keyed by the pinned IP, so urllib3's
+        connect-time resolution can only ever use the address
+        `security.resolve_checked` approved -- a second DNS answer (rebinding)
+        never enters the request."""
+
+        def __init__(self, name: str, ip: str):
+            super().__init__()
+            self._pin_name = name
+            self._pin_ip = ip
+
+        def send(self, request, **kwargs):
+            u = urlparse(request.url)
+            name = u.hostname or ""
+            if ":" in name:                     # an IPv6 literal keeps []
+                name = f"[{name}]"
+            if u.port:
+                name = f"{name}:{u.port}"
+            request.headers["Host"] = name
+            return super().send(request, **kwargs)
+
+        def get_connection_with_tls_context(self, request, verify, proxies=None,
+                                            cert=None):
+            host_params, pool_kwargs = \
+                self.build_connection_pool_key_attributes(request, verify, cert)
+            host_params["host"] = self._pin_ip
+            if host_params.get("scheme") == "https":
+                # TLS identity stays the NAME even though TCP goes to the IP.
+                pool_kwargs["assert_hostname"] = self._pin_name
+                pool_kwargs["server_hostname"] = self._pin_name
+            return self.poolmanager.connection_from_host(
+                **host_params, pool_kwargs=pool_kwargs)
+
+    _PinnedAdapterClass = _Adapter
+    return _PinnedAdapterClass
+
+
+def __getattr__(name: str):
+    """Resolve `_PinnedAdapter` lazily (notify.py reads it as an attribute)."""
+    if name == "_PinnedAdapter":
+        return _pinned_adapter_class()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _pinned_get(url: str, host: str, ip: str):
@@ -140,7 +164,7 @@ def _pinned_get(url: str, host: str, ip: str):
     because a proxy would resolve the name again on its own."""
     session = requests.Session()
     session.trust_env = False
-    adapter = _PinnedAdapter(host, ip)
+    adapter = _pinned_adapter_class()(host, ip)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
     try:
@@ -279,5 +303,10 @@ def tool_fetch(index, cfg, url: str) -> str:
         cache.mkdir(parents=True, exist_ok=True)
         path.write_text(out, encoding="utf-8")
     except OSError:
+        pass
+    try:
+        from . import taint
+        taint.mark_from_text("fetch", raw, out)
+    except Exception:
         pass
     return out

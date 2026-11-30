@@ -1,0 +1,870 @@
+"""Unified persistent session store: conversation turns + branching trees.
+
+    from . import session_store
+    store = session_store.SessionStore(root)
+    sess = store.create_session(title="Fix login")
+    store.append_turn(sess.session_id, "user", "please fix the login bug")
+    print(store.render_tree(sess.session_id))
+
+One local SQLite database (WAL mode, ``synchronous = NORMAL``,
+``foreign_keys = ON``, ``busy_timeout = 5000``) holds every session, its
+branches and its turns.  It lives at ``<project>/.pedacito/sessions.db``, or
+``USER_STATE_DIR / "sessions" / "global" / "sessions.db"`` when ``root is
+None`` (the GUI's project-less mode and anything else that runs with no
+project).  Every stored turn is redacted (``safety.redact`` +
+``security.redact_secrets_in_text``) before it is written.
+
+This unifies the three previously disconnected stores -- the markdown session
+logs (``sessions.py``), the linear conversation JSON (``checkpoint.py``) and
+the time-travel DAG (``checkpoints.py``) -- into one durable, queryable record.
+``rewind`` stays in lockstep with ``checkpoints.restore_checkpoint`` through
+the ``checkpoint_id`` foreign reference on each turn.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from . import config as config_mod
+from .index import state_dir
+
+DB_NAME = "sessions.db"
+GLOBAL_SESSIONS_SUBDIR = Path("sessions") / "global"
+SCHEMA_VERSION = 1
+
+_DEFAULT_BRANCH = "main"
+
+# The `mode` values a session may carry (`sessions.mode`).
+SESSION_MODES = ("ask", "chat", "tui", "gui", "acp", "auto", "goal",
+                 "scratchpad", "task")
+
+_TURN_ROLES = ("user", "assistant", "system", "tool", "summary")
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _new_id(prefix: str) -> str:
+    """A collision-free id: ``<prefix>_<uuid hex>``."""
+    return f"{prefix}_{uuid.uuid4().hex}"
+
+
+def new_session_id() -> str:
+    return _new_id("ses")
+
+
+def new_turn_id() -> str:
+    return _new_id("trn")
+
+
+@dataclass(frozen=True)
+class SessionRecord:
+    session_id: str
+    project_root: str
+    title: str
+    mode: str
+    active_branch: str
+    head_turn_id: str | None
+    created_at: float
+    updated_at: float
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class BranchRecord:
+    session_id: str
+    branch_name: str
+    head_turn_id: str | None
+    parent_branch: str | None
+    fork_turn_id: str | None
+    summary: str
+    worktree_path: str
+    worktree_branch: str
+    created_at: float
+
+
+@dataclass(frozen=True)
+class TurnNode:
+    turn_id: str
+    session_id: str
+    branch_name: str
+    parent_turn_id: str | None
+    seq: int
+    role: str
+    content: str
+    model: str = ""
+    profile: str = ""
+    checkpoint_id: str = ""
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: float = 0.0
+    created_at: float = 0.0
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RewindResult:
+    ok: bool
+    session_id: str
+    branch_name: str
+    target_turn_id: str
+    checkpoint_id: str
+    files_restored: int
+    files_unchanged: int
+    safety_checkpoint_id: str = ""
+    detail: str = ""
+
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    project_root TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'chat',
+    active_branch TEXT NOT NULL DEFAULT 'main',
+    head_turn_id TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS branches (
+    session_id TEXT NOT NULL,
+    branch_name TEXT NOT NULL,
+    head_turn_id TEXT,
+    parent_branch TEXT,
+    fork_turn_id TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    worktree_path TEXT NOT NULL DEFAULT '',
+    worktree_branch TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    PRIMARY KEY (session_id, branch_name),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+    turn_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    branch_name TEXT NOT NULL,
+    parent_turn_id TEXT,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    profile TEXT NOT NULL DEFAULT '',
+    checkpoint_id TEXT NOT NULL DEFAULT '',
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    created_at REAL NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_turns_session_branch ON turns(session_id, branch_name, seq);
+CREATE INDEX IF NOT EXISTS idx_turns_parent ON turns(parent_turn_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
+"""
+
+
+class SessionStore:
+    """A single SQLite WAL store for sessions, branches and turns.
+
+    Use it as a context manager (``with SessionStore(root) as store:``) or
+    call :meth:`close` explicitly, so the connection is released before a
+    Windows temp-dir cleanup can hold the ``.db`` / ``.db-wal`` / ``.db-shm``
+    files open.
+    """
+
+    def __init__(self, root: Path | str | None, *, redact: bool = True) -> None:
+        self.redact = bool(redact)
+        if root is None:
+            self.root: Path | None = None
+            self._db_path = config_mod.USER_STATE_DIR / GLOBAL_SESSIONS_SUBDIR / DB_NAME
+        else:
+            self.root = Path(root).resolve()
+            self._db_path = state_dir(self.root, DB_NAME)
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        # `check_same_thread=False`: the connection is never shared across
+        # threads -- every operation is guarded by `self._lock` -- so one
+        # connection serves the whole store without tripping sqlite's thread
+        # ownership check.
+        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._closed = False
+        with self._lock:
+            self._conn.executescript(_SCHEMA_SQL)
+            self._conn.execute(
+                "INSERT OR IGNORE INTO schema_meta(key, value) VALUES (?, ?)",
+                ("schema_version", str(SCHEMA_VERSION)))
+            self._conn.commit()
+
+    # -- lifecycle ---------------------------------------------------------
+    def close(self) -> None:
+        with self._lock:
+            if not self._closed:
+                try:
+                    self._conn.close()
+                finally:
+                    self._closed = True
+
+    def __enter__(self) -> "SessionStore":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # -- helpers -----------------------------------------------------------
+    def _redact(self, text: str) -> str:
+        if not text:
+            return text
+        if not self.redact:
+            return text
+        from . import safety, security
+        try:
+            return security.redact_secrets_in_text(safety.redact(text))
+        except Exception:
+            try:
+                return safety.redact(text)
+            except Exception:
+                return text
+
+    def _redact_data(self, value: Any) -> Any:
+        """Recursively redact every string in a JSON-ish value (BUG-5105).
+
+        `metadata` is free-form caller data (tool payloads, handoff notes), so
+        a secret can hide in a nested dict or list; redact the leaves, never
+        only `str(metadata)` (which would double-escape JSON and defeat the
+        patterns)."""
+        if not self.redact:
+            return value
+        if isinstance(value, str):
+            return self._redact(value)
+        if isinstance(value, dict):
+            return {(self._redact(k) if isinstance(k, str) else k):
+                    self._redact_data(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self._redact_data(v) for v in value]
+        if isinstance(value, set):
+            return [self._redact_data(v) for v in value]
+        return value
+
+    def _redact_json(self, data: dict | None) -> str:
+        """Serialised, redacted `metadata_json` (BUG-5105)."""
+        if not isinstance(data, dict):
+            data = {}
+        return self._dumps(self._redact_data(data))
+
+    @staticmethod
+    def _loads(raw: str | None) -> dict:
+        try:
+            data = json.loads(raw or "{}")
+            return data if isinstance(data, dict) else {}
+        except (ValueError, TypeError):
+            return {}
+
+    @staticmethod
+    def _dumps(data: dict | None) -> str:
+        try:
+            return json.dumps(data or {}, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return "{}"
+
+    @staticmethod
+    def _session_from_row(row: sqlite3.Row | None) -> SessionRecord | None:
+        if row is None:
+            return None
+        return SessionRecord(
+            session_id=str(row["session_id"]),
+            project_root=str(row["project_root"]),
+            title=str(row["title"]),
+            mode=str(row["mode"]),
+            active_branch=str(row["active_branch"]),
+            head_turn_id=str(row["head_turn_id"]) if row["head_turn_id"] else None,
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+            metadata=SessionStore._loads(row["metadata_json"]),
+        )
+
+    @staticmethod
+    def _branch_from_row(row: sqlite3.Row | None) -> BranchRecord | None:
+        if row is None:
+            return None
+        return BranchRecord(
+            session_id=str(row["session_id"]),
+            branch_name=str(row["branch_name"]),
+            head_turn_id=str(row["head_turn_id"]) if row["head_turn_id"] else None,
+            parent_branch=str(row["parent_branch"]) if row["parent_branch"] else None,
+            fork_turn_id=str(row["fork_turn_id"]) if row["fork_turn_id"] else None,
+            summary=str(row["summary"]),
+            worktree_path=str(row["worktree_path"]),
+            worktree_branch=str(row["worktree_branch"]),
+            created_at=float(row["created_at"]),
+        )
+
+    @staticmethod
+    def _turn_from_row(row: sqlite3.Row | None) -> TurnNode | None:
+        if row is None:
+            return None
+        return TurnNode(
+            turn_id=str(row["turn_id"]),
+            session_id=str(row["session_id"]),
+            branch_name=str(row["branch_name"]),
+            parent_turn_id=str(row["parent_turn_id"]) if row["parent_turn_id"] else None,
+            seq=int(row["seq"]),
+            role=str(row["role"]),
+            content=str(row["content"]),
+            model=str(row["model"]),
+            profile=str(row["profile"]),
+            checkpoint_id=str(row["checkpoint_id"]),
+            tokens_in=int(row["tokens_in"]),
+            tokens_out=int(row["tokens_out"]),
+            cost_usd=float(row["cost_usd"]),
+            created_at=float(row["created_at"]),
+            metadata=SessionStore._loads(row["metadata_json"]),
+        )
+
+    # -- session lifecycle -------------------------------------------------
+    def create_session(self, *, title: str = "", mode: str = "chat",
+                       session_id: str | None = None,
+                       metadata: dict | None = None) -> SessionRecord:
+        mode = str(mode or "chat").strip() or "chat"
+        if mode not in SESSION_MODES:
+            mode = "chat"
+        sid = str(session_id or "").strip() or new_session_id()
+        root_posix = "" if self.root is None else self.root.as_posix()
+        now = _now()
+        title = self._redact(str(title or "").strip())
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO sessions"
+                    "(session_id, project_root, title, mode, active_branch,"
+                    " head_turn_id, created_at, updated_at, metadata_json)"
+                    " VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+                    (sid, root_posix, title, mode, _DEFAULT_BRANCH, now, now,
+                     self._redact_json(metadata)))
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO branches"
+                    "(session_id, branch_name, head_turn_id, parent_branch,"
+                    " fork_turn_id, summary, worktree_path, worktree_branch,"
+                    " created_at)"
+                    " VALUES (?, ?, NULL, NULL, NULL, '', '', '', ?)",
+                    (sid, _DEFAULT_BRANCH, now))
+        return self.get_session(sid)  # type: ignore[return-value]
+
+    def get_session(self, session_id: str) -> SessionRecord | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+            # Allow a unique prefix, like `checkpoints.resolve_id`.
+            if row is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM sessions WHERE session_id LIKE ?",
+                    (sid + "%",)).fetchall()
+                if len(rows) == 1:
+                    row = rows[0]
+            return self._session_from_row(row)
+
+    def latest_session(self, *, mode: str = "") -> SessionRecord | None:
+        mode = str(mode or "").strip()
+        with self._lock:
+            if mode:
+                row = self._conn.execute(
+                    "SELECT * FROM sessions WHERE mode = ?"
+                    " ORDER BY updated_at DESC, rowid DESC LIMIT 1", (mode,)).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM sessions"
+                    " ORDER BY updated_at DESC, rowid DESC LIMIT 1").fetchone()
+            return self._session_from_row(row)
+
+    def list_sessions(self, *, limit: int = 20, mode: str = "") -> list[SessionRecord]:
+        limit = max(0, int(limit or 20))
+        mode = str(mode or "").strip()
+        with self._lock:
+            if mode:
+                rows = self._conn.execute(
+                    "SELECT * FROM sessions WHERE mode = ?"
+                    " ORDER BY updated_at DESC, rowid DESC LIMIT ?", (mode, limit)).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM sessions ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                    (limit,)).fetchall()
+        return [s for s in (self._session_from_row(r) for r in rows) if s is not None]
+
+    def _get_branch(self, session_id: str, branch_name: str) -> BranchRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM branches WHERE session_id = ? AND branch_name = ?",
+                (session_id, branch_name)).fetchone()
+            return self._branch_from_row(row)
+
+    def list_branches(self, session_id: str) -> list[BranchRecord]:
+        sid = str(session_id or "")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM branches WHERE session_id = ?"
+                " ORDER BY created_at ASC, rowid ASC", (sid,)).fetchall()
+        return [b for b in (self._branch_from_row(r) for r in rows) if b is not None]
+
+    # -- turn recording ----------------------------------------------------
+    def append_turn(self, session_id: str, role: str, content: str, *,
+                    branch_name: str | None = None, parent_turn_id: str | None = None,
+                    model: str = "", profile: str = "", checkpoint_id: str = "",
+                    tokens_in: int = 0, tokens_out: int = 0, cost_usd: float = 0.0,
+                    metadata: dict | None = None) -> TurnNode:
+        role = str(role or "user").strip().lower()
+        if role not in _TURN_ROLES:
+            role = "user"
+        sid = str(session_id or "")
+        content = str(content or "")
+        with self._lock:
+            sess_row = self._conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+            if sess_row is None:
+                raise ValueError(f"no such session: {session_id!r}")
+            branch = str(branch_name or "") or str(sess_row["active_branch"]) or _DEFAULT_BRANCH
+            # Ensure the branch row exists (fork may have been recorded out of
+            # band, or the session was created without one).
+            b_row = self._conn.execute(
+                "SELECT * FROM branches WHERE session_id = ? AND branch_name = ?",
+                (sid, branch)).fetchone()
+            now = _now()
+            parent = str(parent_turn_id or "") or None
+            if parent is None:
+                parent = (str(b_row["head_turn_id"]) if b_row is not None
+                          and b_row["head_turn_id"] else str(sess_row["head_turn_id"]) or None)
+            seq_row = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS m FROM turns"
+                " WHERE session_id = ? AND branch_name = ?", (sid, branch)).fetchone()
+            seq = int(seq_row["m"]) + 1
+            tid = new_turn_id()
+            redacted = self._redact(content)
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO turns"
+                    "(turn_id, session_id, branch_name, parent_turn_id, seq,"
+                    " role, content, model, profile, checkpoint_id, tokens_in,"
+                    " tokens_out, cost_usd, created_at, metadata_json)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (tid, sid, branch, parent, seq, role, redacted,
+                     str(model or ""), str(profile or ""), str(checkpoint_id or ""),
+                     int(tokens_in or 0), int(tokens_out or 0), float(cost_usd or 0.0),
+                     now, self._redact_json(metadata)))
+                self._conn.execute(
+                    "INSERT INTO branches(session_id, branch_name, head_turn_id,"
+                    " parent_branch, fork_turn_id, summary, worktree_path,"
+                    " worktree_branch, created_at)"
+                    " VALUES (?, ?, ?, NULL, NULL, '', '', '', ?)"
+                    " ON CONFLICT(session_id, branch_name) DO UPDATE SET"
+                    " head_turn_id = excluded.head_turn_id",
+                    (sid, branch, tid, now))
+                self._conn.execute(
+                    "UPDATE sessions SET head_turn_id = ?, active_branch = ?,"
+                    " updated_at = ? WHERE session_id = ?",
+                    (tid, branch, now, sid))
+        row = self._conn.execute(
+            "SELECT * FROM turns WHERE turn_id = ?", (tid,)).fetchone()
+        return self._turn_from_row(row)  # type: ignore[return-value]
+
+    def set_turn_checkpoint(self, turn_id: str, checkpoint_id: str) -> bool:
+        """Link an already-written turn to a checkpoint (BUG-5107).
+
+        The CLI persists the user turn at run start, before the task creates
+        its baseline checkpoint; this attaches that baseline once it exists so
+        `/rewind` restores the files that turn's task started from."""
+        tid = str(turn_id or "").strip()
+        cid = str(checkpoint_id or "").strip()
+        if not tid or not cid:
+            return False
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE turns SET checkpoint_id = ? WHERE turn_id = ?",
+                    (cid, tid))
+                return bool(cur.rowcount)
+
+    def get_turn(self, turn_id: str) -> TurnNode | None:
+        tid = str(turn_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM turns WHERE turn_id = ?", (tid,)).fetchone()
+            if row is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM turns WHERE turn_id LIKE ?",
+                    (tid + "%",)).fetchall()
+                if len(rows) == 1:
+                    row = rows[0]
+            return self._turn_from_row(row)
+
+    def lineage(self, session_id: str, *, turn_id: str | None = None,
+                branch_name: str | None = None) -> list[TurnNode]:
+        """Reconstruct the linear path root -> head (or root -> `turn_id`).
+
+        Follows `parent_turn_id` links from the head back to the root and
+        returns the turns in chronological order.
+        """
+        sid = str(session_id or "")
+        with self._lock:
+            if turn_id:
+                node = self.get_turn(turn_id)
+                if node is None or node.session_id != sid:
+                    return []
+            else:
+                if branch_name:
+                    b = self._get_branch(sid, branch_name)
+                    head = b.head_turn_id if b else None
+                else:
+                    sess = self.get_session(sid)
+                    head = sess.head_turn_id if sess else None
+                node = self.get_turn(head) if head else None
+            if node is None:
+                return []
+            chain: list[TurnNode] = []
+            seen: set[str] = set()
+            cur: TurnNode | None = node
+            while cur is not None and cur.turn_id not in seen:
+                seen.add(cur.turn_id)
+                chain.append(cur)
+                cur = self.get_turn(cur.parent_turn_id) if cur.parent_turn_id else None
+            chain.reverse()
+            return chain
+
+    # -- tree rendering ----------------------------------------------------
+    def render_tree(self, session_id: str, *, ascii_only: bool = False) -> str:
+        sid = str(session_id or "")
+        sess = self.get_session(sid)
+        if sess is None:
+            return f"(no session {sid!r})"
+        branches = self.list_branches(sid)
+        turns = self._all_turns(sid)
+        turn_by_id = {t.turn_id: t for t in turns}
+
+        branch_mark = "*" if ascii_only else "\u25cf"
+        turn_mark = "-" if ascii_only else "\u2022"
+
+        lines: list[str] = [
+            f"session {sid} [{sess.mode}] {sess.title or '(untitled)'}",
+            f"  project_root: {sess.project_root or '(global)'}",
+        ]
+        for b in branches:
+            active = b.branch_name == sess.active_branch
+            marker = f"{branch_mark} " if active else "  "
+            parent = f" (forked from {b.fork_turn_id})" if b.fork_turn_id else ""
+            summary = f" -- {b.summary}" if b.summary else ""
+            lines.append(f"  {marker}{b.branch_name}{' (active)' if active else ''}{parent}{summary}")
+            head = b.head_turn_id
+            chain: list[TurnNode] = []
+            seen: set[str] = set()
+            cur = turn_by_id.get(head) if head else None
+            while cur is not None and cur.turn_id not in seen:
+                seen.add(cur.turn_id)
+                chain.append(cur)
+                cur = turn_by_id.get(cur.parent_turn_id) if cur.parent_turn_id else None
+            chain.reverse()
+            for t in chain:
+                preview = " ".join(t.content.split())[:60]
+                cp = f" [{t.checkpoint_id}]" if t.checkpoint_id else ""
+                lines.append(f"      {turn_mark} {t.turn_id} {t.role}"
+                             f"{cp}: {preview}")
+        return "\n".join(lines)
+
+    def _all_turns(self, session_id: str) -> list[TurnNode]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM turns WHERE session_id = ? ORDER BY seq ASC",
+                (session_id,)).fetchall()
+        return [t for t in (self._turn_from_row(r) for r in rows) if t is not None]
+
+    # -- branching ---------------------------------------------------------
+    def fork_branch(self, session_id: str, new_branch: str, *,
+                    from_turn_id: str | None = None, summary: str = "",
+                    create_worktree: bool = False) -> BranchRecord:
+        sid = str(session_id or "")
+        name = self._safe_branch_name(new_branch)
+        if not name:
+            raise ValueError("branch name is empty")
+        with self._lock:
+            sess = self.get_session(sid)
+            if sess is None:
+                raise ValueError(f"no such session: {session_id!r}")
+            fork_turn = None
+            if from_turn_id:
+                fork_turn = self.get_turn(from_turn_id)
+                if fork_turn is None or fork_turn.session_id != sid:
+                    raise ValueError(f"no such turn {from_turn_id!r} in session {sid!r}")
+            parent_branch = fork_turn.branch_name if fork_turn else sess.active_branch
+            head = fork_turn.turn_id if fork_turn else None
+            now = _now()
+            worktree_path = ""
+            worktree_branch = ""
+            if create_worktree and self.root is not None:
+                try:
+                    from . import worktree
+                    wt_path = worktree.create(self.root, name)
+                    worktree_path = str(wt_path.resolve())
+                    worktree_branch = f"pedacito/{name}"
+                except Exception:
+                    # A worktree is best-effort: the branch is still recorded.
+                    worktree_path = ""
+                    worktree_branch = ""
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO branches(session_id, branch_name, head_turn_id,"
+                    " parent_branch, fork_turn_id, summary, worktree_path,"
+                    " worktree_branch, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT(session_id, branch_name) DO UPDATE SET"
+                    " head_turn_id = excluded.head_turn_id,"
+                    " parent_branch = excluded.parent_branch,"
+                    " fork_turn_id = excluded.fork_turn_id,"
+                    " summary = excluded.summary,"
+                    " worktree_path = excluded.worktree_path,"
+                    " worktree_branch = excluded.worktree_branch",
+                    (sid, name, head, parent_branch,
+                     fork_turn.turn_id if fork_turn else None,
+                     self._redact(str(summary or "")), worktree_path,
+                     worktree_branch, now))
+        return self._get_branch(sid, name)  # type: ignore[return-value]
+
+    def switch_branch(self, session_id: str, branch_name: str) -> BranchRecord:
+        sid = str(session_id or "")
+        name = self._safe_branch_name(branch_name)
+        with self._lock:
+            sess = self.get_session(sid)
+            if sess is None:
+                raise ValueError(f"no such session: {session_id!r}")
+            b = self._get_branch(sid, name)
+            if b is None:
+                raise ValueError(f"no such branch {name!r} in session {sid!r}")
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE sessions SET active_branch = ?, head_turn_id = ?,"
+                    " updated_at = ? WHERE session_id = ?",
+                    (name, b.head_turn_id, _now(), sid))
+        return b
+
+    def clone_session(self, session_id: str, *, from_turn_id: str | None = None,
+                      title: str = "") -> SessionRecord:
+        sid = str(session_id or "")
+        src = self.get_session(sid)
+        if src is None:
+            raise ValueError(f"no such session: {session_id!r}")
+        chain = self.lineage(sid, turn_id=from_turn_id)
+        new_sid = new_session_id()
+        new_title = (self._redact(str(title or "").strip())
+                     or self._redact(f"{src.title} (clone)"))
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO sessions(session_id, project_root, title, mode,"
+                    " active_branch, head_turn_id, created_at, updated_at,"
+                    " metadata_json) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+                    (new_sid, src.project_root, new_title, src.mode,
+                     _DEFAULT_BRANCH, _now(), _now(),
+                     self._redact_json(dict(src.metadata))))
+                self._conn.execute(
+                    "INSERT INTO branches(session_id, branch_name, head_turn_id,"
+                    " parent_branch, fork_turn_id, summary, worktree_path,"
+                    " worktree_branch, created_at) VALUES (?, ?, NULL, NULL, NULL,"
+                    " '', '', '', ?)",
+                    (new_sid, _DEFAULT_BRANCH, _now()))
+            # Remap parent links to fresh turn ids so PKs never collide.
+            id_map: dict[str, str] = {}
+            head = None
+            for t in chain:
+                new_tid = new_turn_id()
+                id_map[t.turn_id] = new_tid
+                parent = id_map.get(t.parent_turn_id) if t.parent_turn_id else None
+                head = new_tid
+                self._conn.execute(
+                    "INSERT INTO turns(turn_id, session_id, branch_name,"
+                    " parent_turn_id, seq, role, content, model, profile,"
+                    " checkpoint_id, tokens_in, tokens_out, cost_usd, created_at,"
+                    " metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (new_tid, new_sid, _DEFAULT_BRANCH, parent, t.seq, t.role,
+                     t.content, t.model, t.profile, t.checkpoint_id, t.tokens_in,
+                     t.tokens_out, t.cost_usd, t.created_at, self._dumps(t.metadata)))
+            self._conn.execute(
+                "UPDATE sessions SET head_turn_id = ? WHERE session_id = ?",
+                (head, new_sid))
+            self._conn.execute(
+                "UPDATE branches SET head_turn_id = ? WHERE session_id = ?"
+                " AND branch_name = ?", (head, new_sid, _DEFAULT_BRANCH))
+            self._conn.commit()
+        return self.get_session(new_sid)  # type: ignore[return-value]
+
+    # -- lockstep rewind ---------------------------------------------------
+    def rewind(self, session_id: str, target_turn_id: str, *,
+               restore_files: bool = True, force: bool = False) -> RewindResult:
+        sid = str(session_id or "")
+        target = str(target_turn_id or "").strip()
+        with self._lock:
+            sess = self.get_session(sid)
+            if sess is None:
+                raise ValueError(f"no such session: {session_id!r}")
+            turn = self.get_turn(target)
+            if turn is None or turn.session_id != sid:
+                raise ValueError(f"no such turn {target!r} in session {sid!r}")
+            checkpoint_id = turn.checkpoint_id
+            files_restored = 0
+            files_unchanged = 0
+            safety_id = ""
+            if restore_files and checkpoint_id and self.root is not None:
+                # Filesystem first: if it fails, the DB is left untouched, so
+                # the transcript and the workspace never diverge.
+                from . import checkpoints
+                try:
+                    res = checkpoints.restore_checkpoint(
+                        self.root, checkpoint_id, files=None)
+                except Exception as exc:
+                    return RewindResult(
+                        ok=False, session_id=sid, branch_name=turn.branch_name,
+                        target_turn_id=target, checkpoint_id=checkpoint_id,
+                        files_restored=0, files_unchanged=0,
+                        detail=f"{type(exc).__name__}: {exc}")
+                files_restored = len(res.get("restored") or [])
+                files_unchanged = len(res.get("identical") or [])
+                safety_id = str(res.get("safety_id") or "")
+            # One atomic DB transaction for both heads.
+            try:
+                with self._conn:
+                    self._conn.execute(
+                        "UPDATE branches SET head_turn_id = ? WHERE session_id = ?"
+                        " AND branch_name = ?", (target, sid, turn.branch_name))
+                    self._conn.execute(
+                        "UPDATE sessions SET head_turn_id = ?, active_branch = ?,"
+                        " updated_at = ? WHERE session_id = ?",
+                        (target, turn.branch_name, _now(), sid))
+            except Exception as exc:
+                return RewindResult(
+                    ok=False, session_id=sid, branch_name=turn.branch_name,
+                    target_turn_id=target, checkpoint_id=checkpoint_id,
+                    files_restored=files_restored, files_unchanged=files_unchanged,
+                    safety_checkpoint_id=safety_id,
+                    detail=f"{type(exc).__name__}: {exc}")
+            return RewindResult(
+                ok=True, session_id=sid, branch_name=turn.branch_name,
+                target_turn_id=target, checkpoint_id=checkpoint_id,
+                files_restored=files_restored, files_unchanged=files_unchanged,
+                safety_checkpoint_id=safety_id)
+
+    # -- handoff & export --------------------------------------------------
+    def handoff_payload(self, session_id: str, *, target_mode: str = "task",
+                        max_chars: int = 6000) -> dict[str, Any]:
+        sid = str(session_id or "")
+        sess = self.get_session(sid)
+        if sess is None:
+            return {"session_id": sid, "ok": False, "error": "no such session"}
+        chain = self.lineage(sid)
+        parts: list[str] = []
+        turns: list[dict[str, Any]] = []
+        total = 0
+        for t in chain:
+            role = t.role
+            body = t.content
+            turns.append({
+                "role": role, "content": body, "model": t.model,
+                "profile": t.profile, "checkpoint_id": t.checkpoint_id,
+                "turn_id": t.turn_id,
+            })
+            if role in ("system", "summary"):
+                line = body
+            else:
+                line = f"[{role}] {body}"
+            parts.append(line)
+            total += len(line)
+        text = "\n\n".join(parts)
+        truncated = len(text) > int(max_chars or 6000)
+        if truncated:
+            text = text[: int(max_chars or 6000)]
+        return {
+            "session_id": sid,
+            "ok": True,
+            "title": sess.title,
+            "mode": sess.mode,
+            "target_mode": target_mode,
+            "branch": sess.active_branch,
+            "prompt": text,
+            "turns": turns,
+            "char_count": len(text),
+            "truncated": truncated,
+        }
+
+    def export_jsonl(self, session_id: str, out_path: Path | None = None) -> Path:
+        sid = str(session_id or "")
+        sess = self.get_session(sid)
+        if sess is None:
+            raise ValueError(f"no such session: {session_id!r}")
+        turns = self._all_turns(sid)
+        if out_path is None:
+            if self.root is None:
+                base = config_mod.USER_STATE_DIR / GLOBAL_SESSIONS_SUBDIR
+            else:
+                base = state_dir(self.root, "sessions")
+            base.mkdir(parents=True, exist_ok=True)
+            out = base / f"{sid}.jsonl"
+        else:
+            out = Path(out_path)
+            if self.root is not None:
+                from . import security
+                out = security.resolve_safe_path(self.root, str(out))
+            out.parent.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for t in turns:
+            rec = {
+                "turn_id": t.turn_id, "session_id": t.session_id,
+                "branch_name": t.branch_name, "parent_turn_id": t.parent_turn_id,
+                "seq": t.seq, "role": t.role, "content": t.content,
+                "model": t.model, "profile": t.profile,
+                "checkpoint_id": t.checkpoint_id, "tokens_in": t.tokens_in,
+                "tokens_out": t.tokens_out, "cost_usd": t.cost_usd,
+                "created_at": t.created_at, "metadata": t.metadata,
+            }
+            lines.append(json.dumps(rec, ensure_ascii=False))
+        from . import fileio
+        fileio.write(out, "\n".join(lines) + ("\n" if lines else ""))
+        return out
+
+    def search_turns(self, query: str, *, limit: int = 20) -> list[TurnNode]:
+        q = str(query or "").strip()
+        if not q:
+            return []
+        limit = max(1, int(limit or 20))
+        needle = "%" + q.replace("\\", "\\\\").replace("%", "\\%") \
+                    .replace("_", "\\_") + "%"
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM turns WHERE content LIKE ? ESCAPE '\\'"
+                " ORDER BY created_at DESC, rowid DESC LIMIT ?", (needle, limit)).fetchall()
+        return [t for t in (self._turn_from_row(r) for r in rows) if t is not None]
+
+    # -- misc helpers ------------------------------------------------------
+    @staticmethod
+    def _safe_branch_name(name: str) -> str:
+        text = str(name or "").strip()
+        return "".join(c if c.isalnum() or c in "-_." else "-" for c in text)
