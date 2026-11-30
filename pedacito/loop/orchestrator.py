@@ -82,6 +82,8 @@ from .verify import (
     _new_static_errors,
     _post_edit_lint_incremental,
     _run_tests,
+    _restore_task_checks,
+    _strip_carried_context,  # noqa: F401 -- kept available to loop callers
     _static_enabled,
     _test_run_consent,
     _verify_unlaunchable,
@@ -1640,6 +1642,24 @@ def _run_ladder(root: Path, cfg, client, agent, idx, task: str, *,
                 apply: bool = True, review: bool = False,
                 answer_system: str | None = None,
                 is_repair: bool = False) -> TaskResult:
+    """Run a task ladder while keeping inferred verification flags task-local."""
+    saved_checks: dict[str, bool] | None = None
+    try:
+        if apply and not review and not is_repair:
+            saved_checks = _loop_attr(
+                "_infer_task_checks", _infer_task_checks)(root, cfg, task)
+        return _run_ladder_inner(
+            root, cfg, client, agent, idx, task, apply=apply, review=review,
+            answer_system=answer_system, is_repair=is_repair)
+    finally:
+        _loop_attr(
+            "_restore_task_checks", _restore_task_checks)(cfg, saved_checks)
+
+
+def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
+                apply: bool = True, review: bool = False,
+                answer_system: str | None = None,
+                is_repair: bool = False) -> TaskResult:
     """`_run_task_once`, plus the bounded recovery ladder: an unreachable or
     failing worker falls over to the `fallback` role's model, and a task that
     ends with NO edit applied gets one more attempt on the `escalate` role's
@@ -1654,10 +1674,6 @@ def _run_ladder(root: Path, cfg, client, agent, idx, task: str, *,
     from .. import roles as roles_mod
     from ..llm import BudgetExceeded, CancelledError
     cfg._task_mutations = []      # a fresh gather-mutation ledger per task
-    if apply and not review and not is_repair:
-        # BUG-211/216: a task that names its test/DOM command owes that
-        # check; repair prompts are harness diagnostics, not user text.
-        _infer_task_checks(root, cfg, task)
     # Files that exist BEFORE this task's gather: the repair test-lock (#46)
     # protects exactly these test files, never ones the task itself creates.
     _files = getattr(idx, "files", None)
