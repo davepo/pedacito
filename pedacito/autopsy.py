@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from . import __version__
 from . import events as events_mod
@@ -420,6 +421,35 @@ _HOME_POSIX_RE = re.compile(
 _TASK_CHECK_RE = re.compile(r"^\s*[-*]\s*\[([ xX!])\]\s*(.+?)\s*$")
 _LOUD_RE = re.compile(r"(?i)\b(error|warn|failed|failure|traceback|exception)\b")
 
+# Harness prompt dumps written verbatim to `log.txt` are not run evidence: they
+# only crowd out the timestamped log tail. The interface-contract block is the
+# largest offender, but the goal preamble and the "earlier notes" notice are
+# the same class of noise.
+_CONTRACT_START = "[PROJECT INTERFACE CONTRACTS"
+_CONTRACT_END = "[END INTERFACE CONTRACTS]"
+_LOG_NOISE_MARKERS = (
+    "Earlier notes predate these writes",
+    "ORIGINAL USER GOAL",
+)
+
+
+def _filter_log_lines(lines: list[str]) -> list[str]:
+    """Drop interface-contract dumps and prompt boilerplate from log lines."""
+    kept: list[str] = []
+    in_contract = False
+    for line in lines:
+        if in_contract:
+            if _CONTRACT_END in line:
+                in_contract = False
+            continue
+        if _CONTRACT_START in line:
+            in_contract = _CONTRACT_END not in line
+            continue
+        if any(marker in line for marker in _LOG_NOISE_MARKERS):
+            continue
+        kept.append(line)
+    return kept
+
 
 @dataclass(frozen=True)
 class DebugFinding:
@@ -462,6 +492,7 @@ class DebugReport:
     model_used: str
     model_status: str
     redaction_stats: dict[str, int]
+    model_fallback_reason: str = ""
 
 
 def _bump(stats: dict[str, int] | None, key: str, amount: int = 1) -> None:
@@ -642,6 +673,7 @@ def _collect_log_tail(root: Path, max_lines: int,
     if not text:
         return ()
     raw_lines = text.splitlines()
+    raw_lines = _filter_log_lines(raw_lines)
     loud = [ln for ln in raw_lines if _LOUD_RE.search(ln)]
     key_budget = max(1, max_lines // 2)
     key_lines = loud[-key_budget:]
@@ -692,7 +724,33 @@ def _collect_plan_progress(root: Path, cfg=None,
     return result
 
 
-_TASK_FIELD_RE = re.compile(r"^\*\*Task:\*\*\s*(.+)$", re.M)
+_TASK_FIELD_RE = re.compile(r"(?m)^\*\*Task:\*\*[ \t]*(.*)$")
+_CURRENT_TASK_RE = re.compile(r"(?m)^[ \t]*CURRENT TASK[ \t]*$")
+
+
+def _session_task(text: str) -> str:
+    """The user's real task title from a session log.
+
+    Auto runs write the assembled worker prompt into `**Task:**`: the
+    "ORIGINAL USER GOAL (background ...)" preamble first, then a `CURRENT TASK`
+    heading and the actual step. Session listings must show the step title,
+    never the boilerplate preamble.
+    """
+    match = _TASK_FIELD_RE.search(text)
+    if match is None:
+        return ""
+    current = _CURRENT_TASK_RE.search(text, match.end())
+    if current is not None:
+        for line in text[current.end():].splitlines():
+            if line.strip():
+                return line.strip()
+    first = match.group(1).strip()
+    if first.startswith("ORIGINAL USER GOAL"):
+        for line in text[match.end():].splitlines():
+            if line.strip() and not line.startswith("**"):
+                return line.strip()
+        return ""
+    return first
 
 
 def _collect_recent_sessions(root: Path, stats: dict[str, int]
@@ -716,7 +774,7 @@ def _collect_recent_sessions(root: Path, stats: dict[str, int]
         except OSError:
             continue
         task_match = _TASK_FIELD_RE.search(text)
-        task = task_match.group(1).strip() if task_match else ""
+        task = _session_task(text) if task_match else ""
         edits = sum(1 for line in text.splitlines()
                     if line.startswith(("- applied ", "- FAILED ")))
         clean_task = redact_debug_text(task, root=root, stats=stats)[:240]
@@ -837,6 +895,32 @@ def _collect_json_file(root: Path, rel: str,
     return cleaned if isinstance(cleaned, dict) else {}
 
 
+def _provider_label(cfg, root: Path,
+                    stats: dict[str, int] | None = None) -> str:
+    """A provider label, derived from `base_url` when `provider` is unset."""
+    raw = str(getattr(cfg, "provider", "") or "").strip()
+    if not raw:
+        base_url = str(getattr(cfg, "base_url", "") or "").strip()
+        if base_url:
+            label = ""
+            try:
+                from .config import endpoints as endpoints_mod
+                classify = getattr(endpoints_mod, "classify_endpoint", None)
+                if callable(classify):
+                    label = str(classify(base_url) or "")
+            except Exception:
+                label = ""
+            if not label:
+                try:
+                    parsed = urlparse(base_url)
+                except ValueError:
+                    parsed = None
+                label = (getattr(parsed, "hostname", "")
+                         or getattr(parsed, "netloc", "") or base_url).strip()
+            raw = label
+    return redact_debug_text(raw, root=root, stats=stats)[:80]
+
+
 def _capabilities(cfg, root: Path,
                   stats: dict[str, int] | None = None) -> dict[str, Any]:
     def flag(name: str, default: bool = False) -> bool:
@@ -864,8 +948,7 @@ def _capabilities(cfg, root: Path,
         "verify_dom": flag("verify_dom"),
         "model": redact_debug_text(str(getattr(cfg, "model", "") or ""),
                                    root=root, stats=stats)[:160],
-        "provider": redact_debug_text(str(getattr(cfg, "provider", "") or ""),
-                                      root=root, stats=stats)[:80],
+        "provider": _provider_label(cfg, root, stats),
         "active_profile": redact_debug_text(
             str(getattr(cfg, "active_profile", "") or ""), root=root,
             stats=stats)[:80],
@@ -950,7 +1033,7 @@ def _finding(category: str, summary: str, citation: str, evidence: str,
 
 _AUTOPSY_BUCKETS = {
     "timeout": "Environment Blocker",
-    "budget_stop": "Environment Blocker",
+    "budget_stop": "Capability/Config Mismatch",
     "permission_denial": "Capability/Config Mismatch",
     "context_overflow": "Capability/Config Mismatch",
     "schema_rejection": "Capability/Config Mismatch",
@@ -996,6 +1079,20 @@ def _deterministic_diagnosis(packet: DebugPacket
             "Toolchain probe did not find: " + ", ".join(missing) + ".",
             "env:toolchain", ", ".join(missing),
         ))
+    retired_marker = "verification check retired (environment blocker):"
+    retired_line = next(
+        ((index, line) for index, line in enumerate(packet.log_tail, 1)
+         if retired_marker in str(line).lower()), None)
+    if retired_line is not None:
+        index, line = retired_line
+        summary = ("A verification check was retired because the environment "
+                   "blocked it.")
+        duplicate = any(f.category == "Environment Blocker"
+                        and f.summary == summary for f in findings)
+        if not duplicate:
+            findings.append(_finding(
+                "Environment Blocker", summary, f"log:{index}", line,
+            ))
     if packet.autopsy.get("incomplete") and not findings:
         findings.append(_finding(
             "Harness Bug",
@@ -1144,6 +1241,7 @@ def synthesize_debug_report(packet: DebugPacket, *, client=None, cfg=None,
     bucket = "Unverified"
     actions: tuple[str, ...] = ()
     status = "skipped"
+    fallback_reason = ""
     if attempted:
         try:
             active = client
@@ -1154,17 +1252,24 @@ def synthesize_debug_report(packet: DebugPacket, *, client=None, cfg=None,
                 _extract_json_reply(_call_model(active, cfg, packet, stats)),
                 root=None, stats=stats)
             if parsed is None:
-                raise ValueError("malformed diagnosis")
-            findings, bucket, actions = parsed
-            status = "ok"
-        except Exception:
+                status = "fallback"
+                fallback_reason = "model reply did not match diagnosis schema"
+            else:
+                findings, bucket, actions = parsed
+                status = "ok"
+        except Exception as exc:
             status = "fallback"
+            fallback_reason = f"{type(exc).__name__}: {exc}"
+    if fallback_reason:
+        fallback_reason = redact_debug_text(
+            fallback_reason, root=None, stats=stats).strip()[:160]
     if status != "ok":
         findings, bucket, actions = _deterministic_diagnosis(packet)
     model_used = _packet_model(packet)
     markdown = render_debug_report_md(
         packet, findings, suspected_cause_bucket=bucket,
-        next_actions=actions, model_used=model_used, model_status=status)
+        next_actions=actions, model_used=model_used, model_status=status,
+        model_fallback_reason=fallback_reason)
     markdown = redact_debug_text(markdown, stats=stats)
     return DebugReport(
         schema=DEBUG_REPORT_SCHEMA,
@@ -1174,6 +1279,7 @@ def synthesize_debug_report(packet: DebugPacket, *, client=None, cfg=None,
         model_used=model_used,
         model_status=status,
         redaction_stats=dict(stats),
+        model_fallback_reason=fallback_reason,
     )
 
 
@@ -1194,6 +1300,7 @@ def render_debug_report_md(
     next_actions: tuple[str, ...] = (),
     model_used: str = "",
     model_status: str = "skipped",
+    model_fallback_reason: str = "",
 ) -> str:
     """The fixed, GitHub-issue/email-ready Markdown for one packet."""
     env = packet.environment
@@ -1281,6 +1388,11 @@ def render_debug_report_md(
     lines += [
         f"- Model: {model_used or '(unset)'}",
         f"- Model status: `{model_status}`",
+    ]
+    if model_fallback_reason:
+        lines.append(
+            f"- Fallback reason: {_md_escape_line(model_fallback_reason)}")
+    lines += [
         "",
         "## Suspected Harness vs. Environment Causes",
         "",
@@ -1355,6 +1467,7 @@ def debug_report_payload(report: DebugReport) -> dict[str, Any]:
         "findings": [asdict(finding) for finding in report.findings],
         "model_used": report.model_used,
         "model_status": report.model_status,
+        "model_fallback_reason": report.model_fallback_reason,
         "redaction_stats": stats,
     }
     cleaned = _redacted_payload(data, stats)
