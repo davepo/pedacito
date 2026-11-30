@@ -590,6 +590,49 @@ CLI_COMMANDS = [
         "common": True,
     },
     {
+        "name": "debug-report",
+        "usage": "pedacito debug-report [PROJECT] [--run ID] [--out FILE] "
+                 "[--no-model] [--json]",
+        "summary": "Write a standardized, shareable debug report for the last "
+                   "run: environment and config, failure timeline, classified "
+                   "findings, suspected harness-vs-environment cause and "
+                   "redacted evidence. Secrets, auth headers, usernames and home "
+                   "paths are redacted locally. Nothing is uploaded; you copy "
+                   "or attach it yourself.",
+        "keywords": ["debug report", "bug report", "share", "issue", "redacted",
+                     "diagnostics", "report a bug", "why did this fail",
+                     "send to maintainer", "debug packet"],
+        "examples": [
+            "pedacito debug-report .",
+            "pedacito debug-report . --no-model --out .pedacito/debug-report.md",
+            "pedacito debug-report . --run SESSION_ID --json",
+        ],
+        "flags": [
+            {"flag": "--run ID",
+             "help": "classify this run or session id (default: last)"},
+            {"flag": "--out FILE",
+             "help": "write the report here (.md, or .json with --json); a "
+                     "relative path must stay inside the project"},
+            {"flag": "--no-model",
+             "help": "offline: collect and render deterministically, with no "
+                     "model server call"},
+            {"flag": "--json", "help": "print the packet and report as JSON"},
+            {"flag": "--root DIR", "help": "project root"},
+        ],
+        "notes": [
+            "The deterministic packet is always produced offline. A model "
+            "diagnosis is attempted unless --no-model; any model failure falls "
+            "back to the deterministic diagnosis and model_status says which.",
+            "Redaction covers API keys and tokens, auth headers, usernames and "
+            "home paths. The report never contacts GitHub or any other service.",
+            "The GUI Project menu item 'Debug Report…' (also in the 'Why did "
+            "this fail?' dialog and the Run Report finish card) shows the same "
+            "report in a modal with Copy Markdown and Save .md buttons. Sharing "
+            "is always manual.",
+        ],
+        "common": True,
+    },
+    {
         "name": "redteam",
         "usage": "pedacito redteam [--mode deterministic|live] [--out FILE] [--json]",
         "summary": "Run the deterministic prompt-injection redteam corpus against "
@@ -5694,6 +5737,7 @@ _ES_SUMMARIES = {
     "cli:auto": "Convierte un objetivo en una lista de tareas y luego implementa cada una en un contexto nuevo. Sin --apply solo escribe o imprime el plan.",
     "cli:plan": "Valida una lista de tareas contra el índice antes de la ejecución Auto o Complex: contiene cada ruta nombrada, resuelve los símbolos explícitos, comprueba el orden de dependencias y previsualiza llamadores y pruebas. Las advertencias no bloquean; los errores definitivos salen con 1 y un plan inválido con 2.",
     "cli:autopsy": "Clasifica por qué falló la última ejecución a partir de sus eventos tipados registrados. Es de solo lectura y determinista: no llama al modelo ni vuelve a ejecutar nada. Gana la causa tipada más grave, con su evidencia redactada y sus próximos pasos; sin evidencia la causa es desconocida.",
+    "cli:debug-report": "Genera un informe de depuración estandarizado y listo para compartir de la última ejecución: entorno y configuración, cronología del fallo, hallazgos clasificados, causa sospechosa (arnés o entorno) y evidencia redactada. Los secretos, las cabeceras de autenticación, los nombres de usuario y las rutas de inicio se redactan en local. No se sube nada; tú lo copias o lo adjuntas.",
     "cli:tools": "Muestra qué herramientas se ofrecerían al modelo para una tarea, si cada una está activa o no, el motivo y el permiso que necesita. Usa el mismo filtro que el esquema real y no ejecuta nada. El comando /tools de la TUI muestra la misma vista.",
     "cli:reset": "Borra el estado de Pedacito de este proyecto (índice, planes, cachés, sesiones y respaldos); el código y los archivos de configuración no se tocan. No es un restablecimiento de la configuración.",
     "cli:undo": "Deshace la última ejecución: restaura el espacio de trabajo al estado anterior al checkpoint activo (o a la instantánea de respaldo más reciente en proyectos antiguos).",

@@ -196,6 +196,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito goal [PROJ] -c "..."` | Continuous `/goal` loop: iterate until the condition holds, with deterministic gates and an optional scout/verifier check, bounded by `--max-iterations` (default 10), `--max-cost` and `--max-minutes` (default 30). `--verify CMD` runs after each iteration; `--no-verifier` skips the model check; `--json` prints one summary object |
 | `pedacito plan --check [PLAN] [PROJECT]` | Validate a checklist against the index before an Auto or Complex run; `--impact` previews callers and tests. Exit 0 clean/warnings, 1 definite errors, 2 invalid. `pedacito plan --init [PROJECT]` writes a starter `PLAN.md` (refuses to overwrite without `--force`), and a missing checklist hints at both `--plan FILE` and `--init` |
 | `pedacito autopsy --last [PROJECT]` | Classify why the last run failed, from its recorded typed events; read-only, no model call. Exit 0 always |
+| `pedacito debug-report [PROJECT]` | Write a standardized, redacted Debug Report for sharing by hand (`--run ID`, `--out FILE`, `--no-model`, `--json`). Nothing is uploaded; see [`debug-report`](#debug-report-a-shareable-redacted-report) |
 | `pedacito tools [PROJECT] [--task TEXT]` | Show which tools the model is offered for a task, the reason each is on or off, and its permission; read-only. `--allow-tool NAME` on `ask`/`auto` restores one pruned tool for that task only |
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Show a run's prompt budget and provenance: section order, token counts, counting method, hashes and dispositions. `--compare` diffs ids/hashes/counts against an earlier run; never prompt text |
 | `pedacito new DIR -t "..."` | Start a project from scratch |
@@ -1044,6 +1045,51 @@ treated as failures.
 Exit codes: `0` clean or warnings only, `1` definite errors, `2` an invalid
 plan (unreadable, too large, without checklist tasks, or escaping its project).
 Auto and Complex stop only on `1` or `2`; warnings do not block a run.
+
+### `debug-report`: a shareable, redacted report
+
+```bash
+pedacito debug-report .                                  # Markdown on stdout
+pedacito debug-report . --no-model --out .pedacito/debug-report.md
+pedacito debug-report . --run SESSION_ID --json          # packet and report as JSON
+pdc debug-report .                                       # the same command, short name
+```
+
+`debug-report` writes one fixed Markdown report, ready to paste into an issue,
+chat or email. It has five sections: **Environment & Config** (OS, Python,
+toolchain, model and provider, capability flags), **Failure Timeline** (the
+autopsy category, the plan counts and the redacted log tail), **Classified
+Findings** (each with its citation and evidence), **Suspected Harness vs.
+Environment Causes** (a suspected bucket and next actions), and **Redacted
+Evidence Excerpts** (the typed autopsy evidence plus redaction counts). The
+`model_status` field says which diagnosis you got: `ok` (the model
+classified it), `fallback` (the model failed or its answer was malformed, so
+the deterministic diagnosis was used) or `skipped` (`--no-model`).
+
+The deterministic packet is always built offline. A model diagnosis is
+attempted unless you pass `--no-model`, and it uses the model you have
+configured. If that model is a hosted endpoint, the redacted packet is sent to
+it; use `--no-model` for a fully offline report.
+
+Redaction runs locally before anything is written. It masks API keys and
+tokens, HTTP `Authorization`, `Cookie` and `x-api-key` header values, OS
+usernames (`<USER>`), home directories (`<HOME>`) and project paths
+(`<PROJECT>`). Keep the report readable with `--out`: a relative path must
+stay inside the project, `.md` is expected (`.json` with `--json`), and the
+write passes the sensitive-file gate. The command exits `0` on success, `2`
+when `--out` is refused or has the wrong suffix, and `1` when the write fails.
+
+**Sharing is always manual.** The report never contacts GitHub or any other
+service, and no telemetry is sent. Review the file before you share it.
+
+In the GUI, the **Project ▾ → Debug Report…** item (also reachable from the
+"Why did this fail?" dialog and the Run Report finish card) opens the same
+report in a modal. The banner states that it is redacted locally and that
+nothing is sent automatically. The **Include model diagnosis (uses active
+model)** box is on by default; untick it for an offline report, then choose
+**Regenerate**. A status line shows the model status and the redaction counts.
+Use **Copy Markdown** to copy it, or **Save .md** to download it. The modal
+writes the text with `textContent` only.
 
 ### `autopsy` and `tools`: why a run failed, and which tools were offered
 

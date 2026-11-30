@@ -111,6 +111,7 @@ Full notes: [CHANGELOG.md](CHANGELOG.md#v052--2026-11-29).
 | **Parallel subagents** | `subagent_max_parallel` bounds concurrent subagents; read-only roles stay read-only | [CONFIG.md](docs/CONFIG.md) |
 | **Package manifest** | `pedacito-package.toml` declares what an extension or skill package needs | [SKILLS_AND_TOOLS.md](docs/SKILLS_AND_TOOLS.md#package-manifests-pedacito-packagetoml) |
 | **Prompt budget inspector** | `pedacito prompt --explain --last` and the GUI **Prompt** tab show each request section's order, token count, counting method, hash and kept/pruned state. Reports store hashes/counts, never prompt text; `--compare RUN_ID` diffs ids/hashes/counts | [USAGE.md](docs/USAGE.md#inspecting-the-prompt-budget) |
+| **Shareable debug report** | `pedacito debug-report` (and `pdc debug-report`) writes one standardized, redacted Markdown report: environment, failure timeline, classified findings, a suspected harness-vs-environment cause and redacted evidence. Secrets, auth headers, usernames and home paths are masked locally. The GUI **Project ▾ → Debug Report…** modal offers Copy Markdown and Save .md. Nothing is sent automatically; you share it yourself | [USAGE.md](docs/USAGE.md#debug-report-a-shareable-redacted-report) |
 
 Full notes: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 

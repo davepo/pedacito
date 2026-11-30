@@ -108,6 +108,7 @@ Notas completas: [CHANGELOG.md](CHANGELOG.md#v052--2026-11-29).
 | **Subagentes paralelos** | `subagent_max_parallel` acota los subagentes concurrentes; los roles de solo lectura siguen siendo de solo lectura | [CONFIG.md](docs/es/CONFIG.md) |
 | **Manifiesto de paquete** | `pedacito-package.toml` declara lo que necesita un paquete de extensión o habilidad | [SKILLS_AND_TOOLS.md](docs/es/SKILLS_AND_TOOLS.md#manifiestos-de-paquete-pedacito-packagetoml) |
 | **Inspector del presupuesto del prompt** | `pedacito prompt --explain --last` y la pestaña **Prompt** de la GUI muestran el orden, conteo de tokens, método de conteo, hash y estado de cada sección de la petición. Los informes guardan hashes/conteos, nunca el texto del prompt; `--compare RUN_ID` compara ids/hashes/conteos | [USAGE.md](docs/es/USAGE.md#inspeccionar-el-presupuesto-del-prompt) |
+| **Informe de depuración para compartir** | `pedacito debug-report` (y `pdc debug-report`) escribe un único informe Markdown estandarizado y redactado: entorno, cronología del fallo, hallazgos clasificados, causa sospechosa (arnés o entorno) y evidencia redactada. Las claves, cabeceras de autenticación, nombres de usuario y rutas de inicio se enmascaran en local. El modal **Proyecto ▾ → Informe de depuración…** de la GUI ofrece Copiar Markdown y Guardar .md. No se envía nada automáticamente; lo compartes tú | [USAGE.md](docs/es/USAGE.md#debug-report-un-informe-redactado-y-listo-para-compartir) |
 
 Notas completas: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 

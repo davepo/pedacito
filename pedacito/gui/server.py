@@ -1703,6 +1703,29 @@ def _autopsy(q, body=None):
     return 200, out
 
 
+@post("/api/debug-report")
+def _debug_report(q, body=None):
+    """The shareable Debug Report, the same redacted report `pdc debug-report`
+    writes. Local only: the Markdown is returned to this page and nothing is
+    uploaded; the user copies or saves it by hand."""
+    from .. import autopsy as autopsy_mod
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": i18n.t("gui.debug_report.no_project")}
+    run_id = str((body or {}).get("run") or "last").strip()[:200] or "last"
+    use_model = bool((body or {}).get("use_model", True))
+    client, cfg = _git_draft_client()
+    if not use_model:
+        client = None
+    if cfg is None:
+        cfg = _security_cfg()
+    report = autopsy_mod.generate_debug_report(
+        Path(root), cfg=cfg, run_id=run_id, client=client, use_model=use_model)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    return 200, {"ok": True, **autopsy_mod.debug_report_payload(report),
+                 "filename": f"pedacito-debug-report-{stamp}.md"}
+
+
 # --- non-blocking secret & credential guard ------------------------------------
 
 def _security_cfg():
