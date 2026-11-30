@@ -70,7 +70,8 @@
           search: opts.search || '', focusSearch: !!opts.search };
     UPD = { data: null, loaded: false, busy: false, err: '' };
     DEPS = { data: null, loaded: false, busy: false, err: '', installing: '' };
-    X.modal = PDC.modal(t('gui.settings', null, 'Settings'), h('div', { class: 'tip', text: t('common.loading', null, 'Loading\u2026') }), [{ label: t('common.close', null, 'Close') }]);
+    X.modal = PDC.modal(t('gui.settings', null, 'Settings'), h('div', { class: 'tip', text: t('common.loading', null, 'Loading\u2026') }), [{ label: t('common.close', null, 'Close') }], { wide: true });
+    if (X.modal && X.modal.box) X.modal.box.classList.add('settings-modal');
     X.body = X.modal.body;
     PDC.api('/api/settings').then(function (d) { X.data = d; pickDefaults(); render(); });
   };
@@ -1423,7 +1424,7 @@
         title: n + model,
         onclick: function () { X.profile = n; X.pending = {}; render(); }
       },
-        h('span', { class: 'pname grow ellip', text: n, title: n + model }),
+        h('span', { class: 'pname grow', text: n, title: n + model }),
         scoreChip,
         n === X.data.active_profile ? h('span', { class: 'tag act', text: 'active' }) : null,
         n === defName ? h('span', { class: 'tag', text: 'default' }) : null));

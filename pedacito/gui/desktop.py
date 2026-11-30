@@ -16,6 +16,7 @@ browser GUI automatically.
 from __future__ import annotations
 
 import importlib.util
+import sys
 import webbrowser
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ __all__ = [
     "desktop_available",
     "DesktopBridge",
     "launch",
+    "close_windows",
     "drag_drop_handler",
     "validate_drop_paths",
 ]
@@ -208,6 +210,34 @@ class DesktopBridge:
                 pass
         return {"ok": True, "url": url, "view": view, "title": title,
                 "native": opened_native}
+
+    def close_app(self) -> dict:
+        """Close all native pywebview windows for this desktop session."""
+        return {"ok": True, "closed": close_windows()}
+
+
+def close_windows() -> int:
+    """Destroy every open pywebview window without importing webview eagerly.
+
+    Called by ``pedacito.gui.server.shutdown_server`` when the user clicks Exit
+    inside the standalone desktop shell so the native window closes together
+    with the loopback server. Returns the number of windows destroyed.
+    """
+    webview = sys.modules.get("webview")
+    if webview is None:
+        return 0
+    windows = list(getattr(webview, "windows", None) or ())
+    closed = 0
+    for win in windows:
+        destroy = getattr(win, "destroy", None)
+        if not callable(destroy):
+            continue
+        try:
+            destroy()
+            closed += 1
+        except Exception:
+            pass
+    return closed
 
 
 def launch(server, url: str, *, project: str | None = None,
