@@ -2373,11 +2373,13 @@ class State:
                     return cal
                 except Exception:
                     return {}
-            calibration = dict(_cached_status_extra(
+            calibration = (dict(_cached_status_extra(
                 ("calibration",) + extras_key, _build_calibration))
+                if lite else _build_calibration())
         details = profile_catalog(cfg, calibration)
-        recent = list(_cached_status_extra(("recent",) + extras_key,
-                                           load_recent))
+        recent = (list(_cached_status_extra(("recent",) + extras_key,
+                                            load_recent))
+                  if lite else load_recent())
         snapshots = [p.name for p in (self.list_backups_cached(root)[:8]
                                       if root else [])]
         needs_setup = not USER_CONFIG.exists()

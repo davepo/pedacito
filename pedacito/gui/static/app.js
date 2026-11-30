@@ -574,7 +574,8 @@ function Term(el) {
 Term.prototype.newLine = function () {
   if (!this.el) return;
   const div = h('div', { class: 'tl' });
-  (this.frag || this.el).appendChild(div);
+  if (this.frag) this.frag.appendChild(div);
+  else this.el.appendChild(div);
   this.cur = div;
   this.lines.push(div);
   if (this.lines.length > this.max) { const old = this.lines.shift(); old.remove(); }
