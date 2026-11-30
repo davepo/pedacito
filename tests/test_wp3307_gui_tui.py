@@ -401,14 +401,15 @@ def test_gui_server_catches_client_disconnect_silently(capsys):
 def test_settings_profiles_list_has_ellipsis_title_and_score_chip():
     sjs = SETTINGS_JS.read_text(encoding="utf-8")
     css = APP_CSS.read_text(encoding="utf-8")
-    assert "pname grow ellip" in sjs
+    assert "pname grow" in sjs
+    assert "title: n + model" in sjs
     assert "scoreChip" in sjs
     assert "Number(cal.card_score || 0).toFixed(2)" in sjs
     pname_m = re.search(r"\.pname\s*\{([^}]*)\}", css)
     assert pname_m
     pbody = pname_m.group(1)
-    for prop in ("min-width: 0", "white-space: nowrap",
-                 "overflow: hidden", "text-overflow: ellipsis"):
+    for prop in ("min-width: 0", "white-space: normal",
+                 "overflow-wrap: anywhere"):
         assert prop in pbody
 
 
