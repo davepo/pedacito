@@ -284,6 +284,23 @@ def _task_named_tests(task: str) -> str:
     return " ".join(m.group(0).split()) if m else ""
 
 
+_CARRIED_CONTEXT_MARKERS = (
+    re.compile(r"(?m)^[ \t]*CONTEXT FROM PRIOR INVESTIGATION\b"),
+    re.compile(r"(?m)^[ \t]*### FAILED LIVE TEST:"),
+    re.compile(r"(?m)^[ \t]*### RETRY --"),
+    re.compile(r"\n\n[ \t]*EVIDENCE:"),
+    re.compile(r"\n\n[ \t]*(?:\[INTERFACE CONTRACTS\]|INTERFACE CONTRACTS\b)"),
+)
+
+
+def _strip_carried_context(task: str) -> str:
+    """Return the user-goal/task-title prefix, excluding injected context."""
+    text = (task or "").replace("\r\n", "\n")
+    starts = [match.start() for marker in _CARRIED_CONTEXT_MARKERS
+              if (match := marker.search(text))]
+    return text[:min(starts)].rstrip() if starts else text
+
+
 def _test_run_consent(cfg) -> bool:
     """Did the USER name a test command for this run -- via `test_command`
     or a `--verify` that is itself a test command?
@@ -350,7 +367,7 @@ _TASK_DOM_RE = re.compile(
     re.IGNORECASE)
 
 
-def _infer_task_checks(root, cfg, task: str) -> None:
+def _infer_task_checks(root, cfg, task: str) -> dict[str, bool]:
     """Turn on verify_tests/verify_dom when the task text names them.
 
     BUG-1003: both flags are ANDed with `allow_shell` at their consumers, so
@@ -359,9 +376,12 @@ def _infer_task_checks(root, cfg, task: str) -> None:
     it with "verify_tests/allow_shell is off". Enable honestly: announce a
     real enablement as one, and announce the boundary block as the boundary
     block it is."""
+    scoped = _loop_attr("_strip_carried_context", _strip_carried_context)(task)
+    saved: dict[str, bool] = {}
     shell = bool(getattr(cfg, "allow_shell", False))
-    named = _loop_attr("_task_named_tests", _task_named_tests)(task)
+    named = _loop_attr("_task_named_tests", _task_named_tests)(scoped)
     if named and not getattr(cfg, "verify_tests", False):
+        saved["verify_tests"] = False
         cfg.verify_tests = True
         if shell or _loop_attr("_test_run_consent", _test_run_consent)(cfg):
             print(f"  [task names '{named}'; enabling verify_tests for this "
@@ -376,8 +396,9 @@ def _infer_task_checks(root, cfg, task: str) -> None:
             workspace.log_event(root, f"verify_tests enabled but blocked: "
                                       f"'{named}' named, allow_shell off",
                                 "WARN")
-    m = _TASK_DOM_RE.search(task or "")
+    m = _TASK_DOM_RE.search(scoped or "")
     if m and not getattr(cfg, "verify_dom", False):
+        saved["verify_dom"] = False
         cfg.verify_dom = True
         dom_named = " ".join(m.group(0).split())
         if shell or getattr(cfg, "_dom_user_consent", False):
@@ -393,6 +414,15 @@ def _infer_task_checks(root, cfg, task: str) -> None:
             workspace.log_event(root, f"verify_dom enabled but blocked: "
                                       f"'{dom_named}' named, allow_shell off",
                                 "WARN")
+    return saved
+
+
+def _restore_task_checks(cfg, saved: dict[str, bool] | None) -> None:
+    """Restore verification flags temporarily enabled for one task."""
+    if not saved:
+        return
+    for key, value in saved.items():
+        setattr(cfg, key, value)
 
 
 def _merge_repair_results(results, new):
