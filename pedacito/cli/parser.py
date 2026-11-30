@@ -26,6 +26,13 @@ class _ConfigInitHelp(str):
         return f"write a starter config to {config.USER_CONFIG}"
 
 
+def _opt_text(key: str, fallback: str, lang: str | None = None) -> str:
+    """Localized help when the catalog has the key, otherwise a clear
+    English fallback (WP-5306 adds the debug-report keys)."""
+    text = i18n.t(key, lang=lang)
+    return fallback if text == key else text
+
+
 def _add_common(p, paths_nargs="+", dest="paths"):
     """Register the flags shared by the project subcommands. `paths_nargs="?"`
     lets a command run from the current directory with no argument (rpc); the
@@ -843,6 +850,34 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                            help=t("cli.autopsy.opt.run"))
     p_autopsy.add_argument("--json", action="store_true",
                            help=t("cli.autopsy.opt.json"))
+
+    p_debug = sub.add_parser(
+        "debug-report",
+        help=_opt_text("cli.cmd.debug_report",
+                       "write a redacted, shareable debug report",
+                       active_lang))
+    _add_common(p_debug, paths_nargs="?")
+    p_debug.add_argument(
+        "--run", dest="run", metavar="ID", default="last",
+        help=_opt_text("cli.debug_report.opt.run",
+                       "classify this run or session id (default: last)",
+                       active_lang))
+    p_debug.add_argument(
+        "--out", "-o", dest="out", metavar="FILE", default=None,
+        help=_opt_text("cli.debug_report.opt.out",
+                       "write the report here (.md, or .json with --json)",
+                       active_lang))
+    p_debug.add_argument(
+        "--no-model", dest="no_model", action="store_true",
+        help=_opt_text("cli.debug_report.opt.no_model",
+                       "offline: collect and render deterministically, with "
+                       "no model server call",
+                       active_lang))
+    p_debug.add_argument(
+        "--json", action="store_true",
+        help=_opt_text("cli.debug_report.opt.json",
+                       "print the packet and report as JSON",
+                       active_lang))
 
     p_redteam = sub.add_parser("redteam", help=t("cli.cmd.redteam"))
     p_redteam.add_argument("--mode", choices=("deterministic", "live"),
