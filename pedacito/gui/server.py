@@ -514,16 +514,27 @@ def _sessions_tree(q, body=None):
                 "root": "" if root is None else str(root),
                 "session_id": target,
                 "tree": tree,
-                "sessions": [
-                    {"session_id": s.session_id, "title": s.title,
-                     "mode": s.mode, "active_branch": s.active_branch,
-                     "head_turn_id": s.head_turn_id, "updated_at": s.updated_at}
-                    for s in sessions
-                ],
+                "sessions": [_session_summary_dict(s) for s in sessions],
                 "count": len(sessions),
             }
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _session_summary_dict(s) -> dict:
+    """One SessionStore session as the GUI picker renders it (additive)."""
+    return {
+        "session_id": s.session_id,
+        "title": s.title,
+        "mode": s.mode,
+        "active_branch": s.active_branch,
+        "head_turn_id": s.head_turn_id,
+        "updated_at": s.updated_at,
+        "pinned": bool(s.pinned),
+        "archived": bool(s.archived),
+        "git_branch": s.git_branch,
+        "pr_url": s.pr_url,
+    }
 
 
 def _sessions_handoff(sid: str, body: dict):
@@ -549,19 +560,131 @@ def _sessions_handoff(sid: str, body: dict):
     return 200, payload
 
 
+def _q1(query, key: str, default: str = "") -> str:
+    """First value of a `parse_qs` list parameter ('' when absent)."""
+    vals = (query or {}).get(key) or []
+    return str(vals[0]) if vals else default
+
+
+def _sessions_search(query, body=None):
+    """`GET /api/sessions/search`: FTS5 search over turn content + titles."""
+    from .. import session_store
+    q = _q1(query, "q").strip()
+    if not q:
+        return 400, {"ok": False, "detail": "A ?q= search query is required."}
+    scope = _q1(query, "scope", "repo").strip() or "repo"
+    branch = _q1(query, "branch").strip()
+    pr = _q1(query, "pr").strip()
+    archived = _q1(query, "archived", "0").lower() in ("1", "true", "yes")
+    root = _project_root()
+    try:
+        roots = session_store.discover_stores(root, scope=scope)
+        hits: list[dict] = []
+        seen: set[tuple] = set()
+        for r in roots:
+            with session_store.SessionStore(r) as store:
+                for h in store.search(q, limit=100, include_archived=archived,
+                                      git_branch=branch, pr_url=pr):
+                    key = (h.session_id, h.turn_id, h.role)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    hits.append({
+                        "session_id": h.session_id,
+                        "title": h.title,
+                        "mode": h.mode,
+                        "project_root": h.project_root,
+                        "git_branch": h.git_branch,
+                        "pr_url": h.pr_url,
+                        "pinned": h.pinned,
+                        "archived": h.archived,
+                        "updated_at": h.updated_at,
+                        "turn_id": h.turn_id,
+                        "role": h.role,
+                        "snippet": h.snippet,
+                        "rank": h.rank,
+                    })
+        return 200, {"ok": True, "query": q, "hits": hits}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _sessions_rename(sid: str, body: dict):
+    """`POST /api/sessions/<id>/rename`: `{"title": "..."}`."""
+    from .. import session_store
+    title = str((body or {}).get("title") or "").strip()
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    if not title:
+        return 400, {"ok": False, "detail": "A title is required."}
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            rec = store.rename_session(sid, title)
+            if rec is None:
+                return 404, {"ok": False, "detail": f"no such session {sid!r}"}
+        return 200, {"ok": True, "session": _session_summary_dict(rec)}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _sessions_pin(sid: str, body: dict):
+    """`POST /api/sessions/<id>/pin`: `{"pinned": true|false}`."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    pinned = bool((body or {}).get("pinned", False))
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            rec = store.set_pinned(sid, pinned)
+            if rec is None:
+                return 404, {"ok": False, "detail": f"no such session {sid!r}"}
+        return 200, {"ok": True, "session": _session_summary_dict(rec)}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _sessions_archive(sid: str, body: dict):
+    """`POST /api/sessions/<id>/archive`: `{"archived": true|false}`."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    archived = bool((body or {}).get("archived", False))
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            rec = store.set_archived(sid, archived)
+            if rec is None:
+                return 404, {"ok": False, "detail": f"no such session {sid!r}"}
+        return 200, {"ok": True, "session": _session_summary_dict(rec)}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
 def _sessions_route(method: str, path: str, query, body):
-    """Dispatch `/api/sessions` (tree) and `/api/sessions/<id>/handoff`."""
+    """Dispatch `/api/sessions` (tree) and `/api/sessions/<id>/{...}`."""
     parts = [p for p in path.split("/") if p]
     if method == "GET":
         if len(parts) == 2 or (len(parts) == 3 and parts[2] == "tree"):
             return _sessions_tree(query, body)
+        if len(parts) == 3 and parts[2] == "search":
+            return _sessions_search(query, body)
         return 404, {"ok": False, "detail": "not found"}
     if method == "POST":
         if len(parts) == 3 and parts[2] == "handoff":
             return _sessions_handoff(str((body or {}).get("session_id") or ""),
                                      body or {})
-        if len(parts) == 4 and parts[3] == "handoff":
-            return _sessions_handoff(parts[2], body or {})
+        if len(parts) == 4:
+            sid, sub = parts[2], parts[3]
+            if sub == "handoff":
+                return _sessions_handoff(sid, body or {})
+            if sub == "rename":
+                return _sessions_rename(sid, body or {})
+            if sub == "pin":
+                return _sessions_pin(sid, body or {})
+            if sub == "archive":
+                return _sessions_archive(sid, body or {})
         return 404, {"ok": False, "detail": "not found"}
     return 404, {"ok": False, "detail": "not found"}
 

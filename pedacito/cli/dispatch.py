@@ -397,12 +397,11 @@ def _main(argv=None) -> int:
     if args.cmd == "daemon":
         return _cmd_daemon(args)
 
-    # `agents` / `sessions` supervise a live daemon over loopback and need no
-    # model, config or index (offline == empty list / "daemon not running").
+    # `agents` supervises a live daemon over loopback (offline == empty list /
+    # "daemon not running"); `sessions` is the unified SessionStore picker.
     if args.cmd in ("agents", "sessions"):
         if args.cmd == "sessions":
-            args.action = "list"
-            args.session_id = ""
+            return _cmd_sessions(args)
         return _cmd_agents(args)
 
     # `acp` owns stdout for JSON-RPC 2.0. Point every human line at stderr
