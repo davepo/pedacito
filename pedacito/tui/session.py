@@ -20,7 +20,7 @@ from .. import workspace
 from .. import agent as agent_mod
 from .. import config as config_mod
 from .. import llm as llm_mod
-from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _SWAP_ARROW, _as_float, _as_int, _isatty, _safe_glyph, _screen_size, _untrusted_text, enable_vt_mode
+from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _SWAP_ARROW, _as_float, _as_int, _isatty, _safe_glyph, _screen_size, _untrusted_text, enable_vt_mode, screen_reader_requested
 from .commands import CommandsMixin
 from .input import InputMixin, _fuzzy_subsequence_score
 from .render import RenderMixin
@@ -33,12 +33,15 @@ SWITCHER_MAX_ROWS = 60
 def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
             initial_images: list[dict] | None = None,
             headless: bool = False, stdin=None, stdout=None,
-            client=None, apply: bool = True, lang: str | None = None) -> int:
+            client=None, apply: bool = True, lang: str | None = None,
+            screen_reader: bool | None = None) -> int:
     """Entry point for `pedacito tui`; returns the process exit code.
 
     `headless=True`, or any non-TTY stdin, reads commands from `stdin` and
     writes complete plain-text frames to `stdout`. This is the deterministic
-    path exercised on Linux and Windows CI without a real PTY.
+    path exercised on Linux and Windows CI without a real PTY. `screen_reader`
+    (None = from ACCESSIBLE, PEDACITO_SCREEN_READER or the config) selects the
+    linear screen-reader output instead of frames.
     """
     # Resolve through the package so a test or caller that replaces
     # ``pedacito.tui.TuiSession`` keeps steering the entry point, exactly as
@@ -47,7 +50,8 @@ def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
     session = session_cls(root, cfg, client=client, apply=apply,
                           headless=headless, stdin=stdin, stdout=stdout,
                           initial_task=initial_task,
-                          initial_images=initial_images, lang=lang)
+                          initial_images=initial_images, lang=lang,
+                          screen_reader=screen_reader)
     return session.run()
 
 
@@ -68,7 +72,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                  initial_images: list[dict] | None = None,
                  width: int | None = None, height: int | None = None,
                  color: bool | None = None, sidebar: bool = True,
-                 lang: str | None = None):
+                 lang: str | None = None,
+                 screen_reader: bool | None = None):
         self.root = Path(str(root)).expanduser().resolve()
         self.cfg = cfg if cfg is not None else config_mod.Config()
         self._active_plan_path: Path | None = None
@@ -93,12 +98,19 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self.initial_task = str(initial_task or "")
         self.width = int(width) if width else None
         self.height = int(height) if height else None
+        self.screen_reader = (screen_reader_requested(self.cfg)
+                              if screen_reader is None else bool(screen_reader))
+        if self.screen_reader:
+            # Line-based input keeps the terminal in cooked mode: no alternate
+            # screen, raw keys or cursor movement for a screen reader to read.
+            headless = True
         if headless is None:
             headless = not _isatty(self.stdin)
         self.headless = bool(headless) or not _isatty(self.stdin)
         if color is None:
             color = not self.headless
-        self.color = bool(color)
+        self._color_requested = bool(color)
+        self.color = self._color_requested and not self.screen_reader
         self.sidebar = bool(sidebar)
         self.sidebar_available = True
 
@@ -562,7 +574,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self.last_telemetry = snapshot
                 self._last_telemetry_key = key
                 self._dirty = True
-            if self.interactive and self._dirty:
+            if (self.interactive or self.screen_reader) and self._dirty:
                 self._redraw()
 
     # --- permissions -------------------------------------------------------

@@ -147,6 +147,8 @@ Pedacito TUI commands
   /collapse [N|all]         collapse tool-call card N (or all)
   /mouse [on|off]           SGR mouse wheel capture (F2); off keeps native
                             text selection and OS copy/paste
+  /a11y [on|off|status]     screen-reader mode: linear [STATUS] [TOOL] [DIFF]
+                            [PERMISSION] lines, no full-screen frame
   /map                      compact project map: indexed files and top symbols
   /files                    indexed files, with skipped and hidden counts
   /clear                    clear the transcript pane
@@ -292,6 +294,8 @@ Comandos de Pedacito TUI
   /expand [N|all]           expandir tarjeta de herramienta N (o todas)
   /collapse [N|all]         contraer tarjeta de herramienta N (o todas)
   /mouse [on|off]           captura de rueda del ratón SGR (F2)
+  /a11y [on|off|status]     modo lector de pantalla: líneas lineales [STATUS] [TOOL] [DIFF]
+                            [PERMISSION], sin marco de pantalla completa
   /map                      mapa compacto del proyecto: archivos y símbolos principales
   /files                    archivos indexados, con conteos de omitidos y ocultos
   /clear                    limpiar el panel de transcripción
@@ -411,6 +415,33 @@ class CommandsMixin:
                 i18n.t("tui.picard.off", lang=self.lang),
                 "system",
             )
+        self._dirty = True
+
+    def _a11y_command(self, arg: str) -> None:
+        """`/a11y [on|off|status]`: toggle the screen-reader linear output."""
+        raw = str(arg or "").strip().lower()
+        if raw == "status":
+            key = "tui.a11y.current_on" if self.screen_reader \
+                else "tui.a11y.current_off"
+            self._append(i18n.t(key, lang=self.lang), "system")
+            return
+        if raw in ("", "toggle"):
+            enable = not self.screen_reader
+        elif raw in ("on", "true", "yes", "1"):
+            enable = True
+        elif raw in ("off", "false", "no", "0"):
+            enable = False
+        else:
+            self._append(i18n.t("tui.a11y.usage", lang=self.lang), "error")
+            return
+        self.screen_reader = enable
+        self.color = self._color_requested and not enable
+        if enable:
+            # Only output produced from now on is announced linearly.
+            self._headless_sent = len(self.transcript)
+            self._headless_activity_sent = len(self.activity)
+        key = "tui.a11y.on" if enable else "tui.a11y.off"
+        self._append(i18n.t(key, lang=self.lang), "system")
         self._dirty = True
 
     def _set_lang(self, new_lang: str, *, persist: bool = True) -> str:
@@ -1446,6 +1477,9 @@ class CommandsMixin:
             return
         if cmd == "picard":
             self._picard_command(arg)
+            return
+        if cmd == "a11y":
+            self._a11y_command(arg)
             return
         if cmd == "image":
             self._image_command(arg)

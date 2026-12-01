@@ -406,8 +406,10 @@ review_timeout = 1800
 manage_gitignore = true
 create_ignore_file = true
 # gui_theme: colorscheme of `pedacito gui` (slate, light, daylight, nord,
-# midnight, jazz_solo, trapper_keeper, memphis_arcade, windbreaker). The GUI's
-# topbar picker writes this key; cosmetic only, never reloads the project.
+# midnight, jazz_solo, trapper_keeper, memphis_arcade, windbreaker,
+# high_contrast_dark, high_contrast_light; the high-contrast pair meets WCAG
+# AAA). The GUI's topbar picker writes this key; cosmetic only, never reloads
+# the project.
 gui_theme = "slate"
 # check_for_updates: quiet PyPI release check at startup (one anonymous GET,
 # cached 24 h; GUI banner, `pdc update`, TUI `/update`). false = fully offline.
@@ -421,14 +423,19 @@ update_channel = "stable"
 # picard_mode: Cosmetic Captain Picard Mode: relabels GUI/TUI submit, OK, Save,
 # Apply, Run, and Commit buttons to 'Make it so.'
 # picard_mode = false
+# screen_reader_mode: linear plain-text TUI output for screen readers ([STATUS],
+# [TOOL], [DIFF], [PERMISSION] lines; no cursor movement, box drawing or
+# spinners). ACCESSIBLE=1 and PEDACITO_SCREEN_READER=1 enable it too; `pdc tui
+# --screen-reader` and the TUI's /a11y command toggle it.
+# screen_reader_mode = false
 # Hosted native transports and provider catalog sync:
 # gemini_native = true
 # openai_responses = false
 # auto_refresh_model_catalog = true
 # api_key_keyring = ""          # e.g. "pedacito/openai" (requires pedacito[keyring])
-# language: interface language, "en" or "es". Menus, messages and the GUI/TUI
-# chrome localise from pedacito/locales/<code>.json; the CLI flag, PEDACITO_LANG
-# (alias PEDACITO_LANGUAGE) and this key feed i18n.detect_lang.
+# language: interface language: en, es, fr, de, pt-br, ja or zh. Menus, messages
+# and the GUI/TUI chrome localise from pedacito/locales/<code>.json; the CLI
+# flag, PEDACITO_LANG (alias PEDACITO_LANGUAGE) and this key feed i18n.detect_lang.
 # language = "en"
 # llm_reply_language: what language the model writes its prose in. "match_ui"
 # follows `language`; "es" forces neutral Latin American Spanish prose (code,

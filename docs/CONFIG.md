@@ -144,7 +144,7 @@ GitHub Dark), `light` (GitHub Light), `daylight` (warm paper), `nord` (modern da
 In the GUI, the palette button in the top bar opens the Theme Manager, which lists the same
 schemes and your custom themes.
 
-The `gui_theme` key in `config.toml` holds one of the same nine names; the GUI's Settings picker
+The `gui_theme` key in `config.toml` holds one of the same eleven names (the nine above plus the WCAG AAA pair `high_contrast_dark` and `high_contrast_light`, at 7:1 or more for all text); the GUI's Settings picker
 and the Theme Manager's scheme pills both write it. A browser with no `gui_theme` preference
 follows the theme selected in the Theme Manager or the TUI (`themes.json`); custom palettes are
 stored there too. A saved preference naming a removed legacy preset falls back to `slate`.
@@ -979,11 +979,13 @@ The tiers connect to two existing guards:
 
 ## Language & localization (`language`, `llm_reply_language`)
 
-Pedacito ships an English and a Spanish interface.
+Pedacito ships seven interface languages: English, Spanish, French, German, Brazilian Portuguese,
+Japanese and Simplified Chinese. Full Markdown documentation is provided in English and Spanish;
+the other five translate the interface only.
 
 | Setting | Values | Default | Meaning |
 |---|---|---|---|
-| `language` | `"en"` \| `"es"` | `"en"` | Interface language for menus, messages and the GUI/TUI chrome (catalogs in `pedacito/locales/<code>.json`). |
+| `language` | `"en"` \| `"es"` \| `"fr"` \| `"de"` \| `"pt-br"` \| `"ja"` \| `"zh"` | `"en"` | Interface language for menus, messages and the GUI/TUI chrome (catalogs in `pedacito/locales/<code>.json`). Region tags such as `pt-BR` or `zh-CN` are accepted. |
 | `llm_reply_language` | `"match_ui"` \| `"auto"` \| `"en"` \| `"es"` | `"match_ui"` | Language of the model's prose explanations. `match_ui` follows `language`, `auto` follows the language of your prompt, `en`/`es` force one. Code, identifiers and edit blocks are never translated. |
 
 Ways to choose the language, from highest to lowest precedence:
@@ -992,7 +994,7 @@ Ways to choose the language, from highest to lowest precedence:
 - **Environment:** `PEDACITO_LANG=es` (alias `PEDACITO_LANGUAGE`).
 - **Config:** `language = "es"` in your user or project config.
 - **GUI:** the `EN | ES` switcher in the top bar; the choice is saved to `language`.
-- **TUI:** `F3` toggles EN/ES, or type `/lang es`.
+- **TUI:** `F3` toggles EN/ES, or type `/lang` followed by any code above (for example `/lang pt-br`).
 
 ## Local image generation (`image_profile`, `allow_image_gen`)
 
@@ -1274,6 +1276,7 @@ config --reference` prints the annotated template. Key settings:
 | `update_channel` | `"stable"` | Which PyPI releases count as "latest": `"stable"` ignores pre/dev/rc/alpha/beta tags; `"any"` includes them. `PEDACITO_UPDATE_CHANNEL` overrides it like any other setting. See [Upgrading](INSTALLATION.md#upgrading). |
 | `show_update_reminder` | true | Show a concise 1-line active-development reminder on interactive TUI/chat exit (never in `--headless`, `--json`, `rpc`, `acp` or non-TTY pipes) and a subtle dismissible notice in the GUI reminding you to run `pedacito update` regularly. `false` opts out. |
 | `picard_mode` | false | Cosmetic Captain Picard Mode: relabels GUI/TUI submit, OK, Save, Apply, Run, and Commit buttons to `'Make it so.'` (with the original label preserved in the button tooltip); TUI `/picard [on\|off]` toggles it live. |
+| `screen_reader_mode` | false | Screen-reader TUI: linear plain-text output with `[STATUS]`, `[TOOL]`, `[DIFF]` and `[PERMISSION]` lines, no full-screen frame, no cursor movement, box drawing or spinners; `NO_COLOR` is honored. Also enabled by `ACCESSIBLE=1` or `PEDACITO_SCREEN_READER=1`, by `pdc tui --screen-reader`, and toggled in the TUI with `/a11y [on\|off\|status]`. |
 | `log_events` / `keep_events` | true / 20 | Local JSONL telemetry under `.pedacito/events/`. |
 | `summary_workers` / `refresh_summaries` | 0 / 12 | Concurrent summaries (0 = auto: hosted 4, local 1); units re-summarised after a task. |
 | `summary_batch` | 1 | Short units summarised N per request while indexing (fewer round-trips; unparsed lines fall back to single requests). |
@@ -1313,7 +1316,7 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `max_tokens_plan` | `2000` | Budgets for the two scaffold calls with no existing answer budget. |
 | `max_tokens_build` | `8000` | Output-token budget for the scaffold build call. |
 | `stream_usage` | `true` | Ask the server to report usage on streamed replies too (OpenAI `stream_options.include_usage`); without it the answer phase's token, cost, and cache-hit numbers are unknown. |
-| `language` | `"en"` | Interface language: "en" or "es". |
+| `language` | `"en"` | Interface language: "en", "es", "fr", "de", "pt-br", "ja" or "zh". |
 | `llm_reply_language` | `"match_ui"` | What language the model writes its prose explanations in. |
 | `benchmarks_dir` | `""` | Parent folder for the built-in model benchmark projects. |
 | `profiles` | `{}` | Named model profiles (`[profiles.NAME]` tables); managed by the Profiles tab and `pedacito models`. |

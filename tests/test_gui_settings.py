@@ -422,7 +422,8 @@ def test_import_auto_fixes_dotted_names(gui, dot_server):
 # --- gui_theme persistence, Auto-Tune, profile reasoning overrides --------------
 
 GUITHEMES = ["slate", "light", "daylight", "nord", "midnight", "jazz_solo",
-             "trapper_keeper", "memphis_arcade", "windbreaker"]
+             "trapper_keeper", "memphis_arcade", "windbreaker",
+             "high_contrast_dark", "high_contrast_light"]
 
 
 def test_gui_theme_is_an_enum_setting():

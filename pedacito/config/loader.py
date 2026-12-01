@@ -260,6 +260,10 @@ def _coerce(name: str, value, path: Path | None = None):
                 f"{where}{name} must be a table, e.g. "
                 f"[profiles.NAME.{name}] with keys underneath")
         return dict(value)
+    if name == "language":
+        from .. import i18n
+        if i18n.is_valid_lang(value):
+            return i18n.normalize_lang(value)
     if name in _ENUM_FIELDS:
         norm = str(value).strip().lower()
         if norm not in _ENUM_FIELDS[name]:
