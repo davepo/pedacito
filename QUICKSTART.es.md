@@ -1162,6 +1162,72 @@ solo el mapa está desactualizado.
 
 ---
 
+## Recorrido de v0.6.0
+
+Cada elemento de abajo es un recorrido breve por una función de v0.6.0. La referencia completa está en [docs/es/](docs/es/).
+
+### Espacios de trabajo entre repos
+
+Un espacio de trabajo trata varios repositorios como un solo proyecto. Pedacito encuentra por sí mismo los miembros de un monorepo, a partir de `pyproject.toml`, los workspaces de `package.json`, `[workspace]` en `Cargo.toml` y `go.work`. Los repos hermanos fuera del árbol se listan en `.pedacito/workspace.toml`, y Pedacito los lee solo después de que ejecutes `pedacito trust`.
+
+```bash
+pedacito workspace init --root ~/code/platform
+pedacito workspace list --root ~/code/platform
+pedacito workspace index --root ~/code/platform --json
+```
+
+### Flujos de trabajo
+
+Un flujo de trabajo es una especificación en `.pedacito/workflows/`, escrita en TOML o en un pequeño subconjunto de YAML. Solo se ejecuta cuando se lo pides. Cada nodo guarda un checkpoint al terminar, así que `resume` omite los nodos ya hechos, y un único presupuesto de costo y tiempo cubre toda la ejecución. NAME es el nombre del archivo de la especificación sin su extensión.
+
+```bash
+pedacito workflow list --personas
+pedacito workflow validate NAME
+pedacito workflow run NAME --max-cost 1.00 --max-minutes 20
+pedacito workflow status
+pedacito workflow resume RUN_ID
+```
+
+### Personas
+
+Una persona es un conjunto con nombre de instrucciones. Defínela en `.pedacito/agents/NAME.md` o en tu directorio de agentes de usuario, o usa una incluida: `planner`, `builder`, `reviewer`, `tester` o `documenter`. Una persona solo puede restringir el modo de permisos, la política de aprobación, las herramientas y los presupuestos, nunca ampliarlos. Pásala con `--persona` en `ask` o `chat`.
+
+```bash
+pedacito ask ~/code/anki -t "plan the leech threshold change" --persona planner
+pedacito chat ~/code/anki --persona reviewer
+```
+
+### Paquetes de modelos
+
+Un paquete de modelos reúne perfiles y sus tarjetas de calibración para que un equipo los comparta. La exportación quita las credenciales. Una importación solo muestra lo que contiene el paquete hasta que agregas `--apply`, que escribe sus perfiles y tarjetas en tu estado de usuario.
+
+```bash
+pedacito models pack export --pack-profile coder --out team-models.json
+pedacito models pack import team-models.json
+pedacito models pack import team-models.json --apply
+pedacito models pack list
+```
+
+### Modo lector de pantalla
+
+`pedacito tui --screen-reader` muestra texto plano y lineal: sin marco, sin dibujos de caja, sin códigos ANSI, y cada línea empieza con una etiqueta como `[STATUS]`, `[TOOL]`, `[DIFF]`, `[PERMISSION]`, `[ERROR]` o `[ANSWER]`. `ACCESSIBLE=1`, `PEDACITO_SCREEN_READER=1` o `screen_reader_mode = true` en la configuración también lo activan. Dentro de una sesión, `/a11y on`, `/a11y off` y `/a11y status` lo cambian.
+
+```bash
+pedacito tui ~/code/anki --screen-reader
+ACCESSIBLE=1 pedacito tui ~/code/anki
+```
+
+### Idiomas de la interfaz
+
+La interfaz está disponible en siete idiomas. `en` y `es` además tienen la documentación completa. `fr`, `de`, `pt-br`, `ja` y `zh` traducen solo la interfaz, así que su documentación sigue en inglés. Elige uno con `--lang`, con `/lang zh` en la TUI o con `PEDACITO_LANG`.
+
+```bash
+pedacito --lang pt-br tui ~/code/anki
+PEDACITO_LANG=ja pedacito gui ~/code/anki
+```
+
+---
+
 ## Novedades de la v0.3.3
 
 - **TUI enriquecida, sin paquetes extra.** Las ediciones se muestran como diffs en línea, y las llamadas
