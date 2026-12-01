@@ -657,3 +657,53 @@ def test_cli_workspace_index_refreshes_existing_root_index(
     refreshed = json.loads(capsys.readouterr().out)["indexed"][0]
     assert refreshed["files"] == 1
     assert refreshed["chunks"] == 2
+
+
+def test_r3_01_workspace_policy_file_fails_closed_when_untrusted_and_trusts_with_project(
+        tmp_path, monkeypatch, capsys):
+    from pedacito import config as config_mod
+    from pedacito.cli import cmd_tools
+    from pedacito.policy import PolicyRequest
+
+    root = tmp_path / "mono"
+    _write(root, {
+        "pyproject.toml": '[project]\nname = "mono"\n',
+        "packages/core/core_policy.toml": (
+            '[paths]\ndeny = ["secret.py"]\n'
+            '[commands]\ndeny = ["rm *"]\n'
+        ),
+        "packages/core/secret.py": "TOKEN = 1\n",
+        ".pedacito/workspace.toml": (
+            '[[roots]]\n'
+            'alias = "core"\n'
+            'path = "packages/core"\n'
+            'policy_file = "core_policy.toml"\n'
+        ),
+    })
+    manifest = root / ".pedacito" / "workspace.toml"
+    pf = root / "packages" / "core" / "core_policy.toml"
+    monkeypatch.setattr(config_mod, "TRUST_FILE", tmp_path / "trust.json")
+    monkeypatch.setattr(config_mod, "is_trusted",
+                        lambda p: Path(p).resolve() == manifest.resolve())
+
+    ws = MultiRepoWorkspace.discover(root, Config(permission_mode="workspace-write"))
+    try:
+        eng = ws.policy_for("core")
+        # Untrusted policy_file referenced by trusted workspace.toml fails closed!
+        dec = eng.evaluate(PolicyRequest("write", "secret.py"))
+        assert dec.decision == "deny"
+        assert "schema_error" in dec.matched_rule
+    finally:
+        ws.close()
+
+    # `pdc trust <root> --yes` trusts both workspace.toml AND its referenced policy_file.
+    monkeypatch.undo()
+    monkeypatch.setattr(config_mod, "TRUST_FILE", tmp_path / "trust.json")
+    args = SimpleNamespace(paths=[str(root)], root=str(root), yes=True,
+                           package=False, revoke=False)
+    assert cmd_tools._cmd_trust(args) == 0
+    out = capsys.readouterr().out
+    assert "workspace.toml" in out
+    assert "core_policy.toml" in out
+    assert config_mod.is_trusted(manifest)
+    assert config_mod.is_trusted(pf)
