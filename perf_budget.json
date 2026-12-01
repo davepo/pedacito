@@ -21,6 +21,14 @@
       "max_ms": 150,
       "median_of": 3
     },
+    "session_fts_search_ms": {
+      "max_ms": 100,
+      "median_of": 3
+    },
+    "gui_tab_switch_state_ms": {
+      "max_ms": 50,
+      "median_of": 5
+    },
     "read_batch_overhead_ms": {
       "max_ms": 100,
       "median_of": 3
