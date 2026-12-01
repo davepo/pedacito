@@ -21,11 +21,16 @@ branch names, a per-session state dir, dirty-tree handling (`refuse` /
 
 from __future__ import annotations
 
+import ctypes
+import json
+import os
 import shutil
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from . import fileio
 
@@ -448,6 +453,7 @@ def create_session_worktree(
                 fileio.copy_file_atomic(src, dst)
         state_path = dest / ".pedacito" / "sessions_state" / str(session_id)
         state_path.mkdir(parents=True, exist_ok=True)
+        record_owner_pid(state_path, session_id=str(session_id))
     except BaseException:
         _cleanup_partial(repo, dest, branch)
         raise
@@ -615,3 +621,539 @@ def remove_recorded_worktree(
     # than falsely claim orphan status.
     return False, ("no authoritative cross-process ownership/liveness proof is "
                    "available for this worktree/session; refusing cleanup")
+
+
+# ---------------------------------------------------------------------------
+# WP-5404: merge-back, cherry-pick, safe delete & cross-process orphan pruning
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class WorktreeMergeResult:
+    """Outcome of a merge/cherry-pick from a worktree back into the main repo."""
+
+    ok: bool
+    strategy: str          # "merge" | "cherry-pick"
+    worktree_name: str
+    branch: str
+    target_branch: str
+    commits_applied: int
+    deleted_worktree: bool
+    conflict_files: tuple[str, ...] = ()
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class OrphanPruneResult:
+    """Cross-process-safe orphan worktree pruning report."""
+
+    dry_run: bool
+    removed: tuple[str, ...]
+    skipped_active: tuple[str, ...]
+    skipped_dirty: tuple[str, ...]
+    skipped_unsafe: tuple[str, ...]
+
+
+def record_owner_pid(state_path: Path, pid: int | None = None, *,
+                     session_id: str = "") -> Path:
+    """Atomically write ``state_path / "owner.pid"`` with ownership metadata.
+
+    The file records ``{"pid", "session_id", "started_at"}`` so a later
+    cross-process prune can prove (via ``is_pid_alive``) whether the session
+    that created the worktree is still running. Written atomically through
+    ``fileio.write``.
+    """
+    state_path = Path(state_path)
+    payload = {
+        "pid": int(pid or os.getpid()),
+        "session_id": str(session_id or ""),
+        "started_at": time.time(),
+    }
+    owner_file = state_path / "owner.pid"
+    fileio.write(owner_file, json.dumps(payload, sort_keys=True))
+    return owner_file
+
+
+def _is_pid_alive_windows(pid: int) -> bool:
+    """Windows PID liveness probe via ``kernel32`` (never ``os.kill``)."""
+    process_query_limited_information = 0x1000
+    still_active = 259
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int,
+                                     ctypes.c_uint32)
+    kernel32.GetExitCodeProcess.restype = ctypes.c_int
+    kernel32.GetExitCodeProcess.argtypes = (ctypes.c_void_p,
+                                            ctypes.POINTER(ctypes.c_ulong))
+    kernel32.CloseHandle.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    handle = kernel32.OpenProcess(process_query_limited_information, False,
+                                  int(pid))
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == still_active
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Cross-platform PID liveness probe.
+
+    Returns ``False`` for ``pid <= 0``. On Windows it opens the process with
+    ``PROCESS_QUERY_LIMITED_INFORMATION`` and checks ``GetExitCodeProcess``
+    against ``STILL_ACTIVE`` (259); on POSIX it uses ``os.kill(pid, 0)``,
+    treating ``ProcessLookupError`` as dead and ``PermissionError`` as alive.
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            return _is_pid_alive_windows(pid)
+        except (OSError, AttributeError):
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _check_worktree_dir(repo: Path, dest: Path) -> str:
+    """Containment/ownership safety check for one worktree path.
+
+    Mirrors ``remove_recorded_worktree``'s guards: the ``.pedacito/worktrees``
+    base must be a real directory (no symlink/junction escape) and ``dest``
+    must resolve inside it without being a link itself. Returns ``""`` when
+    safe, otherwise a refusal reason.
+    """
+    from . import security
+
+    base = repo / ".pedacito" / "worktrees"
+    if base.is_symlink() or security.is_junction_or_reparse(base):
+        return "the .pedacito/worktrees base is a link; refusing to touch it"
+    try:
+        resolved_repo = repo.resolve()
+        resolved_base = base.resolve()
+    except OSError as exc:
+        return f"could not resolve the worktrees base: {exc}"
+    if not resolved_base.is_relative_to(resolved_repo):
+        return "the .pedacito/worktrees base escapes the repository; refusing"
+
+    if dest.is_symlink() or security.is_junction_or_reparse(dest):
+        return "worktree path is a link/reparse point; refusing to touch it"
+    try:
+        resolved = dest.resolve()
+    except OSError as exc:
+        return f"could not resolve worktree path: {exc}"
+    if not resolved.is_relative_to(resolved_base):
+        return ("worktree path is outside .pedacito/worktrees/; "
+                "refusing to touch it")
+    return ""
+
+
+def _worktree_branch(dest: Path) -> str:
+    """The branch checked out in a worktree ("" when unknown/detached)."""
+    try:
+        branch = _git(dest, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
+    except WorktreeError:
+        return ""
+    return "" if branch == "HEAD" else branch
+
+
+def diff_worktree(root: Path | str, name: str, *,
+                  max_chars: int = 120_000) -> dict[str, Any]:
+    """Return a redacted diff of a worktree against the main repo's HEAD.
+
+    The result is ``{ok, name, branch, base_branch, files_changed, commits,
+    diff, truncated, dirty}``. ``diff`` is bounded to ``max_chars`` and
+    redacted via ``safety.redact`` + ``security.redact_secrets_in_text`` so a
+    preview can never leak a secret into a UI.
+    """
+    from . import safety, security
+
+    repo = _root(root)
+    safe = _safe_name(name)
+    if not safe:
+        return {"ok": False, "name": name, "detail": "worktree name is empty"}
+
+    dest = repo / ".pedacito" / "worktrees" / safe
+    reason = _check_worktree_dir(repo, dest)
+    if reason:
+        return {"ok": False, "name": safe, "detail": reason}
+    if not (dest / ".git").exists():
+        return {"ok": False, "name": safe,
+                "detail": f"worktree '{safe}' does not exist"}
+
+    branch = _worktree_branch(dest)
+    base_branch = _git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
+    if base_branch == "HEAD":
+        base_branch = "HEAD"
+
+    files_changed: list[str] = []
+    commits: list[str] = []
+    try:
+        files_changed = _git(
+            repo, ["diff", "--name-only", f"{base_branch}..{branch}"]
+        ).splitlines() if branch else []
+        commits = _git(
+            repo, ["log", "--oneline", f"{base_branch}..{branch}"]
+        ).splitlines() if branch else []
+    except WorktreeError as exc:
+        return {"ok": False, "name": safe, "branch": branch,
+                "base_branch": base_branch, "files_changed": [],
+                "commits": [], "diff": "", "truncated": False, "dirty": False,
+                "detail": str(exc)}
+
+    try:
+        diff = _git_raw(repo, ["diff", f"{base_branch}..{branch}"]) \
+            if branch else ""
+    except WorktreeError as exc:
+        return {"ok": False, "name": safe, "branch": branch,
+                "base_branch": base_branch, "files_changed": files_changed,
+                "commits": commits, "diff": "", "truncated": False,
+                "dirty": False, "detail": str(exc)}
+
+    truncated = len(diff) > max_chars
+    if truncated:
+        diff = diff[:max_chars]
+    diff = security.redact_secrets_in_text(safety.redact(diff))
+
+    dirty = _dirty_in_worktree(dest)
+    return {"ok": True, "name": safe, "branch": branch,
+            "base_branch": base_branch, "files_changed": files_changed,
+            "commits": commits, "diff": diff, "truncated": truncated,
+            "dirty": dirty}
+
+
+def merge_worktree(
+    root: Path | str,
+    name: str,
+    *,
+    strategy: str = "merge",     # "merge" | "cherry-pick"
+    target_branch: str = "",     # default: current HEAD branch of main repo
+    delete_after: bool = False,
+    allow_secrets: bool = False,
+) -> WorktreeMergeResult:
+    """Merge or cherry-pick a worktree branch back into the main repo.
+
+    Refuses when the main repo is dirty, refuses on secret findings unless
+    ``allow_secrets=True``, runs argv-only ``git merge --no-ff`` or
+    ``git cherry-pick``, aborts cleanly on conflict (leaving the main repo
+    clean), and optionally removes the worktree + branch on success.
+    """
+    from . import security
+
+    repo = _root(root)
+    safe = _safe_name(name)
+    if not safe:
+        return WorktreeMergeResult(False, strategy, name, "", "", 0, False,
+                                   (), "worktree name is empty")
+    if strategy not in ("merge", "cherry-pick"):
+        return WorktreeMergeResult(False, strategy, safe, "", "", 0, False,
+                                   (),
+                                   f"unknown strategy {strategy!r}; choose "
+                                   "'merge' or 'cherry-pick'")
+
+    dest = repo / ".pedacito" / "worktrees" / safe
+    reason = _check_worktree_dir(repo, dest)
+    if reason:
+        return WorktreeMergeResult(False, strategy, safe, "", "", 0, False,
+                                   (), reason)
+    if not (dest / ".git").exists():
+        return WorktreeMergeResult(False, strategy, safe, "", "", 0, False,
+                                   (), f"worktree '{safe}' does not exist")
+
+    if is_dirty(repo):
+        return WorktreeMergeResult(
+            False, strategy, safe, "", "", 0, False, (),
+            "the main repository has uncommitted changes; commit or stash "
+            "them first")
+
+    branch = _worktree_branch(dest)
+    if not branch:
+        return WorktreeMergeResult(
+            False, strategy, safe, "", "", 0, False, (),
+            f"worktree '{safe}' is on a detached HEAD; cannot {strategy}")
+
+    target = str(target_branch or "").strip()
+    if not target:
+        target = _git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
+        if target == "HEAD":
+            target = "HEAD"
+
+    try:
+        commits = _git(
+            repo, ["rev-list", "--reverse", f"{target}..{branch}"]
+        ).split()
+    except WorktreeError as exc:
+        return WorktreeMergeResult(False, strategy, safe, branch, target, 0,
+                                   False, (), f"could not list commits: {exc}")
+    if not commits:
+        return WorktreeMergeResult(
+            False, strategy, safe, branch, target, 0, False, (),
+            f"worktree branch '{branch}' has no commits ahead of '{target}'")
+
+    try:
+        diff = _git_raw(repo, ["diff", f"{target}..{branch}"])
+    except WorktreeError as exc:
+        return WorktreeMergeResult(False, strategy, safe, branch, target, 0,
+                                   False, (), f"could not compute diff: {exc}")
+    findings = security.scan_text_for_secrets(diff, source_label=f"{branch} diff")
+    if findings and not allow_secrets:
+        return WorktreeMergeResult(
+            False, strategy, safe, branch, target, 0, False, (),
+            "refusing to merge: the diff contains secrets (re-run with "
+            "allow_secrets=True to override)")
+
+    try:
+        if strategy == "merge":
+            _git(repo, ["merge", "--no-ff", branch, "-m",
+                        f"Merge worktree '{safe}' into {target}"])
+        else:
+            _git(repo, ["cherry-pick", *commits])
+    except WorktreeError as exc:
+        conflict_files: list[str] = []
+        try:
+            conflict_files = _git(
+                repo, ["diff", "--name-only", "--diff-filter=U"]
+            ).splitlines()
+        except WorktreeError:
+            conflict_files = []
+        abort_cmd = (["merge", "--abort"] if strategy == "merge"
+                     else ["cherry-pick", "--abort"])
+        try:
+            _git(repo, abort_cmd)
+        except WorktreeError:
+            pass
+        return WorktreeMergeResult(
+            False, strategy, safe, branch, target, 0, False,
+            tuple(conflict_files),
+            f"{strategy} aborted cleanly (working tree restored): {exc}")
+
+    deleted = False
+    if delete_after:
+        deleted, _ = delete_worktree_safe(repo, safe, force=False,
+                                          delete_branch=True)
+    return WorktreeMergeResult(True, strategy, safe, branch, target,
+                               len(commits), deleted, (), "")
+
+
+def delete_worktree_safe(
+    root: Path | str,
+    name: str,
+    *,
+    force: bool = False,
+    delete_branch: bool = True,
+) -> tuple[bool, str]:
+    """Containment-checked removal of ``.pedacito/worktrees/<name>``.
+
+    Rejects symlink/junction escapes, refuses dirty worktrees unless
+    ``force=True``, removes the worktree registration and directory, and
+    optionally deletes its branch. Returns ``(ok, detail)``.
+    """
+    repo = _root(root)
+    safe = _safe_name(name)
+    if not safe:
+        return False, "worktree name is empty"
+
+    dest = repo / ".pedacito" / "worktrees" / safe
+    reason = _check_worktree_dir(repo, dest)
+    if reason:
+        return False, reason
+    if not (dest / ".git").exists():
+        return False, f"worktree '{safe}' does not exist"
+
+    if not force and _dirty_in_worktree(dest):
+        return False, (f"worktree '{safe}' has uncommitted changes (branch "
+                       f"'pedacito/{safe}' preserved); pass force=True to "
+                       "discard and remove")
+
+    branch = _worktree_branch(dest)
+
+    # Pedacito's own `.pedacito/` bookkeeping (sessions_state/owner.pid) is not
+    # user work, but `git worktree remove` refuses untracked files -- clear it
+    # first so a clean (non-force) removal can succeed.
+    bookkeeping = dest / ".pedacito"
+    if bookkeeping.exists():
+        shutil.rmtree(bookkeeping, ignore_errors=True)
+
+    args = ["worktree", "remove", str(dest)]
+    if force:
+        args.append("--force")
+    try:
+        _git(repo, args)
+    except WorktreeError as exc:
+        if dest.exists():
+            return False, f"failed to remove worktree '{safe}': {exc}"
+    try:
+        _git(repo, ["worktree", "prune"])
+    except WorktreeError:
+        pass
+
+    if delete_branch and branch:
+        try:
+            _git(repo, ["branch", "-D", branch])
+        except WorktreeError:
+            pass
+
+    return True, f"removed worktree '{safe}'"
+
+
+def _owner_pid_alive(worktree_dir: Path, sid: str) -> bool:
+    """True when a session's recorded ``owner.pid`` names a live process."""
+    owner_file = (worktree_dir / ".pedacito" / "sessions_state" / sid
+                  / "owner.pid")
+    try:
+        data = json.loads(owner_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    try:
+        pid = int(data.get("pid") or 0)
+    except (TypeError, ValueError):
+        return False
+    return is_pid_alive(pid)
+
+
+def _daemon_live_session_ids(state_dir: Path | str | None) -> set[str]:
+    """Live session ids from a running daemon (best-effort, never raises)."""
+    live: set[str] = set()
+    try:
+        from . import daemon
+        if daemon.read_daemon_info(state_dir) is None:
+            return live
+        code, body = daemon.daemon_request(
+            "GET", "/v1/sessions", state_dir=state_dir, timeout=2.0)
+        if code != 200:
+            return live
+        for ws in body.get("sessions") or []:
+            sid = ws.get("session_id") if isinstance(ws, dict) else None
+            if sid:
+                live.add(str(sid))
+    except Exception:
+        pass
+    return live
+
+
+def _gui_live_session_ids() -> set[str]:
+    """In-process GUI ``REGISTRY`` session ids (best-effort, never raises).
+
+    Only meaningful when the GUI server runs in this process; uses
+    ``sys.modules`` so a headless CLI call never imports the whole GUI stack.
+    """
+    import sys
+
+    live: set[str] = set()
+    core_mod = sys.modules.get("pedacito.gui.core")
+    if core_mod is None:
+        return live
+    reg = getattr(core_mod, "REGISTRY", None)
+    if reg is None:
+        return live
+    try:
+        for sid in reg.list_ids():
+            live.add(str(sid))
+    except Exception:
+        pass
+    return live
+
+
+def prune_orphaned_worktrees(
+    root: Path | str,
+    *,
+    active_session_ids: set[str] | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+    state_dir: Path | str | None = None,
+) -> OrphanPruneResult:
+    """Cross-process-safe orphan worktree pruning.
+
+    Only Pedacito-owned worktrees (carrying a
+    ``.pedacito/sessions_state/<sid>/`` marker) are considered. A worktree is
+    skipped when any of its session ids is live (explicit set, live daemon, or
+    in-process GUI registry) or when its recorded ``owner.pid`` is still
+    alive; dirty worktrees are skipped unless ``force=True``.
+    """
+    from . import security
+
+    repo = _root(root)
+    base = repo / ".pedacito" / "worktrees"
+
+    empty = OrphanPruneResult(dry_run, (), (), (), ())
+
+    if base.is_symlink() or security.is_junction_or_reparse(base):
+        return OrphanPruneResult(dry_run, (), (), (), (str(base),))
+    try:
+        resolved_repo = repo.resolve()
+        resolved_base = base.resolve()
+    except OSError:
+        return OrphanPruneResult(dry_run, (), (), (), (str(base),))
+    if not resolved_base.is_relative_to(resolved_repo):
+        return OrphanPruneResult(dry_run, (), (), (), (str(base),))
+    if not base.is_dir():
+        return empty
+
+    live = set(str(s) for s in (active_session_ids or ()))
+    live |= _daemon_live_session_ids(state_dir)
+    live |= _gui_live_session_ids()
+
+    removed: list[str] = []
+    skipped_active: list[str] = []
+    skipped_dirty: list[str] = []
+    skipped_unsafe: list[str] = []
+
+    for wt_dir in sorted(base.iterdir()):
+        name = wt_dir.name
+        if not wt_dir.is_dir():
+            continue
+        if wt_dir.is_symlink() or security.is_junction_or_reparse(wt_dir):
+            skipped_unsafe.append(name)
+            continue
+        try:
+            resolved = wt_dir.resolve()
+        except OSError:
+            skipped_unsafe.append(name)
+            continue
+        if not resolved.is_relative_to(resolved_base):
+            skipped_unsafe.append(name)
+            continue
+
+        sids = _session_ids_of(wt_dir)
+        if not sids:
+            skipped_unsafe.append(name)
+            continue
+
+        active = any(s in live for s in sids) or any(
+            _owner_pid_alive(wt_dir, s) for s in sids)
+        if active:
+            skipped_active.append(name)
+            continue
+
+        if not force and _dirty_in_worktree(wt_dir):
+            skipped_dirty.append(name)
+            continue
+
+        if dry_run:
+            removed.append(name)
+            continue
+        ok, _ = delete_worktree_safe(repo, name, force=force,
+                                     delete_branch=True)
+        if ok:
+            removed.append(name)
+        else:
+            skipped_dirty.append(name)
+
+    return OrphanPruneResult(dry_run, tuple(removed), tuple(skipped_active),
+                             tuple(skipped_dirty), tuple(skipped_unsafe))
