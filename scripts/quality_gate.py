@@ -36,6 +36,8 @@ _REQUIRED_PERF_KEYS = (
     "gui_api_state_poll_ms",
     "session_store_query_ms",
     "session_fts_search_ms",
+    "index_fts_query_ms",
+    "index_incremental_file_ms",
     "gui_tab_switch_state_ms",
     "read_batch_overhead_ms",
     "lean_prompt_max_tokens",
@@ -66,6 +68,8 @@ def load_perf_budget(path: Path = DEFAULT_BUDGET_PATH) -> dict[str, Any]:
         "gui_api_state_poll_ms",
         "session_store_query_ms",
         "session_fts_search_ms",
+        "index_fts_query_ms",
+        "index_incremental_file_ms",
         "gui_tab_switch_state_ms",
         "read_batch_overhead_ms",
     ):
@@ -650,6 +654,86 @@ def _measure_session_fts_search_ms(
     return statistics.median(samples), samples
 
 
+def _measure_index_fts_query_ms(
+    median_of: int,
+) -> tuple[float, list[float]]:
+    """Measure median SQLite FTS5 query latency over a small index store."""
+    from pedacito import index as index_mod
+    from pedacito.config import Config
+    from pedacito.index_store import IndexStore
+
+    cfg = Config()
+    cfg.log_events = False
+    cfg.log_sessions = False
+
+    samples: list[float] = []
+    with tempfile.TemporaryDirectory(prefix="pdc-index-fts-perf-") as td:
+        proj = Path(td) / "project"
+        proj.mkdir(parents=True)
+        for i in range(40):
+            (proj / f"mod_{i:02d}.py").write_text(
+                f'"""Module {i}."""\n\n'
+                f"def fn_{i}(x: int) -> int:\n"
+                f"    return x + {i}\n\n"
+                f"class Worker_{i}:\n"
+                f"    def run(self, value: int) -> int:\n"
+                f"        return fn_{i}(value)\n",
+                encoding="utf-8",
+            )
+        index_mod.build([str(proj)], cfg, root=proj, summarise=False,
+                        verbose=False)
+        # Keep the SQLite connection lifetime inside the temporary directory
+        # lifetime (releases WAL/SHM cleanly on Windows).
+        with IndexStore(proj) as store:
+            for _ in range(median_of):
+                started = time.perf_counter()
+                hits = store.search_fts("worker run")
+                samples.append((time.perf_counter() - started) * 1000.0)
+                if not hits:
+                    raise RuntimeError("IndexStore FTS query returned no hits")
+    return statistics.median(samples), samples
+
+
+def _measure_index_incremental_file_ms(
+    median_of: int,
+) -> tuple[float, list[float]]:
+    """Measure median single-file incremental AST reindex latency."""
+    from pedacito import index as index_mod
+    from pedacito.config import Config
+
+    cfg = Config()
+    cfg.log_events = False
+    cfg.log_sessions = False
+
+    samples: list[float] = []
+    with tempfile.TemporaryDirectory(prefix="pdc-index-incr-perf-") as td:
+        proj = Path(td) / "project"
+        proj.mkdir(parents=True)
+        for i in range(30):
+            (proj / f"mod_{i:02d}.py").write_text(
+                f'"""Module {i}."""\n\n'
+                f"def fn_{i}(x: int) -> int:\n"
+                f"    return x + {i}\n",
+                encoding="utf-8",
+            )
+        idx = index_mod.build([str(proj)], cfg, root=proj, summarise=False,
+                              verbose=False)
+        rel = "mod_00.py"
+        for i in range(median_of):
+            (proj / rel).write_text(
+                f'"""Module 0 edited {i}."""\n\n'
+                f"def fn_0(x: int) -> int:\n"
+                f"    return x + {i}\n\n"
+                f"def extra_{i}() -> None:\n"
+                f"    return None\n",
+                encoding="utf-8",
+            )
+            started = time.perf_counter()
+            index_mod.reindex_file(idx, rel, cfg, save=False)
+            samples.append((time.perf_counter() - started) * 1000.0)
+    return statistics.median(samples), samples
+
+
 def _measure_gui_tab_switch_state_ms(
     median_of: int,
 ) -> tuple[float, list[float]]:
@@ -818,6 +902,16 @@ def check_perf(
         int(fts_cfg["median_of"]))
     fts_limit = float(fts_cfg["max_ms"]) * multiplier
 
+    idx_fts_cfg = budgets["index_fts_query_ms"]
+    idx_fts_med, idx_fts_samples = _measure_index_fts_query_ms(
+        int(idx_fts_cfg["median_of"]))
+    idx_fts_limit = float(idx_fts_cfg["max_ms"]) * multiplier
+
+    idx_incr_cfg = budgets["index_incremental_file_ms"]
+    idx_incr_med, idx_incr_samples = _measure_index_incremental_file_ms(
+        int(idx_incr_cfg["median_of"]))
+    idx_incr_limit = float(idx_incr_cfg["max_ms"]) * multiplier
+
     tab_cfg = budgets["gui_tab_switch_state_ms"]
     tab_med, tab_samples = _measure_gui_tab_switch_state_ms(
         int(tab_cfg["median_of"]))
@@ -870,6 +964,20 @@ def check_perf(
             "base_max_ms": float(fts_cfg["max_ms"]),
             "scaled_max_ms": round(fts_limit, 2),
             "ok": fts_med <= fts_limit,
+        },
+        "index_fts_query_ms": {
+            "median_ms": round(idx_fts_med, 2),
+            "samples_ms": [round(x, 2) for x in idx_fts_samples],
+            "base_max_ms": float(idx_fts_cfg["max_ms"]),
+            "scaled_max_ms": round(idx_fts_limit, 2),
+            "ok": idx_fts_med <= idx_fts_limit,
+        },
+        "index_incremental_file_ms": {
+            "median_ms": round(idx_incr_med, 2),
+            "samples_ms": [round(x, 2) for x in idx_incr_samples],
+            "base_max_ms": float(idx_incr_cfg["max_ms"]),
+            "scaled_max_ms": round(idx_incr_limit, 2),
+            "ok": idx_incr_med <= idx_incr_limit,
         },
         "gui_tab_switch_state_ms": {
             "median_ms": round(tab_med, 2),
