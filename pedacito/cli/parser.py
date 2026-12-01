@@ -1026,11 +1026,42 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                            resume=False, jsonl=False, rpc=False)
 
     p_sessions = sub.add_parser("sessions", help=t("cli.cmd.sessions"))
+    p_sessions.add_argument("action", nargs="?", default="list",
+                            choices=("list", "search", "rename", "pin", "unpin",
+                                     "archive", "unarchive"),
+                            help="list (default), search, rename, pin, unpin, "
+                                 "archive or unarchive a session")
+    p_sessions.add_argument("target", nargs="?", default="",
+                            help="search query (search) or session id "
+                                 "(rename/pin/unpin/archive/unarchive)")
+    p_sessions.add_argument("value", nargs="?", default="",
+                            help="new title (rename)")
+    p_sessions.add_argument("-q", "--search", dest="search_query",
+                            metavar="QUERY", default="",
+                            help="search session content and titles (implies "
+                                 "the search action)")
+    p_sessions.add_argument("--scope", choices=("repo", "worktrees", "all"),
+                            default="repo",
+                            help="which stores to query (default: repo)")
+    p_sessions.add_argument("--branch", metavar="NAME", default="",
+                            help="only sessions on this git branch")
+    p_sessions.add_argument("--from-pr", dest="from_pr",
+                            metavar="URL_OR_NUM", default="",
+                            help="only sessions for this pull request (url or "
+                                 "number)")
+    p_sessions.add_argument("--archived", action="store_true",
+                            help="include archived sessions")
+    p_sessions.add_argument("--pinned", action="store_true",
+                            help="only pinned sessions")
+    p_sessions.add_argument("--limit", type=int, default=20,
+                            help="max sessions to show (default 20)")
     p_sessions.add_argument("--json", action="store_true",
                             help="print one JSON object")
     p_sessions.add_argument("--state-dir", default=None,
                             help="daemon state directory to read (default: "
                                  "the per-user state folder)")
+    p_sessions.add_argument("--project", default=None,
+                            help="project root (default: current directory)")
     p_sessions.set_defaults(apply=False, review=False, no_review=True,
                             refine=False, plan=False, no_plan=True,
                             resume=False, jsonl=False, rpc=False)

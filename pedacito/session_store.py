@@ -37,7 +37,7 @@ from .index import state_dir
 
 DB_NAME = "sessions.db"
 GLOBAL_SESSIONS_SUBDIR = Path("sessions") / "global"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _DEFAULT_BRANCH = "main"
 
@@ -76,6 +76,28 @@ class SessionRecord:
     created_at: float
     updated_at: float
     metadata: dict[str, Any] = field(default_factory=dict)
+    # --- v0.5.4 additive fields (defaults preserve full backwards compat) ---
+    pinned: bool = False
+    archived: bool = False
+    git_branch: str = ""
+    pr_url: str = ""
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    session_id: str
+    title: str
+    project_root: str
+    mode: str
+    git_branch: str
+    pr_url: str
+    pinned: bool
+    archived: bool
+    updated_at: float
+    turn_id: str          # "" when the match came from session title/metadata
+    role: str             # "user" | "assistant" | "tool" | "summary" | "title"
+    snippet: str          # bounded, redacted inline preview (<= 200 chars)
+    rank: float           # BM25 rank (lower is better); 0.0 on LIKE fallback
 
 
 @dataclass(frozen=True)
@@ -210,10 +232,19 @@ class SessionStore:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._closed = False
+        self._fts5_enabled = True
         with self._lock:
             self._conn.executescript(_SCHEMA_SQL)
+            prev = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+            ).fetchone()
+            try:
+                prev_version = int(prev[0]) if prev else 0
+            except (TypeError, ValueError):
+                prev_version = 0
+            self._migrate(prev_version)
             self._conn.execute(
-                "INSERT OR IGNORE INTO schema_meta(key, value) VALUES (?, ?)",
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
                 ("schema_version", str(SCHEMA_VERSION)))
             self._conn.commit()
 
@@ -231,6 +262,86 @@ class SessionStore:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+    # -- schema migration (v1 -> v2) --------------------------------------
+    def _migrate(self, prev_version: int) -> None:
+        """Idempotent v1 -> v2 upgrade: additive `sessions` columns, lookup
+        indexes, and the `turns_fts` FTS5 virtual table + sync triggers.
+
+        Runs inside `self._lock` (and is followed by a single commit in
+        `__init__`). If the SQLite build lacks FTS5 the virtual-table probe
+        raises `sqlite3.OperationalError`; we catch it, drop any partial FTS
+        objects, and flag `self._fts5_enabled = False` so `search()` falls back
+        to parameterized `LIKE`."""
+        cols = {row[1] for row in
+                self._conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        for name, decl in (
+            ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+            ("archived", "INTEGER NOT NULL DEFAULT 0"),
+            ("git_branch", "TEXT NOT NULL DEFAULT ''"),
+            ("pr_url", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if name not in cols:
+                self._conn.execute(
+                    f"ALTER TABLE sessions ADD COLUMN {name} {decl}")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_pinned_updated"
+            " ON sessions(pinned DESC, updated_at DESC)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_branch"
+            " ON sessions(git_branch)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_archived"
+            " ON sessions(archived)")
+        try:
+            self._create_fts()
+            if prev_version < 2:
+                self._conn.execute(
+                    "INSERT INTO turns_fts(rowid, session_id, turn_id, role,"
+                    " content)"
+                    " SELECT rowid, session_id, turn_id, role, content"
+                    " FROM turns")
+        except sqlite3.OperationalError:
+            self._fts5_enabled = False
+            self._drop_fts()
+
+    def _create_fts(self) -> None:
+        self._conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5("
+            "session_id UNINDEXED, turn_id UNINDEXED, role UNINDEXED, content,"
+            " tokenize='unicode61')")
+        self._conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS trg_turns_ai AFTER INSERT ON turns"
+            " BEGIN"
+            " INSERT INTO turns_fts(rowid, session_id, turn_id, role, content)"
+            " VALUES (new.rowid, new.session_id, new.turn_id, new.role,"
+            " new.content); END")
+        # `turns_fts` is an internal-content FTS5 table, so rows are removed
+        # with a plain `DELETE ... WHERE rowid = ...` (the FTS5 `'delete'`
+        # special command is only legal for external-content/contentless
+        # tables and would raise `SQL logic error`).
+        self._conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS trg_turns_ad AFTER DELETE ON turns"
+            " BEGIN"
+            " DELETE FROM turns_fts WHERE rowid = old.rowid; END")
+        self._conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS trg_turns_au AFTER UPDATE ON turns"
+            " BEGIN"
+            " DELETE FROM turns_fts WHERE rowid = old.rowid;"
+            " INSERT INTO turns_fts(rowid, session_id, turn_id, role, content)"
+            " VALUES (new.rowid, new.session_id, new.turn_id, new.role,"
+            " new.content); END")
+
+    def _drop_fts(self) -> None:
+        for trig in ("trg_turns_au", "trg_turns_ad", "trg_turns_ai"):
+            try:
+                self._conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
+            except sqlite3.OperationalError:
+                pass
+        try:
+            self._conn.execute("DROP TABLE IF EXISTS turns_fts")
+        except sqlite3.OperationalError:
+            pass
 
     # -- helpers -----------------------------------------------------------
     def _redact(self, text: str) -> str:
@@ -302,6 +413,10 @@ class SessionStore:
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
             metadata=SessionStore._loads(row["metadata_json"]),
+            pinned=bool(row["pinned"]) if "pinned" in row.keys() else False,
+            archived=bool(row["archived"]) if "archived" in row.keys() else False,
+            git_branch=str(row["git_branch"]) if "git_branch" in row.keys() else "",
+            pr_url=str(row["pr_url"]) if "pr_url" in row.keys() else "",
         )
 
     @staticmethod
@@ -345,7 +460,9 @@ class SessionStore:
     # -- session lifecycle -------------------------------------------------
     def create_session(self, *, title: str = "", mode: str = "chat",
                        session_id: str | None = None,
-                       metadata: dict | None = None) -> SessionRecord:
+                       metadata: dict | None = None,
+                       git_branch: str = "", pr_url: str = "",
+                       pinned: bool = False) -> SessionRecord:
         mode = str(mode or "chat").strip() or "chat"
         if mode not in SESSION_MODES:
             mode = "chat"
@@ -353,15 +470,22 @@ class SessionStore:
         root_posix = "" if self.root is None else self.root.as_posix()
         now = _now()
         title = self._redact(str(title or "").strip())
+        branch = str(git_branch or "").strip()
+        # Best-effort current-branch detection (outside `self._lock`: git is a
+        # subprocess and must never run while the store lock is held).
+        if not branch and self.root is not None:
+            branch = self._detect_git_branch()
+        pr = self._redact(str(pr_url or "").strip())
         with self._lock:
             with self._conn:
                 self._conn.execute(
                     "INSERT OR IGNORE INTO sessions"
                     "(session_id, project_root, title, mode, active_branch,"
-                    " head_turn_id, created_at, updated_at, metadata_json)"
-                    " VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+                    " head_turn_id, created_at, updated_at, metadata_json,"
+                    " pinned, archived, git_branch, pr_url)"
+                    " VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 0, ?, ?)",
                     (sid, root_posix, title, mode, _DEFAULT_BRANCH, now, now,
-                     self._redact_json(metadata)))
+                     self._redact_json(metadata), 1 if pinned else 0, branch, pr))
                 self._conn.execute(
                     "INSERT OR IGNORE INTO branches"
                     "(session_id, branch_name, head_turn_id, parent_branch,"
@@ -370,6 +494,17 @@ class SessionStore:
                     " VALUES (?, ?, NULL, NULL, NULL, '', '', '', ?)",
                     (sid, _DEFAULT_BRANCH, now))
         return self.get_session(sid)  # type: ignore[return-value]
+
+    def _detect_git_branch(self) -> str:
+        """Current git branch of `self.root` ('' when not a repo or git is
+        unavailable). Never raises."""
+        try:
+            from . import gitinfo
+            if gitinfo.is_repo(self.root):
+                return str(gitinfo.status(self.root).get("branch") or "")
+        except Exception:
+            pass
+        return ""
 
     def get_session(self, session_id: str) -> SessionRecord | None:
         sid = str(session_id or "").strip()
@@ -400,19 +535,279 @@ class SessionStore:
                     " ORDER BY updated_at DESC, rowid DESC LIMIT 1").fetchone()
             return self._session_from_row(row)
 
-    def list_sessions(self, *, limit: int = 20, mode: str = "") -> list[SessionRecord]:
+    def list_sessions(self, *, limit: int = 20, mode: str = "",
+                      include_archived: bool = False, pinned_only: bool = False,
+                      git_branch: str = "", pr_url: str = "") -> list[SessionRecord]:
+        """Sessions ordered by ``pinned DESC, updated_at DESC, rowid DESC``."""
         limit = max(0, int(limit or 20))
         mode = str(mode or "").strip()
+        branch = str(git_branch or "").strip()
+        pr = str(pr_url or "").strip()
+        where: list[str] = []
+        params: list[Any] = []
+        if mode:
+            where.append("mode = ?")
+            params.append(mode)
+        if not include_archived:
+            where.append("archived = 0")
+        if pinned_only:
+            where.append("pinned = 1")
+        if branch:
+            where.append("git_branch = ?")
+            params.append(branch)
+        if pr:
+            where.append("pr_url = ?")
+            params.append(pr)
+        sql = "SELECT * FROM sessions"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY pinned DESC, updated_at DESC, rowid DESC LIMIT ?"
+        params.append(limit)
         with self._lock:
-            if mode:
-                rows = self._conn.execute(
-                    "SELECT * FROM sessions WHERE mode = ?"
-                    " ORDER BY updated_at DESC, rowid DESC LIMIT ?", (mode, limit)).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM sessions ORDER BY updated_at DESC, rowid DESC LIMIT ?",
-                    (limit,)).fetchall()
+            rows = self._conn.execute(sql, params).fetchall()
         return [s for s in (self._session_from_row(r) for r in rows) if s is not None]
+
+    # -- metadata mutations ------------------------------------------------
+    def rename_session(self, session_id: str, title: str) -> SessionRecord | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        title = self._redact(str(title or "").strip())
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE sessions SET title = ?, updated_at = ?"
+                    " WHERE session_id = ?", (title, _now(), sid))
+                if not cur.rowcount:
+                    return None
+        return self.get_session(sid)
+
+    def set_pinned(self, session_id: str, pinned: bool) -> SessionRecord | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE sessions SET pinned = ?, updated_at = ?"
+                    " WHERE session_id = ?", (1 if pinned else 0, _now(), sid))
+                if not cur.rowcount:
+                    return None
+        return self.get_session(sid)
+
+    def set_archived(self, session_id: str, archived: bool) -> SessionRecord | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE sessions SET archived = ?, updated_at = ?"
+                    " WHERE session_id = ?", (1 if archived else 0, _now(), sid))
+                if not cur.rowcount:
+                    return None
+        return self.get_session(sid)
+
+    def update_git_meta(self, session_id: str, *, git_branch: str | None = None,
+                         pr_url: str | None = None) -> SessionRecord | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        sets: list[str] = []
+        params: list[Any] = []
+        if git_branch is not None:
+            sets.append("git_branch = ?")
+            params.append(str(git_branch or "").strip())
+        if pr_url is not None:
+            sets.append("pr_url = ?")
+            params.append(self._redact(str(pr_url or "").strip()))
+        if not sets:
+            return self.get_session(sid)
+        sets.append("updated_at = ?")
+        params.append(_now())
+        params.append(sid)
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    f"UPDATE sessions SET {', '.join(sets)} WHERE session_id = ?",
+                    params)
+                if not cur.rowcount:
+                    return None
+        return self.get_session(sid)
+
+    # -- full-text search --------------------------------------------------
+    def search(self, query: str, *, limit: int = 20,
+               include_archived: bool = False, git_branch: str = "",
+               pr_url: str = "") -> list[SearchHit]:
+        """FTS5 search over turn content plus session-title matching.
+
+        Returns `SearchHit` records with a bounded (<= 200 char) redacted
+        snippet. When FTS5 is unavailable the same query degrades to a
+        parameterized `LIKE` scan (rank 0.0)."""
+        q = str(query or "").strip()
+        if not q:
+            return []
+        limit = max(1, int(limit or 20))
+        branch = str(git_branch or "").strip()
+        pr = str(pr_url or "").strip()
+        with self._lock:
+            if self._fts5_enabled:
+                hits = self._search_fts5(q, limit, include_archived, branch, pr)
+            else:
+                hits = self._search_like(q, limit, include_archived, branch, pr)
+        return hits
+
+    @staticmethod
+    def _fts5_match(query: str) -> str:
+        """Quote every whitespace token so ``-``, ``:``, ``*``, quotes and
+        operators in user input can never raise `OperationalError`."""
+        parts = ['"' + tok.replace('"', '""') + '"' for tok in query.split()]
+        return " ".join(parts)
+
+    @staticmethod
+    def _bounded_snippet(text: str, limit: int = 200) -> str:
+        text = " ".join(str(text or "").split())
+        if len(text) <= limit:
+            return text
+        return text[:limit].rstrip() + "…"
+
+    def _session_filters(self, include_archived: bool, branch: str, pr: str
+                         ) -> tuple[str, list[Any]]:
+        """Shared WHERE fragment + params for search queries (sessions alias)."""
+        where: list[str] = []
+        params: list[Any] = []
+        if not include_archived:
+            where.append("s.archived = 0")
+        if branch:
+            where.append("s.git_branch = ?")
+            params.append(branch)
+        if pr:
+            where.append("s.pr_url = ?")
+            params.append(pr)
+        clause = (" AND " + " AND ".join(where)) if where else ""
+        return clause, params
+
+    def _search_fts5(self, q: str, limit: int, include_archived: bool,
+                     branch: str, pr: str) -> list[SearchHit]:
+        clause, params = self._session_filters(include_archived, branch, pr)
+        match = self._fts5_match(q)
+        sql = (
+            "SELECT t.turn_id, t.role, t.content, s.session_id, s.title,"
+            " s.project_root, s.mode, s.git_branch, s.pr_url, s.pinned,"
+            " s.archived, s.updated_at, bm25(turns_fts) AS rank,"
+            " snippet(turns_fts, 3, '', '', '…', 24) AS snip"
+            " FROM turns_fts"
+            " JOIN turns t ON t.turn_id = turns_fts.turn_id"
+            " JOIN sessions s ON s.session_id = t.session_id"
+            f" WHERE turns_fts MATCH ?{clause}"
+            " ORDER BY rank ASC LIMIT ?")
+        rows = self._conn.execute(sql, [match, *params, limit]).fetchall()
+        hits = [
+            SearchHit(
+                session_id=str(r["session_id"]),
+                title=str(r["title"]),
+                project_root=str(r["project_root"]),
+                mode=str(r["mode"]),
+                git_branch=str(r["git_branch"]),
+                pr_url=str(r["pr_url"]),
+                pinned=bool(r["pinned"]),
+                archived=bool(r["archived"]),
+                updated_at=float(r["updated_at"]),
+                turn_id=str(r["turn_id"]),
+                role=str(r["role"]),
+                snippet=self._redact(self._bounded_snippet(r["snip"])),
+                rank=float(r["rank"] or 0.0),
+            )
+            for r in rows
+        ]
+        hits.extend(self._search_titles(q, limit, include_archived, branch, pr,
+                                         seen={h.session_id for h in hits}))
+        return hits
+
+    def _search_titles(self, q: str, limit: int, include_archived: bool,
+                       branch: str, pr: str,
+                       seen: set[str] | None = None) -> list[SearchHit]:
+        seen = seen or set()
+        clause, params = self._session_filters(include_archived, branch, pr)
+        needle = "%" + q.replace("\\", "\\\\").replace("%", "\\%") \
+                     .replace("_", "\\_") + "%"
+        sql = ("SELECT * FROM sessions s WHERE s.title LIKE ? ESCAPE '\\'"
+               f"{clause}"
+               " ORDER BY s.pinned DESC, s.updated_at DESC, s.rowid DESC"
+               " LIMIT ?")
+        rows = self._conn.execute(sql, [needle, *params, limit]).fetchall()
+        hits: list[SearchHit] = []
+        for r in rows:
+            sid = str(r["session_id"])
+            if sid in seen:
+                continue
+            hits.append(SearchHit(
+                session_id=sid,
+                title=str(r["title"]),
+                project_root=str(r["project_root"]),
+                mode=str(r["mode"]),
+                git_branch=str(r["git_branch"]),
+                pr_url=str(r["pr_url"]),
+                pinned=bool(r["pinned"]),
+                archived=bool(r["archived"]),
+                updated_at=float(r["updated_at"]),
+                turn_id="",
+                role="title",
+                snippet=self._redact(self._bounded_snippet(r["title"])),
+                rank=0.0,
+            ))
+        return hits
+
+    def _search_like(self, q: str, limit: int, include_archived: bool,
+                     branch: str, pr: str) -> list[SearchHit]:
+        clause, params = self._session_filters(include_archived, branch, pr)
+        needle = "%" + q.replace("\\", "\\\\").replace("%", "\\%") \
+                     .replace("_", "\\_") + "%"
+        sql = ("SELECT t.turn_id, t.role, t.content, s.session_id, s.title,"
+               " s.project_root, s.mode, s.git_branch, s.pr_url, s.pinned,"
+               " s.archived, s.updated_at"
+               " FROM turns t JOIN sessions s ON s.session_id = t.session_id"
+               f" WHERE t.content LIKE ? ESCAPE '\\'{clause}"
+               " ORDER BY s.pinned DESC, s.updated_at DESC, t.rowid DESC"
+               " LIMIT ?")
+        rows = self._conn.execute(sql, [needle, *params, limit]).fetchall()
+        hits = [
+            SearchHit(
+                session_id=str(r["session_id"]),
+                title=str(r["title"]),
+                project_root=str(r["project_root"]),
+                mode=str(r["mode"]),
+                git_branch=str(r["git_branch"]),
+                pr_url=str(r["pr_url"]),
+                pinned=bool(r["pinned"]),
+                archived=bool(r["archived"]),
+                updated_at=float(r["updated_at"]),
+                turn_id=str(r["turn_id"]),
+                role=str(r["role"]),
+                snippet=self._redact(self._bounded_snippet(
+                    self._make_snippet(str(r["content"]), q))),
+                rank=0.0,
+            )
+            for r in rows
+        ]
+        hits.extend(self._search_titles(q, limit, include_archived, branch, pr,
+                                         seen={h.session_id for h in hits}))
+        return hits
+
+    @staticmethod
+    def _make_snippet(content: str, needle: str, limit: int = 200) -> str:
+        """A plain-text window of `content` around the first `needle` match."""
+        text = str(content or "")
+        low = text.lower()
+        idx = low.find(needle.lower())
+        if idx < 0:
+            return " ".join(text.split())[:limit]
+        start = max(0, idx - limit // 2)
+        end = min(len(text), idx + len(needle) + limit // 2)
+        window = text[start:end]
+        prefix = "…" if start > 0 else ""
+        suffix = "…" if end < len(text) else ""
+        return prefix + " ".join(window.split()) + suffix
 
     def _get_branch(self, session_id: str, branch_name: str) -> BranchRecord | None:
         with self._lock:
@@ -868,3 +1263,84 @@ class SessionStore:
     def _safe_branch_name(name: str) -> str:
         text = str(name or "").strip()
         return "".join(c if c.isalnum() or c in "-_." else "-" for c in text)
+
+
+def _resolved(root: Path | str | None) -> Path | None:
+    if root is None:
+        return None
+    try:
+        return Path(root).resolve()
+    except (OSError, ValueError):
+        return Path(root)
+
+
+def _gui_recent_roots() -> list[Path]:
+    """Project roots recorded in the GUI's ``gui_recent.json`` (best-effort)."""
+    try:
+        recent_file = config_mod.USER_CONFIG.parent / "gui_recent.json"
+        data = json.loads(recent_file.read_text(encoding="utf-8",
+                                                errors="replace"))
+        if not isinstance(data, list):
+            return []
+        roots: list[Path] = []
+        for entry in data:
+            if isinstance(entry, str) and entry.strip():
+                roots.append(Path(entry.strip()))
+        return roots
+    except (OSError, ValueError):
+        return []
+
+
+def discover_stores(root: Path | str | None, *,
+                    scope: str = "repo") -> list[Path | None]:
+    """Project roots (or ``None`` for the global store) to query.
+
+    - ``"repo"``: ``[resolved_root]`` (or ``[None]`` when ``root`` is None).
+    - ``"worktrees"``: the main repo root plus its ``.pedacito/worktrees/*``
+      directories.
+    - ``"all"``: the current repo, its worktrees, ``gui_recent.json`` projects,
+      and the global store (``None``). Deduplicated by resolved path."""
+    scope = str(scope or "repo").strip().lower()
+    if scope not in ("repo", "worktrees", "all"):
+        scope = "repo"
+    if scope == "repo":
+        return [_resolved(root)]
+
+    results: list[Path | None] = []
+    seen: set[str] = set()
+
+    def add(path: Path | None) -> None:
+        if path is None:
+            if None not in results:
+                results.append(None)
+            return
+        rp = _resolved(path)
+        if rp is None:
+            if None not in results:
+                results.append(None)
+            return
+        key = rp.as_posix() if rp is not None else ""
+        if key and key not in seen:
+            seen.add(key)
+            results.append(rp)
+
+    if root is not None:
+        add(root)
+        # Worktrees recorded under the main repo's .pedacito/worktrees/.
+        try:
+            main = _resolved(root)
+            if main is not None:
+                wt_dir = main / ".pedacito" / "worktrees"
+                if wt_dir.is_dir():
+                    for child in sorted(wt_dir.iterdir()):
+                        if child.is_dir():
+                            add(child)
+        except OSError:
+            pass
+
+    if scope == "all":
+        for recent in _gui_recent_roots():
+            add(recent)
+        add(None)  # global store
+
+    return results
