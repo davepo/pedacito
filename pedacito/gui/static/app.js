@@ -4065,6 +4065,55 @@ function HowPane() {
 // index, so each keystroke is one GET and no model work. Boundary matching
 // keeps an email (`user@example.com`) from opening it.
 
+// `@session:<id>` picks offer a closed session's distilled summary. chat.js owns
+// the menu and asks /api/context/suggest; this wraps that one request so a
+// `session:` or `ses` query also lists recent sessions. A pick inserts
+// `@session:<id>`, which select.py resolves to the bounded summary block.
+const SESSION_PICK_TTL_MS = 15000;
+let sessionPickCache = { at: 0, root: '', rows: [] };
+
+function sessionPickItems(query) {
+  const want = String(query || '').trim().toLowerCase();
+  const root = String((S.status && S.status.root) || '');
+  const fresh = Date.now() - sessionPickCache.at < SESSION_PICK_TTL_MS
+    && sessionPickCache.root === root;
+  const load = fresh ? Promise.resolve(sessionPickCache.rows)
+    : PDC.api('/api/sessions').then((j) => {
+      const rows = ((j && j.sessions) || []).filter((s) => !s.archived).map((s) => ({
+        kind: 'session',
+        label: s.title || s.session_id,
+        insert: '@session:' + s.session_id,
+        detail: (s.mode || 'chat') + ' \u00B7 ' + s.session_id,
+      }));
+      sessionPickCache = { at: Date.now(), root: root, rows: rows };
+      return rows;
+    }, () => []);
+  return load.then((rows) => rows.filter((x) => (
+    String(x.label) + ' ' + String(x.detail)).toLowerCase().indexOf(want) >= 0).slice(0, 8));
+}
+
+const ctxSuggestApi = PDC.api;
+PDC.api = (path, body, method) => {
+  const m = /^\/api\/context\/suggest\?q=([^&]*)$/.exec(String(path || ''));
+  if (!m || body !== undefined || method) return ctxSuggestApi(path, body, method);
+  let q = '';
+  try { q = decodeURIComponent(m[1]); } catch (e) { return ctxSuggestApi(path, body, method); }
+  const lower = q.toLowerCase();
+  if (lower.indexOf('session:') === 0) {
+    return sessionPickItems(q.slice('session:'.length)).then((items) => (
+      { ok: true, query: q, items: items, suggestions: items }));
+  }
+  if (lower.indexOf('ses') === 0) {
+    return Promise.all([ctxSuggestApi(path, body, method), sessionPickItems(q)])
+      .then(([j, picks]) => {
+        const files = (j && (j.items || j.suggestions)) || [];
+        const items = picks.concat(files).slice(0, 20);
+        return Object.assign({}, j, { items: items, suggestions: items });
+      });
+  }
+  return ctxSuggestApi(path, body, method);
+};
+
 // ---- persistent project rules (.pedacito/rules.md) --------------------------
 
 

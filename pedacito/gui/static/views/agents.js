@@ -311,10 +311,155 @@ function procsDialog() {
 const AGENT_ACTIVE = ['running', 'waiting_permission'];
 
 
+// Pedacito-owned git worktrees of this project: diff, merge or cherry-pick back
+// into the main checkout, delete, and prune orphans. Each click is one request;
+// the server re-checks every refusal (dirty main repo, secrets, conflicts).
+// Loaded when the drawer opens, not on the 3 s poll: each refresh runs git.
+function worktreesSection() {
+  const enc = (n) => encodeURIComponent(n);
+  const fallback = PDC.t('gui.worktrees.fail', null, 'Could not reach the GUI server for that action.');
+  const note = h('div', { class: 'muted small-text', style: 'margin-bottom:6px' });
+  const list = h('div', { class: 'agent-list' });
+  const pruneBtn = h('button', { class: 'small',
+    title: PDC.t('gui.worktrees.prune_title', null, 'remove worktrees whose session has ended and that have no uncommitted changes'),
+    text: PDC.t('gui.worktrees.prune', null, 'Prune orphaned'),
+    onclick: () => prune() });
+  const wrap = h('div', { style: 'margin-top:14px' },
+    h('div', { class: 'row', style: 'margin-bottom:6px' },
+      h('b', { text: PDC.t('gui.worktrees.title', null, 'Worktrees') }),
+      h('span', { class: 'grow' }),
+      pruneBtn),
+    note, list);
+
+  function refresh() {
+    PDC.api('/api/worktrees').then((j) => {
+      clear(list);
+      if (!j || !j.ok) { note.textContent = (j && j.detail) || fallback; return; }
+      const rows = j.worktrees || [];
+      note.textContent = rows.length
+        ? PDC.t('gui.worktrees.count', { count: rows.length }, rows.length + ' worktree(s) in this project')
+        : PDC.t('gui.worktrees.empty', null, 'No Pedacito worktrees in this project.');
+      rows.forEach((w) => list.appendChild(rowFor(w)));
+    }, () => { note.textContent = fallback; });
+  }
+
+  function toastResult(j, okText) {
+    if (j && j.ok) { PDC.toast(okText); refresh(); }
+    else PDC.toast((j && j.detail) || fallback, true);
+  }
+
+  function showDiff(w) {
+    PDC.api('/api/worktrees/' + enc(w.name) + '/diff').then((j) => {
+      if (!j || !j.ok) { PDC.toast((j && j.detail) || fallback, true); return; }
+      const base = j.base_branch || 'HEAD';
+      const files = j.files_changed || [];
+      const commits = j.commits || [];
+      const parts = [];
+      if (commits.length) parts.push(h('ul', { class: 'agent-files' }, commits.map((c) => h('li', { text: c }))));
+      if (files.length) parts.push(
+        h('div', { class: 'muted small-text', text: PDC.t('gui.worktrees.files', { count: files.length, base: base }, files.length + ' file(s) changed against ' + base) }),
+        h('ul', { class: 'agent-files' }, files.map((f) => h('li', { text: f }))));
+      if (j.truncated) parts.push(h('div', { class: 'muted small-text', text: PDC.t('gui.worktrees.truncated', null, 'Diff shortened to the first 120 KB.') }));
+      parts.push(h('pre', { class: 'diffwrap mono', style: 'max-height:60vh;overflow:auto;white-space:pre;margin:0',
+        text: j.diff || PDC.t('gui.worktrees.no_diff', { base: base }, 'No changes against ' + base + '.') }));
+      PDC.modal(PDC.t('gui.worktrees.diff_modal', { name: w.name }, 'Diff of worktree ' + w.name), h('div', {}, parts),
+        [{ label: 'Close' }], { wide: true });
+    }, () => PDC.toast(fallback, true));
+  }
+
+  function mergeDialog(w) {
+    const strategy = h('select', { title: PDC.t('gui.worktrees.strategy', null, 'how the commits come back') },
+      h('option', { value: 'merge', text: 'Merge (--no-ff)' }),
+      h('option', { value: 'cherry-pick', text: 'Cherry-Pick' }));
+    const del = h('input', { type: 'checkbox' });
+    const status = h('div', { class: 'muted small-text', style: 'margin-top:8px',
+      text: PDC.t('gui.worktrees.merge_hint', null, 'Refused while the main checkout has uncommitted changes or the diff holds secrets. A conflict is aborted and the main checkout is restored.') });
+    const result = h('div', {});
+    const body = h('div', {},
+      h('div', { class: 'row' }, strategy),
+      h('label', { class: 'chk', style: 'display:block;margin-top:10px' },
+        del, ' ' + PDC.t('gui.worktrees.delete_after', null, 'Delete worktree after merge')),
+      status, result);
+    let m = null;
+    const run = () => {
+      status.textContent = PDC.t('gui.worktrees.working', null, 'Working\u2026');
+      clear(result);
+      PDC.api('/api/worktrees/' + enc(w.name) + '/merge', {
+        strategy: strategy.value, delete_after: !!del.checked,
+        allow_secrets: false, target_branch: '' }).then((j) => {
+        if (j && j.ok) {
+          m.close();
+          PDC.toast(PDC.t('gui.worktrees.merged', { count: j.commits_applied || 0, target: j.target_branch || 'HEAD' },
+            'Applied ' + (j.commits_applied || 0) + ' commit(s) to ' + (j.target_branch || 'HEAD')
+            + (j.deleted_worktree ? ' \u00B7 worktree deleted' : '')));
+          refresh();
+          return;
+        }
+        status.textContent = '';
+        result.appendChild(h('div', { class: 'note-box err', text: (j && j.detail) || fallback }));
+        const files = (j && j.conflict_files) || [];
+        if (files.length) result.appendChild(h('ul', { class: 'agent-files' }, files.map((f) => h('li', { text: f }))));
+      }, () => { status.textContent = ''; result.appendChild(h('div', { class: 'note-box err', text: fallback })); });
+      return false;
+    };
+    m = PDC.modal(PDC.t('gui.worktrees.merge_title', { name: w.name }, 'Merge worktree ' + w.name),
+      body,
+      [{ label: 'Cancel' },
+       { label: PDC.t('gui.worktrees.merge_go', null, 'Merge'), primary: true, onclick: run }]);
+  }
+
+  function deleteWorktree(w) {
+    const text = w.dirty
+      ? PDC.t('gui.worktrees.delete_dirty', { name: w.name }, 'Worktree ' + w.name + ' has uncommitted changes. Delete it anyway? Those changes are lost.')
+      : PDC.t('gui.worktrees.delete_confirm', { name: w.name }, 'Delete worktree ' + w.name + (w.branch ? ' and its branch ' + w.branch : '') + '?');
+    PDC.confirm(text, PDC.t('gui.worktrees.delete', null, 'Delete'), true).then((ok) => {
+      if (!ok) return;
+      PDC.api('/api/worktrees/' + enc(w.name) + '/delete', { force: !!w.dirty, delete_branch: true })
+        .then((j) => toastResult(j, PDC.t('gui.worktrees.deleted', { name: w.name }, 'Deleted worktree ' + w.name + '.')),
+          () => PDC.toast(fallback, true));
+    });
+  }
+
+  function prune() {
+    pruneBtn.disabled = true;
+    PDC.api('/api/worktrees/prune', { dry_run: false, force: false }).then((j) => {
+      pruneBtn.disabled = false;
+      if (!j || !j.ok) { PDC.toast((j && j.detail) || fallback, true); return; }
+      PDC.toast(PDC.t('gui.worktrees.pruned', { removed: (j.removed || []).length },
+        'Pruned ' + (j.removed || []).length + ' orphaned worktree(s). Skipped '
+        + (j.skipped_active || []).length + ' active, ' + (j.skipped_dirty || []).length
+        + ' with changes, ' + (j.skipped_unsafe || []).length + ' unsafe.'));
+      refresh();
+    }, () => { pruneBtn.disabled = false; PDC.toast(fallback, true); });
+  }
+
+  function rowFor(w) {
+    return h('div', { class: 'note-box', style: 'margin-bottom:8px' },
+      h('div', { class: 'row' },
+        h('b', { class: 'mono ellip', text: w.name }),
+        h('span', { class: 'tag', text: w.branch || '(detached)' }),
+        w.dirty ? h('span', { class: 'tag warn', text: PDC.t('gui.worktrees.dirty', null, 'uncommitted') }) : null,
+        h('span', { class: 'grow' })),
+      h('div', { class: 'agent-actions' },
+        h('button', { class: 'small', text: PDC.t('gui.worktrees.diff', null, 'Diff'),
+          title: PDC.t('gui.worktrees.diff_title', null, 'show what this worktree changed against the main checkout'),
+          onclick: () => showDiff(w) }),
+        h('button', { class: 'small', text: PDC.t('gui.worktrees.merge', null, 'Merge / Cherry-Pick'),
+          title: PDC.t('gui.worktrees.merge_title_btn', null, 'bring this worktree back into the main checkout'),
+          onclick: () => mergeDialog(w) }),
+        h('button', { class: 'small danger', text: PDC.t('gui.worktrees.delete', null, 'Delete'),
+          onclick: () => deleteWorktree(w) })));
+  }
+
+  return { el: wrap, refresh: refresh };
+}
+
+
 function agentsDialog() {
   const list = h('div', { class: 'agent-list' });
   const status = h('div', { class: 'muted small-text', style: 'margin-bottom:8px' });
-  const body = h('div', {}, status, list);
+  const wt = worktreesSection();
+  const body = h('div', {}, status, list, wt.el);
   let timer = null;
   let closed = false;
   const stop = () => { closed = true; if (timer) clearInterval(timer); };
@@ -401,6 +546,7 @@ function agentsDialog() {
   }
   PDC.modal(PDC.t('gui.agents.title', null, 'Agents'), body, [{ label: 'Close' }], { wide: true, onClose: stop });
   poll();
+  wt.refresh();
   timer = setInterval(poll, 3000);
 }
 

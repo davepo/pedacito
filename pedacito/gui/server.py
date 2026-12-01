@@ -12,6 +12,7 @@ server (CSRF).
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import mimetypes
 import os
@@ -740,6 +741,37 @@ def _sessions_queue_post(sid: str, body: dict):
     return 400, {"ok": False, "detail": f"unknown queue action {action!r}"}
 
 
+def _sessions_import_summary(sid: str, body: dict):
+    """`POST /api/sessions/<id>/import-summary`: the bounded, redacted summary
+    a `@session:<id>` pin injects. Looks in the project store, then the global
+    store; never returns raw turns."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    limit = (body or {}).get("max_chars", session_store.SUMMARY_DEFAULT_CHARS)
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            res = store.distill_summary(sid, max_chars=limit)
+        if not res.get("ok"):
+            with session_store.SessionStore(None) as store:
+                res = store.distill_summary(sid, max_chars=limit)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+    if not res.get("ok"):
+        return 404, {"ok": False, "detail": f"no such session {sid!r}"}
+    return 200, {
+        "ok": True,
+        "session_id": res["session_id"],
+        "title": res["title"],
+        "mode": res["mode"],
+        "git_branch": res["git_branch"],
+        "summary": res["summary"],
+        "char_count": res["char_count"],
+        "truncated": res["truncated"],
+    }
+
+
 def _sessions_route(method: str, path: str, query, body):
     """Dispatch `/api/sessions` (tree) and `/api/sessions/<id>/{...}`."""
     parts = [p for p in path.split("/") if p]
@@ -769,6 +801,158 @@ def _sessions_route(method: str, path: str, query, body):
                 return _sessions_profile(sid, body or {})
             if sub == "queue":
                 return _sessions_queue_post(sid, body or {})
+            if sub == "import-summary":
+                return _sessions_import_summary(sid, body or {})
+        return 404, {"ok": False, "detail": "not found"}
+    return 404, {"ok": False, "detail": "not found"}
+
+
+# --- Worktree backend (WP-5404b): list, diff, merge, delete, prune ----------
+
+_WT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
+
+
+def _wt_name_ok(name: str) -> bool:
+    """A worktree name is spliced into a filesystem path and a git argv, so
+    only plain name characters pass; `..` and separators never get through."""
+    return bool(_WT_NAME_RE.match(name or "")) and ".." not in name
+
+
+def _worktree_rows(root) -> list:
+    """Pedacito-owned worktrees (direct children of .pedacito/worktrees)."""
+    from .. import worktree as wt
+    base = (Path(root) / ".pedacito" / "worktrees").resolve()
+    rows = []
+    for path, branch in wt.list_paths(root):
+        p = Path(path)
+        try:
+            if p.resolve().parent != base:
+                continue
+        except OSError:
+            continue
+        if not _wt_name_ok(p.name):
+            continue
+        try:
+            dirty = bool(wt.is_dirty(p))
+        except (wt.WorktreeError, OSError):
+            dirty = False
+        rows.append({
+            "name": p.name,
+            "path": str(p),
+            "branch": _agent_text(branch.replace("refs/heads/", "", 1), 200),
+            "dirty": dirty,
+        })
+    return rows
+
+
+def _worktrees_list(q, body=None):
+    from .. import worktree as wt
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "Open a project to manage its worktrees."}
+    try:
+        rows = _worktree_rows(root)
+    except wt.WorktreeError as exc:
+        return 400, {"ok": False, "detail": _agent_text(exc, 500)}
+    return 200, {"ok": True, "worktrees": rows, "count": len(rows)}
+
+
+def _worktrees_diff(name: str):
+    from .. import worktree as wt
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "Open a project to manage its worktrees."}
+    res = wt.diff_worktree(root, name)
+    if not res.get("ok"):
+        detail = _agent_text(res.get("detail") or "", 500)
+        code = 404 if "does not exist" in detail else 400
+        return code, {"ok": False, "detail": detail}
+    return 200, {
+        "ok": True,
+        "name": res["name"],
+        "branch": _agent_text(res.get("branch"), 200),
+        "base_branch": _agent_text(res.get("base_branch"), 200),
+        "files_changed": [_agent_text(f, 300) for f in res.get("files_changed") or []][:500],
+        "commits": [_agent_text(c, 300) for c in res.get("commits") or []][:200],
+        "diff": res.get("diff") or "",
+        "truncated": bool(res.get("truncated")),
+        "dirty": bool(res.get("dirty")),
+    }
+
+
+def _worktrees_merge(name: str, body: dict):
+    from .. import worktree as wt
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "Open a project to manage its worktrees."}
+    strategy = str(body.get("strategy") or "merge").strip().lower()
+    if strategy not in ("merge", "cherry-pick"):
+        return 400, {"ok": False,
+                     "detail": "strategy must be 'merge' or 'cherry-pick'."}
+    try:
+        res = wt.merge_worktree(
+            root, name, strategy=strategy,
+            delete_after=body.get("delete_after") is True,
+            allow_secrets=False, target_branch="")
+    except wt.WorktreeError as exc:
+        return 409, {"ok": False, "detail": _agent_text(exc, 500)}
+    payload = dataclasses.asdict(res)
+    payload["conflict_files"] = [_agent_text(f, 300) for f in res.conflict_files]
+    payload["detail"] = _agent_text(res.detail, 1000)
+    payload["ok"] = bool(res.ok)
+    return (200 if res.ok else 409), payload
+
+
+def _worktrees_delete(name: str, body: dict):
+    from .. import worktree as wt
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "Open a project to manage its worktrees."}
+    ok, detail = wt.delete_worktree_safe(
+        root, name, force=body.get("force") is True,
+        delete_branch=body.get("delete_branch", True) is not False)
+    detail = _agent_text(detail, 1000)
+    return (200 if ok else 409), {"ok": bool(ok), "name": name, "detail": detail}
+
+
+def _worktrees_prune(body: dict):
+    from .. import worktree as wt
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "Open a project to manage its worktrees."}
+    try:
+        res = wt.prune_orphaned_worktrees(
+            root, dry_run=body.get("dry_run") is True,
+            force=body.get("force") is True)
+    except wt.WorktreeError as exc:
+        return 400, {"ok": False, "detail": _agent_text(exc, 500)}
+    payload = dataclasses.asdict(res)
+    payload["ok"] = True
+    return 200, payload
+
+
+def _worktrees_route(method: str, path: str, query, body):
+    """Dispatch `/api/worktrees` and `/api/worktrees/<name>/{diff,merge,delete}`
+    plus `POST /api/worktrees/prune`."""
+    parts = [p for p in path.split("/") if p]
+    body = body or {}
+    if method == "GET":
+        if len(parts) == 2:
+            return _worktrees_list(query, body)
+        if len(parts) == 4 and parts[3] == "diff":
+            if not _wt_name_ok(parts[2]):
+                return 400, {"ok": False, "detail": "bad worktree name"}
+            return _worktrees_diff(parts[2])
+        return 404, {"ok": False, "detail": "not found"}
+    if method == "POST":
+        if len(parts) == 3 and parts[2] == "prune":
+            return _worktrees_prune(body)
+        if len(parts) == 4 and parts[3] in ("merge", "delete"):
+            if not _wt_name_ok(parts[2]):
+                return 400, {"ok": False, "detail": "bad worktree name"}
+            if parts[3] == "merge":
+                return _worktrees_merge(parts[2], body)
+            return _worktrees_delete(parts[2], body)
         return 404, {"ok": False, "detail": "not found"}
     return 404, {"ok": False, "detail": "not found"}
 
@@ -4206,6 +4390,10 @@ class _Handler(BaseHTTPRequestHandler):
                 code, obj = _sessions_route("GET", url.path, query, None)
                 self._json(code, obj)
                 return
+            if url.path == "/api/worktrees" or url.path.startswith("/api/worktrees/"):
+                code, obj = _worktrees_route("GET", url.path, query, None)
+                self._json(code, obj)
+                return
             if url.path == "/favicon.ico":
                 self._send(200, FAVICON_SVG, "image/svg+xml")
                 return
@@ -4257,6 +4445,25 @@ class _Handler(BaseHTTPRequestHandler):
                         body = {}
                 code, obj = _agents_route("POST", url.path, parse_qs(url.query),
                                           body)
+                self._json(code, obj)
+                return
+            if url.path == "/api/worktrees" or url.path.startswith("/api/worktrees/"):
+                try:
+                    raw = review_mod.read_request_body(self, limit=MAX_BODY)
+                except review_mod.RequestBodyError as e:
+                    self._json(e.status, {"ok": False, "detail": e.detail})
+                    return
+                try:
+                    body = json.loads(raw) if raw.strip() else {}
+                except ValueError:
+                    # These routes merge, delete and prune: a malformed body
+                    # must never fall back to an empty (default) request.
+                    self._json(400, {"ok": False, "error": "invalid JSON body"})
+                    return
+                if not isinstance(body, dict):
+                    body = {}
+                code, obj = _worktrees_route("POST", url.path, parse_qs(url.query),
+                                             body)
                 self._json(code, obj)
                 return
             if url.path.startswith("/api/sessions/"):
