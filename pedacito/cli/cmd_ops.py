@@ -318,17 +318,20 @@ def _cmd_workspace(args) -> int:
         return 0
 
     if action == "index":
-        indexes = ws.index_all(summarise=False)
-        rows = [{"alias": alias, "files": len(idx.files),
-                 "chunks": len(idx.chunks)}
-                for alias, idx in sorted(indexes.items())]
-        if json_out:
-            print(json.dumps({"indexed": rows}, indent=2, sort_keys=True))
+        try:
+            indexes = ws.index_all(summarise=False)
+            rows = [{"alias": alias, "files": len(idx.files),
+                     "chunks": len(idx.chunks)}
+                    for alias, idx in sorted(indexes.items())]
+            if json_out:
+                print(json.dumps({"indexed": rows}, indent=2, sort_keys=True))
+                return 0
+            for row in rows:
+                print(f"  {row['alias']:<16} {row['files']} files / "
+                      f"{row['chunks']} chunks")
             return 0
-        for row in rows:
-            print(f"  {row['alias']:<16} {row['files']} files / "
-                  f"{row['chunks']} chunks")
-        return 0
+        finally:
+            ws.close()
 
     print(i18n.t("cli.workspace.error") + f": unknown action {action!r}",
           file=sys.stderr)

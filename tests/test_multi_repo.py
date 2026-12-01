@@ -195,6 +195,91 @@ def test_external_roots_require_trust(tmp_path, monkeypatch):
     assert ws.roots["other"].package_name == "other"
 
 
+def test_untrusted_workspace_manifest_warns_with_trust_hint(
+        tmp_path, monkeypatch, capsys):
+    primary = tmp_path / "primary"
+    _write(primary, {
+        ".pedacito/workspace.toml":
+            '[[roots]]\nalias="other"\npath="../other"\n',
+    })
+    monkeypatch.setattr("pedacito.config.is_trusted", lambda _path: False)
+
+    ws = MultiRepoWorkspace.discover(primary, Config())
+
+    assert "other" not in ws.roots
+    err = capsys.readouterr().err
+    assert "untrusted workspace manifest ignored" in err
+    assert "pedacito trust" in err
+    assert len(err.splitlines()) == 1
+
+
+def test_trust_cli_discovers_and_trusts_workspace_manifest(
+        tmp_path, monkeypatch, capsys):
+    from pedacito import config as config_mod
+    from pedacito.cli import cmd_tools
+
+    root = tmp_path / "primary"
+    manifest = root / ".pedacito" / "workspace.toml"
+    _write(root, {
+        ".pedacito/workspace.toml":
+            '[[roots]]\nalias="other"\npath="../other"\n',
+    })
+    monkeypatch.setattr(
+        config_mod, "USER_CONFIG", tmp_path / "user" / "config.toml")
+    args = SimpleNamespace(paths=[str(root)], root=str(root), yes=True,
+                           config=None, profile=None)
+
+    assert cmd_tools._cmd_trust(args) == 0
+    assert config_mod.is_trusted(manifest)
+    assert "workspace.toml" in capsys.readouterr().out
+
+
+def test_trust_cli_accepts_explicit_workspace_manifest(
+        tmp_path, monkeypatch, capsys):
+    from pedacito import config as config_mod
+    from pedacito.cli import cmd_tools
+
+    root = tmp_path / "primary"
+    manifest = root / ".pedacito" / "workspace.toml"
+    _write(root, {
+        ".pedacito/workspace.toml":
+            '[[roots]]\nalias="other"\npath="../other"\n',
+        ".pedacito.toml": 'permission_mode = "ask"\n',
+    })
+    monkeypatch.setattr(
+        config_mod, "USER_CONFIG", tmp_path / "user" / "config.toml")
+    args = SimpleNamespace(
+        paths=[".pedacito/workspace.toml"], root=str(root), yes=True,
+        config=None, profile=None)
+
+    assert cmd_tools._cmd_trust(args) == 0
+    assert config_mod.is_trusted(manifest)
+    assert not config_mod.is_trusted(root / ".pedacito.toml")
+    assert "workspace.toml" in capsys.readouterr().out
+
+
+def test_trust_cli_refuses_explicit_manifest_outside_root(
+        tmp_path, monkeypatch, capsys):
+    from pedacito import config as config_mod
+    from pedacito.cli import cmd_tools
+
+    root = tmp_path / "primary"
+    outside_manifest = tmp_path / "outside" / "workspace.toml"
+    _write(root, {"pyproject.toml": '[project]\nname="primary"\n'})
+    _write(outside_manifest.parent, {
+        "workspace.toml": '[[roots]]\nalias="other"\npath="../other"\n',
+    })
+    monkeypatch.setattr(
+        config_mod, "USER_CONFIG", tmp_path / "user" / "config.toml")
+    args = SimpleNamespace(
+        paths=[str(outside_manifest)], root=str(root), yes=True,
+        config=None, profile=None)
+
+    assert cmd_tools._cmd_trust(args) == 2
+    assert not config_mod.is_trusted(outside_manifest)
+    assert "Refusing to trust path" in capsys.readouterr().err
+
+
 def test_config_workspace_roots_are_trusted(tmp_path):
     primary = tmp_path / "primary"
     other = tmp_path / "other"
@@ -446,3 +531,55 @@ def test_cli_workspace_status_and_index(tmp_path, monkeypatch, capsys):
     assert cmd_ops._cmd_workspace(args) == 0
     status = json.loads(capsys.readouterr().out)
     assert status["roots"][0]["indexed"] is True
+
+
+def test_workspace_index_refreshes_changed_added_and_removed_files(
+        tmp_path):
+    root = tmp_path / "app"
+    _write(root, {
+        "keep.py": "def first():\n    return 1\n",
+        "remove.py": "def removed():\n    return 0\n",
+    })
+    ws = MultiRepoWorkspace.discover(root, Config())
+    alias = next(iter(ws.roots))
+    try:
+        initial = ws.index_all()[alias]
+        assert set(initial.files) == {"keep.py", "remove.py"}
+
+        (root / "keep.py").write_text(
+            "def first():\n    return 1\n\ndef second():\n    return 2\n",
+            encoding="utf-8")
+        (root / "remove.py").unlink()
+        (root / "added.py").write_text(
+            "def added():\n    return 3\n", encoding="utf-8")
+
+        refreshed = ws.index_all()[alias]
+        assert set(refreshed.files) == {"keep.py", "added.py"}
+        assert len(refreshed.chunks) == 3
+    finally:
+        ws.close()
+
+
+def test_cli_workspace_index_refreshes_existing_root_index(
+        tmp_path, monkeypatch, capsys):
+    from pedacito.cli import cmd_ops
+
+    root = tmp_path / "app"
+    _write(root, {"old.py": "def old():\n    return 0\n"})
+    monkeypatch.setattr(cmd_ops, "_light_config", lambda _args: Config())
+    args = SimpleNamespace(root=str(root), workspace_action="index",
+                           json=True, force=False)
+
+    assert cmd_ops._cmd_workspace(args) == 0
+    first = json.loads(capsys.readouterr().out)["indexed"][0]
+    assert first["files"] == 1
+
+    (root / "old.py").unlink()
+    (root / "new.py").write_text(
+        "def first():\n    return 1\n\ndef second():\n    return 2\n",
+        encoding="utf-8")
+
+    assert cmd_ops._cmd_workspace(args) == 0
+    refreshed = json.loads(capsys.readouterr().out)["indexed"][0]
+    assert refreshed["files"] == 1
+    assert refreshed["chunks"] == 2
