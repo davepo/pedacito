@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 from . import common as _common  # noqa: F401
 from .common import *  # noqa: F401, F403
 globals().update({key: value for key, value in vars(_common).items()
@@ -104,6 +106,18 @@ def _print_workflow_run(run, json_out: bool) -> None:
             print(f"    {execution.error}", file=sys.stderr)
 
 
+@contextlib.contextmanager
+def _workflow_json_stdout(json_out: bool):
+    """While a workflow ``run``/``resume`` executes with ``--json``, route any
+    model/goal prose the runner prints to stderr so stdout stays exactly one
+    JSON document (BUG-R1-12)."""
+    if not json_out:
+        yield
+        return
+    with contextlib.redirect_stdout(sys.stderr):
+        yield
+
+
 def _cmd_workflow(args) -> int:
     """`pedacito workflow list|validate|run|resume|status`."""
     from .. import personas, workflow_dag
@@ -183,8 +197,9 @@ def _cmd_workflow(args) -> int:
             return 2
         cfg = _light_config(args)
         try:
-            run = workflow_dag.run_workflow(
-                spec, root, cfg, resume_run_id=run_id)
+            with _workflow_json_stdout(json_out):
+                run = workflow_dag.run_workflow(
+                    spec, root, cfg, resume_run_id=run_id)
         except (workflow_dag.WorkflowSpecError, personas.PersonaError) as exc:
             print(f"{i18n.t('cli.workflow.error.invalid')}: {exc}",
                   file=sys.stderr)
@@ -215,7 +230,8 @@ def _cmd_workflow(args) -> int:
         return 2
     cfg = _light_config(args)
     try:
-        run = workflow_dag.run_workflow(spec, root, cfg)
+        with _workflow_json_stdout(json_out):
+            run = workflow_dag.run_workflow(spec, root, cfg)
     except (workflow_dag.WorkflowSpecError, personas.PersonaError) as exc:
         print(f"{i18n.t('cli.workflow.error.invalid')}: {exc}",
               file=sys.stderr)
