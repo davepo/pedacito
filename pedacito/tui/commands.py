@@ -117,6 +117,15 @@ Pedacito TUI commands
   /checkout ID              restore the whole workspace from a checkpoint
                             (a unique id prefix works)
   /tree [ID]                render the branching session tree (SessionStore)
+  /context [list|import ID] list session pins, or pin a closed session's
+                            bounded distilled summary as session:ID
+  /queue [list|add TEXT|edit N TEXT|cancel N|clear]
+                            prompts parked while a task runs, run in order
+  /worktree list|diff NAME|merge NAME|cherry-pick NAME|delete NAME|prune
+                            preview or merge/cherry-pick a worktree branch,
+                            delete one safely, or prune orphaned worktrees
+                            (flags: merge/cherry-pick --delete-after,
+                            delete --force, prune [--dry-run] [--force])
   /fork BRANCH [TURN]       fork a new session branch (optionally with a
                             worktree when session_worktree_per_branch is on)
   /clone [TURN]             copy a session's lineage up to TURN into a new id
@@ -258,6 +267,15 @@ Comandos de Pedacito TUI
   /undo                     restaurar el estado anterior a la última ejecución
   /checkout ID              restaurar el espacio de trabajo desde un checkpoint
   /tree [ID]                mostrar el árbol de sesiones con ramas (SessionStore)
+  /context [list|import ID] listar pines o importar el resumen destilado
+                            de una sesión cerrada como session:ID
+  /queue [list|add|edit|cancel|clear]
+                            prompts en espera mientras corre una tarea, en orden
+  /worktree list|diff|merge|cherry-pick|delete|prune NOMBRE
+                            previsualizar o integrar la rama de un worktree,
+                            borrar uno de forma segura o podar huérfanos
+                            (flags: --delete-after en merge/cherry-pick,
+                            --force en delete, --dry-run/--force en prune)
   /fork RAMA [TURNO]        bifurcar una nueva rama de sesión (con worktree si
                             session_worktree_per_branch está activo)
   /clone [TURNO]            copiar el linaje de una sesión hasta TURNO en un id nuevo
@@ -1487,6 +1505,9 @@ class CommandsMixin:
         if cmd == "pin":
             self._pin(arg)
             return
+        if cmd == "context":
+            self._context(arg)
+            return
         if cmd == "queue":
             self._queue(arg)
             return
@@ -1580,6 +1601,9 @@ class CommandsMixin:
             return
         if cmd == "rewind":
             self._rewind(arg)
+            return
+        if cmd == "worktree":
+            self._worktree(arg)
             return
         if cmd == "tools":
             self._tools_command(arg)
@@ -2620,6 +2644,101 @@ class CommandsMixin:
             return
         self._append("Usage: /pin [list|add REF|remove REF|clear]", "error")
 
+    def _context(self, arg: str) -> None:
+        """`/context [list|import ID]` -- this session's pins, plus closed
+        session imports. An import pins `session:<id>` (the same reference
+        `@session:<id>` uses) so `select.py` injects only the bounded, redacted
+        distilled summary into the next task's pinned-context block."""
+        words = str(arg or "").split(None, 1)
+        action = words[0].lower() if words else "list"
+        rest = words[1].strip() if len(words) > 1 else ""
+        if action in ("list", "show", ""):
+            if not self.pins:
+                self._append(
+                    "No session pins. Use `/pin add <file|symbol>` or "
+                    "`/context import <session-id>` to pin a closed session's "
+                    "summary.", "system")
+                return
+            self._append(f"Pinned context ({len(self.pins)}):", "system")
+            for ref in self.pins:
+                if ref.startswith("session:"):
+                    self._append(f"  * {ref}  [imported session summary]",
+                                 "system")
+                else:
+                    self._append(f"  {ref}", "system")
+            return
+        if action == "import":
+            if not rest:
+                self._append("Usage: /context import <session-id>", "error")
+                return
+            self._import_context(rest)
+            return
+        self._append("Usage: /context [list|import ID]", "error")
+
+    def _import_context(self, wanted: str) -> None:
+        """Resolve `wanted` in the project store, then the global store, and
+        pin its distilled summary. Never copies raw turns or tool output."""
+        from .. import config as config_mod
+        from .. import session_store
+
+        ref_id = str(wanted or "").strip().lstrip("@").strip()
+        if ref_id.lower().startswith("session:"):
+            ref_id = ref_id.split(":", 1)[1].strip()
+        if not ref_id:
+            self._append("Usage: /context import <session-id>", "error")
+            return
+        record = None
+        distilled = None
+        try:
+            with session_store.SessionStore(self.root) as store:
+                record = store.get_session(ref_id)
+                if record is not None:
+                    distilled = store.distill_summary(record.session_id)
+        except Exception as exc:
+            self._append(f"context import: {exc}", "error")
+            return
+        if record is None:
+            # Global store (the GUI's project-less mode). Only open it when it
+            # already exists: importing a missing id must not create state.
+            global_db = (config_mod.USER_STATE_DIR
+                         / session_store.GLOBAL_SESSIONS_SUBDIR
+                         / session_store.DB_NAME)
+            if global_db.exists():
+                try:
+                    with session_store.SessionStore(None) as store:
+                        record = store.get_session(ref_id)
+                        if record is not None:
+                            distilled = store.distill_summary(
+                                record.session_id)
+                except Exception as exc:
+                    self._append(f"context import: {exc}", "error")
+                    return
+        if record is None or distilled is None:
+            self._append(
+                f"context import: no session matches {ref_id!r}; run "
+                "`/status` or open the session once so it is recorded.",
+                "error")
+            return
+        if not distilled.get("ok"):
+            self._append(
+                "context import: " + str(distilled.get("error")
+                                          or "could not distill the session"),
+                "error")
+            return
+        ref = f"session:{record.session_id}"
+        already = ref in self.pins
+        if not already:
+            self.pins.append(ref)
+        self._sync_pins()
+        title = str(distilled.get("title") or record.title or "(untitled)")
+        chars = int(distilled.get("char_count") or 0)
+        self._append(
+            f"Imported session '{title}' ({record.session_id}): {chars} chars "
+            f"of distilled summary pinned as {ref}"
+            + (" (already pinned)." if already else
+               f". `/pin remove {ref}` or `/pin clear` unpins it."),
+            "receipt")
+
     def _queue(self, arg: str) -> None:
         """`/queue [list|add TEXT|edit N TEXT|cancel N|clear]` -- busy queue."""
         words = arg.split(None, 1)
@@ -3015,6 +3134,155 @@ class CommandsMixin:
                     f"{result.files_unchanged} unchanged", "system")
         except Exception as exc:
             self._append(f"rewind: {exc}", "error")
+
+    def _worktree(self, arg: str) -> None:
+        """`/worktree [list|diff NAME|merge NAME|cherry-pick NAME|delete NAME|
+        prune]` -- inspect and integrate `.pedacito/worktrees` safely.
+
+        Every mutating action delegates to `worktree.py`, so the containment
+        checks and the secret pre-flight scan stay in force. `--allow-secrets`
+        is accepted only when the user types it explicitly."""
+        from .. import worktree
+
+        words = str(arg or "").split()
+        action = words[0].lower() if words else "list"
+        tokens = words[1:]
+        try:
+            if action in ("list", "ls", ""):
+                entries = worktree.list_paths(self.root)
+                if not entries:
+                    self._append("No git worktrees.", "system")
+                    return
+                root_path = Path(self.root).resolve()
+                base = root_path / ".pedacito" / "worktrees"
+                self._append(f"Worktrees ({len(entries)}):", "system")
+                for raw_path, raw_branch in entries:
+                    path = Path(raw_path)
+                    try:
+                        resolved = path.resolve()
+                    except OSError:
+                        resolved = path
+                    if resolved == root_path:
+                        label = "(main)"
+                    else:
+                        try:
+                            label = resolved.relative_to(base).as_posix()
+                        except ValueError:
+                            label = path.name
+                    branch = str(raw_branch or "")
+                    if branch.startswith("refs/heads/"):
+                        branch = branch[len("refs/heads/"):]
+                    self._append(f"  {label:<28} {branch or '(detached)'}",
+                                 "system")
+                return
+
+            if action == "diff":
+                if not tokens or tokens[0].startswith("-"):
+                    self._append("Usage: /worktree diff <name>", "error")
+                    return
+                name = tokens[0]
+                res = worktree.diff_worktree(self.root, name)
+                if not res.get("ok"):
+                    self._append(
+                        f"worktree diff {name}: "
+                        f"{res.get('detail') or 'failed'}", "error")
+                    return
+                files = list(res.get("files_changed") or [])
+                commits = list(res.get("commits") or [])
+                lines = [
+                    f"worktree {res.get('name')} "
+                    f"[{res.get('branch') or 'detached'}] vs "
+                    f"{res.get('base_branch') or 'HEAD'}: {len(files)} "
+                    f"file(s), {len(commits)} commit(s)"
+                    + (" (dirty)" if res.get("dirty") else "")
+                ]
+                lines.extend(f"  {rel}" for rel in files[:200])
+                if len(files) > 200:
+                    lines.append(f"  ... (+{len(files) - 200} more file(s))")
+                if res.get("truncated"):
+                    lines.append("  (diff truncated)")
+                self._append("\n".join(lines), "system")
+                if res.get("diff"):
+                    self._append(str(res["diff"]), "system")
+                return
+
+            names = [tok for tok in tokens if not tok.startswith("-")]
+            flags = {tok.lower() for tok in tokens if tok.startswith("-")}
+
+            if action in ("merge", "cherry-pick"):
+                flags_ok = {"--delete-after", "--allow-secrets"}
+                if (len(names) != 1 or flags - flags_ok):
+                    self._append(
+                        f"Usage: /worktree {action} <name> [--delete-after] "
+                        "[--allow-secrets]", "error")
+                    return
+                res = worktree.merge_worktree(
+                    self.root, names[0], strategy=action,
+                    delete_after="--delete-after" in flags,
+                    allow_secrets="--allow-secrets" in flags)
+                if res.ok:
+                    message = (
+                        f"{res.strategy} {res.worktree_name}: applied "
+                        f"{res.commits_applied} commit(s) into "
+                        f"{res.target_branch}")
+                    if res.deleted_worktree:
+                        message += ("\nworktree and branch deleted "
+                                    "(--delete-after)")
+                    self._append(message, "receipt")
+                else:
+                    message = (f"worktree {res.strategy} "
+                               f"{res.worktree_name}: {res.detail}")
+                    if res.conflict_files:
+                        message += ("\nconflicts: "
+                                    + ", ".join(res.conflict_files))
+                    self._append(message, "error")
+                return
+
+            if action == "delete":
+                if len(names) != 1 or flags - {"--force"}:
+                    self._append("Usage: /worktree delete <name> [--force]",
+                                 "error")
+                    return
+                ok, detail = worktree.delete_worktree_safe(
+                    self.root, names[0], force="--force" in flags)
+                self._append(detail, "receipt" if ok else "error")
+                return
+
+            if action == "prune":
+                if names or flags - {"--dry-run", "--force"}:
+                    self._append(
+                        "Usage: /worktree prune [--dry-run] [--force]",
+                        "error")
+                    return
+                res = worktree.prune_orphaned_worktrees(
+                    self.root, dry_run="--dry-run" in flags,
+                    force="--force" in flags)
+                prefix = ("prune-worktrees (dry run)" if res.dry_run
+                          else "prune-worktrees")
+                lines = [
+                    f"{prefix}: removed {len(res.removed)} worktree(s), "
+                    f"skipped {len(res.skipped_active)} active, "
+                    f"{len(res.skipped_dirty)} dirty, "
+                    f"{len(res.skipped_unsafe)} unsafe"
+                ]
+                if res.removed:
+                    verb = "would remove" if res.dry_run else "removed"
+                    lines.append(f"  {verb}: " + ", ".join(res.removed))
+                if res.skipped_active:
+                    lines.append("  active: " + ", ".join(res.skipped_active))
+                if res.skipped_dirty:
+                    lines.append("  dirty: " + ", ".join(res.skipped_dirty))
+                if res.skipped_unsafe:
+                    lines.append("  unsafe: " + ", ".join(res.skipped_unsafe))
+                self._append("\n".join(lines), "receipt")
+                return
+
+            self._append(
+                "Usage: /worktree [list|diff NAME|merge NAME [--delete-after]|"
+                "cherry-pick NAME [--delete-after]|delete NAME [--force]|"
+                "prune [--dry-run] [--force]]", "error")
+        except Exception as exc:
+            self._append(f"worktree: {exc}", "error")
 
     def _run_command(self, arg: str) -> None:
         cmd = str(arg or "").strip() or None

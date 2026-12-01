@@ -110,6 +110,7 @@ _SLASH_COMMANDS = [
     "/pin", "/rules", "/hybrid", "/arena",
     "/diff", "/checkpoints", "/export", "/undo", "/checkout", "/run", "/fix", "/tools",
     "/tree", "/fork", "/clone", "/rewind",
+    "/context", "/queue", "/worktree",
     "/git",
     "/update", "/reload",
     "/expand", "/collapse",
