@@ -970,6 +970,60 @@ def _cmd_sessions(args) -> int:
         action = "search"
         target = search_query
 
+    if action == "gc":
+        root = _sessions_root(args)
+        cfg = _light_config(args)
+
+        def _days(flag: str, attr: str, default: int) -> int:
+            raw = getattr(args, flag, None)
+            if raw is None:
+                raw = getattr(cfg, attr, default)
+            try:
+                return max(0, int(raw))
+            except (TypeError, ValueError):
+                return default
+
+        archive_days = _days("archive_days", "session_auto_archive_days", 30)
+        tool_days = _days("tool_days", "session_tool_output_gc_days", 14)
+        scratch_days = _days("scratch_days", "scratch_max_age_days", 7)
+        dry_run = bool(getattr(args, "dry_run", False))
+        try:
+            with session_store.SessionStore(root) as store:
+                report = store.gc(
+                    auto_archive_days=archive_days,
+                    tool_output_gc_days=tool_days,
+                    scratch_max_age_days=scratch_days,
+                    dry_run=dry_run)
+        except Exception as exc:
+            if json_out:
+                print(json.dumps({"ok": False, "error":
+                                  f"{type(exc).__name__}: {exc}"}))
+            else:
+                print(f"sessions gc: {type(exc).__name__}: {exc}",
+                      file=sys.stderr)
+            return 1
+        if json_out:
+            print(json.dumps({
+                "ok": True,
+                "dry_run": report.dry_run,
+                "sessions_archived": report.sessions_archived,
+                "tool_turns_pruned": report.tool_turns_pruned,
+                "tool_bytes_freed": report.tool_bytes_freed,
+                "scratch_files_removed": report.scratch_files_removed,
+                "scratch_bytes_freed": report.scratch_bytes_freed,
+                "archived_session_ids": list(report.archived_session_ids),
+                "preserved_summaries": report.preserved_summaries,
+            }, default=str))
+            return 0
+        prefix = "sessions gc (dry run)" if report.dry_run else "sessions gc"
+        print(f"{prefix}: archived {report.sessions_archived} session(s), "
+              f"pruned {report.tool_turns_pruned} tool turn(s) "
+              f"({report.tool_bytes_freed} bytes), removed "
+              f"{report.scratch_files_removed} scratch log(s) "
+              f"({report.scratch_bytes_freed} bytes), preserved "
+              f"{report.preserved_summaries} summary turn(s)")
+        return 0
+
     # Mutating actions operate on the session found in the discovered stores.
     if action in ("rename", "pin", "unpin", "archive", "unarchive"):
         if not target:

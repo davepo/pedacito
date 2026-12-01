@@ -1028,9 +1028,9 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_sessions = sub.add_parser("sessions", help=t("cli.cmd.sessions"))
     p_sessions.add_argument("action", nargs="?", default="list",
                             choices=("list", "search", "rename", "pin", "unpin",
-                                     "archive", "unarchive"),
+                                     "archive", "unarchive", "gc"),
                             help="list (default), search, rename, pin, unpin, "
-                                 "archive or unarchive a session")
+                                 "archive, unarchive or gc")
     p_sessions.add_argument("target", nargs="?", default="",
                             help="search query (search) or session id "
                                  "(rename/pin/unpin/archive/unarchive)")
@@ -1055,6 +1055,20 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                             help="only pinned sessions")
     p_sessions.add_argument("--limit", type=int, default=20,
                             help="max sessions to show (default 20)")
+    p_sessions.add_argument("--dry-run", action="store_true",
+                            help="gc: report what would change, mutate nothing")
+    p_sessions.add_argument("--archive-days", dest="archive_days",
+                            type=int, default=None, metavar="N",
+                            help="gc: auto-archive unpinned sessions older "
+                                 "than N days (0 disables)")
+    p_sessions.add_argument("--tool-days", dest="tool_days",
+                            type=int, default=None, metavar="N",
+                            help="gc: compact bulky tool turns older than N "
+                                 "days (0 disables)")
+    p_sessions.add_argument("--scratch-days", dest="scratch_days",
+                            type=int, default=None, metavar="N",
+                            help="gc: prune .pedacito/scratch/*.log older "
+                                 "than N days (0 disables)")
     p_sessions.add_argument("--json", action="store_true",
                             help="print one JSON object")
     p_sessions.add_argument("--state-dir", default=None,

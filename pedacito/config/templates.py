@@ -934,6 +934,10 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # config cannot change these until `pedacito trust`.
 # log_events writes .pedacito/events/*.jsonl (local only); keep_events,
 # keep_sessions, keep_backups and log_max_bytes feed `pedacito prune`.
+# session_auto_archive_days, session_tool_output_gc_days and
+# scratch_max_age_days set the `pdc sessions gc` retention defaults: archive
+# unpinned sessions older than N days, compact bulky old tool turns, and prune
+# aged .pedacito/scratch/*.log files (0 turns one rule off).
 #
 # --- Review, workspace, and backups ----------------------------------------
 # backup snapshots originals before writes; `pedacito restore` restores them.
