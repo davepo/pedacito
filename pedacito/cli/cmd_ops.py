@@ -970,6 +970,113 @@ def _cmd_sessions(args) -> int:
         action = "search"
         target = search_query
 
+    if action == "prune-worktrees":
+        from .. import worktree
+        root = _sessions_root(args)
+        dry_run = bool(getattr(args, "dry_run", False))
+        force = bool(getattr(args, "force", False))
+        try:
+            res = worktree.prune_orphaned_worktrees(
+                root, dry_run=dry_run, force=force, state_dir=state_dir)
+        except worktree.WorktreeError as exc:
+            if json_out:
+                print(json.dumps({"ok": False, "error": str(exc)}))
+            else:
+                print(f"sessions prune-worktrees: {exc}", file=sys.stderr)
+            return 1
+        if json_out:
+            print(json.dumps({
+                "ok": True,
+                "dry_run": res.dry_run,
+                "removed": list(res.removed),
+                "skipped_active": list(res.skipped_active),
+                "skipped_dirty": list(res.skipped_dirty),
+                "skipped_unsafe": list(res.skipped_unsafe),
+            }))
+            return 0
+        prefix = ("prune-worktrees (dry run)" if res.dry_run
+                  else "prune-worktrees")
+        print(f"{prefix}: removed {len(res.removed)} worktree(s), "
+              f"skipped {len(res.skipped_active)} active, "
+              f"{len(res.skipped_dirty)} dirty, "
+              f"{len(res.skipped_unsafe)} unsafe")
+        return 0
+
+    if action == "worktree":
+        from .. import worktree
+        root = _sessions_root(args)
+        sub = str(target).strip().lower()
+        wt_name = str(value).strip()
+        if not sub or not wt_name:
+            print("usage: pedacito sessions worktree "
+                  "<diff|merge|cherry-pick|delete> NAME", file=sys.stderr)
+            return 2
+        if sub == "diff":
+            try:
+                res = worktree.diff_worktree(root, wt_name)
+            except worktree.WorktreeError as exc:
+                res = {"ok": False, "name": wt_name, "detail": str(exc)}
+            if json_out:
+                print(json.dumps(res, default=str))
+            elif res.get("ok"):
+                print(f"worktree {res.get('name')} [{res.get('branch')}] "
+                      f"vs {res.get('base_branch')}: "
+                      f"{len(res.get('files_changed') or [])} file(s), "
+                      f"{len(res.get('commits') or [])} commit(s)")
+                if res.get("diff"):
+                    print(res.get("diff"))
+            else:
+                print(f"worktree diff: {res.get('detail') or 'failed'}",
+                      file=sys.stderr)
+            return 0 if res.get("ok") else 1
+        if sub in ("merge", "cherry-pick"):
+            target_branch = str(getattr(args, "target_branch", "") or "").strip()
+            delete_after = bool(getattr(args, "delete_after", False))
+            allow_secrets = bool(getattr(args, "allow_secrets", False))
+            res = worktree.merge_worktree(
+                root, wt_name, strategy=sub, target_branch=target_branch,
+                delete_after=delete_after, allow_secrets=allow_secrets)
+            if json_out:
+                print(json.dumps({
+                    "ok": res.ok,
+                    "strategy": res.strategy,
+                    "worktree_name": res.worktree_name,
+                    "branch": res.branch,
+                    "target_branch": res.target_branch,
+                    "commits_applied": res.commits_applied,
+                    "deleted_worktree": res.deleted_worktree,
+                    "conflict_files": list(res.conflict_files),
+                    "detail": res.detail,
+                }))
+            elif res.ok:
+                print(f"{res.strategy} {res.worktree_name}: applied "
+                      f"{res.commits_applied} commit(s) into "
+                      f"{res.target_branch}")
+                if res.deleted_worktree:
+                    print("worktree and branch deleted (--delete-after)")
+            else:
+                print(f"worktree {res.strategy}: {res.detail}", file=sys.stderr)
+                if res.conflict_files:
+                    print("conflicts: " + ", ".join(res.conflict_files),
+                          file=sys.stderr)
+            return 0 if res.ok else 1
+        if sub == "delete":
+            force = bool(getattr(args, "force", False))
+            keep_branch = bool(getattr(args, "keep_branch", False))
+            ok, detail = worktree.delete_worktree_safe(
+                root, wt_name, force=force,
+                delete_branch=not keep_branch)
+            if json_out:
+                print(json.dumps({"ok": ok, "name": wt_name,
+                                  "detail": detail}))
+            elif ok:
+                print(detail)
+            else:
+                print(f"worktree delete: {detail}", file=sys.stderr)
+            return 0 if ok else 1
+        print(f"unknown worktree subcommand: {sub}", file=sys.stderr)
+        return 2
+
     if action == "gc":
         root = _sessions_root(args)
         cfg = _light_config(args)
