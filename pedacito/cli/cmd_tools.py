@@ -636,8 +636,8 @@ def _cmd_memory(args) -> int:
 
 def _cmd_trust(args) -> int:
     """`pedacito trust`: approve this project's `.pedacito.toml` (execution-
-    capable settings: hooks, mcp_servers, auto_verify, test_command) and/or its
-    `.pedacito/policy.toml` (the trust-gated capability policy)."""
+    capable settings: hooks, mcp_servers, auto_verify, test_command), its
+    `.pedacito/policy.toml`, and/or its workspace manifest."""
     package_name = getattr(args, "package", None)
     if package_name:
         from .. import packages as packages_mod, pkg_manifest
@@ -662,37 +662,68 @@ def _cmd_trust(args) -> int:
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 2
-    from .. import policy as policy_mod
+    from .. import policy as policy_mod, security as security_mod
     from ..config import EXEC_FIELDS, trust_project, validate_utf8_toml
     root = _root(args)
-    cfg_path = find_project_config(root)
-    pol_path = policy_mod.policy_path(root)
-    if not pol_path.is_file():
-        pol_path = None
-    if cfg_path is None and pol_path is None:
+    requested = getattr(args, "paths", None) or ["."]
+    if isinstance(requested, str):
+        requested = [requested]
+
+    explicit_files: list[Path] = []
+    for raw in requested:
+        candidate = Path(str(raw)).expanduser()
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        if candidate.is_file():
+            try:
+                explicit_files.append(
+                    security_mod.resolve_safe_path(root, candidate))
+            except (security_mod.SecurityError, OSError, ValueError) as exc:
+                print(f"Refusing to trust path: {exc}", file=sys.stderr)
+                return 2
+
+    if explicit_files:
+        targets = list(dict.fromkeys(explicit_files))
+    else:
+        candidates = [
+            find_project_config(root),
+            policy_mod.policy_path(root),
+            root / ".pedacito" / "workspace.toml",
+        ]
+        targets = []
+        for candidate in candidates:
+            if candidate is None or not candidate.is_file():
+                continue
+            try:
+                safe_path = security_mod.resolve_safe_path(root, candidate)
+            except (security_mod.SecurityError, OSError, ValueError) as exc:
+                print(f"Refusing to trust path: {exc}", file=sys.stderr)
+                return 2
+            if safe_path not in targets:
+                targets.append(safe_path)
+
+    if not targets:
         print(f"No .pedacito.toml / pedacito.toml and no "
-              f".pedacito/policy.toml in {root}; nothing to trust.")
+              f".pedacito/policy.toml or .pedacito/workspace.toml in "
+              f"{root}; nothing to trust.")
         return 0
 
     # BUG-04: validate UTF-8 + TOML syntax BEFORE pinning either file as
     # trusted. A UTF-16 (PowerShell `Out-File -Encoding Unicode`) or broken
     # file is refused with exit code 2, never trusted.
-    for path in (cfg_path, pol_path):
-        if path is None:
-            continue
+    for path in targets:
         err = validate_utf8_toml(path)
         if err is not None:
             print(err, file=sys.stderr)
             return 2
 
-    if not args.yes:
-        for path in (cfg_path, pol_path):
-            if path is None:
-                continue
+    if not getattr(args, "yes", False):
+        for path in targets:
             print(f"{path}:\n")
             print(path.read_text(encoding="utf-8", errors="replace"))
             print()
-        if cfg_path is not None:
+        if any(path.name in (".pedacito.toml", "pedacito.toml")
+               for path in targets):
             print(f"Settings that can run commands: {', '.join(EXEC_FIELDS)}.")
         try:
             ans = input("Trust these file(s) as written? [y/N] ").strip().lower()
@@ -702,9 +733,7 @@ def _cmd_trust(args) -> int:
             print("Not trusted.")
             return 1
 
-    for path in (cfg_path, pol_path):
-        if path is None:
-            continue
+    for path in targets:
         trust_project(path)
         print(f"Trusted {path} (until the file changes).")
     return 0

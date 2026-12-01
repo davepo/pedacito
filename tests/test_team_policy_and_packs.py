@@ -119,7 +119,7 @@ def test_export_strips_credentials_and_writes_scrubbed_pack(tmp_path):
     assert not security.scan_text_for_secrets(serialized)
 
 
-def test_import_strips_api_keys_but_refuses_secrets_in_other_fields(tmp_path):
+def test_import_strips_empty_api_keys_but_refuses_raw_secret_values(tmp_path):
     raw_key = "sk-proj-" + "Q" * 36
     path = tmp_path / "pack.json"
     path.write_text(json.dumps({
@@ -130,8 +130,8 @@ def test_import_strips_api_keys_but_refuses_secrets_in_other_fields(tmp_path):
             "fast": {
                 "base_url": "http://localhost:1234/v1",
                 "model": "tiny-model",
-                "api_key": raw_key,
-                "api_key_keyring": "pedacito/local",
+                "api_key": "",
+                "api_key_keyring": "",
             }
         },
         "cards": {},
@@ -139,6 +139,34 @@ def test_import_strips_api_keys_but_refuses_secrets_in_other_fields(tmp_path):
     pack = model_packs.import_model_pack(path)
     assert "api_key" not in pack.profiles["fast"]
     assert "api_key_keyring" not in pack.profiles["fast"]
+
+    credential_bearing = tmp_path / "credential-bearing.json"
+    credential_bearing.write_text(json.dumps({
+        "schema_version": 1,
+        "name": "credential-bearing",
+        "description": "portable",
+        "profiles": {
+            "fast": {
+                "base_url": "http://localhost:1234/v1",
+                "model": "tiny-model",
+                "api_key": raw_key,
+            }
+        },
+        "cards": {},
+    }), encoding="utf-8")
+    with pytest.raises(model_packs.ModelPackError, match="raw secret"):
+        model_packs.import_model_pack(credential_bearing)
+
+    keyring_bearing = tmp_path / "keyring-bearing.json"
+    keyring_bearing.write_text(json.dumps({
+        "schema_version": 1,
+        "name": "keyring-bearing",
+        "description": "portable",
+        "profiles": {"fast": {"api_key_keyring": "pedacito/local"}},
+        "cards": {},
+    }), encoding="utf-8")
+    with pytest.raises(model_packs.ModelPackError, match="raw secret"):
+        model_packs.import_model_pack(keyring_bearing)
 
     bad = tmp_path / "bad.json"
     bad.write_text(json.dumps({

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -473,10 +474,17 @@ class MultiRepoWorkspace:
         if manifest_path is not None and manifest_path.is_file():
             try:
                 from . import config as config_mod
-                if config_mod.is_trusted(manifest_path):
+                trusted = config_mod.is_trusted(manifest_path)
+                if trusted:
                     roots += _parse_manifest(manifest_path, primary_root)
+                else:
+                    print("[workspace] untrusted workspace manifest ignored; "
+                          "run `pedacito trust` to enable external roots.",
+                          file=sys.stderr)
             except Exception:
-                pass
+                print("[workspace] untrusted workspace manifest ignored; "
+                      "run `pedacito trust` to enable external roots.",
+                      file=sys.stderr)
 
         # External roots from the (trusted) user config.
         roots += _config_roots(primary_root, cfg)
@@ -575,23 +583,50 @@ class MultiRepoWorkspace:
         return package_map
 
     def index_all(self, *, summarise: bool = False) -> dict[str, "Index"]:
-        """Load (or build) an :class:`Index` per root, keyed by alias.
+        """Load (or build and refresh) an :class:`Index` per root.
 
-        A missing index is built statically (``client=None``); ``summarise`` is
-        passed through for callers that supply their own client upstream.
+        Existing indexes are reconciled against the selected working-tree
+        files: changed and added files are re-chunked, removed files are
+        forgotten, and refreshed metadata is persisted. A missing index is
+        built statically (``client=None``); ``summarise`` is passed through
+        for callers that supply their own client upstream.
         """
         from . import index as index_mod
 
         out: dict[str, "Index"] = {}
         for alias, root in sorted(self._roots.items()):
             idx = self._indexes.get(alias)
+            newly_built = False
             if idx is None:
                 idx = index_mod.Index.load(root.path)
                 if idx is None:
                     idx = index_mod.build([str(root.path)], self.cfg,
                                           client=None, root=root.path,
                                           summarise=summarise, verbose=False)
+                    newly_built = True
                 self._indexes[alias] = idx
+            if not newly_built:
+                changed, missing = idx.stale()
+                for rel in missing:
+                    idx.forget(rel)
+                for rel in changed:
+                    index_mod.reindex_file(idx, rel, self.cfg, save=False)
+
+                matcher = index_mod.Matcher.from_files(root.path)
+                selected = index_mod.select(
+                    [str(root.path)], root.path, matcher,
+                    index_mod.indexable_exts(self.cfg))
+                current_files = set()
+                for path in selected:
+                    try:
+                        current_files.add(
+                            path.resolve().relative_to(root.path).as_posix())
+                    except (OSError, ValueError):
+                        continue
+                for rel in sorted(current_files - set(idx.files)):
+                    index_mod.reindex_file(idx, rel, self.cfg, save=False)
+                # Persist removals, content updates, and stat-only refreshes.
+                idx.save()
             out[alias] = idx
         return out
 

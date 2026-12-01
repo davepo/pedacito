@@ -489,11 +489,13 @@ class AcpServer:
                 for turn in store.lineage(sid, branch_name=branch.branch_name):
                     if turn.turn_id in turns:
                         continue
+                    parent_turn_id = str(turn.parent_turn_id or "").strip()
                     turns[turn.turn_id] = {
                         "turnId": self._redact_text(turn.turn_id, limit=200),
                         "parentTurnId": self._redact_text(
-                            turn.parent_turn_id, limit=200)
-                        if turn.parent_turn_id else None,
+                            parent_turn_id, limit=200)
+                        if parent_turn_id and parent_turn_id.casefold() != "none"
+                        else None,
                         "branchName": self._redact_text(
                             turn.branch_name, limit=200),
                         "role": self._redact_text(turn.role, limit=40),
