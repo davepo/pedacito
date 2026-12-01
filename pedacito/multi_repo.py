@@ -489,15 +489,25 @@ class MultiRepoWorkspace:
         # External roots from the (trusted) user config.
         roots += _config_roots(primary_root, cfg)
 
-        # De-duplicate by resolved path, first alias wins.
-        seen_paths: set[Path] = set()
-        deduped: list[WorkspaceRoot] = []
+        # De-duplicate by resolved path, merging trusted-manifest restrictions
+        # into an earlier auto-discovered in-tree member (a child can only
+        # NARROW): read_only is unioned, and the trusted manifest's policy_file
+        # and alias win (BUG-R2-07).
+        merged: dict[Path, WorkspaceRoot] = {}
         for root in roots:
-            if root.path in seen_paths:
+            existing = merged.get(root.path)
+            if existing is None:
+                merged[root.path] = root
                 continue
-            seen_paths.add(root.path)
-            deduped.append(root)
-        return cls(primary_root, deduped, cfg)
+            merged[root.path] = WorkspaceRoot(
+                alias=root.alias or existing.alias,
+                path=existing.path,
+                package_name=root.package_name or existing.package_name,
+                language=root.language or existing.language,
+                policy_file=root.policy_file or existing.policy_file,
+                read_only=existing.read_only or root.read_only,
+            )
+        return cls(primary_root, list(merged.values()), cfg)
 
     # ------------------------------------------------------------ lookups
     @property
@@ -552,23 +562,37 @@ class MultiRepoWorkspace:
         if base is None:
             base = policy_mod.PolicyEngine(self.cfg, root.path)
 
+        package_doc: dict[str, Any] = {}
         doc_mode = ""
         doc_approval = ""
         if root.policy_file:
             proxy = SimpleNamespace(policy_file=root.policy_file)
             doc = policy_mod.load_policy_file(root.path, proxy)
-            if isinstance(doc, dict) and not doc.get("_schema_error"):
-                table = doc.get("policy")
-                table = table if isinstance(table, dict) else {}
-                dm = str(table.get("permission_mode") or "").strip().lower()
-                da = str(table.get("approval_policy") or "").strip().lower()
-                if dm in policy_mod.PERMISSION_MODES:
-                    doc_mode = dm
-                if da in policy_mod.APPROVAL_POLICIES:
-                    doc_approval = da
+            if isinstance(doc, dict):
+                package_doc = doc
+            table = package_doc.get("policy")
+            table = table if isinstance(table, dict) else {}
+            dm = str(table.get("permission_mode") or "").strip().lower()
+            da = str(table.get("approval_policy") or "").strip().lower()
+            if dm in policy_mod.PERMISSION_MODES:
+                doc_mode = dm
+            if da in policy_mod.APPROVAL_POLICIES:
+                doc_approval = da
 
+        # A child policy can only ever NARROW its parent: mode/approval are
+        # intersected below, deny rules are unioned and allow rules intersected
+        # by the parent linkage in `evaluate()`.
         child = base.child_policy(role="", permission_mode=doc_mode,
                                   approval_policy=doc_approval)
+        # The package policy must match paths against THIS root, not the
+        # parent's (or primary) root.
+        child.root = Path(root.path)
+        if package_doc:
+            # Apply the FULL trusted policy document -- including `[paths]`,
+            # `[commands]`, `[network]`, `[mcp]`, `[capabilities]`, `[budget]`
+            # and a `_schema_error` fail-closed state -- instead of only the
+            # `[policy]` mode/approval (BUG-R2-07).
+            child.attach_policy_doc(package_doc)
         if root.read_only:
             child = child.child_policy(role="", permission_mode="plan")
         return child

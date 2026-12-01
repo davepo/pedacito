@@ -383,6 +383,80 @@ def test_read_only_forces_plan(tmp_path):
     assert ws.policy_for("r").mode == "plan"
 
 
+def test_policy_file_paths_and_commands_deny_are_enforced(tmp_path, monkeypatch):
+    """BUG-R2-07: a root's trusted policy_file must apply its full [paths] and
+    [commands] deny rules, intersected with the workspace policy."""
+    primary = tmp_path / "app"
+    shared = tmp_path / "shared"
+    _write(primary, {"pyproject.toml": '[project]\nname="app"\n'})
+    _write(shared, {
+        "pyproject.toml": '[project]\nname="acme_shared"\n',
+        "shared_policy.toml": '[paths]\ndeny = ["acme_shared/crypto.py"]\n'
+                              '[commands]\ndeny = ["rm *"]\n',
+    })
+    monkeypatch.setattr("pedacito.config.is_trusted", lambda p: True)
+    cfg = _cfg(permission_mode="workspace-write")
+    ws = MultiRepoWorkspace(
+        primary,
+        [WorkspaceRoot("shared", shared.resolve(),
+                       policy_file="shared_policy.toml")],
+        cfg)
+    engine = ws.policy_for("shared")
+    assert engine.evaluate("write", "acme_shared/crypto.py").decision == "deny"
+    assert engine.evaluate("run", "rm -rf .").decision == "deny"
+    # Non-denied paths and commands stay allowed under workspace-write.
+    assert engine.evaluate("write", "acme_shared/ok.py").decision == "allow"
+    assert engine.evaluate("run", "pytest -q").decision == "allow"
+
+
+def test_policy_file_schema_error_fails_closed(tmp_path, monkeypatch):
+    """BUG-R2-07: a trusted-but-malformed per-package policy_file must fail
+    closed (deny non-read capabilities), never be silently ignored."""
+    primary = tmp_path / "app"
+    shared = tmp_path / "shared"
+    _write(primary, {"pyproject.toml": '[project]\nname="app"\n'})
+    _write(shared, {
+        "pyproject.toml": '[project]\nname="acme_shared"\n',
+        "shared_policy.toml": "[paths]\ndeny = [unclosed\n",
+    })
+    monkeypatch.setattr("pedacito.config.is_trusted", lambda p: True)
+    cfg = _cfg(permission_mode="workspace-write")
+    ws = MultiRepoWorkspace(
+        primary,
+        [WorkspaceRoot("shared", shared.resolve(),
+                       policy_file="shared_policy.toml")],
+        cfg)
+    engine = ws.policy_for("shared")
+    decision = engine.evaluate("write", "acme_shared/anything.py")
+    assert decision.decision == "deny"
+    assert "schema_error" in decision.matched_rule
+
+
+def test_in_tree_member_narrowed_by_trusted_manifest(tmp_path, monkeypatch):
+    """BUG-R2-07: a trusted .pedacito/workspace.toml entry that names an
+    auto-discovered in-tree monorepo member must MERGE its read_only and
+    policy_file restrictions instead of being silently dropped."""
+    primary = tmp_path / "mono"
+    _write(primary, {
+        "pyproject.toml": '[tool.uv.workspace]\nmembers=["packages/core"]\n',
+        "packages/core/pyproject.toml": '[project]\nname="core"\n',
+        "packages/core/core/__init__.py": "",
+        "packages/core/core_policy.toml":
+            '[policy]\npermission_mode="plan"\n',
+        ".pedacito/workspace.toml":
+            '[[roots]]\nalias="core"\npath="packages/core"\n'
+            'policy_file="core_policy.toml"\nread_only=true\n',
+    })
+    monkeypatch.setattr("pedacito.config.is_trusted", lambda p: True)
+    ws = MultiRepoWorkspace.discover(primary, Config())
+    assert "core" in ws.roots
+    core = ws.roots["core"]
+    assert core.read_only is True
+    assert core.policy_file == "core_policy.toml"
+    # read_only narrows the effective policy to plan mode.
+    assert ws.policy_for("core").mode == "plan"
+
+
 # ------------------------------------------------- cross-repo resolution
 def test_cross_repo_import_resolution(tmp_path, monkeypatch):
     primary = tmp_path / "app"

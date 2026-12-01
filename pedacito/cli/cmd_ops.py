@@ -155,7 +155,7 @@ def _cmd_workflow(args) -> int:
             if spec is None:
                 results[ref] = ["spec could not be loaded"]
                 continue
-            results[ref] = workflow_dag.validate_workflow_dag(spec)
+            results[ref] = workflow_dag.validate_workflow_dag(spec, root=root)
         ok = all(not errors for errors in results.values())
         if json_out:
             print(json.dumps({"ok": ok, "results": results},
@@ -172,8 +172,13 @@ def _cmd_workflow(args) -> int:
         return 0 if ok else 1
 
     if action == "status":
-        run = workflow_dag.workflow_status(
-            root, str(getattr(args, "run_id", "") or ""))
+        run_id = str(getattr(args, "run_id", "") or "")
+        try:
+            run = workflow_dag.workflow_status(root, run_id)
+        except workflow_dag.WorkflowSpecError as exc:
+            print(f"{i18n.t('cli.workflow.error.invalid')}: {exc}",
+                  file=sys.stderr)
+            return 2
         if run is None:
             print(i18n.t("cli.workflow.status.empty"), file=sys.stderr)
             return 1
@@ -223,7 +228,7 @@ def _cmd_workflow(args) -> int:
     if overrides:
         from dataclasses import replace
         spec = replace(spec, **overrides)
-    errors = workflow_dag.validate_workflow_dag(spec)
+    errors = workflow_dag.validate_workflow_dag(spec, root=root)
     if errors:
         for error in errors:
             print(f"  - {error}", file=sys.stderr)
