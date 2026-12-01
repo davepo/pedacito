@@ -50,12 +50,12 @@ Las versiones paso a paso, con lo que deberías ver en cada punto, están en
 
 ## Cambiar el idioma (EN | ES)
 
-La interfaz de Pedacito está disponible en inglés y español. Cámbiala donde trabajes:
+La interfaz de Pedacito está disponible en inglés y español, y en traducciones de la comunidad al francés, alemán, portugués de Brasil, japonés y chino ([detalles](#idiomas-de-la-interfaz)). Cámbiala donde trabajes:
 
 | Superficie | Cómo |
 |---|---|
 | GUI | El selector **EN \| ES** en la barra superior; la elección se guarda en `language`. |
-| TUI | `F3` alterna EN/ES, o `/lang es` / `/lang en`. |
+| TUI | `F3` alterna EN/ES, o `/lang CODE` elige cualquier idioma de la interfaz (`en`, `es`, `fr`, `de`, `pt-br`, `ja`, `zh`). |
 | CLI | `pedacito --lang es ...`, o `PEDACITO_LANG=es` (alias `PEDACITO_LANGUAGE`). |
 | Configuración | `language = "es"` y `llm_reply_language = "match_ui"` (consulta [CONFIG.md](CONFIG.md#idioma-y-localización-language-llm_reply_language)). |
 
@@ -106,8 +106,8 @@ adicionales, así que funciona sin conexión. Ejecuta el mismo motor que los com
   verde / ámbar / roja, tokens del turno y de la sesión, velocidad de generación, aciertos de caché KV
   y pliegues, y qué modelo tiene la tarjeta. Haz clic para expandir el panel
   completo.
-- **Esquemas de color** del Theme Manager (el botón de paleta de la barra superior). Los nueve esquemas
-  integrados y cualquier tema personalizado provienen del motor de temas compartido: el mismo conjunto que ofrece
+- **Esquemas de color** del Theme Manager (el botón de paleta de la barra superior). Los once esquemas
+  integrados (incluidos los dos de [alto contraste](#temas-de-alto-contraste)) y cualquier tema personalizado provienen del motor de temas compartido: el mismo conjunto que ofrece
   `/theme` en la TUI. Consulta [Esquemas de color](CONFIG.md#esquemas-de-color).
 - **Cinco modos** junto al cuadro de chat: **Task/Edit** para cambios, **Ask** para
   preguntas de solo lectura, **Auto** para ejecuciones de meta a lista de verificación, **New** para iniciar
@@ -185,13 +185,14 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito models pull MODEL [--runtime ollama\|lemonade\|llama.cpp] [--yes] [--dry-run] [--json]` | Descarga de modelo con consentimiento y solo por argv (`--dry-run` imprime el argv y endpoint exactos; se rechaza sin `--yes` en modo no interactivo) |
 | `pedacito models serve MODEL [--runtime ollama\|lemonade\|llama.cpp] [--port PORT] [--yes] [--dry-run] [--json]` | Inicio de servidor de modelo con consentimiento y solo por argv mediante `processes.start` o carga nativa (`--dry-run` imprime el argv y endpoint exactos; se rechaza sin `--yes` en modo no interactivo) |
 | `pedacito models [list\|show] [--profile NAME] [--model ID] [--json]` | Muestra los números ajustados del perfil activo (o de uno indicado); `list` es un alias del `show` predeterminado; `--model` nombra el id del modelo para esa vista |
+| `pedacito models pack export\|import\|list [NAME_OR_FILE] [--pack-profile NAME] [--out FILE] [--apply] [--json]` | Paquetes portables de perfiles de modelo: `export` escribe los perfiles elegidos (y sus tarjetas de calibración) sin credenciales; `import` previsualiza un paquete y solo escribe con `--apply`; `list` muestra los paquetes de tu carpeta de paquetes de modelos. Ver [Exportar e importar paquetes de modelos](#exportar-e-importar-paquetes-de-modelos) |
 | `pedacito models refresh` | Actualiza ahora la caché del catálogo models.dev (ventanas de contexto y precios de proveedores alojados); si la descarga falla, se conserva la caché anterior |
 | `pedacito config --check` | Prueba la conexión y la generación. `--doctor` también sondea la salida estructurada y muestra el entorno resuelto del proyecto. `--setup` ejecuta la configuración inicial; `--upgrade [--dry-run]` agrega a tu archivo las opciones recién documentadas |
 | `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]]` | Alias de `pedacito config --doctor`: sondas de modelo/salida estructurada más el sandbox, el comando de pruebas detectado y el entorno resuelto sin conexión (intérprete, PATH, gestor de paquetes, evidencia). La detección nunca ejecuta un gestor de entornos. `--bundle` escribe un ZIP de diagnóstico determinista y redactado, y sale sin conectar; no incluye código fuente, `.env` ni secretos sin procesar |
 | `pedacito calibrate` | Mide el modelo activo (o los perfiles locales con `--all`) y guarda una tarjeta de modelo que ajusta los valores por defecto. Los modelos alojados se rechazan |
 | `pedacito profiles [--recommend]` | Lista los perfiles con sus puntuaciones y sugiere enrutamiento de roles |
 | `pedacito profile [--show\|--run\|--reset]` | Muestra la instantánea de hardware, la última sonda de velocidad y el auto-ajuste activo; `--run` fuerza una sonda, `--reset` descarta las mediciones en caché |
-| `pedacito ask PROJ -t "..."` | Ejecuta una tarea. Simulación por defecto. Agrega `--review`, `--apply`, `--plan`, `--refine`, `--continue` (reanuda la sesión ask más reciente), `--jsonl` o `--json` |
+| `pedacito ask PROJ -t "..."` | Ejecuta una tarea. Simulación por defecto. Agrega `--review`, `--apply`, `--plan`, `--refine`, `--continue` (reanuda la sesión ask más reciente), `--jsonl`, `--json` o `--persona NAME` ([personas](#personas)) |
 | `pedacito explain PROJ -q "..."` | Responde una pregunta sobre el código. Nunca edita |
 | `pedacito auto PROJ -t "..."` | Convierte una meta en una lista de verificación y luego la implementa tarea por tarea |
 | `pedacito goal [PROJ] -c "..."` | Ciclo continuo `/goal`: itera hasta que se cumpla la condición, con puertas deterministas y una comprobación opcional de scout/verificador, limitado por `--max-iterations` (por defecto 10), `--max-cost` y `--max-minutes` (por defecto 30). `--verify CMD` se ejecuta tras cada iteración; `--no-verifier` omite la comprobación del modelo; `--json` imprime un objeto resumen |
@@ -201,14 +202,15 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito plan --check [PLAN] [PROJECT]` | Valida una lista de tareas contra el índice antes de una ejecución Auto o Complex; `--impact` previsualiza llamadores y pruebas. Sale con 0 si está limpio o solo hay advertencias, 1 ante errores definitivos y 2 si el plan no es válido. `pedacito plan --init [PROJECT]` escribe un `PLAN.md` inicial (no sobrescribe sin `--force`), y un plan ausente sugiere tanto `--plan FILE` como `--init` |
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Muestra el presupuesto y la procedencia del prompt de una ejecución: orden de secciones, conteos de tokens, método de conteo, hashes y disposiciones. `--compare` compara ids/hashes/conteos con una ejecución anterior; nunca muestra texto del prompt |
 | `pedacito new DIR -t "..."` | Inicia un proyecto desde cero |
-| `pedacito chat PROJ [--resume [ID]]` | Sesión interactiva que mantiene caliente el índice; reanuda la sesión SessionStore más reciente o una coincidente. (`--rpc` convierte la sesión en un protocolo de máquina) |
-| `pedacito tui PROJ` | TUI en pantalla dividida: transcripción, barra lateral de actividad/plan en vivo y un pie de telemetría con Context Meter / consumo de tokens / tok/s. `Shift+Tab` activa Plan Mode; están disponibles `/tree`, `/fork`, `/clone`, `/rewind`, `/plan` y `/goal`; `--headless` permite usarla en scripts |
+| `pedacito chat PROJ [--resume [ID]] [--persona NAME]` | Sesión interactiva que mantiene caliente el índice; reanuda la sesión SessionStore más reciente o una coincidente. (`--rpc` convierte la sesión en un protocolo de máquina; `--persona` aplica una [persona](#personas)) |
+| `pedacito tui PROJ` | TUI en pantalla dividida: transcripción, barra lateral de actividad/plan en vivo y un pie de telemetría con Context Meter / consumo de tokens / tok/s. `Shift+Tab` activa Plan Mode; están disponibles `/tree`, `/fork`, `/clone`, `/rewind`, `/plan` y `/goal`; `--headless` permite usarla en scripts; `--screen-reader` da salida lineal para lectores de pantalla ([detalles](#modo-lector-de-pantalla)) |
 | `pedacito rpc [PROJ]` | JSONL-RPC por stdin/stdout para editores y otros agentes: una petición por línea, eventos en streaming, dirección, avisos de permiso, cancelación; el índice, los perfiles y la sesión permanecen calientes todo el tiempo |
 | `pedacito acp [PROJ]` | Protocolo Agent Client Protocol (JSON-RPC 2.0) por stdin/stdout: `initialize` (anuncia el protocolo `0.5.2` y sus capacidades), `session/new`, `session/prompt` con bloques de texto, `@file` e imagen, notificaciones `session/update` y respuestas de `session/request_permission`; el mismo motor caliente que `rpc` |
 | `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Daemon headless solo en loopback: un índice caliente y leases de modelo compartidos por sesiones de espacio de trabajo aisladas, con control HTTP/SSE, Blackboard y endpoints opcionales de Permission Relay. Autenticado con bearer token; `--channels` selecciona canales de retransmisión configurados |
 | `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervisa sesiones vivas de daemon/en segundo plano: listarlas, adjuntar un cliente, encolar un mensaje de dirección, cancelar una o mostrar su diff redactado. `list` sale con código 0 y lista vacía cuando no hay daemon |
 | `pedacito sessions [list\|search\|rename\|pin\|unpin\|archive\|unarchive\|gc\|prune-worktrees\|worktree] [DESTINO] [VALOR] [--json]` | Busca y gestiona las sesiones de SessionStore: listar (predeterminado), búsqueda de texto completo, renombrar, fijar, archivar, `gc` de retención y fusión de worktrees. `pedacito sessions` sin acción sigue listando las sesiones vivas del daemon/en segundo plano, como `pedacito agents list`. Ver [`sessions`](#sessions-buscar-fijar-archivar-y-limpiar) |
-| `pedacito workflow list\|validate\|run\|resume\|status [TARGET] [--personas] [--json]` | DAG de flujos de agentes reanudables desde `.pedacito/workflows/` (TOML inerte o un subconjunto YAML de la stdlib): personas declarativas, bucles de meta, ayudantes paralelos acotados y traspasos por blackboard, con un presupuesto compartido de costo/tiempo y estado atómico redactado por nodo. `list --personas` lista las personas de `.pedacito/agents/*.md`; `--persona NAME` también funciona en `ask`/`chat` |
+| `pedacito workflow list\|validate\|run\|resume\|status [TARGET\|RUN_ID] [--root DIR] [--json]` | DAG de flujos de agentes reanudables desde `.pedacito/workflows/` (TOML inerte o un subconjunto YAML de la stdlib): personas declarativas, bucles de meta, ayudantes paralelos acotados y traspasos por blackboard, con un presupuesto compartido de costo/tiempo y estado atómico redactado por nodo. `run` también acepta `--config`, `--profile`, `--max-cost USD` y `--max-minutes N`; `list --personas` añade las personas. Ver [Flujos de agentes](#flujos-de-agentes) |
+| `pedacito workspace init [--force]\|list\|status\|index [--root DIR] [--json]` | Espacio de trabajo multirrepositorio/monorepo: `list` descubre los miembros dentro del árbol (`pyproject.toml`, workspaces de `package.json`, `Cargo.toml`, `go.work`) y las raíces externas de confianza definidas en `.pedacito/workspace.toml` o `workspace_roots`; `index` construye el índice de cada raíz sin resúmenes e imprime los conteos; `init` escribe un manifiesto inicial (`--force` lo sobrescribe). Las raíces externas y las políticas por paquete requieren confianza y solo pueden restringir la política del espacio de trabajo. Ver [Espacios multirrepositorio](#espacios-multirrepositorio) |
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Tareas cron locales (sin registro en el sistema). `add --id NAME --cron '0 3 * * *' --project . -t '...'`; cada ejecución queda aislada en un worktree, protegida por la compuerta D14 de sandbox y limitada por presupuesto (`--max-cost`, `--max-minutes`) |
 | `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--max-cost 0.50] [--max-minutes 5] [--once [--wait]] [--json]` | Tareas activadas por cambios de archivo (con debounce). El snapshot de `os.scandir` omite `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, archivos sensibles y enlaces simbólicos; cada ejecución usa la misma protección de worktree + sandbox + presupuesto. `--once` es una comprobación instantánea para scripts/CI (`"waited": false` en JSON); `--once --wait` sondea hasta el primer cambio coincidente o `--max-minutes`, dispara una vez y sale |
 | `pedacito how "..."` | Ayuda integrada para la CLI, la GUI y los ajustes |
@@ -430,6 +432,229 @@ La GUI expone la misma vista de solo lectura en la pestaña **🧪 Prompt** del
 panel Workspace (`GET /api/prompt/report`), acotada a la sesión actual. Elige
 una ejecución (y opcionalmente otra para comparar) para ver la tabla de
 secciones, las entradas podadas y la diferencia de solo metadatos.
+
+## Funciones de v0.6.0
+
+v0.6.0 añade espacios multirrepositorio, flujos de agentes reanudables, personas
+declarativas, paquetes portables de modelos, un modo lector de pantalla, más idiomas de
+interfaz, temas de alto contraste y una exportación de telemetría opcional. Cada una se
+describe abajo con los comandos que la controlan.
+
+### Espacios multirrepositorio
+
+Un espacio de trabajo agrupa varios repositorios, como los paquetes de un monorepo o
+repositorios hermanos en disco, bajo un mismo conjunto de índices.
+
+```bash
+pedacito workspace init                     # escribe un .pedacito/workspace.toml inicial
+pedacito workspace list --root ~/code/platform --json
+pedacito workspace status                   # qué raíces tienen índice
+pedacito workspace index                    # construye el índice de cada raíz: sin resúmenes ni llamadas al modelo
+pedacito workspace init --force             # sobrescribe un manifiesto existente
+```
+
+Un manifiesto de espacio de trabajo es `.pedacito/workspace.toml`. Es TOML inerte: se lee
+con `tomllib` de la biblioteca estándar de Python y nunca se ejecuta. Sus tablas `[[roots]]`
+montan repositorios que viven fuera del proyecto. Cada raíz tiene un `alias` y un `path`,
+y puede definir `package_name`, `language` (`python`, `js`, `ts`, `rust`, `go`),
+`policy_file` y `read_only`:
+
+```toml
+[[roots]]
+alias = "core"
+path = "../core"
+package_name = "@acme/core"
+language = "ts"
+```
+
+Los miembros de monorepo declarados en `pyproject.toml`, en los `workspaces` de
+`package.json`, en `Cargo.toml` o en `go.work` se encuentran sin manifiesto. Las raíces
+externas solo se usan después de ejecutar `pedacito trust` en el proyecto, y la política
+propia de una raíz solo puede restringir la política del espacio de trabajo. `workspace index`
+imprime los conteos de archivos y fragmentos de cada raíz. La resolución de importaciones
+entre repositorios está disponible para quien usa la biblioteca
+(`MultiRepoWorkspace.resolve_cross_repo_imports`); la CLI todavía no la imprime.
+
+### Flujos de agentes
+
+Un flujo de trabajo es un grafo de nodos en `.pedacito/workflows/NAME.toml`, o en `.yaml` o
+`.yml` con un pequeño subconjunto de YAML. Cada nodo tiene un `id`, un `kind` y, opcionalmente,
+un `persona`, un `prompt` y `depends_on`, la lista de nodos que deben terminar antes:
+
+```toml
+name = "review-loop"
+max_cost_usd = 2.0
+max_minutes = 30
+max_parallel = 2
+
+[[nodes]]
+id = "plan"
+kind = "persona_task"
+persona = "planner"
+prompt = "Plan the retry change"
+
+[[nodes]]
+id = "review"
+kind = "persona_task"
+persona = "reviewer"
+prompt = "Review the plan for missing edge cases"
+depends_on = ["plan"]
+```
+
+Los tipos de nodo son `persona_task` (una tarea acotada ejecutada con una persona), `goal`
+(un bucle de objetivo con verificador), `subagent_parallel` (ayudantes paralelos acotados) y
+`blackboard_sync` (publica o lee traspasos en el blackboard del daemon).
+
+```bash
+pedacito workflow list --personas              # flujos, y después las personas que pueden usar
+pedacito workflow validate review-loop         # revisa el grafo; sin llamadas al modelo; sale con 1 si no es válido
+pedacito workflow run review-loop --max-cost 1.00 --max-minutes 20 --json
+pedacito workflow status                       # la ejecución más reciente; pasa un run id para una concreta
+pedacito workflow resume wf_0123456789abcdef   # continúa una ejecución interrumpida
+```
+
+`--max-cost` y `--max-minutes` sustituyen los límites de la especificación para esa ejecución.
+Un único presupuesto cubre toda la ejecución, no cada nodo, y también aplica un `max_cost`
+definido en tu configuración. `run` se detiene antes de empezar si el grafo no es válido. Un
+nodo que puede editar archivos se ejecuta sin supervisión solo cuando pasa la compuerta de
+sandbox (consulta [Seguridad y confianza](SECURITY.md)).
+
+Cada ejecución se guarda en `.pedacito/workflows/runs/<run_id>.json` tras cada cambio en un
+nodo, con los secretos redactados. `resume RUN_ID` conserva los nodos `done`, vuelve a
+ejecutar el resto (`pending`, `failed` o `skipped`) y suma al presupuesto el costo ya gastado.
+La especificación se vuelve a buscar por el nombre que registró la ejecución, así que conserva
+el archivo en su sitio. Una ejecución termina como `done`, `failed`, `budget_exceeded` o
+`cancelled`, y `run` y `resume` salen con `0` solo cuando el estado es `done`.
+
+### Personas
+
+Una persona es un archivo Markdown. El cuerpo es el prompt de sistema, y el frontmatter
+opcional fija lo que la persona puede hacer:
+
+```markdown
+---
+name: security-reviewer
+description: Read-only security review
+allowed_tools: [read, grep, find, outline, diff]
+read_only: true
+max_cost_usd: 0.25
+---
+You are a careful security reviewer. Report each finding with its file and line.
+```
+
+Las personas viven en `.pedacito/agents/NAME.md` en el proyecto, o en `agents/NAME.md` dentro
+del directorio de configuración del usuario. Se incluyen cinco personas: `planner`, `builder`,
+`reviewer`, `tester` y `documenter`. Un archivo del proyecto o del usuario con el mismo nombre
+sustituye a la incluida.
+
+```bash
+pedacito ask ~/code/app -t "review the retry change" --persona reviewer
+pedacito chat ~/code/app --persona tester
+```
+
+`--persona` lo aceptan `ask` y `chat`. La clave de configuración `default_persona` aplica una
+a ambos cuando no se pasa `--persona`.
+
+Una persona solo puede restringir lo que el espacio de trabajo ya permite:
+
+- `permission_mode` y `approval_policy` se intersecan con tus ajustes. Una persona que pide
+  `danger` con `ask` se queda en `ask`.
+- `read_only: true` quita toda capacidad de escritura y fuerza el modo plan.
+- `allowed_tools` y `denied_tools` restringen la lista de herramientas. No pueden volver a
+  activar una herramienta que el espacio de trabajo desactivó.
+- `max_steps` y `max_cost_usd` solo bajan límites que ya existen.
+
+### Exportar e importar paquetes de modelos
+
+Un paquete de modelos traslada perfiles de modelo entre máquinas sin sus claves de API:
+
+```bash
+pedacito models pack export my-rig --pack-profile fast --pack-profile big --out ./packs
+pedacito models pack import ./packs/my-rig.json            # solo vista previa: no escribe nada
+pedacito models pack import ./packs/my-rig.json --apply    # añade sus perfiles y tarjetas a tu configuración
+pedacito models pack list                                  # paquetes de tu carpeta de paquetes de modelos
+```
+
+- Sin `--pack-profile`, `export` usa el perfil activo. `--out` acepta un archivo `.json` o una
+  carpeta, y en ese caso el archivo se llama `NAME.json`. Sin `--out`, el paquete va a la
+  carpeta de paquetes de modelos del usuario.
+- Los paquetes eliminan claves de credenciales como `api_key`, `token` y `password`, y la
+  exportación rechaza cualquier secreto en bruto que quede tras la redacción. Se incluyen las
+  tarjetas de calibración de los modelos exportados.
+- `import` sin `--apply` valida el archivo y no cambia nada. Con `--apply`, los perfiles que
+  todavía no existen se añaden a tu configuración de usuario, omitiendo los cuyos servidor y
+  modelo ya coinciden con un perfil. Las tarjetas se combinan con tu archivo de tarjetas de modelo.
+
+### Modo lector de pantalla
+
+La TUI puede prescindir de su diseño de pantalla completa y mostrar texto lineal que un
+lector de pantalla puede seguir línea a línea:
+
+```bash
+pedacito tui ~/code/app --screen-reader
+```
+
+También puedes definir `ACCESSIBLE=1` o `PEDACITO_SCREEN_READER=1` (en PowerShell:
+`$env:ACCESSIBLE = "1"`; cuentan los valores `1`, `true`, `yes` y `on`), poner
+`screen_reader_mode = true` en tu configuración, o alternarlo en una sesión con `/a11y on`,
+`/a11y off` o `/a11y status`. Un `/a11y` sin argumento invierte el estado actual. Al
+activarlo, solo se anuncia la salida producida a partir de ese momento.
+
+En este modo la TUI escribe una línea de texto plano por evento, sin movimiento del cursor,
+dibujo de cajas, animaciones ni color (se respeta `NO_COLOR`). Cada línea empieza con una etiqueta:
+
+| Etiqueta | Qué marca |
+|---|---|
+| `[STATUS]` | progreso y avisos |
+| `[TOOL]` | una llamada a una herramienta |
+| `[DIFF]` | una edición propuesta o aplicada |
+| `[PERMISSION]` | una solicitud de permiso que espera tu respuesta |
+| `[ERROR]` | un fallo |
+| `[ANSWER]` | la respuesta del modelo |
+
+### Idiomas de la interfaz
+
+La interfaz está disponible en siete idiomas: `en`, `es`, `fr`, `de`, `pt-br`, `ja` y `zh`.
+Inglés y español también tienen documentación completa. Los otros cinco solo traducen la
+interfaz, por eso estas guías siguen en inglés y español.
+
+```bash
+pedacito --lang fr tui ~/code/app       # solo para esta ejecución
+```
+
+Define `PEDACITO_LANG` (por ejemplo `PEDACITO_LANG=de`) para elegir el idioma en tu entorno.
+
+En la TUI, `/lang pt-br` cambia la interfaz y guarda la elección. `F3` solo alterna entre
+inglés y español. Las etiquetas de región como `zh-CN` también funcionan con `--lang` y `/lang`.
+
+### Temas de alto contraste
+
+El ajuste de tema de la GUI incluye dos esquemas WCAG AAA, que cumplen una relación de
+contraste de 7:1 para el texto: `high_contrast_dark` (fondo negro, texto claro) y
+`high_contrast_light` (fondo blanco, texto oscuro). Elige uno en el selector de temas de
+Ajustes, o defínelo en tu configuración:
+
+```toml
+gui_theme = "high_contrast_dark"
+```
+
+### Exportación de telemetría opcional
+
+Pedacito puede exportar trazas con OpenTelemetry a un colector que tú ejecutas. Está
+desactivada por defecto y no tiene un modificador de línea de comandos. Actívala en Ajustes
+(busca `otel_`) o en tu configuración:
+
+```toml
+otel_enabled = true
+otel_endpoint = "http://127.0.0.1:4318/v1/traces"
+otel_headers_env = "PEDACITO_OTLP_HEADERS"   # nombre de una variable de entorno con pares key=value
+otel_include_prompts = false                 # por defecto: el texto de prompts y respuestas queda fuera de los spans
+```
+
+La exportación es asíncrona y cada atributo se depura de secretos. Se rechazan los endpoints
+con credenciales incrustadas. La configuración de un proyecto solo puede activar la
+exportación después de `pedacito trust`. Las claves se describen en la
+[referencia de configuración](CONFIG.md#referencia-de-configuración).
 
 ## Ayuda integrada: `pedacito how`
 
@@ -908,7 +1133,7 @@ Comandos slash: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`
 `/skill NAME`, `/memory`, `/procs`, `/security`, `/theme`, `/pin`, `/rules`,
 `/hybrid`, `/arena`, `/diff`, `/expand [N|all]`, `/collapse [N|all]`, `/checkpoints`, `/undo`, `/checkout ID`, `/run`,
 `/fix`, `/image PROMPT`, `/update`, `/reset`, `/sidebar`, `/scroll up|down|top|bottom|N`,
-`/mouse [on|off]`, `/clear`, `/quit` (`/exit`). Una línea simple es una
+`/mouse [on|off]`, `/a11y [on|off|status]`, `/lang CODE`, `/clear`, `/quit` (`/exit`). Una línea simple es una
 tarea y corre por el ciclo normal de recolección/edición/verificación. `/creative on` fuerza
 la persona Builder en cada tarea, `auto` (el valor por defecto) detecta las tareas de diseño,
 `off` mantiene ediciones quirúrgicas en todas partes; `/verify` controla el comando de verificación posterior a la edición
