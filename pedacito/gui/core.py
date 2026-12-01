@@ -306,14 +306,36 @@ INDEX_SUBPATH = Path(".pedacito") / "index.json"
 
 
 def detect_index_meta(root) -> dict:
-    """Read just enough of `.pedacito/index.json` to describe it (count of
-    files and chunks, modified time) without building the in-memory Index.
+    """Describe the project index (count of files and chunks, modified time)
+    without building the in-memory Index.  Reads fast ``COUNT(*)`` from
+    ``.pedacito/index.db`` (closing the connection immediately) and only falls
+    back to parsing ``.pedacito/index.json`` when no SQLite store exists yet.
     Runs off the STATE lock; a missing or unreadable file is simply 'no
     index', since `jobs.open_project` still loads the full index later."""
     meta = {"indexed": False, "files": 0, "chunks": 0, "time": 0.0}
     if root is None:
         return meta
-    p = Path(root) / INDEX_SUBPATH
+    root = Path(root)
+    # Fast path: SQLite counts, never a multi-megabyte JSON parse.
+    from .. import index_store
+    db = root / index_store.INDEX_DIR / index_store.INDEX_DB_FILE
+    if db.exists():
+        try:
+            with index_store.IndexStore(root) as store:
+                stats = store.stats()
+            if stats.file_count or stats.chunk_count:
+                stamp = stats.updated_at
+                if not stamp:
+                    try:
+                        stamp = db.stat().st_mtime
+                    except OSError:
+                        stamp = 0.0
+                return {"indexed": True, "files": stats.file_count,
+                        "chunks": stats.chunk_count, "time": stamp}
+        except Exception:
+            pass  # a corrupt/unreadable store falls through to index.json
+    # Fallback: index.json (retired only in WP-6005).
+    p = root / INDEX_SUBPATH
     try:
         data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
         if int(data.get("version", 1)) > INDEX_VERSION:
@@ -670,6 +692,9 @@ class State:
         # auto-detected `.pedacito/index.json` metadata (see `set_root`):
         # {"indexed": bool, "files": n, "chunks": n, "time": mtime}
         self.index_meta: dict = detect_index_meta(self.root)
+        # Optional debounced incremental AST watcher (see gui.jobs.open_project)
+        # when `cfg.index_watch` is enabled; None when off or no project is open.
+        self.index_watcher = None
 
         self.job: Job | None = None
         self._job_counter = 0

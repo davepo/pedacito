@@ -1326,6 +1326,7 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `extra_extensions` | `[]` | Extensiones extra que tratar como archivos de referencia, p. ej. [".jinja", ".proto"]. |
 | `max_reference_bytes` | `2000000` | Por encima de este tamaño un archivo de referencia se registra solo por nombre y encabezado. |
 | `summarise_references` | `false` | Resume los archivos de referencia (markdown, JSON, ...) en lugar de listar solo su estructura. |
+| `index_watch` / `index_watch_debounce_ms` | `false` / `500` | Mantiene el almacén de índice SQLite (`.pedacito/index.db`) al día con las ediciones de archivos entre reconstrucciones manuales; el periodo de silencio (ms) que agrupa ráfagas de guardado en una sola reindexación AST incremental. |
 | `use_project_instructions` | `true` | Incluye el PEDACITO.md / AGENTS.md / CLAUDE.md del repositorio en cada prompt. |
 | `manage_gitignore` | `true` | En la primera ejecución, agrega .pedacito/ al .gitignore del proyecto. |
 | `create_ignore_file` | `true` | En la primera ejecución, crea un .pedacitoignore comentado. |
