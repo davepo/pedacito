@@ -463,6 +463,8 @@ def _main(argv=None) -> int:
             return _cmd_models_pull(args)
         if action == "serve":
             return _cmd_models_serve(args)
+        if action == "pack":
+            return _cmd_models_pack(args)
         # `show` prints the available/configured models with the active
         # profile's tuned numbers.
         return _cmd_models_show(args)

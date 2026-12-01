@@ -1187,17 +1187,12 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                           default=argparse.SUPPRESS, help=t("cli.opt.lang"))
     p_models.add_argument("action", nargs="?", default="show",
                           choices=["scan", "show", "list", "refresh", "pull",
-                                   "serve"],
-                          help="'scan' finds local servers and sets up "
-                               "profiles; 'refresh' updates the cached "
-                               "hosted model catalog; 'pull' downloads a "
-                               "model (consent-gated); 'serve' starts a model "
-                               "server (consent-gated); 'show' (default) "
-                               "prints the active profile's snapshot and "
-                               "auto-tuned numbers; 'list' is an alias for "
-                               "'show'")
+                                   "serve", "pack"],
+                          help=t("cli.models.help.action"))
     p_models.add_argument("target", nargs="?", default="", metavar="MODEL",
-                          help="model id (with pull/serve)")
+                          help=t("cli.models.pack.target"))
+    p_models.add_argument("pack_target", nargs="?", default="", metavar="NAME_OR_FILE",
+                          help=t("cli.models.pack.target_name"))
     p_models.add_argument("--runtime", choices=["ollama", "lemonade", "llama.cpp"],
                           default="",
                           help="runtime for pull/serve (ollama, lemonade, llama.cpp)")
@@ -1208,7 +1203,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_models.add_argument("--root", default=None,
                           help="project root (with models serve)")
     p_models.add_argument("--json", action="store_true",
-                          help="with show/refresh/pull/serve: print structured JSON")
+                          help=t("cli.models.help.json"))
     p_models.add_argument("--url", action="append", default=[], metavar="URL",
                           help="server base url to probe; repeatable")
     p_models.add_argument("--api-key-env", metavar="VAR",
@@ -1236,6 +1231,13 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                           help="show this profile's snapshot (with show)")
     p_models.add_argument("--model", metavar="ID",
                           help="model id override (with show/pull/serve)")
+    p_models.add_argument("--pack-profile", action="append", default=[],
+                          metavar="NAME",
+                          help=t("cli.models.pack.profile"))
+    p_models.add_argument("--out", metavar="FILE",
+                          help=t("cli.models.pack.out"))
+    p_models.add_argument("--apply", action="store_true",
+                          help=t("cli.models.pack.apply"))
 
     p_setup = sub.add_parser(
         "setup", help=t("cli.cmd.setup"))

@@ -1,0 +1,31 @@
+{
+  "id": "pedacito",
+  "name": "Pedacito",
+  "description": "Offline-first Python coding agent with a thin ACP stdio adapter.",
+  "version": "0.6.0",
+  "repository": "https://github.com/pedacito/pedacito",
+  "license": "MIT",
+  "authors": [
+    "Pedacito contributors"
+  ],
+  "categories": [
+    "coding",
+    "offline"
+  ],
+  "transport": {
+    "protocol": "acp",
+    "protocolVersion": 1,
+    "type": "stdio",
+    "command": "pedacito",
+    "args": [
+      "acp"
+    ]
+  },
+  "capabilities": {
+    "sessionTree": true,
+    "sessionFork": true,
+    "sessionRewind": true,
+    "sessionList": true,
+    "diffPreview": true
+  }
+}
