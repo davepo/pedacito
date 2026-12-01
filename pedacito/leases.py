@@ -89,6 +89,38 @@ class LeaseHandle:
         self.release()
 
 
+@dataclass(frozen=True)
+class LeaseWaitInfo:
+    """A snapshot of one session's queue position while waiting on a lease.
+
+    Immutable and JSON-safe via :meth:`to_dict` so callers can hold a copy
+    past the lease lock without racing the pool state.
+    """
+
+    waiting: bool
+    session_id: str
+    requested_model: str
+    requested_server: str
+    holder_session_id: str     # "" if exclusive/unknown
+    holder_model: str
+    exclusive_holder: bool
+    wait_seconds: float
+    queue_position: int        # 1-based position in pool.waiters
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "waiting": self.waiting,
+            "session_id": self.session_id,
+            "requested_model": self.requested_model,
+            "requested_server": self.requested_server,
+            "holder_session_id": self.holder_session_id,
+            "holder_model": self.holder_model,
+            "exclusive_holder": self.exclusive_holder,
+            "wait_seconds": self.wait_seconds,
+            "queue_position": self.queue_position,
+        }
+
+
 @dataclass
 class _LeaseRecord:
     """Internal bookkeeping for one granted lease."""
@@ -258,12 +290,18 @@ class ModelLeaseManager:
         deadline = None
         if timeout_s and timeout_s > 0:
             deadline = self._clock() + float(timeout_s)
+        waited_s = 0.0
+        wait_info: LeaseWaitInfo | None = None
         with self._cond:
             pool = self._pool(self._pool_key(key.server_url))
             waiter = _Waiter(key, priority, exclusive, do_not_evict, pin,
                              session_id, mc, self._clock(), self._next_seq())
             pool.waiters.append(waiter)
             self._drain(pool)
+            if not waiter.granted:
+                # Snapshot the wait state under the lock; emit it below once
+                # the lock is released (never emit while holding ``_cond``).
+                wait_info = self._wait_info_locked(pool, waiter)
             while not waiter.granted:
                 if cancel_event is not None and cancel_event.is_set():
                     self._drop_waiter(pool, waiter)
@@ -279,9 +317,14 @@ class ModelLeaseManager:
                 if deadline is not None:
                     wait = min(wait, max(0.0, deadline - self._clock()))
                 self._cond.wait(timeout=wait)
+            waited_s = round(max(0.0, self._clock() - waiter.enqueued_at), 2)
             rec = waiter.record
             assert rec is not None
             self._leases[rec.lease_id] = rec
+
+        if wait_info is not None:
+            self._emit_lease_waiting(session_id, key, wait_info)
+            self._emit_lease_acquired(session_id, key, waited_s)
         return self._handle(rec)
 
     def _handle(self, rec: _LeaseRecord) -> LeaseHandle:
@@ -300,6 +343,104 @@ class ModelLeaseManager:
     def _drop_waiter(self, pool: _Pool, waiter: _Waiter) -> None:
         if waiter in pool.waiters:
             pool.waiters.remove(waiter)
+
+    # -------------------------------------------------------- wait telemetry
+    def _holder_locked(self, pool: _Pool) -> tuple[str, str, bool]:
+        """Resolve the current pool holder while holding ``self._cond``.
+
+        Returns ``(holder_session_id, holder_model, exclusive_holder)``. An
+        exclusive holder (calibrate / models scan) reports an empty session id
+        because it is a system-level hold rather than another user session.
+        """
+        if pool.exclusive is not None:
+            return "", pool.exclusive.key.model_id, True
+        if pool.active:
+            return pool.active[0].session_id, pool.active[0].key.model_id, False
+        return "", "", False
+
+    def _wait_info_locked(self, pool: _Pool, waiter: _Waiter) -> LeaseWaitInfo:
+        """Build a :class:`LeaseWaitInfo` for ``waiter`` while holding the lock."""
+        holder_sid, holder_model, exclusive = self._holder_locked(pool)
+        position = 1
+        try:
+            position = pool.waiters.index(waiter) + 1
+        except ValueError:
+            position = 1
+        return LeaseWaitInfo(
+            waiting=True,
+            session_id=waiter.session_id,
+            requested_model=waiter.key.model_id,
+            requested_server=waiter.key.server_url,
+            holder_session_id=holder_sid,
+            holder_model=holder_model,
+            exclusive_holder=exclusive,
+            wait_seconds=round(max(0.0, self._clock() - waiter.enqueued_at), 2),
+            queue_position=position,
+        )
+
+    def wait_state(self, session_id: str) -> LeaseWaitInfo | None:
+        """Return the current wait state for ``session_id``, or ``None``.
+
+        Inspects every pool under ``self._cond`` for a queued waiter owned by
+        ``session_id`` and reports its holder, elapsed wait and 1-based queue
+        position. Returns ``None`` when the session is idle or already holds a
+        lease.
+        """
+        with self._cond:
+            for pool in self._pools.values():
+                for waiter in pool.waiters:
+                    if waiter.session_id == session_id:
+                        return self._wait_info_locked(pool, waiter)
+        return None
+
+    def _emit_event(self, kind: str, payload: dict[str, Any]) -> None:
+        """Best-effort (never raises) event emit to the active session's event
+        bus and, when a GUI tab exists, that tab's ``State`` bus.
+
+        Must be called OUTSIDE ``self._cond``: emitting into an event bus while
+        holding the lease lock can invert lock ordering and deadlock.
+        """
+        try:
+            from . import session_ctx
+
+            sess = session_ctx.current_session()
+            if sess is not None:
+                bus = getattr(sess, "event_bus", None)
+                emit = getattr(bus, "emit", None)
+                if callable(emit):
+                    emit(kind, **payload)
+        except Exception:
+            pass
+        try:
+            from .gui import core as gui_core
+
+            state = gui_core.REGISTRY.get(payload.get("session_id", ""),
+                                          create=False)
+            if state is not None:
+                bus = getattr(state, "bus", None)
+                publish = getattr(bus, "publish", None)
+                if callable(publish):
+                    publish(kind, **payload)
+        except Exception:
+            pass
+
+    def _emit_lease_waiting(self, session_id: str, key: ModelKey,
+                            info: LeaseWaitInfo) -> None:
+        self._emit_event("lease_waiting", {
+            "session_id": session_id,
+            "model_id": key.model_id,
+            "holder_session_id": info.holder_session_id,
+            "holder_model": info.holder_model,
+            "queue_position": info.queue_position,
+        })
+
+    def _emit_lease_acquired(self, session_id: str, key: ModelKey,
+                             waited_s: float) -> None:
+        self._emit_event("lease_acquired", {
+            "session_id": session_id,
+            "model_id": key.model_id,
+            "waited_s": waited_s,
+        })
 
     # ------------------------------------------------------------ scheduling
     def _drain(self, pool: _Pool) -> None:
@@ -503,7 +644,7 @@ class ModelLeaseManager:
         return out
 
     def snapshot(self) -> dict[str, Any]:
-        """JSON-safe accounting of active leases and pinned models."""
+        """JSON-safe accounting of active leases, pinned models and waiters."""
         with self._cond:
             leases = [{
                 "lease_id": rec.lease_id,
@@ -520,8 +661,24 @@ class ModelLeaseManager:
             pinned = [{"server_url": k.server_url, "model_id": k.model_id}
                       for k in sorted(self._pinned, key=lambda k: (k.server_url,
                                                                    k.model_id))]
+            now = self._clock()
+            waiters: list[dict[str, Any]] = []
+            for pool in self._pools.values():
+                holder_sid, holder_model, exclusive = self._holder_locked(pool)
+                for position, waiter in enumerate(pool.waiters, start=1):
+                    waiters.append({
+                        "session_id": waiter.session_id,
+                        "server_url": waiter.key.server_url,
+                        "model_id": waiter.key.model_id,
+                        "wait_seconds": round(
+                            max(0.0, now - waiter.enqueued_at), 2),
+                        "holder_session_id": holder_sid,
+                        "holder_model": holder_model,
+                        "exclusive_holder": exclusive,
+                        "queue_position": position,
+                    })
         return {"active_leases": leases, "pinned": pinned,
-                "single_gpu_pool": self.single_gpu_pool}
+                "single_gpu_pool": self.single_gpu_pool, "waiters": waiters}
 
 
 # ------------------------------------------------------------------ singleton
@@ -547,6 +704,6 @@ def reset_default_lease_manager() -> None:
 
 
 __all__ = [
-    "LeasePriority", "ModelKey", "LeaseHandle", "ModelLeaseManager",
-    "default_lease_manager", "reset_default_lease_manager",
+    "LeasePriority", "ModelKey", "LeaseHandle", "LeaseWaitInfo",
+    "ModelLeaseManager", "default_lease_manager", "reset_default_lease_manager",
 ]
