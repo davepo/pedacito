@@ -25,6 +25,14 @@
       "max_ms": 100,
       "median_of": 3
     },
+    "index_fts_query_ms": {
+      "max_ms": 50,
+      "median_of": 3
+    },
+    "index_incremental_file_ms": {
+      "max_ms": 100,
+      "median_of": 3
+    },
     "gui_tab_switch_state_ms": {
       "max_ms": 50,
       "median_of": 5

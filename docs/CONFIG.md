@@ -1350,6 +1350,7 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `extra_extensions` | `[]` | Extra extensions to treat as reference files, e.g. [".jinja", ".proto"]. |
 | `max_reference_bytes` | `2000000` | Above this size a reference file is recorded by name and header only. |
 | `summarise_references` | `false` | Summarise reference files (markdown, JSON, ...) instead of listing only their structure. |
+| `index_watch` / `index_watch_debounce_ms` | `false` / `500` | Keep the SQLite index store (`.pedacito/index.db`) in step with file edits between manual rebuilds; the quiet period (ms) that coalesces save bursts into one incremental AST reindex pass. |
 | `use_project_instructions` | `true` | Include the repository's PEDACITO.md / AGENTS.md / CLAUDE.md in every prompt. |
 | `manage_gitignore` | `true` | On first run, add .pedacito/ to the project's .gitignore. |
 | `create_ignore_file` | `true` | On first run, create a commented .pedacitoignore. |

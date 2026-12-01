@@ -1,0 +1,576 @@
+"""SQLite WAL + FTS5 backing store for the project index (``index.db``).
+
+    from . import index_store
+    with index_store.IndexStore(root) as store:
+        store.upsert_file("src/app.py", chunks, file_hash=..., mtime_ns=...,
+                          size=..., imports=..., file_summary=...)
+        for score, chunk in store.search_fts("retry backoff"):
+            ...
+
+One local SQLite database (WAL mode, ``synchronous = NORMAL``,
+``foreign_keys = ON``, ``busy_timeout = 5000``) holds every indexed file and
+its chunks at ``<root>/.pedacito/index.db``.  Full-text search uses an FTS5
+virtual table (``unicode61`` tokenizer) with ``bm25`` ranking and field
+weights mirroring ``search.FIELD_WEIGHTS``; when a SQLite build lacks FTS5 the
+same query degrades transparently to a parameterized ``LIKE`` scan over the
+``chunks`` table.
+
+The store is thread-safe (a single connection guarded by an ``RLock``) and
+must be closed -- via ``with IndexStore(root) as store:`` or an explicit
+``.close()`` -- so the WAL ``.db`` / ``.db-wal`` / ``.db-shm`` handles are
+released before a Windows temp-dir cleanup can hold them open.
+
+Chunk ``source`` text is never persisted: it stays ``""`` and is hydrated
+lazily by ``Index.hydrate`` when a unit is actually read.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass, fields as dataclass_fields
+from pathlib import Path
+from typing import Any
+
+from .chunker import Chunk
+
+INDEX_DIR = ".pedacito"
+INDEX_DB_FILE = "index.db"
+INDEX_DB_SCHEMA_VERSION = 1
+
+# Field weights for FTS5 bm25 ranking, in FTS column order.  They mirror
+# `search.FIELD_WEIGHTS` so a SQLite-backed query ranks the same way the
+# in-memory BM25 index does: name (qualname) > signature > path > summary text
+# > referenced names > lexical body.
+_FTS_COLUMNS = ("qualname", "signature", "file", "summary_doc", "refs",
+                "lex_text")
+_FTS_WEIGHTS = (3.0, 1.5, 1.0, 1.0, 0.6, 0.3)
+
+_CHUNK_FIELDS = {f.name for f in dataclass_fields(Chunk)}
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS files (
+    rel TEXT PRIMARY KEY,
+    hash TEXT NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    is_reference INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '',
+    imports_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file TEXT NOT NULL REFERENCES files(rel) ON DELETE CASCADE,
+    qualname TEXT NOT NULL,
+    qualname_lower TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    scope_end INTEGER NOT NULL DEFAULT 0,
+    signature TEXT NOT NULL DEFAULT '',
+    decorators_json TEXT NOT NULL DEFAULT '[]',
+    docline TEXT NOT NULL DEFAULT '',
+    calls_json TEXT NOT NULL DEFAULT '[]',
+    imports_json TEXT NOT NULL DEFAULT '[]',
+    members_json TEXT NOT NULL DEFAULT '[]',
+    lex_text TEXT NOT NULL DEFAULT '',
+    parent TEXT NOT NULL DEFAULT '',
+    part_of TEXT NOT NULL DEFAULT '',
+    part INTEGER NOT NULL DEFAULT 1,
+    sha TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file);
+CREATE INDEX IF NOT EXISTS idx_chunks_qualname ON chunks(qualname);
+CREATE INDEX IF NOT EXISTS idx_chunks_qualname_lower ON chunks(qualname_lower);
+
+CREATE TABLE IF NOT EXISTS chunk_calls (
+    call_name TEXT NOT NULL,
+    chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_chunk_calls_name ON chunk_calls(call_name);
+"""
+
+
+@dataclass(frozen=True)
+class IndexStats:
+    file_count: int
+    chunk_count: int
+    db_bytes: int
+    fts5_enabled: bool
+    schema_version: int
+    updated_at: float
+
+
+def _db_path(root: Path, db_path: Path | None = None) -> Path:
+    """The SQLite path under ``<root>/.pedacito/index.db`` (or an override)."""
+    if db_path is not None:
+        return Path(db_path)
+    return Path(root) / INDEX_DIR / INDEX_DB_FILE
+
+
+def _dumps(value: Any) -> str:
+    try:
+        return json.dumps(value or [], ensure_ascii=False)
+    except (TypeError, ValueError):
+        return "[]"
+
+
+def _loads(raw: str | None) -> list[Any]:
+    try:
+        data = json.loads(raw or "[]")
+        return data if isinstance(data, list) else []
+    except (ValueError, TypeError):
+        return []
+
+
+class IndexStore:
+    """Thread-safe SQLite WAL + FTS5 backing store at ``<root>/.pedacito/index.db``."""
+
+    def __init__(self, root: Path, *, db_path: Path | None = None) -> None:
+        self.root = Path(root)
+        self._db_path = _db_path(self.root, db_path)
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        # One connection guarded by `self._lock`; `check_same_thread=False`
+        # lets it serve every thread without tripping sqlite's owner check.
+        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._closed = False
+        self._fts5_enabled = True
+        with self._lock:
+            self._conn.executescript(_SCHEMA_SQL)
+            self._create_fts()
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                ("schema_version", str(INDEX_DB_SCHEMA_VERSION)))
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                ("root", str(self.root)))
+            self._conn.commit()
+
+    # -- lifecycle ---------------------------------------------------------
+    def close(self) -> None:
+        with self._lock:
+            if not self._closed:
+                try:
+                    self._conn.close()
+                finally:
+                    self._closed = True
+
+    def __enter__(self) -> "IndexStore":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    @property
+    def fts5_enabled(self) -> bool:
+        return self._fts5_enabled
+
+    # -- FTS5 schema (with graceful fallback) -----------------------------
+    def _create_fts(self) -> None:
+        try:
+            self._conn.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
+                "qualname, signature, file, summary_doc, refs, lex_text,"
+                " tokenize='unicode61')")
+            self._conn.execute(
+                "CREATE TRIGGER IF NOT EXISTS trg_chunks_ai AFTER INSERT ON chunks"
+                " BEGIN"
+                " INSERT INTO chunks_fts(rowid, qualname, signature, file,"
+                " summary_doc, refs, lex_text)"
+                " VALUES (new.id, new.qualname, new.signature, new.file,"
+                " new.summary || ' ' || new.docline,"
+                " new.calls_json || ' ' || new.members_json, new.lex_text); END")
+            self._conn.execute(
+                "CREATE TRIGGER IF NOT EXISTS trg_chunks_ad AFTER DELETE ON chunks"
+                " BEGIN"
+                " DELETE FROM chunks_fts WHERE rowid = old.id; END")
+            self._conn.execute(
+                "CREATE TRIGGER IF NOT EXISTS trg_chunks_au AFTER UPDATE ON chunks"
+                " BEGIN"
+                " DELETE FROM chunks_fts WHERE rowid = old.id;"
+                " INSERT INTO chunks_fts(rowid, qualname, signature, file,"
+                " summary_doc, refs, lex_text)"
+                " VALUES (new.id, new.qualname, new.signature, new.file,"
+                " new.summary || ' ' || new.docline,"
+                " new.calls_json || ' ' || new.members_json, new.lex_text); END")
+        except sqlite3.OperationalError:
+            # A SQLite build without FTS5 raises on the virtual-table probe;
+            # drop any partial FTS objects and fall back to LIKE search.
+            self._fts5_enabled = False
+            self._drop_fts()
+
+    def _drop_fts(self) -> None:
+        for trig in ("trg_chunks_au", "trg_chunks_ad", "trg_chunks_ai"):
+            try:
+                self._conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
+            except sqlite3.OperationalError:
+                pass
+        try:
+            self._conn.execute("DROP TABLE IF EXISTS chunks_fts")
+        except sqlite3.OperationalError:
+            pass
+
+    # -- redaction --------------------------------------------------------
+    @staticmethod
+    def _redact(text: str) -> str:
+        """Redact secret-looking values before persistence (safety + security)."""
+        if not text:
+            return text
+        try:
+            from . import safety, security
+            return security.redact_secrets_in_text(safety.redact(text))
+        except Exception:
+            try:
+                from . import safety
+                return safety.redact(text)
+            except Exception:
+                return text
+
+    # -- read helpers -----------------------------------------------------
+    @staticmethod
+    def _chunk_from_row(row: sqlite3.Row | None) -> Chunk | None:
+        if row is None:
+            return None
+        return Chunk(
+            file=str(row["file"]),
+            qualname=str(row["qualname"]),
+            kind=str(row["kind"]),
+            start=int(row["start_line"]),
+            end=int(row["end_line"]),
+            scope_end=int(row["scope_end"]),
+            signature=str(row["signature"]),
+            decorators=_loads(row["decorators_json"]),
+            docline=str(row["docline"]),
+            calls=_loads(row["calls_json"]),
+            imports=_loads(row["imports_json"]),
+            members=_loads(row["members_json"]),
+            lex=str(row["lex_text"]).split() if row["lex_text"] else [],
+            parent=str(row["parent"]),
+            part_of=str(row["part_of"]),
+            part=int(row["part"]),
+            sha=str(row["sha"]),
+            summary=str(row["summary"]),
+        )
+
+    @staticmethod
+    def _file_meta(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "hash": str(row["hash"]),
+            "mtime_ns": int(row["mtime_ns"]),
+            "size": int(row["size"]),
+            "is_reference": bool(row["is_reference"]),
+            "summary": str(row["summary"]),
+            "imports": _loads(row["imports_json"]),
+        }
+
+    # -- stats / listing --------------------------------------------------
+    def stats(self) -> IndexStats:
+        with self._lock:
+            file_count = int(self._conn.execute(
+                "SELECT COUNT(*) FROM files").fetchone()[0])
+            chunk_count = int(self._conn.execute(
+                "SELECT COUNT(*) FROM chunks").fetchone()[0])
+            row = self._conn.execute(
+                "SELECT value FROM meta WHERE key = 'updated_at'").fetchone()
+            updated_at = float(row[0]) if row else 0.0
+            try:
+                db_bytes = self._db_path.stat().st_size
+            except OSError:
+                db_bytes = 0
+            return IndexStats(
+                file_count=file_count,
+                chunk_count=chunk_count,
+                db_bytes=db_bytes,
+                fts5_enabled=self._fts5_enabled,
+                schema_version=INDEX_DB_SCHEMA_VERSION,
+                updated_at=updated_at,
+            )
+
+    def list_files(self) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT rel FROM files ORDER BY rel").fetchall()
+        return [str(r["rel"]) for r in rows]
+
+    def get_file_meta(self, rel: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM files WHERE rel = ?", (rel,)).fetchone()
+        return self._file_meta(row) if row is not None else None
+
+    def get_all_file_meta(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM files").fetchall()
+        return {str(r["rel"]): self._file_meta(r) for r in rows}
+
+    def get_chunks_for_file(self, rel: str) -> list[Chunk]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM chunks WHERE file = ? ORDER BY start_line, id",
+                (rel,)).fetchall()
+        return [c for c in (self._chunk_from_row(r) for r in rows) if c is not None]
+
+    def get_all_chunks(self) -> list[Chunk]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM chunks ORDER BY file, start_line, id").fetchall()
+        return [c for c in (self._chunk_from_row(r) for r in rows) if c is not None]
+
+    # -- symbol / caller lookup -------------------------------------------
+    def find_by_qualname(self, symbol: str) -> list[Chunk]:
+        s = (symbol or "").strip()
+        if not s:
+            return []
+        low = s.lower()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM chunks WHERE qualname = ?", (s,)).fetchall()
+            if not rows:
+                rows = self._conn.execute(
+                    "SELECT * FROM chunks WHERE qualname_lower = ?",
+                    (low,)).fetchall()
+            if not rows:
+                # Every dotted suffix of the lower-cased qualname (method names
+                # indexed whole are matched through the class that declares
+                # them, like Index.find_symbol).
+                rows = self._conn.execute(
+                    "SELECT * FROM chunks WHERE qualname_lower = ?"
+                    " OR qualname_lower LIKE ?", (low, "%." + low)).fetchall()
+                if not rows:
+                    base = s.split(".")[-1]
+                    rows = self._conn.execute(
+                        "SELECT * FROM chunks WHERE members_json LIKE ?",
+                        ('%"' + base + '"%',)).fetchall()
+        return [c for c in (self._chunk_from_row(r) for r in rows) if c is not None]
+
+    def find_by_call(self, symbol: str) -> list[Chunk]:
+        s = (symbol or "").strip()
+        if not s:
+            return []
+        base = s.split(".")[-1]
+        with self._lock:
+            exact: list[Chunk] = []
+            bare: list[Chunk] = []
+            if "." in s:
+                exact = self._call_chunks(s)
+            bare = self._call_chunks(base)
+        seen = {id(c) for c in exact}
+        return exact + [c for c in bare if id(c) not in seen]
+
+    def _call_chunks(self, name: str) -> list[Chunk]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT c.* FROM chunks c JOIN chunk_calls cc ON cc.chunk_id = c.id"
+                " WHERE cc.call_name = ? ORDER BY c.file, c.start_line, c.id",
+                (name,)).fetchall()
+        return [c for c in (self._chunk_from_row(r) for r in rows) if c is not None]
+
+    # -- writes -----------------------------------------------------------
+    def _insert_chunks(self, rel: str, chunks: list[Chunk]) -> None:
+        cur = self._conn
+        for c in chunks:
+            cur.execute(
+                "INSERT INTO chunks"
+                "(file, qualname, qualname_lower, kind, start_line, end_line,"
+                " scope_end, signature, decorators_json, docline, calls_json,"
+                " imports_json, members_json, lex_text, parent, part_of, part,"
+                " sha, summary)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (rel, c.qualname, c.qualname.lower(), c.kind, c.start, c.end,
+                 c.scope_end, self._redact(c.signature),
+                 _dumps(c.decorators), self._redact(c.docline),
+                 _dumps(c.calls), _dumps(c.imports), _dumps(c.members),
+                 " ".join(c.lex or []), c.parent, c.part_of, c.part,
+                 c.sha, self._redact(c.summary)))
+            chunk_id = cur.execute("SELECT last_insert_rowid()").fetchone()[0]
+            for name in c.calls:
+                cur.execute(
+                    "INSERT INTO chunk_calls(call_name, chunk_id) VALUES (?, ?)",
+                    (name, chunk_id))
+
+    def upsert_file(
+        self,
+        rel: str,
+        chunks: list[Chunk],
+        *,
+        file_hash: str,
+        mtime_ns: int,
+        size: int,
+        imports: list[str],
+        file_summary: str = "",
+        is_reference: bool = False,
+    ) -> None:
+        with self._lock:
+            with self._conn:
+                self._conn.execute("DELETE FROM files WHERE rel = ?", (rel,))
+                self._conn.execute(
+                    "INSERT INTO files(rel, hash, mtime_ns, size, is_reference,"
+                    " summary, imports_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (rel, file_hash, int(mtime_ns), int(size),
+                     1 if is_reference else 0, self._redact(file_summary),
+                     _dumps(imports)))
+                self._insert_chunks(rel, list(chunks))
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                    ("updated_at", str(time.time())))
+
+    def upsert_files_batch(self, records: list[dict[str, Any]]) -> int:
+        count = 0
+        with self._lock:
+            with self._conn:
+                for rec in records:
+                    self._conn.execute(
+                        "DELETE FROM files WHERE rel = ?", (rec["rel"],))
+                    self._conn.execute(
+                        "INSERT INTO files(rel, hash, mtime_ns, size,"
+                        " is_reference, summary, imports_json)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (rec["rel"], rec.get("file_hash", ""),
+                         int(rec.get("mtime_ns", 0)), int(rec.get("size", 0)),
+                         1 if rec.get("is_reference") else 0,
+                         self._redact(rec.get("file_summary", "")),
+                         _dumps(rec.get("imports", []))))
+                    self._insert_chunks(rec["rel"], list(rec.get("chunks", [])))
+                    count += 1
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                    ("updated_at", str(time.time())))
+        return count
+
+    def remove_file(self, rel: str) -> None:
+        with self._lock:
+            with self._conn:
+                self._conn.execute("DELETE FROM files WHERE rel = ?", (rel,))
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                    ("updated_at", str(time.time())))
+
+    # -- full-text search -------------------------------------------------
+    @staticmethod
+    def _fts5_match(query: str) -> str:
+        """Quote every whitespace token so operator characters in user input
+        can never raise ``OperationalError``."""
+        parts = ['"' + tok.replace('"', '""') + '"' for tok in query.split()]
+        return " ".join(parts)
+
+    def _filters(self, kinds: set[str] | None, files: set[str] | None
+                 ) -> tuple[str, list[Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if kinds:
+            where.append("c.kind IN (%s)" % ",".join("?" * len(kinds)))
+            params.extend(sorted(kinds))
+        if files:
+            where.append("c.file IN (%s)" % ",".join("?" * len(files)))
+            params.extend(sorted(files))
+        clause = (" AND " + " AND ".join(where)) if where else ""
+        return clause, params
+
+    def search_fts(
+        self,
+        query: str,
+        *,
+        limit: int = 20,
+        kinds: set[str] | None = None,
+        files: set[str] | None = None,
+    ) -> list[tuple[float, Chunk]]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        limit = max(1, int(limit or 20))
+        with self._lock:
+            if self._fts5_enabled:
+                return self._search_fts5(q, limit, kinds, files)
+            return self._search_like(q, limit, kinds, files)
+
+    def _search_fts5(self, q: str, limit: int, kinds: set[str] | None,
+                     files: set[str] | None) -> list[tuple[float, Chunk]]:
+        clause, params = self._filters(kinds, files)
+        match = self._fts5_match(q)
+        weights = ",".join(str(w) for w in _FTS_WEIGHTS)
+        sql = (
+            f"SELECT c.*, bm25(chunks_fts, {weights}) AS rank"
+            " FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid"
+            f" WHERE chunks_fts MATCH ?{clause}"
+            " ORDER BY rank ASC, c.id ASC LIMIT ?")
+        rows = self._conn.execute(sql, [match, *params, limit]).fetchall()
+        out: list[tuple[float, Chunk]] = []
+        for r in rows:
+            c = self._chunk_from_row(r)
+            if c is not None:
+                # bm25 rank is lower-is-better; map to a positive higher-is-
+                # better score consistent with the in-memory BM25 index.
+                out.append((1.0 / (1.0 + float(r["rank"] or 0.0)), c))
+        return out
+
+    def _search_like(self, q: str, limit: int, kinds: set[str] | None,
+                     files: set[str] | None) -> list[tuple[float, Chunk]]:
+        from .search import query_terms
+        terms = query_terms(q)
+        if not terms:
+            return []
+        clause, params = self._filters(kinds, files)
+        conds: list[str] = []
+        like_params: list[Any] = []
+        for t in terms:
+            pat = "%" + t.replace("\\", "\\\\").replace("%", "\\%") \
+                       .replace("_", "\\_") + "%"
+            conds.append(
+                "(c.qualname LIKE ? ESCAPE '\\' OR c.signature LIKE ? ESCAPE '\\'"
+                " OR c.file LIKE ? ESCAPE '\\' OR c.summary LIKE ? ESCAPE '\\'"
+                " OR c.docline LIKE ? ESCAPE '\\' OR c.lex_text LIKE ? ESCAPE '\\')")
+            like_params.extend([pat] * 6)
+        sql = (f"SELECT c.* FROM chunks c WHERE {' OR '.join(conds)}{clause}"
+               " ORDER BY c.file, c.start_line, c.id")
+        rows = self._conn.execute(sql, [*like_params, *params]).fetchall()
+        scored: list[tuple[float, Chunk]] = []
+        for r in rows:
+            c = self._chunk_from_row(r)
+            if c is None:
+                continue
+            score = self._like_score(c, terms)
+            if score > 0.0:
+                scored.append((score, c))
+        scored.sort(key=lambda kv: (-kv[0], kv[1].file, kv[1].start))
+        return scored[:limit]
+
+    @staticmethod
+    def _like_score(c: Chunk, terms: list[str]) -> float:
+        fields = (
+            (3.0, c.qualname), (1.5, c.signature), (1.0, c.file),
+            (1.0, c.summary + " " + c.docline),
+            (0.6, " ".join(c.calls) + " " + " ".join(c.members)),
+            (0.3, " ".join(c.lex or [])),
+        )
+        total = 0.0
+        for weight, text in fields:
+            low = text.lower()
+            total += weight * sum(1 for t in terms if t in low)
+        return total
+
+    def file_scores_fts(self, query: str, *, limit: int = 50) -> dict[str, float]:
+        hits = self.search_fts(query, limit=400)
+        per: dict[str, list[float]] = {}
+        for sc, c in hits:
+            per.setdefault(c.file, []).append(sc)
+        out = {f: max(v) + 0.25 * sum(sorted(v, reverse=True)[1:4])
+               for f, v in per.items()}
+        top = sorted(out.items(), key=lambda kv: -kv[1])[:limit]
+        return dict(top)
