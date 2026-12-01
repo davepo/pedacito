@@ -1392,6 +1392,65 @@ It reuses detected project toolchains, compares diagnostics against a
 pre-edit baseline and sends only new findings into repair; a missing checker
 is reported as unavailable rather than green.
 
+## v0.5.4: session search, worktree lifecycle and multi-session GUI
+
+v0.5.3 and v0.5.4 ship together as v0.5.4. The v0.5.4 engine changes are these.
+
+**SessionStore v2 with SQLite FTS5 (`pedacito/session_store.py`).** The store is at
+schema version 2. Session rows carry metadata columns (title, git branch, PR
+reference, pinned and archived flags, last activity), and a `turns_fts` FTS5
+virtual table indexes turn content and titles for `pdc sessions search`. Every
+indexed string is the redacted text, so the index never holds a raw secret. The
+rich picker (`pdc sessions` list, the API session picker) reads the same table.
+`SessionStore.gc()` applies the retention rules: it archives stale unpinned
+sessions (`session_auto_archive_days`), replaces bulky old `tool` turns with a
+receipt (`session_tool_output_gc_days`; `summary`, `user` and `assistant` turns
+are never touched), and prunes `.pedacito/scratch/*.log` (`scratch_max_age_days`,
+skipping symlinks and junctions). A pinned session is never archived or
+compacted. `--dry-run` computes the same report and mutates nothing.
+
+**KV-cache-safe `@session:<id>` distillation.** `SessionStore.distill_summary()`
+returns a bounded, redacted summary and decision block for a closed session. It
+reads the title, mode, branch, `summary` turns, the first user goal and the final
+assistant conclusion. It reads no `tool` turn in SQL, so a huge observation is
+never loaded. `/context import <id>` (TUI) and the GUI `@session:<id>` reference
+inject that block into the current prompt, so the prompt stays small and the
+stable prefix of the KV cache is not rewritten.
+
+**Worktree lifecycle (`pedacito/worktree.py`).** Worktrees for background and
+`--worktree` sessions get an `owner.pid` record (`record_owner_pid`) with the
+owning PID and session id, written atomically. `diff_worktree()` shows the change
+against the main checkout. `merge_worktree()` and cherry-pick run a secret
+pre-flight (`security.scan_text_for_secrets`) on the diff before anything lands,
+refuse a dirty main checkout, and abort and restore the main checkout on
+conflict. `delete` refuses a dirty worktree unless forced. `prune-worktrees`
+removes orphans only when `is_pid_alive()` proves the owning session has ended,
+so one process never prunes a worktree another live process is using. The same
+functions back `pdc sessions worktree ...`, `/worktree` and the GUI routes.
+
+**ModelLeaseManager wait-state telemetry (`pedacito/leases.py`).** A session that
+cannot get a local model lease records a wait state (`wait_state(session_id)`
+returns a `LeaseWaitInfo`) and emits a `lease_waiting` event. The GUI and TUI
+read that state to show the lease wait banner, and it clears when the lease is
+granted. The telemetry is read-only: it changes no lease or eviction decision.
+
+**Busy-session prompt queue (`pedacito/daemon.py`).** `GET` and `POST
+/v1/sessions/<id>/queue` list, enqueue, edit, cancel and clear prompts for a busy
+session. The queue is bounded (`MAX_QUEUED_PROMPTS = 20`), and queued prompts
+drain in order when the current job settles. The GUI prompt queue drawer and the
+TUI `/queue` command use these routes.
+
+**Multi-session GUI routing (`pedacito/gui/core.py`, `server.py`).** The GUI
+keeps a process-wide `REGISTRY` (`SessionRegistry`) of sessions. Each GUI tab is
+routed to its own session by per-session HTTP and SSE routes, so a long run in one
+tab does not block another. Tabs and the sidebar persist across reloads, and
+each tab can carry its own model or profile override without changing the saved
+config. Worktree routes (`diff`, `merge`, `delete`, `prune`) are loopback-only
+and check the same secret pre-flight as the CLI.
+
+**TUI session switcher (`pedacito/tui/session.py`, `commands.py`).** `Ctrl+K`
+opens a fuzzy switcher over the SessionStore, and `Ctrl+L` forces a repaint.
+
 ## Known limits
 
 These are the real boundaries. Missing harness features are not on this list:

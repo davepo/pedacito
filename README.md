@@ -2,7 +2,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.5.3-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.5.4-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -61,13 +61,20 @@ Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
 
-## What's new in v0.5.3
+## What's new in 0.5.4
 
-Auto-loop verification reliability, Windows sandbox diagnostics, and standardized shareable Debug Reports:
+**v0.5.3** and **v0.5.4** ship together in one release, **0.5.4**. It adds session search and retention, worktree merge-back, GPU lease wait telemetry, a busy-session prompt queue, multi-session GUI tabs, the TUI `Ctrl+K` switcher, Auto-loop verification fixes, and shareable Debug Reports:
 
 | Area | What changed | Reference |
 |---|---|---|
-| **Windows sandbox diagnostics** | `_run_windows_sandboxed()` now propagates spawn errors (`_err`) and names the missing binary or shell builtin on `CreateProcessAsUserW` `winerror 2`, while clamping run deadlines before dispatch. | [SECURITY.md](docs/SECURITY.md#the-os-sandbox) |
+| **Session search & management (v0.5.4)** | `pdc sessions` gains `search` (`-q`/`--search`, `--scope`, `--branch`, `--from-pr`), `rename`, `pin`/`unpin`, `archive`/`unarchive`, and `--archived`/`--pinned`. The SQLite FTS5 SessionStore v2 indexes redacted turns and titles. | [USAGE.md](docs/USAGE.md#sessions-find-pin-archive-and-clean-up) |
+| **Session retention (v0.5.4)** | `pdc sessions gc` auto-archives stale unpinned sessions (`session_auto_archive_days`, default `30`), compacts bulky old tool output (`session_tool_output_gc_days`, default `14`) and prunes old scratch logs (`scratch_max_age_days`, default `7`). `0` disables each rule. | [CONFIG.md](docs/CONFIG.md) |
+| **`@session:<id>` and `/context import` (v0.5.4)** | Import a closed session's redacted summary and decisions, not its raw turns, so the prompt stays small and the KV-cache prefix is kept. | [ARCHITECTURE.md](docs/ARCHITECTURE.md#v054-session-search-worktree-lifecycle-and-multi-session-gui) |
+| **Worktree merge-back & pruning (v0.5.4)** | `pdc sessions worktree diff\|merge\|cherry-pick\|delete` and `pdc sessions prune-worktrees`, `/worktree` in the TUI, and GUI Worktrees controls. Merges refuse a dirty checkout or secrets in the diff. Pruning removes only worktrees whose owning PID is dead. | [SECURITY.md](docs/SECURITY.md#session-store-worktree-lifecycle-and-prompt-queue-v054) |
+| **GPU lease wait banner (v0.5.4)** | `ModelLeaseManager` reports wait state and `lease_waiting` events, shown as a banner in the GUI and TUI until the lease is granted. | [ARCHITECTURE.md](docs/ARCHITECTURE.md#v054-session-search-worktree-lifecycle-and-multi-session-gui) |
+| **Multi-session GUI & prompt queue (v0.5.4)** | Persistent session tabs and a sidebar with attention badges, one-click per-session model or profile overrides, and a busy-session prompt queue (GUI drawer, TUI `/queue`). | [USAGE.md](docs/USAGE.md#session-tabs-switcher-queue-and-worktrees-v054) |
+| **TUI `Ctrl+K` switcher (v0.5.4)** | `Ctrl+K` opens a fuzzy session switcher (it replaces the old kill-to-end-of-line binding). `Ctrl+L` still repaints. | [USAGE.md](docs/USAGE.md#session-tabs-switcher-queue-and-worktrees-v054) |
+| **Windows sandbox diagnostics (v0.5.3)** | `_run_windows_sandboxed()` now propagates spawn errors (`_err`) and names the missing binary or shell builtin on `CreateProcessAsUserW` `winerror 2`, while clamping run deadlines before dispatch. | [SECURITY.md](docs/SECURITY.md#the-os-sandbox) |
 | **Auto-loop verification reliability** | `_infer_task_checks()` ignores carried-over investigation/failure prose and restores inferred `verify_tests`/`verify_dom` flags after each task; `_evidence_hint()` and `planner.generate_tasks()` gate visual/browser tasks when `allow_browser`/`allow_screenshots` are off; post-edit evidence misses route through `procedural_rerun()` and retire environment blockers cleanly as unverified. | [ARCHITECTURE.md](docs/ARCHITECTURE.md#engine-overview) |
 | **Shareable Debug Report (`pdc debug-report` & GUI)** | Collects bounded `.pedacito/` state + offline toolchain probe, redacts secrets, auth headers, usernames and home paths, runs an optional 4B-safe 4-category diagnosis rubric, and exports a standardized 5-section Markdown report via CLI or the GUI **Debug Report** modal (**Copy Markdown** / **Save .md** — strictly manual share, zero auto-send). | [USAGE.md](docs/USAGE.md#debug-report-a-shareable-redacted-report) |
 

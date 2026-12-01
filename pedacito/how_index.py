@@ -1127,21 +1127,87 @@ CLI_COMMANDS = [
     },
     {
         "name": "sessions",
-        "usage": "pedacito sessions [--json]",
-        "summary": "Alias of `pedacito agents list`: list the live daemon/"
-                   "background sessions. Exits 0 with an empty list when no "
-                   "daemon is running.",
+        "usage": "pedacito sessions [list|search|rename|pin|unpin|archive|"
+                 "unarchive|gc|prune-worktrees|worktree] [TARGET] [VALUE] "
+                 "[--json]",
+        "summary": "Find and manage SessionStore sessions: list (default), "
+                   "full-text search (-q / --search), rename, pin, unpin, "
+                   "archive, unarchive, retention gc, prune-worktrees and "
+                   "worktree diff|merge|cherry-pick|delete. With no action it "
+                   "lists the live daemon/background sessions, as `pedacito "
+                   "agents list`. Exits 0 with an empty list when no daemon is "
+                   "running.",
         "keywords": ["sessions", "daemon sessions", "list sessions",
-                     "background sessions"],
+                     "background sessions", "search sessions", "find session",
+                     "session search", "pin session", "archive session",
+                     "rename session", "session gc", "retention",
+                     "prune worktrees", "worktree merge", "cherry-pick",
+                     "session branch", "from pr"],
         "examples": [
             "pedacito sessions",
             "pedacito sessions --json",
+            "pedacito sessions list --archived --limit 50",
+            "pedacito sessions search \"flaky test\" --scope all",
+            "pedacito sessions search -q \"retry budget\" --branch main",
+            "pedacito sessions list --from-pr 123",
+            "pedacito sessions rename SESSION_ID \"Auth refactor\"",
+            "pedacito sessions pin SESSION_ID",
+            "pedacito sessions gc --dry-run",
+            "pedacito sessions prune-worktrees --dry-run",
+            "pedacito sessions worktree diff NAME",
+            "pedacito sessions worktree merge NAME --target-branch main",
         ],
         "flags": [
+            {"flag": "search TEXT | -q, --search TEXT",
+             "help": "full-text search over session content and titles"},
+            {"flag": "--scope repo|worktrees|all",
+             "help": "which stores to query (default: repo)"},
+            {"flag": "--branch NAME",
+             "help": "only sessions recorded on this git branch"},
+            {"flag": "--from-pr URL_OR_NUM",
+             "help": "only sessions linked to this pull request"},
+            {"flag": "--archived", "help": "include archived sessions"},
+            {"flag": "--pinned", "help": "only pinned sessions"},
+            {"flag": "--limit N", "help": "max sessions to show (default 20)"},
+            {"flag": "pin|unpin|archive|unarchive ID",
+             "help": "mark or unmark one session; pinned sessions are never "
+                     "archived or compacted"},
+            {"flag": "rename ID TITLE", "help": "change a session title"},
+            {"flag": "gc [--dry-run]",
+             "help": "apply the retention rules; --dry-run reports only"},
+            {"flag": "--archive-days N",
+             "help": "gc: auto-archive unpinned sessions older than N days (0 "
+                     "disables)"},
+            {"flag": "--tool-days N",
+             "help": "gc: compact bulky tool output older than N days (0 "
+                     "disables)"},
+            {"flag": "--scratch-days N",
+             "help": "gc: prune .pedacito/scratch/*.log older than N days (0 "
+                     "disables)"},
+            {"flag": "prune-worktrees [--dry-run] [--force]",
+             "help": "remove orphaned worktrees whose owning session has ended "
+                     "and that have no uncommitted changes"},
+            {"flag": "worktree diff|merge|cherry-pick|delete NAME",
+             "help": "show a worktree's diff, bring its commits back, or remove it"},
+            {"flag": "--target-branch BRANCH",
+             "help": "branch to land a merge or cherry-pick on"},
+            {"flag": "--delete-after",
+             "help": "remove the worktree and branch after a successful merge"},
+            {"flag": "--keep-branch", "help": "keep the git branch on delete"},
+            {"flag": "--force", "help": "remove a dirty worktree"},
+            {"flag": "--allow-secrets",
+             "help": "override the secret pre-flight on merge or cherry-pick "
+                     "after reviewing the diff"},
+            {"flag": "--project DIR", "help": "project root (default: current directory)"},
             {"flag": "--json", "help": "print one JSON object"},
         ],
         "notes": [
-            "alias of `pedacito agents list`",
+            "bare `pedacito sessions` is the same as `pedacito agents list`",
+            "search uses an SQLite FTS5 index over redacted turns and titles",
+            "merge and cherry-pick refuse a dirty main checkout and a diff that "
+            "holds secrets, and abort and restore the main checkout on conflict",
+            "retention is controlled by session_auto_archive_days, "
+            "session_tool_output_gc_days and scratch_max_age_days",
         ],
         "common": False,
     },
@@ -3119,6 +3185,97 @@ GUI_TOPICS = [
                      "--continue", "handoff"],
         "settings": ["fork_subagents", "session_worktree_per_branch"],
         "cli": ["tree", "chat", "ask", "tui"],
+    },
+    {
+        "id": "session-search",
+        "title": "Find, pin, archive and reuse past sessions",
+        "summary": "Search every saved session by content or title, filter by "
+                   "branch or pull request, pin the ones you keep, and reuse a "
+                   "closed session's summary in a new one with /context import "
+                   "or @session:<id>.",
+        "steps": [
+            "CLI: pdc sessions search \"query\" (or -q) with --scope, --branch "
+            "or --from-pr; add --archived or --pinned to narrow the list",
+            "CLI: pdc sessions pin|unpin|archive|unarchive|rename SESSION_ID",
+            "TUI: Ctrl+K opens the fuzzy session switcher; type to filter, Enter "
+            "to switch",
+            "TUI: /context import SESSION_ID loads a redacted summary of a closed "
+            "session; in a prompt, @session:SESSION_ID does the same",
+            "GUI: the Sessions sidebar lists saved sessions with a search box; "
+            "click one to open it in a tab",
+        ],
+        "keywords": ["search sessions", "find session", "session search",
+                     "fuzzy switcher", "ctrl+k", "switch session", "pin session",
+                     "archive session", "rename session", "/context import",
+                     "@session", "reuse session", "import session", "from pr",
+                     "session branch"],
+        "settings": ["session_auto_archive_days"],
+        "cli": ["sessions", "tui", "chat"],
+    },
+    {
+        "id": "session-retention",
+        "title": "Keep the session store and scratch folder small",
+        "summary": "Pedacito can archive stale sessions, compact old bulky tool "
+                   "output and prune old scratch logs. Pinned sessions and the "
+                   "summary, user and assistant turns are never touched.",
+        "steps": [
+            "Preview first: pdc sessions gc --dry-run",
+            "Apply: pdc sessions gc; override one run with --archive-days, "
+            "--tool-days or --scratch-days",
+            "Set a retention key to 0 to disable that rule (session_auto_archive_days, "
+            "session_tool_output_gc_days, scratch_max_age_days)",
+            "Pin a session with pdc sessions pin SESSION_ID to keep it",
+        ],
+        "keywords": ["retention", "session gc", "garbage collect", "clean up "
+                     "sessions", "archive old sessions", "tool output", "scratch "
+                     "logs", "prune", "disk space", "old sessions"],
+        "settings": ["session_auto_archive_days", "session_tool_output_gc_days",
+                     "scratch_max_age_days"],
+        "cli": ["sessions"],
+    },
+    {
+        "id": "worktree-merge-back",
+        "title": "Review and merge a session's worktree back",
+        "summary": "A background or --worktree session works in its own git "
+                   "worktree. Diff it, merge or cherry-pick it back into the "
+                   "main checkout, delete it, or prune orphaned worktrees. The "
+                   "same safety checks apply in every surface.",
+        "steps": [
+            "CLI: pdc sessions worktree diff NAME, then merge NAME or "
+            "cherry-pick NAME (--target-branch BRANCH, --delete-after)",
+            "TUI: /worktree list, /worktree diff NAME, /worktree merge NAME, "
+            "/worktree prune",
+            "GUI: the Agents view's Worktrees section lists each worktree; use "
+            "Diff, Merge / Cherry-Pick, Delete or Prune orphaned",
+            "Merge and cherry-pick refuse a dirty main checkout and a diff that "
+            "contains secrets; use --allow-secrets only after review",
+        ],
+        "keywords": ["worktree", "merge worktree", "cherry-pick", "merge back",
+                     "diff worktree", "delete worktree", "prune worktrees",
+                     "orphaned worktree", "background session", "/worktree",
+                     "git worktree"],
+        "settings": [],
+        "cli": ["sessions", "tui", "gui"],
+    },
+    {
+        "id": "prompt-queue",
+        "title": "Queue follow-up prompts for a busy session",
+        "summary": "Send a follow-up while a session is still busy. It waits in "
+                   "the prompt queue and runs in order when the current job "
+                   "finishes. Edit or cancel queued prompts before they run.",
+        "steps": [
+            "GUI: type a follow-up and press Enter, or click Queue; open the "
+            "Prompt queue drawer to edit or cancel",
+            "TUI: /queue add TEXT, /queue list, /queue edit N TEXT, /queue "
+            "cancel N, /queue clear",
+            "Queued prompts are redacted in queue events and drain in order "
+            "when the session settles",
+        ],
+        "keywords": ["prompt queue", "queue prompt", "follow-up", "busy session",
+                     "/queue", "queue message", "send while busy", "edit queued",
+                     "cancel queued"],
+        "settings": [],
+        "cli": ["tui", "gui"],
     },
     {
         "id": "interactive-plan-mode",
@@ -5738,6 +5895,7 @@ _ES_SUMMARIES = {
     "cli:plan": "Valida una lista de tareas contra el índice antes de la ejecución Auto o Complex: contiene cada ruta nombrada, resuelve los símbolos explícitos, comprueba el orden de dependencias y previsualiza llamadores y pruebas. Las advertencias no bloquean; los errores definitivos salen con 1 y un plan inválido con 2.",
     "cli:autopsy": "Clasifica por qué falló la última ejecución a partir de sus eventos tipados registrados. Es de solo lectura y determinista: no llama al modelo ni vuelve a ejecutar nada. Gana la causa tipada más grave, con su evidencia redactada y sus próximos pasos; sin evidencia la causa es desconocida.",
     "cli:debug-report": "Genera un informe de depuración estandarizado y listo para compartir de la última ejecución: entorno y configuración, cronología del fallo, hallazgos clasificados, causa sospechosa (arnés o entorno) y evidencia redactada. Los secretos, las cabeceras de autenticación, los nombres de usuario y las rutas de inicio se redactan en local. No se sube nada; tú lo copias o lo adjuntas.",
+    "cli:sessions": "Busca y gestiona las sesiones de SessionStore: listar (predeterminado), búsqueda de texto completo (-q), renombrar, fijar, archivar, gc de retención, prune-worktrees y worktree diff|merge|cherry-pick|delete. Sin acción muestra las sesiones vivas del daemon o en segundo plano, como agents list.",
     "cli:tools": "Muestra qué herramientas se ofrecerían al modelo para una tarea, si cada una está activa o no, el motivo y el permiso que necesita. Usa el mismo filtro que el esquema real y no ejecuta nada. El comando /tools de la TUI muestra la misma vista.",
     "cli:reset": "Borra el estado de Pedacito de este proyecto (índice, planes, cachés, sesiones y respaldos); el código y los archivos de configuración no se tocan. No es un restablecimiento de la configuración.",
     "cli:undo": "Deshace la última ejecución: restaura el espacio de trabajo al estado anterior al checkpoint activo (o a la instantánea de respaldo más reciente en proyectos antiguos).",
