@@ -916,6 +916,10 @@ class Index:
                 if old_rel not in current_files:
                     store.remove_file(old_rel)
             store.upsert_files_batch(records)
+        try:
+            (self.root / INDEX_DIR / INDEX_FILE).unlink(missing_ok=True)
+        except OSError:
+            pass
         return self.root / INDEX_DIR / index_store.INDEX_DB_FILE
 
     @classmethod
