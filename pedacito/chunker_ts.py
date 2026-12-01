@@ -94,9 +94,11 @@ def ts_guarded(fn):
 
 _TS_DISABLED_REASON = ""
 _ts_version = ""
-# The language pack's `DownloadError` (replaced on load); `OSError` is the
-# safe fallback so callers can still catch a failed grammar download.
+# The language pack's `DownloadError` and base `Error` (replaced on load);
+# `OSError` is the safe fallback so callers can still catch a failed grammar
+# download or transient cache-manifest read race across parallel processes.
 _DownloadError = OSError
+_TSPackError = OSError
 
 # Tree-sitter is imported lazily (see `_ensure_ts_loaded`), so `import
 # pedacito.index` -- and any Python-only project -- never pays for
@@ -115,7 +117,7 @@ def _ensure_ts_loaded() -> None:
     Never raises -- an unimportable or unsafe tree-sitter simply sets
     `TS_AVAILABLE = False` with a reason, exactly as the old module-scope
     import did."""
-    global _TS_INITIALIZED, _TS_DISABLED_REASON, _ts_version, _DownloadError
+    global _TS_INITIALIZED, _TS_DISABLED_REASON, _ts_version, _DownloadError, _TSPackError
     if _TS_INITIALIZED:
         return
     with _TS_INIT_LOCK:
@@ -125,6 +127,7 @@ def _ensure_ts_loaded() -> None:
         version = ""
         parser = None
         download_error = OSError
+        pack_error = OSError
         try:
             from tree_sitter_language_pack import get_parser as _gp
             parser = _gp
@@ -133,6 +136,11 @@ def _ensure_ts_loaded() -> None:
                 download_error = _de
             except ImportError:                           # pragma: no cover
                 pass
+            try:
+                from tree_sitter_language_pack import Error as _pe
+                pack_error = _pe
+            except ImportError:                           # pragma: no cover
+                pack_error = download_error
             try:
                 version = _dist_version("tree-sitter")
             except PackageNotFoundError:                 # pragma: no cover
@@ -146,6 +154,7 @@ def _ensure_ts_loaded() -> None:
             reason = "tree-sitter-language-pack is not installed"
         globals()["get_parser"] = parser
         _DownloadError = download_error
+        _TSPackError = pack_error
         globals()["TS_AVAILABLE"] = parser is not None
         _ts_version = version
         globals()["_ts_version"] = version
@@ -265,11 +274,11 @@ def _get_parser(language: str):
             p = parsers.get(language)
             if p is None:
                 last: BaseException | None = None
-                for attempt, wait in enumerate((0.0, 0.5, 1.0), 1):
+                for wait in (0.15, 0.4, 0.8, 0.0):
                     try:
                         p = gp(language)
                         break
-                    except (OSError, _DownloadError) as e:
+                    except (OSError, _DownloadError, _TSPackError) as e:
                         last = e
                         if wait:
                             time.sleep(wait)
