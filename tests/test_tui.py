@@ -1022,11 +1022,14 @@ def test_multiline_navigation_home_end_and_line_kills(tmp_path):
         assert session.input_buf == "long first line\n\nanother long line"
         assert session.cursor_pos == len("long first line\n")
 
-        # CTRL_K kills to end of current logical line only.
+        # CTRL_K opens the fuzzy session switcher without mutating the draft.
         session.cursor_pos = 4  # "long| first line"
         session.handle_key("CTRL_K")
-        assert session.input_buf == "long\n\nanother long line"
+        assert session._switcher_open is True
+        assert session.input_buf == "long first line\n\nanother long line"
         assert session.cursor_pos == 4
+        session.handle_key("ESC")
+        assert session._switcher_open is False
     finally:
         session.close()
 

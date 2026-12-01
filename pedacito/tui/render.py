@@ -868,8 +868,8 @@ class RenderMixin:
             left = [transcript_heading] + self._transcript_rows(
                 left_width - 1, body_height - 1)
             right = self._sidebar_lines(side_width - 1, body_height)
-            if self.picker_open and self.picker_items:
-                popup = self._picker_popup_lines(left_width - 1)
+            popup = self._overlay_popup_lines(left_width - 1)
+            if popup:
                 avail_t = max(1, body_height - 1)
                 while len(left) < avail_t + 1:
                     left.append("")
@@ -889,8 +889,8 @@ class RenderMixin:
             body = [_fit(row, width) for row in body[:body_height]]
             while len(body) < body_height:
                 body.append(_fit("", width))
-            if self.picker_open and self.picker_items:
-                popup = self._picker_popup_lines(width - 1)
+            popup = self._overlay_popup_lines(width - 1)
+            if popup:
                 for p_i, p_line in enumerate(popup):
                     row_slot = max(1, body_height - len(popup) + p_i)
                     if row_slot < len(body):
@@ -1010,6 +1010,47 @@ class RenderMixin:
 
     def _set_banner(self, text: str) -> None:
         self._prompt_banner = _untrusted_text(text)
+
+    # --- session switcher and picker overlays -------------------------------
+    def _overlay_popup_lines(self, width: int) -> list[str]:
+        if self._switcher_open:
+            return self._switcher_popup_lines(width)
+        if self.picker_open and self.picker_items:
+            return self._picker_popup_lines(width)
+        return []
+
+    def _attention_badge(self, state: str) -> str:
+        return {"running": "[running]", "waiting_permission": "[perm]",
+                "done": "[done]", "failed": "[failed]"}.get(str(state or ""), "")
+
+    def _switcher_popup_lines(self, width: int) -> list[str]:
+        """The Ctrl+K session switcher: a filter line and up to six sessions
+        with attention badges, pin marker, branch and FTS5 preview."""
+        head = (f"  Switch session  /{self._switcher_query}_   "
+                "Enter open \u00b7 Esc close")
+        lines = [self._style(_truncate_visible(head, max(10, width - 1)),
+                             "accent", bold=True)]
+        items = self._switcher_items[:6]
+        if not items:
+            lines.append(self._style(_truncate_visible(
+                "    no matching sessions", max(10, width - 1)), "muted"))
+            return lines
+        for idx, row in enumerate(items):
+            selected = idx == self._switcher_index
+            marker = "\u25b8 " if selected else "  "
+            pin = "*" if row.get("pinned") else " "
+            branch = f" [{row['git_branch']}]" if row.get("git_branch") else ""
+            badge = self._attention_badge(row.get("attention", ""))
+            title = _untrusted_text(str(row.get("title") or ""))
+            raw = f"  {marker}{pin}{title}{branch}"
+            if badge:
+                raw += f" {badge}"
+            if row.get("preview"):
+                raw += f"  {row['preview']}"
+            cut = _truncate_visible(raw, max(10, width - 1))
+            lines.append(self._style(cut, "accent" if selected else "muted",
+                                     bold=selected))
+        return lines
 
     # --- picker overlay ----------------------------------------------------
     def _picker_popup_lines(self, width: int) -> list[str]:

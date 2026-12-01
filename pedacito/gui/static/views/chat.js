@@ -158,7 +158,13 @@ function MessageList() {
   const listRef = useRef(null);
   useEffect(() => {
     const el = listRef.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;   // follow, but
+    const want = S.pendingScroll;
+    if (el && want && want.sid === S.activeSessionId && S.msgs.length) {
+      // A tab switch: put this session's transcript back where it was left.
+      S.pendingScroll = null;
+      el.scrollTop = want.top;
+      stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
+    } else if (el && stick.current) el.scrollTop = el.scrollHeight;   // follow, but
   }, [S.msgTick]);                                              // never hijack
   const onscroll = () => {
     const el = listRef.current;

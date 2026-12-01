@@ -26,6 +26,7 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from .. import config as config_mod
 from .. import fileio
@@ -652,6 +653,12 @@ class State:
         self._job_counter = 0
         self.error = ""
         self.note = ""
+        # Tab bar / sidebar state (WP-5402): the tab's display title, the
+        # last finished job's outcome, and when the tab last changed.
+        self.title = ""
+        self.last_job_error = ""
+        self.last_job_done = False
+        self.updated_at = 0.0
         # Root of the last completed `new` job: /api/state carries it so a
         # page that missed the SSE job-end event still adopts the project.
         self.new_project_root = ""
@@ -1405,6 +1412,8 @@ class State:
             self._job_counter += 1
             self.job = Job(self._job_counter, kind, title)
             self.error, self.note = "", ""
+            self.last_job_error, self.last_job_done = "", False
+            self.updated_at = time.time()
             # "Allow for Run" grants are scoped to one run; a leftover modal
             # from a cancelled job must never block the next one.
             self.run_allow.clear()
@@ -1445,12 +1454,31 @@ class State:
                 job.stream_phase = "stopped"
             if error:
                 self.error = error
+            self.last_job_error = str(error or "")
+            self.last_job_done = not error and not job.cancelled
+            self.updated_at = time.time()
             if job.kind in RUN_KINDS:
                 self.phase = "done"    # the panel keeps the finished run's feed
             if job.kind == "new" and job.project_root:
                 self.new_project_root = job.project_root
         self.bus.publish("job", job=job.id, state="end", kind=job.kind,
                          error=error, project_root=job.project_root)
+
+    def attention_state(self) -> str:
+        """The tab badge: what this session needs from the user right now.
+
+        Reads attributes without `self.lock` so the registry can sum every
+        tab without lock-ordering risk; each read is a single atomic load."""
+        if self.pending_permission is not None or self._perm_slots:
+            return "waiting_permission"
+        job = self.job
+        if job is not None and job.active:
+            return "running"
+        if self.last_job_error:
+            return "failed"
+        if self.last_job_done:
+            return "done"
+        return "idle"
 
     # --- engine telemetry ---------------------------------------------------------
 
@@ -2510,6 +2538,9 @@ class State:
                 # live permission broker: the modal's payload (or null)
                 "pending_permission": (dict(self.pending_permission)
                                         if self.pending_permission else None),
+                # tab bar + sidebar: this tab's badge and every open tab
+                "attention_state": self.attention_state(),
+                "gui_sessions": REGISTRY.list_summaries(),
                 "recent": recent,
                 # the chat thread currently open, plus the project's history
                 # (see `_load_threads`), so the page can offer "switch back"
@@ -2699,6 +2730,73 @@ class SessionRegistry:
     def list_ids(self) -> list[str]:
         with self._lock:
             return sorted(self._states)
+
+    def create_session(
+        self,
+        *,
+        session_id: str = "",
+        root: Path | None = None,
+        profile: str = "",
+        title: str = "",
+    ) -> State:
+        """Open a new GUI tab. Unless given explicitly, the project root,
+        config clone, index and client are copied from the default tab so
+        the new tab is ready for the open project at once."""
+        sid = str(session_id or "").strip() or f"gui-{uuid.uuid4().hex[:12]}"
+        with self._lock:
+            if sid in self._states:
+                raise ValueError(f"session {sid!r} already exists")
+        base = self.default()
+        with base.lock:
+            base_root, base_cfg = base.root, base.cfg
+            base_idx, base_client = base.idx, base.client
+        st = State(session_id=sid, load_global_threads=False)
+        st.title = str(title or "").strip()
+        if root is not None:
+            st.root = Path(root)
+        else:
+            st.root = base_root
+            st.idx = base_idx
+            st.client = base_client
+        if base_cfg is not None:
+            st.cfg = session_ctx.clone_config(base_cfg)
+            if profile:
+                try:
+                    st.cfg.active_profile = str(profile)
+                except Exception:
+                    pass
+        st.profile_request = str(profile or "")
+        with self._lock:
+            if sid in self._states:
+                st.bus.close()
+                raise ValueError(f"session {sid!r} already exists")
+            self._states[sid] = st
+        return st
+
+    def list_summaries(self) -> list[dict[str, Any]]:
+        """Lightweight per-tab rows for the tab bar and sidebar. Reads only
+        in-memory state: no disk or SQLite I/O, so `/api/state?lite=1` stays
+        fast."""
+        with self._lock:
+            states = list(self._states.values())
+        rows: list[dict[str, Any]] = []
+        for st in states:
+            cfg = st.cfg
+            thread = st.threads.get(st.thread_id) or {}
+            pending = st.pending_permission is not None
+            rows.append({
+                "session_id": st.session_id,
+                "title": st.title or str(thread.get("title") or "") or st.session_id,
+                "root": str(st.root) if st.root is not None else "",
+                "profile": str(getattr(cfg, "active_profile", "") or "") if cfg else "",
+                "model": str(getattr(cfg, "model", "") or "") if cfg else "",
+                "attention_state": st.attention_state(),
+                "has_pending_permission": pending,
+                "queue_len": len(getattr(st, "prompt_queue", ()) or ()),
+                "lease_wait": False,
+                "updated_at": float(st.updated_at or 0.0),
+            })
+        return rows
 
 
 class StateProxy:

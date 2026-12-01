@@ -11,6 +11,7 @@ server (CSRF).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import mimetypes
 import os
@@ -34,7 +35,7 @@ from .. import artifacts as artifacts_mod
 from .. import review as review_mod
 from .. import prompts as prompts_mod
 from .. import runner as runner_mod
-from .. import safety, security, themes as themes_mod, workspace
+from .. import safety, security, session_ctx, themes as themes_mod, workspace
 from .. import update as update_mod
 from .. import config as config_mod
 from ..config import ConfigError
@@ -727,6 +728,37 @@ def _state(q, body=None):
     return 200, {**STATE.status(),
                  "messages": STATE.messages_snapshot(),
                  "plan": plan_payload()}
+
+
+@get("/api/gui/sessions")
+def _gui_sessions(q, body=None):
+    """The open GUI tabs (tab bar and sidebar), with the addressed one."""
+    return 200, {"ok": True, "active_session_id": STATE.session_id,
+                 "sessions": REGISTRY.list_summaries()}
+
+
+@post("/api/gui/sessions/new")
+def _gui_sessions_new(q, body=None):
+    title = str((body or {}).get("title") or "").strip()[:120]
+    st = REGISTRY.create_session(title=title)
+    return 200, {"ok": True, "session_id": st.session_id,
+                 "sessions": REGISTRY.list_summaries()}
+
+
+@post("/api/gui/sessions/close")
+def _gui_sessions_close(q, body=None):
+    sid = str((body or {}).get("session_id") or "").strip()
+    if not sid:
+        return 400, {"ok": False, "detail": "A session_id is required."}
+    if sid == REGISTRY.default_id:
+        return 400, {"ok": False,
+                     "detail": "The default session cannot be closed."}
+    if REGISTRY.get(sid, create=False) is None:
+        return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
+    with session_ctx.use_session(session_ctx.SessionContext(session_id=sid)):
+        jobs.stop_job()
+    REGISTRY.remove(sid)
+    return 200, {"ok": True, "sessions": REGISTRY.list_summaries()}
 
 
 @get("/api/engine")
@@ -4185,9 +4217,24 @@ class _Handler(BaseHTTPRequestHandler):
         except _CLIENT_DISCONNECT:
             return
 
+    def _resolve_request_session(self, query) -> str:
+        """The GUI tab a request addresses: `?session_id=`, else the
+        `X-Pedacito-Session` header. Empty means the default tab."""
+        sid = str((query.get("session_id") or [""])[0] or "").strip()
+        if not sid:
+            sid = str(self.headers.get("X-Pedacito-Session") or "").strip()
+        return sid
+
     def _call(self, route, query, body) -> None:
+        sid = self._resolve_request_session(query)
+        if sid and REGISTRY.get(sid, create=False) is None:
+            self._json(404, {"ok": False, "detail": f"unknown session {sid!r}"})
+            return
+        scope = (session_ctx.use_session(session_ctx.SessionContext(session_id=sid))
+                 if sid else contextlib.nullcontext())
         try:
-            res = route(query, body) if body is not None else route(query)
+            with scope:
+                res = route(query, body) if body is not None else route(query)
         except ConfigError as e:
             self._json(400, {"ok": False, "detail": str(e)})
             return

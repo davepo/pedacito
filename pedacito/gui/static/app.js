@@ -47,6 +47,11 @@ PDC.h = h; PDC.$ = $; PDC.clear = clear;
 PDC.api = (path, body, method) => {
   const headers = {};
   if (body !== undefined || method) headers['Content-Type'] = 'application/json';
+  // The GUI tab this page is showing. The default tab stays header-free, so
+  // a single-session page sends exactly the requests it always did.
+  if (S.activeSessionId && S.activeSessionId !== GUI_DEFAULT_SESSION) {
+    headers['X-Pedacito-Session'] = S.activeSessionId;
+  }
   // A paired remote/PWA session attaches its short-lived bearer + CSRF token
   // to every request (kept in memory only, never persisted or cached).
   if (PDC.remote && PDC.remote.token) {
@@ -489,8 +494,27 @@ const savedCreative = (() => {
   catch (e) { return false; }
 })();
 
+// GUI tabs (WP-5402). The server's default tab never carries the session
+// header; every other tab is addressed by `X-Pedacito-Session` / `?session_id=`.
+const GUI_DEFAULT_SESSION = 'gui-default';
+const SESSION_DRAFTS_KEY = 'pdc_session_drafts';
+function readSessionDrafts() {
+  try {
+    const v = JSON.parse(sessionStorage.getItem(SESSION_DRAFTS_KEY) || '{}');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch (e) { return {}; }
+}
+function persistSessionDrafts() {
+  try { sessionStorage.setItem(SESSION_DRAFTS_KEY, JSON.stringify(S.sessionDrafts)); } catch (e) {}
+}
+
 const S = {
   status: {},
+  activeSessionId: GUI_DEFAULT_SESSION,   // the tab this page shows
+  guiSessions: [],                        // open tabs: /api/state gui_sessions rows
+  sessionDrafts: readSessionDrafts(),     // session id -> unsent composer text
+  sessionScroll: {},                      // session id -> transcript scrollTop
+  pendingScroll: null,                    // {sid, top}: applied once messages render
   profile_availability: {},               // profile -> available|unavailable|offline|unknown
   memory: null,                           // live RAM/VRAM snapshot (topbar chip + dialog)
   msgs: [], msgTick: 0,                   // msgTick bumps on any message change
@@ -510,6 +534,7 @@ const S = {
   pinned: [],                              // explicit @file/@symbol picks (session)
   opts: (() => { try { return JSON.parse(localStorage.getItem('pedacito_opts') || '{}'); } catch (e) { return {}; } })(),
   ui: { diffOpen: false, wsCollapsed: false, termFollow: true, optsOpen: false,
+        sessionsOpen: false, sessionQuery: '', sessionHits: null, sessionRecent: [],
         reviewTab: 'diff',
         diffMode: localStorage.getItem('pedacito_diff_mode') || 'split',
         view: 'chat', folds: {}, planEditing: false, pendingProfile: null,
@@ -743,13 +768,24 @@ let lastNewRoot = null;                 // last completed New project adopted
 // a single follow-up. While the event stream is live and the transcript is
 // loaded, the poll asks for `?lite=1` (no transcript, capped live buffers).
 let refreshInFlight = null, refreshPending = false, refreshNeedFull = false;
+let sessionEpoch = 0;                       // bumps on every tab switch: stale replies are dropped
 function refreshState(opts) {
   if (opts && opts.full) refreshNeedFull = true;
   if (refreshInFlight) { refreshPending = true; return refreshInFlight; }
   const lite = !refreshNeedFull && !!es && es.readyState === 1 && S.msgs.length > 0;
   refreshNeedFull = false;
+  const epoch = sessionEpoch;
   refreshInFlight = PDC.api(lite ? '/api/state?lite=1' : '/api/state')
-    .then(applyStatus, () => {})
+    .then((s) => {
+      if (epoch !== sessionEpoch) return;
+      if (s && s._status === 404 && S.activeSessionId !== GUI_DEFAULT_SESSION) {
+        // The tab was closed elsewhere: fall back to the default tab.
+        PDC.toast('That tab was closed.', true);
+        switchGuiSession(GUI_DEFAULT_SESSION, { keep: false });
+        return;
+      }
+      applyStatus(s);
+    }, () => {})
     .finally(() => {
       refreshInFlight = null;
       if (refreshPending) { refreshPending = false; refreshState(); }
@@ -781,6 +817,7 @@ function adoptNewProject(root) {
 function applyStatus(s) {
   const prev = S.status;
   S.status = s;
+  if (Array.isArray(s.gui_sessions)) S.guiSessions = s.gui_sessions;
   if (prev && prev.root !== s.root && S.pinned.length) S.pinned = [];
   syncPermissionModal(s);               // live permission requests open the modal
   if (prev.active_thread_id && s.active_thread_id && s.active_thread_id !== prev.active_thread_id) {
@@ -1005,8 +1042,9 @@ function reconcileMessages(incoming) {
   S.msgTick++;
 }
 function loadSnapshot() {
+  const epoch = sessionEpoch;
   return PDC.api('/api/snapshot').then((snap) => {
-    if (snap._status !== 200) return;
+    if (snap._status !== 200 || epoch !== sessionEpoch) return;
     S.msgs = (snap.messages || []).map((m) => ({ ...m, rev: 0 }));
     S.msgTick++;
     const status = snap.status || {};
@@ -1024,9 +1062,15 @@ function loadSnapshot() {
     emit();
   });
 }
+// The live event stream of the tab on screen (the default tab keeps the bare URL).
+function eventsUrl(seq) {
+  const sid = S.activeSessionId && S.activeSessionId !== GUI_DEFAULT_SESSION
+    ? 'session_id=' + encodeURIComponent(S.activeSessionId) + '&' : '';
+  return '/events?' + sid + 'since=' + seq;
+}
 function connect(seq) {
   if (es) { es.close(); es = null; }
-  const stream = new EventSource('/events?since=' + seq);
+  const stream = new EventSource(eventsUrl(seq));
   es = stream;
   const on = (type, fn) => stream.addEventListener(type, (e) => fn(JSON.parse(e.data)));
   on('msg_new', (e) => { addMsg(e.msg); emit(); });
@@ -1116,6 +1160,186 @@ function connect(seq) {
   on('plan', () => loadPlan());
   ['status', 'review', 'review_done'].forEach((t) => on(t, () => refreshState()));
   stream.addEventListener('resync', () => { stream.close(); es = null; loadSnapshot(); });
+}
+
+// ---- GUI tabs: switch, open, close, sidebar (WP-5402) ----
+function switchGuiSession(sid, opts) {
+  const next = String(sid || GUI_DEFAULT_SESSION);
+  const prev = S.activeSessionId || GUI_DEFAULT_SESSION;
+  if (next === prev) return;
+  if (!opts || opts.keep !== false) {
+    const msgs = $('messages');
+    S.sessionDrafts[prev] = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
+    S.sessionScroll[prev] = msgs ? msgs.scrollTop : 0;
+    persistSessionDrafts();
+  }
+  if (es) { es.close(); es = null; }
+  sessionEpoch++;
+  S.activeSessionId = next;
+  S.msgs = []; S.msgTick++;
+  S.pendingScroll = { sid: next, top: S.sessionScroll[next] || 0 };
+  connect(0);
+  refreshState({ full: true });
+  loadPlan();
+  loadReview();
+  requestAnimationFrame(() => {
+    if (S.activeSessionId !== next) return;
+    const draft = S.sessionDrafts[next] || '';
+    S.drafts[S.mode] = draft;
+    if (inputEl) inputEl.value = draft;
+    writeDraft(draft);
+    emit();
+  });
+  emit();
+}
+
+function newGuiSession() {
+  PDC.api('/api/gui/sessions/new', {}).then((j) => {
+    if (!j.ok) { PDC.toast(j.detail || 'Could not open a new tab.', true); return; }
+    S.guiSessions = j.sessions || S.guiSessions;
+    switchGuiSession(j.session_id);
+  });
+}
+
+function closeGuiSession(sid) {
+  if (!sid || sid === GUI_DEFAULT_SESSION) return;
+  if (sid === S.activeSessionId) switchGuiSession(GUI_DEFAULT_SESSION, { keep: false });
+  PDC.api('/api/gui/sessions/close', { session_id: sid }).then((j) => {
+    if (!j.ok) { PDC.toast(j.detail || 'Could not close that tab.', true); return; }
+    S.guiSessions = j.sessions || S.guiSessions;
+    delete S.sessionDrafts[sid];
+    delete S.sessionScroll[sid];
+    persistSessionDrafts();
+    emit();
+  });
+}
+
+function loadRecentSessions() {
+  PDC.api('/api/sessions').then((j) => {
+    if (!j.ok) return;
+    S.ui.sessionRecent = j.sessions || [];
+    emit();
+  });
+}
+
+let sessionSearchTimer = 0;
+function runSessionSearch() {
+  const text = (S.ui.sessionQuery || '').trim();
+  if (!text) { S.ui.sessionHits = null; emit(); return; }
+  PDC.api('/api/sessions/search?q=' + encodeURIComponent(text) + '&scope=repo&archived=0').then((j) => {
+    if ((S.ui.sessionQuery || '').trim() !== text) return;   // a newer query is in flight
+    const seen = new Set();
+    S.ui.sessionHits = j.ok ? (j.hits || []).filter((hit) => {
+      if (seen.has(hit.session_id)) return false;
+      seen.add(hit.session_id);
+      return true;
+    }) : [];
+    emit();
+  });
+}
+
+function setSessionQuery(q) {
+  S.ui.sessionQuery = q;
+  clearTimeout(sessionSearchTimer);
+  sessionSearchTimer = setTimeout(runSessionSearch, 220);
+  emit();
+}
+
+function toggleSessionsSidebar() {
+  S.ui.sessionsOpen = !S.ui.sessionsOpen;
+  if (S.ui.sessionsOpen) loadRecentSessions();
+  emit();
+}
+
+function sessionAction(kind, row) {
+  let body;
+  if (kind === 'pin') body = { pinned: !row.pinned };
+  else if (kind === 'archive') body = { archived: !row.archived };
+  else {
+    const title = window.prompt(PDC.t('gui.session.rename_prompt', null, 'Rename session'), row.title || '');
+    if (!title || !title.trim()) return;
+    body = { title: title.trim() };
+  }
+  PDC.api('/api/sessions/' + encodeURIComponent(row.session_id) + '/' + kind, body).then((j) => {
+    if (!j.ok) { PDC.toast(j.detail || 'Could not update that session.', true); return; }
+    loadRecentSessions();
+    runSessionSearch();
+  });
+}
+
+const ATTN_LABELS = { running: 'running', waiting_permission: 'perm', done: 'done', failed: 'failed' };
+function attentionBadge(state) {
+  const label = ATTN_LABELS[state];
+  return label ? html`<span class=${'attn attn-' + state} title=${state}>${label}</span>` : null;
+}
+
+function SessionTabBar() {
+  const open = !!S.ui.sessionsOpen;
+  const rows = S.guiSessions.length ? S.guiSessions : [{
+    session_id: GUI_DEFAULT_SESSION,
+    title: PDC.t('gui.session.main', null, 'Main'),
+    attention_state: S.status.attention_state || 'idle',
+  }];
+  return html`
+    <div id="sessionArea">
+      <div class="session-bar" id="sessionBar" role="tablist">
+        ${rows.map((row) => {
+          const on = row.session_id === S.activeSessionId;
+          return html`
+            <div key=${row.session_id} class=${'sess-tab' + (on ? ' on' : '')}>
+              <button class="sess-tab-main" role="tab" aria-selected=${on ? 'true' : 'false'}
+                      title=${row.root || row.title}
+                      onClick=${() => switchGuiSession(row.session_id)}>
+                ${attentionBadge(row.attention_state)}
+                <span class="sess-tab-title">${row.title || row.session_id}</span>
+              </button>
+              ${row.session_id !== GUI_DEFAULT_SESSION ? html`
+                <button class="sess-tab-close" title=${PDC.t('gui.session.close', null, 'Close tab')}
+                        aria-label=${PDC.t('gui.session.close', null, 'Close tab')}
+                        onClick=${() => closeGuiSession(row.session_id)}>\u00d7</button>` : null}
+            </div>`;
+        })}
+        <button class="ghost small" id="newGuiSession"
+                title=${PDC.t('gui.session.new_title', null, 'open a new tab on this project')}
+                onClick=${newGuiSession}>+ ${PDC.t('gui.session.new', null, 'New Tab')}</button>
+        <button class="ghost small" id="sessionsToggle" aria-expanded=${open ? 'true' : 'false'}
+                onClick=${toggleSessionsSidebar}>${open ? '\u25BE' : '\u25B8'} ${PDC.t('gui.session.sidebar', null, 'Sessions')}</button>
+      </div>
+      ${open ? html`<${SessionsSidebar} />` : null}
+    </div>`;
+}
+
+function SessionsSidebar() {
+  const query = S.ui.sessionQuery || '';
+  const searching = !!query.trim();
+  const rows = searching ? (S.ui.sessionHits || []) : (S.ui.sessionRecent || []);
+  return html`
+    <div class="sess-side" id="sessionSide">
+      <input type="search" class="sess-search" id="sessionSearch" value=${query}
+             placeholder=${PDC.t('gui.session.search', null, 'Search saved sessions')}
+             oninput=${(e) => setSessionQuery(e.target.value)} />
+      <div class="sess-list">
+        ${!rows.length ? html`<div class="muted small-text">${searching
+          ? PDC.t('gui.session.no_hits', null, 'No matching sessions.')
+          : PDC.t('gui.session.none', null, 'No saved sessions yet.')}</div>` : null}
+        ${rows.map((row) => html`
+          <div key=${row.session_id} class=${'sess-row' + (row.archived ? ' archived' : '')}>
+            <div class="sess-row-main">
+              <div class="sess-row-title">
+                ${row.pinned ? html`<span class="sess-pill">pinned</span>` : null}
+                <span class="sess-row-name">${row.title || row.session_id}</span>
+                ${row.git_branch ? html`<span class="sess-pill">${row.git_branch}</span>` : null}
+              </div>
+              ${row.snippet ? html`<div class="sess-snippet">${row.snippet}</div>` : null}
+            </div>
+            <div class="sess-row-actions">
+              <button class="ghost small" onClick=${() => sessionAction('pin', row)}>${row.pinned ? 'Unpin' : 'Pin'}</button>
+              <button class="ghost small" onClick=${() => sessionAction('rename', row)}>Rename</button>
+              <button class="ghost small" onClick=${() => sessionAction('archive', row)}>${row.archived ? 'Unarchive' : 'Archive'}</button>
+            </div>
+          </div>`)}
+      </div>
+    </div>`;
 }
 
 // ---- project ----
@@ -4250,6 +4474,7 @@ function App() {
   return html`
     <div id="shell">
       <${TopBar} />
+      <${SessionTabBar} />
       <${SecurityBanner} />
       <${UpdateBanner} />
       <main id="app" ref=${appRef} data-diff=${dm}>
