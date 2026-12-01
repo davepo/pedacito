@@ -158,6 +158,15 @@ _EXTRA_FIELD_HELP = {
     "keep_backups": "Backups kept by `pedacito prune`; 0 keeps everything.",
     "keep_events": "Event files kept by `pedacito prune`; 0 keeps everything.",
     "log_max_bytes": "Rotate the event log after this many bytes.",
+    "otel_enabled": "Opt in to asynchronous, scrubbed OTLP/HTTP trace export. "
+                    "Disabled by default and trust-gated in project configs.",
+    "otel_endpoint": "HTTP(S) OTLP/HTTP traces endpoint. Credentials in the URL "
+                     "are refused.",
+    "otel_headers_env": "Environment variable containing OTLP request headers "
+                        "as comma-separated key=value pairs; never put tokens "
+                        "directly in config.",
+    "otel_include_prompts": "Include scrubbed prompt/response text in exported "
+                            "spans. Off by default.",
     "v_cache_quant": "V-cache quantization the server was loaded with (f16, "
                      "bf16, q8_0, q5_1, q5_0, q4_1, q4_0, iq4_nl, iq4_xs); "
                      "empty means 16-bit.",
@@ -434,6 +443,11 @@ update_channel = "stable"
 # spinners). ACCESSIBLE=1 and PEDACITO_SCREEN_READER=1 enable it too; `pdc tui
 # --screen-reader` and the TUI's /a11y command toggle it.
 # screen_reader_mode = false
+# Scrubbed OTLP/HTTP JSON tracing (opt-in; project config requires trust).
+# otel_enabled = false
+# otel_endpoint = "http://127.0.0.1:4318/v1/traces"
+# otel_headers_env = ""       # name of env var containing k=v,k2=v2
+# otel_include_prompts = false
 # Hosted native transports and provider catalog sync:
 # gemini_native = true
 # openai_responses = false
@@ -947,6 +961,11 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # config cannot change these until `pedacito trust`.
 # log_events writes .pedacito/events/*.jsonl (local only); keep_events,
 # keep_sessions, keep_backups and log_max_bytes feed `pedacito prune`.
+# OTel export is off by default. To enable it, set otel_enabled = true,
+# otel_endpoint to an http(s) OTLP/HTTP endpoint, and optionally
+# otel_headers_env to the name of an environment variable containing
+# comma-separated headers. Prompt/response content is never exported unless
+# otel_include_prompts = true; all attributes remain secret-scrubbed.
 # session_auto_archive_days, session_tool_output_gc_days and
 # scratch_max_age_days set the `pdc sessions gc` retention defaults: archive
 # unpinned sessions older than N days, compact bulky old tool turns, and prune

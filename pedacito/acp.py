@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, TextIO
 
 from . import __version__
-from . import rpc, security, session_ctx
+from . import rpc, safety, security, session_ctx
 
 JSONRPC = "2.0"
 PROTOCOL_VERSION = 1
@@ -93,7 +93,7 @@ class _Prompt:
     """One in-flight ``session/prompt`` request."""
 
     __slots__ = ("jsonrpc_id", "session_id", "rpc_id", "event", "frame",
-                 "streamed", "task")
+                 "streamed", "task", "last_result_before")
 
     def __init__(self, jsonrpc_id: Any, session_id: str, rpc_id: str):
         self.jsonrpc_id = jsonrpc_id
@@ -103,6 +103,7 @@ class _Prompt:
         self.frame: Optional[dict] = None
         self.streamed = False
         self.task = ""
+        self.last_result_before = None
 
 
 class AcpOut(rpc.RpcOut):
@@ -153,12 +154,14 @@ class AcpServer:
         on_images: Optional[Callable[[list], None]] = None,
         version: str = __version__,
         base_cfg: Any = None,
+        get_last_result: Optional[Callable[[], Any]] = None,
     ):
         self.server = server
         self._in = input_stream if input_stream is not None else sys.stdin
         self._out = output_stream if output_stream is not None else sys.stdout
         self.version = str(version)
         self._base_cfg = base_cfg
+        self._get_last_result = get_last_result
         self.project_root = (Path(project_root).expanduser().resolve()
                              if project_root is not None else None)
         self._set_profile = set_profile
@@ -232,6 +235,14 @@ class AcpServer:
         pedacito_meta = {
             "protocolVersion": rpc.PROTOCOL_VERSION,
             "capabilities": dict(rpc.CAPABILITIES),
+            "session": {
+                "tree": True,
+                "fork": True,
+                "rewind": True,
+                "list": True,
+                "diffPreview": True,
+                "maxDiffBytes": 64 * 1024,
+            },
         }
         return {
             "protocolVersion": PROTOCOL_VERSION,
@@ -335,6 +346,17 @@ class AcpServer:
                 "event_bus": ctx.event_bus,
             }
             self._last_session = sid
+        # Make an empty ACP session visible to session/list and session/tree
+        # before its first model turn. The store closes before this request
+        # returns so WAL handles do not leak on Windows.
+        try:
+            from . import session_store
+            with session_store.SessionStore(root) as store:
+                store.create_session(
+                    session_id=sid, mode="acp",
+                    title=str(params.get("title") or "")[:200])
+        except Exception:
+            pass
         result: dict = {"sessionId": sid, "_meta": {"pedacitoProtocolVersion":
                                                    rpc.PROTOCOL_VERSION}}
         # Optional resume: return the prior session's redacted lineage so a
@@ -445,6 +467,188 @@ class AcpServer:
         if session is None:
             raise AcpError(-32001, f"session not found: {sid!r}")
         return session
+
+    @staticmethod
+    def _redact_text(value: Any, *, limit: int = 4000) -> str:
+        text = safety.redact(str(value or ""))
+        text = security.redact_secrets_in_text(
+            text, redact_acknowledged=True)
+        return text[:limit]
+
+    def _session_tree(self, params: dict) -> dict:
+        session = self._session(params)
+        from . import session_store
+        sid = str(session["id"])
+        with session_store.SessionStore(session["root"]) as store:
+            record = store.get_session(sid)
+            if record is None:
+                record = store.create_session(session_id=sid, mode="acp")
+            branches = store.list_branches(sid)
+            turns: dict[str, Any] = {}
+            for branch in branches:
+                for turn in store.lineage(sid, branch_name=branch.branch_name):
+                    if turn.turn_id in turns:
+                        continue
+                    turns[turn.turn_id] = {
+                        "turnId": self._redact_text(turn.turn_id, limit=200),
+                        "parentTurnId": self._redact_text(
+                            turn.parent_turn_id, limit=200)
+                        if turn.parent_turn_id else None,
+                        "branchName": self._redact_text(
+                            turn.branch_name, limit=200),
+                        "role": self._redact_text(turn.role, limit=40),
+                        "content": self._redact_text(turn.content, limit=4000),
+                        "checkpointId": self._redact_text(
+                            turn.checkpoint_id, limit=200)
+                        if turn.checkpoint_id else None,
+                        "createdAt": turn.created_at,
+                    }
+            branch_rows = [{
+                "branchName": self._redact_text(b.branch_name, limit=200),
+                "headTurnId": self._redact_text(b.head_turn_id, limit=200)
+                if b.head_turn_id else None,
+                "parentBranch": self._redact_text(
+                    b.parent_branch, limit=200) if b.parent_branch else None,
+                "forkTurnId": self._redact_text(
+                    b.fork_turn_id, limit=200) if b.fork_turn_id else None,
+                "summary": self._redact_text(b.summary, limit=1000),
+            } for b in branches]
+            ordered_turns = sorted(
+                turns.values(), key=lambda item: (item["createdAt"],
+                                                  item["turnId"]))
+            return {
+                "sessionId": sid,
+                "branches": branch_rows,
+                "turns": ordered_turns[:2000],
+                "activeBranch": self._redact_text(
+                    record.active_branch, limit=200),
+                "headTurnId": self._redact_text(
+                    record.head_turn_id, limit=200)
+                if record.head_turn_id else None,
+            }
+
+    def _session_fork(self, params: dict) -> dict:
+        session = self._session(params)
+        name = str(params.get("branchName") or "").strip()
+        if not name:
+            raise AcpError(-32602, "branchName must be a non-empty string")
+        from_turn = str(params.get("fromTurnId") or "").strip() or None
+        from . import session_store
+        with session_store.SessionStore(session["root"]) as store:
+            sid = str(session["id"])
+            if store.get_session(sid) is None:
+                store.create_session(session_id=sid, mode="acp")
+            try:
+                if any(branch.branch_name == name
+                       for branch in store.list_branches(sid)):
+                    raise ValueError(f"branch already exists: {name!r}")
+                branch = store.fork_branch(
+                    sid, name, from_turn_id=from_turn)
+                store.switch_branch(sid, branch.branch_name)
+            except (ValueError, OSError) as exc:
+                raise AcpError(-32602, str(exc)) from exc
+            return {
+                "branchName": self._redact_text(branch.branch_name, limit=200),
+                "headTurnId": branch.head_turn_id,
+            }
+
+    def _session_rewind(self, params: dict) -> dict:
+        session = self._session(params)
+        turn_id = str(params.get("turnId") or "").strip()
+        if not turn_id:
+            raise AcpError(-32602, "turnId must be a non-empty string")
+        from . import session_store
+        with session_store.SessionStore(session["root"]) as store:
+            try:
+                result = store.rewind(
+                    str(session["id"]), turn_id,
+                    restore_files=params.get("restoreFiles", True) is not False)
+            except (ValueError, OSError) as exc:
+                raise AcpError(-32602, str(exc)) from exc
+            return {
+                "ok": bool(result.ok),
+                "checkpointId": self._redact_text(
+                    result.checkpoint_id, limit=200)
+                if result.checkpoint_id else None,
+                "restoredFiles": [
+                    self._redact_text(name, limit=1000)
+                    for name in (getattr(result, "restored_files", ()) or [])
+                ],
+            }
+
+    def _session_list(self, params: dict) -> dict:
+        active = self._sessions.get(self._last_session)
+        root = (self.project_root or
+                (Path(active["root"]) if active else Path.cwd().resolve()))
+        from . import session_store
+        try:
+            limit = min(100, max(1, int(params.get("limit", 100) or 100)))
+        except (TypeError, ValueError):
+            raise AcpError(-32602, "limit must be an integer")
+        with session_store.SessionStore(root) as store:
+            records = store.list_sessions(
+                limit=limit,
+                include_archived=bool(params.get("includeArchived", False)))
+            sessions = [{
+                "sessionId": self._redact_text(record.session_id, limit=200),
+                "title": self._redact_text(record.title, limit=500),
+                "mode": self._redact_text(record.mode, limit=40),
+                "activeBranch": self._redact_text(
+                    record.active_branch, limit=200),
+                "headTurnId": self._redact_text(
+                    record.head_turn_id, limit=200)
+                if record.head_turn_id else None,
+                "createdAt": record.created_at,
+                "updatedAt": record.updated_at,
+                "pinned": bool(record.pinned),
+                "archived": bool(record.archived),
+            } for record in records]
+            return {"sessions": sessions}
+
+    def _emit_diff_previews(self, prompt: _Prompt) -> None:
+        """Emit bounded, redacted inline diffs for the just-finished task."""
+        if self._get_last_result is None:
+            return
+        try:
+            task_result = self._get_last_result()
+        except Exception:
+            return
+        if task_result is None or task_result is prompt.last_result_before:
+            return
+        results = getattr(task_result, "results", None)
+        if not isinstance(results, (list, tuple)):
+            return
+        for edit in results:
+            file_name = self._redact_text(
+                getattr(edit, "file", "") or getattr(edit, "path", ""),
+                limit=1000)
+            diff = str(getattr(edit, "diff", "") or "")
+            if not file_name or not diff:
+                continue
+            diff = safety.redact(diff)
+            diff = security.redact_secrets_in_text(
+                diff, redact_acknowledged=True)
+            if security.scan_text_for_secrets(diff):
+                continue
+            data = diff.encode("utf-8", errors="replace")
+            if len(data) > 64 * 1024:
+                suffix = "\n[diff preview truncated at 64 KiB]\n"
+                data = data[:64 * 1024 - len(suffix.encode("ascii"))]
+                while data:
+                    try:
+                        diff = data.decode("utf-8") + suffix
+                        break
+                    except UnicodeDecodeError:
+                        data = data[:-1]
+            hunks = len(re.findall(r"^@@", diff, flags=re.MULTILINE))
+            self._session_update(prompt.session_id, {
+                "sessionUpdate": "diff_preview",
+                "file": file_name,
+                "unifiedDiff": diff,
+                "hunks": hunks,
+                "applied": bool(getattr(task_result, "applied", False)
+                                and getattr(edit, "ok", False)),
+            })
 
     # ------------------------------------------------------------------ #
     # prompt content
@@ -590,6 +794,11 @@ class AcpServer:
             rpc_id = f"acp-{session['id'][:8]}-{self._req_seq}"
             prompt = _Prompt(req_id, session["id"], rpc_id)
             prompt.task = text
+            if self._get_last_result is not None:
+                try:
+                    prompt.last_result_before = self._get_last_result()
+                except Exception:
+                    prompt.last_result_before = None
             self._prompts[rpc_id] = prompt
             if self._active is None:
                 self._active = prompt
@@ -674,6 +883,8 @@ class AcpServer:
                 })
         payload: dict = {"stopReason": stop}
         self._persist_acp_turn(prompt, prompt.task or "", reply)
+        if stop == "end_turn":
+            self._emit_diff_previews(prompt)
         meta: dict = {}
         if error:
             meta["error"] = error
@@ -990,6 +1201,14 @@ class AcpServer:
                 result = self._initialize(params)
             elif method == "session/new":
                 result = self._session_new(params)
+            elif method == "session/tree":
+                result = self._session_tree(params)
+            elif method == "session/fork":
+                result = self._session_fork(params)
+            elif method == "session/rewind":
+                result = self._session_rewind(params)
+            elif method == "session/list":
+                result = self._session_list(params)
             elif method == "session/prompt":
                 if notify:
                     return

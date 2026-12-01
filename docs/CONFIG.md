@@ -1279,6 +1279,10 @@ config --reference` prints the annotated template. Key settings:
 | `picard_mode` | false | Cosmetic Captain Picard Mode: relabels GUI/TUI submit, OK, Save, Apply, Run, and Commit buttons to `'Make it so.'` (with the original label preserved in the button tooltip); TUI `/picard [on\|off]` toggles it live. |
 | `screen_reader_mode` | false | Screen-reader TUI: linear plain-text output with `[STATUS]`, `[TOOL]`, `[DIFF]` and `[PERMISSION]` lines, no full-screen frame, no cursor movement, box drawing or spinners; `NO_COLOR` is honored. Also enabled by `ACCESSIBLE=1` or `PEDACITO_SCREEN_READER=1`, by `pdc tui --screen-reader`, and toggled in the TUI with `/a11y [on\|off\|status]`. |
 | `log_events` / `keep_events` | true / 20 | Local JSONL telemetry under `.pedacito/events/`. |
+| `otel_enabled` | false | Opt in to asynchronous, scrubbed OTLP/HTTP trace export. Off by default; a project config can enable this network sink only after `pedacito trust`. |
+| `otel_endpoint` | `""` | OTLP/HTTP traces collector URL, for example `http://127.0.0.1:4318/v1/traces`. Only HTTP(S) URLs without embedded credentials are accepted. |
+| `otel_headers_env` | `""` | Name of an environment variable containing comma-separated OTLP headers (`key=value`). Store the variable name here, never the credential value. |
+| `otel_include_prompts` | false | Include prompt/response content in exported spans only when explicitly enabled. All attributes remain secret-scrubbed; default false never exports prompt text. |
 | `summary_workers` / `refresh_summaries` | 0 / 12 | Concurrent summaries (0 = auto: hosted 4, local 1); units re-summarised after a task. |
 | `summary_batch` | 1 | Short units summarised N per request while indexing (fewer round-trips; unparsed lines fall back to single requests). |
 | `max_observation_tokens` | 0 | Ceiling on one non-read observation, in tokens (0 = auto: a quarter of the window, 300-2200). An observation over the ceiling (run, run_test, grep, diff, fetch, diagnose, serve) is spilled to `.pedacito/scratch/*.log` (v0.3.3) and the model gets a head, a tail and the file name to `read` or `grep` on demand. |

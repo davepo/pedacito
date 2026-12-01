@@ -14,7 +14,9 @@ import queue
 import sys
 import threading
 import time
+import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -95,14 +97,18 @@ class Bridge:
         self.profiles: list = []
         self.modes: list = []
         self.seen_tasks: list[str] = []
+        self.last_result = None
         self.release = threading.Event()
         self.started = threading.Event()
 
         def _run(task, apply=False, refine=False, plan=None):
             self.seen_tasks.append(task)
             if run is not None:
-                return run(self, task, apply, refine, plan)
-            return FakeRes()
+                result = run(self, task, apply, refine, plan)
+            else:
+                result = FakeRes()
+            self.last_result = result
+            return result
 
         self.server = rpc.RpcServer(
             run=_run, explain=lambda q: f"about {q}",
@@ -113,7 +119,8 @@ class Bridge:
             output_stream=self.out,
             set_profile=lambda ref: self.profiles.append(ref),
             set_execution_mode=lambda mode: self.modes.append(mode),
-            on_images=self.images.extend)
+            on_images=self.images.extend,
+            get_last_result=lambda: self.last_result)
         self.thread = threading.Thread(target=self.bridge.serve, daemon=True)
         self.thread.start()
         # serve() installs the RPC permission hook before it reads; wait for
@@ -200,6 +207,11 @@ def test_initialize_advertises_pedacito_and_its_capabilities(tmp_path):
     assert caps["promptCapabilities"]["image"] is True
     assert caps["streaming"] is True
     assert caps["permissionRequests"] is True
+    experimental = caps["experimental"]["pedacito"]
+    assert experimental["session"] == {
+        "tree": True, "fork": True, "rewind": True, "list": True,
+        "diffPreview": True, "maxDiffBytes": 64 * 1024,
+    }
     b.stop()
 
 
@@ -510,3 +522,85 @@ def test_resource_traversal_is_refused(tmp_path):
     assert res["result"]["stopReason"] == "end_turn"
     assert "SECRET" not in b.seen_tasks[-1]
     b.stop()
+
+
+def test_session_tree_fork_rewind_and_list_use_redacted_session_store(tmp_path):
+    from pedacito import session_store
+
+    b = Bridge(tmp_path)
+    sid = _new_session(b)
+    with session_store.SessionStore(tmp_path) as store:
+        first = store.append_turn(sid, "user", "first request")
+        store.append_turn(sid, "assistant", "second response")
+
+    b.send("session/tree", {"sessionId": sid}, id=30)
+    tree_response = b.response(30)
+    assert "result" in tree_response, tree_response
+    tree = tree_response["result"]
+    assert tree["sessionId"] == sid
+    assert tree["activeBranch"] == "main"
+    assert [turn["content"] for turn in tree["turns"]] == [
+        "first request", "second response"]
+
+    b.send("session/fork", {
+        "sessionId": sid, "branchName": "review", "fromTurnId": first.turn_id,
+    }, id=31)
+    fork = b.response(31)["result"]
+    assert fork == {"branchName": "review", "headTurnId": first.turn_id}
+    b.send("session/rewind", {"sessionId": sid, "turnId": first.turn_id}, id=32)
+    rewind = b.response(32)["result"]
+    assert rewind == {
+        "ok": True, "checkpointId": None, "restoredFiles": []}
+    b.send("session/list", {}, id=33)
+    listed = b.response(33)["result"]["sessions"]
+    assert any(item["sessionId"] == sid for item in listed)
+    b.stop()
+
+
+def test_diff_preview_is_redacted_and_capped(tmp_path):
+    def run(_b, _task, _apply, _refine, _plan):
+        edit = SimpleNamespace(
+            file="src/a.py",
+            diff=("--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n"
+                  "-api_key = 'Abcd1234Efgh5678'\n+api_key = 'safe'\n"
+                  + ("+change\n" * 9000)),
+            ok=True,
+        )
+        return SimpleNamespace(
+            reply="updated", applied=True, results=[edit], steps=[], stats={},
+            tests_ok=None, ok=True)
+
+    b = Bridge(tmp_path, run=run)
+    sid = _new_session(b)
+    b.send("session/prompt", {
+        "sessionId": sid,
+        "prompt": [{"type": "text", "text": "change a.py"}],
+    }, id=34)
+    assert b.response(34)["result"]["stopReason"] == "end_turn"
+    updates = [item for item in b.updates(sid)
+               if item.get("sessionUpdate") == "diff_preview"]
+    assert len(updates) == 1
+    preview = updates[0]
+    assert preview["file"] == "src/a.py"
+    assert preview["hunks"] == 1
+    assert preview["applied"] is True
+    assert "Abcd1234Efgh5678" not in preview["unifiedDiff"]
+    assert len(preview["unifiedDiff"].encode("utf-8")) <= 64 * 1024
+    b.stop()
+
+
+def test_extension_manifests_are_valid_json_and_toml():
+    root = Path(__file__).resolve().parents[1]
+    registry = json.loads(
+        (root / "extensions" / "acp-registry" / "pedacito.json")
+        .read_text(encoding="utf-8"))
+    package = json.loads(
+        (root / "extensions" / "vscode" / "package.json")
+        .read_text(encoding="utf-8"))
+    zed = tomllib.loads(
+        (root / "extensions" / "zed" / "extension.toml")
+        .read_text(encoding="utf-8"))
+    assert registry["transport"]["command"] == "pedacito"
+    assert registry["transport"]["args"] == ["acp"]
+    assert package["main"] == "./out/extension.js"
+    assert zed["agent_servers"]["Pedacito"]["args"] == ["acp"]

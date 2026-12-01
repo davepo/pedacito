@@ -1933,7 +1933,8 @@ def _cmd_rpc(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
             set_profile=_acp_set_profile,
             set_execution_mode=_acp_set_execution_mode,
             on_images=_acp_set_images,
-            base_cfg=locals_ref["cfg"])
+            base_cfg=locals_ref["cfg"],
+            get_last_result=lambda: locals_ref.get("last_result"))
         elog.tee = bridge.out
         print("pedacito acp: Agent Client Protocol (JSON-RPC 2.0) over "
               "stdin/stdout - Ctrl-D to exit.", file=sys.stderr)
