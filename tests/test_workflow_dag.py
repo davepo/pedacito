@@ -437,3 +437,96 @@ class SimpleGoalResult:
         self.total_cost_usd = total_cost_usd
         self.iterations = (1,)
         self.final_checkpoint_id = final_checkpoint_id
+
+
+# ------------------------------------------------------------- default board --
+def test_default_blackboard_when_none(tmp_path):
+    """R2-02: `run_workflow` without a `blackboard` arg must instantiate a
+    run-scoped board so publish/subscribe handoffs work out of the box."""
+    seen: dict = {}
+
+    def runner(node, ctx):
+        seen["blackboard"] = ctx.blackboard
+        if node.id == "build":
+            seen["handoffs"] = ctx.handoffs
+            return {"status": "done", "summary": "built"}
+        return {"status": "done", "summary": "plan ready"}
+
+    spec = _spec(
+        _node("plan", publish_topic="plan"),
+        _node("build", depends_on=("plan",), subscribe_topics=("plan",)),
+    )
+    run = workflow_dag.run_workflow(spec, tmp_path, _cfg(), runner=runner)
+    assert run.status == "done"
+    assert seen["blackboard"] is not None
+    assert seen["handoffs"] and seen["handoffs"][0]["payload"]["summary"] == "plan ready"
+
+
+def test_blackboard_sync_node_uses_default_board(tmp_path):
+    spec = _spec(_node("sync", kind="blackboard_sync",
+                       publish_topic="status", prompt="publish me"))
+    run = workflow_dag.run_workflow(spec, tmp_path, _cfg())
+    assert run.status == "done"
+    assert run.nodes["sync"].summary == "publish me"
+    assert "unavailable" not in run.nodes["sync"].summary
+
+
+# ------------------------------------------------------------ persona errors --
+def test_validate_rejects_unknown_persona(tmp_path):
+    """R2-06: a referenced persona that does not exist fails validation."""
+    spec = _spec(_node("n1", persona="nonexistent_ghost"))
+    errors = workflow_dag.validate_workflow_dag(spec, root=tmp_path)
+    assert any("unknown persona" in error for error in errors)
+
+
+def test_run_workflow_rejects_unknown_persona_upfront(tmp_path):
+    """R2-06: a nonexistent persona fails `run_workflow` before any run state
+    is persisted, so no zombie "running" file is left on disk."""
+    spec = _spec(_node("n1", persona="nonexistent_ghost"))
+    with pytest.raises(workflow_dag.WorkflowSpecError):
+        workflow_dag.run_workflow(spec, tmp_path, _cfg())
+    assert workflow_dag.list_workflow_runs(tmp_path) == []
+
+
+def test_run_workflow_persona_error_marks_run_failed(tmp_path):
+    """R2-06: a PersonaError raised during node execution is caught, marks the
+    node and run failed, and is persisted (not a zombie "running" state)."""
+    cfg = _cfg(default_persona="nonexistent_ghost")
+    spec = _spec(_node("n1"))
+    run = workflow_dag.run_workflow(spec, tmp_path, cfg)
+    assert run.status == "failed"
+    assert run.nodes["n1"].status == "failed"
+    assert "persona" in run.nodes["n1"].error.lower()
+    loaded = workflow_dag.load_workflow_run(tmp_path, run.run_id)
+    assert loaded.status == "failed"
+    assert loaded.nodes["n1"].status == "failed"
+
+
+# --------------------------------------------------------------- CLI guards --
+def test_cli_workflow_status_catches_invalid_run_id(tmp_path, capsys):
+    """R2-01: `pdc workflow status` on an invalid run id prints a clean error
+    and exits 2 instead of dumping a WorkflowSpecError traceback."""
+    from types import SimpleNamespace
+
+    from pedacito.cli import cmd_ops
+    args = SimpleNamespace(root=str(tmp_path), workflow_action="status",
+                           run_id="../../etc/passwd", json=False)
+    assert cmd_ops._cmd_workflow(args) == 2
+    err = capsys.readouterr().err
+    assert "invalid run id" in err
+    assert "Traceback" not in err
+
+
+def test_dispatch_guards_config_error_on_workflow_run(tmp_path, capsys):
+    """R2-05: an invalid `.pedacito.toml` key surfaces a clean config error
+    (exit 2) for `workflow run`, not an unhandled traceback."""
+    from pedacito import cli
+    _write(tmp_path / ".pedacito" / "workflows" / "demo.toml",
+           '[[nodes]]\nid = "n1"\nkind = "persona_task"\n')
+    _write(tmp_path / ".pedacito.toml", '[policy]\npermission_mode = "ask"\n')
+    code = cli.main(["workflow", "run", "demo", "--root", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "Config error" in err
+    assert "unknown setting" in err
+    assert "Traceback" not in err
