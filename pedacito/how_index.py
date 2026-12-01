@@ -2409,6 +2409,48 @@ CLI_COMMANDS = [
         ],
     },
     {
+        "name": "workspace",
+        "usage": "pedacito workspace init|list|status|index [--root DIR] [--json]",
+        "summary": "Coordinate a multi-repo / monorepo workspace. In-tree "
+                   "members are auto-discovered from pyproject.toml, "
+                   "package.json workspaces, Cargo.toml [workspace] and "
+                   "go.work; external sibling roots come from "
+                   ".pedacito/workspace.toml (trusted only) or the user "
+                   "config's workspace_roots. Each root is indexed "
+                   "separately and cross-repo imports/symbols resolve through "
+                   "repo-qualified alias::rel keys. Per-package policies can "
+                   "only narrow the workspace policy.",
+        "keywords": ["workspace", "monorepo", "multi-repo", "monorepo member",
+                     "cross-repo", "workspace roots", "workspace manifest",
+                     "workspace.toml", "alias", "policy narrowing",
+                     "package discovery"],
+        "examples": [
+            "pedacito workspace list",
+            "pedacito workspace list --json",
+            "pedacito workspace init",
+            "pedacito workspace status",
+            "pedacito workspace index",
+        ],
+        "flags": [
+            {"flag": "init", "help": "write a starter .pedacito/workspace.toml"},
+            {"flag": "list", "help": "list discovered roots"},
+            {"flag": "status", "help": "show each root's index status"},
+            {"flag": "index", "help": "build/load every root's index"},
+            {"flag": "--root DIR", "help": "project root (default: current dir)"},
+            {"flag": "--json", "help": "print one JSON object"},
+            {"flag": "--force", "help": "init: overwrite an existing manifest"},
+        ],
+        "notes": [
+            "External roots are ignored unless the manifest is trusted "
+            "(pedacito trust); an untrusted .pedacito/workspace.toml can "
+            "never mount an out-of-tree directory",
+            "A package's policy.toml (and read_only) can only NARROW the "
+            "workspace policy, never widen it",
+            "Every path inside a root is strictly contained; escaping "
+            "symlinks/junctions are skipped, never followed",
+        ],
+    },
+    {
         "name": "diagnose",
         "usage": "pedacito diagnose [DIR] [--root DIR] [--file FILE]",
         "summary": "Run the project's detected linter/typechecker.",

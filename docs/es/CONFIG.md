@@ -1339,6 +1339,8 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `manage_gitignore` | `true` | En la primera ejecución, agrega .pedacito/ al .gitignore del proyecto. |
 | `create_ignore_file` | `true` | En la primera ejecución, crea un .pedacitoignore comentado. |
 | `default_projects_dir` | `""` | Carpeta padre donde se abren los proyectos nuevos por defecto (`pedacito new NAME`, el `/new` de la TUI y el navegador de carpetas de la GUI). Vacío significa el directorio actual o el padre del proyecto abierto; se expande `~`. |
+| `workspace_roots` | `[]` | Raíces de repositorios externos (relativas al proyecto o absolutas) para coordinar con este proyecto como un espacio de trabajo multi-repo. Los miembros del monorepo dentro del árbol se descubren automáticamente desde `pyproject.toml`, `package.json`, `Cargo.toml` y `go.work`; estas son raíces hermanas/fuera del árbol, por lo que es un ajuste de `EXEC_FIELDS`: un `.pedacito.toml` no confiable no puede montar un directorio externo sin `pedacito trust`. |
+| `workspace_manifest` | `""` | Ruta alternativa a un manifiesto de espacio de trabajo: un TOML estilo `.pedacito/workspace.toml` que enumera raíces externas (`[[roots]]` con `alias`, `path` y, opcionalmente, `package_name`, `language`, `policy_file`, `read_only`). Relativa al proyecto o absoluta; solo si es confiable (también `EXEC_FIELDS`). |
 | `use_ripgrep` | `true` | Usa ripgrep para `grep` cuando está instalado (mismo formato de salida). |
 
 </details>
