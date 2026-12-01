@@ -435,6 +435,10 @@ def _main(argv=None) -> int:
 
     if args.cmd == "worktree":
         return _cmd_worktree(args)
+    # Workflows are inert local data: list/validate/status need no model or
+    # index, and run/resume load their own (light) config inside the handler.
+    if args.cmd == "workflow":
+        return _cmd_workflow(args)
     if args.cmd in ("diagnose", "diag"):
         return _cmd_diagnose(args)
     # `update` needs no model, index or vram budget -- and must work on a
@@ -481,7 +485,7 @@ def _main(argv=None) -> int:
              "autopsy": _cmd_autopsy, "debug-report": _cmd_debug_report,
              "tools": _cmd_tools,
              "prompt": _cmd_prompt,
-             "codemod": _cmd_codemod,
+             "codemod": _cmd_codemod, "workflow": _cmd_workflow,
              "redteam": _cmd_redteam, "artifacts": _cmd_artifacts,
              "rename": _cmd_rename,
              "undo": _cmd_undo, "checkpoints": _cmd_checkpoints,

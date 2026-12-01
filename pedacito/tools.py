@@ -1056,6 +1056,23 @@ def _session_force(cfg) -> tuple[str, ...]:
     return tuple(str(name) for name in (getattr(cfg, "_force_tools", ()) or ()))
 
 
+def _apply_persona_tool_filter(cfg, actions: list[str]) -> list[str]:
+    """Narrow the offered actions with a persona's allow/deny lists (WP-6003).
+
+    An empty allowlist inherits the workspace tools; a non-empty one may only
+    remove actions. `done` is always kept so a persona can never trap the loop
+    without a way to finish. Denylists always win.
+    """
+    denied = {str(name) for name in
+              (getattr(cfg, "_persona_denied_tools", ()) or ())}
+    allowed = {str(name) for name in
+               (getattr(cfg, "_persona_allowed_tools", ()) or ())}
+    out = [name for name in actions if name == "done" or name not in denied]
+    if allowed:
+        out = [name for name in out if name == "done" or name in allowed]
+    return out
+
+
 def _resolve_actions(cfg, task: str | None, force: tuple[str, ...] = ()):
     """(rows, active, pruned, forced) for one run. `task` None reads the
     config's own task text; a string evaluates that task without leaving it
@@ -1071,10 +1088,12 @@ def _resolve_actions(cfg, task: str | None, force: tuple[str, ...] = ()):
         pruned: list[str] = []
         forced: list[str] = []
         if is_lean_profile(cfg):
-            # The lean 4-tool core is never pruned and never forced wider.
-            return rows, offered, pruned, forced
+            # The lean 4-tool core is never pruned and never forced wider,
+            # but an explicit persona allow/deny list still narrows it.
+            return rows, _apply_persona_tool_filter(cfg, offered), pruned, forced
         active = _prune_optional_actions(cfg, offered, force=tuple(force),
                                          pruned=pruned, forced=forced)
+        active = _apply_persona_tool_filter(cfg, active)
     finally:
         if task is not None:
             if had_task:

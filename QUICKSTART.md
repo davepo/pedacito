@@ -1251,6 +1251,8 @@ only the map is stale.
 | `pedacito trust --package NAME_OR_PATH` | Pin a reviewed package manifest and its assets |
 | `pedacito pkg install|uninstall|list|audit|reload` | Manage local/Git packages, the SHA-256 lockfile and package capability audits |
 | `pedacito worktree create\|list\|remove NAME` | Manage isolated git worktrees |
+| `pedacito workflow list\|validate\|run\|resume\|status [TARGET] [--personas] [--json]` | Resumable agent workflow DAGs from `.pedacito/workflows/` (TOML or a stdlib YAML subset), composed with `.pedacito/agents/*.md` personas, bounded parallel helpers and blackboard handoffs; state is redacted per node and one budget covers the run |
+| `pedacito ask --persona NAME` / `pedacito chat --persona NAME` | Apply a declarative persona (bundled `planner`, `builder`, `reviewer`, `tester`, `documenter`, or your own). It can only narrow permissions, tools and budgets |
 | `pedacito serve --root PROJ --name web -- npm run dev` | Start a named background server for the project |
 | `pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed` | Serve the secure remote workspace + mobile PWA (device pairing, TLS, read-only review) |
 | `pedacito connect user@host:/project [--port N] [--dry-run]` | Open an argv-only SSH tunnel to a remote workspace |
