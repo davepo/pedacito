@@ -20,6 +20,10 @@ _STRIP_KEYS = frozenset({
 })
 
 
+class ModelPackError(ValueError):
+    """A model pack is invalid or violates the pack security policy."""
+
+
 @dataclass(frozen=True)
 class ModelPack:
     schema_version: int
@@ -72,6 +76,20 @@ def _strip_credential_keys(value: Any) -> Any:
     if isinstance(value, list):
         return [_strip_credential_keys(item) for item in value]
     return value
+
+
+def _has_nonempty_secret_fields(value: Any) -> bool:
+    """Reject credential fields before stripping them from an imported pack."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if str(key).casefold() in {"api_key", "api_key_keyring"}:
+                if child is not None and str(child).strip():
+                    return True
+            if _has_nonempty_secret_fields(child):
+                return True
+    elif isinstance(value, (list, tuple)):
+        return any(_has_nonempty_secret_fields(item) for item in value)
+    return False
 
 
 def _pack_payload(pack: ModelPack) -> dict[str, Any]:
@@ -214,9 +232,13 @@ def import_model_pack(pack_path: Path, *, apply: bool = False) -> ModelPack:
     if len(raw_bytes) > MAX_PACK_BYTES:
         raise ValueError("model pack exceeds the size limit")
     try:
-        data = json.loads(raw_bytes.decode("utf-8"))
+        raw_text = raw_bytes.decode("utf-8")
+        data = json.loads(raw_text)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"invalid model pack: {exc}") from exc
+    if (security.scan_text_for_secrets(raw_text)
+            or _has_nonempty_secret_fields(data)):
+        raise ModelPackError("model pack contains raw secret material")
     pack = _parse_pack(data)
     if apply:
         _apply_pack(pack)

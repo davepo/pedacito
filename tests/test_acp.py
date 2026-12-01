@@ -530,7 +530,10 @@ def test_session_tree_fork_rewind_and_list_use_redacted_session_store(tmp_path):
     b = Bridge(tmp_path)
     sid = _new_session(b)
     with session_store.SessionStore(tmp_path) as store:
-        first = store.append_turn(sid, "user", "first request")
+        # A legacy literal "None" in the database must still serialize as
+        # JSON null rather than an ACP parent id string.
+        first = store.append_turn(
+            sid, "user", "first request", parent_turn_id="None")
         store.append_turn(sid, "assistant", "second response")
 
     b.send("session/tree", {"sessionId": sid}, id=30)
@@ -541,6 +544,7 @@ def test_session_tree_fork_rewind_and_list_use_redacted_session_store(tmp_path):
     assert tree["activeBranch"] == "main"
     assert [turn["content"] for turn in tree["turns"]] == [
         "first request", "second response"]
+    assert tree["turns"][0]["parentTurnId"] is None
 
     b.send("session/fork", {
         "sessionId": sid, "branchName": "review", "fromTurnId": first.turn_id,

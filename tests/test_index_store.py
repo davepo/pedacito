@@ -241,6 +241,7 @@ def test_legacy_index_json_triggers_upgrade_notice_and_rebuild(tmp_path, capsys)
                           summarise=False, verbose=False)
     assert idx is not None
     assert (tmp_path / ".pedacito" / "index.db").exists()
+    assert not (tmp_path / ".pedacito" / "index.json").exists()
     loaded = index_mod.Index.load(tmp_path)
     assert loaded is not None
     assert loaded.find_symbol("f")[0].file == "a.py"
