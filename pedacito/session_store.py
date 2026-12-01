@@ -1393,12 +1393,16 @@ class SessionStore:
         scratch_freed = 0
         if scratch_days > 0 and self.root is not None:
             from . import security
-            scratch_dir = self.root / ".pedacito" / "scratch"
+            dot_dir = self.root / ".pedacito"
+            scratch_dir = dot_dir / "scratch"
             try:
                 scratch_real = scratch_dir.resolve()
             except OSError:
                 scratch_real = None
             if (scratch_real is not None and scratch_dir.is_dir()
+                    and not dot_dir.is_symlink()
+                    and not security.is_junction_or_reparse(dot_dir)
+                    and not scratch_dir.is_symlink()
                     and not security.is_junction_or_reparse(scratch_dir)
                     and scratch_real.is_relative_to(self.root)):
                 cutoff = now_ts - scratch_days * 86400

@@ -878,7 +878,7 @@ class InputMixin:
                    row: int | None = None) -> bool:
         """Apply one parsed key event to the prompt or viewport."""
         key = str(key)
-        if self._switcher_open:
+        if getattr(self, "_switcher_open", False):
             return self._switcher_handle_key(key)
         width, height = self._size()
         half = max(1, self._transcript_viewport_height(height) // 2)
