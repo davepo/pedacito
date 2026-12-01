@@ -22,9 +22,14 @@ from __future__ import annotations
 from collections import defaultdict
 
 from . import testlinks
-from .imports import FileSet, resolve
+from .imports import FileSet, resolve, split_repo_key
 
 CALL_EDGE_WEIGHT = 0.5
+
+
+def _bare(path: str) -> str:
+    """Strip a ``alias::`` prefix so language classifiers see a real path."""
+    return split_repo_key(path)[1]
 
 
 class Graph:
@@ -168,7 +173,7 @@ class Graph:
         """Whether 'no importers' means something for this file: the language
         resolves imports to files (not Go packages / C# namespaces), and at
         least one import in the project resolved at all."""
-        return testlinks.family_of(rel) in ("py", "js", "rs", "rb", "java", "c") \
+        return testlinks.family_of(_bare(rel)) in ("py", "js", "rs", "rb", "java", "c") \
             and bool(self.resolved_files)
 
     # ------------------------------------------------------------ PageRank
@@ -185,7 +190,7 @@ class Graph:
             return self._pr
         # Tests import everything; an import from a test file says little about
         # a module's importance, so those edges count a fifth as much.
-        scale = {f: (0.2 if testlinks.classify(f)[0] else 1.0) for f in files}
+        scale = {f: (0.2 if testlinks.classify(_bare(f))[0] else 1.0) for f in files}
         out_w: dict[str, dict[str, float]] = {f: {} for f in files}
         for f, tgts in self.imports.items():
             for t in tgts:
@@ -286,7 +291,7 @@ def symbol_pagerank(index, seeds=None, *, iterations: int = 25,
     all_nodes = sorted(def_nodes | mod_nodes)
     n = len(all_nodes)
 
-    scale_file = {f: (0.2 if testlinks.classify(f)[0] else 1.0)
+    scale_file = {f: (0.2 if testlinks.classify(_bare(f))[0] else 1.0)
                   for f in index.files}
     out_w: dict[str, dict[str, float]] = {u: {} for u in all_nodes}
 

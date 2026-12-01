@@ -1355,6 +1355,8 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `manage_gitignore` | `true` | On first run, add .pedacito/ to the project's .gitignore. |
 | `create_ignore_file` | `true` | On first run, create a commented .pedacitoignore. |
 | `default_projects_dir` | `""` | Parent folder new projects open into by default (`pedacito new NAME`, the TUI `/new` and the GUI folder browser). Empty means the current directory or the open project's parent; `~` is expanded. |
+| `workspace_roots` | `[]` | External repository roots (relative to the project, or absolute) to coordinate with this project as a multi-repo workspace. In-tree monorepo members are discovered automatically from `pyproject.toml`, `package.json`, `Cargo.toml` and `go.work`; these are sibling/out-of-tree roots, so it is an `EXEC_FIELDS` setting — an untrusted `.pedacito.toml` cannot mount an external directory without `pedacito trust`. |
+| `workspace_manifest` | `""` | Alternate path to a workspace manifest — a `.pedacito/workspace.toml`-style TOML listing external roots (`[[roots]]` with `alias`, `path`, optional `package_name`, `language`, `policy_file`, `read_only`). Relative to the project or absolute; trusted-only (also `EXEC_FIELDS`). |
 | `use_ripgrep` | `true` | Use ripgrep for `grep` when installed (same output format). |
 
 </details>
