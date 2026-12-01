@@ -435,16 +435,20 @@ def _main(argv=None) -> int:
 
     if args.cmd == "worktree":
         return _cmd_worktree(args)
-    # Workflows are inert local data: list/validate/status need no model or
-    # index, and run/resume load their own (light) config inside the handler.
-    if args.cmd == "workflow":
-        return _cmd_workflow(args)
-    # Workspaces are local data too: init/list/status need no model, and index
-    # loads a light config inside the handler.
-    if args.cmd == "workspace":
-        return _cmd_workspace(args)
-    if args.cmd in ("diagnose", "diag"):
-        return _cmd_diagnose(args)
+    # Workflows/workspaces are inert local data: list/validate/status need no
+    # model or index, but run/resume/index load a (light) config inside their
+    # handler, so an invalid `.pedacito.toml` must still surface a clean
+    # config error instead of an unhandled traceback (R2-05).
+    if args.cmd in ("workflow", "workspace", "diagnose", "diag"):
+        try:
+            if args.cmd == "workflow":
+                return _cmd_workflow(args)
+            if args.cmd == "workspace":
+                return _cmd_workspace(args)
+            return _cmd_diagnose(args)
+        except ConfigError as e:
+            print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
+            return 2
     # `update` needs no model, index or vram budget -- and must work on a
     # machine with no config at all (the opt-out then comes from env/user cfg).
     if args.cmd == "update":
