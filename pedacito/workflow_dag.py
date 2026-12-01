@@ -345,9 +345,10 @@ def list_workflow_specs(root: Path) -> list[WorkflowSpec]:
     return specs
 
 
-def validate_workflow_dag(spec: WorkflowSpec) -> list[str]:
-    """Deterministic DAG errors: empty spec, duplicate ids, unknown deps and
-    cycles. An empty list means the spec is runnable."""
+def validate_workflow_dag(spec: WorkflowSpec, root: Path | None = None) -> list[str]:
+    """Deterministic DAG errors: empty spec, duplicate ids, unknown deps,
+    cycles, and (when `root` is given) persona references that cannot be
+    loaded. An empty list means the spec is runnable."""
     errors: list[str] = []
     if not spec.nodes:
         errors.append("workflow has no nodes")
@@ -392,6 +393,17 @@ def validate_workflow_dag(spec: WorkflowSpec) -> list[str]:
     leftover = [node_id for node_id, count in indegree.items() if count > 0]
     if leftover:
         errors.append("cycle detected among nodes: " + ", ".join(sorted(leftover)))
+    # A node that names a persona must resolve to a loadable persona; a
+    # nonexistent or malformed persona is a validation error (R2-06), caught
+    # before any run state is persisted.
+    if root is not None:
+        for node in spec.nodes:
+            if not node.persona:
+                continue
+            try:
+                personas.load_persona(node.persona, root)
+            except personas.PersonaError as exc:
+                errors.append(f"node {node.id}: {exc}")
     return errors
 
 
@@ -924,7 +936,13 @@ def run_workflow(
     ``sandbox = false``).
     """
     root = Path(root).expanduser().resolve()
-    errors = validate_workflow_dag(spec)
+    if blackboard is None:
+        # Default to a run-scoped board so `publish_topic`, `subscribe_topics`
+        # and `kind = "blackboard_sync"` work out of the box from the CLI,
+        # instead of silently degrading to "blackboard unavailable" (R2-02).
+        from . import blackboard as blackboard_mod
+        blackboard = blackboard_mod.BlackboardStore()
+    errors = validate_workflow_dag(spec, root=root)
     if errors:
         raise WorkflowSpecError("; ".join(errors))
 
@@ -1034,7 +1052,18 @@ def run_workflow(
                 raise
 
         def _run_one(node: WorkflowNode) -> NodeExecution:
-            persona = _persona_for(cfg, node, root)
+            try:
+                persona = _persona_for(cfg, node, root)
+            except personas.PersonaError as exc:
+                # A persona that fails to load mid-run (e.g. deleted between
+                # validation and execution) must not crash the runner or leave
+                # a zombie "running" state: mark the node (and thus the run)
+                # failed and persist it (R2-06).
+                execution = NodeExecution(
+                    node.id, status="failed",
+                    error=_clean_text(f"persona error: {exc}", _ERROR_MAX))
+                _publish(blackboard, str(root), run, node, execution)
+                return execution
             node_cfg = (personas.apply_persona_to_config(cfg, persona, root=root)
                         if persona is not None else cfg)
             scope = str(root)

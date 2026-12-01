@@ -125,9 +125,9 @@ def _run_deterministic_gates(root, cfg, idx, spec: GoalSpec,
             ok, out, desc = testsel.run_impacted(idx, cfg, changed)
         except Exception as exc:  # pragma: no cover - defensive
             ok, out, desc = False, f"impacted tests error: {exc}", ""
-        if desc and desc != "no test command detected":
-            reasons.append(f"tests: {desc[:800]}")
         if not ok:
+            if desc and desc != "no test command detected":
+                reasons.append(f"tests: {desc[:800]}")
             reasons.append(f"tests:\n{out[:800]}")
 
     green = not reasons
@@ -136,22 +136,60 @@ def _run_deterministic_gates(root, cfg, idx, spec: GoalSpec,
     return green, ("" if green else report), digest
 
 
-def _run_verifier(client, condition: str, *, timeout_s: float = 5.0):
+def _verifier_evidence(root: Path, changed: list[str], tr) -> str:
+    """Bounded workspace evidence for the scout/verifier: the changed files,
+    the task's reply (summary), and a concise diff snippet of the landed edits.
+    Returns '' when nothing is available; the whole block is capped."""
+    parts: list[str] = []
+    files = [str(f) for f in (changed or [])][:50]
+    if files:
+        parts.append("Changed files:\n  " + "\n  ".join(files))
+    reply = str(getattr(tr, "reply", "") or "").strip()
+    if reply:
+        parts.append("Task summary:\n" + reply[:1200])
+    try:
+        from . import review
+        diffs = review.diffs_from_results(
+            getattr(tr, "results", None) or [], root=root)
+        if diffs:
+            lines: list[str] = []
+            for diff in diffs[:20]:
+                lines.append(f"--- {diff.rel} (+{diff.added}/-{diff.removed})")
+                for row in diff.rows[:200]:
+                    prefix = {"equal": " ", "insert": "+", "delete": "-",
+                              "replace": "+", "skip": " "}.get(row.kind, " ")
+                    text = row.b if row.kind in ("insert", "equal",
+                                                 "replace") else row.a
+                    lines.append(f"{prefix}{text}")
+            if lines:
+                parts.append("Diff snippet:\n" + "\n".join(lines))
+    except Exception:
+        pass
+    return "\n\n".join(parts)[:4000]
+
+
+def _run_verifier(client, condition: str, *, timeout_s: float = 5.0,
+                  evidence: str = "", max_tokens: int = 256):
     """Optional fast scout/verifier check that ``condition`` holds.
 
     Only called when deterministic gates are green. Returns ``(met, reason)``;
     any timeout/error reports not-met but never marks the loop failed (the
-    deterministic gates already passed).
+    deterministic gates already passed). `evidence` carries the changed files,
+    task summary and a diff snippet so the verifier sees the workspace state;
+    `max_tokens` is raised (and thinking disabled) so reasoning models do not
+    truncate mid-thought before emitting the YES/NO verdict.
     """
     if client is None:
         return None, "no verifier configured"
+    prompt = (f"Condition: {condition}\n"
+              "Did the workspace now satisfy this condition?")
+    if evidence:
+        prompt += f"\n\nWorkspace evidence:\n{evidence}"
     messages = [
         {"role": "system",
          "content": "You are a verifier. Reply YES if the condition is met, "
                     "NO otherwise, then one short reason."},
-        {"role": "user",
-         "content": f"Condition: {condition}\nDid the workspace now satisfy "
-                    "this condition?"},
+        {"role": "user", "content": prompt},
     ]
     chat = getattr(client, "chat", None)
     if not callable(chat):
@@ -161,7 +199,13 @@ def _run_verifier(client, condition: str, *, timeout_s: float = 5.0):
 
     def _call():
         try:
-            result.append(str(chat(messages, max_tokens=64, stream=False) or ""))
+            kwargs = {"max_tokens": max_tokens, "stream": False}
+            kwargs["disable_thinking"] = True
+            result.append(str(chat(messages, **kwargs) or ""))
+        except TypeError:
+            # Older/mock clients without the thinking kwarg.
+            result.append(str(chat(messages, max_tokens=max_tokens,
+                                   stream=False) or ""))
         except Exception as exc:
             result.append(f"__error__:{exc}")
 
@@ -290,7 +334,8 @@ def run_goal_loop(
             from . import roles
             verifier_client = roles.client_for(cfg, "verifier", client)
             verifier_met, verifier_reason = _run_verifier(
-                verifier_client, spec.condition)
+                verifier_client, spec.condition,
+                evidence=_verifier_evidence(root, changed, tr))
 
         cost = _iteration_cost(tr, client)
         total_cost += cost

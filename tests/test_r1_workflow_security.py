@@ -95,7 +95,8 @@ def test_goal_loop_default_max_minutes_zero_runs_to_goal_met(tmp_path,
     monkeypatch.setattr(goal_loop, "_run_deterministic_gates",
                         lambda r, c, i, s, ch: (True, "", ""))
     monkeypatch.setattr(goal_loop, "_run_verifier",
-                        lambda client, cond, timeout_s=5.0: (True, "ok"))
+                        lambda client, cond, timeout_s=5.0,
+                        evidence="", max_tokens=256: (True, "ok"))
 
     cfg = Config()
     spec = goal_loop.GoalSpec("all tests pass", max_minutes=0.0,

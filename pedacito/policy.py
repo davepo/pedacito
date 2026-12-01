@@ -693,6 +693,22 @@ class PolicyEngine:
             child.max_cost_usd = requested_cost or parent_cost
         return child
 
+    def attach_policy_doc(self, doc: dict[str, Any]) -> "PolicyEngine":
+        """Replace this engine's policy document with `doc` and recompute its
+        schema errors (preserving managed-policy errors).
+
+        Used by per-package policies so a root's trusted ``policy_file``
+        applies in FULL (its ``[paths]``, ``[commands]``, ``[network]``,
+        ``[mcp]``, ``[capabilities]``, ``[budget]`` rules and any
+        ``_schema_error`` fail-closed state) on top of the parent
+        intersection, instead of being silently discarded (BUG-R2-07).
+        """
+        self.policy_doc = doc if isinstance(doc, dict) else {}
+        self.schema_errors = list(_validate_policy_doc(self.policy_doc))
+        self.schema_errors.extend(
+            "managed policy: " + error for error in self.managed_schema_errors)
+        return self
+
     def _managed_table(self, name: str) -> dict:
         value = self.managed_policy_doc.get(name)
         return value if isinstance(value, dict) else {}
