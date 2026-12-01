@@ -567,8 +567,22 @@ class MultiRepoWorkspace:
         doc_approval = ""
         if root.policy_file:
             proxy = SimpleNamespace(policy_file=root.policy_file)
+            p_path = policy_mod.policy_path(root.path, proxy)
             doc = policy_mod.load_policy_file(root.path, proxy)
-            if isinstance(doc, dict):
+            if not doc and p_path.is_file():
+                try:
+                    from . import config as config_mod
+                    trusted_pf = config_mod.is_trusted(p_path)
+                except Exception:
+                    trusted_pf = False
+                if not trusted_pf:
+                    package_doc = {
+                        "_schema_error": (
+                            f"workspace policy file {root.policy_file!r} for "
+                            f"{root.alias!r} is untrusted; run 'pedacito trust'"
+                        )
+                    }
+            elif isinstance(doc, dict):
                 package_doc = doc
             table = package_doc.get("policy")
             table = table if isinstance(table, dict) else {}

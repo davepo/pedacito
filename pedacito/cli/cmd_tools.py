@@ -671,9 +671,11 @@ def _cmd_trust(args) -> int:
 
     explicit_files: list[Path] = []
     for raw in requested:
-        candidate = Path(str(raw)).expanduser()
-        if not candidate.is_absolute():
-            candidate = root / candidate
+        raw_p = Path(str(raw)).expanduser()
+        if raw_p.is_file():
+            candidate = raw_p.resolve()
+        else:
+            candidate = (root / raw_p) if not raw_p.is_absolute() else raw_p
         if candidate.is_file():
             try:
                 explicit_files.append(
@@ -685,10 +687,11 @@ def _cmd_trust(args) -> int:
     if explicit_files:
         targets = list(dict.fromkeys(explicit_files))
     else:
+        ws_manifest = root / ".pedacito" / "workspace.toml"
         candidates = [
             find_project_config(root),
             policy_mod.policy_path(root),
-            root / ".pedacito" / "workspace.toml",
+            ws_manifest,
         ]
         targets = []
         for candidate in candidates:
@@ -701,6 +704,18 @@ def _cmd_trust(args) -> int:
                 return 2
             if safe_path not in targets:
                 targets.append(safe_path)
+        if ws_manifest.is_file():
+            from .. import multi_repo as multi_repo_mod
+            for ws_root in multi_repo_mod._parse_manifest(ws_manifest, root):
+                if not ws_root.policy_file:
+                    continue
+                try:
+                    pf_path = security_mod.resolve_safe_path(
+                        ws_root.path, ws_root.policy_file)
+                except (security_mod.SecurityError, OSError, ValueError):
+                    continue
+                if pf_path.is_file() and pf_path not in targets:
+                    targets.append(pf_path)
 
     if not targets:
         print(f"No .pedacito.toml / pedacito.toml and no "
