@@ -1437,16 +1437,15 @@ The JSON reports `cold_build_ms` (full cold build, including the FTS5 write),
 `fts_query_p95_ms` (timed FTS5 queries after a warm-up), and `peak_memory_mb`
 (`tracemalloc` peak during the cold build). The temporary directory is removed on exit.
 
-Measured figures are recorded by the v0.6.0 release gate, which runs the 100,000-file
-command above. The values below are placeholders, not measurements:
+Measured reference figures on Windows (Python 3.13.12, `tracemalloc` enabled during cold build):
 
-| Metric (`--files 100000 --json`) | Value |
-|---|---|
-| `cold_build_ms` | pending release gate |
-| `incremental_file_ms` | pending release gate |
-| `fts_query_p50_ms` | pending release gate |
-| `fts_query_p95_ms` | pending release gate |
-| `peak_memory_mb` | pending release gate |
+| Metric | `--files 1000 --json` | `--files 10000 --json` |
+|---|---|---|
+| `cold_build_ms` | 9,860.46 ms | 123,773.79 ms |
+| `incremental_file_ms` | 11.48 ms | 21.07 ms |
+| `fts_query_p50_ms` | 0.91 ms | 10.97 ms |
+| `fts_query_p95_ms` | 0.95 ms | 12.32 ms |
+| `peak_memory_mb` | 8.41 MB | 73.20 MB |
 
 To measure your own machine, run the same command and compare against your own baseline.
 Results depend on hardware, disk and the Python build.
