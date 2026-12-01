@@ -39,6 +39,11 @@ DB_NAME = "sessions.db"
 GLOBAL_SESSIONS_SUBDIR = Path("sessions") / "global"
 SCHEMA_VERSION = 2
 
+# `distill_summary()` never returns more than this many characters, whatever
+# a caller asks for (the moat: a pinned summary must stay small).
+SUMMARY_HARD_MAX_CHARS = 4000
+SUMMARY_DEFAULT_CHARS = 2400
+
 _DEFAULT_BRANCH = "main"
 
 # The `mode` values a session may carry (`sessions.mode`).
@@ -143,6 +148,20 @@ class RewindResult:
     files_unchanged: int
     safety_checkpoint_id: str = ""
     detail: str = ""
+
+
+@dataclass(frozen=True)
+class GcReport:
+    """What one `SessionStore.gc()` pass archived, pruned and removed."""
+
+    dry_run: bool
+    sessions_archived: int
+    tool_turns_pruned: int
+    tool_bytes_freed: int
+    scratch_files_removed: int
+    scratch_bytes_freed: int
+    archived_session_ids: tuple[str, ...] = ()
+    preserved_summaries: int = 0
 
 
 _SCHEMA_SQL = """
@@ -348,6 +367,17 @@ class SessionStore:
         if not text:
             return text
         if not self.redact:
+            return text
+        return self._redact_always(text)
+
+    @staticmethod
+    def _redact_always(text: str) -> str:
+        """`safety.redact` + `security.redact_secrets_in_text`, never skipped.
+
+        A distilled summary handed to another model is a new egress point, so
+        it is redacted even when a store was opened with `redact=False`.
+        """
+        if not text:
             return text
         from . import safety, security
         try:
@@ -1167,6 +1197,249 @@ class SessionStore:
                 target_turn_id=target, checkpoint_id=checkpoint_id,
                 files_restored=files_restored, files_unchanged=files_unchanged,
                 safety_checkpoint_id=safety_id)
+
+    # -- distillation & retention ------------------------------------------
+    @staticmethod
+    def _summary_clip(text: str, limit: int) -> str:
+        """One collapsed line of at most `limit` chars (``…`` when cut)."""
+        body = " ".join(str(text or "").split())
+        if len(body) <= limit:
+            return body
+        cut = body[: max(0, limit - 1)].rstrip()
+        return cut + "…"
+
+    @staticmethod
+    def _summary_truncate(text: str, limit: int) -> tuple[str, bool]:
+        """Truncate at a line/word boundary, never above `limit` chars."""
+        if len(text) <= limit:
+            return text, False
+        if limit <= 0:
+            return "", True
+        head = text[: max(0, limit - 1)]
+        cut = max(head.rfind("\n"), head.rfind(" "))
+        if cut >= max(0, limit // 2):
+            head = head[:cut]
+        head = head.rstrip()
+        if len(head) >= limit:
+            head = head[:limit]
+        else:
+            head += "…"
+        return head[:limit], True
+
+    def distill_summary(self, session_id: str, *,
+                        max_chars: int = SUMMARY_DEFAULT_CHARS
+                        ) -> dict[str, Any]:
+        """A bounded, redacted summary/decision block for a closed session.
+
+        Deterministic and offline: it reads only the stored session title,
+        mode, git branch, branch summaries, `role == "summary"` turns, the
+        first `user` goal and the final `assistant` conclusion. Bulky
+        `role == "tool"` observations are never read nor copied, so importing
+        a session cannot blow the prompt budget or the KV-cache prefix.
+        """
+        sid = str(session_id or "").strip()
+        try:
+            limit = int(max_chars)
+        except (TypeError, ValueError):
+            limit = SUMMARY_DEFAULT_CHARS
+        limit = max(0, min(limit, SUMMARY_HARD_MAX_CHARS))
+        sess = self.get_session(sid)
+        if sess is None:
+            return {"ok": False, "session_id": sid, "error": "no such session"}
+        # `role = 'tool'` is filtered in SQL: a huge raw observation is never
+        # loaded into memory, let alone returned to a model.
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM turns WHERE session_id = ? AND role != 'tool'"
+                " ORDER BY seq ASC, rowid ASC",
+                (sess.session_id,)).fetchall()
+        turns = [t for t in (self._turn_from_row(r) for r in rows)
+                 if t is not None]
+        first_user = next(
+            (t for t in turns if t.role == "user" and t.content.strip()), None)
+        final_assistant = next(
+            (t for t in reversed(turns)
+             if t.role == "assistant" and t.content.strip()), None)
+        summary_turns = [t for t in turns
+                         if t.role == "summary" and t.content.strip()]
+        branches = [b for b in self.list_branches(sess.session_id)
+                    if b.summary.strip()]
+
+        lines: list[str] = [f"Session: {sess.title or '(untitled)'}",
+                            f"Mode: {sess.mode}"]
+        if sess.git_branch:
+            lines.append(f"Git branch: {sess.git_branch}")
+        if first_user is not None:
+            lines += ["", "Goal:",
+                      self._summary_clip(first_user.content, 500)]
+        if branches:
+            lines += ["", "Branch summaries:"]
+            for b in branches[:6]:
+                lines.append(
+                    f"- {b.branch_name}: {self._summary_clip(b.summary, 300)}")
+        if summary_turns:
+            lines += ["", "Recorded summaries:"]
+            for t in summary_turns[:8]:
+                lines.append(f"- {self._summary_clip(t.content, 500)}")
+        if final_assistant is not None:
+            lines += ["", "Conclusion / decisions:",
+                      self._summary_clip(final_assistant.content, 1200)]
+
+        text = self._redact_always("\n".join(lines).strip())
+        text, truncated = self._summary_truncate(text, limit)
+        return {
+            "ok": True,
+            "session_id": sess.session_id,
+            "title": sess.title,
+            "mode": sess.mode,
+            "git_branch": sess.git_branch,
+            "summary": text,
+            "char_count": len(text),
+            "truncated": truncated,
+        }
+
+    def gc(self, *, auto_archive_days: int = 30,
+           tool_output_gc_days: int = 14,
+           scratch_max_age_days: int = 7,
+           tool_output_max_chars: int = 400,
+           dry_run: bool = False,
+           now: float | None = None) -> GcReport:
+        """Archive stale sessions, compact old tool output, prune scratch logs.
+
+        - Unpinned, non-archived sessions with ``updated_at`` older than
+          `auto_archive_days` are archived (a pinned session is never touched).
+        - Old `role == "tool"` turns longer than `tool_output_max_chars` are
+          replaced with a short receipt. `summary`, `user` and `assistant`
+          turns are never modified; `preserved_summaries` counts the
+          `role == "summary"` turns left fully intact by this pass.
+        - `.pedacito/scratch/*.log` files older than `scratch_max_age_days`
+          are removed, skipping symlinks/junctions and verifying that each
+          resolved path stays inside the scratch directory.
+
+        `dry_run=True` performs no DB or filesystem mutation but reports the
+        exact counts an apply pass would produce. A value <= 0 disables a rule.
+        """
+
+        def _days(value: Any) -> float:
+            try:
+                return max(0.0, float(value or 0))
+            except (TypeError, ValueError):
+                return 0.0
+
+        now_ts = float(now) if now is not None else _now()
+        archive_days = _days(auto_archive_days)
+        tool_days = _days(tool_output_gc_days)
+        scratch_days = _days(scratch_max_age_days)
+        try:
+            max_chars = max(1, int(tool_output_max_chars))
+        except (TypeError, ValueError):
+            max_chars = 400
+
+        archived_ids: list[str] = []
+        tool_pruned = 0
+        tool_freed = 0
+        preserved_summaries = 0
+
+        with self._lock:
+            if archive_days > 0:
+                cutoff = now_ts - archive_days * 86400
+                rows = self._conn.execute(
+                    "SELECT session_id FROM sessions"
+                    " WHERE pinned = 0 AND archived = 0 AND updated_at < ?"
+                    " ORDER BY updated_at ASC, session_id ASC",
+                    (cutoff,)).fetchall()
+                archived_ids = [str(r["session_id"]) for r in rows]
+                if archived_ids and not dry_run:
+                    self._conn.executemany(
+                        "UPDATE sessions SET archived = 1 WHERE session_id = ?",
+                        [(sid,) for sid in archived_ids])
+
+            if tool_days > 0:
+                cutoff = now_ts - tool_days * 86400
+                rows = self._conn.execute(
+                    "SELECT turn_id, content FROM turns"
+                    " WHERE role = 'tool' AND created_at < ?"
+                    " AND length(content) > ?"
+                    " ORDER BY created_at ASC, turn_id ASC",
+                    (cutoff, max_chars)).fetchall()
+                for row in rows:
+                    content = str(row["content"] or "")
+                    receipt = (f"[pruned tool output: {len(content)} chars"
+                               " removed by sessions gc]")
+                    tool_pruned += 1
+                    tool_freed += max(
+                        0,
+                        len(content.encode("utf-8"))
+                        - len(receipt.encode("utf-8")))
+                    if not dry_run:
+                        self._conn.execute(
+                            "UPDATE turns SET content = ? WHERE turn_id = ?",
+                            (receipt, str(row["turn_id"])))
+                preserved_summaries = int(self._conn.execute(
+                    "SELECT COUNT(*) FROM turns WHERE role = 'summary'"
+                ).fetchone()[0])
+
+            if dry_run:
+                # No commit: a dry run must leave the database byte-identical.
+                pass
+            else:
+                self._conn.commit()
+                try:
+                    self._conn.execute("PRAGMA optimize")
+                except sqlite3.OperationalError:
+                    pass
+
+        scratch_files = 0
+        scratch_freed = 0
+        if scratch_days > 0 and self.root is not None:
+            from . import security
+            scratch_dir = self.root / ".pedacito" / "scratch"
+            try:
+                scratch_real = scratch_dir.resolve()
+            except OSError:
+                scratch_real = None
+            if (scratch_real is not None and scratch_dir.is_dir()
+                    and not security.is_junction_or_reparse(scratch_dir)
+                    and scratch_real.is_relative_to(self.root)):
+                cutoff = now_ts - scratch_days * 86400
+                try:
+                    candidates = sorted(scratch_dir.glob("*.log"))
+                except OSError:
+                    candidates = []
+                for path in candidates:
+                    try:
+                        # Never follow a symlink or NTFS junction out of the
+                        # project: a link named `x.log` could point at a
+                        # secret file that must not be deleted.
+                        if path.is_symlink() \
+                                or security.is_junction_or_reparse(path):
+                            continue
+                        resolved = path.resolve()
+                        if not resolved.is_relative_to(scratch_real):
+                            continue
+                        st = resolved.stat()
+                    except OSError:
+                        continue
+                    if st.st_mtime >= cutoff:
+                        continue
+                    if not dry_run:
+                        try:
+                            resolved.unlink()
+                        except OSError:
+                            continue
+                    scratch_files += 1
+                    scratch_freed += int(st.st_size)
+
+        return GcReport(
+            dry_run=bool(dry_run),
+            sessions_archived=len(archived_ids),
+            tool_turns_pruned=tool_pruned,
+            tool_bytes_freed=tool_freed,
+            scratch_files_removed=scratch_files,
+            scratch_bytes_freed=scratch_freed,
+            archived_session_ids=tuple(archived_ids),
+            preserved_summaries=preserved_summaries,
+        )
 
     # -- handoff & export --------------------------------------------------
     def handoff_payload(self, session_id: str, *, target_mode: str = "task",

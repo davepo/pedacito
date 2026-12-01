@@ -1226,6 +1226,16 @@ class Config:
     keep_backups: int = 0
     keep_events: int = 20
     log_max_bytes: int = 2_000_000
+    # `pdc sessions gc`: auto-archive unpinned sessions whose last activity is
+    # older than this many days (0 disables auto-archiving).
+    session_auto_archive_days: int = 30
+    # `pdc sessions gc`: replace bulky `tool` turn output older than this many
+    # days with a short receipt; summary/user/assistant turns are never
+    # touched (0 disables tool-output compaction).
+    session_tool_output_gc_days: int = 14
+    # `pdc sessions gc`: remove `.pedacito/scratch/*.log` files older than this
+    # many days, skipping symlinks and junctions (0 disables scratch pruning).
+    scratch_max_age_days: int = 7
     # Ceiling on the checkpoint/snapshot/ratchet/backup bytes kept under
     # `.pedacito/` (§3.7). 0 = unlimited (legacy). When a quota is set, a
     # maintenance pass plans deletion oldest-eligible-first and never touches
