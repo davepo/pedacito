@@ -167,6 +167,13 @@ _EXTRA_FIELD_HELP = {
                         "directly in config.",
     "otel_include_prompts": "Include scrubbed prompt/response text in exported "
                             "spans. Off by default.",
+    "workspace_roots": "External repository roots (relative to the project, or "
+                       "absolute) to coordinate with this project; trust-gated "
+                       "(EXEC_FIELDS). In-tree monorepo members are discovered "
+                       "automatically.",
+    "workspace_manifest": "Alternate path to a workspace manifest (a "
+                          ".pedacito/workspace.toml-style TOML of external "
+                          "roots); trust-gated (EXEC_FIELDS).",
     "v_cache_quant": "V-cache quantization the server was loaded with (f16, "
                      "bf16, q8_0, q5_1, q5_0, q4_1, q4_0, iq4_nl, iq4_xs); "
                      "empty means 16-bit.",

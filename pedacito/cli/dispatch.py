@@ -439,6 +439,10 @@ def _main(argv=None) -> int:
     # index, and run/resume load their own (light) config inside the handler.
     if args.cmd == "workflow":
         return _cmd_workflow(args)
+    # Workspaces are local data too: init/list/status need no model, and index
+    # loads a light config inside the handler.
+    if args.cmd == "workspace":
+        return _cmd_workspace(args)
     if args.cmd in ("diagnose", "diag"):
         return _cmd_diagnose(args)
     # `update` needs no model, index or vram budget -- and must work on a

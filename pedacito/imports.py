@@ -130,19 +130,95 @@ def raw_imports(rel: str, src: str, tree: ast.AST | None = None) -> list[str]:
 # ---------------------------------------------------------------- resolution
 _JS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 
+# Language -> candidate extensions, for cross-repo package resolution.
+_EXT_FOR = {
+    "js": _JS_EXTS, "jsx": _JS_EXTS, "mjs": _JS_EXTS, "cjs": _JS_EXTS,
+    "ts": _JS_EXTS, "tsx": _JS_EXTS,
+    "py": (".py",), "go": (".go",), "rs": (".rs",),
+    "java": (".java",), "rb": (".rb",),
+    "c": (".c", ".h"), "h": (".c", ".h"),
+    "cc": (".cc", ".hh"), "cpp": (".cpp", ".hpp"), "cxx": (".cxx", ".hxx"),
+}
+
+
+def split_repo_key(path: str) -> tuple[str, str]:
+    """``('alias', 'rel/path')`` for a repo-qualified ``alias::rel`` key, else
+    ``('', path)``."""
+    text = str(path or "")
+    if "::" in text:
+        alias, _, rest = text.partition("::")
+        if alias and rest:
+            return alias, rest
+    return "", text
+
+
+def qualify_key(alias: str, rel: str) -> str:
+    """``alias::rel`` when an alias is given, else the bare ``rel``."""
+    alias = str(alias or "").strip()
+    rel = str(rel or "")
+    return f"{alias}::{rel}" if alias else rel
+
+
+def _match_package(spec: str, package_map: dict[str, str]) -> str:
+    """The repo alias a bare ``spec`` names, or '' when it names no mapped
+    package. The longest matching key wins, so ``@acme/core`` beats ``@acme``."""
+    best = ""
+    for pkg, alias in package_map.items():
+        if spec == pkg or spec.startswith(pkg + "/") or spec.startswith(pkg + "."):
+            if len(pkg) > len(best):
+                best = pkg
+    return package_map.get(best, "") if best else ""
+
+
+def _package_tail(spec: str, pkg: str) -> str:
+    """The path after the matched package prefix, dots folded to ``/``."""
+    rest = spec[len(pkg):]
+    rest = rest.lstrip("/.")
+    return rest.replace(".", "/")
+
+
+def _resolve_package_tail(rel: str, tail: str, fs: "FileSet",
+                          exts: tuple[str, ...]) -> list[str]:
+    """Resolve a package's remainder (or its entry point) inside ``fs``."""
+    path = tail.lstrip("/")
+    got = _resolve_relative_file(fs, path, exts) if path else []
+    if got:
+        return got
+    if not path:
+        # Package root: an index/module entry point under common source dirs.
+        for root_dir in ("", "src", "lib"):
+            for idx in ("index", "mod", "__init__"):
+                for e in exts:
+                    cand = f"{root_dir}/{idx}{e}" if root_dir else f"{idx}{e}"
+                    if cand in fs.bare:
+                        return sorted(fs.bare[cand])
+        return []
+    return fs.suffix_match(path, exts)
+
 
 class FileSet:
-    """Lookup structures over the indexed paths, built once per graph."""
+    """Lookup structures over the indexed paths, built once per graph.
 
-    def __init__(self, files):
+    Paths may be bare (``src/a.py``, single-repo) or repo-qualified
+    (``alias::src/a.py``, cross-repo). The lookup tables key off the BARE path
+    and store the original (possibly qualified) spelling, so resolution is
+    alias-aware without changing single-repo behaviour. ``package_map`` maps a
+    package name (``@acme/core``, ``acme_core``) to its repo alias.
+    """
+
+    def __init__(self, files, package_map=None):
+        self.package_map: dict[str, str] = dict(package_map or {})
         self.files = set(files)
         self.noext: dict[str, list[str]] = {}
         self.by_dir: dict[str, list[str]] = {}
+        self.bare: dict[str, list[str]] = {}
         for f in self.files:
-            base = posixpath.basename(f)
-            stem = f.rsplit(".", 1)[0] if "." in base else f
+            _alias, rel = split_repo_key(f)
+            base = posixpath.basename(rel)
+            stem = rel.rsplit(".", 1)[0] if "." in base else rel
             self.noext.setdefault(stem, []).append(f)
-            self.by_dir.setdefault(posixpath.dirname(f), []).append(f)
+            self.by_dir.setdefault(posixpath.dirname(rel), []).append(f)
+            self.bare.setdefault(rel, []).append(f)
 
     def suffix_match(self, path_noext: str, exts: tuple[str, ...]) -> list[str]:
         """Indexed files whose extension-less path equals or ends with
@@ -165,27 +241,45 @@ def _norm_join(base_dir: str, spec: str) -> str:
 def _resolve_relative_file(fs: FileSet, base: str, exts: tuple[str, ...]
                            ) -> list[str]:
     """`base` (a joined, normalised path, with or without extension) to indexed
-    files: the file itself, `base + ext`, or `base/index|mod|__init__`."""
+    files: the file itself, `base + ext`, or `base/index|mod|__init__`.
+
+    Results keep their stored (possibly repo-qualified) spelling, so a
+    cross-repo ``alias::rel`` key survives resolution unchanged."""
     if not base:
         return []
-    if base in fs.files:
-        return [base]
+    if base in fs.bare:
+        return sorted(fs.bare[base])
     for e in exts:
-        if base + e in fs.files:
-            return [base + e]
+        if base + e in fs.bare:
+            return sorted(fs.bare[base + e])
     for idx in ("index", "mod", "__init__"):
         for e in exts:
             cand = f"{base}/{idx}{e}"
-            if cand in fs.files:
-                return [cand]
+            if cand in fs.bare:
+                return sorted(fs.bare[cand])
     return []
 
 
-def resolve(rel: str, spec: str, fs: FileSet) -> list[str]:
+def resolve(rel: str, spec: str, fs: FileSet, package_map=None) -> list[str]:
     """Indexed files that import specifier `spec` (as written in `rel`) names;
-    [] when it is external or cannot be tied to the index."""
+    [] when it is external or cannot be tied to the index.
+
+    `package_map` (or ``fs.package_map``) maps a package name to its repo alias;
+    a bare specifier naming a mapped package resolves into that package's files.
+    Repo-qualified ``alias::rel`` keys are understood on both sides, so a
+    combined multi-repo ``FileSet`` resolves a cross-repo import to its
+    ``alias::rel`` target."""
+    package_map = package_map if package_map is not None else fs.package_map
+    rel_alias, rel = split_repo_key(rel)
     ext = rel.rsplit(".", 1)[-1].lower() if "." in rel else ""
     here = posixpath.dirname(rel)
+    if package_map and not spec.startswith("."):
+        pkg = _match_package(spec, package_map)
+        if pkg:
+            exts = _EXT_FOR.get(ext, ())
+            got = _resolve_package_tail(rel, _package_tail(spec, pkg), fs, exts)
+            if got:
+                return got
     if ext in ("js", "jsx", "mjs", "cjs", "ts", "tsx"):
         if spec.startswith("."):
             base = _norm_join(here, spec)
@@ -225,8 +319,8 @@ def resolve(rel: str, spec: str, fs: FileSet) -> list[str]:
         return fs.suffix_match(spec, (".rb",))[:1]
     if ext in ("c", "h", "cc", "cpp", "cxx", "hpp", "hh"):
         joined = _norm_join(here, spec)
-        if joined in fs.files:
-            return [joined]
+        if joined in fs.bare:
+            return sorted(fs.bare[joined])
         want = posixpath.basename(spec)
         return [f for f in fs.suffix_match(spec.rsplit(".", 1)[0],
                 (".h", ".hpp", ".hh", ".c", ".cc", ".cpp", ".cxx"))
@@ -280,7 +374,7 @@ def _resolve_rust(rel: str, spec: str, fs: FileSet) -> list[str]:
         # crate root = nearest ancestor holding lib.rs/main.rs
         d = here
         while True:
-            if any(posixpath.join(d, f) in fs.files
+            if any(posixpath.join(d, f) in fs.bare
                    for f in ("lib.rs", "main.rs")):
                 break
             nd = posixpath.dirname(d)

@@ -1165,6 +1165,33 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                             resume=False, jsonl=False, rpc=False,
                             paths=None)
 
+    p_workspace = sub.add_parser("workspace", help=t("cli.cmd.workspace"))
+    ws_sub = p_workspace.add_subparsers(dest="workspace_action", required=True)
+    p_ws_init = ws_sub.add_parser("init", help=t("cli.workspace.help.init"))
+    p_ws_init.add_argument("--root", default=None,
+                           help=t("cli.workspace.opt.root"))
+    p_ws_init.add_argument("--force", action="store_true",
+                           help=t("cli.workspace.opt.force"))
+    p_ws_list = ws_sub.add_parser("list", help=t("cli.workspace.help.list"))
+    p_ws_list.add_argument("--root", default=None,
+                           help=t("cli.workspace.opt.root"))
+    p_ws_list.add_argument("--json", action="store_true",
+                           help=t("cli.workspace.opt.json"))
+    p_ws_status = ws_sub.add_parser("status", help=t("cli.workspace.help.status"))
+    p_ws_status.add_argument("--root", default=None,
+                             help=t("cli.workspace.opt.root"))
+    p_ws_status.add_argument("--json", action="store_true",
+                             help=t("cli.workspace.opt.json"))
+    p_ws_index = ws_sub.add_parser("index", help=t("cli.workspace.help.index"))
+    p_ws_index.add_argument("--root", default=None,
+                            help=t("cli.workspace.opt.root"))
+    p_ws_index.add_argument("--json", action="store_true",
+                            help=t("cli.workspace.opt.json"))
+    p_workspace.set_defaults(apply=False, review=False, no_review=True,
+                             refine=False, plan=False, no_plan=True,
+                             resume=False, jsonl=False, rpc=False,
+                             paths=None)
+
     p_schedule = sub.add_parser(
         "schedule", help=t("cli.cmd.schedule"))
     p_schedule.add_argument("action", nargs="?", default="list",
