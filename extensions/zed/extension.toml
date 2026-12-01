@@ -1,0 +1,11 @@
+id = "pedacito"
+name = "Pedacito"
+version = "0.6.0"
+schema_version = 1
+authors = ["Pedacito contributors"]
+description = "Thin Zed ACP adapter for the Pedacito Python agent."
+repository = "https://github.com/pedacito/pedacito"
+
+[agent_servers.Pedacito]
+command = "pedacito"
+args = ["acp"]
