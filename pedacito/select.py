@@ -360,6 +360,9 @@ def _selectable_suffix(name: str, suffix: str, exts: set[str]) -> bool:
 # accepts relative paths, qualnames and `file.py:symbol`; trailing sentence
 # punctuation is trimmed after the match.
 _MENTION_RE = re.compile(r"(?<![\w.])@([A-Za-z0-9_][A-Za-z0-9_./:\\-]*)")
+# `@session:<id>` / `session:<id>` pin a distilled closed-session summary.
+# Session ids are `ses_<32 hex>`; a unique prefix (>= 3 chars) is accepted.
+_SESSION_TOKEN_RE = re.compile(r"^session:([A-Za-z0-9_-]{3,64})$", re.I)
 _PY_FENCE_RE = re.compile(r"```(?:python|py|python3|py3)\b[^\n]*\n(.*?)```",
                           re.DOTALL | re.IGNORECASE)
 _TRAILING_PUNCT = ".,;!?)]}>\"'`"
@@ -378,8 +381,8 @@ class PinnedContext:
     """
 
     raw_token: str
-    kind: str                    # "file" | "symbol"
-    path: str                    # project-relative, POSIX
+    kind: str                    # "file" | "symbol" | "session"
+    path: str                    # project-relative, POSIX ("" for a session)
     symbol_name: str = ""
     start_line: int = 0
     end_line: int = 0
@@ -649,6 +652,47 @@ def _file_pin(raw_token: str, rel: str, root: Path | None) -> PinnedContext:
                          end_line=len(lines), content=content)
 
 
+def _session_pin(raw_token: str, session_ref: str, root: Path | None
+                 ) -> list[PinnedContext]:
+    """A closed session's bounded distilled summary as a pinned context block.
+
+    The repo store is tried first and the global store second (the GUI's
+    project-less mode), always through `distill_summary(max_chars=2400)` so a
+    pin can never import a raw transcript or exceed the hard 4,000-char cap.
+    """
+    from . import config as config_mod
+    from . import session_store
+    roots: list[Path | None] = [root] if root is not None else [None]
+    if root is not None:
+        roots.append(None)
+    for base in roots:
+        if base is None:
+            # Do not create an empty global store just to discover a missing
+            # session; the fallback only matters when the file already exists.
+            global_db = (config_mod.USER_STATE_DIR
+                         / session_store.GLOBAL_SESSIONS_SUBDIR
+                         / session_store.DB_NAME)
+            if not global_db.exists():
+                continue
+        try:
+            with session_store.SessionStore(base) as store:
+                rec = store.get_session(session_ref)
+                if rec is None:
+                    continue
+                result = store.distill_summary(rec.session_id,
+                                               max_chars=2400)
+        except Exception:
+            continue
+        if not result.get("ok"):
+            continue
+        return [PinnedContext(
+            raw_token=raw_token, kind="session", path="",
+            symbol_name=str(result.get("session_id") or rec.session_id),
+            start_line=0, end_line=0,
+            content=str(result.get("summary") or ""))]
+    return []
+
+
 def _trim_token(token: str) -> str:
     token = (token or "").strip()
     while token and token[-1] in _TRAILING_PUNCT:
@@ -663,6 +707,10 @@ def _resolve_token(token: str, raw_token: str, index_or_root
     token = _trim_token(token)
     if not token:
         return []
+
+    session_match = _SESSION_TOKEN_RE.match(token)
+    if session_match:
+        return _session_pin(raw_token, session_match.group(1), root)
 
     # `file.py:symbol` -- scope the symbol lookup to that file.
     if ":" in token:
@@ -779,7 +827,9 @@ def render_pinned_context(pins) -> str:
     """Prompt-ready `--- pinned ...` blocks, or "" when nothing resolved."""
     parts: list[str] = []
     for pin in pins or ():
-        if pin.kind == "symbol":
+        if pin.kind == "session":
+            head = f"--- pinned session {pin.symbol_name}"
+        elif pin.kind == "symbol":
             head = (f"--- pinned symbol {pin.symbol_name} "
                     f"({pin.path} L{pin.start_line}-{pin.end_line})")
         elif pin.kind == "skill":
@@ -797,7 +847,8 @@ def pinned_summary(pins) -> str:
     """`pedacito/llm.py, ScientificCalculator.evaluate_expression`."""
     labels: list[str] = []
     for pin in pins or ():
-        label = pin.symbol_name if pin.kind == "symbol" else pin.path
+        label = (pin.symbol_name if pin.kind in ("symbol", "session")
+                 else pin.path)
         if label and label not in labels:
             labels.append(label)
     return ", ".join(labels)

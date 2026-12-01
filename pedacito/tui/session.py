@@ -22,8 +22,13 @@ from .. import config as config_mod
 from .. import llm as llm_mod
 from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _SWAP_ARROW, _as_float, _as_int, _isatty, _safe_glyph, _screen_size, _untrusted_text, enable_vt_mode
 from .commands import CommandsMixin
-from .input import InputMixin
+from .input import InputMixin, _fuzzy_subsequence_score
 from .render import RenderMixin
+
+# The session this TUI process starts in. Other sessions are identified by
+# their SessionStore id and may be opened from the Ctrl+K switcher.
+TUI_DEFAULT_SESSION_ID = "tui-current"
+SWITCHER_MAX_ROWS = 60
 
 def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
             initial_images: list[dict] | None = None,
@@ -147,6 +152,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # prompt's own @file/@symbol mentions.
         self.pins: list[str] = []
         self.pending_images: list[dict] = list(initial_images or ())
+        # Busy-session prompt queue (WP-5403): follow-up prompts parked while a
+        # task runs, then auto-fired in order once it finishes cleanly. Items
+        # are {"id", "text", "mode", "created_at"} (mode: "task" | "auto").
+        self._prompt_queue: list[dict] = []
         self.last_telemetry: dict = {}
         self._event_prompt = 0
         self._event_completion = 0
@@ -184,6 +193,15 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._watch_thread: threading.Thread | None = None
         self._git_cache: tuple[float, dict] = (0.0, {})
         self._session_allows: set[str] = set()
+        # Ctrl+K fuzzy session switcher: each session's unsent prompt, cursor
+        # and transcript scroll, keyed by session id, plus the overlay state.
+        self._active_session_id = TUI_DEFAULT_SESSION_ID
+        self._session_ui_state: dict[str, dict] = {}
+        self._switcher_open = False
+        self._switcher_query = ""
+        self._switcher_index = 0
+        self._switcher_items: list[dict] = []
+        self._perm_waiting = False
         get_hook = getattr(security, "permission_handler", None)
         try:
             self._prev_permission_hook = get_hook() if callable(get_hook) else None
@@ -576,7 +594,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._set_banner(banner)
         self._append(banner, "activity")
         self._redraw(force=True)
-        answer = self._read_answer_line()
+        self._perm_waiting = True
+        try:
+            answer = self._read_answer_line()
+        finally:
+            self._perm_waiting = False
         self.input_buf = ""
         self.cursor_pos = 0
         self._set_banner("")
@@ -750,6 +772,81 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         if line:
             self._append(line, "receipt")
 
+    # --- prompt queue (WP-5403) --------------------------------------------
+    def _queue_new_id(self) -> str:
+        return f"q_{int(time.time() * 1000)}_{len(self._prompt_queue)}"
+
+    def queue_add(self, text: str, mode: str = "task") -> None:
+        text = " ".join(str(text or "").split())
+        if not text:
+            self._append("Usage: /queue add <text>", "error")
+            return
+        self._prompt_queue.append({
+            "id": self._queue_new_id(), "text": text,
+            "mode": str(mode or "task"), "created_at": time.time()})
+        self._append(f"queued [{len(self._prompt_queue)}]: {text}", "system")
+        self._dirty = True
+
+    def queue_list(self) -> None:
+        if not self._prompt_queue:
+            self._append("Prompt queue is empty.", "system")
+            return
+        self._append(f"Prompt queue ({len(self._prompt_queue)}):", "system")
+        for i, item in enumerate(self._prompt_queue, 1):
+            self._append(f"  [{i}] ({item.get('mode', 'task')}) {item['text']}",
+                         "system")
+
+    def queue_edit(self, index: int, text: str) -> None:
+        text = " ".join(str(text or "").split())
+        if not text:
+            self._append("Usage: /queue edit <N> <text>", "error")
+            return
+        i = int(index) - 1 if isinstance(index, int) else None
+        if i is None or not (0 <= i < len(self._prompt_queue)):
+            self._append(f"No queued prompt at #{index}.", "error")
+            return
+        self._prompt_queue[i]["text"] = text
+        self._append(f"queued #{index} updated: {text}", "system")
+        self._dirty = True
+
+    def queue_cancel(self, index: int) -> None:
+        i = int(index) - 1 if isinstance(index, int) else None
+        if i is None or not (0 <= i < len(self._prompt_queue)):
+            self._append(f"No queued prompt at #{index}.", "error")
+            return
+        item = self._prompt_queue.pop(i)
+        self._append(f"cancelled queued #{index}: {item.get('text', '')}",
+                     "system")
+        self._dirty = True
+
+    def queue_clear(self) -> None:
+        n = len(self._prompt_queue)
+        self._prompt_queue.clear()
+        self._append(f"Prompt queue cleared ({n} removed).", "system")
+        self._dirty = True
+
+    def _drain_prompt_queue(self) -> None:
+        """Auto-fire the next queued prompt after a clean (non-cancelled) finish.
+
+        Pops exactly one item and runs it; the next run's own drain continues
+        the chain, so a Stop/Cancel simply leaves the remaining items intact.
+        """
+        if not self._prompt_queue:
+            return
+        nxt = self._prompt_queue.pop(0)
+        mode = str(nxt.get("mode") or "task")
+        text = str(nxt.get("text") or "").strip()
+        if not text:
+            self._drain_prompt_queue()
+            return
+        self._append(f"auto-running queued prompt "
+                     f"[{len(self._prompt_queue)} left]", "system")
+        self._dirty = True
+        if mode == "auto":
+            self.run_auto(text)
+        else:
+            self.run_task(text)
+
     def _record_result(self, task: str, tr) -> None:
         def field(row, name, default=None):
             if isinstance(row, dict):
@@ -888,6 +985,172 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._dirty = True
         if self._dirty:
             self._redraw()
+
+    # --- fuzzy session switcher (Ctrl+K) -------------------------------------
+    def _session_attention(self) -> str:
+        if self._perm_waiting:
+            return "waiting_permission"
+        if self._running:
+            return "running"
+        if self.last_run_failure:
+            return "failed"
+        return "idle"
+
+    def _save_session_ui(self) -> None:
+        """Keep the active session's unsent prompt, cursor, scroll and
+        attention, so a switch away and back restores them exactly."""
+        entry = self._session_ui_state.setdefault(self._active_session_id, {})
+        entry.update({"draft": self.input_buf, "cursor": self.cursor_pos,
+                      "scroll": self.scroll_offset,
+                      "attention": self._session_attention()})
+
+    def _restore_session_ui(self, sid: str) -> None:
+        entry = self._session_ui_state.get(sid, {})
+        self.input_buf = str(entry.get("draft", ""))
+        self.cursor_pos = max(0, min(int(entry.get("cursor", len(self.input_buf))),
+                                     len(self.input_buf)))
+        self.scroll_offset = max(0, int(entry.get("scroll", 0)))
+        self._sync_picker()
+
+    def _hot_swap_session(self, sid: str, title: str) -> None:
+        if sid == self._active_session_id:
+            return
+        self._save_session_ui()
+        self._active_session_id = sid
+        self._session_ui_state.setdefault(sid, {})["title"] = title
+        self._append(f"switched to session: {title}", "system")
+        self._restore_session_ui(sid)
+        self._dirty = True
+
+    def _live_title(self, sid: str) -> str:
+        if sid == TUI_DEFAULT_SESSION_ID:
+            return str(self._session_ui_state.get(sid, {}).get("title")
+                       or "current session")
+        return str(self._session_ui_state.get(sid, {}).get("title") or sid)
+
+    def _switcher_row(self, sid: str, title: str, **extra) -> dict:
+        if sid == self._active_session_id:
+            attention = self._session_attention()
+        else:
+            attention = str(self._session_ui_state.get(sid, {}).get("attention", "idle"))
+        row = {"session_id": sid, "title": title or sid, "git_branch": "",
+               "pinned": False, "attention": attention, "preview": "",
+               "fts": False, "score": 0}
+        row.update(extra)
+        return row
+
+    def _switcher_rows(self, query: str) -> list[dict]:
+        """Live tabs first, then SessionStore sessions; with a query, the
+        FTS5 transcript hits are added too (their snippet is the preview)."""
+        active = self._active_session_id
+        rows: dict[str, dict] = {active: self._switcher_row(active, self._live_title(active))}
+        for sid in self._session_ui_state:
+            if sid not in rows:
+                rows[sid] = self._switcher_row(sid, self._live_title(sid))
+        try:
+            from .. import session_store
+            with session_store.SessionStore(self.root) as store:
+                def add(hit_sid: str, title: str, branch: str, pinned: bool):
+                    row = rows.get(hit_sid)
+                    if row is None:
+                        row = rows[hit_sid] = self._switcher_row(hit_sid, title)
+                    row["git_branch"] = row["git_branch"] or branch
+                    row["pinned"] = row["pinned"] or pinned
+                    return row
+
+                for rec in store.list_sessions(limit=SWITCHER_MAX_ROWS):
+                    add(rec.session_id, rec.title, rec.git_branch, rec.pinned)
+                if query:
+                    for hit in store.search(query, limit=SWITCHER_MAX_ROWS):
+                        row = add(hit.session_id, hit.title, hit.git_branch,
+                                  hit.pinned)
+                        row["fts"] = True
+                        row["preview"] = _untrusted_text(hit.snippet).strip()[:120]
+        except Exception:
+            pass
+        return list(rows.values())
+
+    def _switcher_refresh(self) -> None:
+        query = self._switcher_query.strip()
+        items: list[dict] = []
+        for row in self._switcher_rows(query):
+            if query:
+                scores = [
+                    _fuzzy_subsequence_score(query, str(text))
+                    for text in (row["title"], row["session_id"], row["git_branch"])
+                    if text
+                ]
+                best = max((s for s in scores if s is not None), default=None)
+                if best is None and not row["fts"]:
+                    continue
+                row["score"] = best or 0
+            items.append(row)
+        if query:
+            items.sort(key=lambda r: (-r["score"], 0 if r["pinned"] else 1))
+        self._switcher_items = items[:SWITCHER_MAX_ROWS]
+        self._switcher_index = min(self._switcher_index,
+                                   max(0, len(self._switcher_items) - 1))
+        self._dirty = True
+
+    def _switcher_set_query(self, query: str) -> None:
+        self._switcher_query = query
+        self._switcher_index = 0
+        self._switcher_refresh()
+
+    def _open_session_switcher(self) -> None:
+        self._save_session_ui()
+        self.picker_open = False
+        self.picker_items = []
+        self._switcher_open = True
+        self._switcher_query = ""
+        self._switcher_index = 0
+        self._switcher_refresh()
+
+    def _close_session_switcher(self) -> None:
+        self._save_session_ui()
+        self._switcher_open = False
+        self._switcher_query = ""
+        self._switcher_items = []
+        self._switcher_index = 0
+        self._dirty = True
+
+    def _toggle_session_switcher(self) -> bool:
+        if self._switcher_open:
+            self._close_session_switcher()
+        else:
+            self._open_session_switcher()
+        self._dirty = True
+        return self._switcher_open
+
+    def _switcher_move(self, delta: int) -> None:
+        if self._switcher_items:
+            n = len(self._switcher_items)
+            self._switcher_index = (self._switcher_index + int(delta)) % n
+        self._dirty = True
+
+    def _switcher_accept(self) -> None:
+        row = (self._switcher_items[self._switcher_index]
+               if self._switcher_items else None)
+        self._close_session_switcher()
+        if row is not None:
+            self._hot_swap_session(row["session_id"], row["title"])
+
+    def _switcher_handle_key(self, key: str) -> bool:
+        """The switcher is modal: every key is consumed while it is open."""
+        if key in ("CTRL_K", "ESC", "CTRL_C"):
+            self._close_session_switcher()
+        elif key == "ENTER":
+            self._switcher_accept()
+        elif key == "UP":
+            self._switcher_move(-1)
+        elif key == "DOWN":
+            self._switcher_move(1)
+        elif key == "BACKSPACE":
+            self._switcher_set_query(self._switcher_query[:-1])
+        elif len(key) == 1 and key >= " ":
+            self._switcher_set_query(self._switcher_query + key)
+        self._dirty = True
+        return True
 
     def _run_interactive(self) -> int:
         """Raw-key loop: every repaint keeps the prompt and cursor intact."""

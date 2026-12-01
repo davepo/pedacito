@@ -857,6 +857,418 @@ def _cmd_agents(args) -> int:
     return 0 if code in (200, 202) else 1
 
 
+def _sessions_root(args) -> Path:
+    """The project root `pdc sessions` queries (offline, no index inference)."""
+    raw = getattr(args, "project", None) or getattr(args, "root", None)
+    return Path(str(raw)).expanduser().resolve() if raw else Path(".").resolve()
+
+
+def _live_daemon_sessions(state_dir) -> list[dict]:
+    """Live daemon sessions ([] when no daemon is running)."""
+    from .. import daemon as daemon_mod
+    if daemon_mod.read_daemon_info(state_dir) is None:
+        return []
+    code, body = daemon_mod.daemon_request(
+        "GET", "/v1/sessions", state_dir=state_dir, timeout=3.0)
+    if code != 200:
+        return []
+    return [s for s in (body.get("sessions") or []) if isinstance(s, dict)]
+
+
+def _session_dict(rec, live) -> dict:
+    """One unified session row: SessionStore record + live daemon state."""
+    row = {
+        "session_id": rec.session_id,
+        "title": rec.title,
+        "mode": rec.mode,
+        "active_branch": rec.active_branch,
+        "head_turn_id": rec.head_turn_id,
+        "created_at": rec.created_at,
+        "updated_at": rec.updated_at,
+        "project_root": rec.project_root,
+        "pinned": bool(rec.pinned),
+        "archived": bool(rec.archived),
+        "git_branch": rec.git_branch,
+        "pr_url": rec.pr_url,
+        "state": (live or {}).get("state") or "",
+    }
+    if live:
+        row["worktree_branch"] = live.get("worktree_branch") or ""
+        row["task"] = live.get("task") or ""
+        row["error"] = live.get("error") or ""
+    return row
+
+
+def _live_only_dict(ws) -> dict:
+    """A daemon session with no SessionStore record yet (still shown)."""
+    return {
+        "session_id": ws.get("session_id") or "",
+        "title": str(ws.get("task") or "")[:200],
+        "mode": "daemon",
+        "active_branch": ws.get("worktree_branch") or "",
+        "head_turn_id": None,
+        "created_at": ws.get("created_at") or 0.0,
+        "updated_at": ws.get("last_activity") or ws.get("created_at") or 0.0,
+        "project_root": ws.get("project_root") or ws.get("root") or "",
+        "pinned": False,
+        "archived": False,
+        "git_branch": ws.get("worktree_branch") or "",
+        "pr_url": "",
+        "state": ws.get("state") or "",
+        "worktree_branch": ws.get("worktree_branch") or "",
+        "task": ws.get("task") or "",
+        "error": ws.get("error") or "",
+    }
+
+
+def _matches_pr(pr_url: str, from_pr: str) -> bool:
+    """`--from-pr URL_OR_NUM` is a substring match on the recorded `pr_url`."""
+    if not from_pr:
+        return True
+    return from_pr in str(pr_url or "")
+
+
+def _print_session_rows(rows, json_out: bool, *, checked_dir: str = "") -> None:
+    if json_out:
+        print(json.dumps({"sessions": rows}, default=str))
+        return
+    for r in rows:
+        pin = "*" if r.get("pinned") else " "
+        state = f" [{r.get('state')}]" if r.get("state") else ""
+        arch = " (archived)" if r.get("archived") else ""
+        branch = f" git={r.get('git_branch')}" if r.get("git_branch") else ""
+        pr = f" pr={r.get('pr_url')}" if r.get("pr_url") else ""
+        title = r.get("title") or "(untitled)"
+        print(f"{pin}{r.get('session_id')}{state}  {title}  "
+              f"({r.get('mode')}){branch}{pr}{arch}")
+
+
+def _cmd_sessions(args) -> int:
+    """`pedacito sessions [list|search|rename|pin|unpin|archive|unarchive]`.
+
+    The unified rich session picker/manager over `SessionStore`, enriched with
+    live daemon state when a daemon is reachable. `pdc agents` stays the
+    daemon-only supervision command; `pdc sessions --json` keeps returning
+    ``{"sessions": [...]}`` for backwards compatibility."""
+    from .. import session_store
+    from .. import daemon as daemon_mod
+
+    action = str(getattr(args, "action", "list") or "list").lower()
+    json_out = bool(getattr(args, "json", False))
+    state_dir = getattr(args, "state_dir", None)
+    scope = str(getattr(args, "scope", "repo") or "repo").lower()
+    branch_filter = str(getattr(args, "branch", "") or "").strip()
+    from_pr = str(getattr(args, "from_pr", "") or "").strip()
+    include_archived = bool(getattr(args, "archived", False))
+    pinned_only = bool(getattr(args, "pinned", False))
+    limit = max(1, int(getattr(args, "limit", 20) or 20))
+    search_query = str(getattr(args, "search_query", "") or "").strip()
+    target = str(getattr(args, "target", "") or "").strip()
+    value = str(getattr(args, "value", "") or "").strip()
+
+    if search_query:
+        action = "search"
+        target = search_query
+
+    if action == "prune-worktrees":
+        from .. import worktree
+        root = _sessions_root(args)
+        dry_run = bool(getattr(args, "dry_run", False))
+        force = bool(getattr(args, "force", False))
+        try:
+            res = worktree.prune_orphaned_worktrees(
+                root, dry_run=dry_run, force=force, state_dir=state_dir)
+        except worktree.WorktreeError as exc:
+            if json_out:
+                print(json.dumps({"ok": False, "error": str(exc)}))
+            else:
+                print(f"sessions prune-worktrees: {exc}", file=sys.stderr)
+            return 1
+        if json_out:
+            print(json.dumps({
+                "ok": True,
+                "dry_run": res.dry_run,
+                "removed": list(res.removed),
+                "skipped_active": list(res.skipped_active),
+                "skipped_dirty": list(res.skipped_dirty),
+                "skipped_unsafe": list(res.skipped_unsafe),
+            }))
+            return 0
+        prefix = ("prune-worktrees (dry run)" if res.dry_run
+                  else "prune-worktrees")
+        print(f"{prefix}: removed {len(res.removed)} worktree(s), "
+              f"skipped {len(res.skipped_active)} active, "
+              f"{len(res.skipped_dirty)} dirty, "
+              f"{len(res.skipped_unsafe)} unsafe")
+        return 0
+
+    if action == "worktree":
+        from .. import worktree
+        root = _sessions_root(args)
+        sub = str(target).strip().lower()
+        wt_name = str(value).strip()
+        if not sub or not wt_name:
+            print("usage: pedacito sessions worktree "
+                  "<diff|merge|cherry-pick|delete> NAME", file=sys.stderr)
+            return 2
+        if sub == "diff":
+            try:
+                res = worktree.diff_worktree(root, wt_name)
+            except worktree.WorktreeError as exc:
+                res = {"ok": False, "name": wt_name, "detail": str(exc)}
+            if json_out:
+                print(json.dumps(res, default=str))
+            elif res.get("ok"):
+                print(f"worktree {res.get('name')} [{res.get('branch')}] "
+                      f"vs {res.get('base_branch')}: "
+                      f"{len(res.get('files_changed') or [])} file(s), "
+                      f"{len(res.get('commits') or [])} commit(s)")
+                if res.get("diff"):
+                    print(res.get("diff"))
+            else:
+                print(f"worktree diff: {res.get('detail') or 'failed'}",
+                      file=sys.stderr)
+            return 0 if res.get("ok") else 1
+        if sub in ("merge", "cherry-pick"):
+            target_branch = str(getattr(args, "target_branch", "") or "").strip()
+            delete_after = bool(getattr(args, "delete_after", False))
+            allow_secrets = bool(getattr(args, "allow_secrets", False))
+            res = worktree.merge_worktree(
+                root, wt_name, strategy=sub, target_branch=target_branch,
+                delete_after=delete_after, allow_secrets=allow_secrets)
+            if json_out:
+                print(json.dumps({
+                    "ok": res.ok,
+                    "strategy": res.strategy,
+                    "worktree_name": res.worktree_name,
+                    "branch": res.branch,
+                    "target_branch": res.target_branch,
+                    "commits_applied": res.commits_applied,
+                    "deleted_worktree": res.deleted_worktree,
+                    "conflict_files": list(res.conflict_files),
+                    "detail": res.detail,
+                }))
+            elif res.ok:
+                print(f"{res.strategy} {res.worktree_name}: applied "
+                      f"{res.commits_applied} commit(s) into "
+                      f"{res.target_branch}")
+                if res.deleted_worktree:
+                    print("worktree and branch deleted (--delete-after)")
+            else:
+                print(f"worktree {res.strategy}: {res.detail}", file=sys.stderr)
+                if res.conflict_files:
+                    print("conflicts: " + ", ".join(res.conflict_files),
+                          file=sys.stderr)
+            return 0 if res.ok else 1
+        if sub == "delete":
+            force = bool(getattr(args, "force", False))
+            keep_branch = bool(getattr(args, "keep_branch", False))
+            ok, detail = worktree.delete_worktree_safe(
+                root, wt_name, force=force,
+                delete_branch=not keep_branch)
+            if json_out:
+                print(json.dumps({"ok": ok, "name": wt_name,
+                                  "detail": detail}))
+            elif ok:
+                print(detail)
+            else:
+                print(f"worktree delete: {detail}", file=sys.stderr)
+            return 0 if ok else 1
+        print(f"unknown worktree subcommand: {sub}", file=sys.stderr)
+        return 2
+
+    if action == "gc":
+        root = _sessions_root(args)
+        cfg = _light_config(args)
+
+        def _days(flag: str, attr: str, default: int) -> int:
+            raw = getattr(args, flag, None)
+            if raw is None:
+                raw = getattr(cfg, attr, default)
+            try:
+                return max(0, int(raw))
+            except (TypeError, ValueError):
+                return default
+
+        archive_days = _days("archive_days", "session_auto_archive_days", 30)
+        tool_days = _days("tool_days", "session_tool_output_gc_days", 14)
+        scratch_days = _days("scratch_days", "scratch_max_age_days", 7)
+        dry_run = bool(getattr(args, "dry_run", False))
+        try:
+            with session_store.SessionStore(root) as store:
+                report = store.gc(
+                    auto_archive_days=archive_days,
+                    tool_output_gc_days=tool_days,
+                    scratch_max_age_days=scratch_days,
+                    dry_run=dry_run)
+        except Exception as exc:
+            if json_out:
+                print(json.dumps({"ok": False, "error":
+                                  f"{type(exc).__name__}: {exc}"}))
+            else:
+                print(f"sessions gc: {type(exc).__name__}: {exc}",
+                      file=sys.stderr)
+            return 1
+        if json_out:
+            print(json.dumps({
+                "ok": True,
+                "dry_run": report.dry_run,
+                "sessions_archived": report.sessions_archived,
+                "tool_turns_pruned": report.tool_turns_pruned,
+                "tool_bytes_freed": report.tool_bytes_freed,
+                "scratch_files_removed": report.scratch_files_removed,
+                "scratch_bytes_freed": report.scratch_bytes_freed,
+                "archived_session_ids": list(report.archived_session_ids),
+                "preserved_summaries": report.preserved_summaries,
+            }, default=str))
+            return 0
+        prefix = "sessions gc (dry run)" if report.dry_run else "sessions gc"
+        print(f"{prefix}: archived {report.sessions_archived} session(s), "
+              f"pruned {report.tool_turns_pruned} tool turn(s) "
+              f"({report.tool_bytes_freed} bytes), removed "
+              f"{report.scratch_files_removed} scratch log(s) "
+              f"({report.scratch_bytes_freed} bytes), preserved "
+              f"{report.preserved_summaries} summary turn(s)")
+        return 0
+
+    # Mutating actions operate on the session found in the discovered stores.
+    if action in ("rename", "pin", "unpin", "archive", "unarchive"):
+        if not target:
+            extra = " NEW_TITLE" if action == "rename" else ""
+            print(f"usage: pedacito sessions {action} SESSION_ID{extra}",
+                  file=sys.stderr)
+            return 2
+        roots = session_store.discover_stores(
+            _sessions_root(args), scope="all")
+        for root in roots:
+            try:
+                with session_store.SessionStore(root) as store:
+                    rec = store.get_session(target)
+                    if rec is None:
+                        continue
+                    if action == "rename":
+                        updated = store.rename_session(rec.session_id,
+                                                       value or rec.title)
+                    elif action == "pin":
+                        updated = store.set_pinned(rec.session_id, True)
+                    elif action == "unpin":
+                        updated = store.set_pinned(rec.session_id, False)
+                    elif action == "archive":
+                        updated = store.set_archived(rec.session_id, True)
+                    else:
+                        updated = store.set_archived(rec.session_id, False)
+                    if updated is None:
+                        break
+                    if json_out:
+                        print(json.dumps(
+                            {"ok": True, "session": _session_dict(updated, {})},
+                            default=str))
+                    else:
+                        print(f"{action} {updated.session_id}: {updated.title}")
+                    return 0
+            except Exception as exc:
+                print(f"sessions {action}: {type(exc).__name__}: {exc}",
+                      file=sys.stderr)
+                return 1
+        if json_out:
+            print(json.dumps({"ok": False, "error": f"no such session "
+                                                   f"{target!r}"}))
+        else:
+            print(f"no such session: {target!r}", file=sys.stderr)
+        return 1
+
+    checked_dir = daemon_mod.state_dir_path(state_dir)
+    live = _live_daemon_sessions(state_dir)
+    live_by_id = {str(s.get("session_id") or ""): s for s in live}
+    roots = session_store.discover_stores(_sessions_root(args), scope=scope)
+
+    if action == "search":
+        if not target:
+            print("usage: pedacito sessions search QUERY", file=sys.stderr)
+            return 2
+        hits: list[dict] = []
+        seen: set[tuple] = set()
+        for root in roots:
+            try:
+                with session_store.SessionStore(root) as store:
+                    for h in store.search(target, limit=limit,
+                                          include_archived=include_archived,
+                                          git_branch=branch_filter):
+                        if not _matches_pr(h.pr_url, from_pr):
+                            continue
+                        key = (h.session_id, h.turn_id, h.role)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        live_hit = live_by_id.get(h.session_id)
+                        hits.append({
+                            "session_id": h.session_id,
+                            "title": h.title,
+                            "mode": h.mode,
+                            "project_root": h.project_root,
+                            "git_branch": h.git_branch,
+                            "pr_url": h.pr_url,
+                            "pinned": h.pinned,
+                            "archived": h.archived,
+                            "updated_at": h.updated_at,
+                            "turn_id": h.turn_id,
+                            "role": h.role,
+                            "snippet": h.snippet,
+                            "rank": h.rank,
+                            "state": (live_hit or {}).get("state") or "",
+                        })
+            except Exception:
+                continue
+        hits.sort(key=lambda d: (d.get("pinned", False),
+                                 d.get("updated_at") or 0.0), reverse=True)
+        if json_out:
+            print(json.dumps({"sessions": hits}, default=str))
+        else:
+            for h in hits:
+                print(f"{h['session_id']}  [{h['role']}]  {h['snippet']}")
+        return 0
+
+    # list
+    rows: list[dict] = []
+    seen_ids: set[str] = set()
+    for root in roots:
+        try:
+            with session_store.SessionStore(root) as store:
+                for rec in store.list_sessions(
+                        limit=limit, include_archived=include_archived,
+                        pinned_only=pinned_only, git_branch=branch_filter):
+                    if not _matches_pr(rec.pr_url, from_pr):
+                        continue
+                    if rec.session_id in seen_ids:
+                        continue
+                    seen_ids.add(rec.session_id)
+                    rows.append(_session_dict(rec,
+                                              live_by_id.get(rec.session_id)))
+        except Exception:
+            continue
+    for ws in live:
+        sid = str(ws.get("session_id") or "")
+        if sid and sid not in seen_ids:
+            seen_ids.add(sid)
+            rows.append(_live_only_dict(ws))
+    rows.sort(key=lambda r: (bool(r.get("pinned")), r.get("updated_at") or 0.0),
+              reverse=True)
+    rows = rows[:limit]
+
+    if json_out:
+        out_obj: dict = {"sessions": rows}
+        if state_dir:
+            out_obj["state_dir"] = str(checked_dir)
+        print(json.dumps(out_obj, default=str))
+        return 0
+
+    if daemon_mod.read_daemon_info(state_dir) is None:
+        print(f"daemon not running (state dir: {checked_dir})")
+    for r in rows:
+        _print_session_rows([r], json_out=False)
+    return 0
+
+
 def _channels_warning(cfg, names) -> str:
     """BUG-5109: the one-line reason a `--channels` selection is inactive."""
     from .. import channels as channels_mod
@@ -1065,6 +1477,6 @@ def _cmd_procs(args) -> int:
 
 
 
-__all__ = ['_cmd_worktree', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_procs']
+__all__ = ['_cmd_worktree', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_cmd_sessions', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_procs']
 
 _common.forward_handlers(globals(), __all__)

@@ -285,7 +285,7 @@ def _run_windows_sandboxed(command, *, cwd, timeout, idle_timeout, max_output,
     started = time.monotonic()
     full_env = with_venv_path(env, cwd, bin_dirs=bin_dirs)
     try:
-        rc, out, _err, _elapsed, stopped = sandbox_win._run_nt(
+        rc, out, err, _elapsed, stopped = sandbox_win._run_nt(
             list(command), cwd=Path(cwd), env=full_env,
             timeout=timeout or None, idle_timeout=idle_timeout,
             max_output=max_output, stdin_text=stdin_text,
@@ -293,6 +293,12 @@ def _run_windows_sandboxed(command, *, cwd, timeout, idle_timeout, max_output,
             writable_dirs=tuple(Path(p) for p in (writable_dirs or ())))
     except Exception as exc:            # sandbox unavailable at dispatch time
         return None, str(exc), "error", time.monotonic() - started
+    if stopped == "error" or (err and not out):
+        # `_run_nt` reports a spawn failure as `(None, "", diagnostic, ...)`;
+        # surfacing only `out` would hand the caller empty text, so preserve
+        # the diagnostic and combine it with any partial output.
+        combined = f"{out}\n{err}".strip() if out and err else (err or out)
+        return rc, combined, stopped, time.monotonic() - started
     return rc, out, stopped, time.monotonic() - started
 
 
@@ -329,15 +335,15 @@ def run(command, *, cwd, timeout: float | None = None,
     `bin_dirs` overrides the legacy venv PATH probe with a resolved
     environment's bin directories (see `env_resolve.command_env`).
     """
+    timeout, refusal = clamp_timeout(timeout, _run_deadline())
+    if refusal:
+        return None, refusal, "cancelled", 0.0
     if windows_sandbox and os.name == "nt":
         return _run_windows_sandboxed(
             command, cwd=cwd, timeout=timeout, idle_timeout=idle_timeout,
             max_output=max_output, env=env, stdin_text=stdin_text,
             cancel_event=cancel_event, writable_dirs=writable_dirs,
             bin_dirs=bin_dirs)
-    timeout, refusal = clamp_timeout(timeout, _run_deadline())
-    if refusal:
-        return None, refusal, "cancelled", 0.0
     timeout = float(timeout or 0)
     idle_timeout = float(idle_timeout or 0)
     cap = max(200, int(max_output or 8000))

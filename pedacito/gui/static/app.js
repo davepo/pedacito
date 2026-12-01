@@ -47,6 +47,11 @@ PDC.h = h; PDC.$ = $; PDC.clear = clear;
 PDC.api = (path, body, method) => {
   const headers = {};
   if (body !== undefined || method) headers['Content-Type'] = 'application/json';
+  // The GUI tab this page is showing. The default tab stays header-free, so
+  // a single-session page sends exactly the requests it always did.
+  if (S.activeSessionId && S.activeSessionId !== GUI_DEFAULT_SESSION) {
+    headers['X-Pedacito-Session'] = S.activeSessionId;
+  }
   // A paired remote/PWA session attaches its short-lived bearer + CSRF token
   // to every request (kept in memory only, never persisted or cached).
   if (PDC.remote && PDC.remote.token) {
@@ -489,8 +494,27 @@ const savedCreative = (() => {
   catch (e) { return false; }
 })();
 
+// GUI tabs (WP-5402). The server's default tab never carries the session
+// header; every other tab is addressed by `X-Pedacito-Session` / `?session_id=`.
+const GUI_DEFAULT_SESSION = 'gui-default';
+const SESSION_DRAFTS_KEY = 'pdc_session_drafts';
+function readSessionDrafts() {
+  try {
+    const v = JSON.parse(sessionStorage.getItem(SESSION_DRAFTS_KEY) || '{}');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch (e) { return {}; }
+}
+function persistSessionDrafts() {
+  try { sessionStorage.setItem(SESSION_DRAFTS_KEY, JSON.stringify(S.sessionDrafts)); } catch (e) {}
+}
+
 const S = {
   status: {},
+  activeSessionId: GUI_DEFAULT_SESSION,   // the tab this page shows
+  guiSessions: [],                        // open tabs: /api/state gui_sessions rows
+  sessionDrafts: readSessionDrafts(),     // session id -> unsent composer text
+  sessionScroll: {},                      // session id -> transcript scrollTop
+  pendingScroll: null,                    // {sid, top}: applied once messages render
   profile_availability: {},               // profile -> available|unavailable|offline|unknown
   memory: null,                           // live RAM/VRAM snapshot (topbar chip + dialog)
   msgs: [], msgTick: 0,                   // msgTick bumps on any message change
@@ -510,6 +534,7 @@ const S = {
   pinned: [],                              // explicit @file/@symbol picks (session)
   opts: (() => { try { return JSON.parse(localStorage.getItem('pedacito_opts') || '{}'); } catch (e) { return {}; } })(),
   ui: { diffOpen: false, wsCollapsed: false, termFollow: true, optsOpen: false,
+        sessionsOpen: false, sessionQuery: '', sessionHits: null, sessionRecent: [],
         reviewTab: 'diff',
         diffMode: localStorage.getItem('pedacito_diff_mode') || 'split',
         view: 'chat', folds: {}, planEditing: false, pendingProfile: null,
@@ -537,8 +562,15 @@ const S = {
 PDC.S = S;
 
 let subs = new Set();
-function emit() {                         // Preact batches these per frame
-  subs.forEach((f) => f());
+let emitQueued = false;
+// Client-side tail cap for the live drawer's reasoning/output buffers.
+const MAX_LIVE_DISPLAY = 32768;
+function emit() {                         // one repaint per frame, however many events
+  if (emitQueued) return;
+  emitQueued = true;
+  const flush = () => { emitQueued = false; subs.forEach((f) => f()); };
+  if (typeof requestAnimationFrame === 'function' && !document.hidden) requestAnimationFrame(flush);
+  else setTimeout(flush, 16);
 }
 
 const job = () => S.status.job || null;
@@ -562,12 +594,13 @@ PDC.getMemory = () => S.memory;
 // ----------------------------------------------------------- ANSI terminal ----
 function Term(el) {
   this.el = el; this.lines = []; this.cur = null; this.style = ''; this.fresh = false;
-  this.max = 4000; this.raf = 0; this.follow = true; this.newLine();
+  this.max = 4000; this.raf = 0; this.follow = true; this.frag = null; this.newLine();
 }
 Term.prototype.newLine = function () {
   if (!this.el) return;
   const div = h('div', { class: 'tl' });
-  this.el.appendChild(div);
+  if (this.frag) this.frag.appendChild(div);
+  else this.el.appendChild(div);
   this.cur = div;
   this.lines.push(div);
   if (this.lines.length > this.max) { const old = this.lines.shift(); old.remove(); }
@@ -595,18 +628,25 @@ Term.prototype.sgr = function (codes) {
 };
 Term.prototype.write = function (text) {
   if (!this.el || !text) return;
-  if (!this.cur) this.newLine();
-  const re = /\x1b\[([0-9;?]*)([A-Za-z])|\r\n|\n|\r|\x1b[^[]/g;
-  let last = 0, m;
-  while ((m = re.exec(text))) {
-    this.span(text.slice(last, m.index));
-    last = m.index + m[0].length;
-    if (m[2] === 'm') this.sgr(m[1] ? m[1].split(';') : []);
-    else if (m[2] === 'K' || m[2] === 'J') { if (this.cur) clear(this.cur); }
-    else if (m[0] === '\n' || m[0] === '\r\n') { this.newLine(); this.fresh = false; }
-    else if (m[0] === '\r') this.fresh = true;
+  // New line rows collect in a fragment and reach the DOM in one append.
+  this.frag = document.createDocumentFragment();
+  try {
+    if (!this.cur) this.newLine();
+    const re = /\x1b\[([0-9;?]*)([A-Za-z])|\r\n|\n|\r|\x1b[^[]/g;
+    let last = 0, m;
+    while ((m = re.exec(text))) {
+      this.span(text.slice(last, m.index));
+      last = m.index + m[0].length;
+      if (m[2] === 'm') this.sgr(m[1] ? m[1].split(';') : []);
+      else if (m[2] === 'K' || m[2] === 'J') { if (this.cur) clear(this.cur); }
+      else if (m[0] === '\n' || m[0] === '\r\n') { this.newLine(); this.fresh = false; }
+      else if (m[0] === '\r') this.fresh = true;
+    }
+    this.span(text.slice(last));
+  } finally {
+    this.el.appendChild(this.frag);
+    this.frag = null;
   }
-  this.span(text.slice(last));
   this.schedule();
 };
 Term.prototype.schedule = function () {
@@ -618,6 +658,7 @@ Term.prototype.schedule = function () {
 };
 Term.prototype.reset = function (text) {
   if (!this.el) return;
+  if (text && text.length > 65536) text = text.slice(-65536);
   clear(this.el); this.lines = []; this.cur = null; this.style = ''; this.fresh = false; this.newLine();
   if (text) this.write(text);
 };
@@ -723,8 +764,33 @@ function saveOpts() { try { localStorage.setItem('pedacito_opts', JSON.stringify
 let lastErr = '', lastReviewKey = '', lastJobId = 0, lastFilesSig = '';
 let lastNewRoot = null;                 // last completed New project adopted
 
-function refreshState() {
-  return PDC.api('/api/state').then(applyStatus, () => {});
+// One /api/state request at a time: calls that arrive mid-flight coalesce into
+// a single follow-up. While the event stream is live and the transcript is
+// loaded, the poll asks for `?lite=1` (no transcript, capped live buffers).
+let refreshInFlight = null, refreshPending = false, refreshNeedFull = false;
+let sessionEpoch = 0;                       // bumps on every tab switch: stale replies are dropped
+function refreshState(opts) {
+  if (opts && opts.full) refreshNeedFull = true;
+  if (refreshInFlight) { refreshPending = true; return refreshInFlight; }
+  const lite = !refreshNeedFull && !!es && es.readyState === 1 && S.msgs.length > 0;
+  refreshNeedFull = false;
+  const epoch = sessionEpoch;
+  refreshInFlight = PDC.api(lite ? '/api/state?lite=1' : '/api/state')
+    .then((s) => {
+      if (epoch !== sessionEpoch) return;
+      if (s && s._status === 404 && S.activeSessionId !== GUI_DEFAULT_SESSION) {
+        // The tab was closed elsewhere: fall back to the default tab.
+        PDC.toast('That tab was closed.', true);
+        switchGuiSession(GUI_DEFAULT_SESSION, { keep: false });
+        return;
+      }
+      applyStatus(s);
+    }, () => {})
+    .finally(() => {
+      refreshInFlight = null;
+      if (refreshPending) { refreshPending = false; refreshState(); }
+    });
+  return refreshInFlight;
 }
 PDC.refreshState = refreshState;
 
@@ -751,6 +817,7 @@ function adoptNewProject(root) {
 function applyStatus(s) {
   const prev = S.status;
   S.status = s;
+  if (Array.isArray(s.gui_sessions)) S.guiSessions = s.gui_sessions;
   if (prev && prev.root !== s.root && S.pinned.length) S.pinned = [];
   syncPermissionModal(s);               // live permission requests open the modal
   if (prev.active_thread_id && s.active_thread_id && s.active_thread_id !== prev.active_thread_id) {
@@ -758,6 +825,10 @@ function applyStatus(s) {
     S.msgTick++;                       // restart, so merging would mix threads
   }
   if (Array.isArray(s.messages)) reconcileMessages(s.messages);
+  else if (typeof s.messages_count === 'number'
+      && (s.messages_count > S.msgs.length || (s.messages_count === 0 && S.msgs.length))) {
+    refreshState({ full: true });         // a lite poll saw rows we lack: one full sync
+  }
   if (s.error && s.error !== lastErr && !s.job) PDC.toast(s.error.split('\n')[0], true);
   lastErr = s.error || '';
   const rkey = s.review ? s.review.id + ':' + s.review.outcome : '';
@@ -851,13 +922,22 @@ function LiveStreamDrawer() {
   const [open, setOpen] = useState(true);
   const [tab, setTab] = useState('reasoning');
   const paneRef = useRef(null);
+  const scrollRafRef = useRef(0);
   const reasoning = (j && j.live_reasoning) || '';
   const content = (j && j.live_content) || '';
   const text = tab === 'reasoning' ? reasoning : content;
   useEffect(() => {
-    const el = paneRef.current;
-    if (el && open) el.scrollTop = el.scrollHeight;
+    if (!open || scrollRafRef.current) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = 0;
+      const el = paneRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
   }, [text, tab, open, j && j.id]);
+  useEffect(() => () => {
+    if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+    scrollRafRef.current = 0;
+  }, []);
   if (!j) return null;
   const phase = j.stream_phase || '';
   const stopped = !!j.cancelled;
@@ -962,8 +1042,9 @@ function reconcileMessages(incoming) {
   S.msgTick++;
 }
 function loadSnapshot() {
+  const epoch = sessionEpoch;
   return PDC.api('/api/snapshot').then((snap) => {
-    if (snap._status !== 200) return;
+    if (snap._status !== 200 || epoch !== sessionEpoch) return;
     S.msgs = (snap.messages || []).map((m) => ({ ...m, rev: 0 }));
     S.msgTick++;
     const status = snap.status || {};
@@ -981,9 +1062,15 @@ function loadSnapshot() {
     emit();
   });
 }
+// The live event stream of the tab on screen (the default tab keeps the bare URL).
+function eventsUrl(seq) {
+  const sid = S.activeSessionId && S.activeSessionId !== GUI_DEFAULT_SESSION
+    ? 'session_id=' + encodeURIComponent(S.activeSessionId) + '&' : '';
+  return '/events?' + sid + 'since=' + seq;
+}
 function connect(seq) {
   if (es) { es.close(); es = null; }
-  const stream = new EventSource('/events?since=' + seq);
+  const stream = new EventSource(eventsUrl(seq));
   es = stream;
   const on = (type, fn) => stream.addEventListener(type, (e) => fn(JSON.parse(e.data)));
   on('msg_new', (e) => { addMsg(e.msg); emit(); });
@@ -1018,8 +1105,8 @@ function connect(seq) {
     // snapshot remains authoritative after a reconnect.
     const j = S.status.job;
     if (!j || (e && e.job != null && e.job !== j.id)) return;
-    if (e.delta_reasoning) j.live_reasoning = (j.live_reasoning || '') + e.delta_reasoning;
-    if (e.delta_content) j.live_content = (j.live_content || '') + e.delta_content;
+    if (e.delta_reasoning) j.live_reasoning = ((j.live_reasoning || '') + e.delta_reasoning).slice(-MAX_LIVE_DISPLAY);
+    if (e.delta_content) j.live_content = ((j.live_content || '') + e.delta_content).slice(-MAX_LIVE_DISPLAY);
     if (e.phase) j.stream_phase = e.phase;
     if (e.tokens != null) j.live_tokens = e.tokens;
     if (e.tok_per_sec != null) j.live_tok_per_sec = e.tok_per_sec;
@@ -1069,10 +1156,191 @@ function connect(seq) {
   });
   on('permission', () => refreshState());         // a gated action is waiting
   on('permission_decided', () => refreshState()); // someone answered it
+  on('queue_updated', () => refreshState());      // a queued prompt was added/edited/removed
   // PLAN.md was created or a box was ticked: refresh the checklist now.
   on('plan', () => loadPlan());
   ['status', 'review', 'review_done'].forEach((t) => on(t, () => refreshState()));
   stream.addEventListener('resync', () => { stream.close(); es = null; loadSnapshot(); });
+}
+
+// ---- GUI tabs: switch, open, close, sidebar (WP-5402) ----
+function switchGuiSession(sid, opts) {
+  const next = String(sid || GUI_DEFAULT_SESSION);
+  const prev = S.activeSessionId || GUI_DEFAULT_SESSION;
+  if (next === prev) return;
+  if (!opts || opts.keep !== false) {
+    const msgs = $('messages');
+    S.sessionDrafts[prev] = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
+    S.sessionScroll[prev] = msgs ? msgs.scrollTop : 0;
+    persistSessionDrafts();
+  }
+  if (es) { es.close(); es = null; }
+  sessionEpoch++;
+  S.activeSessionId = next;
+  S.msgs = []; S.msgTick++;
+  S.pendingScroll = { sid: next, top: S.sessionScroll[next] || 0 };
+  connect(0);
+  refreshState({ full: true });
+  loadPlan();
+  loadReview();
+  requestAnimationFrame(() => {
+    if (S.activeSessionId !== next) return;
+    const draft = S.sessionDrafts[next] || '';
+    S.drafts[S.mode] = draft;
+    if (inputEl) inputEl.value = draft;
+    writeDraft(draft);
+    emit();
+  });
+  emit();
+}
+
+function newGuiSession() {
+  PDC.api('/api/gui/sessions/new', {}).then((j) => {
+    if (!j.ok) { PDC.toast(j.detail || 'Could not open a new tab.', true); return; }
+    S.guiSessions = j.sessions || S.guiSessions;
+    switchGuiSession(j.session_id);
+  });
+}
+
+function closeGuiSession(sid) {
+  if (!sid || sid === GUI_DEFAULT_SESSION) return;
+  if (sid === S.activeSessionId) switchGuiSession(GUI_DEFAULT_SESSION, { keep: false });
+  PDC.api('/api/gui/sessions/close', { session_id: sid }).then((j) => {
+    if (!j.ok) { PDC.toast(j.detail || 'Could not close that tab.', true); return; }
+    S.guiSessions = j.sessions || S.guiSessions;
+    delete S.sessionDrafts[sid];
+    delete S.sessionScroll[sid];
+    persistSessionDrafts();
+    emit();
+  });
+}
+
+function loadRecentSessions() {
+  PDC.api('/api/sessions').then((j) => {
+    if (!j.ok) return;
+    S.ui.sessionRecent = j.sessions || [];
+    emit();
+  });
+}
+
+let sessionSearchTimer = 0;
+function runSessionSearch() {
+  const text = (S.ui.sessionQuery || '').trim();
+  if (!text) { S.ui.sessionHits = null; emit(); return; }
+  PDC.api('/api/sessions/search?q=' + encodeURIComponent(text) + '&scope=repo&archived=0').then((j) => {
+    if ((S.ui.sessionQuery || '').trim() !== text) return;   // a newer query is in flight
+    const seen = new Set();
+    S.ui.sessionHits = j.ok ? (j.hits || []).filter((hit) => {
+      if (seen.has(hit.session_id)) return false;
+      seen.add(hit.session_id);
+      return true;
+    }) : [];
+    emit();
+  });
+}
+
+function setSessionQuery(q) {
+  S.ui.sessionQuery = q;
+  clearTimeout(sessionSearchTimer);
+  sessionSearchTimer = setTimeout(runSessionSearch, 220);
+  emit();
+}
+
+function toggleSessionsSidebar() {
+  S.ui.sessionsOpen = !S.ui.sessionsOpen;
+  if (S.ui.sessionsOpen) loadRecentSessions();
+  emit();
+}
+
+function sessionAction(kind, row) {
+  let body;
+  if (kind === 'pin') body = { pinned: !row.pinned };
+  else if (kind === 'archive') body = { archived: !row.archived };
+  else {
+    const title = window.prompt(PDC.t('gui.session.rename_prompt', null, 'Rename session'), row.title || '');
+    if (!title || !title.trim()) return;
+    body = { title: title.trim() };
+  }
+  PDC.api('/api/sessions/' + encodeURIComponent(row.session_id) + '/' + kind, body).then((j) => {
+    if (!j.ok) { PDC.toast(j.detail || 'Could not update that session.', true); return; }
+    loadRecentSessions();
+    runSessionSearch();
+  });
+}
+
+const ATTN_LABELS = { running: 'running', waiting_permission: 'perm', done: 'done', failed: 'failed' };
+function attentionBadge(state) {
+  const label = ATTN_LABELS[state];
+  return label ? html`<span class=${'attn attn-' + state} title=${state}>${label}</span>` : null;
+}
+
+function SessionTabBar() {
+  const open = !!S.ui.sessionsOpen;
+  const rows = S.guiSessions.length ? S.guiSessions : [{
+    session_id: GUI_DEFAULT_SESSION,
+    title: PDC.t('gui.session.main', null, 'Main'),
+    attention_state: S.status.attention_state || 'idle',
+  }];
+  return html`
+    <div id="sessionArea">
+      <div class="session-bar" id="sessionBar" role="tablist">
+        ${rows.map((row) => {
+          const on = row.session_id === S.activeSessionId;
+          return html`
+            <div key=${row.session_id} class=${'sess-tab' + (on ? ' on' : '')}>
+              <button class="sess-tab-main" role="tab" aria-selected=${on ? 'true' : 'false'}
+                      title=${row.root || row.title}
+                      onClick=${() => switchGuiSession(row.session_id)}>
+                ${attentionBadge(row.attention_state)}
+                <span class="sess-tab-title">${row.title || row.session_id}</span>
+              </button>
+              ${row.session_id !== GUI_DEFAULT_SESSION ? html`
+                <button class="sess-tab-close" title=${PDC.t('gui.session.close', null, 'Close tab')}
+                        aria-label=${PDC.t('gui.session.close', null, 'Close tab')}
+                        onClick=${() => closeGuiSession(row.session_id)}>\u00d7</button>` : null}
+            </div>`;
+        })}
+        <button class="ghost small" id="newGuiSession"
+                title=${PDC.t('gui.session.new_title', null, 'open a new tab on this project')}
+                onClick=${newGuiSession}>+ ${PDC.t('gui.session.new', null, 'New Tab')}</button>
+        <button class="ghost small" id="sessionsToggle" aria-expanded=${open ? 'true' : 'false'}
+                onClick=${toggleSessionsSidebar}>${open ? '\u25BE' : '\u25B8'} ${PDC.t('gui.session.sidebar', null, 'Sessions')}</button>
+      </div>
+      ${open ? html`<${SessionsSidebar} />` : null}
+    </div>`;
+}
+
+function SessionsSidebar() {
+  const query = S.ui.sessionQuery || '';
+  const searching = !!query.trim();
+  const rows = searching ? (S.ui.sessionHits || []) : (S.ui.sessionRecent || []);
+  return html`
+    <div class="sess-side" id="sessionSide">
+      <input type="search" class="sess-search" id="sessionSearch" value=${query}
+             placeholder=${PDC.t('gui.session.search', null, 'Search saved sessions')}
+             oninput=${(e) => setSessionQuery(e.target.value)} />
+      <div class="sess-list">
+        ${!rows.length ? html`<div class="muted small-text">${searching
+          ? PDC.t('gui.session.no_hits', null, 'No matching sessions.')
+          : PDC.t('gui.session.none', null, 'No saved sessions yet.')}</div>` : null}
+        ${rows.map((row) => html`
+          <div key=${row.session_id} class=${'sess-row' + (row.archived ? ' archived' : '')}>
+            <div class="sess-row-main">
+              <div class="sess-row-title">
+                ${row.pinned ? html`<span class="sess-pill">pinned</span>` : null}
+                <span class="sess-row-name">${row.title || row.session_id}</span>
+                ${row.git_branch ? html`<span class="sess-pill">${row.git_branch}</span>` : null}
+              </div>
+              ${row.snippet ? html`<div class="sess-snippet">${row.snippet}</div>` : null}
+            </div>
+            <div class="sess-row-actions">
+              <button class="ghost small" onClick=${() => sessionAction('pin', row)}>${row.pinned ? 'Unpin' : 'Pin'}</button>
+              <button class="ghost small" onClick=${() => sessionAction('rename', row)}>Rename</button>
+              <button class="ghost small" onClick=${() => sessionAction('archive', row)}>${row.archived ? 'Unarchive' : 'Archive'}</button>
+            </div>
+          </div>`)}
+      </div>
+    </div>`;
 }
 
 // ---- project ----
@@ -1128,6 +1396,17 @@ function startNewProject() {
   S.ui.optsOpen = false;
   emit();
   setTimeout(() => { const el = $('input'); if (el) el.focus(); }, 30);
+}
+// Per-session profile/model override (WP-5403): switch ONLY the tab the page is
+// showing, without touching the saved config or any sibling tab. A hosted tab
+// can run alongside a local-GPU tab this way.
+function switchSessionProfile(name) {
+  const sid = S.activeSessionId;
+  PDC.api('/api/sessions/' + encodeURIComponent(sid) + '/profile',
+          { profile: name || '' }).then((j) => {
+    if (!j.ok) PDC.toast(j.detail || 'Could not switch this tab\u2019s profile.', true);
+    refreshState();
+  });
 }
 function buildIndex(summarise) {
   PDC.api('/api/index', { summarise: summarise }).then((j) => {
@@ -3072,8 +3351,74 @@ function autopsyDialog() {
   }, () => { out.textContent = 'The GUI server did not answer.'; });
   PDC.modal('Why did this fail?', h('div', {},
     h('p', { class: 'small-text', text: PDC.t('gui.autopsy.intro', null, 'Classified from the last run\u2019s recorded events. Nothing is re-run and no model is asked.') }),
-    out, lines), [{ label: 'Close' }], { wide: true });
+    out, lines), [
+    { label: PDC.t('gui.menu.debug_report', null, 'Debug Report\u2026'), onclick: (close) => { close(); debugReportDialog(); return false; } },
+    { label: 'Close' },
+  ], { wide: true });
 }
+
+// "Debug Report": the shareable, redacted report `pdc debug-report` writes. The
+// server builds it locally and this page shows it as plain text only
+// (textContent). Strictly manual share: Copy and Save are the only exits; the
+// report is never uploaded, and no GitHub or telemetry call is made.
+function debugReportDialog() {
+  if (!_needRoot()) return;
+  let markdown = '';
+  let filename = 'pedacito-debug-report.md';
+  let seq = 0;
+  const useModel = h('input', { type: 'checkbox', checked: true });
+  const status = h('div', { class: 'muted small-text', style: 'margin-top:6px' });
+  const out = h('pre', { class: 'diffwrap', style: 'max-height:52vh;overflow:auto;margin:8px 0 0' });
+  function generate() {
+    const mine = ++seq;
+    status.textContent = PDC.t('gui.debug_report.generating', null, 'Generating\u2026');
+    PDC.api('/api/debug-report', { use_model: useModel.checked }).then((j) => {
+      if (mine !== seq) return;
+      if (!j.ok) { status.textContent = j.detail || PDC.t('gui.debug_report.failed', null, 'The debug report could not be generated.'); return; }
+      markdown = j.markdown || '';
+      filename = j.filename || filename;
+      out.textContent = markdown;
+      const st = j.redaction_stats || {};
+      status.textContent = PDC.t('gui.debug_report.status', {
+        model: j.model_status || 'skipped',
+        redacted: st.redacted || 0,
+        masked: st.masked || 0,
+        home_paths: st.home_paths || 0,
+        usernames: st.usernames || 0,
+        headers: st.headers || 0,
+      }, 'model: {model}');
+    }, () => { if (mine === seq) status.textContent = PDC.t('gui.debug_report.no_server', null, 'The GUI server did not answer.'); });
+  }
+  function copy() {
+    if (!markdown) return false;
+    copyText(markdown);
+    return false;
+  }
+  function save() {
+    if (!markdown) return false;
+    const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }));
+    const link = h('a', { href: url, download: filename, style: 'display:none' });
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return false;
+  }
+  const body = h('div', {},
+    h('div', { class: 'note-box small-text', text: PDC.t('gui.debug_report.privacy', null, 'Redacted locally. Nothing is sent automatically: review the report, then share it yourself.') }),
+    h('div', { class: 'row', style: 'margin:8px 0;gap:10px;flex-wrap:wrap;align-items:center' },
+      h('label', { class: 'small-text', style: 'display:flex;gap:6px;align-items:center' }, useModel,
+        h('span', { text: PDC.t('gui.debug_report.include_model', null, 'Include model diagnosis (uses active model)') })),
+      h('button', { class: 'small', text: PDC.t('gui.debug_report.regenerate', null, 'Regenerate'), onclick: generate })),
+    status, out);
+  PDC.modal(PDC.t('gui.debug_report.title', null, 'Debug Report'), body, [
+    { label: PDC.t('gui.debug_report.copy', null, 'Copy Markdown'), stay: true, onclick: copy },
+    { label: PDC.t('gui.debug_report.save', null, 'Save .md'), stay: true, onclick: save },
+    { label: PDC.t('gui.debug_report.close', null, 'Close') },
+  ], { wide: true });
+  generate();
+}
+PDC.openDebugReport = debugReportDialog;
 
 // On-demand project checks: diagnose (linter/typecheck), webcheck (static web
 // contracts) and domcheck (headless DOM smoke). The server runs the check
@@ -3381,6 +3726,8 @@ function TopBar() {
     : 'no index yet \u2014 Click to index the project (Shift-click for a quick, no-summaries index)';
   const open = () => openProject((pathRef.current && pathRef.current.value || '').trim(), S.ui.pendingProfile || '');
   const activeProf = s.profile || s.default_profile || '';
+  const lw = s.lease_wait || null;
+  const sessionProfiles = s.profiles || [];
   const activeCal = (s.calibration || {})[activeProf] || {};
   const activeHosted = !!activeCal.is_hosted;
   const activeImage = !!activeCal.is_image_model;
@@ -3445,6 +3792,8 @@ function TopBar() {
                        title=${PDC.t('gui.menu.procs_title', null, 'servers live in the scratchpad while no project is open')} />
             <${MenuItem} label=${PDC.t('gui.menu.autopsy', null, 'Why did this fail?\u2026')} disabled=${!s.root} action=${autopsyDialog}
                         title=${PDC.t('gui.menu.autopsy_title', null, 'classify the last run from its recorded events; read-only, no model call')} />
+            <${MenuItem} label=${PDC.t('gui.menu.debug_report', null, 'Debug Report\u2026')} disabled=${!s.root} action=${debugReportDialog}
+                        title=${PDC.t('gui.menu.debug_report_title', null, 'a redacted, shareable report you copy or save yourself; nothing is sent')} />
              <${MenuItem} label=${PDC.t('gui.menu.checks', null, 'Run project checks\u2026')} disabled=${!s.root} action=${checksDialog} />
             <${MenuItem} label=${PDC.t('gui.menu.prune', null, 'Prune old sessions/backups\u2026')} action=${pruneDialog}
                        title=${PDC.t('gui.menu.prune_title', null, 'prunes the scratchpad while no project is open')} />
@@ -3497,6 +3846,21 @@ function TopBar() {
         <label class="tb-label" for="profile">${PDC.t('gui.profile', null, 'Profile')}</label>
         <${ProfileSelect} busy=${j} peek=${peekOn ? S.peek : null}
                           onChange=${(name) => switchProfile(name)} />
+        ${lw ? html`<span class="chip lease-wait" id="leaseWaitPill"
+              title=${PDC.t('gui.lease_wait_title', null, 'This tab is queued behind another session\u2019s GPU lease.')}>
+          <i class="dot busy"></i>
+          <b>Queued: waiting for GPU lease held by ${lw.holder_session_id || lw.holder_model || 'another session'}</b>
+        </span>` : null}
+        ${sessionProfiles.length ? html`
+          <label class="chip sess-profile" id="sessProfileChip"
+                 title=${PDC.t('gui.session.profile_title', null, 'Per-session profile override: this tab runs its own profile without changing your saved config or other tabs.')}>
+            <span class="muted small-text">Tab</span>
+            <select value=${s.profile || ''} disabled=${!!j}
+                    onchange=${(e) => switchSessionProfile(e.target.value)}>
+              <option value="">(default)</option>
+              ${sessionProfiles.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
+            </select>
+          </label>` : null}
         <span class="chip" id="modelChip"
               title=${(s.model_status || PDC.t('gui.model_check_title', null, 'click to check the model server')) + (s.base_url ? '\n' + s.base_url : '') + (s.context_tokens ? '\nwindow ' + PDC.fmtInt(s.context_tokens) + ' tokens (' + s.context_origin + ')' : '') + (s.auto_tune ? '\nauto-tune: timeout ' + Number(s.timeout || 0).toFixed(0) + 's, max_concurrency ' + (s.max_concurrency || 0) + '\ncontext: ' + ((s.tuning_sources || {}).context_tokens || s.context_origin || 'default') : '')}
               onClick=${() => { if (s.root && !j) checkModel(); }}>
@@ -3700,6 +4064,55 @@ function HowPane() {
 // The menu is deliberately tiny: the server already fuzzy-matches the warm
 // index, so each keystroke is one GET and no model work. Boundary matching
 // keeps an email (`user@example.com`) from opening it.
+
+// `@session:<id>` picks offer a closed session's distilled summary. chat.js owns
+// the menu and asks /api/context/suggest; this wraps that one request so a
+// `session:` or `ses` query also lists recent sessions. A pick inserts
+// `@session:<id>`, which select.py resolves to the bounded summary block.
+const SESSION_PICK_TTL_MS = 15000;
+let sessionPickCache = { at: 0, root: '', rows: [] };
+
+function sessionPickItems(query) {
+  const want = String(query || '').trim().toLowerCase();
+  const root = String((S.status && S.status.root) || '');
+  const fresh = Date.now() - sessionPickCache.at < SESSION_PICK_TTL_MS
+    && sessionPickCache.root === root;
+  const load = fresh ? Promise.resolve(sessionPickCache.rows)
+    : PDC.api('/api/sessions').then((j) => {
+      const rows = ((j && j.sessions) || []).filter((s) => !s.archived).map((s) => ({
+        kind: 'session',
+        label: s.title || s.session_id,
+        insert: '@session:' + s.session_id,
+        detail: (s.mode || 'chat') + ' \u00B7 ' + s.session_id,
+      }));
+      sessionPickCache = { at: Date.now(), root: root, rows: rows };
+      return rows;
+    }, () => []);
+  return load.then((rows) => rows.filter((x) => (
+    String(x.label) + ' ' + String(x.detail)).toLowerCase().indexOf(want) >= 0).slice(0, 8));
+}
+
+const ctxSuggestApi = PDC.api;
+PDC.api = (path, body, method) => {
+  const m = /^\/api\/context\/suggest\?q=([^&]*)$/.exec(String(path || ''));
+  if (!m || body !== undefined || method) return ctxSuggestApi(path, body, method);
+  let q = '';
+  try { q = decodeURIComponent(m[1]); } catch (e) { return ctxSuggestApi(path, body, method); }
+  const lower = q.toLowerCase();
+  if (lower.indexOf('session:') === 0) {
+    return sessionPickItems(q.slice('session:'.length)).then((items) => (
+      { ok: true, query: q, items: items, suggestions: items }));
+  }
+  if (lower.indexOf('ses') === 0) {
+    return Promise.all([ctxSuggestApi(path, body, method), sessionPickItems(q)])
+      .then(([j, picks]) => {
+        const files = (j && (j.items || j.suggestions)) || [];
+        const items = picks.concat(files).slice(0, 20);
+        return Object.assign({}, j, { items: items, suggestions: items });
+      });
+  }
+  return ctxSuggestApi(path, body, method);
+};
 
 // ---- persistent project rules (.pedacito/rules.md) --------------------------
 
@@ -4139,6 +4552,7 @@ function App() {
   return html`
     <div id="shell">
       <${TopBar} />
+      <${SessionTabBar} />
       <${SecurityBanner} />
       <${UpdateBanner} />
       <main id="app" ref=${appRef} data-diff=${dm}>
@@ -4218,6 +4632,15 @@ loadI18n();
 loadActiveTheme();
 loadSnapshot();
 setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
+// pywebview (debug=False) disables the native reload shortcuts: F5 and
+// Ctrl/Cmd+R reload the UI in place; the desktop window and running jobs stay.
+document.addEventListener('keydown', (e) => {
+  const reloadKey = e.key === 'F5'
+    || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R'));
+  if (!reloadKey) return;
+  e.preventDefault();
+  window.location.reload();
+});
 
 // --------------------------------------------------- remote workspace / PWA ---
 // Register the offline-shell service worker (static assets only; the worker

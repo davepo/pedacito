@@ -277,6 +277,8 @@ class RenderMixin:
         picard_badge = ""
         if bool(getattr(self.cfg, "picard_mode", False)):
             picard_badge = f" {sep} {self._style('[Picard]', 'accent', bold=True)}"
+        lease_badge = self._lease_wait_badge()
+        queue_badge = self._queue_badge()
         line2 = (f" {self._style(line2_auto_route + ':', 'muted')} "
                  f"{self._style(routing, 'success' if routing == 'ON' else 'muted')} "
                  f"{sep} {self._style(line2_scout + ':', 'muted')} "
@@ -287,8 +289,28 @@ class RenderMixin:
                  f"{self._style(sidebar, 'text')} "
                  f"{sep} {self._style(lang_label + ':', 'muted')} "
                  f"{self._style(lang_pill, 'accent')}"
-                 f"{img_badge}{picard_badge}")
+                 f"{img_badge}{picard_badge}{lease_badge}{queue_badge}")
         return [line1, line2]
+
+    def _lease_wait_badge(self) -> str:
+        """`[GPU wait: <holder>]` while this session queues on a GPU lease."""
+        try:
+            from .. import leases as leases_mod
+            info = leases_mod.default_lease_manager().wait_state(
+                self._active_session_id)
+        except Exception:
+            return ""
+        if info is None:
+            return ""
+        holder = info.holder_session_id or info.holder_model or "another session"
+        return f" {self._style(f'[GPU wait: {holder}]', 'warning')}"
+
+    def _queue_badge(self) -> str:
+        """`[Q:N]` while prompts are queued for the next clean finish."""
+        n = len(getattr(self, "_prompt_queue", ()) or ())
+        if not n:
+            return ""
+        return f" {self._style(f'[Q:{n}]', 'accent')}"
 
     # --- sidebar -----------------------------------------------------------
     def _plan_path(self) -> Path:
@@ -868,8 +890,8 @@ class RenderMixin:
             left = [transcript_heading] + self._transcript_rows(
                 left_width - 1, body_height - 1)
             right = self._sidebar_lines(side_width - 1, body_height)
-            if self.picker_open and self.picker_items:
-                popup = self._picker_popup_lines(left_width - 1)
+            popup = self._overlay_popup_lines(left_width - 1)
+            if popup:
                 avail_t = max(1, body_height - 1)
                 while len(left) < avail_t + 1:
                     left.append("")
@@ -889,8 +911,8 @@ class RenderMixin:
             body = [_fit(row, width) for row in body[:body_height]]
             while len(body) < body_height:
                 body.append(_fit("", width))
-            if self.picker_open and self.picker_items:
-                popup = self._picker_popup_lines(width - 1)
+            popup = self._overlay_popup_lines(width - 1)
+            if popup:
                 for p_i, p_line in enumerate(popup):
                     row_slot = max(1, body_height - len(popup) + p_i)
                     if row_slot < len(body):
@@ -1010,6 +1032,47 @@ class RenderMixin:
 
     def _set_banner(self, text: str) -> None:
         self._prompt_banner = _untrusted_text(text)
+
+    # --- session switcher and picker overlays -------------------------------
+    def _overlay_popup_lines(self, width: int) -> list[str]:
+        if self._switcher_open:
+            return self._switcher_popup_lines(width)
+        if self.picker_open and self.picker_items:
+            return self._picker_popup_lines(width)
+        return []
+
+    def _attention_badge(self, state: str) -> str:
+        return {"running": "[running]", "waiting_permission": "[perm]",
+                "done": "[done]", "failed": "[failed]"}.get(str(state or ""), "")
+
+    def _switcher_popup_lines(self, width: int) -> list[str]:
+        """The Ctrl+K session switcher: a filter line and up to six sessions
+        with attention badges, pin marker, branch and FTS5 preview."""
+        head = (f"  Switch session  /{self._switcher_query}_   "
+                "Enter open \u00b7 Esc close")
+        lines = [self._style(_truncate_visible(head, max(10, width - 1)),
+                             "accent", bold=True)]
+        items = self._switcher_items[:6]
+        if not items:
+            lines.append(self._style(_truncate_visible(
+                "    no matching sessions", max(10, width - 1)), "muted"))
+            return lines
+        for idx, row in enumerate(items):
+            selected = idx == self._switcher_index
+            marker = "\u25b8 " if selected else "  "
+            pin = "*" if row.get("pinned") else " "
+            branch = f" [{row['git_branch']}]" if row.get("git_branch") else ""
+            badge = self._attention_badge(row.get("attention", ""))
+            title = _untrusted_text(str(row.get("title") or ""))
+            raw = f"  {marker}{pin}{title}{branch}"
+            if badge:
+                raw += f" {badge}"
+            if row.get("preview"):
+                raw += f"  {row['preview']}"
+            cut = _truncate_visible(raw, max(10, width - 1))
+            lines.append(self._style(cut, "accent" if selected else "muted",
+                                     bold=selected))
+        return lines
 
     # --- picker overlay ----------------------------------------------------
     def _picker_popup_lines(self, width: int) -> list[str]:

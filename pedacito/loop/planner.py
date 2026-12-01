@@ -748,6 +748,14 @@ def generate_tasks(spec_text: str, client, cfg,
             "to launch or visually inspect the running app/game; verify every "
             "change with unit tests (`run_test`) and code/static checks "
             "instead.")
+    elif not (getattr(cfg, "allow_browser", False)
+              or getattr(cfg, "allow_screenshots", False)):
+        plan_system += (
+            "\n\nVISUAL TOOL AVAILABILITY NOTE: Neither headless browser "
+            "(`browser`) nor `screenshot` is enabled in this run. Do NOT emit "
+            "visual, DOM, canvas, viewport, layout, or browser-observation "
+            "tasks; verify changes with unit tests (`run_test`), CLI/shell "
+            "commands (`run`), and static checks instead.")
     try:
         from ..config import effective_tier
         if effective_tier(cfg) in ("tiny", "small"):

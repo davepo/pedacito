@@ -26,6 +26,7 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from .. import config as config_mod
 from .. import fileio
@@ -48,6 +49,9 @@ MAX_TERM_CHARS = 200_000
 # Live reasoning/content buffers for the stream drawer: keep the newest tail
 # only, so a runaway generation cannot grow process memory without bound.
 MAX_LIVE_CHARS = 200_000
+# The `?lite=1` status poll ships only this newest tail of the live buffers;
+# the drawer shows less than this, so the poll stays small during long runs.
+MAX_LITE_LIVE_CHARS = 32_768
 # Cap for the upgrade drawer's subprocess output (pedacito.update): keep the
 # newest tail so a chatty pip/pipx cannot grow process memory without bound.
 MAX_UPDATE_OUTPUT = 100_000
@@ -56,6 +60,28 @@ QUESTION_TIMEOUT = 900.0
 # allowed to continue with a clean denial (the modal never leaves a worker
 # hanging forever -- an unattended server must not freeze a job).
 PERMISSION_TIMEOUT = 120.0
+
+# Busy-session prompt queue (WP-5403): the ceiling on queued follow-up prompts
+# a session may hold while its job is running. Each item is small, so this is a
+# hard user-facing limit, not a memory guard.
+MAX_QUEUED_PROMPTS = 20
+
+
+class QueueFullError(ValueError):
+    """Raised when a prompt queue is already at ``MAX_QUEUED_PROMPTS``."""
+
+
+def _redact_queue_text(text) -> str:
+    """Redact one queued prompt before it is serialised, logged or emitted.
+
+    The in-memory queue keeps the user's raw intent; every copy that leaves the
+    process (SSE event, JSON response, log line) passes through this first.
+    """
+    try:
+        return security.redact_secrets_in_text(safety.redact(str(text or "")))
+    except Exception:
+        return str(text or "")
+
 
 # Job kinds that drive the Engine V2 loop (and thus the activity telemetry).
 RUN_KINDS = ("task", "explain", "auto", "new", "arena")
@@ -339,8 +365,36 @@ def remember_recent(root: str) -> None:
         st = RECENT_FILE.stat()
         with _recent_lock:
             _recent_cache = ((st.st_mtime_ns, st.st_size), recent)
+        _drop_status_extras()
     except OSError:
         pass  # a lost recents list is not worth failing a request over
+
+
+# Short-lived memo for the status poll's disk-backed extras (recent projects
+# and model-card calibration). Keys carry (root, active profile, model), so a
+# project or profile switch misses at once; the TTL bounds staleness otherwise.
+STATUS_EXTRAS_TTL = 5.0
+_status_extras: dict = {}
+_status_extras_lock = threading.Lock()
+
+
+def _drop_status_extras() -> None:
+    with _status_extras_lock:
+        _status_extras.clear()
+
+
+def _cached_status_extra(key: tuple, build):
+    now = time.monotonic()
+    with _status_extras_lock:
+        hit = _status_extras.get(key)
+        if hit is not None and now - hit[0] < STATUS_EXTRAS_TTL:
+            return hit[1]
+    value = build()
+    with _status_extras_lock:
+        if len(_status_extras) > 32:
+            _status_extras.clear()
+        _status_extras[key] = (time.monotonic(), value)
+    return value
 
 
 class Job:
@@ -621,6 +675,20 @@ class State:
         self._job_counter = 0
         self.error = ""
         self.note = ""
+        # Busy-session prompt queue (WP-5403): follow-up prompts parked while a
+        # job runs, then auto-fired in order once it settles cleanly. Each item
+        # is {"id", "text", "mode", "created_at", "pinned"}; `text` holds the
+        # raw user intent in memory (redacted on every outbound copy).
+        self.prompt_queue: list[dict[str, Any]] = []
+        # Per-session profile/model override (WP-5403): the explicit model this
+        # tab was switched to via /api/sessions/<id>/profile ("" = none).
+        self.model_override: str = ""
+        # Tab bar / sidebar state (WP-5402): the tab's display title, the
+        # last finished job's outcome, and when the tab last changed.
+        self.title = ""
+        self.last_job_error = ""
+        self.last_job_done = False
+        self.updated_at = 0.0
         # Root of the last completed `new` job: /api/state carries it so a
         # page that missed the SSE job-end event still adopts the project.
         self.new_project_root = ""
@@ -1095,6 +1163,11 @@ class State:
         with self.lock:
             return [dict(m) for m in self.messages]
 
+    def messages_count(self) -> int:
+        """How many transcript rows the chat holds, without copying them."""
+        with self.lock:
+            return len(self.messages)
+
     def clear_messages(self) -> None:
         """Empty the current conversation. The thread file stays (this is the
         same chat, restarted from a blank slate); only switching with `new_thread`
@@ -1369,6 +1442,8 @@ class State:
             self._job_counter += 1
             self.job = Job(self._job_counter, kind, title)
             self.error, self.note = "", ""
+            self.last_job_error, self.last_job_done = "", False
+            self.updated_at = time.time()
             # "Allow for Run" grants are scoped to one run; a leftover modal
             # from a cancelled job must never block the next one.
             self.run_allow.clear()
@@ -1409,12 +1484,137 @@ class State:
                 job.stream_phase = "stopped"
             if error:
                 self.error = error
+            self.last_job_error = str(error or "")
+            self.last_job_done = not error and not job.cancelled
+            self.updated_at = time.time()
             if job.kind in RUN_KINDS:
                 self.phase = "done"    # the panel keeps the finished run's feed
             if job.kind == "new" and job.project_root:
                 self.new_project_root = job.project_root
         self.bus.publish("job", job=job.id, state="end", kind=job.kind,
                          error=error, project_root=job.project_root)
+
+    def attention_state(self) -> str:
+        """The tab badge: what this session needs from the user right now.
+
+        Reads attributes without `self.lock` so the registry can sum every
+        tab without lock-ordering risk; each read is a single atomic load."""
+        if self.pending_permission is not None or self._perm_slots:
+            return "waiting_permission"
+        job = self.job
+        if job is not None and job.active:
+            return "running"
+        if self.last_job_error:
+            return "failed"
+        if self.last_job_done:
+            return "done"
+        return "idle"
+
+    # --- busy-session prompt queue ------------------------------------------
+
+    def _queue_item_view(self, item: dict) -> dict:
+        """A JSON-safe copy of one queued item, with the text redacted."""
+        out = dict(item)
+        out["text"] = _redact_queue_text(out.get("text", ""))
+        out["pinned"] = list(out.get("pinned") or [])
+        return out
+
+    def _publish_queue(self) -> None:
+        """Emit a redacted `queue_updated` SSE event after any queue mutation."""
+        view = self.list_prompt_queue()
+        with self.lock:
+            n = len(self.prompt_queue)
+        self.bus.publish("queue_updated", queue=view, queue_len=n)
+
+    def enqueue_prompt(self, text, *, mode: str = "task",
+                       pinned=None) -> dict:
+        """Append a follow-up prompt to this session's queue.
+
+        Raises ``ValueError`` on empty text and ``QueueFullError`` at the
+        ``MAX_QUEUED_PROMPTS`` cap. The returned item has redacted text (the
+        raw intent stays in memory only).
+        """
+        text = str(text or "").strip()
+        if not text:
+            raise ValueError("A non-empty prompt is required.")
+        item: dict[str, Any] = {
+            "id": f"q_{uuid.uuid4().hex[:8]}",
+            "text": text,
+            "mode": str(mode or "task").strip().lower() or "task",
+            "created_at": time.time(),
+            "pinned": list(pinned or []),
+        }
+        with self.lock:
+            if len(self.prompt_queue) >= MAX_QUEUED_PROMPTS:
+                raise QueueFullError(
+                    f"Queue is full ({MAX_QUEUED_PROMPTS} prompts).")
+            self.prompt_queue.append(item)
+        self._publish_queue()
+        return self._queue_item_view(item)
+
+    def edit_queued_prompt(self, item_id, text) -> dict | None:
+        """Replace one queued item's text in place; None when it is gone."""
+        text = str(text or "").strip()
+        if not text:
+            raise ValueError("A non-empty prompt is required.")
+        with self.lock:
+            for item in self.prompt_queue:
+                if item.get("id") == item_id:
+                    item["text"] = text
+                    out = self._queue_item_view(item)
+                    break
+            else:
+                return None
+        self._publish_queue()
+        return out
+
+    def cancel_queued_prompt(self, item_id) -> bool:
+        """Remove one queued item; True when it existed."""
+        with self.lock:
+            before = len(self.prompt_queue)
+            self.prompt_queue[:] = [i for i in self.prompt_queue
+                                    if i.get("id") != item_id]
+            removed = len(self.prompt_queue) != before
+        if removed:
+            self._publish_queue()
+        return removed
+
+    def clear_prompt_queue(self) -> int:
+        """Drop every queued prompt; returns how many were removed."""
+        with self.lock:
+            n = len(self.prompt_queue)
+            self.prompt_queue.clear()
+        if n:
+            self._publish_queue()
+        return n
+
+    def list_prompt_queue(self) -> list[dict]:
+        """The queue's redacted, JSON-safe view (oldest first)."""
+        with self.lock:
+            return [self._queue_item_view(item) for item in self.prompt_queue]
+
+    def pop_next_prompt(self) -> dict | None:
+        """Atomically pop the head of the queue (raw text), or None."""
+        with self.lock:
+            if not self.prompt_queue:
+                return None
+            item = self.prompt_queue.pop(0)
+        self._publish_queue()
+        return dict(item)
+
+    def lease_wait_state(self):
+        """The live ``ModelLeaseManager`` wait state for this session.
+
+        ``None`` when the session is idle or holding a lease; otherwise a
+        ``LeaseWaitInfo`` (callers convert it to ``.to_dict()`` or a falsy
+        ``False``). Imported lazily so the GUI core never imports ``leases`` at
+        startup.
+        """
+        try:
+            from .. import leases as leases_mod
+            return leases_mod.default_lease_manager().wait_state(self.session_id)
+        except Exception:
+            return None
 
     # --- engine telemetry ---------------------------------------------------------
 
@@ -2298,10 +2498,15 @@ class State:
             "seconds": stats.get("seconds", 0.0),
         }
 
-    def status(self) -> dict:
-        """The JSON payload the page polls to update itself."""
+    def status(self, *, lite: bool = False) -> dict:
+        """The JSON payload the page polls to update itself. `lite` caps the
+        live job buffers to their newest `MAX_LITE_LIVE_CHARS` tail."""
         theme = self.user_theme()       # disk read/cache outside the lock
         lang = self.user_language()     # disk read/cache outside the lock
+        # Live GPU-lease wait state: read OUTSIDE `self.lock` (it takes the
+        # lease manager's own condition lock), then ship a JSON-safe copy.
+        lease_info = self.lease_wait_state()
+        lease_wait = lease_info.to_dict() if lease_info is not None else False
         with self.lock:
             cfg, client, idx = self.cfg, self.client, self.idx
             root = self.root
@@ -2309,6 +2514,9 @@ class State:
             # No project open: the topbar still offers every global profile,
             # the selected model, and the auto-route/thinking toggles.
             cfg = self.global_config()
+        extras_key = (str(root) if root else "",
+                      (cfg.active_profile or "") if cfg else "",
+                      (getattr(cfg, "model", "") or "") if cfg else "")
         # Workspace security is a disk scan, so it stays outside the state
         # lock and behind a short cache; a run/ack/fix clears the cache.
         try:
@@ -2323,16 +2531,23 @@ class State:
         # config existence are disk reads -- run them outside `self.lock`.
         calibration: dict = {}
         if cfg is not None:
-            try:
-                from .. import modelcard
-                calibration = modelcard.calibration_map(cfg)
-                active = cfg.active_profile or ""
-                if active not in calibration:
-                    calibration[active] = modelcard.profile_calibration(cfg)
-            except Exception:
-                calibration = {}
+            def _build_calibration() -> dict:
+                try:
+                    from .. import modelcard
+                    cal = modelcard.calibration_map(cfg)
+                    active = cfg.active_profile or ""
+                    if active not in cal:
+                        cal[active] = modelcard.profile_calibration(cfg)
+                    return cal
+                except Exception:
+                    return {}
+            calibration = (dict(_cached_status_extra(
+                ("calibration",) + extras_key, _build_calibration))
+                if lite else _build_calibration())
         details = profile_catalog(cfg, calibration)
-        recent = load_recent()
+        recent = (list(_cached_status_extra(("recent",) + extras_key,
+                                            load_recent))
+                  if lite else load_recent())
         snapshots = [p.name for p in (self.list_backups_cached(root)[:8]
                                       if root else [])]
         needs_setup = not USER_CONFIG.exists()
@@ -2437,8 +2652,12 @@ class State:
                          "project_root": job.project_root,
                          # Live reasoning/output drawer snapshot. Fields stay
                          # present (empty/0) when the job has not streamed yet.
-                         "live_reasoning": job.live_reasoning,
-                         "live_content": job.live_content,
+                         "live_reasoning": (
+                             job.live_reasoning[-MAX_LITE_LIVE_CHARS:]
+                             if lite else job.live_reasoning),
+                         "live_content": (
+                             job.live_content[-MAX_LITE_LIVE_CHARS:]
+                             if lite else job.live_content),
                          "live_tokens": job.live_tokens,
                          "live_tok_per_sec": round(job.live_tok_per_sec, 1),
                          "stream_phase": job.stream_phase,
@@ -2459,6 +2678,13 @@ class State:
                 # live permission broker: the modal's payload (or null)
                 "pending_permission": (dict(self.pending_permission)
                                         if self.pending_permission else None),
+                # tab bar + sidebar: this tab's badge and every open tab
+                "attention_state": self.attention_state(),
+                "gui_sessions": REGISTRY.list_summaries(),
+                # GPU lease wait-state telemetry + per-session override (WP-5403)
+                "lease_wait": lease_wait,
+                "prompt_queue": self.list_prompt_queue(),
+                "model_override": self.model_override,
                 "recent": recent,
                 # the chat thread currently open, plus the project's history
                 # (see `_load_threads`), so the page can offer "switch back"
@@ -2648,6 +2874,75 @@ class SessionRegistry:
     def list_ids(self) -> list[str]:
         with self._lock:
             return sorted(self._states)
+
+    def create_session(
+        self,
+        *,
+        session_id: str = "",
+        root: Path | None = None,
+        profile: str = "",
+        title: str = "",
+    ) -> State:
+        """Open a new GUI tab. Unless given explicitly, the project root,
+        config clone, index and client are copied from the default tab so
+        the new tab is ready for the open project at once."""
+        sid = str(session_id or "").strip() or f"gui-{uuid.uuid4().hex[:12]}"
+        with self._lock:
+            if sid in self._states:
+                raise ValueError(f"session {sid!r} already exists")
+        base = self.default()
+        with base.lock:
+            base_root, base_cfg = base.root, base.cfg
+            base_idx, base_client = base.idx, base.client
+        st = State(session_id=sid, load_global_threads=False)
+        st.title = str(title or "").strip()
+        if root is not None:
+            st.root = Path(root)
+        else:
+            st.root = base_root
+            st.idx = base_idx
+            st.client = base_client
+        if base_cfg is not None:
+            st.cfg = session_ctx.clone_config(base_cfg)
+            if profile:
+                try:
+                    st.cfg.active_profile = str(profile)
+                except Exception:
+                    pass
+        st.profile_request = str(profile or "")
+        with self._lock:
+            if sid in self._states:
+                st.bus.close()
+                raise ValueError(f"session {sid!r} already exists")
+            self._states[sid] = st
+        return st
+
+    def list_summaries(self) -> list[dict[str, Any]]:
+        """Lightweight per-tab rows for the tab bar and sidebar. Reads only
+        in-memory state: no disk or SQLite I/O, so `/api/state?lite=1` stays
+        fast."""
+        with self._lock:
+            states = list(self._states.values())
+        rows: list[dict[str, Any]] = []
+        for st in states:
+            cfg = st.cfg
+            thread = st.threads.get(st.thread_id) or {}
+            pending = st.pending_permission is not None
+            lease_info = st.lease_wait_state()
+            lease_wait = lease_info.to_dict() if lease_info is not None else False
+            rows.append({
+                "session_id": st.session_id,
+                "title": st.title or str(thread.get("title") or "") or st.session_id,
+                "root": str(st.root) if st.root is not None else "",
+                "profile": str(getattr(cfg, "active_profile", "") or "") if cfg else "",
+                "model": str(getattr(cfg, "model", "") or "") if cfg else "",
+                "attention_state": st.attention_state(),
+                "has_pending_permission": pending,
+                "queue_len": len(getattr(st, "prompt_queue", ()) or ()),
+                "lease_wait": lease_wait,
+                "updated_at": float(st.updated_at or 0.0),
+            })
+        return rows
 
 
 class StateProxy:

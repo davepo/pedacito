@@ -1436,5 +1436,8 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `keep_backups` | `0` | Respaldos que conserva `pedacito prune`; 0 conserva todo. |
 | `checkpoint_quota_mb` | `0` | Tope de bytes de checkpoints/instantáneas/ratchet/respaldos conservados bajo `.pedacito/` (§3.7). 0 = ilimitado (legado). Cuando se define, una pasada de mantenimiento borra primero lo elegible más antiguo y nunca toca la cabeza activa, sus ancestros, un WAL/recuperación en curso, la frontera verde, las instantáneas de seguridad ni los archivos creados por el usuario; si la cuota no puede cumplirse de forma segura, las nuevas escrituras dependientes de instantáneas se detienen y la ejecución explica por qué. |
 | `log_max_bytes` | `2000000` | Rota el registro de eventos tras esta cantidad de bytes. |
+| `session_auto_archive_days` | `30` | `pdc sessions gc` archiva automáticamente las sesiones no fijadas cuya última actividad es anterior a este número de días. Una sesión fijada nunca se toca. `0` desactiva el archivado automático. |
+| `session_tool_output_gc_days` | `14` | `pdc sessions gc` sustituye la salida voluminosa de los turnos `tool` anteriores a este número de días por un recibo breve. Los turnos `summary`, `user` y `assistant` nunca se tocan. `0` desactiva la compactación de la salida de herramientas. |
+| `scratch_max_age_days` | `7` | `pdc sessions gc` elimina los archivos `.pedacito/scratch/*.log` más antiguos que este número de días. Se omiten los enlaces simbólicos y los junctions. `0` desactiva la limpieza de scratch. |
 
 </details>
