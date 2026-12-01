@@ -983,6 +983,29 @@ colocarlos en una URL del daemon.
   y consentimiento, la confianza del proyecto, el motor de políticas ni el corredor de
   permisos. Una herramienta permitida sigue pidiendo cada permiso que necesite.
 
+## Informe de depuración: redacción local y envío manual
+
+- `pedacito debug-report`, `pdc debug-report`, el modal "Informe de depuración…" de la GUI
+  y `POST /api/debug-report` generan el mismo informe en Markdown. La redacción se hace en
+  local, antes de mostrar o escribir nada. Enmascara claves API y tokens de proveedor, los
+  valores de las cabeceras HTTP `Authorization`, `Proxy-Authorization`, `Cookie` y
+  `x-api-key`, los nombres de usuario del sistema (`<USER>`), los directorios de inicio
+  (`<HOME>`) y las rutas del proyecto (`<PROJECT>`). El informe incluye recuentos de
+  redacción para que veas qué se enmascaró.
+- **Cero envío automático.** Un informe de depuración nunca se sube. Ninguna ruta de código
+  llama a la API de GitHub, abre un canal en segundo plano ni envía telemetría, y el informe
+  no genera ninguna petición de red. El modal de la GUI solo ofrece **Copiar Markdown** y
+  **Guardar .md**, y ambos son manuales. Revisa el informe antes de pegarlo en una
+  incidencia, un chat o un correo.
+- El diagnóstico del modelo es el único paso que puede salir de la máquina: envía el paquete
+  ya redactado al modelo que tengas configurado, que puede ser un endpoint alojado. Desactívalo
+  con `--no-model`, o desmarca "Incluir diagnóstico del modelo" en el modal, para un informe
+  totalmente sin conexión. Si el modelo falla, se usa el diagnóstico determinista.
+- `--out` sigue la misma contención que otras escrituras. Una ruta relativa debe quedarse
+  dentro del proyecto, el sufijo debe ser `.md` (o `.json` con `--json`), y la escritura pasa
+  por la barrera de archivos sensibles. La ruta de la GUI solo acepta loopback y rechaza un
+  `Origin` ajeno.
+
 ## MCP 2.0, búsqueda web conectable y cuarentena de contaminación (v0.5.2)
 
 - **MCP 2.0** habla el protocolo `2025-03-26` (aceptando `2024-11-05`). Los servidores con
@@ -1058,6 +1081,33 @@ duras:
   destinos con `-` inicial, por lo que la inyección de opciones SSH es imposible. El
   service worker de la PWA cachea solo el shell estático de la interfaz, nunca las
   respuestas de API ni los tokens.
+
+## Almacén de sesiones, ciclo de vida de worktrees y cola de prompts (v0.5.4)
+
+- **Redacción antes de indexar.** Los turnos pasan por el mismo redactor antes de llegar a
+  `sessions.db`, y el índice SQLite FTS5 (`turns_fts`) solo guarda ese texto redactado. Por
+  tanto, un resultado de búsqueda, un resumen destilado `@session:<id>` y un bloque de
+  `/context import` también están redactados. Las colas de prompts (`/v1/sessions/<id>/queue`
+  y el cajón de la GUI) redactan cada prompt encolado antes de emitirlo en un evento
+  `queue_updated` o mostrarlo. La cola está limitada
+  a 20 prompts por sesión.
+- **Verificación previa de merge y cherry-pick de worktrees.** Antes de que un merge o un
+  cherry-pick llegue al checkout principal, el diff se analiza con
+  `security.scan_text_for_secrets`. Un hallazgo rechaza la operación salvo que pases
+  `--allow-secrets` (CLI) tras revisar el diff. La operación también se rechaza mientras el
+  checkout principal tenga cambios sin confirmar. Un conflicto se aborta y el checkout
+  principal se restaura.
+- **Poda de huérfanos entre procesos.** `prune-worktrees` elimina un worktree solo cuando está
+  contenido bajo `.pedacito/worktrees/`, no tiene cambios sin confirmar (salvo con `--force`) y
+  su PID propietario registrado ya no está vivo (`is_pid_alive`). Un worktree que otro proceso
+  vivo posee nunca se toca, ni siquiera desde otro proceso de Pedacito. La propiedad se registra
+  de forma atómica en `owner.pid`, y `--dry-run` lista lo que se eliminaría sin cambiar nada.
+- **La retención está acotada y es reversible cuando es posible.** `pdc sessions gc` archiva en
+  lugar de borrar sesiones. Las sesiones fijadas nunca se archivan ni se compactan, y los turnos
+  `summary`, `user` y `assistant` nunca se compactan. La poda de scratch omite enlaces simbólicos
+  y junctions. Cada regla de retención se desactiva poniendo su clave en `0`.
+- **La telemetría de leases es de solo lectura.** El banner de espera del lease y el evento
+  `lease_waiting` solo informan del estado. No conceden, revocan ni desalojan un lease de modelo.
 
 ## Reportar una vulnerabilidad
 

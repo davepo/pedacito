@@ -17,6 +17,8 @@ HTTP/SSE control surface:
     POST   /v1/sessions/<id>/permission
     POST   /v1/sessions/<id>/review
     POST   /v1/sessions/<id>/steer      queue a steering message
+    GET    /v1/sessions/<id>/queue      list queued prompts
+    POST   /v1/sessions/<id>/queue      enqueue/edit/cancel/clear prompts
     GET    /v1/sessions/<id>/diff       redacted unified diff
     POST   /v1/sessions/<id>/permission/relay   signed remote permission callback
     POST   /v1/blackboard/publish       publish a scoped message
@@ -70,6 +72,33 @@ _LOOPBACK_SET = set(_LOOPBACK_HOSTS)
 # Sensible cap on request bodies so a client cannot force unbounded reads.
 _MAX_BODY_BYTES = 2 * 1024 * 1024
 _BODY_TOO_LARGE = object()
+
+# WP-5403b: cap on queued prompts a busy session may hold before the queue
+# refuses new items (users can cancel/edit/clear to make room).
+MAX_QUEUED_PROMPTS = 20
+
+
+@dataclass
+class QueuedPrompt:
+    """One prompt queued for a busy session; raw text lives in memory only.
+
+    `text` is the user's intent verbatim in memory; every copy that is
+    serialized to a log or event is redacted before it leaves the daemon."""
+
+    item_id: str                 # "q_<8-hex>"
+    text: str
+    mode: str = "task"           # "task" | "ask" | "auto" | "explain"
+    pinned: list[str] = field(default_factory=list)
+    created_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "item_id": self.item_id,
+            "text": self.text,
+            "mode": self.mode,
+            "pinned": list(self.pinned),
+            "created_at": self.created_at,
+        }
 
 
 def _exhausted_budget(ctx: Any) -> str:
@@ -180,6 +209,11 @@ class WorkspaceSession:
     # drained by the worker between gather steps (see agent.py steering).
     steering_inbox: "queue.Queue[str]" = field(
         default_factory=queue.Queue, repr=False)
+    # WP-5403b: the busy-session prompt queue. Queued prompts auto-fire on a
+    # clean run settle; a user Stop/Cancel leaves them intact.
+    prompt_queue: list[QueuedPrompt] = field(default_factory=list, repr=False)
+    _queue_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False)
 
     @property
     def session_id(self) -> str:
@@ -210,6 +244,8 @@ class WorkspaceSession:
             "background": bool(self.background),
             # --- WP-5104 additive relay supervision field ------------------
             "relay_channels": self._relay_channel_names(),
+            # --- WP-5403b additive prompt-queue supervision field ----------
+            "queue_len": len(self.list_prompt_queue()),
         }
 
     def _relay_channel_names(self) -> list[str]:
@@ -226,6 +262,72 @@ class WorkspaceSession:
         text = str(message or "").strip()[:4000]
         if text:
             self.steering_inbox.put(text)
+
+    # ------------------------------------------------------------------ #
+    # WP-5403b: busy-session prompt queue (thread-safe)
+    # ------------------------------------------------------------------ #
+    def enqueue_prompt(
+        self, text: str, *, mode: str = "task", pinned: list[str] | None = None
+    ) -> QueuedPrompt:
+        """Append a prompt to the queue, enforcing ``MAX_QUEUED_PROMPTS``.
+
+        Raises ``ValueError`` when ``text`` is empty or the queue is full."""
+        text = str(text or "").strip()
+        if not text:
+            raise ValueError("prompt text is required")
+        if isinstance(pinned, str):
+            pinned = [pinned]
+        item = QueuedPrompt(
+            item_id="q_" + secrets.token_hex(4),
+            text=text,
+            mode=str(mode or "task"),
+            pinned=[str(p) for p in (pinned or []) if str(p)],
+        )
+        with self._queue_lock:
+            if len(self.prompt_queue) >= MAX_QUEUED_PROMPTS:
+                raise ValueError("prompt queue is full")
+            self.prompt_queue.append(item)
+        return item
+
+    def edit_queued_prompt(self, item_id: str, text: str) -> QueuedPrompt | None:
+        """Update a queued item's text in place; ``None`` when not found."""
+        text = str(text or "").strip()
+        if not text:
+            raise ValueError("prompt text is required")
+        with self._queue_lock:
+            for item in self.prompt_queue:
+                if item.item_id == str(item_id):
+                    item.text = text
+                    return item
+        return None
+
+    def cancel_queued_prompt(self, item_id: str) -> bool:
+        """Remove a queued item by id; ``True`` when it was removed."""
+        with self._queue_lock:
+            for i, item in enumerate(self.prompt_queue):
+                if item.item_id == str(item_id):
+                    self.prompt_queue.pop(i)
+                    return True
+        return False
+
+    def clear_prompt_queue(self) -> int:
+        """Empty the queue and return the number of items removed."""
+        with self._queue_lock:
+            removed = len(self.prompt_queue)
+            self.prompt_queue.clear()
+            return removed
+
+    def list_prompt_queue(self) -> list[dict]:
+        """A snapshot of the queue as JSON-safe dicts (raw text, in memory)."""
+        with self._queue_lock:
+            return [item.to_dict() for item in self.prompt_queue]
+
+    def pop_next_prompt(self) -> QueuedPrompt | None:
+        """Atomically pop the head of the queue, or ``None`` when empty."""
+        with self._queue_lock:
+            if not self.prompt_queue:
+                return None
+            return self.prompt_queue.pop(0)
 
 
 class DaemonServer:
@@ -873,11 +975,19 @@ class DaemonServer:
                     return self._review(ws, body)
                 if action == "steer":
                     return self._steer(ws, body)
+                if action == "queue":
+                    return self._queue(ws, body)
             if (len(parts) == 5 and method == "POST" and parts[3] == "permission"
                     and parts[4] == "relay"):
                 return self._permission_relay(ws, body)
             if len(parts) == 4 and method == "GET" and parts[3] == "diff":
                 return self._diff(ws)
+            if len(parts) == 4 and method == "GET" and parts[3] == "queue":
+                return 200, {
+                    "ok": True,
+                    "session_id": sid,
+                    "queue": ws.list_prompt_queue(),
+                }
         return 404, {"error": f"not found: {method} {path}"}
 
     # ------------------------------------------------------------------ #
@@ -1078,6 +1188,78 @@ class DaemonServer:
         return 200, {"ok": True, "session_id": ws.session_id,
                      "queued": True}
 
+    def _queue(self, ws: WorkspaceSession,
+               body: dict[str, Any]) -> tuple[int, Any]:
+        """Enqueue / edit / cancel / clear the session's prompt queue."""
+        action = str(body.get("action") or "enqueue").strip().lower()
+        if action in ("", "enqueue", "add"):
+            text = str(body.get("text") or body.get("prompt") or "").strip()
+            if not text:
+                return 400, {"error": "text is required"}
+            try:
+                item = ws.enqueue_prompt(
+                    text, mode=str(body.get("mode") or "task"),
+                    pinned=body.get("pinned"))
+            except ValueError:
+                return 429, {"error": f"prompt queue is full "
+                                      f"({MAX_QUEUED_PROMPTS} max)"}
+            ws.last_activity = time.time()
+            self._emit_queue_updated(ws)
+            return 200, {"ok": True, "item": item.to_dict(),
+                         "queue": ws.list_prompt_queue()}
+        if action == "edit":
+            item_id = str(body.get("item_id") or body.get("itemId") or "")
+            text = str(body.get("text") or "").strip()
+            if not item_id or not text:
+                return 400, {"error": "item_id and text are required"}
+            item = ws.edit_queued_prompt(item_id, text)
+            if item is None:
+                return 404, {"error": f"queued prompt not found: {item_id}"}
+            ws.last_activity = time.time()
+            self._emit_queue_updated(ws)
+            return 200, {"ok": True, "item": item.to_dict(),
+                         "queue": ws.list_prompt_queue()}
+        if action == "cancel":
+            item_id = str(body.get("item_id") or body.get("itemId") or "")
+            if not item_id:
+                return 400, {"error": "item_id is required"}
+            if not ws.cancel_queued_prompt(item_id):
+                return 404, {"error": f"queued prompt not found: {item_id}"}
+            ws.last_activity = time.time()
+            self._emit_queue_updated(ws)
+            return 200, {"ok": True, "item_id": item_id,
+                         "queue": ws.list_prompt_queue()}
+        if action == "clear":
+            removed = ws.clear_prompt_queue()
+            ws.last_activity = time.time()
+            self._emit_queue_updated(ws)
+            return 200, {"ok": True, "removed": removed,
+                         "queue": ws.list_prompt_queue()}
+        return 400, {"error": f"unknown action: {action}"}
+
+    def _emit_queue_updated(self, ws: WorkspaceSession) -> None:
+        """Emit a ``queue_updated`` event with queued prompt text redacted."""
+        bus = getattr(ws.ctx, "event_bus", None)
+        emit = getattr(bus, "emit", None)
+        if not callable(emit):
+            return
+        from . import safety
+        from . import security
+        with ws._queue_lock:
+            redacted = [
+                {"item_id": i.item_id,
+                 "text": security.redact_secrets_in_text(
+                     safety.redact(i.text)),
+                 "mode": i.mode,
+                 "pinned": list(i.pinned),
+                 "created_at": i.created_at}
+                for i in ws.prompt_queue
+            ]
+        try:
+            emit("queue_updated", queue_len=len(redacted), queue=redacted)
+        except Exception:
+            pass
+
     def _diff(self, ws: WorkspaceSession) -> tuple[int, Any]:
         """A redacted unified diff of the session's worktree / changed files."""
         from . import safety
@@ -1150,20 +1332,33 @@ class DaemonServer:
                    or body.get("message") or "").strip()
         if not task:
             return 400, {"error": "task is required"}
-        if ws.state in _ACTIVE_STATES:
-            return 409, {"error": "session is busy"}
-        ws.background = ws.background or bool(body.get("background", False))
-        if ws.background:
-            limit = self._max_parallel(ws.ctx.cfg)
-            if self._background_active_count() >= limit:
-                return 429, {
-                    "error": f"max_parallel_sessions ({limit}) reached: "
-                             f"{self._background_active_count()} background "
-                             f"session(s) already running; cancel one or "
-                             f"wait for it to finish"}
         apply_ = bool(body.get("apply", False))
         client = str(body.get("client_id") or body.get("clientId") or "http")
-        ws.attached_clients.add(client)
+        with self._lock:
+            if ws.state in _ACTIVE_STATES:
+                return 409, {"error": "session is busy"}
+            ws.background = ws.background or bool(body.get("background", False))
+            if ws.background:
+                limit = self._max_parallel(ws.ctx.cfg)
+                active_bg = sum(
+                    1 for s in self._sessions.values()
+                    if s.background and s.state in _ACTIVE_STATES)
+                if active_bg >= limit:
+                    return 429, {
+                        "error": f"max_parallel_sessions ({limit}) reached: "
+                                 f"{active_bg} background "
+                                 f"session(s) already running; cancel one or "
+                                 f"wait for it to finish"}
+            ws.attached_clients.add(client)
+            self._spawn_prompt(ws, task, apply_)
+            state = ws.state
+        return 202, {"ok": True, "session_id": ws.session_id,
+                     "state": state}
+
+    def _spawn_prompt(self, ws: WorkspaceSession, task: str,
+                      apply_: bool) -> None:
+        """Mark `ws` running and start a worker for `task` (no busy/parallel
+        checks: the caller owns admission, e.g. the prompt queue auto-drain)."""
         ws.task = task
         ws.progress = {"phase": "running", "step": 0,
                        "max_steps": int(getattr(ws.ctx.cfg, "max_steps", 0)
@@ -1175,8 +1370,6 @@ class DaemonServer:
             self._prompt_worker, args=(ws.session_id, task, apply_),
             name=f"pedacito-daemon-{ws.session_id[-6:]}", daemon=True)
         ws.workers.append(worker)
-        return 202, {"ok": True, "session_id": ws.session_id,
-                     "state": ws.state}
 
     def _on_bus_event(self, session_id: str, env: Any) -> None:
         """Mirror permission traffic and live run progress into the session."""
@@ -1261,6 +1454,8 @@ class DaemonServer:
                 cfg._steer = ws.steering_inbox
             except Exception:
                 pass
+        # WP-5403b: only a clean, non-cancelled settle may auto-drain the queue.
+        drained_cleanly = False
         try:
             if bus is not None:
                 bus.emit("prompt_started", task=task[:4000], apply=bool(apply_))
@@ -1302,6 +1497,7 @@ class DaemonServer:
             if ws.background and not ctx.cancel_event.is_set():
                 why = _exhausted_budget(ctx)
                 self._notify(ws, "budget" if why else "done", why or task)
+            drained_cleanly = not ctx.cancel_event.is_set()
         except Exception as exc:
             ws.error = f"{type(exc).__name__}: {exc}"
             ws.state = "failed" if ws.background else "idle"
@@ -1316,6 +1512,17 @@ class DaemonServer:
                 cfg.__dict__.pop("_steer", None)
             except Exception:
                 pass
+        # WP-5403b: auto-drain AFTER `_steer` is released so the next worker
+        # owns it. Synchronize with `self._lock` and re-check cancel_event +
+        # `_ACTIVE_STATES` atomically so a concurrent `_prompt` or `_cancel`
+        # can never race with queue drain.
+        if drained_cleanly:
+            with self._lock:
+                if (not ctx.cancel_event.is_set()
+                        and ws.state not in _ACTIVE_STATES):
+                    nxt = ws.pop_next_prompt()
+                    if nxt is not None:
+                        self._spawn_prompt(ws, nxt.text, True)
 
     def _cancel(self, ws: WorkspaceSession) -> tuple[int, Any]:
         try:
@@ -1596,6 +1803,8 @@ def run_task_in_session(ctx, task: str, apply_: bool = True) -> dict:
 __all__ = [
     "DAEMON_PROTOCOL_VERSION",
     "DAEMON_SESSION_STATES",
+    "MAX_QUEUED_PROMPTS",
+    "QueuedPrompt",
     "DaemonServer",
     "WorkspaceSession",
     "daemon_request",

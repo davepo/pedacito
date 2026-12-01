@@ -35,6 +35,8 @@ _REQUIRED_PERF_KEYS = (
     "index_fixture_50_files_ms",
     "gui_api_state_poll_ms",
     "session_store_query_ms",
+    "session_fts_search_ms",
+    "gui_tab_switch_state_ms",
     "read_batch_overhead_ms",
     "lean_prompt_max_tokens",
     "standard_gather_prompt_max_tokens",
@@ -63,6 +65,8 @@ def load_perf_budget(path: Path = DEFAULT_BUDGET_PATH) -> dict[str, Any]:
         "index_fixture_50_files_ms",
         "gui_api_state_poll_ms",
         "session_store_query_ms",
+        "session_fts_search_ms",
+        "gui_tab_switch_state_ms",
         "read_batch_overhead_ms",
     ):
         entry = budgets[key]
@@ -597,6 +601,101 @@ def _measure_session_store_query_ms(
     return statistics.median(samples), samples
 
 
+def _measure_session_fts_search_ms(
+    median_of: int,
+) -> tuple[float, list[float]]:
+    """Measure median FTS5 search latency over a 100-turn, five-branch store."""
+    from pedacito.session_store import SessionStore
+
+    samples: list[float] = []
+    with tempfile.TemporaryDirectory(prefix="pdc-fts-perf-") as td:
+        project = Path(td) / "project"
+        project.mkdir(parents=True)
+        # Keep the SQLite connection lifetime inside the temporary directory
+        # lifetime; this also releases WAL/SHM files cleanly on Windows.
+        with SessionStore(project) as store:
+            session = store.create_session(
+                title="fts-search benchmark", mode="chat")
+            root_turn = store.append_turn(
+                session.session_id, "user", "benchmark root",
+                branch_name="main")
+            for turn_idx in range(19):
+                store.append_turn(
+                    session.session_id, "assistant",
+                    f"main turn {turn_idx}", branch_name="main")
+
+            for branch_idx in range(1, 5):
+                branch_name = f"branch-{branch_idx}"
+                store.fork_branch(
+                    session.session_id, branch_name,
+                    from_turn_id=root_turn.turn_id,
+                    summary=f"benchmark branch {branch_idx}")
+                for turn_idx in range(20):
+                    store.append_turn(
+                        session.session_id, "assistant",
+                        f"{branch_name} turn {turn_idx}",
+                        branch_name=branch_name)
+
+            # 20 main turns plus 20 turns on each of four branches: exactly
+            # 100 persisted turns across five branches.
+            if len(store.list_branches(session.session_id)) != 5:
+                raise RuntimeError("FTS benchmark did not build its fixture")
+
+            for _ in range(median_of):
+                started = time.perf_counter()
+                hits = store.search("turn")
+                samples.append((time.perf_counter() - started) * 1000.0)
+                if not hits:
+                    raise RuntimeError("FTS search returned no hits")
+    return statistics.median(samples), samples
+
+
+def _measure_gui_tab_switch_state_ms(
+    median_of: int,
+) -> tuple[float, list[float]]:
+    """Measure median latency of switching GUI tabs and polling a lite state.
+
+    Opens three extra tabs in the shared `pedacito.gui.core.REGISTRY`, then
+    times a `session_ctx.use_session(...)` switch plus `STATE.status(lite=True)`
+    for each sample. The extra tabs are removed from `REGISTRY` afterwards.
+    """
+    from pedacito import session_ctx
+    from pedacito.gui import core as gui_core
+
+    registry = gui_core.REGISTRY
+    state = gui_core.STATE
+    tab_ids = [f"bench-tab-{i}" for i in range(3)]
+    contexts: list = []
+    created: list[str] = []
+    try:
+        for sid in tab_ids:
+            registry.create_session(session_id=sid, title=f"benchmark {sid}")
+            created.append(sid)
+            contexts.append(session_ctx.SessionContext(session_id=sid))
+
+        # Warm each tab's per-State caches (user config, global config, model
+        # card, recents) so the timed samples measure steady-state poll
+        # latency, not one-time disk loads.
+        for ctx in contexts:
+            with session_ctx.use_session(ctx):
+                state.status(lite=True)
+
+        samples: list[float] = []
+        for run_idx in range(median_of):
+            ctx = contexts[run_idx % len(contexts)]
+            started = time.perf_counter()
+            with session_ctx.use_session(ctx):
+                body = state.status(lite=True)
+            samples.append((time.perf_counter() - started) * 1000.0)
+            if not isinstance(body, dict) or body.get("session_id") != ctx.session_id:
+                raise RuntimeError(
+                    "STATE.status(lite=True) returned unexpected payload")
+    finally:
+        for sid in created:
+            registry.remove(sid)
+    return statistics.median(samples), samples
+
+
 def _measure_read_batch_overhead_ms(
     median_of: int,
 ) -> tuple[float, list[float], float, list[float]]:
@@ -714,6 +813,16 @@ def check_perf(
         int(session_cfg["median_of"]))
     session_limit = float(session_cfg["max_ms"]) * multiplier
 
+    fts_cfg = budgets["session_fts_search_ms"]
+    fts_med, fts_samples = _measure_session_fts_search_ms(
+        int(fts_cfg["median_of"]))
+    fts_limit = float(fts_cfg["max_ms"]) * multiplier
+
+    tab_cfg = budgets["gui_tab_switch_state_ms"]
+    tab_med, tab_samples = _measure_gui_tab_switch_state_ms(
+        int(tab_cfg["median_of"]))
+    tab_limit = float(tab_cfg["max_ms"]) * multiplier
+
     batch_cfg = budgets["read_batch_overhead_ms"]
     batch_med, batch_samples, serial_med, serial_samples = (
         _measure_read_batch_overhead_ms(int(batch_cfg["median_of"])))
@@ -754,6 +863,20 @@ def check_perf(
             "base_max_ms": float(session_cfg["max_ms"]),
             "scaled_max_ms": round(session_limit, 2),
             "ok": session_med <= session_limit,
+        },
+        "session_fts_search_ms": {
+            "median_ms": round(fts_med, 2),
+            "samples_ms": [round(x, 2) for x in fts_samples],
+            "base_max_ms": float(fts_cfg["max_ms"]),
+            "scaled_max_ms": round(fts_limit, 2),
+            "ok": fts_med <= fts_limit,
+        },
+        "gui_tab_switch_state_ms": {
+            "median_ms": round(tab_med, 2),
+            "samples_ms": [round(x, 2) for x in tab_samples],
+            "base_max_ms": float(tab_cfg["max_ms"]),
+            "scaled_max_ms": round(tab_limit, 2),
+            "ok": tab_med <= tab_limit,
         },
         "read_batch_overhead_ms": {
             "median_ms": round(batch_med, 3),

@@ -1408,6 +1408,66 @@ proyecto, compara diagnósticos con una línea base previa a la edición y enví
 solo los hallazgos nuevos a reparación; un verificador ausente se informa como
 no disponible, no como correcto.
 
+## v0.5.4: búsqueda de sesiones, ciclo de vida de worktrees y GUI multisesión
+
+v0.5.3 y v0.5.4 se publican juntas como v0.5.4. Estos son los cambios del motor de v0.5.4.
+
+**SessionStore v2 con SQLite FTS5 (`pedacito/session_store.py`).** El almacén está en
+el esquema versión 2. Las filas de sesión tienen columnas de metadatos (título, rama de
+git, referencia de PR, indicadores de fijada y archivada, última actividad), y una tabla
+virtual FTS5 `turns_fts` indexa el contenido de los turnos y los títulos para
+`pdc sessions search`. Cada cadena indexada es el texto ya redactado, así que el índice
+nunca guarda un secreto en bruto. El selector enriquecido (la lista de `pdc sessions` y el
+selector de sesiones de la API) lee la misma tabla. `SessionStore.gc()` aplica las reglas
+de retención: archiva las sesiones antiguas no fijadas (`session_auto_archive_days`),
+sustituye los turnos `tool` antiguos y voluminosos por un recibo (`session_tool_output_gc_days`;
+los turnos `summary`, `user` y `assistant` nunca se tocan) y poda `.pedacito/scratch/*.log`
+(`scratch_max_age_days`, omitiendo enlaces simbólicos y junctions). Una sesión fijada nunca
+se archiva ni se compacta. `--dry-run` calcula el mismo informe y no modifica nada.
+
+**Destilación `@session:<id>` segura para la caché KV.** `SessionStore.distill_summary()`
+devuelve un bloque de resumen y decisiones acotado y redactado de una sesión cerrada. Lee el
+título, el modo, la rama, los turnos `summary`, el primer objetivo del usuario y la conclusión
+final del asistente. No lee ningún turno `tool` en SQL, así que nunca se carga una observación
+enorme. `/context import <id>` (TUI) y la referencia `@session:<id>` de la GUI inyectan ese
+bloque en el prompt actual, de modo que el prompt sigue siendo pequeño y el prefijo estable de
+la caché KV no se reescribe.
+
+**Ciclo de vida de worktrees (`pedacito/worktree.py`).** Los worktrees de las sesiones en
+segundo plano y de `--worktree` reciben un registro `owner.pid` (`record_owner_pid`) con el PID
+propietario y el id de sesión, escrito de forma atómica. `diff_worktree()` muestra el cambio
+respecto al checkout principal. `merge_worktree()` y el cherry-pick ejecutan una comprobación
+previa de secretos (`security.scan_text_for_secrets`) sobre el diff antes de aplicar nada,
+se niegan si el checkout principal tiene cambios sin confirmar, y ante un conflicto abortan y
+restauran el checkout principal. `delete` se niega a eliminar un worktree con cambios salvo
+que se fuerce. `prune-worktrees` elimina huérfanos solo cuando `is_pid_alive()` demuestra que
+la sesión propietaria ha terminado, así que un proceso nunca poda un worktree que otro proceso
+vivo está usando. Las mismas funciones respaldan `pdc sessions worktree ...`, `/worktree` y las
+rutas de la GUI.
+
+**Telemetría de estado de espera de `ModelLeaseManager` (`pedacito/leases.py`).** Una sesión que
+no puede obtener un lease de modelo local registra un estado de espera (`wait_state(session_id)`
+devuelve un `LeaseWaitInfo`) y emite un evento `lease_waiting`. La GUI y la TUI leen ese estado
+para mostrar el banner de espera del lease, que desaparece cuando se concede el lease. La
+telemetría es de solo lectura: no cambia ninguna decisión de lease ni de desalojo.
+
+**Cola de prompts de sesión ocupada (`pedacito/daemon.py`).** `GET` y `POST
+/v1/sessions/<id>/queue` listan, encolan, editan, cancelan y vacían prompts de una sesión ocupada.
+La cola está acotada (`MAX_QUEUED_PROMPTS = 20`), y los prompts encolados se vacían en orden
+cuando termina el trabajo actual. El cajón de cola de la GUI y el comando `/queue` de la TUI usan
+estas rutas.
+
+**Enrutamiento GUI multisesión (`pedacito/gui/core.py`, `server.py`).** La GUI mantiene un
+`REGISTRY` (`SessionRegistry`) de sesiones a nivel de proceso. Cada pestaña de la GUI se enruta a
+su propia sesión mediante rutas HTTP y SSE por sesión, así que una ejecución larga en una pestaña
+no bloquea otra. Las pestañas y la barra lateral persisten al recargar, y cada pestaña puede tener
+su propia sustitución de modelo o perfil sin cambiar la configuración guardada. Las rutas de
+worktree (`diff`, `merge`, `delete`, `prune`) solo aceptan loopback y comprueban la misma
+verificación previa de secretos que la CLI.
+
+**Selector de sesiones de la TUI (`pedacito/tui/session.py`, `commands.py`).** `Ctrl+K` abre un
+selector difuso sobre el SessionStore, y `Ctrl+L` fuerza un repintado.
+
 ## Límites conocidos
 
 Estos son los límites reales. Las funciones faltantes del arnés no están en esta lista:

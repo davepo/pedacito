@@ -196,6 +196,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito auto PROJ -t "..."` | Convierte una meta en una lista de verificación y luego la implementa tarea por tarea |
 | `pedacito goal [PROJ] -c "..."` | Ciclo continuo `/goal`: itera hasta que se cumpla la condición, con puertas deterministas y una comprobación opcional de scout/verificador, limitado por `--max-iterations` (por defecto 10), `--max-cost` y `--max-minutes` (por defecto 30). `--verify CMD` se ejecuta tras cada iteración; `--no-verifier` omite la comprobación del modelo; `--json` imprime un objeto resumen |
 | `pedacito autopsy --last [PROJECT]` | Clasifica por qué falló la última ejecución, a partir de sus eventos tipados registrados; solo lectura, sin llamar al modelo. Sale siempre con 0 |
+| `pedacito debug-report [PROJECT]` | Escribe un informe de depuración estandarizado y redactado para compartir a mano (`--run ID`, `--out FILE`, `--no-model`, `--json`). No se sube nada; consulta [`debug-report`](#debug-report-un-informe-redactado-y-listo-para-compartir) |
 | `pedacito tools [PROJECT] [--task TEXTO]` | Muestra qué herramientas se ofrecen al modelo para una tarea, el motivo de cada una (activa o no) y su permiso; solo lectura. `--allow-tool NAME` en `ask`/`auto` restaura una herramienta podada solo para esa tarea |
 | `pedacito plan --check [PLAN] [PROJECT]` | Valida una lista de tareas contra el índice antes de una ejecución Auto o Complex; `--impact` previsualiza llamadores y pruebas. Sale con 0 si está limpio o solo hay advertencias, 1 ante errores definitivos y 2 si el plan no es válido. `pedacito plan --init [PROJECT]` escribe un `PLAN.md` inicial (no sobrescribe sin `--force`), y un plan ausente sugiere tanto `--plan FILE` como `--init` |
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Muestra el presupuesto y la procedencia del prompt de una ejecución: orden de secciones, conteos de tokens, método de conteo, hashes y disposiciones. `--compare` compara ids/hashes/conteos con una ejecución anterior; nunca muestra texto del prompt |
@@ -206,7 +207,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito acp [PROJ]` | Protocolo Agent Client Protocol (JSON-RPC 2.0) por stdin/stdout: `initialize` (anuncia el protocolo `0.5.2` y sus capacidades), `session/new`, `session/prompt` con bloques de texto, `@file` e imagen, notificaciones `session/update` y respuestas de `session/request_permission`; el mismo motor caliente que `rpc` |
 | `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Daemon headless solo en loopback: un índice caliente y leases de modelo compartidos por sesiones de espacio de trabajo aisladas, con control HTTP/SSE, Blackboard y endpoints opcionales de Permission Relay. Autenticado con bearer token; `--channels` selecciona canales de retransmisión configurados |
 | `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervisa sesiones vivas de daemon/en segundo plano: listarlas, adjuntar un cliente, encolar un mensaje de dirección, cancelar una o mostrar su diff redactado. `list` sale con código 0 y lista vacía cuando no hay daemon |
-| `pedacito sessions [--json]` | Alias de `pedacito agents list`: lista las sesiones vivas de daemon/en segundo plano (vacío cuando no hay daemon) |
+| `pedacito sessions [list\|search\|rename\|pin\|unpin\|archive\|unarchive\|gc\|prune-worktrees\|worktree] [DESTINO] [VALOR] [--json]` | Busca y gestiona las sesiones de SessionStore: listar (predeterminado), búsqueda de texto completo, renombrar, fijar, archivar, `gc` de retención y fusión de worktrees. `pedacito sessions` sin acción sigue listando las sesiones vivas del daemon/en segundo plano, como `pedacito agents list`. Ver [`sessions`](#sessions-buscar-fijar-archivar-y-limpiar) |
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Tareas cron locales (sin registro en el sistema). `add --id NAME --cron '0 3 * * *' --project . -t '...'`; cada ejecución queda aislada en un worktree, protegida por la compuerta D14 de sandbox y limitada por presupuesto (`--max-cost`, `--max-minutes`) |
 | `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--max-cost 0.50] [--max-minutes 5] [--once [--wait]] [--json]` | Tareas activadas por cambios de archivo (con debounce). El snapshot de `os.scandir` omite `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, archivos sensibles y enlaces simbólicos; cada ejecución usa la misma protección de worktree + sandbox + presupuesto. `--once` es una comprobación instantánea para scripts/CI (`"waited": false` en JSON); `--once --wait` sondea hasta el primer cambio coincidente o `--max-minutes`, dispara una vez y sale |
 | `pedacito how "..."` | Ayuda integrada para la CLI, la GUI y los ajustes |
@@ -1063,6 +1064,156 @@ Códigos de salida: `0` limpio o solo advertencias, `1` errores definitivos, `2`
 plan inválido (ilegible, demasiado grande, sin tareas de lista o fuera de su
 proyecto). Auto y Complex se detienen solo con `1` o `2`; las advertencias no
 bloquean una ejecución.
+
+### `debug-report`: un informe redactado y listo para compartir
+
+```bash
+pedacito debug-report .                                  # Markdown por la salida estándar
+pedacito debug-report . --no-model --out .pedacito/debug-report.md
+pedacito debug-report . --run SESSION_ID --json          # paquete e informe en JSON
+pdc debug-report .                                       # el mismo comando, con el nombre corto
+```
+
+`debug-report` escribe un único informe Markdown con una estructura fija, listo
+para pegarlo en una incidencia, un chat o un correo. Tiene cinco secciones:
+**Entorno y configuración** (SO, Python, cadena de herramientas, modelo y
+proveedor, indicadores de capacidad), **Cronología del fallo** (la categoría de
+la autopsia, los recuentos del plan y la cola del registro, redactada),
+**Hallazgos clasificados** (cada uno con su cita y evidencia), **Causas
+sospechosas: arnés frente a entorno** (un grupo sospechoso y próximas acciones)
+y **Extractos de evidencia redactados** (la evidencia tipada de la autopsia y
+los recuentos de redacción). El campo `model_status` indica qué diagnóstico
+obtuviste: `ok` (el modelo lo clasificó), `fallback` (el modelo falló o su
+respuesta no era válida, así que se usó el diagnóstico determinista) o
+`skipped` (`--no-model`).
+
+El paquete determinista siempre se construye sin conexión. El diagnóstico del
+modelo se intenta salvo que uses `--no-model`, y usa el modelo que tengas
+configurado. Si ese modelo es un endpoint alojado, el paquete redactado se envía
+a él; usa `--no-model` para un informe totalmente sin conexión.
+
+La redacción se ejecuta en local antes de escribir nada. Enmascara claves API y
+tokens, los valores de las cabeceras HTTP `Authorization`, `Cookie` y
+`x-api-key`, los nombres de usuario del sistema (`<USER>`), los directorios de
+inicio (`<HOME>`) y las rutas del proyecto (`<PROJECT>`). Con `--out`, una ruta
+relativa debe quedarse dentro del proyecto, se espera `.md` (o `.json` con
+`--json`) y la escritura pasa por la barrera de archivos sensibles. El comando
+sale con `0` si escribe el informe, con `2` si se rechaza `--out` o su sufijo no
+es el esperado, y con `1` si la escritura falla.
+
+**Compartir es siempre manual.** El informe nunca contacta con GitHub ni con
+ningún otro servicio, y no se envía telemetría. Revisa el archivo antes de
+compartirlo.
+
+En la GUI, el elemento **Proyecto ▾ → Informe de depuración…** (también desde el
+diálogo "¿Por qué falló?" y la tarjeta de fin del Informe de ejecución) abre el
+mismo informe en un modal. El aviso indica que está redactado en local y que no
+se envía nada automáticamente. La casilla **Incluir diagnóstico del modelo (usa
+el modelo activo)** viene marcada por defecto; desmárcala para un informe sin
+conexión y pulsa **Regenerar**. Una línea de estado muestra el estado del modelo
+y los recuentos de redacción. Usa **Copiar Markdown** para copiarlo, o **Guardar
+.md** para descargarlo. El modal escribe el texto solo con `textContent`.
+
+### `sessions`: buscar, fijar, archivar y limpiar
+
+```bash
+pedacito sessions --json                                  # sesiones vivas de daemon/en segundo plano (como agents list)
+pedacito sessions list [--archived] [--pinned] [--limit 20]
+pedacito sessions search "test inestable" [--scope repo|worktrees|all]
+pedacito sessions search -q "presupuesto de reintentos" --branch main
+pedacito sessions list --from-pr 123                      # sesiones abiertas para un pull request
+pedacito sessions rename SESSION_ID "Refactor de auth"
+pedacito sessions pin SESSION_ID / unpin SESSION_ID
+pedacito sessions archive SESSION_ID / unarchive SESSION_ID
+pedacito sessions gc [--dry-run] [--archive-days N] [--tool-days N] [--scratch-days N]
+pedacito sessions prune-worktrees [--dry-run] [--force]
+pedacito sessions worktree diff NOMBRE
+pedacito sessions worktree merge NOMBRE [--target-branch RAMA] [--delete-after]
+pedacito sessions worktree cherry-pick NOMBRE [--target-branch RAMA] [--delete-after]
+pedacito sessions worktree delete NOMBRE [--force] [--keep-branch]
+```
+
+`pedacito sessions` busca en el SessionStore (`.pedacito/sessions.db`). Su índice
+de texto completo (SQLite FTS5) cubre el contenido de los turnos y los títulos.
+`search` y `-q`/`--search` hacen la misma consulta. Cada resultado muestra el id,
+el título, la rama, si está fijada o archivada y la última actividad. Usa `--json`
+para obtener un único objeto.
+
+- `--scope` elige qué almacenes consultar: `repo` (predeterminado), `worktrees` o `all`.
+- `--branch NOMBRE` conserva las sesiones registradas en una rama de git.
+  `--from-pr URL_O_NUM` conserva las sesiones vinculadas a un pull request.
+- `--archived` incluye las sesiones archivadas. `--pinned` deja solo las fijadas.
+  Las archivadas se ocultan por defecto.
+- `pin` y `unpin` marcan una sesión como conservada. Una sesión fijada nunca la
+  archiva ni la compacta `gc`.
+- `archive` y `unarchive` ocultan una sesión de la lista predeterminada sin borrarla.
+  `rename` cambia su título.
+
+**Retención (`gc`).** `pedacito sessions gc` aplica tres reglas de retención según las
+claves de configuración [`session_auto_archive_days`, `session_tool_output_gc_days` y
+`scratch_max_age_days`](CONFIG.md):
+
+| Regla | Predeterminado | Qué hace |
+|---|---|---|
+| `session_auto_archive_days` | `30` | Archiva las sesiones no fijadas cuya última actividad es anterior a N días. |
+| `session_tool_output_gc_days` | `14` | Sustituye la salida `tool` antigua y voluminosa por un recibo breve. Los turnos `summary`, `user` y `assistant` nunca se tocan. |
+| `scratch_max_age_days` | `7` | Elimina los archivos `.pedacito/scratch/*.log` anteriores a N días, omitiendo los enlaces simbólicos y los junctions. |
+
+Pon una regla en `0` para desactivarla. `--archive-days`, `--tool-days` y
+`--scratch-days` sustituyen la configuración en una sola ejecución. `--dry-run`
+informa de lo que cambiaría y no modifica nada. Ejecuta primero `gc --dry-run`.
+
+**Worktrees.** Las sesiones en segundo plano y las de `--worktree` dejan un worktree
+en `.pedacito/worktrees/`. Los comandos de worktree actúan sobre él:
+
+- `worktree diff NOMBRE` muestra qué cambió el worktree respecto al checkout principal.
+- `worktree merge NOMBRE` y `worktree cherry-pick NOMBRE` devuelven sus commits.
+  Ambos se niegan si el checkout principal tiene cambios sin confirmar o si el diff
+  contiene secretos. Usa `--allow-secrets` solo después de revisar el diff.
+  `--target-branch` indica la rama de destino. Un conflicto se aborta y el checkout
+  principal se restaura. `--delete-after` elimina el worktree y su rama tras una fusión correcta.
+- `worktree delete NOMBRE` elimina un worktree. Un worktree con cambios necesita
+  `--force`, y `--keep-branch` conserva su rama de git.
+- `prune-worktrees` elimina los worktrees huérfanos cuya sesión propietaria ha
+  terminado y que no tienen cambios sin confirmar. La propiedad se comprueba entre
+  procesos, usando el PID propietario registrado en el worktree. `--dry-run` los
+  lista sin eliminar nada.
+
+Las mismas acciones están en la TUI (`/worktree`) y en la GUI (ver la sección siguiente).
+
+### Pestañas de sesión, selector, cola y worktrees (v0.5.4)
+
+- **Pestañas y barra lateral de sesiones en la GUI.** Cada pestaña de la GUI es una
+  sesión propia con sus propias rutas, así que una ejecución larga en una pestaña no
+  bloquea otra. Las pestañas se conservan al recargar. La barra lateral **Sessions**
+  lista las sesiones guardadas con un cuadro de búsqueda. Al pulsar una se abre en
+  una pestaña. **+ New Tab** abre otra sesión del mismo proyecto, y las pestañas se
+  pueden renombrar y cerrar.
+- **Insignias de atención.** Una pestaña muestra una insignia cuando una sesión en
+  segundo plano termina o necesita una decisión, para que la encuentres sin cambiar de pestaña.
+- **Banner de espera del lease de GPU.** Cuando una sesión espera tras el lease de
+  GPU de otra sesión, su pestaña muestra un banner con la espera. El banner desaparece
+  cuando se concede el lease. Es solo una indicación de estado y no cambia el lease.
+- **Sustitución de modelo y perfil por sesión.** Un clic en el botón de perfil de una
+  pestaña ejecuta esa pestaña con otro modelo o perfil. La configuración guardada y
+  las demás pestañas no cambian.
+- **Cola de prompts de sesión ocupada.** Si envías un prompt mientras una sesión está
+  ocupada, se une al cajón **Prompt queue** y se ejecuta en orden cuando termina el
+  trabajo actual. Edita o cancela allí un prompt en cola.
+- **Selector difuso `Ctrl+K` de la TUI.** `Ctrl+K` abre un buscador difuso sobre las
+  sesiones guardadas. Escribe para filtrar, usa las flechas para moverte y Enter para
+  cambiar. Antes `Ctrl+K` borraba hasta el final de la línea; ahora abre el selector.
+  Usa `Ctrl+L` para forzar un repintado completo.
+- **`/context import <id>`.** Trae una sesión cerrada a la actual. Importa un resumen
+  y un bloque de decisiones acotado y redactado, no sus turnos en bruto, así el prompt
+  actual sigue siendo pequeño. Usa `@session:<id>` para fijar el mismo resumen en un prompt.
+- **`/queue` (TUI).** `/queue` lista los prompts que esperan tras una sesión ocupada.
+  `/queue add TEXTO`, `/queue edit N TEXTO`, `/queue cancel N` y `/queue clear` los cambian.
+- **`/worktree` (TUI y GUI).** `/worktree list`, `diff NOMBRE`, `merge NOMBRE`,
+  `cherry-pick NOMBRE`, `delete NOMBRE` y `prune`, con las mismas comprobaciones de
+  seguridad que la CLI. En la GUI, **Worktrees** lista cada worktree con una marca de
+  cambios sin confirmar, **Diff** muestra sus cambios, **Merge / Cherry-Pick** los
+  devuelve, **Delete** lo elimina y **Prune orphaned** ejecuta la limpieza.
 
 ### `autopsy` y `tools`: por qué falló una ejecución y qué herramientas se ofrecieron
 

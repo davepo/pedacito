@@ -17,7 +17,9 @@ from .. import index as index_mod
 from .. import ratchet as ratchet_mod
 from .. import review as review_mod
 from .. import security as security_mod
+from .. import safety
 from .. import todo as todo_mod
+from .. import tools as tools_mod
 from .. import fileio, trajectories, workspace
 from ..edits import Result, parse_edits
 from ..llm import CancelledError, CircuitOpenError, LLMError
@@ -82,6 +84,8 @@ from .verify import (
     _new_static_errors,
     _post_edit_lint_incremental,
     _run_tests,
+    _restore_task_checks,
+    _strip_carried_context,  # noqa: F401 -- kept available to loop callers
     _static_enabled,
     _test_run_consent,
     _verify_unlaunchable,
@@ -380,26 +384,86 @@ _EVIDENCE_WORDS = re.compile(
     r"game)\b")
 
 
-def _evidence_hint(task: str) -> str:
-    """A task-text addendum for live-evidence tasks; empty for code tasks."""
+def _enabled_live_tools(cfg) -> tuple[str, ...]:
+    """Live-action tools this run can actually offer, in a stable order.
+
+    None keeps the legacy three-tool promise, so a 1-arg caller that
+    predates capability awareness never loses the hint. With a cfg, read the
+    SAME narrowed schema the model sees, so the hint can never promise an
+    action that is disabled for this run. A cfg too small for `schema_for`
+    (a test stub) falls back to its capability flags.
+    """
+    if cfg is None:
+        return ("run", "screenshot", "browser")
+    try:
+        named = set(tools_mod.schema_action_names(
+            tools_mod.schema_for(cfg)))
+    except Exception:
+        enabled = []
+        if getattr(cfg, "allow_shell", False):
+            enabled.append("run")
+        if getattr(cfg, "enable_run_test_in_gather", False):
+            enabled.append("run_test")
+        if getattr(cfg, "allow_screenshots", False):
+            enabled.append("screenshot")
+        if getattr(cfg, "allow_browser", False):
+            enabled.append("browser")
+        return tuple(enabled)
+    caps = {
+        "run": bool(getattr(cfg, "allow_shell", False)),
+        "run_test": True,
+        "screenshot": bool(getattr(cfg, "allow_screenshots", False)),
+        "browser": bool(getattr(cfg, "allow_browser", False)),
+    }
+    return tuple(name for name in ("run", "run_test", "screenshot", "browser")
+                 if name in named and caps[name])
+
+
+def _evidence_hint(task: str, cfg=None) -> str:
+    """A task-text addendum for live-evidence tasks; empty for code tasks.
+
+    `cfg=None` preserves the legacy three-tool hint. With a cfg, the hint
+    names ONLY the live tools this run enables: a task is never told to open
+    the browser when `browser` is disabled.
+    """
     low = (task or "").lower()
     if not _EVIDENCE_WORDS.search(low):
         return ""
-    hint = ("\n\nEVIDENCE: this task is about live behavior. The `run`, "
-            "`screenshot`, and `browser` tools exist ONLY in the lookup "
-            "phase; the final answer phase has no tools. Launch the app and "
-            "capture the evidence while gathering, before you answer -- a "
-            "verification postponed to the answer phase cannot happen, and "
-            "reporting the task done without that evidence fails it.")
-    if _VISUAL_TITLE.search(low):
+    enabled = _loop_attr("_enabled_live_tools", _enabled_live_tools)(cfg)
+    if not enabled:
+        return ""
+    listed = ", ".join(f"`{name}`" for name in enabled)
+    hint = (f"\n\nEVIDENCE: this task is about live behavior. The {listed} "
+            "tool(s) exist ONLY in the lookup phase; the final answer phase "
+            "has no tools. Launch the app and capture the evidence while "
+            "gathering, before you answer -- a verification postponed to the "
+            "answer phase cannot happen, and reporting the task done without "
+            "that evidence fails it.")
+    visual = [name for name in ("browser", "screenshot") if name in enabled]
+    if _VISUAL_TITLE.search(low) and visual:
         # The gate below demands an OBSERVATION for these titles, so say so
         # up front: models otherwise start the server with `run`, see it come
-        # up, and report the page verified.
-        hint += (" This title asks what the page/canvas SHOWED, so a `run` "
-                 "that only starts the process is not the evidence: open the "
-                 "URL with `browser` (or `screenshot` a desktop window) and "
-                 "quote what it returned -- page text, canvas size, console "
-                 "or network errors.")
+        # up, and report the page verified. Name only an enabled tool.
+        if "browser" in visual and "screenshot" in visual:
+            observe = ("open the URL with `browser` (or `screenshot` a "
+                       "desktop window) ")
+        elif "browser" in visual:
+            observe = "open the URL with `browser` "
+        else:
+            observe = "`screenshot` the app window "
+        started = ("a `run` that only starts the process"
+                   if "run" in enabled else "starting the process")
+        hint += (f" This title asks what the page/canvas SHOWED, so {started} "
+                 f"is not the evidence: {observe}and quote what it returned "
+                 "-- page text, canvas size, console or network errors.")
+    elif _VISUAL_TITLE.search(low):
+        # The title asks about rendered output, but no visual-observation
+        # tool exists in this run: never promise one. Keep the task scoped
+        # to the enabled tools and static/unit-test verification.
+        hint += (" This title asks about rendered output, but no visual-"
+                 "observation tool is enabled in this run; gather what you "
+                 "can with the tools above and with static checks or unit "
+                 "tests instead.")
     return hint
 
 
@@ -523,6 +587,137 @@ def _evidence_miss_is_procedural(task: str, tr) -> bool:
     repair task after a product nobody measured."""
     return (not _loop_attr("_used_live_evidence", _used_live_evidence)(getattr(tr, "steps", ()))
             or (_needs_visual_evidence(task) and not _observed_the_app(tr)))
+
+
+_DISABLED_TOOL_BLOCKER_RES = (
+    re.compile(r"\ballow_browser is off\b", re.IGNORECASE),
+    re.compile(r"\ballow_screenshots is off\b", re.IGNORECASE),
+    re.compile(r"\ballow_shell is off\b", re.IGNORECASE),
+    re.compile(r"\bbrowser tool is disabled\b", re.IGNORECASE),
+    re.compile(r"\bscreenshot tool is disabled\b", re.IGNORECASE),
+)
+_MISSING_BINARY_BLOCKER_RES = (
+    re.compile(r"\bCreateProcessAsUserW failed\s*\(winerror\s*2\)", re.IGNORECASE),
+    re.compile(r"\bexecutable\s+not\s+found\b", re.IGNORECASE),
+    re.compile(r"\bcommand\s+not\s+found\b", re.IGNORECASE),
+    re.compile(
+        r"\bis not recognized as an internal or external command\b",
+        re.IGNORECASE),
+    re.compile(r"\bExecutable doesn['’]t exist\b", re.IGNORECASE),
+)
+_FILE_NOT_FOUND_RE = re.compile(r"\bFileNotFoundError\b", re.IGNORECASE)
+_LAUNCH_CONTEXT_RE = re.compile(
+    r"\b(?:subprocess|Popen|CreateProcess|spawn|executable|command|"
+    r"launch(?:er|ing)?|browser binary|playwright)\b",
+    re.IGNORECASE)
+
+
+def _environment_blocker_reason(task: str, tr, cfg=None) -> str:
+    """Return a short, redacted explanation for an environmental evidence gap.
+
+    A genuine FAILED verdict with live evidence is deliberately not treated as
+    a blocker. Capability checks run first, followed by deterministic tool or
+    executable launch errors from the result's report, steps, or blockers.
+    """
+    if cfg is not None:
+        needs_visual = _loop_attr(
+            "_needs_visual_evidence", _needs_visual_evidence)(task)
+        needs_live = _loop_attr(
+            "_needs_live_evidence", _needs_live_evidence)(task)
+        if (needs_visual
+                and not (getattr(cfg, "allow_browser", False)
+                         or getattr(cfg, "allow_screenshots", False))):
+            return safety.redact(
+                "disabled visual tools (allow_browser and allow_screenshots are off)")
+        if (needs_live
+                and not (getattr(cfg, "allow_shell", False)
+                         or getattr(cfg, "allow_browser", False)
+                         or getattr(cfg, "allow_screenshots", False))):
+            return safety.redact(
+                "disabled live execution tools (allow_shell, allow_browser, "
+                "and allow_screenshots are off)")
+
+    pieces = [str(getattr(tr, "reply", "") or "")]
+    steps = getattr(tr, "steps", ()) or ()
+    if isinstance(steps, str):
+        pieces.append(steps)
+    else:
+        pieces.extend(str(step) for step in steps if step is not None)
+    blockers = getattr(tr, "blockers", ()) or ()
+    if isinstance(blockers, str):
+        pieces.append(blockers)
+    elif isinstance(blockers, dict):
+        pieces.extend(str(item) for item in (*blockers.keys(),
+                                             *blockers.values())
+                      if item is not None)
+    else:
+        try:
+            pieces.extend(str(blocker) for blocker in blockers
+                          if blocker is not None)
+        except TypeError:
+            pieces.append(str(blockers))
+
+    text = "\n".join(pieces)
+    if any(pattern.search(text) for pattern in _DISABLED_TOOL_BLOCKER_RES):
+        return safety.redact("a required live tool is disabled")
+    if any(pattern.search(text) for pattern in _MISSING_BINARY_BLOCKER_RES):
+        if re.search(r"\bExecutable doesn['’]t exist\b", text, re.IGNORECASE):
+            return safety.redact("the Playwright browser executable is missing")
+        return safety.redact("a required runtime or tool executable is missing")
+
+    # FileNotFoundError is common in product tests too. Only retire it when
+    # the same local passage identifies an external command/process launch;
+    # a test's missing fixture or application data remains a real failure.
+    for match in _FILE_NOT_FOUND_RE.finditer(text):
+        context = text[max(0, match.start() - 180):match.end() + 260]
+        if _LAUNCH_CONTEXT_RE.search(context):
+            return safety.redact(
+                "a required runtime or tool executable is missing")
+    return ""
+
+
+def _build_procedural_retry_note(drove: bool, cfg=None) -> str:
+    """Build a procedural retry note that only promises enabled live tools."""
+    if cfg is None:
+        return _VISUAL_RETRY_NOTE if drove else _VERIFY_RETRY_NOTE
+
+    enabled = _loop_attr("_enabled_live_tools", _enabled_live_tools)(cfg)
+    tools = set(enabled)
+    listed = ", ".join(f"`{name}`" for name in enabled)
+    if drove:
+        visual = [name for name in ("browser", "screenshot")
+                  if name in tools]
+        if visual:
+            if len(visual) == 2:
+                observe = ("Open the URL with `browser` or capture the "
+                           "desktop window with `screenshot`.")
+            elif visual[0] == "browser":
+                observe = "Open the URL with `browser`."
+            else:
+                observe = "Capture the desktop window with `screenshot`."
+        else:
+            observe = ("No visual-observation tool is enabled; use the "
+                       "available evidence sources without claiming a visual "
+                       "observation.")
+        return (
+            "### RETRY -- THE PREVIOUS ATTEMPT RAN THE APP BUT NEVER LOOKED "
+            "AT IT\n"
+            "The previous attempt drove the app but did not observe the "
+            "requested result. "
+            + observe
+            + (" Use only enabled lookup tools: " + listed + "."
+               if listed else " No live lookup tools are enabled.")
+            + " Report the observed evidence and its VERDICT line; if an "
+              "enabled tool fails, quote its exact error.")
+
+    return (
+        "### RETRY -- THE PREVIOUS ATTEMPT NEVER RAN THE CHECK\n"
+        "The previous attempt did not drive the app, so it gathered no live "
+        "evidence. Use only enabled lookup tools: "
+        + (listed if listed else "none are enabled")
+        + ". Run the check during lookup and report its evidence with a "
+          "VERDICT line. If an enabled tool fails, quote its exact error.")
+
 
 def install_modules(packages: list[str], root: Path) -> tuple[bool, str]:
     """pip-install the distributions for `packages` into THIS interpreter's
@@ -1640,6 +1835,24 @@ def _run_ladder(root: Path, cfg, client, agent, idx, task: str, *,
                 apply: bool = True, review: bool = False,
                 answer_system: str | None = None,
                 is_repair: bool = False) -> TaskResult:
+    """Run a task ladder while keeping inferred verification flags task-local."""
+    saved_checks: dict[str, bool] | None = None
+    try:
+        if apply and not review and not is_repair:
+            saved_checks = _loop_attr(
+                "_infer_task_checks", _infer_task_checks)(root, cfg, task)
+        return _run_ladder_inner(
+            root, cfg, client, agent, idx, task, apply=apply, review=review,
+            answer_system=answer_system, is_repair=is_repair)
+    finally:
+        _loop_attr(
+            "_restore_task_checks", _restore_task_checks)(cfg, saved_checks)
+
+
+def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
+                apply: bool = True, review: bool = False,
+                answer_system: str | None = None,
+                is_repair: bool = False) -> TaskResult:
     """`_run_task_once`, plus the bounded recovery ladder: an unreachable or
     failing worker falls over to the `fallback` role's model, and a task that
     ends with NO edit applied gets one more attempt on the `escalate` role's
@@ -1654,10 +1867,6 @@ def _run_ladder(root: Path, cfg, client, agent, idx, task: str, *,
     from .. import roles as roles_mod
     from ..llm import BudgetExceeded, CancelledError
     cfg._task_mutations = []      # a fresh gather-mutation ledger per task
-    if apply and not review and not is_repair:
-        # BUG-211/216: a task that names its test/DOM command owes that
-        # check; repair prompts are harness diagnostics, not user text.
-        _infer_task_checks(root, cfg, task)
     # Files that exist BEFORE this task's gather: the repair test-lock (#46)
     # protects exactly these test files, never ones the task itself creates.
     _files = getattr(idx, "files", None)
@@ -2806,6 +3015,22 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
         the same, still-unchecked task up again, "retire" when the caller must
         count and mark the failure, and "" when the miss is NOT procedural
         and the normal remediation/failure path applies."""
+        blocker = _loop_attr(
+            "_environment_blocker_reason",
+            _environment_blocker_reason)(task, tr, cfg)
+        if blocker:
+            events_mod.get(root, cfg).emit(
+                "verification_retired",
+                reason=safety.redact("environment_blocker")[:120],
+                detail=safety.redact(blocker)[:120],
+                task=safety.redact(task)[:120])
+            print("  [verification check blocked by the environment: "
+                  f"{blocker} -- retiring as unverified and continuing]",
+                  file=sys.stderr)
+            workspace.log_event(
+                root, f"verification check retired (environment blocker): "
+                      f"{blocker}", "WARN")
+            return "retire"
         if not _loop_attr("_evidence_miss_is_procedural", _evidence_miss_is_procedural)(task, tr):
             return ""
         drove = _loop_attr("_used_live_evidence", _used_live_evidence)(tr.steps)
@@ -2814,8 +3039,9 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
         tries = retried.get(task, 0)
         if tries < _MAX_TASK_RETRIES:
             retried[task] = tries + 1
-            retry_note[:] = [_VISUAL_RETRY_NOTE if drove
-                             else _VERIFY_RETRY_NOTE]
+            retry_note[:] = [_loop_attr(
+                "_build_procedural_retry_note",
+                _build_procedural_retry_note)(drove, cfg)]
             print(f"  [verification task failed: {miss} -- but {gap}, so the "
                   f"failure describes the check run, not the product; "
                   f"re-running it once]", file=sys.stderr)
@@ -2992,7 +3218,14 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
         _loop_attr("_capture_lang_baseline", _capture_lang_baseline)(root, cfg)
 
         investigate = _loop_attr("_is_investigation_task", _is_investigation_task)(task)
-        task_for_agent = task + _loop_attr("_evidence_hint", _evidence_hint)(task)
+        # Pass cfg so the hint never promises a disabled live tool; a 1-arg
+        # monkeypatched _evidence_hint keeps working through the fallback.
+        _eh = _loop_attr("_evidence_hint", _evidence_hint)
+        try:
+            _hint = _eh(task, cfg)
+        except TypeError:
+            _hint = _eh(task)
+        task_for_agent = task + _hint
         if goal:
             task_for_agent = (
                 "ORIGINAL USER GOAL (background -- the CURRENT TASK below is "
@@ -3599,6 +3832,15 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
 
         miss = _loop_attr("_evidence_failure", _evidence_failure)(task, tr)
         if miss:
+            outcome = procedural_rerun(task, tr, miss)
+            if outcome == "rerun":
+                continue
+            if outcome == "retire":
+                failed += 1
+                _loop_attr("mark_failed", mark_failed)(
+                    plan_path, task, notify=plan_changed)
+                repair_outcome.pop(task, None)
+                continue
             if offer_remediation(task, tr, miss):
                 continue        # the check stays unchecked; the repair
                                 # task runs next, then it retries

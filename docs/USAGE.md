@@ -196,6 +196,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito goal [PROJ] -c "..."` | Continuous `/goal` loop: iterate until the condition holds, with deterministic gates and an optional scout/verifier check, bounded by `--max-iterations` (default 10), `--max-cost` and `--max-minutes` (default 30). `--verify CMD` runs after each iteration; `--no-verifier` skips the model check; `--json` prints one summary object |
 | `pedacito plan --check [PLAN] [PROJECT]` | Validate a checklist against the index before an Auto or Complex run; `--impact` previews callers and tests. Exit 0 clean/warnings, 1 definite errors, 2 invalid. `pedacito plan --init [PROJECT]` writes a starter `PLAN.md` (refuses to overwrite without `--force`), and a missing checklist hints at both `--plan FILE` and `--init` |
 | `pedacito autopsy --last [PROJECT]` | Classify why the last run failed, from its recorded typed events; read-only, no model call. Exit 0 always |
+| `pedacito debug-report [PROJECT]` | Write a standardized, redacted Debug Report for sharing by hand (`--run ID`, `--out FILE`, `--no-model`, `--json`). Nothing is uploaded; see [`debug-report`](#debug-report-a-shareable-redacted-report) |
 | `pedacito tools [PROJECT] [--task TEXT]` | Show which tools the model is offered for a task, the reason each is on or off, and its permission; read-only. `--allow-tool NAME` on `ask`/`auto` restores one pruned tool for that task only |
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Show a run's prompt budget and provenance: section order, token counts, counting method, hashes and dispositions. `--compare` diffs ids/hashes/counts against an earlier run; never prompt text |
 | `pedacito new DIR -t "..."` | Start a project from scratch |
@@ -205,7 +206,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito acp [PROJ]` | Agent Client Protocol (JSON-RPC 2.0) over stdin/stdout: `initialize` (advertising protocol `0.5.2` and its capabilities), `session/new`, `session/prompt` with text/`@file`/image blocks, streamed `session/update` notifications and `session/request_permission` round-trips; the same warm engine as `rpc` |
 | `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions, with HTTP/SSE control, Blackboard and optional Permission Relay endpoints. Bearer-token authenticated; `--channels` selects configured relay channels |
 | `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervise live daemon/background sessions: list them, attach a client, queue a steering message, cancel one, or show its redacted diff. `list` exits 0 with an empty list when no daemon runs |
-| `pedacito sessions [--json]` | Alias of `pedacito agents list`: list the live daemon/background sessions (empty when no daemon runs) |
+| `pedacito sessions [list\|search\|rename\|pin\|unpin\|archive\|unarchive\|gc\|prune-worktrees\|worktree] [TARGET] [VALUE] [--json]` | Find and manage SessionStore sessions: list (default), full-text search, rename, pin, archive, retention `gc`, and worktree merge-back. Bare `pedacito sessions` with no action still lists the live daemon/background sessions, as `pedacito agents list`. See [`sessions`](#sessions-find-pin-archive-and-clean-up) |
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Local cron tasks (no OS registration). `add --id NAME --cron '0 3 * * *' --project . -t '...'`; every triggered run is worktree-isolated, D14 sandbox-gated and budget-capped (`--max-cost`, `--max-minutes`) |
 | `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--max-cost 0.50] [--max-minutes 5] [--once [--wait]] [--json]` | Debounced file-triggered tasks. The `os.scandir` snapshotter skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks; each run uses the same worktree + sandbox + budget guard. `--once` is an instant script/CI check (`"waited": false` in JSON); `--once --wait` polls until the first matching change or `--max-minutes`, then fires once and exits |
 | `pedacito how "..."` | Built-in help for the CLI, the GUI, and settings |
@@ -1044,6 +1045,155 @@ treated as failures.
 Exit codes: `0` clean or warnings only, `1` definite errors, `2` an invalid
 plan (unreadable, too large, without checklist tasks, or escaping its project).
 Auto and Complex stop only on `1` or `2`; warnings do not block a run.
+
+### `debug-report`: a shareable, redacted report
+
+```bash
+pedacito debug-report .                                  # Markdown on stdout
+pedacito debug-report . --no-model --out .pedacito/debug-report.md
+pedacito debug-report . --run SESSION_ID --json          # packet and report as JSON
+pdc debug-report .                                       # the same command, short name
+```
+
+`debug-report` writes one fixed Markdown report, ready to paste into an issue,
+chat or email. It has five sections: **Environment & Config** (OS, Python,
+toolchain, model and provider, capability flags), **Failure Timeline** (the
+autopsy category, the plan counts and the redacted log tail), **Classified
+Findings** (each with its citation and evidence), **Suspected Harness vs.
+Environment Causes** (a suspected bucket and next actions), and **Redacted
+Evidence Excerpts** (the typed autopsy evidence plus redaction counts). The
+`model_status` field says which diagnosis you got: `ok` (the model
+classified it), `fallback` (the model failed or its answer was malformed, so
+the deterministic diagnosis was used) or `skipped` (`--no-model`).
+
+The deterministic packet is always built offline. A model diagnosis is
+attempted unless you pass `--no-model`, and it uses the model you have
+configured. If that model is a hosted endpoint, the redacted packet is sent to
+it; use `--no-model` for a fully offline report.
+
+Redaction runs locally before anything is written. It masks API keys and
+tokens, HTTP `Authorization`, `Cookie` and `x-api-key` header values, OS
+usernames (`<USER>`), home directories (`<HOME>`) and project paths
+(`<PROJECT>`). Keep the report readable with `--out`: a relative path must
+stay inside the project, `.md` is expected (`.json` with `--json`), and the
+write passes the sensitive-file gate. The command exits `0` on success, `2`
+when `--out` is refused or has the wrong suffix, and `1` when the write fails.
+
+**Sharing is always manual.** The report never contacts GitHub or any other
+service, and no telemetry is sent. Review the file before you share it.
+
+In the GUI, the **Project ▾ → Debug Report…** item (also reachable from the
+"Why did this fail?" dialog and the Run Report finish card) opens the same
+report in a modal. The banner states that it is redacted locally and that
+nothing is sent automatically. The **Include model diagnosis (uses active
+model)** box is on by default; untick it for an offline report, then choose
+**Regenerate**. A status line shows the model status and the redaction counts.
+Use **Copy Markdown** to copy it, or **Save .md** to download it. The modal
+writes the text with `textContent` only.
+
+### `sessions`: find, pin, archive and clean up
+
+```bash
+pedacito sessions --json                                  # live daemon/background sessions (as agents list)
+pedacito sessions list [--archived] [--pinned] [--limit 20]
+pedacito sessions search "flaky test" [--scope repo|worktrees|all]
+pedacito sessions search -q "retry budget" --branch main
+pedacito sessions list --from-pr 123                      # sessions opened for one pull request
+pedacito sessions rename SESSION_ID "Auth refactor"
+pedacito sessions pin SESSION_ID / unpin SESSION_ID
+pedacito sessions archive SESSION_ID / unarchive SESSION_ID
+pedacito sessions gc [--dry-run] [--archive-days N] [--tool-days N] [--scratch-days N]
+pedacito sessions prune-worktrees [--dry-run] [--force]
+pedacito sessions worktree diff NAME
+pedacito sessions worktree merge NAME [--target-branch BRANCH] [--delete-after]
+pedacito sessions worktree cherry-pick NAME [--target-branch BRANCH] [--delete-after]
+pedacito sessions worktree delete NAME [--force] [--keep-branch]
+```
+
+`pedacito sessions` searches the SessionStore (`.pedacito/sessions.db`). Its
+full-text index (SQLite FTS5) covers turn content and titles. `search` and
+`-q`/`--search` are the same query. Each result shows the id, title, branch,
+pin and archive state, and last activity. Use `--json` for one object.
+
+- `--scope` chooses the stores to query: `repo` (default), `worktrees`, or `all`
+  (the project plus its Pedacito worktrees).
+- `--branch NAME` keeps sessions recorded on one git branch. `--from-pr URL_OR_NUM`
+  keeps sessions linked to one pull request.
+- `--archived` includes archived sessions. `--pinned` keeps only pinned ones.
+  Archived sessions are hidden by default.
+- `pin` and `unpin` mark a session as kept. A pinned session is never archived or
+  compacted by `gc`.
+- `archive` and `unarchive` hide a session from the default list without deleting
+  it. `rename` changes its title.
+
+**Retention (`gc`).** `pedacito sessions gc` applies three retention rules from
+the config keys [`session_auto_archive_days`, `session_tool_output_gc_days` and
+`scratch_max_age_days`](CONFIG.md):
+
+| Rule | Default | What it does |
+|---|---|---|
+| `session_auto_archive_days` | `30` | Archives unpinned sessions whose last activity is older than N days. |
+| `session_tool_output_gc_days` | `14` | Replaces bulky old `tool` output with a short receipt. `summary`, `user` and `assistant` turns are never touched. |
+| `scratch_max_age_days` | `7` | Removes `.pedacito/scratch/*.log` files older than N days, skipping symlinks and junctions. |
+
+Set a rule to `0` to disable it. `--archive-days`, `--tool-days` and
+`--scratch-days` override the config for one run. `--dry-run` reports what
+would change and mutates nothing. Run `gc --dry-run` first.
+
+**Worktrees.** Background and `--worktree` sessions leave a worktree under
+`.pedacito/worktrees/`. The worktree commands work on it:
+
+- `worktree diff NAME` shows what the worktree changed against the main checkout.
+- `worktree merge NAME` and `worktree cherry-pick NAME` bring its commits back.
+  Both refuse when the main checkout has uncommitted changes, and when the diff
+  holds secrets. Pass `--allow-secrets` only after you have reviewed the diff.
+  `--target-branch` names the branch to land on. A conflict is aborted, and the
+  main checkout is restored. `--delete-after` removes the worktree and its
+  branch after a successful merge.
+- `worktree delete NAME` removes a worktree. A dirty worktree needs `--force`,
+  and `--keep-branch` keeps its git branch.
+- `prune-worktrees` removes orphaned worktrees whose owning session has ended and
+  that have no uncommitted changes. Ownership is checked across processes, using
+  the owner PID recorded in the worktree. `--dry-run` lists them without removing
+  anything.
+
+The same actions are in the TUI (`/worktree`) and the GUI (see the next section).
+
+### Session tabs, switcher, queue and worktrees (v0.5.4)
+
+- **GUI session tabs and sidebar.** Each GUI tab is its own session with its own
+  routes, so a long run in one tab does not block another. Tabs survive a reload.
+  The **Sessions** sidebar lists saved sessions with a search box. Clicking one
+  opens it in a tab. **+ New Tab** opens another session on the same project, and
+  tabs can be renamed and closed.
+- **Attention badges.** A tab shows a badge when a background session finishes or
+  needs a decision, so you can find it without switching tabs.
+- **GPU lease wait banner.** When a session is queued behind another session's
+  GPU model lease, its tab shows a banner with the wait. The banner clears when
+  the lease is granted. This is only a status display. It does not change the
+  lease.
+- **Per-session model and profile override.** One click on a tab's profile button
+  runs that tab on a different model or profile. Your saved config and the other
+  tabs are not changed.
+- **Busy-session prompt queue.** If you send a prompt while a session is busy, it
+  joins the **Prompt queue** drawer and runs in order when the current job
+  finishes. Edit or cancel a queued prompt there.
+- **TUI `Ctrl+K` fuzzy session switcher.** `Ctrl+K` opens a fuzzy finder over the
+  saved sessions. Type to filter, arrow keys to move, Enter to switch. `Ctrl+K`
+  used to kill to the end of the line. It now opens the switcher. Use `Ctrl+L`
+  to force a full repaint.
+- **`/context import <id>`.** Brings a closed session into the current one. It
+  imports a bounded, redacted summary and decision block, not its raw turns, so
+  the current prompt stays small. Use `@session:<id>` to pin the same summary
+  into one prompt.
+- **`/queue` (TUI).** `/queue` lists the prompts waiting behind a busy session.
+  `/queue add TEXT`, `/queue edit N TEXT`, `/queue cancel N` and `/queue clear`
+  change them.
+- **`/worktree` (TUI and GUI).** `/worktree list`, `diff NAME`, `merge NAME`,
+  `cherry-pick NAME`, `delete NAME` and `prune`, with the same safety checks as
+  the CLI. In the GUI, **Worktrees** lists each worktree with a dirty flag, **Diff**
+  shows its changes, **Merge / Cherry-Pick** brings them back, **Delete** removes
+  it, and **Prune orphaned** runs the prune.
 
 ### `autopsy` and `tools`: why a run failed, and which tools were offered
 

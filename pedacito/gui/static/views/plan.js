@@ -345,6 +345,8 @@ function InterleavedFeed({ items }) {
               ${c.summary ? html`<div class="ilv-msg">${c.summary}</div>` : null}
               <div class="ilv-meta">${c.turns || 0} ${PDC.t('gui.activity.turns', null, 'turns')} \u00B7 ${c.tool_calls || 0} ${PDC.t('gui.activity.tool_calls', null, 'tool calls')}${c.changed_files && c.changed_files.length ? ' \u00B7 ' + c.changed_files.join(', ') : ''}</div>
               ${c.error ? html`<div class="ilv-msg bad">${c.error}</div>` : null}
+              <div class="ilv-meta"><button class="small ghost" onClick=${() => PDC.openDebugReport && PDC.openDebugReport()}
+                title=${PDC.t('gui.debug_report.button_title', null, 'build a redacted report to copy or save yourself; nothing is sent')}>${PDC.t('gui.debug_report.button', null, 'Debug Report')}</button></div>
             </div>`;
           return null;
         })}

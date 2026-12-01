@@ -469,6 +469,9 @@ class InputMixin:
         """Insert sanitized bracketed-paste text at cursor without submitting."""
         normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
         cleaned = _untrusted_text(normalized)
+        if self._switcher_open:
+            self._switcher_set_query(self._switcher_query + cleaned.replace("\n", " "))
+            return self.input_buf
         if cleaned:
             self._insert_text(cleaned)
         return self.input_buf
@@ -875,6 +878,8 @@ class InputMixin:
                    row: int | None = None) -> bool:
         """Apply one parsed key event to the prompt or viewport."""
         key = str(key)
+        if getattr(self, "_switcher_open", False):
+            return self._switcher_handle_key(key)
         width, height = self._size()
         half = max(1, self._transcript_viewport_height(height) // 2)
         side_half = max(1, self._body_height(height) // 2)
@@ -934,15 +939,7 @@ class InputMixin:
             else:
                 self.scroll_transcript(-half)
         elif key == "CTRL_K":
-            _start, end = self._line_bounds()
-            pos = max(0, min(int(self.cursor_pos), len(self.input_buf)))
-            if pos < end:
-                self.input_buf = self.input_buf[:pos] + self.input_buf[end:]
-            elif pos < len(self.input_buf):
-                # At end of a logical line: join with the following line.
-                self.input_buf = self.input_buf[:pos] + self.input_buf[pos + 1:]
-            self._sync_picker()
-            self._dirty = True
+            self._toggle_session_switcher()
         elif key == "CTRL_L":
             self._dirty = True
             self._redraw(force=True)

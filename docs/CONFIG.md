@@ -1452,5 +1452,8 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `keep_backups` | `0` | Backups kept by `pedacito prune`; 0 keeps everything. |
 | `checkpoint_quota_mb` | `0` | Ceiling on the checkpoint/snapshot/ratchet/backup bytes kept under `.pedacito/` (§3.7). 0 = unlimited (legacy). When set, a maintenance pass deletes oldest-eligible-first and never touches the active head, its ancestors, an in-flight WAL/recovery, the green frontier, safety snapshots or authored files; if the quota cannot be met safely, new snapshot-dependent writes stop and the run explains why. |
 | `log_max_bytes` | `2000000` | Rotate the event log after this many bytes. |
+| `session_auto_archive_days` | `30` | `pdc sessions gc` auto-archives unpinned sessions whose last activity is older than this many days. A pinned session is never touched. `0` disables auto-archiving. |
+| `session_tool_output_gc_days` | `14` | `pdc sessions gc` replaces bulky `tool` turn output older than this many days with a short receipt. `summary`, `user` and `assistant` turns are never touched. `0` disables tool-output compaction. |
+| `scratch_max_age_days` | `7` | `pdc sessions gc` removes `.pedacito/scratch/*.log` files older than this many days. Symlinks and junctions are skipped. `0` disables scratch pruning. |
 
 </details>

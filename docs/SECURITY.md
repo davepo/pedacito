@@ -966,6 +966,26 @@ in a daemon URL.
   project trust, the policy engine or the permission broker. An allowed tool still asks for
   each permission it needs.
 
+## Debug Report: local redaction and manual share
+
+- `pedacito debug-report`, `pdc debug-report`, the GUI "Debug Report…" modal and
+  `POST /api/debug-report` build the same Markdown report. Redaction happens locally,
+  before anything is shown or written. It masks API keys and provider tokens, HTTP
+  `Authorization`, `Proxy-Authorization`, `Cookie` and `x-api-key` header values, OS
+  usernames (`<USER>`), home directories (`<HOME>`) and project paths (`<PROJECT>`).
+  The report carries redaction counts so you can see what was masked.
+- **Zero auto-send.** A Debug Report is never uploaded. No code path calls the GitHub API,
+  opens a background channel, or sends telemetry, and no network request is made for the
+  report. The GUI modal offers only **Copy Markdown** and **Save .md**, and both are
+  manual. Review the report before you paste it into an issue, chat or email.
+- The model diagnosis is the one step that can leave the machine: it sends the already
+  redacted packet to the model you configured, which may be a hosted endpoint. Turn it off
+  with `--no-model`, or untick "Include model diagnosis" in the modal, for a fully offline
+  report. A model failure falls back to the deterministic diagnosis.
+- `--out` follows the same containment as other writes. A relative path must stay inside
+  the project, the suffix must be `.md` (or `.json` with `--json`), and the write passes
+  the sensitive-file gate. The GUI route is loopback-only and refuses a foreign `Origin`.
+
 ## MCP 2.0, pluggable web search and taint quarantine (v0.5.2)
 
 - **MCP 2.0** speaks protocol `2025-03-26` (accepting `2024-11-05`). Named servers may add
@@ -1032,6 +1052,33 @@ mobile-review PWA, strictly opt-in and read-only by default. The hard invariants
   opens an argv-only `ssh -N -L` tunnel and rejects leading `-` targets, so SSH option
   injection is impossible. The PWA service worker caches only the static UI shell, never
   API responses or tokens.
+
+## Session store, worktree lifecycle and prompt queue (v0.5.4)
+
+- **Redaction before indexing.** Turns pass through the same redactor before they
+  reach `sessions.db`, and the SQLite FTS5 index (`turns_fts`) holds only that redacted
+  text. A search result, a `@session:<id>` distilled summary and a `/context import`
+  block are therefore redacted too. Prompt queues (`/v1/sessions/<id>/queue` and the
+  GUI drawer) redact each queued prompt before it is emitted in a `queue_updated`
+  event or shown. The queue is capped at
+  20 prompts per session.
+- **Worktree merge and cherry-pick pre-flight.** Before a merge or cherry-pick lands
+  in the main checkout, the diff is scanned with `security.scan_text_for_secrets`. A
+  finding refuses the operation unless you pass `--allow-secrets` (CLI) after reviewing
+  the diff. The operation is also refused while the main checkout has uncommitted
+  changes. A conflict is aborted and the main checkout is restored.
+- **Cross-process orphan pruning.** `prune-worktrees` removes a worktree only when it
+  is contained under `.pedacito/worktrees/`, has no uncommitted changes (unless
+  `--force`), and its recorded owner PID is no longer alive (`is_pid_alive`). A
+  worktree another live process owns is never touched, even by a different
+  Pedacito process. Ownership is recorded atomically in `owner.pid`, and `--dry-run`
+  lists what would be removed without changing anything.
+- **Retention is bounded and reversible where possible.** `pdc sessions gc` archives
+  rather than deletes sessions. Pinned sessions are never archived or compacted, and
+  `summary`, `user` and `assistant` turns are never compacted. Scratch pruning skips
+  symlinks and junctions. Each retention rule is disabled by setting its key to `0`.
+- **Lease telemetry is read-only.** The lease wait banner and the `lease_waiting` event
+  report state only. They do not grant, revoke or evict a model lease.
 
 ## Reporting a vulnerability
 

@@ -370,6 +370,28 @@ textarea { resize: none; background: var(--surface); }
 #modelChip:hover, #indexChip:hover:not(:disabled), #usageChip:hover { border-color: var(--line2); }
 #phaseChip { letter-spacing: .5px; }
 
+/* WP-5403: compact amber GPU lease-wait pill + per-session profile override */
+.chip.lease-wait { border-color: var(--warning); color: var(--warning); }
+.chip.lease-wait b { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sess-profile { padding: 2px 8px; gap: 4px; }
+.sess-profile select { border: 0; background: transparent; color: inherit; font-size: 12px;
+  max-width: 160px; padding: 0; cursor: pointer; }
+.sess-profile select:disabled { cursor: default; opacity: .6; }
+
+/* WP-5403: busy-session prompt queue drawer above the composer */
+#promptQueue { display: flex; flex-direction: column; gap: 4px; margin: 2px 2px 6px;
+  padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-alt); }
+.queue-head { display: flex; align-items: center; gap: 8px; }
+.queue-head b { flex: none; font-size: 12px; letter-spacing: .3px; text-transform: uppercase; }
+.queue-head .grow, .queue-head span.muted { flex: 1; min-width: 0; }
+.queue-item { display: flex; align-items: center; gap: 8px; min-width: 0;
+  border-top: 1px solid var(--border); padding-top: 4px; }
+.queue-mode { flex: none; font-size: 10.5px; line-height: 16px; padding: 0 6px;
+  border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
+.queue-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-item button { flex: none; }
+
 .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; display: inline-block; }
 .dot.idle { background: var(--muted); }
 .dot.busy { background: var(--warning); animation: pulse 1s ease-in-out infinite; }
@@ -1643,3 +1665,29 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
      area inset for notches and home indicators. */
   body { padding-bottom: env(safe-area-inset-bottom, 0); }
 }
+
+/* GUI session tabs and the collapsible Sessions sidebar (WP-5402). */
+#sessionArea { flex: none; border-bottom: 1px solid var(--border); background: var(--surface); }
+.session-bar { display: flex; align-items: center; gap: 4px; padding: 4px 8px; overflow-x: auto; min-width: 0; }
+.sess-tab { display: flex; align-items: center; flex: none; max-width: 240px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-alt); }
+.sess-tab.on { border-color: var(--accent); background: var(--accent-soft); }
+.sess-tab-main { display: flex; align-items: center; gap: 6px; min-width: 0; border: 0; background: transparent; padding: 3px 8px; }
+.sess-tab-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 160px; }
+.sess-tab-close { border: 0; background: transparent; padding: 0 6px; color: var(--muted); }
+.sess-tab-close:hover { color: var(--danger); }
+.attn { flex: none; font-size: 11px; line-height: 16px; padding: 0 6px; border: 1px solid currentColor; border-radius: 999px; white-space: nowrap; }
+.attn-running { color: var(--accent); }
+.attn-waiting_permission { color: var(--warning); }
+.attn-done { color: var(--success); }
+.attn-failed { color: var(--danger); }
+.sess-side { display: flex; flex-direction: column; gap: 6px; max-height: 40vh; padding: 6px 8px 8px; border-top: 1px solid var(--border); }
+.sess-search { width: 100%; }
+.sess-list { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; }
+.sess-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; }
+.sess-row.archived { opacity: 0.6; }
+.sess-row-main { flex: 1; min-width: 0; }
+.sess-row-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.sess-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sess-snippet { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.sess-pill { flex: none; font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 999px; background: var(--surface-alt); color: var(--muted); white-space: nowrap; }
+.sess-row-actions { display: flex; flex: none; gap: 4px; }

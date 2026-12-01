@@ -19,13 +19,23 @@ tool output and free text never leave the log. Missing or old logs yield
 
 from __future__ import annotations
 
+import getpass
 import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
+from . import __version__
 from . import events as events_mod
-from . import safety
+from . import fileio, safety, security
 
 CATEGORIES = (
     "unread_edit", "format_error", "truncation", "schema_rejection",
@@ -180,10 +190,6 @@ def typed_category(ev: dict) -> str:
     return ""
 
 
-def _events_dir(root: Path) -> Path:
-    return Path(root) / ".pedacito" / events_mod.EVENT_DIR
-
-
 def _read_file(path: Path) -> list[dict]:
     out: list[dict] = []
     try:
@@ -205,16 +211,29 @@ def _read_file(path: Path) -> list[dict]:
 def _select_run(root: Path, run_id: str) -> tuple[list[dict], str] | None:
     """Events of one run and its id. `last` is the newest log file's final
     session; any other value matches a session id, a session prefix, or a log
-    file stem (the run's process)."""
-    d = _events_dir(root)
+    file stem (the run's process). Every file is contained with
+    `security.resolve_safe_path`, so an escaping symlink/junction is skipped."""
+    try:
+        d = security.resolve_safe_path(
+            root, f".pedacito/{events_mod.EVENT_DIR}")
+    except (security.SecurityError, OSError, ValueError):
+        return None
     if not d.is_dir():
         return None
     try:
         files = sorted(d.glob("*.jsonl"), key=lambda p: p.name, reverse=True)
     except OSError:
         return None
-    wanted = str(run_id or "last").strip() or "last"
+    safe_files: list[tuple[Path, str]] = []
     for path in files[:_MAX_FILES]:
+        rel = f".pedacito/{events_mod.EVENT_DIR}/{path.name}"
+        try:
+            safe_files.append((security.resolve_safe_path(root, rel),
+                               path.name))
+        except (security.SecurityError, OSError, ValueError):
+            continue
+    wanted = str(run_id or "last").strip() or "last"
+    for path, _name in safe_files:
         evs = _read_file(path)
         if not evs:
             continue
@@ -326,3 +345,1131 @@ def payload(result: Autopsy) -> dict:
         "next_steps": list(result.next_steps),
         "incomplete": bool(result.incomplete),
     }
+
+
+# =====================================================================
+# WP-5305: standardized shareable debug report
+# =====================================================================
+#
+# Everything below is local and deterministic except the optional diagnosis
+# pass. A packet is assembled from files already under the project root, each
+# read through `security.resolve_safe_path`; every collected and synthesized
+# string goes through `redact_debug_text` before it is stored or rendered.
+
+DEBUG_REPORT_SCHEMA = "pedacito.debug-report/1"
+
+DEBUG_CATEGORIES = (
+    "Environment Blocker",
+    "Capability/Config Mismatch",
+    "Harness Bug",
+    "Project Code Defect",
+)
+
+DEBUG_DIAGNOSIS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["findings", "suspected_cause_bucket", "next_actions"],
+    "properties": {
+        "findings": {
+            "type": "array",
+            "maxItems": 6,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["category", "summary", "citation", "evidence"],
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": list(DEBUG_CATEGORIES),
+                    },
+                    "summary": {"type": "string", "maxLength": 240},
+                    "citation": {"type": "string", "maxLength": 160},
+                    "evidence": {"type": "string", "maxLength": 200},
+                },
+            },
+        },
+        "suspected_cause_bucket": {
+            "type": "string",
+            "enum": list(DEBUG_CATEGORIES) + ["Unverified"],
+        },
+        "next_actions": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {"type": "string", "maxLength": 160},
+        },
+    },
+}
+
+_MAX_FINDINGS = 6
+_MAX_ACTIONS = 4
+_MAX_LOG_LINES = 60
+_MAX_LOG_LINE_CHARS = 500
+_MAX_SESSIONS = 5
+_MAX_PROMPT_REPORTS = 3
+_MAX_JSON_LIST = 40
+_MAX_JSON_KEYS = 60
+_MAX_JSON_STRING = 400
+_MAX_MODEL_PACKET_CHARS = 9000
+
+_HEADER_RE = re.compile(
+    r"(?im)\b(?P<name>Authorization|Proxy-Authorization|x-api-key|Cookie)"
+    r"\s*:\s*(?P<value>[^\r\n]+)")
+_HOME_WIN_RE = re.compile(
+    r"(?i)\b[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s\"'<>]+")
+_HOME_POSIX_RE = re.compile(
+    r"(?<![\w.])/(?:home|Users)/[^/\s\"'<>]+")
+_TASK_CHECK_RE = re.compile(r"^\s*[-*]\s*\[([ xX!])\]\s*(.+?)\s*$")
+_LOUD_RE = re.compile(r"(?i)\b(error|warn|failed|failure|traceback|exception)\b")
+
+# Harness prompt dumps written verbatim to `log.txt` are not run evidence: they
+# only crowd out the timestamped log tail. The interface-contract block is the
+# largest offender, but the goal preamble and the "earlier notes" notice are
+# the same class of noise.
+_CONTRACT_START = "[PROJECT INTERFACE CONTRACTS"
+_CONTRACT_END = "[END INTERFACE CONTRACTS]"
+_LOG_NOISE_MARKERS = (
+    "Earlier notes predate these writes",
+    "ORIGINAL USER GOAL",
+)
+
+
+def _filter_log_lines(lines: list[str]) -> list[str]:
+    """Drop interface-contract dumps and prompt boilerplate from log lines."""
+    kept: list[str] = []
+    in_contract = False
+    for line in lines:
+        if in_contract:
+            if _CONTRACT_END in line:
+                in_contract = False
+            continue
+        if _CONTRACT_START in line:
+            in_contract = _CONTRACT_END not in line
+            continue
+        if any(marker in line for marker in _LOG_NOISE_MARKERS):
+            continue
+        kept.append(line)
+    return kept
+
+
+@dataclass(frozen=True)
+class DebugFinding:
+    """One diagnosis finding, cited against the packet it came from."""
+
+    category: str
+    summary: str
+    citation: str
+    evidence: str
+
+
+@dataclass(frozen=True)
+class DebugPacket:
+    """The deterministic, redacted diagnostic snapshot for one project."""
+
+    schema: str
+    generated_at: str
+    pedacito_version: str
+    run_id: str
+    autopsy: dict[str, Any]
+    environment: dict[str, Any]
+    capabilities: dict[str, Any]
+    log_tail: tuple[str, ...]
+    plan_progress: dict[str, Any]
+    recent_sessions: tuple[dict[str, Any], ...]
+    prompt_reports: tuple[dict[str, Any], ...]
+    tool_stats: dict[str, Any]
+    micro_facts: dict[str, Any]
+    redaction_stats: dict[str, int]
+
+
+@dataclass(frozen=True)
+class DebugReport:
+    """A rendered debug report plus the findings that shaped it."""
+
+    schema: str
+    packet: DebugPacket
+    markdown: str
+    findings: tuple[DebugFinding, ...]
+    model_used: str
+    model_status: str
+    redaction_stats: dict[str, int]
+    model_fallback_reason: str = ""
+
+
+def _bump(stats: dict[str, int] | None, key: str, amount: int = 1) -> None:
+    if stats is not None and amount:
+        stats[key] = int(stats.get(key, 0)) + int(amount)
+
+
+def _scrub_headers(text: str, stats: dict[str, int] | None) -> str:
+    """Mask the value of HTTP authentication/cookie headers."""
+
+    def repl(match: re.Match[str]) -> str:
+        _bump(stats, "headers")
+        return f"{match.group('name')}: <REDACTED>"
+
+    return _HEADER_RE.sub(repl, text)
+
+
+def _path_variants(path: Path) -> set[str]:
+    raw = str(path)
+    return {v for v in {raw, raw.replace("\\", "/"), Path(raw).as_posix()}
+            if len(v) > 3}
+
+
+def _scrub_home(text: str, root: Path | None,
+                stats: dict[str, int] | None) -> str:
+    """Replace the current home (and any Windows/POSIX home) with `<HOME>`."""
+    out = text
+    home_hits = 0
+    try:
+        home = Path.home()
+    except (OSError, RuntimeError):
+        home = None
+    if home is not None:
+        flags = re.IGNORECASE if os.name == "nt" else 0
+        for variant in sorted(_path_variants(home), key=len, reverse=True):
+            out, n = re.subn(re.escape(variant), "<HOME>", out, flags=flags)
+            home_hits += n
+    out, n = _HOME_WIN_RE.subn("<HOME>", out)
+    home_hits += n
+    out, n = _HOME_POSIX_RE.subn("<HOME>", out)
+    home_hits += n
+    _bump(stats, "home_paths", home_hits)
+
+    if root is not None:
+        try:
+            resolved = Path(root).expanduser().resolve()
+        except (OSError, RuntimeError):
+            resolved = None
+        if resolved is not None and str(resolved) not in ("", os.sep):
+            flags = re.IGNORECASE if os.name == "nt" else 0
+            project_hits = 0
+            for variant in sorted(_path_variants(resolved), key=len,
+                                  reverse=True):
+                out, n = re.subn(re.escape(variant), "<PROJECT>", out,
+                                 flags=flags)
+                project_hits += n
+            _bump(stats, "project_paths", project_hits)
+    return out
+
+
+def _usernames() -> tuple[str, ...]:
+    names: set[str] = set()
+    for candidate in (getpass.getuser(),
+                      os.environ.get("USER"),
+                      os.environ.get("USERNAME"),
+                      os.environ.get("LOGNAME")):
+        value = str(candidate or "").strip()
+        if len(value) >= 2:
+            names.add(value)
+    try:
+        home_name = Path.home().name.strip()
+        if len(home_name) >= 2:
+            names.add(home_name)
+    except (OSError, RuntimeError):
+        pass
+    return tuple(sorted(names, key=len, reverse=True))
+
+
+def _scrub_usernames(text: str, stats: dict[str, int] | None) -> str:
+    """Replace the OS account name(s) as standalone tokens with `<USER>`."""
+    out = text
+    total = 0
+    for name in _usernames():
+        pattern = re.compile(
+            r"(?<![\w.<>/-])" + re.escape(name) + r"(?![\w.>/-])",
+            re.IGNORECASE if os.name == "nt" else 0)
+        out, n = pattern.subn("<USER>", out)
+        total += n
+    _bump(stats, "usernames", total)
+    return out
+
+
+def redact_debug_text(text: str, *, root: Path | None = None,
+                      stats: dict[str, int] | None = None) -> str:
+    """Redact one debug-report string through the full local pipeline.
+
+    Layers, in order: HTTP auth/cookie header scrubbing, `safety.redact` plus
+    `security.scan_text_for_secrets` (the same pattern `export.scrub` uses),
+    local home/project path scrubbing, and OS username scrubbing. A final
+    scanner pass verifies the result and masks anything residual.
+    """
+    raw = str(text or "")
+    if not raw:
+        return raw
+    out = _scrub_headers(raw, stats)
+    from .export import scrub
+
+    out = scrub(out, stats)
+    out = _scrub_home(out, root, stats)
+    out = _scrub_usernames(out, stats)
+    out = scrub(out, stats)
+    return out
+
+
+def _tool_version(argv: list[str]) -> str:
+    """Run one argv-only version probe (never a shell) and return its line."""
+    try:
+        result = subprocess.run(
+            argv, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=2, shell=False,
+            stdin=subprocess.DEVNULL, check=False)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "not found"
+    text = (result.stdout or result.stderr or "").strip().splitlines()
+    if result.returncode != 0 or not text:
+        return "not found"
+    return text[0].strip()[:160] or "not found"
+
+
+def probe_toolchain() -> dict[str, str]:
+    """Versions of the tools this report can reasonably name.
+
+    Each probe is an argv list with `shell=False` and `timeout=2`; an absent
+    executable (or a probe that hangs/errors) is reported as `"not found"`.
+    """
+    return {
+        "python": _tool_version([sys.executable, "--version"]),
+        "git": _tool_version([shutil.which("git") or "git", "--version"]),
+        "node": _tool_version([shutil.which("node") or "node", "--version"]),
+        "npm": _tool_version([shutil.which("npm") or "npm", "--version"]),
+        "playwright": _tool_version(
+            [sys.executable, "-m", "playwright", "--version"]),
+    }
+
+
+def _resolve_project_file(root: Path, rel: str) -> Path | None:
+    """One project file, contained and non-sensitive, or None."""
+    try:
+        path = security.resolve_safe_path(root, rel)
+    except (security.SecurityError, OSError, ValueError):
+        return None
+    try:
+        if security.is_sensitive_path(path):
+            return None
+    except Exception:
+        return None
+    return path
+
+
+def _read_tail(path: Path, max_bytes: int = 65536) -> str:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            if size > max_bytes:
+                handle.seek(size - max_bytes)
+            data = handle.read()
+    except OSError:
+        return ""
+    return data.decode("utf-8", "replace")
+
+
+def _collect_log_tail(root: Path, max_lines: int,
+                      stats: dict[str, int]) -> tuple[str, ...]:
+    path = _resolve_project_file(root, ".pedacito/log.txt")
+    if path is None or not path.is_file():
+        return ()
+    text = _read_tail(path)
+    if not text:
+        return ()
+    raw_lines = text.splitlines()
+    raw_lines = _filter_log_lines(raw_lines)
+    loud = [ln for ln in raw_lines if _LOUD_RE.search(ln)]
+    key_budget = max(1, max_lines // 2)
+    key_lines = loud[-key_budget:]
+    tail = raw_lines[-max(1, max_lines - len(key_lines)):]
+    merged: list[str] = []
+    for line in key_lines + tail:
+        line = line.replace("```", "'''").strip()
+        if not line:
+            continue
+        line = redact_debug_text(line, root=root, stats=stats)
+        line = line[:_MAX_LOG_LINE_CHARS]
+        if line not in merged:
+            merged.append(line)
+    return tuple(merged[:max(1, int(max_lines))])
+
+
+def _collect_plan_progress(root: Path, cfg=None,
+                           stats: dict[str, int] | None = None
+                           ) -> dict[str, Any]:
+    name = str(getattr(cfg, "auto_plan_file", "PLAN.md") or "PLAN.md")
+    path = _resolve_project_file(root, name)
+    result: dict[str, Any] = {
+        "file": name, "total": 0, "done": 0, "failed": 0, "open": 0,
+        "samples": [], "titles": [],
+    }
+    if path is None or not path.is_file():
+        return result
+    try:
+        text = fileio.read_text(path)
+    except OSError:
+        return result
+    for line in text.splitlines():
+        match = _TASK_CHECK_RE.match(line)
+        if match is None:
+            continue
+        box, title = match.group(1), match.group(2)
+        result["total"] += 1
+        if box in ("x", "X"):
+            result["done"] += 1
+        elif box == "!":
+            result["failed"] += 1
+        else:
+            result["open"] += 1
+            if len(result["samples"]) < 5:
+                result["samples"].append(
+                    redact_debug_text(title, root=root, stats=stats)[:160])
+    result["titles"] = list(result["samples"])
+    return result
+
+
+_TASK_FIELD_RE = re.compile(r"(?m)^\*\*Task:\*\*[ \t]*(.*)$")
+_CURRENT_TASK_RE = re.compile(r"(?m)^[ \t]*CURRENT TASK[ \t]*$")
+
+
+def _session_task(text: str) -> str:
+    """The user's real task title from a session log.
+
+    Auto runs write the assembled worker prompt into `**Task:**`: the
+    "ORIGINAL USER GOAL (background ...)" preamble first, then a `CURRENT TASK`
+    heading and the actual step. Session listings must show the step title,
+    never the boilerplate preamble.
+    """
+    match = _TASK_FIELD_RE.search(text)
+    if match is None:
+        return ""
+    current = _CURRENT_TASK_RE.search(text, match.end())
+    if current is not None:
+        for line in text[current.end():].splitlines():
+            if line.strip():
+                return line.strip()
+    first = match.group(1).strip()
+    if first.startswith("ORIGINAL USER GOAL"):
+        for line in text[match.end():].splitlines():
+            if line.strip() and not line.startswith("**"):
+                return line.strip()
+        return ""
+    return first
+
+
+def _collect_recent_sessions(root: Path, stats: dict[str, int]
+                             ) -> tuple[dict[str, Any], ...]:
+    directory = _resolve_project_file(root, ".pedacito/sessions")
+    if directory is None or not directory.is_dir():
+        return ()
+    rows: list[dict[str, Any]] = []
+    try:
+        files = sorted((p for p in directory.glob("*.md") if p.is_file()),
+                       key=lambda p: p.name, reverse=True)
+    except OSError:
+        return ()
+    for path in files[:_MAX_SESSIONS]:
+        rel = f".pedacito/sessions/{path.name}"
+        safe = _resolve_project_file(root, rel)
+        if safe is None or not safe.is_file():
+            continue
+        try:
+            text = fileio.read_text(safe)
+        except OSError:
+            continue
+        task_match = _TASK_FIELD_RE.search(text)
+        task = _session_task(text) if task_match else ""
+        edits = sum(1 for line in text.splitlines()
+                    if line.startswith(("- applied ", "- FAILED ")))
+        clean_task = redact_debug_text(task, root=root, stats=stats)[:240]
+        rows.append({
+            "name": redact_debug_text(path.name, root=root, stats=stats),
+            "task": clean_task,
+            "summary": clean_task,
+            "edits": edits,
+        })
+    return tuple(rows)
+
+
+def _collect_prompt_reports(root: Path, stats: dict[str, int]
+                            ) -> tuple[dict[str, Any], ...]:
+    directory = _resolve_project_file(root, ".pedacito/prompt_reports")
+    if directory is None or not directory.is_dir():
+        return ()
+    try:
+        files = sorted((p for p in directory.glob("*.json") if p.is_file()),
+                       key=lambda p: p.name, reverse=True)
+    except OSError:
+        return ()
+    rows: list[dict[str, Any]] = []
+    for path in files[:_MAX_PROMPT_REPORTS]:
+        safe = _resolve_project_file(
+            root, f".pedacito/prompt_reports/{path.name}")
+        if safe is None or not safe.is_file():
+            continue
+        try:
+            data = json.loads(fileio.read_text(safe))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        raw = data.get("report") if isinstance(data.get("report"), dict) \
+            else data
+        sections = raw.get("sections")
+        if not isinstance(sections, list):
+            sections = []
+        tokens = 0
+        for section in sections[:_MAX_JSON_LIST]:
+            if not isinstance(section, dict):
+                continue
+            try:
+                tokens += max(0, int(section.get("token_count") or 0))
+            except (TypeError, ValueError):
+                continue
+        actions = raw.get("schema_actions")
+        if not isinstance(actions, (list, tuple)):
+            actions = []
+        rows.append({
+            "run_id": redact_debug_text(str(raw.get("run_id") or path.stem),
+                                        root=root, stats=stats)[:160],
+            "model": redact_debug_text(str(raw.get("model") or ""),
+                                       root=root, stats=stats)[:160],
+            "schema_actions": [
+                redact_debug_text(str(a), root=root, stats=stats)[:80]
+                for a in actions[:12]
+            ],
+            "sections": len(sections),
+            "tokens": tokens,
+            "token_count": tokens,
+            "saved_at": redact_debug_text(str(data.get("saved_at") or ""),
+                                          root=root, stats=stats)[:60],
+        })
+    return tuple(rows)
+
+
+def _clean_json(value: Any, stats: dict[str, int], root: Path,
+                depth: int = 0) -> Any:
+    """A bounded, redacted JSON value (never raw project text)."""
+    if depth > 5:
+        return None
+    if isinstance(value, str):
+        return redact_debug_text(value, root=root, stats=stats)[
+            :_MAX_JSON_STRING]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    if isinstance(value, list):
+        return [_clean_json(item, stats, root, depth + 1)
+                for item in value[:_MAX_JSON_LIST]]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key in list(value)[:_MAX_JSON_KEYS]:
+            clean_key = redact_debug_text(str(key), root=root, stats=stats)[
+                :120]
+            out[clean_key] = _clean_json(value[key], stats, root, depth + 1)
+        return out
+    return redact_debug_text(str(value), root=root, stats=stats)[
+        :_MAX_JSON_STRING]
+
+
+def _redact_structure(value: Any, root: Path | None,
+                      stats: dict[str, int] | None) -> Any:
+    """Recursively redact strings inside a dict/list payload."""
+    if isinstance(value, str):
+        return redact_debug_text(value, root=root, stats=stats)
+    if isinstance(value, dict):
+        return {str(key): _redact_structure(item, root, stats)
+                for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_structure(item, root, stats) for item in value]
+    return value
+
+
+def _collect_json_file(root: Path, rel: str,
+                       stats: dict[str, int]) -> dict[str, Any]:
+    path = _resolve_project_file(root, rel)
+    if path is None or not path.is_file():
+        return {}
+    try:
+        data = json.loads(fileio.read_text(path))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    cleaned = _clean_json(data, stats, root)
+    return cleaned if isinstance(cleaned, dict) else {}
+
+
+def _provider_label(cfg, root: Path,
+                    stats: dict[str, int] | None = None) -> str:
+    """A provider label, derived from `base_url` when `provider` is unset."""
+    raw = str(getattr(cfg, "provider", "") or "").strip()
+    if not raw:
+        base_url = str(getattr(cfg, "base_url", "") or "").strip()
+        if base_url:
+            label = ""
+            try:
+                from .config import endpoints as endpoints_mod
+                classify = getattr(endpoints_mod, "classify_endpoint", None)
+                if callable(classify):
+                    label = str(classify(base_url) or "")
+            except Exception:
+                label = ""
+            if not label:
+                try:
+                    parsed = urlparse(base_url)
+                except ValueError:
+                    parsed = None
+                label = (getattr(parsed, "hostname", "")
+                         or getattr(parsed, "netloc", "") or base_url).strip()
+            raw = label
+    return redact_debug_text(raw, root=root, stats=stats)[:80]
+
+
+def _capabilities(cfg, root: Path,
+                  stats: dict[str, int] | None = None) -> dict[str, Any]:
+    def flag(name: str, default: bool = False) -> bool:
+        return bool(getattr(cfg, name, default))
+
+    windows_sandbox = False
+    sandbox_status = "unknown"
+    sandbox_detail = ""
+    try:
+        from . import sandbox
+        windows_sandbox = bool(sandbox.windows_sandbox_active(cfg))
+        sandbox_status, sandbox_detail = sandbox.status(cfg, root)
+    except Exception:
+        pass
+    return {
+        "allow_shell": flag("allow_shell"),
+        "allow_write": flag("allow_write"),
+        "allow_browser": flag("allow_browser"),
+        "allow_screenshots": flag("allow_screenshots"),
+        "windows_sandbox": windows_sandbox,
+        "sandbox_status": str(sandbox_status or "unknown")[:40],
+        "sandbox_detail": redact_debug_text(str(sandbox_detail or ""),
+                                            root=root, stats=stats)[:240],
+        "verify_tests": flag("verify_tests"),
+        "verify_dom": flag("verify_dom"),
+        "model": redact_debug_text(str(getattr(cfg, "model", "") or ""),
+                                   root=root, stats=stats)[:160],
+        "provider": _provider_label(cfg, root, stats),
+        "active_profile": redact_debug_text(
+            str(getattr(cfg, "active_profile", "") or ""), root=root,
+            stats=stats)[:80],
+    }
+
+
+def collect_debug_packet(root: Path, cfg=None, *, run_id: str = "last",
+                         max_log_lines: int = 60) -> DebugPacket:
+    """Assemble the deterministic, fully redacted diagnostic packet.
+
+    Reads only files already under `root`; every read passes
+    `security.resolve_safe_path` (an escaping symlink/junction is skipped) and
+    every collected string passes `redact_debug_text`.
+    """
+    root = Path(root).expanduser()
+    stats: dict[str, int] = {}
+    lines = max(1, min(int(max_log_lines or 60), _MAX_LOG_LINES))
+    try:
+        version = str(__version__)
+    except Exception:
+        version = ""
+    try:
+        root_ok = root.resolve().is_dir()
+    except (OSError, RuntimeError):
+        root_ok = False
+    result = _redact_structure(
+        payload(autopsy(root, str(run_id or "last"))), root, stats)
+    environment = {
+        "os": platform.system().lower() or os.name,
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "toolchain": probe_toolchain(),
+    }
+    plan = _collect_plan_progress(root, cfg, stats) if root_ok else {
+        "file": "PLAN.md", "total": 0, "done": 0, "failed": 0, "open": 0,
+        "samples": [], "titles": [],
+    }
+    logs = _collect_log_tail(root, lines, stats) if root_ok else ()
+    sessions = _collect_recent_sessions(root, stats) if root_ok else ()
+    prompts = _collect_prompt_reports(root, stats) if root_ok else ()
+    tool_stats = _collect_json_file(
+        root, ".pedacito/tool_stats.json", stats) if root_ok else {}
+    micro_facts = _collect_json_file(
+        root, ".pedacito/micro_facts.json", stats) if root_ok else {}
+    environment["platform"] = redact_debug_text(environment["platform"],
+                                                root=root, stats=stats)
+    environment["toolchain"] = {
+        key: redact_debug_text(value, root=root, stats=stats)[:160]
+        for key, value in environment["toolchain"].items()
+    }
+    capabilities = _capabilities(cfg, root, stats)
+    return DebugPacket(
+        schema=DEBUG_REPORT_SCHEMA,
+        generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        pedacito_version=version,
+        run_id=redact_debug_text(str(run_id or "last"), root=root,
+                                 stats=stats)[:120],
+        autopsy=result,
+        environment=environment,
+        capabilities=capabilities,
+        log_tail=logs,
+        plan_progress=plan,
+        recent_sessions=sessions,
+        prompt_reports=prompts,
+        tool_stats=tool_stats,
+        micro_facts=micro_facts,
+        redaction_stats=dict(stats),
+    )
+
+
+def _finding(category: str, summary: str, citation: str, evidence: str,
+             *, root: Path | None = None,
+             stats: dict[str, int] | None = None) -> DebugFinding:
+    return DebugFinding(
+        category=category if category in DEBUG_CATEGORIES
+        else "Harness Bug",
+        summary=redact_debug_text(summary, root=root, stats=stats)[:240],
+        citation=redact_debug_text(citation, root=root, stats=stats)[:160],
+        evidence=redact_debug_text(evidence, root=root, stats=stats)[:200],
+    )
+
+
+_AUTOPSY_BUCKETS = {
+    "timeout": "Environment Blocker",
+    "budget_stop": "Capability/Config Mismatch",
+    "permission_denial": "Capability/Config Mismatch",
+    "context_overflow": "Capability/Config Mismatch",
+    "schema_rejection": "Capability/Config Mismatch",
+    "format_error": "Harness Bug",
+    "truncation": "Capability/Config Mismatch",
+    "test_regression": "Project Code Defect",
+    "flake": "Project Code Defect",
+    "unread_edit": "Project Code Defect",
+    "edit_failed": "Harness Bug",
+    "partial_batch": "Harness Bug",
+    "unread": "Project Code Defect",
+    "cancelled": "Environment Blocker",
+    "api_hallucination": "Harness Bug",
+}
+
+_DEAD_TOOLS = ("playwright", "npm", "node", "git", "python")
+
+
+def _deterministic_diagnosis(packet: DebugPacket
+                             ) -> tuple[tuple[DebugFinding, ...], str,
+                                        tuple[str, ...]]:
+    """A safe, evidence-cited diagnosis with no model call."""
+    findings: list[DebugFinding] = []
+    autopsy_category = str(packet.autopsy.get("category") or "unknown")
+    if autopsy_category != "unknown":
+        category = _AUTOPSY_BUCKETS.get(autopsy_category, "Harness Bug")
+        evidence = ""
+        items = packet.autopsy.get("evidence") or []
+        if items and isinstance(items[0], dict):
+            evidence = render_evidence(items[0])
+        findings.append(_finding(
+            category,
+            f"The deterministic autopsy classified the run as "
+            f"{autopsy_category}.",
+            f"autopsy:{autopsy_category}", evidence,
+        ))
+    toolchain = packet.environment.get("toolchain") or {}
+    missing = [name for name in _DEAD_TOOLS
+               if str(toolchain.get(name) or "") == "not found"]
+    if missing:
+        findings.append(_finding(
+            "Environment Blocker",
+            "Toolchain probe did not find: " + ", ".join(missing) + ".",
+            "env:toolchain", ", ".join(missing),
+        ))
+    retired_marker = "verification check retired (environment blocker):"
+    retired_line = next(
+        ((index, line) for index, line in enumerate(packet.log_tail, 1)
+         if retired_marker in str(line).lower()), None)
+    if retired_line is not None:
+        index, line = retired_line
+        summary = ("A verification check was retired because the environment "
+                   "blocked it.")
+        duplicate = any(f.category == "Environment Blocker"
+                        and f.summary == summary for f in findings)
+        if not duplicate:
+            findings.append(_finding(
+                "Environment Blocker", summary, f"log:{index}", line,
+            ))
+    if packet.autopsy.get("incomplete") and not findings:
+        findings.append(_finding(
+            "Harness Bug",
+            "The run log is incomplete, so no typed failure cause could be "
+            "confirmed.",
+            "autopsy:incomplete", "no terminal event or sequence gap",
+        ))
+    bucket = "Unverified"
+    if findings:
+        categories = {finding.category for finding in findings}
+        bucket = categories.pop() if len(categories) == 1 else "Unverified"
+    steps = [str(step) for step in (packet.autopsy.get("next_steps") or [])]
+    actions = tuple(steps[:_MAX_ACTIONS]) or (
+        ("review_environment_and_config",) if not findings
+        else ("review_cited_evidence",))
+    return tuple(findings[:_MAX_FINDINGS]), bucket, actions
+
+
+def _packet_model(packet: DebugPacket) -> str:
+    model = str(packet.capabilities.get("model") or "")
+    if model:
+        return model
+    return str(packet.environment.get("model") or "")
+
+
+def _model_prompt(packet: DebugPacket,
+                  stats: dict[str, int] | None = None) -> str:
+    data = {
+        "autopsy": packet.autopsy,
+        "environment": packet.environment,
+        "capabilities": packet.capabilities,
+        "log_tail": list(packet.log_tail)[-40:],
+        "plan_progress": packet.plan_progress,
+        "recent_sessions": list(packet.recent_sessions),
+        "prompt_reports": list(packet.prompt_reports),
+        "tool_stats": packet.tool_stats,
+        "micro_facts": packet.micro_facts,
+    }
+    text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
+    return redact_debug_text(text, stats=stats)[:_MAX_MODEL_PACKET_CHARS]
+
+
+def _extract_json_reply(reply: Any) -> Any:
+    if isinstance(reply, dict):
+        return reply
+    text = str(reply or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        return json.loads(text[start:end + 1])
+    except ValueError:
+        return None
+
+
+def _validate_diagnosis(data: Any, *, root: Path,
+                        stats: dict[str, int] | None = None
+                        ) -> tuple[tuple[DebugFinding, ...], str,
+                                   tuple[str, ...]] | None:
+    if not isinstance(data, dict):
+        return None
+    raw_findings = data.get("findings")
+    raw_actions = data.get("next_actions")
+    if not isinstance(raw_findings, list) or not isinstance(raw_actions, list):
+        return None
+    findings: list[DebugFinding] = []
+    for raw in raw_findings[:_MAX_FINDINGS]:
+        if not isinstance(raw, dict):
+            continue
+        category = str(raw.get("category") or "").strip()
+        if category not in DEBUG_CATEGORIES:
+            continue
+        summary = str(raw.get("summary") or "").strip()
+        if not summary:
+            continue
+        raw_ev = raw.get("evidence")
+        ev_text = (", ".join(str(x).strip() for x in raw_ev if str(x).strip())
+                   if isinstance(raw_ev, list) else str(raw_ev or ""))
+        findings.append(_finding(
+            category, summary, str(raw.get("citation") or ""),
+            ev_text, root=root, stats=stats))
+    if raw_findings and not findings:
+        return None
+    bucket = str(data.get("suspected_cause_bucket") or "").strip()
+    if bucket not in DEBUG_CATEGORIES + ("Unverified",):
+        bucket = "Unverified"
+    actions: list[str] = []
+    for raw in raw_actions[:_MAX_ACTIONS]:
+        action = redact_debug_text(str(raw or ""), root=root, stats=stats)[:160]
+        if action:
+            actions.append(action)
+    return tuple(findings), bucket, tuple(actions)
+
+
+def _call_model(client, cfg, packet: DebugPacket,
+                stats: dict[str, int] | None) -> Any:
+    messages = [
+        {"role": "system", "content": (
+            "You are a careful bug-triage assistant for Pedacito. Read the "
+            "redacted diagnostic packet and reply with ONE strict JSON object "
+            "that matches the schema. Use only evidence present in the packet; "
+            "when it is insufficient set suspected_cause_bucket to "
+            "\"Unverified\". Every finding must cite a packet location such as "
+            "autopsy:timeout, log:12, plan:task-3, or env:toolchain.git. "
+            "Never invent logs, secrets, commands, or prose outside the JSON."
+        )},
+        {"role": "user", "content": (
+            "SCHEMA:\n"
+            + json.dumps(DEBUG_DIAGNOSIS_SCHEMA, ensure_ascii=False,
+                         sort_keys=True)
+            + "\n\nPACKET:\n" + _model_prompt(packet, stats)
+        )},
+    ]
+    budget = 900
+    try:
+        configured = int(getattr(cfg, "max_tokens_answer", 0) or 0)
+        if configured > 0:
+            budget = max(256, min(budget, configured))
+    except (TypeError, ValueError):
+        pass
+    try:
+        return client.chat(messages, max_tokens=budget,
+                           json_schema=DEBUG_DIAGNOSIS_SCHEMA, stream=False)
+    except TypeError:
+        # Minimal mock clients often accept only (messages, max_tokens).
+        return client.chat(messages, max_tokens=budget)
+
+
+def synthesize_debug_report(packet: DebugPacket, *, client=None, cfg=None,
+                            use_model: bool = True) -> DebugReport:
+    """Turn a packet into findings + fixed-section Markdown.
+
+    `use_model=False` is entirely offline. Any model failure, malformed JSON,
+    or finding outside `DEBUG_CATEGORIES` falls back to the deterministic
+    diagnosis instead of raising; `model_status` records which happened.
+    """
+    stats = dict(packet.redaction_stats)
+    attempted = bool(use_model and (client is not None or cfg is not None))
+    findings: tuple[DebugFinding, ...] = ()
+    bucket = "Unverified"
+    actions: tuple[str, ...] = ()
+    status = "skipped"
+    fallback_reason = ""
+    if attempted:
+        try:
+            active = client
+            if active is None:
+                from .llm import LLMClient
+                active = LLMClient(cfg)
+            parsed = _validate_diagnosis(
+                _extract_json_reply(_call_model(active, cfg, packet, stats)),
+                root=None, stats=stats)
+            if parsed is None:
+                status = "fallback"
+                fallback_reason = "model reply did not match diagnosis schema"
+            else:
+                findings, bucket, actions = parsed
+                status = "ok"
+        except Exception as exc:
+            status = "fallback"
+            fallback_reason = f"{type(exc).__name__}: {exc}"
+    if fallback_reason:
+        fallback_reason = redact_debug_text(
+            fallback_reason, root=None, stats=stats).strip()[:160]
+    if status != "ok":
+        findings, bucket, actions = _deterministic_diagnosis(packet)
+    model_used = _packet_model(packet)
+    markdown = render_debug_report_md(
+        packet, findings, suspected_cause_bucket=bucket,
+        next_actions=actions, model_used=model_used, model_status=status,
+        model_fallback_reason=fallback_reason)
+    markdown = redact_debug_text(markdown, stats=stats)
+    return DebugReport(
+        schema=DEBUG_REPORT_SCHEMA,
+        packet=packet,
+        markdown=markdown,
+        findings=findings,
+        model_used=model_used,
+        model_status=status,
+        redaction_stats=dict(stats),
+        model_fallback_reason=fallback_reason,
+    )
+
+
+def _md_bool(value: Any) -> str:
+    return "yes" if bool(value) else "no"
+
+
+def _md_escape_line(value: Any) -> str:
+    text = str(value if value is not None else "")
+    return text.replace("```", "'''").rstrip()
+
+
+def render_debug_report_md(
+    packet: DebugPacket,
+    findings: tuple[DebugFinding, ...],
+    *,
+    suspected_cause_bucket: str = "Unverified",
+    next_actions: tuple[str, ...] = (),
+    model_used: str = "",
+    model_status: str = "skipped",
+    model_fallback_reason: str = "",
+) -> str:
+    """The fixed, GitHub-issue/email-ready Markdown for one packet."""
+    env = packet.environment
+    toolchain = env.get("toolchain") or {}
+    caps = packet.capabilities
+    plan = packet.plan_progress
+    lines: list[str] = [
+        "# Pedacito Debug Report",
+        "",
+        f"- Schema: `{packet.schema}`",
+        f"- Generated: `{packet.generated_at}`",
+        f"- Pedacito: `{packet.pedacito_version or 'unknown'}`",
+        f"- Run: `{packet.run_id}`",
+        "- Sharing: local, redacted, and manual only; nothing was uploaded.",
+        "",
+        "## Environment & Config",
+        "",
+        f"- OS: {env.get('os', '')}",
+        f"- Platform: {env.get('platform', '')}",
+        f"- Python: {env.get('python', '')}",
+        f"- Model: {caps.get('model', '') or '(unset)'}",
+        f"- Provider: {caps.get('provider', '') or '(unset)'}",
+        f"- Active profile: {caps.get('active_profile', '') or '(unset)'}",
+        "- Toolchain:",
+    ]
+    for name in ("python", "git", "node", "npm", "playwright"):
+        lines.append(f"  - {name}: {toolchain.get(name, 'not found')}")
+    lines += [
+        "- Capabilities:",
+        f"  - allow_shell: {_md_bool(caps.get('allow_shell'))}",
+        f"  - allow_write: {_md_bool(caps.get('allow_write'))}",
+        f"  - allow_browser: {_md_bool(caps.get('allow_browser'))}",
+        f"  - allow_screenshots: {_md_bool(caps.get('allow_screenshots'))}",
+        f"  - windows_sandbox: {_md_bool(caps.get('windows_sandbox'))}",
+        f"  - sandbox_status: {caps.get('sandbox_status', 'unknown')}",
+        f"  - verify_tests: {_md_bool(caps.get('verify_tests'))}",
+        f"  - verify_dom: {_md_bool(caps.get('verify_dom'))}",
+        "",
+        "## Failure Timeline",
+        "",
+        f"- Autopsy category: `{packet.autopsy.get('category', 'unknown')}`",
+        f"- Autopsy incomplete: {_md_bool(packet.autopsy.get('incomplete'))}",
+        (f"- Plan: {plan.get('done', 0)} done, {plan.get('failed', 0)} "
+         f"failed, {plan.get('open', 0)} open of {plan.get('total', 0)}"),
+        "",
+        "Recent log lines (error/warn plus tail, redacted):",
+        "",
+        "```text",
+    ]
+    log_tail = list(packet.log_tail) or ["(no log tail available)"]
+    lines.extend(_md_escape_line(line) for line in log_tail)
+    lines += ["```", ""]
+    samples = plan.get("samples") or []
+    if samples:
+        lines.append("Open plan samples:")
+        lines.extend(f"- {_md_escape_line(title)}" for title in samples)
+        lines.append("")
+    if packet.recent_sessions:
+        lines.append("Recent sessions:")
+        for row in packet.recent_sessions:
+            lines.append(
+                f"- {row.get('name', '')} — {row.get('task', '')} "
+                f"({row.get('edits', 0)} edit(s))")
+        lines.append("")
+    if packet.prompt_reports:
+        lines.append("Prompt reports:")
+        for row in packet.prompt_reports:
+            lines.append(
+                f"- {row.get('run_id', '')}: {row.get('sections', 0)} "
+                f"section(s), {row.get('tokens', 0)} token(s), "
+                f"model {row.get('model', '') or '(unset)'}")
+        lines.append("")
+
+    lines += ["## Classified Findings", ""]
+    if not findings:
+        lines += ["No classified findings were produced.", ""]
+    for index, finding in enumerate(findings, 1):
+        lines += [
+            f"### {index}. {finding.category}: {finding.summary}",
+            "",
+            f"- Citation: `{finding.citation or 'none'}`",
+            f"- Evidence: {finding.evidence or '(none)'}",
+            "",
+        ]
+    lines += [
+        f"- Model: {model_used or '(unset)'}",
+        f"- Model status: `{model_status}`",
+    ]
+    if model_fallback_reason:
+        lines.append(
+            f"- Fallback reason: {_md_escape_line(model_fallback_reason)}")
+    lines += [
+        "",
+        "## Suspected Harness vs. Environment Causes",
+        "",
+        f"- Suspected bucket: **{suspected_cause_bucket}**",
+        "",
+        "Next actions:",
+    ]
+    if next_actions:
+        lines.extend(f"- {_md_escape_line(action)}" for action in next_actions)
+    else:
+        lines.append("- Review the cited evidence and share the report.")
+    lines += [
+        "",
+        "These findings are hypotheses grounded in the packet above, not "
+        "certainties. An `Unverified` bucket means the evidence was not "
+        "sufficient to place the cause.",
+        "",
+        "## Redacted Evidence Excerpts",
+        "",
+    ]
+    evidence = packet.autopsy.get("evidence") or []
+    if evidence:
+        for item in evidence:
+            if isinstance(item, dict):
+                lines.append(f"- `{render_evidence(item)}`")
+    else:
+        lines.append("- No typed autopsy evidence was recorded.")
+    lines += [
+        "",
+        "Redaction summary:",
+        f"- redacted: {int(packet.redaction_stats.get('redacted', 0))}",
+        f"- masked secrets: {int(packet.redaction_stats.get('masked', 0))}",
+        f"- home paths: {int(packet.redaction_stats.get('home_paths', 0))}",
+        f"- auth headers: {int(packet.redaction_stats.get('headers', 0))}",
+        f"- usernames: {int(packet.redaction_stats.get('usernames', 0))}",
+        "",
+        "_This report never contacts GitHub or any other service. Review it "
+        "before pasting it into an issue, chat, or email._",
+        "",
+    ]
+    return redact_debug_text("\n".join(lines), root=None)
+
+
+def generate_debug_report(root: Path, cfg=None, *, run_id: str = "last",
+                          client=None, use_model: bool = True) -> DebugReport:
+    """Collect a packet and synthesize the report (offline when asked)."""
+    packet = collect_debug_packet(root, cfg, run_id=run_id)
+    return synthesize_debug_report(packet, client=client, cfg=cfg,
+                                   use_model=use_model)
+
+
+def _redacted_payload(value: Any, stats: dict[str, int]) -> Any:
+    if isinstance(value, str):
+        return redact_debug_text(value, stats=stats)
+    if isinstance(value, dict):
+        return {str(key): _redacted_payload(item, stats)
+                for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redacted_payload(item, stats) for item in value]
+    return value
+
+
+def debug_report_payload(report: DebugReport) -> dict[str, Any]:
+    """JSON-ready form of a report; every string is redacted again."""
+    from dataclasses import asdict
+
+    stats = dict(report.redaction_stats)
+    data = {
+        "schema": report.schema,
+        "packet": asdict(report.packet),
+        "markdown": report.markdown,
+        "findings": [asdict(finding) for finding in report.findings],
+        "model_used": report.model_used,
+        "model_status": report.model_status,
+        "model_fallback_reason": report.model_fallback_reason,
+        "redaction_stats": stats,
+    }
+    cleaned = _redacted_payload(data, stats)
+    cleaned["redaction_stats"] = stats
+    return cleaned

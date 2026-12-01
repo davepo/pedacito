@@ -26,6 +26,13 @@ class _ConfigInitHelp(str):
         return f"write a starter config to {config.USER_CONFIG}"
 
 
+def _opt_text(key: str, fallback: str, lang: str | None = None) -> str:
+    """Localized help when the catalog has the key, otherwise a clear
+    English fallback (WP-5306 adds the debug-report keys)."""
+    text = i18n.t(key, lang=lang)
+    return fallback if text == key else text
+
+
 def _add_common(p, paths_nargs="+", dest="paths"):
     """Register the flags shared by the project subcommands. `paths_nargs="?"`
     lets a command run from the current directory with no argument (rpc); the
@@ -844,6 +851,34 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_autopsy.add_argument("--json", action="store_true",
                            help=t("cli.autopsy.opt.json"))
 
+    p_debug = sub.add_parser(
+        "debug-report",
+        help=_opt_text("cli.cmd.debug_report",
+                       "write a redacted, shareable debug report",
+                       active_lang))
+    _add_common(p_debug, paths_nargs="?")
+    p_debug.add_argument(
+        "--run", dest="run", metavar="ID", default="last",
+        help=_opt_text("cli.debug_report.opt.run",
+                       "classify this run or session id (default: last)",
+                       active_lang))
+    p_debug.add_argument(
+        "--out", "-o", dest="out", metavar="FILE", default=None,
+        help=_opt_text("cli.debug_report.opt.out",
+                       "write the report here (.md, or .json with --json)",
+                       active_lang))
+    p_debug.add_argument(
+        "--no-model", dest="no_model", action="store_true",
+        help=_opt_text("cli.debug_report.opt.no_model",
+                       "offline: collect and render deterministically, with "
+                       "no model server call",
+                       active_lang))
+    p_debug.add_argument(
+        "--json", action="store_true",
+        help=_opt_text("cli.debug_report.opt.json",
+                       "print the packet and report as JSON",
+                       active_lang))
+
     p_redteam = sub.add_parser("redteam", help=t("cli.cmd.redteam"))
     p_redteam.add_argument("--mode", choices=("deterministic", "live"),
                            default="deterministic",
@@ -991,11 +1026,77 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                            resume=False, jsonl=False, rpc=False)
 
     p_sessions = sub.add_parser("sessions", help=t("cli.cmd.sessions"))
+    p_sessions.add_argument("action", nargs="?", default="list",
+                            choices=("list", "search", "rename", "pin", "unpin",
+                                     "archive", "unarchive", "gc",
+                                     "prune-worktrees", "worktree"),
+                            help="list (default), search, rename, pin, unpin, "
+                                 "archive, unarchive, gc, prune-worktrees or "
+                                 "worktree")
+    p_sessions.add_argument("target", nargs="?", default="",
+                            help="search query (search), session id "
+                                 "(rename/pin/unpin/archive/unarchive) or "
+                                 "worktree subcommand "
+                                 "(diff/merge/cherry-pick/delete)")
+    p_sessions.add_argument("value", nargs="?", default="",
+                            help="new title (rename) or worktree name "
+                                 "(worktree)")
+    p_sessions.add_argument("-q", "--search", dest="search_query",
+                            metavar="QUERY", default="",
+                            help="search session content and titles (implies "
+                                 "the search action)")
+    p_sessions.add_argument("--scope", choices=("repo", "worktrees", "all"),
+                            default="repo",
+                            help="which stores to query (default: repo)")
+    p_sessions.add_argument("--branch", metavar="NAME", default="",
+                            help="only sessions on this git branch")
+    p_sessions.add_argument("--from-pr", dest="from_pr",
+                            metavar="URL_OR_NUM", default="",
+                            help="only sessions for this pull request (url or "
+                                 "number)")
+    p_sessions.add_argument("--archived", action="store_true",
+                            help="include archived sessions")
+    p_sessions.add_argument("--pinned", action="store_true",
+                            help="only pinned sessions")
+    p_sessions.add_argument("--limit", type=int, default=20,
+                            help="max sessions to show (default 20)")
+    p_sessions.add_argument("--dry-run", action="store_true",
+                            help="gc: report what would change, mutate nothing")
+    p_sessions.add_argument("--archive-days", dest="archive_days",
+                            type=int, default=None, metavar="N",
+                            help="gc: auto-archive unpinned sessions older "
+                                 "than N days (0 disables)")
+    p_sessions.add_argument("--tool-days", dest="tool_days",
+                            type=int, default=None, metavar="N",
+                            help="gc: compact bulky tool turns older than N "
+                                 "days (0 disables)")
+    p_sessions.add_argument("--scratch-days", dest="scratch_days",
+                            type=int, default=None, metavar="N",
+                            help="gc: prune .pedacito/scratch/*.log older "
+                                 "than N days (0 disables)")
     p_sessions.add_argument("--json", action="store_true",
                             help="print one JSON object")
     p_sessions.add_argument("--state-dir", default=None,
                             help="daemon state directory to read (default: "
                                  "the per-user state folder)")
+    p_sessions.add_argument("--project", default=None,
+                            help="project root (default: current directory)")
+    p_sessions.add_argument("--force", action="store_true",
+                            help="force removal of dirty worktrees")
+    p_sessions.add_argument("--delete-after", action="store_true",
+                            help="delete worktree and branch after successful "
+                                 "merge/cherry-pick")
+    p_sessions.add_argument("--keep-branch", dest="keep_branch",
+                            action="store_true",
+                            help="keep git branch when deleting a worktree")
+    p_sessions.add_argument("--allow-secrets", dest="allow_secrets",
+                            action="store_true",
+                            help="override secret pre-flight refusal during "
+                                 "worktree merge/cherry-pick")
+    p_sessions.add_argument("--target-branch", dest="target_branch",
+                            default="", metavar="BRANCH",
+                            help="target branch for worktree "
+                                 "merge/cherry-pick")
     p_sessions.set_defaults(apply=False, review=False, no_review=True,
                             refine=False, plan=False, no_plan=True,
                             resume=False, jsonl=False, rpc=False)

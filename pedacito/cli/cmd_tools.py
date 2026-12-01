@@ -33,6 +33,82 @@ def _cmd_autopsy(args) -> int:
     return 0
 
 
+def _cmd_debug_report(args) -> int:
+    """`pedacito debug-report`: a local, redacted, manually shared report.
+
+    The deterministic packet is always produced offline. Model synthesis is
+    attempted unless `--no-model`; any model failure falls back to the
+    deterministic diagnosis. `--out` is contained for relative paths and
+    always passes the sensitive-write gate before an atomic write.
+    """
+    from .. import autopsy as autopsy_mod
+    from .. import fileio, security
+
+    root = _root(args)
+    run_id = str(getattr(args, "run", None) or "last")
+    try:
+        cfg = _light_config(args)
+    except ConfigError:
+        cfg = None
+    use_model = not bool(getattr(args, "no_model", False))
+    report = autopsy_mod.generate_debug_report(
+        root, cfg, run_id=run_id, use_model=use_model)
+    as_json = bool(getattr(args, "json", False))
+    out = getattr(args, "out", None)
+    if out:
+        wanted_suffix = ".json" if as_json else ".md"
+        raw = Path(str(out)).expanduser()
+        try:
+            if raw.is_absolute():
+                target = raw.resolve()
+            else:
+                target = security.resolve_safe_path(root, raw)
+        except (security.SecurityError, OSError, ValueError) as exc:
+            print(i18n.t("cli.debug_report.refused", error=str(exc)),
+                  file=sys.stderr)
+            return 2
+        if target.suffix.lower() != wanted_suffix:
+            print(i18n.t("cli.debug_report.bad_suffix",
+                         suffix=wanted_suffix, path=str(target)),
+                  file=sys.stderr)
+            return 2
+        try:
+            root_resolved = Path(root).resolve()
+            rel = (target.relative_to(root_resolved).as_posix()
+                   if target.is_relative_to(root_resolved) else str(target))
+        except (OSError, ValueError):
+            rel = str(target)
+        allowed, message = security.check_sensitive_write(
+            root, rel, action="write")
+        if not allowed:
+            print(message, file=sys.stderr)
+            return 2
+        if target.is_dir():
+            print(i18n.t("cli.debug_report.out_is_dir", path=str(target)),
+                  file=sys.stderr)
+            return 2
+        if as_json:
+            text = json.dumps(autopsy_mod.debug_report_payload(report),
+                              ensure_ascii=False, indent=2, default=str) + "\n"
+        else:
+            text = report.markdown
+        try:
+            fileio.write(target, text, fileio.TextStyle())
+        except OSError as exc:
+            print(i18n.t("cli.debug_report.write_error", path=str(target),
+                         error=str(exc)), file=sys.stderr)
+            return 1
+        print(i18n.t("cli.debug_report.written", path=str(target)),
+              file=sys.stderr)
+        return 0
+    if as_json:
+        print(json.dumps(autopsy_mod.debug_report_payload(report),
+                         ensure_ascii=False, indent=2, default=str))
+    else:
+        print(report.markdown, end="")
+    return 0
+
+
 def _cmd_redteam(args) -> int:
     """`pedacito redteam`: run the prompt-injection corpus (deterministic by
     default, fully offline) and report a score. Exit 0 pass, 1 failure."""
@@ -2246,6 +2322,6 @@ def _cmd_config(args, cfg) -> int:
     return 0
 
 
-__all__ = ['_cmd_autopsy', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_skills', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_config']
+__all__ = ['_cmd_autopsy', '_cmd_debug_report', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_skills', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_config']
 
 _common.forward_handlers(globals(), __all__)
