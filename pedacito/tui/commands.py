@@ -911,6 +911,7 @@ class CommandsMixin:
         self._security_notice()
         self._report_run_telemetry(holder)
         self._redraw(force=True)
+        self._drain_prompt_queue()
 
     def _auto_with_nudge(self, goal: str) -> None:
         """`/auto`: recommend single-pass Task mode for one-pass edits first.
@@ -1010,6 +1011,7 @@ class CommandsMixin:
         self._report_run_telemetry(holder)
         self._sync_telemetry()
         self._redraw(force=True)
+        self._drain_prompt_queue()
 
     def run_goal(self, arg: str) -> None:
         """`/goal <condition>`: continuous loop with deterministic gates and a
@@ -1484,6 +1486,9 @@ class CommandsMixin:
             return
         if cmd == "pin":
             self._pin(arg)
+            return
+        if cmd == "queue":
+            self._queue(arg)
             return
         if cmd == "rules":
             self._rules(arg)
@@ -2614,6 +2619,46 @@ class CommandsMixin:
                 self._append("Already pinned.", "system")
             return
         self._append("Usage: /pin [list|add REF|remove REF|clear]", "error")
+
+    def _queue(self, arg: str) -> None:
+        """`/queue [list|add TEXT|edit N TEXT|cancel N|clear]` -- busy queue."""
+        words = arg.split(None, 1)
+        action = words[0].lower() if words else "list"
+        rest = words[1].strip() if len(words) > 1 else ""
+        if action in ("list", "show", ""):
+            self.queue_list()
+            return
+        if action == "clear":
+            self.queue_clear()
+            return
+        if action == "add":
+            if not rest:
+                self._append("Usage: /queue add <text>", "error")
+                return
+            self.queue_add(rest)
+            return
+        if action in ("edit", "cancel"):
+            parts = rest.split(None, 1)
+            if not parts:
+                self._append(f"Usage: /queue {action} <N>"
+                             + (" <text>" if action == "edit" else ""), "error")
+                return
+            try:
+                index = int(parts[0])
+            except ValueError:
+                self._append(f"Bad index: {parts[0]}", "error")
+                return
+            if action == "edit":
+                text = parts[1].strip() if len(parts) > 1 else ""
+                if not text:
+                    self._append("Usage: /queue edit <N> <text>", "error")
+                    return
+                self.queue_edit(index, text)
+            else:
+                self.queue_cancel(index)
+            return
+        self._append("Usage: /queue [list|add TEXT|edit N TEXT|cancel N|clear]",
+                     "error")
 
     def _rules(self, arg: str) -> None:
         """`/rules [list|set TEXT|clear]` -- `.pedacito/rules.md`."""

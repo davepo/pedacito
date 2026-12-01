@@ -567,6 +567,70 @@ function openRulesDialog() {
 }
 
 
+// ---- busy-session prompt queue (WP-5403) ----
+// Follow-up prompts parked while a job runs; they auto-fire in order once it
+// settles cleanly (a user Stop/Cancel leaves them intact). Backed by
+// GET/POST /api/sessions/<id>/queue in gui/server.py. All queued text renders
+// through text interpolation (never innerHTML).
+function queueEndpoint(action, body) {
+  return PDC.api('/api/sessions/' + encodeURIComponent(S.activeSessionId) + '/queue',
+                 Object.assign({ action: action }, body || {}));
+}
+function queuePrompt() {
+  const text = (S.drafts[S.mode] || '').trim();
+  if (!text) { PDC.toast(PDC.t('gui.queue.empty', null, 'Type a follow-up prompt first.'), true); return; }
+  const mode = S.mode === 'new' ? 'task' : (S.mode === 'how' ? 'explain' : S.mode);
+  const pinned = (S.pinned || []).map((p) => p.insert || p.label).filter(Boolean)
+    .map((s) => String(s).replace(/^@/, ''));
+  queueEndpoint('enqueue', { text: text, mode: mode, pinned: pinned }).then((j) => {
+    if (!j.ok) { PDC.toast(j.detail || 'Could not queue the prompt.', true); return; }
+    S.drafts[S.mode] = '';
+    writeDraft('');
+    if (inputEl) inputEl.value = '';
+    refreshState();
+  });
+}
+function editQueuedPrompt(item) {
+  const text = window.prompt(PDC.t('gui.queue.edit_prompt', null, 'Edit queued prompt'), item.text || '');
+  if (text == null) return;
+  queueEndpoint('edit', { item_id: item.id, text: text }).then((j) => {
+    if (!j.ok) PDC.toast(j.detail || 'Could not edit the queued prompt.', true);
+    refreshState();
+  });
+}
+function cancelQueuedPrompt(item) {
+  queueEndpoint('cancel', { item_id: item.id }).then((j) => {
+    if (!j.ok) PDC.toast(j.detail || 'Could not cancel the queued prompt.', true);
+    refreshState();
+  });
+}
+function clearQueuedPrompts() {
+  queueEndpoint('clear').then((j) => {
+    if (!j.ok) PDC.toast(j.detail || 'Could not clear the queue.', true);
+    refreshState();
+  });
+}
+function PromptQueueDrawer() {
+  const queue = (S.status.prompt_queue || []);
+  if (!queue.length) return null;
+  return html`
+    <div id="promptQueue" role="region" aria-label=${PDC.t('gui.queue.title', null, 'Prompt queue')}>
+      <div class="queue-head">
+        <b>${PDC.t('gui.queue.title', null, 'Prompt queue')}</b>
+        <span class="muted small-text">${PDC.t('gui.queue.hint', null, 'runs in order when the current job finishes')}</span>
+        <button class="ghost small" onClick=${clearQueuedPrompts}>${PDC.t('gui.queue.clear', null, 'Clear')}</button>
+      </div>
+      ${queue.map((q, i) => html`
+        <div key=${q.id || i} class="queue-item">
+          <span class="queue-mode">${q.mode || 'task'}</span>
+          <span class="queue-text" title=${q.text}>${q.text}</span>
+          <button class="ghost small" title=${PDC.t('gui.queue.edit', null, 'Edit')} onClick=${() => editQueuedPrompt(q)}>${PDC.t('gui.queue.edit', null, 'Edit')}</button>
+          <button class="ghost small" title=${PDC.t('gui.queue.cancel', null, 'Cancel')} onClick=${() => cancelQueuedPrompt(q)}>\u00d7</button>
+        </div>`)}
+    </div>`;
+}
+
+
 function Composer() {
   const s = S.status, j = job(), m = MODES[S.mode] || MODES.task;
   const taRef = useRef(null);
@@ -610,6 +674,7 @@ function Composer() {
          ondragover=${(e) => { e.preventDefault(); }}
          ondragleave=${(e) => { e.currentTarget.classList.remove('drop'); }}
          ondrop=${(e) => { e.preventDefault(); e.currentTarget.classList.remove('drop'); if (e.dataTransfer && e.dataTransfer.files.length) attachFiles(e.dataTransfer.files); }}>
+      <${PromptQueueDrawer} />
       <div class="composer-resizer"
            title="Drag to resize composer (double-click to toggle expand/compact)"
            onMousedown=${dragComposer} onDblclick=${toggleComposer}></div>
@@ -689,8 +754,8 @@ function Composer() {
           <button class="pin-clear" title="unpin everything" onClick=${() => { S.pinned = []; emit(); }}>clear</button>
         </div>` : null}
       <textarea id="input" rows="3" spellcheck="true" ref=${taRef}
-                placeholder=${isHow ? PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph) : (j ? (steerable ? PDC.t('gui.composer.steer_ph', null, 'Type a note to steer the model (Enter)\u2026') : PDC.t('gui.composer.working_ph', null, 'Working\u2026 press Stop to cancel.')) : PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph))}
-                disabled=${!!j && !steerable && !isHow}
+                placeholder=${isHow ? PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph) : (j ? (steerable ? PDC.t('gui.composer.steer_ph', null, 'Type a note to steer the model (Enter)\u2026') : PDC.t('gui.composer.queue_ph', null, 'Type a follow-up to queue (Enter)\u2026')) : PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph))}
+                disabled=${!!(j && j.cancelled && !isHow)}
                 onpaste=${handlePromptPaste}
                 oninput=${(e) => { S.drafts[S.mode] = e.target.value;
                   writeDraft(e.target.value);       // F5 must not lose it
@@ -720,7 +785,9 @@ function Composer() {
                     }
                   }
                   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-                    e.preventDefault(); clearContextSuggest(); send();
+                    e.preventDefault(); clearContextSuggest();
+                    if (j && !steerable && !isHow) queuePrompt();
+                    else send();
                   }
                 }} />
       ${(() => {
@@ -803,6 +870,10 @@ function Composer() {
           <b>${PDC.t('gui.post_edit_verify', null, 'Post-edit verify')}</b>
         </label>
         <span class="grow muted small-text" id="sendHint">${isHow ? PDC.t('gui.composer.how_hint', null, 'answers stay out of this chat thread') : (steerable ? PDC.t('gui.composer.steer_hint', null, 'delivered at the next lookup step') : '')}</span>
+        ${j && !isHow ? html`<button id="queueBtn" class="ghost"
+              title=${PDC.t('gui.queue.queue_title', null, 'queue this follow-up prompt to run after the current job finishes')}
+              disabled=${!!(j && j.cancelled)}
+              onClick=${queuePrompt}>${PDC.t('gui.queue.queue', null, 'Queue')}</button>` : null}
         ${(() => {
           const sendSem = isHow ? (S.how.loading ? PDC.t('gui.composer.asking', null, 'Asking\u2026') : PDC.t('gui.mode.explain.send', null, 'Ask'))
             : (j ? (j.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop'))

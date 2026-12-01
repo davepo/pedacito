@@ -152,6 +152,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # prompt's own @file/@symbol mentions.
         self.pins: list[str] = []
         self.pending_images: list[dict] = list(initial_images or ())
+        # Busy-session prompt queue (WP-5403): follow-up prompts parked while a
+        # task runs, then auto-fired in order once it finishes cleanly. Items
+        # are {"id", "text", "mode", "created_at"} (mode: "task" | "auto").
+        self._prompt_queue: list[dict] = []
         self.last_telemetry: dict = {}
         self._event_prompt = 0
         self._event_completion = 0
@@ -767,6 +771,81 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         line = events_mod.run_line(holder.get("telemetry") or {})
         if line:
             self._append(line, "receipt")
+
+    # --- prompt queue (WP-5403) --------------------------------------------
+    def _queue_new_id(self) -> str:
+        return f"q_{int(time.time() * 1000)}_{len(self._prompt_queue)}"
+
+    def queue_add(self, text: str, mode: str = "task") -> None:
+        text = " ".join(str(text or "").split())
+        if not text:
+            self._append("Usage: /queue add <text>", "error")
+            return
+        self._prompt_queue.append({
+            "id": self._queue_new_id(), "text": text,
+            "mode": str(mode or "task"), "created_at": time.time()})
+        self._append(f"queued [{len(self._prompt_queue)}]: {text}", "system")
+        self._dirty = True
+
+    def queue_list(self) -> None:
+        if not self._prompt_queue:
+            self._append("Prompt queue is empty.", "system")
+            return
+        self._append(f"Prompt queue ({len(self._prompt_queue)}):", "system")
+        for i, item in enumerate(self._prompt_queue, 1):
+            self._append(f"  [{i}] ({item.get('mode', 'task')}) {item['text']}",
+                         "system")
+
+    def queue_edit(self, index: int, text: str) -> None:
+        text = " ".join(str(text or "").split())
+        if not text:
+            self._append("Usage: /queue edit <N> <text>", "error")
+            return
+        i = int(index) - 1 if isinstance(index, int) else None
+        if i is None or not (0 <= i < len(self._prompt_queue)):
+            self._append(f"No queued prompt at #{index}.", "error")
+            return
+        self._prompt_queue[i]["text"] = text
+        self._append(f"queued #{index} updated: {text}", "system")
+        self._dirty = True
+
+    def queue_cancel(self, index: int) -> None:
+        i = int(index) - 1 if isinstance(index, int) else None
+        if i is None or not (0 <= i < len(self._prompt_queue)):
+            self._append(f"No queued prompt at #{index}.", "error")
+            return
+        item = self._prompt_queue.pop(i)
+        self._append(f"cancelled queued #{index}: {item.get('text', '')}",
+                     "system")
+        self._dirty = True
+
+    def queue_clear(self) -> None:
+        n = len(self._prompt_queue)
+        self._prompt_queue.clear()
+        self._append(f"Prompt queue cleared ({n} removed).", "system")
+        self._dirty = True
+
+    def _drain_prompt_queue(self) -> None:
+        """Auto-fire the next queued prompt after a clean (non-cancelled) finish.
+
+        Pops exactly one item and runs it; the next run's own drain continues
+        the chain, so a Stop/Cancel simply leaves the remaining items intact.
+        """
+        if not self._prompt_queue:
+            return
+        nxt = self._prompt_queue.pop(0)
+        mode = str(nxt.get("mode") or "task")
+        text = str(nxt.get("text") or "").strip()
+        if not text:
+            self._drain_prompt_queue()
+            return
+        self._append(f"auto-running queued prompt "
+                     f"[{len(self._prompt_queue)} left]", "system")
+        self._dirty = True
+        if mode == "auto":
+            self.run_auto(text)
+        else:
+            self.run_task(text)
 
     def _record_result(self, task: str, tr) -> None:
         def field(row, name, default=None):

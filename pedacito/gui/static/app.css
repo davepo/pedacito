@@ -370,6 +370,28 @@ textarea { resize: none; background: var(--surface); }
 #modelChip:hover, #indexChip:hover:not(:disabled), #usageChip:hover { border-color: var(--line2); }
 #phaseChip { letter-spacing: .5px; }
 
+/* WP-5403: compact amber GPU lease-wait pill + per-session profile override */
+.chip.lease-wait { border-color: var(--warning); color: var(--warning); }
+.chip.lease-wait b { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sess-profile { padding: 2px 8px; gap: 4px; }
+.sess-profile select { border: 0; background: transparent; color: inherit; font-size: 12px;
+  max-width: 160px; padding: 0; cursor: pointer; }
+.sess-profile select:disabled { cursor: default; opacity: .6; }
+
+/* WP-5403: busy-session prompt queue drawer above the composer */
+#promptQueue { display: flex; flex-direction: column; gap: 4px; margin: 2px 2px 6px;
+  padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-alt); }
+.queue-head { display: flex; align-items: center; gap: 8px; }
+.queue-head b { flex: none; font-size: 12px; letter-spacing: .3px; text-transform: uppercase; }
+.queue-head .grow, .queue-head span.muted { flex: 1; min-width: 0; }
+.queue-item { display: flex; align-items: center; gap: 8px; min-width: 0;
+  border-top: 1px solid var(--border); padding-top: 4px; }
+.queue-mode { flex: none; font-size: 10.5px; line-height: 16px; padding: 0 6px;
+  border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
+.queue-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-item button { flex: none; }
+
 .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; display: inline-block; }
 .dot.idle { background: var(--muted); }
 .dot.busy { background: var(--warning); animation: pulse 1s ease-in-out infinite; }

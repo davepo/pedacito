@@ -61,6 +61,28 @@ QUESTION_TIMEOUT = 900.0
 # hanging forever -- an unattended server must not freeze a job).
 PERMISSION_TIMEOUT = 120.0
 
+# Busy-session prompt queue (WP-5403): the ceiling on queued follow-up prompts
+# a session may hold while its job is running. Each item is small, so this is a
+# hard user-facing limit, not a memory guard.
+MAX_QUEUED_PROMPTS = 20
+
+
+class QueueFullError(ValueError):
+    """Raised when a prompt queue is already at ``MAX_QUEUED_PROMPTS``."""
+
+
+def _redact_queue_text(text) -> str:
+    """Redact one queued prompt before it is serialised, logged or emitted.
+
+    The in-memory queue keeps the user's raw intent; every copy that leaves the
+    process (SSE event, JSON response, log line) passes through this first.
+    """
+    try:
+        return security.redact_secrets_in_text(safety.redact(str(text or "")))
+    except Exception:
+        return str(text or "")
+
+
 # Job kinds that drive the Engine V2 loop (and thus the activity telemetry).
 RUN_KINDS = ("task", "explain", "auto", "new", "arena")
 # Harness event kind -> the phase the ACTIVITY & PLAN panel should show.
@@ -653,6 +675,14 @@ class State:
         self._job_counter = 0
         self.error = ""
         self.note = ""
+        # Busy-session prompt queue (WP-5403): follow-up prompts parked while a
+        # job runs, then auto-fired in order once it settles cleanly. Each item
+        # is {"id", "text", "mode", "created_at", "pinned"}; `text` holds the
+        # raw user intent in memory (redacted on every outbound copy).
+        self.prompt_queue: list[dict[str, Any]] = []
+        # Per-session profile/model override (WP-5403): the explicit model this
+        # tab was switched to via /api/sessions/<id>/profile ("" = none).
+        self.model_override: str = ""
         # Tab bar / sidebar state (WP-5402): the tab's display title, the
         # last finished job's outcome, and when the tab last changed.
         self.title = ""
@@ -1479,6 +1509,112 @@ class State:
         if self.last_job_done:
             return "done"
         return "idle"
+
+    # --- busy-session prompt queue ------------------------------------------
+
+    def _queue_item_view(self, item: dict) -> dict:
+        """A JSON-safe copy of one queued item, with the text redacted."""
+        out = dict(item)
+        out["text"] = _redact_queue_text(out.get("text", ""))
+        out["pinned"] = list(out.get("pinned") or [])
+        return out
+
+    def _publish_queue(self) -> None:
+        """Emit a redacted `queue_updated` SSE event after any queue mutation."""
+        view = self.list_prompt_queue()
+        with self.lock:
+            n = len(self.prompt_queue)
+        self.bus.publish("queue_updated", queue=view, queue_len=n)
+
+    def enqueue_prompt(self, text, *, mode: str = "task",
+                       pinned=None) -> dict:
+        """Append a follow-up prompt to this session's queue.
+
+        Raises ``ValueError`` on empty text and ``QueueFullError`` at the
+        ``MAX_QUEUED_PROMPTS`` cap. The returned item has redacted text (the
+        raw intent stays in memory only).
+        """
+        text = str(text or "").strip()
+        if not text:
+            raise ValueError("A non-empty prompt is required.")
+        item: dict[str, Any] = {
+            "id": f"q_{uuid.uuid4().hex[:8]}",
+            "text": text,
+            "mode": str(mode or "task").strip().lower() or "task",
+            "created_at": time.time(),
+            "pinned": list(pinned or []),
+        }
+        with self.lock:
+            if len(self.prompt_queue) >= MAX_QUEUED_PROMPTS:
+                raise QueueFullError(
+                    f"Queue is full ({MAX_QUEUED_PROMPTS} prompts).")
+            self.prompt_queue.append(item)
+        self._publish_queue()
+        return self._queue_item_view(item)
+
+    def edit_queued_prompt(self, item_id, text) -> dict | None:
+        """Replace one queued item's text in place; None when it is gone."""
+        text = str(text or "").strip()
+        if not text:
+            raise ValueError("A non-empty prompt is required.")
+        with self.lock:
+            for item in self.prompt_queue:
+                if item.get("id") == item_id:
+                    item["text"] = text
+                    out = self._queue_item_view(item)
+                    break
+            else:
+                return None
+        self._publish_queue()
+        return out
+
+    def cancel_queued_prompt(self, item_id) -> bool:
+        """Remove one queued item; True when it existed."""
+        with self.lock:
+            before = len(self.prompt_queue)
+            self.prompt_queue[:] = [i for i in self.prompt_queue
+                                    if i.get("id") != item_id]
+            removed = len(self.prompt_queue) != before
+        if removed:
+            self._publish_queue()
+        return removed
+
+    def clear_prompt_queue(self) -> int:
+        """Drop every queued prompt; returns how many were removed."""
+        with self.lock:
+            n = len(self.prompt_queue)
+            self.prompt_queue.clear()
+        if n:
+            self._publish_queue()
+        return n
+
+    def list_prompt_queue(self) -> list[dict]:
+        """The queue's redacted, JSON-safe view (oldest first)."""
+        with self.lock:
+            return [self._queue_item_view(item) for item in self.prompt_queue]
+
+    def pop_next_prompt(self) -> dict | None:
+        """Atomically pop the head of the queue (raw text), or None."""
+        with self.lock:
+            if not self.prompt_queue:
+                return None
+            item = self.prompt_queue.pop(0)
+        self._publish_queue()
+        return dict(item)
+
+    def lease_wait_state(self):
+        """The live ``ModelLeaseManager`` wait state for this session.
+
+        ``None`` when the session is idle or holding a lease; otherwise a
+        ``LeaseWaitInfo`` (callers convert it to ``.to_dict()`` or a falsy
+        ``False``). Imported lazily so the GUI core never imports ``leases`` at
+        startup.
+        """
+        try:
+            from .. import leases as leases_mod
+            return leases_mod.default_lease_manager().wait_state(self.session_id)
+        except Exception:
+            return None
 
     # --- engine telemetry ---------------------------------------------------------
 
@@ -2367,6 +2503,10 @@ class State:
         live job buffers to their newest `MAX_LITE_LIVE_CHARS` tail."""
         theme = self.user_theme()       # disk read/cache outside the lock
         lang = self.user_language()     # disk read/cache outside the lock
+        # Live GPU-lease wait state: read OUTSIDE `self.lock` (it takes the
+        # lease manager's own condition lock), then ship a JSON-safe copy.
+        lease_info = self.lease_wait_state()
+        lease_wait = lease_info.to_dict() if lease_info is not None else False
         with self.lock:
             cfg, client, idx = self.cfg, self.client, self.idx
             root = self.root
@@ -2541,6 +2681,10 @@ class State:
                 # tab bar + sidebar: this tab's badge and every open tab
                 "attention_state": self.attention_state(),
                 "gui_sessions": REGISTRY.list_summaries(),
+                # GPU lease wait-state telemetry + per-session override (WP-5403)
+                "lease_wait": lease_wait,
+                "prompt_queue": self.list_prompt_queue(),
+                "model_override": self.model_override,
                 "recent": recent,
                 # the chat thread currently open, plus the project's history
                 # (see `_load_threads`), so the page can offer "switch back"
@@ -2784,6 +2928,8 @@ class SessionRegistry:
             cfg = st.cfg
             thread = st.threads.get(st.thread_id) or {}
             pending = st.pending_permission is not None
+            lease_info = st.lease_wait_state()
+            lease_wait = lease_info.to_dict() if lease_info is not None else False
             rows.append({
                 "session_id": st.session_id,
                 "title": st.title or str(thread.get("title") or "") or st.session_id,
@@ -2793,7 +2939,7 @@ class SessionRegistry:
                 "attention_state": st.attention_state(),
                 "has_pending_permission": pending,
                 "queue_len": len(getattr(st, "prompt_queue", ()) or ()),
-                "lease_wait": False,
+                "lease_wait": lease_wait,
                 "updated_at": float(st.updated_at or 0.0),
             })
         return rows

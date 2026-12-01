@@ -277,6 +277,8 @@ class RenderMixin:
         picard_badge = ""
         if bool(getattr(self.cfg, "picard_mode", False)):
             picard_badge = f" {sep} {self._style('[Picard]', 'accent', bold=True)}"
+        lease_badge = self._lease_wait_badge()
+        queue_badge = self._queue_badge()
         line2 = (f" {self._style(line2_auto_route + ':', 'muted')} "
                  f"{self._style(routing, 'success' if routing == 'ON' else 'muted')} "
                  f"{sep} {self._style(line2_scout + ':', 'muted')} "
@@ -287,8 +289,28 @@ class RenderMixin:
                  f"{self._style(sidebar, 'text')} "
                  f"{sep} {self._style(lang_label + ':', 'muted')} "
                  f"{self._style(lang_pill, 'accent')}"
-                 f"{img_badge}{picard_badge}")
+                 f"{img_badge}{picard_badge}{lease_badge}{queue_badge}")
         return [line1, line2]
+
+    def _lease_wait_badge(self) -> str:
+        """`[GPU wait: <holder>]` while this session queues on a GPU lease."""
+        try:
+            from .. import leases as leases_mod
+            info = leases_mod.default_lease_manager().wait_state(
+                self._active_session_id)
+        except Exception:
+            return ""
+        if info is None:
+            return ""
+        holder = info.holder_session_id or info.holder_model or "another session"
+        return f" {self._style(f'[GPU wait: {holder}]', 'warning')}"
+
+    def _queue_badge(self) -> str:
+        """`[Q:N]` while prompts are queued for the next clean finish."""
+        n = len(getattr(self, "_prompt_queue", ()) or ())
+        if not n:
+            return ""
+        return f" {self._style(f'[Q:{n}]', 'accent')}"
 
     # --- sidebar -----------------------------------------------------------
     def _plan_path(self) -> Path:

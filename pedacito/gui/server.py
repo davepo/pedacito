@@ -43,7 +43,8 @@ from ..local_server import LocalHTTPServer
 from ..select import Matcher, is_venv_dir, suggest_context
 from . import jobs, settings_api
 from . import core as gui_core
-from .core import (REGISTRY, STATE, install_permission_broker, install_runner,
+from .core import (REGISTRY, STATE, QueueFullError,
+                   install_permission_broker, install_runner,
                    install_tee, uninstall_permission_broker,
                    uninstall_runner, uninstall_tee)
 
@@ -663,6 +664,82 @@ def _sessions_archive(sid: str, body: dict):
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
 
 
+def _sessions_profile(sid: str, body: dict):
+    """`POST /api/sessions/<id>/profile`: per-session 1-click profile/model
+    override, isolated to that tab (never sibling tabs or USER_CONFIG)."""
+    target = REGISTRY.get(sid, create=False)
+    if target is None:
+        return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
+    profile = str((body or {}).get("profile") or "").strip()
+    model = str((body or {}).get("model") or "").strip()
+    try:
+        result = jobs.switch_session_profile(target, profile, model=model)
+    except ConfigError as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    return 200, result
+
+
+def _sessions_queue_get(sid: str):
+    """`GET /api/sessions/<id>/queue`: the tab's queued prompts (redacted)."""
+    target = REGISTRY.get(sid, create=False)
+    if target is None:
+        return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
+    return 200, {"ok": True, "session_id": sid,
+                 "queue": target.list_prompt_queue()}
+
+
+def _sessions_queue_post(sid: str, body: dict):
+    """`POST /api/sessions/<id>/queue`: enqueue (default) / edit / cancel / clear."""
+    target = REGISTRY.get(sid, create=False)
+    if target is None:
+        return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
+    action = str((body or {}).get("action") or "enqueue").strip().lower() \
+        or "enqueue"
+    if action == "enqueue":
+        text = str((body or {}).get("text") or "").strip()
+        if not text:
+            return 400, {"ok": False, "detail": "A non-empty text is required."}
+        mode = str((body or {}).get("mode") or "task").strip().lower() or "task"
+        pinned = (body or {}).get("pinned") or []
+        try:
+            item = target.enqueue_prompt(text, mode=mode, pinned=pinned)
+        except QueueFullError as exc:
+            return 429, {"ok": False, "detail": str(exc)}
+        except ValueError as exc:
+            return 400, {"ok": False, "detail": str(exc)}
+        return 200, {"ok": True, "session_id": sid, "item": item,
+                     "queue": target.list_prompt_queue()}
+    if action == "edit":
+        item_id = str((body or {}).get("item_id")
+                      or (body or {}).get("id") or "").strip()
+        text = str((body or {}).get("text") or "").strip()
+        if not item_id:
+            return 400, {"ok": False, "detail": "An item_id is required."}
+        if not text:
+            return 400, {"ok": False, "detail": "A non-empty text is required."}
+        item = target.edit_queued_prompt(item_id, text)
+        if item is None:
+            return 404, {"ok": False,
+                         "detail": f"no such queued prompt {item_id!r}"}
+        return 200, {"ok": True, "session_id": sid, "item": item,
+                     "queue": target.list_prompt_queue()}
+    if action == "cancel":
+        item_id = str((body or {}).get("item_id")
+                      or (body or {}).get("id") or "").strip()
+        if not item_id:
+            return 400, {"ok": False, "detail": "An item_id is required."}
+        if not target.cancel_queued_prompt(item_id):
+            return 404, {"ok": False,
+                         "detail": f"no such queued prompt {item_id!r}"}
+        return 200, {"ok": True, "session_id": sid,
+                     "queue": target.list_prompt_queue()}
+    if action == "clear":
+        n = target.clear_prompt_queue()
+        return 200, {"ok": True, "session_id": sid, "cleared": n,
+                     "queue": target.list_prompt_queue()}
+    return 400, {"ok": False, "detail": f"unknown queue action {action!r}"}
+
+
 def _sessions_route(method: str, path: str, query, body):
     """Dispatch `/api/sessions` (tree) and `/api/sessions/<id>/{...}`."""
     parts = [p for p in path.split("/") if p]
@@ -671,6 +748,8 @@ def _sessions_route(method: str, path: str, query, body):
             return _sessions_tree(query, body)
         if len(parts) == 3 and parts[2] == "search":
             return _sessions_search(query, body)
+        if len(parts) == 4 and parts[3] == "queue":
+            return _sessions_queue_get(parts[2])
         return 404, {"ok": False, "detail": "not found"}
     if method == "POST":
         if len(parts) == 3 and parts[2] == "handoff":
@@ -686,6 +765,10 @@ def _sessions_route(method: str, path: str, query, body):
                 return _sessions_pin(sid, body or {})
             if sub == "archive":
                 return _sessions_archive(sid, body or {})
+            if sub == "profile":
+                return _sessions_profile(sid, body or {})
+            if sub == "queue":
+                return _sessions_queue_post(sid, body or {})
         return 404, {"ok": False, "detail": "not found"}
     return 404, {"ok": False, "detail": "not found"}
 
