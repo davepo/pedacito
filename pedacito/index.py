@@ -909,8 +909,13 @@ class Index:
         the project root. The legacy ``.pedacito/index.json`` blob is retired:
         SQLite is now the sole persistence format, so a store failure must
         propagate (there is no JSON fallback to lean on)."""
+        records = self._store_records()
+        current_files = {r["rel"] for r in records}
         with index_store.IndexStore(self.root) as store:
-            store.upsert_files_batch(self._store_records())
+            for old_rel in store.list_files():
+                if old_rel not in current_files:
+                    store.remove_file(old_rel)
+            store.upsert_files_batch(records)
         return self.root / INDEX_DIR / index_store.INDEX_DB_FILE
 
     @classmethod
