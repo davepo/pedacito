@@ -1028,14 +1028,19 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_sessions = sub.add_parser("sessions", help=t("cli.cmd.sessions"))
     p_sessions.add_argument("action", nargs="?", default="list",
                             choices=("list", "search", "rename", "pin", "unpin",
-                                     "archive", "unarchive", "gc"),
+                                     "archive", "unarchive", "gc",
+                                     "prune-worktrees", "worktree"),
                             help="list (default), search, rename, pin, unpin, "
-                                 "archive, unarchive or gc")
+                                 "archive, unarchive, gc, prune-worktrees or "
+                                 "worktree")
     p_sessions.add_argument("target", nargs="?", default="",
-                            help="search query (search) or session id "
-                                 "(rename/pin/unpin/archive/unarchive)")
+                            help="search query (search), session id "
+                                 "(rename/pin/unpin/archive/unarchive) or "
+                                 "worktree subcommand "
+                                 "(diff/merge/cherry-pick/delete)")
     p_sessions.add_argument("value", nargs="?", default="",
-                            help="new title (rename)")
+                            help="new title (rename) or worktree name "
+                                 "(worktree)")
     p_sessions.add_argument("-q", "--search", dest="search_query",
                             metavar="QUERY", default="",
                             help="search session content and titles (implies "
@@ -1076,6 +1081,22 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                                  "the per-user state folder)")
     p_sessions.add_argument("--project", default=None,
                             help="project root (default: current directory)")
+    p_sessions.add_argument("--force", action="store_true",
+                            help="force removal of dirty worktrees")
+    p_sessions.add_argument("--delete-after", action="store_true",
+                            help="delete worktree and branch after successful "
+                                 "merge/cherry-pick")
+    p_sessions.add_argument("--keep-branch", dest="keep_branch",
+                            action="store_true",
+                            help="keep git branch when deleting a worktree")
+    p_sessions.add_argument("--allow-secrets", dest="allow_secrets",
+                            action="store_true",
+                            help="override secret pre-flight refusal during "
+                                 "worktree merge/cherry-pick")
+    p_sessions.add_argument("--target-branch", dest="target_branch",
+                            default="", metavar="BRANCH",
+                            help="target branch for worktree "
+                                 "merge/cherry-pick")
     p_sessions.set_defaults(apply=False, review=False, no_review=True,
                             refine=False, plan=False, no_plan=True,
                             resume=False, jsonl=False, rpc=False)
