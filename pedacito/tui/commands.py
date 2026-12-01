@@ -1029,7 +1029,8 @@ class CommandsMixin:
         self._report_run_telemetry(holder)
         self._sync_telemetry()
         self._redraw(force=True)
-        self._drain_prompt_queue()
+        if error is None:
+            self._drain_prompt_queue()
 
     def run_goal(self, arg: str) -> None:
         """`/goal <condition>`: continuous loop with deterministic gates and a

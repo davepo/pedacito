@@ -1332,23 +1332,28 @@ class DaemonServer:
                    or body.get("message") or "").strip()
         if not task:
             return 400, {"error": "task is required"}
-        if ws.state in _ACTIVE_STATES:
-            return 409, {"error": "session is busy"}
-        ws.background = ws.background or bool(body.get("background", False))
-        if ws.background:
-            limit = self._max_parallel(ws.ctx.cfg)
-            if self._background_active_count() >= limit:
-                return 429, {
-                    "error": f"max_parallel_sessions ({limit}) reached: "
-                             f"{self._background_active_count()} background "
-                             f"session(s) already running; cancel one or "
-                             f"wait for it to finish"}
         apply_ = bool(body.get("apply", False))
         client = str(body.get("client_id") or body.get("clientId") or "http")
-        ws.attached_clients.add(client)
-        self._spawn_prompt(ws, task, apply_)
+        with self._lock:
+            if ws.state in _ACTIVE_STATES:
+                return 409, {"error": "session is busy"}
+            ws.background = ws.background or bool(body.get("background", False))
+            if ws.background:
+                limit = self._max_parallel(ws.ctx.cfg)
+                active_bg = sum(
+                    1 for s in self._sessions.values()
+                    if s.background and s.state in _ACTIVE_STATES)
+                if active_bg >= limit:
+                    return 429, {
+                        "error": f"max_parallel_sessions ({limit}) reached: "
+                                 f"{active_bg} background "
+                                 f"session(s) already running; cancel one or "
+                                 f"wait for it to finish"}
+            ws.attached_clients.add(client)
+            self._spawn_prompt(ws, task, apply_)
+            state = ws.state
         return 202, {"ok": True, "session_id": ws.session_id,
-                     "state": ws.state}
+                     "state": state}
 
     def _spawn_prompt(self, ws: WorkspaceSession, task: str,
                       apply_: bool) -> None:
@@ -1508,11 +1513,16 @@ class DaemonServer:
             except Exception:
                 pass
         # WP-5403b: auto-drain AFTER `_steer` is released so the next worker
-        # owns it. A user Stop/Cancel leaves the remaining queue intact.
+        # owns it. Synchronize with `self._lock` and re-check cancel_event +
+        # `_ACTIVE_STATES` atomically so a concurrent `_prompt` or `_cancel`
+        # can never race with queue drain.
         if drained_cleanly:
-            nxt = ws.pop_next_prompt()
-            if nxt is not None:
-                self._spawn_prompt(ws, nxt.text, True)
+            with self._lock:
+                if (not ctx.cancel_event.is_set()
+                        and ws.state not in _ACTIVE_STATES):
+                    nxt = ws.pop_next_prompt()
+                    if nxt is not None:
+                        self._spawn_prompt(ws, nxt.text, True)
 
     def _cancel(self, ws: WorkspaceSession) -> tuple[int, Any]:
         try:

@@ -147,13 +147,21 @@ def spawn(kind: str, title: str, fn, *, echo=None) -> Job | None:
                              Path(str(root or "")).name, sid)
             _uninterruptible(STATE.end_job, job, err)
             # Auto-fire the next queued prompt once this run settled cleanly.
-            # A user Stop/Cancel leaves the queue intact: never auto-fire into
-            # a cancelled run (the queued items stay for the user to edit,
-            # resume or clear).
-            if not job.cancel_event.is_set() and job.stream_phase != "stopped":
+            # A user Stop/Cancel or job error leaves the queue intact: never
+            # auto-fire into a cancelled or failed run (the queued items stay
+            # for the user to edit, resume or clear).
+            if (not err and not job.cancel_event.is_set()
+                    and job.stream_phase != "stopped"):
                 nxt = target_state.pop_next_prompt()
                 if nxt is not None:
-                    _uninterruptible(_dispatch_queued_prompt, target_state, nxt)
+                    spawned = _uninterruptible(
+                        _dispatch_queued_prompt, target_state, nxt)
+                    if spawned is None:
+                        # A concurrent spawn() claimed the slot in the brief
+                        # gap after end_job(): put the item back at the head
+                        # so it is never silently lost.
+                        with target_state.lock:
+                            target_state.prompt_queue.insert(0, nxt)
             # The run may have loaded/evicted models: let the topbar chip see
             # the post-run memory now, not at its next poll.
             _uninterruptible(_push_hardware)
@@ -197,9 +205,9 @@ def _dispatch_queued_prompt(target_state, nxt: dict) -> None:
     if mode == "auto":
         opts["plan_only"] = False
         opts["apply"] = True
-    spawn(kind, title, lambda job: fn(job, opts),
-          echo=lambda: echo_submission(kind, {"text": text,
-                                              "pinned": pinned}))
+    return spawn(kind, title, lambda job: fn(job, opts),
+                 echo=lambda: echo_submission(kind, {"text": text,
+                                                     "pinned": pinned}))
 
 
 def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:

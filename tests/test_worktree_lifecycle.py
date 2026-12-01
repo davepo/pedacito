@@ -215,7 +215,8 @@ def test_merge_worktree_conflict_clean_abort(tmp_path):
     assert "a.txt" in res.conflict_files
     assert not worktree.is_dirty(root)
     status = subprocess.run(["git", "status", "--porcelain"], cwd=root,
-                            capture_output=True, text=True).stdout
+                            capture_output=True, text=True,
+                            encoding="utf-8", errors="replace").stdout
     assert "UU" not in status
     assert (root / "a.txt").read_text(encoding="utf-8") == "main version\n"
 
