@@ -25,6 +25,7 @@ server bodies are never written as these fields.
 from __future__ import annotations
 
 import contextvars
+import atexit
 import json
 import os
 import threading
@@ -204,6 +205,8 @@ class EventLog:
         self._lock = threading.Lock()
         self._t0 = time.time()
         self._counts: dict[str, int] = {}
+        self._otel_exporter = None
+        self._otel_lock = threading.Lock()
         # `--jsonl`: also write every event, one per line, to this stream
         # (the real stdout, while human text is redirected to stderr).
         self.tee = None
@@ -357,6 +360,57 @@ _registry: dict[str, EventLog] = {}
 _registry_lock = threading.Lock()
 
 
+def _configure_otel(log: EventLog, cfg: Any) -> None:
+    """Attach one opt-in exporter to a root event log."""
+    if not bool(getattr(cfg, "otel_enabled", False)):
+        return
+    with log._otel_lock:
+        if log._otel_exporter is not None:
+            return
+        try:
+            from .otel import OtelConfig, OtelExporter
+            exporter = OtelExporter(OtelConfig(
+                enabled=True,
+                endpoint=str(getattr(cfg, "otel_endpoint", "") or ""),
+                headers_env=str(getattr(cfg, "otel_headers_env", "") or ""),
+                include_prompts=bool(
+                    getattr(cfg, "otel_include_prompts", False)),
+            ))
+        except (TypeError, ValueError):
+            # A broken optional telemetry configuration must not fail a task.
+            return
+
+        def forward(kind: str, fields: dict) -> None:
+            payload = dict(fields or {})
+            session_id = str(payload.pop("session_id", "") or "")
+            seq = payload.pop("seq", 0)
+            try:
+                event = EventEnvelope(
+                    seq=int(seq or 0), session_id=session_id, t=time.time(),
+                    kind=str(kind), payload=payload)
+                exporter.enqueue(event)
+            except Exception:
+                pass
+
+        log.listeners.append(forward)
+        log._otel_exporter = exporter
+
+
+def _close_otel_exporters() -> None:
+    with _registry_lock:
+        logs = list(_registry.values())
+    for log in logs:
+        exporter = getattr(log, "_otel_exporter", None)
+        if exporter is not None:
+            try:
+                exporter.close()
+            except Exception:
+                pass
+
+
+atexit.register(_close_otel_exporters)
+
+
 def _get_root_log(root, cfg=None) -> EventLog:
     if root is None:
         return _NULL
@@ -380,6 +434,7 @@ def get(root, cfg=None, *, session_id: str | None = None) -> EventLog | _Session
     """The EventLog (or session-tagged adapter) for `root` (disabled when
     `log_events` is off or `root` is None)."""
     log = _get_root_log(root, cfg)
+    _configure_otel(log, cfg)
     sess = session_ctx.current_session()
     if session_id is not None:
         eff_sid = str(session_id)

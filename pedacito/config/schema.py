@@ -1232,6 +1232,18 @@ class Config:
     show_telemetry: bool = True
     # One JSON line per significant action under .pedacito/events/.
     log_events: bool = True
+    # Opt-in OTLP/HTTP JSON trace export. Disabled by default; trusted config
+    # only because it opens a network sink. Secrets and prompt text are
+    # scrubbed, and prompt content is omitted unless explicitly opted in.
+    otel_enabled: bool = False
+    # Collector endpoint, for example http://127.0.0.1:4318/v1/traces.
+    otel_endpoint: str = ""
+    # Environment variable containing comma-separated OTLP headers (k=v).
+    # Store the variable name here, never the credential value.
+    otel_headers_env: str = ""
+    # Export prompt/response content only when explicitly enabled. Secret
+    # scrubbing remains mandatory.
+    otel_include_prompts: bool = False
     # `pedacito prune` defaults (0 = keep everything).
     keep_sessions: int = 0
     keep_backups: int = 0
@@ -1640,8 +1652,10 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "permission_mode", "approval_policy", "policy_file",
                "auto_classifier_model",
                "daemon_auto_start", "max_parallel_sessions",
-               "notify_webhook_url", "notify_webhook_events",
-               "permission_relay_channels", "permission_relay_timeout_s",
+                "notify_webhook_url", "notify_webhook_events",
+                "otel_enabled", "otel_endpoint", "otel_headers_env",
+                "otel_include_prompts",
+                "permission_relay_channels", "permission_relay_timeout_s",
                "schedules", "watch_rules",
                "remote_allow", "remote_token_ttl_s", "remote_read_only")
 
