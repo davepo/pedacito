@@ -1141,9 +1141,13 @@ def answer_system(cfg, full_edit_format: str, task: str = "",
     plus the target's craft checklist when the task is a desktop GUI or a
     game (the web needs no extra rules -- the persona covers it)."""
     override = load_override(cfg, "answer")
+    persona_override = str(getattr(cfg, "persona_system_prompt", "") or "").strip()
     if override:
-        return with_project_rules(override, cfg)
-    persona = (_CREATIVE_PERSONA if creative else
+        text = override
+        if persona_override:
+            text = persona_override + "\n\n" + text
+        return with_project_rules(text, cfg)
+    persona = persona_override or (_CREATIVE_PERSONA if creative else
                "You are a code assistant. You have a map of the project and the "
                "specific\nsource you asked to see. Complete the user's task.")
     # Project rules ride directly after the persona, before the (task-shaped)

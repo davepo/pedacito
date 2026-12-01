@@ -742,6 +742,12 @@ class Config:
     # set at the top level of the file, which `--setup` does; must exist in
     # [profiles.*].
     default_profile: str = ""
+    # Declarative agent persona applied to `ask`/`chat` (and to workflow nodes
+    # that name no persona) when --persona is not given. A name from
+    # .pedacito/agents/NAME.md, the user agents directory, or a bundled persona
+    # (planner, builder, reviewer, tester, documenter). Empty = no persona.
+    # A persona can only narrow permissions and budgets, never widen them.
+    default_persona: str = ""
     # Dual-model scout/architect routing: the name of a profile in
     # [profiles.*] whose (typically smaller, faster) model runs the gather
     # lookup loop -- grep, outline, read, symbol, usages, run_test -- while

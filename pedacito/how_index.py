@@ -264,6 +264,10 @@ COMMON_FLAGS = [
     {"flag": "--no-auto-route",
      "help": "keep every task on the active profile, even when "
              "auto_route_specialties is on in the config"},
+    {"flag": "--persona NAME",
+     "help": "apply a declarative agent persona (planner, builder, reviewer, "
+             "tester, documenter, or .pedacito/agents/NAME.md); ask/chat only, "
+             "and it can only narrow permissions, tools and budgets"},
     {"flag": "--creative",
      "help": "creative/design (Builder) mode for every task: the designer "
              "persona, warmer answer sampling, an >=8192 token reply budget "
@@ -2365,6 +2369,43 @@ CLI_COMMANDS = [
              "help": "commit/branch for a new worktree (default HEAD)"},
             {"flag": "--force",
              "help": "with remove: discard modified/untracked files"},
+        ],
+    },
+    {
+        "name": "workflow",
+        "usage": "pedacito workflow list|validate|run|resume|status "
+                 "[TARGET] [--root DIR] [--json]",
+        "summary": "Run declarative, resumable agent workflow DAGs from "
+                   ".pedacito/workflows/*.toml|yaml: personas, goal loops, "
+                   "bounded parallel subagents and blackboard handoffs, with "
+                   "one shared cost/time budget and atomic checkpoints.",
+        "keywords": ["workflow", "dagger", "dag", "agent team", "multi-agent",
+                     "orchestration", "persona", "goal loop", "resume",
+                     "blackboard", "handoff", "parallel subagents"],
+        "examples": [
+            "pedacito workflow list --personas",
+            "pedacito workflow validate review-loop",
+            "pedacito workflow run review-loop",
+            "pedacito workflow status wf_abc123",
+            "pedacito workflow resume wf_abc123",
+        ],
+        "flags": [
+            {"flag": "list", "help": "list specs; --personas also lists personas"},
+            {"flag": "validate TARGET...", "help": "check duplicate ids, "
+                                                   "unknown deps and cycles"},
+            {"flag": "run TARGET", "help": "run a spec (persisted per node)"},
+            {"flag": "resume RUN_ID", "help": "resume a run, skipping done nodes"},
+            {"flag": "status [RUN_ID]", "help": "show a run or the newest one"},
+            {"flag": "--root DIR", "help": "project root (default: current dir)"},
+            {"flag": "--json", "help": "print one JSON object"},
+        ],
+        "notes": [
+            "Specs are inert TOML or a pure-stdlib YAML subset; nothing is "
+            "evaluated or imported from the document",
+            "A persona can only narrow permission_mode, approval_policy, "
+            "tools and budgets",
+            "Mutating nodes require an active OS sandbox (D14); read-only "
+            "persona nodes do not",
         ],
     },
     {
@@ -5393,6 +5434,9 @@ _SETTING_KEYWORDS = {
     "model": ["model", "models", "model id", "profile"],
     "vram_gb": ["vram", "gpu", "memory", "hardware", "context window"],
     "default_profile": ["default model", "default profile", "startup model"],
+    "default_persona": ["persona", "agent persona", "default persona",
+                        "planner", "builder", "reviewer", "tester",
+                        "documenter"],
     "gui_theme": ["theme", "colour scheme", "color scheme", "dark mode",
                   "light mode"],
     "check_for_updates": ["update", "upgrade", "new version", "new release",

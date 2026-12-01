@@ -303,6 +303,12 @@ TEMPLATE = '''\
 
 # default_profile = ""
 
+# Declarative agent persona for ask/chat when --persona is not given: a name
+# from .pedacito/agents/NAME.md, the user agents directory, or a bundled
+# persona (planner, builder, reviewer, tester, documenter). A persona can only
+# narrow permissions, tools and budgets -- never widen them.
+# default_persona = ""
+
 # Dual-model scout/architect routing: name a [profiles.*] profile whose faster
 # model runs the gather lookup loop (grep/read/outline/symbol/usages) while
 # planning, answers, and edits stay on the active profile. A classic two-GPU

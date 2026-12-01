@@ -167,6 +167,12 @@ def _add_allow_tool(p):
                    help=i18n.t("cli.opt.allow_tool"))
 
 
+def _add_persona(p):
+    """--persona NAME: apply a declarative persona (ask/chat only)."""
+    p.add_argument("--persona", metavar="NAME", default=None,
+                   help=i18n.t("cli.opt.persona"))
+
+
 def _finite_fraction(text: str) -> float:
     """argparse type for a tolerance: a finite number >= 0. NaN or infinity
     would switch a regression check off, so the parser refuses them (exit 2)."""
@@ -666,6 +672,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                             "record_trajectories = true for this run only")
     _add_execution_mode(p_ask)
     _add_allow_tool(p_ask)
+    _add_persona(p_ask)
     _add_background_flags(p_ask)
     _add_channels_flag(p_ask)
 
@@ -931,6 +938,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_chat.add_argument("--rpc", action="store_true",
                         help="drive the session over stdin/stdout as "
                              "newline-delimited JSON (see `pedacito rpc`)")
+    _add_persona(p_chat)
 
     p_tui = sub.add_parser(
         "tui", help=t("cli.cmd.tui"))
@@ -1103,6 +1111,59 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_sessions.set_defaults(apply=False, review=False, no_review=True,
                             refine=False, plan=False, no_plan=True,
                             resume=False, jsonl=False, rpc=False)
+
+    p_workflow = sub.add_parser("workflow", help=t("cli.cmd.workflow"))
+    wf_sub = p_workflow.add_subparsers(dest="workflow_action", required=True)
+    p_wf_list = wf_sub.add_parser("list", help=t("cli.workflow.help.list"))
+    p_wf_list.add_argument("--root", default=None, help=t("cli.workflow.opt.root"))
+    p_wf_list.add_argument("--json", action="store_true",
+                           help=t("cli.workflow.opt.json"))
+    p_wf_list.add_argument("--personas", action="store_true",
+                           help=t("cli.workflow.opt.personas"))
+    p_wf_validate = wf_sub.add_parser(
+        "validate", help=t("cli.workflow.help.validate"))
+    p_wf_validate.add_argument("target", nargs="+",
+                               help=t("cli.workflow.opt.target"))
+    p_wf_validate.add_argument("--root", default=None,
+                               help=t("cli.workflow.opt.root"))
+    p_wf_validate.add_argument("--json", action="store_true",
+                               help=t("cli.workflow.opt.json"))
+    p_wf_run = wf_sub.add_parser("run", help=t("cli.workflow.help.run"))
+    p_wf_run.add_argument("target", help=t("cli.workflow.opt.target"))
+    p_wf_run.add_argument("--root", default=None, help=t("cli.workflow.opt.root"))
+    p_wf_run.add_argument("--config", metavar="FILE", default=None,
+                          help=t("cli.workflow.opt.config"))
+    p_wf_run.add_argument("--profile", metavar="NAME", default=None,
+                          help=t("cli.workflow.opt.profile"))
+    p_wf_run.add_argument("--max-cost", dest="max_cost", type=float,
+                          default=None, metavar="USD",
+                          help=t("cli.workflow.opt.max_cost"))
+    p_wf_run.add_argument("--max-minutes", dest="max_minutes", type=float,
+                          default=None, metavar="N",
+                          help=t("cli.workflow.opt.max_minutes"))
+    p_wf_run.add_argument("--json", action="store_true",
+                          help=t("cli.workflow.opt.json"))
+    p_wf_resume = wf_sub.add_parser("resume", help=t("cli.workflow.help.resume"))
+    p_wf_resume.add_argument("run_id", help=t("cli.workflow.opt.run_id"))
+    p_wf_resume.add_argument("--root", default=None,
+                             help=t("cli.workflow.opt.root"))
+    p_wf_resume.add_argument("--config", metavar="FILE", default=None,
+                             help=t("cli.workflow.opt.config"))
+    p_wf_resume.add_argument("--profile", metavar="NAME", default=None,
+                             help=t("cli.workflow.opt.profile"))
+    p_wf_resume.add_argument("--json", action="store_true",
+                             help=t("cli.workflow.opt.json"))
+    p_wf_status = wf_sub.add_parser("status", help=t("cli.workflow.help.status"))
+    p_wf_status.add_argument("run_id", nargs="?", default="",
+                             help=t("cli.workflow.opt.run_id"))
+    p_wf_status.add_argument("--root", default=None,
+                             help=t("cli.workflow.opt.root"))
+    p_wf_status.add_argument("--json", action="store_true",
+                             help=t("cli.workflow.opt.json"))
+    p_workflow.set_defaults(apply=False, review=False, no_review=True,
+                            refine=False, plan=False, no_plan=True,
+                            resume=False, jsonl=False, rpc=False,
+                            paths=None)
 
     p_schedule = sub.add_parser(
         "schedule", help=t("cli.cmd.schedule"))

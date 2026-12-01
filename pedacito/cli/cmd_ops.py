@@ -71,6 +71,163 @@ def _cmd_worktree(args) -> int:
         return 1
 
 
+def _workflow_root(args) -> Path:
+    raw = getattr(args, "root", None)
+    return Path(raw).expanduser().resolve() if raw else Path(".").resolve()
+
+
+def _workflow_spec(root: Path, ref: str):
+    from .. import workflow_dag
+    path = workflow_dag.find_workflow_spec(root, ref)
+    if path is None:
+        print(i18n.t("cli.workflow.error.not_found", name=ref), file=sys.stderr)
+        return None
+    try:
+        return workflow_dag.load_workflow_spec(path, root)
+    except workflow_dag.WorkflowSpecError as exc:
+        print(f"{i18n.t('cli.workflow.error.invalid')}: {exc}", file=sys.stderr)
+        return None
+
+
+def _print_workflow_run(run, json_out: bool) -> None:
+    if json_out:
+        print(json.dumps(run.to_dict(), indent=2, sort_keys=True))
+        return
+    print(i18n.t("cli.workflow.run.summary", run_id=run.run_id,
+                 workflow=run.spec_name, status=run.status,
+                 cost=run.total_cost_usd))
+    for node_id, execution in run.nodes.items():
+        line = (f"  {node_id:<20} {execution.status:<9} "
+                f"attempts={execution.attempts} cost=${execution.cost_usd:.4f}")
+        print(line)
+        if execution.error:
+            print(f"    {execution.error}", file=sys.stderr)
+
+
+def _cmd_workflow(args) -> int:
+    """`pedacito workflow list|validate|run|resume|status`."""
+    from .. import personas, workflow_dag
+
+    root = _workflow_root(args)
+    action = str(getattr(args, "workflow_action", "") or "list")
+    json_out = bool(getattr(args, "json", False))
+
+    if action == "list":
+        specs = workflow_dag.list_workflow_specs(root)
+        persona_rows = ([item.to_dict() for item in personas.list_personas(root)]
+                        if getattr(args, "personas", False) else None)
+        if json_out:
+            payload = {"workflows": [spec.to_dict() for spec in specs]}
+            if persona_rows is not None:
+                payload["personas"] = persona_rows
+            print(json.dumps(payload, indent=2, sort_keys=True))
+            return 0
+        if not specs:
+            print(i18n.t("cli.workflow.list.empty"))
+        for spec in specs:
+            print(f"{spec.name:<24} {len(spec.nodes):>3} nodes  "
+                  f"{spec.description[:100]}")
+        if persona_rows is not None:
+            print(i18n.t("cli.workflow.list.personas"))
+            for item in persona_rows:
+                print(f"  {item['name']:<16} [{item['source']}] "
+                      f"{item['description']}")
+        return 0
+
+    if action == "validate":
+        results: dict[str, list[str]] = {}
+        for ref in list(getattr(args, "target", []) or []):
+            spec = _workflow_spec(root, ref)
+            if spec is None:
+                results[ref] = ["spec could not be loaded"]
+                continue
+            results[ref] = workflow_dag.validate_workflow_dag(spec)
+        ok = all(not errors for errors in results.values())
+        if json_out:
+            print(json.dumps({"ok": ok, "results": results},
+                             indent=2, sort_keys=True))
+        else:
+            for ref, errors in results.items():
+                if errors:
+                    print(f"{ref}: {i18n.t('cli.workflow.validate.invalid')}",
+                          file=sys.stderr)
+                    for error in errors:
+                        print(f"  - {error}", file=sys.stderr)
+                else:
+                    print(f"{ref}: {i18n.t('cli.workflow.validate.ok')}")
+        return 0 if ok else 1
+
+    if action == "status":
+        run = workflow_dag.workflow_status(
+            root, str(getattr(args, "run_id", "") or ""))
+        if run is None:
+            print(i18n.t("cli.workflow.status.empty"), file=sys.stderr)
+            return 1
+        _print_workflow_run(run, json_out)
+        return 0
+
+    if action == "resume":
+        run_id = str(getattr(args, "run_id", "") or "")
+        try:
+            existing = workflow_dag.load_workflow_run(root, run_id)
+        except workflow_dag.WorkflowSpecError as exc:
+            print(f"{i18n.t('cli.workflow.error.invalid')}: {exc}",
+                  file=sys.stderr)
+            return 2
+        if existing is None:
+            print(i18n.t("cli.workflow.error.run_not_found", run_id=run_id),
+                  file=sys.stderr)
+            return 1
+        spec = _workflow_spec(root, existing.spec_name)
+        if spec is None:
+            return 2
+        cfg = _light_config(args)
+        try:
+            run = workflow_dag.run_workflow(
+                spec, root, cfg, resume_run_id=run_id)
+        except (workflow_dag.WorkflowSpecError, personas.PersonaError) as exc:
+            print(f"{i18n.t('cli.workflow.error.invalid')}: {exc}",
+                  file=sys.stderr)
+            return 2
+        except Exception as exc:
+            print(f"{i18n.t('cli.workflow.error.run_failed')}: "
+                  f"{type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        _print_workflow_run(run, json_out)
+        return 0 if run.status == "done" else 1
+
+    # action == "run"
+    spec = _workflow_spec(root, str(getattr(args, "target", "") or ""))
+    if spec is None:
+        return 2
+    overrides = {}
+    if getattr(args, "max_cost", None) is not None:
+        overrides["max_cost_usd"] = max(0.0, float(args.max_cost))
+    if getattr(args, "max_minutes", None) is not None:
+        overrides["max_minutes"] = max(0.0, float(args.max_minutes))
+    if overrides:
+        from dataclasses import replace
+        spec = replace(spec, **overrides)
+    errors = workflow_dag.validate_workflow_dag(spec)
+    if errors:
+        for error in errors:
+            print(f"  - {error}", file=sys.stderr)
+        return 2
+    cfg = _light_config(args)
+    try:
+        run = workflow_dag.run_workflow(spec, root, cfg)
+    except (workflow_dag.WorkflowSpecError, personas.PersonaError) as exc:
+        print(f"{i18n.t('cli.workflow.error.invalid')}: {exc}",
+              file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"{i18n.t('cli.workflow.error.run_failed')}: "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    _print_workflow_run(run, json_out)
+    return 0 if run.status == "done" else 1
+
+
 def _gitops_client(args):
     """(client, cfg) for drafting commit/PR text; (None, None) for --no-model.
 
@@ -1477,6 +1634,6 @@ def _cmd_procs(args) -> int:
 
 
 
-__all__ = ['_cmd_worktree', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_cmd_sessions', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_procs']
+__all__ = ['_cmd_worktree', '_workflow_root', '_workflow_spec', '_print_workflow_run', '_cmd_workflow', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_cmd_sessions', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_procs']
 
 _common.forward_handlers(globals(), __all__)
