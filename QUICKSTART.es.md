@@ -1238,6 +1238,8 @@ solo el mapa está desactualizado.
 | `pedacito trust --package NAME_OR_PATH` | Fija un manifiesto de paquete revisado y sus recursos |
 | `pedacito pkg install|uninstall|list|audit|reload` | Administra paquetes locales/Git, el archivo de bloqueo SHA-256 y las auditorías de capacidades |
 | `pedacito worktree create\|list\|remove NAME` | Administra git worktrees aislados |
+| `pedacito workflow list\|validate\|run\|resume\|status [TARGET] [--personas] [--json]` | DAG de flujos de agentes reanudables desde `.pedacito/workflows/` (TOML o un subconjunto YAML de la stdlib), compuestos con personas de `.pedacito/agents/*.md`, ayudantes paralelos acotados y traspasos por blackboard; el estado se redacta por nodo y un solo presupuesto cubre la ejecución |
+| `pedacito ask --persona NAME` / `pedacito chat --persona NAME` | Aplica una persona declarativa (incluidas `planner`, `builder`, `reviewer`, `tester`, `documenter`, o la tuya). Solo puede reducir permisos, herramientas y presupuestos |
 | `pedacito serve --root PROJ --name web -- npm run dev` | Inicia un servidor en segundo plano con nombre para el proyecto |
 | `pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed` | Sirve el espacio de trabajo remoto seguro + PWA móvil (vinculación de dispositivos, TLS, revisión de solo lectura) |
 | `pedacito connect usuario@host:/proyecto [--port N] [--dry-run]` | Abre un túnel SSH solo con argv hacia un espacio de trabajo remoto |
