@@ -668,7 +668,73 @@ function Composer() {
     && S.ui.autoAck !== autoText;
   const planning = (S.mode === 'auto' && !!opt('auto', 'plan_only'))
     || (S.mode === 'task' && opt('task', 'plan') === 'always');
-  return html`
+  const sg = S.ui.suggest;
+  const ctxMenu = (!sg || !sg.items.length) ? null : (() => {
+    const ta = taRef.current;
+    let style = '';
+    if (ta) {
+      // Viewport-fixed placement from the textarea's rect, clamped to the chat
+      // panel so the popover is never clipped by any overflow ancestor.
+      const r = ta.getBoundingClientRect();
+      const panel = document.getElementById('chatPanel');
+      const pr = panel ? panel.getBoundingClientRect()
+        : { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth };
+      const pad = 8, gap = 4;
+      const estH = Math.min(360, 46 + sg.items.length * 28);
+      const above = r.top - pr.top;
+      const below = pr.bottom - r.bottom;
+      let top, maxH;
+      if (above >= below) {
+        maxH = Math.max(60, Math.min(estH, above - pad));
+        top = Math.max(pr.top + pad, r.top - gap - maxH);
+      } else {
+        top = r.bottom + gap;
+        maxH = Math.max(60, Math.min(estH, pr.bottom - top - pad));
+      }
+      const left = Math.max(pr.left + pad, Math.min(r.left, pr.right - pad - r.width));
+      const width = Math.max(120, Math.min(r.width, pr.right - pr.left - 2 * pad));
+      style = 'position:fixed;left:' + Math.round(left) + 'px;top:' + Math.round(top)
+        + 'px;width:' + Math.round(width) + 'px;max-height:' + Math.round(maxH) + 'px;';
+    }
+    return html`
+      <div id="ctxMenu" role="listbox" aria-label="Pin file, symbol or session context" style=${style}>
+        <div class="ctx-head">Pin context \u00B7 ${sg.query ? '@' + sg.query : 'files & symbols'}</div>
+        ${sg.items.map((x, i) => html`
+          <button key=${'ctx' + i} type="button" role="option"
+                  aria-selected=${i === sg.index ? 'true' : 'false'}
+                  class=${'ctx-item' + (i === sg.index ? ' on' : '')}
+                  onMouseDown=${(ev) => ev.preventDefault()}
+                  onClick=${() => insertPinned(x)}>
+            <span class="ctx-kind">${x.kind === 'symbol' ? '\u0192' : x.kind === 'session' ? '\u25C9' : '\u25A4'}</span>
+            <span class="ctx-label">${x.insert || ('@' + x.label)}</span>
+            <span class="ctx-detail">${x.detail || ''}</span>
+          </button>`)}
+        <div class="ctx-foot">\u2191\u2193 move \u00B7 Enter/Tab insert \u00B7 Esc dismiss</div>
+      </div>`;
+  })();
+  const optsBox = !S.ui.optsOpen ? null : (() => {
+    let style = '';
+    const panel = document.getElementById('chatPanel');
+    const anchor = document.getElementById('optsBtn') || document.getElementById('composerBtns');
+    if (panel && anchor) {
+      const pr = panel.getBoundingClientRect();
+      const ar = anchor.getBoundingClientRect();
+      const pad = 8, gap = 6;
+      const maxH = Math.max(80, Math.min(320, ar.top - pr.top - gap - pad));
+      const top = Math.max(pr.top + pad, ar.top - gap - maxH);
+      const left = Math.max(pr.left + pad, Math.min(ar.left, pr.right - pad - 360));
+      const width = Math.max(220, Math.min(360, pr.right - pr.left - 2 * pad));
+      style = 'position:fixed;left:' + Math.round(left) + 'px;top:' + Math.round(top)
+        + 'px;width:' + Math.round(width) + 'px;max-height:' + Math.round(maxH) + 'px;';
+    }
+    return html`
+      <div id="optsBox" key=${S.mode} style=${style}>
+        <div class="opts-grid">${OPTS[S.mode].filter((o) => o.type !== 'check' && !(S.mode === 'new' && o.k === 'project')).map((o, idx) => html`<${OptField} key=${'g' + idx} o=${o} />`)}</div>
+        ${OPTS[S.mode].some((o) => o.type === 'check') ? html`<div class="opts-checks">${OPTS[S.mode].filter((o) => o.type === 'check').map((o, idx) => html`<${OptField} key=${'c' + idx} o=${o} />`)}</div>` : null}
+      </div>`;
+  })();
+  return [
+    html`
     <div id="composer"
          ondragenter=${(e) => { e.preventDefault(); e.currentTarget.classList.add('drop'); }}
          ondragover=${(e) => { e.preventDefault(); }}
@@ -790,34 +856,6 @@ function Composer() {
                     else send();
                   }
                 }} />
-      ${(() => {
-        const sg = S.ui.suggest;
-        if (!sg || !sg.items.length) return null;
-        const ta = taRef.current;
-        const style = ta
-          ? ('left:' + ta.offsetLeft + 'px;width:' + ta.offsetWidth +
-             'px;bottom:calc(100% - ' + Math.max(0, ta.offsetTop - 4) + 'px)')
-          : '';
-        return html`
-          <div id="ctxMenu" role="listbox" aria-label="Pin file or symbol context" style=${style}>
-            <div class="ctx-head">Pin context \u00B7 ${sg.query ? '@' + sg.query : 'files & symbols'}</div>
-            ${sg.items.map((x, i) => html`
-              <button key=${'ctx' + i} type="button" role="option"
-                      aria-selected=${i === sg.index ? 'true' : 'false'}
-                      class=${'ctx-item' + (i === sg.index ? ' on' : '')}
-                      onMouseDown=${(ev) => ev.preventDefault()}
-                      onClick=${() => insertPinned(x)}>
-                <span class="ctx-kind">${x.kind === 'symbol' ? '\u0192' : '\u25A4'}</span>
-                <span class="ctx-label">${x.insert || ('@' + x.label)}</span>
-                <span class="ctx-detail">${x.detail || ''}</span>
-              </button>`)}
-            <div class="ctx-foot">\u2191\u2193 move \u00B7 Enter/Tab insert \u00B7 Esc dismiss</div>
-          </div>`;
-      })()}
-      <div id="optsBox" key=${S.mode} hidden=${!S.ui.optsOpen}>
-        <div class="opts-grid">${OPTS[S.mode].filter((o) => o.type !== 'check' && !(S.mode === 'new' && o.k === 'project')).map((o, idx) => html`<${OptField} key=${'g' + idx} o=${o} />`)}</div>
-        ${OPTS[S.mode].some((o) => o.type === 'check') ? html`<div class="opts-checks">${OPTS[S.mode].filter((o) => o.type === 'check').map((o, idx) => html`<${OptField} key=${'c' + idx} o=${o} />`)}</div>` : null}
-      </div>
       <div id="composerBtns">
         <label id="effortControl" class="effort"
                title=${PDC.t('gui.composer.effort_title', null, 'Reasoning effort forwarded as reasoning_effort to local-moe (Strata/Avalon) and reasoning-capable hosted models. Default sends no field.')}>
@@ -891,7 +929,10 @@ function Composer() {
         <input type="file" id="filePick" multiple hidden
                onchange=${(e) => { attachFiles(e.target.files); e.target.value = ''; }} />
       </div>
-    </div>`;
+      </div>`,
+    ctxMenu,
+    optsBox,
+  ];
 }
 
 
