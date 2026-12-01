@@ -9,8 +9,7 @@ Usage:
     python scripts/bench_index_scale.py --files 100000 --json   # release soak
 
 Generates ``--files`` synthetic Python modules under a temp dir, builds the
-index (which writes both ``.pedacito/index.json`` and ``.pedacito/index.db``),
-then measures:
+index (which writes ``.pedacito/index.db``), then measures:
 
 * ``cold_build_ms``      -- full cold build (chunk + SQLite FTS5 write).
 * ``incremental_file_ms``-- one-file incremental AST reindex (chunk + parse).
@@ -80,7 +79,7 @@ def run(n: int) -> dict:
                 _module_source(i), encoding="utf-8")
         gen_ms = (time.perf_counter() - t_gen) * 1000.0
 
-        # Cold build (writes index.json + index.db) while tracing peak memory.
+        # Cold build (writes index.db) while tracing peak memory.
         tracemalloc.start()
         t0 = time.perf_counter()
         idx = index_mod.build([str(root)], cfg, root=root, summarise=False,

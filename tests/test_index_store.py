@@ -210,15 +210,37 @@ def test_context_manager_closes(tmp_path):
     assert store._closed is True
 
 
-def test_index_save_writes_store_and_load_falls_back(tmp_path):
+def test_index_save_writes_only_index_db_and_loads(tmp_path):
     cfg = Config()
     (tmp_path / "a.py").write_text("def f():\n    return 1\n", encoding="utf-8")
     index_mod.build([str(tmp_path)], cfg, client=None, root=tmp_path,
                     summarise=False, verbose=False)
     db = tmp_path / ".pedacito" / "index.db"
     assert db.exists()
-    # index.json stays authoritative; removing it falls back to index.db.
-    (tmp_path / ".pedacito" / "index.json").unlink()
+    # The legacy JSON blob is retired: save() no longer writes index.json.
+    assert not (tmp_path / ".pedacito" / "index.json").exists()
+    loaded = index_mod.Index.load(tmp_path)
+    assert loaded is not None
+    assert loaded.find_symbol("f")[0].file == "a.py"
+    loaded.close()
+
+
+def test_legacy_index_json_triggers_upgrade_notice_and_rebuild(tmp_path, capsys):
+    cfg = Config()
+    # A pre-FTS5 project that only has index.json (no index.db) must not be
+    # silently mis-read: load() emits the one-line upgrade notice and returns
+    # None, and the caller rebuilds cleanly into index.db.
+    (tmp_path / ".pedacito").mkdir(parents=True)
+    (tmp_path / "a.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    (tmp_path / ".pedacito" / "index.json").write_text(
+        '{"version": 2, "chunks": []}\n', encoding="utf-8")
+    assert index_mod.Index.load(tmp_path) is None
+    assert "legacy index.json detected" in capsys.readouterr().err
+    # A clean rebuild persists only the SQLite store and loads back.
+    idx = index_mod.build([str(tmp_path)], cfg, client=None, root=tmp_path,
+                          summarise=False, verbose=False)
+    assert idx is not None
+    assert (tmp_path / ".pedacito" / "index.db").exists()
     loaded = index_mod.Index.load(tmp_path)
     assert loaded is not None
     assert loaded.find_symbol("f")[0].file == "a.py"
