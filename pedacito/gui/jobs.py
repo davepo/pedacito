@@ -146,6 +146,14 @@ def spawn(kind: str, title: str, fn, *, echo=None) -> Job | None:
             _uninterruptible(_notify_job, job, err, run_cfg,
                              Path(str(root or "")).name, sid)
             _uninterruptible(STATE.end_job, job, err)
+            # Auto-fire the next queued prompt once this run settled cleanly.
+            # A user Stop/Cancel leaves the queue intact: never auto-fire into
+            # a cancelled run (the queued items stay for the user to edit,
+            # resume or clear).
+            if not job.cancel_event.is_set() and job.stream_phase != "stopped":
+                nxt = target_state.pop_next_prompt()
+                if nxt is not None:
+                    _uninterruptible(_dispatch_queued_prompt, target_state, nxt)
             # The run may have loaded/evicted models: let the topbar chip see
             # the post-run memory now, not at its next poll.
             _uninterruptible(_push_hardware)
@@ -161,6 +169,37 @@ def spawn(kind: str, title: str, fn, *, echo=None) -> Job | None:
             name=f"pedacito-gui-job-{job.id}",
         )
     return job
+
+
+def _dispatch_queued_prompt(target_state, nxt: dict) -> None:
+    """Auto-fire one queued prompt on ``target_state`` after a clean settle.
+
+    Runs inside the just-finished worker's ``session_ctx.use_session(run_ctx)``
+    context, so ``STATE`` (and therefore ``spawn``) still resolve to this tab;
+    the runner itself re-binds a fresh context for the new job. The text is
+    the raw user intent (never redacted before it reaches the model); it was
+    redacted on every outbound copy while it sat in the queue.
+    """
+    mode = str(nxt.get("mode") or "task").strip().lower() or "task"
+    if mode not in ("task", "explain", "ask", "auto", "new"):
+        mode = "task"
+    text = str(nxt.get("text") or "").strip()
+    if not text:
+        return
+    pinned = list(nxt.get("pinned") or [])
+    fn = {"task": run_task, "explain": run_explain, "ask": run_explain,
+          "auto": run_auto, "new": run_new}[mode]
+    title = {"task": "running queued task", "explain": "answering queued prompt",
+             "ask": "answering queued prompt", "auto": "running queued auto",
+             "new": "creating project"}[mode]
+    kind = mode if mode in ("task", "explain", "auto", "new") else "task"
+    opts = {"text": text, "pinned": pinned, "_echoed": True}
+    if mode == "auto":
+        opts["plan_only"] = False
+        opts["apply"] = True
+    spawn(kind, title, lambda job: fn(job, opts),
+          echo=lambda: echo_submission(kind, {"text": text,
+                                              "pinned": pinned}))
 
 
 def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
@@ -750,6 +789,61 @@ def switch_profile(profile: str) -> dict:
             "profiles": sorted(cfg.profiles or {}),
             "auto_route_specialties": bool(cfg.auto_route_specialties),
             "disable_thinking": bool(cfg.disable_thinking)}
+
+
+def switch_session_profile(target_state, profile_name: str, *, model: str = "") -> dict:
+    """Switch the profile (and optionally model) of ONE session tab in place.
+
+    This is the per-tab counterpart of ``switch_profile``: it clones the tab's
+    config via ``session_ctx.clone_config``, builds a fresh ``LLMClient``, and
+    swaps the config/client/index wiring only on ``target_state`` -- never
+    ``USER_CONFIG`` on disk and never a sibling tab in ``REGISTRY``. A hosted
+    profile (or a ``model`` whose base URL is hosted) bypasses the local GPU
+    lease pool automatically, so one tab can run hosted while another runs a
+    local GPU.
+    """
+    with target_state.lock:
+        root = target_state.root
+        idx = target_state.idx
+        job = target_state.job
+        base_cfg = target_state.cfg
+    if job is not None and job.active:
+        raise ConfigError("A job is running. Stop it before switching profiles.")
+    if root is None:
+        raise ConfigError("Open a project first.")
+    if base_cfg is None:
+        raise ConfigError("This tab has no config yet -- open a project first.")
+    name = str(profile_name or "").strip()
+    args = args_for(str(root), name or None)
+    cfg = cli_mod._config(args)
+    if name and name not in (cfg.profiles or {}):
+        raise ConfigError(f"no profile named {name!r}")
+    # Isolate: clone so mutating this tab's profile/model never touches the
+    # shared project config, USER_CONFIG, or a sibling tab's cfg.
+    cfg = session_ctx.clone_config(cfg)
+    if name:
+        try:
+            cfg.active_profile = name
+        except Exception:
+            pass
+    model = str(model or "").strip()
+    if model:
+        cfg.model = model
+    client = LLMClient(cfg)
+    agent = Agent(idx, client, cfg) if idx is not None else None
+    with target_state.lock:
+        target_state.args = args
+        target_state.cfg = cfg
+        target_state.client = client
+        target_state.agent = agent
+        target_state.profile_request = name
+        target_state.model_override = model
+        target_state.model_checked, target_state.model_ok = False, None
+        target_state.model_status = "profile switched; click the model chip to check"
+        target_state.index_gen += 1
+    target_state.bus.publish("status", profile=cfg.active_profile, model=cfg.model)
+    return {"ok": True, "session_id": target_state.session_id,
+            "profile": cfg.active_profile, "model": cfg.model}
 
 
 def _probe_server(client, cfg) -> None:

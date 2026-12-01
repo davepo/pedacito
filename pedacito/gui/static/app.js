@@ -1156,6 +1156,7 @@ function connect(seq) {
   });
   on('permission', () => refreshState());         // a gated action is waiting
   on('permission_decided', () => refreshState()); // someone answered it
+  on('queue_updated', () => refreshState());      // a queued prompt was added/edited/removed
   // PLAN.md was created or a box was ticked: refresh the checklist now.
   on('plan', () => loadPlan());
   ['status', 'review', 'review_done'].forEach((t) => on(t, () => refreshState()));
@@ -1395,6 +1396,17 @@ function startNewProject() {
   S.ui.optsOpen = false;
   emit();
   setTimeout(() => { const el = $('input'); if (el) el.focus(); }, 30);
+}
+// Per-session profile/model override (WP-5403): switch ONLY the tab the page is
+// showing, without touching the saved config or any sibling tab. A hosted tab
+// can run alongside a local-GPU tab this way.
+function switchSessionProfile(name) {
+  const sid = S.activeSessionId;
+  PDC.api('/api/sessions/' + encodeURIComponent(sid) + '/profile',
+          { profile: name || '' }).then((j) => {
+    if (!j.ok) PDC.toast(j.detail || 'Could not switch this tab\u2019s profile.', true);
+    refreshState();
+  });
 }
 function buildIndex(summarise) {
   PDC.api('/api/index', { summarise: summarise }).then((j) => {
@@ -3714,6 +3726,8 @@ function TopBar() {
     : 'no index yet \u2014 Click to index the project (Shift-click for a quick, no-summaries index)';
   const open = () => openProject((pathRef.current && pathRef.current.value || '').trim(), S.ui.pendingProfile || '');
   const activeProf = s.profile || s.default_profile || '';
+  const lw = s.lease_wait || null;
+  const sessionProfiles = s.profiles || [];
   const activeCal = (s.calibration || {})[activeProf] || {};
   const activeHosted = !!activeCal.is_hosted;
   const activeImage = !!activeCal.is_image_model;
@@ -3832,6 +3846,21 @@ function TopBar() {
         <label class="tb-label" for="profile">${PDC.t('gui.profile', null, 'Profile')}</label>
         <${ProfileSelect} busy=${j} peek=${peekOn ? S.peek : null}
                           onChange=${(name) => switchProfile(name)} />
+        ${lw ? html`<span class="chip lease-wait" id="leaseWaitPill"
+              title=${PDC.t('gui.lease_wait_title', null, 'This tab is queued behind another session\u2019s GPU lease.')}>
+          <i class="dot busy"></i>
+          <b>Queued: waiting for GPU lease held by ${lw.holder_session_id || lw.holder_model || 'another session'}</b>
+        </span>` : null}
+        ${sessionProfiles.length ? html`
+          <label class="chip sess-profile" id="sessProfileChip"
+                 title=${PDC.t('gui.session.profile_title', null, 'Per-session profile override: this tab runs its own profile without changing your saved config or other tabs.')}>
+            <span class="muted small-text">Tab</span>
+            <select value=${s.profile || ''} disabled=${!!j}
+                    onchange=${(e) => switchSessionProfile(e.target.value)}>
+              <option value="">(default)</option>
+              ${sessionProfiles.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
+            </select>
+          </label>` : null}
         <span class="chip" id="modelChip"
               title=${(s.model_status || PDC.t('gui.model_check_title', null, 'click to check the model server')) + (s.base_url ? '\n' + s.base_url : '') + (s.context_tokens ? '\nwindow ' + PDC.fmtInt(s.context_tokens) + ' tokens (' + s.context_origin + ')' : '') + (s.auto_tune ? '\nauto-tune: timeout ' + Number(s.timeout || 0).toFixed(0) + 's, max_concurrency ' + (s.max_concurrency || 0) + '\ncontext: ' + ((s.tuning_sources || {}).context_tokens || s.context_origin || 'default') : '')}
               onClick=${() => { if (s.root && !j) checkModel(); }}>
