@@ -1,6 +1,7 @@
 /* pedacito gui -- one file, no external assets, works offline.
-   Nine crisp schemes: five clean modern ones (three dark, two light) plus
-   four high-craft 1990s palettes (two dark, two light). The default (no
+   Eleven crisp schemes: five clean modern ones (three dark, two light),
+   four high-craft 1990s palettes (two dark, two light), and two WCAG AAA
+   high-contrast schemes (one dark, one light). The default (no
    attribute, or data-theme="slate") is GitHub Dark. The legacy alias names
    (mocha, sage, parchment, clay, nightshade) are gone; a saved preference
    carrying one of them simply falls back to that default. theme.js applies
@@ -212,6 +213,46 @@ html[data-theme="windbreaker"] #topbar {
     #ffca28 50% 75%, #7c4dff 75% 100%) 1;
 }
 
+/* ------------------------------------------------ high contrast (WCAG AAA) --
+   Two accessibility schemes. Every text token meets WCAG AAA (7:1 or more)
+   against the page, panel and raised surfaces; borders stay at 3:1 or more
+   so controls remain visible. No gradients, no tinted text. */
+
+/* High contrast dark -- pure black page, white text, bright status hues */
+html[data-theme="high_contrast_dark"] {
+  --bg: #000000; --panel: #0d0d0d; --panel2: #1a1a1a; --panel3: #262626;
+  --line: #a6a6a6; --line2: #d6d6d6;
+  --text: #ffffff; --muted: #d6d6d6; --soft: #1a1a1a;
+  --accent: #7fd4ff; --accent-fg: #000000; --accent-soft: #0a2a3d;
+  --ok: #66ff99; --err: #ff9494; --warn: #ffe680;
+  --cyan: #7fd4ff; --rep: #e0b0ff;
+  --add-bg: #00682e; --del-bg: #9b1c1c;
+  --term-bg: #000000; --term-text: #ffffff; --code-bg: #0d0d0d;
+  --danger-fg: #000000;
+  --ansi-0: #a6a6a6; --ansi-1: #ff9494; --ansi-2: #66ff99;
+  --ansi-3: #ffe680; --ansi-4: #7fd4ff; --ansi-5: #e0b0ff;
+  --ansi-6: #7fe8ff; --ansi-7: #ffffff;
+  --shadow: 0 8px 28px rgba(0, 0, 0, .8);
+  color-scheme: dark;
+}
+/* High contrast light -- pure white page, black text, deep status hues */
+html[data-theme="high_contrast_light"] {
+  --bg: #ffffff; --panel: #f4f4f4; --panel2: #e8e8e8; --panel3: #d9d9d9;
+  --line: #595959; --line2: #2e2e2e;
+  --text: #000000; --muted: #2e2e2e; --soft: #e8e8e8;
+  --accent: #00367a; --accent-fg: #ffffff; --accent-soft: #d6e4f5;
+  --ok: #00501a; --err: #8a0000; --warn: #5a3a00;
+  --cyan: #00525c; --rep: #4b1a8a;
+  --add-bg: #00501a; --del-bg: #8a0000;
+  --term-bg: #ffffff; --term-text: #000000; --code-bg: #f4f4f4;
+  --danger-fg: #ffffff;
+  --ansi-0: #2e2e2e; --ansi-1: #8a0000; --ansi-2: #00501a;
+  --ansi-3: #5a3a00; --ansi-4: #00367a; --ansi-5: #4b1a8a;
+  --ansi-6: #00525c; --ansi-7: #000000;
+  --shadow: 0 8px 24px rgba(0, 0, 0, .25);
+  color-scheme: light;
+}
+
 /* The legacy palette blocks above publish their values under the original
  * names. Map the ten shared tokens onto them so a hand-picked legacy scheme
  * and a Theme Manager palette drive exactly the same CSS. Inline properties
@@ -219,7 +260,8 @@ html[data-theme="windbreaker"] #topbar {
 html[data-theme="light"], html[data-theme="daylight"], html[data-theme="nord"],
 html[data-theme="midnight"], html[data-theme="jazz_solo"],
 html[data-theme="memphis_arcade"], html[data-theme="trapper_keeper"],
-html[data-theme="windbreaker"] {
+html[data-theme="windbreaker"], html[data-theme="high_contrast_dark"],
+html[data-theme="high_contrast_light"] {
   --surface: var(--panel); --surface-alt: var(--panel2);
   --border: var(--line); --success: var(--ok);
   --warning: var(--warn); --danger: var(--err);

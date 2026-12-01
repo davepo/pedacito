@@ -2307,12 +2307,13 @@ PDC.openBenchmarks = openBenchmarks;
 // Apply button adopts the winner between two checkpoints (undoable).
 PDC.openArena = openArena;
 
-// The nine CSS-native gui_theme schemes (config.py's closed enum). Each has
+// The eleven CSS-native gui_theme schemes (config.py's closed enum). Each has
 // a full crafted palette block in app.css -- ansi colors, terminal, code and
 // diff surfaces included -- and paints via the data-theme attribute. The
 // engine's inline ten-token derivation must never overpaint them.
 const CSS_SCHEMES = ['slate', 'light', 'daylight', 'nord', 'midnight',
-  'jazz_solo', 'trapper_keeper', 'memphis_arcade', 'windbreaker'];
+  'jazz_solo', 'trapper_keeper', 'memphis_arcade', 'windbreaker',
+  'high_contrast_dark', 'high_contrast_light'];
 const CSS_SCHEME_META = {
   slate: { label: 'Slate \u00b7 GitHub Dark', bg: '#0d1117', accent: '#58a6ff' },
   light: { label: 'Light \u00b7 GitHub Light', bg: '#f6f8fa', accent: '#0969da' },
@@ -2323,6 +2324,8 @@ const CSS_SCHEME_META = {
   memphis_arcade: { label: 'Memphis Arcade \u00b7 dark', bg: '#121324', accent: '#00e5ff' },
   trapper_keeper: { label: 'Trapper Keeper \u00b7 light', bg: '#eef2f9', accent: '#2541b2' },
   windbreaker: { label: 'Windbreaker \u00b7 1992 dark', bg: '#191326', accent: '#00d2b8' },
+  high_contrast_dark: { label: 'High contrast \u00b7 dark (WCAG AAA)', bg: '#000000', accent: '#7fd4ff' },
+  high_contrast_light: { label: 'High contrast \u00b7 light (WCAG AAA)', bg: '#ffffff', accent: '#00367a' },
 };
 function isCssScheme(name) { return CSS_SCHEMES.indexOf(name) >= 0; }
 

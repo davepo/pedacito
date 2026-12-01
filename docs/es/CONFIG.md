@@ -144,7 +144,7 @@ GitHub Dark), `light` (GitHub Light), `daylight` (papel cálido), `nord` (oscuro
 En la GUI, el botón de paleta de la barra superior abre el Theme Manager, que lista los mismos
 esquemas y tus temas personalizados.
 
-La clave `gui_theme` en `config.toml` contiene uno de los mismos nueve nombres; el selector de Settings de la GUI
+La clave `gui_theme` en `config.toml` contiene uno de los mismos once nombres (los nueve anteriores más el par de alto contraste WCAG AAA `high_contrast_dark` y `high_contrast_light`, con 7:1 o más en todo el texto); el selector de Settings de la GUI
 y las etiquetas de esquema del Theme Manager la escriben ambos. Un navegador sin preferencia `gui_theme`
 sigue el tema seleccionado en el Theme Manager o en la TUI (`themes.json`); las paletas personalizadas se
 guardan allí también. Una preferencia guardada que nombra un preajuste heredado eliminado recurre a `slate`.
@@ -958,11 +958,13 @@ Los niveles se conectan con dos protecciones existentes:
 
 ## Idioma y localización (`language`, `llm_reply_language`)
 
-Pedacito incluye una interfaz en inglés y otra en español.
+Pedacito incluye siete idiomas de interfaz: inglés, español, francés, alemán, portugués de Brasil,
+japonés y chino simplificado. La documentación Markdown completa se ofrece en inglés y en español;
+los otros cinco idiomas traducen solo la interfaz.
 
 | Ajuste | Valores | Por defecto | Significado |
 |---|---|---|---|
-| `language` | `"en"` \| `"es"` | `"en"` | Idioma de la interfaz para menús, mensajes y el chrome de la GUI/TUI (catálogos en `pedacito/locales/<code>.json`). |
+| `language` | `"en"` \| `"es"` \| `"fr"` \| `"de"` \| `"pt-br"` \| `"ja"` \| `"zh"` | `"en"` | Idioma de la interfaz para menús, mensajes y el chrome de la GUI/TUI (catálogos en `pedacito/locales/<code>.json`). Las etiquetas de región como `pt-BR` o `zh-CN` también se aceptan. |
 | `llm_reply_language` | `"match_ui"` \| `"auto"` \| `"en"` \| `"es"` | `"match_ui"` | Idioma de las explicaciones en prosa del modelo. `match_ui` sigue a `language`, `auto` sigue el idioma de tu prompt, `en`/`es` fuerzan uno. El código, los identificadores y los bloques de edición nunca se traducen. |
 
 Formas de elegir el idioma, de mayor a menor precedencia:
@@ -971,7 +973,7 @@ Formas de elegir el idioma, de mayor a menor precedencia:
 - **Entorno:** `PEDACITO_LANG=es` (alias `PEDACITO_LANGUAGE`).
 - **Configuración:** `language = "es"` en tu configuración de usuario o de proyecto.
 - **GUI:** el selector `EN | ES` en la barra superior; la elección se guarda en `language`.
-- **TUI:** `F3` alterna EN/ES, o escribe `/lang es`.
+- **TUI:** `F3` alterna EN/ES, o escribe `/lang` seguido de cualquier código de arriba (por ejemplo `/lang pt-br`).
 
 ## Generación local de imágenes (`image_profile`, `allow_image_gen`)
 
@@ -1258,6 +1260,7 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `update_channel` | `"stable"` | Qué versiones de PyPI cuentan como "la más reciente": `"stable"` ignora las etiquetas pre/dev/rc/alpha/beta; `"any"` las incluye. `PEDACITO_UPDATE_CHANNEL` la anula como cualquier otro ajuste. Consulta [Actualización](INSTALLATION.md#actualización). |
 | `show_update_reminder` | true | Muestra un recordatorio de desarrollo activo de una línea al salir de sesiones interactivas de TUI/chat (nunca en `--headless`, `--json`, `rpc`, `acp` o tuberías sin TTY) y un aviso sutil y descartable en la GUI que recuerda ejecutar `pedacito update` con regularidad. `false` lo desactiva. |
 | `picard_mode` | false | Modo cosmético Capitán Picard: cambia las etiquetas de los botones de enviar, Aceptar, Guardar, Aplicar, Ejecutar y Confirmar en la GUI/TUI a `'Hágalo así.'` (`'Make it so.'` en inglés), conservando la etiqueta original en el tooltip del botón; `/picard [on\|off]` en la TUI lo alterna en vivo. |
+| `screen_reader_mode` | false | TUI para lectores de pantalla: salida lineal de texto plano con líneas `[STATUS]`, `[TOOL]`, `[DIFF]` y `[PERMISSION]`, sin marco de pantalla completa, sin movimiento del cursor, dibujo de cajas ni animaciones; se respeta `NO_COLOR`. También se activa con `ACCESSIBLE=1` o `PEDACITO_SCREEN_READER=1`, con `pdc tui --screen-reader`, y se alterna en la TUI con `/a11y [on\|off\|status]`. |
 | `log_events` / `keep_events` | true / 20 | Telemetría JSONL local bajo `.pedacito/events/`. |
 | `summary_workers` / `refresh_summaries` | 0 / 12 | Resúmenes concurrentes (0 = automático: alojado 4, local 1); unidades vueltas a resumir tras una tarea. |
 | `summary_batch` | 1 | Unidades cortas resumidas N por petición durante la indexación (menos viajes de ida y vuelta; las líneas sin analizar recurren a peticiones individuales). |
@@ -1297,7 +1300,7 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `max_tokens_plan` | `2000` | Presupuestos de las dos llamadas de andamiaje sin presupuesto de respuesta existente. |
 | `max_tokens_build` | `8000` | Presupuesto de tokens de salida para la llamada de construcción del andamiaje. |
 | `stream_usage` | `true` | Pide al servidor que informe el uso también en las respuestas en streaming (`stream_options.include_usage` de OpenAI); sin él, los números de tokens, costo y aciertos de caché de la fase de respuesta son desconocidos. |
-| `language` | `"en"` | Idioma de la interfaz: "en" o "es". |
+| `language` | `"en"` | Idioma de la interfaz: "en", "es", "fr", "de", "pt-br", "ja" o "zh". |
 | `llm_reply_language` | `"match_ui"` | En qué idioma escribe el modelo sus explicaciones en prosa. |
 | `benchmarks_dir` | `""` | Carpeta padre de los proyectos de benchmark de modelos integrados. |
 | `profiles` | `{}` | Perfiles de modelo con nombre (tablas `[profiles.NAME]`); administrados por la pestaña Profiles y `pedacito models`. |

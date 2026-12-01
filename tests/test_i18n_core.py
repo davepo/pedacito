@@ -35,21 +35,28 @@ def test_normalize_lang_maps_every_spelling():
         assert i18n.normalize_lang(raw) == "es", raw
     for raw in ("en", "en-US", "en_GB", "english", "EN", "English"):
         assert i18n.normalize_lang(raw) == "en", raw
+    for raw in ("fr", "FR", "français", "francais", "French", "fr-FR", "fr_CA"):
+        assert i18n.normalize_lang(raw) == "fr", raw
+    for raw in ("de", "de-DE", "German", "Deutsch"):
+        assert i18n.normalize_lang(raw) == "de", raw
+    for raw in ("pt-br", "pt-BR", "pt_BR", "pt", "Portuguese", "português"):
+        assert i18n.normalize_lang(raw) == "pt-br", raw
+    for raw in ("ja", "ja-JP", "Japanese", "日本語"):
+        assert i18n.normalize_lang(raw) == "ja", raw
+    for raw in ("zh", "zh-CN", "zh-Hans", "zh_cn", "Chinese", "中文"):
+        assert i18n.normalize_lang(raw) == "zh", raw
     # Unrecognised or absent values fall back to English, never raise.
-    assert i18n.normalize_lang("fr") == "en"
-    assert i18n.normalize_lang("de") == "en"
+    assert i18n.normalize_lang("klingon") == "en"
     assert i18n.normalize_lang(None) == "en"
     assert i18n.normalize_lang("") == "en"
 
 
 def test_is_valid_lang_is_strict():
-    assert i18n.is_valid_lang("es") is True
-    assert i18n.is_valid_lang("es-MX") is True
-    assert i18n.is_valid_lang("spanish") is True
-    assert i18n.is_valid_lang("en") is True
-    assert i18n.is_valid_lang("english") is True
-    assert i18n.is_valid_lang("fr") is False
-    assert i18n.is_valid_lang("de") is False
+    for raw in ("es", "es-MX", "spanish", "en", "english", "fr", "de-DE",
+                "pt-BR", "ja", "zh-CN", "中文"):
+        assert i18n.is_valid_lang(raw) is True, raw
+    assert i18n.is_valid_lang("klingon") is False
+    assert i18n.is_valid_lang("it") is False
     assert i18n.is_valid_lang(None) is False
     assert i18n.is_valid_lang("") is False
 
@@ -57,7 +64,9 @@ def test_is_valid_lang_is_strict():
 # --- constants and catalogs -----------------------------------------------------
 
 def test_constants():
-    assert i18n.SUPPORTED_LANGUAGES == ("en", "es")
+    assert i18n.SUPPORTED_LANGUAGES == ("en", "es", "fr", "de", "pt-br", "ja", "zh")
+    assert i18n.DOC_LANGUAGES == ("en", "es")
+    assert set(i18n.DOC_LANGUAGES) <= set(i18n.SUPPORTED_LANGUAGES)
     assert i18n.DEFAULT_LANGUAGE == "en"
 
 
@@ -74,7 +83,7 @@ def test_catalogs_have_identical_keys():
 def test_load_catalog_caches_and_normalises():
     assert i18n.load_catalog("en") is i18n.load_catalog("en")
     assert i18n.load_catalog("es-MX") is i18n.load_catalog("es")
-    assert set(i18n.all_catalogs()) == {"en", "es"}
+    assert set(i18n.all_catalogs()) == set(i18n.SUPPORTED_LANGUAGES)
 
 
 # --- detection precedence -------------------------------------------------------
@@ -188,7 +197,7 @@ def test_save_user_language_normalises_and_rejects(tmp_path, monkeypatch):
     assert i18n.save_user_language("spanish")["language"] == "es"
     assert 'language = "es"' in cfg_path.read_text(encoding="utf-8")
     with pytest.raises(ValueError):
-        i18n.save_user_language("fr")
+        i18n.save_user_language("klingon")
 
 
 # --- config integration ---------------------------------------------------------

@@ -82,12 +82,13 @@ def gui(store, tmp_path):
 
 # --------------------------------------------------------------- built-ins
 
-def test_nine_builtin_presets_are_the_gui_schemes_and_complete_palettes():
+def test_builtin_presets_are_the_gui_schemes_and_complete_palettes():
     # One shared set: the engine presets are exactly the GUI's closed
     # gui_theme enum (the crafted app.css schemes), no legacy names left.
     expected = {
         "slate", "light", "daylight", "nord", "midnight",
         "jazz_solo", "trapper_keeper", "memphis_arcade", "windbreaker",
+        "high_contrast_dark", "high_contrast_light",
     }
     assert set(themes.BUILTIN_THEMES) == expected
     assert expected == set(config_mod._ENUM_FIELDS["gui_theme"])

@@ -68,11 +68,15 @@ Ejecuta `python scripts/quality_gate.py --all --json` para obtener un informe le
 
 1. Copia `pedacito/locales/en.json` a `pedacito/locales/<code>.json` y traduce los valores;
    conserva cada clave y cada `{placeholder}`.
-2. Registra el código en `i18n.SUPPORTED_LANGUAGES` y en el enum `language` de `pedacito/config/`.
-3. Traduce la documentación a `docs/<code>/` (las guías de la raíz pasan a ser `README.<code>.md`,
-   `QUICKSTART.<code>.md`, y así sucesivamente) y agrega la barra selectora de idioma correspondiente en la parte superior
-   de cada página en inglés.
-4. Lista los archivos nuevos en `[tool.setuptools.data-files]` de `pyproject.toml`.
+2. Registra el código en `i18n.SUPPORTED_LANGUAGES`, en el enum `language` de `pedacito/config/`
+   y, para un catálogo de `pedacito/locales/`, los nombres de idioma en `lang.<code>`.
+3. Un idioma de interfaz comunitario (`fr`, `de`, `pt-br`, `ja`, `zh`) termina aquí. Su catálogo debe
+   coincidir con `en.json` clave por clave y con los mismos nombres de `{placeholder}`; solo los idiomas
+   de `i18n.DOC_LANGUAGES` (`en`, `es`) tienen documentación Markdown completa.
+4. Para agregar documentación completa, traduce la documentación a `docs/<code>/` (las guías de la raíz pasan a ser
+   `README.<code>.md`, `QUICKSTART.<code>.md`, y así sucesivamente), agrega la barra selectora de idioma
+   correspondiente en la parte superior de cada página en inglés, agrega el código a `i18n.DOC_LANGUAGES`
+   y lista los archivos nuevos en `[tool.setuptools.data-files]` de `pyproject.toml`.
 5. Ejecuta `python -m pytest -q`; las protecciones de idioma y documentación deben seguir en verde.
 
 El catálogo y la documentación en español (`pedacito/locales/es.json`, `docs/es/`) son el ejemplo

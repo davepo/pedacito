@@ -11,9 +11,10 @@ entry points:
 
 The current language is a process-global default (the GUI and TUI set it once
 per session), but every helper accepts an explicit `lang` so a call site can
-stay deterministic. Only two languages exist today, both shipped in the
-package, so the whole module needs no external dependency and no data files
-beyond the two JSON catalogs.
+stay deterministic. Seven interface catalogs ship in the package (`en`, `es`
+and the community locales `fr`, `de`, `pt-br`, `ja`, `zh`). Only `en` and `es`
+also carry full Markdown documentation mirrors (`DOC_LANGUAGES`), so the whole
+module needs no external dependency beyond the JSON catalogs.
 """
 
 from __future__ import annotations
@@ -23,8 +24,25 @@ import os
 import threading
 from importlib import resources
 
-SUPPORTED_LANGUAGES = ("en", "es")
+SUPPORTED_LANGUAGES = ("en", "es", "fr", "de", "pt-br", "ja", "zh")
+# Languages that ship full Markdown documentation mirrors (docs/ and docs/es/).
+# Every entry of SUPPORTED_LANGUAGES has a UI catalog; only these have docs.
+DOC_LANGUAGES = ("en", "es")
 DEFAULT_LANGUAGE = "en"
+
+# Codes, full names and bases of region tags (``es-MX``, ``zh-Hans``,
+# ``pt_BR``), keyed by the lower-case tag with "_" folded to "-". A bare
+# ``pt`` means Brazilian Portuguese, the only Portuguese catalog shipped.
+_LANGUAGE_NAMES = {
+    "en": "en", "english": "en",
+    "es": "es", "spanish": "es", "espa\u00f1ol": "es", "espanol": "es",
+    "fr": "fr", "french": "fr", "fran\u00e7ais": "fr", "francais": "fr",
+    "de": "de", "german": "de", "deutsch": "de",
+    "pt": "pt-br", "pt-br": "pt-br", "portuguese": "pt-br",
+    "portugu\u00eas": "pt-br", "portugues": "pt-br",
+    "ja": "ja", "japanese": "ja", "\u65e5\u672c\u8a9e": "ja",
+    "zh": "zh", "chinese": "zh", "\u4e2d\u6587": "zh",
+}
 
 # Per-session language, read by `t()` when no explicit language is given.
 _current_lang: str = DEFAULT_LANGUAGE
@@ -35,34 +53,34 @@ _catalogs: dict[str, dict[str, str]] = {}
 _catalog_lock = threading.Lock()
 
 
+def _resolve_lang(raw: str | None) -> str | None:
+    """The supported code `raw` names, or None when it names none."""
+    if raw is None:
+        return None
+    text = str(raw).strip().lower().replace("_", "-")
+    if not text:
+        return None
+    if text in _LANGUAGE_NAMES:
+        return _LANGUAGE_NAMES[text]
+    return _LANGUAGE_NAMES.get(text.split("-", 1)[0])
+
+
 def normalize_lang(raw: str | None) -> str:
     """The canonical code for a language `raw` names, else ``"en"``.
 
-    Accepts the two codes with any common separator or region subtag
-    (``es-419``, ``es-MX``, ``es_ES``, ``en-US``) and their full names
-    (``español``, ``spanish``, ``english``). Anything unrecognised falls back
-    to the default, so a bogus value can never crash a run."""
-    if raw is None:
-        return DEFAULT_LANGUAGE
-    text = str(raw).strip().lower().replace("_", "-")
-    if not text:
-        return DEFAULT_LANGUAGE
-    base = text.split("-", 1)[0]
-    if base in ("es", "español", "spanish"):
-        return "es"
-    if base in ("en", "english"):
-        return "en"
-    return DEFAULT_LANGUAGE
+    Accepts every supported code with any common separator or region subtag
+    (``es-419``, ``es-MX``, ``es_ES``, ``en-US``, ``pt-BR``, ``pt_BR``,
+    ``zh-CN``, ``zh-Hans``, ``fr-FR``, ``de-DE``, ``ja-JP``) and their full
+    names (``español``, ``spanish``, ``français``, ``deutsch``,
+    ``português``, ``日本語``, ``中文``). Anything unrecognised falls back to
+    the default, so a bogus value can never crash a run."""
+    return _resolve_lang(raw) or DEFAULT_LANGUAGE
 
 
 def is_valid_lang(raw: str | None) -> bool:
-    """True when `raw` actually names a supported language (``en``/``es``)."""
-    if raw is None:
-        return False
-    text = str(raw).strip().lower().replace("_", "-")
-    if not text:
-        return False
-    return text.split("-", 1)[0] in ("en", "english", "es", "español", "spanish")
+    """True when `raw` names one of `SUPPORTED_LANGUAGES`, in any spelling
+    `normalize_lang` accepts."""
+    return _resolve_lang(raw) is not None
 
 
 def load_catalog(lang: str) -> dict[str, str]:

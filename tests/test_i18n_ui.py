@@ -49,7 +49,7 @@ def test_api_i18n_and_settings_language(isolated_user_config):
     assert code == 200
     assert body["ok"] is True
     assert body["lang"] == "en"
-    assert body["supported"] == ["en", "es"]
+    assert body["supported"] == ["en", "es", "fr", "de", "pt-br", "ja", "zh"]
     assert "en" in body["catalogs"] and "es" in body["catalogs"]
     assert body["catalogs"]["es"]["gui.settings"] == "Configuración"
 
@@ -72,7 +72,7 @@ def test_api_i18n_and_settings_language(isolated_user_config):
     assert status["llm_reply_language"] == "match_ui"
 
     # Reject invalid language
-    code, err = gui_server.POST_ROUTES["/api/settings/language"]({}, {"language": "fr"})
+    code, err = gui_server.POST_ROUTES["/api/settings/language"]({}, {"language": "klingon"})
     assert code == 400
     assert err["ok"] is False
 

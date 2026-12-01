@@ -68,11 +68,15 @@ Run `python scripts/quality_gate.py --all --json` for a machine-readable report 
 
 1. Copy `pedacito/locales/en.json` to `pedacito/locales/<code>.json` and translate the values;
    keep every key and every `{placeholder}`.
-2. Register the code in `i18n.SUPPORTED_LANGUAGES` and the `language` enum in `pedacito/config/`.
-3. Translate the docs into `docs/<code>/` (the root guides become `README.<code>.md`,
-   `QUICKSTART.<code>.md`, and so on) and add the matching language-switcher bar to the top
-   of each English page.
-4. List the new files in `[tool.setuptools.data-files]` of `pyproject.toml`.
+2. Register the code in `i18n.SUPPORTED_LANGUAGES`, the `language` enum in `pedacito/config/`
+   and, for a `pedacito/locales/` catalog, the language names in `lang.<code>`.
+3. A community UI locale (`fr`, `de`, `pt-br`, `ja`, `zh`) stops here. Its catalog must match
+   `en.json` key for key with the same `{placeholder}` names; only the languages listed in
+   `i18n.DOC_LANGUAGES` (`en`, `es`) carry full Markdown documentation.
+4. To add full documentation, translate the docs into `docs/<code>/` (the root guides become
+   `README.<code>.md`, `QUICKSTART.<code>.md`, and so on), add the matching language-switcher bar
+   to the top of each English page, add the code to `i18n.DOC_LANGUAGES`, and list the new files
+   in `[tool.setuptools.data-files]` of `pyproject.toml`.
 5. Run `python -m pytest -q`; the locale and documentation guards must stay green.
 
 The Spanish catalog and docs (`pedacito/locales/es.json`, `docs/es/`) are the reference

@@ -1,5 +1,5 @@
 // Applied before first paint so a saved theme/layout does not flash.
-// The scheme marker (localStorage pedacito_theme) is either one of the nine
+// The scheme marker (localStorage pedacito_theme) is either one of the eleven
 // CSS-native gui_theme schemes -- painted by its crafted app.css block via
 // the data-theme attribute -- or an engine palette name (a themes.json
 // preset/custom), painted by the cached ten-token inline properties. A
@@ -7,7 +7,9 @@
 // marker exists, must never be overpainted by a stale engine cache.
 (function () {
   var CSS_SCHEMES = ['slate', 'light', 'daylight', 'nord', 'midnight',
-    'jazz_solo', 'trapper_keeper', 'memphis_arcade', 'windbreaker'];
+    'jazz_solo', 'trapper_keeper', 'memphis_arcade', 'windbreaker',
+    'high_contrast_dark', 'high_contrast_light'];
+  var LANGS = ['en', 'es', 'fr', 'de', 'pt-br', 'ja', 'zh'];
   try {
     var t = localStorage.getItem('pedacito_theme');
     var attr = document.documentElement.getAttribute('data-theme');
@@ -31,7 +33,7 @@
       });
     }
     var lang = localStorage.getItem('pedacito_lang');
-    if (lang === 'en' || lang === 'es') {
+    if (LANGS.indexOf(lang) >= 0) {
       document.documentElement.lang = lang;
     }
     var w = JSON.parse(localStorage.getItem('pedacito_layout') || '{}');
