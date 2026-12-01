@@ -382,7 +382,11 @@ def test_strict_cost_refusal_records_budget_stop(tmp_path, monkeypatch):
         raise AssertionError("no request may start past the strict cap")
 
     monkeypatch.setattr("pedacito.llm.requests.post", fake_post)
-    cfg = _cfg(tmp_path, strict_cost_budget=True, max_cost=0.000001)
+    # A strict cost cap still refuses (and records a budget_stop) when pricing
+    # is genuinely unknown/invalid: a *negative* per-Mtok price poisons the
+    # budget. A 0.0 price is now known-free (R1-09) and no longer refuses.
+    cfg = _cfg(tmp_path, strict_cost_budget=True, max_cost=0.000001,
+               price_input_per_mtok=-1.0, price_output_per_mtok=-1.0)
     set_run_budget(RunBudget(max_cost_usd=0.000001), cfg)
     with pytest.raises(BudgetExceeded):
         LLMClient(cfg).chat([{"role": "user", "content": "hi"}], 100,

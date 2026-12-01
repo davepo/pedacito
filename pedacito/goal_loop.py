@@ -211,9 +211,16 @@ def run_goal_loop(
             max_cost = 0.0
     stop_on_stall = max(1, int(spec.stop_on_stall or 1))
 
-    deadline = time.monotonic() + (max_minutes * 60.0 if max_minutes > 0 else 0.0)
-    perf_deadline = (time.perf_counter() + max_minutes * 60.0) if max_minutes > 0 else 0.0
-    budget = session_ctx.RunBudget(deadline_monotonic=deadline or None,
+    if max_minutes > 0:
+        deadline = time.monotonic() + max_minutes * 60.0
+        perf_deadline = time.perf_counter() + max_minutes * 60.0
+    else:
+        # max_minutes <= 0 means "no time limit" (the documented default for a
+        # workflow goal node): leave the deadline uncapped instead of setting
+        # it to `now`, which would expire before the first iteration (R1-10).
+        deadline = None
+        perf_deadline = 0.0
+    budget = session_ctx.RunBudget(deadline_monotonic=deadline,
                                    max_cost_usd=max_cost)
     session_ctx.set_run_budget(budget, cfg)
 

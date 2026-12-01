@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextvars
 import copy
+import math
 import threading
 import time
 import uuid
@@ -122,13 +123,23 @@ class RunBudgetError(RuntimeError):
     kind = "budget"
 
 
-def _positive_price(value: Any) -> float | None:
-    """A strictly-positive USD-per-million-token price, else None."""
+def _known_price(value: Any) -> float | None:
+    """A *known* USD-per-million-token price, or None when unknown.
+
+    A non-negative finite number is a known price -- including ``0.0``, which
+    marks a local or explicitly free model (reserve $0). Missing/None, negative,
+    NaN and infinite values are *unknown* and return None (they poison a strict
+    budget; a strict cap is never run on an estimate).
+    """
+    if value is None:
+        return None
     try:
         n = float(value)
     except (TypeError, ValueError):
         return None
-    return n if n > 0.0 else None
+    if not math.isfinite(n) or n < 0.0:
+        return None
+    return n
 
 
 @dataclass
@@ -218,8 +229,8 @@ class RunBudget:
             if not self.strict:
                 self._reservations[token] = 0.0
                 return token
-            pin = _positive_price((prices or {}).get("input"))
-            pout = _positive_price((prices or {}).get("output"))
+            pin = _known_price((prices or {}).get("input"))
+            pout = _known_price((prices or {}).get("output"))
             if pin is None or pout is None:
                 self._poisoned = True
                 raise RunBudgetError(
@@ -234,8 +245,8 @@ class RunBudget:
                     "output limit, so its maximum cost cannot be reserved.")
             most = max(
                 pin,
-                _positive_price((prices or {}).get("cache_write")) or pin,
-                _positive_price((prices or {}).get("cached")) or pin,
+                _known_price((prices or {}).get("cache_write")) or pin,
+                _known_price((prices or {}).get("cached")) or pin,
             )
             cost = (max(0, int(input_tokens or 0)) * most
                     + mot * pout) / 1_000_000

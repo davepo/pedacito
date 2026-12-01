@@ -276,7 +276,10 @@ def test_strict_cost_refusal_autopsies_as_budget_stop(tmp_path, monkeypatch):
         raise AssertionError("no request may start past the strict cap")
 
     monkeypatch.setattr("pedacito.llm.requests.post", no_request)
-    cfg = _real_cfg(tmp_path, strict_cost_budget=True, max_cost=0.000001)
+    # Negative (invalid) pricing poisons the strict budget and refuses before
+    # any request; a 0.0 price is now known-free (R1-09) and would not refuse.
+    cfg = _real_cfg(tmp_path, strict_cost_budget=True, max_cost=0.000001,
+                    price_input_per_mtok=-1.0, price_output_per_mtok=-1.0)
     session_ctx.set_run_budget(session_ctx.RunBudget(max_cost_usd=0.000001), cfg)
     events.get(tmp_path, cfg).emit("session_start", cmd="ask")
     with pytest.raises(BudgetExceeded):

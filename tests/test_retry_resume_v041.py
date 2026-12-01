@@ -198,7 +198,9 @@ def test_llm_reserve_and_settle_against_strict_budget(monkeypatch):
 
 
 def test_llm_reserve_refuses_unknown_pricing(monkeypatch):
-    cfg = _cfg()                       # no price fields
+    # A *negative* (invalid) per-Mtok price is unknown pricing and poisons a
+    # strict budget; a 0.0 price is now known-free (R1-09) and would not refuse.
+    cfg = _cfg(price_input_per_mtok=-1.0, price_output_per_mtok=-1.0)
     ctx = SessionContext()
     set_run_budget(RunBudget(max_cost_usd=1.0), cfg)
     with use_session(ctx):

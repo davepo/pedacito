@@ -765,13 +765,35 @@ def _default_node_runner(node: WorkflowNode, ctx: WorkflowRunContext) -> Any:
     if node.kind == "persona_task":
         client, index = _client_and_index(ctx)
         from .agent import Agent
+        from . import loop
         agent = Agent(index, client, cfg)
-        gathered = agent.gather(node.prompt, verbose=False)
-        # `cfg` already carries the persona system prompt (applied by
-        # run_workflow), so the normal answer brief keeps the edit format and
-        # project rules while swapping only the persona line.
-        reply = agent.answer(node.prompt, gathered, stream=False)
-        return {"status": "done", "summary": _as_str(reply)}
+        tr = loop.run_task(ctx.root, cfg, client, agent, index, node.prompt,
+                           apply=True)
+        reply = _as_str(getattr(tr, "reply", ""))
+        cost = 0.0
+        stats = getattr(tr, "stats", None)
+        if isinstance(stats, dict):
+            try:
+                cost = max(0.0, float(stats.get("cost") or 0.0))
+            except (TypeError, ValueError):
+                cost = 0.0
+        if getattr(tr, "ok", None) is False:
+            # A policy, sensitive or protected-path guard refused a write: a
+            # mutating node whose writes never landed must not read "done"
+            # (R1-11) -- otherwise resumers and dashboards skip real work.
+            return {"status": "failed",
+                    "cost_usd": cost,
+                    "error": "writes denied by policy or guard; "
+                             "nothing was written",
+                    "summary": reply}
+        if _node_is_mutating(cfg, node, ctx.root) and not (
+                getattr(tr, "applied", False)
+                or getattr(tr, "changed", None)):
+            return {"status": "failed",
+                    "cost_usd": cost,
+                    "error": "task proposed no applied edits",
+                    "summary": reply}
+        return {"status": "done", "cost_usd": cost, "summary": reply}
     if node.kind == "goal":
         from .goal_loop import GoalSpec, run_goal_loop
         client, index = _client_and_index(ctx)
