@@ -11,7 +11,6 @@ Every test is offline and uses throwaway temp directories/repos.
 """
 from __future__ import annotations
 
-import json
 import shutil
 import subprocess
 import sys
@@ -92,13 +91,9 @@ def _install_static_index_build(monkeypatch) -> list[list[str]]:
 
 
 def _index_files(root: Path) -> set[str]:
-    data = json.loads((root / ".pedacito" / "index.json")
-                      .read_text(encoding="utf-8"))
-    files = set(data.get("file_hashes") or {})
-    files.update(c.get("file") for c in data.get("chunks", [])
-                 if isinstance(c, dict) and c.get("file"))
-    files.discard(None)
-    return files
+    from pedacito.index_store import IndexStore
+    with IndexStore(root) as store:
+        return set(store.list_files())
 
 
 def _run_front_end(tmp_path, monkeypatch, cmd: str) -> tuple[int, list[str],

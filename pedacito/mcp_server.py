@@ -8,7 +8,7 @@ read-only and all routed through the same containment every other Pedacito
 read uses: ``security.resolve_safe_path`` and the sensitive-file exclusions
 (the tool implementations refuse traversal, symlink/junction escapes and
 sensitive paths before any text is returned). The index is loaded from
-``.pedacito/index.json`` (built statically, no model calls) so the server stays
+``.pedacito/index.db`` (built statically, no model calls) so the server stays
 offline and deterministic.
 
 Stdio is forced to UTF-8 with ``\\n`` framing on every platform, so Windows

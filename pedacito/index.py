@@ -20,7 +20,6 @@ signature), which cut a 570-unit stdlib sample from 442 calls to 76.
 from __future__ import annotations
 
 import ast
-import dataclasses
 import hashlib
 import json
 import os
@@ -40,13 +39,12 @@ from .select import CODE_EXTS, PY_EXTS, REFERENCE_EXTS, Matcher, select
 
 INDEX_DIR = ".pedacito"
 CACHE_FILE = "summaries.json"
+# Legacy pre-FTS5 index blob: kept only so `Index.load` can recognise a
+# project that still carries one and emit an upgrade notice. SQLite
+# (`.pedacito/index.db`) is the sole persistence format since v0.6.0.
 INDEX_FILE = "index.json"
 BACKUP_DIR = "backups"
 SESSION_DIR = "sessions"
-# Bumped when index.json's layout changes; a newer file than this build
-# understands is rebuilt instead of mis-read.
-INDEX_VERSION = 2
-_CHUNK_FIELDS = {f.name for f in dataclasses.fields(Chunk)}
 
 
 def file_hash(path: Path) -> str:
@@ -906,69 +904,31 @@ class Index:
             })
         return records
 
-    def _save_store(self) -> None:
-        """Write the in-memory index to .pedacito/index.db (SQLite WAL + FTS5).
-
-        Best-effort: ``index.json`` stays authoritative until WP-6005 retires
-        it, so a store failure must never break indexing."""
-        try:
-            with index_store.IndexStore(self.root) as store:
-                store.upsert_files_batch(self._store_records())
-        except Exception:
-            pass
-
     def save(self) -> Path:
-        """Write the index to .pedacito/index.json under the project root
-        (temp file + rename, so a crash never leaves a half-written map), and
-        mirror it into .pedacito/index.db for fast SQLite/FTS5 queries."""
-        d = self.root / INDEX_DIR
-        d.mkdir(exist_ok=True)
-        payload = {
-            "version": INDEX_VERSION,
-            "root": str(self.root),
-            "file_summaries": self.file_summaries,
-            "file_hashes": self.file_hashes,
-            "file_stats": self.file_stats,
-            "file_imports": self.file_imports,
-            "chunks": [c.to_record() for c in self.chunks],
-        }
-        p = d / INDEX_FILE
-        from . import workspace
-        workspace.atomic_update_json(p, lambda _old: payload, compact=True)
-        self._save_store()
-        return p
+        """Write the index to ``.pedacito/index.db`` (SQLite WAL + FTS5) under
+        the project root. The legacy ``.pedacito/index.json`` blob is retired:
+        SQLite is now the sole persistence format, so a store failure must
+        propagate (there is no JSON fallback to lean on)."""
+        with index_store.IndexStore(self.root) as store:
+            store.upsert_files_batch(self._store_records())
+        return self.root / INDEX_DIR / index_store.INDEX_DB_FILE
 
     @classmethod
     def load(cls, root: Path) -> "Index | None":
-        """Load the index under `root` (``.pedacito/index.json``, falling back
-        to ``.pedacito/index.db``). Chunk source is NOT read here -- it is
-        hydrated lazily (`hydrate`) for the few units a task touches, so
-        opening a huge project costs the JSON parse (or the SQLite read), not
-        a read of every file. Returns None when there is no usable index
-        (missing, corrupt, or written by a newer version)."""
-        p = root / INDEX_DIR / INDEX_FILE
-        if p.exists():
-            try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if int(data.get("version", 1)) > INDEX_VERSION:
-                    print("[index] index.json was written by a newer Pedacito; "
-                          "rebuilding", file=sys.stderr)
-                    return None
-                chunks = [Chunk(**{k: v for k, v in rec.items()
-                                   if k in _CHUNK_FIELDS})
-                          for rec in data["chunks"]]
-            except (ValueError, KeyError, TypeError, OSError) as e:
-                print(f"[index] index.json is unreadable ({type(e).__name__}); "
-                      "rebuilding", file=sys.stderr)
-                return None
-            return cls(root, chunks, data.get("file_summaries", {}),
-                       data.get("file_hashes", {}), data.get("file_stats", {}),
-                       data.get("file_imports", {}))
-        # Fallback: a project whose index.json is missing but which already has
-        # a SQLite store (written by `Index.save`) can still be loaded.
+        """Load the index under `root` from ``.pedacito/index.db`` (SQLite).
+        Chunk source is NOT read here -- it is hydrated lazily (`hydrate`) for
+        the few units a task touches. Returns None when there is no usable
+        index (missing or corrupt).
+
+        A legacy ``.pedacito/index.json`` left by a pre-FTS5 build triggers a
+        one-line upgrade notice; the caller rebuilds into ``index.db``."""
         db = root / INDEX_DIR / index_store.INDEX_DB_FILE
         if db.exists():
             return cls._load_store(root)
+        legacy = root / INDEX_DIR / INDEX_FILE
+        if legacy.exists():
+            print("[index] legacy index.json detected; rebuilding into SQLite "
+                  "FTS5 index.db", file=sys.stderr)
         return None
 
     @classmethod
@@ -983,10 +943,10 @@ class Index:
         return cls(
             root,
             chunks,
-            {rel: m["summary"] for rel, m in meta.items() if m.get("summary")},
-            {rel: m["hash"] for rel, m in meta.items() if m.get("hash")},
+            {rel: m["summary"] for rel, m in meta.items()},
+            {rel: m["hash"] for rel, m in meta.items()},
             {rel: [m["mtime_ns"], m["size"]] for rel, m in meta.items()},
-            {rel: list(m["imports"]) for rel, m in meta.items() if m.get("imports")},
+            {rel: list(m["imports"]) for rel, m in meta.items()},
         )
 
 
@@ -1393,7 +1353,7 @@ def _summarise_units(idx: "Index", todo: list[Chunk], client, cfg, cache: dict,
         for c, text in zip(group, texts):
             # BUG-10: a prompt-echo summary (or an empty one) is rejected and
             # falls back to the deterministic AST/docline fallback -- it is
-            # never cached in summaries.json or index.json.
+            # never cached in summaries.json or the index.
             if text and not _is_prompt_echo_summary(text):
                 c.summary = text
                 idx.stale_summaries.discard(c.key)
@@ -1448,7 +1408,7 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
     """Build a full Index from scratch: select files, chunk each, and
     optionally generate LLM summaries (file summaries first, then rationed
     unit summaries) through the on-disk summary cache. Saves to
-    .pedacito/index.json before returning.
+    .pedacito/index.db before returning.
 
     With `client` None or `summarise` False only the static index is built
     (`pedacito map`/`files`/`cost`), still reusing cached summaries.
@@ -1464,7 +1424,7 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
     files = select(paths, root, matcher, indexable_exts(cfg))
     # BUG-03: `select()` already drops sensitive files, but `build` re-checks
     # so a caller passing a hand-built file list (or an explicitly named path)
-    # can never fold a secret into `.pedacito/index.json`.
+    # can never fold a secret into `.pedacito/index.db`.
     from . import security
     kept: list[Path] = []
     for f in files:
@@ -1473,7 +1433,7 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
         except ValueError:
             # BUG-02: an out-of-root file must never be indexed under a fake
             # root-relative basename (`f.name`) -- that would leak foreign CWD
-            # files into root/.pedacito/index.json. Skip it cleanly.
+            # files into root/.pedacito/index.db. Skip it cleanly.
             if verbose:
                 print(f"  [skip] {f.name}: outside project root (not indexed)",
                       file=sys.stderr)
@@ -1536,7 +1496,7 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
                 file_hashes=hashes_by_rel, file_stats=stats_by_rel)
 
     # apply cached summaries even when summarise=False, so static rebuilds
-    # don't write an index.json with blank summaries
+    # don't write an index.db with blank summaries
     cache = {} if resummarise else _load_cache(root)
     for c in chunks:
         if c.sha in cache:
@@ -1618,7 +1578,7 @@ def reindex_file(index: Index, rel: str, cfg, save: bool = True) -> Index:
 
     Secret/credential files (`security.is_sensitive_path`) are NEVER folded
     in -- an explicitly approved read may show a file to the model for this
-    step, but its contents must not persist into `.pedacito/index.json`."""
+    step, but its contents must not persist into `.pedacito/index.db`."""
     root = index.root
     from . import security
     if security.is_sensitive_path(Path(root) / rel):

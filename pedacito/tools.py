@@ -2094,7 +2094,7 @@ def adopt_if_on_disk(index, cfg, file: str) -> str | None:
     """If `file` exists on disk inside the project but is missing from the
     index, fold it in and return its indexed path; otherwise None. Sensitive
     files (secrets, keys) are never adopted -- they must not land in
-    `.pedacito/index.json`."""
+    `.pedacito/index.db`."""
     cand = _root_rel(index, file)
     if not cand:
         return None
