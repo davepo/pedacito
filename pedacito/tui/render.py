@@ -9,7 +9,7 @@ from .. import gitinfo
 from .. import i18n
 from .. import modelcard
 from .. import roles as roles_mod
-from .common import MAX_PROMPT_ROWS, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _compact_tokens, _fit, _headless_rows, _meter, _truncate_visible, _untrusted_text
+from .common import MAX_PROMPT_ROWS, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _compact_tokens, _fit, _headless_rows, _meter, _truncate_visible, _untrusted_text, sr_rows, sr_tag
 from .diff import style_unified_diff_line
 
 class RenderMixin:
@@ -951,35 +951,18 @@ class RenderMixin:
             return
         width, height = self._size()
         self.width, self.height = width, height
+        if self.screen_reader:
+            # Screen-reader mode: no frame and no cursor movement, only the
+            # rows appended since the last write, as linear [TAG] lines.
+            self._emit_new_rows(width)
+            self._dirty = False
+            return
         frame = self.render_frame(width, height)
         if self.headless:
             # A viewport only shows its tail; scripted consumers (tests, CI)
             # still need every command output and activity line, so emit the
             # newly appended rows as plain text before the frame.
-            new_rows = self.transcript[self._headless_sent:]
-            new_activity = self.activity[self._headless_activity_sent:]
-            self._headless_sent = len(self.transcript)
-            self._headless_activity_sent = len(self.activity)
-            chunks: list[str] = []
-            if new_rows:
-                def _fmt_headless(kind: str, text: str) -> list[str]:
-                    if kind == "tool_card":
-                        m = re.match(r"^__TOOL_CARD__:(\d+)$", str(text).strip())
-                        card = self.get_tool_card(int(m.group(1))) if m else None
-                        if card is not None:
-                            return _headless_rows(
-                                "tool_card", self._render_tool_card_text(card),
-                                width)
-                    return _headless_rows(kind, text, width)
-                chunks.append("\n".join(row for kind, text in new_rows
-                                        for row in _fmt_headless(kind, text)))
-            if new_activity:
-                chunks.append("\n".join(
-                    row for item in new_activity
-                    for row in _headless_rows("activity", item, width)))
-            if chunks:
-                with self._write_lock:
-                    self._write("\n" + "\n".join(chunks) + "\n")
+            self._emit_new_rows(width)
         with self._write_lock:
             if self.interactive:
                 row, col = self._cursor_screen_position(width, height)
@@ -989,6 +972,42 @@ class RenderMixin:
             else:
                 self._write(frame + "\n")
         self._dirty = False
+
+    def _emit_new_rows(self, width: int) -> None:
+        """Write the transcript and activity rows appended since the last call
+        as plain text. Headless scripts and screen-reader mode both use it."""
+        with self._write_lock:
+            new_rows = self.transcript[self._headless_sent:]
+            new_activity = self.activity[self._headless_activity_sent:]
+            self._headless_sent = len(self.transcript)
+            self._headless_activity_sent = len(self.activity)
+            chunks: list[str] = []
+            if new_rows:
+                chunks.append("\n".join(
+                    row for kind, text in new_rows
+                    for row in self._linear_rows(kind, text, width)))
+            if new_activity:
+                chunks.append("\n".join(
+                    row for item in new_activity
+                    for row in self._linear_rows("activity", item, width)))
+            if chunks:
+                self._write("\n" + "\n".join(chunks) + "\n")
+
+    def _linear_rows(self, kind: str, text: str, width: int) -> list[str]:
+        if kind == "tool_card":
+            m = re.match(r"^__TOOL_CARD__:(\d+)$", str(text).strip())
+            card = self.get_tool_card(int(m.group(1))) if m else None
+            if card is not None:
+                body = self._render_tool_card_text(card)
+                if self.screen_reader:
+                    return sr_rows("TOOL", body, self._output_encoding())
+                return _headless_rows("tool_card", body, width)
+        if self.screen_reader:
+            return sr_rows(sr_tag(kind, text), text, self._output_encoding())
+        return _headless_rows(kind, text, width)
+
+    def _output_encoding(self) -> str:
+        return str(getattr(self.stdout, "encoding", None) or "utf-8")
 
     def _append(self, text: str, kind: str = "system") -> None:
         # Background workers (update check, probes) append while the main

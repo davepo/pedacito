@@ -199,6 +199,79 @@ def _cmd_models_serve(args) -> int:
     return 0 if res.get("ok") else (2 if res.get("refused") else 1)
 
 
+def _cmd_models_pack(args) -> int:
+    """`pedacito models pack export|import|list`."""
+    from .. import model_packs
+
+    action = str(getattr(args, "target", "") or "").strip().lower()
+    pack_target = str(getattr(args, "pack_target", "") or "").strip()
+    json_output = bool(getattr(args, "json", False))
+    try:
+        if action == "list":
+            packs = model_packs.list_model_packs()
+            if json_output:
+                print(json.dumps({"packs": packs}, ensure_ascii=False, indent=2))
+            elif not packs:
+                print(i18n.t("cli.models.pack.empty"))
+            else:
+                for pack in packs:
+                    print(f"{pack['name']}\t{pack['path']}")
+            return 0
+
+        if action == "export":
+            cfg = _light_config(args)
+            name = pack_target or str(getattr(cfg, "active_profile", "") or "")
+            if not name:
+                name = "models"
+            output = (Path(args.out).expanduser() if getattr(args, "out", None)
+                      else model_packs.model_pack_directory())
+            profile_names = list(getattr(args, "pack_profile", []) or [])
+            if not profile_names and getattr(args, "profile", None):
+                profile_names = [str(args.profile)]
+            path = model_packs.export_model_pack(
+                cfg, name, profile_names, output)
+            result = {"ok": True, "action": action, "path": str(path)}
+            if json_output:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(i18n.t("cli.models.pack.exported", path=str(path)))
+            return 0
+
+        if action == "import":
+            if not pack_target:
+                print(i18n.t("cli.models.pack.import_usage"), file=sys.stderr)
+                return 2
+            pack = model_packs.import_model_pack(
+                Path(pack_target), apply=bool(getattr(args, "apply", False)))
+            result = {
+                "ok": True, "action": action, "name": pack.name,
+                "profiles": sorted(pack.profiles),
+                "cards": len(pack.cards),
+                "applied": bool(getattr(args, "apply", False)),
+            }
+            if json_output:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(i18n.t(
+                    "cli.models.pack.imported", name=pack.name,
+                    profiles=len(pack.profiles),
+                    applied=i18n.t("cli.models.pack.yes")
+                    if getattr(args, "apply", False)
+                    else i18n.t("cli.models.pack.no")))
+            return 0
+
+        print(i18n.t("cli.models.pack.usage"), file=sys.stderr)
+        return 2
+    except (OSError, ValueError, ConfigError) as exc:
+        if json_output:
+            print(json.dumps({"ok": False, "action": action,
+                              "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(i18n.t("cli.models.pack.error", message=str(exc)),
+                  file=sys.stderr)
+        return 2
+
+
 def _cmd_image(args) -> int:
     """`pedacito image PROMPT ...`: generate one image and save it."""
     import json as _json
@@ -979,6 +1052,6 @@ def _cmd_scorecard(args) -> int:
     return 0
 
 
-__all__ = ['_cmd_profile', '_disable_auto_tune_opt_in', '_cmd_models_refresh', '_cmd_models_show', '_cmd_models_pull', '_cmd_models_serve', '_cmd_image', '_cmd_calibrate', '_calibrate_all', '_profile_base_urls', '_scan_auth', '_ask_vram', '_scan_filter', '_interactive_pick', '_read_config_text', '_write_config_backup', '_scan_cfg', '_scan_calibrate', '_is_hosted_url', '_host_label', '_scan_hosted', '_to_scan_entry', '_cmd_models_scan', '_profiles_empty_note', '_cmd_profiles', '_cmd_profiles_apply', '_cmd_tune', '_cmd_scorecard']
+__all__ = ['_cmd_profile', '_disable_auto_tune_opt_in', '_cmd_models_refresh', '_cmd_models_show', '_cmd_models_pull', '_cmd_models_serve', '_cmd_models_pack', '_cmd_image', '_cmd_calibrate', '_calibrate_all', '_profile_base_urls', '_scan_auth', '_ask_vram', '_scan_filter', '_interactive_pick', '_read_config_text', '_write_config_backup', '_scan_cfg', '_scan_calibrate', '_is_hosted_url', '_host_label', '_scan_hosted', '_to_scan_entry', '_cmd_models_scan', '_profiles_empty_note', '_cmd_profiles', '_cmd_profiles_apply', '_cmd_tune', '_cmd_scorecard']
 
 _common.forward_handlers(globals(), __all__)

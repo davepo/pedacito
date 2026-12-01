@@ -1,0 +1,49 @@
+{
+  "name": "pedacito-acp",
+  "displayName": "Pedacito ACP",
+  "description": "Thin VS Code stdio client for the Pedacito ACP agent.",
+  "version": "0.6.0",
+  "publisher": "pedacito",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:pedacito.tree",
+    "onCommand:pedacito.prompt"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "pedacito.tree",
+        "title": "Pedacito: /tree"
+      },
+      {
+        "command": "pedacito.prompt",
+        "title": "Pedacito: Send Prompt"
+      }
+    ],
+    "configuration": {
+      "title": "Pedacito ACP",
+      "properties": {
+        "pedacito.executable": {
+          "type": "string",
+          "default": "pedacito",
+          "description": "Pedacito executable used to start `pedacito acp`."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.4.0"
+  }
+}

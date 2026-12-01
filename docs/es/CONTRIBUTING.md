@@ -68,12 +68,42 @@ Ejecuta `python scripts/quality_gate.py --all --json` para obtener un informe le
 
 1. Copia `pedacito/locales/en.json` a `pedacito/locales/<code>.json` y traduce los valores;
    conserva cada clave y cada `{placeholder}`.
-2. Registra el código en `i18n.SUPPORTED_LANGUAGES` y en el enum `language` de `pedacito/config/`.
-3. Traduce la documentación a `docs/<code>/` (las guías de la raíz pasan a ser `README.<code>.md`,
-   `QUICKSTART.<code>.md`, y así sucesivamente) y agrega la barra selectora de idioma correspondiente en la parte superior
-   de cada página en inglés.
-4. Lista los archivos nuevos en `[tool.setuptools.data-files]` de `pyproject.toml`.
+2. Registra el código en `i18n.SUPPORTED_LANGUAGES`, en el enum `language` de `pedacito/config/`
+   y, para un catálogo de `pedacito/locales/`, los nombres de idioma en `lang.<code>`.
+3. Un idioma de interfaz comunitario (`fr`, `de`, `pt-br`, `ja`, `zh`) termina aquí. Su catálogo debe
+   coincidir con `en.json` clave por clave y con los mismos nombres de `{placeholder}`; solo los idiomas
+   de `i18n.DOC_LANGUAGES` (`en`, `es`) tienen documentación Markdown completa.
+4. Para agregar documentación completa, traduce la documentación a `docs/<code>/` (las guías de la raíz pasan a ser
+   `README.<code>.md`, `QUICKSTART.<code>.md`, y así sucesivamente), agrega la barra selectora de idioma
+   correspondiente en la parte superior de cada página en inglés, agrega el código a `i18n.DOC_LANGUAGES`
+   y lista los archivos nuevos en `[tool.setuptools.data-files]` de `pyproject.toml`.
 5. Ejecuta `python -m pytest -q`; las protecciones de idioma y documentación deben seguir en verde.
 
 El catálogo y la documentación en español (`pedacito/locales/es.json`, `docs/es/`) son el ejemplo
 de referencia.
+
+## Locales comunitarios frente a espejos de docs
+
+Dos tuplas en `pedacito/i18n.py` fijan el alcance de cada idioma:
+
+- `SUPPORTED_LANGUAGES = ("en", "es", "fr", "de", "pt-br", "ja", "zh")` enumera todos los idiomas con catálogo de interfaz, `pedacito/locales/<code>.json`.
+- `DOC_LANGUAGES = ("en", "es")` enumera los únicos idiomas con documentación Markdown completa: `docs/<code>/` y las guías de la raíz como `README.<code>.md`, `QUICKSTART.<code>.md`, `MODEL_GUIDE.<code>.md` y `TECHNIQUES.<code>.md`.
+
+Un idioma comunitario de interfaz (`fr`, `de`, `pt-br`, `ja`, `zh`) agrega su catálogo y nada más. No necesita un espejo de documentación, y `tests/test_i18n_and_docs_integrity.py` falla si existe uno. Su catálogo debe:
+
+- tener exactamente el mismo conjunto de claves que el inglés, sin claves faltantes ni sobrantes;
+- usar los mismos nombres de `{placeholder}` que el inglés en cada clave;
+- estar traducido, no copiado. Como máximo el 10 % de sus valores puede coincidir con el texto en inglés. Los nombres de marcas, los comandos y los tokens técnicos sueltos pueden quedar tal cual.
+
+Solo `en` y `es` tienen espejos completos. Cada página en inglés tiene una línea selectora de idioma cerca del principio que enlaza con su espejo en español, y la página en español enlaza de vuelta. Los enlaces relativos y los `#anclas` deben resolverse en ambos idiomas. Las pruebas comprueban los selectores, los enlaces, las anclas y la cobertura de los campos de configuración en ambos idiomas. No comparan la redacción, así que actualiza la página en español a mano en el mismo cambio que su página en inglés.
+
+Estas pruebas aplican las reglas:
+
+- `tests/test_i18n_and_docs_integrity.py`: conjuntos de claves y nombres de placeholder idénticos entre catálogos, ningún espejo para idiomas fuera de `DOC_LANGUAGES`, selectores EN/ES simétricos, enlaces y anclas válidos, y cada campo público de configuración documentado en ambos idiomas.
+- `tests/test_a11y_and_locales.py`: cada locale de interfaz figura en `SUPPORTED_LANGUAGES` y en el enum `language` de `pedacito/config/`, el conjunto exacto de claves y los nombres de placeholder por clave, un nombre `lang.<code>` para cada idioma incluido, y la comprobación de traducido y no copiado.
+
+Ejecuta las comprobaciones dirigidas con `python -m pytest`, no con un `pytest` suelto:
+
+```bash
+python -m pytest tests/test_i18n_and_docs_integrity.py tests/test_a11y_and_locales.py -q
+```

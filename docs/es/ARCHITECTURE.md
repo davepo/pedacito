@@ -19,7 +19,8 @@ tarea pasa por estas etapas:
 
 1. **Indexar.** El proyecto se analiza en archivos, símbolos y rangos de línea exactos. Python usa
    `ast`. Los demás lenguajes usan tree-sitter. Los resúmenes se guardan en caché por hash de contenido, de modo que
-   volver a indexar cuesta solo lo que cambió. Consulta [Qué se indexa](#qué-se-indexa).
+   volver a indexar cuesta solo lo que cambió. El índice se guarda en `.pedacito/index.db`, un almacén SQLite
+   WAL con búsqueda de texto completo FTS5. Consulta [Qué se indexa](#qué-se-indexa).
 2. **Mapear.** Un resumen del repositorio (stack, puntos de entrada, comandos de prueba y compilación) y un mapa de
    el código se sitúan sobre la conversación. Los proyectos pequeños reciben un listado plano. Los proyectos grandes reciben
    un mapa ordenado de los archivos más relevantes para la tarea.
@@ -103,8 +104,9 @@ generar.
    es una petición GET anónima a los metadatos públicos de PyPI al iniciar (tiempo límite de 2 s,
    en caché 24 h, nunca bloqueante), y `check_for_updates = false`
    desactiva incluso eso: cero llamadas de red. Por lo demás, la red se usa solo
-   para los servidores de modelos y las APIs alojadas que configures, y para las herramientas web que
-   actives.
+   para los servidores de modelos y las APIs alojadas que configures, para las herramientas web que
+   actives, y para el endpoint OTLP si optas por la exportación de trazas OTel (desactivada
+   por defecto; consulta [Exportación OTel](#exportación-otel-opt-in)).
 
 ### Arquitectura local primero, lista para híbrido
 
@@ -1015,7 +1017,8 @@ conversación. Pedacito gasta cada una a propósito.
 Todo lo que Pedacito escribe para un proyecto vive bajo `<project>/.pedacito/`:
 
 ```
-index.json            the map (versioned, written atomically)
+index.db              el mapa: almacén SQLite WAL + FTS5 (principal)
+index.json            mapa heredado de versiones anteriores, migrado a index.db
 summaries.json        summary cache, keyed by content hash
 embeddings.json       semantic-search cache (if enabled)
 backups/<stamp>/      pre-write snapshots (never merged: -2, -3 on a clash)
@@ -1026,6 +1029,7 @@ events/<stamp>.jsonl  one JSON line per step, call, fold, verify, task
 reviews/<stamp>.html  saved review pages
 screenshots/          captures (if enabled)
 procs/                background process records and logs
+workflows/runs/*.json estado de ejecución de workflows para reanudar (redactado)
 design.json/.md       spec-driven design (interfaces, data, tests)
 memory.md             remembered facts (hints for the model)
 consolidated_session.md  the newest session-consolidation handoff
@@ -1407,6 +1411,166 @@ para archivos TypeScript/JavaScript, Rust y Go modificados cuando
 proyecto, compara diagnósticos con una línea base previa a la edición y envía
 solo los hallazgos nuevos a reparación; un verificador ausente se informa como
 no disponible, no como correcto.
+
+## Arquitectura de v0.6.0
+
+v0.6.0 cambia el almacén del índice y añade workspaces de varios repositorios, personas
+declarativas, DAG de flujos de trabajo, extensiones ligeras para editores, telemetría
+opcional, política administrada de equipo, paquetes de modelos y modos de accesibilidad.
+Cada parte se describe tal como la implementa el código. Los ajustes están en
+[CONFIG.md](CONFIG.md), y los límites de seguridad están en [SECURITY.md](SECURITY.md).
+
+### Almacén del índice y observador
+
+El índice del proyecto se persiste en `.pedacito/index.db`, una base SQLite en modo WAL
+(`synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`). Es el almacén
+principal. La búsqueda de texto completo usa una tabla FTS5 (tokenizador `unicode61`)
+ordenada con `bm25`, donde los nombres pesan más que las firmas, las rutas, los resúmenes,
+los nombres referenciados y el cuerpo léxico. Cuando una compilación de SQLite no tiene
+FTS5, la misma consulta recurre a un escaneo `LIKE` parametrizado. El texto fuente de los
+fragmentos no se guarda en la base de datos; se lee del disco solo cuando se necesita una
+unidad.
+
+Un `.pedacito/index.json` heredado de versiones anteriores es solo una ruta de
+actualización. Cuando se encuentra, su mapa se reconstruye en `index.db`.
+
+El observador del índice (`pedacito/index_watcher.py`) reutiliza la función `snapshot` de
+`pedacito/watcher.py`. Omite `.git/`, `.pedacito/`, los directorios ignorados, los archivos
+sensibles, y los symlinks y junctions, y solo vuelve a analizar los archivos que cambiaron.
+Está desactivado por defecto. La GUI en el navegador lo inicia para el proyecto abierto
+cuando `index_watch = true`, con `index_watch_debounce_ms` (por defecto 500) como tiempo de
+espera antes de reindexar.
+
+### Procedimiento de benchmark de escala
+
+`scripts/bench_index_scale.py` construye el índice sobre módulos sintéticos de Python
+generados en un directorio temporal, e imprime un objeto JSON. Ejecútalo desde el checkout:
+
+```
+python scripts/bench_index_scale.py --files 1000 --json
+python scripts/bench_index_scale.py --files 100000 --json   # release soak
+```
+
+El JSON informa `cold_build_ms` (construcción completa en frío, incluida la escritura FTS5),
+`incremental_file_ms` (reindexación incremental de un archivo), `fts_query_p50_ms` y
+`fts_query_p95_ms` (consultas FTS5 cronometradas tras un calentamiento), y `peak_memory_mb`
+(pico de `tracemalloc` durante la construcción en frío). El directorio temporal se elimina
+al salir.
+
+Cifras de referencia medidas en Windows (Python 3.13.12, con `tracemalloc` activo durante la construcción en frío):
+
+| Métrica | `--files 1000 --json` | `--files 10000 --json` |
+|---|---|---|
+| `cold_build_ms` | 9 860,46 ms | 123 773,79 ms |
+| `incremental_file_ms` | 11,48 ms | 21,07 ms |
+| `fts_query_p50_ms` | 0,91 ms | 10,97 ms |
+| `fts_query_p95_ms` | 0,95 ms | 12,32 ms |
+| `peak_memory_mb` | 8,41 MB | 73,20 MB |
+
+Para medir tu propia máquina, ejecuta el mismo comando y compara con tu propia línea base.
+Los resultados dependen del hardware, del disco y de la compilación de Python.
+
+### Workspaces de varios repositorios
+
+`pedacito/multi_repo.py` da a cada raíz del workspace su propio índice y su propia
+contención de rutas. Una política por paquete solo puede restringir la política padre.
+
+- **Miembros dentro del árbol** se descubren en `pyproject.toml`, `package.json`
+  (`workspaces`), `Cargo.toml` (`[workspace].members`) y `go.work`. Un symlink o junction que
+  escape del árbol se omite, nunca se sigue.
+- **Raíces externas** provienen de `.pedacito/workspace.toml`, que solo se lee cuando el
+  proyecto es de confianza, o del ajuste `workspace_roots` de la configuración de usuario.
+  Un `.pedacito.toml` de proyecto que no sea de confianza no puede montar un directorio fuera
+  del árbol.
+- **Claves entre repositorios** usan la forma calificada por repositorio `alias::rel/path`
+  para los símbolos e importaciones que cruzan repositorios.
+
+`pedacito workspace init` escribe un `.pedacito/workspace.toml` inicial. `pedacito workspace
+list`, `status` e `index` muestran e indexan las raíces.
+
+### Personas y DAG de flujos de trabajo
+
+**Personas** (`pedacito/personas.py`) son archivos Markdown: `.pedacito/agents/<name>.md`
+para el proyecto, o `agents/<name>.md` dentro de la carpeta de configuración del usuario.
+Un bloque de frontmatter opcional define campos como `allowed_tools`, `denied_tools`,
+`read_only`, `permission_mode` y `max_cost_usd`, y el cuerpo es el prompt de sistema. Hay
+cinco personas incluidas: `planner`, `builder`, `reviewer`, `tester` y `documenter`. Un
+archivo de proyecto o de usuario con el mismo nombre reemplaza a la persona incluida. Las
+personas solo restringen: una solicitud de permiso bajo un espacio de trabajo más estricto
+sigue siendo estricta, `read_only` fuerza el modo plan, y las listas de herramientas no
+pueden reactivar una herramienta deshabilitada.
+
+**Flujos de trabajo en DAG** (`pedacito/workflow_dag.py`) son especificaciones inertes en
+`.pedacito/workflows/` con extensión `*.toml`, `*.yaml` o `*.yml`. Cada nodo tiene un `id`,
+un `kind` y un `depends_on` opcional. Los tipos de nodo son `persona_task`, `goal`,
+`subagent_parallel` y `blackboard_sync`. El estado del flujo se escribe de forma atómica tras
+cada transición de nodo en `.pedacito/workflows/runs/<run_id>.json`, así que `pedacito
+workflow resume RUN_ID` omite los nodos terminados. Todos los nodos de una ejecución comparten
+un único presupuesto de costo y de tiempo real. Los ayudantes paralelos están acotados, y un
+nodo que modifica archivos debe superar la puerta de sandbox D14 sin supervisión antes de
+ejecutarse en modo headless. Usa `pedacito workflow list`, `validate`, `run`, `resume` y
+`status`.
+
+### Extensiones ACP ligeras
+
+`pedacito acp` habla JSON-RPC 2.0 sobre stdio. Los métodos `session/tree`, `session/fork`,
+`session/rewind` y `session/list`, y las actualizaciones `diff_preview`, están implementados
+en `pedacito/acp.py`. Los envoltorios para editores son clientes ligeros que inician
+`pedacito acp`:
+
+- `extensions/vscode` es una extensión TypeScript para VS Code.
+- `extensions/zed` es un manifiesto de agente para Zed (`extension.toml`) con su propio README.
+- `extensions/acp-registry/pedacito.json` es la entrada del registro ACP.
+
+El código TypeScript no forma parte del wheel de Python, así que `pip install pedacito` no lo
+instala. Instala Pedacito en el `PATH` del editor y compila la extensión por separado.
+
+### Exportación OTel (opt-in)
+
+`pedacito/otel.py` puede exportar trazas como OTLP/HTTP JSON. La exportación es asíncrona y
+de mejor esfuerzo. La cola está acotada a 256 entradas, y los eventos se descartan cuando
+está llena, para que la telemetría nunca detenga el bucle del agente. Está desactivada por
+defecto (`otel_enabled = false`).
+
+- `otel_endpoint` debe ser una URL http o https sin credenciales. Una URL con credenciales se
+  rechaza.
+- `otel_headers_env` nombra una variable de entorno que contiene las cabeceras de la
+  petición. Las cabeceras nunca se escriben en un archivo de configuración.
+- Los atributos se depuran de secretos. El texto de prompts y respuestas se excluye salvo que
+  `otel_include_prompts = true`.
+
+### Política administrada de equipo
+
+`pedacito/team_policy.py` carga un archivo de política controlado por el administrador. Es un
+límite superior: la política de proyecto y de usuario puede restringirla, pero no ampliarla.
+Pedacito nunca escribe este archivo. Su ubicación es `PEDACITO_MANAGED_POLICY` cuando esa
+variable está definida. Si no, es `%PROGRAMDATA%\pedacito\managed_policy.toml` en Windows y
+`/etc/pedacito/managed_policy.toml` en los demás sistemas. Un archivo ausente equivale a una
+política vacía. Un archivo malformado, que no sea UTF-8 o que supere 1.000.000 bytes, falla de
+forma cerrada para las capacidades que modifican.
+
+### Paquetes de modelos
+
+`pedacito models pack export [NAME]` escribe un paquete JSON portátil de perfiles de modelo.
+`pedacito models pack import FILE` lo lee, y `--apply` fusiona sus perfiles y tarjetas de
+calibración en tu estado de usuario. `pedacito models pack list` muestra los paquetes de la
+carpeta `model_packs` de cada usuario. Las claves con forma de credencial (como `api_key`,
+`token` y `password`) se eliminan al exportar, y un paquete que aún contenga un secreto en
+bruto se rechaza. La importación rechaza rutas de archivos sensibles y archivos de más de
+10 MB.
+
+### Idiomas de la comunidad y accesibilidad
+
+- **Locales de la interfaz.** Francés (`fr`), alemán (`de`), portugués de Brasil (`pt-br`),
+  japonés (`ja`) y chino (`zh`) son catálogos de interfaz aportados por la comunidad. Las
+  copias de la documentación siguen solo en inglés y español.
+- **Temas de alto contraste.** `high_contrast_dark` y `high_contrast_light` cumplen el
+  contraste WCAG AAA.
+- **Modo lector de pantalla.** `pedacito tui --screen-reader` y el comando
+  `/a11y [on|off|status]` cambian la TUI a salida lineal de texto plano, con líneas
+  `[STATUS]`, `[TOOL]` y `[DIFF]`. El ajuste `screen_reader_mode` hace lo mismo. Los ayudantes
+  `sr_*` de `pedacito/tui/common.py` marcan cada fila de la transcripción con una etiqueta:
+  `TOOL`, `DIFF`, `ERROR`, `ANSWER`, `PERMISSION` o `STATUS`. Se respeta `NO_COLOR`.
 
 ## v0.5.4: búsqueda de sesiones, ciclo de vida de worktrees y GUI multisesión
 

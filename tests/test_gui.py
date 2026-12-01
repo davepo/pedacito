@@ -946,7 +946,7 @@ def test_open_project_lists_files_and_remembers_it(project):
 def test_build_index_on_empty_workspace_succeeds_and_marks_indexed(gui, fake_port):
     """A folder with 0 indexable files (e.g. just wiped to start fresh) must
     index cleanly: POST /api/index answers 200 ok, writes a valid empty
-    index.json, and moves the project out of unindexed mode -- not a silent
+    index.db, and moves the project out of unindexed mode -- not a silent
     failure that leaves the Build Index banner stuck."""
     gui.post("/api/settings/setup", {"base_url": f"http://127.0.0.1:{fake_port}/v1",
                                      "model": "fake-model", "vram_gb": "8"})
@@ -966,9 +966,13 @@ def test_build_index_on_empty_workspace_succeeds_and_marks_indexed(gui, fake_por
     assert state["index_files"] == 0 and state["index_chunks"] == 0
     assert not state["error"]
 
-    # a valid empty index was persisted (files: [] / no chunks)
-    data = json.loads((root / ".pedacito" / "index.json").read_text(encoding="utf-8"))
-    assert data["chunks"] == [] and data["file_hashes"] == {}
+    # a valid empty index was persisted to the SQLite store (never index.json)
+    assert (root / ".pedacito" / "index.db").is_file()
+    assert not (root / ".pedacito" / "index.json").exists()
+    from pedacito.index_store import IndexStore
+    with IndexStore(root) as store:
+        assert store.stats().file_count == 0
+        assert store.stats().chunk_count == 0
 
     # the clear status message reached the transcript
     assert any("0 files in workspace" in m["text"] for m in state["messages"])

@@ -81,7 +81,7 @@ def test_new_files_created_by_run_are_indexed_and_recorded(tmp_path):
         "Path('src/new_helper.py').write_text('z = 3\\n')"))
     assert "src/new_helper.py" in idx.files
     assert cfg._task_mutations == ["src/new_helper.py"]
-    assert (tmp_path / ".pedacito" / "index.json").is_file()
+    assert (tmp_path / ".pedacito" / "index.db").is_file()
 
 
 def test_ledger_is_duplicate_free_across_runs(tmp_path):

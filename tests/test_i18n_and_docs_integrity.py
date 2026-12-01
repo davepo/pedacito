@@ -31,11 +31,15 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pedacito import how, how_index
+from pedacito import how, how_index, i18n
 from pedacito.config import Config
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCALES = ROOT / "pedacito" / "locales"
+
+# Every interface catalog ships, English first. Only DOC_LANGUAGES also carry
+# full Markdown mirrors; the other UI locales are checked for strings alone.
+UI_CATALOGS = tuple(f"{code}.json" for code in i18n.SUPPORTED_LANGUAGES)
 
 ROOT_GUIDES = ("README", "QUICKSTART", "MODEL_GUIDE", "TECHNIQUES")
 DOCS_DIR = ROOT / "docs"
@@ -68,7 +72,9 @@ def _read_json(name: str) -> dict:
 
 
 def test_locale_catalogs_are_valid_utf8_json():
-    for name in ("en.json", "es.json"):
+    assert set(i18n.SUPPORTED_LANGUAGES) == {
+        "en", "es", "fr", "de", "pt-br", "ja", "zh"}
+    for name in UI_CATALOGS:
         catalog = _read_json(name)
         assert catalog, f"{name} is empty"
         for key, value in catalog.items():
@@ -79,12 +85,14 @@ def test_locale_catalogs_are_valid_utf8_json():
 
 def test_locale_catalogs_have_identical_key_sets():
     en = _read_json("en.json")
-    es = _read_json("es.json")
-    missing_es = sorted(set(en) - set(es))
-    missing_en = sorted(set(es) - set(en))
-    assert not missing_es, f"es.json is missing keys: {missing_es}"
-    assert not missing_en, f"en.json is missing keys: {missing_en}"
-    assert len(en) == len(es) and len(en) > 0
+    assert len(en) > 0
+    for name in UI_CATALOGS[1:]:
+        other = _read_json(name)
+        missing = sorted(set(en) - set(other))
+        extra = sorted(set(other) - set(en))
+        assert not missing, f"{name} is missing keys: {missing}"
+        assert not extra, f"{name} has keys absent from en.json: {extra}"
+        assert len(other) == len(en), name
 
 
 _PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
@@ -92,14 +100,26 @@ _PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
 
 def test_locale_placeholders_match_per_key():
     en = _read_json("en.json")
-    es = _read_json("es.json")
     mismatches = []
-    for key in sorted(set(en) & set(es)):
-        en_names = set(_PLACEHOLDER_RE.findall(en[key]))
-        es_names = set(_PLACEHOLDER_RE.findall(es[key]))
-        if en_names != es_names:
-            mismatches.append((key, sorted(en_names), sorted(es_names)))
+    for name in UI_CATALOGS[1:]:
+        other = _read_json(name)
+        for key in sorted(set(en) & set(other)):
+            en_names = set(_PLACEHOLDER_RE.findall(en[key]))
+            other_names = set(_PLACEHOLDER_RE.findall(other[key]))
+            if en_names != other_names:
+                mismatches.append((name, key, sorted(en_names),
+                                   sorted(other_names)))
     assert not mismatches, f"placeholder mismatch: {mismatches}"
+
+
+def test_doc_mirrors_are_scoped_to_doc_languages():
+    # Full Markdown mirrors exist only for DOC_LANGUAGES; a community UI
+    # locale ships a catalog and nothing more.
+    assert i18n.DOC_LANGUAGES == ("en", "es")
+    for code in i18n.SUPPORTED_LANGUAGES:
+        if code not in i18n.DOC_LANGUAGES:
+            assert not (DOCS_DIR / code).exists(), code
+            assert not (ROOT / f"README.{code}.md").exists(), code
 
 
 # The Profiles/Discovery polish (collapsible pairing, Strata onboarding,

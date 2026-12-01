@@ -90,7 +90,8 @@ def paths(root) -> list[Path]:
 
 def _resolve(root, name: str) -> Path | None:
     """Resolve a session filename to a file under the sessions dir. Only the
-    basename is used, so a model-supplied `../index.json` is harmless."""
+    basename is used, so a model-supplied path traversal (e.g. ``../../x``) is
+    harmless."""
     name = (name or "").strip().strip("`\"'").replace("\\", "/")
     if not name:
         return None

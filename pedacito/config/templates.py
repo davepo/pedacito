@@ -158,6 +158,22 @@ _EXTRA_FIELD_HELP = {
     "keep_backups": "Backups kept by `pedacito prune`; 0 keeps everything.",
     "keep_events": "Event files kept by `pedacito prune`; 0 keeps everything.",
     "log_max_bytes": "Rotate the event log after this many bytes.",
+    "otel_enabled": "Opt in to asynchronous, scrubbed OTLP/HTTP trace export. "
+                    "Disabled by default and trust-gated in project configs.",
+    "otel_endpoint": "HTTP(S) OTLP/HTTP traces endpoint. Credentials in the URL "
+                     "are refused.",
+    "otel_headers_env": "Environment variable containing OTLP request headers "
+                        "as comma-separated key=value pairs; never put tokens "
+                        "directly in config.",
+    "otel_include_prompts": "Include scrubbed prompt/response text in exported "
+                            "spans. Off by default.",
+    "workspace_roots": "External repository roots (relative to the project, or "
+                       "absolute) to coordinate with this project; trust-gated "
+                       "(EXEC_FIELDS). In-tree monorepo members are discovered "
+                       "automatically.",
+    "workspace_manifest": "Alternate path to a workspace manifest (a "
+                          ".pedacito/workspace.toml-style TOML of external "
+                          "roots); trust-gated (EXEC_FIELDS).",
     "v_cache_quant": "V-cache quantization the server was loaded with (f16, "
                      "bf16, q8_0, q5_1, q5_0, q4_1, q4_0, iq4_nl, iq4_xs); "
                      "empty means 16-bit.",
@@ -303,6 +319,12 @@ TEMPLATE = '''\
 
 # default_profile = ""
 
+# Declarative agent persona for ask/chat when --persona is not given: a name
+# from .pedacito/agents/NAME.md, the user agents directory, or a bundled
+# persona (planner, builder, reviewer, tester, documenter). A persona can only
+# narrow permissions, tools and budgets -- never widen them.
+# default_persona = ""
+
 # Dual-model scout/architect routing: name a [profiles.*] profile whose faster
 # model runs the gather lookup loop (grep/read/outline/symbol/usages) while
 # planning, answers, and edits stay on the active profile. A classic two-GPU
@@ -406,8 +428,10 @@ review_timeout = 1800
 manage_gitignore = true
 create_ignore_file = true
 # gui_theme: colorscheme of `pedacito gui` (slate, light, daylight, nord,
-# midnight, jazz_solo, trapper_keeper, memphis_arcade, windbreaker). The GUI's
-# topbar picker writes this key; cosmetic only, never reloads the project.
+# midnight, jazz_solo, trapper_keeper, memphis_arcade, windbreaker,
+# high_contrast_dark, high_contrast_light; the high-contrast pair meets WCAG
+# AAA). The GUI's topbar picker writes this key; cosmetic only, never reloads
+# the project.
 gui_theme = "slate"
 # check_for_updates: quiet PyPI release check at startup (one anonymous GET,
 # cached 24 h; GUI banner, `pdc update`, TUI `/update`). false = fully offline.
@@ -421,14 +445,24 @@ update_channel = "stable"
 # picard_mode: Cosmetic Captain Picard Mode: relabels GUI/TUI submit, OK, Save,
 # Apply, Run, and Commit buttons to 'Make it so.'
 # picard_mode = false
+# screen_reader_mode: linear plain-text TUI output for screen readers ([STATUS],
+# [TOOL], [DIFF], [PERMISSION] lines; no cursor movement, box drawing or
+# spinners). ACCESSIBLE=1 and PEDACITO_SCREEN_READER=1 enable it too; `pdc tui
+# --screen-reader` and the TUI's /a11y command toggle it.
+# screen_reader_mode = false
+# Scrubbed OTLP/HTTP JSON tracing (opt-in; project config requires trust).
+# otel_enabled = false
+# otel_endpoint = "http://127.0.0.1:4318/v1/traces"
+# otel_headers_env = ""       # name of env var containing k=v,k2=v2
+# otel_include_prompts = false
 # Hosted native transports and provider catalog sync:
 # gemini_native = true
 # openai_responses = false
 # auto_refresh_model_catalog = true
 # api_key_keyring = ""          # e.g. "pedacito/openai" (requires pedacito[keyring])
-# language: interface language, "en" or "es". Menus, messages and the GUI/TUI
-# chrome localise from pedacito/locales/<code>.json; the CLI flag, PEDACITO_LANG
-# (alias PEDACITO_LANGUAGE) and this key feed i18n.detect_lang.
+# language: interface language: en, es, fr, de, pt-br, ja or zh. Menus, messages
+# and the GUI/TUI chrome localise from pedacito/locales/<code>.json; the CLI
+# flag, PEDACITO_LANG (alias PEDACITO_LANGUAGE) and this key feed i18n.detect_lang.
 # language = "en"
 # llm_reply_language: what language the model writes its prose in. "match_ui"
 # follows `language`; "es" forces neutral Latin American Spanish prose (code,
@@ -456,6 +490,9 @@ semantic_search = false
 embedding_model = ""
 semantic_top_k = 5
 semantic_min_score = 0.2
+# Keep the SQLite index store in step with edits between manual rebuilds.
+index_watch = false
+index_watch_debounce_ms = 500
 
 [agent]
 # Project context and the model's own checklist.
@@ -765,6 +802,8 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # structurally; extra_extensions adds more.
 # semantic_search is opt-in and needs an embeddings-capable server.
 # embedding_model empty means "use the chat model".
+# index_watch keeps the SQLite index store in step with edits between manual
+# rebuilds; index_watch_debounce_ms is the quiet period it coalesces saves.
 #
 # --- Agent loop and tool opt-ins --------------------------------------------
 # max_steps 0 means no lookup limit; token budgets are the intended bound.
@@ -934,6 +973,11 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # config cannot change these until `pedacito trust`.
 # log_events writes .pedacito/events/*.jsonl (local only); keep_events,
 # keep_sessions, keep_backups and log_max_bytes feed `pedacito prune`.
+# OTel export is off by default. To enable it, set otel_enabled = true,
+# otel_endpoint to an http(s) OTLP/HTTP endpoint, and optionally
+# otel_headers_env to the name of an environment variable containing
+# comma-separated headers. Prompt/response content is never exported unless
+# otel_include_prompts = true; all attributes remain secret-scrubbed.
 # session_auto_archive_days, session_tool_output_gc_days and
 # scratch_max_age_days set the `pdc sessions gc` retention defaults: archive
 # unpinned sessions older than N days, compact bulky old tool turns, and prune

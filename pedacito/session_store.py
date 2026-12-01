@@ -148,6 +148,7 @@ class RewindResult:
     files_unchanged: int
     safety_checkpoint_id: str = ""
     detail: str = ""
+    restored_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1158,6 +1159,7 @@ class SessionStore:
             checkpoint_id = turn.checkpoint_id
             files_restored = 0
             files_unchanged = 0
+            restored_names: tuple[str, ...] = ()
             safety_id = ""
             if restore_files and checkpoint_id and self.root is not None:
                 # Filesystem first: if it fails, the DB is left untouched, so
@@ -1174,6 +1176,8 @@ class SessionStore:
                         detail=f"{type(exc).__name__}: {exc}")
                 files_restored = len(res.get("restored") or [])
                 files_unchanged = len(res.get("identical") or [])
+                restored_names = tuple(
+                    str(name) for name in (res.get("restored") or []))
                 safety_id = str(res.get("safety_id") or "")
             # One atomic DB transaction for both heads.
             try:
@@ -1191,12 +1195,14 @@ class SessionStore:
                     target_turn_id=target, checkpoint_id=checkpoint_id,
                     files_restored=files_restored, files_unchanged=files_unchanged,
                     safety_checkpoint_id=safety_id,
-                    detail=f"{type(exc).__name__}: {exc}")
+                    detail=f"{type(exc).__name__}: {exc}",
+                    restored_files=restored_names)
             return RewindResult(
                 ok=True, session_id=sid, branch_name=turn.branch_name,
                 target_turn_id=target, checkpoint_id=checkpoint_id,
                 files_restored=files_restored, files_unchanged=files_unchanged,
-                safety_checkpoint_id=safety_id)
+                safety_checkpoint_id=safety_id,
+                restored_files=restored_names)
 
     # -- distillation & retention ------------------------------------------
     @staticmethod

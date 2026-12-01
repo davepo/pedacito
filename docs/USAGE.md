@@ -50,12 +50,12 @@ Step-by-step versions, with what you should see at each point, are in
 
 ## Switching language (EN | ES)
 
-Pedacito's interface is available in English and Spanish. Switch it where you work:
+Pedacito's interface is available in English and Spanish, and in community translations for French, German, Brazilian Portuguese, Japanese and Chinese ([details](#interface-languages)). Switch it where you work:
 
 | Surface | How |
 |---|---|
 | GUI | The **EN \| ES** switcher in the top bar; the choice is saved to `language`. |
-| TUI | `F3` toggles EN/ES, or `/lang es` / `/lang en`. |
+| TUI | `F3` toggles EN/ES, or `/lang CODE` picks any interface language (`en`, `es`, `fr`, `de`, `pt-br`, `ja`, `zh`). |
 | CLI | `pedacito --lang es ...`, or `PEDACITO_LANG=es` (alias `PEDACITO_LANGUAGE`). |
 | Config | `language = "es"` and `llm_reply_language = "match_ui"` (see [CONFIG.md](CONFIG.md#language--localization-language-llm_reply_language)). |
 
@@ -106,8 +106,8 @@ dependencies, so it works offline. It runs the same engine as the commands.
   green / amber / red bar, turn and session tokens, generation speed, KV cache
   hits and folds, and which model holds the card. Click it to expand the full
   drawer.
-- **Color schemes** from the Theme Manager (the palette button in the top bar). The nine built-in
-  schemes and any custom themes come from the shared theme engine — the same set the TUI's
+- **Color schemes** from the Theme Manager (the palette button in the top bar). The eleven built-in
+  schemes (including the two [high-contrast](#high-contrast-themes) ones) and any custom themes come from the shared theme engine — the same set the TUI's
   `/theme` offers. See [Color schemes](CONFIG.md#color-schemes).
 - **Five modes** next to the chat box: **Task/Edit** for changes, **Ask** for
   read-only questions, **Auto** for goal-to-checklist runs, **New** for starting
@@ -184,13 +184,14 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito models pull MODEL [--runtime ollama\|lemonade\|llama.cpp] [--yes] [--dry-run] [--json]` | Consent-gated, argv-only model download (`--dry-run` prints the exact argv/endpoint; refuses without `--yes` in non-interactive mode) |
 | `pedacito models serve MODEL [--runtime ollama\|lemonade\|llama.cpp] [--port PORT] [--yes] [--dry-run] [--json]` | Consent-gated, argv-only model server launch via `processes.start` or native runtime load (`--dry-run` prints the exact argv/endpoint; refuses without `--yes` in non-interactive mode) |
 | `pedacito models [list\|show] [--profile NAME] [--model ID] [--json]` | Print the active (or a named) profile's tuned numbers; `list` is an alias for the default `show`; `--model` names the model id for that view |
+| `pedacito models pack export\|import\|list [NAME_OR_FILE] [--pack-profile NAME] [--out FILE] [--apply] [--json]` | Portable model profile packs: `export` writes chosen profiles (and their calibration cards) with credentials stripped; `import` previews a pack and writes only with `--apply`; `list` shows the packs in your user model-pack folder. See [Model pack export and import](#model-pack-export-and-import) |
 | `pedacito models refresh` | Refresh the cached models.dev catalog (hosted context windows and prices) now; a failed fetch keeps the old cache |
 | `pedacito config --check` | Test the connection and generation. `--doctor` also probes structured output and reports the resolved project environment. `--setup` runs first-time setup; `--upgrade [--dry-run]` adds newly documented options to your file |
 | `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]]` | Alias of `pedacito config --doctor`: model/structured-output probes plus the sandbox, detected test command and offline-resolved environment (interpreter, PATH, package manager, evidence). Detection never runs an environment manager. `--bundle` writes a deterministic, redacted diagnostic ZIP and exits without connecting; no source, `.env` or raw secret is included |
 | `pedacito calibrate` | Measure the active model (or `--all` local profiles) and save a model card that tunes defaults. Hosted models are refused |
 | `pedacito profiles [--recommend]` | List profiles with their scores, and suggest role routing |
 | `pedacito profile [--show\|--run\|--reset]` | Show the hardware snapshot, last speed probe and active auto-tune; `--run` forces one probe, `--reset` drops cached measurements |
-| `pedacito ask PROJ -t "..."` | Run one task. Dry run by default. Add `--review`, `--apply`, `--plan`, `--refine`, `--continue` (resume the newest ask session), `--jsonl`, or `--json` |
+| `pedacito ask PROJ -t "..."` | Run one task. Dry run by default. Add `--review`, `--apply`, `--plan`, `--refine`, `--continue` (resume the newest ask session), `--jsonl`, `--json`, or `--persona NAME` ([personas](#personas)) |
 | `pedacito explain PROJ -q "..."` | Answer a question about the code. Never edits |
 | `pedacito auto PROJ -t "..."` | Turn a goal into a checklist, then implement it task by task |
 | `pedacito goal [PROJ] -c "..."` | Continuous `/goal` loop: iterate until the condition holds, with deterministic gates and an optional scout/verifier check, bounded by `--max-iterations` (default 10), `--max-cost` and `--max-minutes` (default 30). `--verify CMD` runs after each iteration; `--no-verifier` skips the model check; `--json` prints one summary object |
@@ -200,13 +201,15 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito tools [PROJECT] [--task TEXT]` | Show which tools the model is offered for a task, the reason each is on or off, and its permission; read-only. `--allow-tool NAME` on `ask`/`auto` restores one pruned tool for that task only |
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Show a run's prompt budget and provenance: section order, token counts, counting method, hashes and dispositions. `--compare` diffs ids/hashes/counts against an earlier run; never prompt text |
 | `pedacito new DIR -t "..."` | Start a project from scratch |
-| `pedacito chat PROJ [--resume [ID]]` | Interactive session that keeps the index warm; resume the newest or a matching SessionStore session. (`--rpc` turns the session into a machine protocol) |
-| `pedacito tui PROJ` | Split-screen terminal UI: transcript, live activity/plan sidebar, and a Context Meter / token burn / tok/s telemetry footer. `Shift+Tab` toggles Plan Mode; `/tree`, `/fork`, `/clone`, `/rewind`, `/plan`, and `/goal` are available; `--headless` is scriptable |
+| `pedacito chat PROJ [--resume [ID]] [--persona NAME]` | Interactive session that keeps the index warm; resume the newest or a matching SessionStore session. (`--rpc` turns the session into a machine protocol; `--persona` applies a [persona](#personas)) |
+| `pedacito tui PROJ` | Split-screen terminal UI: transcript, live activity/plan sidebar, and a Context Meter / token burn / tok/s telemetry footer. `Shift+Tab` toggles Plan Mode; `/tree`, `/fork`, `/clone`, `/rewind`, `/plan`, and `/goal` are available; `--headless` is scriptable; `--screen-reader` gives linear output for screen readers ([details](#screen-reader-mode)) |
 | `pedacito rpc [PROJ]` | JSONL-RPC over stdin/stdout for editors and other agents: one request per line, streamed events, steering, permission prompts, cancel -- index, profiles and session warm the whole time. `--events off` keeps only terminal frames; `--describe` prints the protocol and exits |
 | `pedacito acp [PROJ]` | Agent Client Protocol (JSON-RPC 2.0) over stdin/stdout: `initialize` (advertising protocol `0.5.2` and its capabilities), `session/new`, `session/prompt` with text/`@file`/image blocks, streamed `session/update` notifications and `session/request_permission` round-trips; the same warm engine as `rpc` |
 | `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions, with HTTP/SSE control, Blackboard and optional Permission Relay endpoints. Bearer-token authenticated; `--channels` selects configured relay channels |
 | `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervise live daemon/background sessions: list them, attach a client, queue a steering message, cancel one, or show its redacted diff. `list` exits 0 with an empty list when no daemon runs |
 | `pedacito sessions [list\|search\|rename\|pin\|unpin\|archive\|unarchive\|gc\|prune-worktrees\|worktree] [TARGET] [VALUE] [--json]` | Find and manage SessionStore sessions: list (default), full-text search, rename, pin, archive, retention `gc`, and worktree merge-back. Bare `pedacito sessions` with no action still lists the live daemon/background sessions, as `pedacito agents list`. See [`sessions`](#sessions-find-pin-archive-and-clean-up) |
+| `pedacito workflow list\|validate\|run\|resume\|status [TARGET\|RUN_ID] [--root DIR] [--json]` | Resumable agent workflow DAGs from `.pedacito/workflows/` (inert TOML or stdlib YAML subset): declarative personas, goal loops, bounded parallel helpers and blackboard handoffs, with one shared cost/time budget and atomic redacted state per node. `run` also takes `--config`, `--profile`, `--max-cost USD` and `--max-minutes N`; `list --personas` adds the personas. See [Agent workflows](#agent-workflows) |
+| `pedacito workspace init [--force]\|list\|status\|index [--root DIR] [--json]` | Multi-repo/monorepo workspace: `list` discovers in-tree members (`pyproject.toml`, `package.json` workspaces, `Cargo.toml`, `go.work`) and trusted external roots from `.pedacito/workspace.toml` or `workspace_roots`; `index` builds each root's index without summaries and prints the counts; `init` writes a starter manifest (`--force` overwrites it). External roots and per-package policies are trust-gated and can only narrow the workspace policy. See [Multi-repo workspaces](#multi-repo-workspaces) |
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Local cron tasks (no OS registration). `add --id NAME --cron '0 3 * * *' --project . -t '...'`; every triggered run is worktree-isolated, D14 sandbox-gated and budget-capped (`--max-cost`, `--max-minutes`) |
 | `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--max-cost 0.50] [--max-minutes 5] [--once [--wait]] [--json]` | Debounced file-triggered tasks. The `os.scandir` snapshotter skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks; each run uses the same worktree + sandbox + budget guard. `--once` is an instant script/CI check (`"waited": false` in JSON); `--once --wait` polls until the first matching change or `--max-minutes`, then fires once and exits |
 | `pedacito how "..."` | Built-in help for the CLI, the GUI, and settings |
@@ -415,6 +418,223 @@ The GUI exposes the same read-only view in the Workspace panel's **🧪 Prompt**
 tab (`GET /api/prompt/report`), scoped to the current session. Pick a run (and
 optionally a comparison run) to see the section table, the pruned entries and
 the metadata-only diff.
+
+## v0.6.0 features
+
+v0.6.0 adds multi-repo workspaces, resumable agent workflows, declarative personas,
+portable model packs, a screen-reader mode, more interface languages, high-contrast
+themes and an opt-in telemetry export. Each one is described below with the commands
+that drive it.
+
+### Multi-repo workspaces
+
+A workspace groups several repositories, such as the packages of a monorepo or sibling
+repositories on disk, under one set of indexes.
+
+```bash
+pedacito workspace init                     # write a starter .pedacito/workspace.toml
+pedacito workspace list --root ~/code/platform --json
+pedacito workspace status                   # which roots have an index
+pedacito workspace index                    # build each root's index: no summaries, no model call
+pedacito workspace init --force             # overwrite an existing manifest
+```
+
+A workspace manifest is `.pedacito/workspace.toml`. It is inert TOML, read with
+Python's `tomllib` and never run. Its `[[roots]]` tables mount repositories that live
+outside the project. Each root has an `alias` and a `path`, and may set `package_name`,
+`language` (`python`, `js`, `ts`, `rust`, `go`), `policy_file` and `read_only`:
+
+```toml
+[[roots]]
+alias = "core"
+path = "../core"
+package_name = "@acme/core"
+language = "ts"
+```
+
+Monorepo members declared in `pyproject.toml`, `package.json` workspaces, `Cargo.toml`
+or `go.work` are found without a manifest. External roots are used only after you run
+`pedacito trust` on the project, and a root's own policy can only narrow the workspace
+policy. `workspace index` prints the file and chunk counts for each root. Cross-repo
+import resolution is available to library callers (`MultiRepoWorkspace.resolve_cross_repo_imports`);
+the CLI does not print it yet.
+
+### Agent workflows
+
+A workflow is a graph of nodes in `.pedacito/workflows/NAME.toml`, or in `.yaml` or
+`.yml` using a small YAML subset. Each node has an `id`, a `kind`, and optionally a
+`persona`, a `prompt` and `depends_on`, which lists the nodes that must finish first:
+
+```toml
+name = "review-loop"
+max_cost_usd = 2.0
+max_minutes = 30
+max_parallel = 2
+
+[[nodes]]
+id = "plan"
+kind = "persona_task"
+persona = "planner"
+prompt = "Plan the retry change"
+
+[[nodes]]
+id = "review"
+kind = "persona_task"
+persona = "reviewer"
+prompt = "Review the plan for missing edge cases"
+depends_on = ["plan"]
+```
+
+The node kinds are `persona_task` (one bounded task run with a persona), `goal` (a goal
+loop with a verifier), `subagent_parallel` (bounded parallel helpers) and
+`blackboard_sync` (publishes or reads handoffs on the daemon blackboard).
+
+```bash
+pedacito workflow list --personas              # workflows, then the personas they can use
+pedacito workflow validate review-loop         # check the graph; no model call; exit 1 when invalid
+pedacito workflow run review-loop --max-cost 1.00 --max-minutes 20 --json
+pedacito workflow status                       # newest run; pass a run id for one run
+pedacito workflow resume wf_0123456789abcdef   # continue an interrupted run
+```
+
+`--max-cost` and `--max-minutes` override the spec's limits for that run. One budget
+covers the whole run, not each node, and a `max_cost` set in your config also applies.
+`run` stops before starting when the graph is invalid. A node that can edit files runs
+unattended only after the sandbox gate passes (see [Safety and trust](SECURITY.md)).
+
+Each run is saved to `.pedacito/workflows/runs/<run_id>.json` after every change to a node,
+with secrets redacted. `resume RUN_ID` keeps the nodes that are `done`, re-runs the rest
+(`pending`, `failed` or `skipped`), and counts the cost already spent against the budget.
+The spec is found again by the name the run recorded, so keep the spec file in place.
+A run ends as `done`, `failed`, `budget_exceeded` or `cancelled`, and `run` and `resume`
+exit `0` only for `done`.
+
+### Personas
+
+A persona is a Markdown file. The body is the system prompt, and the optional frontmatter
+sets what the persona may do:
+
+```markdown
+---
+name: security-reviewer
+description: Read-only security review
+allowed_tools: [read, grep, find, outline, diff]
+read_only: true
+max_cost_usd: 0.25
+---
+You are a careful security reviewer. Report each finding with its file and line.
+```
+
+Personas live in `.pedacito/agents/NAME.md` in the project, or in `agents/NAME.md` in your
+user config directory. Five personas ship with Pedacito: `planner`, `builder`, `reviewer`,
+`tester` and `documenter`. A project or user file with the same name overrides the bundled one.
+
+```bash
+pedacito ask ~/code/app -t "review the retry change" --persona reviewer
+pedacito chat ~/code/app --persona tester
+```
+
+`--persona` is accepted by `ask` and `chat`. The config key `default_persona` applies one
+to them when `--persona` is not given.
+
+A persona can only narrow what your workspace already allows:
+
+- `permission_mode` and `approval_policy` are intersected with your own settings. A
+  persona that asks for `danger` under `ask` stays at `ask`.
+- `read_only: true` removes every write capability and forces plan mode.
+- `allowed_tools` and `denied_tools` narrow the tool list. They cannot re-enable a tool
+  your workspace has disabled.
+- `max_steps` and `max_cost_usd` only lower caps that already exist.
+
+### Model pack export and import
+
+A model pack moves model profiles between machines without their API keys:
+
+```bash
+pedacito models pack export my-rig --pack-profile fast --pack-profile big --out ./packs
+pedacito models pack import ./packs/my-rig.json            # preview only: nothing is written
+pedacito models pack import ./packs/my-rig.json --apply    # add its profiles and cards to your config
+pedacito models pack list                                  # packs in your user model-pack folder
+```
+
+- Without `--pack-profile`, `export` uses the active profile. `--out` takes a `.json` file
+  or a folder, in which case the file is named `NAME.json`. Without `--out`, the pack goes
+  to the user model-pack folder.
+- Packs strip credential keys such as `api_key`, `token` and `password`, and export refuses
+  any raw secret left after redaction. Calibration cards for the exported models are included.
+- `import` without `--apply` validates the file and changes nothing. With `--apply`, profiles
+  that do not exist yet are added to your user config, skipping any whose server and model
+  already match a profile. The cards are merged into your model cards file.
+
+### Screen-reader mode
+
+The TUI can drop its full-screen layout for linear text that a screen reader can follow
+line by line:
+
+```bash
+pedacito tui ~/code/app --screen-reader
+```
+
+You can also set `ACCESSIBLE=1` or `PEDACITO_SCREEN_READER=1` (PowerShell:
+`$env:ACCESSIBLE = "1"`; the values `1`, `true`, `yes` and `on` count), set
+`screen_reader_mode = true` in your config, or toggle it in a session with `/a11y on`,
+`/a11y off` or `/a11y status`. A bare `/a11y` flips the current state. Turning it on
+announces only the output produced from then on.
+
+In this mode the TUI writes one plain line per event, with no cursor movement, box drawing,
+spinners or colour (`NO_COLOR` is honoured). Each line starts with a tag:
+
+| Tag | What it marks |
+|---|---|
+| `[STATUS]` | progress and notices |
+| `[TOOL]` | a tool call |
+| `[DIFF]` | a proposed or applied edit |
+| `[PERMISSION]` | a permission request waiting for your answer |
+| `[ERROR]` | a failure |
+| `[ANSWER]` | the model's reply |
+
+### Interface languages
+
+The interface ships in seven languages: `en`, `es`, `fr`, `de`, `pt-br`, `ja` and `zh`.
+English and Spanish also have full documentation. The other five translate the interface
+only, so these guides stay in English and Spanish.
+
+```bash
+pedacito --lang fr tui ~/code/app       # for this run only
+```
+
+Set `PEDACITO_LANG` (for example `PEDACITO_LANG=de`) to choose the language in your environment.
+
+In the TUI, `/lang pt-br` switches the interface and saves the choice. `F3` toggles only
+between English and Spanish. Region tags such as `zh-CN` also work for `--lang` and `/lang`.
+
+### High-contrast themes
+
+The GUI theme setting includes two WCAG AAA schemes, which meet a 7:1 contrast ratio for
+text: `high_contrast_dark` (black background, light text) and `high_contrast_light`
+(white background, dark text). Choose one from the theme picker in Settings, or set it in
+your config:
+
+```toml
+gui_theme = "high_contrast_dark"
+```
+
+### Opt-in telemetry export
+
+Pedacito can export traces through OpenTelemetry to a collector that you run. It is off
+by default and has no command-line switch. Turn it on in Settings (search `otel_`) or in
+your config:
+
+```toml
+otel_enabled = true
+otel_endpoint = "http://127.0.0.1:4318/v1/traces"
+otel_headers_env = "PEDACITO_OTLP_HEADERS"   # name of an environment variable holding key=value pairs
+otel_include_prompts = false                 # default: prompt and response text stays out of spans
+```
+
+Export runs asynchronously, and every attribute is scrubbed for secrets. Endpoints with
+embedded credentials are refused. A project's own config can enable export only after
+`pedacito trust`. The keys are described in the [configuration reference](CONFIG.md#configuration-reference).
 
 ## Built-in help: `pedacito how`
 
@@ -895,7 +1115,7 @@ Slash commands: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`
 `/hybrid`, `/arena`, `/diff`, `/expand [N|all]`, `/collapse [N|all]`, `/git [status|stage PATH|unstage PATH|commit
 [MSG]|branch NAME]`, `/checkpoints`, `/undo`, `/checkout ID`, `/run`,
 `/fix`, `/image PROMPT`, `/update`, `/reset`, `/sidebar`, `/scroll up|down|top|bottom|N`,
-`/mouse [on|off]`, `/clear`, `/quit` (`/exit`). A plain line is a
+`/mouse [on|off]`, `/a11y [on|off|status]`, `/lang CODE`, `/clear`, `/quit` (`/exit`). A plain line is a
 task and runs through the normal gather/edit/verify loop. `/creative on` forces
 the Builder persona for every task, `auto` (the default) detects design tasks,
 `off` keeps surgical edits everywhere; `/verify` controls the post-edit

@@ -68,12 +68,42 @@ Run `python scripts/quality_gate.py --all --json` for a machine-readable report 
 
 1. Copy `pedacito/locales/en.json` to `pedacito/locales/<code>.json` and translate the values;
    keep every key and every `{placeholder}`.
-2. Register the code in `i18n.SUPPORTED_LANGUAGES` and the `language` enum in `pedacito/config/`.
-3. Translate the docs into `docs/<code>/` (the root guides become `README.<code>.md`,
-   `QUICKSTART.<code>.md`, and so on) and add the matching language-switcher bar to the top
-   of each English page.
-4. List the new files in `[tool.setuptools.data-files]` of `pyproject.toml`.
+2. Register the code in `i18n.SUPPORTED_LANGUAGES`, the `language` enum in `pedacito/config/`
+   and, for a `pedacito/locales/` catalog, the language names in `lang.<code>`.
+3. A community UI locale (`fr`, `de`, `pt-br`, `ja`, `zh`) stops here. Its catalog must match
+   `en.json` key for key with the same `{placeholder}` names; only the languages listed in
+   `i18n.DOC_LANGUAGES` (`en`, `es`) carry full Markdown documentation.
+4. To add full documentation, translate the docs into `docs/<code>/` (the root guides become
+   `README.<code>.md`, `QUICKSTART.<code>.md`, and so on), add the matching language-switcher bar
+   to the top of each English page, add the code to `i18n.DOC_LANGUAGES`, and list the new files
+   in `[tool.setuptools.data-files]` of `pyproject.toml`.
 5. Run `python -m pytest -q`; the locale and documentation guards must stay green.
 
 The Spanish catalog and docs (`pedacito/locales/es.json`, `docs/es/`) are the reference
 example.
+
+## Community locales versus full-doc mirrors
+
+Two tuples in `pedacito/i18n.py` set the scope of each language:
+
+- `SUPPORTED_LANGUAGES = ("en", "es", "fr", "de", "pt-br", "ja", "zh")` lists every language with an interface catalog, `pedacito/locales/<code>.json`.
+- `DOC_LANGUAGES = ("en", "es")` lists the only languages with full Markdown documentation: `docs/<code>/` and the root guides as `README.<code>.md`, `QUICKSTART.<code>.md`, `MODEL_GUIDE.<code>.md` and `TECHNIQUES.<code>.md`.
+
+A community UI locale (`fr`, `de`, `pt-br`, `ja`, `zh`) adds its catalog and nothing else. It does not need a docs mirror, and `tests/test_i18n_and_docs_integrity.py` fails if one exists. Its catalog must:
+
+- have exactly the English key set, with no missing and no extra keys;
+- use the same `{placeholder}` names as English for each key;
+- be translated rather than copied. Fewer than 10% of its values may equal the English text. Brand names, commands and bare technical tokens may stay as they are.
+
+Only `en` and `es` carry full mirrors. Each English page has a language-switcher line near the top that links to its Spanish mirror, and the Spanish page links back. Relative links and `#anchors` must resolve in both languages. The tests check switchers, links, anchors and config-field coverage in both languages. They do not compare the wording, so update the Spanish page by hand in the same change as its English page.
+
+These tests enforce the rules:
+
+- `tests/test_i18n_and_docs_integrity.py`: identical key sets and placeholder names across the catalogs, no mirrors for languages outside `DOC_LANGUAGES`, symmetric EN/ES switchers, valid links and anchors, and every public config field documented in both languages.
+- `tests/test_a11y_and_locales.py`: every UI locale appears in `SUPPORTED_LANGUAGES` and in the `language` enum in `pedacito/config/`, the exact key set and placeholder names per key, a `lang.<code>` name for every shipped language, and the translated-not-copied check.
+
+Run the targeted checks with `python -m pytest`, not a bare `pytest`:
+
+```bash
+python -m pytest tests/test_i18n_and_docs_integrity.py tests/test_a11y_and_locales.py -q
+```

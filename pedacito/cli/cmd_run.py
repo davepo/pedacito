@@ -809,7 +809,7 @@ def _load_plan_index(root: Path, cfg):
         idx = None
     if idx is None:
         # No ignore-file or config mutation: a check only needs the static
-        # index cache, and `Index.save` creates just `.pedacito/index.json`.
+        # index cache, and `Index.save` creates just `.pedacito/index.db`.
         return index_mod.build([str(root)], cfg, client=None, root=root,
                                summarise=False, verbose=False)
     try:

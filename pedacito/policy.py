@@ -62,7 +62,8 @@ _APPROVAL_STRICTNESS = {"never": 0, "ask": 1, "auto-safe": 2, "auto-classified":
 
 # The `[policy]`, `[paths]`, `[commands]`, `[network]`, `[mcp]` and `[budget]`
 # tables must each be a dict; these list fields must be lists of strings.
-_POLICY_TABLES = ("policy", "paths", "commands", "network", "mcp", "budget")
+_POLICY_TABLES = ("policy", "paths", "commands", "network", "mcp", "budget",
+                  "capabilities", "permissions")
 _LIST_FIELDS_BY_TABLE = {
     "paths": ("allow", "deny"),
     "commands": ("allow", "deny"),
@@ -184,6 +185,12 @@ def policy_active(cfg: Any, root: Path | str | None = None) -> bool:
     mode, approval = _effective(root, cfg)
     if mode != "ask" or approval != "ask":
         return True
+    try:
+        from .team_policy import managed_policy_path
+        if managed_policy_path().is_file():
+            return True
+    except (OSError, ValueError):
+        pass
     if root is not None:
         try:
             from . import config as config_mod
@@ -434,6 +441,11 @@ def _validate_policy_doc(doc: dict[str, Any]) -> list[str]:
                 if not isinstance(item, str):
                     errors.append(
                         f"[{table}].{field_name}[{i}] must be a string")
+        if table in ("policy", "capabilities", "permissions"):
+            for key, value in doc[table].items():
+                if (str(key).startswith(("allow_", "enable_"))
+                        and not isinstance(value, bool)):
+                    errors.append(f"[{table}].{key} must be true or false")
     return errors
 
 
@@ -443,6 +455,42 @@ def _stricter_mode(a: str, b: str) -> str:
 
 def _stricter_approval(a: str, b: str) -> str:
     return a if _APPROVAL_STRICTNESS[a] <= _APPROVAL_STRICTNESS[b] else b
+
+
+def narrow_permission_mode(current: str, requested: str = "") -> str:
+    """The stricter of two permission modes (a lower rank is stricter).
+
+    An empty/invalid `requested` inherits `current`; an invalid `current`
+    falls back to ``"ask"``. Personas and per-package policies use this so
+    they can only narrow the workspace's effective mode.
+    """
+    base = str(current or "ask").strip().lower()
+    if base not in PERMISSION_MODES:
+        base = "ask"
+    want = str(requested or "").strip().lower()
+    if want not in PERMISSION_MODES:
+        return base
+    return _stricter_mode(base, want)
+
+
+def narrow_approval_policy(current: str, requested: str = "") -> str:
+    """The stricter of two approval policies (``never`` is strictest)."""
+    base = str(current or "ask").strip().lower()
+    if base not in APPROVAL_POLICIES:
+        base = "ask"
+    want = str(requested or "").strip().lower()
+    if want not in APPROVAL_POLICIES:
+        return base
+    return _stricter_approval(base, want)
+
+
+def _tool_set(value: Any) -> tuple[str, ...]:
+    out: list[str] = []
+    for item in tuple(value or ()):
+        text = str(item or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return tuple(out)
 
 
 def _domain_match(domain: str, pattern: str) -> bool:
@@ -486,17 +534,40 @@ class PolicyEngine:
         budget_ledger: Any = None,
         event_bus: Any = None,
         _forced_mode: str = "",
+        _forced_approval: str = "",
     ) -> None:
         self.cfg = cfg
         self.root = Path(root) if root is not None else None
         self.parent_policy = parent_policy
         self.budget_ledger = budget_ledger
         self.event_bus = event_bus
+        # Persona / per-package narrowing (WP-6003): a child engine may carry
+        # a tool allowlist, a tool denylist and a lower cost cap. Empty tuples
+        # mean "inherit the parent", never "allow nothing".
+        self.allowed_tools: tuple[str, ...] = ()
+        self.denied_tools: tuple[str, ...] = ()
+        self.max_cost_usd: float = 0.0
 
         if policy_doc is None and self.root is not None:
             policy_doc = load_policy_file(self.root, cfg)
         self.policy_doc = policy_doc if isinstance(policy_doc, dict) else {}
+        try:
+            from .team_policy import load_managed_policy
+            managed_policy_doc = load_managed_policy()
+        except Exception:
+            managed_policy_doc = {
+                "_schema_error": "managed policy could not be loaded"}
+        self.managed_policy_doc = (managed_policy_doc
+                                   if isinstance(managed_policy_doc, dict)
+                                   else {})
         self.schema_errors = _validate_policy_doc(self.policy_doc)
+        self.managed_schema_errors = _validate_policy_doc(
+            self.managed_policy_doc)
+        all_schema_errors = list(self.schema_errors)
+        all_schema_errors.extend(
+            "managed policy: " + error
+            for error in self.managed_schema_errors)
+        self.schema_errors = all_schema_errors
 
         cfg_mode, cfg_approval = _effective(root, cfg)
         doc = self.policy_doc.get("policy")
@@ -508,18 +579,47 @@ class PolicyEngine:
         if doc_approval not in APPROVAL_POLICIES:
             doc_approval = ""
 
+        managed_policy = self.managed_policy_doc.get("policy")
+        managed_policy = (managed_policy
+                          if isinstance(managed_policy, dict) else {})
+        managed_mode = str(
+            managed_policy.get("permission_mode")
+            or self.managed_policy_doc.get("permission_mode") or ""
+        ).strip().lower()
+        managed_approval = str(
+            managed_policy.get("approval_policy")
+            or self.managed_policy_doc.get("approval_policy") or ""
+        ).strip().lower()
+        if managed_mode not in PERMISSION_MODES:
+            managed_mode = ""
+        if managed_approval not in APPROVAL_POLICIES:
+            managed_approval = ""
+
         # MEDIUM 7: the stricter of cfg and policy.toml wins; a trusted policy
-        # file can only ever narrow, never loosen, what the config chose.
+        # or managed team policy can only ever narrow, never loosen, what the
+        # config chose. Managed policy is always included in this intersection.
         if _forced_mode:
             mode = _forced_mode
         elif doc_mode:
             mode = _stricter_mode(cfg_mode, doc_mode)
         else:
             mode = cfg_mode
-        if doc_approval:
+        if managed_mode:
+            mode = _stricter_mode(mode, managed_mode)
+        forced_approval = str(_forced_approval or "").strip().lower()
+        if forced_approval not in APPROVAL_POLICIES:
+            forced_approval = ""
+        if forced_approval:
+            approval = _stricter_approval(
+                _stricter_approval(cfg_approval, doc_approval)
+                if doc_approval else cfg_approval,
+                forced_approval)
+        elif doc_approval:
             approval = _stricter_approval(cfg_approval, doc_approval)
         else:
             approval = cfg_approval
+        if managed_approval:
+            approval = _stricter_approval(approval, managed_approval)
         self.mode = mode
         self.approval_policy = approval
 
@@ -532,29 +632,227 @@ class PolicyEngine:
         `security.check_sensitive_write`."""
         request = self._coerce_request(req, args, kwargs)
         decision = self._evaluate_self(request)
+        managed = self._evaluate_managed(request)
+        if managed is not None:
+            decision = _stricter(decision, managed)
         if self.parent_policy is not None:
             parent = self.parent_policy.evaluate(request)
             decision = _stricter(parent, decision)
         self._emit(request, decision)
         return decision
 
-    def child_policy(self, *, role: str = "explore") -> "PolicyEngine":
-        """A subagent policy that can only INTERSECT (never widen) this one.
+    def child_policy(
+        self,
+        *,
+        role: str = "explore",
+        permission_mode: str = "",
+        approval_policy: str = "",
+        allowed_tools: Any = (),
+        denied_tools: Any = (),
+        max_cost_usd: float = 0.0,
+    ) -> "PolicyEngine":
+        """A child policy that can only INTERSECT (never widen) this one.
 
         `explore`/`verifier` roles are forced read-only (`plan`) regardless of
-        the parent's mode.
+        the parent's mode. The optional narrowing parameters (WP-6003) are
+        applied after that: a requested mode/approval is intersected with the
+        parent's effective value, tool allowlists are intersected, denylists
+        are unioned, and a cost cap is only ever lowered.
         """
         mode = self.mode
+        if permission_mode:
+            mode = narrow_permission_mode(mode, permission_mode)
         if role in _READ_ONLY_ROLES:
             mode = "plan"
-        return PolicyEngine(
+        approval = self.approval_policy
+        if approval_policy:
+            approval = narrow_approval_policy(approval, approval_policy)
+        child = PolicyEngine(
             self.cfg, self.root,
             policy_doc=self.policy_doc,
             parent_policy=self,
             budget_ledger=self.budget_ledger,
             event_bus=self.event_bus,
             _forced_mode=mode,
+            _forced_approval=approval if approval_policy else "",
         )
+        parent_allowed = _tool_set(self.allowed_tools)
+        requested_allowed = _tool_set(allowed_tools)
+        if parent_allowed and requested_allowed:
+            child.allowed_tools = tuple(
+                t for t in requested_allowed if t in parent_allowed)
+        else:
+            child.allowed_tools = requested_allowed or parent_allowed
+        child.denied_tools = _tool_set(
+            (*self.denied_tools, *tuple(denied_tools or ())))
+        parent_cost = float(self.max_cost_usd or 0.0)
+        requested_cost = max(0.0, float(max_cost_usd or 0.0))
+        if parent_cost > 0.0 and requested_cost > 0.0:
+            child.max_cost_usd = min(parent_cost, requested_cost)
+        else:
+            child.max_cost_usd = requested_cost or parent_cost
+        return child
+
+    def attach_policy_doc(self, doc: dict[str, Any]) -> "PolicyEngine":
+        """Replace this engine's policy document with `doc` and recompute its
+        schema errors (preserving managed-policy errors).
+
+        Used by per-package policies so a root's trusted ``policy_file``
+        applies in FULL (its ``[paths]``, ``[commands]``, ``[network]``,
+        ``[mcp]``, ``[capabilities]``, ``[budget]`` rules and any
+        ``_schema_error`` fail-closed state) on top of the parent
+        intersection, instead of being silently discarded (BUG-R2-07).
+        """
+        self.policy_doc = doc if isinstance(doc, dict) else {}
+        self.schema_errors = list(_validate_policy_doc(self.policy_doc))
+        self.schema_errors.extend(
+            "managed policy: " + error for error in self.managed_schema_errors)
+        return self
+
+    def _managed_table(self, name: str) -> dict:
+        value = self.managed_policy_doc.get(name)
+        return value if isinstance(value, dict) else {}
+
+    def _managed_capabilities(self) -> dict[str, bool]:
+        """Only explicit false values are meaningful: true can never widen."""
+        out: dict[str, bool] = {}
+        for source in (self.managed_policy_doc,
+                       self.managed_policy_doc.get("capabilities"),
+                       self.managed_policy_doc.get("permissions"),
+                       self.managed_policy_doc.get("policy")):
+            if not isinstance(source, dict):
+                continue
+            for key, value in source.items():
+                if str(key).startswith("allow_") or str(key).startswith("enable_"):
+                    if value is False:
+                        out[str(key)] = False
+        return out
+
+    def _evaluate_managed(self, req: PolicyRequest) -> PolicyDecision | None:
+        """Apply administrator denies/allow-lists as hard upper bounds."""
+        if req.capability not in _KNOWN_CAPABILITIES:
+            return None
+        if self.managed_schema_errors and req.capability != "read":
+            return PolicyDecision(
+                "deny", "managed_policy:schema_error",
+                "managed team policy is malformed", False)
+
+        capabilities = self._managed_capabilities()
+        denied_capabilities = {
+            "write": ("allow_write",),
+            "delete": ("allow_write",),
+            "sensitive_write": ("allow_write",),
+            "run": ("allow_shell",),
+            "hook": ("allow_package_hooks",),
+            "subagent": ("allow_subagents",),
+            "mcp": ("allow_mcp", "enable_mcp"),
+            "network": ("allow_fetch", "enable_web", "allow_browser",
+                        "allow_image_gen"),
+        }
+        if any(capabilities.get(flag) is False
+               for flag in denied_capabilities.get(req.capability, ())):
+            return PolicyDecision(
+                "deny", "managed_policy:capability",
+                f"managed team policy disables {req.capability}", False)
+
+        if req.capability in ("write", "delete", "sensitive_write",
+                              "sensitive_read"):
+            paths = self._managed_table("paths")
+            denied = tuple(paths.get("deny") or ())
+            allowed = tuple(paths.get("allow") or ())
+            for i, pattern in enumerate(denied):
+                if isinstance(pattern, str) and _path_match(
+                        req.target, pattern, root=self.root):
+                    return PolicyDecision(
+                        "deny", f"managed_policy:paths.deny[{i}]",
+                        "path denied by managed team policy", False)
+            if allowed and not any(
+                    isinstance(pattern, str) and _path_match(
+                        req.target, pattern, root=self.root)
+                    for pattern in allowed):
+                return PolicyDecision(
+                    "deny", "managed_policy:paths.allow",
+                    "path is outside the managed team allow-list", False)
+
+        if req.capability == "run":
+            commands = self._managed_table("commands")
+            denied = tuple(commands.get("deny") or ())
+            allowed = tuple(commands.get("allow") or ())
+            for i, pattern in enumerate(denied):
+                if isinstance(pattern, str) and _command_match(req.target, pattern):
+                    return PolicyDecision(
+                        "deny", f"managed_policy:commands.deny[{i}]",
+                        "command denied by managed team policy", False)
+            if allowed and not any(
+                    isinstance(pattern, str)
+                    and _command_match(req.target, pattern)
+                    for pattern in allowed):
+                return PolicyDecision(
+                    "deny", "managed_policy:commands.allow",
+                    "command is outside the managed team allow-list", False)
+
+        if req.capability == "network":
+            network = self._managed_table("network")
+            denied = tuple(network.get("deny_domains") or ())
+            allowed = tuple(network.get("allow_domains") or ())
+            for i, pattern in enumerate(denied):
+                if isinstance(pattern, str) and pattern != "*" \
+                        and _domain_match(req.target, pattern):
+                    return PolicyDecision(
+                        "deny", f"managed_policy:network.deny_domains[{i}]",
+                        "network target denied by managed team policy", False)
+            if allowed and not any(
+                    isinstance(pattern, str)
+                    and _domain_match(req.target, pattern)
+                    for pattern in allowed):
+                return PolicyDecision(
+                    "deny", "managed_policy:network.allow_domains",
+                    "network target is outside the managed team allow-list",
+                    False)
+            if "*" in denied:
+                return PolicyDecision(
+                    "deny", "managed_policy:network.deny_domains[wildcard]",
+                    "network is disabled by managed team policy", False)
+
+        if req.capability == "mcp":
+            mcp = self._managed_table("mcp")
+            server = _mcp_server(req.target)
+            denied = tuple(mcp.get("deny_servers") or ())
+            allowed = tuple(mcp.get("allow_servers") or ())
+            for i, pattern in enumerate(denied):
+                if isinstance(pattern, str) and pattern != "*" \
+                        and _server_match(server, pattern):
+                    return PolicyDecision(
+                        "deny", f"managed_policy:mcp.deny_servers[{i}]",
+                        "MCP server denied by managed team policy", False)
+            if allowed and not any(
+                    isinstance(pattern, str) and _server_match(server, pattern)
+                    for pattern in allowed):
+                return PolicyDecision(
+                    "deny", "managed_policy:mcp.allow_servers",
+                    "MCP server is outside the managed team allow-list", False)
+            if "*" in denied:
+                return PolicyDecision(
+                    "deny", "managed_policy:mcp.deny_servers[wildcard]",
+                    "MCP is disabled by managed team policy", False)
+
+        if req.capability in _MUTATING_CAPABILITIES:
+            budget = self._managed_table("budget")
+            ledger = self.budget_ledger
+            for key, attr in (("max_cost_usd", "spent_cost_usd"),
+                              ("max_tokens", "spent_tokens"),
+                              ("max_steps", "spent_steps")):
+                raw = budget.get(key)
+                try:
+                    cap = float(raw)
+                    spent = float(getattr(ledger, attr, 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if cap > 0 and spent >= cap:
+                    return PolicyDecision(
+                        "deny", f"managed_policy:budget.{key}",
+                        f"managed team {key} budget exceeded", False)
+        return None
 
     # -- input coercion ------------------------------------------------------
     @staticmethod
@@ -604,6 +902,9 @@ class PolicyEngine:
                 + "; ".join(self.schema_errors[:3])
                 + ("; …" if len(self.schema_errors) > 3 else "")
                 + ")", False)
+        d = self._tool_policy_denied(req)
+        if d is not None:
+            return d
         d = self._budget_denied(req)
         if d is not None:
             return d
@@ -617,12 +918,49 @@ class PolicyEngine:
         d = self._mode_decision(req)
         return self._apply_approval_policy(req, d)
 
+    def _tool_policy_denied(self, req: PolicyRequest) -> PolicyDecision | None:
+        """Persona/per-package tool narrowing (WP-6003).
+
+        A tool named in `denied_tools` is refused; when `allowed_tools` is
+        non-empty, a request that carries an explicit tool name must name one
+        of them. A capability that exactly matches a denied tool is refused
+        too, so `denied_tools = ("run",)` blocks shell execution even when the
+        caller does not tag a tool.
+        """
+        tool = str(req.metadata.get("tool")
+                   or req.metadata.get("action") or "").strip()
+        if req.capability in self.denied_tools:
+            return PolicyDecision(
+                "deny", "policy:tool_denied",
+                f"capability {req.capability!r} is denied for this persona",
+                False)
+        if tool and tool in self.denied_tools:
+            return PolicyDecision(
+                "deny", "policy:tool_denied",
+                f"tool {tool!r} is denied for this persona", False)
+        if tool and self.allowed_tools and tool not in self.allowed_tools:
+            return PolicyDecision(
+                "deny", "policy:tool_not_allowed",
+                f"tool {tool!r} is not in this persona's allowlist", False)
+        return None
+
     def _budget_denied(self, req: PolicyRequest) -> PolicyDecision | None:
         if req.capability not in _MUTATING_CAPABILITIES:
             return None
         ledger = self.budget_ledger
         if ledger is None:
             return None
+        persona_cap = float(self.max_cost_usd or 0.0)
+        if persona_cap > 0.0:
+            try:
+                spent = float(getattr(ledger, "spent_cost_usd", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                spent = 0.0
+            if spent >= persona_cap:
+                return PolicyDecision(
+                    "deny", "budget:persona_max_cost_usd",
+                    f"persona max_cost_usd exceeded ({spent} / {persona_cap})",
+                    False)
         if hasattr(ledger, "check"):
             try:
                 ok, reason = ledger.check()

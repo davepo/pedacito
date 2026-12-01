@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 from . import common as _common  # noqa: F401
 from .common import *  # noqa: F401, F403
 globals().update({key: value for key, value in vars(_common).items()
@@ -69,6 +71,292 @@ def _cmd_worktree(args) -> int:
     except worktree.WorktreeError as e:
         print(f"worktree error: {e}", file=sys.stderr)
         return 1
+
+
+def _workflow_root(args) -> Path:
+    raw = getattr(args, "root", None)
+    return Path(raw).expanduser().resolve() if raw else Path(".").resolve()
+
+
+def _workflow_spec(root: Path, ref: str):
+    from .. import workflow_dag
+    path = workflow_dag.find_workflow_spec(root, ref)
+    if path is None:
+        print(i18n.t("cli.workflow.error.not_found", name=ref), file=sys.stderr)
+        return None
+    try:
+        return workflow_dag.load_workflow_spec(path, root)
+    except workflow_dag.WorkflowSpecError as exc:
+        print(f"{i18n.t('cli.workflow.error.invalid')}: {exc}", file=sys.stderr)
+        return None
+
+
+def _print_workflow_run(run, json_out: bool) -> None:
+    if json_out:
+        print(json.dumps(run.to_dict(), indent=2, sort_keys=True))
+        return
+    print(i18n.t("cli.workflow.run.summary", run_id=run.run_id,
+                 workflow=run.spec_name, status=run.status,
+                 cost=run.total_cost_usd))
+    for node_id, execution in run.nodes.items():
+        line = (f"  {node_id:<20} {execution.status:<9} "
+                f"attempts={execution.attempts} cost=${execution.cost_usd:.4f}")
+        print(line)
+        if execution.error:
+            print(f"    {execution.error}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def _workflow_json_stdout(json_out: bool):
+    """While a workflow ``run``/``resume`` executes with ``--json``, route any
+    model/goal prose the runner prints to stderr so stdout stays exactly one
+    JSON document (BUG-R1-12)."""
+    if not json_out:
+        yield
+        return
+    with contextlib.redirect_stdout(sys.stderr):
+        yield
+
+
+def _cmd_workflow(args) -> int:
+    """`pedacito workflow list|validate|run|resume|status`."""
+    from .. import personas, workflow_dag
+
+    root = _workflow_root(args)
+    action = str(getattr(args, "workflow_action", "") or "list")
+    json_out = bool(getattr(args, "json", False))
+
+    if action == "list":
+        specs = workflow_dag.list_workflow_specs(root)
+        persona_rows = ([item.to_dict() for item in personas.list_personas(root)]
+                        if getattr(args, "personas", False) else None)
+        if json_out:
+            payload = {"workflows": [spec.to_dict() for spec in specs]}
+            if persona_rows is not None:
+                payload["personas"] = persona_rows
+            print(json.dumps(payload, indent=2, sort_keys=True))
+            return 0
+        if not specs:
+            print(i18n.t("cli.workflow.list.empty"))
+        for spec in specs:
+            print(f"{spec.name:<24} {len(spec.nodes):>3} nodes  "
+                  f"{spec.description[:100]}")
+        if persona_rows is not None:
+            print(i18n.t("cli.workflow.list.personas"))
+            for item in persona_rows:
+                print(f"  {item['name']:<16} [{item['source']}] "
+                      f"{item['description']}")
+        return 0
+
+    if action == "validate":
+        results: dict[str, list[str]] = {}
+        for ref in list(getattr(args, "target", []) or []):
+            spec = _workflow_spec(root, ref)
+            if spec is None:
+                results[ref] = ["spec could not be loaded"]
+                continue
+            results[ref] = workflow_dag.validate_workflow_dag(spec, root=root)
+        ok = all(not errors for errors in results.values())
+        if json_out:
+            print(json.dumps({"ok": ok, "results": results},
+                             indent=2, sort_keys=True))
+        else:
+            for ref, errors in results.items():
+                if errors:
+                    print(f"{ref}: {i18n.t('cli.workflow.validate.invalid')}",
+                          file=sys.stderr)
+                    for error in errors:
+                        print(f"  - {error}", file=sys.stderr)
+                else:
+                    print(f"{ref}: {i18n.t('cli.workflow.validate.ok')}")
+        return 0 if ok else 1
+
+    if action == "status":
+        run_id = str(getattr(args, "run_id", "") or "")
+        try:
+            run = workflow_dag.workflow_status(root, run_id)
+        except workflow_dag.WorkflowSpecError as exc:
+            print(f"{i18n.t('cli.workflow.error.invalid')}: {exc}",
+                  file=sys.stderr)
+            return 2
+        if run is None:
+            print(i18n.t("cli.workflow.status.empty"), file=sys.stderr)
+            return 1
+        _print_workflow_run(run, json_out)
+        return 0
+
+    if action == "resume":
+        run_id = str(getattr(args, "run_id", "") or "")
+        try:
+            existing = workflow_dag.load_workflow_run(root, run_id)
+        except workflow_dag.WorkflowSpecError as exc:
+            print(f"{i18n.t('cli.workflow.error.invalid')}: {exc}",
+                  file=sys.stderr)
+            return 2
+        if existing is None:
+            print(i18n.t("cli.workflow.error.run_not_found", run_id=run_id),
+                  file=sys.stderr)
+            return 1
+        spec = _workflow_spec(root, existing.spec_name)
+        if spec is None:
+            return 2
+        cfg = _light_config(args)
+        try:
+            with _workflow_json_stdout(json_out):
+                run = workflow_dag.run_workflow(
+                    spec, root, cfg, resume_run_id=run_id)
+        except (workflow_dag.WorkflowSpecError, personas.PersonaError) as exc:
+            print(f"{i18n.t('cli.workflow.error.invalid')}: {exc}",
+                  file=sys.stderr)
+            return 2
+        except Exception as exc:
+            print(f"{i18n.t('cli.workflow.error.run_failed')}: "
+                  f"{type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        _print_workflow_run(run, json_out)
+        return 0 if run.status == "done" else 1
+
+    # action == "run"
+    spec = _workflow_spec(root, str(getattr(args, "target", "") or ""))
+    if spec is None:
+        return 2
+    overrides = {}
+    if getattr(args, "max_cost", None) is not None:
+        overrides["max_cost_usd"] = max(0.0, float(args.max_cost))
+    if getattr(args, "max_minutes", None) is not None:
+        overrides["max_minutes"] = max(0.0, float(args.max_minutes))
+    if overrides:
+        from dataclasses import replace
+        spec = replace(spec, **overrides)
+    errors = workflow_dag.validate_workflow_dag(spec, root=root)
+    if errors:
+        for error in errors:
+            print(f"  - {error}", file=sys.stderr)
+        return 2
+    cfg = _light_config(args)
+    try:
+        with _workflow_json_stdout(json_out):
+            run = workflow_dag.run_workflow(spec, root, cfg)
+    except (workflow_dag.WorkflowSpecError, personas.PersonaError) as exc:
+        print(f"{i18n.t('cli.workflow.error.invalid')}: {exc}",
+              file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"{i18n.t('cli.workflow.error.run_failed')}: "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    _print_workflow_run(run, json_out)
+    return 0 if run.status == "done" else 1
+
+
+def _workspace_root(args) -> Path:
+    raw = getattr(args, "root", None)
+    return Path(raw).expanduser().resolve() if raw else Path(".").resolve()
+
+
+def _workspace_roots_to_dicts(ws) -> list[dict]:
+    out = []
+    for alias in sorted(ws.roots):
+        root = ws.roots[alias]
+        out.append({
+            "alias": alias,
+            "path": str(root.path),
+            "package_name": root.package_name,
+            "language": root.language,
+            "policy_file": root.policy_file,
+            "read_only": root.read_only,
+        })
+    return out
+
+
+def _cmd_workspace(args) -> int:
+    """`pedacito workspace init|list|status|index`."""
+    from .. import multi_repo
+
+    root = _workspace_root(args)
+    action = str(getattr(args, "workspace_action", "") or "list")
+    json_out = bool(getattr(args, "json", False))
+
+    if action == "init":
+        manifest = root / multi_repo.WORKSPACE_MANIFEST_FILE
+        if manifest.exists() and not getattr(args, "force", False):
+            print(i18n.t("cli.workspace.init.exists", path=str(manifest)),
+                  file=sys.stderr)
+            return 1
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        fileio.write(manifest, multi_repo.INIT_TEMPLATE)
+        print(i18n.t("cli.workspace.init.wrote", path=str(manifest)))
+        print(i18n.t("cli.workspace.init.trust_hint"))
+        return 0
+
+    cfg = _light_config(args)
+    try:
+        ws = multi_repo.MultiRepoWorkspace.discover(root, cfg)
+    except multi_repo.MultiRepoError as exc:
+        print(f"{i18n.t('cli.workspace.error')}: {exc}", file=sys.stderr)
+        return 1
+
+    if action == "list":
+        if json_out:
+            print(json.dumps({"roots": _workspace_roots_to_dicts(ws)},
+                             indent=2, sort_keys=True))
+            return 0
+        if not ws.roots:
+            print(i18n.t("cli.workspace.list.empty"))
+            return 0
+        for alias in sorted(ws.roots):
+            r = ws.roots[alias]
+            bits = [alias, str(r.path)]
+            if r.package_name:
+                bits.append(r.package_name)
+            if r.language:
+                bits.append(r.language)
+            if r.read_only:
+                bits.append("read-only")
+            print("  " + "  ".join(bits))
+        return 0
+
+    if action == "status":
+        rows = []
+        for alias in sorted(ws.roots):
+            r = ws.roots[alias]
+            idx = index_mod.Index.load(r.path)
+            if idx is None:
+                rows.append({"alias": alias, "indexed": False,
+                             "files": 0, "chunks": 0})
+            else:
+                rows.append({"alias": alias, "indexed": True,
+                             "files": len(idx.files), "chunks": len(idx.chunks)})
+        if json_out:
+            print(json.dumps({"roots": rows}, indent=2, sort_keys=True))
+            return 0
+        for row in rows:
+            if row["indexed"]:
+                print(f"  {row['alias']:<16} indexed  {row['files']} files / "
+                      f"{row['chunks']} chunks")
+            else:
+                print(f"  {row['alias']:<16} not indexed")
+        return 0
+
+    if action == "index":
+        try:
+            indexes = ws.index_all(summarise=False)
+            rows = [{"alias": alias, "files": len(idx.files),
+                     "chunks": len(idx.chunks)}
+                    for alias, idx in sorted(indexes.items())]
+            if json_out:
+                print(json.dumps({"indexed": rows}, indent=2, sort_keys=True))
+                return 0
+            for row in rows:
+                print(f"  {row['alias']:<16} {row['files']} files / "
+                      f"{row['chunks']} chunks")
+            return 0
+        finally:
+            ws.close()
+
+    print(i18n.t("cli.workspace.error") + f": unknown action {action!r}",
+          file=sys.stderr)
+    return 2
 
 
 def _gitops_client(args):
@@ -1477,6 +1765,6 @@ def _cmd_procs(args) -> int:
 
 
 
-__all__ = ['_cmd_worktree', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_cmd_sessions', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_procs']
+__all__ = ['_cmd_worktree', '_workflow_root', '_workflow_spec', '_print_workflow_run', '_cmd_workflow', '_workspace_root', '_workspace_roots_to_dicts', '_cmd_workspace', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_cmd_sessions', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_procs']
 
 _common.forward_handlers(globals(), __all__)

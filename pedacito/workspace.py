@@ -4,7 +4,7 @@ session logs, and the run log.
 Everything Pedacito writes for a project lives in one place:
 
     <project>/.pedacito/
-        index.json          the map
+        index.db            the map (SQLite WAL + FTS5)
         summaries.json      summary cache, keyed by content hash
         backups/<stamp>/    pre-edit snapshots, mirroring your tree
         checkpoints/        time-travel tree (index.json + snapshots/)
@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from . import fileio, security
+from . import fileio, safety, security
 from .index import BACKUP_DIR, SESSION_DIR, state_dir
 from .sessions import session_dir
 
@@ -80,12 +80,20 @@ def run_log_path(root: Path) -> Path:
 def log_event(root: Path, message: str, kind: str = "INFO") -> None:
     """Append one timestamped line to the run log: commands, phase
     transitions, statuses, and errors, but no model output (that lives in
-    `.pedacito/sessions/*.md`). Appended across runs."""
+    `.pedacito/sessions/*.md`). Appended across runs.
+
+    Every line is redacted before it lands on disk: both `safety.redact`
+    (provider-shaped tokens, private keys and high-entropy assignments) and
+    `security.redact_secrets_in_text` (the audit scanner's own rules) run, so a
+    secret that reaches a warning path -- e.g. a coverage warning quoting the
+    task text -- can never persist unredacted in `.pedacito/log.txt` (R1-14).
+    """
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     p = run_log_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
+    text = security.redact_secrets_in_text(safety.redact(str(message or "")))
     with p.open("a", encoding="utf-8") as fh:
-        fh.write(f"{ts}  {kind:<6} {message}\n")
+        fh.write(f"{ts}  {kind:<6} {text}\n")
 
 
 def ensure(root: Path, manage_gitignore: bool = True,

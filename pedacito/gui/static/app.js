@@ -92,8 +92,21 @@ PDC.picardTitle = (normalText, baseTitle) => {
 };
 
 // ------------------------------------------------------------------- i18n ----
-PDC.lang = (document.documentElement.lang === 'es') ? 'es' : 'en';
-PDC.i18n = { en: {}, es: {} };
+// All seven UI catalogs the server ships (/api/i18n -> i18n.SUPPORTED_LANGUAGES).
+// The switcher and PDC.setLang accept every one of them, not just EN/ES.
+const SUPPORTED_LANGS = ['en', 'es', 'fr', 'de', 'pt-br', 'ja', 'zh'];
+const LANG_LABELS = {
+  en: 'English', es: 'Espa\u00f1ol', fr: 'Fran\u00e7ais', de: 'Deutsch',
+  'pt-br': 'Portugu\u00eas (BR)', ja: '\u65e5\u672c\u8a9e', zh: '\u4e2d\u6587',
+};
+const LANG_CODES = { en: 'EN', es: 'ES', fr: 'FR', de: 'DE', 'pt-br': 'PT-BR', ja: 'JA', zh: 'ZH' };
+function normalizeLang(lang) {
+  const code = String(lang || '').trim().toLowerCase();
+  return SUPPORTED_LANGS.indexOf(code) >= 0 ? code : 'en';
+}
+PDC.lang = normalizeLang(document.documentElement.lang);
+PDC.i18n = { en: {}, es: {}, fr: {}, de: {}, 'pt-br': {}, ja: {}, zh: {} };
+PDC.supportedLangs = SUPPORTED_LANGS;
 PDC.t = (key, vars, fallback) => {
   const cat = PDC.i18n[PDC.lang] || {};
   const en = PDC.i18n.en || {};
@@ -109,7 +122,7 @@ PDC.t = (key, vars, fallback) => {
   return text;
 };
 PDC.setLang = (lang, persist) => {
-  const code = (String(lang || '').trim().toLowerCase() === 'es') ? 'es' : 'en';
+  const code = normalizeLang(lang);
   PDC.lang = code;
   document.documentElement.lang = code;
   try { localStorage.setItem('pedacito_lang', code); } catch (e) {}
@@ -134,10 +147,11 @@ function loadI18n() {
   return PDC.api('/api/i18n').then((j) => {
     if (!j || !j.ok) return;
     if (j.catalogs) PDC.i18n = j.catalogs;
+    if (Array.isArray(j.supported) && j.supported.length) PDC.supportedLangs = j.supported;
     let saved = '';
     try { saved = localStorage.getItem('pedacito_lang') || ''; } catch (e) {}
-    const serverLang = (j.lang === 'es' || j.lang === 'en') ? j.lang : 'en';
-    const next = (saved === 'en' || saved === 'es') ? saved : serverLang;
+    const serverLang = normalizeLang(j.lang);
+    const next = SUPPORTED_LANGS.indexOf(saved) >= 0 ? saved : serverLang;
     if (next !== PDC.lang) {
       PDC.lang = next;
       document.documentElement.lang = next;
@@ -537,7 +551,7 @@ const S = {
         sessionsOpen: false, sessionQuery: '', sessionHits: null, sessionRecent: [],
         reviewTab: 'diff',
         diffMode: localStorage.getItem('pedacito_diff_mode') || 'split',
-        view: 'chat', folds: {}, planEditing: false, pendingProfile: null,
+        view: 'chat', popout: null, popoutAgents: null, folds: {}, planEditing: false, pendingProfile: null,
         refining: false, previousPrompt: null, switchingProfile: false,
         actionBusy: false, planGenerating: false, planGenFrom: null,
         // `@` autocomplete: the open floating menu, its items and the
@@ -1274,6 +1288,11 @@ function attentionBadge(state) {
   return label ? html`<span class=${'attn attn-' + state} title=${state}>${label}</span>` : null;
 }
 
+function scrollSessionTabs(dir) {
+  const track = $('sessionTabs');
+  if (track) track.scrollBy({ left: dir * 180, behavior: 'smooth' });
+}
+
 function SessionTabBar() {
   const open = !!S.ui.sessionsOpen;
   const rows = S.guiSessions.length ? S.guiSessions : [{
@@ -1284,22 +1303,28 @@ function SessionTabBar() {
   return html`
     <div id="sessionArea">
       <div class="session-bar" id="sessionBar" role="tablist">
-        ${rows.map((row) => {
-          const on = row.session_id === S.activeSessionId;
-          return html`
-            <div key=${row.session_id} class=${'sess-tab' + (on ? ' on' : '')}>
-              <button class="sess-tab-main" role="tab" aria-selected=${on ? 'true' : 'false'}
-                      title=${row.root || row.title}
-                      onClick=${() => switchGuiSession(row.session_id)}>
-                ${attentionBadge(row.attention_state)}
-                <span class="sess-tab-title">${row.title || row.session_id}</span>
-              </button>
-              ${row.session_id !== GUI_DEFAULT_SESSION ? html`
-                <button class="sess-tab-close" title=${PDC.t('gui.session.close', null, 'Close tab')}
-                        aria-label=${PDC.t('gui.session.close', null, 'Close tab')}
-                        onClick=${() => closeGuiSession(row.session_id)}>\u00d7</button>` : null}
-            </div>`;
-        })}
+        <button class="sess-scroll" id="sessScrollL" title="scroll tabs left"
+                aria-label="scroll tabs left" onClick=${() => scrollSessionTabs(-1)}>\u2039</button>
+        <div class="session-tabs" id="sessionTabs">
+          ${rows.map((row) => {
+            const on = row.session_id === S.activeSessionId;
+            return html`
+              <div key=${row.session_id} class=${'sess-tab' + (on ? ' on' : '')}>
+                <button class="sess-tab-main" role="tab" aria-selected=${on ? 'true' : 'false'}
+                        title=${row.root || row.title}
+                        onClick=${() => switchGuiSession(row.session_id)}>
+                  ${attentionBadge(row.attention_state)}
+                  <span class="sess-tab-title">${row.title || row.session_id}</span>
+                </button>
+                ${row.session_id !== GUI_DEFAULT_SESSION ? html`
+                  <button class="sess-tab-close" title=${PDC.t('gui.session.close', null, 'Close tab')}
+                          aria-label=${PDC.t('gui.session.close', null, 'Close tab')}
+                          onClick=${() => closeGuiSession(row.session_id)}>\u00d7</button>` : null}
+              </div>`;
+          })}
+        </div>
+        <button class="sess-scroll" id="sessScrollR" title="scroll tabs right"
+                aria-label="scroll tabs right" onClick=${() => scrollSessionTabs(1)}>\u203a</button>
         <button class="ghost small" id="newGuiSession"
                 title=${PDC.t('gui.session.new_title', null, 'open a new tab on this project')}
                 onClick=${newGuiSession}>+ ${PDC.t('gui.session.new', null, 'New Tab')}</button>
@@ -2307,12 +2332,13 @@ PDC.openBenchmarks = openBenchmarks;
 // Apply button adopts the winner between two checkpoints (undoable).
 PDC.openArena = openArena;
 
-// The nine CSS-native gui_theme schemes (config.py's closed enum). Each has
+// The eleven CSS-native gui_theme schemes (config.py's closed enum). Each has
 // a full crafted palette block in app.css -- ansi colors, terminal, code and
 // diff surfaces included -- and paints via the data-theme attribute. The
 // engine's inline ten-token derivation must never overpaint them.
 const CSS_SCHEMES = ['slate', 'light', 'daylight', 'nord', 'midnight',
-  'jazz_solo', 'trapper_keeper', 'memphis_arcade', 'windbreaker'];
+  'jazz_solo', 'trapper_keeper', 'memphis_arcade', 'windbreaker',
+  'high_contrast_dark', 'high_contrast_light'];
 const CSS_SCHEME_META = {
   slate: { label: 'Slate \u00b7 GitHub Dark', bg: '#0d1117', accent: '#58a6ff' },
   light: { label: 'Light \u00b7 GitHub Light', bg: '#f6f8fa', accent: '#0969da' },
@@ -2323,6 +2349,8 @@ const CSS_SCHEME_META = {
   memphis_arcade: { label: 'Memphis Arcade \u00b7 dark', bg: '#121324', accent: '#00e5ff' },
   trapper_keeper: { label: 'Trapper Keeper \u00b7 light', bg: '#eef2f9', accent: '#2541b2' },
   windbreaker: { label: 'Windbreaker \u00b7 1992 dark', bg: '#191326', accent: '#00d2b8' },
+  high_contrast_dark: { label: 'High contrast \u00b7 dark (WCAG AAA)', bg: '#000000', accent: '#7fd4ff' },
+  high_contrast_light: { label: 'High contrast \u00b7 light (WCAG AAA)', bg: '#ffffff', accent: '#00367a' },
 };
 function isCssScheme(name) { return CSS_SCHEMES.indexOf(name) >= 0; }
 
@@ -3823,16 +3851,14 @@ function TopBar() {
           <button id="settingsBtn" title=${PDC.t('gui.settings_title', null, 'profiles and settings')} onClick=${() => callSettings()}>\u2699 ${PDC.t('gui.settings', null, 'Settings')}</button>
           <button id="themeBtn" title=${PDC.t('gui.theme_title', null, 'theme manager and custom color editor')}
                   onClick=${() => openThemeManager()}>\uD83C\uDFA8 ${PDC.t('gui.theme', null, 'Theme')}</button>
-          <div id="langSwitch" class="lang-switch" role="group" aria-label="Language / Idioma">
-            <button type="button" class=${'lang-btn' + (PDC.lang === 'en' ? ' on' : '')}
-                    aria-pressed=${PDC.lang === 'en' ? 'true' : 'false'}
-                    title="English"
-                    onClick=${() => PDC.setLang('en', true)}>EN</button>
-            <button type="button" class=${'lang-btn' + (PDC.lang === 'es' ? ' on' : '')}
-                    aria-pressed=${PDC.lang === 'es' ? 'true' : 'false'}
-                    title="Espa\u00f1ol"
-                    onClick=${() => PDC.setLang('es', true)}>ES</button>
-          </div>
+          <label id="langSwitch" class="lang-switch" title=${LANG_LABELS[PDC.lang] || 'Language / Idioma'}>
+            <select value=${PDC.lang}
+                    aria-label="Language / Idioma"
+                    onchange=${(e) => PDC.setLang(e.target.value, true)}>
+              ${SUPPORTED_LANGS.map((code) => html`
+                <option key=${code} value=${code} title=${LANG_LABELS[code] || code}>${LANG_CODES[code] || code}</option>`)}
+            </select>
+          </label>
           <button class="danger" id="exitBtn" title=${PDC.t('gui.exit_title', null, 'stop the pedacito gui server')}
                   onClick=${() => PDC.confirm(PDC.t('gui.exit_confirm', null, 'Stop the pedacito gui server? Run "pedacito gui" again to reopen it.'), PDC.t('gui.exit_stop', null, 'Stop server'), true).then((ok) => {
                     if (!ok) return;
@@ -3911,9 +3937,29 @@ function TopBar() {
     </header>`;
 }
 
+function placeDropdown(wrap, menu) {
+  const btn = wrap ? (wrap.querySelector('.menubtn') || wrap.querySelector('button') || wrap) : null;
+  if (!btn || !menu) return;
+  const r = btn.getBoundingClientRect();
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const pad = 8, gap = 4;
+  const mw = menu.offsetWidth || 230;
+  // Horizontal: right-align to the trigger, clamped inside the viewport.
+  let left = r.right - mw;
+  left = Math.max(pad, Math.min(left, vw - mw - pad));
+  menu.style.left = Math.round(left) + 'px';
+  menu.style.right = 'auto';
+  menu.style.bottom = 'auto';
+  // Vertical: open downward, clamped by `max-height: calc(100vh - --menu-top - 12px)`.
+  const top = r.bottom + gap;
+  menu.style.top = Math.round(top) + 'px';
+  menu.style.setProperty('--menu-top', Math.round(top) + 'px');
+}
+
 function Menu(props) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
+  const dropRef = useRef(null);
   useEffect(() => {
     if (!open) return;
     const closeOn = (e) => { if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
@@ -3922,10 +3968,13 @@ function Menu(props) {
     document.addEventListener('keydown', onKey);
     return () => { clearTimeout(t); document.removeEventListener('mousedown', closeOn); document.removeEventListener('keydown', onKey); };
   }, [open]);
+  useEffect(() => {
+    if (open) placeDropdown(wrapRef.current, dropRef.current);
+  }, [open, props.children]);
   return html`
     <span class="menuwrap" ref=${wrapRef}>
       <span class="menubtn" onClick=${() => setOpen(!open)}>${props.button}</span>
-      ${open ? html`<div class="dropdown" role="menu" onClick=${() => setOpen(false)}>${props.children}</div>` : null}
+      ${open ? html`<div class="dropdown" role="menu" ref=${dropRef} onClick=${() => setOpen(false)}>${props.children}</div>` : null}
     </span>`;
 }
 function MenuItem(props) {
@@ -4538,6 +4587,78 @@ function UpdateBanner() {
     </div>`;
 }
 
+function PopoutAgents() {
+  useEffect(() => {
+    let alive = true;
+    const poll = () => {
+      PDC.api('/api/agents').then((j) => {
+        if (!alive || !j || !j.ok) return;
+        S.ui.popoutAgents = j.agents || [];
+        emit();
+      }, () => {});
+    };
+    poll();
+    const t = setInterval(poll, 3000);
+    return () => { alive = false; clearInterval(t); };
+  }, []);
+  const rows = S.ui.popoutAgents || [];
+  const enc = (sid) => encodeURIComponent(sid);
+  const act = (sid, verb, payload, okText) => PDC.api('/api/agents/' + enc(sid) + '/' + verb, payload)
+    .then((j) => { if (j && j.ok) PDC.toast(okText); else PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true); },
+      () => PDC.toast(PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true));
+  const showDiff = (a) => PDC.api('/api/agents/' + enc(a.session_id) + '/diff').then((j) => {
+    if (!j || !j.ok) { PDC.toast((j && j.detail) || PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true); return; }
+    const files = j.changed_files || [];
+    const parts = [
+      files.length ? h('ul', { class: 'agent-files' }, files.map((f) => h('li', { text: f }))) : null,
+      j.truncated ? h('div', { class: 'muted small-text', text: PDC.t('gui.agents.truncated', null, 'Diff shortened to the first 200 KB.') }) : null,
+      h('pre', { class: 'diffwrap mono', style: 'max-height:60vh;overflow:auto;white-space:pre;margin:0',
+        text: j.diff || PDC.t('gui.agents.no_diff', null, 'No changes against HEAD.') }),
+    ];
+    PDC.modal(PDC.t('gui.agents.diff_modal', { id: a.session_id }, 'Diff of ' + a.session_id),
+      h('div', {}, parts), [{ label: 'Close' }], { wide: true });
+  }, () => PDC.toast(PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true));
+  return html`
+    <div class="popout-head">
+      <h2>${PDC.t('gui.agents.title', null, 'Agents')}</h2>
+      <span class="muted small-text">${rows.length ? rows.length + ' session(s)' : ''}</span>
+    </div>
+    <div class="popout-body">
+      ${!rows.length ? html`<div class="tip">${PDC.t('gui.agents.empty', null, 'No live sessions. Background runs appear here while they run; start one with --background.')}</div>` : rows.map((a) => {
+        const st = a.state || 'idle';
+        const active = AGENT_ACTIVE.indexOf(st) >= 0;
+        const prog = a.progress || {};
+        const progText = prog.max_steps ? (prog.step || 0) + ' / ' + prog.max_steps : (prog.phase || '');
+        const tokens = (a.tokens && a.tokens.total) || 0;
+        const cost = Number(a.cost_usd || 0);
+        const files = a.changed_files || [];
+        const tagClass = 'tag agent-' + st + (st === 'running' ? ' act' : st === 'waiting_permission' ? ' warn' : '');
+        return html`
+          <div key=${a.session_id} class="note-box agent-card">
+            <div class="row">
+              <b class="ellip">${a.task || PDC.t('gui.agents.no_task', null, '(no task yet)')}</b>
+              <span class=${tagClass}>${PDC.t('gui.agents.status.' + st, null, st)}</span>
+              ${a.background ? html`<span class="tag">${PDC.t('gui.agents.background', null, 'background')}</span>` : null}
+              <span class="grow"></span>
+            </div>
+            <div class="muted small-text">
+              <span class="mono">${a.session_id || ''}</span>${progText ? ' \u00b7 ' + progText : ''}
+              ${' \u00b7 ' + PDC.t('gui.agents.tokens', { count: PDC.fmtInt(tokens) }, PDC.fmtInt(tokens) + ' tokens')}
+              ${' \u00b7 $' + cost.toFixed(4)}
+            </div>
+            ${a.error ? html`<div class="note-box err">${a.error}</div>` : null}
+            ${files.length ? html`<ul class="agent-files">${files.slice(0, 20).map((f) => html`<li key=${f}>${f}</li>`)}</ul>` : null}
+            <div class="agent-actions">
+              <button class="small" onClick=${() => act(a.session_id, 'attach', {}, PDC.t('gui.agents.attach_ok', { id: a.session_id }, 'Attached to ' + a.session_id + '.'))}>${PDC.t('gui.agents.attach', null, 'Attach')}</button>
+              <button class="small" disabled=${!active} onClick=${() => PDC.prompt(PDC.t('gui.agents.steer_prompt', null, 'Steer this session'), '', PDC.t('gui.agents.steer_ok', null, 'Send'), PDC.t('gui.agents.steer_ph', null, 'e.g. skip the migration and focus on tests')).then((text) => { if (text) act(a.session_id, 'steer', { message: text }, PDC.t('gui.agents.steer_sent', null, 'Note queued for the session.')); })}>${PDC.t('gui.agents.steer', null, 'Steer')}</button>
+              <button class="small danger" disabled=${!active} onClick=${() => PDC.confirm(PDC.t('gui.agents.cancel_confirm', null, "Cancel this session's run? Anything it already wrote stays on disk."), PDC.t('gui.agents.cancel', null, 'Cancel'), true).then((ok) => { if (ok) act(a.session_id, 'cancel', {}, PDC.t('gui.agents.cancelled', null, 'Cancel requested.')); })}>${PDC.t('gui.agents.cancel', null, 'Cancel')}</button>
+              <button class="small" onClick=${() => showDiff(a)}>${PDC.t('gui.agents.diff', null, 'Diff')}</button>
+            </div>
+          </div>`;
+      })}
+    </div>`;
+}
+
 function App() {
   const [, force] = useState(0);
   const appRef = useRef(null);
@@ -4549,8 +4670,10 @@ function App() {
   }, []);
   const s = S.status;
   const dm = diffMode();
+  const popout = S.ui.popout;
   return html`
     <div id="shell">
+      ${popout ? html`<div id="popout" data-popout=${popout}>${popout === 'diff' ? html`<${ReviewPane} />` : html`<${PopoutAgents} />`}</div>` : null}
       <${TopBar} />
       <${SessionTabBar} />
       <${SecurityBanner} />
@@ -4625,6 +4748,21 @@ function callSettings(opts) {
 function initViewState() {
   if (S.ui.view) document.body.dataset.view = S.ui.view;
 }
+
+// Native pop-out routes (`?view=agent|diff&popout=1`): parsed before first
+// paint so the shell renders a full-viewport pop-out instead of the workspace.
+(function initPopout() {
+  try {
+    const params = new URLSearchParams(location.search);
+    if (params.get('popout') !== '1') return;
+    const view = params.get('view') || '';
+    if (view !== 'agent' && view !== 'diff') return;
+    S.ui.popout = view;
+    S.ui.view = view;
+    document.body.dataset.popout = '1';
+    document.body.dataset.view = view;
+  } catch (e) {}
+})();
 
 render(html`<${App}/>`, $('root'));
 initViewState();

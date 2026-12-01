@@ -167,6 +167,12 @@ def _add_allow_tool(p):
                    help=i18n.t("cli.opt.allow_tool"))
 
 
+def _add_persona(p):
+    """--persona NAME: apply a declarative persona (ask/chat only)."""
+    p.add_argument("--persona", metavar="NAME", default=None,
+                   help=i18n.t("cli.opt.persona"))
+
+
 def _finite_fraction(text: str) -> float:
     """argparse type for a tolerance: a finite number >= 0. NaN or infinity
     would switch a regression check off, so the parser refuses them (exit 2)."""
@@ -666,6 +672,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                             "record_trajectories = true for this run only")
     _add_execution_mode(p_ask)
     _add_allow_tool(p_ask)
+    _add_persona(p_ask)
     _add_background_flags(p_ask)
     _add_channels_flag(p_ask)
 
@@ -931,6 +938,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_chat.add_argument("--rpc", action="store_true",
                         help="drive the session over stdin/stdout as "
                              "newline-delimited JSON (see `pedacito rpc`)")
+    _add_persona(p_chat)
 
     p_tui = sub.add_parser(
         "tui", help=t("cli.cmd.tui"))
@@ -954,6 +962,9 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_tui.add_argument("--height", type=int, default=None, metavar="ROWS",
                        help="frame height for scripted/headless runs "
                             "(default: the real terminal size)")
+    p_tui.add_argument("--screen-reader", dest="screen_reader",
+                       action="store_true", default=False,
+                       help=t("cli.opt.screen_reader"))
 
     p_rpc = sub.add_parser("rpc", help=t("cli.cmd.rpc"))
     _add_common(p_rpc, paths_nargs="?")
@@ -1101,6 +1112,86 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                             refine=False, plan=False, no_plan=True,
                             resume=False, jsonl=False, rpc=False)
 
+    p_workflow = sub.add_parser("workflow", help=t("cli.cmd.workflow"))
+    wf_sub = p_workflow.add_subparsers(dest="workflow_action", required=True)
+    p_wf_list = wf_sub.add_parser("list", help=t("cli.workflow.help.list"))
+    p_wf_list.add_argument("--root", default=None, help=t("cli.workflow.opt.root"))
+    p_wf_list.add_argument("--json", action="store_true",
+                           help=t("cli.workflow.opt.json"))
+    p_wf_list.add_argument("--personas", action="store_true",
+                           help=t("cli.workflow.opt.personas"))
+    p_wf_validate = wf_sub.add_parser(
+        "validate", help=t("cli.workflow.help.validate"))
+    p_wf_validate.add_argument("target", nargs="+",
+                               help=t("cli.workflow.opt.target"))
+    p_wf_validate.add_argument("--root", default=None,
+                               help=t("cli.workflow.opt.root"))
+    p_wf_validate.add_argument("--json", action="store_true",
+                               help=t("cli.workflow.opt.json"))
+    p_wf_run = wf_sub.add_parser("run", help=t("cli.workflow.help.run"))
+    p_wf_run.add_argument("target", help=t("cli.workflow.opt.target"))
+    p_wf_run.add_argument("--root", default=None, help=t("cli.workflow.opt.root"))
+    p_wf_run.add_argument("--config", metavar="FILE", default=None,
+                          help=t("cli.workflow.opt.config"))
+    p_wf_run.add_argument("--profile", metavar="NAME", default=None,
+                          help=t("cli.workflow.opt.profile"))
+    p_wf_run.add_argument("--max-cost", dest="max_cost", type=float,
+                          default=None, metavar="USD",
+                          help=t("cli.workflow.opt.max_cost"))
+    p_wf_run.add_argument("--max-minutes", dest="max_minutes", type=float,
+                          default=None, metavar="N",
+                          help=t("cli.workflow.opt.max_minutes"))
+    p_wf_run.add_argument("--json", action="store_true",
+                          help=t("cli.workflow.opt.json"))
+    p_wf_resume = wf_sub.add_parser("resume", help=t("cli.workflow.help.resume"))
+    p_wf_resume.add_argument("run_id", help=t("cli.workflow.opt.run_id"))
+    p_wf_resume.add_argument("--root", default=None,
+                             help=t("cli.workflow.opt.root"))
+    p_wf_resume.add_argument("--config", metavar="FILE", default=None,
+                             help=t("cli.workflow.opt.config"))
+    p_wf_resume.add_argument("--profile", metavar="NAME", default=None,
+                             help=t("cli.workflow.opt.profile"))
+    p_wf_resume.add_argument("--json", action="store_true",
+                             help=t("cli.workflow.opt.json"))
+    p_wf_status = wf_sub.add_parser("status", help=t("cli.workflow.help.status"))
+    p_wf_status.add_argument("run_id", nargs="?", default="",
+                             help=t("cli.workflow.opt.run_id"))
+    p_wf_status.add_argument("--root", default=None,
+                             help=t("cli.workflow.opt.root"))
+    p_wf_status.add_argument("--json", action="store_true",
+                             help=t("cli.workflow.opt.json"))
+    p_workflow.set_defaults(apply=False, review=False, no_review=True,
+                            refine=False, plan=False, no_plan=True,
+                            resume=False, jsonl=False, rpc=False,
+                            paths=None)
+
+    p_workspace = sub.add_parser("workspace", help=t("cli.cmd.workspace"))
+    ws_sub = p_workspace.add_subparsers(dest="workspace_action", required=True)
+    p_ws_init = ws_sub.add_parser("init", help=t("cli.workspace.help.init"))
+    p_ws_init.add_argument("--root", default=None,
+                           help=t("cli.workspace.opt.root"))
+    p_ws_init.add_argument("--force", action="store_true",
+                           help=t("cli.workspace.opt.force"))
+    p_ws_list = ws_sub.add_parser("list", help=t("cli.workspace.help.list"))
+    p_ws_list.add_argument("--root", default=None,
+                           help=t("cli.workspace.opt.root"))
+    p_ws_list.add_argument("--json", action="store_true",
+                           help=t("cli.workspace.opt.json"))
+    p_ws_status = ws_sub.add_parser("status", help=t("cli.workspace.help.status"))
+    p_ws_status.add_argument("--root", default=None,
+                             help=t("cli.workspace.opt.root"))
+    p_ws_status.add_argument("--json", action="store_true",
+                             help=t("cli.workspace.opt.json"))
+    p_ws_index = ws_sub.add_parser("index", help=t("cli.workspace.help.index"))
+    p_ws_index.add_argument("--root", default=None,
+                            help=t("cli.workspace.opt.root"))
+    p_ws_index.add_argument("--json", action="store_true",
+                            help=t("cli.workspace.opt.json"))
+    p_workspace.set_defaults(apply=False, review=False, no_review=True,
+                             refine=False, plan=False, no_plan=True,
+                             resume=False, jsonl=False, rpc=False,
+                             paths=None)
+
     p_schedule = sub.add_parser(
         "schedule", help=t("cli.cmd.schedule"))
     p_schedule.add_argument("action", nargs="?", default="list",
@@ -1187,17 +1278,12 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                           default=argparse.SUPPRESS, help=t("cli.opt.lang"))
     p_models.add_argument("action", nargs="?", default="show",
                           choices=["scan", "show", "list", "refresh", "pull",
-                                   "serve"],
-                          help="'scan' finds local servers and sets up "
-                               "profiles; 'refresh' updates the cached "
-                               "hosted model catalog; 'pull' downloads a "
-                               "model (consent-gated); 'serve' starts a model "
-                               "server (consent-gated); 'show' (default) "
-                               "prints the active profile's snapshot and "
-                               "auto-tuned numbers; 'list' is an alias for "
-                               "'show'")
+                                   "serve", "pack"],
+                          help=t("cli.models.help.action"))
     p_models.add_argument("target", nargs="?", default="", metavar="MODEL",
-                          help="model id (with pull/serve)")
+                          help=t("cli.models.pack.target"))
+    p_models.add_argument("pack_target", nargs="?", default="", metavar="NAME_OR_FILE",
+                          help=t("cli.models.pack.target_name"))
     p_models.add_argument("--runtime", choices=["ollama", "lemonade", "llama.cpp"],
                           default="",
                           help="runtime for pull/serve (ollama, lemonade, llama.cpp)")
@@ -1208,7 +1294,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_models.add_argument("--root", default=None,
                           help="project root (with models serve)")
     p_models.add_argument("--json", action="store_true",
-                          help="with show/refresh/pull/serve: print structured JSON")
+                          help=t("cli.models.help.json"))
     p_models.add_argument("--url", action="append", default=[], metavar="URL",
                           help="server base url to probe; repeatable")
     p_models.add_argument("--api-key-env", metavar="VAR",
@@ -1236,6 +1322,13 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                           help="show this profile's snapshot (with show)")
     p_models.add_argument("--model", metavar="ID",
                           help="model id override (with show/pull/serve)")
+    p_models.add_argument("--pack-profile", action="append", default=[],
+                          metavar="NAME",
+                          help=t("cli.models.pack.profile"))
+    p_models.add_argument("--out", metavar="FILE",
+                          help=t("cli.models.pack.out"))
+    p_models.add_argument("--apply", action="store_true",
+                          help=t("cli.models.pack.apply"))
 
     p_setup = sub.add_parser(
         "setup", help=t("cli.cmd.setup"))
