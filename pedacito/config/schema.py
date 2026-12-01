@@ -744,6 +744,18 @@ class Config:
     # the open project's parent. `~` is expanded with Path.expanduser().
     default_projects_dir: str = ""
 
+    # --- Multi-repo / monorepo workspace (WP-6002) ---------------------------
+    # External repository roots to coordinate with this project, each a path
+    # relative to the project (or absolute). In-tree monorepo members are
+    # discovered automatically; these are SIBLING/out-of-tree roots and are
+    # therefore an EXEC_FIELDS setting: an untrusted .pedacito.toml cannot
+    # mount an arbitrary out-of-tree directory without `pedacito trust`.
+    workspace_roots: tuple[str, ...] = ()
+    # Alternate path to a workspace manifest (a `.pedacito/workspace.toml`-
+    # style TOML listing external roots). Relative to the project or absolute.
+    # Also an EXEC_FIELDS setting, honoured only when the manifest is trusted.
+    workspace_manifest: str = ""
+
     # Profile applied when --profile is not given (or PEDACITO_PROFILE). May be
     # set at the top level of the file, which `--setup` does; must exist in
     # [profiles.*].
@@ -1358,7 +1370,7 @@ _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
                  "browser_eval_hosts", "fetch_allowed_hosts",
                  "sandbox_writable", "specialties",
                  "web_search_allow_domains", "web_search_deny_domains",
-                 "package_registries")
+                 "package_registries", "workspace_roots")
 
 
 # Settings that are a bool or a number, or None when the model card (or the
@@ -1662,6 +1674,7 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                 "otel_enabled", "otel_endpoint", "otel_headers_env",
                 "otel_include_prompts",
                 "permission_relay_channels", "permission_relay_timeout_s",
+                "workspace_roots", "workspace_manifest",
                "schedules", "watch_rules",
                "remote_allow", "remote_token_ttl_s", "remote_read_only")
 
