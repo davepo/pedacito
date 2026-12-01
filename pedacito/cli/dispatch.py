@@ -607,6 +607,7 @@ def _main(argv=None) -> int:
                 or not sys.stdin.isatty()
             width = getattr(args, "width", None)
             height = getattr(args, "height", None)
+            screen_reader = True if getattr(args, "screen_reader", False) else None
             if width or height:
                 session = tui_mod.TuiSession(
                     root, cfg, headless=headless, stdin=sys.stdin,
@@ -614,13 +615,15 @@ def _main(argv=None) -> int:
                     initial_task=str(getattr(args, "task", "") or ""),
                     initial_images=cli_images,
                     width=width, height=height,
-                    lang=getattr(args, "lang", None))
+                    lang=getattr(args, "lang", None),
+                    screen_reader=screen_reader)
                 return session.run()
             return tui_mod.run_tui(
                 root, cfg, initial_task=str(getattr(args, "task", "") or ""),
                 initial_images=cli_images,
                 headless=headless, stdin=sys.stdin, stdout=sys.stdout,
-                lang=getattr(args, "lang", None))
+                lang=getattr(args, "lang", None),
+                screen_reader=screen_reader)
 
         if args.cmd == "calibrate":
             return _cmd_calibrate(args, cfg)

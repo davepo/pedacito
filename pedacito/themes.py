@@ -53,10 +53,12 @@ THEME_KEYS = (
 DEFAULT_THEME = "slate"
 
 # Every preset carries the complete ten-token schema.  Names are stable and
-# are what the GUI and `/theme <name>` use.  The nine presets are exactly the
-# GUI's crafted gui_theme schemes (config.py's closed enum, app.css's palette
-# blocks): surface=panel, surface_alt=panel2, border=line, success=ok,
-# warning=warn, danger=err.  The legacy set (pedacito-dark, catppuccin-mocha,
+# are what the GUI and `/theme <name>` use.  The first nine presets are exactly
+# the GUI's crafted gui_theme schemes (config.py's closed enum, app.css's
+# palette blocks): surface=panel, surface_alt=panel2, border=line, success=ok,
+# warning=warn, danger=err.  The last two, high_contrast_dark and
+# high_contrast_light, are the WCAG AAA schemes (config.py's enum and app.css
+# carry them too).  The legacy set (pedacito-dark, catppuccin-mocha,
 # tokyo-night, gruvbox-dark, solarized-dark) is gone; a saved preference
 # carrying one of those names falls back to the default.
 BUILTIN_THEMES: dict[str, dict[str, str]] = {
@@ -113,6 +115,20 @@ BUILTIN_THEMES: dict[str, dict[str, str]] = {
         "text": "#f3effb", "muted": "#b5a8ce", "accent": "#00d2b8",
         "border": "#463866", "success": "#3ddc84", "warning": "#ffca28",
         "danger": "#ff5252",
+    },
+    # WCAG AAA (>= 7:1) for every text token against bg, surface and
+    # surface_alt; the border is a non-text boundary (>= 3:1 on bg).
+    "high_contrast_dark": {
+        "bg": "#000000", "surface": "#0d0d0d", "surface_alt": "#1a1a1a",
+        "text": "#ffffff", "muted": "#d6d6d6", "accent": "#7fd4ff",
+        "border": "#a6a6a6", "success": "#66ff99", "warning": "#ffe680",
+        "danger": "#ff9494",
+    },
+    "high_contrast_light": {
+        "bg": "#ffffff", "surface": "#f4f4f4", "surface_alt": "#e8e8e8",
+        "text": "#000000", "muted": "#2e2e2e", "accent": "#00367a",
+        "border": "#595959", "success": "#00501a", "warning": "#5a3a00",
+        "danger": "#8a0000",
     },
 }
 

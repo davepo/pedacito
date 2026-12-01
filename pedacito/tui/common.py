@@ -114,7 +114,7 @@ _SLASH_COMMANDS = [
     "/git",
     "/update", "/reload",
     "/expand", "/collapse",
-    "/reset", "/sidebar", "/scroll", "/mouse", "/clear",
+    "/reset", "/sidebar", "/scroll", "/mouse", "/a11y", "/clear",
     "/quit", "/exit",
 ]
 
@@ -219,6 +219,72 @@ def _headless_rows(label: str, text, width: int) -> list[str]:
             replace_whitespace=False, break_long_words=True,
             break_on_hyphens=False) or [prefix.rstrip()])
     return rows
+
+_SR_TRUE = ("1", "true", "yes", "on")
+
+_SR_GLYPHS = {
+    "\u2713": "ok", "\u2717": "failed", "\u2192": "->", "\u25b8": ">",
+    "\u2502": "|", "\u2026": "...", "\u2588": "#", "\u2591": "-",
+    "\u2014": "-", "\u2013": "-",
+}
+
+_SR_BOX_RE = re.compile(r"[\u2500-\u257f\u2580-\u259f]")
+
+_SR_SPINNER_RE = re.compile(r"[\u2800-\u28ff]")
+
+_SR_KIND_TAGS = {"tool_card": "TOOL", "diff": "DIFF", "error": "ERROR",
+                 "assistant": "ANSWER"}
+
+
+def screen_reader_requested(cfg=None, environ=None) -> bool:
+    """True when the screen-reader TUI is requested: ``ACCESSIBLE=1``,
+    ``PEDACITO_SCREEN_READER=1``, or ``screen_reader_mode`` in the config."""
+    env = os.environ if environ is None else environ
+    for name in ("ACCESSIBLE", "PEDACITO_SCREEN_READER"):
+        if str(env.get(name) or "").strip().lower() in _SR_TRUE:
+            return True
+    return bool(getattr(cfg, "screen_reader_mode", False))
+
+
+def sr_tag(kind, text) -> str:
+    """The semantic label of one transcript row: TOOL, DIFF, ERROR, ANSWER,
+    PERMISSION, or STATUS for everything else."""
+    tag = _SR_KIND_TAGS.get(str(kind))
+    if tag:
+        return tag
+    body = str(text or "").lstrip()
+    if body.startswith(("[Permission Required", "permission:")):
+        return "PERMISSION"
+    return "STATUS"
+
+
+def sr_plain(text) -> str:
+    """`text` with box-drawing and block glyphs turned into ASCII and braille
+    spinner frames removed, so a screen reader hears words, not art."""
+    out = str(text or "")
+    for glyph, word in _SR_GLYPHS.items():
+        out = out.replace(glyph, word)
+    out = _SR_BOX_RE.sub("-", out)
+    return _SR_SPINNER_RE.sub("", out)
+
+
+def sr_encode(text: str, encoding: str = "utf-8") -> str:
+    """`text` restricted to what `encoding` can store, so a cp1252 console
+    shows '?' for an unrepresentable character instead of raising."""
+    try:
+        return text.encode(encoding, errors="replace").decode(encoding)
+    except LookupError:
+        return text.encode("ascii", errors="replace").decode("ascii")
+
+
+def sr_rows(tag: str, text, encoding: str = "utf-8") -> list[str]:
+    """One ``[TAG] line`` per source line: plain text, never wrapped, so each
+    line is announced on its own."""
+    rows = []
+    for line in sr_plain(text).splitlines() or [""]:
+        rows.append(sr_encode(f"[{tag}] {line}".rstrip(), encoding))
+    return rows
+
 
 def _compact_tokens(n) -> str:
     """14,200 -> 14.2k; small values stay exact (the telemetry footer)."""
