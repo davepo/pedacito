@@ -145,6 +145,26 @@ def test_get_parser_retries_transient_download(monkeypatch):
     assert len(calls) == 3
 
 
+def test_get_parser_retries_transient_pack_error(monkeypatch):
+    class FakePackError(Exception):
+        pass
+
+    calls = []
+
+    def fake(lang):
+        calls.append(lang)
+        if len(calls) < 3:
+            raise FakePackError("JSON parse error: expected value at line 2 column 1")
+        return "parser-object"
+
+    monkeypatch.setattr(chunker_ts, "_TSPackError", FakePackError)
+    monkeypatch.setattr(chunker_ts, "get_parser", fake)
+    monkeypatch.setattr(chunker_ts.time, "sleep", lambda _s: None)
+    chunker_ts._clear_parsers()
+    assert chunker_ts._get_parser("javascript") == "parser-object"
+    assert len(calls) == 3
+
+
 # ------------------------------------------------------------------ scaffold
 def test_header_css_is_a_block_comment():
     from pedacito.scaffold import _header
