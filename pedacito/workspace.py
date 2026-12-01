@@ -4,7 +4,7 @@ session logs, and the run log.
 Everything Pedacito writes for a project lives in one place:
 
     <project>/.pedacito/
-        index.json          the map
+        index.db            the map (SQLite WAL + FTS5)
         summaries.json      summary cache, keyed by content hash
         backups/<stamp>/    pre-edit snapshots, mirroring your tree
         checkpoints/        time-travel tree (index.json + snapshots/)

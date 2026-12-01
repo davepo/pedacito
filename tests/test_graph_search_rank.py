@@ -320,25 +320,19 @@ def test_load_is_lazy_and_hydrates_source_on_demand(tmp_path):
     c = loaded.find_symbol("core")[0]
     assert c.source == ""                       # nothing read at load time
     assert "return 1" in loaded.hydrate(c).source
-    assert loaded.file_imports == idx.file_imports
+    # metadata round-trips for every chunked file; a chunk-less file (an empty
+    # __init__.py) has nothing to persist and is re-derived lazily on demand.
+    assert loaded.file_imports == {
+        f: v for f, v in idx.file_imports.items() if f in idx.files
+    }
 
 
-def test_index_file_is_versioned_atomic_and_tolerates_bad_data(tmp_path, capsys):
-    idx = _project(tmp_path, PKG)
-    p = idx.save()
-    assert not (p.parent / "index.json.tmp").exists()
-    import json
-    data = json.loads(p.read_text(encoding="utf-8"))
-    assert data["version"] == index_mod.INDEX_VERSION
-    data["version"] = 999
-    p.write_text(json.dumps(data), encoding="utf-8")
+def test_index_db_corruption_is_refused_not_misread(tmp_path):
+    # A corrupt SQLite store is refused (load returns None) so the caller
+    # rebuilds cleanly instead of mis-reading a half-written database.
+    (tmp_path / ".pedacito").mkdir()
+    (tmp_path / ".pedacito" / "index.db").write_bytes(b"not a sqlite database")
     assert index_mod.Index.load(tmp_path) is None
-    p.write_text("{not json", encoding="utf-8")
-    assert index_mod.Index.load(tmp_path) is None
-    data["version"] = 2
-    data["chunks"][0]["field_from_the_future"] = 1
-    p.write_text(json.dumps(data), encoding="utf-8")
-    assert index_mod.Index.load(tmp_path) is not None     # unknown fields ignored
 
 
 def test_reindex_keeps_old_summary_until_refreshed(tmp_path):
