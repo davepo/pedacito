@@ -36,7 +36,6 @@ from .. import safety, security, session_ctx, themes as themes_mod, workspace
 from .. import update as update_mod
 from ..config import USER_CONFIG
 from ..events import cache_hit_ratio
-from ..index import INDEX_VERSION
 
 RECENT_FILE = USER_CONFIG.parent / "gui_recent.json"
 MAX_RECENT = 8
@@ -302,54 +301,35 @@ def args_for(root_str: str, profile: str | None) -> SimpleNamespace:
     )
 
 
-INDEX_SUBPATH = Path(".pedacito") / "index.json"
-
-
 def detect_index_meta(root) -> dict:
     """Describe the project index (count of files and chunks, modified time)
     without building the in-memory Index.  Reads fast ``COUNT(*)`` from
-    ``.pedacito/index.db`` (closing the connection immediately) and only falls
-    back to parsing ``.pedacito/index.json`` when no SQLite store exists yet.
-    Runs off the STATE lock; a missing or unreadable file is simply 'no
-    index', since `jobs.open_project` still loads the full index later."""
+    ``.pedacito/index.db`` (closing the connection immediately).  Runs off the
+    STATE lock; a missing or unreadable store is simply 'no index', since
+    `jobs.open_project` still loads the full index later."""
     meta = {"indexed": False, "files": 0, "chunks": 0, "time": 0.0}
     if root is None:
         return meta
     root = Path(root)
-    # Fast path: SQLite counts, never a multi-megabyte JSON parse.
     from .. import index_store
     db = root / index_store.INDEX_DIR / index_store.INDEX_DB_FILE
-    if db.exists():
-        try:
-            with index_store.IndexStore(root) as store:
-                stats = store.stats()
-            if stats.file_count or stats.chunk_count:
-                stamp = stats.updated_at
-                if not stamp:
-                    try:
-                        stamp = db.stat().st_mtime
-                    except OSError:
-                        stamp = 0.0
-                return {"indexed": True, "files": stats.file_count,
-                        "chunks": stats.chunk_count, "time": stamp}
-        except Exception:
-            pass  # a corrupt/unreadable store falls through to index.json
-    # Fallback: index.json (retired only in WP-6005).
-    p = root / INDEX_SUBPATH
+    if not db.exists():
+        return meta
     try:
-        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-        if int(data.get("version", 1)) > INDEX_VERSION:
-            return meta          # unusable: same verdict as Index.load
-        chunks = data.get("chunks") or []
-        names = set(data.get("file_hashes") or {})
-        names.update(c.get("file") for c in chunks
-                     if isinstance(c, dict) and c.get("file"))
-        names.discard(None)
-        meta = {"indexed": True, "files": len(names), "chunks": len(chunks),
-                "time": p.stat().st_mtime}
-    except (OSError, ValueError, TypeError, AttributeError):
-        pass
-    return meta
+        with index_store.IndexStore(root) as store:
+            stats = store.stats()
+    except Exception:
+        return meta
+    if not (stats.file_count or stats.chunk_count):
+        return meta
+    stamp = stats.updated_at
+    if not stamp:
+        try:
+            stamp = db.stat().st_mtime
+        except OSError:
+            stamp = 0.0
+    return {"indexed": True, "files": stats.file_count,
+            "chunks": stats.chunk_count, "time": stamp}
 
 
 def load_recent() -> list[str]:
@@ -689,7 +669,7 @@ class State:
         self.agent = None
         self.profile_request = ""
         self.index_gen = 0
-        # auto-detected `.pedacito/index.json` metadata (see `set_root`):
+        # auto-detected `.pedacito/index.db` metadata (see `set_root`):
         # {"indexed": bool, "files": n, "chunks": n, "time": mtime}
         self.index_meta: dict = detect_index_meta(self.root)
         # Optional debounced incremental AST watcher (see gui.jobs.open_project)
@@ -827,7 +807,7 @@ class State:
 
     def set_root(self, root: Path | str | None) -> None:
         """Adopt a project folder and immediately look for an existing
-        `.pedacito/index.json`, so `/api/state` reports the index (count and
+        `.pedacito/index.db`, so `/api/state` reports the index (count and
         timestamp) the moment the switch starts -- not only after the whole
         open job (config, model probe, index load) has finished. The disk
         read happens outside the lock; only the swap holds it.
@@ -871,8 +851,10 @@ class State:
         if idx is not None:
             time = 0.0
             if root is not None:
+                from .. import index_store
                 try:
-                    time = (Path(root) / INDEX_SUBPATH).stat().st_mtime
+                    time = (Path(root) / index_store.INDEX_DIR
+                            / index_store.INDEX_DB_FILE).stat().st_mtime
                 except OSError:
                     pass
             meta = {"indexed": True, "files": len(idx.files),

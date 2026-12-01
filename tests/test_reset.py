@@ -117,7 +117,7 @@ def test_cli_reset_keep_memory_and_reindex_static(tmp_path, home, capsys,
 
     assert code == 0
     assert (d / "memory.md").is_file()
-    assert (d / "index.json").is_file()
+    assert (d / "index.db").is_file()
     assert not (d / "plans").exists()
 
 
