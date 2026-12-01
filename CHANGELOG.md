@@ -2,6 +2,48 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.6.0 — 2026-12-01
+
+Release shipping the **v0.6.0** index, workspace, agent-orchestration, editor, telemetry, team-policy, localization and accessibility work together. Each part is opt-in or additive, and existing commands and config keys keep their behaviour.
+
+### SQLite FTS5 Index Store & Incremental Watcher (WP-6001)
+
+- **SQLite WAL + FTS5 index (`pedacito/index_store.py`, `pedacito/index.py`)**: the project index is written to `.pedacito/index.db` (SQLite WAL with an FTS5 full-text index over chunks), which is the store for full-text queries.
+- **Incremental AST watcher (`pedacito/watcher.py`, `pedacito/index_watcher.py`)**: changed files are re-indexed one at a time, so an edit to one file no longer triggers a full rebuild.
+- **Scale benchmark (`scripts/bench_index_scale.py`)**: `--files N --json` measures the cold build, incremental single-file reindex, FTS5 query p50/p95 and peak RSS for large projects.
+
+### Multi-Repo & Monorepo Workspaces (WP-6002)
+
+- **`pedacito workspace init|list|status|index` (`pedacito/workspace.py`, `pedacito/workspace_overlay.py`)**: in-tree members are auto-discovered from `pyproject.toml`, `package.json` workspaces, `Cargo.toml` `[workspace]` and `go.work`. Each root is indexed separately, and `--root`, `--json` and `--force` are supported.
+- **External roots (`.pedacito/workspace.toml`, `workspace_roots`)**: sibling repositories are mounted only from a trusted manifest (`pedacito trust`) or the user config. Untrusted manifests cannot mount out-of-tree directories.
+- **Cross-repo symbols and imports**: resolved through repo-qualified `alias::rel` keys. Per-package policies can only narrow the workspace policy.
+
+### Declarative Personas & Resumable Workflow DAGs (WP-6003)
+
+- **Agent personas (`pedacito/personas.py`)**: Markdown personas in `.pedacito/agents/NAME.md`, the user agents directory, or bundled (`planner`, `builder`, `reviewer`, `tester`, `documenter`). `--persona NAME` applies one to `ask` and `chat`. A persona can only narrow `permission_mode`, `approval_policy`, tools and budgets.
+- **Workflow DAG engine (`pedacito/workflow_dag.py`)**: `pedacito workflow list [--personas]|validate|run|resume|status`. Specs in `.pedacito/workflows/*.toml` or a pure-stdlib YAML subset are inert and are never evaluated or imported. Each node is checkpointed atomically, so `resume` skips finished nodes. One cost and time budget covers the run. Mutating nodes in workspace-write or danger mode, with `approval_policy = "never"` or `sandbox_strict`, are refused unless an OS sandbox is active (D14).
+
+### Thin Editor Extensions, ACP Registry & Scrubbed OpenTelemetry (WP-6004a)
+
+- **ACP tree and diff extensions (`pedacito/acp.py`)**: `pedacito acp` JSON-RPC 2.0 gains tree and diff extensions for editor clients.
+- **Thin VS Code and Zed wrappers (`extensions/vscode`, `extensions/zed`)**: TypeScript wrappers over `pedacito acp`. The extensions are not part of the Python wheel, and `pip install pedacito` remains pure Python with no Node.js dependency.
+- **ACP registry entry (`extensions/acp-registry/pedacito.json`)**.
+- **Opt-in scrubbed OpenTelemetry (`pedacito/otel.py`)**: asynchronous OTLP/HTTP JSON traces through a bounded queue, best effort and never blocking the agent loop. Off by default. New settings: `otel_enabled`, `otel_endpoint` (credentials in the URL are refused), `otel_headers_env` (the name of an environment variable, never a stored token) and `otel_include_prompts` (off by default; prompt text is still scrubbed). These settings are trust-gated in project configs.
+- **Managed team policy (`pedacito/team_policy.py`)**: an administrator-controlled file (`PEDACITO_MANAGED_POLICY` override, `%PROGRAMDATA%\pedacito\managed_policy.toml` on Windows, `/etc/pedacito/managed_policy.toml` elsewhere) is an immutable upper bound. Project, workspace and persona policy can only narrow it. Pedacito never writes it, and it is capped at 1 MB.
+- **Shared model packs (`pedacito/model_packs.py`)**: `pedacito models pack export|import|list` with `--pack-profile`, `--out`, `--apply` and `--json`. Exports strip credentials and secret-like keys. Imports are a dry run unless `--apply` is given, and raw secret material is refused.
+
+### Community UI Locales, High-Contrast Themes & Screen-Reader TUI (WP-6004b)
+
+- **Community interface locales**: FR, DE, PT-BR, JA and ZH catalogs in `pedacito/locales/`, alongside EN and ES. Every catalog has the same key set and `{placeholder}` names as English. Region tags such as `pt_BR` and `zh-CN` normalise. Full Markdown docs remain EN and ES only (`i18n.DOC_LANGUAGES`).
+- **High-contrast themes (`pedacito/themes.py`)**: `high_contrast_dark` and `high_contrast_light` meet WCAG AAA (7:1) text contrast on every surface, with matching GUI CSS.
+- **Screen-reader TUI**: `pedacito tui --screen-reader`, `ACCESSIBLE=1` or `PEDACITO_SCREEN_READER=1`, or the `screen_reader_mode` setting. Output is linear and frame-free, with no ANSI colour, cp1252-safe, and tagged `[STATUS]`, `[TOOL]`, `[DIFF]`, `[PERMISSION]`, `[ERROR]` and `[ANSWER]`. `/a11y on|off|status` toggles it inside a running session.
+
+### Documentation, How-Index & Release
+
+- **EN/ES documentation parity**: `README`, `QUICKSTART`, `docs/ARCHITECTURE.md`, `docs/CONFIG.md`, `docs/USAGE.md`, `docs/SECURITY.md` and `docs/CONTRIBUTING.md` (and their `docs/es/` mirrors) cover every v0.6.0 command, setting and trust boundary.
+- **Built-in `how` cards and topics**: `pedacito/how_index.py` covers `models pack`, `--screen-reader` and `/a11y`, `workspace`, `workflow`, `--persona`, OpenTelemetry, the managed team policy, model packs, high-contrast themes and community locales.
+- **Version**: `pyproject.toml` and `pedacito/__init__.py` are bumped to `0.6.0`.
+
 ## v0.5.4 — 2026-11-30
 
 Consolidated release shipping the **v0.5.3** Auto-loop verification reliability, Windows sandbox diagnostics and shareable Debug Report work together with all **v0.5.4** session search & retention, worktree lifecycle, GPU lease telemetry, prompt queue and multi-session GUI/TUI features. v0.5.3 and v0.5.4 were released together on the same day as v0.5.4.
