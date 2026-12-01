@@ -435,8 +435,20 @@ def _main(argv=None) -> int:
 
     if args.cmd == "worktree":
         return _cmd_worktree(args)
-    if args.cmd in ("diagnose", "diag"):
-        return _cmd_diagnose(args)
+    # Workflows/workspaces are inert local data: list/validate/status need no
+    # model or index, but run/resume/index load a (light) config inside their
+    # handler, so an invalid `.pedacito.toml` must still surface a clean
+    # config error instead of an unhandled traceback (R2-05).
+    if args.cmd in ("workflow", "workspace", "diagnose", "diag"):
+        try:
+            if args.cmd == "workflow":
+                return _cmd_workflow(args)
+            if args.cmd == "workspace":
+                return _cmd_workspace(args)
+            return _cmd_diagnose(args)
+        except ConfigError as e:
+            print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
+            return 2
     # `update` needs no model, index or vram budget -- and must work on a
     # machine with no config at all (the opt-out then comes from env/user cfg).
     if args.cmd == "update":
@@ -463,6 +475,8 @@ def _main(argv=None) -> int:
             return _cmd_models_pull(args)
         if action == "serve":
             return _cmd_models_serve(args)
+        if action == "pack":
+            return _cmd_models_pack(args)
         # `show` prints the available/configured models with the active
         # profile's tuned numbers.
         return _cmd_models_show(args)
@@ -481,7 +495,7 @@ def _main(argv=None) -> int:
              "autopsy": _cmd_autopsy, "debug-report": _cmd_debug_report,
              "tools": _cmd_tools,
              "prompt": _cmd_prompt,
-             "codemod": _cmd_codemod,
+             "codemod": _cmd_codemod, "workflow": _cmd_workflow,
              "redteam": _cmd_redteam, "artifacts": _cmd_artifacts,
              "rename": _cmd_rename,
              "undo": _cmd_undo, "checkpoints": _cmd_checkpoints,
@@ -607,6 +621,7 @@ def _main(argv=None) -> int:
                 or not sys.stdin.isatty()
             width = getattr(args, "width", None)
             height = getattr(args, "height", None)
+            screen_reader = True if getattr(args, "screen_reader", False) else None
             if width or height:
                 session = tui_mod.TuiSession(
                     root, cfg, headless=headless, stdin=sys.stdin,
@@ -614,13 +629,15 @@ def _main(argv=None) -> int:
                     initial_task=str(getattr(args, "task", "") or ""),
                     initial_images=cli_images,
                     width=width, height=height,
-                    lang=getattr(args, "lang", None))
+                    lang=getattr(args, "lang", None),
+                    screen_reader=screen_reader)
                 return session.run()
             return tui_mod.run_tui(
                 root, cfg, initial_task=str(getattr(args, "task", "") or ""),
                 initial_images=cli_images,
                 headless=headless, stdin=sys.stdin, stdout=sys.stdout,
-                lang=getattr(args, "lang", None))
+                lang=getattr(args, "lang", None),
+                screen_reader=screen_reader)
 
         if args.cmd == "calibrate":
             return _cmd_calibrate(args, cfg)

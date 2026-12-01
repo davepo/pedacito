@@ -227,6 +227,12 @@ class Config:
     # After a task, re-summarise up to this many changed/new units so edited
     # files keep their map text (0 = never; `pedacito index` does the rest).
     refresh_summaries: int = 12
+    # Debounced incremental AST watcher: when True, the GUI/CLI keeps the
+    # SQLite index store in step with file edits between manual rebuilds.
+    index_watch: bool = False
+    # Quiet period (ms) the index watcher coalesces save bursts into one
+    # incremental reindex pass.
+    index_watch_debounce_ms: int = 500
 
     # --- Agent loop -----------------------------------------------------------
     # Include the repository's PEDACITO.md / AGENTS.md / CLAUDE.md in every prompt.
@@ -738,10 +744,28 @@ class Config:
     # the open project's parent. `~` is expanded with Path.expanduser().
     default_projects_dir: str = ""
 
+    # --- Multi-repo / monorepo workspace (WP-6002) ---------------------------
+    # External repository roots to coordinate with this project, each a path
+    # relative to the project (or absolute). In-tree monorepo members are
+    # discovered automatically; these are SIBLING/out-of-tree roots and are
+    # therefore an EXEC_FIELDS setting: an untrusted .pedacito.toml cannot
+    # mount an arbitrary out-of-tree directory without `pedacito trust`.
+    workspace_roots: tuple[str, ...] = ()
+    # Alternate path to a workspace manifest (a `.pedacito/workspace.toml`-
+    # style TOML listing external roots). Relative to the project or absolute.
+    # Also an EXEC_FIELDS setting, honoured only when the manifest is trusted.
+    workspace_manifest: str = ""
+
     # Profile applied when --profile is not given (or PEDACITO_PROFILE). May be
     # set at the top level of the file, which `--setup` does; must exist in
     # [profiles.*].
     default_profile: str = ""
+    # Declarative agent persona applied to `ask`/`chat` (and to workflow nodes
+    # that name no persona) when --persona is not given. A name from
+    # .pedacito/agents/NAME.md, the user agents directory, or a bundled persona
+    # (planner, builder, reviewer, tester, documenter). Empty = no persona.
+    # A persona can only narrow permissions and budgets, never widen them.
+    default_persona: str = ""
     # Dual-model scout/architect routing: the name of a profile in
     # [profiles.*] whose (typically smaller, faster) model runs the gather
     # lookup loop -- grep, outline, read, symbol, usages, run_test -- while
@@ -1197,9 +1221,9 @@ class Config:
     # Colorscheme of `pedacito gui`. Purely cosmetic: applying it never
     # reloads the project. Unknown names fall back to the built-in default.
     gui_theme: str = "slate"
-    # Interface language: "en" or "es". Menus, messages and the GUI/TUI chrome
-    # are localised from pedacito/locales/<code>.json; the CLI flag,
-    # PEDACITO_LANG (alias PEDACITO_LANGUAGE) and this key all feed
+    # Interface language: en, es, fr, de, pt-br, ja or zh. Menus, messages and
+    # the GUI/TUI chrome are localised from pedacito/locales/<code>.json; the
+    # CLI flag, PEDACITO_LANG (alias PEDACITO_LANGUAGE) and this key all feed
     # i18n.detect_lang, and saving a choice persists it here.
     language: str = "en"
     # What language the model writes its prose explanations in. "match_ui"
@@ -1214,6 +1238,11 @@ class Config:
     # Cosmetic Captain Picard Mode: relabels GUI/TUI submit, OK, Save, Apply,
     # Run, and Commit buttons to 'Make it so.'
     picard_mode: bool = False
+    # Screen-reader TUI: linear plain-text output ([STATUS], [TOOL], [DIFF],
+    # [PERMISSION] lines), no cursor movement, box drawing or spinners. Also
+    # enabled by ACCESSIBLE=1, PEDACITO_SCREEN_READER=1, `pdc tui
+    # --screen-reader`, or toggled with /a11y in the TUI. NO_COLOR is honored.
+    screen_reader_mode: bool = False
 
     # --- Telemetry and retention (local only) --------------------------------
     # One-line telemetry ribbon on stderr after each task (context bar,
@@ -1221,6 +1250,18 @@ class Config:
     show_telemetry: bool = True
     # One JSON line per significant action under .pedacito/events/.
     log_events: bool = True
+    # Opt-in OTLP/HTTP JSON trace export. Disabled by default; trusted config
+    # only because it opens a network sink. Secrets and prompt text are
+    # scrubbed, and prompt content is omitted unless explicitly opted in.
+    otel_enabled: bool = False
+    # Collector endpoint, for example http://127.0.0.1:4318/v1/traces.
+    otel_endpoint: str = ""
+    # Environment variable containing comma-separated OTLP headers (k=v).
+    # Store the variable name here, never the credential value.
+    otel_headers_env: str = ""
+    # Export prompt/response content only when explicitly enabled. Secret
+    # scrubbing remains mandatory.
+    otel_include_prompts: bool = False
     # `pedacito prune` defaults (0 = keep everything).
     keep_sessions: int = 0
     keep_backups: int = 0
@@ -1329,7 +1370,7 @@ _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
                  "browser_eval_hosts", "fetch_allowed_hosts",
                  "sandbox_writable", "specialties",
                  "web_search_allow_domains", "web_search_deny_domains",
-                 "package_registries")
+                 "package_registries", "workspace_roots")
 
 
 # Settings that are a bool or a number, or None when the model card (or the
@@ -1419,12 +1460,13 @@ _ENUM_FIELDS = {
     "prompt_cache": ("auto", "implicit", "explicit", "off"),
     "prompt_cache_ttl": ("5m", "1h"),
     "gui_theme": ("slate", "light", "daylight", "nord", "midnight",
-                  "jazz_solo", "trapper_keeper", "memphis_arcade", "windbreaker"),
+                  "jazz_solo", "trapper_keeper", "memphis_arcade", "windbreaker",
+                  "high_contrast_dark", "high_contrast_light"),
     "reasoning_effort": ("default", "low", "medium", "high"),
     "edit_mode": ("legacy", "structured"),
     "execution_mode": ("two_phase", "interleaved", "auto"),
     "update_channel": ("stable", "any"),
-    "language": ("en", "es"),
+    "language": ("en", "es", "fr", "de", "pt-br", "ja", "zh"),
     "llm_reply_language": ("match_ui", "auto", "en", "es"),
     "modality": ("", "text", "image", "audio", "embedding"),
     "permission_mode": ("plan", "ask", "accept-edits", "workspace-write",
@@ -1628,8 +1670,11 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "permission_mode", "approval_policy", "policy_file",
                "auto_classifier_model",
                "daemon_auto_start", "max_parallel_sessions",
-               "notify_webhook_url", "notify_webhook_events",
-               "permission_relay_channels", "permission_relay_timeout_s",
+                "notify_webhook_url", "notify_webhook_events",
+                "otel_enabled", "otel_endpoint", "otel_headers_env",
+                "otel_include_prompts",
+                "permission_relay_channels", "permission_relay_timeout_s",
+                "workspace_roots", "workspace_manifest",
                "schedules", "watch_rules",
                "remote_allow", "remote_token_ttl_s", "remote_read_only")
 

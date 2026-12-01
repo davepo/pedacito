@@ -2,7 +2,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.5.4-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.6.0-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -58,6 +58,23 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp).
 
 Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
 
+## Novedades en 0.6.0
+
+**v0.6.0** es una versión de plataforma. Pasa el índice del proyecto a SQLite con búsqueda FTS5, añade workspaces multirepo, personas declarativas de agentes y workflows reanudables, extensiones para editores sobre ACP, telemetría opcional, política de equipo gestionada, packs de modelos compartidos, más idiomas de interfaz, temas de alto contraste y un modo para lectores de pantalla:
+
+| Función | Resumen | Enlace a la documentación |
+|---|---|---|
+| **Índice SQLite con FTS5 (v0.6.0)** | El índice del proyecto vive en `.pedacito/index.db`, un almacén SQLite WAL con búsqueda de texto completo FTS5 sobre los fragmentos. Se mide con un benchmark de 100k archivos, y un watcher AST incremental solo reindexa los archivos que cambian. Un `.pedacito/index.json` heredado se detecta y se reconstruye en `index.db`. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#arquitectura-de-v060) |
+| **Workspaces multirepo y monorepo (v0.6.0)** | `pedacito workspace init\|list\|status\|index` indexa los miembros dentro del árbol (pyproject.toml, workspaces de package.json, Cargo.toml, go.work) y las raíces hermanas externas desde `.pedacito/workspace.toml` (confiado con `pedacito trust`) o desde el ajuste `workspace_roots`. Los símbolos y los imports se resuelven entre repositorios. | [USAGE.md](docs/es/USAGE.md#funciones-de-v060) |
+| **Personas y DAGs de workflows (v0.6.0)** | `--persona NAME` en `ask` y `chat` carga una persona en Markdown, que solo puede restringir permisos, herramientas y presupuestos. `pedacito workflow list\|validate\|run\|resume\|status` ejecuta especificaciones de `.pedacito/workflows/` con checkpoints atómicos por nodo, un presupuesto compartido y reanudación. Los nodos que modifican archivos requieren un sandbox del sistema operativo activo. | [USAGE.md](docs/es/USAGE.md#funciones-de-v060) |
+| **Extensiones de editor sobre ACP (v0.6.0)** | Las extensiones ligeras de VS Code y Zed envuelven `pedacito acp` (JSON-RPC 2.0). `extensions/acp-registry/pedacito.json` es la entrada del registro ACP. Nada del TypeScript forma parte del paquete wheel de Python. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#arquitectura-de-v060) |
+| **OpenTelemetry opcional (v0.6.0)** | Desactivado de forma predeterminada. Con `otel_enabled`, Pedacito exporta trazas OTLP/HTTP JSON depuradas, de forma asíncrona y con el mejor esfuerzo. El endpoint no puede llevar credenciales, las cabeceras salen de la variable de entorno indicada en `otel_headers_env`, y el texto de los prompts solo se envía con `otel_include_prompts`, igualmente depurado para quitar secretos. | [CONFIG.md](docs/es/CONFIG.md#ajustes-de-v060) |
+| **Política de equipo gestionada (v0.6.0)** | El archivo de política del administrador fija un límite superior inmutable que la política del proyecto, del workspace y de la persona no pueden superar. Pedacito nunca lo escribe. Se lee de `PEDACITO_MANAGED_POLICY` o de la ruta del sistema (`%PROGRAMDATA%\pedacito\managed_policy.toml` en Windows), y está limitado a 1,000,000 bytes. | [SECURITY.md](docs/es/SECURITY.md#confianza-y-seguridad-de-v060) |
+| **Packs de modelos compartidos (v0.6.0)** | `pedacito models pack export\|import\|list` mueve perfiles de modelo y tarjetas de calibración entre equipos. Usa `--pack-profile NAME` (repetible), `--out FILE` al exportar y `--apply` al importar. Las credenciales y las claves secretas se eliminan al exportar. | [USAGE.md](docs/es/USAGE.md#funciones-de-v060) |
+| **Locales comunitarios de la interfaz (v0.6.0)** | La interfaz añade catálogos en **FR, DE, PT-BR, JA y ZH**. Cubren solo las cadenas de la interfaz; la documentación completa sigue en EN y ES. Elige idioma con `--lang`, `/lang`, `PEDACITO_LANG` o el ajuste `language`. | [CONTRIBUTING.md](docs/es/CONTRIBUTING.md#locales-comunitarios-frente-a-espejos-de-docs) |
+| **Temas de alto contraste (v0.6.0)** | Los temas de GUI `high_contrast_dark` y `high_contrast_light` (`gui_theme`) alcanzan un contraste de texto WCAG AAA de 7:1 o superior. | [CONFIG.md](docs/es/CONFIG.md#ajustes-de-v060) |
+| **TUI para lectores de pantalla (v0.6.0)** | `pdc tui --screen-reader`, `ACCESSIBLE=1`, `PEDACITO_SCREEN_READER=1` o `screen_reader_mode` dan una salida lineal: sin marco, sin dibujos de caja, sin color ANSI, compatible con cp1252, con las etiquetas `[STATUS]`, `[TOOL]`, `[DIFF]`, `[PERMISSION]`, `[ERROR]` y `[ANSWER]`. `/a11y on\|off\|status` la activa o desactiva en una TUI en ejecución. | [USAGE.md](docs/es/USAGE.md#funciones-de-v060) |
+
 ## Novedades de la 0.5.4
 
 **v0.5.3** y **v0.5.4** se publican juntas en una sola versión, la **0.5.4**. Incluye búsqueda y retención de sesiones, fusión de worktrees, telemetría de espera de leases de GPU, cola de prompts para sesiones ocupadas, pestañas de sesión multisesión en la GUI, el selector `Ctrl+K` de la TUI, correcciones de verificación del bucle Auto y reportes de depuración compartibles:
@@ -102,6 +119,7 @@ Notas completas: [CHANGELOG.md](CHANGELOG.md#v052--2026-11-29).
 | **Recalibración solo de obsoletos** | Un botón **Recalibrar solo los obsoletos** y chips compactos en las tarjetas de perfil (Fresco/Obsoleto/Sin calibrar, tok/s, % edición limpia) vuelven a medir solo los modelos locales cuya tarjeta falta o está obsoleta. | [USAGE.md](docs/es/USAGE.md#la-cli-de-un-vistazo) |
 | **Programador de cron local** | `pedacito schedule` ejecuta tareas locales con sintaxis cron (`list`, `add`, `remove`, `run-once`, `start`) desde un `schedules.json` por usuario. Cada ejecución va en un worktree aislado, con la puerta D14 del sandbox y con presupuesto. | [USAGE.md](docs/es/USAGE.md#la-cli-de-un-vistazo) |
 | **Observador de archivos con antirrebote** | `pedacito watch` ejecuta una tarea cuando cambian archivos que coinciden, con un antirrebote configurable. El instantáneo `os.scandir` omite `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, archivos sensibles y enlaces simbólicos, y cada ejecución pasa por el mismo guardia de worktree, sandbox y presupuesto. | [USAGE.md](docs/es/USAGE.md#la-cli-de-un-vistazo) |
+| **Personas de agente y DAG de flujos** | `pedacito workflow list\|validate\|run\|resume\|status` ejecuta DAG inertes de TOML/YAML desde `.pedacito/workflows/` con personas declarativas en `.pedacito/agents/*.md`, ayudantes paralelos acotados y traspasos por blackboard. `--persona NAME` aplica una persona a `ask`/`chat`; una persona solo puede reducir permisos, herramientas y presupuestos. El estado se redacta y se reanuda por nodo bajo un presupuesto compartido de costo y tiempo. | [USAGE.md](docs/es/USAGE.md#la-cli-de-un-vistazo) |
 | **Notificaciones de escritorio y webhook** | `notify_desktop`, `notify_bell`, `notify_gui` y `notify_webhook_url` avisan de eventos de finalizado, fallo, permiso y presupuesto (redactados, solo herramientas de escritorio). | [CONFIG.md](docs/es/CONFIG.md) |
 | **Recetas de prompt** | `pedacito recipe list\|show\|run` ejecuta las recetas incluidas `review-pr`, `add-tests`, `fix-lint` y `explain-arch`, o las tuyas en `.pedacito/recipes/*.toml`; `--var K=V` rellena marcadores y `--dry-run` imprime sin conexión. | [USAGE.md](docs/es/USAGE.md#recetas-de-prompt) |
 | **Paquete de diagnóstico redactado** | `pedacito doctor --bundle [OUT_ZIP]` escribe un ZIP de diagnóstico determinista con el entorno, el sandbox, los extras, la instantánea del perfilador y los últimos cinco eventos, todo redactado; no incluye código fuente, `.env` ni secretos sin procesar. | [SECURITY.md](docs/es/SECURITY.md) |

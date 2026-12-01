@@ -144,7 +144,7 @@ GitHub Dark), `light` (GitHub Light), `daylight` (papel cálido), `nord` (oscuro
 En la GUI, el botón de paleta de la barra superior abre el Theme Manager, que lista los mismos
 esquemas y tus temas personalizados.
 
-La clave `gui_theme` en `config.toml` contiene uno de los mismos nueve nombres; el selector de Settings de la GUI
+La clave `gui_theme` en `config.toml` contiene uno de los mismos once nombres (los nueve anteriores más el par de alto contraste WCAG AAA `high_contrast_dark` y `high_contrast_light`, con 7:1 o más en todo el texto); el selector de Settings de la GUI
 y las etiquetas de esquema del Theme Manager la escriben ambos. Un navegador sin preferencia `gui_theme`
 sigue el tema seleccionado en el Theme Manager o en la TUI (`themes.json`); las paletas personalizadas se
 guardan allí también. Una preferencia guardada que nombra un preajuste heredado eliminado recurre a `slate`.
@@ -958,11 +958,13 @@ Los niveles se conectan con dos protecciones existentes:
 
 ## Idioma y localización (`language`, `llm_reply_language`)
 
-Pedacito incluye una interfaz en inglés y otra en español.
+Pedacito incluye siete idiomas de interfaz: inglés, español, francés, alemán, portugués de Brasil,
+japonés y chino simplificado. La documentación Markdown completa se ofrece en inglés y en español;
+los otros cinco idiomas traducen solo la interfaz.
 
 | Ajuste | Valores | Por defecto | Significado |
 |---|---|---|---|
-| `language` | `"en"` \| `"es"` | `"en"` | Idioma de la interfaz para menús, mensajes y el chrome de la GUI/TUI (catálogos en `pedacito/locales/<code>.json`). |
+| `language` | `"en"` \| `"es"` \| `"fr"` \| `"de"` \| `"pt-br"` \| `"ja"` \| `"zh"` | `"en"` | Idioma de la interfaz para menús, mensajes y el chrome de la GUI/TUI (catálogos en `pedacito/locales/<code>.json`). Las etiquetas de región como `pt-BR` o `zh-CN` también se aceptan. |
 | `llm_reply_language` | `"match_ui"` \| `"auto"` \| `"en"` \| `"es"` | `"match_ui"` | Idioma de las explicaciones en prosa del modelo. `match_ui` sigue a `language`, `auto` sigue el idioma de tu prompt, `en`/`es` fuerzan uno. El código, los identificadores y los bloques de edición nunca se traducen. |
 
 Formas de elegir el idioma, de mayor a menor precedencia:
@@ -971,7 +973,7 @@ Formas de elegir el idioma, de mayor a menor precedencia:
 - **Entorno:** `PEDACITO_LANG=es` (alias `PEDACITO_LANGUAGE`).
 - **Configuración:** `language = "es"` en tu configuración de usuario o de proyecto.
 - **GUI:** el selector `EN | ES` en la barra superior; la elección se guarda en `language`.
-- **TUI:** `F3` alterna EN/ES, o escribe `/lang es`.
+- **TUI:** `F3` alterna EN/ES, o escribe `/lang` seguido de cualquier código de arriba (por ejemplo `/lang pt-br`).
 
 ## Generación local de imágenes (`image_profile`, `allow_image_gen`)
 
@@ -1138,6 +1140,91 @@ Para tolerar una prueba inestable conocida durante un tiempo, añade tú mismo u
 - El archivo solo se lee desde dentro del proyecto. Un enlace simbólico o una unión que salga fuera se rechaza.
 - El archivo solo cambia el enrutamiento de la reparación. No puede activar una herramienta, un comando ni un permiso.
 
+## Ajustes de v0.6.0
+
+La versión 0.6.0 añade los ajustes siguientes. Sus valores por defecto mantienen el comportamiento
+existente: la exportación de telemetría está desactivada, el modo lector de pantalla está
+desactivado y no se añade ninguna raíz externa de espacio de trabajo.
+
+### Exportación a OpenTelemetry (`otel_*`)
+
+`otel_enabled`, `otel_endpoint`, `otel_headers_env` y `otel_include_prompts` controlan una
+exportación de trazas opcional por OTLP/HTTP JSON. La exportación es asíncrona y de mejor
+esfuerzo, y nunca bloquea el bucle del agente.
+
+- **Desactivada por defecto.** `otel_enabled = false` hasta que la actives. Las cuatro claves
+  `otel_*` son ajustes de ejecución: el `.pedacito.toml` de un proyecto no puede definirlas hasta
+  que ejecutes `pedacito trust`.
+- **Sin credenciales en la URL.** `otel_endpoint` debe ser una URL `http://` o `https://`. Se
+  rechaza una URL que lleve nombre de usuario o contraseña.
+- **Cabeceras solo por nombre de variable.** `otel_headers_env` indica el nombre de una variable de
+  entorno que contiene cabeceras `clave=valor` separadas por comas. Guarda en la configuración el
+  nombre de la variable, nunca la credencial.
+- **Texto de prompts desactivado por defecto.** `otel_include_prompts = false` mantiene el texto de
+  prompts y respuestas fuera de los spans. Si lo pones en `true`, ese texto se incluye, pero todos
+  los atributos siguen depurados de secretos.
+
+```toml
+[universal]
+otel_enabled = true
+otel_endpoint = "http://127.0.0.1:4318/v1/traces"
+otel_headers_env = "MY_OTLP_HEADERS"   # define MY_OTLP_HEADERS en tu shell antes de iniciar Pedacito
+```
+
+### Modo lector de pantalla (`screen_reader_mode`)
+
+Con `screen_reader_mode = true` (por defecto `false`), la TUI imprime texto plano lineal con las
+etiquetas `[STATUS]`, `[TOOL]`, `[DIFF]` y `[PERMISSION]`, y no dibuja movimientos de cursor, marcos
+de caja ni animaciones. La TUI también entra en este modo cuando cualquiera de las variables
+siguientes vale `1`, `true`, `yes` u `on`:
+
+- `ACCESSIBLE` o `PEDACITO_SCREEN_READER`. La TUI las lee directamente, así que no tocan la
+  configuración.
+- `PEDACITO_SCREEN_READER_MODE` define la clave de configuración en sí, mediante la sobrescritura
+  habitual `PEDACITO_<CLAVE>`.
+
+También puedes iniciarlo con `pdc tui --screen-reader` o alternarlo con `/a11y`.
+
+### Raíces del espacio de trabajo (`workspace_roots`, `workspace_manifest`)
+
+Los miembros de un monorepo dentro del proyecto se descubren automáticamente. Los repositorios
+externos se añaden de forma explícita, y la regla de confianza depende de dónde se declaren:
+
+- **`workspace_roots`** es una lista de rutas, relativas al proyecto o absolutas. Ponla en tu
+  **configuración de usuario**. Es un ajuste de ejecución, así que el `.pedacito.toml` de un proyecto
+  no puede añadir un directorio fuera del árbol.
+- **Las raíces del manifiesto** vienen de `.pedacito/workspace.toml` o del archivo que indique
+  `workspace_manifest`. Solo se leen cuando ese manifiesto es de confianza. Un manifiesto no
+  confiable no añade raíces. `workspace_manifest` también es un ajuste de ejecución.
+
+```toml
+# configuración de usuario
+[universal]
+workspace_roots = ["/home/me/src/shared-lib"]
+```
+
+### Política de equipo gestionada
+
+Un administrador puede instalar un archivo de política para toda la máquina. Es un límite superior
+controlado por el administrador: Pedacito lo lee, pero nunca lo escribe.
+
+- **Ubicación.** `managed_policy_path()` en `pedacito/team_policy.py` devuelve
+  `%PROGRAMDATA%\pedacito\managed_policy.toml` en Windows y `/etc/pedacito/managed_policy.toml` en
+  los demás sistemas.
+- **Sustitución.** La variable de entorno `PEDACITO_MANAGED_POLICY` reemplaza esa ruta. No es una
+  clave de configuración.
+- **Límites.** Se rechaza un archivo de más de 1 000 000 de bytes, un enlace simbólico, un punto de
+  reanálisis (reparse point) o un archivo mal formado, y las capacidades que modifican datos fallan
+  en cerrado. Un archivo ausente equivale a una política vacía.
+
+### Idiomas de la interfaz (`language`)
+
+`language` acepta `en`, `es`, `fr`, `de`, `pt-br`, `ja` y `zh`. Solo cambia la interfaz (menús,
+mensajes y elementos visuales), cargada desde `pedacito/locales/<código>.json`. La documentación
+completa en Markdown existe solo en inglés y en español, así que los otros cinco idiomas son solo de
+interfaz. Consulta [Idioma y localización](#idioma-y-localización-language-llm_reply_language) para
+ver cómo se elige el valor.
+
 ## Referencia de configuración
 
 `pedacito config` lista cada ajuste con su valor y origen; `pedacito
@@ -1207,6 +1294,7 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `allow_diff` | true | Acción `diff` de solo lectura. |
 | `disable_thinking` | false | Pide el modo sin razonamiento usando el interruptor de la familia del modelo; los bloques de salida se eliminan en cualquier caso. |
 | `default_profile` | `""` | Perfil usado cuando no se da `--profile`. |
+| `default_persona` | `""` | Persona aplicada a `ask`/`chat` (y a los nodos de un workflow sin persona) cuando no se da `--persona`: un nombre de `.pedacito/agents/NAME.md`, del directorio de agentes del usuario o una persona incluida (`planner`, `builder`, `reviewer`, `tester`, `documenter`). Una persona solo puede reducir permisos, herramientas y presupuestos. |
 | `scout_profile` | `""` | Perfil cuyo cliente ejecuta los pasos de búsqueda de la recolección mientras el perfil activo (arquitecto) planifica y edita; vacío = sin scout. |
 | `specialties` | `()` | En qué es bueno el modelo de este perfil, p. ej. `["coding", "testing_qa"]`; vacío = la tarjeta del modelo las detecta (heurísticas de nombre + biblioteca de arquitecturas + seis microsondas). Una lista explícita siempre gana sobre la tarjeta. Consulta [Enrutamiento automático por especialista](ARCHITECTURE.md#enrutamiento-automático-por-especialista). |
 | `auto_route_specialties` | false | Enruta cada tarea al perfil especialista que mejor coincida en los límites de las tareas (transferencia limpia de VRAM en un servidor local); `--auto-route` / `--no-auto-route` lo alternan por ejecución. |
@@ -1258,7 +1346,12 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `update_channel` | `"stable"` | Qué versiones de PyPI cuentan como "la más reciente": `"stable"` ignora las etiquetas pre/dev/rc/alpha/beta; `"any"` las incluye. `PEDACITO_UPDATE_CHANNEL` la anula como cualquier otro ajuste. Consulta [Actualización](INSTALLATION.md#actualización). |
 | `show_update_reminder` | true | Muestra un recordatorio de desarrollo activo de una línea al salir de sesiones interactivas de TUI/chat (nunca en `--headless`, `--json`, `rpc`, `acp` o tuberías sin TTY) y un aviso sutil y descartable en la GUI que recuerda ejecutar `pedacito update` con regularidad. `false` lo desactiva. |
 | `picard_mode` | false | Modo cosmético Capitán Picard: cambia las etiquetas de los botones de enviar, Aceptar, Guardar, Aplicar, Ejecutar y Confirmar en la GUI/TUI a `'Hágalo así.'` (`'Make it so.'` en inglés), conservando la etiqueta original en el tooltip del botón; `/picard [on\|off]` en la TUI lo alterna en vivo. |
+| `screen_reader_mode` | false | TUI para lectores de pantalla: salida lineal de texto plano con líneas `[STATUS]`, `[TOOL]`, `[DIFF]` y `[PERMISSION]`, sin marco de pantalla completa, sin movimiento del cursor, dibujo de cajas ni animaciones; se respeta `NO_COLOR`. También se activa con `ACCESSIBLE=1` o `PEDACITO_SCREEN_READER=1`, con `pdc tui --screen-reader`, y se alterna en la TUI con `/a11y [on\|off\|status]`. |
 | `log_events` / `keep_events` | true / 20 | Telemetría JSONL local bajo `.pedacito/events/`. |
+| `otel_enabled` | false | Activa la exportación asíncrona de trazas OTLP/HTTP depuradas. Está desactivada por defecto; un archivo de proyecto solo puede activar esta conexión de red después de `pedacito trust`. |
+| `otel_endpoint` | `""` | URL del colector de trazas OTLP/HTTP, por ejemplo `http://127.0.0.1:4318/v1/traces`. Solo se aceptan URLs HTTP(S) sin credenciales incrustadas. |
+| `otel_headers_env` | `""` | Nombre de una variable de entorno con cabeceras OTLP separadas por comas (`clave=valor`). Guarda aquí el nombre de la variable, nunca el valor de la credencial. |
+| `otel_include_prompts` | false | Incluye contenido de prompts/respuestas en las trazas exportadas solo cuando se activa explícitamente. Todos los atributos se depuran de secretos; de forma predeterminada no se exportan prompts. |
 | `summary_workers` / `refresh_summaries` | 0 / 12 | Resúmenes concurrentes (0 = automático: alojado 4, local 1); unidades vueltas a resumir tras una tarea. |
 | `summary_batch` | 1 | Unidades cortas resumidas N por petición durante la indexación (menos viajes de ida y vuelta; las líneas sin analizar recurren a peticiones individuales). |
 | `max_observation_tokens` | 0 | Techo de una observación que no es de lectura, en tokens (0 = automático: un cuarto de la ventana, 300-2200). Una observación por encima del techo (run, run_test, grep, diff, fetch, diagnose, serve) se vuelca a `.pedacito/scratch/*.log` (v0.3.3) y el modelo recibe el inicio, el final y el nombre del archivo para usar `read` o `grep` bajo demanda. |
@@ -1297,13 +1390,23 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `max_tokens_plan` | `2000` | Presupuestos de las dos llamadas de andamiaje sin presupuesto de respuesta existente. |
 | `max_tokens_build` | `8000` | Presupuesto de tokens de salida para la llamada de construcción del andamiaje. |
 | `stream_usage` | `true` | Pide al servidor que informe el uso también en las respuestas en streaming (`stream_options.include_usage` de OpenAI); sin él, los números de tokens, costo y aciertos de caché de la fase de respuesta son desconocidos. |
-| `language` | `"en"` | Idioma de la interfaz: "en" o "es". |
+| `language` | `"en"` | Idioma de la interfaz: "en", "es", "fr", "de", "pt-br", "ja" o "zh". |
 | `llm_reply_language` | `"match_ui"` | En qué idioma escribe el modelo sus explicaciones en prosa. |
 | `benchmarks_dir` | `""` | Carpeta padre de los proyectos de benchmark de modelos integrados. |
 | `profiles` | `{}` | Perfiles de modelo con nombre (tablas `[profiles.NAME]`); administrados por la pestaña Profiles y `pedacito models`. |
 | `active_profile` | `''` | Nombre del perfil seleccionado para esta ejecución (definido por `--profile` / `default_profile`). |
 | `active_tier` | `''` | Nivel de presupuestos resuelto para esta ejecución (a partir de `tier` o del nombre del modelo). |
 | `model_size_bytes` | `0` | Tamaño de los pesos del modelo informado por el servidor, usado por la estimación de huella; 0 cuando se desconoce. |
+| `provider` | `""` | Etiqueta del runtime o del proveedor de este servidor (`lemonade`, `llama-server`, `strata`, `avalon`, `local-moe`, `lmstudio`, `ollama`, ...). Elige los endpoints de control del servidor y el perfil de ejecución. Vacío = se deduce del nombre del perfil y del endpoint. |
+| `auto_evict_servers` | `true` | Antes de una ejecución en un servidor local, descarga los modelos residentes en los demás servidores locales. Cada servidor se sondea con un tiempo límite de 1.5 s. |
+| `load_wait_seconds` | `240` | Segundos de espera mientras el servidor carga un modelo (descarga y lectura desde disco). |
+| `kv_cache_bytes_per_token` | `0` | Bytes de caché KV por token medidos. `0` = estimar a partir del tamaño del modelo. Un valor distinto de cero omite tanto el proxy de tamaño como el ajuste por cuantización. |
+| `auto_fit` | `true` | Ajusta cada presupuesto de tokens a la ventana de contexto real antes de cada ejecución: reduce los presupuestos excesivos y los amplía cuando hay espacio. |
+| `auto_detect_context` | `true` | Sondea al servidor para conocer su longitud de contexto configurada y la usa en lugar de `context_tokens`, salvo que definas esa clave explícitamente. `false` usa tu archivo tal cual. |
+| `sampler` | `{}` | Parámetros extra del muestreador (`top_k`, `min_p`, `repeat_penalty`, `seed`, `stop`, ...) que se fusionan tal cual en cada cuerpo de `/chat/completions`. `model`, `messages` y `stream` no se pueden sobrescribir. |
+| `thinking_suffix` | `""` | Interruptor suave que se añade al último mensaje, como `/no_think`. Vacío = automático (`/no_think` solo para Qwen3 y SmolLM3). |
+| `reasoning_effort` | `"default"` | `default` no envía ningún campo. `low`, `medium` y `high` se reenvían como `reasoning_effort` en los modelos que lo exponen. |
+| `gui_theme` | `"slate"` | Esquema de color de `pedacito gui`. Los nombres desconocidos vuelven al valor integrado por defecto. Consulta [Esquemas de color](#esquemas-de-color). |
 
 </details>
 
@@ -1326,10 +1429,14 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `extra_extensions` | `[]` | Extensiones extra que tratar como archivos de referencia, p. ej. [".jinja", ".proto"]. |
 | `max_reference_bytes` | `2000000` | Por encima de este tamaño un archivo de referencia se registra solo por nombre y encabezado. |
 | `summarise_references` | `false` | Resume los archivos de referencia (markdown, JSON, ...) en lugar de listar solo su estructura. |
+| `index_watch` / `index_watch_debounce_ms` | `false` / `500` | Mantiene el almacén de índice SQLite (`.pedacito/index.db`) al día con las ediciones de archivos entre reconstrucciones manuales; el periodo de silencio (ms) que agrupa ráfagas de guardado en una sola reindexación AST incremental. |
 | `use_project_instructions` | `true` | Incluye el PEDACITO.md / AGENTS.md / CLAUDE.md del repositorio en cada prompt. |
+| `max_instruction_chars` | `2000` | Tope del archivo de instrucciones del proyecto que se inyecta en cada prompt. |
 | `manage_gitignore` | `true` | En la primera ejecución, agrega .pedacito/ al .gitignore del proyecto. |
 | `create_ignore_file` | `true` | En la primera ejecución, crea un .pedacitoignore comentado. |
 | `default_projects_dir` | `""` | Carpeta padre donde se abren los proyectos nuevos por defecto (`pedacito new NAME`, el `/new` de la TUI y el navegador de carpetas de la GUI). Vacío significa el directorio actual o el padre del proyecto abierto; se expande `~`. |
+| `workspace_roots` | `[]` | Raíces de repositorios externos (relativas al proyecto o absolutas) para coordinar con este proyecto como un espacio de trabajo multi-repo. Los miembros del monorepo dentro del árbol se descubren automáticamente desde `pyproject.toml`, `package.json`, `Cargo.toml` y `go.work`; estas son raíces hermanas/fuera del árbol, por lo que es un ajuste de `EXEC_FIELDS`: un `.pedacito.toml` no confiable no puede montar un directorio externo sin `pedacito trust`. |
+| `workspace_manifest` | `""` | Ruta alternativa a un manifiesto de espacio de trabajo: un TOML estilo `.pedacito/workspace.toml` que enumera raíces externas (`[[roots]]` con `alias`, `path` y, opcionalmente, `package_name`, `language`, `policy_file`, `read_only`). Relativa al proyecto o absoluta; solo si es confiable (también `EXEC_FIELDS`). |
 | `use_ripgrep` | `true` | Usa ripgrep para `grep` cuando está instalado (mismo formato de salida). |
 
 </details>
@@ -1354,6 +1461,9 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `max_skill_catalog_chars` | `900` | Tope del bloque del catálogo de skills en los prompts. |
 | `subagent_max_steps` | `8` | Límite de pasos de búsqueda para un subagente `task`. |
 | `max_fetch_chars` | `6000` | Tope del texto de página obtenida que se devuelve al modelo. |
+| `flat_map_token_budget` | `4000` | Usa el mapa plano completo cuando cabe en esta cantidad de tokens; si no, recurre a tarjetas por archivo y deja que el modelo baje con `outline`. |
+| `max_gathered_chars` | `24000` | Límite duro del código fuente que puede acumular la fase de recolección. |
+| `max_read_tokens` | `1200` | Presupuesto de tokens por observación para `read` y `context` durante la recolección, aplicado antes de mostrar el código fuente. |
 
 </details>
 
@@ -1439,5 +1549,11 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `session_auto_archive_days` | `30` | `pdc sessions gc` archiva automáticamente las sesiones no fijadas cuya última actividad es anterior a este número de días. Una sesión fijada nunca se toca. `0` desactiva el archivado automático. |
 | `session_tool_output_gc_days` | `14` | `pdc sessions gc` sustituye la salida voluminosa de los turnos `tool` anteriores a este número de días por un recibo breve. Los turnos `summary`, `user` y `assistant` nunca se tocan. `0` desactiva la compactación de la salida de herramientas. |
 | `scratch_max_age_days` | `7` | `pdc sessions gc` elimina los archivos `.pedacito/scratch/*.log` más antiguos que este número de días. Se omiten los enlaces simbólicos y los junctions. `0` desactiva la limpieza de scratch. |
+| `taint_mode` | `"warn"` | Política de cuarentena para observaciones externas no confiables: `off`, `warn` o `strict`. Consulta [Modo de contaminación / cuarentena](#modo-de-contaminación--cuarentena-taint_mode). |
+| `packages_enabled` | `true` | Descubre los paquetes instalados. Los hooks y codemods de paquetes también requieren un manifiesto de confianza. |
+| `allow_package_hooks` | `false` | Permite los hooks de paquetes. Solo se ejecutan desde un manifiesto de confianza, y una configuración de proyecto no puede definir esta clave. |
+| `allow_package_codemods` | `false` | Permite los codemods de paquetes, con las mismas reglas que `allow_package_hooks`. |
+| `package_registries` | `[]` | Índices de registro estáticos que leen `pdc pkg search` y `pdc pkg install`, en orden. Consulta [Registros de paquetes](#registros-de-paquetes-package_registries). |
+| `safe_mode` | `false` | Interruptor de solo lectura solo en tiempo de ejecución, activado con `--safe-mode`. Un archivo de configuración o una variable `PEDACITO_*` no pueden fijarlo. Consulta [Modo seguro](#modo-seguro-safe_mode---safe-mode). |
 
 </details>

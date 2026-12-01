@@ -53,7 +53,8 @@ def _run(root, spec, *, task_result=None, gate_green=True, gate_report="",
                             lambda r, c, i, s, ch: (gate_green, gate_report,
                                                     gate_fingerprint))
         monkeypatch.setattr(goal_loop, "_run_verifier",
-                            lambda client, cond, timeout_s=5.0: (True, "ok"))
+                            lambda client, cond, timeout_s=5.0,
+                            evidence="", max_tokens=256: (True, "ok"))
     return goal_loop.run_goal_loop(root, cfg, client, idx, spec,
                                    cancel_event=cancel_event, **kw)
 
@@ -153,3 +154,82 @@ def test_loop_sandbox_gate_refuses_unattended_without_backend(tmp_path, monkeypa
     monkeypatch.setattr(agent_mod, "Agent", _FakeAgent)
     with pytest.raises(sandbox.SandboxRefused):
         goal_loop.run_goal_loop(tmp_path, cfg, object(), object(), spec)
+
+
+# --------------------------------------------------------------------------- #
+# deterministic gates (R2-03)                                                 #
+# --------------------------------------------------------------------------- #
+
+def test_deterministic_gates_green_when_impacted_tests_pass(tmp_path, monkeypatch):
+    """R2-03: a passing `run_impacted` description must NOT be appended to the
+    failure reasons -- otherwise green is permanently False whenever a test
+    runner exists but `verify_cmd` is omitted."""
+    import pedacito.diagnostics as diagnostics_mod
+    import pedacito.testsel as testsel_mod
+
+    monkeypatch.setattr(diagnostics_mod, "run_changed",
+                        lambda root, cfg, changed: (True, ""))
+    monkeypatch.setattr(
+        testsel_mod, "run_impacted",
+        lambda idx, cfg, changed: (
+            True, "all good",
+            "`pytest -q tests/test_x.py` -- impacted tests: "
+            "tests/test_x.py (named after x.py)"))
+
+    green, report, digest = goal_loop._run_deterministic_gates(
+        tmp_path, Config(), object(), goal_loop.GoalSpec(condition="c"),
+        ["a.py"])
+    assert green is True
+    assert report == ""
+
+
+def test_deterministic_gates_red_reports_failing_impacted_tests(
+        tmp_path, monkeypatch):
+    import pedacito.diagnostics as diagnostics_mod
+    import pedacito.testsel as testsel_mod
+
+    monkeypatch.setattr(diagnostics_mod, "run_changed",
+                        lambda root, cfg, changed: (True, ""))
+    monkeypatch.setattr(
+        testsel_mod, "run_impacted",
+        lambda idx, cfg, changed: (
+            False, "FAILED", "`pytest -q tests/test_x.py` -- impacted tests"))
+
+    green, report, digest = goal_loop._run_deterministic_gates(
+        tmp_path, Config(), object(), goal_loop.GoalSpec(condition="c"),
+        ["a.py"])
+    assert green is False
+    assert "tests:" in report
+    assert "FAILED" in report
+
+
+# --------------------------------------------------------------------------- #
+# verifier (R2-04)                                                            #
+# --------------------------------------------------------------------------- #
+
+def test_run_verifier_includes_evidence_and_raises_token_budget(tmp_path):
+    """R2-04: the verifier prompt carries workspace evidence and the reply
+    budget is raised (with thinking disabled) so reasoning models emit their
+    YES/NO verdict instead of truncating mid-thought."""
+    captured: dict = {}
+
+    class _FakeClient:
+        def chat(self, messages, **kwargs):
+            captured["messages"] = messages
+            captured["kwargs"] = kwargs
+            return "YES: count() is present"
+
+    met, reason = goal_loop._run_verifier(
+        _FakeClient(), "add count() to Ledger",
+        evidence="Changed files:\n  ledger.py\n\nDiff snippet:\n--- ledger.py")
+    assert met is True
+    user = captured["messages"][1]["content"]
+    assert "ledger.py" in user
+    assert captured["kwargs"].get("max_tokens", 0) >= 256
+    assert captured["kwargs"].get("disable_thinking") is True
+
+
+def test_run_verifier_no_client_is_not_met():
+    met, reason = goal_loop._run_verifier(None, "c")
+    assert met is None
+    assert "no verifier" in reason

@@ -12,7 +12,8 @@ word found in a unit's NAME counts for far more than one found in prose, so
 `find retry` ranks `retry_with_backoff` above a function that merely mentions
 retrying, while an error string or config key still matches through the
 sidecar even when summaries were never generated (`--no-summaries`). The
-sidecar ships inside index.json, so body scoring never waits on hydration:
+sidecar ships inside the index (``.pedacito/index.db``), so body scoring never
+waits on hydration:
 the ranking is identical whether or not the unit's source has been read from
 disk. Zero model calls: it replaces the embeddings round-trip that used to
 be the only fuzzy search, and usually beats chat-model embeddings at it.
@@ -108,7 +109,8 @@ class BM25Index:
         calls = " ".join(getattr(c, "calls", ()) or ())
         # The persisted lexical sidecar (chunker.lex): the unit's identifier,
         # docstring/comment, string-literal and dict-key words, captured at
-        # chunking time and shipped inside index.json. Scoring it here keeps
+        # chunking time and shipped inside the index (``index.db``). Scoring it
+        # here keeps
         # body-word search (error strings, config keys, internal calls)
         # working with --no-summaries, and the ranking is identical whether
         # or not a loaded Index has hydrated source from disk yet -- the

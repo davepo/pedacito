@@ -2,7 +2,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.5.4-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.6.0-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -61,6 +61,23 @@ Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
 
+## What's new in 0.6.0
+
+**v0.6.0** is a platform release. It moves the project index to SQLite with FTS5 search, adds multi-repo workspaces, declarative agent personas and resumable workflows, editor extensions over ACP, opt-in telemetry, managed team policy, shared model packs, more UI languages, high-contrast themes and a screen-reader mode:
+
+| Feature | Summary | Docs link |
+|---|---|---|
+| **SQLite FTS5 index (v0.6.0)** | The project index lives in `.pedacito/index.db`, a SQLite WAL store with FTS5 full-text search over chunks. It is benchmarked at 100k files, and an incremental AST watcher re-indexes only the files that changed. A legacy `.pedacito/index.json` is detected and rebuilt into `index.db`. | [ARCHITECTURE.md](docs/ARCHITECTURE.md#v060-architecture) |
+| **Multi-repo & monorepo workspaces (v0.6.0)** | `pedacito workspace init\|list\|status\|index` indexes in-tree members (pyproject.toml, package.json workspaces, Cargo.toml, go.work) and external sibling roots from `.pedacito/workspace.toml` (trusted with `pedacito trust`) or the `workspace_roots` setting. Symbols and imports resolve across repositories. | [USAGE.md](docs/USAGE.md#v060-features) |
+| **Personas & workflow DAGs (v0.6.0)** | `--persona NAME` on `ask` and `chat` loads a Markdown persona, which can only narrow permissions, tools and budgets. `pedacito workflow list\|validate\|run\|resume\|status` runs specs from `.pedacito/workflows/` with atomic per-node checkpoints, one shared budget and resume. Mutating nodes need an active OS sandbox. | [USAGE.md](docs/USAGE.md#v060-features) |
+| **Editor extensions over ACP (v0.6.0)** | Thin VS Code and Zed extensions wrap `pedacito acp` (JSON-RPC 2.0). `extensions/acp-registry/pedacito.json` is the ACP registry entry. None of the TypeScript ships in the Python wheel. | [ARCHITECTURE.md](docs/ARCHITECTURE.md#v060-architecture) |
+| **Opt-in OpenTelemetry (v0.6.0)** | Off by default. With `otel_enabled`, Pedacito exports scrubbed OTLP/HTTP JSON traces asynchronously and best effort. The endpoint cannot carry credentials, headers come from the environment variable named in `otel_headers_env`, and prompt text is sent only with `otel_include_prompts`, still scrubbed for secrets. | [CONFIG.md](docs/CONFIG.md#v060-settings) |
+| **Managed team policy (v0.6.0)** | An administrator's policy file sets an immutable upper bound that project, workspace and persona policy cannot exceed. Pedacito never writes it. It is read from `PEDACITO_MANAGED_POLICY` or the system path (`%PROGRAMDATA%\pedacito\managed_policy.toml` on Windows), and capped at 1,000,000 bytes. | [SECURITY.md](docs/SECURITY.md#v060-trust-boundaries) |
+| **Shared model packs (v0.6.0)** | `pedacito models pack export\|import\|list` moves model profiles and calibration cards between machines. Use `--pack-profile NAME` (repeatable), `--out FILE` on export and `--apply` on import. Credentials and secret keys are stripped on export. | [USAGE.md](docs/USAGE.md#v060-features) |
+| **Community UI locales (v0.6.0)** | The interface adds **FR, DE, PT-BR, JA and ZH** catalogs. They cover UI strings only; full docs stay in EN and ES. Choose a language with `--lang`, `/lang`, `PEDACITO_LANG` or the `language` setting. | [CONTRIBUTING.md](docs/CONTRIBUTING.md#community-locales-versus-full-doc-mirrors) |
+| **High-contrast themes (v0.6.0)** | The `high_contrast_dark` and `high_contrast_light` GUI themes (`gui_theme`) meet WCAG AAA text contrast of 7:1 or higher. | [CONFIG.md](docs/CONFIG.md#v060-settings) |
+| **Screen-reader TUI (v0.6.0)** | `pdc tui --screen-reader`, `ACCESSIBLE=1`, `PEDACITO_SCREEN_READER=1` or `screen_reader_mode` gives linear output: no frame, no box art, no ANSI color, cp1252-safe, with `[STATUS]`, `[TOOL]`, `[DIFF]`, `[PERMISSION]`, `[ERROR]` and `[ANSWER]` tags. `/a11y on\|off\|status` toggles it in a running TUI. | [USAGE.md](docs/USAGE.md#v060-features) |
+
 ## What's new in 0.5.4
 
 **v0.5.3** and **v0.5.4** ship together in one release, **0.5.4**. It adds session search and retention, worktree merge-back, GPU lease wait telemetry, a busy-session prompt queue, multi-session GUI tabs, the TUI `Ctrl+K` switcher, Auto-loop verification fixes, and shareable Debug Reports:
@@ -105,6 +122,8 @@ Full notes: [CHANGELOG.md](CHANGELOG.md#v052--2026-11-29).
 | **Stale-only recalibration** | A **Re-calibrate Stale Only** button and compact profile-card chips (Fresh/Stale/Uncalibrated, tok/s, edit-clean%) re-measure only the local models whose card is missing or stale. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
 | **Local cron scheduler** | `pedacito schedule` runs local, cron-style tasks (`list`, `add`, `remove`, `run-once`, `start`) from a per-user `schedules.json`. Every run is worktree-isolated, D14 sandbox-gated and budget-capped. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
 | **Debounced file watcher** | `pedacito watch` runs a task when matching files change, with a configurable debounce. The `os.scandir` snapshotter skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks, and each triggered run goes through the same worktree + sandbox + budget guard. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Agent personas & workflow DAGs** | `pedacito workflow list\|validate\|run\|resume\|status` runs inert TOML/YAML DAGs from `.pedacito/workflows/` with declarative `.pedacito/agents/*.md` personas, bounded parallel helpers and blackboard handoffs. `--persona NAME` applies a persona to `ask`/`chat`; a persona can only narrow permissions, tools and budgets. State is redacted and resumable per node under one shared cost/time budget. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Multi-repo & monorepo workspaces** | `pedacito workspace init\|list\|status\|index` discovers in-tree monorepo members (`pyproject.toml`, `package.json`, `Cargo.toml`, `go.work`) and trusted external roots from `.pedacito/workspace.toml`, indexes each root separately, and resolves cross-repo imports/symbols through repo-qualified `alias::rel` keys. Per-package policies can only narrow the workspace policy. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
 | **Desktop & webhook notifications** | `notify_desktop`, `notify_bell`, `notify_gui` and `notify_webhook_url` fire on done/failed/permission/budget events (redacted, desktop tools only). | [CONFIG.md](docs/CONFIG.md) |
 | **Prompt recipes** | `pedacito recipe list\|show\|run` runs bundled `review-pr`, `add-tests`, `fix-lint` and `explain-arch` prompts, or your own `.pedacito/recipes/*.toml`; `--var K=V` fills placeholders and `--dry-run` prints offline. | [USAGE.md](docs/USAGE.md#prompt-recipes) |
 | **Redacted doctor bundle** | `pedacito doctor --bundle [OUT_ZIP]` writes a deterministic diagnostic ZIP with the environment, sandbox, extras, profiler snapshot and last five events, all redacted; no source, `.env` or raw secret is included. | [SECURITY.md](docs/SECURITY.md#prompt-recipes-doctor-bundles-and-safe-mode-v042) |

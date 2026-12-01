@@ -1,6 +1,7 @@
 /* pedacito gui -- one file, no external assets, works offline.
-   Nine crisp schemes: five clean modern ones (three dark, two light) plus
-   four high-craft 1990s palettes (two dark, two light). The default (no
+   Eleven crisp schemes: five clean modern ones (three dark, two light),
+   four high-craft 1990s palettes (two dark, two light), and two WCAG AAA
+   high-contrast schemes (one dark, one light). The default (no
    attribute, or data-theme="slate") is GitHub Dark. The legacy alias names
    (mocha, sage, parchment, clay, nightshade) are gone; a saved preference
    carrying one of them simply falls back to that default. theme.js applies
@@ -212,6 +213,46 @@ html[data-theme="windbreaker"] #topbar {
     #ffca28 50% 75%, #7c4dff 75% 100%) 1;
 }
 
+/* ------------------------------------------------ high contrast (WCAG AAA) --
+   Two accessibility schemes. Every text token meets WCAG AAA (7:1 or more)
+   against the page, panel and raised surfaces; borders stay at 3:1 or more
+   so controls remain visible. No gradients, no tinted text. */
+
+/* High contrast dark -- pure black page, white text, bright status hues */
+html[data-theme="high_contrast_dark"] {
+  --bg: #000000; --panel: #0d0d0d; --panel2: #1a1a1a; --panel3: #262626;
+  --line: #a6a6a6; --line2: #d6d6d6;
+  --text: #ffffff; --muted: #d6d6d6; --soft: #1a1a1a;
+  --accent: #7fd4ff; --accent-fg: #000000; --accent-soft: #0a2a3d;
+  --ok: #66ff99; --err: #ff9494; --warn: #ffe680;
+  --cyan: #7fd4ff; --rep: #e0b0ff;
+  --add-bg: #00682e; --del-bg: #9b1c1c;
+  --term-bg: #000000; --term-text: #ffffff; --code-bg: #0d0d0d;
+  --danger-fg: #000000;
+  --ansi-0: #a6a6a6; --ansi-1: #ff9494; --ansi-2: #66ff99;
+  --ansi-3: #ffe680; --ansi-4: #7fd4ff; --ansi-5: #e0b0ff;
+  --ansi-6: #7fe8ff; --ansi-7: #ffffff;
+  --shadow: 0 8px 28px rgba(0, 0, 0, .8);
+  color-scheme: dark;
+}
+/* High contrast light -- pure white page, black text, deep status hues */
+html[data-theme="high_contrast_light"] {
+  --bg: #ffffff; --panel: #f4f4f4; --panel2: #e8e8e8; --panel3: #d9d9d9;
+  --line: #595959; --line2: #2e2e2e;
+  --text: #000000; --muted: #2e2e2e; --soft: #e8e8e8;
+  --accent: #00367a; --accent-fg: #ffffff; --accent-soft: #d6e4f5;
+  --ok: #00501a; --err: #8a0000; --warn: #5a3a00;
+  --cyan: #00525c; --rep: #4b1a8a;
+  --add-bg: #00501a; --del-bg: #8a0000;
+  --term-bg: #ffffff; --term-text: #000000; --code-bg: #f4f4f4;
+  --danger-fg: #ffffff;
+  --ansi-0: #2e2e2e; --ansi-1: #8a0000; --ansi-2: #00501a;
+  --ansi-3: #5a3a00; --ansi-4: #00367a; --ansi-5: #4b1a8a;
+  --ansi-6: #00525c; --ansi-7: #000000;
+  --shadow: 0 8px 24px rgba(0, 0, 0, .25);
+  color-scheme: light;
+}
+
 /* The legacy palette blocks above publish their values under the original
  * names. Map the ten shared tokens onto them so a hand-picked legacy scheme
  * and a Theme Manager palette drive exactly the same CSS. Inline properties
@@ -219,7 +260,8 @@ html[data-theme="windbreaker"] #topbar {
 html[data-theme="light"], html[data-theme="daylight"], html[data-theme="nord"],
 html[data-theme="midnight"], html[data-theme="jazz_solo"],
 html[data-theme="memphis_arcade"], html[data-theme="trapper_keeper"],
-html[data-theme="windbreaker"] {
+html[data-theme="windbreaker"], html[data-theme="high_contrast_dark"],
+html[data-theme="high_contrast_light"] {
   --surface: var(--panel); --surface-alt: var(--panel2);
   --border: var(--line); --success: var(--ok);
   --warning: var(--warn); --danger: var(--err);
@@ -264,9 +306,13 @@ html, body { height: 100%; }
 body {
   margin: 0; background: var(--bg); color: var(--text);
   font: 13px/1.5 var(--font); overflow: hidden;
+  height: 100vh; display: flex; flex-direction: column;
 }
-#root { height: 100%; }
-#shell { display: flex; flex-direction: column; height: 100vh; }
+/* The whole workspace is one viewport-height flex column: `body` -> `#root` ->
+   `#shell`. Everything that scrolls does so inside a `min-height:0` child so
+   no pane can ever grow past `window.innerHeight` (WP-6006C F01/F11). */
+#root { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
+#shell { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; }
 
 button, input, select, textarea {
   font: inherit; color: inherit; background: var(--surface-alt);
@@ -344,6 +390,10 @@ textarea { resize: none; background: var(--surface); }
 #settingsBtn { border-color: var(--border); }
 .lang-switch { display: inline-flex; align-items: center; background: var(--surface-alt);
   border: 1px solid var(--border); border-radius: 999px; padding: 1px; gap: 1px; }
+.lang-switch select { border: 0; background: transparent; color: var(--text);
+  font-size: 11px; font-weight: 700; letter-spacing: .4px; padding: 3px 7px;
+  border-radius: 999px; line-height: 1.1; cursor: pointer; max-width: 150px; }
+.lang-switch select:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 .lang-switch .lang-btn { border: 0; background: transparent; color: var(--muted);
   font-size: 11px; font-weight: 700; letter-spacing: .4px; padding: 3px 7px;
   border-radius: 999px; line-height: 1.1; cursor: pointer; }
@@ -381,7 +431,7 @@ textarea { resize: none; background: var(--surface); }
 /* WP-5403: busy-session prompt queue drawer above the composer */
 #promptQueue { display: flex; flex-direction: column; gap: 4px; margin: 2px 2px 6px;
   padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px;
-  background: var(--surface-alt); }
+  background: var(--surface-alt); max-height: 64px; overflow-y: auto; }
 .queue-head { display: flex; align-items: center; gap: 8px; }
 .queue-head b { flex: none; font-size: 12px; letter-spacing: .3px; text-transform: uppercase; }
 .queue-head .grow, .queue-head span.muted { flex: 1; min-width: 0; }
@@ -412,11 +462,14 @@ textarea { resize: none; background: var(--surface); }
 /* dropdown menus ---------------------------------------------------------- */
 .menuwrap { position: relative; display: inline-flex; }
 .menubtn { display: inline-flex; }
-.dropdown { position: absolute; top: calc(100% + 4px); right: 0; z-index: 60;
+.dropdown { position: fixed; z-index: 200; top: 0; left: 0;
   min-width: 230px; max-width: min(460px, 86vw); background: var(--surface); border: 1px solid var(--line2);
-  border-radius: 8px; box-shadow: var(--shadow); padding: 4px; }
-.menuitem { display: block; width: 100%; text-align: left; border: none;
-  background: transparent; border-radius: 5px; padding: 6px 9px; font-size: 12.5px; }
+  border-radius: 8px; box-shadow: var(--shadow); padding: 4px;
+  max-height: calc(100vh - var(--menu-top, 0px) - 12px); overflow-y: auto; }
+.menuitem { display: block; width: 100%; height: auto !important; min-height: 0;
+  text-align: left; border: none; background: transparent; border-radius: 5px;
+  padding: 3px 9px; font-size: 12px; line-height: 1.35;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .menuitem:hover:not(:disabled) { background: var(--surface-alt); }
 .menuitem:disabled { color: var(--muted); }
 
@@ -425,7 +478,7 @@ textarea { resize: none; background: var(--surface); }
    its two splitters) only participates when #app[data-diff="expanded"];
    otherwise auto-placement collapses the grid to chat + right pane. */
 #app {
-  flex: 1 1 auto; min-height: 0;
+  flex: 1 1 0; min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 6px var(--right);
 }
@@ -474,7 +527,7 @@ textarea { resize: none; background: var(--surface); }
 #threadSel:disabled { opacity: .45; }
 @media (max-width: 900px) {
   #threadSel { max-width: 130px; flex: 1 1 110px; }
-  #topbar { max-width: 100%; min-width: 0; overflow-x: hidden; }
+  #topbar { max-width: 100%; min-width: 0; }
   #tbRow1, #tbRow2, #projectBar, #topRight, #tbRow2 .tb-right {
     flex-wrap: wrap; max-width: 100%; min-width: 0;
   }
@@ -489,7 +542,7 @@ textarea { resize: none; background: var(--surface); }
 
 /* ------------------------------------------------------------------ chat -- */
 #messages { flex: 1 1 0; overflow-y: auto; padding: 12px;
-  display: flex; flex-direction: column; gap: 10px; min-height: 120px; background: var(--bg); }
+  display: flex; flex-direction: column; gap: 10px; min-height: 0; background: var(--bg); }
 .hello { text-align: center; color: var(--muted); padding: 36px 18px; font-size: 13.5px;
   display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .hello h3 { margin: 0 0 4px; font-size: 19px; letter-spacing: .5px; color: var(--text); font-weight: 800; }
@@ -570,7 +623,8 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 
 /* -------------------------------------------------------------- composer -- */
 #composer { border-top: 1px solid var(--border); padding: 8px; background: var(--surface-alt);
-  display: flex; flex-direction: column; gap: 6px; flex: none; position: relative; }
+  display: flex; flex-direction: column; gap: 6px; flex: 0 1 auto; min-height: 0;
+  max-height: 55vh; overflow-y: auto; position: relative; }
 #composer.drop { outline: 2px dashed var(--accent); outline-offset: -4px; }
 #modeTabs { display: flex; gap: 2px; flex: none; }
 #modeTabs button { flex: 1; padding: 6px 4px; font-size: 12px; border: 1px solid var(--border);
@@ -661,9 +715,10 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 #pinnedRow .pin button:hover { color: var(--danger); }
 #pinnedRow .pin-clear { border: none; background: none; color: var(--muted);
   padding: 0 4px; font-size: 11px; text-decoration: underline; cursor: pointer; }
-/* @ autocomplete: floats above the composer textarea so it never covers the
- * caret line; keyboard selection is mirrored in .on. */
-#ctxMenu { position: absolute; z-index: 40; max-height: 290px; overflow-y: auto;
+/* @ autocomplete: a viewport-fixed popover positioned by chat.js from
+ * #input.getBoundingClientRect() (flips up/down and clamps max-height), so it
+ * is never clipped by the chat panel or covered by the session bar. */
+#ctxMenu { position: fixed; z-index: 220; max-height: 360px; overflow-y: auto;
   border: 1px solid var(--border); border-radius: 9px;
   background: var(--surface); box-shadow: 0 10px 28px rgba(0,0,0,.28);
   display: flex; flex-direction: column; padding: 4px; }
@@ -702,7 +757,9 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 .composer-resizer::after { content: ""; width: 36px; height: 3px; border-radius: 2px;
   background: var(--border); transition: background .12s; }
 .composer-resizer:hover::after, .composer-resizer.dragging::after { background: var(--accent); }
-#composerBtns { display: flex; flex-wrap: wrap; row-gap: 6px; column-gap: 8px; align-items: center; }
+#composerBtns { display: flex; flex-wrap: wrap; row-gap: 6px; column-gap: 8px; align-items: center;
+  flex: none; position: sticky; bottom: 0; z-index: 5;
+  background: var(--surface-alt); padding-top: 4px; }
 #composerBtns .composer-toggle { flex: none; padding: 3px 9px; font-size: 11.5px; }
 #composerBtns #sendBtn { margin-left: auto; min-width: 92px; }
 #composerBtns #optsBtn { min-width: 86px; }
@@ -718,9 +775,12 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 /* Options box: a column of two blocks — the auto-fitting field grid, then the
  * wrapping checkbox row. `auto-fill` (not `auto-fit`) keeps one column per field
  * so a text input can never collide with a following checkbox. */
-#optsBox { display: flex; flex-direction: column; gap: 10px; background: var(--surface);
-  border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
-  max-height: 260px; overflow: auto; }
+/* Options box: an anchored overlay above the composer (positioned fixed by
+ * chat.js from the Options button), so opening it never grows the composer or
+ * pushes the send row off the panel (WP-6006C F08). */
+#optsBox { position: fixed; z-index: 210; display: flex; flex-direction: column; gap: 10px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+  max-height: 320px; overflow-y: auto; min-height: 0; }
 .opts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 12px; }
 .opts-checks { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center;
@@ -1344,7 +1404,7 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 /* ------------------------------------------------------------ mobile tabs -- */
 #mobileTabs { display: none; }
 @media (max-width: 980px) {
-  body { overflow-x: hidden; overflow-y: auto; }
+  body { overflow: hidden; }
   #shell { max-width: 100vw; overflow-x: hidden; }
   #topbar { padding: 5px 8px 0; max-width: 100%; min-width: 0; }
   #projectBar { flex: 1 1 100%; flex-wrap: wrap; max-width: 100%; min-width: 0; }
@@ -1352,14 +1412,17 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
   #topRight { flex: 1 1 100%; justify-content: flex-start; flex-wrap: wrap; max-width: 100%; min-width: 0; gap: 5px; }
   #tbRow2 { margin: 0 -8px; padding: 3px 8px 4px; flex-wrap: wrap; max-width: calc(100% + 16px); min-width: 0; }
   #tbRow2 .tb-right { margin-left: 0; flex-wrap: wrap; max-width: 100%; min-width: 0; }
-  #app { display: block; flex: 1 1 auto; min-height: 0; max-width: 100%; }
+  /* Single-pane mode: one visible panel fills the remaining viewport height
+     through the flex column, never a brittle `height: calc(100vh - 210px)`. */
+  #app { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; max-width: 100%; }
   #app > .splitter { display: none !important; }
   #app > .panel, #app > .panelcol { display: none !important; margin: 0; border-radius: 0;
-    border-left: none; border-right: none; height: calc(100vh - 210px); }
+    border-left: none; border-right: none; flex: 1 1 0; min-height: 0; }
   body[data-view="chat"] #chatPanel,
   body[data-view="diff"] #diffPanel,
   body[data-view="diff"] #app[data-diff="none"] #chatPanel,
-  body[data-view="right"] #rightPane { display: flex !important; }  #mobileTabs { display: flex; border-top: 1px solid var(--border); background: var(--surface); flex: none; }
+  body[data-view="right"] #rightPane { display: flex !important; }
+  #mobileTabs { display: flex; border-top: 1px solid var(--border); background: var(--surface); flex: none; }
   #mobileTabs button { flex: 1; border: none; border-radius: 0; padding: 10px; background: transparent; }
   #mobileTabs button.on { color: var(--accent); font-weight: 700;
     box-shadow: 0 2px 0 var(--accent) inset; }
@@ -1518,8 +1581,9 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
    unfold the drawer. The context bar fills green -> amber -> red. */
 #telemetryBar { flex: none; border-top: 1px solid var(--border);
   background: var(--surface); font-size: 11.5px; }
-.tele-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+.tele-row { display: flex; align-items: center; gap: 12px; flex-wrap: nowrap; overflow-x: auto;
   padding: 4px 12px; cursor: pointer; user-select: none; }
+.tele-row > * { flex: none; }
 .tele-row:hover { background: var(--surface-alt); }
 .tele-item { white-space: nowrap; color: var(--muted); }
 .tele-item b { color: var(--text); font-weight: 600; }
@@ -1668,7 +1732,17 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 
 /* GUI session tabs and the collapsible Sessions sidebar (WP-5402). */
 #sessionArea { flex: none; border-bottom: 1px solid var(--border); background: var(--surface); }
-.session-bar { display: flex; align-items: center; gap: 4px; padding: 4px 8px; overflow-x: auto; min-width: 0; }
+/* The tabs live in their own horizontally scrollable track; #newGuiSession and
+   #sessionsToggle are pinned (flex:none) beside it so 11+ tabs never crush the
+   trailing buttons into vertical 1-char columns (WP-6006C F03). */
+.session-bar { display: flex; align-items: center; gap: 4px; padding: 4px 8px; min-width: 0; flex-wrap: nowrap; }
+.session-tabs { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 4px;
+  overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
+.sess-scroll { flex: none; width: 22px; height: 22px; padding: 0; line-height: 1;
+  border: 1px solid var(--border); border-radius: 5px; background: var(--surface-alt);
+  color: var(--muted); font-size: 14px; cursor: pointer; }
+.sess-scroll:hover { color: var(--text); border-color: var(--muted); }
+#newGuiSession, #sessionsToggle { flex: none; white-space: nowrap; }
 .sess-tab { display: flex; align-items: center; flex: none; max-width: 240px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-alt); }
 .sess-tab.on { border-color: var(--accent); background: var(--accent-soft); }
 .sess-tab-main { display: flex; align-items: center; gap: 6px; min-width: 0; border: 0; background: transparent; padding: 3px 8px; }
@@ -1691,3 +1765,26 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 .sess-snippet { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
 .sess-pill { flex: none; font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 999px; background: var(--surface-alt); color: var(--muted); white-space: nowrap; }
 .sess-row-actions { display: flex; flex: none; gap: 4px; }
+
+/* ------------------------------------------------- native pop-out routes ---
+   `?view=agent|diff&popout=1` (desktop.py advertises them). When active the
+   body carries data-popout="1" and #popout fills the whole viewport; the main
+   workspace chrome (topbar, session bar, composer, telemetry, mobile tabs) is
+   hidden but stays mounted so the shell keeps polling. Fits 700x550 and
+   1100x800 with zero clipping or vertical page overflow (WP-6006C F10/F11). */
+#popout { display: none; }
+body[data-popout="1"] #sessionArea,
+body[data-popout="1"] #securityNotice,
+body[data-popout="1"] #updateNotice,
+body[data-popout="1"] #app,
+body[data-popout="1"] #telemetryBar,
+body[data-popout="1"] #mobileTabs { display: none !important; }
+body[data-popout="1"] #topbar { flex: none; }
+body[data-popout="1"] #popout { display: flex; flex: 1 1 0; min-height: 0;
+  flex-direction: column; overflow: hidden; background: var(--bg); }
+#popout .popout-head { flex: none; display: flex; align-items: center; gap: 8px;
+  padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
+#popout .popout-head h2 { margin: 0; font-size: 13px; text-transform: uppercase;
+  letter-spacing: .8px; color: var(--muted); flex: none; }
+#popout .popout-body { flex: 1 1 0; min-height: 0; overflow-y: auto; padding: 10px 12px; }
+#popout .review-pane { flex: 1 1 0; min-height: 0; }

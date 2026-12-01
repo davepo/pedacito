@@ -27,7 +27,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import re
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import fileio
@@ -71,13 +71,6 @@ class Chunk:
     def nlines(self) -> int:
         """Number of source lines this chunk spans."""
         return self.end - self.start + 1
-
-    def to_record(self) -> dict:
-        """Serialise to a plain dict for JSON storage, dropping the source text
-        (which is re-read from disk on load rather than persisted)."""
-        d = asdict(self)
-        d.pop("source", None)
-        return d
 
 
 def split_lines(src: str) -> list[str]:
@@ -429,7 +422,7 @@ def _half_budget(lines: list[str], start: int, end: int, max_lines: int,
 # lexical search even when its source text is not in memory: split
 # identifier tokens, docstring/comment words, string-literal words (error
 # messages, prompts, config values) and config/dict keys. Stored on the
-# chunk and persisted inside index.json, so search.py can score the body
+# chunk and persisted inside index.db, so search.py can score the body
 # field without ever hydrating source from disk -- the ranking is identical
 # whether or not a loaded Index has read the file yet (100% hydration-
 # stable, and it works with `--no-summaries`). Categories are capped
