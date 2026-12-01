@@ -281,6 +281,16 @@ def _config(args) -> Config:
     # left at their defaults; explicit values always win.
     if getattr(args, "cmd", "") not in ("config", "calibrate"):
         modelcard.apply(cfg)
+    persona_name = str(getattr(args, "persona", None)
+                       or getattr(cfg, "default_persona", "") or "").strip()
+    if persona_name and getattr(args, "cmd", "") in ("ask", "chat", "auto"):
+        from .. import personas as personas_mod
+        try:
+            persona = personas_mod.load_persona(persona_name, _root(args))
+            cfg = personas_mod.apply_persona_to_config(
+                cfg, persona, root=_root(args))
+        except personas_mod.PersonaError as exc:
+            raise ConfigError(str(exc)) from exc
     cfg._root = str(_root(args)) \
         if (getattr(args, "paths", None) or getattr(args, "project", None)) \
         else ""

@@ -445,6 +445,42 @@ def _stricter_approval(a: str, b: str) -> str:
     return a if _APPROVAL_STRICTNESS[a] <= _APPROVAL_STRICTNESS[b] else b
 
 
+def narrow_permission_mode(current: str, requested: str = "") -> str:
+    """The stricter of two permission modes (a lower rank is stricter).
+
+    An empty/invalid `requested` inherits `current`; an invalid `current`
+    falls back to ``"ask"``. Personas and per-package policies use this so
+    they can only narrow the workspace's effective mode.
+    """
+    base = str(current or "ask").strip().lower()
+    if base not in PERMISSION_MODES:
+        base = "ask"
+    want = str(requested or "").strip().lower()
+    if want not in PERMISSION_MODES:
+        return base
+    return _stricter_mode(base, want)
+
+
+def narrow_approval_policy(current: str, requested: str = "") -> str:
+    """The stricter of two approval policies (``never`` is strictest)."""
+    base = str(current or "ask").strip().lower()
+    if base not in APPROVAL_POLICIES:
+        base = "ask"
+    want = str(requested or "").strip().lower()
+    if want not in APPROVAL_POLICIES:
+        return base
+    return _stricter_approval(base, want)
+
+
+def _tool_set(value: Any) -> tuple[str, ...]:
+    out: list[str] = []
+    for item in tuple(value or ()):
+        text = str(item or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return tuple(out)
+
+
 def _domain_match(domain: str, pattern: str) -> bool:
     d = str(domain or "").strip().lower().rstrip(".")
     p = str(pattern or "").strip().lower().rstrip(".")
@@ -486,12 +522,19 @@ class PolicyEngine:
         budget_ledger: Any = None,
         event_bus: Any = None,
         _forced_mode: str = "",
+        _forced_approval: str = "",
     ) -> None:
         self.cfg = cfg
         self.root = Path(root) if root is not None else None
         self.parent_policy = parent_policy
         self.budget_ledger = budget_ledger
         self.event_bus = event_bus
+        # Persona / per-package narrowing (WP-6003): a child engine may carry
+        # a tool allowlist, a tool denylist and a lower cost cap. Empty tuples
+        # mean "inherit the parent", never "allow nothing".
+        self.allowed_tools: tuple[str, ...] = ()
+        self.denied_tools: tuple[str, ...] = ()
+        self.max_cost_usd: float = 0.0
 
         if policy_doc is None and self.root is not None:
             policy_doc = load_policy_file(self.root, cfg)
@@ -516,7 +559,15 @@ class PolicyEngine:
             mode = _stricter_mode(cfg_mode, doc_mode)
         else:
             mode = cfg_mode
-        if doc_approval:
+        forced_approval = str(_forced_approval or "").strip().lower()
+        if forced_approval not in APPROVAL_POLICIES:
+            forced_approval = ""
+        if forced_approval:
+            approval = _stricter_approval(
+                _stricter_approval(cfg_approval, doc_approval)
+                if doc_approval else cfg_approval,
+                forced_approval)
+        elif doc_approval:
             approval = _stricter_approval(cfg_approval, doc_approval)
         else:
             approval = cfg_approval
@@ -538,23 +589,57 @@ class PolicyEngine:
         self._emit(request, decision)
         return decision
 
-    def child_policy(self, *, role: str = "explore") -> "PolicyEngine":
-        """A subagent policy that can only INTERSECT (never widen) this one.
+    def child_policy(
+        self,
+        *,
+        role: str = "explore",
+        permission_mode: str = "",
+        approval_policy: str = "",
+        allowed_tools: Any = (),
+        denied_tools: Any = (),
+        max_cost_usd: float = 0.0,
+    ) -> "PolicyEngine":
+        """A child policy that can only INTERSECT (never widen) this one.
 
         `explore`/`verifier` roles are forced read-only (`plan`) regardless of
-        the parent's mode.
+        the parent's mode. The optional narrowing parameters (WP-6003) are
+        applied after that: a requested mode/approval is intersected with the
+        parent's effective value, tool allowlists are intersected, denylists
+        are unioned, and a cost cap is only ever lowered.
         """
         mode = self.mode
+        if permission_mode:
+            mode = narrow_permission_mode(mode, permission_mode)
         if role in _READ_ONLY_ROLES:
             mode = "plan"
-        return PolicyEngine(
+        approval = self.approval_policy
+        if approval_policy:
+            approval = narrow_approval_policy(approval, approval_policy)
+        child = PolicyEngine(
             self.cfg, self.root,
             policy_doc=self.policy_doc,
             parent_policy=self,
             budget_ledger=self.budget_ledger,
             event_bus=self.event_bus,
             _forced_mode=mode,
+            _forced_approval=approval if approval_policy else "",
         )
+        parent_allowed = _tool_set(self.allowed_tools)
+        requested_allowed = _tool_set(allowed_tools)
+        if parent_allowed and requested_allowed:
+            child.allowed_tools = tuple(
+                t for t in requested_allowed if t in parent_allowed)
+        else:
+            child.allowed_tools = requested_allowed or parent_allowed
+        child.denied_tools = _tool_set(
+            (*self.denied_tools, *tuple(denied_tools or ())))
+        parent_cost = float(self.max_cost_usd or 0.0)
+        requested_cost = max(0.0, float(max_cost_usd or 0.0))
+        if parent_cost > 0.0 and requested_cost > 0.0:
+            child.max_cost_usd = min(parent_cost, requested_cost)
+        else:
+            child.max_cost_usd = requested_cost or parent_cost
+        return child
 
     # -- input coercion ------------------------------------------------------
     @staticmethod
@@ -604,6 +689,9 @@ class PolicyEngine:
                 + "; ".join(self.schema_errors[:3])
                 + ("; …" if len(self.schema_errors) > 3 else "")
                 + ")", False)
+        d = self._tool_policy_denied(req)
+        if d is not None:
+            return d
         d = self._budget_denied(req)
         if d is not None:
             return d
@@ -617,12 +705,49 @@ class PolicyEngine:
         d = self._mode_decision(req)
         return self._apply_approval_policy(req, d)
 
+    def _tool_policy_denied(self, req: PolicyRequest) -> PolicyDecision | None:
+        """Persona/per-package tool narrowing (WP-6003).
+
+        A tool named in `denied_tools` is refused; when `allowed_tools` is
+        non-empty, a request that carries an explicit tool name must name one
+        of them. A capability that exactly matches a denied tool is refused
+        too, so `denied_tools = ("run",)` blocks shell execution even when the
+        caller does not tag a tool.
+        """
+        tool = str(req.metadata.get("tool")
+                   or req.metadata.get("action") or "").strip()
+        if req.capability in self.denied_tools:
+            return PolicyDecision(
+                "deny", "policy:tool_denied",
+                f"capability {req.capability!r} is denied for this persona",
+                False)
+        if tool and tool in self.denied_tools:
+            return PolicyDecision(
+                "deny", "policy:tool_denied",
+                f"tool {tool!r} is denied for this persona", False)
+        if tool and self.allowed_tools and tool not in self.allowed_tools:
+            return PolicyDecision(
+                "deny", "policy:tool_not_allowed",
+                f"tool {tool!r} is not in this persona's allowlist", False)
+        return None
+
     def _budget_denied(self, req: PolicyRequest) -> PolicyDecision | None:
         if req.capability not in _MUTATING_CAPABILITIES:
             return None
         ledger = self.budget_ledger
         if ledger is None:
             return None
+        persona_cap = float(self.max_cost_usd or 0.0)
+        if persona_cap > 0.0:
+            try:
+                spent = float(getattr(ledger, "spent_cost_usd", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                spent = 0.0
+            if spent >= persona_cap:
+                return PolicyDecision(
+                    "deny", "budget:persona_max_cost_usd",
+                    f"persona max_cost_usd exceeded ({spent} / {persona_cap})",
+                    False)
         if hasattr(ledger, "check"):
             try:
                 ok, reason = ledger.check()
