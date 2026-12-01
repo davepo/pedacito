@@ -31,7 +31,7 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
-from . import fileio, testlinks
+from . import fileio, index_store, testlinks
 from .chunker import Chunk, chunk_source
 from .imports import raw_imports
 from .llm import LLMError, ModelLoadError, estimate_tokens
@@ -281,6 +281,10 @@ class Index:
         self._graph = None
         self._graph_gen = -1
         self._map_cache: dict = {}
+        # An optional open SQLite backing store (index_store.IndexStore) that
+        # `close()` releases; load/save use short-lived stores instead, so this
+        # is usually None.
+        self._store = None
         self._build_symbol_caches()
 
     # ------------------------------------------------------------- lookups
@@ -876,9 +880,47 @@ class Index:
                 + tree)
 
     # --------------------------------------------------------- persistence
+    def close(self) -> None:
+        """Release an open SQLite backing store, if any (idempotent)."""
+        store = getattr(self, "_store", None)
+        if store is not None:
+            try:
+                store.close()
+            finally:
+                self._store = None
+
+    def _store_records(self) -> "list[dict]":
+        """One ``IndexStore.upsert_files_batch`` record per indexed file."""
+        records: list[dict] = []
+        for rel in self.files:
+            st = self.file_stats.get(rel) or [0, 0]
+            records.append({
+                "rel": rel,
+                "chunks": self._by_file.get(rel, []),
+                "file_hash": self.file_hashes.get(rel, ""),
+                "mtime_ns": st[0],
+                "size": st[1],
+                "imports": self.file_imports.get(rel, []),
+                "file_summary": self.file_summaries.get(rel, ""),
+                "is_reference": self.is_reference(rel),
+            })
+        return records
+
+    def _save_store(self) -> None:
+        """Write the in-memory index to .pedacito/index.db (SQLite WAL + FTS5).
+
+        Best-effort: ``index.json`` stays authoritative until WP-6005 retires
+        it, so a store failure must never break indexing."""
+        try:
+            with index_store.IndexStore(self.root) as store:
+                store.upsert_files_batch(self._store_records())
+        except Exception:
+            pass
+
     def save(self) -> Path:
         """Write the index to .pedacito/index.json under the project root
-        (temp file + rename, so a crash never leaves a half-written map)."""
+        (temp file + rename, so a crash never leaves a half-written map), and
+        mirror it into .pedacito/index.db for fast SQLite/FTS5 queries."""
         d = self.root / INDEX_DIR
         d.mkdir(exist_ok=True)
         payload = {
@@ -893,34 +935,59 @@ class Index:
         p = d / INDEX_FILE
         from . import workspace
         workspace.atomic_update_json(p, lambda _old: payload, compact=True)
+        self._save_store()
         return p
 
     @classmethod
     def load(cls, root: Path) -> "Index | None":
-        """Load .pedacito/index.json under `root`. Chunk source is NOT read
-        here -- it is hydrated lazily (`hydrate`) for the few units a task
-        touches, so opening a huge project costs the JSON parse, not a read of
-        every file. Returns None when there is no usable index (missing,
-        corrupt, or written by a newer version)."""
+        """Load the index under `root` (``.pedacito/index.json``, falling back
+        to ``.pedacito/index.db``). Chunk source is NOT read here -- it is
+        hydrated lazily (`hydrate`) for the few units a task touches, so
+        opening a huge project costs the JSON parse (or the SQLite read), not
+        a read of every file. Returns None when there is no usable index
+        (missing, corrupt, or written by a newer version)."""
         p = root / INDEX_DIR / INDEX_FILE
-        if not p.exists():
-            return None
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if int(data.get("version", 1)) > INDEX_VERSION:
-                print("[index] index.json was written by a newer Pedacito; "
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if int(data.get("version", 1)) > INDEX_VERSION:
+                    print("[index] index.json was written by a newer Pedacito; "
+                          "rebuilding", file=sys.stderr)
+                    return None
+                chunks = [Chunk(**{k: v for k, v in rec.items()
+                                   if k in _CHUNK_FIELDS})
+                          for rec in data["chunks"]]
+            except (ValueError, KeyError, TypeError, OSError) as e:
+                print(f"[index] index.json is unreadable ({type(e).__name__}); "
                       "rebuilding", file=sys.stderr)
                 return None
-            chunks = [Chunk(**{k: v for k, v in rec.items()
-                               if k in _CHUNK_FIELDS})
-                      for rec in data["chunks"]]
-        except (ValueError, KeyError, TypeError, OSError) as e:
-            print(f"[index] index.json is unreadable ({type(e).__name__}); "
-                  "rebuilding", file=sys.stderr)
+            return cls(root, chunks, data.get("file_summaries", {}),
+                       data.get("file_hashes", {}), data.get("file_stats", {}),
+                       data.get("file_imports", {}))
+        # Fallback: a project whose index.json is missing but which already has
+        # a SQLite store (written by `Index.save`) can still be loaded.
+        db = root / INDEX_DIR / index_store.INDEX_DB_FILE
+        if db.exists():
+            return cls._load_store(root)
+        return None
+
+    @classmethod
+    def _load_store(cls, root: Path) -> "Index | None":
+        """Reconstruct an Index from .pedacito/index.db (lazy source)."""
+        try:
+            with index_store.IndexStore(root) as store:
+                meta = store.get_all_file_meta()
+                chunks = store.get_all_chunks()
+        except Exception:
             return None
-        return cls(root, chunks, data.get("file_summaries", {}),
-                   data.get("file_hashes", {}), data.get("file_stats", {}),
-                   data.get("file_imports", {}))
+        return cls(
+            root,
+            chunks,
+            {rel: m["summary"] for rel, m in meta.items() if m.get("summary")},
+            {rel: m["hash"] for rel, m in meta.items() if m.get("hash")},
+            {rel: [m["mtime_ns"], m["size"]] for rel, m in meta.items()},
+            {rel: list(m["imports"]) for rel, m in meta.items() if m.get("imports")},
+        )
 
 
 # Entry-point style stems that legitimately have no importers.

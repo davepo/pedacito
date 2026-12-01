@@ -227,6 +227,12 @@ class Config:
     # After a task, re-summarise up to this many changed/new units so edited
     # files keep their map text (0 = never; `pedacito index` does the rest).
     refresh_summaries: int = 12
+    # Debounced incremental AST watcher: when True, the GUI/CLI keeps the
+    # SQLite index store in step with file edits between manual rebuilds.
+    index_watch: bool = False
+    # Quiet period (ms) the index watcher coalesces save bursts into one
+    # incremental reindex pass.
+    index_watch_debounce_ms: int = 500
 
     # --- Agent loop -----------------------------------------------------------
     # Include the repository's PEDACITO.md / AGENTS.md / CLAUDE.md in every prompt.

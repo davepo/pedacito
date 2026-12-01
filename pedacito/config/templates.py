@@ -456,6 +456,9 @@ semantic_search = false
 embedding_model = ""
 semantic_top_k = 5
 semantic_min_score = 0.2
+# Keep the SQLite index store in step with edits between manual rebuilds.
+index_watch = false
+index_watch_debounce_ms = 500
 
 [agent]
 # Project context and the model's own checklist.
@@ -765,6 +768,8 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # structurally; extra_extensions adds more.
 # semantic_search is opt-in and needs an embeddings-capable server.
 # embedding_model empty means "use the chat model".
+# index_watch keeps the SQLite index store in step with edits between manual
+# rebuilds; index_watch_debounce_ms is the quiet period it coalesces saves.
 #
 # --- Agent loop and tool opt-ins --------------------------------------------
 # max_steps 0 means no lookup limit; token budgets are the intended bound.

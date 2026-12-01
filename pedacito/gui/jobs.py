@@ -714,6 +714,31 @@ def echo_submission(mode: str, body: dict) -> None:
 
 # --- project ------------------------------------------------------------------
 
+def _sync_index_watcher(idx, cfg) -> None:
+    """Start/stop the debounced incremental AST watcher for the open project.
+
+    The watcher keeps the SQLite index store in step with file edits between
+    manual rebuilds. It is off unless ``cfg.index_watch`` is enabled, and the
+    previous project's watcher is always stopped first (a background daemon,
+    so it can never block the GUI or process exit)."""
+    prev = STATE.index_watcher
+    if prev is not None:
+        try:
+            prev.stop(timeout=0.5)
+        except Exception:
+            pass
+        STATE.index_watcher = None
+    if idx is not None and bool(getattr(cfg, "index_watch", False)):
+        try:
+            from .. import index_watcher
+            debounce = int(getattr(cfg, "index_watch_debounce_ms", 500) or 500)
+            STATE.index_watcher = index_watcher.IndexWatcher(
+                idx, cfg, debounce_ms=debounce)
+            STATE.index_watcher.start()
+        except Exception:
+            STATE.index_watcher = None
+
+
 def open_project(path: str, profile: str, announce: bool = True) -> None:
     """Make a directory the active project: load its config, ensure workspace
     scaffolding, load (never build) its index, and test the server cheaply."""
@@ -747,6 +772,7 @@ def open_project(path: str, profile: str, announce: bool = True) -> None:
         if not update_mod.updates_enabled(cfg):
             STATE.update = None
     STATE.apply_index(idx)
+    _sync_index_watcher(idx, cfg)
     remember_recent(str(root))
     _probe_server(client, cfg)
     if announce:
