@@ -1350,7 +1350,8 @@ def _active_context():
 
 @get("/api/context/suggest")
 def _context_suggest(q, body=None):
-    """Fast `@` autocomplete: workspace files + indexed AST symbols.
+    """Fast `@` autocomplete: workspace files, indexed AST symbols, and (for a
+    `session:` query) matching SessionStore session ids with redacted titles.
 
     `?q=` is the partial token after `@`. The endpoint is synchronous and
     zero-LLM (the composer calls it on every keystroke), so it must answer
@@ -1359,6 +1360,13 @@ def _context_suggest(q, body=None):
     query = (q.get("q") or q.get("query") or [""])[0]
     root, idx = _active_context()
     items = suggest_context(idx if idx is not None else root, query, limit=20)
+    sessions: list[dict] = []
+    raw = str(query or "").strip().lstrip("@")
+    if raw.startswith("session:"):
+        sessions = _suggest_sessions(raw[len("session:"):].lstrip(), root)
+        if sessions:
+            items = sessions + [x for x in items if x.get("kind") != "session"]
+            items = items[:20]
     return 200, {
         "ok": True,
         "query": query,
@@ -1366,7 +1374,42 @@ def _context_suggest(q, body=None):
         "suggestions": items,
         "files": [x for x in items if x.get("kind") == "file"],
         "symbols": [x for x in items if x.get("kind") == "symbol"],
+        "sessions": sessions,
     }
+
+
+def _suggest_sessions(fragment, root, limit: int = 20) -> list[dict]:
+    """SessionStore session ids + redacted titles for the `@session:` picker."""
+    from .. import session_store
+    frag = str(fragment or "").strip().lower()
+    try:
+        limit = max(1, min(50, int(limit or 20)))
+    except (TypeError, ValueError):
+        limit = 20
+    out: list[dict] = []
+    seen: set[str] = set()
+    try:
+        with session_store.SessionStore(root) as store:
+            for rec in store.list_sessions(limit=100):
+                if rec.session_id in seen:
+                    continue
+                if frag and frag not in rec.session_id.lower() \
+                        and frag not in (rec.title or "").lower():
+                    continue
+                seen.add(rec.session_id)
+                title = session_store.SessionStore._redact_always(
+                    rec.title or "") or rec.mode or "session"
+                out.append({
+                    "kind": "session",
+                    "label": rec.session_id,
+                    "insert": "@session:" + rec.session_id,
+                    "detail": "session \u00b7 " + title[:80],
+                })
+                if len(out) >= limit:
+                    break
+    except Exception:
+        return out
+    return out
 
 
 @get("/api/rules")
