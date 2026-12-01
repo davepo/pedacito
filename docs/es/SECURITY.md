@@ -1082,6 +1082,33 @@ duras:
   service worker de la PWA cachea solo el shell estático de la interfaz, nunca las
   respuestas de API ni los tokens.
 
+## Almacén de sesiones, ciclo de vida de worktrees y cola de prompts (v0.5.4)
+
+- **Redacción antes de indexar.** Los turnos pasan por el mismo redactor antes de llegar a
+  `sessions.db`, y el índice SQLite FTS5 (`turns_fts`) solo guarda ese texto redactado. Por
+  tanto, un resultado de búsqueda, un resumen destilado `@session:<id>` y un bloque de
+  `/context import` también están redactados. Las colas de prompts (`/v1/sessions/<id>/queue`
+  y el cajón de la GUI) redactan cada prompt encolado antes de emitirlo en un evento
+  `queue_updated` o mostrarlo. La cola está limitada
+  a 20 prompts por sesión.
+- **Verificación previa de merge y cherry-pick de worktrees.** Antes de que un merge o un
+  cherry-pick llegue al checkout principal, el diff se analiza con
+  `security.scan_text_for_secrets`. Un hallazgo rechaza la operación salvo que pases
+  `--allow-secrets` (CLI) tras revisar el diff. La operación también se rechaza mientras el
+  checkout principal tenga cambios sin confirmar. Un conflicto se aborta y el checkout
+  principal se restaura.
+- **Poda de huérfanos entre procesos.** `prune-worktrees` elimina un worktree solo cuando está
+  contenido bajo `.pedacito/worktrees/`, no tiene cambios sin confirmar (salvo con `--force`) y
+  su PID propietario registrado ya no está vivo (`is_pid_alive`). Un worktree que otro proceso
+  vivo posee nunca se toca, ni siquiera desde otro proceso de Pedacito. La propiedad se registra
+  de forma atómica en `owner.pid`, y `--dry-run` lista lo que se eliminaría sin cambiar nada.
+- **La retención está acotada y es reversible cuando es posible.** `pdc sessions gc` archiva en
+  lugar de borrar sesiones. Las sesiones fijadas nunca se archivan ni se compactan, y los turnos
+  `summary`, `user` y `assistant` nunca se compactan. La poda de scratch omite enlaces simbólicos
+  y junctions. Cada regla de retención se desactiva poniendo su clave en `0`.
+- **La telemetría de leases es de solo lectura.** El banner de espera del lease y el evento
+  `lease_waiting` solo informan del estado. No conceden, revocan ni desalojan un lease de modelo.
+
 ## Reportar una vulnerabilidad
 
 Por favor abre un aviso de seguridad privado en el repositorio de GitHub, o escribe a

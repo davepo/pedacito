@@ -1053,6 +1053,33 @@ mobile-review PWA, strictly opt-in and read-only by default. The hard invariants
   injection is impossible. The PWA service worker caches only the static UI shell, never
   API responses or tokens.
 
+## Session store, worktree lifecycle and prompt queue (v0.5.4)
+
+- **Redaction before indexing.** Turns pass through the same redactor before they
+  reach `sessions.db`, and the SQLite FTS5 index (`turns_fts`) holds only that redacted
+  text. A search result, a `@session:<id>` distilled summary and a `/context import`
+  block are therefore redacted too. Prompt queues (`/v1/sessions/<id>/queue` and the
+  GUI drawer) redact each queued prompt before it is emitted in a `queue_updated`
+  event or shown. The queue is capped at
+  20 prompts per session.
+- **Worktree merge and cherry-pick pre-flight.** Before a merge or cherry-pick lands
+  in the main checkout, the diff is scanned with `security.scan_text_for_secrets`. A
+  finding refuses the operation unless you pass `--allow-secrets` (CLI) after reviewing
+  the diff. The operation is also refused while the main checkout has uncommitted
+  changes. A conflict is aborted and the main checkout is restored.
+- **Cross-process orphan pruning.** `prune-worktrees` removes a worktree only when it
+  is contained under `.pedacito/worktrees/`, has no uncommitted changes (unless
+  `--force`), and its recorded owner PID is no longer alive (`is_pid_alive`). A
+  worktree another live process owns is never touched, even by a different
+  Pedacito process. Ownership is recorded atomically in `owner.pid`, and `--dry-run`
+  lists what would be removed without changing anything.
+- **Retention is bounded and reversible where possible.** `pdc sessions gc` archives
+  rather than deletes sessions. Pinned sessions are never archived or compacted, and
+  `summary`, `user` and `assistant` turns are never compacted. Scratch pruning skips
+  symlinks and junctions. Each retention rule is disabled by setting its key to `0`.
+- **Lease telemetry is read-only.** The lease wait banner and the `lease_waiting` event
+  report state only. They do not grant, revoke or evict a model lease.
+
 ## Reporting a vulnerability
 
 Please open a private security advisory on the GitHub repository, or email

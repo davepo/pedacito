@@ -2,7 +2,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.5.3-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.5.4-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -58,13 +58,20 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp).
 
 Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
 
-## Novedades de la v0.5.3
+## Novedades de la 0.5.4
 
-Fiabilidad de verificación en el bucle autónomo, diagnósticos del sandbox de Windows y reportes de depuración compartibles estandarizados:
+**v0.5.3** y **v0.5.4** se publican juntas en una sola versión, la **0.5.4**. Incluye búsqueda y retención de sesiones, fusión de worktrees, telemetría de espera de leases de GPU, cola de prompts para sesiones ocupadas, pestañas de sesión multisesión en la GUI, el selector `Ctrl+K` de la TUI, correcciones de verificación del bucle Auto y reportes de depuración compartibles:
 
 | Área | Qué cambió | Referencia |
 |---|---|---|
-| **Diagnósticos del sandbox en Windows** | `_run_windows_sandboxed()` propaga ahora los errores de arranque (`_err`) y nombra el binario faltante o builtin de shell en `CreateProcessAsUserW` `winerror 2`, respetando los plazos de ejecución antes de despachar. | [SECURITY.md](docs/es/SECURITY.md#el-sandbox-del-sistema-operativo) |
+| **Búsqueda y gestión de sesiones (v0.5.4)** | `pdc sessions` añade `search` (`-q`/`--search`, `--scope`, `--branch`, `--from-pr`), `rename`, `pin`/`unpin`, `archive`/`unarchive`, y `--archived`/`--pinned`. El SessionStore v2 con SQLite FTS5 indexa turnos y títulos ya redactados. | [USAGE.md](docs/es/USAGE.md#sessions-buscar-fijar-archivar-y-limpiar) |
+| **Retención de sesiones (v0.5.4)** | `pdc sessions gc` archiva automáticamente las sesiones antiguas no fijadas (`session_auto_archive_days`, predeterminado `30`), compacta la salida voluminosa antigua de herramientas (`session_tool_output_gc_days`, predeterminado `14`) y poda los logs scratch antiguos (`scratch_max_age_days`, predeterminado `7`). `0` desactiva cada regla. | [CONFIG.md](docs/es/CONFIG.md) |
+| **`@session:<id>` y `/context import` (v0.5.4)** | Importa el resumen y las decisiones redactados de una sesión cerrada, no sus turnos en bruto, así el prompt sigue siendo pequeño y se conserva el prefijo de la caché KV. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#v054-búsqueda-de-sesiones-ciclo-de-vida-de-worktrees-y-gui-multisesión) |
+| **Fusión y poda de worktrees (v0.5.4)** | `pdc sessions worktree diff\|merge\|cherry-pick\|delete` y `pdc sessions prune-worktrees`, `/worktree` en la TUI y controles de Worktrees en la GUI. Las fusiones se rechazan con un checkout sucio o secretos en el diff. La poda elimina solo worktrees cuyo PID propietario está muerto. | [SECURITY.md](docs/es/SECURITY.md#almacén-de-sesiones-ciclo-de-vida-de-worktrees-y-cola-de-prompts-v054) |
+| **Banner de espera del lease de GPU (v0.5.4)** | `ModelLeaseManager` informa del estado de espera y de los eventos `lease_waiting`, que se muestran como banner en la GUI y la TUI hasta que se concede el lease. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#v054-búsqueda-de-sesiones-ciclo-de-vida-de-worktrees-y-gui-multisesión) |
+| **GUI multisesión y cola de prompts (v0.5.4)** | Pestañas de sesión persistentes y una barra lateral con insignias de atención, sustitución de modelo o perfil por sesión con un clic, y una cola de prompts para sesiones ocupadas (cajón en la GUI, `/queue` en la TUI). | [USAGE.md](docs/es/USAGE.md#pestañas-de-sesión-selector-cola-y-worktrees-v054) |
+| **Selector `Ctrl+K` de la TUI (v0.5.4)** | `Ctrl+K` abre un selector difuso de sesiones (sustituye la antigua combinación que borraba hasta el final de la línea). `Ctrl+L` sigue repintando. | [USAGE.md](docs/es/USAGE.md#pestañas-de-sesión-selector-cola-y-worktrees-v054) |
+| **Diagnósticos del sandbox en Windows (v0.5.3)** | `_run_windows_sandboxed()` propaga ahora los errores de arranque (`_err`) y nombra el binario faltante o builtin de shell en `CreateProcessAsUserW` `winerror 2`, respetando los plazos de ejecución antes de despachar. | [SECURITY.md](docs/es/SECURITY.md#el-sandbox-del-sistema-operativo) |
 | **Fiabilidad de verificación en `auto`** | `_infer_task_checks()` ignora la prosa arrastrada de investigaciones/fallos previos y restaura `verify_tests`/`verify_dom` tras cada tarea; `_evidence_hint()` y `planner.generate_tasks()` restringen tareas visuales cuando `allow_browser`/`allow_screenshots` están apagados; los fallos de evidencia post-edición pasan por `procedural_rerun()` y retiran bloqueos de entorno como no verificados. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#visión-general-del-motor) |
 | **Reporte de depuración compartible (`pdc debug-report` y GUI)** | Recolecta estado acotado de `.pedacito/` y sondeo local de herramientas, redacta secretos, cabeceras de autenticación, usuarios y rutas de inicio, ejecuta una rúbrica opcional segura para modelos 4B en 4 categorías y exporta un Markdown estandarizado de 5 secciones por CLI o desde el modal **Reporte de depuración** en la GUI (**Copiar Markdown** / **Guardar .md** — envío estrictamente manual, cero auto-envío). | [USAGE.md](docs/es/USAGE.md#debug-report-un-informe-redactado-y-listo-para-compartir) |
 
