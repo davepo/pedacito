@@ -485,10 +485,12 @@ class AcpServer:
                 record = store.create_session(session_id=sid, mode="acp")
             branches = store.list_branches(sid)
             turns: dict[str, Any] = {}
+            turn_order: dict[str, int] = {}
             for branch in branches:
                 for turn in store.lineage(sid, branch_name=branch.branch_name):
                     if turn.turn_id in turns:
                         continue
+                    turn_order[turn.turn_id] = len(turn_order)
                     parent_turn_id = str(turn.parent_turn_id or "").strip()
                     turns[turn.turn_id] = {
                         "turnId": self._redact_text(turn.turn_id, limit=200),
@@ -515,9 +517,12 @@ class AcpServer:
                     b.fork_turn_id, limit=200) if b.fork_turn_id else None,
                 "summary": self._redact_text(b.summary, limit=1000),
             } for b in branches]
-            ordered_turns = sorted(
-                turns.values(), key=lambda item: (item["createdAt"],
-                                                  item["turnId"]))
+            ordered_turns = [
+                turns[tid] for tid in sorted(
+                    turns,
+                    key=lambda tid: (turns[tid]["createdAt"], turn_order[tid]),
+                )
+            ]
             return {
                 "sessionId": sid,
                 "branches": branch_rows,
