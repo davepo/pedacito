@@ -1156,6 +1156,88 @@ To tolerate a known flaky test for a while, add an explicit, dated entry yoursel
 - The file is read only from inside the project. A symlink or junction that leads outside is refused.
 - The file only changes repair routing. It cannot enable a tool, a command or a permission.
 
+## v0.6.0 settings
+
+Version 0.6.0 adds the settings below. Their defaults keep existing behaviour: telemetry
+export is off, screen-reader mode is off, and no external workspace roots are added.
+
+### OpenTelemetry export (`otel_*`)
+
+`otel_enabled`, `otel_endpoint`, `otel_headers_env` and `otel_include_prompts` control an
+opt-in trace export over OTLP/HTTP JSON. The export is asynchronous and best-effort, and it
+never stalls the agent loop.
+
+- **Off by default.** `otel_enabled = false` until you turn it on. The four `otel_*` keys are
+  execution settings: a project's `.pedacito.toml` cannot set them until you run
+  `pedacito trust`.
+- **No credentials in the URL.** `otel_endpoint` must be an `http://` or `https://` URL. A URL
+  that carries a user name or password is refused.
+- **Headers by variable name only.** `otel_headers_env` names an environment variable that holds
+  comma-separated `key=value` headers. Store the variable name in the config, never the credential.
+- **Prompt text off by default.** `otel_include_prompts = false` keeps prompt and response text
+  out of the spans. Setting it to `true` includes that text, but every attribute is still
+  scrubbed for secrets.
+
+```toml
+[universal]
+otel_enabled = true
+otel_endpoint = "http://127.0.0.1:4318/v1/traces"
+otel_headers_env = "MY_OTLP_HEADERS"   # set MY_OTLP_HEADERS in your shell before starting Pedacito
+```
+
+### Screen-reader mode (`screen_reader_mode`)
+
+With `screen_reader_mode = true` (default `false`), the TUI prints linear plain text with
+`[STATUS]`, `[TOOL]`, `[DIFF]` and `[PERMISSION]` labels, and it draws no cursor movement, box
+drawing or spinners. The TUI also enters this mode when either variable below is set to `1`,
+`true`, `yes` or `on`:
+
+- `ACCESSIBLE` or `PEDACITO_SCREEN_READER`. The TUI reads these two directly, so they do not
+  touch the config.
+- `PEDACITO_SCREEN_READER_MODE` sets the config key itself, through the usual `PEDACITO_<KEY>`
+  override.
+
+You can also start it with `pdc tui --screen-reader` or switch it with `/a11y`.
+
+### Workspace roots (`workspace_roots`, `workspace_manifest`)
+
+Monorepo members inside a project are discovered automatically. External repositories are added
+explicitly, and the trust rule depends on where they are declared:
+
+- **`workspace_roots`** is a list of paths, relative to the project or absolute. Put it in your
+  **user config**. It is an execution setting, so a project's `.pedacito.toml` cannot add an
+  out-of-tree directory.
+- **Manifest roots** come from `.pedacito/workspace.toml`, or from the file named by
+  `workspace_manifest`. They are read only when that manifest is trusted. An untrusted manifest
+  adds no roots. `workspace_manifest` is an execution setting too.
+
+```toml
+# user config
+[universal]
+workspace_roots = ["/home/me/src/shared-lib"]
+```
+
+### Managed team policy
+
+An administrator can install a machine-wide policy file. It is an administrator-controlled
+upper bound, and Pedacito reads it but never writes it.
+
+- **Location.** `managed_policy_path()` in `pedacito/team_policy.py` returns
+  `%PROGRAMDATA%\pedacito\managed_policy.toml` on Windows and
+  `/etc/pedacito/managed_policy.toml` elsewhere.
+- **Override.** The `PEDACITO_MANAGED_POLICY` environment variable replaces that path. It is
+  not a config key.
+- **Limits.** A file over 1,000,000 bytes, a symlink, a reparse point or a malformed file is
+  rejected, and mutating capabilities fail closed. A missing file means an empty policy.
+
+### Interface languages (`language`)
+
+`language` accepts `en`, `es`, `fr`, `de`, `pt-br`, `ja` and `zh`. It changes only the
+interface (menus, messages and chrome), loaded from `pedacito/locales/<code>.json`. Full Markdown
+documentation exists only in English and Spanish, so the other five languages are
+interface-only. See [Language & localization](#language--localization-language-llm_reply_language)
+for how the value is chosen.
+
 ## Configuration reference
 
 `pedacito config` lists every setting with its value and origin; `pedacito
@@ -1328,6 +1410,16 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `active_profile` | `''` | Name of the profile selected for this run (set by `--profile` / `default_profile`). |
 | `active_tier` | `''` | Budget tier resolved for this run (from `tier` or the model name). |
 | `model_size_bytes` | `0` | Model weight size reported by the server, used by the footprint estimate; 0 when unknown. |
+| `provider` | `""` | Runtime or provider label for this server (`lemonade`, `llama-server`, `strata`, `avalon`, `local-moe`, `lmstudio`, `ollama`, ...). It selects the server-control endpoints and the execution profile. Empty = detect from the profile name and endpoint. |
+| `auto_evict_servers` | `true` | Before a run on one local server, unload the models resident on the other local servers. Each server is probed with a 1.5 s timeout. |
+| `load_wait_seconds` | `240` | Seconds to wait while a server loads a model (unload and read from disk). |
+| `kv_cache_bytes_per_token` | `0` | Measured KV-cache bytes per token. `0` = estimate from the model size. A non-zero value bypasses both the size proxy and the quantization adjustment. |
+| `auto_fit` | `true` | Fit every token budget to the real context window before each run: shrink oversized budgets and grow them when there is room. |
+| `auto_detect_context` | `true` | Probe the server for its configured context length and use it in place of `context_tokens`, unless you set that key explicitly. `false` trusts your file verbatim. |
+| `sampler` | `{}` | Extra sampler parameters (`top_k`, `min_p`, `repeat_penalty`, `seed`, `stop`, ...) merged verbatim into every `/chat/completions` body. `model`, `messages` and `stream` cannot be overridden. |
+| `thinking_suffix` | `""` | Soft switch appended to the last message, such as `/no_think`. Empty = automatic (`/no_think` for Qwen3 and SmolLM3 only). |
+| `reasoning_effort` | `"default"` | `default` sends no field. `low`, `medium` and `high` are forwarded as `reasoning_effort` on models that expose it. |
+| `gui_theme` | `"slate"` | Colour scheme of `pedacito gui`. Unknown names fall back to the built-in default. See [Color schemes](#color-schemes). |
 
 </details>
 
@@ -1352,6 +1444,7 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `summarise_references` | `false` | Summarise reference files (markdown, JSON, ...) instead of listing only their structure. |
 | `index_watch` / `index_watch_debounce_ms` | `false` / `500` | Keep the SQLite index store (`.pedacito/index.db`) in step with file edits between manual rebuilds; the quiet period (ms) that coalesces save bursts into one incremental AST reindex pass. |
 | `use_project_instructions` | `true` | Include the repository's PEDACITO.md / AGENTS.md / CLAUDE.md in every prompt. |
+| `max_instruction_chars` | `2000` | Cap on the project instruction file injected into each prompt. |
 | `manage_gitignore` | `true` | On first run, add .pedacito/ to the project's .gitignore. |
 | `create_ignore_file` | `true` | On first run, create a commented .pedacitoignore. |
 | `default_projects_dir` | `""` | Parent folder new projects open into by default (`pedacito new NAME`, the TUI `/new` and the GUI folder browser). Empty means the current directory or the open project's parent; `~` is expanded. |
@@ -1381,6 +1474,9 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `max_skill_catalog_chars` | `900` | Cap on the skills catalog block in prompts. |
 | `subagent_max_steps` | `8` | Lookup-step limit for one `task` subagent. |
 | `max_fetch_chars` | `6000` | Cap on fetched page text fed back to the model. |
+| `flat_map_token_budget` | `4000` | Use the full flat map when it fits this many tokens. Otherwise fall back to per-file cards and let the model descend with `outline`. |
+| `max_gathered_chars` | `24000` | Hard cap on source the gather phase may accumulate. |
+| `max_read_tokens` | `1200` | Per-observation token budget for `read` and `context` during gather, enforced before the source is shown. |
 
 </details>
 
@@ -1466,5 +1562,11 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `session_auto_archive_days` | `30` | `pdc sessions gc` auto-archives unpinned sessions whose last activity is older than this many days. A pinned session is never touched. `0` disables auto-archiving. |
 | `session_tool_output_gc_days` | `14` | `pdc sessions gc` replaces bulky `tool` turn output older than this many days with a short receipt. `summary`, `user` and `assistant` turns are never touched. `0` disables tool-output compaction. |
 | `scratch_max_age_days` | `7` | `pdc sessions gc` removes `.pedacito/scratch/*.log` files older than this many days. Symlinks and junctions are skipped. `0` disables scratch pruning. |
+| `taint_mode` | `"warn"` | Quarantine policy for untrusted external observations: `off`, `warn` or `strict`. See [Taint / quarantine mode](#taint--quarantine-mode-taint_mode). |
+| `packages_enabled` | `true` | Discover installed packages. Package hooks and codemods also need a trusted manifest. |
+| `allow_package_hooks` | `false` | Allow package hooks. They run only from a trusted manifest, and a project config cannot set this key. |
+| `allow_package_codemods` | `false` | Allow package codemods, under the same rules as `allow_package_hooks`. |
+| `package_registries` | `[]` | Static registry indexes that `pdc pkg search` and `pdc pkg install` read, in order. See [Package registries](#package-registries-package_registries). |
+| `safe_mode` | `false` | Runtime-only read-only switch set by `--safe-mode`. A config file or a `PEDACITO_*` variable cannot set it. See [Safe mode](#safe-mode-safe_mode---safe-mode). |
 
 </details>

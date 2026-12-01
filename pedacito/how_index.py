@@ -861,7 +861,8 @@ CLI_COMMANDS = [
                      "slash commands", "live activity", "scroll", "pgup",
                      "pgdn", "mouse wheel", "keybindings", "tab completion",
                      "command history", "/image", "/attach", "multi-line",
-                     "bracketed paste", "shift+enter"],
+                     "bracketed paste", "shift+enter", "screen reader", "a11y",
+                     "accessibility", "linear output"],
         "examples": [
             "pedacito tui .",
             "pedacito tui ~/code/anki --apply",
@@ -886,8 +887,15 @@ CLI_COMMANDS = [
             {"flag": "--creative",
              "help": "start in creative/design (Builder) mode; /creative "
                      "switches on|off|auto inside the TUI"},
+            {"flag": "--screen-reader",
+             "help": "linear screen-reader output: no frame, no box art, no "
+                     "ANSI colour, [STATUS]/[TOOL]/[DIFF]/[PERMISSION] tags; "
+                     "also set by ACCESSIBLE=1 or PEDACITO_SCREEN_READER=1"},
         ],
         "notes": [
+            "Screen-reader mode: /a11y on|off|status toggles the linear output "
+            "mid-session; the tags are [STATUS], [TOOL], [DIFF], [PERMISSION], "
+            "[ERROR] and [ANSWER]; output stays cp1252-safe",
             "Zones: header (project/profile/model/calibration/Auto-Route/"
             "Scout/git), transcript + activity/plan split, telemetry footer, "
             "prompt bar",
@@ -1631,6 +1639,41 @@ CLI_COMMANDS = [
             {"flag": "--dry-run",
              "help": "print the exact argv and endpoint without executing"},
             {"flag": "--json", "help": "print structured JSON"},
+        ],
+    },
+    {
+        "name": "models pack",
+        "usage": "pedacito models pack export|import|list [NAME_OR_FILE] "
+                 "[--pack-profile NAME ...] [--out FILE] [--apply] [--json]",
+        "summary": "Export, import and list shareable model profile packs. An "
+                   "export writes the chosen profiles (and their calibration "
+                   "cards) to one JSON file with credentials and secret-like "
+                   "keys stripped. Import is a dry run unless --apply is given, "
+                   "and only then writes the profiles and cards into the config.",
+        "keywords": ["model pack", "models pack", "share models", "export models",
+                     "import models", "profile pack", "calibration cards",
+                     "team models", "portable profiles"],
+        "examples": [
+            "pedacito models pack list",
+            "pedacito models pack export --pack-profile qwen-coder --out team-models.json",
+            "pedacito models pack import team-models.json",
+            "pedacito models pack import team-models.json --apply",
+        ],
+        "flags": [
+            {"flag": "export", "help": "write the chosen profiles to a pack file"},
+            {"flag": "import FILE", "help": "read a pack file (dry run by default)"},
+            {"flag": "list", "help": "list packs in the user model-packs directory"},
+            {"flag": "--pack-profile NAME",
+             "help": "profile to include in an export; repeatable"},
+            {"flag": "--out FILE",
+             "help": "export destination (default: the user model-packs directory)"},
+            {"flag": "--apply",
+             "help": "with import: write the profiles and calibration cards"},
+            {"flag": "--json", "help": "print structured JSON"},
+        ],
+        "notes": [
+            "Credentials, API keys, tokens and passwords are never exported",
+            "A pack that carries secret-like values is refused on import",
         ],
     },
     {
@@ -2404,8 +2447,9 @@ CLI_COMMANDS = [
             "evaluated or imported from the document",
             "A persona can only narrow permission_mode, approval_policy, "
             "tools and budgets",
-            "Mutating nodes require an active OS sandbox (D14); read-only "
-            "persona nodes do not",
+            "Mutating nodes in workspace-write or danger mode, with "
+            "approval_policy = \"never\" or sandbox_strict, are refused unless "
+            "an OS sandbox is active (D14); read-only persona nodes are not",
         ],
     },
     {
@@ -5305,6 +5349,132 @@ GUI_TOPICS = [
                      "worktree", "proposal"],
         "settings": [],
         "cli": ["issue", "review", "fix-ci", "pr"],
+    },
+    {
+        "id": "multi-repo-workspace",
+        "title": "Work across several repositories",
+        "summary": "pedacito workspace discovers the members of a monorepo "
+                   "(pyproject.toml, package.json workspaces, Cargo.toml "
+                   "[workspace] and go.work) and indexes each root separately. "
+                   "External sibling repositories come from .pedacito/workspace.toml, "
+                   "which is honoured only after pedacito trust. Cross-repo symbols "
+                   "resolve through repo-qualified alias::path keys.",
+        "steps": [
+            "pedacito workspace list shows the discovered roots",
+            "pedacito workspace init writes a starter .pedacito/workspace.toml (--force overwrites)",
+            "pedacito workspace index builds or loads every root's index",
+            "pedacito workspace status shows each root's index state",
+        ],
+        "keywords": ["workspace", "monorepo", "multi-repo", "several repositories",
+                     "cross-repo", "sibling repo", "workspace.toml"],
+        "cli": ["workspace"],
+    },
+    {
+        "id": "agent-personas",
+        "title": "Apply a declarative agent persona",
+        "summary": "A persona is a Markdown file that describes a role: planner, "
+                   "builder, reviewer, tester, documenter, or one you write. "
+                   "Apply it with --persona NAME on ask or chat. A persona can only "
+                   "narrow permission_mode, approval_policy, tools and budgets; it "
+                   "never grants more than the project allows.",
+        "steps": [
+            "Bundled personas: planner, builder, reviewer, tester, documenter",
+            "Your own persona goes in .pedacito/agents/NAME.md",
+            "pedacito workflow list --personas lists the personas that are available",
+            "pedacito ask --persona reviewer \"check this diff for races\"",
+        ],
+        "keywords": ["persona", "agent persona", "agents", "role", "reviewer",
+                     "planner", "narrow permissions"],
+        "cli": ["ask", "chat", "workflow"],
+    },
+    {
+        "id": "workflow-dags",
+        "title": "Run a resumable agent workflow",
+        "summary": "A workflow is a DAG of steps in .pedacito/workflows/. Specs are "
+                   "inert TOML or a stdlib YAML subset, never evaluated or imported. "
+                   "Each node's result is checkpointed atomically, so an interrupted "
+                   "run resumes and skips the nodes that finished. One cost and time "
+                   "budget covers the whole run.",
+        "steps": [
+            "pedacito workflow validate NAME checks duplicate ids, unknown deps and cycles",
+            "pedacito workflow run NAME starts a persisted run",
+            "pedacito workflow status shows the newest run's nodes",
+            "pedacito workflow resume RUN_ID continues after an interruption",
+        ],
+        "keywords": ["workflow", "dag", "agent team", "resume", "checkpoint",
+                     "multi-agent", "orchestration"],
+        "cli": ["workflow"],
+    },
+    {
+        "id": "scrubbed-telemetry",
+        "title": "Export scrubbed OpenTelemetry traces (opt-in)",
+        "summary": "Off by default. When enabled, Pedacito sends asynchronous "
+                   "OTLP/HTTP JSON traces to your collector. The endpoint must be "
+                   "HTTP(S) with no credentials in the URL. Headers come from an "
+                   "environment variable whose name you set, never from a stored "
+                   "token. Prompt and response text is excluded unless you opt in, "
+                   "and everything is scrubbed for secrets. Export is best effort "
+                   "and never blocks the agent loop.",
+        "steps": [
+            "Settings → All settings: find otel_enabled and turn it on",
+            "Set otel_endpoint to your collector's HTTP(S) URL",
+            "Name the header variable in otel_headers_env and export it in your shell",
+            "Leave otel_include_prompts off unless you need prompt text in traces",
+        ],
+        "keywords": ["otel", "opentelemetry", "otlp", "traces", "telemetry export",
+                     "collector", "observability"],
+        "settings": ["otel_enabled", "otel_endpoint", "otel_headers_env",
+                     "otel_include_prompts"],
+    },
+    {
+        "id": "team-policy",
+        "title": "Apply a managed team policy ceiling",
+        "summary": "An administrator can place a managed policy file on each "
+                   "machine. Pedacito reads it as an immutable upper bound: project, "
+                   "workspace and persona settings can only narrow it, never widen "
+                   "it. Pedacito never writes this file. The default location is "
+                   "%PROGRAMDATA%\\pedacito\\managed_policy.toml on Windows and "
+                   "/etc/pedacito/managed_policy.toml elsewhere.",
+        "steps": [
+            "Create the managed_policy.toml file in the system location (administrators only)",
+            "PEDACITO_MANAGED_POLICY can point at another file instead",
+            "The file is capped at 1 MB",
+            "Project and persona policy cannot exceed what the managed file allows",
+        ],
+        "keywords": ["team policy", "managed policy", "admin policy", "enterprise",
+                     "upper bound", "ceiling", "managed_policy"],
+    },
+    {
+        "id": "screen-reader-mode",
+        "title": "Use the screen-reader friendly terminal UI",
+        "summary": "Screen-reader mode prints linear, frame-free text: no box art, "
+                   "no ANSI colour, and bracketed tags such as [STATUS], [TOOL], "
+                   "[DIFF], [PERMISSION], [ERROR] and [ANSWER]. Output stays "
+                   "cp1252-safe, so Windows consoles read it cleanly.",
+        "steps": [
+            "pedacito tui --screen-reader starts the linear view",
+            "ACCESSIBLE=1 or PEDACITO_SCREEN_READER=1 also turns it on",
+            "Inside the TUI, /a11y on, /a11y off or /a11y status toggles or reports it",
+            "The screen_reader_mode setting makes it the default",
+        ],
+        "keywords": ["screen reader", "accessibility", "a11y", "linear output",
+                     "no frame", "nvda", "jaws", "voiceover"],
+        "settings": ["screen_reader_mode"],
+        "cli": ["tui"],
+    },
+    {
+        "id": "high-contrast-theme",
+        "title": "Use a high-contrast theme",
+        "summary": "Two built-in themes, high_contrast_dark and high_contrast_light, "
+                   "meet WCAG AAA contrast for text on every surface (at least 7:1) "
+                   "and keep borders visible.",
+        "steps": [
+            "Set gui_theme to high_contrast_dark or high_contrast_light",
+            "Pick the same theme in the GUI theme list",
+        ],
+        "keywords": ["high contrast", "contrast", "wcag", "aaa", "low vision",
+                     "dark theme", "light theme", "theme"],
+        "settings": ["gui_theme"],
     },
 ]
 

@@ -1165,6 +1165,72 @@ only the map is stale.
 
 ---
 
+## v0.6.0 quick tour
+
+Each item below is a short tour of a v0.6.0 feature. The full reference is in [docs/](docs/).
+
+### Workspaces across repos
+
+A workspace treats several repositories as one project. Pedacito finds monorepo members on its own, from `pyproject.toml`, `package.json` workspaces, `Cargo.toml` `[workspace]` and `go.work`. Sibling repos outside the tree are listed in `.pedacito/workspace.toml`, and Pedacito reads them only after you run `pedacito trust`.
+
+```bash
+pedacito workspace init --root ~/code/platform
+pedacito workspace list --root ~/code/platform
+pedacito workspace index --root ~/code/platform --json
+```
+
+### Workflows
+
+A workflow is a spec in `.pedacito/workflows/`, written in TOML or a small YAML subset. It runs only when you ask it to. Each node saves a checkpoint when it finishes, so `resume` skips the nodes already done, and one cost and time budget covers the whole run. NAME is the spec's file name without its extension.
+
+```bash
+pedacito workflow list --personas
+pedacito workflow validate NAME
+pedacito workflow run NAME --max-cost 1.00 --max-minutes 20
+pedacito workflow status
+pedacito workflow resume RUN_ID
+```
+
+### Personas
+
+A persona is a named set of instructions. Define one in `.pedacito/agents/NAME.md` or in your user agents directory, or use a bundled one: `planner`, `builder`, `reviewer`, `tester` or `documenter`. A persona can only narrow the permission mode, approval policy, tools and budgets, never widen them. Pass it with `--persona` on `ask` or `chat`.
+
+```bash
+pedacito ask ~/code/anki -t "plan the leech threshold change" --persona planner
+pedacito chat ~/code/anki --persona reviewer
+```
+
+### Model packs
+
+A model pack bundles profiles and their calibration cards so a team can share them. Export strips credentials. An import only shows what the pack holds until you add `--apply`, which writes its profiles and cards into your user state.
+
+```bash
+pedacito models pack export --pack-profile coder --out team-models.json
+pedacito models pack import team-models.json
+pedacito models pack import team-models.json --apply
+pedacito models pack list
+```
+
+### Screen-reader mode
+
+`pedacito tui --screen-reader` prints linear plain text: no frame, no box art, no ANSI codes, and each line starts with a tag such as `[STATUS]`, `[TOOL]`, `[DIFF]`, `[PERMISSION]`, `[ERROR]` or `[ANSWER]`. `ACCESSIBLE=1`, `PEDACITO_SCREEN_READER=1` or `screen_reader_mode = true` in the config also turn it on. Inside a session, `/a11y on`, `/a11y off` and `/a11y status` switch it.
+
+```bash
+pedacito tui ~/code/anki --screen-reader
+ACCESSIBLE=1 pedacito tui ~/code/anki
+```
+
+### Interface languages
+
+The interface is available in seven languages. `en` and `es` also have full documentation. `fr`, `de`, `pt-br`, `ja` and `zh` cover the interface only, so their docs stay in English. Choose one with `--lang`, with `/lang zh` in the TUI, or with `PEDACITO_LANG`.
+
+```bash
+pedacito --lang pt-br tui ~/code/anki
+PEDACITO_LANG=ja pedacito gui ~/code/anki
+```
+
+---
+
 ## What's new in v0.3.3
 
 - **Rich TUI, still no extra packages.** Edits show as inline diffs, and tool

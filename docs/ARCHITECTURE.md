@@ -19,7 +19,8 @@ task moves through these stages:
 
 1. **Index.** The project is parsed into files, symbols and exact line ranges. Python uses
    `ast`. Other languages use tree-sitter. Summaries are cached by content hash, so
-   re-indexing costs only what changed. See [What gets indexed](#what-gets-indexed).
+   re-indexing costs only what changed. The index is stored in `.pedacito/index.db`, a SQLite
+   WAL store with FTS5 full-text search. See [What gets indexed](#what-gets-indexed).
 2. **Map.** A repository brief (stack, entry points, test and build commands) and a map of
    the code sit above the conversation. Small projects get a flat listing. Large projects get
    a ranked map of the files most relevant to the task.
@@ -103,8 +104,9 @@ of generating.
    check is one anonymous GET of the public PyPI metadata at startup (2 s
    timeout, cached 24 h, never blocking), and `check_for_updates = false`
    disables even that — zero network calls. Otherwise the network is used only
-   for the model servers and hosted APIs you configure, and for web tools you
-   turn on.
+   for the model servers and hosted APIs you configure, for web tools you
+   turn on, and for the OTLP endpoint if you opt in to OTel trace export (off by
+   default; see [OTel trace export](#otel-trace-export-opt-in)).
 
 ### Local-first, hybrid-ready architecture
 
@@ -1010,7 +1012,8 @@ conversation. Pedacito spends each on purpose.
 Everything Pedacito writes for a project lives under `<project>/.pedacito/`:
 
 ```
-index.json            the map (versioned, written atomically)
+index.db              the map: SQLite WAL + FTS5 store (primary)
+index.json            legacy map from earlier versions, upgraded into index.db
 summaries.json        summary cache, keyed by content hash
 embeddings.json       semantic-search cache (if enabled)
 backups/<stamp>/      pre-write snapshots (never merged: -2, -3 on a clash)
@@ -1021,6 +1024,7 @@ events/<stamp>.jsonl  one JSON line per step, call, fold, verify, task
 reviews/<stamp>.html  saved review pages
 screenshots/          captures (if enabled)
 procs/                background process records and logs
+workflows/runs/*.json workflow run state for resume (redacted)
 design.json/.md       spec-driven design (interfaces, data, tests)
 memory.md             remembered facts (hints for the model)
 consolidated_session.md  the newest session-consolidation handoff
@@ -1391,6 +1395,156 @@ changed TypeScript/JavaScript, Rust and Go files when `lang_gates = true`.
 It reuses detected project toolchains, compares diagnostics against a
 pre-edit baseline and sends only new findings into repair; a missing checker
 is reported as unavailable rather than green.
+
+## v0.6.0 architecture
+
+v0.6.0 changes the index store and adds workspaces, declarative personas, workflow
+DAGs, editor wrappers, opt-in telemetry, managed policy, model packs and accessibility
+modes. Each part below is described as the code implements it. Settings are in
+[CONFIG.md](CONFIG.md), and the security boundaries are in [SECURITY.md](SECURITY.md).
+
+### Index store and watcher
+
+The project index is persisted to `.pedacito/index.db`, a SQLite database in WAL mode
+(`synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`). It is the primary
+store. Full-text search runs through an FTS5 table (`unicode61` tokenizer) ranked with
+`bm25`, where names outrank signatures, paths, summaries, referenced names and lexical
+bodies. When a SQLite build has no FTS5, the same query falls back to a parameterized
+`LIKE` scan. Chunk source text is not stored in the database; it is read from disk
+only when a unit is needed.
+
+A legacy `.pedacito/index.json` from earlier versions is an upgrade path only. When it
+is found, its map is rebuilt into `index.db`.
+
+The index watcher (`pedacito/index_watcher.py`) reuses the `pedacito/watcher.py`
+snapshotter. It skips `.git/`, `.pedacito/`, ignored directories, sensitive files, and
+symlinks and junctions, and it re-parses only the files that changed. It is off by
+default. The browser GUI starts it for the open project when `index_watch = true`, with
+`index_watch_debounce_ms` (default 500) as the debounce.
+
+### Scale benchmark procedure
+
+`scripts/bench_index_scale.py` builds the index over generated synthetic Python modules
+in a temporary directory and prints one JSON object. Run it from the checkout:
+
+```
+python scripts/bench_index_scale.py --files 1000 --json
+python scripts/bench_index_scale.py --files 100000 --json   # release soak
+```
+
+The JSON reports `cold_build_ms` (full cold build, including the FTS5 write),
+`incremental_file_ms` (one-file incremental reindex), `fts_query_p50_ms` and
+`fts_query_p95_ms` (timed FTS5 queries after a warm-up), and `peak_memory_mb`
+(`tracemalloc` peak during the cold build). The temporary directory is removed on exit.
+
+Measured figures are recorded by the v0.6.0 release gate, which runs the 100,000-file
+command above. The values below are placeholders, not measurements:
+
+| Metric (`--files 100000 --json`) | Value |
+|---|---|
+| `cold_build_ms` | pending release gate |
+| `incremental_file_ms` | pending release gate |
+| `fts_query_p50_ms` | pending release gate |
+| `fts_query_p95_ms` | pending release gate |
+| `peak_memory_mb` | pending release gate |
+
+To measure your own machine, run the same command and compare against your own baseline.
+Results depend on hardware, disk and the Python build.
+
+### Multi-repo workspaces
+
+`pedacito/multi_repo.py` gives each workspace root its own index and path containment.
+A per-package policy can only narrow the parent policy.
+
+- **In-tree members** are discovered from `pyproject.toml`, `package.json` (`workspaces`),
+  `Cargo.toml` (`[workspace].members`) and `go.work`. A symlink or junction that escapes
+  the tree is skipped, never followed.
+- **External roots** come from `.pedacito/workspace.toml`, which is read only when the
+  project is trusted, or from the `workspace_roots` user-config setting. An untrusted
+  project `.pedacito.toml` cannot mount a directory outside the tree.
+- **Cross-repo keys** use the repo-qualified form `alias::rel/path` for symbols and
+  imports that cross repositories.
+
+`pedacito workspace init` writes a starter `.pedacito/workspace.toml`. `pedacito workspace
+list`, `status` and `index` report and index the roots.
+
+### Personas and workflow DAGs
+
+**Personas** (`pedacito/personas.py`) are Markdown files: `.pedacito/agents/<name>.md` for
+the project, or `agents/<name>.md` under the user config folder. An optional frontmatter
+block sets fields such as `allowed_tools`, `denied_tools`, `read_only`, `permission_mode`
+and `max_cost_usd`, and the body is the system prompt. Five personas are bundled:
+`planner`, `builder`, `reviewer`, `tester` and `documenter`. A project or user file with
+the same name overrides the bundled one. Personas only narrow: a permission request
+under a stricter workspace stays strict, `read_only` forces plan mode, and tool lists
+cannot re-enable a disabled tool.
+
+**Workflow DAGs** (`pedacito/workflow_dag.py`) are inert specs in `.pedacito/workflows/`
+as `*.toml`, `*.yaml` or `*.yml`. Each node has an `id`, a `kind` and optional
+`depends_on`. The node kinds are `persona_task`, `goal`, `subagent_parallel` and
+`blackboard_sync`. Workflow state is written atomically after every node transition to
+`.pedacito/workflows/runs/<run_id>.json`, so `pedacito workflow resume RUN_ID` skips
+finished nodes. All nodes in a run share one cost and wall-clock budget. Parallel helpers
+are bounded, and a mutating node must pass the D14 unattended sandbox gate before it runs
+headless. Use `pedacito workflow list`, `validate`, `run`, `resume` and `status`.
+
+### Thin ACP extensions
+
+`pedacito acp` speaks JSON-RPC 2.0 over stdio. The `session/tree`, `session/fork`,
+`session/rewind` and `session/list` methods, and `diff_preview` updates, are implemented
+in `pedacito/acp.py`. The editor wrappers are thin clients that start `pedacito acp`:
+
+- `extensions/vscode` is a TypeScript VS Code extension.
+- `extensions/zed` is a Zed agent manifest (`extension.toml`) with its own README.
+- `extensions/acp-registry/pedacito.json` is the ACP registry entry.
+
+The TypeScript code is not part of the Python wheel, so `pip install pedacito` does not
+install it. Install Pedacito on the editor's `PATH` and build the extension separately.
+
+### OTel trace export (opt-in)
+
+`pedacito/otel.py` can export traces as OTLP/HTTP JSON. Export is asynchronous and
+best-effort. The queue is bounded at 256 entries, and events are dropped when it is full
+so telemetry never stalls the agent loop. It is off by default (`otel_enabled = false`).
+
+- `otel_endpoint` must be an http or https URL with no credentials in it. A URL with
+  credentials is refused.
+- `otel_headers_env` names an environment variable that holds the request headers. The
+  headers themselves are never written to a config file.
+- Attributes are secret-scrubbed. Prompt and response text is excluded unless
+  `otel_include_prompts = true`.
+
+### Managed team policy
+
+`pedacito/team_policy.py` loads an administrator-controlled policy file. It is an upper
+bound: project and user policy can narrow it but cannot widen it. Pedacito never writes
+this file. Its location is `PEDACITO_MANAGED_POLICY` when that variable is set.
+Otherwise it is `%PROGRAMDATA%\pedacito\managed_policy.toml` on Windows and
+`/etc/pedacito/managed_policy.toml` elsewhere. A missing file counts as an empty policy.
+A malformed, non-UTF-8 or oversized file (over 1,000,000 bytes) fails closed for mutating
+capabilities.
+
+### Model packs
+
+`pedacito models pack export [NAME]` writes a portable JSON pack of model profiles.
+`pedacito models pack import FILE` reads one, and `--apply` merges its profiles and
+calibration cards into your user state. `pedacito models pack list` shows the packs in the
+per-user `model_packs` folder. Credential-like keys (such as `api_key`, `token` and
+`password`) are stripped on export, and a pack that still contains a raw secret is
+refused. Import rejects sensitive file paths and files over 10 MB.
+
+### Community locales and accessibility
+
+- **UI locales.** French (`fr`), German (`de`), Brazilian Portuguese (`pt-br`), Japanese
+  (`ja`) and Chinese (`zh`) are community UI catalogs. The documentation mirrors stay in
+  English and Spanish only.
+- **High-contrast themes.** `high_contrast_dark` and `high_contrast_light` meet WCAG AAA
+  contrast.
+- **Screen-reader mode.** `pedacito tui --screen-reader` and the `/a11y [on|off|status]`
+  command switch the TUI to linear plain-text output with `[STATUS]`, `[TOOL]` and `[DIFF]`
+  lines. The `screen_reader_mode` setting does the same. The `sr_*` helpers in
+  `pedacito/tui/common.py` label each transcript row with a tag: `TOOL`, `DIFF`, `ERROR`,
+  `ANSWER`, `PERMISSION` or `STATUS`. `NO_COLOR` is honored.
 
 ## v0.5.4: session search, worktree lifecycle and multi-session GUI
 
