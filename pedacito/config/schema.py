@@ -1197,9 +1197,9 @@ class Config:
     # Colorscheme of `pedacito gui`. Purely cosmetic: applying it never
     # reloads the project. Unknown names fall back to the built-in default.
     gui_theme: str = "slate"
-    # Interface language: "en" or "es". Menus, messages and the GUI/TUI chrome
-    # are localised from pedacito/locales/<code>.json; the CLI flag,
-    # PEDACITO_LANG (alias PEDACITO_LANGUAGE) and this key all feed
+    # Interface language: en, es, fr, de, pt-br, ja or zh. Menus, messages and
+    # the GUI/TUI chrome are localised from pedacito/locales/<code>.json; the
+    # CLI flag, PEDACITO_LANG (alias PEDACITO_LANGUAGE) and this key all feed
     # i18n.detect_lang, and saving a choice persists it here.
     language: str = "en"
     # What language the model writes its prose explanations in. "match_ui"
@@ -1214,6 +1214,11 @@ class Config:
     # Cosmetic Captain Picard Mode: relabels GUI/TUI submit, OK, Save, Apply,
     # Run, and Commit buttons to 'Make it so.'
     picard_mode: bool = False
+    # Screen-reader TUI: linear plain-text output ([STATUS], [TOOL], [DIFF],
+    # [PERMISSION] lines), no cursor movement, box drawing or spinners. Also
+    # enabled by ACCESSIBLE=1, PEDACITO_SCREEN_READER=1, `pdc tui
+    # --screen-reader`, or toggled with /a11y in the TUI. NO_COLOR is honored.
+    screen_reader_mode: bool = False
 
     # --- Telemetry and retention (local only) --------------------------------
     # One-line telemetry ribbon on stderr after each task (context bar,
@@ -1419,12 +1424,13 @@ _ENUM_FIELDS = {
     "prompt_cache": ("auto", "implicit", "explicit", "off"),
     "prompt_cache_ttl": ("5m", "1h"),
     "gui_theme": ("slate", "light", "daylight", "nord", "midnight",
-                  "jazz_solo", "trapper_keeper", "memphis_arcade", "windbreaker"),
+                  "jazz_solo", "trapper_keeper", "memphis_arcade", "windbreaker",
+                  "high_contrast_dark", "high_contrast_light"),
     "reasoning_effort": ("default", "low", "medium", "high"),
     "edit_mode": ("legacy", "structured"),
     "execution_mode": ("two_phase", "interleaved", "auto"),
     "update_channel": ("stable", "any"),
-    "language": ("en", "es"),
+    "language": ("en", "es", "fr", "de", "pt-br", "ja", "zh"),
     "llm_reply_language": ("match_ui", "auto", "en", "es"),
     "modality": ("", "text", "image", "audio", "embedding"),
     "permission_mode": ("plan", "ask", "accept-edits", "workspace-write",

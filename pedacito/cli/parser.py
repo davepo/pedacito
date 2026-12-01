@@ -954,6 +954,9 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_tui.add_argument("--height", type=int, default=None, metavar="ROWS",
                        help="frame height for scripted/headless runs "
                             "(default: the real terminal size)")
+    p_tui.add_argument("--screen-reader", dest="screen_reader",
+                       action="store_true", default=False,
+                       help=t("cli.opt.screen_reader"))
 
     p_rpc = sub.add_parser("rpc", help=t("cli.cmd.rpc"))
     _add_common(p_rpc, paths_nargs="?")
