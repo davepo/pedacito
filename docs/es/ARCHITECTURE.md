@@ -1457,17 +1457,15 @@ El JSON informa `cold_build_ms` (construcción completa en frío, incluida la es
 (pico de `tracemalloc` durante la construcción en frío). El directorio temporal se elimina
 al salir.
 
-Las cifras medidas las registra la puerta de liberación de v0.6.0, que ejecuta el comando
-de 100 000 archivos anterior. Los valores siguientes son marcadores de posición, no
-mediciones:
+Cifras de referencia medidas en Windows (Python 3.13.12, con `tracemalloc` activo durante la construcción en frío):
 
-| Métrica (`--files 100000 --json`) | Valor |
-|---|---|
-| `cold_build_ms` | pending release gate |
-| `incremental_file_ms` | pending release gate |
-| `fts_query_p50_ms` | pending release gate |
-| `fts_query_p95_ms` | pending release gate |
-| `peak_memory_mb` | pending release gate |
+| Métrica | `--files 1000 --json` | `--files 10000 --json` |
+|---|---|---|
+| `cold_build_ms` | 9 860,46 ms | 123 773,79 ms |
+| `incremental_file_ms` | 11,48 ms | 21,07 ms |
+| `fts_query_p50_ms` | 0,91 ms | 10,97 ms |
+| `fts_query_p95_ms` | 0,95 ms | 12,32 ms |
+| `peak_memory_mb` | 8,41 MB | 73,20 MB |
 
 Para medir tu propia máquina, ejecuta el mismo comando y compara con tu propia línea base.
 Los resultados dependen del hardware, del disco y de la compilación de Python.
