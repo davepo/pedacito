@@ -831,6 +831,7 @@ function adoptNewProject(root) {
 function applyStatus(s) {
   const prev = S.status;
   S.status = s;
+  if (PDC.syncSettingsFromState) PDC.syncSettingsFromState(s);
   if (Array.isArray(s.gui_sessions)) S.guiSessions = s.gui_sessions;
   if (prev && prev.root !== s.root && S.pinned.length) S.pinned = [];
   syncPermissionModal(s);               // live permission requests open the modal
@@ -2119,7 +2120,7 @@ function calibrateProfile(name) {
   });
 }
 
-// Calibrate All lives in settings.js (it owns the settings payload); load
+// Calibrate Multiple lives in settings.js (it owns the settings payload); load
 // that module on demand, exactly like the Settings dialog itself.
 function calibrateAllProfiles() {
   if (PDC.calibrateAll) { PDC.calibrateAll(); return; }
@@ -3801,8 +3802,8 @@ function TopBar() {
             <${MenuItem} label=${activeImage ? PDC.t('gui.menu.probe_image_active', null, 'Probe active image profile') : PDC.t('gui.menu.calibrate_active', null, 'Calibrate active profile')} disabled=${!!j || !activeProf || activeHosted}
                        title=${activeHosted ? PDC.t('gui.menu.calibrate_hosted_disabled', null, 'Calibration disabled for hosted models') : ''}
                        action=${() => calibrateProfile(activeProf)} />
-            <${MenuItem} label=${PDC.t('gui.menu.calibrate_all', null, 'Calibrate All Local Models\u2026')} disabled=${!!j}
-                       title=${PDC.t('gui.menu.calibrate_all_title', null, 'Calibrate every local profile in turn (hosted models are skipped)')}
+             <${MenuItem} label=${PDC.t('gui.menu.calibrate_all', null, 'Calibrate Multiple\u2026')} disabled=${!!j}
+                        title=${PDC.t('gui.menu.calibrate_all_title', null, 'Choose local profiles to calibrate (hosted models are skipped)')}
                        action=${calibrateAllProfiles} />
             <${MenuItem} label=${PDC.t('gui.menu.check_model', null, 'Check model (loads it)')} disabled=${!!j || !s.root} action=${checkModel} />
             <${MenuItem} label=${PDC.t('gui.menu.index_project', null, 'Index project (with summaries)')} disabled=${!!j || !s.root} action=${() => buildIndex(true)} />
