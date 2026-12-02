@@ -848,6 +848,8 @@
   "gui.diff.hunk": "Trecho {n}",
   "gui.diff.hunk_title": "aceita somente este trecho",
   "gui.perm.allow_project": "Permitir '{pattern}' neste projeto",
+  "gui.perm.external_read": "Leitura de pasta externa",
+  "gui.perm.external_read_hint": "Somente leitura: o modelo pode ler e listar esta pasta, mas todas as gravações, edições e movimentações permanecem dentro do projeto.",
   "gui.activity.engine_title": "Estado do Engine V2 (durante e após as execuções)",
   "gui.activity.calls_title": "chamadas ao modelo nesta sessão",
   "gui.activity.step": "etapa",

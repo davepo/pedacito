@@ -66,6 +66,7 @@ from . import fileio, session_ctx
 
 __all__ = [
     "CATEGORY_LABELS",
+    "CAT_EXTERNAL_READ",
     "CAT_MCP_TOOL",
     "CAT_PACKAGE_INSTALL",
     "CAT_SENSITIVE_FILE",
@@ -74,7 +75,9 @@ __all__ = [
     "CAT_WEB",
     "CAT_WEB_ACCESS",
     "DENIED_MESSAGE",
+    "EXTERNAL_READ_DENIED_MESSAGE",
     "MCP_DENIED_MESSAGE",
+    "NEVER_AUTO_APPROVE_CATEGORIES",
     "OUTBOUND_MODES",
     "PermissionRequest",
     "REDACTED_SECRET",
@@ -91,10 +94,12 @@ __all__ = [
     "format_finding",
     "install_permission_hook",
     "is_install_command",
+    "is_overly_broad_root",
     "is_private_host",
     "is_sensitive_path",
     "is_sensitive_rel",
     "load_acknowledged_fingerprints",
+    "load_trusted_external_roots",
     "matches_shell_allowlist",
     "normalize_project_root",
     "outbound_mode",
@@ -105,7 +110,9 @@ __all__ = [
     "redact_secrets_in_text",
     "request_permission",
     "resolve_checked",
+    "resolve_external_read_path",
     "resolve_safe_path",
+    "save_trusted_external_root",
     "scan_messages_for_secrets",
     "scan_text_for_secrets",
     "scan_workspace_secrets",
@@ -578,6 +585,7 @@ CAT_SENSITIVE_FILE = "sensitive_file"
 CAT_TEST_EXECUTION = "test_execution"
 CAT_MCP_TOOL = "mcp_tool"
 CAT_IMAGE_GENERATION = "image_generation"
+CAT_EXTERNAL_READ = "external_read"
 
 CATEGORY_LABELS = {
     CAT_WEB: "Web Access",
@@ -588,6 +596,7 @@ CATEGORY_LABELS = {
     CAT_TEST_EXECUTION: "Test Execution",
     CAT_MCP_TOOL: "MCP Tool",
     CAT_IMAGE_GENERATION: "Image Generation",
+    CAT_EXTERNAL_READ: "External Folder Read",
 }
 
 # Broker category -> policy capability, so the taint quarantine gate can judge
@@ -602,7 +611,15 @@ _CATEGORY_CAPABILITY = {
     CAT_WEB: "network",
     CAT_WEB_ACCESS: "network",
     CAT_IMAGE_GENERATION: "write",
+    CAT_EXTERNAL_READ: "external_read",
 }
+
+# Categories that must ALWAYS go through a human decision: they are never
+# auto-approved by `auto-safe` / `auto-classified`, even when the risk level
+# is low and the turn is not quarantined. An external folder read widens where
+# a model can read from, and a sensitive file is secret/credential material,
+# so neither is ever a "safe" auto-approval.
+NEVER_AUTO_APPROVE_CATEGORIES = frozenset({CAT_EXTERNAL_READ, CAT_SENSITIVE_FILE})
 
 # The exact text a gated tool returns when the human says no (or nobody is
 # there to ask). Deliberately a redirect, not a crash: the model pivots to
@@ -615,6 +632,15 @@ DENIED_MESSAGE = ("[PERMISSION DENIED BY USER: Do not retry this action. "
 # standard library (the declined thing was an external tool call anyway).
 MCP_DENIED_MESSAGE = ("[PERMISSION DENIED BY USER: MCP tool execution was "
                       "declined. Proceed using local repository tools only.]")
+
+# The redirect a gated external read returns when there is no broker to ask
+# (plain CLI) and the target is not covered by `allowed_read_roots` or a
+# persisted Always-Allow root. Reading outside the project is a deliberate
+# widening of the read boundary, so it never silently fails open.
+EXTERNAL_READ_DENIED_MESSAGE = (
+    "[PERMISSION DENIED: reading outside the project root requires an "
+    "`allowed_read_roots` entry or an interactive approval. Proceed using "
+    "files inside the project only.]")
 
 @dataclass
 class PermissionRequest:
@@ -721,13 +747,32 @@ class SessionPermissionBroker:
                 return True
         return False
 
+    def _external_read_granted(self, key: str) -> bool:
+        """True when `key` (a resolved external directory path) is already
+        covered by an `allow_run`/`allow_session` grant for `CAT_EXTERNAL_READ`
+        in this session: it equals an already-granted directory root or sits
+        inside one. An overly broad granted root only ever matches exactly,
+        never as a prefix, and symlinks are resolved before the comparison."""
+        if not key:
+            return False
+        for grp in (self._run_grants, self._session_grants):
+            for cat, k in grp:
+                if cat != CAT_EXTERNAL_READ:
+                    continue
+                if _external_read_grant_matches(key, k):
+                    return True
+        return False
+
     def request(self, info: dict[str, Any]) -> tuple[bool, str]:
         category = str(info.get("category") or CAT_SHELL)
         detail = str(info.get("detail") or "")[:4000]
         action_summary = str(info.get("action_summary") or "")
         risk_level = str(info.get("risk_level") or "medium")
         reason = str(info.get("reason") or "")
-        key = _broker_key(str(info.get("key") or detail or ""))
+        raw_key = str(info.get("key") or detail or "")
+        # An external read key is a resolved filesystem path; hashing it would
+        # break the `Path(key).is_absolute()` containment checks. Keep it raw.
+        key = raw_key if category == CAT_EXTERNAL_READ else _broker_key(raw_key)
         setting_key = str(info.get("setting_key") or "")
         suggested_pattern = str(info.get("suggested_pattern") or "")
         if not suggested_pattern and category in (CAT_SHELL, CAT_TEST_EXECUTION):
@@ -763,8 +808,21 @@ class SessionPermissionBroker:
                     reason="cached_grant",
                 )
                 return True, ""
+            if category == CAT_EXTERNAL_READ and self._external_read_granted(key):
+                self._emit(
+                    "permission_decision",
+                    session_id=self.session_id,
+                    request_id="",
+                    category=category,
+                    key=key,
+                    decision="allow",
+                    reason="cached_grant",
+                )
+                return True, ""
 
-        if self.approval_policy == "auto-safe" and risk_level.strip().lower() == "low":
+        if (self.approval_policy == "auto-safe"
+                and risk_level.strip().lower() == "low"
+                and category not in NEVER_AUTO_APPROVE_CATEGORIES):
             # A quarantined turn must not auto-approve even a low-risk mutating
             # action: consult the taint gate first, and fall through to the
             # human prompt (or the headless deny above) when it fires.
@@ -885,6 +943,15 @@ class SessionPermissionBroker:
         if decision in ("allow_always", "allow_project", "always"):
             with self._lock:
                 self._session_grants.add((category, key))
+            if category == CAT_EXTERNAL_READ:
+                # Persist the resolved external directory root as an
+                # Always-Allow for this project (overly broad roots are
+                # refused by save_trusted_external_root). The live session
+                # grant above is recorded either way, so this run proceeds.
+                try:
+                    save_trusted_external_root(project_root, Path(key))
+                except (OSError, ValueError):
+                    pass
             self._emit(
                 "permission_decision",
                 session_id=self.session_id,
@@ -1017,12 +1084,14 @@ def request_permission(category: str, action_summary: str, detail: str = "",
     pattern = str(suggested_pattern or "")
     if not pattern and category in (CAT_SHELL, CAT_TEST_EXECUTION):
         pattern = suggest_shell_pattern(detail)
-    info = {"category": str(category or CAT_SHELL),
+    cat = str(category or CAT_SHELL)
+    raw_key = str(key or detail or "")
+    info = {"category": cat,
             "action_summary": str(action_summary or ""),
             "detail": str(detail or "")[:4000],
             "risk_level": str(risk_level or "medium"),
             "reason": str(reason or ""),
-            "key": _broker_key(str(key or detail or "")),
+            "key": raw_key if cat == CAT_EXTERNAL_READ else _broker_key(raw_key),
             "setting_key": str(setting_key or ""),
             "suggested_pattern": pattern,
             "project_root": normalize_project_root(project_root)}
@@ -1147,6 +1216,204 @@ def normalize_project_root(root) -> str:
         return Path(text).expanduser().resolve().as_posix()
     except (OSError, RuntimeError, ValueError):
         return Path(text).expanduser().as_posix()
+
+
+# --- 6. read-only external path access (CAT_EXTERNAL_READ) ---------------------
+
+def is_overly_broad_root(path: Path) -> bool:
+    """True when `path` is too broad to persist as an Always-Allow external
+    read root: a filesystem root (`/`, a drive root like `C:\\`), a UNC share
+    root (`\\\\server\\share`), the user's home directory, or an empty path.
+    Persisting one would grant reads of effectively the whole machine, so
+    `save_trusted_external_root` refuses them."""
+    text = str(path or "").strip().strip("`\"'")
+    if not text:
+        return True
+    p = Path(text).expanduser()
+    try:
+        resolved = p.resolve()
+    except OSError:
+        resolved = p
+    # A filesystem root (and a UNC share root) has exactly one part; a drive
+    # root additionally equals its own anchor.
+    if len(resolved.parts) <= 1:
+        return True
+    try:
+        if resolved == Path(resolved.anchor):
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        if resolved == Path.home().resolve():
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def resolve_external_read_path(
+    project_root: Path,
+    target: str,
+    *,
+    approved_roots: tuple[Path, ...] = (),
+) -> tuple[Path, Path | None]:
+    """Resolve an external read `target` to its real path and, when it sits
+    under one of `approved_roots`, return `(resolved, approved_root)`.
+
+    `target` goes through `Path.resolve()` (which follows symlinks), so a
+    symlink inside an approved root that points outside it fails the
+    `is_relative_to(approved.resolve())` containment test for every candidate
+    root and is returned with a `None` approved root -- it can then be judged
+    as a *new*, unapproved target rather than silently served as if it were
+    inside the already-approved folder. A non-absolute `target` (or a
+    non-absolute `approved_roots` entry) is anchored to the resolved project
+    root before resolving, never to the process CWD."""
+    try:
+        root_base = Path(str(project_root or "")).expanduser().resolve()
+    except OSError:
+        root_base = Path(str(project_root or "")).expanduser()
+    raw = str(target or "").strip().strip("`\"'")
+    if not raw:
+        raise SecurityError("empty path")
+    cand = Path(raw).expanduser()
+    if not cand.is_absolute():
+        cand = root_base / cand
+    try:
+        resolved = Path(os.path.realpath(cand)).resolve()
+    except OSError as exc:
+        raise SecurityError(f"path could not be resolved: {target} ({exc})")
+    for root in approved_roots:
+        root_raw = str(root or "").strip()
+        if not root_raw:
+            continue
+        rr = Path(root_raw).expanduser()
+        if not rr.is_absolute():
+            rr = root_base / rr
+        try:
+            rr = rr.resolve()
+        except OSError:
+            continue
+        try:
+            if resolved == rr or resolved.is_relative_to(rr):
+                return resolved, rr
+        except (OSError, ValueError):
+            continue
+    return resolved, None
+
+
+def _external_read_roots_store() -> Path:
+    """The per-user Always-Allow external read store (``USER_STATE_DIR /
+    "external_read_roots.json"``), never a project file."""
+    from .config import USER_STATE_DIR
+    return Path(USER_STATE_DIR) / "external_read_roots.json"
+
+
+def load_trusted_external_roots(project_root: Path) -> tuple[Path, ...]:
+    """The persisted Always-Allow external read roots for `project_root`,
+    keyed by `normalize_project_root(project_root)` in the user state store.
+    Overly broad roots (which should never have been written) and empty
+    entries are skipped; a relative entry is anchored to the project root."""
+    key = normalize_project_root(project_root)
+    if not key:
+        return ()
+    try:
+        base = Path(str(project_root or "")).expanduser().resolve()
+    except OSError:
+        base = Path(str(project_root or "")).expanduser()
+    try:
+        data = json.loads(fileio.read_text(_external_read_roots_store()))
+    except (OSError, ValueError):
+        return ()
+    if not isinstance(data, dict):
+        return ()
+    roots = data.get(key)
+    if not isinstance(roots, list):
+        return ()
+    out: list[Path] = []
+    for entry in roots:
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        p = Path(text).expanduser()
+        if not p.is_absolute():
+            p = base / p
+        if not is_overly_broad_root(p):
+            out.append(p)
+    return tuple(out)
+
+
+def save_trusted_external_root(project_root: Path, external_root: Path) -> None:
+    """Persist `external_root` as an Always-Allow external read root for
+    `project_root`, written atomically to the user state store (never to a
+    project `.pedacito.toml`). Overly broad roots, empty paths and non-
+    absolute keys are refused and not saved."""
+    key = normalize_project_root(project_root)
+    if not key:
+        return
+    text = str(external_root or "").strip().strip("`\"'")
+    if not text:
+        return
+    ext = Path(text).expanduser()
+    if not ext.is_absolute():
+        return
+    try:
+        resolved = ext.resolve()
+    except OSError:
+        return
+    if not resolved.is_absolute() or is_overly_broad_root(resolved):
+        return
+    path = _external_read_roots_store()
+    data: dict = {}
+    try:
+        loaded = json.loads(fileio.read_text(path))
+        if isinstance(loaded, dict):
+            data = loaded
+    except (OSError, ValueError):
+        pass
+    roots = data.get(key)
+    existing = [str(r) for r in roots] if isinstance(roots, list) else []
+    entry = resolved.as_posix()
+    if entry not in existing:
+        existing.append(entry)
+    data[key] = existing
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fileio.write_bytes(path, json.dumps(data, indent=2, sort_keys=True)
+                       .encode("utf-8"))
+
+
+def _external_read_grant_matches(key: str, granted_key: str) -> bool:
+    """True when `key` (a resolved external read path) is covered by the
+    already-granted `granted_key` directory root.
+
+    The match is exact, or a prefix match ONLY when the granted root is not
+    overly broad (so `/` or a drive root can never prefix-match the whole
+    filesystem). Both sides must be absolute raw paths; a `sha256:...`
+    broker-key hash or an empty value never matches."""
+    try:
+        kp_raw = Path(str(key or ""))
+    except (TypeError, ValueError):
+        return False
+    if not kp_raw.is_absolute():
+        return False
+    try:
+        kp = kp_raw.resolve()
+    except OSError:
+        return False
+    try:
+        rk_raw = Path(str(granted_key or ""))
+    except (TypeError, ValueError):
+        return False
+    if not rk_raw.is_absolute():
+        return False
+    try:
+        rk = rk_raw.resolve()
+    except OSError:
+        return False
+    if kp == rk:
+        return True
+    if is_overly_broad_root(rk):
+        return False
+    return kp.is_relative_to(rk)
 
 
 def _has_shell_meta(cmd_or_argv) -> bool:

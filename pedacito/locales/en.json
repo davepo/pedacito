@@ -848,6 +848,8 @@
   "gui.diff.hunk": "Hunk {n}",
   "gui.diff.hunk_title": "accept this hunk only",
   "gui.perm.allow_project": "Allow '{pattern}' in this project",
+  "gui.perm.external_read": "External Folder Read",
+  "gui.perm.external_read_hint": "Read-only: the model can read and list this folder, but all writes, edits and moves stay inside the project.",
   "gui.activity.engine_title": "Engine V2 state (during and after runs)",
   "gui.activity.calls_title": "model calls this session",
   "gui.activity.step": "step",

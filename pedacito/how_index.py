@@ -5921,6 +5921,9 @@ _SETTING_KEYWORDS = {
                       "draft model server"],
     "prefix_affinity_routing": ["prefix affinity", "prefix routing",
                                 "warm server", "affinity routing"],
+    "allowed_read_roots": ["external read", "external folder", "read outside",
+                            "outside the project", "external file read",
+                            "allowed read roots", "read another folder"],
 }
 
 

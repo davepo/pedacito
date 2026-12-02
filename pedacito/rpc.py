@@ -66,6 +66,7 @@ import sys
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Optional, TextIO
 
 from . import llm, security
@@ -105,6 +106,21 @@ _TASK_METHODS = ("ask", "explain")
 # accepted as an alias of `allow_always` (both spellings feel natural to
 # clients that read our `permission_request` events).
 _DECISIONS = ("allow_once", "allow_run", "allow_always", "always_allow", "deny")
+
+
+def _external_read_covered(allowed, key: str) -> bool:
+    """True when `key` (a resolved external directory path) is already covered
+    by a session grant for `CAT_EXTERNAL_READ`: it equals a granted directory
+    root or sits inside one. An overly broad granted root only ever matches
+    exactly, never as a prefix, and symlinks are resolved before comparing."""
+    if not key:
+        return False
+    for cat, k in allowed:
+        if cat != security.CAT_EXTERNAL_READ:
+            continue
+        if security._external_read_grant_matches(key, k):
+            return True
+    return False
 
 _METHODS = _TASK_METHODS + ("steer", "permission_reply", "cancel",
                             "consolidate", "switch_profile", "status",
@@ -757,8 +773,12 @@ class RpcServer:
         category = str(info.get("category") or "")
         key = str(info.get("key") or info.get("detail") or "")
         setting_key = str(info.get("setting_key") or "")
+        project_root = str(info.get("project_root") or "")
         with self._mu:
             if (category, key) in self._allowed:
+                return True, ""
+            if category == security.CAT_EXTERNAL_READ and _external_read_covered(
+                    self._allowed, key):
                 return True, ""
             self._perm_seq += 1
             rid = f"perm-{self._perm_seq}"
@@ -796,6 +816,14 @@ class RpcServer:
                     self._always_apply(category, key, setting_key)
                 except Exception:
                     pass  # in-memory grant already recorded still stands
+            if category == security.CAT_EXTERNAL_READ and decision != "allow_run":
+                # Persist the resolved external directory root as an
+                # Always-Allow for this project (overly broad roots are
+                # refused by save_trusted_external_root).
+                try:
+                    security.save_trusted_external_root(project_root, Path(key))
+                except (OSError, ValueError):
+                    pass
             return True, ""
         return False, security.DENIED_MESSAGE
 

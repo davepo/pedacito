@@ -638,6 +638,23 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
 DEFAULT_SESSION_ID = "gui-default"
 
 
+def _external_read_covered(run_allow, session_allow, key: str) -> bool:
+    """True when `key` (a resolved external directory path) is already covered
+    by an `allow_run`/`allow_session` grant for `CAT_EXTERNAL_READ`: it equals
+    an already-granted directory root or sits inside one. An overly broad
+    granted root only ever matches exactly, never as a prefix, and symlinks
+    are resolved before the comparison."""
+    if not key:
+        return False
+    for grp in (run_allow, session_allow):
+        for cat, k in grp:
+            if cat != security.CAT_EXTERNAL_READ:
+                continue
+            if security._external_read_grant_matches(key, k):
+                return True
+    return False
+
+
 class State:
     """Everything held between HTTP requests (one active session/project)."""
 
@@ -835,6 +852,10 @@ class State:
             self.index_meta = meta
             if same_root:
                 return
+            # A project switch must not leak session/run grants -- especially
+            # external-read directory grants -- into the newly opened folder.
+            self.session_allow.clear()
+            self.run_allow.clear()
             self.threads = {r["id"]: r for r in records}
             if records:
                 self._attach_thread(records[0])
@@ -1982,6 +2003,9 @@ class State:
             if (category, key) in self.run_allow \
                     or (category, key) in self.session_allow:
                 return True, ""
+            if category == security.CAT_EXTERNAL_READ and _external_read_covered(
+                    self.run_allow, self.session_allow, key):
+                return True, ""
             self._perm_seq += 1
             pid = f"perm-{self._perm_seq}"
             req = {"id": pid, "session_id": self.session_id, "category": category,
@@ -2021,6 +2045,16 @@ class State:
             return True, ""
         if decision == "allow_always":
             self._always_allow(category, key, setting_key)
+            if category == security.CAT_EXTERNAL_READ:
+                # Persist the resolved external directory root as an
+                # Always-Allow for this project (overly broad roots are
+                # refused by save_trusted_external_root). The live session
+                # grant is recorded either way, so this run proceeds.
+                try:
+                    security.save_trusted_external_root(
+                        str(req.get("project_root") or ""), Path(key))
+                except (OSError, ValueError):
+                    pass
             self.bus.publish("status")
             return True, ""
         if decision == "allow_project":

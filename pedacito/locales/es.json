@@ -848,6 +848,8 @@
   "gui.diff.hunk": "Bloque {n}",
   "gui.diff.hunk_title": "aceptar solo este bloque",
   "gui.perm.allow_project": "Permitir '{pattern}' en este proyecto",
+  "gui.perm.external_read": "Lectura de carpeta externa",
+  "gui.perm.external_read_hint": "Solo lectura: el modelo puede leer y listar esta carpeta, pero todas las escrituras, ediciones y movimientos se quedan dentro del proyecto.",
   "gui.activity.engine_title": "Estado del motor V2 (durante y después de cada ejecución)",
   "gui.activity.calls_title": "llamadas al modelo en esta sesión",
   "gui.activity.step": "paso",

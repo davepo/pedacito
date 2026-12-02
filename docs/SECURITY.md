@@ -211,6 +211,31 @@ query therefore cannot read a file outside the project, even with a pattern such
 `../../`. Scope arguments (`src/`, `tests/*.py`) are matched against indexed paths
 only.
 
+### Read-only external folders
+
+Reading outside the project is a deliberate widening of the read boundary, so it never
+happens silently. The `read`, `find` and `grep` tools serve an explicit external absolute
+or `..` path read-only from disk — the file slice, a directory listing, a file listing or a
+grep — and never add the external folder to `.pedacito/index.db`. The read is authorised
+only when the target falls under a trusted root:
+
+- **`allowed_read_roots`** (your user config, or a trusted project config) names
+  directories the model may read without a per-file prompt. It is an `EXEC_FIELDS`
+  setting, so an untrusted `.pedacito.toml` cannot grant out-of-tree reads.
+- **The Permission Broker.** With the GUI/TUI/RPC live, a first read outside the project
+  pauses for your answer. "Allow for This Run" scopes the grant to the resolved external
+  directory, so further files under that folder do not re-prompt; "Always Allow" persists
+  the resolved directory to your user state store (`external_read_roots.json`), keyed by the
+  project — never into the project config. Overly broad roots (`/`, a drive root, a UNC
+  share root, or your home directory) are refused. There is no broker in a plain CLI run,
+  so an uncovered external read fails closed.
+
+Even inside an approved root the usual guards stay in force: `security.is_sensitive_path`
+still blocks `.env`, keys and credential files (they keep their own human approval), and
+`realpath()` symlink containment is enforced — a symlink inside an approved folder that
+points outside it is never followed. Writes, edits, moves, deletes, renames and codemods
+remain strictly confined to the project root regardless of `allowed_read_roots`.
+
 ### Writes are guarded
 
 - **Protected paths.** The model can never write `.git/`, `.pedacito/`,
@@ -268,6 +293,9 @@ own. These settings are ignored from a project file until you read it and run
   file cannot auto-start the daemon or raise/lower the concurrency cap.
 - Anything that widens where data can go: `fetch_allowed_hosts`,
   `browser_eval_hosts`, `shell_allowlist`.
+- Read-boundary widening: `allowed_read_roots`. A project file cannot grant
+  read-only access to an out-of-tree directory; the workspace
+  `workspace_roots` / `workspace_manifest` follow the same rule.
 
 Editing a trusted file revokes the approval. Harmless settings from the same
 file still apply, and these fields stay honoured from your user config, from
