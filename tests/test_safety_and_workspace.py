@@ -19,6 +19,14 @@ from pedacito.config import Config
 from pedacito.edits import Edit, apply_edits
 
 
+def test_starter_gitignore_excludes_python_bytecode(tmp_path):
+    (tmp_path / ".git").mkdir()
+    workspace.ensure(tmp_path)
+    entries = (tmp_path / ".gitignore").read_text(encoding="utf-8")
+    assert "__pycache__/" in entries
+    assert "*.pyc" in entries
+
+
 # ------------------------------------------------------------------ redaction
 def test_redact_masks_provider_tokens_keys_and_assignments():
     text = ("key = sk-abcdefghijklmnopqrstuvwxyz0123456789\n"

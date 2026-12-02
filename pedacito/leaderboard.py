@@ -419,7 +419,7 @@ def validate_submission(payload: dict) -> tuple[bool, list[str]]:
 # --------------------------------------------------------------------------- #
 
 def _read_json_report(path: Path) -> object:
-    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
     try:
         return json.loads(text)
     except ValueError:

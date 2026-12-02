@@ -644,3 +644,68 @@ def test_how_pane_scrolls_and_clear_does_not_touch_the_coding_thread():
     assert "function clearHow()" in js
     assert "S.mode === 'how' ? clearHow() : PDC.api('/api/clear', {})" in js
     assert "gui.how.clear_title" in js
+
+
+# --- BUG-06: warm corpus cache must not skip useful model synthesis -----------
+
+def _how_cli_args(**overrides):
+    values = dict(offline=False, no_model=False, fast=False, json=True,
+                  lang=None, url=None, api_key=None, model=None,
+                  profile=None, question=[])
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+def _warm_how_cache(monkeypatch):
+    monkeypatch.setattr(how, "cached_corpus", lambda *a, **k: ([], True))
+    monkeypatch.setattr(how, "config_from_args",
+                        lambda args, quiet=False: Config())
+
+
+def _record_how_synthesis(monkeypatch, calls):
+    def fake(question, matches, cfg, client=None):
+        calls.append(question)
+        return _SYNTH_THREE_SECTIONS, ""
+
+    monkeypatch.setattr(how, "_model_synthesis", fake)
+
+
+def test_cli_how_explicit_profile_synthesizes_even_on_warm_cache(
+        monkeypatch, capsys):
+    _warm_how_cache(monkeypatch)
+    calls: list[str] = []
+    _record_how_synthesis(monkeypatch, calls)
+    args = _how_cli_args(profile="deepseek-flash",
+                         question=["how do I import models?"])
+    assert how.run_cli(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["used_model"] is True
+    assert calls == ["how do I import models?"]
+
+
+def test_cli_how_unmatched_question_synthesizes_even_on_warm_cache(
+        monkeypatch, capsys):
+    _warm_how_cache(monkeypatch)
+    calls: list[str] = []
+    _record_how_synthesis(monkeypatch, calls)
+    monkeypatch.setattr(
+        how_index, "search",
+        lambda *a, **k: {"gui": [], "cli": [], "settings": []})
+    args = _how_cli_args(question=["explain the zorblax protocol"])
+    assert how.run_cli(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["used_model"] is True
+    assert calls == ["explain the zorblax protocol"]
+
+
+def test_cli_how_matched_question_keeps_warm_cache_fast_path(
+        monkeypatch, capsys):
+    _warm_how_cache(monkeypatch)
+    calls: list[str] = []
+    _record_how_synthesis(monkeypatch, calls)
+    args = _how_cli_args(question=["how do I import models?"])
+    assert how.run_cli(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["used_model"] is False
+    assert payload["mode"] == "deterministic"
+    assert calls == []

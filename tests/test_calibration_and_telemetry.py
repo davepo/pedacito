@@ -312,13 +312,42 @@ def test_gui_calibrate_multiple_filters_requested_profiles(gui, monkeypatch):
     assert calls == ["gemma-3-12b-it"]
 
 
-def test_gui_calibrate_multiple_empty_selection_runs_nothing(gui, monkeypatch):
+def test_gui_calibrate_multiple_empty_selection_is_refused(gui, monkeypatch):
     _write_cfg(gui.cfg_path, MIXED_CFG)
     calls: list[str] = []
     _patch_calibration(monkeypatch, calls)
     status, j = gui.post("/api/calibrate/all", {"profiles": []})
-    assert status == 202 and j["ok"]
-    assert gui.wait_idle(30)
+    assert status == 400 and j["ok"] is False
+    assert j["detail"].startswith("No valid local profile(s) matched:")
+    assert "no profiles were selected" in j["detail"]
+    assert calls == []                       # no job was ever spawned
+
+
+def test_gui_calibrate_all_unknown_profiles_is_refused(gui, monkeypatch):
+    _write_cfg(gui.cfg_path, MIXED_CFG)
+    calls: list[str] = []
+    _patch_calibration(monkeypatch, calls)
+    status, j = gui.post("/api/calibrate/all", {
+        "profiles": ["nonexistent-profile", "also-missing"],
+        "mode": "quick",
+    })
+    assert status == 400 and j["ok"] is False
+    assert j["detail"].startswith("No valid local profile(s) matched:")
+    assert "nonexistent-profile" in j["detail"]
+    assert "also-missing" in j["detail"]
+    assert "unknown" in j["detail"].lower()
+    assert calls == []
+
+
+def test_gui_calibrate_all_only_hosted_profiles_is_refused(gui, monkeypatch):
+    _write_cfg(gui.cfg_path, MIXED_CFG)
+    calls: list[str] = []
+    _patch_calibration(monkeypatch, calls)
+    status, j = gui.post("/api/calibrate/all", {"profiles": ["cloud"]})
+    assert status == 400 and j["ok"] is False
+    assert j["detail"].startswith("No valid local profile(s) matched:")
+    assert "cloud" in j["detail"]
+    assert "hosted" in j["detail"].lower()
     assert calls == []
 
 

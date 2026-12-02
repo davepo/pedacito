@@ -4021,13 +4021,44 @@ def _calibrate_all(q, body):
 
     Hosted profiles are excluded; `recalibrate` re-measures fresh cards too
     and `stale_only` calibrates only profiles whose card is missing or stale.
+    An explicit selection that leaves no eligible local profile is refused
+    instead of spawning a job that silently does nothing.
     """
     recalibrate = bool(body.get("recalibrate"))
     stale_only = bool(body.get("stale_only"))
     mode = "full" if str(body.get("mode", "")) == "full" else "quick"
     requested = body.get("profiles")
-    profiles = ([name for name in requested if isinstance(name, str)]
-                if isinstance(requested, list) else None)
+    if isinstance(requested, list):
+        from .. import roles
+        selected = [name for name in requested if isinstance(name, str)]
+        with STATE.lock:
+            root = STATE.root
+        try:
+            base = config_mod.load(root=root, require_hardware=False,
+                                   warn_budgets=False)
+        except ConfigError:
+            base = config_mod.Config()
+        known = set((base.profiles or {}))
+        unknown = [name for name in selected if name not in known]
+        hosted_names = [name for name in selected
+                        if name in known and roles.profile_is_hosted(base, name)]
+        valid = [name for name in selected
+                 if name in known and name not in hosted_names]
+        if not valid:
+            reasons = []
+            if not selected:
+                reasons.append("no profiles were selected")
+            if unknown:
+                reasons.append("unknown: " + ", ".join(unknown))
+            if hosted_names:
+                reasons.append("hosted, calibration is local-only: "
+                               + ", ".join(hosted_names))
+            return 400, {"ok": False,
+                         "detail": "No valid local profile(s) matched: "
+                                   + "; ".join(reasons)}
+        profiles = valid
+    else:
+        profiles = None
     title = ("calibrating selected local profiles" if profiles is not None
              else "calibrating all local profiles")
     job = jobs.spawn("calibrate", title,

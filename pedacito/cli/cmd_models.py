@@ -1121,12 +1121,25 @@ def _cmd_dataset(args) -> int:
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        print(f"Dataset: {report.kept_count} kept "
-              f"({report.train_count} train, {report.val_count} validation); "
-              f"{report.dropped_unverified} unverified, "
-              f"{report.dropped_duplicate} duplicates, "
-              f"{report.dropped_secret} secret-bearing dropped.")
+        summary = (f"Dataset: {report.kept_count} kept "
+                   f"({report.train_count} train, {report.val_count} validation); "
+                   f"{report.dropped_unverified} unverified, "
+                   f"{report.dropped_duplicate} duplicates, "
+                   f"{report.dropped_secret} secret-bearing dropped")
+        if report.dropped_other > 0:
+            summary += f", {report.dropped_other} other dropped"
+        print(summary + ".")
         print(f"  train: {report.train_path}\n  val:   {report.val_path}")
+    if report.kept_count == 0:
+        print("dataset: warning: no records were kept; train.jsonl and "
+              "val.jsonl are empty. Check the source paths, --include-"
+              "unverified and the filters.", file=sys.stderr)
+    elif report.train_count == 0 or report.val_count == 0:
+        empty = "train" if report.train_count == 0 else "validation"
+        print(f"dataset: warning: the {empty} split is empty "
+              f"({report.train_count} train, {report.val_count} validation); "
+              "adjust --val-ratio or add more verified records.",
+              file=sys.stderr)
     return 0
 
 
@@ -1165,11 +1178,25 @@ def _cmd_train(args) -> int:
               f"available: {plan.available_vram_gb:.2f} GB")
         if plan.available_vram_gb <= 0:
             print("  VRAM unknown; fit was not rejected.")
+        for warning in result.get("warnings") or ():
+            print(f"  warning: {warning}")
     elif result.get("ok"):
         print("Training completed.")
     else:
         print(result.get("error") or "training failed", file=sys.stderr)
     return 0 if result.get("ok") else (2 if result.get("refused") else 1)
+
+
+def _format_usd(value: float) -> str:
+    """Format a dollar amount without rounding tiny budget caps to $0.00."""
+    value = float(value)
+    if abs(value) < 0.01:
+        text = f"{value:.6f}".rstrip("0")
+        whole, _, fraction = text.partition(".")
+        if len(fraction) < 2:
+            text = f"{whole}.{fraction.ljust(2, '0')}"
+        return f"${text}"
+    return f"${value:.2f}"
 
 
 def _cmd_distill(args) -> int:
@@ -1194,14 +1221,26 @@ def _cmd_distill(args) -> int:
     payload = asdict(report)
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+    elif getattr(args, "dry_run", False):
+        print(f"Dry run: would distill {report.tasks_total} task(s) with "
+              f"teacher {report.teacher_profile!r} "
+              f"(max cost {_format_usd(report.budget_cap_usd)}).")
     else:
         print(f"Distilled {report.tasks_verified}/{report.tasks_attempted} "
-              f"verified task(s); cost ${report.cost_usd:.4f} of "
-              f"${report.budget_cap_usd:.2f}.")
+              f"verified task(s); cost {_format_usd(report.cost_usd)} of "
+              f"{_format_usd(report.budget_cap_usd)}.")
         if report.stopped_by_budget:
             print("Stopped at the configured cost cap.")
         for path in report.trajectory_paths:
             print(f"  {path}")
+    if (report.stopped_by_budget
+            and report.cost_usd > report.budget_cap_usd + 1e-9
+            and report.tasks_verified == 0):
+        print(f"distill: cost cap overrun: spent "
+              f"{_format_usd(report.cost_usd)} against "
+              f"{_format_usd(report.budget_cap_usd)} with no verified task; "
+              "raise --max-cost before retrying.", file=sys.stderr)
+        return 2
     return 0
 
 

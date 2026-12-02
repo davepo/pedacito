@@ -1182,6 +1182,7 @@ def undo_last_run(root, force: bool = False) -> dict:
     result = restore_checkpoint(root, target)
     result["undone_to"] = target
     result["from"] = str(head.get("id") or "")
+    result["from_label"] = str(head.get("label") or "")
     return result
 
 
@@ -1255,10 +1256,12 @@ def render_list(root, limit: int = 0) -> str:
         seen.add(cid)
         # A `--limit` window can begin well below the DAG's true root; the
         # sliced entries already normalize that root to depth zero. Keep visual
-        # indentation bounded for long linear histories and mark collapsed
-        # descendants so their relationship remains apparent.
+        # indentation bounded for long linear histories; parent IDs on each
+        # entry keep collapsed depth relationships apparent.
         if depth >= max_visual_depth:
-            prefix = blank * (max_visual_depth - 1) + "... "
+            # Cap visual depth at column <= 20 with a single "... " marker while
+            # keeping the checkpoint's own label intact on the next line.
+            prefix = (blank * (max_visual_depth - 1)) + "... "
         mark = head_mark if node.get("head") else rest_mark
         parent = f" <- {node.get('parent_id')}" if node.get("parent_id") else ""
         n = len(node.get("files_changed") or [])
@@ -1271,7 +1274,8 @@ def render_list(root, limit: int = 0) -> str:
             ext = pipe
         else:
             ext = ""
-        sub = (prefix if depth >= max_visual_depth else prefix + ext)
+        sub = (blank * max_visual_depth if depth >= max_visual_depth
+               else prefix + ext)
         lines.append(f"{sub}      {node.get('label')}")
         kids = children.get(cid, [])
         for i, kid in enumerate(kids):

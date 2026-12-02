@@ -338,6 +338,8 @@ class TaskResult:
     # True when the task stopped early because it hit max_task_seconds or
     # max_task_completion_tokens (partial/aborted work).
     budget_hit: bool = False
+    # The specific task budget that caused the stop, for an honest CLI verdict.
+    budget_reason: str = ""
     # The post-edit impacted-tests verdict: None when the tests did not run
     # (verification off / no test command), else True/False from the last
     # verification round. `ask --strict` exits nonzero on False.

@@ -1025,7 +1025,11 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         run that could not be attributed (WP-4105D) stays an error and says so."""
         if collect is None:
             return
-        if triage is not None and triage.unverified:
+        if (triage is not None
+                and triage.category == "collection_error"):
+            msg = ("the test run ended with a collection error before any "
+                   "test verdict was collected")
+        elif triage is not None and triage.unverified:
             msg = (f"the test run is red and NOT verified "
                    f"({triage.category}): {triage.summary or 'no attributable failure'}")
         elif diff.new:
@@ -1468,8 +1472,11 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         score = 0 if ok else _loop_attr("_failure_score", _failure_score)(out)
         current = _loop_attr("failure_identities", failure_identities)(out)
         diff = _loop_attr("classify_failures", classify_failures)(base_out, out)
+        no_test_verdict = bool(test_classify.classify_output_kind(
+            out, has_node_failures=test_classify.has_test_node(current)))
         detail = ""
-        if diff.new or diff.fixed or diff.still_failing:
+        if not no_test_verdict and (
+                diff.new or diff.fixed or diff.still_failing):
             detail = (f"; {len(diff.new)} new, {len(diff.fixed)} fixed, "
                       f"{len(diff.still_failing)} still failing")
         print(f"  [tests: {'passed' if ok else 'FAILED'} -- {desc}{detail}]",
@@ -1477,10 +1484,12 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         workspace.log_event(root, f"tests {'passed' if ok else 'failed'}: "
                                   f"{desc}", "INFO" if ok else "ERROR")
         events_mod.get(root, cfg).emit(
-            "tests", ok=ok, score=score, baseline=base_score, round=round_,
-            new=len(diff.new), fixed=len(diff.fixed),
-            still_failing=len(diff.still_failing),
-            pre_existing=len(diff.pre_existing))
+            "tests", ok=ok, score=0 if no_test_verdict else score,
+            baseline=base_score, round=round_,
+            new=0 if no_test_verdict else len(diff.new),
+            fixed=0 if no_test_verdict else len(diff.fixed),
+            still_failing=0 if no_test_verdict else len(diff.still_failing),
+            pre_existing=0 if no_test_verdict else len(diff.pre_existing))
         if ok:
             break
         # Only a failing test that a rerun showed to be a real, attributable

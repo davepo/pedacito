@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -164,3 +165,72 @@ def test_bad_json_is_reported_as_dropped_other(tmp_path):
     report = dataset.build_dataset([source], tmp_path / "out")
     assert report.source_count == 1
     assert report.dropped_other == 1
+
+
+def test_build_dataset_accepts_utf8_bom(tmp_path):
+    """BUG-03: PowerShell 5.1 writes UTF-8 BOM JSON that must still parse."""
+    record = _record(tmp_path / "bom.json", task_hash="bom")
+    record.write_bytes(b"\xef\xbb\xbf" + record.read_bytes())
+
+    report = dataset.build_dataset(
+        [record], tmp_path / "out",
+        filt=dataset.DatasetFilter(val_ratio=0))
+
+    assert report.source_count == 1
+    assert report.kept_count == 1
+    assert report.dropped_other == 0
+
+
+def _dataset_args(source, out, **overrides):
+    values = {
+        "sources": [str(source)], "out": str(out),
+        "dataset_format": "chatml", "include_unverified": False,
+        "edit_format": [], "min_turns": 2, "max_tokens": 0,
+        "no_dedupe": False, "val_ratio": 0.1, "seed": 42, "json": False,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_cmd_dataset_summary_reports_dropped_other_and_empty_warning(
+        tmp_path, capsys):
+    """BUG-03/BUG-13: dropped files are accounted for and 0 kept warns."""
+    from pedacito.cli import cmd_models
+
+    source = tmp_path / "traces"
+    source.mkdir()
+    (source / "bad.json").write_text("{", encoding="utf-8")
+
+    assert cmd_models._cmd_dataset(
+        _dataset_args(source, tmp_path / "out")) == 0
+    captured = capsys.readouterr()
+    assert "1 other dropped" in captured.out
+    assert "no records were kept" in captured.err.lower()
+
+
+def test_cmd_dataset_empty_json_stdout_stays_clean(tmp_path, capsys):
+    """BUG-13: a 0-kept warning goes to stderr, not into JSON stdout."""
+    from pedacito.cli import cmd_models
+
+    source = tmp_path / "empty"
+    source.mkdir()
+
+    assert cmd_models._cmd_dataset(
+        _dataset_args(source, tmp_path / "out", json=True)) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["kept_count"] == 0
+    assert "warning" in captured.err.lower()
+
+
+def test_cmd_dataset_warns_when_a_split_is_empty(tmp_path, capsys):
+    """BUG-13: kept records but an empty validation split still warns."""
+    from pedacito.cli import cmd_models
+
+    source = _record(tmp_path / "one.json", task_hash="one")
+
+    assert cmd_models._cmd_dataset(
+        _dataset_args(source, tmp_path / "out", val_ratio=0.0)) == 0
+    captured = capsys.readouterr()
+    assert "1 kept" in captured.out
+    assert "validation split is empty" in captured.err.lower()

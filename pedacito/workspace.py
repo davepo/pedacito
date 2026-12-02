@@ -44,6 +44,8 @@ GITIGNORE_ENTRIES = (
     ".pedacito.toml",
     "pedacito.toml",
     "pytest-of-*/",
+    "__pycache__/",
+    "*.pyc",
 )
 
 IGNORE_TEMPLATE = """\

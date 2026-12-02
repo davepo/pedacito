@@ -113,7 +113,10 @@ def test_undo_restores_the_state_before_the_last_run(tmp_path, capsys):
     (tmp_path / "app.py").write_text("after\n", encoding="utf-8")
     checkpoints.create_checkpoint(tmp_path, "the run")
 
-    assert checkpoints.undo_last_run(tmp_path)["ok"] is True
+    first_undo = checkpoints.undo_last_run(tmp_path)
+    assert first_undo["ok"] is True
+    assert first_undo["from_label"] == "the run"
+    assert first_undo["from"]
     assert (tmp_path / "app.py").read_text(encoding="utf-8") == "before\n"
 
     # The CLI command is the same operation, with the same outcome.
@@ -122,7 +125,10 @@ def test_undo_restores_the_state_before_the_last_run(tmp_path, capsys):
     code = cli.main(["undo", "--root", str(tmp_path)])
     assert code == 0
     assert (tmp_path / "app.py").read_text(encoding="utf-8") == "before\n"
-    assert "undo: back to" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "undo: back to" in err
+    assert "another run" in err
+    assert "dirty working-tree changes captured in safety snapshot" in err
 
     # The TUI slash command falls back to checkpoints before backups.
     (tmp_path / "app.py").write_text("tui dirty\n", encoding="utf-8")
