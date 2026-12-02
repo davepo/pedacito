@@ -1285,5 +1285,8 @@
   "tui.a11y.on": "Screenreader-Modus an: lineare Klartextausgabe mit den Bezeichnungen [STATUS], [TOOL], [DIFF] und [PERMISSION].",
   "tui.a11y.off": "Screenreader-Modus aus: Vollbild-Layout wiederhergestellt.",
   "tui.a11y.current_on": "Der Screenreader-Modus ist an. Verwenden Sie /a11y off für das Vollbild-Layout.",
-  "tui.a11y.current_off": "Der Screenreader-Modus ist aus. Verwenden Sie /a11y on für die lineare Klartextausgabe."
+  "tui.a11y.current_off": "Der Screenreader-Modus ist aus. Verwenden Sie /a11y on für die lineare Klartextausgabe.",
+  "cli.cmd.dataset": "verifizierte, bereinigte Trajektorien als Trainings-JSONL exportieren",
+  "cli.cmd.train": "optionales Fine-Tuning mit Bestätigung planen oder starten",
+  "cli.cmd.distill": "Aufgaben mit einem gehosteten Lehrmodell und Kostenlimit destillieren"
 }

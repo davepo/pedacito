@@ -1280,6 +1280,8 @@ config --reference` prints the annotated template. Key settings:
 | `backup` | true | Snapshot originals before writing. |
 | `log_sessions` | true | Write a session record per task. |
 | `record_trajectories` | false | Opt-in full-prompt trajectory export for SFT/GRPO dataset filtering: one JSON file per task under `.pedacito/trajectories/`, holding the real ChatML/OpenAI-shaped messages (system, user, assistant, tool calls and tool results) plus metadata (`verify_passed`, `harness_version`, `edit_format`, `model_id`, `provider`, `task_hash`, `started_at`, `elapsed_s`, token totals). Unlike `replay` it contains full prompts; every string is passed through `safety.redact` and the serialised file is re-scanned with `security.scan_text_for_secrets`, with a residual finding masked or the write refused. Local only, no network or telemetry. `pdc ask --save-trajectory` forces capture for one run in memory (live `sources` entry `--save-trajectory`) without writing the key. See [SECURITY.md — Trajectory export](SECURITY.md#trajectory-export). |
+| `distill_max_cost_usd` | 5.0 | Maximum hosted-teacher spend for `pdc distill`; `--max-cost` overrides it for one invocation. |
+| `train_backend` | `""` | Preferred optional `pdc train` backend (`unsloth`, `mlx`, `llama_factory` or `axolotl`); empty requires an explicit `--backend`. Optional extras are installed separately and never enter core dependencies. |
 | `review` | false | Always use the review page. |
 | `fuzzy_match` | false | Anchor near-miss search blocks approximately. |
 | `edit_style` | unset | `quote` (default brief) or `anchor` (prefer `SYMBOL` + full definition, SEARCH only for small edits); unset lets the model card decide. Only used when `edit_mode = "legacy"`. |

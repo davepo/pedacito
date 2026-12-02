@@ -457,6 +457,14 @@ def _main(argv=None) -> int:
     # (install-method detection is purely local).
     if args.cmd == "deps":
         return _cmd_deps(args)
+    # Data export and foundry operations own their lightweight config reads;
+    # dataset construction is fully offline and does not require a model.
+    if args.cmd == "dataset":
+        return _cmd_dataset(args)
+    if args.cmd == "train":
+        return _cmd_train(args)
+    if args.cmd == "distill":
+        return _cmd_distill(args)
     # `models` and `profile` read hardware/measurement state and must work on
     # a machine with no valid config (they only inspect the active profile).
     if args.cmd == "bundle":

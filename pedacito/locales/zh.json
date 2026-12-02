@@ -1285,5 +1285,8 @@
   "tui.a11y.on": "屏幕阅读器模式已开启：线性纯文本输出，带有 [STATUS]、[TOOL]、[DIFF] 和 [PERMISSION] 标签。",
   "tui.a11y.off": "屏幕阅读器模式已关闭：已恢复全屏布局。",
   "tui.a11y.current_on": "屏幕阅读器模式已开启。如需全屏布局，请使用 /a11y off。",
-  "tui.a11y.current_off": "屏幕阅读器模式已关闭。如需线性纯文本输出，请使用 /a11y on。"
+  "tui.a11y.current_off": "屏幕阅读器模式已关闭。如需线性纯文本输出，请使用 /a11y on。",
+  "cli.cmd.dataset": "将已验证且已脱敏的轨迹导出为训练 JSONL",
+  "cli.cmd.train": "规划或运行需确认的可选模型微调",
+  "cli.cmd.distill": "在费用上限内使用托管教师模型蒸馏任务"
 }

@@ -727,6 +727,10 @@ class Config:
     # Local only, no network or telemetry. `ask --save-trajectory` forces it
     # for one run without changing this key.
     record_trajectories: bool = False
+    # Maximum hosted-teacher spend for `pdc distill`.
+    distill_max_cost_usd: float = 5.0
+    # Preferred optional backend for `pdc train`; empty means choose explicitly.
+    train_backend: str = ""
     # Open a side-by-side review page instead of printing a diff. Served from
     # 127.0.0.1 only, since it can write files.
     review: bool = False

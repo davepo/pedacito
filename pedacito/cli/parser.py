@@ -1942,6 +1942,49 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                         refine=False, plan=False, no_plan=True,
                         resume=False, jsonl=False, rpc=False)
 
+    p_dataset = sub.add_parser("dataset", help=t("cli.cmd.dataset"))
+    p_dataset.add_argument("sources", nargs="*", default=["."],
+                           help="trajectory JSON files, trajectory directories, or project roots")
+    p_dataset.add_argument("--out", required=True, metavar="DIR",
+                           help="output directory for train.jsonl and val.jsonl")
+    p_dataset.add_argument("--format", choices=("chatml", "sharegpt", "tool_calls"),
+                           default="chatml", dest="dataset_format")
+    p_dataset.add_argument("--include-unverified", action="store_true")
+    p_dataset.add_argument("--edit-format", action="append", default=[])
+    p_dataset.add_argument("--min-turns", type=int, default=2)
+    p_dataset.add_argument("--max-tokens", type=int, default=0)
+    p_dataset.add_argument("--val-ratio", type=float, default=0.1)
+    p_dataset.add_argument("--seed", type=int, default=42)
+    p_dataset.add_argument("--no-dedupe", action="store_true")
+    p_dataset.add_argument("--json", action="store_true")
+
+    p_train = sub.add_parser("train", help=t("cli.cmd.train"))
+    p_train.add_argument("base_model", help="base model identifier")
+    p_train.add_argument("--backend", choices=("unsloth", "mlx", "llama_factory", "axolotl"),
+                         default=None)
+    p_train.add_argument("--dataset-dir", required=True, metavar="DIR")
+    p_train.add_argument("--output", required=True, metavar="DIR")
+    p_train.add_argument("--qlora-r", type=int, default=16)
+    p_train.add_argument("--max-seq-len", type=int, default=8192)
+    p_train.add_argument("--license", dest="license_id", default="")
+    p_train.add_argument("--yes", action="store_true")
+    p_train.add_argument("--dry-run", action="store_true")
+    p_train.add_argument("--timeout", type=int, default=14400)
+    p_train.add_argument("--config", metavar="FILE")
+    p_train.add_argument("--profile", metavar="NAME")
+    p_train.add_argument("--root", default=None)
+    p_train.add_argument("--json", action="store_true")
+
+    p_distill = sub.add_parser("distill", help=t("cli.cmd.distill"))
+    p_distill.add_argument("--teacher-profile", required=True)
+    p_distill.add_argument("--task", action="append", required=True, metavar="TEXT")
+    p_distill.add_argument("--max-cost", type=float, default=None, metavar="USD")
+    p_distill.add_argument("--dry-run", action="store_true")
+    p_distill.add_argument("--config", metavar="FILE")
+    p_distill.add_argument("--profile", metavar="NAME")
+    p_distill.add_argument("--root", default=None)
+    p_distill.add_argument("--json", action="store_true")
+
     return ap
 
 
