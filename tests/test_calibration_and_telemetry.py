@@ -286,6 +286,42 @@ def test_gui_settings_payload_marks_hosted_and_calibrate_all_excludes(gui,
     assert calls == ["gemma-3-12b-it"]       # localcoder has a fresh card
 
 
+def test_gui_calibrate_all_null_profiles_keeps_all_local_behavior(gui,
+                                                                  monkeypatch):
+    _write_cfg(gui.cfg_path, MIXED_CFG)
+    calls: list[str] = []
+    _patch_calibration(monkeypatch, calls)
+    status, j = gui.post("/api/calibrate/all", {
+        "profiles": None, "recalibrate": True,
+    })
+    assert status == 202 and j["ok"]
+    assert gui.wait_idle(30)
+    assert calls == ["qwen2.5-coder-14b", "gemma-3-12b-it"]
+
+
+def test_gui_calibrate_multiple_filters_requested_profiles(gui, monkeypatch):
+    _write_cfg(gui.cfg_path, MIXED_CFG)
+    calls: list[str] = []
+    _patch_calibration(monkeypatch, calls)
+    status, j = gui.post("/api/calibrate/all", {
+        "profiles": ["localgemma", "cloud", "not-a-profile"],
+        "recalibrate": True,
+    })
+    assert status == 202 and j["ok"]
+    assert gui.wait_idle(30)
+    assert calls == ["gemma-3-12b-it"]
+
+
+def test_gui_calibrate_multiple_empty_selection_runs_nothing(gui, monkeypatch):
+    _write_cfg(gui.cfg_path, MIXED_CFG)
+    calls: list[str] = []
+    _patch_calibration(monkeypatch, calls)
+    status, j = gui.post("/api/calibrate/all", {"profiles": []})
+    assert status == 202 and j["ok"]
+    assert gui.wait_idle(30)
+    assert calls == []
+
+
 def test_models_scan_never_calibrates_hosted(tmp_path, monkeypatch, capsys):
     from pedacito import discovery
     monkeypatch.setattr(discovery, "DEFAULT_PORTS", ())

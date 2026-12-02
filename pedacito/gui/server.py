@@ -4017,17 +4017,24 @@ POST_ROUTES["/api/calibrate"] = _models_calibrate
 
 @post("/api/calibrate/all")
 def _calibrate_all(q, body):
-    """Calibrate every LOCAL profile in turn as one background job. Hosted
-    profiles are excluded; `recalibrate` re-measures fresh cards too and
-    `stale_only` calibrates only local profiles whose card is missing or
-    stale. The modal polls /api/state's `calibration` map for progress."""
+    """Calibrate selected local profiles, or all when `profiles` is omitted.
+
+    Hosted profiles are excluded; `recalibrate` re-measures fresh cards too
+    and `stale_only` calibrates only profiles whose card is missing or stale.
+    """
     recalibrate = bool(body.get("recalibrate"))
     stale_only = bool(body.get("stale_only"))
     mode = "full" if str(body.get("mode", "")) == "full" else "quick"
-    job = jobs.spawn("calibrate", "calibrating all local profiles",
+    requested = body.get("profiles")
+    profiles = ([name for name in requested if isinstance(name, str)]
+                if isinstance(requested, list) else None)
+    title = ("calibrating selected local profiles" if profiles is not None
+             else "calibrating all local profiles")
+    job = jobs.spawn("calibrate", title,
                      lambda j: jobs.run_calibrate_all(
                          j, {"recalibrate": recalibrate, "mode": mode,
-                             "stale_only": stale_only}))
+                             "stale_only": stale_only,
+                             "profiles": profiles}))
     return _busy_reply(job)
 
 
