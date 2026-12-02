@@ -2,7 +2,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.6.0-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.7.0-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -60,6 +60,20 @@ Run `pdc --help` for every command, or `pdc how "your question"` for built-in he
 Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
+
+## What's new in 0.7.0
+
+**v0.7.0** adds trajectory curation and opt-in fine-tuning/distillation, open small-model leaderboard tooling, persistent prefix KV caching and speculative-decoding optimizations, Linux desktop hardening, live Settings calibration sync, How/Help hosted-model fixes, and permission-gated read-only external path access — while keeping core installs pure Python with zero ML or WebView bloat:
+
+| Feature | Summary | Docs link |
+|---|---|---|
+| **Trajectory dataset, train & distill (v0.7.0)** | `pedacito dataset` filters, deduplicates, redacts and splits verified trajectories (`chatml`, `sharegpt`, `tool_calls`). `pedacito train` plans/runs optional-extra QLoRA fine-tuning (`unsloth`, `mlx`, `llama_factory`, `axolotl`) with license, VRAM and eval gates. `pedacito distill` runs cost-capped (`distill_max_cost_usd`) hosted-teacher distillation into verified local trajectories. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Open small-model leaderboard (v0.7.0)** | `pedacito bench submit` packages redacted leaderboard entries (`pass@1`, first-apply-clean, tokens/solved, wall clock, KV-cache hit %, peak VRAM, `provenance_sha256`), imports `aider`/`opencode`/`claude-code`/`generic` JSON via `--import-harness`, renders `--table` comparisons offline, and ships `bench_container/` for clean-machine runs. | [USAGE.md](docs/USAGE.md#open-leaderboard-submissions) |
+| **Persistent prefix KV cache & inference opt (v0.7.0)** | Opt-in `kv_cache_persist` saves/restores llama.cpp slot KV caches (`<sha256[:16]>.bin` over `messages[0:2]`). Opt-in `draft_model`/`draft_profile` and `prefix_affinity_routing` add VRAM-checked speculative decoding with acceptance telemetry and prefix-affinity server routing; `pedacito profile --advise` recommends `-ngl`, `-ctk`/`-ctv`, `-fa` and `--n-cpu-moe` offline. | [ARCHITECTURE.md](docs/ARCHITECTURE.md#persistent-prefix-kv-cache-and-inference-optimization-v070) |
+| **Linux desktop hardening (v0.7.0)** | `pedacito[desktop]` includes `pywebview[qt]>=5.0` on Linux alongside `desktop-qt` / `desktop-gtk` extras, a WebView preflight probe with clear diagnostics, Qt/GTK context-menu hardening, and automatic browser fallback. | [INSTALLATION.md](docs/INSTALLATION.md#install) |
+| **Live calibration sync & `inkling` defaults (v0.7.0)** | GUI Settings streams live calibration status, adds a **Calibrate Multiple** profile picker across all 7 UI locales, and adds `inkling` model family/GGUF defaults. | [CONFIG.md](docs/CONFIG.md#persistent-prefix-kv-cache-and-speculative-decoding) |
+| **How/Help hosted synthesis & layout (v0.7.0)** | `pedacito how` skips local `/models` preflight for hosted/native providers, normalizes `models/` prefixes, and fixes `#howPane` / `#composer` flex sizing. | [USAGE.md](docs/USAGE.md#built-in-help-pedacito-how) |
+| **Read-only external path access (v0.7.0)** | `CAT_EXTERNAL_READ` gates explicit out-of-tree `read`/`find`/`grep` behind trusted `allowed_read_roots` (`EXEC_FIELDS`) or the GUI/TUI/RPC Permission Broker, while keeping writes strictly confined to the project root and enforcing sensitive-file and symlink guards. | [SECURITY.md](docs/SECURITY.md#read-only-external-folders) |
 
 ## What's new in 0.6.0
 

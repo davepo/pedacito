@@ -300,6 +300,39 @@ def test_symlink_escape_refused_inside_approved_root(tmp_path):
     assert security.EXTERNAL_READ_DENIED_MESSAGE in out
 
 
+def test_symlink_escape_refused_via_mocked_realpath(tmp_path, monkeypatch):
+    """Non-skipped cross-platform symlink-escape containment test (runs on Windows too)."""
+    import os
+    proj, ext = _project_and_external(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_secret = outside / "secret.txt"
+    outside_secret.write_text("top-secret\n", encoding="utf-8")
+    fake_link = ext / "link.txt"
+    fake_link.write_text("placeholder\n", encoding="utf-8")
+
+    real_realpath = os.path.realpath
+    target_norm = os.path.normcase(os.path.abspath(str(fake_link)))
+
+    def patched_realpath(p, *args, **kwargs):
+        if os.path.normcase(os.path.abspath(str(p))) == target_norm:
+            return real_realpath(str(outside_secret))
+        return real_realpath(p, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", patched_realpath)
+
+    resolved, matched = security.resolve_external_read_path(
+        proj, str(fake_link), approved_roots=(ext,))
+    assert matched is None
+    assert resolved == outside_secret.resolve()
+
+    idx = _index(proj)
+    cfg = Config()
+    cfg.allowed_read_roots = (str(ext),)
+    out = tools.tool_read(idx, cfg, str(fake_link), 1, 0)
+    assert security.EXTERNAL_READ_DENIED_MESSAGE in out
+
+
 def test_resolve_external_read_path_matches_approved_root(tmp_path):
     _proj, ext = _project_and_external(tmp_path)
     (ext / "a.txt").write_text("hi\n", encoding="utf-8")

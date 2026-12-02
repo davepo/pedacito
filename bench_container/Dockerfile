@@ -23,7 +23,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # Install the package from this checkout (stdlib + pinned core deps only).
-COPY pyproject.toml README.md LICENSE /app/
+COPY pyproject.toml LICENSE README.md QUICKSTART.md MODEL_GUIDE.md TECHNIQUES.md CHANGELOG.md RELEASE.md README.es.md QUICKSTART.es.md MODEL_GUIDE.es.md TECHNIQUES.es.md /app/
+COPY docs /app/docs
 COPY pedacito /app/pedacito
 RUN python -m pip install --no-cache-dir .
 

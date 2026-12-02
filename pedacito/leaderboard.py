@@ -596,14 +596,14 @@ def _surviving_findings(text: str, label: str) -> list[str]:
     return [f"{finding.kind} at line {finding.line}" for finding in findings]
 
 
-def write_submission(entry: LeaderboardEntry, out_path: Path) -> Path:
-    """Redact and atomically write one submission JSON bundle.
+def redact_submission(
+    entry: LeaderboardEntry, *, label: str = "leaderboard"
+) -> tuple[LeaderboardEntry, dict[str, object], str]:
+    """Redact and scan one submission entry both per-field and post-serialization.
 
-    Each string field is redacted and scanned first, then the serialised
-    document is redacted and scanned again. A secret that survives either pass
-    raises :class:`ValueError` and nothing is written.
+    Returns ``(redacted_entry, redacted_payload, serialized_json_text)``.
+    Raises :class:`ValueError` if any secret survives redaction.
     """
-    target = Path(out_path)
     payload = entry.to_dict()
     for key, value in list(payload.items()):
         if not isinstance(value, str):
@@ -619,12 +619,25 @@ def write_submission(entry: LeaderboardEntry, out_path: Path) -> Path:
     text = json.dumps(payload, indent=2, sort_keys=True,
                       ensure_ascii=False) + "\n"
     text = safety.redact(text)
-    findings = _surviving_findings(text, str(target))
+    findings = _surviving_findings(text, label)
     if findings:
         raise ValueError(
             "Refusing to write the submission: secret survived "
             f"redaction after serialisation ({', '.join(findings)}).")
+    redacted_payload = json.loads(text)
+    redacted_entry = LeaderboardEntry(**redacted_payload)
+    return redacted_entry, redacted_payload, text
 
+
+def write_submission(entry: LeaderboardEntry, out_path: Path) -> Path:
+    """Redact and atomically write one submission JSON bundle.
+
+    Each string field is redacted and scanned first, then the serialised
+    document is redacted and scanned again. A secret that survives either pass
+    raises :class:`ValueError` and nothing is written.
+    """
+    target = Path(out_path)
+    _redacted_entry, _payload, text = redact_submission(entry, label=str(target))
     target.parent.mkdir(parents=True, exist_ok=True)
     fileio.write_bytes(target, text.encode("utf-8"))
     return target

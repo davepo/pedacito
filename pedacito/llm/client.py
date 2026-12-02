@@ -1779,9 +1779,9 @@ class LLMClient:
                           or cancel_event is not None
                           or getattr(self, "cancel_event", None) is not None)
         messages = merge_consecutive(messages)
-        self._slot_cache_restore(messages)
         if self._no_system_role:
             messages = fold_system(messages)
+        self._slot_cache_restore(messages)
         delay = 2.0
         started = time.time()
         announced = False

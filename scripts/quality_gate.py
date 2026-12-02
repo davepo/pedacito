@@ -531,7 +531,7 @@ def _measure_index_fixture_ms(median_of: int) -> tuple[float, list[float]]:
                     encoding="utf-8",
                 )
             t0 = time.perf_counter()
-            index_mod.build(["."], cfg, root=proj, summarise=False, verbose=False)
+            index_mod.build([str(proj)], cfg, root=proj, summarise=False, verbose=False)
             samples.append((time.perf_counter() - t0) * 1000.0)
     return statistics.median(samples), samples
 
