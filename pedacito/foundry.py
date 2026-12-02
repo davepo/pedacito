@@ -197,6 +197,14 @@ def _training_warnings(plan: TrainPlan) -> list[str]:
     elif train_size <= 0:
         warnings.append(
             f"training dataset is empty (0 bytes): {plan.dataset_train}")
+    try:
+        val_size = (plan.dataset_val.stat().st_size
+                    if plan.dataset_val.is_file() else 0)
+    except OSError:
+        val_size = 0
+    if plan.dataset_val.exists() and val_size <= 0:
+        warnings.append(
+            f"validation dataset is empty (0 bytes): {plan.dataset_val}")
     return warnings
 
 
