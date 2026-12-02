@@ -3135,17 +3135,23 @@ CLI_COMMANDS = [
                  "[--dir DIR] [--json] [--strict] | pedacito bench compare "
                  "BASELINE CURRENT [--json] [--tolerance FLOAT] [--strict] "
                  "| pedacito bench --scorecard [--out FILE] [--tiers LIST] "
-                 "[--languages LIST] [--dry-run] [--json]",
+                 "[--languages LIST] [--dry-run] [--json] | pedacito bench "
+                 "submit (--from-run FILE | --import-harness NAME FILE) "
+                 "[--out FILE] [--table] [--json]",
         "summary": "Run the six-project diagnostic benchmark suite with its "
                    "hidden holdout rubric, or list the benchmarks and recent "
                    "runs. A run builds the project through the normal loop, "
                    "then grades the model's own tests and 71 holdout checks. "
                    "--scorecard measures the stratified multi-language "
                    "rubrics (python, typescript, rust, go) for the active "
-                   "model's tier and writes scorecard.json.",
+                   "model's tier and writes scorecard.json. `bench submit` packages "
+                   "one run as a redacted, reproducible open leaderboard entry "
+                   "or compares imported Aider, OpenCode and Claude Code "
+                   "reports.",
         "keywords": ["benchmark", "bench", "suite", "holdout", "rubric",
                      "score", "compare models", "recent runs", "scorecard",
-                     "stratified", "tiers", "languages"],
+                     "stratified", "tiers", "languages", "leaderboard",
+                     "submit", "aider", "opencode", "claude code", "vram"],
         "examples": [
             "pedacito bench --list",
             "pedacito bench --recent",
@@ -3156,6 +3162,8 @@ CLI_COMMANDS = [
             "pedacito bench compare before.json after.json --strict",
             "pedacito bench --scorecard --dry-run --json",
             "pedacito bench --scorecard --out scorecard.json",
+            "pedacito bench submit --from-run benchmarks/run.json --out submission.json",
+            "pedacito bench submit --import-harness aider .aider.results.json --table",
         ],
         "flags": [
             {"flag": "BENCHMARK",
@@ -3179,6 +3187,31 @@ CLI_COMMANDS = [
             {"flag": "--dry-run",
              "help": "with --scorecard: print the stratified plan offline; "
                      "no model run, no write"},
+            {"flag": "--from-run FILE",
+             "help": "with submit: read a stored benchmark run or report "
+                     "JSON and build the leaderboard entry"},
+            {"flag": "--import-harness NAME FILE",
+             "help": "with submit: adapt a report from aider, opencode, "
+                     "claude-code or generic"},
+            {"flag": "--out FILE",
+             "help": "with submit: write the entry here (default "
+                     "leaderboard_submission.json)"},
+            {"flag": "--table",
+             "help": "with submit: render a Markdown cross-harness table "
+                     "instead of writing JSON"},
+            {"flag": "--model-id ID",
+             "help": "with submit: override the model id from the report"},
+            {"flag": "--quantization NAME",
+             "help": "with submit: record the quantization (for example "
+                     "q4_k_m)"},
+            {"flag": "--gpu-name NAME",
+             "help": "with submit: record the GPU name"},
+            {"flag": "--vram-gb GB",
+             "help": "with submit: record the GPU's VRAM"},
+            {"flag": "--harness-version VERSION",
+             "help": "with submit: record the harness version"},
+            {"flag": "--benchmark-suite NAME",
+             "help": "with submit: record the benchmark suite name"},
             {"flag": "--max-prompt-growth FRAC",
              "help": "compare: allowed prompt-token growth (default 0)"},
             {"flag": "--max-time-growth FRAC",
@@ -6230,6 +6263,7 @@ _ES_SUMMARIES = {
     "cli:deps": "Muestra e instala los extras opcionales de Pedacito (vision, browser, keyring, full). La instalación es pipx inject (o pip install), siempre sin shell y solo tras tu confirmación.",
     "cli:tune": "Analiza sin conexión las trayectorias redactadas del proyecto y propone guardrails procedimentales como un diff de skill legible. Por defecto es un simulacro; --optimize aplica la puerta de evaluación dev/holdout (mejora en dev >= --min-delta y sin regresión en holdout) y --apply escribe el archivo .md/.txt. Nunca muta código de ejecución.",
     "cli:scorecard": "Imprime una tabla resumen Markdown de un scorecard.json estratificado multilenguaje (niveles 4b-9b, 24b-32b-moe, hosted-frontier; lenguajes python, typescript, rust, go). Totalmente sin conexión; la tarjeta la escribe `pedacito bench --scorecard`.",
+    "cli:bench": "Ejecuta la suite de benchmarks de diagnóstico, o empaqueta una ejecución como entrada abierta de clasificación con pass@1, primera aplicación limpia, tokens por tarea resuelta, reloj de pared, aciertos de caché KV y VRAM máxima. --submit redacta y verifica secretos antes de escribir en local; --table compara informes de Aider, OpenCode y Claude Code sin subir nada.",
     "gui:optional-extras": "Vision (Pillow), Browser (Playwright) y Keyring son paquetes opcionales. La CLI y el diálogo de Ajustes muestran el estado de cada extra y lo instalan con pipx inject (o pip install), siempre tras tu confirmación y nunca a través de un shell.",
 }
 

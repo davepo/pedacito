@@ -1154,6 +1154,138 @@ def _cmd_bench_scorecard(args) -> int:
     return 0
 
 
+def _cmd_bench_submit(args) -> int:
+    """`pedacito bench submit`: build, validate, redact and write one open
+    leaderboard entry, or render a cross-harness comparison table."""
+    import json
+
+    from .. import leaderboard
+
+    from_run = getattr(args, "from_run", None)
+    imported = getattr(args, "import_harness", None)
+    if bool(from_run) == bool(imported):
+        print(i18n.t("cli.bench.submit.usage"), file=sys.stderr)
+        return 2
+
+    entries = []
+    try:
+        if imported:
+            name, path = imported
+            entries = [leaderboard.import_external_report(name, Path(path))]
+        else:
+            path = Path(str(from_run)).expanduser()
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                print(i18n.t("cli.bench.submit.unreadable", path=str(path),
+                             error=str(exc)), file=sys.stderr)
+                return 2
+            entries = _entries_from_submit_payload(payload, args, leaderboard)
+    except ValueError as exc:
+        print(i18n.t("cli.bench.submit.invalid", errors=str(exc)),
+              file=sys.stderr)
+        return 2
+
+    if not entries:
+        print(i18n.t("cli.bench.submit.no_entries"), file=sys.stderr)
+        return 2
+    for entry in entries:
+        ok, errors = leaderboard.validate_submission(entry.to_dict())
+        if not ok:
+            print(i18n.t("cli.bench.submit.invalid",
+                         errors="; ".join(errors)), file=sys.stderr)
+            return 2
+
+    if getattr(args, "table", False):
+        if args.json:
+            print(json.dumps([entry.to_dict() for entry in entries],
+                             indent=2, ensure_ascii=False))
+        else:
+            print(leaderboard.render_leaderboard_table(entries))
+        return 0
+
+    if len(entries) != 1:
+        print(i18n.t("cli.bench.submit.one_entry"), file=sys.stderr)
+        return 2
+    out = Path(getattr(args, "out", None) or "leaderboard_submission.json")
+    try:
+        written = leaderboard.write_submission(entries[0], out)
+    except ValueError as exc:
+        print(i18n.t("cli.bench.submit.secret", message=str(exc)),
+              file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(i18n.t("cli.bench.submit.unreadable", path=str(out),
+                     error=str(exc)), file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(entries[0].to_dict(), indent=2, ensure_ascii=False))
+    print(i18n.t("cli.bench.submit.written", path=written.as_posix()),
+          file=sys.stderr)
+    return 0
+
+
+def _entries_from_submit_payload(payload, args, leaderboard):
+    """Turn a stored BenchmarkResult, report, entry or entry list into entries."""
+    from dataclasses import fields
+
+    names = {field.name for field in fields(leaderboard.LeaderboardEntry)}
+
+    def as_entry(data):
+        if not isinstance(data, dict) or not names <= set(data):
+            return None
+        ok, _errors = leaderboard.validate_submission(data)
+        return leaderboard.LeaderboardEntry(
+            **{name: data[name] for name in names}) if ok else None
+
+    if isinstance(payload, list):
+        direct = [as_entry(item) for item in payload]
+        if direct and all(item is not None for item in direct):
+            return direct
+        results = [item for item in payload if isinstance(item, dict)]
+        return [_build_submit_entry(results, {}, args, leaderboard)]
+
+    if not isinstance(payload, dict):
+        raise ValueError("run file must contain a JSON object or array")
+
+    for key in ("entries", "submissions", "leaderboard"):
+        value = payload.get(key)
+        if isinstance(value, list) and value:
+            direct = [as_entry(item) for item in value]
+            if direct and all(item is not None for item in direct):
+                return direct
+
+    direct = as_entry(payload)
+    if direct is not None:
+        return [direct]
+
+    results = payload.get("results")
+    if not isinstance(results, list):
+        results = [payload]
+    return [_build_submit_entry(results, payload, args, leaderboard)]
+
+
+def _build_submit_entry(results, meta, args, leaderboard):
+    model_id = (str(getattr(args, "model_id", "") or "").strip()
+                or str(meta.get("model") or meta.get("model_id") or ""))
+    harness = str(meta.get("harness") or "pedacito")
+    return leaderboard.build_submission(
+        [row for row in results if isinstance(row, dict)],
+        model_id=model_id or "unknown",
+        quantization=str(getattr(args, "quantization", "") or
+                         meta.get("quantization") or ""),
+        gpu_name=str(getattr(args, "gpu_name", "") or
+                     meta.get("gpu_name") or ""),
+        vram_gb=float(getattr(args, "vram_gb", 0.0) or
+                      meta.get("vram_gb") or 0.0),
+        harness=harness,
+        harness_version=str(getattr(args, "harness_version", "") or
+                            meta.get("harness_version") or ""),
+        benchmark_suite=str(getattr(args, "benchmark_suite", "") or
+                            meta.get("benchmark_suite") or
+                            "pedacito-core"))
+
+
 def _cmd_bench(args) -> int:
     """`pedacito bench`: run the built-in diagnostic benchmarks and holdout."""
     import json
@@ -1163,6 +1295,8 @@ def _cmd_bench(args) -> int:
     wanted_compare = str(args.benchmark or "").strip() == "compare"
     if wanted_compare:
         return _cmd_bench_compare(args)
+    if str(args.benchmark or "").strip() == "submit":
+        return _cmd_bench_submit(args)
     if getattr(args, "scorecard", False):
         return _cmd_bench_scorecard(args)
     if getattr(args, "bench_args", None):

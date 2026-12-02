@@ -945,6 +945,8 @@ pedacito bench --recent                                # past runs, no model nee
 pedacito bench rpn_expression_calc                     # one benchmark
 pedacito bench all --json --strict                     # all six, CI-friendly
 pedacito bench rpn_expression_calc --dir ~/benchmarks  # choose the output root
+pedacito bench submit --from-run benchmarks/run.json --out submission.json
+pedacito bench submit --import-harness aider .aider.results.json --table
 ```
 
 Each run builds the project through the normal Pedacito loop, then grades the
@@ -953,6 +955,14 @@ scorecard (tests passed, rubric checks, tokens, duration and report path) goes t
 stdout. `--json` prints a structured result for scripts, and `--strict` exits 1
 unless both the model tests and the holdout rubric pass. `--list` and `--recent`
 need no model server or `vram_gb`.
+
+`pedacito bench submit` writes the open small-model leaderboard entry locally:
+`pass@1`, first-apply-clean rate, tokens per solved task, wall clock, KV-cache
+hit percentage and peak VRAM, plus a deterministic provenance hash. It imports
+Aider, OpenCode, Claude Code or generic JSON with `--import-harness`, renders a
+cross-harness table with `--table`, and redacts and scans every field before an
+atomic write. Nothing is uploaded, and `bench_container/` offers an optional
+reproducible container for running the same suite on a clean machine.
 
 The CLI also measures a model with `pedacito calibrate` and `pedacito eval`,
 which are described in the [model guide](MODEL_GUIDE.md#how-to-measure).
