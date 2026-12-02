@@ -1703,6 +1703,48 @@ class LLMClient:
         finally:
             _close(r)
 
+    def _kv_persist_enabled(self) -> bool:
+        """Whether persistent slot KV-cache save/restore applies to this client."""
+        return (bool(getattr(self.cfg, "kv_cache_persist", False))
+                and _is_local_server(self.cfg))
+
+    def _slot_cache_restore(self, messages: list[dict]) -> None:
+        """Best-effort restore of a saved llama.cpp slot KV cache (opt-in).
+
+        No-op unless `kv_cache_persist` is on and the endpoint is local; the
+        HTTP call is time-boxed and a server without the slot API is silently
+        skipped. Never mutates `messages` and never raises.
+        """
+        if not self._kv_persist_enabled():
+            return
+        if not messages or not isinstance(messages, list):
+            return
+        try:
+            from .. import kv_persist
+            kv_persist.restore_slot_cache(
+                self.cfg.base_url, backend="llamacpp",
+                model_id=str(getattr(self.cfg, "model", "") or ""),
+                prefix_sha=kv_persist.prefix_hash(messages),
+                headers=self.headers, timeout=5.0)
+        except Exception:
+            pass
+
+    def _slot_cache_save(self, messages: list[dict]) -> None:
+        """Best-effort save of the current prefix as a llama.cpp slot cache."""
+        if not self._kv_persist_enabled():
+            return
+        if not messages or not isinstance(messages, list):
+            return
+        try:
+            from .. import kv_persist
+            kv_persist.save_slot_cache(
+                self.cfg.base_url, backend="llamacpp",
+                model_id=str(getattr(self.cfg, "model", "") or ""),
+                prefix_sha=kv_persist.prefix_hash(messages),
+                headers=self.headers, timeout=5.0)
+        except Exception:
+            pass
+
     def chat(self, messages: list[dict], max_tokens: int, schema: dict | None = None,
              stream: bool | None = None, disable_thinking: bool | None = None,
              json_schema: dict | None = None, cancel_event=None,
@@ -1737,6 +1779,7 @@ class LLMClient:
                           or cancel_event is not None
                           or getattr(self, "cancel_event", None) is not None)
         messages = merge_consecutive(messages)
+        self._slot_cache_restore(messages)
         if self._no_system_role:
             messages = fold_system(messages)
         delay = 2.0
@@ -1886,6 +1929,7 @@ class LLMClient:
                 continue
 
             if not stream or (text or "").strip():
+                self._slot_cache_save(messages)
                 return text
             # An empty streamed answer is a provider flake or a thinking
             # runaway (budget spent on hidden reasoning), never a legitimate
@@ -2090,6 +2134,21 @@ class LLMClient:
         # (llama.cpp `timings`), else completion tokens over wall time.
         speed = float((timings or {}).get("predicted_per_second") or 0.0)
         self.last_timings = dict(timings or {})
+        # Speculative-decoding acceptance telemetry: llama.cpp reports how many
+        # draft tokens it proposed (draft_n) and how many the target accepted
+        # (draft_n_accepted). Fold those into a typed event, best-effort.
+        try:
+            draft_n = _positive_int((timings or {}).get("draft_n")) or 0
+            draft_accepted = _positive_int(
+                (timings or {}).get("draft_n_accepted")) or 0
+            if draft_n > 0:
+                from .. import inference_opt
+                inference_opt.record_speculative_acceptance(
+                    draft_accepted, draft_n,
+                    event_bus=lambda kind, **fields:
+                    self._emit_event(kind, **fields))
+        except Exception:
+            pass
         with self._stats_lock:      # summaries may run on several threads
             self.stats["prompt_tokens"] += pt
             self.stats["completion_tokens"] += ct

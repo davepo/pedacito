@@ -1406,8 +1406,12 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     prof_action.add_argument("--reset", action="store_true",
                              help="drop cached measurements and set an "
                                   "explicit auto_tune = true to false")
+    prof_action.add_argument("--advise", action="store_true",
+                             help="recommend hardware-aware server flags "
+                                  "(-ngl, -fa, KV quant, MoE) for the active "
+                                  "model; offline, no model call")
     p_profile.add_argument("--json", action="store_true",
-                           help="print structured JSON (show/run)")
+                           help="print structured JSON (show/run/advise)")
     p_profile.add_argument("--config", metavar="FILE")
     p_profile.add_argument("--profile", metavar="NAME")
 

@@ -344,6 +344,33 @@ sin ellas (una petición desperdiciada, una sola vez, en servidores anteriores a
 clave que escribas tú mismo en la tabla `[sampler]` del perfil es del usuario, no
 nuestra, y se deja en paz.
 
+## Caché KV de prefijo persistente y decodificación especulativa
+
+Tres aceleraciones optativas se apoyan en las claves de inferencia local anteriores, y todas
+quedan desactivadas hasta que las actives (`kv_cache_persist = false`, `draft_model = ""`
+y `prefix_affinity_routing = false` por defecto), de modo que una instalación predeterminada se
+comporta exactamente igual que antes:
+
+- `kv_cache_persist = true` pide a un servidor llama.cpp que guarde su caché KV del slot
+  (`POST /slots/{id}?action=save`) bajo un nombre de archivo derivado del SHA-256 del prefijo
+  estable `messages[0:2]` (`<sha256[:16]>.bin`), y que lo restaure
+  (`POST /slots/{id}?action=restore`) antes de la siguiente ejecución. Así, un proyecto
+  arranca en caliente reproduciendo el prefijo de mapa/tarea en caché en lugar de
+  re-prefillarlo. Cada llamada está limitada en el tiempo y es de mejor esfuerzo: un servidor
+  sin la API de slots se omite en silencio.
+- `draft_model` (con un `draft_profile` opcional que nombra el perfil o servidor que lo
+  sirve) activa la decodificación especulativa: un modelo borrador pequeño propone tokens que
+  el objetivo verifica. Pedacito comprueba que el borrador cabe en VRAM junto al objetivo antes
+  de usarlo, y registra un evento de telemetría de tasa de aceptación a partir de los timings
+  `draft_n` / `draft_n_accepted` de llama.cpp.
+- `prefix_affinity_routing = true` prefiere el servidor local cálido que ya conserva el prefijo
+  de prompt que mejor coincide cuando más de un servidor sirve un modelo.
+
+`pedacito profile --advise` imprime las banderas de servidor conscientes del hardware con las
+que debería ejecutarse el modelo activo — la descarga de capas `-ngl`, la cuantización KV
+`-ctk`/`-ctv`, la atención flash `-fa` y `--n-cpu-moe` para un MoE por niveles —, totalmente
+sin conexión, y lo dice en lugar de adivinar cuando la VRAM es desconocida.
+
 ## Servidores MCP con nombre
 
 Más allá de la lista heredada `mcp_servers = ["command", ...]` detrás de la acción
@@ -1340,6 +1367,7 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `strict_cost_budget` | false | Aplica `max_cost` de forma estricta: reserva un máximo conservador a partir de precios/límite de salida conocidos antes de cada llamada facturable y rechaza precios desconocidos, uso desconocido tras una llamada, o salida no acotada. Por defecto false mantiene el `max_cost` estimativo heredado. Las correcciones de facturación del proveedor más allá del uso reportado quedan fuera de la garantía local. |
 | `prompt_cache` / `prompt_cache_ttl` / `prompt_cache_key` | `auto` / `5m` / `""` | Caché de prompts alojada (consulta [Caché de prompts alojada](#caché-de-prompts-alojada)): `auto` deja que decida la tabla de proveedores, `implicit`/`explicit`/`off` la anulan, `prompt_cache_key = "auto"` deriva una clave de afinidad de caché estable. |
 | `enable_prompt_cache` / `enable_prompt_lookup` / `prompt_lookup_num_tokens` | true / false / 10 | Aceleración del servidor local (consulta [Aceleración de inferencia local](#aceleración-de-inferencia-local)): envía `cache_prompt` y/o `prompt_lookup_num_tokens` solo a endpoints autoalojados; un rechazo 400/422 elimina la clave y se recuerda por servidor+modelo. |
+| `kv_cache_persist` / `draft_model` / `draft_profile` / `prefix_affinity_routing` | false / `""` / `""` / false | Caché KV de prefijo persistente y decodificación especulativa optativas (consulta [Caché KV de prefijo persistente y decodificación especulativa](#caché-kv-de-prefijo-persistente-y-decodificación-especulativa)): guarda/restaura una caché de slot de llama.cpp entre reinicios, nombra un modelo borrador y prefiere el servidor cálido que conserva el mejor prefijo. |
 | `enable_mcp` / `mcp_servers` | true / `{}` | El puente MCP de servidores con nombre (consulta [Servidores MCP con nombre](#servidores-mcp-con-nombre)): tablas `[mcp_servers.<name>]` con `command`/`args`/`url`/`env`/`enabled`/`trusted`; la lista heredada `mcp_servers = ["cmd", ...]` sigue alimentando la acción `mcp`. Los servidores definidos por el `.pedacito.toml` de un proyecto no confiable se ignoran. |
 | `stuck_recovery` | true | Un prompt de recuperación dirigido antes de que la recolección se rinda. |
 | `use_model_card` | true | Deja que la tarjeta de `pedacito calibrate` complete los ajustes sin definir. |
