@@ -377,16 +377,64 @@ def _deterministic_verify_reply(content: str) -> bool:
     return True
 
 
-def _default_distill_runner(task: str, *, teacher_profile: str, cfg):
-    """One explicit teacher completion; deterministic validity gate is local."""
+def _load_teacher_cfg(teacher_profile: str):
+    """The teacher profile config, loaded once for budget pre-flight."""
     from .config import load as load_config
+
+    return load_config(profile=teacher_profile, require_hardware=False,
+                       warn_budgets=False)
+
+
+def _distill_prompt_tokens(task: str) -> int:
+    """Rough prompt-token estimate for one teacher task: the task text plus a
+    small fixed chat-scaffolding overhead."""
+    return max(1, (len(task) + 3) // 4) + 8
+
+
+def _preflight_distill(task: str, teacher_cfg, cap: float,
+                       spent: float) -> tuple[int | None, bool]:
+    """Pre-call budget check for the default distill runner.
+
+    Returns ``(max_tokens, refuse)``. ``max_tokens`` is the completion budget
+    to hand the runner (``None`` means "keep the runner's default"); ``refuse``
+    is True when even the cheapest possible call cannot fit the remaining
+    budget, in which case the caller must stop without spending anything.
+    """
+    rem = cap - spent
+    if rem <= 0:
+        return None, True
+    price_in = float(getattr(teacher_cfg, "price_input_per_mtok", 0) or 0)
+    price_out = float(getattr(teacher_cfg, "price_output_per_mtok", 0) or 0)
+    prompt_cost = _distill_prompt_tokens(task) * price_in / 1_000_000
+    if price_out <= 0:
+        # No completion pricing: a call's cost cannot be bounded up front, so
+        # leave it to the runner (the post-call check still enforces the cap).
+        return None, False
+    configured_max = max(256, int(getattr(
+        teacher_cfg, "max_tokens_answer", 2048) or 2048))
+    full_cost = prompt_cost + configured_max * price_out / 1_000_000
+    if full_cost <= rem + 1e-12:
+        return None, False                     # a full call fits within `rem`
+    min_tokens = 128
+    min_cost = prompt_cost + min_tokens * price_out / 1_000_000
+    if min_cost > rem + 1e-12:
+        return None, True                      # prompt + 128 tokens overruns
+    affordable = int((rem - prompt_cost) * 1_000_000 / price_out)
+    clamped = max(min_tokens, min(configured_max, affordable))
+    return clamped, False
+
+
+def _default_distill_runner(task: str, *, teacher_profile: str, cfg,
+                            max_tokens: int | None = None):
+    """One explicit teacher completion; deterministic validity gate is local."""
     from .llm import LLMClient
 
-    teacher_cfg = load_config(profile=teacher_profile, require_hardware=False,
-                              warn_budgets=False)
+    teacher_cfg = _load_teacher_cfg(teacher_profile)
     client = LLMClient(teacher_cfg)
     messages = [{"role": "user", "content": task}]
-    max_tokens = max(256, int(getattr(teacher_cfg, "max_tokens_answer", 2048) or 2048))
+    if max_tokens is None:
+        max_tokens = max(256, int(getattr(
+            teacher_cfg, "max_tokens_answer", 2048) or 2048))
     reply = client.chat(messages, max_tokens=max_tokens)
     if isinstance(reply, dict):
         content = str(reply.get("content") or reply.get("text") or "")
@@ -455,6 +503,8 @@ def run_distillation(root: Path, cfg, *, teacher_profile: str,
         return DistillReport(str(teacher_profile), len(task_list), 0, 0, 0.0,
                              cap, False, ())
     runner = runner or _default_distill_runner
+    default_runner = runner is _default_distill_runner
+    teacher_cfg = _load_teacher_cfg(str(teacher_profile)) if default_runner else None
     cost = 0.0
     attempted = verified = 0
     paths: list[str] = []
@@ -463,8 +513,24 @@ def run_distillation(root: Path, cfg, *, teacher_profile: str,
         if cost >= cap:
             stopped = True
             break
+        max_tokens = None
+        if default_runner:
+            # Pre-flight the budget BEFORE making a billable call: clamp the
+            # completion budget to what the remaining cap can afford, or
+            # refuse outright (spending $0.00) when even the cheapest call
+            # would overrun.
+            max_tokens, refuse = _preflight_distill(
+                task, teacher_cfg, cap, cost)
+            if refuse:
+                stopped = True
+                break
         attempted += 1
-        result = _invoke_runner(runner, task, str(teacher_profile), cfg)
+        if default_runner:
+            result = _default_distill_runner(
+                task, teacher_profile=str(teacher_profile), cfg=cfg,
+                max_tokens=max_tokens)
+        else:
+            result = _invoke_runner(runner, task, str(teacher_profile), cfg)
         if not isinstance(result, dict):
             continue
         task_cost = max(0.0, float(result.get("cost_usd", 0.0) or 0.0))

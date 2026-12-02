@@ -96,6 +96,39 @@ def test_scan_ignores_placeholders_and_environment_lookups():
     assert security.scan_text_for_secrets(text, "config.py") == []
 
 
+def test_scan_detects_unquoted_assignments_and_prose():
+    text = "\n".join([
+        "password=mySuperSecretValue99",
+        "API_SECRET=supersecretvalue123456",
+        "Confirm the password is mySuperSecretValue99.",
+    ])
+    findings = security.scan_text_for_secrets(text, "notes.txt")
+    kinds = {f.kind for f in findings}
+    assert "credential_assignment" in kinds
+    secrets = {f.secret for f in findings}
+    assert "mySuperSecretValue99" in secrets
+    assert "supersecretvalue123456" in secrets
+
+
+def test_scan_ignores_unquoted_code_and_placeholders():
+    text = "\n".join([
+        "password = get_password()",
+        "token = None",
+        "API_SECRET=your_api_secret_value",
+        "client_secret=AAAAAAAAAAAAAAAA",
+    ])
+    assert security.scan_text_for_secrets(text, "config.py") == []
+
+
+def test_redact_secrets_in_text_masks_unquoted_and_prose():
+    text = ("password=mySuperSecretValue99 and the password is "
+            "supersecretvalue123456.")
+    redacted = security.redact_secrets_in_text(text)
+    assert "mySuperSecretValue99" not in redacted
+    assert "supersecretvalue123456" not in redacted
+    assert redacted.count(security.REDACTED_SECRET) == 2
+
+
 # --------------------------------------------------------- acknowledgments ---
 
 def test_acknowledge_findings_persists_only_hashes_and_suppresses(tmp_path):

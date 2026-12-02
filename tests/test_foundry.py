@@ -214,6 +214,94 @@ def test_distillation_residual_secret_drops_record(tmp_path, monkeypatch):
     assert not (tmp_path / ".pedacito" / "trajectories").exists()
 
 
+def test_distillation_redacts_unquoted_and_prose_secrets(tmp_path):
+    """BUG-01: `distill` redacts `password=...` and prose password statements."""
+    def runner(task, **kwargs):
+        return {
+            "verify_passed": True, "cost_usd": 0.1,
+            "messages": [
+                {"role": "user",
+                 "content": "Confirm the password is mySuperSecretValue99."},
+                {"role": "assistant",
+                 "content": "password=mySuperSecretValue99 ok"},
+            ],
+        }
+
+    report = foundry.run_distillation(
+        tmp_path, _cfg(), teacher_profile="teacher", tasks=["task"],
+        runner=runner)
+    assert report.tasks_verified == 1
+    assert len(report.trajectory_paths) == 1
+    saved = json.loads(Path(report.trajectory_paths[0]).read_text(
+        encoding="utf-8"))
+    assert "mySuperSecretValue99" not in json.dumps(saved)
+    assert "[REDACTED]" in json.dumps(saved)
+
+
+def test_distillation_custom_runner_over_cap_first_task_stops(tmp_path):
+    """BUG-03: a custom runner that overruns the cap on the first task must
+    report `stopped_by_budget=True` (it used to print ... 0 False)."""
+    def runner(task, **kwargs):
+        return {"cost_usd": 0.05}
+
+    report = foundry.run_distillation(
+        tmp_path, _cfg(), teacher_profile="teacher", tasks=["a"],
+        max_cost_usd=0.01, runner=runner)
+    assert report.cost_usd == 0.05
+    assert report.tasks_verified == 0
+    assert report.stopped_by_budget is True
+
+
+def test_distillation_preflight_refuses_before_a_billable_call(monkeypatch,
+                                                               tmp_path):
+    """BUG-03: the default runner refuses pre-call ($0.00 spent) when even the
+    cheapest call cannot fit the remaining budget."""
+    teacher = SimpleNamespace(price_input_per_mtok=0.5,
+                              price_output_per_mtok=2.0,
+                              max_tokens_answer=2048)
+    monkeypatch.setattr(foundry, "_load_teacher_cfg", lambda profile: teacher)
+    calls = []
+
+    def default_runner(task, *, teacher_profile, cfg, max_tokens=None):
+        calls.append(max_tokens)
+        return {"verify_passed": True, "cost_usd": 0.0,
+                "messages": [{"role": "user", "content": task},
+                             {"role": "assistant", "content": "ok"}]}
+
+    monkeypatch.setattr(foundry, "_default_distill_runner", default_runner)
+    report = foundry.run_distillation(
+        tmp_path, _cfg(), teacher_profile="teacher",
+        tasks=["a" * 400], max_cost_usd=0.0001)
+    assert report.stopped_by_budget is True
+    assert report.cost_usd == 0.0
+    assert report.tasks_attempted == 0
+    assert calls == []
+
+
+def test_distillation_preflight_clamps_max_tokens(monkeypatch, tmp_path):
+    """BUG-03: the default runner clamps `max_tokens` so the worst-case call
+    fits the remaining budget."""
+    teacher = SimpleNamespace(price_input_per_mtok=0.5,
+                              price_output_per_mtok=2.0,
+                              max_tokens_answer=2048)
+    monkeypatch.setattr(foundry, "_load_teacher_cfg", lambda profile: teacher)
+    seen = {}
+
+    def default_runner(task, *, teacher_profile, cfg, max_tokens=None):
+        seen["max_tokens"] = max_tokens
+        return {"verify_passed": True, "cost_usd": 0.0,
+                "messages": [{"role": "user", "content": task},
+                             {"role": "assistant", "content": "ok"}]}
+
+    monkeypatch.setattr(foundry, "_default_distill_runner", default_runner)
+    report = foundry.run_distillation(
+        tmp_path, _cfg(), teacher_profile="teacher",
+        tasks=["a" * 400], max_cost_usd=0.004)
+    assert not report.stopped_by_budget
+    assert report.tasks_verified == 1
+    assert seen["max_tokens"] == 1973
+
+
 def test_pass_rate_accepts_common_evaluator_shapes():
     assert foundry._pass_rate({"passed": 3, "total": 4}) == 0.75
     assert foundry._pass_rate((7, 10)) == 0.7

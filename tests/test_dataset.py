@@ -120,6 +120,34 @@ def test_build_dataset_drops_when_scanner_finds_residual_secret(tmp_path,
     assert report.dropped_secret == 1
 
 
+def test_build_dataset_masks_repeated_secret_across_record(tmp_path):
+    """BUG-01: a secret redacted inside a tool_call is also masked wherever
+    else the exact value repeats in the same record."""
+    source = _record(
+        tmp_path / "record.json",
+        messages=[
+            {"role": "user",
+             "content": "Remember mySuperSecretValue99 for later"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call-1", "type": "function",
+                 "function": {"name": "save",
+                              "arguments": '{"password": "mySuperSecretValue99"}'}}]},
+            {"role": "tool", "tool_call_id": "call-1", "content": "done"},
+            {"role": "assistant", "content": "Confirm the password is mySuperSecretValue99."},
+        ])
+
+    report = dataset.build_dataset(
+        [source], tmp_path / "out",
+        filt=dataset.DatasetFilter(val_ratio=0))
+
+    assert report.kept_count == 1
+    assert report.dropped_secret == 0
+    serialized = (tmp_path / "out" / "train.jsonl").read_text(
+        encoding="utf-8")
+    assert "mySuperSecretValue99" not in serialized
+    assert "[REDACTED]" in serialized
+
+
 @pytest.mark.parametrize("fmt", dataset.DATASET_FORMATS)
 def test_formats_preserve_quality_and_tool_metadata(tmp_path, fmt):
     source = _record(

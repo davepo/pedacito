@@ -196,6 +196,41 @@ def gui(tmp_path, monkeypatch):
     assert not _live_gui_threads(), [t.name for t in _live_gui_threads()]
 
 
+def test_run_keyboard_interrupt_closes_server_without_same_thread_shutdown(
+        monkeypatch):
+    class InterruptingServer:
+        server_address = ("127.0.0.1", 8765)
+
+        def __init__(self):
+            self.shutdown_calls = 0
+            self.close_calls = 0
+
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+        def shutdown(self):
+            self.shutdown_calls += 1
+
+        def server_close(self):
+            self.close_calls += 1
+
+    srv = InterruptingServer()
+    monkeypatch.setattr(server, "create_server", lambda _port: srv)
+    monkeypatch.setattr(server, "install_tee", lambda: ())
+    monkeypatch.setattr(server, "install_runner", lambda: None)
+    monkeypatch.setattr(server, "install_permission_broker", lambda: None)
+    monkeypatch.setattr(server, "uninstall_permission_broker", lambda: None)
+    monkeypatch.setattr(server, "uninstall_runner", lambda: None)
+    monkeypatch.setattr(server, "uninstall_tee", lambda _originals: None)
+    monkeypatch.setattr(server.update_mod, "check_for_update_async",
+                        lambda **_kw: None)
+
+    server.run(open_browser=False, browser_only=True)
+
+    assert srv.shutdown_calls == 0
+    assert srv.close_calls == 1
+
+
 # --- how / help -----------------------------------------------------------------
 
 def test_how_endpoint_returns_cli_gui_and_setting_guidance(gui):

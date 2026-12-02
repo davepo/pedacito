@@ -444,6 +444,23 @@ def test_external_read_gates_sensitive_target_name(tmp_path):
     assert "sensitive" in out.lower()
 
 
+def test_external_list_dir_hides_sensitive_filenames(tmp_path):
+    """BUG-07: an approved external directory listing never advertises `.env`
+    or credential filenames."""
+    _proj, ext = _project_and_external(tmp_path)
+    (ext / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (ext / "id_rsa").write_text("PRIVATE KEY\n", encoding="utf-8")
+    (ext / "credentials.json").write_text("{}\n", encoding="utf-8")
+    (ext / "ok.txt").write_text("fine\n", encoding="utf-8")
+
+    listing = tools._external_list_dir(ext)
+
+    assert "ok.txt" in listing
+    assert ".env" not in listing
+    assert "id_rsa" not in listing
+    assert "credentials.json" not in listing
+
+
 # Finding 2: an overly broad granted root never prefix-matches.
 
 def test_broad_root_never_prefix_matches(tmp_path):
