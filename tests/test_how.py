@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -18,6 +19,8 @@ from pedacito import config as config_mod
 from pedacito import how
 from pedacito import how_index
 from pedacito.cli import main
+from pedacito.config import Config
+from pedacito.llm import LLMError
 
 
 FAKE = Path(__file__).resolve().parent / "fake_llm.py"
@@ -455,3 +458,189 @@ def test_setting_index_has_a_card_for_every_config_key():
         assert card["help"].strip()
         assert card["toml"].strip()
         assert "Settings" in card["gui"]
+
+
+# --- hosted model synthesis (WP-7006) ----------------------------------------
+# The old fast `/models` preflight only makes sense for a local OpenAI-compatible
+# server. A hosted provider must be called through its native transport instead,
+# and the local probe must normalize Gemini-style `models/` ids and resolve the
+# same auth (api_key / api_key_env / api_key_keyring) the client uses.
+
+_SYNTH_THREE_SECTIONS = (
+    "**In the GUI**\nOpen Settings.\n\n"
+    "**In the Terminal (CLI)**\nRun `pedacito models scan`.\n\n"
+    "**Relevant Settings (`config.toml`)**\n`model`."
+)
+
+
+class _FakeSynthesisClient:
+    def __init__(self, answer: str = _SYNTH_THREE_SECTIONS, exc=None):
+        self.answer = answer
+        self.exc = exc
+        self.calls: list[dict] = []
+
+    def chat(self, messages, **kwargs):
+        self.calls.append({"messages": messages, **kwargs})
+        if self.exc is not None:
+            raise self.exc
+        return self.answer
+
+
+def _no_probe(*_a, **_k):
+    pytest.fail("the local /models preflight must not run for a hosted provider")
+
+
+@pytest.mark.parametrize("base_url,provider,model", [
+    ("https://generativelanguage.googleapis.com/v1beta", "gemini",
+     "models/gemini-2.5-flash"),
+    ("https://api.anthropic.com/v1", "anthropic", "claude-sonnet-4"),
+])
+def test_hosted_model_synthesis_skips_the_local_models_probe(
+        monkeypatch, base_url, provider, model):
+    cfg = Config(base_url=base_url, provider=provider, model=model,
+                 api_key="test-key", timeout=12.0)
+    assert how._should_probe_local_models(cfg) is False
+    monkeypatch.setattr(how, "_server_models", _no_probe)
+    fake = _FakeSynthesisClient()
+    seen = {}
+
+    def factory(fast):
+        seen["cfg"] = fast
+        return fake
+
+    monkeypatch.setattr(how, "LLMClient", factory)
+    answer, error = how._model_synthesis(
+        "how do I import models?", how_index.search("how do I import models?"),
+        cfg)
+    assert error == ""
+    assert answer == _SYNTH_THREE_SECTIONS
+    # The configured id (including Gemini's `models/` prefix) reaches the
+    # client untouched; the transport strips the prefix itself.
+    assert seen["cfg"].model == model
+    assert seen["cfg"].timeout == 12.0
+    assert fake.calls and fake.calls[0]["disable_thinking"] is True
+
+
+def test_should_probe_local_models_only_for_self_hosted_openai_servers():
+    assert how._should_probe_local_models(
+        Config(base_url="http://127.0.0.1:1234/v1")) is True
+    assert how._should_probe_local_models(
+        Config(base_url="https://api.anthropic.com/v1",
+               provider="anthropic")) is False
+    assert how._should_probe_local_models(
+        Config(base_url="https://generativelanguage.googleapis.com/v1beta",
+               provider="gemini")) is False
+
+
+def test_normalize_model_id_strips_only_the_models_prefix():
+    assert how._normalize_model_id("models/gemini-2.5-flash") \
+        == "gemini-2.5-flash"
+    assert how._normalize_model_id("gemini-2.5-flash") == "gemini-2.5-flash"
+    assert how._normalize_model_id("  models/foo/bar  ") == "foo/bar"
+    assert how._normalize_model_id("") == ""
+
+
+@pytest.mark.parametrize("configured,served", [
+    ("models/local-qwen", ["local-qwen", "other"]),
+    ("local-qwen", ["models/local-qwen", "other"]),
+])
+def test_local_model_synthesis_normalizes_the_models_prefix(
+        monkeypatch, configured, served):
+    cfg = Config(base_url="http://127.0.0.1:1234/v1", model=configured,
+                 api_key="lm-studio")
+    assert how._should_probe_local_models(cfg) is True
+    monkeypatch.setattr(how, "_server_models",
+                        lambda _cfg, timeout=1.5: served)
+    fake = _FakeSynthesisClient()
+
+    def factory(fast):
+        assert fast.model == configured
+        return fake
+
+    monkeypatch.setattr(how, "LLMClient", factory)
+    answer, error = how._model_synthesis(
+        "how do I import models?", how_index.search("how do I import models?"),
+        cfg)
+    assert error == ""
+    assert answer == _SYNTH_THREE_SECTIONS
+
+
+def test_local_model_synthesis_still_reports_a_missing_model(monkeypatch):
+    cfg = Config(base_url="http://127.0.0.1:1234/v1", model="absent")
+    monkeypatch.setattr(how, "_server_models",
+                        lambda _cfg, timeout=1.5: ["models/present"])
+    monkeypatch.setattr(how, "LLMClient",
+                        lambda _cfg: pytest.fail("must not call the model"))
+    answer, error = how._model_synthesis(
+        "how do I import models?", how_index.search("how do I import models?"),
+        cfg)
+    assert answer == ""
+    assert "not in the server's list" in error
+
+
+def test_server_models_resolves_auth_through_routing(monkeypatch):
+    monkeypatch.setenv("PEDCITO_TEST_HOW_KEY", "secret-env-key")
+    cfg = Config(base_url="http://127.0.0.1:1234/v1", api_key="",
+                 api_key_env="PEDCITO_TEST_HOW_KEY")
+    seen = {}
+
+    class _Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": [{"id": "local-model"}]}
+
+    def fake_get(url, headers=None, timeout=None):
+        seen["url"] = url
+        seen["headers"] = dict(headers or {})
+        return _Response()
+
+    monkeypatch.setattr("requests.get", fake_get)
+    assert how._server_models(cfg) == ["local-model"]
+    assert seen["url"] == "http://127.0.0.1:1234/v1/models"
+    assert seen["headers"]["Authorization"] == "Bearer secret-env-key"
+
+
+def test_model_synthesis_falls_back_on_llm_error():
+    cfg = Config(timeout=5.0)
+    client = _FakeSynthesisClient(
+        exc=LLMError("the model did not answer within 5s"))
+    answer, error = how._model_synthesis(
+        "how do I import models?", how_index.search("how do I import models?"),
+        cfg, client=client)
+    assert answer == ""
+    assert "did not answer within 5s" in error
+
+
+def test_model_synthesis_falls_back_on_timeout_error():
+    cfg = Config(timeout=5.0)
+    client = _FakeSynthesisClient(exc=TimeoutError())
+    answer, error = how._model_synthesis(
+        "how do I import models?", how_index.search("how do I import models?"),
+        cfg, client=client)
+    assert answer == ""
+    assert "did not answer within 5s" in error
+
+
+# --- GUI regression: How pane scrolling and the clear button -----------------
+
+def test_how_pane_scrolls_and_clear_does_not_touch_the_coding_thread():
+    static = Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"
+    css = (static / "app.css").read_text(encoding="utf-8")
+    js = (static / "app.js").read_text(encoding="utf-8")
+
+    pane = re.search(r"#howPane\s*\{([^}]*)\}", css)
+    assert pane, "#howPane rule is missing"
+    assert "flex: 1 1 0" in pane.group(1)
+    assert "min-height: 0" in pane.group(1)
+    assert "overflow-y: auto" in pane.group(1)
+
+    composer = re.search(r"#composer\s*\{([^}]*)\}", css)
+    assert composer, "#composer rule is missing"
+    assert "flex: 0 0 auto" in composer.group(1)
+    assert "max-height: 55vh" in composer.group(1)
+
+    assert "function clearHow()" in js
+    assert "S.mode === 'how' ? clearHow() : PDC.api('/api/clear', {})" in js
+    assert "gui.how.clear_title" in js

@@ -742,6 +742,7 @@
   "gui.prompt.removed": "削除",
   "gui.prompt.changed": "変更",
   "gui.how.subtitle": "CLI コマンド · GUI の操作 · 設定",
+  "gui.how.clear_title": "「使い方 / ヘルプ」の回答を消去",
   "gui.thread.select_title": "このプロジェクトの保存済みの会話",
   "gui.thread.new_title": "新しい会話を開始します（この会話もプロジェクトに保存されたままです）",
   "gui.thread.rename_title": "“{title}” の名前を変更",

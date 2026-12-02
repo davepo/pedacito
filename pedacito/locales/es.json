@@ -742,6 +742,7 @@
   "gui.prompt.removed": "eliminadas",
   "gui.prompt.changed": "cambiadas",
   "gui.how.subtitle": "Comandos CLI · rutas GUI · ajustes",
+  "gui.how.clear_title": "Borrar la respuesta de Cómo / Ayuda",
   "gui.thread.select_title": "conversaciones guardadas de este proyecto",
   "gui.thread.new_title": "iniciar una nueva conversación (la actual se guarda)",
   "gui.thread.rename_title": "renombrar “{title}”",

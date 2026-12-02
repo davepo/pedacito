@@ -742,6 +742,7 @@
   "gui.prompt.removed": "supprimé",
   "gui.prompt.changed": "modifié",
   "gui.how.subtitle": "commandes CLI · chemins GUI · paramètres",
+  "gui.how.clear_title": "Effacer la réponse de Comment / Aide",
   "gui.thread.select_title": "les conversations enregistrées de ce projet",
   "gui.thread.new_title": "démarrer une nouvelle conversation (celle-ci reste enregistrée dans le projet)",
   "gui.thread.rename_title": "renommer « {title} »",

@@ -1606,6 +1606,18 @@ function askHow(query) {
     emit();
   });
 }
+function clearHow() {
+  // The How tab is not part of the project's coding thread, so clearing it
+  // must never POST /api/clear and wipe the active conversation.
+  S.how.query = '';
+  S.how.answer = null;
+  S.how.error = '';
+  S.how.loading = false;
+  S.drafts.how = '';
+  if (inputEl) inputEl.value = '';
+  clearDraft();
+  emit();
+}
 function copyText(text) {
   const done = () => PDC.toast('Copied to the clipboard.');
   if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -4693,19 +4705,19 @@ function App() {
                 \u29C6 ${s.review.pending ? PDC.t('gui.diff.review_staged', null, 'Review staged') : PDC.t('gui.diff.review', null, 'Review')}
                 ${(s.review.files || []).length ? ' \u00B7 ' + s.review.files.filter((f) => !f.source).length + ' ' + PDC.t('gui.files_unit', null, 'file(s)') : ''} \u2014 ${PDC.t('gui.expand', null, 'expand')}</button>` : null}
             <select id="threadSel" title=${PDC.t('gui.thread.select_title', null, "this project's saved conversations")}
-                    value=${s.active_thread_id || ''} disabled=${!!s.job}
+                    value=${s.active_thread_id || ''} disabled=${!!s.job || S.mode === 'how'}
                     onchange=${(e) => selectThread(e.target.value)}>
               ${(s.threads || []).map((t) => html`
                 <option key=${t.id} value=${t.id}>${t.title_custom ? '\u270E ' : ''}${t.title} \u00b7 ${t.message_count} msg${t.message_count === 1 ? '' : 's'}</option>`)}
             </select>
             <button class="ghost small" id="newThread" title=${PDC.t('gui.thread.new_title', null, 'start a new conversation (this one stays saved in the project)')}
-                    disabled=${!!s.job} onClick=${newThread}>+ ${PDC.t('gui.new', null, 'New')}</button>
+                    disabled=${!!s.job || S.mode === 'how'} onClick=${newThread}>+ ${PDC.t('gui.new', null, 'New')}</button>
             <button class="ghost small" id="renameThreadBtn" title=${PDC.t('gui.thread.rename_title', { title: s.thread_title || 'this conversation' }, 'rename \u201c' + (s.thread_title || 'this conversation') + '\u201d')}
-                    disabled=${!!s.job || !s.active_thread_id} onClick=${renameThread}>${PDC.t('gui.rename', null, 'Rename')}</button>
+                    disabled=${!!s.job || S.mode === 'how' || !s.active_thread_id} onClick=${renameThread}>${PDC.t('gui.rename', null, 'Rename')}</button>
             <button class="ghost small danger" id="delThread" title=${PDC.t('gui.thread.delete_title', null, 'delete this conversation and its saved thread')}
-                    disabled=${!!s.job} onClick=${deleteCurrentThread}>${PDC.t('gui.delete', null, 'Delete')}</button>
-            <button class="ghost small" id="clearChat" title=${PDC.t('gui.thread.clear_title', null, 'clear the conversation')}
-                    onClick=${() => PDC.api('/api/clear', {})}>${PDC.t('gui.clear', null, 'Clear')}</button>
+                    disabled=${!!s.job || S.mode === 'how'} onClick=${deleteCurrentThread}>${PDC.t('gui.delete', null, 'Delete')}</button>
+            <button class="ghost small" id="clearChat" title=${S.mode === 'how' ? PDC.t('gui.how.clear_title', null, 'Clear the How / Help answer') : PDC.t('gui.thread.clear_title', null, 'clear the conversation')}
+                    onClick=${() => (S.mode === 'how' ? clearHow() : PDC.api('/api/clear', {}))}>${PDC.t('gui.clear', null, 'Clear')}</button>
           </div>
           <${MessageList} />
           <${Composer} />

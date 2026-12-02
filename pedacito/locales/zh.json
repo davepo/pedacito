@@ -742,6 +742,7 @@
   "gui.prompt.removed": "移除",
   "gui.prompt.changed": "变更",
   "gui.how.subtitle": "CLI 命令 · GUI 路径 · 设置",
+  "gui.how.clear_title": "清除“如何使用 / 帮助”的回答",
   "gui.thread.select_title": "此项目已保存的对话",
   "gui.thread.new_title": "开始新对话（此对话会保存在项目中）",
   "gui.thread.rename_title": "重命名“{title}”",
