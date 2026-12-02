@@ -1197,11 +1197,21 @@ def _cmd_bench_submit(args) -> int:
             return 2
 
     if getattr(args, "table", False):
+        redacted_entries = []
+        redacted_payloads = []
+        try:
+            for entry in entries:
+                r_entry, r_payload, _text = leaderboard.redact_submission(entry)
+                redacted_entries.append(r_entry)
+                redacted_payloads.append(r_payload)
+        except ValueError as exc:
+            print(i18n.t("cli.bench.submit.secret", message=str(exc)),
+                  file=sys.stderr)
+            return 2
         if args.json:
-            print(json.dumps([entry.to_dict() for entry in entries],
-                             indent=2, ensure_ascii=False))
+            print(json.dumps(redacted_payloads, indent=2, ensure_ascii=False))
         else:
-            print(leaderboard.render_leaderboard_table(entries))
+            print(leaderboard.render_leaderboard_table(redacted_entries))
         return 0
 
     if len(entries) != 1:
@@ -1219,7 +1229,7 @@ def _cmd_bench_submit(args) -> int:
                      error=str(exc)), file=sys.stderr)
         return 2
     if args.json:
-        print(json.dumps(entries[0].to_dict(), indent=2, ensure_ascii=False))
+        print(written.read_text(encoding="utf-8").rstrip("\n"))
     print(i18n.t("cli.bench.submit.written", path=written.as_posix()),
           file=sys.stderr)
     return 0

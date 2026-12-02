@@ -218,7 +218,8 @@ def _read_clipboard_text() -> str | None:
     for argv in cmds:
         try:
             res = subprocess.run(
-                argv, capture_output=True, text=True, timeout=2.0, check=False
+                argv, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=2.0, check=False
             )
             if res.returncode == 0:
                 return res.stdout
@@ -294,8 +295,8 @@ def _write_clipboard_text(text: str) -> bool:
     for argv in cmds:
         try:
             res = subprocess.run(
-                argv, input=text, capture_output=True, text=True, timeout=2.0,
-                check=False
+                argv, input=text, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=2.0, check=False
             )
             if res.returncode == 0:
                 return True

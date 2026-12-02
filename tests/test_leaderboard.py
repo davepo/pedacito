@@ -287,6 +287,30 @@ def test_cli_submit_refuses_surviving_secret(tmp_path, monkeypatch, capsys):
     assert "Refusing" in capsys.readouterr().err
 
 
+def test_cli_submit_json_and_table_redact_stdout(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    secret = "sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+    run = tmp_path / "run.json"
+    run.write_text(json.dumps({
+        "model": "qwen3-8b",
+        "gpu_name": f"RTX 4090 {secret}",
+        "results": [_row()],
+    }), encoding="utf-8")
+    out = tmp_path / "submission.json"
+    assert main(["bench", "submit", "--from-run", str(run),
+                 "--out", str(out), "--json"]) == 0
+    stdout_json = capsys.readouterr().out
+    assert secret not in stdout_json
+    assert secret not in out.read_text(encoding="utf-8")
+
+    assert main(["bench", "submit", "--from-run", str(run), "--table"]) == 0
+    assert secret not in capsys.readouterr().out
+
+    assert main(["bench", "submit", "--from-run", str(run),
+                 "--table", "--json"]) == 0
+    assert secret not in capsys.readouterr().out
+
+
 # ------------------------------------------------------------------ container
 
 def test_container_definition_exists_outside_the_package():

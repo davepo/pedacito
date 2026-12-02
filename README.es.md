@@ -2,7 +2,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.6.0-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.7.0-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -57,6 +57,20 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp).
 **Propiedad de la documentación.** `docs/` (INSTALLATION, ARCHITECTURE, USAGE, CONFIG, SKILLS_AND_TOOLS, SECURITY y CONTRIBUTING) es la referencia canónica de ajustes, comandos y garantías. Las tres guías de la raíz, [QUICKSTART.es.md](QUICKSTART.es.md), [MODEL_GUIDE.es.md](MODEL_GUIDE.es.md) y [TECHNIQUES.es.md](TECHNIQUES.es.md), siguen siendo las guías canónicas orientadas a tareas: primeras ejecuciones, combinación y ajuste de modelos, y técnicas para modelos pequeños. Este README es el índice, y [CHANGELOG.md](CHANGELOG.md) es el historial. La nueva prosa de referencia va en `docs/`, los nuevos tutoriales van en las guías de la raíz, y cada conjunto enlaza al otro en lugar de copiar texto.
 
 Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
+
+## Novedades en 0.7.0
+
+**v0.7.0** añade curación de trayectorias y ajuste fino/destilación opcional, herramientas abiertas de clasificación para modelos pequeños, caché KV de prefijo persistente y optimizaciones de inferencia, endurecimiento de escritorio en Linux, sincronización en vivo de calibración en Ajustes, mejoras en `how` con modelos alojados y acceso externo de solo lectura controlado por permisos — manteniendo una instalación base en Python puro sin dependencias de ML ni WebView:
+
+| Función | Resumen | Enlace a la documentación |
+|---|---|---|
+| **Datasets, entrenamiento y destilación (v0.7.0)** | `pedacito dataset` filtra, deduplica, redacta y divide trayectorias verificadas (`chatml`, `sharegpt`, `tool_calls`). `pedacito train` planifica/ejecuta QLoRA mediante extras opcionales (`unsloth`, `mlx`, `llama_factory`, `axolotl`) con compuertas de licencia, VRAM y eval. `pedacito distill` ejecuta destilación con tope de gasto (`distill_max_cost_usd`) en trayectorias locales verificadas. | [USAGE.md](docs/es/USAGE.md#la-cli-de-un-vistazo) |
+| **Clasificación abierta de modelos pequeños (v0.7.0)** | `pedacito bench submit` empaqueta envíos redactados (`pass@1`, primera aplicación limpia, tokens/resuelto, tiempo, % acierto KV, VRAM pico, `provenance_sha256`), importa JSON de `aider`/`opencode`/`claude-code`/`generic` con `--import-harness`, renderiza `--table` sin conexión e incluye `bench_container/`. | [USAGE.md](docs/es/USAGE.md#envíos-abiertos-de-clasificación) |
+| **Caché KV persistente y optimización (v0.7.0)** | `kv_cache_persist` opcional guarda/restaura slots KV de llama.cpp (`<sha256[:16]>.bin` sobre `messages[0:2]`). `draft_model`/`draft_profile` y `prefix_affinity_routing` opcionales añaden decodificación especulativa con telemetría y enrutamiento por afinidad; `pedacito profile --advise` recomienda `-ngl`, `-ctk`/`-ctv`, `-fa` y `--n-cpu-moe` sin conexión. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#caché-kv-de-prefijo-persistente-y-optimización-de-inferencia-v070) |
+| **Escritorio en Linux reforzado (v0.7.0)** | `pedacito[desktop]` incluye `pywebview[qt]>=5.0` en Linux junto con extras `desktop-qt` / `desktop-gtk`, una sonda previa con diagnósticos claros, menú contextual Qt/GTK reforzado y respaldo automático al navegador. | [INSTALLATION.md](docs/es/INSTALLATION.md#instalar) |
+| **Calibración en vivo e `inkling` (v0.7.0)** | Ajustes en la GUI sincroniza el estado de calibración en vivo, añade el selector **Calibrar múltiples** en los 7 idiomas de interfaz y suma preajustes de familia/GGUF para `inkling`. | [CONFIG.md](docs/es/CONFIG.md#caché-kv-de-prefijo-persistente-y-decodificación-especulativa) |
+| **Síntesis `how` alojada y diseño (v0.7.0)** | `pedacito how` omite el sondeo local `/models` para proveedores alojados/nativos, normaliza prefijos `models/` y corrige el diseño flex de `#howPane` / `#composer`. | [USAGE.md](docs/es/USAGE.md#ayuda-integrada-pedacito-how) |
+| **Lectura externa de solo lectura (v0.7.0)** | `CAT_EXTERNAL_READ` controla lecturas externas explícitas (`read`/`find`/`grep`) mediante `allowed_read_roots` de confianza (`EXEC_FIELDS`) o el Broker de Permisos en GUI/TUI/RPC, manteniendo las escrituras confinadas al proyecto y aplicando guardias de archivos sensibles y symlinks. | [SECURITY.md](docs/es/SECURITY.md#carpetas-externas-de-solo-lectura) |
 
 ## Novedades en 0.6.0
 
