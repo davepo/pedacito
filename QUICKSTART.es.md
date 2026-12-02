@@ -942,6 +942,8 @@ pedacito bench --recent                                # past runs, no model nee
 pedacito bench rpn_expression_calc                     # one benchmark
 pedacito bench all --json --strict                     # all six, CI-friendly
 pedacito bench rpn_expression_calc --dir ~/benchmarks  # choose the output root
+pedacito bench submit --from-run benchmarks/run.json --out submission.json
+pedacito bench submit --import-harness aider .aider.results.json --table
 ```
 
 Cada ejecución construye el proyecto con el ciclo normal de Pedacito y luego califica las
@@ -950,6 +952,15 @@ tarjeta de puntuación (pruebas aprobadas, verificaciones de rúbrica, tokens, d
 stdout. `--json` imprime un resultado estructurado para scripts, y `--strict` sale con 1
 a menos que pasen tanto las pruebas del modelo como la rúbrica de evaluación. `--list` y `--recent`
 no necesitan servidor de modelos ni `vram_gb`.
+
+`pedacito bench submit` escribe localmente la entrada abierta de clasificación
+para modelos pequeños: `pass@1`, tasa de primera aplicación limpia, tokens por
+tarea resuelta, reloj de pared, porcentaje de aciertos de caché KV y VRAM
+máxima, además de un hash de procedencia determinista. Importa JSON de Aider,
+OpenCode, Claude Code o genérico con `--import-harness`, muestra una tabla
+comparativa con `--table`, y redacta y escanea cada campo antes de una escritura
+atómica. No se sube nada, y `bench_container/` ofrece un contenedor opcional y
+reproducible para ejecutar la misma suite en una máquina limpia.
 
 La CLI también mide un modelo con `pedacito calibrate` y `pedacito eval`,
 que se describen en la [guía de modelos](MODEL_GUIDE.es.md#cómo-medir).

@@ -1725,6 +1725,11 @@ class BenchmarkResult:
     report_path: Path | None = None
     report_text: str = ""
     job_id: int = 0
+    # WP-7002 leaderboard metrics. They default to zero so older reports and
+    # constructions keep loading unchanged.
+    first_apply_clean: float = 0.0
+    kv_cache_hit_pct: float = 0.0
+    peak_vram_gb: float = 0.0
 
     @property
     def score(self) -> str:
@@ -1774,6 +1779,9 @@ class BenchmarkResult:
             "shortcomings": self.shortcomings,
             "report_path": str(self.report_path) if self.report_path else "",
             "job_id": self.job_id,
+            "first_apply_clean": round(float(self.first_apply_clean), 6),
+            "kv_cache_hit_pct": round(float(self.kv_cache_hit_pct), 6),
+            "peak_vram_gb": round(float(self.peak_vram_gb), 6),
         }
         if include_report:
             data["report"] = self.report_text
@@ -1985,6 +1993,14 @@ def run_benchmark(profile: str = "", benchmark_id: str = "",
                "state": "VERIFIED" if c.passed else "FAILED"}
               for c in rubric.checks]
     duration = time.time() - started_wall
+    prompt_tokens = float(stats.get("prompt_tokens", 0) or 0)
+    cached_tokens = float(stats.get("cached_tokens", 0) or 0)
+    kv_cache_hit_pct = (cached_tokens / prompt_tokens * 100.0
+                        if prompt_tokens > 0 else 0.0)
+    first_apply_clean = (1.0 if (rubric.ok and model_tests.ok and rc == 0
+                                 and not generation_error
+                                 and int(stats.get("repair_calls", 0)) == 0)
+                         else 0.0)
     result = BenchmarkResult(
         benchmark_id=benchmark.id, title=benchmark.title,
         category=benchmark.category, profile=profile_name, model=model,
@@ -1993,7 +2009,9 @@ def run_benchmark(profile: str = "", benchmark_id: str = "",
         generation_error=generation_error, stats=stats,
         repair_rounds=int(stats.get("repair_calls", 0)),
         requirement_ledger=ledger, model_tests=model_tests, rubric=rubric,
-        job_id=job_id)
+        job_id=job_id, first_apply_clean=first_apply_clean,
+        kv_cache_hit_pct=kv_cache_hit_pct,
+        peak_vram_gb=float(stats.get("peak_vram_gb", 0.0) or 0.0))
     result.report_path, result.report_text = write_report(result, benchmark)
     say(f"Report written: {result.report_path}")
     return result
@@ -2057,6 +2075,10 @@ def generate_report(result: BenchmarkResult,
         f"| Completion tokens | {int(stats.get('completion_tokens', 0)):,} |",
         f"| Total tokens | {int(stats.get('total_tokens', 0)):,} |",
         f"| Cached tokens | {int(stats.get('cached_tokens', 0)):,} |",
+        f"| KV cache hit | {result.kv_cache_hit_pct:.1f}% |",
+        f"| First apply clean | "
+        f"{'yes' if result.first_apply_clean >= 1.0 else 'no'} |",
+        f"| Peak VRAM | {result.peak_vram_gb:.2f} GB |",
         f"| Repair rounds / calls | {result.repair_rounds} |",
         f"| Wall clock | {result.duration:.1f} s |",
     ]

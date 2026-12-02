@@ -1844,6 +1844,32 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                          help=i18n.t("cli.bench.opt.languages"))
     p_bench.add_argument("--dry-run", dest="dry_run", action="store_true",
                          help=i18n.t("cli.bench.opt.dry_run"))
+    # WP-7002: build, validate, redact and write an open leaderboard entry.
+    p_bench.add_argument("--from-run", dest="from_run", metavar="FILE",
+                         default=None,
+                         help=i18n.t("cli.bench.opt.from_run"))
+    p_bench.add_argument("--import-harness", dest="import_harness",
+                         nargs=2, metavar=("NAME", "FILE"), default=None,
+                         help=i18n.t("cli.bench.opt.import_harness"))
+    p_bench.add_argument("--table", action="store_true",
+                         help=i18n.t("cli.bench.opt.table"))
+    p_bench.add_argument("--model-id", dest="model_id", metavar="ID",
+                         default="",
+                         help=i18n.t("cli.bench.opt.model_id"))
+    p_bench.add_argument("--quantization", metavar="NAME", default="",
+                         help=i18n.t("cli.bench.opt.quantization"))
+    p_bench.add_argument("--gpu-name", dest="gpu_name", metavar="NAME",
+                         default="",
+                         help=i18n.t("cli.bench.opt.gpu_name"))
+    p_bench.add_argument("--vram-gb", dest="vram_gb", type=_finite_fraction,
+                         default=0.0, metavar="GB",
+                         help=i18n.t("cli.bench.opt.vram_gb"))
+    p_bench.add_argument("--harness-version", dest="harness_version",
+                         metavar="VERSION", default="",
+                         help=i18n.t("cli.bench.opt.harness_version"))
+    p_bench.add_argument("--benchmark-suite", dest="benchmark_suite",
+                         metavar="NAME", default="",
+                         help=i18n.t("cli.bench.opt.benchmark_suite"))
 
     p_tune = sub.add_parser("tune", help=t("cli.cmd.tune"))
     p_tune.add_argument("project", nargs="?", default=None,
