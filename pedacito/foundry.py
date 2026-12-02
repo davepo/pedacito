@@ -178,24 +178,55 @@ def plan_training(cfg, *, backend: str, base_model: str,
                             int(max_seq_len)))
 
 
+def _training_warnings(plan: TrainPlan) -> list[str]:
+    """Non-fatal plan problems that a dry run must still surface."""
+    warnings: list[str] = []
+    if not plan.license_ok:
+        warnings.append(plan.license_note or "license gate failed")
+    if not plan.vram_fits:
+        warnings.append(
+            f"estimated VRAM {plan.estimated_vram_gb:.2f} GB exceeds "
+            f"available {plan.available_vram_gb:.2f} GB")
+    try:
+        train_size = (plan.dataset_train.stat().st_size
+                      if plan.dataset_train.is_file() else 0)
+    except OSError:
+        train_size = 0
+    if not plan.dataset_train.exists():
+        warnings.append(f"training dataset is missing: {plan.dataset_train}")
+    elif train_size <= 0:
+        warnings.append(
+            f"training dataset is empty (0 bytes): {plan.dataset_train}")
+    return warnings
+
+
 def run_training(plan: TrainPlan, *, confirm: bool = False,
                  dry_run: bool = False, timeout_s: int = 14400) -> dict:
     """Run the selected optional backend only with explicit user consent."""
-    if not plan.license_ok:
-        return {"ok": False, "refused": True,
-                "error": plan.license_note or "license gate failed"}
-    if not plan.vram_fits:
-        return {"ok": False, "refused": True,
-                "error": "estimated VRAM exceeds available VRAM"}
-    if not confirm and not dry_run:
-        return {"ok": False, "refused": True,
-                "error": "training requires explicit confirmation"}
     argv = list(plan.argv)
+    warnings = _training_warnings(plan)
     if dry_run:
+        # A dry run is a plan preview: report every gate, never abort before
+        # the user can see the argv, VRAM estimate and warnings.
         return {"ok": True, "dry_run": True, "argv": argv,
                 "estimated_vram_gb": plan.estimated_vram_gb,
                 "available_vram_gb": plan.available_vram_gb,
-                "license_note": plan.license_note}
+                "vram_fits": plan.vram_fits,
+                "license_ok": plan.license_ok,
+                "license_note": plan.license_note,
+                "warnings": warnings}
+    if not plan.license_ok:
+        return {"ok": False, "refused": True,
+                "error": plan.license_note or "license gate failed",
+                "warnings": warnings}
+    if not plan.vram_fits:
+        return {"ok": False, "refused": True,
+                "error": "estimated VRAM exceeds available VRAM",
+                "warnings": warnings}
+    if not confirm:
+        return {"ok": False, "refused": True,
+                "error": "training requires explicit confirmation",
+                "warnings": warnings}
     if timeout_s <= 0:
         raise ValueError("timeout_s must be positive")
     env = safety.child_env()
@@ -310,19 +341,30 @@ def _invoke_runner(runner, task: str, teacher_profile: str, cfg):
         return runner(task)
 
 
+_PYTHON_FENCE_TAGS = {"python", "py", "python3", "py3"}
+_FENCE_RE = re.compile(r"```[ \t]*([A-Za-z0-9_+.-]*)[^\n]*\n(.*?)```",
+                       flags=re.S)
+
+
 def _deterministic_verify_reply(content: str) -> bool:
     """Deterministic gate for distilled teacher replies: non-empty and any
-    fenced Python code blocks must parse cleanly with ``ast.parse``."""
+    Python or unlabeled fenced code blocks must parse with ``ast.parse``.
+
+    An unlabeled fence is treated as a Python candidate (that is the shape a
+    model uses for code it forgot to tag), while fences explicitly tagged as
+    another language are left untouched.
+    """
     import ast
 
     text = str(content or "").strip()
     if not text:
         return False
-    blocks = re.findall(r"```(?:python|py)\s*\n(.*?)```", text, flags=re.S | re.I)
-    for block in blocks:
+    for tag, block in _FENCE_RE.findall(text):
+        if tag and tag.lower() not in _PYTHON_FENCE_TAGS:
+            continue
         try:
             ast.parse(block)
-        except SyntaxError:
+        except (SyntaxError, ValueError):
             return False
     return True
 

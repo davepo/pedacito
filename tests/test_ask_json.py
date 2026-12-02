@@ -17,6 +17,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import cli, events, index as index_mod  # noqa: E402
+from pedacito.cli import dispatch as cli_dispatch  # noqa: E402
 from pedacito.config import Config  # noqa: E402
 
 KEYS = {"ok", "model", "provider", "turns", "elapsed_sec", "tokens",
@@ -27,6 +28,12 @@ TOKEN_KEYS = {"prompt", "completion", "tok_per_sec"}
 REPLY = ("Raised the limit.\n\n--- FILE: app.py\n<<<<<<< SEARCH\n"
          "LIMIT = 10\n=======\nLIMIT = 25\n>>>>>>> REPLACE\n")
 SECRET = "sk-proj-abcdefghijklmnopqrstuvwx"
+
+
+def test_applied_ask_stdout_omits_raw_edit_protocol_but_dry_run_keeps_it():
+    assert cli_dispatch._ask_reply_for_stdout(REPLY, applied=True) == \
+        "Raised the limit."
+    assert cli_dispatch._ask_reply_for_stdout(REPLY, applied=False) == REPLY
 
 
 class StubClient:

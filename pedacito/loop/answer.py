@@ -1593,7 +1593,10 @@ def answer_continue(agent, task: str, brief: str, stream: bool,
     except CancelledError:
         raise
     except LLMError as e:
-        print(f"  [continued answer failed ({str(e)[:100]}); rebuilding]",
+        detail = " ".join(str(e).split())
+        if len(detail) > 360:
+            detail = detail[:357].rsplit(" ", 1)[0] + "..."
+        print(f"  [continued answer failed ({detail}); rebuilding]",
               file=sys.stderr)
         return None
 

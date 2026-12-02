@@ -867,6 +867,9 @@ class LLMClient:
         self._active_response = None
         self._active_response_lock = threading.Lock()
         self.echo_stream = True
+        # A hidden-reasoning runaway can fail one answer call and trigger a
+        # rebuild in the same task. Keep the fallback across those calls.
+        self._disable_thinking_after_empty = False
         # Called with one dict per finished request (events.py attaches here).
         self.on_call = None
         # Called with {provider, model, phase, stream} just BEFORE each request
@@ -1778,6 +1781,8 @@ class LLMClient:
                           or getattr(self, "on_stream_event", None)
                           or cancel_event is not None
                           or getattr(self, "cancel_event", None) is not None)
+        if self._disable_thinking_after_empty:
+            disable_thinking = True
         messages = merge_consecutive(messages)
         if self._no_system_role:
             messages = fold_system(messages)
@@ -1877,8 +1882,8 @@ class LLMClient:
                 # real turn, so a mid-run flip is the rare case.)
                 if any(m["role"] == "system" for m in messages):
                     if not self._no_system_role:
-                        print(f"['{self.cfg.model}' has no system role; folding "
-                              "it into the first user message]", file=sys.stderr)
+                        print(f"'{self.cfg.model}' has no system role; folding "
+                              "it into the first user message", file=sys.stderr)
                     self._no_system_role = True
                     messages = fold_system(messages)
                     continue
@@ -1982,8 +1987,10 @@ class LLMClient:
                     raise LLMError(self._always_thinks_fit_error(max_tokens))
             elif self.last_reasoning_chars and not effective_thinking_off:
                 # Thinking runaway: re-rolling would think again; switch
-                # thinking off instead.
+                # thinking off instead. Latch it for the caller's continuation
+                # or rebuild too; `chat()` may raise before the answer lands.
                 disable_thinking = True
+                self._disable_thinking_after_empty = True
                 how = " with thinking disabled"
             else:
                 how = ""

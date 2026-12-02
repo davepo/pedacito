@@ -180,6 +180,7 @@ def test_distillation_budget_stops_and_dry_run_is_inert(monkeypatch, tmp_path):
     dry = foundry.run_distillation(
         tmp_path, _cfg(), teacher_profile="teacher", tasks=["a", "b"],
         max_cost_usd=1.0, dry_run=True, runner=runner)
+    assert dry.tasks_total == 2
     assert dry.tasks_attempted == 0
     assert calls == []
     report = foundry.run_distillation(
@@ -219,3 +220,132 @@ def test_pass_rate_accepts_common_evaluator_shapes():
     assert foundry._pass_rate({"pass@1": 0.8}) == 0.8
     with pytest.raises(ValueError):
         foundry._pass_rate("not a score")
+
+
+def test_deterministic_verify_checks_unlabeled_python_fences():
+    """BUG-02: an untagged fence containing broken Python must not verify."""
+    assert foundry._deterministic_verify_reply(
+        "```\ndef ok():\n    return 1\n```")
+    assert not foundry._deterministic_verify_reply(
+        "```\ndef broken(: pass\n```")
+    assert not foundry._deterministic_verify_reply(
+        "```py\nclass broken(:\n    pass\n```")
+    # Explicitly tagged non-Python fences are left untouched.
+    assert foundry._deterministic_verify_reply(
+        "```sh\nif [ -f x ]; then echo yes; fi\n```")
+    assert foundry._deterministic_verify_reply(
+        "```html\n<!doctype html>\n```")
+    assert foundry._deterministic_verify_reply(
+        "```text\nNot python: def broken(:\n```")
+
+
+def test_training_dry_run_returns_plan_and_warnings_even_when_gates_fail(
+        tmp_path):
+    """BUG-04: dry run reports the plan instead of aborting on VRAM/license."""
+    train = tmp_path / "train.jsonl"
+    plan = foundry.TrainPlan(
+        backend="unsloth", base_model="Qwen-8B",
+        dataset_train=train, dataset_val=tmp_path / "val.jsonl",
+        output_dir=tmp_path / "out", estimated_vram_gb=8.0,
+        available_vram_gb=4.0, vram_fits=False, license_ok=False,
+        license_note="license gate failed",
+        argv=("python", "-m", "unsloth"))
+    result = foundry.run_training(plan, dry_run=True)
+    assert result["ok"] and result["dry_run"]
+    assert result["argv"] == ["python", "-m", "unsloth"]
+    assert result["vram_fits"] is False
+    assert result["license_ok"] is False
+    joined = " ".join(result["warnings"])
+    assert "VRAM" in joined and "license gate failed" in joined
+    assert "missing" in joined
+    assert foundry.run_training(plan, confirm=True)["refused"]
+
+    train.write_text("", encoding="utf-8")
+    empty = foundry.run_training(plan, dry_run=True)
+    assert any("empty" in warning for warning in empty["warnings"])
+
+
+def test_cmd_train_dry_run_prints_argv_vram_and_warnings(monkeypatch, capsys,
+                                                          tmp_path):
+    """BUG-04: text dry run agrees with the JSON plan and shows warnings."""
+    from pedacito.cli import cmd_models
+
+    plan = foundry.TrainPlan(
+        backend="unsloth", base_model="Qwen-8B",
+        dataset_train=tmp_path / "train.jsonl",
+        dataset_val=tmp_path / "val.jsonl",
+        output_dir=tmp_path / "out", estimated_vram_gb=8.0,
+        available_vram_gb=4.0, vram_fits=False,
+        argv=("python", "-m", "unsloth"))
+    monkeypatch.setattr(cmd_models, "_light_config",
+                        lambda args: _cfg(train_backend="unsloth"))
+    monkeypatch.setattr(foundry, "plan_training", lambda *a, **k: plan)
+    monkeypatch.setattr(foundry, "run_training", lambda *a, **k: {
+        "ok": True, "dry_run": True, "argv": list(plan.argv),
+        "estimated_vram_gb": 8.0, "available_vram_gb": 4.0,
+        "vram_fits": False, "license_ok": True, "license_note": "",
+        "warnings": ["estimated VRAM 8.00 GB exceeds available 4.00 GB",
+                     "training dataset is empty (0 bytes): train.jsonl"]})
+    args = SimpleNamespace(
+        backend="unsloth", base_model="Qwen-8B",
+        dataset_dir=str(tmp_path), output=str(tmp_path / "out"),
+        qlora_r=16, max_seq_len=8192, license_id="Apache-2.0",
+        yes=False, dry_run=True, timeout=14400, json=False,
+        config=None, profile=None, root=str(tmp_path))
+
+    assert cmd_models._cmd_train(args) == 0
+    out = capsys.readouterr().out
+    assert "argv: python -m unsloth" in out
+    assert "estimated VRAM: 8.00 GB" in out
+    assert "available: 4.00 GB" in out
+    assert "warning: estimated VRAM" in out
+    assert "warning: training dataset is empty" in out
+
+
+def test_cmd_distill_dry_run_prints_plan_with_tiny_cost_precision(
+        monkeypatch, capsys, tmp_path):
+    """BUG-05/BUG-16: a dry run names the tasks, teacher and exact cap."""
+    from pedacito.cli import cmd_models
+
+    report = foundry.DistillReport(
+        teacher_profile="teacher", tasks_total=3, tasks_attempted=0,
+        tasks_verified=0, cost_usd=0.0, budget_cap_usd=0.00001,
+        stopped_by_budget=False, trajectory_paths=())
+    monkeypatch.setattr(cmd_models, "_light_config", lambda args: _cfg())
+    monkeypatch.setattr(foundry, "run_distillation",
+                        lambda *a, **k: report)
+    args = SimpleNamespace(
+        teacher_profile="teacher", task=["a", "b", "c"],
+        max_cost=0.00001, dry_run=True, json=False,
+        config=None, profile=None, root=str(tmp_path))
+
+    assert cmd_models._cmd_distill(args) == 0
+    out = capsys.readouterr().out
+    assert "Dry run: would distill 3 task(s)" in out
+    assert "teacher 'teacher'" in out
+    assert "$0.00001" in out
+    assert "Distilled 0/0" not in out
+
+
+def test_cmd_distill_cost_cap_overrun_with_no_verified_task_exits_2(
+        monkeypatch, capsys, tmp_path):
+    """BUG-05: an over-cap run that verified nothing must fail loudly."""
+    from pedacito.cli import cmd_models
+
+    report = foundry.DistillReport(
+        teacher_profile="teacher", tasks_total=2, tasks_attempted=2,
+        tasks_verified=0, cost_usd=0.5, budget_cap_usd=0.1,
+        stopped_by_budget=True, trajectory_paths=())
+    monkeypatch.setattr(cmd_models, "_light_config", lambda args: _cfg())
+    monkeypatch.setattr(foundry, "run_distillation",
+                        lambda *a, **k: report)
+    args = SimpleNamespace(
+        teacher_profile="teacher", task=["a", "b"], max_cost=0.1,
+        dry_run=False, json=False, config=None, profile=None,
+        root=str(tmp_path))
+
+    assert cmd_models._cmd_distill(args) == 2
+    captured = capsys.readouterr()
+    assert "Distilled 0/2" in captured.out
+    assert "cost cap overrun" in captured.err.lower()
+    assert "$0.50" in captured.err and "$0.10" in captured.err

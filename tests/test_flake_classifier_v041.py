@@ -53,6 +53,12 @@ def test_output_kind_names_infrastructure_without_node_failures(text, kind):
     assert tc.classify_output_kind(text) == kind
 
 
+def test_pytest_exit_two_without_test_verdict_is_collection_error():
+    assert tc.classify_output_kind(
+        "[pytest exited 2 before test verdicts were collected]\n"
+        "ERROR: invalid test path") == "collection_error"
+
+
 def test_node_failure_suppresses_missing_dependency_but_not_timeout():
     traceback = "FAILED tests/test_c.py::test_new - ModuleNotFoundError: No module named 'x'"
     assert tc.classify_output_kind(traceback, has_node_failures=True) == ""

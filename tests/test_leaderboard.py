@@ -326,3 +326,51 @@ def test_container_definition_exists_outside_the_package():
     assert "timeout=timeout" in entrypoint
     assert "docker build" in readme
     assert not (root / "pedacito" / "bench_container").exists()
+
+
+# ------------------------------------------------------- BOM tolerance (BUG-03)
+
+def _bom(payload) -> bytes:
+    return b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8")
+
+
+def test_import_external_report_accepts_utf8_bom(tmp_path):
+    path = tmp_path / "aider-bom.json"
+    path.write_bytes(_bom({
+        "model": "bom-model", "tests_outcomes": [True, False],
+        "duration": 10,
+    }))
+
+    entry = leaderboard.import_external_report("aider", path)
+
+    assert entry.model_id == "bom-model"
+    assert entry.tasks_total == 2 and entry.tasks_passed == 1
+
+
+def test_cli_submit_from_run_accepts_utf8_bom(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    run = tmp_path / "run-bom.json"
+    run.write_bytes(_bom({"model": "bom-cli-model",
+                          "results": [_row(), _row()]}))
+    out = tmp_path / "submission.json"
+
+    assert main(["bench", "submit", "--from-run", str(run),
+                 "--out", str(out)]) == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["model_id"] \
+        == "bom-cli-model"
+
+
+def test_cli_submit_import_harness_accepts_utf8_bom(tmp_path, monkeypatch,
+                                                    capsys):
+    monkeypatch.chdir(tmp_path)
+    report = tmp_path / "aider-bom.json"
+    report.write_bytes(_bom({
+        "model": "bom-aider", "tests_outcomes": [True, False],
+        "duration": 10,
+    }))
+
+    assert main(["bench", "submit", "--import-harness", "aider",
+                 str(report), "--table"]) == 0
+    out = capsys.readouterr().out
+    assert "| Model |" in out
+    assert "bom-aider" in out

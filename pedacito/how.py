@@ -1156,10 +1156,18 @@ def run_cli(args) -> int:
         # when the reference corpus is warm. Ordinary repeated `how` calls can
         # use the instant built-in cards instead of repeating synthesis.
         explicit_model = any(getattr(args, name, None) for name in
-                             ("url", "api_key", "model"))
+                             ("url", "api_key", "model", "profile"))
+        # A warm corpus only lets the deterministic cards answer questions
+        # they actually recognize. When the index has no card for the
+        # question, warm or not, try the model so the question is not
+        # silently answered with an empty deterministic reference.
+        matches = how_index.search(question)
+        unmatched = not any(matches.get(bucket) for bucket in
+                            ("gui", "cli", "settings"))
         result = answer_structured(
             question, cfg=cfg,
-            use_model=not offline and (not cache_hit or explicit_model),
+            use_model=not offline and (
+                not cache_hit or explicit_model or unmatched),
             lang=lang)
         if result.get("model_error") and not offline:
             print(f"[how] model synthesis skipped: {result['model_error']}; "

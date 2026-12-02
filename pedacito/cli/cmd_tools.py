@@ -1175,7 +1175,7 @@ def _cmd_bench_submit(args) -> int:
         else:
             path = Path(str(from_run)).expanduser()
             try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
+                payload = json.loads(path.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError) as exc:
                 print(i18n.t("cli.bench.submit.unreadable", path=str(path),
                              error=str(exc)), file=sys.stderr)

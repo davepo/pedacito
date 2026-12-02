@@ -2824,6 +2824,18 @@ def test_recover_no_edit_reply_offers_an_explicit_no_edit_way_out(tmp_path):
     assert "identical" in asked[0]
 
 
+def test_informational_dry_run_does_not_reask_for_edit_blocks(tmp_path):
+    class FakeAgent:
+        def answer(self, *args, **kwargs):
+            raise AssertionError("informational reply should not be re-asked")
+
+    rec = loop._recover_no_edit_reply(
+        tmp_path, FakeAgent(), "How does the retry logic work?", "source",
+        "It retries transient provider errors twice.", dry_run=True,
+        backup_dir=None)
+    assert rec is None
+
+
 def test_recover_honors_the_no_changes_escape_hatch_reply(tmp_path):
     """Fix X2 (run 13d): the repair took the escape hatch the re-ask
     teaches -- an honest "No changes: <reason>" line -- and the old loop

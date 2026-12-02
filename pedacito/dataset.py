@@ -195,7 +195,7 @@ def build_dataset(sources: list[Path], out_dir: Path, *,
 
     for path in files:
         try:
-            record = json.loads(path.read_text(encoding="utf-8"))
+            record = json.loads(path.read_text(encoding="utf-8-sig"))
             if not isinstance(record, dict):
                 raise ValueError("trajectory is not an object")
             metadata = record.get("metadata") or {}

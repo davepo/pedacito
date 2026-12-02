@@ -632,14 +632,17 @@ def _cmd_undo(args) -> int:
         print(f"  restored {rel}", file=sys.stderr)
     for rel in result["deleted"]:
         print(f"  deleted  {rel}", file=sys.stderr)
-    summary = f"undo: back to {result['undone_to']} " \
-              f"({len(restored)} file(s) restored"
+    source = result.get("from_label") or "checkpoint"
+    summary = (f"undo: back to {result['undone_to']} "
+               f"(undid {source!r} [{result.get('from', '?')}]; "
+               f"{len(restored)} file(s) restored")
     if identical:
         summary += f", {len(identical)} unchanged"
     summary += ")"
     print(summary, file=sys.stderr)
     if result.get("safety_id"):
-        print(f"  safety snapshot: {result['safety_id']}", file=sys.stderr)
+        print(f"  dirty working-tree changes captured in safety snapshot: "
+              f"{result['safety_id']}", file=sys.stderr)
     return 0
 
 
