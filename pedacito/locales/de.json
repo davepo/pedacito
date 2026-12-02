@@ -742,6 +742,7 @@
   "gui.prompt.removed": "entfernt",
   "gui.prompt.changed": "geändert",
   "gui.how.subtitle": "CLI-Befehle · GUI-Pfade · Einstellungen",
+  "gui.how.clear_title": "Die Antwort von Wie / Hilfe löschen",
   "gui.thread.select_title": "die gespeicherten Unterhaltungen dieses Projekts",
   "gui.thread.new_title": "eine neue Unterhaltung beginnen (diese bleibt im Projekt gespeichert)",
   "gui.thread.rename_title": "“{title}” umbenennen",

@@ -742,6 +742,7 @@
   "gui.prompt.removed": "removido",
   "gui.prompt.changed": "alterado",
   "gui.how.subtitle": "comandos da CLI · caminhos da GUI · configurações",
+  "gui.how.clear_title": "Limpar a resposta de Como / Ajuda",
   "gui.thread.select_title": "as conversas salvas deste projeto",
   "gui.thread.new_title": "inicia uma nova conversa (esta continua salva no projeto)",
   "gui.thread.rename_title": "renomear “{title}”",

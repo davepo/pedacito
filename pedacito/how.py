@@ -44,6 +44,7 @@ from .chunker import Chunk, chunk_source
 from .config import (Config, ConfigError, USER_STATE_DIR, auto_fit,
                      find_project_config, load as load_config, missing_hardware)
 from .llm import LLMClient, LLMError, estimate_tokens
+from .llm import routing as llm_routing
 from .references import chunk_reference
 
 DOC_FILES = ("README.md", "QUICKSTART.md")
@@ -842,13 +843,42 @@ Rules:
 """
 
 
+def _normalize_model_id(name: str) -> str:
+    """Strip provider prefixes such as Gemini's ``models/`` so ids compare
+    equal whether or not the configured model carries the prefix."""
+    raw = str(name or "").strip()
+    if raw.startswith("models/"):
+        raw = raw[len("models/"):].strip()
+    return raw
+
+
+def _should_probe_local_models(cfg: Config) -> bool:
+    """True only for a local OpenAI-compatible server.
+
+    The fast ``GET /models`` preflight is useful there, but a hosted/remote
+    provider needs its own native transport (Gemini, Anthropic, OpenAI
+    Responses) and different auth, so probing ``/models`` would fail before the
+    real synthesis call. Detection failures stay conservative: a config we
+    cannot classify is not probed either.
+    """
+    try:
+        if llm_routing.is_external_provider(cfg):
+            return False
+        if llm_routing._native_transport(cfg) is not None:
+            return False
+    except Exception:
+        return False
+    return True
+
+
 def _server_models(cfg: Config, timeout: float = 1.5) -> list[str] | None:
     """The model ids a server reports, or None when it is not reachable fast."""
     import requests
     url = cfg.base_url.rstrip("/") + "/models"
     headers = {}
-    if cfg.api_key:
-        headers["Authorization"] = f"Bearer {cfg.api_key}"
+    key = llm_routing._api_key(cfg)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
     try:
         r = requests.get(url, headers=headers, timeout=timeout)
         r.raise_for_status()
@@ -866,12 +896,16 @@ def _model_synthesis(question: str, matches: dict, cfg: Config,
         configured_timeout = 20.0
     synthesis_timeout = min(configured_timeout, 20.0)
     if client is None:
-        ids = _server_models(cfg)
-        if ids is None:
-            return "", f"no model server answered at {cfg.base_url}"
-        if ids and cfg.model not in ids:
-            return "", (f"configured model {cfg.model!r} is not in the "
-                        f"server's list")
+        if _should_probe_local_models(cfg):
+            ids = _server_models(cfg)
+            if ids is None:
+                return "", f"no model server answered at {cfg.base_url}"
+            if ids:
+                wanted = _normalize_model_id(cfg.model)
+                known = {_normalize_model_id(model) for model in ids}
+                if wanted not in known:
+                    return "", (f"configured model {cfg.model!r} is not in "
+                                f"the server's list")
         try:
             fast = replace(
                 cfg,
