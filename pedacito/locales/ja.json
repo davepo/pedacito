@@ -848,6 +848,8 @@
   "gui.diff.hunk": "ハンク {n}",
   "gui.diff.hunk_title": "このハンクのみ承認します",
   "gui.perm.allow_project": "このプロジェクトで '{pattern}' を許可",
+  "gui.perm.external_read": "外部フォルダの読み取り",
+  "gui.perm.external_read_hint": "読み取り専用: モデルはこのフォルダを読み取って一覧表示できますが、書き込み、編集、移動はすべてプロジェクト内に留まります。",
   "gui.activity.engine_title": "エンジン V2 の状態（実行中および実行後）",
   "gui.activity.calls_title": "このセッションのモデル呼び出し",
   "gui.activity.step": "ステップ",

@@ -174,6 +174,12 @@ _EXTRA_FIELD_HELP = {
     "workspace_manifest": "Alternate path to a workspace manifest (a "
                           ".pedacito/workspace.toml-style TOML of external "
                           "roots); trust-gated (EXEC_FIELDS).",
+    "allowed_read_roots": "Read-only external folders the model may read "
+                          "(files, directory listings, find and grep) without "
+                          "a per-file prompt; trust-gated (EXEC_FIELDS). "
+                          "Writes, edits, moves and deletes stay confined to "
+                          "the project root, and every read still passes the "
+                          "sensitive-file gate and symlink containment.",
     "v_cache_quant": "V-cache quantization the server was loaded with (f16, "
                      "bf16, q8_0, q5_1, q5_0, q4_1, q4_0, iq4_nl, iq4_xs); "
                      "empty means 16-bit.",

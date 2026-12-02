@@ -760,6 +760,18 @@ class Config:
     # Also an EXEC_FIELDS setting, honoured only when the manifest is trusted.
     workspace_manifest: str = ""
 
+    # Read-only external folders the model may read (files, directory
+    # listings, `find` and `grep`) WITHOUT a per-file permission prompt: a
+    # TOML list[str] of directories, each relative to the project or absolute.
+    # Reads are strictly read-only -- writes, edits, moves, deletes, renames
+    # and codemods stay confined to the project root -- and every read still
+    # passes the sensitive-file gate and realpath symlink containment. This is
+    # an EXEC_FIELDS setting: an untrusted `.pedacito.toml` cannot grant reads
+    # of an out-of-tree directory until `pedacito trust`. The "Always Allow"
+    # answer in the GUI persists the root to the user state store instead, so
+    # it is never written to the project config.
+    allowed_read_roots: tuple[str, ...] = ()
+
     # Profile applied when --profile is not given (or PEDACITO_PROFILE). May be
     # set at the top level of the file, which `--setup` does; must exist in
     # [profiles.*].
@@ -1393,7 +1405,8 @@ _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
                  "browser_eval_hosts", "fetch_allowed_hosts",
                  "sandbox_writable", "specialties",
                  "web_search_allow_domains", "web_search_deny_domains",
-                 "package_registries", "workspace_roots")
+                 "package_registries", "workspace_roots",
+                 "allowed_read_roots")
 
 
 # Settings that are a bool or a number, or None when the model card (or the
@@ -1698,6 +1711,7 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                 "otel_include_prompts",
                 "permission_relay_channels", "permission_relay_timeout_s",
                 "workspace_roots", "workspace_manifest",
+                "allowed_read_roots",
                "schedules", "watch_rules",
                "remote_allow", "remote_token_ttl_s", "remote_read_only")
 

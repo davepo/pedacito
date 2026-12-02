@@ -1209,7 +1209,7 @@ class _ToolRunner:
         pattern = _as_text(_arg(args, "pattern", "query", "name"))
         if not pattern.strip():
             return ToolOutcome("ERROR: find needs a `pattern`.", ok=False)
-        obs = tools_mod.tool_find(self.index, pattern)
+        obs = tools_mod.tool_find(self.index, pattern, cfg=self.cfg)
         if not self.ws.apply:
             extra = self._staged_defs(pattern)
             if extra:
