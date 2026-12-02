@@ -388,6 +388,12 @@ thinking_suffix = ""
 enable_prompt_cache = true
 enable_prompt_lookup = false
 prompt_lookup_num_tokens = 10
+# Persistent prefix KV cache, speculative decoding and prefix-affinity routing
+# (all opt-in; see pedacito/kv_persist.py and pedacito/inference_opt.py):
+# kv_cache_persist = false          # save/restore llama.cpp slot KV caches
+# draft_model = ""                  # draft model id for speculative decoding
+# draft_profile = ""                # profile serving draft_model (empty = active)
+# prefix_affinity_routing = false   # prefer the warm server holding the prefix
 circuit_breaker = true
 circuit_failures = 4
 circuit_cooldown = 60.0

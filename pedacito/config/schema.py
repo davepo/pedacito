@@ -850,6 +850,25 @@ class Config:
     enable_prompt_cache: bool = True
     enable_prompt_lookup: bool = False
     prompt_lookup_num_tokens: int = 10
+    # Persistent prefix KV cache (opt-in): save/restore a llama.cpp slot's KV
+    # cache across restarts (POST /slots/{id}?action=save|restore, filename
+    # <sha256[:16]>.bin) so a project warm-starts by replaying the stable
+    # messages[0:2] prefix instead of re-prefilling it. Best-effort and
+    # local-only; a server without the slot API is silently skipped. Off by
+    # default, so default behavior and cold-import latency are unchanged.
+    kv_cache_persist: bool = False
+    # Draft model for speculative decoding (--model-draft on llama.cpp,
+    # --draft-model on MLX-LM, --speculative-model on vLLM). Empty = off. The
+    # draft is only used when it fits VRAM beside the target (see
+    # pedacito/inference_opt.check_speculative_fit).
+    draft_model: str = ""
+    # Profile (or server label) whose endpoint serves `draft_model`; empty =
+    # the active endpoint.
+    draft_profile: str = ""
+    # Prefix-affinity routing (opt-in): prefer the warm local server already
+    # holding the best-matching prompt prefix (inference_opt
+    # select_prefix_affinity_server). Off by default.
+    prefix_affinity_routing: bool = False
     # Circuit breaker for repeated transport/server failures. After
     # `circuit_failures` consecutive failures (timeouts, dropped streams, 5xx;
     # not rate limits, context overflows, or 4xx requests) calls fail fast for

@@ -1724,10 +1724,25 @@ def serve_model(model: str, *, runtime: str = "", port: int | None = None,
     }
 
 
+def select_prefix_affinity_server(servers: list[dict], *, prefix_sha: str,
+                                  model_id: str) -> dict | None:
+    """Pick the warm local server holding the best-matching prompt prefix.
+
+    Thin wrapper over :func:`inference_opt.select_prefix_affinity_server`, kept
+    on the server control plane so prefix-affinity routing sits beside the
+    other local-server helpers. The import is deferred to first use; the call
+    is best-effort and never raises.
+    """
+    from . import inference_opt
+    return inference_opt.select_prefix_affinity_server(
+        servers, prefix_sha=prefix_sha, model_id=model_id)
+
+
 __all__ = [
     "GIB", "PROBE_TIMEOUT", "configured_local_servers", "evict_other_local_servers",
     "format_server_states", "get_hardware_memory", "is_local_url",
     "list_server_states", "load_server_model", "memory_badge",
     "normalize_url", "pin_server_model", "pull_model", "serve_model",
-    "server_summary", "unload_all_local_servers", "unload_server_model",
+    "select_prefix_affinity_server", "server_summary",
+    "unload_all_local_servers", "unload_server_model",
 ]

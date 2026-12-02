@@ -5913,6 +5913,14 @@ _SETTING_KEYWORDS = {
                            "remote session timeout", "token expiry"],
     "remote_read_only": ["remote read only", "remote review", "read only "
                          "remote", "remote write", "remote_write"],
+    "kv_cache_persist": ["persistent kv cache", "kv cache", "save kv cache",
+                          "warm start", "slot cache", "prefix cache"],
+    "draft_model": ["speculative decoding", "draft model", "spec decode",
+                    "prompt lookup", "model draft"],
+    "draft_profile": ["draft profile", "speculative profile",
+                      "draft model server"],
+    "prefix_affinity_routing": ["prefix affinity", "prefix routing",
+                                "warm server", "affinity routing"],
 }
 
 

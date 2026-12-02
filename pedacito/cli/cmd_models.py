@@ -18,6 +18,8 @@ def _cmd_profile(args) -> int:
             opt-in in the selected config file
     """
     from .. import profiler
+    if getattr(args, "advise", False):
+        return _cmd_profile_advise(args)
     action = ("run" if getattr(args, "run", False)
               else "reset" if getattr(args, "reset", False) else "show")
     cfg = None
@@ -62,6 +64,48 @@ def _cmd_profile(args) -> int:
         print(json.dumps(report, indent=1, default=str))
     else:
         print(profiler.format_profile_report(report))
+    return 0
+
+
+def _cmd_profile_advise(args) -> int:
+    """`pedacito profile --advise`: hardware-aware server flag recommendation.
+
+    Prints the llama.cpp flags (``-ngl``, ``-fa``, ``-ctk``/``-ctv`` KV
+    quantization, and ``--n-cpu-moe`` for a tiered MoE) the active model should
+    run with, derived from the measured VRAM/RAM and the model size. Fully
+    offline and best-effort: when VRAM is unknown it says so instead of
+    guessing.
+    """
+    from .. import inference_opt, profiler
+
+    try:
+        cfg = _light_config(args)
+    except ConfigError as exc:
+        print(f"Config error: {exc}", file=sys.stderr)
+        return 2
+    if cfg is None:
+        print("Config error: no usable configuration.", file=sys.stderr)
+        return 2
+    snap = profiler.snapshot()
+    advice = inference_opt.advise_server_flags(cfg, runtime="llamacpp",
+                                               snapshot=snap)
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "runtime": advice.runtime,
+            "flags": list(advice.flags),
+            "notes": list(advice.notes),
+            "estimated_vram_gb": advice.estimated_vram_gb,
+            "available_vram_gb": advice.available_vram_gb,
+        }, indent=1, default=str))
+        return 0
+    print(f"Hardware-aware server flags for {cfg.model} "
+          f"({advice.runtime}):")
+    if advice.flags:
+        print("  " + " ".join(advice.flags))
+    else:
+        print("  (no flags recommended)")
+    for note in advice.notes:
+        print(f"  note: {note}")
     return 0
 
 
@@ -1161,6 +1205,6 @@ def _cmd_distill(args) -> int:
     return 0
 
 
-__all__ = ['_cmd_profile', '_disable_auto_tune_opt_in', '_cmd_models_refresh', '_cmd_models_show', '_cmd_models_pull', '_cmd_models_serve', '_cmd_models_pack', '_cmd_image', '_cmd_calibrate', '_calibrate_all', '_profile_base_urls', '_scan_auth', '_ask_vram', '_scan_filter', '_interactive_pick', '_read_config_text', '_write_config_backup', '_scan_cfg', '_scan_calibrate', '_is_hosted_url', '_host_label', '_scan_hosted', '_to_scan_entry', '_cmd_models_scan', '_profiles_empty_note', '_cmd_profiles', '_cmd_profiles_apply', '_cmd_tune', '_cmd_scorecard', '_cmd_dataset', '_cmd_train', '_cmd_distill']
+__all__ = ['_cmd_profile', '_cmd_profile_advise', '_disable_auto_tune_opt_in', '_cmd_models_refresh', '_cmd_models_show', '_cmd_models_pull', '_cmd_models_serve', '_cmd_models_pack', '_cmd_image', '_cmd_calibrate', '_calibrate_all', '_profile_base_urls', '_scan_auth', '_ask_vram', '_scan_filter', '_interactive_pick', '_read_config_text', '_write_config_backup', '_scan_cfg', '_scan_calibrate', '_is_hosted_url', '_host_label', '_scan_hosted', '_to_scan_entry', '_cmd_models_scan', '_profiles_empty_note', '_cmd_profiles', '_cmd_profiles_apply', '_cmd_tune', '_cmd_scorecard', '_cmd_dataset', '_cmd_train', '_cmd_distill']
 
 _common.forward_handlers(globals(), __all__)

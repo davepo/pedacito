@@ -343,6 +343,33 @@ stripped (one wasted request, ever, on servers that predate the keys); and a
 key you spell yourself in the profile's `[sampler]` table is the user's, not
 ours, and is left alone.
 
+## Persistent prefix KV cache and speculative decoding
+
+Three opt-in accelerations build on the local-inference keys above, and all
+stay off until you turn them on (`kv_cache_persist = false`, `draft_model = ""`
+and `prefix_affinity_routing = false` by default), so a default install behaves
+exactly as before:
+
+- `kv_cache_persist = true` asks a llama.cpp server to save its slot KV cache
+  (`POST /slots/{id}?action=save`) under a filename derived from the SHA-256 of
+  the stable `messages[0:2]` prompt prefix (`<sha256[:16]>.bin`), and to restore
+  it (`POST /slots/{id}?action=restore`) before the next run. A project then
+  warm-starts by replaying the cached map/task prefix instead of re-prefilling
+  it. Every call is time-boxed and best-effort: a server without the slot API is
+  silently skipped.
+- `draft_model` (with an optional `draft_profile` naming the profile or server
+  that serves it) turns on speculative decoding: a small draft model proposes
+  tokens that the target verifies. Pedacito checks the draft fits in VRAM beside
+  the target before using it, and records an acceptance-rate telemetry event from
+  llama.cpp's `draft_n` / `draft_n_accepted` timings.
+- `prefix_affinity_routing = true` prefers the warm local server already holding
+  the best-matching prompt prefix when more than one server serves a model.
+
+`pedacito profile --advise` prints the hardware-aware server flags the active
+model should run with — the `-ngl` layer offload, `-ctk`/`-ctv` KV quantization,
+`-fa` flash attention, and `--n-cpu-moe` for a tiered MoE — fully offline, and
+says so instead of guessing when VRAM is unknown.
+
 ## Named MCP servers
 
 Beyond the legacy `mcp_servers = ["command", ...]` list behind the `mcp`
@@ -1353,6 +1380,7 @@ config --reference` prints the annotated template. Key settings:
 | `strict_cost_budget` | false | Enforce `max_cost` strictly: reserve a conservative maximum from known pricing/output bound before each billable call and refuse unknown pricing, unknown usage after a call, or unbounded output. Default false keeps the legacy estimate-only `max_cost`. Billed-provider corrections beyond reported usage are outside the local guarantee. |
 | `prompt_cache` / `prompt_cache_ttl` / `prompt_cache_key` | `auto` / `5m` / `""` | Hosted prompt caching (see [Hosted prompt caching](#hosted-prompt-caching)): `auto` lets the provider table decide, `implicit`/`explicit`/`off` override it, `prompt_cache_key = "auto"` derives a stable cache-affinity key. |
 | `enable_prompt_cache` / `enable_prompt_lookup` / `prompt_lookup_num_tokens` | true / false / 10 | Local server acceleration (see [Local inference acceleration](#local-inference-acceleration)): send `cache_prompt` and/or `prompt_lookup_num_tokens` to self-hosted endpoints only; a 400/422 refusal strips the key and is remembered per server+model. |
+| `kv_cache_persist` / `draft_model` / `draft_profile` / `prefix_affinity_routing` | false / `""` / `""` / false | Opt-in persistent prefix KV cache and speculative decoding (see [Persistent prefix KV cache and speculative decoding](#persistent-prefix-kv-cache-and-speculative-decoding)): save/restore a llama.cpp slot cache across restarts, name a draft model, and prefer the warm server holding the best prefix. |
 | `enable_mcp` / `mcp_servers` | true / `{}` | The named-server MCP bridge (see [Named MCP servers](#named-mcp-servers)): `[mcp_servers.<name>]` tables with `command`/`args`/`url`/`env`/`enabled`/`trusted`; the legacy `mcp_servers = ["cmd", ...]` list keeps feeding the `mcp` action. Servers defined by an untrusted project's `.pedacito.toml` are ignored. |
 | `stuck_recovery` | true | One targeted recovery prompt before gather gives up. |
 | `use_model_card` | true | Let `pedacito calibrate`'s card fill unset settings. |
