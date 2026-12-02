@@ -55,7 +55,12 @@ keyring = ["keyring>=25"]
 # Optional native desktop shell (pywebview) for `pedacito gui`: wraps the same
 # local web GUI in an OS WebView window with native file pickers and pop-outs.
 # Lazy-imported; `pedacito gui` falls back to the browser GUI when unavailable.
-desktop = ["pywebview>=5.0"]
+desktop = [
+    "pywebview>=5.0",
+    "pywebview[qt]>=5.0; sys_platform == 'linux'",
+]
+desktop-qt = ["pywebview[qt]>=5.0"]
+desktop-gtk = ["pywebview[gtk]>=5.0"]
 # Every optional feature in one step: vision + browser + keyring.
 full = ["Pillow>=10", "playwright>=1.40", "keyring>=25"]
 # Optional fine-tuning backends; none are imported by the offline core.

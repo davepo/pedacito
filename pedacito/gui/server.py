@@ -4678,13 +4678,20 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         jobs.spawn("project", "opening project",
                    lambda job: jobs.open_project(path, profile or ""))
     if not browser_only:
-        from . import desktop as desktop_mod
-        available, reason = desktop_mod.desktop_available()
-        if available:
+        desktop_mod = None
+        try:
+            from . import desktop as desktop_mod
+            available, reason = desktop_mod.desktop_available()
+        except Exception as exc:
+            available, reason = False, str(exc)
+        if available and desktop_mod is not None:
             DESKTOP_ACTIVE = True
             try:
                 result = desktop_mod.launch(srv, url, project=project,
                                             profile=profile)
+            except Exception as exc:
+                result = "failed"
+                reason = str(exc)
             finally:
                 DESKTOP_ACTIVE = False
             if result == "started":
@@ -4693,7 +4700,10 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
                 uninstall_tee(originals)
                 STATE.bus.close()
                 return
-            print(_desktop_notice(), file=sys.stderr)
+            if not reason:
+                get_err = getattr(desktop_mod, "last_launch_error", None)
+                reason = get_err() if callable(get_err) else ""
+            print(_desktop_notice(reason), file=sys.stderr)
         else:
             print(_desktop_notice(reason), file=sys.stderr)
     if open_browser:
@@ -4720,6 +4730,7 @@ def _desktop_notice(reason: str = "") -> str:
         lang = STATE.user_language()
     except Exception:
         lang = "en"
-    if reason:
-        return i18n.t("gui.desktop.unavailable", lang=lang, reason=reason)
+    clean = " ".join(str(reason or "").splitlines()).strip()
+    if clean:
+        return i18n.t("gui.desktop.unavailable", lang=lang, reason=clean)
     return i18n.t("gui.desktop.fallback", lang=lang)

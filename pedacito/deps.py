@@ -2,11 +2,13 @@
 
 Pedacito's optional features ship behind extras in ``pyproject.toml``:
 
-    vision   -> Pillow >= 10        (screenshot capture / pixel analysis)
-    browser  -> playwright >= 1.40  (headless browser automation)
-    keyring  -> keyring >= 25       (OS keychain API-key storage)
-    desktop  -> pywebview >= 5.0    (native OS WebView shell for `pedacito gui`)
-    full     -> vision + browser + keyring in one step
+    vision      -> Pillow >= 10         (screenshot capture / pixel analysis)
+    browser     -> playwright >= 1.40   (headless browser automation)
+    keyring     -> keyring >= 25        (OS keychain API-key storage)
+    desktop     -> pywebview >= 5.0     (native OS WebView shell; Qt on Linux)
+    desktop-qt  -> pywebview[qt] >= 5.0 (native desktop shell with Qt WebEngine)
+    desktop-gtk -> pywebview[gtk] >= 5.0 (native desktop shell with GTK/WebKit2)
+    full        -> vision + browser + keyring in one step
 
 This module reports, for each extra, whether its packages are importable in
 the current interpreter, the version of the primary package, and the exact
@@ -33,13 +35,26 @@ from dataclasses import dataclass
 
 from . import update as update_mod
 
+_DESKTOP_SPEC: tuple[str, ...] = (
+    ("pywebview[qt]>=5.0",)
+    if sys.platform.startswith("linux")
+    else ("pywebview>=5.0",)
+)
+_LINUX_QT_MODULES: tuple[str, ...] = (
+    "PyQt6.QtWebEngineWidgets",
+    "PySide6.QtWebEngineWidgets",
+    "PyQt5.QtWebEngineWidgets",
+)
+
 # name -> (modules that must import, distribution name for the version, specs)
 # The package specs mirror pyproject.toml's [project.optional-dependencies].
 _EXTRA_SPECS: dict[str, tuple[str, ...]] = {
     "vision": ("Pillow>=10",),
     "browser": ("playwright>=1.40",),
     "keyring": ("keyring>=25",),
-    "desktop": ("pywebview>=5.0",),
+    "desktop": _DESKTOP_SPEC,
+    "desktop-qt": ("pywebview[qt]>=5.0",),
+    "desktop-gtk": ("pywebview[gtk]>=5.0",),
     "full": ("Pillow>=10", "playwright>=1.40", "keyring>=25"),
 }
 _EXTRA_MODULES: dict[str, tuple[str, ...]] = {
@@ -47,6 +62,8 @@ _EXTRA_MODULES: dict[str, tuple[str, ...]] = {
     "browser": ("playwright",),
     "keyring": ("keyring",),
     "desktop": ("webview",),
+    "desktop-qt": ("webview", "PyQt6.QtWebEngineWidgets"),
+    "desktop-gtk": ("webview", "gi"),
     "full": ("PIL", "playwright", "keyring"),
 }
 _EXTRA_VERSION_DIST: dict[str, str] = {
@@ -54,10 +71,20 @@ _EXTRA_VERSION_DIST: dict[str, str] = {
     "browser": "playwright",
     "keyring": "keyring",
     "desktop": "pywebview",
+    "desktop-qt": "pywebview",
+    "desktop-gtk": "pywebview",
     "full": "",            # an aggregate: no single primary version
 }
 
-EXTRAS: tuple[str, ...] = ("vision", "browser", "keyring", "desktop", "full")
+EXTRAS: tuple[str, ...] = (
+    "vision",
+    "browser",
+    "keyring",
+    "desktop",
+    "desktop-qt",
+    "desktop-gtk",
+    "full",
+)
 
 
 @dataclass(frozen=True)
@@ -117,14 +144,32 @@ def _install_argv(method: str, specs: tuple[str, ...]) -> tuple[str, ...]:
     return tuple([sys.executable, "-m", "pip", "install", *specs])
 
 
+def _extra_specs(name: str) -> tuple[str, ...]:
+    if name == "desktop" and sys.platform.startswith("linux"):
+        return ("pywebview[qt]>=5.0",)
+    return _EXTRA_SPECS[name]
+
+
+def _extra_installed(name: str) -> bool:
+    if name == "desktop-qt":
+        return _module_present("webview") and any(
+            _module_present(m) for m in _LINUX_QT_MODULES
+        )
+    if name == "desktop" and sys.platform.startswith("linux"):
+        return _module_present("webview") and (
+            any(_module_present(m) for m in _LINUX_QT_MODULES)
+            or _module_present("gi")
+        )
+    return all(_module_present(m) for m in _EXTRA_MODULES[name])
+
+
 def extra_status(name: str) -> ExtraStatus:
     """Status of one extra (an unknown name raises ``ValueError``)."""
     if name not in EXTRAS:
         raise ValueError(
             f"unknown extra {name!r} (extras: {', '.join(EXTRAS)})")
-    specs = _EXTRA_SPECS[name]
-    modules = _EXTRA_MODULES[name]
-    installed = all(_module_present(m) for m in modules)
+    specs = _extra_specs(name)
+    installed = _extra_installed(name)
     version = _installed_version(_EXTRA_VERSION_DIST[name]) if installed else ""
     method = _install_method()
     return ExtraStatus(name=name, installed=installed, version=version,
