@@ -1301,6 +1301,9 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito recipe list\|show\|run NAME` | List, show or run a parameterised prompt recipe. Bundled `review-pr`, `add-tests`, `fix-lint`, `explain-arch`; project recipes in `.pedacito/recipes/*.toml`. `--var K=V` fills placeholders, `--dry-run` prints the rendered prompt offline, `--json` is machine-readable |
 | `pedacito eval` | Score the harness on fixture repositories. Use `--baseline` as a gate |
 | `pedacito bench [BENCHMARK\|all]` | Run the six diagnostic benchmarks and holdout rubric. `--list`/`--recent` are free; `--json`/`--strict` for CI |
+| `pedacito dataset [SOURCES...] --out DIR` | Filter, deduplicate, secret-redact, and split verified trajectories into ChatML, ShareGPT, or tool-call JSONL datasets |
+| `pedacito train --backend B --base-model M --dataset DIR --out DIR` | Plan or run optional-extra QLoRA fine-tuning (Unsloth, MLX-LM, LLaMA-Factory, Axolotl) with VRAM/license checks and eval-gated promotion |
+| `pedacito distill --teacher PROFILE --tasks FILE` | Run cost-capped hosted teacher distillation verified through deterministic gates into local trajectories |
 | `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Run the deterministic prompt-injection corpus against Pedacito's own guards (offline, scores 1.0 in CI); `--mode live` runs it against a configured model |
 | `pedacito artifacts audit [PROJECT] [--json]` | Scan `.pedacito/` state for unredacted secrets and sensitive filenames; exit 0 clean, 1 findings |
 | `pedacito memory PROJ` | List, add, or forget remembered facts; `--consolidate` compacts session history into a handoff |

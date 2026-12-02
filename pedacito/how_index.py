@@ -3068,6 +3068,68 @@ CLI_COMMANDS = [
         ],
     },
     {
+        "name": "dataset",
+        "usage": "pdc dataset [SOURCE...] --out DIR [--format chatml|sharegpt|tool_calls]",
+        "summary": "Offline export of verified Pedacito trajectories into "
+                   "redacted, deduplicated train.jsonl and val.jsonl files. "
+                   "Use --include-unverified only when explicitly intended.",
+        "keywords": ["dataset", "training", "trajectory", "ChatML", "ShareGPT",
+                     "tool calls", "redaction", "SFT", "distill"],
+        "examples": [
+            "pdc dataset . --out data/sft",
+            "pdc dataset .pedacito/trajectories --format sharegpt --out data",
+        ],
+        "flags": [
+            {"flag": "SOURCE...", "help": "trajectory JSON, directory or project root"},
+            {"flag": "--out DIR", "help": "write train.jsonl and val.jsonl"},
+            {"flag": "--format", "help": "chatml, sharegpt or tool_calls"},
+            {"flag": "--include-unverified", "help": "include records without a passing gate"},
+            {"flag": "--val-ratio FRAC", "help": "deterministic validation fraction"},
+            {"flag": "--seed N", "help": "deterministic split seed"},
+        ],
+    },
+    {
+        "name": "train",
+        "usage": "pdc train MODEL --backend BACKEND --dataset-dir DIR --output DIR [--dry-run | --yes]",
+        "summary": "Plan or run QLoRA fine-tuning through an optional Unsloth, "
+                   "MLX-LM, LLaMA-Factory or Axolotl extra. Training is "
+                   "confirmation-gated, license-checked, VRAM-aware and "
+                   "never downloads weights unless explicitly confirmed.",
+        "keywords": ["train", "fine-tune", "QLoRA", "Unsloth", "MLX-LM",
+                     "LLaMA-Factory", "Axolotl", "model", "VRAM", "license"],
+        "examples": [
+            "pdc train Qwen/Qwen3-8B --backend unsloth --dataset-dir data --output runs/qwen --dry-run",
+            "pdc train Qwen/Qwen3-8B --backend mlx --dataset-dir data --output runs/qwen --yes",
+        ],
+        "flags": [
+            {"flag": "--backend NAME", "help": "unsloth, mlx, llama_factory or axolotl"},
+            {"flag": "--dataset-dir DIR", "help": "training JSONL directory"},
+            {"flag": "--output DIR", "help": "adapter output directory"},
+            {"flag": "--license ID", "help": "license/provenance gate"},
+            {"flag": "--dry-run", "help": "print argv and plan without executing"},
+            {"flag": "--yes", "help": "confirm backend execution"},
+        ],
+    },
+    {
+        "name": "distill",
+        "usage": "pdc distill --teacher-profile NAME --task TEXT [--max-cost USD]",
+        "summary": "Run hosted-teacher tasks within the configured cost cap, "
+                   "apply a deterministic validity gate, redact transcripts, "
+                   "and save only verified trajectories locally.",
+        "keywords": ["distill", "distillation", "teacher", "hosted", "budget",
+                     "cost cap", "trajectories", "verification"],
+        "examples": [
+            "pdc distill --teacher-profile teacher --task 'Implement a parser' --max-cost 2",
+            "pdc distill --teacher-profile teacher --task 'Add a test' --dry-run",
+        ],
+        "flags": [
+            {"flag": "--teacher-profile NAME", "help": "teacher model profile"},
+            {"flag": "--task TEXT", "help": "task to send; repeatable"},
+            {"flag": "--max-cost USD", "help": "override distill_max_cost_usd"},
+            {"flag": "--dry-run", "help": "show task count without model calls"},
+        ],
+    },
+    {
         "name": "bench",
         "usage": "pedacito bench [BENCHMARK|all] [--list | --recent] "
                  "[--dir DIR] [--json] [--strict] | pedacito bench compare "

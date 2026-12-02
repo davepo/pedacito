@@ -1285,5 +1285,8 @@
   "tui.a11y.on": "Mode lecteur d’écran activé : sortie texte linéaire avec les libellés [STATUS], [TOOL], [DIFF] et [PERMISSION].",
   "tui.a11y.off": "Mode lecteur d’écran désactivé : disposition plein écran rétablie.",
   "tui.a11y.current_on": "Le mode lecteur d’écran est activé. Utilisez /a11y off pour la disposition plein écran.",
-  "tui.a11y.current_off": "Le mode lecteur d’écran est désactivé. Utilisez /a11y on pour une sortie texte linéaire."
+  "tui.a11y.current_off": "Le mode lecteur d’écran est désactivé. Utilisez /a11y on pour une sortie texte linéaire.",
+  "cli.cmd.dataset": "exporter des trajectoires vérifiées et expurgées en JSONL d’entraînement",
+  "cli.cmd.train": "préparer ou lancer un affinage facultatif avec confirmation",
+  "cli.cmd.distill": "distiller des tâches avec un enseignant hébergé et un plafond de coût"
 }

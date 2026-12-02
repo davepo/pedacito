@@ -421,6 +421,9 @@ log_sessions = true
 # .pedacito/trajectories/ (redacted, local only). Off by default; `pdc ask
 # --save-trajectory` turns it on for one run.
 record_trajectories = false
+# Hosted-teacher budget and optional backend used by `pdc distill` / `pdc train`.
+distill_max_cost_usd = 5.0
+train_backend = ""
 review = false
 review_port = 0
 open_browser = true

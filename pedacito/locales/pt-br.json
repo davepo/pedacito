@@ -1285,5 +1285,8 @@
   "tui.a11y.on": "Modo leitor de tela ativado: saída linear em texto simples com os rótulos [STATUS], [TOOL], [DIFF] e [PERMISSION].",
   "tui.a11y.off": "Modo leitor de tela desativado: layout de tela cheia restaurado.",
   "tui.a11y.current_on": "O modo leitor de tela está ativado. Use /a11y off para o layout de tela cheia.",
-  "tui.a11y.current_off": "O modo leitor de tela está desativado. Use /a11y on para a saída linear em texto simples."
+  "tui.a11y.current_off": "O modo leitor de tela está desativado. Use /a11y on para a saída linear em texto simples.",
+  "cli.cmd.dataset": "exportar trajetórias verificadas e redigidas como JSONL de treinamento",
+  "cli.cmd.train": "planejar ou executar ajuste fino opcional com confirmação",
+  "cli.cmd.distill": "destilar tarefas com um professor hospedado e limite de custo"
 }

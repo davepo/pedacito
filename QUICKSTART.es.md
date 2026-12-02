@@ -1286,6 +1286,9 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito recipe list\|show\|run NAME` | Lista, muestra o ejecuta una receta de prompt parametrizada. Incluidas `review-pr`, `add-tests`, `fix-lint`, `explain-arch`; recetas del proyecto en `.pedacito/recipes/*.toml`. `--var K=V` rellena marcadores, `--dry-run` imprime el prompt sin conexión, `--json` es legible por máquina |
 | `pedacito eval` | Puntúa el arnés sobre repositorios de prueba. Usa `--baseline` como compuerta |
 | `pedacito bench [BENCHMARK\|all]` | Ejecuta los seis benchmarks de diagnóstico y la rúbrica de evaluación. `--list`/`--recent` son gratis; `--json`/`--strict` para CI |
+| `pedacito dataset [FUENTES...] --out DIR` | Filtra, deduplica, redacta secretos y divide trayectorias verificadas en conjuntos JSONL ChatML, ShareGPT o tool-call |
+| `pedacito train --backend B --base-model M --dataset DIR --out DIR` | Planifica o ejecuta ajuste fino QLoRA opcional (Unsloth, MLX-LM, LLaMA-Factory, Axolotl) con chequeo de VRAM/licencia y promoción por evaluación |
+| `pedacito distill --teacher PERFIL --tasks ARCHIVO` | Ejecuta destilación de maestro hospedado con límite de costo verificada por compuertas determinísticas en trayectorias locales |
 | `pedacito memory PROJ` | Lista, agrega u olvida hechos recordados; `--consolidate` compacta el historial de sesiones en una entrega |
 | `pedacito skills [list\|show\|add\|draft\|rm] [PROJ]` | Explora y administra la biblioteca de skills (19 integradas + personalizadas); `--global` apunta a la biblioteca del usuario |
 | `pedacito tests PROJ --files F` | Comando de pruebas detectado, y las pruebas que una edición en F puede romper |
