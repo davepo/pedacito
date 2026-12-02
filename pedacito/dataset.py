@@ -126,6 +126,35 @@ def _scrub_value(value: Any) -> tuple[Any, int, bool]:
     return _scrub_value(str(value))
 
 
+def _collect_secrets(value: Any) -> list[str]:
+    """Raw secret values found anywhere in a (pre-redaction) value tree.
+
+    Walks the same strings `_scrub_value` will later redact, so a secret that
+    is masked once (e.g. a `password=...` inside a ``tool_calls`` argument)
+    can also be masked wherever else the exact value repeats in the record.
+    """
+    out: list[str] = []
+    if isinstance(value, str):
+        for finding in security.scan_text_for_secrets(value):
+            raw = finding.secret or finding.raw_match
+            if raw and raw not in out:
+                out.append(raw)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            for raw in _collect_secrets(item):
+                if raw not in out:
+                    out.append(raw)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            for raw in _collect_secrets(str(key)):
+                if raw not in out:
+                    out.append(raw)
+            for raw in _collect_secrets(item):
+                if raw not in out:
+                    out.append(raw)
+    return out
+
+
 def _message_text(messages: list[dict[str, Any]]) -> str:
     return " ".join(str(m.get("content") or "") for m in messages)
 
@@ -209,6 +238,12 @@ def build_dataset(sources: list[Path], out_dir: Path, *,
                 counters["dropped_other"] += 1
                 continue
             messages = _normalise_messages(record.get("messages"))
+            # Collect every raw secret value the scanner can see in the
+            # ORIGINAL record before any redaction, so a value masked once
+            # (e.g. a `password=...` inside a tool_call) is also masked
+            # wherever else it repeats in the same record.
+            collected_secrets = _collect_secrets(
+                {"messages": messages, "metadata": metadata})
             # Scrub metadata too: it is exported alongside the transcript,
             # and can contain user-controlled model/provider strings.
             safe_values, redacted, residual = _scrub_value(
@@ -242,6 +277,12 @@ def build_dataset(sources: list[Path], out_dir: Path, *,
             redacted_row = safety.redact(serialized)
             if redacted_row != serialized:
                 redactions += 1
+            # Mask any repeated occurrence of a collected secret anywhere else
+            # in the record (the first occurrence is already masked above).
+            for raw in collected_secrets:
+                if raw in redacted_row:
+                    redacted_row = redacted_row.replace(raw, _MASK)
+                    redactions += 1
             findings = security.scan_text_for_secrets(redacted_row)
             for finding in findings:
                 for raw in (finding.secret, finding.raw_match):

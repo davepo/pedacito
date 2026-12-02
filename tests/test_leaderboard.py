@@ -205,6 +205,27 @@ def test_write_submission_refuses_a_surviving_secret(tmp_path, monkeypatch):
     assert not out.exists()
 
 
+def test_write_submission_redacts_unquoted_and_prose_secrets(tmp_path):
+    """BUG-01: `bench submit` redacts unquoted `password=...` and prose."""
+    entry = leaderboard.build_submission(
+        [_row()], model_id="qwen3-8b",
+        gpu_name="RTX 4090 password=mySuperSecretValue99")
+    out = tmp_path / "submission.json"
+    written = leaderboard.write_submission(entry, out)
+    text = written.read_text(encoding="utf-8")
+    assert "mySuperSecretValue99" not in text
+    assert "[REDACTED]" in text
+
+    prose = leaderboard.build_submission(
+        [_row()], model_id="qwen3-8b",
+        gpu_name="Confirm the password is mySuperSecretValue99.")
+    out2 = tmp_path / "submission2.json"
+    written2 = leaderboard.write_submission(prose, out2)
+    text2 = written2.read_text(encoding="utf-8")
+    assert "mySuperSecretValue99" not in text2
+    assert "[REDACTED]" in text2
+
+
 def test_render_leaderboard_table_sorts_and_escapes(tmp_path):
     fast = leaderboard.build_submission([_row()], model_id="fast|model")
     slow = leaderboard.build_submission([_row(ok=False)], model_id="slow")

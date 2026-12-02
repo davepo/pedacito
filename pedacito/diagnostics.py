@@ -105,6 +105,28 @@ def _project_py_files(root: Path) -> list[str]:
     return [p.relative_to(root).as_posix() for p in found if p.is_file()]
 
 
+def _has_project_python_files(root: Path, *, max_entries: int = 2000,
+                              max_depth: int = 4) -> bool:
+    """Bounded probe for standalone Python projects without packaging files."""
+    ignored = {".git", ".venv", "venv", "node_modules", ".pedacito"}
+    seen = 0
+    try:
+        for current, dirs, files in os.walk(root):
+            rel = Path(current).relative_to(root)
+            depth = len(rel.parts)
+            dirs[:] = [d for d in dirs if d not in ignored]
+            if depth >= max_depth:
+                dirs[:] = []
+            seen += len(dirs) + len(files)
+            if any(name.lower().endswith((".py", ".pyi")) for name in files):
+                return True
+            if seen >= max_entries:
+                return False
+    except OSError:
+        return False
+    return False
+
+
 def _js_files(files: list[str] | None) -> list[str]:
     return [f for f in (files or [])
             if f.lower().endswith((".js", ".jsx", ".mjs", ".cjs", ".ts",
@@ -148,7 +170,8 @@ def detect(root, files: list[str] | None = None, *,
     py_targets = _py_files(files)
     python_project = bool(py_targets) or any(
         _has(root, n) for n in ("pyproject.toml", "setup.py", "setup.cfg",
-                                "requirements.txt", "Pipfile"))
+                                "requirements.txt", "Pipfile")) \
+        or _has_project_python_files(root)
     if python_project:
         targets = py_targets or _project_py_files(root)
         if targets and _which_in("ruff", environment):

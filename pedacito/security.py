@@ -1566,6 +1566,34 @@ _GENERIC_ASSIGNMENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Credential-ish key names for the unquoted assignment rule.
+_CRED_KEY_NAMES = (
+    r"password|passwd|secret|token|api[_-]?key|apikey|auth[_-]?key|"
+    r"access[_-]?key|private[_-]?key|credential|api[_-]?secret|"
+    r"access[_-]?token|auth[_-]?token|authorization|client[_-]?secret"
+)
+
+# Unquoted `password=mySuperSecretValue99` / `API_SECRET: supersecretvalue`:
+# the value is a bare token of >= 16 chars (letters, digits, and a few
+# password-safe punctuation marks -- no quotes, spaces, dots or slashes, so
+# `password = get_password()` and file paths are never touched). The callback
+# filters placeholders, URLs, file paths and repeated fillers.
+_GENERIC_ASSIGNMENT_UNQUOTED_RE = re.compile(
+    r"(?P<key>(?<![A-Za-z0-9_.\-])(?:" + _CRED_KEY_NAMES + r")(?![A-Za-z0-9_.\-])"
+    r"\s*[:=]\s*)(?P<value>[A-Za-z0-9_!@#$%^&*\-]{16,})(?![.(\[])",
+    re.IGNORECASE,
+)
+
+# Prose `Confirm the password is mySuperSecretValue99.` The value is a compact
+# token with mixed character classes; trailing sentence punctuation is
+# stripped before the length/mixed-class checks.
+_PROSE_SECRET_RE = re.compile(
+    r"(?P<prefix>(?<![A-Za-z0-9_.\-])"
+    r"(?:password|passwd|api[_-]?key|api[_-]?secret|access[_-]?token|secret)"
+    r"\s+is\s+)(?P<value>[A-Za-z0-9_!@#$%^&*\-]{16,})",
+    re.IGNORECASE,
+)
+
 _PEM_END_RE = re.compile(
     r"-----END (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----")
 
@@ -1668,6 +1696,34 @@ def _looks_like_placeholder(value: str) -> bool:
     return False
 
 
+def _strip_trailing_punct(value: str) -> str:
+    """Drop sentence punctuation that trails a prose secret value."""
+    return value.rstrip(".,;)")
+
+
+def _mixed_char_classes(value: str) -> bool:
+    """True when `value` uses at least two of lower/upper/digit classes, so a
+    plain English word is never mistaken for a secret."""
+    return (any(c.islower() for c in value)
+            + any(c.isupper() for c in value)
+            + any(c.isdigit() for c in value)) >= 2
+
+
+def _unquoted_value_is_secret(value: str) -> bool:
+    """Whether an unquoted `key=value` token is a real secret, not a
+    placeholder, URL, file path or repeated filler."""
+    if _looks_like_placeholder(value):
+        return False
+    if value.lower().startswith(("http://", "https://")):
+        return False
+    if "/" in value or "\\" in value:
+        return False
+    if not (re.search(r"[A-Za-z]", value) and re.search(r"\d", value)) \
+            and len(set(value)) < 6:
+        return False                     # a repeated filler, not a secret
+    return True
+
+
 def _fingerprint(source: str, kind: str, raw_match: str) -> str:
     material = f"{source}:{kind}:{raw_match}".encode("utf-8", "replace")
     return hashlib.sha256(material).hexdigest()
@@ -1755,6 +1811,31 @@ def scan_text_for_secrets(text: str, source_label: str = "<prompt>") -> list[Sec
         candidates.append(
             (m.start(), m.end(), start, end, "credential_assignment",
              m.group(0), value))
+
+    for m in _GENERIC_ASSIGNMENT_UNQUOTED_RE.finditer(body):
+        start, end = m.start("value"), m.end("value")
+        if _overlaps(start, end, occupied):
+            continue
+        value = m.group("value")
+        if not _unquoted_value_is_secret(value):
+            continue
+        candidates.append(
+            (m.start(), m.end(), start, end, "credential_assignment",
+             m.group(0), value))
+        occupied.append((start, end))
+
+    for m in _PROSE_SECRET_RE.finditer(body):
+        start, end = m.start("value"), m.end("value")
+        if _overlaps(start, end, occupied):
+            continue
+        value = _strip_trailing_punct(m.group("value"))
+        if len(value) < 16 or not _mixed_char_classes(value) \
+                or _looks_like_placeholder(value):
+            continue
+        candidates.append(
+            (m.start(), m.end(), start, end, "credential_assignment",
+             m.group(0), value))
+        occupied.append((start, end))
 
     # Deduplicate identical spans and sort by position.
     seen: set[tuple[int, int, str]] = set()

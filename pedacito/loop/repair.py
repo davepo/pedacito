@@ -880,7 +880,7 @@ def _restore_rejected_files(root, backup_dir, rels, idx, cfg):
         return restored, deleted, idx
     from .. import security
     backup_dir = Path(backup_dir)
-    root = Path(root)
+    root = Path(root).resolve()
     try:
         created = set(fileio.created_manifest(backup_dir).read_text(
             encoding="utf-8").splitlines())
@@ -907,8 +907,20 @@ def _restore_rejected_files(root, backup_dir, rels, idx, cfg):
                 deleted.append(rel)
             except OSError:
                 continue
-            # A deleted file's stale index entry dies on the next refresh;
-            # re-indexing a path that no longer exists only logs a warning.
+            parent = dest.parent
+            while parent != root:
+                try:
+                    parent.relative_to(root)
+                    parent.rmdir()
+                except (OSError, ValueError):
+                    break
+                parent = parent.parent
+            # Remove deleted creations from the live index directly; trying to
+            # re-index a missing path only logs a stale-index warning.
+            try:
+                idx.forget(rel)
+            except Exception:
+                pass
             continue
         else:
             continue
@@ -1046,19 +1058,45 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         collect.append(verify_mod.Finding("tests", severity, "", msg))
 
     def rollback_frontend(errors) -> None:
-        """BUG-218: the frontend gate ended unresolved -- restore the files it
-        rejected to their pre-task bytes so a broken module graph is not left
-        in the tree. The wording above stays honest (the edits DID land); this
-        is the cleanup at the failure exit, not a claim the write was refused.
+        """Restore every path touched by this task after an unresolved
+        frontend failure, not only the file named in the contract diagnostic.
+        This keeps related assets and their references atomic.
         """
-        nonlocal idx
+        nonlocal idx, results
         from .. import spec as spec_mod
-        rels = [spec_mod.contract_error_file(e) for e in errors]
-        rels = [r for r in rels if r]
+        rels = [r.file for r in results if getattr(r, "ok", False)
+                and getattr(r, "file", "")]
+        rels.extend(edit_files or ())
+        if backup_dir is not None:
+            snapshot = Path(backup_dir)
+            try:
+                rels.extend(
+                    p.relative_to(snapshot).as_posix()
+                    for p in snapshot.rglob("*")
+                    if p.is_file() and not p.is_symlink())
+            except OSError:
+                pass
+            try:
+                rels.extend(fileio.created_manifest(snapshot).read_text(
+                    encoding="utf-8").splitlines())
+            except OSError:
+                pass
+        # Keep the contract paths as a fallback for callers whose result list
+        # or snapshot is incomplete.
+        rels.extend(spec_mod.contract_error_file(e) for e in errors)
+        rels = [fileio_norm(r) for r in rels if fileio_norm(r)]
         if not rels:
             return
         restored, deleted, idx = _loop_attr("_restore_rejected_files", _restore_rejected_files)(
             root, backup_dir, rels, idx, cfg)
+        rolled_back = {fileio_norm(r) for r in (*restored, *deleted)}
+        if rolled_back:
+            for result in results:
+                if (getattr(result, "ok", False)
+                        and fileio_norm(getattr(result, "file", "")) in rolled_back):
+                    result.ok = False
+                    result.message = ("rolled back after unresolved frontend "
+                                      f"contract failure: {result.message}")
         if restored or deleted:
             workspace.log_event(
                 root, "frontend gate unresolved: restored "

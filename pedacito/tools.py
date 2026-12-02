@@ -2337,6 +2337,11 @@ def _external_list_dir(resolved: Path) -> str:
         path = Path(e.path)
         if _external_link_escapes(path, root):
             continue
+        # Never advertise `.env` or other credential filenames in an approved
+        # external directory listing, matching `_external_walk_files`.
+        if security.is_sensitive_path(path) \
+                or security.is_sensitive_path(path.resolve()):
+            continue
         if e.is_symlink():
             out.append(f"  link  {e.name}")
         elif e.is_dir():

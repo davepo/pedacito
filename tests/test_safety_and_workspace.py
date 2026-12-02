@@ -49,6 +49,29 @@ def test_redact_leaves_ordinary_code_and_placeholders_alone():
     assert safety.redact(code) == code
 
 
+def test_redact_masks_unquoted_assignments_and_prose():
+    text = ("password=mySuperSecretValue99\n"
+            "password: mySuperSecretValue99\n"
+            "API_SECRET=supersecretvalue123456\n"
+            "Confirm the password is mySuperSecretValue99.\n")
+    out = safety.redact(text)
+    assert "mySuperSecretValue99" not in out
+    assert "supersecretvalue123456" not in out
+    assert out.count("[REDACTED]") == 4
+    assert "Confirm the password is [REDACTED]." in out
+
+
+def test_redact_unquoted_leaves_code_paths_and_placeholders_alone():
+    code = ("password = get_password()\n"
+            "token = None\n"
+            "API_SECRET=your_api_secret_value\n"
+            "password=myPassword1\n"
+            "token=https://example.com/abcdefghijklmnopqrstuvwxyz\n"
+            "secret=/etc/passwd\n"
+            "client_secret=AAAAAAAAAAAAAAAA\n")
+    assert safety.redact(code) == code
+
+
 # ------------------------------------------------------------------- framing
 def test_frame_fences_external_output_and_flags_injection():
     out = safety.frame("run", "ok\x1b[31m red\x1b[0m\x00 done", Config())

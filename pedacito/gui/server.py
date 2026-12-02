@@ -4758,7 +4758,9 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         uninstall_runner()
         uninstall_tee(originals)
         STATE.bus.close()
-        srv.shutdown()
+        # serve_forever() ran on this thread and has already exited (notably
+        # after Ctrl-C). BaseServer.shutdown() waits for that loop to signal
+        # its completion and deadlocks when called from the serving thread.
         srv.server_close()
 
 
