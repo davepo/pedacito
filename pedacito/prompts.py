@@ -246,6 +246,9 @@ def _compact_tool_help(cfg) -> str:
         "question": "question content - ask the user ONE short question",
         "mcp": "mcp symbol content - call an external tool",
         "mcp_call": "mcp_call server tool arguments - call a listed MCP server tool",
+        "mcp_code": "mcp_code code - run a small sandboxed Python snippet that "
+                    "chains/filters MCP calls via mcp.search and mcp.call "
+                    "(print(...) or `result` becomes the observation)",
         "write": "write file content - overwrite a file (<=120 lines)",
         "append": "append file content - add to the END of a file",
         "move": "move file to - rename a file",

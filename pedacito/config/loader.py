@@ -157,6 +157,18 @@ def _coerce(name: str, value, path: Path | None = None):
                 f"{where}{name} must be a whole number from 1 to 16, "
                 f"got {value!r}")
         return value
+    if name == "mcp_codemode_max_calls":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(
+                f"{where}{name} must be a whole number from 1 to 32, "
+                f"got {value!r}")
+        return max(1, min(32, value))
+    if name == "mcp_codemode_timeout":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(
+                f"{where}{name} must be a whole number from 1 to 60, "
+                f"got {value!r}")
+        return max(1, min(60, value))
     if name == "notify_webhook_events":
         if not isinstance(value, (list, tuple)):
             raise ConfigError(f"{where}{name} must be a list of events, e.g. "
