@@ -2,8 +2,14 @@
 from __future__ import annotations
 
 import copy
+import difflib
 import re
+import shutil
+import subprocess
+import threading
+import time
 from pathlib import Path
+from .. import btw as btw_mod
 from .. import checkpoints as checkpoints_mod
 from .. import events as events_mod
 from .. import gitinfo
@@ -103,6 +109,8 @@ Pedacito TUI commands
   /security ack             acknowledge every current secret finding
   /security gitignore       add .env patterns to .gitignore
   /diff                     git status and working-tree diff
+  /diff pane|live|off       live fullscreen diff pane (width >= 100)
+  /btw QUESTION             ephemeral side question; /btw reopens, /btw clear
   /git [status|stage PATH|unstage PATH|commit [MSG]|branch NAME]
                             guided local git: stage, scan for secrets and
                             commit (never pushes), or create a branch
@@ -315,6 +323,20 @@ def help_text(lang: str = "en") -> str:
 def keys_text(lang: str = "en") -> str:
     """Localized TUI /keys text."""
     return KEYS_TEXT_ES if i18n.normalize_lang(lang) == "es" else KEYS_TEXT
+
+
+DIFF_PANE_MAX_LINES = 4000
+DIFF_PANE_MAX_BYTES = 1_000_000
+
+
+def _diff_file_lines(path: Path) -> list[str]:
+    try:
+        data = path.read_bytes()[:DIFF_PANE_MAX_BYTES]
+    except OSError:
+        return []
+    if b"\0" in data[:4096]:
+        return [f"(binary file, {len(data)} bytes)"]
+    return data.decode("utf-8", "replace").splitlines()
 
 
 class CommandsMixin:
@@ -957,6 +979,7 @@ class CommandsMixin:
             self._redraw(force=True)
             return
         self._record_result(task, holder.get("result"))
+        self.refresh_diff_pane()
         self._security_notice()
         self._report_run_telemetry(holder)
         self._redraw(force=True)
@@ -1454,6 +1477,10 @@ class CommandsMixin:
         parts = line[1:].split(None, 1)
         cmd = parts[0].lower() if parts else ""
         arg = parts[1].strip() if len(parts) > 1 else ""
+        if cmd == "btw":
+            # Side questions never echo into the coding transcript.
+            self._btw_command(arg)
+            return
         self._append(f"\u00bb {line}", "user")
 
         if cmd in ("quit", "exit", "q"):
@@ -1608,7 +1635,7 @@ class CommandsMixin:
             self._procs(arg)
             return
         if cmd == "diff":
-            self._diff()
+            self._diff_command(arg)
             return
         if cmd == "git":
             self._git(arg)
@@ -1621,9 +1648,11 @@ class CommandsMixin:
             return
         if cmd == "checkout":
             self._checkout(arg)
+            self.refresh_diff_pane()
             return
         if cmd == "undo":
             self._undo()
+            self.refresh_diff_pane()
             return
         if cmd == "tree":
             self._tree(arg)
@@ -2913,6 +2942,164 @@ class CommandsMixin:
                         backups[0]).as_posix(), "diff")
             return
         self._append("No git changes or backup snapshots to show.", "system")
+
+    def _diff_command(self, arg: str = "") -> None:
+        """`/diff` (text), `/diff pane|live` (live pane), `/diff off`."""
+        mode = str(arg or "").strip().lower()
+        if mode in ("pane", "live"):
+            self.diff_pane_open = True
+            self.refresh_diff_pane()
+            self._append("diff pane on: live working-tree diff on the right "
+                         "(needs width >= 100); /diff off closes it", "system")
+            return
+        if mode == "off":
+            self.diff_pane_open = False
+            self.diff_pane_scroll = 0
+            self._append("diff pane off", "system")
+            self._dirty = True
+            return
+        self._diff()
+        self.refresh_diff_pane()
+
+    def _git_diff_text(self) -> str | None:
+        """`git diff HEAD` (falling back to the index before the first commit),
+        argv-only with no shell and a short timeout. None outside a git repo."""
+        exe = shutil.which("git")
+        if not exe:
+            return None
+        env = safety.child_env(self.cfg)
+        base = [exe, "-c", "core.quotepath=off", "diff", "--no-color",
+                "--no-ext-diff"]
+        for argv in (base + ["HEAD", "--"], base + ["--"]):
+            try:
+                done = subprocess.run(
+                    argv, cwd=str(self.root), capture_output=True, timeout=3,
+                    env=env, shell=False, stdin=subprocess.DEVNULL, check=False)
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if done.returncode == 0:
+                return done.stdout.decode("utf-8", "replace")
+        return None
+
+    def _snapshot_diff_lines(self) -> list[str]:
+        """Outside git: a unified diff of the working tree against the newest
+        Pedacito snapshot."""
+        try:
+            backups = workspace.list_backups(self.root)
+        except OSError:
+            backups = []
+        if not backups:
+            return ["No git repository or snapshot to diff against."]
+        base = backups[0]
+        out = [f"no git repository; diff against snapshot {base.name}"]
+        for path in sorted(base.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(base).as_posix()
+            old = _diff_file_lines(path)
+            current = self.root / rel
+            new = _diff_file_lines(current) if current.is_file() else []
+            if old != new:
+                out.extend(difflib.unified_diff(
+                    old, new, f"a/{rel}", f"b/{rel}", lineterm=""))
+            if len(out) >= DIFF_PANE_MAX_LINES:
+                break
+        if len(out) == 1:
+            out.append("(no differences from the snapshot)")
+        return out[:DIFF_PANE_MAX_LINES]
+
+    def refresh_diff_pane(self) -> None:
+        """Re-read the diff for the live pane. A no-op while the pane is closed,
+        so ordinary turns never pay for it."""
+        if not self.diff_pane_open:
+            return
+        try:
+            text = self._git_diff_text()
+            if text is None:
+                lines = self._snapshot_diff_lines()
+            else:
+                lines = text.splitlines() or ["(no uncommitted changes)"]
+        except Exception as exc:
+            lines = [f"diff pane unavailable: {exc}"]
+        self.diff_pane_lines = lines[:DIFF_PANE_MAX_LINES]
+        self.diff_pane_stamp = time.monotonic()
+        self._dirty = True
+
+    def _btw_command(self, arg: str = "") -> None:
+        """`/btw QUESTION` asks; `/btw` toggles the last answer; `/btw clear`."""
+        text = str(arg or "").strip()
+        if text.lower() == "clear":
+            self._btw_seq += 1
+            self.btw_open = False
+            self.btw_unread = False
+            self.btw_busy = False
+            self.btw_question = ""
+            self.btw_answer = ""
+            self._dirty = True
+            return
+        if not text:
+            if not (self.btw_question or self.btw_busy):
+                self._append("Usage: /btw QUESTION  (ephemeral: not saved to "
+                             "the transcript); /btw reopens; /btw clear",
+                             "system")
+                return
+            self.btw_open = not self.btw_open
+            if self.btw_open:
+                self.btw_unread = False
+            self._dirty = True
+            return
+        self._start_btw(text)
+
+    def _start_btw(self, question: str) -> None:
+        self._btw_seq += 1
+        seq = self._btw_seq
+        self.btw_question = question
+        self.btw_answer = ""
+        self.btw_busy = True
+        self.btw_open = True
+        self.btw_unread = False
+        self._dirty = True
+        snapshot = self._btw_snapshot()
+        if self.headless:
+            self._run_btw(seq, question, snapshot)
+            return
+        threading.Thread(target=self._run_btw,
+                         args=(seq, question, snapshot),
+                         name="pedacito-tui-btw", daemon=True).start()
+
+    def _run_btw(self, seq: int, question: str, snapshot: list[dict]) -> None:
+        try:
+            answer = btw_mod.ask_btw(self.root, self.cfg, question,
+                                     transcript_snapshot=snapshot,
+                                     client=self.client)
+            text = answer.answer if answer.ok else f"error: {answer.error}"
+        except Exception as exc:
+            text = f"error: {safety.redact(str(exc))}"
+        with self._write_lock:
+            if seq != self._btw_seq:
+                return
+            self.btw_answer = text
+            self.btw_busy = False
+            if not self.btw_open:
+                self.btw_unread = True
+            self._dirty = True
+
+    def _btw_snapshot(self, limit: int = 200) -> list[dict]:
+        """A read-only copy of recent transcript turns for a side question."""
+        with self._write_lock:
+            rows = list(self.transcript[-limit:])
+        out: list[dict] = []
+        for kind, text in rows:
+            body = str(text or "")
+            if kind == "user":
+                if body.startswith("\u00bb /"):
+                    continue
+                if body.startswith("\u00bb "):
+                    body = body[2:]
+                out.append({"role": "user", "content": body})
+            elif kind in ("assistant", "answer"):
+                out.append({"role": "assistant", "content": body})
+        return out
 
     def _git(self, arg: str = "") -> None:
         """`/git [status|stage PATH|unstage PATH|commit [MSG]|branch NAME]`."""

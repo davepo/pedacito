@@ -2353,6 +2353,31 @@ def _how_post(q, body):
     return _how_reply(str(body.get("query", "")), use_model)
 
 
+@post("/api/btw")
+def _btw_post(q, body):
+    """`POST /api/btw` `{"question": ...}`: one ephemeral side question.
+
+    The transcript is copied under STATE.lock and the lock is released before
+    the model call. Nothing is appended to STATE.messages, the thread store or
+    a job: the answer lives only in the page that asked."""
+    from .. import btw as btw_mod
+    question = str(body.get("question") or "").strip()
+    if not question:
+        return 400, {"ok": False, "detail": "Ask a side question first."}
+    with STATE.lock:
+        root = STATE.root
+        cfg = STATE.cfg
+        snapshot = [{"role": str(m.get("role") or ""),
+                     "content": str(m.get("text") or "")}
+                    for m in STATE.messages]
+    if cfg is None:
+        cfg = STATE.global_config()
+    ans = btw_mod.ask_btw(root, cfg, question, transcript_snapshot=snapshot)
+    return 200, {"ok": ans.ok, "question": ans.question, "answer": ans.answer,
+                 "model": ans.model, "elapsed_s": ans.elapsed_s,
+                 "error": ans.error}
+
+
 # --- named MCP servers ---------------------------------------------------------
 
 @get("/api/mcp/servers")
