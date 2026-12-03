@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -592,6 +593,33 @@ def _new_id(seq: int, label: str) -> str:
     return f"cp_{int(seq):04d}_{hashlib.sha1(seed).hexdigest()[:6]}"
 
 
+def _git_head(root: Path) -> str:
+    """The repository's current ``HEAD`` SHA, or '' outside a git checkout.
+
+    Bounded and argv-only: a missing ``git``, a non-repository folder or a
+    slow/hung process must never delay a checkpoint or an undo. The result is
+    recorded with each checkpoint so ``undo`` can notice a commit made after
+    the run instead of silently restoring over it (DF-005).
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            shell=False, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=2,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return (proc.stdout or "").strip()
+
+
+def _short_sha(sha: str) -> str:
+    text = str(sha or "").strip()
+    return text[:8] if text else "?"
+
+
 # --- create / list ------------------------------------------------------------
 
 def create_checkpoint(root, label: str, mode: str = "task",
@@ -712,6 +740,10 @@ def create_checkpoint(root, label: str, mode: str = "task",
             "mode": mode,
             "label": label,
             "wal_id": str(wal_id or ""),
+            # The git HEAD at snapshot time lets `undo` refuse a restore that
+            # would overwrite a commit made after the run (DF-005). Pre-existing
+            # checkpoints simply lack the key and stay fully usable.
+            "git_head": _git_head(root),
             "files_changed": changed,
             # BUG-14: `file_count` used to mean "files in the snapshot", so a
             # 14-file project with 3 changed files looked like "14 files
@@ -1154,6 +1186,25 @@ def _undo_clobber_warning(root, head_entry: dict) -> str:
             "Undo would overwrite them.")
 
 
+def _undo_git_head_warning(root, head_entry: dict) -> str:
+    """A refusal message when the repo's ``HEAD`` moved after the checkpoint.
+
+    Checkpoints created before this field existed (or in a non-git folder)
+    carry no ``git_head`` and never block. Any failure to read git's HEAD is
+    treated the same way: never turn an undo into a hard failure just because
+    git is absent or slow.
+    """
+    recorded = str(head_entry.get("git_head") or "").strip()
+    if not recorded:
+        return ""
+    current = _git_head(root)
+    if not current or current == recorded:
+        return ""
+    return (f"git HEAD moved since that run "
+            f"({_short_sha(recorded)} -> {_short_sha(current)}). "
+            "Undo would restore files over a newer commit.")
+
+
 def undo_last_run(root, force: bool = False) -> dict:
     """Restore the state immediately before the active checkpoint's run.
 
@@ -1162,6 +1213,11 @@ def undo_last_run(root, force: bool = False) -> dict:
     Returns ``ok=False`` when no checkpoints exist, and refuses (with a
     ``clobber`` detail) when reverting would overwrite workspace changes the
     run did not make, unless ``force`` is set.
+
+    The head checkpoint's recorded ``git_head`` is checked first: a commit made
+    after the run moves ``HEAD`` and undo is refused unless ``force`` is set,
+    so the in-tree files a commit describes cannot be silently rolled back
+    over that newer history (DF-005).
     """
     data = _load_index(root)
     if not data["checkpoints"]:
@@ -1169,6 +1225,16 @@ def undo_last_run(root, force: bool = False) -> dict:
     head = _find_entry(data, data.get("head_id") or "")
     if head is None:
         head = data["checkpoints"][-1]
+    git_warning = _undo_git_head_warning(root, dict(head))
+    if git_warning and not force:
+        return {
+            "ok": False,
+            "detail": git_warning,
+            "clobber": True,
+            "git_head_moved": True,
+            "hint": "re-run with --force to revert anyway, or `pedacito "
+                    "checkout` to restore a chosen checkpoint.",
+        }
     warning = _undo_clobber_warning(root, dict(head))
     if warning and not force:
         return {
