@@ -4,7 +4,7 @@ All notable changes to Pedacito (`pdc`) are documented here.
 
 ## v0.7.1 — 2026-12-03
 
-Release delivering **v0.7.1** sandboxed Python MCP Codemode, ephemeral `/btw` side questions, a live `/diff` pane, unified reasoning-effort caps, skill and package evaluation tools, kernel sandbox parity on Linux and macOS, and fourteen dogfood bug fixes. Core installs remain pure Python 3.11+.
+Release delivering **v0.7.1** sandboxed Python MCP Codemode, ephemeral `/btw` side questions, a live `/diff` pane, unified reasoning-effort caps, skill and package evaluation tools, kernel sandbox parity on Linux and macOS, and dogfood bug fixes across three validation rounds. Core installs remain pure Python 3.11+.
 
 ### Sandboxed Python MCP Codemode (WP-7101)
 
@@ -30,21 +30,24 @@ Release delivering **v0.7.1** sandboxed Python MCP Codemode, ephemeral `/btw` si
 - **macOS**: the `seatbelt` (`sandbox-exec`) backend follows the same `sandbox_mode` levels as Linux.
 - **`sandbox_mode` (`read-only`, `workspace-write`, `danger-full-access`, `off`)**: sets how strongly commands are confined and is independent of `approval_policy`, which still decides how capability requests are approved. `--sandbox-mode` sets it per run, and `sandbox = false` remains the legacy opt-out.
 
-### Dogfood Bug Fixes (WP-7100)
+### Dogfood Bug Fixes (WP-7100, WP-7106–WP-7108)
 
-- `pdc pkg registry` now imports `load_config` correctly.
-- `pkg audit` gives installed-store packages precedence over the project copy.
-- `/fork` keeps the head turn.
-- Numbered Markdown checklists in `plan.py` parse correctly.
-- `pdc goal` handles an already-satisfied goal.
-- `inference_opt` falls back to `vram_gb` when the server reports no VRAM.
-- CLI `schema_rejection` events are visible to the user.
-- `WinError 2` is recognised as a blocker.
-- `--allow-secrets` prints an accurate message.
-- `pdc tree --json` emits structured output.
-- The `mcp_server` reports its live version.
-- SQLite connections set `PRAGMA secure_delete=ON`.
-- `leaderboard` reports `peak_vram_gb` and `elapsed_s`.
+- `pdc pkg registry` now imports `config.load` (replacing removed `load_config`) and handles `RegistryError` cleanly with exit `2` instead of a raw traceback.
+- `pkg audit` gives installed-store packages precedence over the bundled starter copy.
+- `/fork` preserves the active branch's head turn instead of creating an empty branch.
+- `pdc undo` records each checkpoint's `git_head` SHA and refuses to rewind past a newer commit without `--force`.
+- Offline commands (`pdc index --no-summaries`, `pdc map`, `pdc files`, `pdc cost`) and `pdc acp` startup no longer require `vram_gb` or a running model server.
+- Stock default configs and non-model commands no longer emit spurious `[config warning]` lines before `auto_fit`.
+- Read-only `SessionStore` opens and `pdc sessions gc --dry-run` no longer rewrite `.pedacito/sessions.db` bytes when the schema version is already current.
+- Numbered Markdown checklists (`1. [ ] ...`) in `plan.py` parse and validate cycles/path escapes identically to bullet checklists.
+- `pdc goal` recognizes already-satisfied goals as `goal_met` and includes `gate_report` in `--json` output.
+- `inference_opt` falls back to configured `vram_gb` when no local GPU probe is available or when targeting a remote server.
+- CLI `schema_rejection` events are surfaced to stderr when no edit blocks apply.
+- `WinError 2` is recognised as an environment blocker, and worktree secret refusals name `--allow-secrets`.
+- `pdc tree --json` includes structured `branches` and `turns` (plus per-session `branches` across clones).
+- `pdc tune --from-traces` matches `SEARCH/REPLACE mismatch` and scans structured `events` arrays.
+- `/theme` TUI receipts are localized across all seven UI locales.
+- `pdc mcp serve` reports its live `pedacito.__version__`, SQLite index connections enable `PRAGMA secure_delete=ON`, and `leaderboard` separates `vram_gb` capacity from measured `peak_vram_gb` while summing `elapsed_s`.
 
 ### Release Gate (WP-7105)
 
