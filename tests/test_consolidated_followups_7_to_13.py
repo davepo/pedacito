@@ -564,13 +564,23 @@ def test_item11_export_surface_wipe_is_refused():
 
 def test_item11_empty_search_wipe_vetoed_by_apply(tmp_path):
     _w(tmp_path, "a.js", "export function go() { return 1; }\n")
-    # Empty SEARCH + empty REPLACE is a parse-time no-op (discarded, never
-    # applied); a whitespace-only REPLACE is the wipe shape that reaches apply.
+    # Non-empty identical SEARCH == REPLACE is a parse-time no-op (discarded).
     discards: list = []
-    blocks = edits.parse_edits(
-        "--- FILE: a.js\n<<<<<<< SEARCH\n=======\n>>>>>>> REPLACE\n",
+    noop = edits.parse_edits(
+        "--- FILE: a.js\n<<<<<<< SEARCH\nexport function go() { return 1; }\n"
+        "=======\nexport function go() { return 1; }\n>>>>>>> REPLACE\n",
         discards=discards)
-    assert not blocks and len(discards) == 1
+    assert not noop and len(discards) == 1
+    # Empty SEARCH + empty REPLACE reaches apply (to allow creating brand-new
+    # empty files like __init__.py) and is vetoed by the wipe guard on an
+    # existing non-empty file.
+    blocks = edits.parse_edits(
+        "--- FILE: a.js\n<<<<<<< SEARCH\n=======\n>>>>>>> REPLACE\n")
+    results = edits.apply_edits(tmp_path, blocks, backup=False)
+    assert len(results) == 1 and not results[0].ok
+    assert "erase the whole file" in results[0].message
+    assert (tmp_path / "a.js").read_text(encoding="utf-8").startswith("export")
+    # A whitespace-only REPLACE is also vetoed by the wipe guard.
     blocks = edits.parse_edits(
         "--- FILE: a.js\n<<<<<<< SEARCH\n=======\n   \n>>>>>>> REPLACE\n")
     results = edits.apply_edits(tmp_path, blocks, backup=False)
