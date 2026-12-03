@@ -858,6 +858,7 @@ def _main(argv=None) -> int:
             # server. DF-015: `acp` must answer initialize/session/new before
             # a model is reachable; a real prompt turn still uses this client.
             if not (args.cmd == "acp"
+                    or args.cmd in _OFFLINE_INDEX_COMMANDS
                     or (args.cmd == "index"
                         and getattr(args, "no_summaries", False))):
                 client.check()

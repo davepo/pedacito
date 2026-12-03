@@ -85,7 +85,8 @@ _SIGNALS = {
         r"search block not found|search text must occur exactly once|"
         r"search (?:text|block) (?:did not match|not found|mismatch)|"
         r"closest text in the file|failed to apply (?:the )?edit|"
-        r"edit (?:block )?failed|SEARCH mismatch", re.I),
+        r"edit (?:block )?failed|SEARCH mismatch|SEARCH/REPLACE mismatch|"
+        r"search_mismatch", re.I),
     "import_error": re.compile(
         r"ModuleNotFoundError|ImportError|No module named|cannot import name",
         re.I),
@@ -211,6 +212,25 @@ def _sample_paths(texts: list[str]) -> list[str]:
     return out
 
 
+_EVENT_FIELDS = ("kind", "reason", "error", "message", "detail")
+
+
+def _event_texts(events) -> list[str]:
+    """One text per structured trace event: its string failure fields
+    (``kind``, ``reason``, ``error``, ``message``, ``detail``), joined."""
+    out: list[str] = []
+    if not isinstance(events, list):
+        return out
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        parts = [ev[f] for f in _EVENT_FIELDS
+                 if isinstance(ev.get(f), str) and ev.get(f)]
+        if parts:
+            out.append("\n".join(parts))
+    return out
+
+
 def analyze_traces(root, *, max_traces: int = DEFAULT_MAX_TRACES) -> list[TraceInsight]:
     """Count recurring failure signals across a project's newest redacted
     trajectories (``.pedacito/trajectories/*.json``), fully offline.
@@ -246,26 +266,31 @@ def analyze_traces(root, *, max_traces: int = DEFAULT_MAX_TRACES) -> list[TraceI
 
     for _started, _name, data in loaded[-max_traces:]:
         messages = data.get("messages")
-        if not isinstance(messages, list):
-            continue
-        # Per-message texts keep the sample files near their own signal.
-        per_message: list[tuple[dict, list[str]]] = []
-        for m in messages:
-            if isinstance(m, dict):
-                per_message.append((m, _message_texts([m])))
-        for m, texts in per_message:
-            joined = "\n".join(texts)
+        if isinstance(messages, list):
+            # Per-message texts keep the sample files near their own signal.
+            per_message: list[tuple[dict, list[str]]] = []
+            for m in messages:
+                if isinstance(m, dict):
+                    per_message.append((m, _message_texts([m])))
+            for m, texts in per_message:
+                joined = "\n".join(texts)
+                for cat, rx in _SIGNALS.items():
+                    n = len(rx.findall(joined))
+                    if n:
+                        counts[cat] += n
+                        add_samples(cat, texts)
+            loops = _loop_hits(messages)
+            if loops:
+                counts["tool_loop"] += loops
+                add_samples("tool_loop",
+                            [t for m, texts in per_message
+                             if m.get("role") == "assistant" for t in texts])
+        for text in _event_texts(data.get("events")):
             for cat, rx in _SIGNALS.items():
-                n = len(rx.findall(joined))
+                n = len(rx.findall(text))
                 if n:
                     counts[cat] += n
-                    add_samples(cat, texts)
-        loops = _loop_hits(messages)
-        if loops:
-            counts["tool_loop"] += loops
-            add_samples("tool_loop",
-                        [t for m, texts in per_message
-                         if m.get("role") == "assistant" for t in texts])
+                    add_samples(cat, [text])
     out: list[TraceInsight] = []
     for cat in INSIGHT_CATEGORIES:
         if counts[cat] > 0:

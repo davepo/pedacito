@@ -388,19 +388,20 @@ class CommandsMixin:
             custom = [n for n in data.get("custom_names") or []
                       if n not in builtin]
             names = builtin + sorted(custom)
-            lines = ["Color themes (shared with the GUI):"]
+            lines = [i18n.t("tui.theme.header", lang=self.lang)]
             for item in names:
                 active = item == data.get("active_theme")
                 marker = "*" if active else " "
                 kind = "built-in" if item in builtin else "custom"
                 line = f" {marker} {item:<20} {kind}"
                 if active:
-                    line += "  <- active"
+                    line += i18n.t("tui.theme.active", lang=self.lang)
                 lines.append(line)
             override = data.get("project_theme")
             if override:
-                lines.append(f"Project override: {override}")
-            lines.append("Use /theme <name> to switch; the choice is saved.")
+                lines.append(i18n.t("tui.theme.override", lang=self.lang,
+                                    name=override))
+            lines.append(i18n.t("tui.theme.hint", lang=self.lang))
             self._append("\n".join(lines), "system")
             return
         try:
@@ -410,7 +411,8 @@ class CommandsMixin:
             return
         self.theme = tokens
         self._reload_theme()
-        self._append(f"Theme: {self.theme_name} (saved)", "receipt")
+        self._append(i18n.t("tui.theme.saved", lang=self.lang,
+                            name=self.theme_name), "receipt")
         self._dirty = True
 
     def _picard_command(self, arg: str) -> None:

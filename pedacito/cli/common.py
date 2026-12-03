@@ -164,6 +164,10 @@ def _fallback_profile_for_tui(root: Path, explicit: str | None) -> str:
     return order[0]
 
 
+# Index inspection commands read the local index only; they never call a model.
+_OFFLINE_INDEX_COMMANDS = frozenset({"map", "files", "cost"})
+
+
 def _config(args) -> Config:
     """Load the Config from files/profile, then apply command-line overrides."""
     # `config` must be able to inspect a file that lacks the mandatory vram_gb.
@@ -172,7 +176,9 @@ def _config(args) -> Config:
     # answer initialize/session/new before any model is reachable, so neither
     # may demand vram_gb or a running server up front (DF-026, DF-015). A real
     # ACP prompt still builds an LLMClient and reaches the server on the turn.
+    # `map`/`files`/`cost` only read the local index (DF-026).
     offline_static = (cmd == "acp"
+                      or cmd in _OFFLINE_INDEX_COMMANDS
                       or (cmd == "index"
                           and getattr(args, "no_summaries", False)))
     root_dir = _root(args)
