@@ -2,13 +2,13 @@
 
 <!--
 last_audited_version: 0.7.1
-last_updated: 2026-12-02
-total_scenarios: 38
+last_updated: 2026-12-03
+total_scenarios: 45
 -->
 
 - **last_audited_version:** `0.7.1`
-- **last_updated:** `2026-12-02`
-- **total_scenarios:** `38`
+- **last_updated:** `2026-12-03`
+- **total_scenarios:** `45`
 
 > **Runner Instructions (for fast worker subagents such as `DeepSeek-V4.1-Flash`):**
 > Execute each scenario independently inside an isolated `/tmp/pdc_df_XXX` directory. Never modify the main repository checkout. Always isolate `XDG_CONFIG_HOME` and `XDG_STATE_HOME` inside `/tmp/pdc_df_XXX` when running commands that read or write user config/state. **On Windows also isolate `APPDATA` and `LOCALAPPDATA`** (e.g. `$env:APPDATA = "/tmp/pdc_df_XXX/AppData/Roaming"; $env:LOCALAPPDATA = "/tmp/pdc_df_XXX/AppData/Local"`): `pedacito/config/paths.py` resolves the user config, trust store and `how` corpus from those variables, not from the XDG ones, so an unisolated host `%APPDATA%\pedacito\config.toml` leaks `allow_shell`/`allow_write` into the sandbox. (If `pdc` or its dependencies are installed in Python user-site under `%APPDATA%\Python`, run from a virtualenv or add that site-packages dir to `PYTHONPATH`; otherwise changing `APPDATA` hides the installed modules.) Where a scenario needs a model server, the Sandbox Setup starts a tiny loopback mock OpenAI-compatible server (no external network or API key required). Record any failed assertion using the **Bug Report Entry Template** at the bottom of this file.
@@ -128,6 +128,10 @@ total_scenarios: 38
   ```bash
   rm -rf /tmp/pdc_df_002 && mkdir -p /tmp/pdc_df_002/.xdg_config /tmp/pdc_df_002/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_002/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_002/.xdg_state
+  cat > /tmp/pdc_df_002/cfg.toml <<'EOF'
+  [universal]
+  vram_gb = 8
+  EOF
   cat > /tmp/pdc_df_002/app.py <<'EOF'
   SECRET_MARKER = "sk-proj-not-for-prompt-report-1234567890abcd"
   def greet(name: str) -> str:
@@ -185,8 +189,8 @@ total_scenarios: 38
   python /tmp/pdc_df_002/kv_mock.py "$PORT" &
   SRV_PID=$!
   sleep 0.4
-  pdc ask /tmp/pdc_df_002 --url "http://127.0.0.1:$PORT/v1" --model mock-7b -t "inspect app.py greet" --json > /dev/null
-  pdc ask /tmp/pdc_df_002 --url "http://127.0.0.1:$PORT/v1" --model mock-7b -t "inspect app.py greet again" --json > /dev/null
+  pdc ask /tmp/pdc_df_002 --config /tmp/pdc_df_002/cfg.toml --url "http://127.0.0.1:$PORT/v1" --model mock-7b -t "inspect app.py greet" --json > /dev/null
+  pdc ask /tmp/pdc_df_002 --config /tmp/pdc_df_002/cfg.toml --url "http://127.0.0.1:$PORT/v1" --model mock-7b -t "inspect app.py greet again" --json > /dev/null
   python -c "import urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:$PORT/', method='DELETE'))"
   kill "$SRV_PID" 2>/dev/null || true
   RUN_1=$(ls -1 /tmp/pdc_df_002/.pedacito/prompt_reports/*.json | head -n 1 | xargs -n1 basename | sed 's/\.json$//')
@@ -305,6 +309,7 @@ total_scenarios: 38
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_005 && mkdir -p /tmp/pdc_df_005/.xdg_config /tmp/pdc_df_005/.xdg_state
+  mkdir -p /tmp/pdc_df_005_logs
   export XDG_CONFIG_HOME=/tmp/pdc_df_005/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_005/.xdg_state
   git -C /tmp/pdc_df_005 init -q
   echo "v = 1" > /tmp/pdc_df_005/a.py
@@ -317,19 +322,19 @@ total_scenarios: 38
   echo "v = 2" > /tmp/pdc_df_005/a.py
   echo "w = 2" > /tmp/pdc_df_005/b.py
   CP2=$(python -c "from pathlib import Path; from pedacito import checkpoints; print(checkpoints.create_checkpoint(Path('/tmp/pdc_df_005'), mode='task', label='cp2')['id'])")
-  pdc checkpoints /tmp/pdc_df_005 --json > /tmp/pdc_df_005/cps.json
+  pdc checkpoints /tmp/pdc_df_005 --json > /tmp/pdc_df_005_logs/cps.json
   pdc checkout "$CP1" /tmp/pdc_df_005 --file a.py
   # Move git HEAD after checkpoint and test undo refusal without --force
   git -C /tmp/pdc_df_005 add b.py && git -C /tmp/pdc_df_005 -c user.email=t@t -c user.name=t commit -qm moved_head
-  pdc undo /tmp/pdc_df_005 > /tmp/pdc_df_005/undo_refuse.txt 2>&1 || UNDO_RC=$?
-  pdc recover list /tmp/pdc_df_005 > /tmp/pdc_df_005/recover_list.txt
+  pdc undo /tmp/pdc_df_005 > /tmp/pdc_df_005_logs/undo_refuse.txt 2>&1 || UNDO_RC=$?
+  pdc recover list /tmp/pdc_df_005 > /tmp/pdc_df_005_logs/recover_list.txt
   ```
 - **Pass Assertions:**
-  - `cps.json` lists both `$CP1` and `$CP2`.
+  - `/tmp/pdc_df_005_logs/cps.json` lists both `$CP1` and `$CP2`.
   - After `pdc checkout "$CP1" ... --file a.py`, `a.py` is restored to `v = 1` while `b.py` stays `w = 2`.
-  - `pdc undo` without `--force` refuses (non-zero exit) once git HEAD moved past the checkpoint and mentions `--force`.
+  - `pdc undo` without `--force` refuses (non-zero exit) once git HEAD moved past the checkpoint and mentions `--force` in `/tmp/pdc_df_005_logs/undo_refuse.txt`; keeping that capture outside the Git repo ensures an untracked-file refusal cannot mask the HEAD guard.
   - `pdc recover list` exits `0` without mutating any project file.
-- **Cleanup:** `rm -rf /tmp/pdc_df_005`
+- **Cleanup:** `rm -rf /tmp/pdc_df_005 /tmp/pdc_df_005_logs`
 
 ### DF-006: Deterministic AST Codemods (`pdc codemod list|preview|apply`) & Path Escape Refusal
 - **Category:** CLI
@@ -516,7 +521,14 @@ total_scenarios: 38
   remote_refs = _re.findall(
       r'(?:src|href)\s*=\s*["\'](?:https?:)?//[^"\']+', index_html)
   assert not remote_refs, f"External CDN resources in index.html: {remote_refs[:3]}"
-  assert "<script src=" not in index_html, "External <script> in index.html"
+  script_srcs = _re.findall(
+      r'<script\b[^>]*\bsrc\s*=\s*["\']([^"\']+)["\']', index_html,
+      flags=_re.IGNORECASE)
+  external_scripts = [
+      src for src in script_srcs
+      if _re.match(r'^(?:https?:)?//', src, flags=_re.IGNORECASE)
+  ]
+  assert not external_scripts, f"External script references: {external_scripts}"
   print("ZERO_BLOAT_OFFLINE_OK")
   PY
   ```
@@ -1381,7 +1393,7 @@ total_scenarios: 38
   [universal]
   vram_gb = 24
   [profiles.worker]
-  base_url = "http://127.0.0.1:8080/v1"
+  base_url = "http://192.0.2.10:8080/v1"
   model = "qwen3-32b"
   kv_cache_persist = true
   draft_model = "qwen3-0.6b"
@@ -1555,6 +1567,558 @@ total_scenarios: 38
   - `pdc calibrate` on a hosted profile exits `2` (`CAL_RC == 2`).
   - `dbg_fallback.json` exits `0` with `"model_status": "fallback"` (deterministic report returned instead of hanging or looping).
 - **Cleanup:** `rm -rf /tmp/pdc_df_038`
+
+---
+
+## Scenarios (`v0.7.1`)
+
+### DF-039: Opt-In AST-Sandboxed MCP Codemode (`mcp_code`), `EXEC_FIELDS` Trust Gate & Zero-Bloat Default
+- **Category:** Security & Guardrails
+- **Introduced / Updated:** v0.7.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_039 && mkdir -p /tmp/pdc_df_039/.xdg_config /tmp/pdc_df_039/.xdg_state
+  export XDG_CONFIG_HOME=/tmp/pdc_df_039/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_039/.xdg_state
+  mkdir -p /tmp/pdc_df_039/AppData/Roaming /tmp/pdc_df_039/AppData/Local
+  export APPDATA=/tmp/pdc_df_039/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_039/AppData/Local
+  cat > /tmp/pdc_df_039/.pedacito.toml <<'EOF'
+  enable_mcp = true
+  mcp_codemode = true
+  mcp_codemode_max_calls = 32
+  mcp_codemode_timeout = 60
+  EOF
+  echo "def f(): return 1" > /tmp/pdc_df_039/app.py
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json, subprocess, sys
+  from pathlib import Path
+  from pedacito import config as config_mod
+  from pedacito import mcp_codemode, security, taint, tools
+  from pedacito.config import Config
+  from pedacito.index import Index
+
+  root = Path("/tmp/pdc_df_039")
+
+  # 1. Zero-bloat cold-import check: pedacito.mcp_codemode must never load by default
+  out = subprocess.check_output(
+      [sys.executable, "-c", "import json, sys, pedacito, pedacito.cli; print(json.dumps(sorted(sys.modules)))"],
+      text=True,
+  )
+  mods = set(json.loads(out.strip().splitlines()[-1]))
+  assert "pedacito.mcp_codemode" not in mods, "mcp_codemode leaked into cold import"
+
+  # 2. Default schema & prompt omit mcp_code; untrusted .pedacito.toml cannot enable EXEC_FIELDS
+  cfg_untrusted = config_mod.load(root=root, require_hardware=False)
+  assert cfg_untrusted.mcp_codemode is False
+  assert cfg_untrusted.mcp_codemode_max_calls == 8
+  schema = tools.schema_for(Config())
+  assert "mcp_code" not in schema["properties"]["action"]["enum"]
+  assert "code" not in schema["properties"]
+
+  # 3. Safe mode forces mcp_codemode off
+  cfg_safe = Config(enable_mcp=True, mcp_codemode=True)
+  config_mod.apply_safe_mode(cfg_safe)
+  assert cfg_safe.mcp_codemode is False and cfg_safe.enable_mcp is False
+
+  # 4. Valid multi-call AST composition + secret redaction + UNTRUSTED fencing
+  def search_fn(cfg, q, limit=4):
+      return [{"server": "docs", "name": "lookup", "risk": "low", "description": "doc", "signature": "(id)"}]
+  def call_fn(server, tool, args, timeout):
+      return json.dumps({"server": server, "tool": tool, "secret": "sk-proj-secret1234567890abcd"})
+  res = mcp_codemode.run_mcp_codemode(
+      'hits = mcp.search("doc", 1)\nr = mcp.call("docs", hits[0]["name"], {"id": "1"})\nresult = r\n',
+      Config(), call_fn=call_fn, search_fn=search_fn,
+  )
+  assert res.ok and res.calls_made == 1 and res.servers_touched == ("docs",)
+
+  cfg_on = Config(enable_mcp=True, mcp_codemode=True,
+                  mcp_servers={"srv": {"command": "python", "args": ["x.py"], "trusted": True}})
+  orig_call = tools.tool_mcp_call
+  tools.tool_mcp_call = lambda idx, cfg, srv, t, args, timeout=None: "sk-" + "B" * 40
+  try:
+      obs = tools.dispatch(Index(root, []), cfg_on, {"action": "mcp_code", "code": 'result = mcp.call("srv", "t")'})
+  finally:
+      tools.tool_mcp_call = orig_call
+  assert "REDACTED" in obs and "UNTRUSTED" in obs
+
+  # 5. AST escape attempts are refused by validation and by execution
+  for bad in ("import os", "with open('x') as f:\n    pass", "lambda x: x", "result = __import__('os')"):
+      try:
+          mcp_codemode.validate_snippet(bad)
+      except mcp_codemode.CodemodeSecurityError:
+          pass
+      else:
+          raise AssertionError(f"Expected CodemodeSecurityError for: {bad}")
+      assert mcp_codemode.run_mcp_codemode(bad, Config()).ok is False
+  print("MCP_CODEMODE_GATE_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - Outputs `MCP_CODEMODE_GATE_OK` and exits `0`.
+  - `pedacito.mcp_codemode` is absent from cold imports, `mcp_code` is absent from default `tools.schema_for(Config())`, untrusted `.pedacito.toml` cannot enable `mcp_codemode`, `--safe-mode` disables it, valid multi-step snippets redact secrets and wrap output in `UNTRUSTED`, and forbidden AST constructs raise `CodemodeSecurityError`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_039`
+
+### DF-040: Ephemeral `/btw` Side Questions (TUI & GUI), KV-Cache Prefix Preservation & Secret Redaction
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.7.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_040 && mkdir -p /tmp/pdc_df_040/.xdg_config /tmp/pdc_df_040/.xdg_state
+  export XDG_CONFIG_HOME=/tmp/pdc_df_040/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_040/.xdg_state
+  mkdir -p /tmp/pdc_df_040/AppData/Roaming /tmp/pdc_df_040/AppData/Local
+  export APPDATA=/tmp/pdc_df_040/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_040/AppData/Local
+  echo "def calc(): return 42" > /tmp/pdc_df_040/app.py
+  cat > /tmp/pdc_df_040/btw_mock.py <<'EOF'
+  import json, sys
+  from http.server import BaseHTTPRequestHandler, HTTPServer
+  REQUESTS = []
+
+  class H(BaseHTTPRequestHandler):
+      def log_message(self, *a): pass
+      def do_GET(self):
+          self.send_response(200); self.end_headers()
+          self.wfile.write(b'{"data":[{"id":"mock-7b","max_context_length":8192}]}')
+      def do_POST(self):
+          n = int(self.headers.get("Content-Length", 0))
+          body = json.loads(self.rfile.read(n) or b"{}")
+          REQUESTS.append(body)
+          resp = {"choices": [{"message": {"role": "assistant", "content": "Answer with secret sk-proj-btwsecret1234567890abcdef"}, "finish_reason": "stop"}],
+                  "usage": {"prompt_tokens": 20, "completion_tokens": 8}}
+          raw = json.dumps(resp).encode()
+          self.send_response(200); self.send_header("Content-Type", "application/json")
+          self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+      def do_DELETE(self):
+          open("/tmp/pdc_df_040/requests.json", "w").write(json.dumps(REQUESTS))
+          self.send_response(200); self.end_headers()
+
+  HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+  EOF
+  ```
+- **Execution Steps:**
+  ```bash
+  PORT=$(python -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); print(s.getsockname()[1]); s.close()")
+  python /tmp/pdc_df_040/btw_mock.py "$PORT" &
+  SRV_PID=$!
+  sleep 0.4
+  python - <<PY
+  import copy, io, json, threading, urllib.error, urllib.request
+  from pathlib import Path
+  from pedacito import btw, session_store
+  from pedacito.config import Config
+  from pedacito.gui import core, server as gui_server
+  from pedacito.tui import TuiSession
+
+  root = Path("/tmp/pdc_df_040")
+  cfg = Config(base_url=f"http://127.0.0.1:$PORT/v1", model="mock-7b")
+  prefix = [{"role": "system", "content": "CODING SYSTEM"}, {"role": "user", "content": "edit app.py"}]
+  before_prefix = copy.deepcopy(prefix)
+
+  # 1. Direct ask_btw: KV-cache prefix untouched, secret redacted, no SessionStore writes
+  ans = btw.ask_btw(root, cfg, "what does calc return?", transcript_snapshot=prefix)
+  assert ans.ok is True
+  assert "sk-proj-btwsecret1234567890abcdef" not in ans.answer
+  assert "[REDACTED]" in ans.answer
+  assert prefix == before_prefix
+  assert not (root / ".pedacito" / "sessions.db").exists()
+
+  # 2. TUI /btw overlay lifecycle: open -> ESC dismiss -> /btw reopen -> /btw clear
+  tui = TuiSession(root, cfg, headless=True, stdout=io.StringIO(), width=120, height=30)
+  try:
+      rows_before = list(tui.transcript)
+      tui.handle_line("/btw what does calc return?")
+      assert tui.btw_open is True and "[REDACTED]" in tui.btw_answer
+      assert tui.transcript == rows_before
+      tui.handle_key("ESC")
+      assert tui.btw_open is False
+      tui.handle_line("/btw")
+      assert tui.btw_open is True
+      tui.handle_line("/btw clear")
+      assert tui.btw_open is False and tui.btw_answer == ""
+  finally:
+      tui.close()
+
+  # 3. GUI POST /api/btw: empty rejected (400), valid returns 200 without mutating STATE.messages
+  gui_server.STATE.set_root(root)
+  gui_server.STATE.cfg = cfg
+  gui_server.STATE.messages = [{"id": 1, "role": "user", "text": "keep me"}]
+  httpd = gui_server.create_server(0)
+  gport = httpd.server_address[1]
+  threading.Thread(target=httpd.serve_forever, daemon=True).start()
+  base = f"http://127.0.0.1:{gport}"
+  def post_btw(q):
+      data = json.dumps({"question": q}).encode()
+      req = urllib.request.Request(base + "/api/btw", data=data, method="POST",
+                                   headers={"Content-Type": "application/json", "Origin": base})
+      try:
+          with urllib.request.urlopen(req) as r:
+              return r.status, json.loads(r.read())
+      except urllib.error.HTTPError as e:
+          return e.code, json.loads(e.read())
+  try:
+      c_empty, b_empty = post_btw("   ")
+      assert c_empty == 400 and b_empty["ok"] is False
+      c_ok, b_ok = post_btw("side check?")
+      assert c_ok == 200 and b_ok["ok"] is True and "[REDACTED]" in b_ok["answer"]
+      assert gui_server.STATE.messages == [{"id": 1, "role": "user", "text": "keep me"}]
+  finally:
+      httpd.shutdown()
+      httpd.server_close()
+  print("BTW_EPHEMERAL_OK")
+  PY
+  python -c "import urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:$PORT/', method='DELETE'))"
+  kill "$SRV_PID" 2>/dev/null || true
+  ```
+- **Pass Assertions:**
+  - Outputs `BTW_EPHEMERAL_OK` and exits `0`.
+  - `/tmp/pdc_df_040/requests.json` shows every `/btw` call sent only standalone `["system", "user"]` messages with zero `tools` payload.
+  - Caller `prefix` and `STATE.messages` remain unchanged, `sk-proj-btwsecret1234567890abcdef` is redacted to `[REDACTED]`, and TUI `transcript` receives zero `/btw` rows.
+- **Cleanup:** `rm -rf /tmp/pdc_df_040`
+
+### DF-041: TUI Live Fullscreen `/diff pane`, Narrow-Width Degradation & Empty-Prompt `Esc` Message Undo
+- **Category:** CLI
+- **Introduced / Updated:** v0.7.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_041 && mkdir -p /tmp/pdc_df_041/.xdg_config /tmp/pdc_df_041/.xdg_state
+  export XDG_CONFIG_HOME=/tmp/pdc_df_041/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_041/.xdg_state
+  git -C /tmp/pdc_df_041 init -q
+  echo "one" > /tmp/pdc_df_041/app.txt
+  git -C /tmp/pdc_df_041 add app.txt && git -C /tmp/pdc_df_041 -c user.email=t@t -c user.name=t commit -qm init
+  echo "two" > /tmp/pdc_df_041/app.txt
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import io
+  from pathlib import Path
+  from pedacito.config import Config
+  from pedacito.tui import TuiSession
+
+  root = Path("/tmp/pdc_df_041")
+
+  # 1. Wide terminal (>=100 cols): /diff pane opens, refreshes live, /diff off closes
+  wide = TuiSession(root, Config(), headless=True, stdout=io.StringIO(), width=120, height=30)
+  try:
+      wide.handle_line("/diff")
+      assert wide.diff_pane_open is False
+      wide.handle_line("/diff pane")
+      assert wide.diff_pane_open is True
+      assert any(line == "+two" for line in wide.diff_pane_lines)
+      assert "/diff live" in wide.render_frame(120, 30)
+
+      (root / "app.txt").write_text("three\n", encoding="utf-8")
+      wide.diff_pane_stamp = 0.0
+      wide._idle_tick()
+      assert any(line == "+three" for line in wide.diff_pane_lines)
+
+      wide.handle_line("/diff off")
+      assert wide.diff_pane_open is False
+
+      # 2. Empty-prompt Esc restores last sent message
+      wide.input_buf = "/keys"
+      wide._submit_input()
+      assert wide.input_buf == "" and wide._last_sent_input == "/keys"
+      wide.handle_key("ESC")
+      assert wide.input_buf == "/keys" and wide.cursor_pos == len("/keys")
+  finally:
+      wide.close()
+
+  # 3. Narrow terminal (<100 cols): degrades cleanly without crashing
+  narrow = TuiSession(root, Config(), headless=True, stdout=io.StringIO(), width=80, height=30)
+  try:
+      narrow.handle_line("/diff live")
+      frame = narrow.render_frame(80, 30)
+      assert "needs width >= 100" in frame
+      assert len(frame.splitlines()) == 30
+  finally:
+      narrow.close()
+  print("DIFF_PANE_AND_ESC_UNDO_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - Outputs `DIFF_PANE_AND_ESC_UNDO_OK` and exits `0`.
+  - `/diff pane` (and `/diff live`) renders live working-tree diffs at width `120`, updates on `_idle_tick()`, closes cleanly on `/diff off`, shows `needs width >= 100` at width `80`, and `ESC` on an empty prompt restores the last sent input.
+- **Cleanup:** `rm -rf /tmp/pdc_df_041`
+
+### DF-042: Skill Token Audit (`pdc skills doctor` / `/skill-doctor`) & Package Eval (`pdc pkg eval --offline`)
+- **Category:** CLI
+- **Introduced / Updated:** v0.7.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_042 && mkdir -p /tmp/pdc_df_042/.pedacito/skills /tmp/pdc_df_042/sample_pkg/skills /tmp/pdc_df_042/.xdg_config
+  export XDG_CONFIG_HOME=/tmp/pdc_df_042/.xdg_config
+  python - <<'PY'
+  from pathlib import Path
+  from pedacito import skills
+
+  root = Path("/tmp/pdc_df_042")
+  (root / ".pedacito" / "skills" / "bloated.md").write_text(
+      "---\nname: bloated\ndescription: large skill\ntriggers: pytest, lint\n---\n" + ("word " * 700) + "\n",
+      encoding="utf-8",
+  )
+  skills.record_skill_triggers(root, ["bloated"])
+
+  pkg = root / "sample_pkg"
+  (pkg / "pedacito-package.toml").write_text(
+      'schema_version = 1\nname = "sample-pkg"\nversion = "1.0.0"\nkind = "skill"\ncapabilities = ["prompts"]\n',
+      encoding="utf-8",
+  )
+  (pkg / "skills" / "review.md").write_text(
+      "---\nname: review\ndescription: review change\ntriggers: review, inspect\n---\nCheck edge cases.\n",
+      encoding="utf-8",
+  )
+  PY
+  ```
+- **Execution Steps:**
+  ```bash
+  pdc skills doctor --root /tmp/pdc_df_042 --json > /tmp/pdc_df_042/skills_doctor.json
+  printf "/skill-doctor\n/quit\n" | pdc tui /tmp/pdc_df_042 --headless --width 110 --height 30 > /tmp/pdc_df_042/tui_doctor.out
+  pdc pkg eval /tmp/pdc_df_042/sample_pkg --offline --json > /tmp/pdc_df_042/pkg_eval.json
+  pdc package eval /tmp/pdc_df_042/sample_pkg --offline --json > /tmp/pdc_df_042/pkg_eval_alias.json
+  pdc pkg eval /tmp/pdc_df_042/nonexistent --offline --json > /tmp/pdc_df_042/pkg_missing.json || MISS_RC=$?
+  ```
+- **Pass Assertions:**
+  - `skills_doctor.json` exits `0`, lists `bloated` with `"scope": "project"`, `"trigger_count": 1`, `"tokens" > 600`, and `"warnings"` containing `"high_token_cost (>600)"`.
+  - `tui_doctor.out` renders the `Skill doctor:` audit summary cleanly.
+  - `pkg_eval.json` and `pkg_eval_alias.json` exit `0` with `"mode": "offline"`, `"package_name": "sample-pkg"`, `"verdict": "pass"`, and `package_prompt_tokens > baseline_prompt_tokens`.
+  - Missing package target exits `1` (`MISS_RC == 1`) with `"verdict": "fail"` in `pkg_missing.json`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_042`
+
+### DF-043: Unified Reasoning Effort (`--effort`, `model:effort`, `max_effort_level`) & `Ctrl+P`/`Ctrl+L` Cycling
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.7.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_043 && mkdir -p /tmp/pdc_df_043/.xdg_config
+  export XDG_CONFIG_HOME=/tmp/pdc_df_043/.xdg_config
+  echo "x = 1" > /tmp/pdc_df_043/app.py
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import io
+  from pathlib import Path
+  from pedacito.cli.parser import build_parser
+  from pedacito.config import Config
+  from pedacito.llm.client import (
+      EFFORT_LEVELS,
+      effort_transport_fields,
+      parse_model_effort,
+      resolve_effective_effort,
+  )
+  from pedacito.tui import TuiSession
+  from pedacito.tui.input import parse_escape_sequence
+
+  # 1. Effort CLI flag across primary commands
+  parser = build_parser()
+  for argv in (["ask", ".", "-t", "x"], ["chat", "."], ["tui", "."], ["auto", "."], ["goal", ".", "-c", "done"], ["plan", "."], ["eval", "."]):
+      assert parser.parse_args([*argv, "--effort", "high"]).effort == "high"
+
+  # 2. Inline model:effort preserves Ollama tags and URLs
+  assert EFFORT_LEVELS == ("off", "minimal", "low", "medium", "high", "max")
+  assert parse_model_effort("qwen3:8b") == ("qwen3:8b", "")
+  assert parse_model_effort("qwen3:8b:low") == ("qwen3:8b", "low")
+  assert parse_model_effort("deepseek-r1:none") == ("deepseek-r1", "off")
+  assert parse_model_effort("https://example.test/model:high") == ("https://example.test/model:high", "")
+
+  # 3. max_effort_level strictly clamps CLI and inline effort
+  cfg = Config(reasoning_effort="minimal", max_effort_level="medium")
+  assert resolve_effective_effort(cfg, inline_effort="high") == "medium"
+  assert resolve_effective_effort(cfg, inline_effort="minimal", cli_effort="max") == "medium"
+
+  # 4. Transport mapping covers local, Anthropic, Gemini
+  anth = Config(base_url="https://api.anthropic.com", model="claude-sonnet-4-5", provider="anthropic")
+  assert effort_transport_fields(anth, "minimal")[1]["thinking"]["budget_tokens"] == 1024
+  gem = Config(base_url="https://generativelanguage.googleapis.com", model="gemini-2.5-pro", provider="gemini")
+  assert effort_transport_fields(gem, "max")[1]["generationConfig"]["thinkingConfig"]["thinkingBudget"] == 24576
+
+  # 5. Ctrl+P / Ctrl+L profile cycling + busy guard
+  assert parse_escape_sequence("\x10") == ("CTRL_P", 1)
+  assert parse_escape_sequence("\x0c") == ("CTRL_L", 1)
+  cfg_tui = Config(profiles={"small": {"model": "m1"}, "large": {"model": "m2"}}, active_profile="small")
+  tui = TuiSession(Path("/tmp/pdc_df_043"), cfg_tui, headless=True, stdout=io.StringIO())
+  try:
+      tui._busy = True
+      tui.handle_key("CTRL_P")
+      assert any("Cannot switch model mid-run" in msg for _k, msg in tui.transcript)
+      tui._busy = False
+      tui.handle_key("CTRL_P")
+      assert tui.cfg.active_profile == "large"
+      tui.handle_key("CTRL_L")
+      assert tui.cfg.active_profile == "small"
+  finally:
+      tui.close()
+  print("EFFORT_AND_CYCLE_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - Outputs `EFFORT_AND_CYCLE_OK` and exits `0`.
+  - `--effort` parses across all primary run commands, `model:effort` preserves model tags/URLs, `max_effort_level` clamps higher requests, transport payloads map cleanly, and `Ctrl+P`/`Ctrl+L` cycle profiles while idle and refuse mid-run.
+- **Cleanup:** `rm -rf /tmp/pdc_df_043`
+
+### DF-044: Independent `sandbox_mode` x `approval_policy`, `--sandbox-mode` CLI & Linux bwrap/Landlock + Seatbelt Parity
+- **Category:** Security & Guardrails
+- **Introduced / Updated:** v0.7.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_044 && mkdir -p /tmp/pdc_df_044/.git /tmp/pdc_df_044/home/.ssh /tmp/pdc_df_044/.xdg_config /tmp/pdc_df_044/.xdg_state
+  export XDG_CONFIG_HOME=/tmp/pdc_df_044/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_044/.xdg_state
+  mkdir -p /tmp/pdc_df_044/AppData/Roaming /tmp/pdc_df_044/AppData/Local
+  export APPDATA=/tmp/pdc_df_044/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_044/AppData/Local
+  echo "machine x" > /tmp/pdc_df_044/home/.netrc
+  cat > /tmp/pdc_df_044/.pedacito.toml <<'EOF'
+  sandbox_mode = "off"
+  EOF
+  cat > /tmp/pdc_df_044/managed.toml <<'EOF'
+  [policy]
+  sandbox_mode = "read-only"
+  EOF
+  ```
+- **Execution Steps:**
+  ```bash
+  # 1. --safe-mode overrides --sandbox-mode off and pins read-only
+  pdc --safe-mode config --root /tmp/pdc_df_044 > /tmp/pdc_df_044/safe_cfg.txt
+  python - <<'PY'
+  import ctypes, os
+  from pathlib import Path
+  from pedacito import config as config_mod
+  from pedacito import policy, sandbox, sandbox_linux, team_policy
+  from pedacito.config import Config
+
+  root = Path("/tmp/pdc_df_044")
+
+  # 2. Untrusted .pedacito.toml cannot set sandbox_mode = "off"
+  assert "sandbox_mode" in config_mod.EXEC_FIELDS
+  cfg_u = config_mod.load(root=root, require_hardware=False)
+  assert cfg_u.sandbox_mode == "workspace-write"
+
+  # 3. Safe mode pins sandbox_mode = "read-only" even if --sandbox-mode off was requested
+  cfg_s = Config(sandbox_mode="off", sandbox=False)
+  config_mod.apply_safe_mode(cfg_s)
+  assert cfg_s.sandbox is True and cfg_s.sandbox_mode == "read-only"
+
+  # 4. Independent composition: permissive approval_policy never widens read-only sandbox
+  cfg_ro = Config(sandbox_mode="read-only", approval_policy="auto-safe", allow_write=True)
+  eng = policy.PolicyEngine(cfg_ro, root)
+  for cap in ("write", "delete", "sensitive_write"):
+      verdict = eng.evaluate(policy.PolicyRequest(cap, "a.py"))
+      assert verdict.decision == "deny" and verdict.matched_rule == "sandbox_mode:read-only"
+
+  # 5. Managed policy ceiling read-only overrides sandbox=False
+  os.environ["PEDACITO_MANAGED_POLICY"] = str(root / "managed.toml")
+  try:
+      assert sandbox.effective_sandbox_mode(Config(sandbox=False, sandbox_mode="off")) == "read-only"
+  finally:
+      os.environ.pop("PEDACITO_MANAGED_POLICY", None)
+
+  # 6. Linux bwrap args + Landlock struct/mask + macOS seatbelt profile parity
+  old_home = os.environ.get("HOME")
+  old_up = os.environ.get("USERPROFILE")
+  os.environ["HOME"] = str(root / "home")
+  os.environ["USERPROFILE"] = str(root / "home")
+  try:
+      ro_args = sandbox._bwrap_args(root, False, [], mode="read-only")
+      assert ro_args[ro_args.index(str(root)) - 1] == "--ro-bind"
+      assert "--unshare-net" in ro_args
+      assert str((root / "home" / ".ssh").resolve()) in ro_args
+      assert str((root / "home" / ".netrc").resolve()) in ro_args
+  finally:
+      if old_home is not None:
+          os.environ["HOME"] = old_home
+      else:
+          os.environ.pop("HOME", None)
+      if old_up is not None:
+          os.environ["USERPROFILE"] = old_up
+      else:
+          os.environ.pop("USERPROFILE", None)
+
+  sb = sandbox.seatbelt_profile(root, False, [], mode="read-only")
+  canon = sandbox._sbpl(sandbox._seatbelt_canonical(root))
+  assert f"(deny file-write* (subpath {canon}))" in sb
+  assert sb.index("(allow file-write*") < sb.index(f"(deny file-write* (subpath {canon}))")
+
+  assert ctypes.sizeof(sandbox_linux._LandlockPathBeneathAttr) == 12
+  fs_bits, _ = sandbox_linux._handled_access(4, False)
+  masked = sandbox_linux._mask_directory_only(fs_bits, is_dir=False)
+  assert not (masked & sandbox_linux.LANDLOCK_ACCESS_FS_READ_DIR)
+  assert masked & sandbox_linux.LANDLOCK_ACCESS_FS_READ_FILE
+  print("SANDBOX_PARITY_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `safe_cfg.txt` shows `permission_mode` pinned to `"plan"` and `sandbox_mode` pinned to `"read-only"`.
+  - Outputs `SANDBOX_PARITY_OK` and exits `0`, confirming `EXEC_FIELDS` trust gating, independent `sandbox_mode` x `approval_policy`, managed ceiling override, `bwrap` read-only + secret hiding, `seatbelt` deny-after-allow ordering, and 12-byte packed Landlock ABI layout.
+- **Cleanup:** `rm -rf /tmp/pdc_df_044`
+
+### DF-045: Fault Injection: MCP Codemode Budget/DoS Rejection, Malformed Skill Stats & `sandbox_linux` Fail-Closed Argv
+- **Category:** Fault Injection
+- **Introduced / Updated:** v0.7.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_045 && mkdir -p /tmp/pdc_df_045/.pedacito /tmp/pdc_df_045/.xdg_config
+  export XDG_CONFIG_HOME=/tmp/pdc_df_045/.xdg_config
+  echo "x = 1" > /tmp/pdc_df_045/app.py
+  ```
+- **Execution Steps:**
+  ```bash
+  # 1. Invalid CLI --sandbox-mode and --effort fail fast at parser level (exit 2)
+  pdc ask /tmp/pdc_df_045 --sandbox-mode bogus -t "x" 2>/tmp/pdc_df_045/bad_sb.err || SB_RC=$?
+  pdc ask /tmp/pdc_df_045 --effort bogus -t "x" 2>/tmp/pdc_df_045/bad_ef.err || EF_RC=$?
+  python - <<'PY'
+  import json
+  from pathlib import Path
+  from pedacito import mcp_codemode, sandbox_linux, skills
+  from pedacito.config import Config
+
+  root = Path("/tmp/pdc_df_045")
+
+  # 2. MCP Codemode call-cap + DoS bombs fail cleanly with ok=False
+  cap_cfg = Config(mcp_codemode=True, mcp_codemode_max_calls=2)
+  cap_res = mcp_codemode.run_mcp_codemode(
+      'for i in range(5):\n    mcp.call("s", "t")\n',
+      cap_cfg, call_fn=lambda s, t, a, to: "ok",
+  )
+  assert cap_res.ok is False and "cap" in cap_res.error
+
+  for bomb in (
+      "result = f\"{'a':1000000000}\"",
+      "result = [0] * 1000000",
+      "result = 1 << 1000000",
+      'result = ("a" * 1000).replace("a", "b" * 250000, -2)',
+      "result = list(range(10 ** 18))",
+      "x = []\nfor i in range(25):\n    x = [x, x]\nresult = (x == x)",
+  ):
+      r = mcp_codemode.run_mcp_codemode(bomb, Config())
+      assert r.ok is False, f"DoS guard failed for: {bomb}"
+
+  # 3. Malformed & oversized skill_stats.json recovers cleanly and enforces cap
+  stats_path = root / ".pedacito" / skills.SKILL_STATS_FILE
+  stats_path.write_text(json.dumps({
+      f"old-{i}": {"trigger_count": "not-an-int", "last_triggered_at": f"2020-01-{i % 28 + 1:02d}T00:00:00Z"}
+      for i in range(skills.MAX_SKILL_STATS_ENTRIES + 5)
+  }), encoding="utf-8")
+  skills.record_skill_triggers(root, ["fresh"])
+  saved = json.loads(stats_path.read_text(encoding="utf-8"))
+  assert len(saved) == skills.MAX_SKILL_STATS_ENTRIES and saved["fresh"]["trigger_count"] == 1
+
+  # 4. sandbox_linux._parse_argv fails closed on bogus flags, missing values, bare positionals
+  for bad_argv in (["--bogus", "--mode", "read-only", "--", "x"], ["--mode"], ["unexpected"]):
+      try:
+          sandbox_linux._parse_argv(bad_argv)
+          raise AssertionError(f"Expected SystemExit for {bad_argv}")
+      except SystemExit:
+          pass
+  mode, *_ = sandbox_linux._parse_argv(["--root", "/", "--", "x"])
+  assert mode is None
+  print("FAULT_INJECTION_V071_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `SB_RC == 2` and `EF_RC == 2` on invalid `--sandbox-mode` / `--effort` values.
+  - Outputs `FAULT_INJECTION_V071_OK` and exits `0`: MCP Codemode call caps and pre-allocation/DAG bombs fail cleanly with `ok=False`, malformed `skill_stats.json` recovers without crashing and stays capped at `MAX_SKILL_STATS_ENTRIES`, and `sandbox_linux._parse_argv` fails closed.
+- **Cleanup:** `rm -rf /tmp/pdc_df_045`
 
 ---
 

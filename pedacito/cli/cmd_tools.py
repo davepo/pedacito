@@ -757,7 +757,7 @@ def _cmd_trust(args) -> int:
 def _registry_config(args):
     """Config for registry lookups: project and user settings, no hardware."""
     from ..config import load
-    return load(root=_root(args), require_hardware=False)
+    return load(root=_root(args), require_hardware=False, warn_budgets=False)
 
 
 def _install_package_or_registry(args, scope, root, packages_mod):
@@ -788,6 +788,20 @@ def _install_package_or_registry(args, scope, root, packages_mod):
 
 
 def _cmd_pkg_registry(args) -> int:
+    """Handle registry actions, converting registry refusals to CLI errors."""
+    from .. import registry as registry_mod, safety
+    try:
+        return _cmd_pkg_registry_impl(args)
+    except registry_mod.RegistryError as exc:
+        if getattr(args, "json", False):
+            print(safety.redact(json.dumps(
+                {"ok": False, "error": str(exc)})))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_pkg_registry_impl(args) -> int:
     """`pkg search` and `pkg registry list|add|remove|sync`."""
     from dataclasses import asdict
     from .. import registry as registry_mod, safety
