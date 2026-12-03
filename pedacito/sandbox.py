@@ -248,9 +248,11 @@ def _sbpl(value: str) -> str:
 
 def _seatbelt_canonical(p: Path) -> str:
     """Canonicalize a path for Seatbelt: `/tmp` -> `/private/tmp` and `/var`
-    -> `/private/var` (macOS resolves these symlinks, and Seatbelt compares
-    against the resolved path)."""
+    -> `/private/var` on macOS (where those are symlinks and Seatbelt compares
+    against the resolved kernel path)."""
     s = str(p)
+    if sys.platform != "darwin":
+        return s
     if s == "/tmp":
         return "/private/tmp"
     if s.startswith("/tmp/"):

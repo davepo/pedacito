@@ -449,6 +449,14 @@ def main(argv: list[str] | None = None) -> None:
             _fail("private temp directory resolves to '/', refusing")
         if _add_path_rule(ruleset, str(tmp), handled_fs) < 0:
             _fail(f"landlock_add_rule({tmp}) failed")
+        # Allow writing to standard null/tty device nodes (needed by pytest
+        # capture, subprocess DEVNULL, and POSIX CLI tools).
+        dev_rw = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE
+        if abi >= 3:
+            dev_rw |= LANDLOCK_ACCESS_FS_TRUNCATE
+        for dev in ("/dev/null", "/dev/tty"):
+            if Path(dev).exists():
+                _add_path_rule(ruleset, dev, dev_rw)
         if _restrict_self(ruleset) != 0:
             _fail(f"landlock_restrict_self failed (errno {ctypes.get_errno()})")
     finally:
