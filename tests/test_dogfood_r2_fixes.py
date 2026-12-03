@@ -9,6 +9,7 @@ Pins three findings so a regression stays traceable:
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import shutil
 import sys
@@ -19,6 +20,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import checkpoints, cli  # noqa: E402
+from pedacito import config as config_mod  # noqa: E402
 from pedacito.index_store import IndexStore  # noqa: E402
 
 # A port that no test server listens on: any eager probe would fail fast.
@@ -211,3 +213,90 @@ def test_df015_acp_constructs_client_without_eager_server_check(
     assert seen["acp_root"] == project.resolve()
     assert "checked" not in seen
     assert "warmed" not in seen
+
+
+# --------------------------------------------------------------------------- #
+# Dogfood round 2 polish: registry errors, budget warnings and read-only views
+# --------------------------------------------------------------------------- #
+
+def test_df017_registry_refusal_is_clean_json(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(config_mod, "USER_CONFIG",
+                        tmp_path / "missing-config.toml")
+    code = cli.main([
+        "pkg", "registry", "add",
+        "http://insecure.example.com/registry.json", "--json",
+    ])
+    output = capsys.readouterr()
+    assert code == 2
+    payload = json.loads(output.out)
+    assert payload["ok"] is False
+    assert payload["error"]
+    assert "Traceback" not in output.out + output.err
+
+
+def test_default_budget_warning_is_silent_but_explicit_conflict_warns(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(config_mod, "USER_CONFIG",
+                        tmp_path / "missing-config.toml")
+    for field in (
+            "flat_map_token_budget", "max_gathered_chars", "context_tokens",
+            "reserve_tokens", "max_tokens_step", "profile"):
+        monkeypatch.delenv(f"PEDACITO_{field.upper()}", raising=False)
+    config_mod.load(require_hardware=False)
+    assert "[config warning]" not in capsys.readouterr().err
+
+    explicit = tmp_path / "conflicting-budgets.toml"
+    explicit.write_text(
+        "[universal]\ncontext_tokens = 8192\n"
+        "flat_map_token_budget = 5000\n",
+        encoding="utf-8",
+    )
+    config_mod.load(explicit=explicit, require_hardware=False, use_env=False)
+    assert "[config warning]" in capsys.readouterr().err
+
+
+def test_df022_reopen_and_gc_dry_run_leave_sessions_db_unchanged(
+        tmp_path, capsys):
+    from pedacito.session_store import SessionStore
+
+    with SessionStore(tmp_path) as store:
+        store.create_session(title="read-only check")
+    with SessionStore(tmp_path) as store:
+        assert store._conn.total_changes == 0
+
+    db_path = tmp_path / ".pedacito" / "sessions.db"
+    before = hashlib.sha256(db_path.read_bytes()).hexdigest()
+    assert cli.main([
+        "sessions", "gc", "--dry-run", "--json", "--project", str(tmp_path),
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["dry_run"] is True
+    after = hashlib.sha256(db_path.read_bytes()).hexdigest()
+    assert after == before
+
+
+def test_df013_tree_json_lists_branches_for_each_session_after_clone(
+        tmp_path, capsys):
+    from pedacito.config import Config
+    from pedacito.session_store import SessionStore
+    from pedacito.tui import TuiSession
+
+    with SessionStore(tmp_path) as store:
+        original = store.create_session(title="branch source")
+        store.append_turn(original.session_id, "user", "start")
+
+    tui = TuiSession(tmp_path, Config(), headless=True,
+                     stdout=io.StringIO())
+    try:
+        tui.handle_line("/fork alt-branch")
+        tui.handle_line("/clone")
+    finally:
+        tui.close()
+
+    assert cli.main(["tree", str(tmp_path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert {"session_id", "project_root", "tree", "branches", "turns",
+            "sessions", "count"} <= set(payload)
+    original_row = next(
+        row for row in payload["sessions"]
+        if row["session_id"] == original.session_id)
+    assert "alt-branch" in original_row["branches"]

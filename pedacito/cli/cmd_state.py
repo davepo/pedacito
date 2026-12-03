@@ -310,7 +310,9 @@ def _cmd_tree(args) -> int:
                         {"session_id": rec.session_id, "title": rec.title,
                          "mode": rec.mode, "active_branch": rec.active_branch,
                          "head_turn_id": rec.head_turn_id,
-                         "updated_at": rec.updated_at}
+                         "updated_at": rec.updated_at,
+                         "branches": [b.branch_name for b in
+                                      store.list_branches(rec.session_id)]}
                         for rec in records
                     ],
                     # Structured lineage beside the rendered ASCII tree, so

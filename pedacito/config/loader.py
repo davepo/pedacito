@@ -728,8 +728,17 @@ def load(root: Path | None = None, explicit: Path | None = None,
     # Non-fatal: budgets that cannot fit the context window cause truncation
     # errors. `pedacito how` opts out: it uses its own excerpt budget.
     if warn_budgets:
-        for warning in _budgets.budget_warnings(cfg):
-            print(f"[config warning] {warning}", file=sys.stderr)
+        budget_fields = (
+            "flat_map_token_budget", "max_gathered_chars",
+            "context_tokens", "reserve_tokens", "max_tokens_step",
+        )
+        has_explicit_budget = any(
+            _budgets._is_explicit_limit(
+                cfg.sources.get(field, "default"))
+            for field in budget_fields)
+        if has_explicit_budget:
+            for warning in _budgets.budget_warnings(cfg):
+                print(f"[config warning] {warning}", file=sys.stderr)
         blind = _endpoints.cost_blind_warning(cfg)
         if blind:
             print(f"[config warning] {blind}", file=sys.stderr)

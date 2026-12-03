@@ -263,9 +263,14 @@ class SessionStore:
             except (TypeError, ValueError):
                 prev_version = 0
             self._migrate(prev_version)
-            self._conn.execute(
-                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
-                ("schema_version", str(SCHEMA_VERSION)))
+            row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+            ).fetchone()
+            if row is None or str(row[0]) != str(SCHEMA_VERSION):
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) "
+                    "VALUES (?, ?)",
+                    ("schema_version", str(SCHEMA_VERSION)))
             self._conn.commit()
 
     # -- lifecycle ---------------------------------------------------------
