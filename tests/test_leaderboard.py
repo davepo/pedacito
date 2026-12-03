@@ -57,7 +57,9 @@ def test_build_submission_aggregates_metrics():
     assert entry.tokens_per_solved == 1500.0
     assert entry.wall_clock_s == 15.0
     assert entry.kv_cache_hit_pct == pytest.approx(25.0)
-    assert entry.peak_vram_gb == 12.0
+    # DF-034: --vram-gb records GPU capacity, not the measured peak.
+    assert entry.vram_gb == 12.0
+    assert entry.peak_vram_gb == 0.0
     assert entry.recorded_at.endswith("Z")
     assert len(entry.provenance_sha256) == 64
 

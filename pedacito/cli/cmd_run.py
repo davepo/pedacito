@@ -359,6 +359,22 @@ def _ask_diff_since(root, holder) -> tuple[list[str], str]:
         return [], ""
 
 
+def _schema_rejection_note(cfg, tr) -> str:
+    """One concise, redacted line explaining why no structured edit landed.
+
+    The validator already emits `schema_rejection` events; without this the CLI
+    only showed `[no edit blocks in the reply]` and the model's actual refusal
+    reason (read-gate, unknown symbol, syntax, ...) was invisible.
+    """
+    reasons = [str(r).strip()
+               for r in (getattr(tr, "schema_rejections", None) or [])
+               if str(r).strip()]
+    if not reasons:
+        return ""
+    reason = loop.safe_text(" ".join(reasons[-1].split()), cfg)
+    return f"  [last edit rejection: {reason[:400]}]"
+
+
 def _ask_task_ok(args, cfg, tr, verify_passed, verify_ran: bool) -> bool:
     """Task success for the JSON verdict. It is deliberately not the process
     exit code: without `--strict` a red impacted-test gate still exits 0 but
@@ -728,7 +744,8 @@ def _cmd_goal(args, cfg, client, idx, root: Path, *, mirror=None) -> int:
                  "verifier_reason": i.verifier_reason,
                  "changed_files": list(i.changed_files),
                  "cost_usd": i.cost_usd, "elapsed_s": i.elapsed_s,
-                 "failure_fingerprint": i.failure_fingerprint}
+                 "failure_fingerprint": i.failure_fingerprint,
+                 "gate_report": i.gate_report}
                 for i in result.iterations
             ],
             "total_cost_usd": result.total_cost_usd,
@@ -1085,6 +1102,6 @@ def _prepare_recipe_run(args):
 
 
 
-__all__ = ['_switch_profile', '_chat_command', 'prompts_pack', 'prompts_fingerprint', '_confirm_plan', '_auto_mode_nudge', '_wants_review', '_strict_replay_error', '_ask_verify_command', '_ask_workspace_snapshot', '_ask_result_changes', '_ask_diff_since', '_ask_task_ok', '_safe_mode_policy_refusal', '_ask_verify_outcome', '_tests_status', '_strict_task_error', '_refine_task_text', '_cmd_auto', '_cmd_goal', '_looks_like_plan_arg', '_plan_cli_targets', '_load_plan_index', '_init_plan', '_cmd_plan', '_cmd_explain', '_recipe_payload', '_recipe_variables', '_cmd_recipe', '_prepare_recipe_run']
+__all__ = ['_switch_profile', '_chat_command', 'prompts_pack', 'prompts_fingerprint', '_confirm_plan', '_auto_mode_nudge', '_wants_review', '_strict_replay_error', '_ask_verify_command', '_ask_workspace_snapshot', '_ask_result_changes', '_ask_diff_since', '_schema_rejection_note', '_ask_task_ok', '_safe_mode_policy_refusal', '_ask_verify_outcome', '_tests_status', '_strict_task_error', '_refine_task_text', '_cmd_auto', '_cmd_goal', '_looks_like_plan_arg', '_plan_cli_targets', '_load_plan_index', '_init_plan', '_cmd_plan', '_cmd_explain', '_recipe_payload', '_recipe_variables', '_cmd_recipe', '_prepare_recipe_run']
 
 _common.forward_handlers(globals(), __all__)

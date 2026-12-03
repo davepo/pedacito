@@ -1324,11 +1324,17 @@ def _main(argv=None) -> int:
                         print(f"ERROR: NOTHING APPLIED: {len(results)}/"
                               f"{len(results)} edit block(s) failed; zero "
                               "files were changed", file=sys.stderr)
+                        rejection = _schema_rejection_note(cfg, tr)
+                        if rejection:
+                            print(rejection, file=sys.stderr)
                         elog.emit("exit", code=1)
                         return _finish(1, ok=False)
                     if getattr(tr, "unaccepted", None):
                         print("ERROR: NOTHING APPLIED: no task clause was "
                               "addressed by an edit", file=sys.stderr)
+                        rejection = _schema_rejection_note(cfg, tr)
+                        if rejection:
+                            print(rejection, file=sys.stderr)
                         elog.emit("exit", code=1)
                         return _finish(1, ok=False)
             elog.emit("exit", code=0)

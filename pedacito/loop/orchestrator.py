@@ -598,6 +598,9 @@ _DISABLED_TOOL_BLOCKER_RES = (
 )
 _MISSING_BINARY_BLOCKER_RES = (
     re.compile(r"\bCreateProcessAsUserW failed\s*\(winerror\s*2\)", re.IGNORECASE),
+    # Bare Python OSError text: `[WinError 2] The system cannot find the file
+    # specified` (no CreateProcessAsUserW prefix).
+    re.compile(r"\bwinerror\s*2\b", re.IGNORECASE),
     re.compile(r"\bexecutable\s+not\s+found\b", re.IGNORECASE),
     re.compile(r"\bcommand\s+not\s+found\b", re.IGNORECASE),
     re.compile(
@@ -1574,7 +1577,9 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
                       budget_hit=bool(getattr(res, "stop_reason", "") in (
                           "max_task_seconds", "max_task_completion_tokens",
                           "max_total_model_calls")),
-                      budget_reason=str(getattr(res, "stop_reason", "") or ""))
+                      budget_reason=str(getattr(res, "stop_reason", "") or ""),
+                      schema_rejections=list(
+                          getattr(agent, "schema_rejections", None) or []))
 
 
 def _bind_task_checkpoints(tr, pre_entry, post_entry) -> None:
@@ -2570,7 +2575,9 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                       budget_reason=str(getattr(agent, "_task_budget_hit", "")
                                         or ""),
                       clauses=clauses, clause_texts=clause_texts,
-                      unaccepted=unaccepted, ok=task_ok)
+                      unaccepted=unaccepted, ok=task_ok,
+                      schema_rejections=list(
+                          getattr(agent, "schema_rejections", None) or []))
 
 
 # Corrective re-runs are one-shot: a second identical failure is a verdict,

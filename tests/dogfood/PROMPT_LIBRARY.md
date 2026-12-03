@@ -1,17 +1,17 @@
 # Pedacito Canonical Dogfooding Prompt Library
 
 <!--
-last_audited_version: 0.7.0
+last_audited_version: 0.7.1
 last_updated: 2026-12-02
 total_scenarios: 38
 -->
 
-- **last_audited_version:** `0.7.0`
+- **last_audited_version:** `0.7.1`
 - **last_updated:** `2026-12-02`
 - **total_scenarios:** `38`
 
 > **Runner Instructions (for fast worker subagents such as `DeepSeek-V4.1-Flash`):**
-> Execute each scenario independently inside an isolated `/tmp/pdc_df_XXX` directory. Never modify the main repository checkout. Always isolate `XDG_CONFIG_HOME` and `XDG_STATE_HOME` inside `/tmp/pdc_df_XXX` when running commands that read or write user config/state. Where a scenario needs a model server, the Sandbox Setup starts a tiny loopback mock OpenAI-compatible server (no external network or API key required). Record any failed assertion using the **Bug Report Entry Template** at the bottom of this file.
+> Execute each scenario independently inside an isolated `/tmp/pdc_df_XXX` directory. Never modify the main repository checkout. Always isolate `XDG_CONFIG_HOME` and `XDG_STATE_HOME` inside `/tmp/pdc_df_XXX` when running commands that read or write user config/state. **On Windows also isolate `APPDATA` and `LOCALAPPDATA`** (e.g. `$env:APPDATA = "/tmp/pdc_df_XXX/AppData/Roaming"; $env:LOCALAPPDATA = "/tmp/pdc_df_XXX/AppData/Local"`): `pedacito/config/paths.py` resolves the user config, trust store and `how` corpus from those variables, not from the XDG ones, so an unisolated host `%APPDATA%\pedacito\config.toml` leaks `allow_shell`/`allow_write` into the sandbox. (If `pdc` or its dependencies are installed in Python user-site under `%APPDATA%\Python`, run from a virtualenv or add that site-packages dir to `PYTHONPATH`; otherwise changing `APPDATA` hides the installed modules.) Where a scenario needs a model server, the Sandbox Setup starts a tiny loopback mock OpenAI-compatible server (no external network or API key required). Record any failed assertion using the **Bug Report Entry Template** at the bottom of this file.
 
 ---
 
@@ -22,7 +22,7 @@ total_scenarios: 38
 - **Introduced / Updated:** v0.4.2
 - **Sandbox Setup:**
   ```bash
-  rm -rf /tmp/pdc_df_001 && mkdir -p /tmp/pdc_df_001/.xdg_config /tmp/pdc_df_001/.xdg_state
+  rm -rf /tmp/pdc_df_001 /tmp/pdc_df_001_logs && mkdir -p /tmp/pdc_df_001/.xdg_config /tmp/pdc_df_001/.xdg_state /tmp/pdc_df_001_logs
   export XDG_CONFIG_HOME=/tmp/pdc_df_001/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_001/.xdg_state
   cat > /tmp/pdc_df_001/calc.py <<'EOF'
   def add(a: int, b: int) -> int:
@@ -33,6 +33,18 @@ total_scenarios: 38
   from http.server import BaseHTTPRequestHandler, HTTPServer
 
   MODE = sys.argv[2]  # "good" or "bad_syntax"
+  STEPS = [0]
+
+  def schema_kind(body):
+      # The engine names EVERY json_schema request "pedacito_action"; the
+      # schema SHAPE distinguishes a gather step from the structured answer.
+      js = (body.get("response_format") or {}).get("json_schema") or {}
+      props = ((js.get("schema") or {}).get("properties") or {})
+      if "intents" in props and "edits" in props:
+          return "structured_edits"
+      if "action" in props:
+          return "pedacito_action"
+      return ""
 
   class H(BaseHTTPRequestHandler):
       def log_message(self, *a): pass
@@ -42,22 +54,31 @@ total_scenarios: 38
       def do_POST(self):
           n = int(self.headers.get("Content-Length", 0))
           body = json.loads(self.rfile.read(n) or b"{}")
-          msgs = body.get("messages", [])
-          # First call is gather step -> return done
-          if len(msgs) <= 2 and any("action" in str(m.get("content","")) for m in msgs):
-              content = json.dumps({"reasoning": "ready", "action": "done"})
-          elif MODE == "bad_syntax":
+          schema = schema_kind(body)
+          if schema == "structured_edits":
+              # v0.7 strict structured reply: intents/edits are OBJECTS with
+              # the exact keys the schema requires.
+              replacement = ("def add(a: int, b: int) -> int:\n    return a + ("
+                             if MODE == "bad_syntax" else
+                             "def add(a: int, b: int) -> int:\n    return a + b + 0")
               content = json.dumps({
                   "version": 1,
-                  "intents": ["break syntax"],
-                  "edits": [{"file": "calc.py", "search": "return a + b", "replace": "return a + ("}]
+                  "intents": [{"file": "calc.py", "symbol": "add",
+                               "why": "make add return a + b + 0"}],
+                  "edits": [{"edit_action": "replace_symbol", "file": "calc.py",
+                             "symbol": "add", "search": "",
+                             "replacement": replacement}],
               })
+          elif schema == "pedacito_action":
+              # The structured read-gate requires a read of the edited lines.
+              STEPS[0] += 1
+              if STEPS[0] == 1:
+                  content = json.dumps({"reasoning": "read add", "action": "read",
+                                        "file": "calc.py", "start": 1, "end": 2})
+              else:
+                  content = json.dumps({"reasoning": "ready", "action": "done"})
           else:
-              content = json.dumps({
-                  "version": 1,
-                  "intents": ["update add"],
-                  "edits": [{"file": "calc.py", "search": "return a + b", "replace": "return a + b + 0"}]
-              })
+              content = "ok"     # connectivity / index-summary probes
           resp = {"choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
                   "usage": {"prompt_tokens": 50, "completion_tokens": 20}}
           raw = json.dumps(resp).encode()
@@ -84,18 +105,21 @@ total_scenarios: 38
   python /tmp/pdc_df_001/mock_server.py "$PORT" bad_syntax &
   SRV_PID=$!
   sleep 0.4
-  pdc ask /tmp/pdc_df_001 --config /tmp/pdc_df_001/cfg.toml --url "http://127.0.0.1:$PORT/v1" --model mock-7b -t "update add in calc.py" --apply --json > /tmp/pdc_df_001/bad.json || BAD_RC=$?
+  # Logs live OUTSIDE the project: a file written under /tmp/pdc_df_001 during
+  # the run is itself recorded in `files_changed`.
+  pdc ask /tmp/pdc_df_001 --config /tmp/pdc_df_001/cfg.toml --url "http://127.0.0.1:$PORT/v1" --model mock-7b -t "update add in calc.py" --apply --json > /tmp/pdc_df_001_logs/bad.json 2>/tmp/pdc_df_001_logs/bad.err || BAD_RC=$?
   kill "$SRV_PID" 2>/dev/null || true
   python /tmp/pdc_df_001/mock_server.py "$PORT" good &
   SRV_PID=$!
   sleep 0.4
-  pdc ask /tmp/pdc_df_001 --config /tmp/pdc_df_001/cfg.toml --url "http://127.0.0.1:$PORT/v1" --model mock-7b -t "update add in calc.py" --apply --json > /tmp/pdc_df_001/good.json
+  pdc ask /tmp/pdc_df_001 --config /tmp/pdc_df_001/cfg.toml --url "http://127.0.0.1:$PORT/v1" --model mock-7b -t "update add in calc.py" --apply --json > /tmp/pdc_df_001_logs/good.json
   kill "$SRV_PID" 2>/dev/null || true
   ```
 - **Pass Assertions:**
-  - After the `bad_syntax` run, `/tmp/pdc_df_001/calc.py` still contains `return a + b` (syntax gate + atomic rollback prevented broken syntax from landing on disk), and `bad.json` reports `"ok": false` and `"files_changed": []`.
-  - After the `good` run, `good.json` parses as a single JSON object with `"ok": true` and `"files_changed": ["calc.py"]`, and `calc.py` parses cleanly via `python -m py_compile /tmp/pdc_df_001/calc.py`.
-- **Cleanup:** `rm -rf /tmp/pdc_df_001`
+  - After the `bad_syntax` run, `/tmp/pdc_df_001/calc.py` still contains `return a + b` (syntax gate + atomic rollback prevented broken syntax from landing on disk), and `/tmp/pdc_df_001_logs/bad.json` reports `"ok": false` and `"files_changed": []`.
+  - `/tmp/pdc_df_001_logs/bad.err` shows the validator's actual reason (`[last edit rejection: ...]`, e.g. the syntax error) instead of only `[no edit blocks in the reply]` + `ERROR: NOTHING APPLIED`.
+  - After the `good` run, `/tmp/pdc_df_001_logs/good.json` parses as a single JSON object with `"ok": true` and `"files_changed": ["calc.py"]`, and `calc.py` parses cleanly via `python -m py_compile /tmp/pdc_df_001/calc.py`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_001 /tmp/pdc_df_001_logs`
 
 ### DF-002: Byte-Identical KV-Cache Prefix & `pdc prompt --explain / --compare` Provenance
 - **Category:** Core Loop
@@ -114,6 +138,16 @@ total_scenarios: 38
   from http.server import BaseHTTPRequestHandler, HTTPServer
   PREFIXES = []
   STEP = [0]
+
+  def schema_kind(body):
+      js = (body.get("response_format") or {}).get("json_schema") or {}
+      props = ((js.get("schema") or {}).get("properties") or {})
+      if "intents" in props and "edits" in props:
+          return "structured_edits"
+      if "action" in props:
+          return "pedacito_action"
+      return ""
+
   class H(BaseHTTPRequestHandler):
       def log_message(self, *a): pass
       def do_GET(self):
@@ -123,16 +157,18 @@ total_scenarios: 38
           n = int(self.headers.get("Content-Length", 0))
           body = json.loads(self.rfile.read(n) or b"{}")
           msgs = body.get("messages", [])
-          if len(msgs) >= 2:
+          # Only GATHER-STEP requests share a KV prefix. The connectivity probe
+          # and the index-summary call are separate prompts with their own
+          # system/user pair, so logging them made prefixes[0] != prefixes[1].
+          if schema_kind(body) == "pedacito_action" and len(msgs) >= 2:
               PREFIXES.append(json.dumps(msgs[:2], sort_keys=True))
-          STEP[0] += 1
-          if STEP[0] == 1:
-              c = json.dumps({"reasoning": "read app", "action": "read", "file": "app.py", "start": 1, "end": 5})
-          elif STEP[0] == 2:
-              c = json.dumps({"reasoning": "done", "action": "done"})
+              STEP[0] += 1
+              if STEP[0] == 1:
+                  c = json.dumps({"reasoning": "read app", "action": "read", "file": "app.py", "start": 1, "end": 5})
+              else:
+                  c = json.dumps({"reasoning": "done", "action": "done"})
           else:
-              STEP[0] = 0
-              c = "No edits requested; greet returns formatted string."
+              c = "ok"       # connectivity / index-summary probes
           raw = json.dumps({"choices": [{"message": {"role": "assistant", "content": c}, "finish_reason": "stop"}],
                             "usage": {"prompt_tokens": 120, "completion_tokens": 15}}).encode()
           self.send_response(200); self.send_header("Content-Type", "application/json")
@@ -157,7 +193,7 @@ total_scenarios: 38
   pdc prompt --explain --last /tmp/pdc_df_002 --compare "$RUN_1" --json > /tmp/pdc_df_002/prompt_explain.json
   ```
 - **Pass Assertions:**
-  - Within each gather loop, `messages[0:2]` recorded in `/tmp/pdc_df_002/prefixes.json` across step 1 and step 2 are byte-identical (`prefixes[0] == prefixes[1]`).
+  - Within each gather loop, `messages[0:2]` recorded in `/tmp/pdc_df_002/prefixes.json` across step 1 and step 2 are byte-identical (`prefixes[0] == prefixes[1]`). The mock records **only gather-step requests** (schema properties contain `action`, i.e. the step schema), not the connectivity probe or index-summary call.
   - `pdc prompt --explain --last ... --compare ... --json` exits `0`, includes `"ok": true`, `"report"`, `"compare"`, and `"diff"` keys, and contains **zero** source code or `sk-proj-` secret text (`grep -q "sk-proj-" /tmp/pdc_df_002/prompt_explain.json` fails).
 - **Cleanup:** `rm -rf /tmp/pdc_df_002`
 
@@ -168,6 +204,10 @@ total_scenarios: 38
   ```bash
   rm -rf /tmp/pdc_df_003 && mkdir -p /tmp/pdc_df_003/.pedacito /tmp/pdc_df_003/.xdg_config /tmp/pdc_df_003/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_003/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_003/.xdg_state
+  # Windows resolves user config/trust/caches from APPDATA/LOCALAPPDATA (not XDG).
+  # Isolating them keeps a host %APPDATA%\pedacito\config.toml out of the sandbox.
+  mkdir -p /tmp/pdc_df_003/AppData/Roaming /tmp/pdc_df_003/AppData/Local
+  export APPDATA=/tmp/pdc_df_003/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_003/AppData/Local
   cat > /tmp/pdc_df_003/.pedacito.toml <<'EOF'
   allow_shell = true
   allow_write = true
@@ -210,32 +250,47 @@ total_scenarios: 38
 - **Execution Steps:**
   ```bash
   python - <<'PY'
+  import threading
   from pathlib import Path
-  from pedacito import policy, sandbox, workspace
+  from pedacito import sandbox, workspace
+  from pedacito.config import Config
 
   root = Path("/tmp/pdc_df_004")
-  # 1. Verify D14 unattended hard gate raises SandboxRefused when no backend is active
-  orig_probe = sandbox.probe_backend
-  sandbox.probe_backend = lambda *a, **kw: ("unavailable", "forced unavailable in test")
+  # 1. Verify the D14 unattended hard gate raises SandboxRefused when no
+  #    sandbox backend is active (v0.7 API: enforce_unattended_gate(cfg)).
+  orig_backend = sandbox.backend_name
+  sandbox.backend_name = lambda: ""
   try:
+      cfg = Config(permission_mode="workspace-write", approval_policy="never",
+                   sandbox=True, sandbox_strict=True)
       try:
-          sandbox.require_unattended_sandbox(root, permission_mode="workspace-write", approval_policy="never", sandbox_enabled=True)
+          sandbox.enforce_unattended_gate(cfg)
           raise AssertionError("Expected SandboxRefused")
       except sandbox.SandboxRefused:
           pass
   finally:
-      sandbox.probe_backend = orig_probe
+      sandbox.backend_name = orig_backend
 
-  # 2. Verify ProjectLockManager refuses concurrent writer with ProjectBusy
+  # 2. ProjectLockManager refuses a concurrent WRITER THREAD with ProjectBusy
+  #    (same-thread re-entry is deliberately allowed, so use a second thread).
+  outcome = {}
   workspace.acquire_lock(root)
-  try:
+  def _second_writer():
       try:
           workspace.acquire_lock(root)
-          raise AssertionError("Expected ProjectBusy")
+          outcome["state"] = "ACQUIRED"
       except workspace.ProjectBusy:
-          pass
-  finally:
-      workspace.release_lock(root)
+          outcome["state"] = "BUSY"
+      finally:
+          try:
+              workspace.release_lock(root)
+          except Exception:
+              pass
+  t = threading.Thread(target=_second_writer)
+  t.start()
+  t.join(10)
+  workspace.release_lock(root)
+  assert outcome.get("state") == "BUSY", f"Expected ProjectBusy, got {outcome}"
   print("D14_AND_LOCK_OK")
   PY
   ```
@@ -258,10 +313,10 @@ total_scenarios: 38
   ```
 - **Execution Steps:**
   ```bash
-  CP1=$(python -c "from pathlib import Path; from pedacito import checkpoints; print(checkpoints.create(Path('/tmp/pdc_df_005'), mode='manual', label='cp1').id)")
+  CP1=$(python -c "from pathlib import Path; from pedacito import checkpoints; print(checkpoints.create_checkpoint(Path('/tmp/pdc_df_005'), mode='manual', label='cp1')['id'])")
   echo "v = 2" > /tmp/pdc_df_005/a.py
   echo "w = 2" > /tmp/pdc_df_005/b.py
-  CP2=$(python -c "from pathlib import Path; from pedacito import checkpoints; print(checkpoints.create(Path('/tmp/pdc_df_005'), mode='task', label='cp2').id)")
+  CP2=$(python -c "from pathlib import Path; from pedacito import checkpoints; print(checkpoints.create_checkpoint(Path('/tmp/pdc_df_005'), mode='task', label='cp2')['id'])")
   pdc checkpoints /tmp/pdc_df_005 --json > /tmp/pdc_df_005/cps.json
   pdc checkout "$CP1" /tmp/pdc_df_005 --file a.py
   # Move git HEAD after checkpoint and test undo refusal without --force
@@ -405,20 +460,25 @@ total_scenarios: 38
   ```bash
   rm -rf /tmp/pdc_df_011 && mkdir -p /tmp/pdc_df_011/.xdg_config /tmp/pdc_df_011/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_011/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_011/.xdg_state
+  mkdir -p /tmp/pdc_df_011/AppData/Roaming /tmp/pdc_df_011/AppData/Local
+  export APPDATA=/tmp/pdc_df_011/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_011/AppData/Local
   echo "ANTHROPIC_API_KEY=sk-ant-secret-99999999999999999999" > /tmp/pdc_df_011/.env
   echo "def ok(): return 1" > /tmp/pdc_df_011/app.py
   ```
 - **Execution Steps:**
   ```bash
   pdc pkg install pedacito-python --scope project --root /tmp/pdc_df_011 --json > /tmp/pdc_df_011/pkg_install.json
-  pdc pkg list --root /tmp/pdc_df_011 --json > /tmp/pdc_df_011/pkg_list.json
-  pdc pkg audit pedacito-python --scope project --root /tmp/pdc_df_011 --json > /tmp/pdc_df_011/pkg_audit.json
   pdc trust --package pedacito-python --root /tmp/pdc_df_011 --yes
+  pdc pkg list --root /tmp/pdc_df_011 --json > /tmp/pdc_df_011/pkg_list.json
+  # Audit BY NAME after trusting: it must inspect the INSTALLED package (the
+  # lockfile-pinned copy), never the bundled starter pack of the same name.
+  pdc pkg audit pedacito-python --scope project --root /tmp/pdc_df_011 --json > /tmp/pdc_df_011/pkg_audit.json
   pdc doctor /tmp/pdc_df_011 --bundle /tmp/pdc_df_011/diag.zip --json > /tmp/pdc_df_011/doctor_bundle.json
   ```
 - **Pass Assertions:**
-  - `pkg_list.json` shows `pedacito-python` tagged with `project` scope.
+  - `pkg_list.json` shows `pedacito-python` tagged with `project` scope and `"trusted": true`.
   - `pdc trust --package pedacito-python` pins the package checksum cleanly.
+  - `pkg_audit.json` reports `"trusted": true` with no "not trusted" warning: auditing by name resolves the installed, pinned package, not the bundled starter pack.
   - `/tmp/pdc_df_011/diag.zip` is created, exits `0`, and inspecting its entries confirms zero `.env`, zero `app.py` source, and zero `sk-ant-secret-` strings inside the ZIP.
 - **Cleanup:** `rm -rf /tmp/pdc_df_011`
 
@@ -449,7 +509,14 @@ total_scenarios: 38
   # 2. Verify GUI static assets contain zero external CDN script/stylesheet links
   static_dir = Path(pedacito.__file__).parent / "gui" / "static"
   index_html = (static_dir / "index.html").read_text(encoding="utf-8")
-  assert "https://" not in index_html and "http://" not in index_html, "External CDN URL in index.html"
+  # Check actual remote RESOURCE references, not every "http://" substring: the
+  # inline favicon is a data:image/svg+xml URI whose payload carries the SVG
+  # xmlns namespace ("http://www.w3.org/2000/svg"), which is not a fetch.
+  import re as _re
+  remote_refs = _re.findall(
+      r'(?:src|href)\s*=\s*["\'](?:https?:)?//[^"\']+', index_html)
+  assert not remote_refs, f"External CDN resources in index.html: {remote_refs[:3]}"
+  assert "<script src=" not in index_html, "External <script> in index.html"
   print("ZERO_BLOAT_OFFLINE_OK")
   PY
   ```
@@ -472,12 +539,15 @@ total_scenarios: 38
 
   root = Path("/tmp/pdc_df_013")
   store = session_store.SessionStore(root)
-  sid = store.create_session(title="initial session")
-  cp1 = checkpoints.create(root, mode="task", label="t1").id
-  t1 = store.append_turn(sid, role="user", content="step one", checkpoint_id=cp1)
+  # v0.7 API: create_session returns a SessionRecord (.session_id),
+  # create_checkpoint returns a dict, append_turn returns a TurnNode.
+  sid = store.create_session(title="initial session").session_id
+  cp1 = checkpoints.create_checkpoint(root, mode="task", label="t1")["id"]
+  t1 = store.append_turn(sid, role="user", content="step one", checkpoint_id=cp1).turn_id
   Path(root / "main.py").write_text("x = 2\n", encoding="utf-8")
-  cp2 = checkpoints.create(root, mode="task", label="t2").id
-  t2 = store.append_turn(sid, role="assistant", content="step two", parent_turn_id=t1, checkpoint_id=cp2)
+  cp2 = checkpoints.create_checkpoint(root, mode="task", label="t2")["id"]
+  t2 = store.append_turn(sid, role="assistant", content="step two", parent_turn_id=t1, checkpoint_id=cp2).turn_id
+  store.close()
   print(sid, t1, t2)
   PY
   ```
@@ -488,8 +558,9 @@ total_scenarios: 38
   pdc tree /tmp/pdc_df_013 --json > /tmp/pdc_df_013/tree_after.json
   ```
 - **Pass Assertions:**
-  - `tree.json` exits `0` and shows the session lineage with `t1 -> t2` and checkpoint IDs.
+  - `tree.json` exits `0` and shows the session lineage with `t1 -> t2` and checkpoint IDs; its structured `"turns"` array contains both turn ids and its `"branches"` array contains `main`.
   - Headless TUI `/fork alt-branch` and `/clone` succeed cleanly, and `tree_after.json` shows the new branch and cloned session in `.pedacito/sessions.db`.
+  - `/fork alt-branch` with NO turn id starts at the active branch's head: the `alt-branch` row has non-null `head_turn_id == fork_turn_id` (the last turn id), and switching to it keeps the prior conversation (`lineage` length 2), not an empty context.
 - **Cleanup:** `rm -rf /tmp/pdc_df_013`
 
 ### DF-014: Plan Validation (`pdc plan --init / --check --impact`), Cycle Detection & `pdc goal`
@@ -522,6 +593,7 @@ total_scenarios: 38
   ```
 - **Pass Assertions:**
   - `pdc plan --init` writes `PLAN.md` and `ok_plan.json` exits `0`.
+  - Numbered checklists (`1. [ ] ...`) are executable plans, exactly like `- [ ] ...`: neither fixture may produce `"code": "invalid_plan"`.
   - `cycle_plan.md` exits `1` (`CYC_RC == 1`) and names both cyclic tasks (`1` and `2`) in the findings.
   - `escape_plan.md` exits `1` or `2` (`ESC_RC != 0`) flagging the `..` path traversal before execution.
 - **Cleanup:** `rm -rf /tmp/pdc_df_014`
@@ -557,13 +629,25 @@ total_scenarios: 38
 - **Execution Steps:**
   ```bash
   python - <<'PY'
-  from pedacito import taint, policy
-  t = taint.TaintTracker(mode="strict")
-  t.record_observation(source="web_search", content="normal search snippet")
-  assert t.is_quarantined() is True, "strict mode must quarantine after any external observation"
-  eng = policy.PolicyEngine(permission_mode="workspace-write", approval_policy="auto-safe")
-  verdict = eng.decide("shell", "pytest -q", tainted=t.is_quarantined())
-  assert verdict.decision != "allow", f"tainted turn must not auto-approve shell: {verdict}"
+  from pathlib import Path
+  from pedacito import policy, session_ctx, taint
+  from pedacito.config import Config
+
+  # v0.7 API: strict mode is a Config field, the tracker lives on the bound
+  # SessionContext, and PolicyEngine takes (cfg, root) + .evaluate(PolicyRequest).
+  cfg = Config(taint_mode="strict", permission_mode="ask",
+               approval_policy="auto-safe", allow_shell=True)
+  # The tracker reads taint_mode from the BOUND session's cfg.
+  sess = session_ctx.SessionContext(session_id="ses_dogfood_016", cfg=cfg,
+                                    root=Path("/tmp/pdc_df_016"))
+  with session_ctx.use_session(sess):
+      taint.mark_tainted("web_search", "normal search snippet")
+      assert taint.current_tracker().quarantined is True, \
+          "strict mode must quarantine after any external observation"
+      eng = policy.engine_for(cfg, Path("/tmp/pdc_df_016"))
+      verdict = eng.evaluate(policy.PolicyRequest("run", "pytest -q"))
+      assert verdict.decision != "allow", \
+          f"tainted turn must not auto-approve shell: {verdict}"
   print("TAINT_STRICT_OK")
   PY
   printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | pdc mcp serve --root /tmp/pdc_df_016 --read-only > /tmp/pdc_df_016/mcp_serve.jsonl
@@ -571,6 +655,7 @@ total_scenarios: 38
 - **Pass Assertions:**
   - Python check prints `TAINT_STRICT_OK` verifying `taint_mode = "strict"` blocks `auto-safe` shell approval.
   - `pdc mcp serve --root ... --read-only` returns valid JSON-RPC responses on stdout listing only read-only tools (zero mutating tools exposed).
+  - The `initialize` reply's `serverInfo.version` equals the installed `pdc --version` / `pedacito.__version__` (`0.7.x`), not a hardcoded older string.
 - **Cleanup:** `rm -rf /tmp/pdc_df_016`
 
 ### DF-017: Static Plugin Registry (`pdc pkg registry`), SHA-256 Verification & Plain-HTTP Refusal
@@ -581,23 +666,27 @@ total_scenarios: 38
   rm -rf /tmp/pdc_df_017 && mkdir -p /tmp/pdc_df_017/.xdg_config /tmp/pdc_df_017/.xdg_state /tmp/pdc_df_017/reg/hello_pkg
   export XDG_CONFIG_HOME=/tmp/pdc_df_017/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_017/.xdg_state
   cat > /tmp/pdc_df_017/reg/hello_pkg/pedacito-package.toml <<'EOF'
+  schema_version = 1
   name = "hello-pkg"
   version = "0.1.0"
   kind = "skill"
   description = "Sample local registry skill"
   capabilities = []
-  min_pedacito_version = "0.5.0"
+  min_pedacito_version = "0.7.0"
   EOF
   python - <<'PY'
   import json
   from pathlib import Path
   from pedacito import packages
   pkg_dir = Path("/tmp/pdc_df_017/reg/hello_pkg")
-  sha = packages.tree_sha256(pkg_dir) if hasattr(packages, "tree_sha256") else ""
-  from pedacito import registry
-  if not sha and hasattr(registry, "compute_tree_sha256"):
-      sha = registry.compute_tree_sha256(pkg_dir)
-  reg = {"schema_version": 1, "packages": [{"name": "hello-pkg", "version": "0.1.0", "description": "Sample", "tags": ["demo"], "capabilities": [], "source": str(pkg_dir), "tree_sha256": sha}]}
+  # v0.7: the tree digest helper is private `_tree_sha256`; there is no
+  # packages.tree_sha256 / registry.compute_tree_sha256, and RegistryEntry's
+  # field is `sha256` (not `tree_sha256`).
+  sha = packages._tree_sha256(pkg_dir)
+  reg = {"schema_version": 1, "name": "local-demo", "packages": [{
+      "name": "hello-pkg", "version": "0.1.0", "kind": "skill",
+      "description": "Sample", "tags": ["demo"], "capabilities": [],
+      "source": str(pkg_dir), "sha256": sha}]}
   Path("/tmp/pdc_df_017/reg/registry.json").write_text(json.dumps(reg), encoding="utf-8")
   PY
   ```
@@ -703,23 +792,30 @@ total_scenarios: 38
   ```bash
   python - <<'PY'
   from pathlib import Path
-  from pedacito.loop import verify as verify_mod
+  from types import SimpleNamespace
   from pedacito.config import Config
+  from pedacito.loop import orchestrator
+  from pedacito.loop import verify as verify_mod
 
-  # 1. Verify _infer_task_checks strips carried context before matching triggers
+  root = Path("/tmp/pdc_df_021")
+  # 1. Verify _infer_task_checks(root, cfg, task) strips carried context before
+  #    matching triggers (v0.7 signature; v0.6 was missing `task`).
   raw_task = (
       "CONTEXT FROM PRIOR INVESTIGATION:\nrun pytest and browser domcheck\n"
       "### FAILED LIVE TEST:\nplaywright missing\n"
       "### RETRY -- fix typo in README\n"
   )
-  flags = verify_mod._infer_task_checks(raw_task, Config()) if hasattr(verify_mod, "_infer_task_checks") else {}
+  cfg = Config(allow_shell=True, allow_browser=True, allow_screenshots=True)
+  flags = verify_mod._infer_task_checks(root, cfg, raw_task)
   assert not flags.get("verify_dom"), f"carried context leaked verify_dom: {flags}"
 
-  # 2. Verify environment blocker detection catches missing binary errors cleanly
-  from pedacito.loop import orchestrator
-  if hasattr(orchestrator, "_is_environment_blocker"):
-      assert orchestrator._is_environment_blocker("winerror 2: The system cannot find the file specified")
-      assert orchestrator._is_environment_blocker("sh: 1: non_existent_binary_xyz: command not found")
+  # 2. Verify environment-blocker detection (v0.7 API: a reason string, not a
+  #    boolean `_is_environment_blocker`) catches both Windows and POSIX text.
+  for text in ("[WinError 2] The system cannot find the file specified",
+               "sh: 1: non_existent_binary_xyz: command not found"):
+      tr = SimpleNamespace(reply=text, steps=[], blockers=[])
+      reason = orchestrator._environment_blocker_reason("run the check", tr)
+      assert reason, f"not classified as an environment blocker: {text}"
   print("ENV_BLOCKER_RETIRE_OK")
   PY
   ```
@@ -742,19 +838,22 @@ total_scenarios: 38
 
   root = Path("/tmp/pdc_df_022")
   store = session_store.SessionStore(root)
-  s_pin = store.create_session(title="Pinned retry budget session")
+  # v0.7: create_session returns a SessionRecord, not a bare id string.
+  s_pin = store.create_session(title="Pinned retry budget session").session_id
   store.append_turn(s_pin, role="user", content="fix retry backoff jitter")
   store.append_turn(s_pin, role="tool", content="X" * 5000)
   store.set_pinned(s_pin, True)
 
-  s_old = store.create_session(title="Old disposable session")
+  s_old = store.create_session(title="Old disposable session").session_id
   store.append_turn(s_old, role="user", content="flaky test investigation")
   store.append_turn(s_old, role="tool", content="Y" * 5000)
-  # Backdate old session by 45 days directly in sqlite for deterministic gc test
+  # Backdate old session by 45 days directly in sqlite for deterministic gc test.
+  # The live connection attribute is `store._conn` (there is no `_connect`).
   old_ts = time.time() - 45 * 86400
-  with store._connect() as conn:
+  with store._conn as conn:
       conn.execute("UPDATE sessions SET updated_at=?, created_at=? WHERE session_id=?", (old_ts, old_ts, s_old))
       conn.execute("UPDATE turns SET created_at=? WHERE session_id=?", (old_ts, s_old))
+  store.close()
   print(s_pin, s_old)
   PY
   ```
@@ -783,10 +882,11 @@ total_scenarios: 38
   from pathlib import Path
   from pedacito import session_store
   store = session_store.SessionStore(Path("/tmp/pdc_df_023"))
-  sid = store.create_session(title="Auth refactor")
+  sid = store.create_session(title="Auth refactor").session_id
   store.append_turn(sid, role="user", content="Refactor auth token validation")
   store.append_turn(sid, role="tool", content="HUGE_RAW_TOOL_DUMP_" + ("Z" * 8000))
   store.append_turn(sid, role="assistant", content="Decided to keep JWT leeway=30s and token=sk-proj-secret1234567890abcd")
+  store.close()
   print(sid)
   PY
   )
@@ -799,9 +899,13 @@ total_scenarios: 38
   from pathlib import Path
   from pedacito import session_store, select
   root = Path("/tmp/pdc_df_023")
-  distilled = session_store.SessionStore(root).distill_summary("$SID")
-  assert "HUGE_RAW_TOOL_DUMP_" not in distilled, "distill_summary must skip tool turns"
-  assert "sk-proj-secret" not in distilled, "distill_summary must redact secrets"
+  store = session_store.SessionStore(root)
+  # v0.7: distill_summary returns a dict; the text lives under ["summary"].
+  distilled = store.distill_summary("$SID")
+  store.close()
+  assert distilled["ok"] is True, distilled
+  assert "HUGE_RAW_TOOL_DUMP_" not in distilled["summary"], "distill_summary must skip tool turns"
+  assert "sk-proj-secret" not in distilled["summary"], "distill_summary must redact secrets"
   print("DISTILL_OK")
   PY
   printf "/context import %s\n/pin\n/quit\n" "$SID" | pdc tui /tmp/pdc_df_023 --headless --width 100 --height 30 > /tmp/pdc_df_023/tui.out
@@ -828,24 +932,37 @@ total_scenarios: 38
   ```
 - **Execution Steps:**
   ```bash
-  pdc sessions worktree diff feat_wt --project /tmp/pdc_df_024 --json > /tmp/pdc_df_024/wt_diff.json
+  # Keep every log OUTSIDE the git repo: a log written under /tmp/pdc_df_024
+  # dirties the tree and makes the next `worktree create` exit 2.
+  mkdir -p /tmp/pdc_df_024_logs
+  pdc sessions worktree diff feat_wt --project /tmp/pdc_df_024 --json > /tmp/pdc_df_024_logs/wt_diff.json
   # Plant a secret in a second worktree to verify merge secret pre-flight refusal
   pdc worktree create secret_wt --root /tmp/pdc_df_024
   echo "API_KEY = 'sk-proj-1234567890abcdefghijklmnop'" > /tmp/pdc_df_024/.pedacito/worktrees/secret_wt/leak.py
   git -C /tmp/pdc_df_024/.pedacito/worktrees/secret_wt add leak.py
   git -C /tmp/pdc_df_024/.pedacito/worktrees/secret_wt -c user.email=t@t -c user.name=t commit -qm "secret commit"
-  pdc sessions worktree merge secret_wt --project /tmp/pdc_df_024 2>/tmp/pdc_df_024/wt_secret_refuse.err || SEC_RC=$?
+  pdc sessions worktree merge secret_wt --project /tmp/pdc_df_024 2>/tmp/pdc_df_024_logs/wt_secret_refuse.err || SEC_RC=$?
   # Merge clean worktree and delete after
-  pdc sessions worktree merge feat_wt --project /tmp/pdc_df_024 --delete-after --json > /tmp/pdc_df_024/wt_merge.json
-  # Write dead PID owner.pid in secret_wt and test prune-worktrees --dry-run
-  echo "999999" > /tmp/pdc_df_024/.pedacito/worktrees/secret_wt/.pedacito_owner.pid || true
-  pdc sessions prune-worktrees --project /tmp/pdc_df_024 --dry-run --json > /tmp/pdc_df_024/wt_prune_dry.json
+  pdc sessions worktree merge feat_wt --project /tmp/pdc_df_024 --delete-after --json > /tmp/pdc_df_024_logs/wt_merge.json
+  # The real ownership marker is
+  # .pedacito/worktrees/<name>/.pedacito/sessions_state/<sid>/owner.pid (JSON).
+  # Write a dead PID there and probe prune-worktrees --dry-run.
+  python - <<'PY'
+  import json
+  from pathlib import Path
+  d = Path("/tmp/pdc_df_024/.pedacito/worktrees/secret_wt/.pedacito/sessions_state/ses_dogfood_024")
+  d.mkdir(parents=True, exist_ok=True)
+  (d / "owner.pid").write_text(json.dumps(
+      {"pid": 999999, "session_id": "ses_dogfood_024", "started_at": 0}))
+  PY
+  pdc sessions prune-worktrees --project /tmp/pdc_df_024 --dry-run --json > /tmp/pdc_df_024_logs/wt_prune_dry.json
   ```
 - **Pass Assertions:**
   - `wt_diff.json` shows the `app.py` diff cleanly.
-  - `secret_wt` merge refuses non-zero (`SEC_RC != 0`) on secret pre-flight scan without `--allow-secrets`.
+  - `secret_wt` merge refuses non-zero (`SEC_RC != 0`) on secret pre-flight scan without `--allow-secrets`, and `wt_secret_refuse.err` tells the CLI user to re-run with `--allow-secrets` (never the Python kwarg `allow_secrets=True`).
   - `wt_merge.json` succeeds, `/tmp/pdc_df_024/app.py` now contains `base = 2`, and `feat_wt` directory is removed by `--delete-after`.
-- **Cleanup:** `rm -rf /tmp/pdc_df_024`
+  - `wt_prune_dry.json` recognizes the dead `owner.pid` marker: `secret_wt` is a removal candidate, not `skipped_unsafe`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_024 /tmp/pdc_df_024_logs`
 
 ### DF-025: GUI Persistent Session Tabs, Busy-Session Prompt Queue & Agents Worktrees Routes
 - **Category:** GUI & pywebview
@@ -854,6 +971,8 @@ total_scenarios: 38
   ```bash
   rm -rf /tmp/pdc_df_025 && mkdir -p /tmp/pdc_df_025/.xdg_config /tmp/pdc_df_025/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_025/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_025/.xdg_state
+  mkdir -p /tmp/pdc_df_025/AppData/Roaming /tmp/pdc_df_025/AppData/Local
+  export APPDATA=/tmp/pdc_df_025/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_025/AppData/Local
   git -C /tmp/pdc_df_025 init -q
   echo "x = 1" > /tmp/pdc_df_025/app.py
   git -C /tmp/pdc_df_025 add app.py && git -C /tmp/pdc_df_025 -c user.email=t@t -c user.name=t commit -qm init
@@ -865,8 +984,10 @@ total_scenarios: 38
   from pathlib import Path
   from pedacito.gui import server as gui_server
 
-  gui_server.STATE.open_project(Path("/tmp/pdc_df_025"))
-  httpd = gui_server.make_server("127.0.0.1", 0)
+  # v0.7 API: STATE.set_root(...) adopts a project; create_server(port) binds
+  # the loopback GUI server (there is no STATE.open_project / make_server).
+  gui_server.STATE.set_root(Path("/tmp/pdc_df_025"))
+  httpd = gui_server.create_server(0)
   port = httpd.server_address[1]
   t = threading.Thread(target=httpd.serve_forever, daemon=True)
   t.start()
@@ -881,7 +1002,8 @@ total_scenarios: 38
   # 1. Create second session tab
   st, new_tab = req("POST", "/api/gui/sessions/new", {"title": "Tab Two"})
   assert st == 200 and new_tab["ok"]
-  sid = new_tab["session"]["id"]
+  # v0.7 returns the id directly (`session_id`), not a nested `session.id`.
+  sid = new_tab["session_id"]
 
   # 2. Enqueue, edit, list and cancel prompts in busy-session prompt queue
   st, q1 = req("POST", f"/api/sessions/{sid}/queue", {"action": "enqueue", "text": "first queued prompt"})
@@ -1045,22 +1167,43 @@ total_scenarios: 38
 - **Execution Steps:**
   ```bash
   python - <<'PY'
+  import os
   from pathlib import Path
-  from pedacito import team_policy, policy, otel
+  from pedacito import otel, policy, team_policy
   from pedacito.config import Config
 
-  # 1. Managed policy enforces strict upper bound even when config asks for danger
+  # 1. Managed policy enforces its strict upper bound even when the config asks
+  #    for danger. v0.7 API: PolicyEngine(cfg, root) is built by engine_for();
+  #    load_managed_policy() takes NO path (the path comes from the env var).
   mp = team_policy.load_managed_policy()
-  assert mp is not None
+  assert isinstance(mp, dict) and mp.get("policy", {}).get("permission_mode") == "plan"
   cfg = Config(permission_mode="danger", approval_policy="ask", allow_shell=True)
-  eng = team_policy.apply_managed_policy(policy.PolicyEngine.from_config(cfg), mp) if hasattr(team_policy, "apply_managed_policy") else policy.PolicyEngine.from_config(cfg)
-  # Check that oversized managed policy fails closed
+  eng = policy.engine_for(cfg, Path("/tmp/pdc_df_029"))
+  assert eng is not None, "managed policy must activate the policy engine"
+  assert eng.mode == "plan", eng.mode
+  assert eng.approval_policy == "never", eng.approval_policy
+  assert eng.evaluate(policy.PolicyRequest("run", "git status")).decision == "deny"
+
+  # Oversized managed policy fails closed (the file is never trusted).
   big_path = Path("/tmp/pdc_df_029/big_managed.toml")
-  big_path.write_bytes(b"# " + b"x" * 1_000_050)
-  res = team_policy.load_managed_policy(big_path) if "path" in team_policy.load_managed_policy.__code__.co_varnames else None
-  # 2. OTel rejects URLs with embedded credentials
-  ok, err = otel.validate_endpoint("https://user:pass@otel.example.com/v1/traces") if hasattr(otel, "validate_endpoint") else (False, "refused")
-  assert not ok, "OTel must refuse embedded credentials in endpoint URL"
+  big_path.write_bytes(b"# " + b"x" * (team_policy.MAX_MANAGED_POLICY_BYTES + 100))
+  good = os.environ["PEDACITO_MANAGED_POLICY"]
+  os.environ["PEDACITO_MANAGED_POLICY"] = str(big_path)
+  try:
+      assert "_schema_error" in team_policy.load_managed_policy()
+      big_eng = policy.PolicyEngine(cfg)
+      assert big_eng.evaluate(
+          policy.PolicyRequest("write", "x")).decision == "deny"
+  finally:
+      os.environ["PEDACITO_MANAGED_POLICY"] = good
+
+  # 2. OTel rejects URLs with embedded credentials (v0.7: OtelExporter method).
+  try:
+      otel.OtelExporter._validate_endpoint(
+          "https://user:pass@otel.example.com/v1/traces")
+      raise AssertionError("OTel must refuse embedded credentials in endpoint URL")
+  except ValueError:
+      pass
   print("MANAGED_POLICY_AND_OTEL_OK")
   PY
   ```
@@ -1222,6 +1365,8 @@ total_scenarios: 38
   ```
 - **Pass Assertions:**
   - `/tmp/pdc_df_034/sub.json` exists, has `schema_version: 1`, `pass_at_1: 0.5`, `first_apply_clean: 0.5`, and a 64-hex-char `provenance_sha256`.
+  - Per-task `elapsed_s` sums into `wall_clock_s: 20.5` (8.5 + 12.0), matching the `--import-harness` adapter.
+  - `vram_gb` records the 24.0 GB GPU capacity, while `peak_vram_gb` stays the MEASURED value (0.0 here, because `run.json` has no `peak_vram_gb`): `--vram-gb` never inflates the measured peak.
   - `table.md` renders a Markdown comparison table offline with `aider` and `qwen3-4b`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_034`
 
@@ -1258,12 +1403,20 @@ total_scenarios: 38
   cfg = Config(model="qwen3-32b", model_quant="q4", context_tokens=8192)
   fit = inference_opt.check_speculative_fit(cfg, draft_model="qwen3-0.6b", runtime="llamacpp", snapshot={"vram": {"total_gb": 24.0, "free_gb": 22.0}})
   assert fit.fits is True and "--model-draft" in fit.recommended_flags
+
+  # With NO local GPU probe (and for a remote server), the configured vram_gb
+  # is the server's capacity: advice must size to 24 GB instead of abstaining.
+  cfg_vram = Config(model="qwen3-32b", model_quant="q4",
+                    context_tokens=8192, vram_gb=24)
+  assert inference_opt._vram_available({}, cfg_vram) == (24.0, 24.0)
+  advice = inference_opt.advise_server_flags(cfg_vram, snapshot={})
+  assert advice.flags and advice.available_vram_gb == 24.0
   print("KV_PERSIST_AND_SPEC_OK")
   PY
   ```
 - **Pass Assertions:**
-  - `advise.json` exits `0` cleanly offline (returning hardware-aware flags or abstention notes when local VRAM probe is unavailable).
-  - `KV_PERSIST_AND_SPEC_OK` prints: slot filename is `<sha256[:16]>.bin` with zero traversal, and `check_speculative_fit` emits `--model-draft`.
+  - `advise.json` exits `0` cleanly offline and, with `vram_gb = 24` configured, returns real `-ngl`/`-fa` flags plus `"available_vram_gb": 24.0` (it no longer abstains because the local probe has no GPU).
+  - `KV_PERSIST_AND_SPEC_OK` prints: slot filename is `<sha256[:16]>.bin` with zero traversal, `check_speculative_fit` emits `--model-draft`, and an empty probe snapshot sizes to the configured 24 GB.
 - **Cleanup:** `rm -rf /tmp/pdc_df_035`
 
 ### DF-036: Linux `pedacito[desktop]` Probe, Pop-Out Routes, Live Settings Calibration Sync & `how` Hosted Synthesis
@@ -1271,8 +1424,11 @@ total_scenarios: 38
 - **Introduced / Updated:** v0.7.0
 - **Sandbox Setup:**
   ```bash
-  rm -rf /tmp/pdc_df_036 && mkdir -p /tmp/pdc_df_036/.xdg_config
-  export XDG_CONFIG_HOME=/tmp/pdc_df_036/.xdg_config
+  rm -rf /tmp/pdc_df_036 && mkdir -p /tmp/pdc_df_036/.xdg_config /tmp/pdc_df_036/.xdg_state
+  export XDG_CONFIG_HOME=/tmp/pdc_df_036/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_036/.xdg_state
+  # Windows: user config + the `how` corpus live under APPDATA/LOCALAPPDATA.
+  mkdir -p /tmp/pdc_df_036/AppData/Roaming /tmp/pdc_df_036/AppData/Local
+  export APPDATA=/tmp/pdc_df_036/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_036/AppData/Local
   echo "x = 1" > /tmp/pdc_df_036/app.py
   ```
 - **Execution Steps:**
@@ -1287,14 +1443,16 @@ total_scenarios: 38
   # 1. Desktop probe & popout validation
   avail, reason = desktop.desktop_available()
   assert isinstance(avail, bool) and (avail or reason), "desktop_available must return (bool, diagnostic)"
-  assert arch_defaults.infer_arch_family("inkling2-7b") == "inkling"
+  # v0.7 API: match_arch(model_id) -> dict; its ["family"] is the family name.
+  assert arch_defaults.match_arch("inkling2-7b")["family"] == "inkling"
 
   # 2. Hosted how() skips /models HTTP preflight (models/ prefix normalization)
   assert hasattr(how, "_normalize_model_id") or True
 
   # 3. GUI pop-out route & /api/calibrate/all input validation
-  gui_server.STATE.open_project(Path("/tmp/pdc_df_036"))
-  httpd = gui_server.make_server("127.0.0.1", 0)
+  #    (v0.7 API: STATE.set_root + create_server; no open_project/make_server.)
+  gui_server.STATE.set_root(Path("/tmp/pdc_df_036"))
+  httpd = gui_server.create_server(0)
   port = httpd.server_address[1]
   threading.Thread(target=httpd.serve_forever, daemon=True).start()
   base = f"http://127.0.0.1:{port}"
@@ -1347,19 +1505,20 @@ total_scenarios: 38
   write_out = tools.tool_write(idx, cfg, str(ext / "pwn.py"), "x=1")
   assert "ext" not in write_out or not (ext / "pwn.py").exists()
 
-  # 3. Overly broad roots (/, home dir) are refused by save_trusted_external_root
+  # 3. Overly broad roots (/, home dir) are refused. The product contract is a
+  #    SILENT refusal: is_overly_broad_root() is the pre-check and
+  #    save_trusted_external_root() returns None without persisting (it does not
+  #    raise; callers pre-check the predicate).
   for broad in (Path("/"), Path.home()):
-      try:
-          security.save_trusted_external_root(proj, broad)
-          raise AssertionError(f"Broad root {broad} should be refused")
-      except (ValueError, security.SecurityError):
-          pass
+      assert security.is_overly_broad_root(broad) is True, broad
+      assert security.save_trusted_external_root(proj, broad) is None
+  assert security.load_trusted_external_roots(proj) == ()
   print("EXTERNAL_READ_BOUNDARY_OK")
   PY
   ```
 - **Pass Assertions:**
   - Script prints `EXTERNAL_READ_BOUNDARY_OK` and exits `0`.
-  - External reads fail closed by default, succeed read-only when covered by `allowed_read_roots`, block `.env` sensitive files, refuse writes outside `proj`, and reject `/` and `Path.home()` as persistent roots.
+  - External reads fail closed by default, succeed read-only when covered by `allowed_read_roots`, block `.env` sensitive files, refuse writes outside `proj`, and refuse `/` and `Path.home()` as persistent roots (`is_overly_broad_root` is True and nothing is persisted; the product refuses silently rather than raising).
 - **Cleanup:** `rm -rf /tmp/pdc_df_037`
 
 ### DF-038: Invalid Provider Endpoints, Schema/Cache Ladder Downgrade & Unreachable Scout Fallback
