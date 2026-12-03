@@ -292,6 +292,8 @@ def _relabel_paths(monkeypatch, tmp_path, sandbox_mode, *, writable_dirs=()):
                         lambda p: str(Path(p)) == str(tmp_path / "scratch"))
     monkeypatch.setattr(sandbox_win, "_kernel32", lambda: _FakeKernel32())
     monkeypatch.setattr(sandbox_win, "_advapi32", lambda: _FakeAdvapi32())
+    monkeypatch.setattr(sandbox_win.ctypes, "get_last_error",
+                        lambda: 5, raising=False)
     proj = tmp_path / "proj"
     proj.mkdir()
     scratch = tmp_path / "scratch"
