@@ -344,6 +344,33 @@ sin ellas (una petición desperdiciada, una sola vez, en servidores anteriores a
 clave que escribas tú mismo en la tabla `[sampler]` del perfil es del usuario, no
 nuestra, y se deja en paz.
 
+## Caché KV de prefijo persistente y decodificación especulativa
+
+Tres aceleraciones optativas se apoyan en las claves de inferencia local anteriores, y todas
+quedan desactivadas hasta que las actives (`kv_cache_persist = false`, `draft_model = ""`
+y `prefix_affinity_routing = false` por defecto), de modo que una instalación predeterminada se
+comporta exactamente igual que antes:
+
+- `kv_cache_persist = true` pide a un servidor llama.cpp que guarde su caché KV del slot
+  (`POST /slots/{id}?action=save`) bajo un nombre de archivo derivado del SHA-256 del prefijo
+  estable `messages[0:2]` (`<sha256[:16]>.bin`), y que lo restaure
+  (`POST /slots/{id}?action=restore`) antes de la siguiente ejecución. Así, un proyecto
+  arranca en caliente reproduciendo el prefijo de mapa/tarea en caché en lugar de
+  re-prefillarlo. Cada llamada está limitada en el tiempo y es de mejor esfuerzo: un servidor
+  sin la API de slots se omite en silencio.
+- `draft_model` (con un `draft_profile` opcional que nombra el perfil o servidor que lo
+  sirve) activa la decodificación especulativa: un modelo borrador pequeño propone tokens que
+  el objetivo verifica. Pedacito comprueba que el borrador cabe en VRAM junto al objetivo antes
+  de usarlo, y registra un evento de telemetría de tasa de aceptación a partir de los timings
+  `draft_n` / `draft_n_accepted` de llama.cpp.
+- `prefix_affinity_routing = true` prefiere el servidor local cálido que ya conserva el prefijo
+  de prompt que mejor coincide cuando más de un servidor sirve un modelo.
+
+`pedacito profile --advise` imprime las banderas de servidor conscientes del hardware con las
+que debería ejecutarse el modelo activo — la descarga de capas `-ngl`, la cuantización KV
+`-ctk`/`-ctv`, la atención flash `-fa` y `--n-cpu-moe` para un MoE por niveles —, totalmente
+sin conexión, y lo dice en lugar de adivinar cuando la VRAM es desconocida.
+
 ## Servidores MCP con nombre
 
 Más allá de la lista heredada `mcp_servers = ["command", ...]` detrás de la acción
@@ -1267,6 +1294,8 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `backup` | true | Guarda una instantánea de los originales antes de escribir. |
 | `log_sessions` | true | Escribe un registro de sesión por tarea. |
 | `record_trajectories` | false | Exportación opcional de trayectorias de prompt completo para el filtrado de conjuntos de datos SFT/GRPO: un archivo JSON por tarea bajo `.pedacito/trajectories/`, que contiene los mensajes reales con forma ChatML/OpenAI (sistema, usuario, asistente, llamadas a herramientas y resultados de herramientas) más metadatos (`verify_passed`, `harness_version`, `edit_format`, `model_id`, `provider`, `task_hash`, `started_at`, `elapsed_s`, totales de tokens). A diferencia de `replay`, contiene prompts completos; cada cadena pasa por `safety.redact` y el archivo serializado se vuelve a escanear con `security.scan_text_for_secrets`, con un hallazgo residual enmascarado o la escritura rechazada. Solo local, sin red ni telemetría. `pdc ask --save-trajectory` fuerza la captura para una ejecución en memoria (entrada `sources` en vivo `--save-trajectory`) sin escribir la clave. Consulta [SECURITY.md — Exportación de trayectorias](SECURITY.md#exportación-de-trayectorias). |
+| `distill_max_cost_usd` | 5.0 | Gasto máximo con docentes alojados para `pdc distill`; `--max-cost` lo sustituye en una ejecución. |
+| `train_backend` | `""` | Backend opcional preferido para `pdc train` (`unsloth`, `mlx`, `llama_factory` o `axolotl`); vacío requiere `--backend`. Los extras se instalan por separado y no forman parte de las dependencias principales. |
 | `review` | false | Usa siempre la página de revisión. |
 | `fuzzy_match` | false | Ancla aproximadamente los bloques de búsqueda casi coincidentes. |
 | `edit_style` | unset | `quote` (resumen por defecto) o `anchor` (prefiere `SYMBOL` + definición completa, SEARCH solo para ediciones pequeñas); sin definir deja que decida la tarjeta del modelo. Solo se usa cuando `edit_mode = "legacy"`. |
@@ -1338,6 +1367,7 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `strict_cost_budget` | false | Aplica `max_cost` de forma estricta: reserva un máximo conservador a partir de precios/límite de salida conocidos antes de cada llamada facturable y rechaza precios desconocidos, uso desconocido tras una llamada, o salida no acotada. Por defecto false mantiene el `max_cost` estimativo heredado. Las correcciones de facturación del proveedor más allá del uso reportado quedan fuera de la garantía local. |
 | `prompt_cache` / `prompt_cache_ttl` / `prompt_cache_key` | `auto` / `5m` / `""` | Caché de prompts alojada (consulta [Caché de prompts alojada](#caché-de-prompts-alojada)): `auto` deja que decida la tabla de proveedores, `implicit`/`explicit`/`off` la anulan, `prompt_cache_key = "auto"` deriva una clave de afinidad de caché estable. |
 | `enable_prompt_cache` / `enable_prompt_lookup` / `prompt_lookup_num_tokens` | true / false / 10 | Aceleración del servidor local (consulta [Aceleración de inferencia local](#aceleración-de-inferencia-local)): envía `cache_prompt` y/o `prompt_lookup_num_tokens` solo a endpoints autoalojados; un rechazo 400/422 elimina la clave y se recuerda por servidor+modelo. |
+| `kv_cache_persist` / `draft_model` / `draft_profile` / `prefix_affinity_routing` | false / `""` / `""` / false | Caché KV de prefijo persistente y decodificación especulativa optativas (consulta [Caché KV de prefijo persistente y decodificación especulativa](#caché-kv-de-prefijo-persistente-y-decodificación-especulativa)): guarda/restaura una caché de slot de llama.cpp entre reinicios, nombra un modelo borrador y prefiere el servidor cálido que conserva el mejor prefijo. |
 | `enable_mcp` / `mcp_servers` | true / `{}` | El puente MCP de servidores con nombre (consulta [Servidores MCP con nombre](#servidores-mcp-con-nombre)): tablas `[mcp_servers.<name>]` con `command`/`args`/`url`/`env`/`enabled`/`trusted`; la lista heredada `mcp_servers = ["cmd", ...]` sigue alimentando la acción `mcp`. Los servidores definidos por el `.pedacito.toml` de un proyecto no confiable se ignoran. |
 | `stuck_recovery` | true | Un prompt de recuperación dirigido antes de que la recolección se rinda. |
 | `use_model_card` | true | Deja que la tarjeta de `pedacito calibrate` complete los ajustes sin definir. |
@@ -1437,6 +1467,7 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `default_projects_dir` | `""` | Carpeta padre donde se abren los proyectos nuevos por defecto (`pedacito new NAME`, el `/new` de la TUI y el navegador de carpetas de la GUI). Vacío significa el directorio actual o el padre del proyecto abierto; se expande `~`. |
 | `workspace_roots` | `[]` | Raíces de repositorios externos (relativas al proyecto o absolutas) para coordinar con este proyecto como un espacio de trabajo multi-repo. Los miembros del monorepo dentro del árbol se descubren automáticamente desde `pyproject.toml`, `package.json`, `Cargo.toml` y `go.work`; estas son raíces hermanas/fuera del árbol, por lo que es un ajuste de `EXEC_FIELDS`: un `.pedacito.toml` no confiable no puede montar un directorio externo sin `pedacito trust`. |
 | `workspace_manifest` | `""` | Ruta alternativa a un manifiesto de espacio de trabajo: un TOML estilo `.pedacito/workspace.toml` que enumera raíces externas (`[[roots]]` con `alias`, `path` y, opcionalmente, `package_name`, `language`, `policy_file`, `read_only`). Relativa al proyecto o absoluta; solo si es confiable (también `EXEC_FIELDS`). |
+| `allowed_read_roots` | `[]` | Carpetas externas de solo lectura (relativas al proyecto o absolutas) que el modelo puede leer —lecturas de archivos, listados de directorios, `find` y `grep`— sin pedir permiso por archivo. Las lecturas son estrictamente de solo lectura: las escrituras, ediciones, movimientos, borrados, renombrados y codemods siempre quedan confinados a la raíz del proyecto, y cada lectura pasa igualmente por la puerta de archivos sensibles y la contención de enlaces simbólicos con `realpath`. Es un ajuste de `EXEC_FIELDS`: un `.pedacito.toml` no confiable no puede conceder lecturas de un directorio fuera del árbol sin `pedacito trust`; la respuesta "Permitir siempre" de la GUI guarda la raíz en tu almacén de estado de usuario, nunca en la configuración del proyecto. |
 | `use_ripgrep` | `true` | Usa ripgrep para `grep` cuando está instalado (mismo formato de salida). |
 
 </details>

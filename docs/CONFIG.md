@@ -343,6 +343,33 @@ stripped (one wasted request, ever, on servers that predate the keys); and a
 key you spell yourself in the profile's `[sampler]` table is the user's, not
 ours, and is left alone.
 
+## Persistent prefix KV cache and speculative decoding
+
+Three opt-in accelerations build on the local-inference keys above, and all
+stay off until you turn them on (`kv_cache_persist = false`, `draft_model = ""`
+and `prefix_affinity_routing = false` by default), so a default install behaves
+exactly as before:
+
+- `kv_cache_persist = true` asks a llama.cpp server to save its slot KV cache
+  (`POST /slots/{id}?action=save`) under a filename derived from the SHA-256 of
+  the stable `messages[0:2]` prompt prefix (`<sha256[:16]>.bin`), and to restore
+  it (`POST /slots/{id}?action=restore`) before the next run. A project then
+  warm-starts by replaying the cached map/task prefix instead of re-prefilling
+  it. Every call is time-boxed and best-effort: a server without the slot API is
+  silently skipped.
+- `draft_model` (with an optional `draft_profile` naming the profile or server
+  that serves it) turns on speculative decoding: a small draft model proposes
+  tokens that the target verifies. Pedacito checks the draft fits in VRAM beside
+  the target before using it, and records an acceptance-rate telemetry event from
+  llama.cpp's `draft_n` / `draft_n_accepted` timings.
+- `prefix_affinity_routing = true` prefers the warm local server already holding
+  the best-matching prompt prefix when more than one server serves a model.
+
+`pedacito profile --advise` prints the hardware-aware server flags the active
+model should run with — the `-ngl` layer offload, `-ctk`/`-ctv` KV quantization,
+`-fa` flash attention, and `--n-cpu-moe` for a tiered MoE — fully offline, and
+says so instead of guessing when VRAM is unknown.
+
 ## Named MCP servers
 
 Beyond the legacy `mcp_servers = ["command", ...]` list behind the `mcp`
@@ -1280,6 +1307,8 @@ config --reference` prints the annotated template. Key settings:
 | `backup` | true | Snapshot originals before writing. |
 | `log_sessions` | true | Write a session record per task. |
 | `record_trajectories` | false | Opt-in full-prompt trajectory export for SFT/GRPO dataset filtering: one JSON file per task under `.pedacito/trajectories/`, holding the real ChatML/OpenAI-shaped messages (system, user, assistant, tool calls and tool results) plus metadata (`verify_passed`, `harness_version`, `edit_format`, `model_id`, `provider`, `task_hash`, `started_at`, `elapsed_s`, token totals). Unlike `replay` it contains full prompts; every string is passed through `safety.redact` and the serialised file is re-scanned with `security.scan_text_for_secrets`, with a residual finding masked or the write refused. Local only, no network or telemetry. `pdc ask --save-trajectory` forces capture for one run in memory (live `sources` entry `--save-trajectory`) without writing the key. See [SECURITY.md — Trajectory export](SECURITY.md#trajectory-export). |
+| `distill_max_cost_usd` | 5.0 | Maximum hosted-teacher spend for `pdc distill`; `--max-cost` overrides it for one invocation. |
+| `train_backend` | `""` | Preferred optional `pdc train` backend (`unsloth`, `mlx`, `llama_factory` or `axolotl`); empty requires an explicit `--backend`. Optional extras are installed separately and never enter core dependencies. |
 | `review` | false | Always use the review page. |
 | `fuzzy_match` | false | Anchor near-miss search blocks approximately. |
 | `edit_style` | unset | `quote` (default brief) or `anchor` (prefer `SYMBOL` + full definition, SEARCH only for small edits); unset lets the model card decide. Only used when `edit_mode = "legacy"`. |
@@ -1351,6 +1380,7 @@ config --reference` prints the annotated template. Key settings:
 | `strict_cost_budget` | false | Enforce `max_cost` strictly: reserve a conservative maximum from known pricing/output bound before each billable call and refuse unknown pricing, unknown usage after a call, or unbounded output. Default false keeps the legacy estimate-only `max_cost`. Billed-provider corrections beyond reported usage are outside the local guarantee. |
 | `prompt_cache` / `prompt_cache_ttl` / `prompt_cache_key` | `auto` / `5m` / `""` | Hosted prompt caching (see [Hosted prompt caching](#hosted-prompt-caching)): `auto` lets the provider table decide, `implicit`/`explicit`/`off` override it, `prompt_cache_key = "auto"` derives a stable cache-affinity key. |
 | `enable_prompt_cache` / `enable_prompt_lookup` / `prompt_lookup_num_tokens` | true / false / 10 | Local server acceleration (see [Local inference acceleration](#local-inference-acceleration)): send `cache_prompt` and/or `prompt_lookup_num_tokens` to self-hosted endpoints only; a 400/422 refusal strips the key and is remembered per server+model. |
+| `kv_cache_persist` / `draft_model` / `draft_profile` / `prefix_affinity_routing` | false / `""` / `""` / false | Opt-in persistent prefix KV cache and speculative decoding (see [Persistent prefix KV cache and speculative decoding](#persistent-prefix-kv-cache-and-speculative-decoding)): save/restore a llama.cpp slot cache across restarts, name a draft model, and prefer the warm server holding the best prefix. |
 | `enable_mcp` / `mcp_servers` | true / `{}` | The named-server MCP bridge (see [Named MCP servers](#named-mcp-servers)): `[mcp_servers.<name>]` tables with `command`/`args`/`url`/`env`/`enabled`/`trusted`; the legacy `mcp_servers = ["cmd", ...]` list keeps feeding the `mcp` action. Servers defined by an untrusted project's `.pedacito.toml` are ignored. |
 | `stuck_recovery` | true | One targeted recovery prompt before gather gives up. |
 | `use_model_card` | true | Let `pedacito calibrate`'s card fill unset settings. |
@@ -1450,6 +1480,7 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `default_projects_dir` | `""` | Parent folder new projects open into by default (`pedacito new NAME`, the TUI `/new` and the GUI folder browser). Empty means the current directory or the open project's parent; `~` is expanded. |
 | `workspace_roots` | `[]` | External repository roots (relative to the project, or absolute) to coordinate with this project as a multi-repo workspace. In-tree monorepo members are discovered automatically from `pyproject.toml`, `package.json`, `Cargo.toml` and `go.work`; these are sibling/out-of-tree roots, so it is an `EXEC_FIELDS` setting — an untrusted `.pedacito.toml` cannot mount an external directory without `pedacito trust`. |
 | `workspace_manifest` | `""` | Alternate path to a workspace manifest — a `.pedacito/workspace.toml`-style TOML listing external roots (`[[roots]]` with `alias`, `path`, optional `package_name`, `language`, `policy_file`, `read_only`). Relative to the project or absolute; trusted-only (also `EXEC_FIELDS`). |
+| `allowed_read_roots` | `[]` | Read-only external folders (relative to the project, or absolute) the model may read — file reads, directory listings, `find` and `grep` — without a per-file prompt. Reads stay strictly read-only: writes, edits, moves, deletes, renames and codemods are always confined to the project root, and every read still passes the sensitive-file gate and realpath symlink containment. It is an `EXEC_FIELDS` setting, so an untrusted `.pedacito.toml` cannot grant reads of an out-of-tree directory without `pedacito trust`; the GUI's "Always Allow" answer persists the root to your user state store instead, never to the project config. |
 | `use_ripgrep` | `true` | Use ripgrep for `grep` when installed (same output format). |
 
 </details>

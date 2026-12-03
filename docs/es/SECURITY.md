@@ -214,6 +214,32 @@ de búsqueda por lo tanto no puede leer un archivo fuera del proyecto, ni siquie
 `../../`. Los argumentos de alcance (`src/`, `tests/*.py`) se comparan solo contra las rutas
 indexadas.
 
+### Carpetas externas de solo lectura
+
+Leer fuera del proyecto es una ampliación deliberada de la frontera de lectura, así que nunca
+ocurre en silencio. Las herramientas `read`, `find` y `grep` sirven una ruta externa absoluta o con
+`..` explícita en modo de solo lectura desde disco —el fragmento del archivo, el listado del
+directorio, el listado de archivos o el grep— y nunca añaden la carpeta externa a
+`.pedacito/index.db`. La lectura se autoriza solo cuando el destino cae bajo una raíz de confianza:
+
+- **`allowed_read_roots`** (tu configuración de usuario, o una configuración de proyecto confiable)
+  nombra directorios que el modelo puede leer sin pedir permiso por archivo. Es un ajuste de
+  `EXEC_FIELDS`, así que un `.pedacito.toml` no confiable no puede conceder lecturas fuera del árbol.
+- **El corredor de permisos.** Con la GUI/TUI/RPC activos, la primera lectura fuera del proyecto se
+  pausa para tu respuesta. "Permitir para esta ejecución" limita la concesión al directorio externo
+  resuelto, de modo que otros archivos bajo esa carpeta no vuelven a preguntar; "Permitir siempre"
+  guarda el directorio resuelto en tu almacén de estado de usuario (`external_read_roots.json`), por
+  proyecto —nunca en la configuración del proyecto. Las raíces demasiado amplias (`/`, una raíz de
+  unidad, una raíz de recurso compartido UNC o tu directorio personal) se rechazan. En una ejecución
+  CLI no hay corredor, así que una lectura externa no cubierta falla de forma cerrada.
+
+Incluso dentro de una raíz aprobada las protecciones habituales siguen activas:
+`security.is_sensitive_path` sigue bloqueando `.env`, claves y archivos de credenciales (mantienen su
+propia aprobación humana), y se aplica la contención de enlaces simbólicos con `realpath()` —un enlace
+simbólico dentro de una carpeta aprobada que apunta fuera de ella nunca se sigue. Las escrituras,
+ediciones, movimientos, borrados, renombrados y codemods permanecen estrictamente confinados a la raíz
+del proyecto, sin importar `allowed_read_roots`.
+
 ### Las escrituras están protegidas
 
 - **Rutas protegidas.** El modelo nunca puede escribir `.git/`, `.pedacito/`,
@@ -273,6 +299,9 @@ solo. Estos ajustes se ignoran en un archivo de proyecto hasta que lo leas y eje
   el límite de concurrencia.
 - Cualquier cosa que amplíe adónde pueden ir los datos: `fetch_allowed_hosts`,
   `browser_eval_hosts`, `shell_allowlist`.
+- Ampliación de la frontera de lectura: `allowed_read_roots`. Un archivo de proyecto no puede
+  conceder acceso de solo lectura a un directorio fuera del árbol; las `workspace_roots` /
+  `workspace_manifest` del espacio de trabajo siguen la misma regla.
 
 Editar un archivo en el que confías revoca la aprobación. Los ajustes inofensivos del mismo
 archivo siguen aplicándose, y estos campos se siguen respetando desde tu configuración de usuario, desde

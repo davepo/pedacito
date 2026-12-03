@@ -622,7 +622,12 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             return True, f"Allowed once ({label})."
         if first in ("a", "all", "always", "session"):
             self._session_allows.add(key)
-            self._session_allows.add(f"{category}:*")
+            # External-read grants are scoped to the specific resolved
+            # directory key -- never a `external_read:*` wildcard that would
+            # cover every out-of-tree path (and an overly broad key is never
+            # widened to a prefix here).
+            if category != security.CAT_EXTERNAL_READ:
+                self._session_allows.add(f"{category}:*")
             self._append("permission: allowed for this session", "receipt")
             self._dirty = True
             return True, f"Allowed for this session ({label})."

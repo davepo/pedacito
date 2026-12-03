@@ -471,6 +471,16 @@ def test_checkpoints_render_tree_with_head_and_parent(tmp_path):
     assert "second" in text
 
 
+def test_checkpoints_tree_caps_indent_without_hiding_deep_labels(tmp_path):
+    _w(tmp_path, "a.py", "A = 0\n")
+    for i in range(7):
+        _w(tmp_path, "a.py", f"A = {i + 1}\n")
+        checkpoints.create_checkpoint(tmp_path, f"depth label {i + 1}")
+    text = checkpoints.render_list(tmp_path)
+    assert all(f"depth label {i}" in text for i in range(1, 8))
+    assert "... " in text
+
+
 def test_checkpoints_ascii_fallback(monkeypatch, tmp_path):
     _w(tmp_path, "a.py", "A = 1\n")
     checkpoints.create_checkpoint(tmp_path, "base")

@@ -244,7 +244,11 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito eval` | Puntúa el arnés sobre repositorios de prueba. Usa `--baseline` como compuerta de regresión |
 | `pedacito bench [BENCHMARK\|all]` | Ejecuta la suite de benchmarks de diagnóstico de seis proyectos y la rúbrica oculta de evaluación. `--list` y `--recent` no necesitan modelo; `--json` y `--strict` encajan en CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` mide el scorecard estratificado multilenguaje |
 | `pedacito bench compare BASELINE CURRENT` | Compara dos scorecards de eval escritas con `pedacito eval --scorecard`: salida 0 aprobado, 1 regresión, 2 inválido o no comparable. No necesita modelo; `--max-prompt-growth` vale 0 por defecto y `--strict` (o `--tolerance 0`) falla ante cualquier caída de la tasa de aprobados |
+| `pedacito bench submit (--from-run ARCHIVO \| --import-harness NOMBRE ARCHIVO) [--out ARCHIVO] [--table] [--json]` | Crea, valida, redacta y escribe un envío abierto de clasificación (`pass@1`, primera aplicación limpia, tokens por tarea resuelta, reloj de pared, aciertos de caché KV y VRAM máxima) con la procedencia del modelo, cuantización, GPU y arnés. `--import-harness` adapta JSON de `aider`, `opencode`, `claude-code` o `generic`; `--table` muestra una tabla comparativa entre arneses sin escribir. Totalmente sin conexión |
 | `pedacito tune [PROJECT] --from-traces [--optimize] [--apply] [--tier TIER] [--min-delta FLOAT] [--json]` | Insights de trayectorias sin conexión más un diff de skill/prompt con puerta de evaluación: simulacro por defecto, `--apply` escribe, solo `.md`/`.txt` bajo `.pedacito/skills/` o `.pedacito/prompts/` (nunca `.py`) |
+| `pedacito dataset [SOURCE...] --out DIR [--format chatml\|sharegpt\|tool_calls]` | Filtra, deduplica, redacta y divide trayectorias verificadas en `train.jsonl` y `val.jsonl`, sin conexión |
+| `pedacito train MODEL --backend NAME --dataset-dir DIR --output DIR [--dry-run\|--yes]` | Planifica o ejecuta entrenamiento QLoRA opcional (Unsloth, MLX-LM, LLaMA-Factory o Axolotl); comprueba licencia/autoría y VRAM y exige confirmación |
+| `pedacito distill --teacher-profile NAME --task TEXT [--max-cost USD]` | Consulta un docente alojado con el límite `distill_max_cost_usd`; solo guarda trayectorias verificadas y redactadas localmente |
 | `pedacito scorecard render FILE` | Imprime la tabla resumen Markdown de un `scorecard.json` estratificado multilenguaje (sin conexión) |
 | `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Ejecuta el corpus determinista de redteam de inyección de prompts contra las propias defensas de Pedacito (encuadre de observaciones, detección de inyección, contención de rutas, rechazo de escrituras sensibles, el motor de políticas y el escaneo de secretos). Totalmente sin red en modo determinista y puntúa 1.0 en CI; `--mode live` lo ejecuta contra un modelo configurado. Salida 0 aprobado, 1 fallo |
 | `pedacito artifacts audit [PROJECT] [--json]` | Escanea el directorio de estado `.pedacito/` (sessions, events, checkpoints, backups, scratch, trajectories, cache, prompt_reports, procs) en busca de secretos sin redactar y nombres de archivo sensibles. Los hallazgos solo llevan vistas previas enmascaradas y los enlaces/junctions nunca se siguen fuera de `.pedacito/`. Salida 0 limpio, 1 hallazgos |
@@ -2065,6 +2069,33 @@ pedacito scorecard render scorecard.json         # tabla resumen Markdown, sin c
 Es un artefacto distinto del scorecard A/B de eval (`pedacito eval
 --scorecard` / `pedacito bench compare`): ese compara dos ejecuciones del
 mismo corpus; este estratifica resultados por clase de modelo y lenguaje.
+
+### Envíos abiertos de clasificación
+
+`pedacito bench submit` empaqueta una ejecución terminada en el formato abierto
+de clasificación para modelos pequeños. Cada entrada registra el modelo, la
+cuantización, la GPU, el arnés y su versión junto con `pass@1`,
+`first_apply_clean`, `tokens_per_solved`, `wall_clock_s`,
+`kv_cache_hit_pct` y `peak_vram_gb`. El documento también incluye un
+`provenance_sha256` determinista, de modo que las mismas métricas y el mismo
+entorno reproducen la misma huella.
+
+```bash
+pedacito bench submit --from-run benchmarks/run.json --out submission.json
+pedacito bench submit --from-run run.json --model-id qwen2.5-coder:7b \
+  --quantization q4_k_m --gpu-name "RTX 3060" --vram-gb 12
+pedacito bench submit --import-harness aider .aider.results.json --out entry.json
+pedacito bench submit --import-harness generic run.json --table
+```
+
+`--import-harness` acepta JSON de `aider`, `opencode`, `claude-code` o
+`generic`. `--table` imprime una tabla comparativa Markdown en vez de escribir.
+Cada campo exportado pasa por `safety.redact()` y
+`security.scan_text_for_secrets()` tanto por campo como tras la serialización;
+si un secreto sobrevive, se rechaza la escritura. No se sube nada: el paquete
+JSON queda en disco para que tú lo compartas. `bench_container/` contiene una
+definición Docker opcional y reproducible para ejecutar la misma suite en una
+máquina limpia.
 
 ### Pestaña Run de la GUI y Fix This Crash
 

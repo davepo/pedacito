@@ -1106,6 +1106,28 @@ respaldos y archivos de eventos más recientes y recorta `log.txt`.
   recomendaciones se buscan con `i18n.t`, así que `pedacito --lang es profiles` imprime etiquetas en
   español. El inglés sigue siendo el predeterminado.
 
+## Caché KV de prefijo persistente y optimización de inferencia (v0.7.0)
+
+- **`pedacito/kv_persist.py`**: caché KV de prefijo persistente, optativo.
+  `save_slot_cache` / `restore_slot_cache` hablan la API de slots de llama.cpp
+  (`POST /slots/{id}?action=save|restore`) con un nombre de archivo derivado del
+  SHA-256 del prefijo estable `messages[0:2]` (`<sha256[:16]>.bin`: hexadecimal
+  puro, sin separadores de ruta ni `..`), para que un proyecto arranque en
+  caliente reproduciendo su prefijo de mapa/tarea en caché en lugar de
+  re-prefillarlo. Cada llamada está limitada en el tiempo (≤ 5 s) y es de mejor
+  esfuerzo; un servidor sin la API de slots se omite en silencio, y queda
+  desactivado salvo que `kv_cache_persist` esté activado.
+- **`pedacito/inference_opt.py`**: cuatro ayudantes offline y optativos.
+  `check_speculative_fit` dimensiona un modelo borrador junto al objetivo
+  (reutilizando `kvcache.kv_bytes_per_token` y `profiler.snapshot()`);
+  `record_speculative_acceptance` convierte `draft_n` / `draft_n_accepted` de
+  llama.cpp en un evento de telemetría `speculative_telemetry` con la tasa de
+  aceptación; `select_prefix_affinity_server` elige el servidor local cálido que
+  ya conserva el prefijo que mejor coincide; y `advise_server_flags` recomienda
+  `-ngl`, `-fa`, `-ctk`/`-ctv` y `--n-cpu-moe` a partir de la VRAM/RAM medida y el
+  tamaño del modelo, absteniéndose con una nota cuando la VRAM es desconocida.
+  `pedacito profile --advise` expone el asesor sin conexión.
+
 ## Registro de proveedores y evidencia de capacidades
 
 `pedacito/providers.py` es el único registro detrás de las peculiaridades de

@@ -174,6 +174,12 @@ _EXTRA_FIELD_HELP = {
     "workspace_manifest": "Alternate path to a workspace manifest (a "
                           ".pedacito/workspace.toml-style TOML of external "
                           "roots); trust-gated (EXEC_FIELDS).",
+    "allowed_read_roots": "Read-only external folders the model may read "
+                          "(files, directory listings, find and grep) without "
+                          "a per-file prompt; trust-gated (EXEC_FIELDS). "
+                          "Writes, edits, moves and deletes stay confined to "
+                          "the project root, and every read still passes the "
+                          "sensitive-file gate and symlink containment.",
     "v_cache_quant": "V-cache quantization the server was loaded with (f16, "
                      "bf16, q8_0, q5_1, q5_0, q4_1, q4_0, iq4_nl, iq4_xs); "
                      "empty means 16-bit.",
@@ -388,6 +394,12 @@ thinking_suffix = ""
 enable_prompt_cache = true
 enable_prompt_lookup = false
 prompt_lookup_num_tokens = 10
+# Persistent prefix KV cache, speculative decoding and prefix-affinity routing
+# (all opt-in; see pedacito/kv_persist.py and pedacito/inference_opt.py):
+# kv_cache_persist = false          # save/restore llama.cpp slot KV caches
+# draft_model = ""                  # draft model id for speculative decoding
+# draft_profile = ""                # profile serving draft_model (empty = active)
+# prefix_affinity_routing = false   # prefer the warm server holding the prefix
 circuit_breaker = true
 circuit_failures = 4
 circuit_cooldown = 60.0
@@ -421,6 +433,9 @@ log_sessions = true
 # .pedacito/trajectories/ (redacted, local only). Off by default; `pdc ask
 # --save-trajectory` turns it on for one run.
 record_trajectories = false
+# Hosted-teacher budget and optional backend used by `pdc distill` / `pdc train`.
+distill_max_cost_usd = 5.0
+train_backend = ""
 review = false
 review_port = 0
 open_browser = true

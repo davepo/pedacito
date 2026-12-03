@@ -1104,6 +1104,26 @@ backups and event files and trims `log.txt`.
   and the recommendations title are looked up through `i18n.t`, so
   `pedacito --lang es profiles` prints Spanish labels. English stays the default.
 
+## Persistent prefix KV cache and inference optimization (v0.7.0)
+
+- **`pedacito/kv_persist.py`** — opt-in persistent prefix KV cache.
+  `save_slot_cache` / `restore_slot_cache` speak llama.cpp's slot API
+  (`POST /slots/{id}?action=save|restore`) with a filename derived from the
+  SHA-256 of the stable `messages[0:2]` prompt prefix (`<sha256[:16]>.bin`:
+  pure hexadecimal, no path separators, no `..`), so a project warm-starts by
+  replaying its cached map/task prefix instead of re-prefilling it. Every call
+  is time-boxed (≤ 5 s) and best-effort; a server without the slot API is
+  silently skipped, and it is off unless `kv_cache_persist` is on.
+- **`pedacito/inference_opt.py`** — four offline, opt-in helpers.
+  `check_speculative_fit` sizes a draft model beside the target (reusing
+  `kvcache.kv_bytes_per_token` and `profiler.snapshot()`); `record_speculative_acceptance`
+  folds llama.cpp's `draft_n` / `draft_n_accepted` into an acceptance-rate
+  `speculative_telemetry` event; `select_prefix_affinity_server` picks the warm
+  local server already holding the best-matching prefix; and
+  `advise_server_flags` recommends `-ngl`, `-fa`, `-ctk`/`-ctv` and `--n-cpu-moe`
+  from measured VRAM/RAM and the model size, abstaining with a note when VRAM is
+  unknown. `pedacito profile --advise` exposes the advisor offline.
+
 ## Provider registry and capability evidence
 
 `pedacito/providers.py` is the one registry behind hosted compatibility quirks,

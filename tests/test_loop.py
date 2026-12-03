@@ -2824,6 +2824,18 @@ def test_recover_no_edit_reply_offers_an_explicit_no_edit_way_out(tmp_path):
     assert "identical" in asked[0]
 
 
+def test_informational_dry_run_does_not_reask_for_edit_blocks(tmp_path):
+    class FakeAgent:
+        def answer(self, *args, **kwargs):
+            raise AssertionError("informational reply should not be re-asked")
+
+    rec = loop._recover_no_edit_reply(
+        tmp_path, FakeAgent(), "How does the retry logic work?", "source",
+        "It retries transient provider errors twice.", dry_run=True,
+        backup_dir=None)
+    assert rec is None
+
+
 def test_recover_honors_the_no_changes_escape_hatch_reply(tmp_path):
     """Fix X2 (run 13d): the repair took the escape hatch the re-ask
     teaches -- an honest "No changes: <reason>" line -- and the old loop
@@ -3725,4 +3737,36 @@ def test_gather_write_literal_survives_another_clauses_followup(
     assert not any("coverage probe" in f.message for f in findings)
     text = (tmp_path / "addition.py").read_text(encoding="utf-8")
     assert text.count("# coverage probe") == 1
+
+
+def test_frontend_rollback_never_removes_earlier_task_test_file(tmp_path):
+    """P2-2 regression: a frontend rollback for Task B's backup_dir must never
+    delete or touch files created by an earlier Task A (e.g. tests/test_notes.py)."""
+    from pedacito import fileio, index as index_mod, workspace
+    from pedacito.loop.repair import _restore_rejected_files
+
+    (tmp_path / "tests").mkdir()
+    earlier_test = tmp_path / "tests" / "test_notes.py"
+    earlier_test.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+
+    (tmp_path / "web").mkdir()
+    app_js = tmp_path / "web" / "app.js"
+    app_js.write_text("console.log('v1');\n", encoding="utf-8")
+
+    bdir_b = workspace.new_backup_dir(tmp_path, "20261202-192200", unique=True)
+    fileio.backup_copy(app_js, bdir_b / "web" / "app.js")
+    app_js.write_text("console.log('broken');\n", encoding="utf-8")
+
+    cfg = Config()
+    cfg.backup = False
+    idx = index_mod.build([str(tmp_path)], cfg, root=tmp_path,
+                          summarise=False, verbose=False)
+
+    restored, deleted, _idx = _restore_rejected_files(
+        tmp_path, bdir_b, ["web/app.js", "tests/test_notes.py"], idx, cfg)
+    assert restored == ["web/app.js"]
+    assert deleted == []
+    assert app_js.read_text(encoding="utf-8") == "console.log('v1');\n"
+    assert earlier_test.is_file()
+    assert "assert True" in earlier_test.read_text(encoding="utf-8")
 

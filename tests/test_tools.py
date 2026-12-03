@@ -18,7 +18,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pedacito import tools, workspace
+from pedacito import security, tools, workspace
 from pedacito.agent import Agent
 from pedacito.chunker import chunk_source
 from pedacito.config import Config
@@ -1184,10 +1184,14 @@ def test_read_and_grep_cannot_escape_the_project_root(tmp_path):
     cfg = Config()
 
     read = tools.tool_read(idx, cfg, "../secret.py", 1, 10)
-    assert read.startswith("ERROR") and "TOPSECRET" not in read
+    # WP-7007 routes an explicit `..` path through the external-read gate:
+    # with no broker and no `allowed_read_roots` it is a hard denial, and the
+    # secret must never reach the observation.
+    assert "TOPSECRET" not in read
+    assert security.EXTERNAL_READ_DENIED_MESSAGE in read
 
     grep = tools.tool_grep(idx, "TOPSECRET", "../secret.py")
-    assert "No matches for /TOPSECRET/" in grep
+    assert "TOPSECRET" not in grep
     assert "= 1" not in grep
 
     outline = tools.tool_outline(idx, cfg, "../secret.py")

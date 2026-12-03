@@ -899,6 +899,41 @@ def test_bug218_unresolved_frontend_gate_rolls_back(tmp_path):
         "document.getElementById('stage');\n"
 
 
+def test_frontend_gate_rolls_back_entire_created_asset_batch(
+        tmp_path, capsys):
+    cfg = _cfg(frontend_contracts=True, static_gate=False,
+               interface_lock=False, repair_rounds=0, backup=True,
+               auto_heal_imports=False)
+    idx = index_mod.build([str(tmp_path)], cfg, root=tmp_path,
+                          summarise=False, verbose=False)
+    backup = tmp_path / "snap"
+    backup.mkdir()
+    assets = {
+        "web/index.html": (
+            '<!doctype html><main id="stage"></main>'
+            '<link rel="stylesheet" href="style.css">'
+            '<script src="app.js"></script>'),
+        "web/app.js": "document.getElementById('missing');\n",
+        "web/style.css": "body { color: red; }\n",
+        "web/dashboard.json": '{"title": "Dashboard"}\n',
+    }
+    results = []
+    for rel, text in assets.items():
+        _w(tmp_path, rel, text)
+        fileio.note_created(backup, rel)
+        results.append(Result(True, rel, f"created with {len(text.splitlines())} line(s)"))
+
+    rolled, _reply, _tests_ok, _pre = loop._post_edit_tests(
+        tmp_path, cfg, _NoRepair(), idx, "create the dashboard", results,
+        "reply", backup, None, list(assets), collect=[])
+
+    assert not (tmp_path / "web").exists()
+    assert all(not result.ok and "rolled back" in result.message
+               for result in rolled)
+    assert not any((tmp_path / rel).exists() for rel in assets)
+    assert "could not be re-indexed" not in capsys.readouterr().err
+
+
 class _NoRepair:
     def _repair_from_findings(self, *a, **k):
         return ""

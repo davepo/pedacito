@@ -1435,7 +1435,7 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
     # so a caller passing a hand-built file list (or an explicitly named path)
     # can never fold a secret into `.pedacito/index.db`.
     from . import security
-    kept: list[Path] = []
+    kept: list[tuple[Path, str]] = []
     for f in files:
         try:
             rel = f.resolve().relative_to(root).as_posix()
@@ -1452,9 +1452,8 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
                 print(f"  [skip] {rel}: sensitive file (never indexed)",
                       file=sys.stderr)
             continue
-        kept.append(f)
-    files = kept
-    if not files:
+        kept.append((f, rel))
+    if not kept:
         if verbose:
             print("  no indexable files yet; writing an empty index "
                   "(run a task to create files)", file=sys.stderr)
@@ -1463,23 +1462,10 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
         return idx
 
     chunks: list[Chunk] = []
-    rels: list[str] = []
-    files_kept: list[Path] = []
     imports_by_file: dict[str, list[str]] = {}
     hashes_by_rel: dict[str, str] = {}
     stats_by_rel: dict[str, list] = {}
-    for f in files:
-        try:
-            rel = f.resolve().relative_to(root).as_posix()
-        except ValueError:
-            # Defense-in-depth: `files` is already filtered to in-root files,
-            # but never fall back to `f.name` for a file that escapes the root.
-            if verbose:
-                print(f"  [skip] {f.name}: outside project root (not indexed)",
-                      file=sys.stderr)
-            continue
-        rels.append(rel)
-        files_kept.append(f)
+    for f, rel in kept:
         raw: bytes | None = None
         try:
             # One read per code file: Python and tree-sitter files are fully

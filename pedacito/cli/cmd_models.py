@@ -18,6 +18,8 @@ def _cmd_profile(args) -> int:
             opt-in in the selected config file
     """
     from .. import profiler
+    if getattr(args, "advise", False):
+        return _cmd_profile_advise(args)
     action = ("run" if getattr(args, "run", False)
               else "reset" if getattr(args, "reset", False) else "show")
     cfg = None
@@ -62,6 +64,48 @@ def _cmd_profile(args) -> int:
         print(json.dumps(report, indent=1, default=str))
     else:
         print(profiler.format_profile_report(report))
+    return 0
+
+
+def _cmd_profile_advise(args) -> int:
+    """`pedacito profile --advise`: hardware-aware server flag recommendation.
+
+    Prints the llama.cpp flags (``-ngl``, ``-fa``, ``-ctk``/``-ctv`` KV
+    quantization, and ``--n-cpu-moe`` for a tiered MoE) the active model should
+    run with, derived from the measured VRAM/RAM and the model size. Fully
+    offline and best-effort: when VRAM is unknown it says so instead of
+    guessing.
+    """
+    from .. import inference_opt, profiler
+
+    try:
+        cfg = _light_config(args)
+    except ConfigError as exc:
+        print(f"Config error: {exc}", file=sys.stderr)
+        return 2
+    if cfg is None:
+        print("Config error: no usable configuration.", file=sys.stderr)
+        return 2
+    snap = profiler.snapshot()
+    advice = inference_opt.advise_server_flags(cfg, runtime="llamacpp",
+                                               snapshot=snap)
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "runtime": advice.runtime,
+            "flags": list(advice.flags),
+            "notes": list(advice.notes),
+            "estimated_vram_gb": advice.estimated_vram_gb,
+            "available_vram_gb": advice.available_vram_gb,
+        }, indent=1, default=str))
+        return 0
+    print(f"Hardware-aware server flags for {cfg.model} "
+          f"({advice.runtime}):")
+    if advice.flags:
+        print("  " + " ".join(advice.flags))
+    else:
+        print("  (no flags recommended)")
+    for note in advice.notes:
+        print(f"  note: {note}")
     return 0
 
 
@@ -1052,6 +1096,154 @@ def _cmd_scorecard(args) -> int:
     return 0
 
 
-__all__ = ['_cmd_profile', '_disable_auto_tune_opt_in', '_cmd_models_refresh', '_cmd_models_show', '_cmd_models_pull', '_cmd_models_serve', '_cmd_models_pack', '_cmd_image', '_cmd_calibrate', '_calibrate_all', '_profile_base_urls', '_scan_auth', '_ask_vram', '_scan_filter', '_interactive_pick', '_read_config_text', '_write_config_backup', '_scan_cfg', '_scan_calibrate', '_is_hosted_url', '_host_label', '_scan_hosted', '_to_scan_entry', '_cmd_models_scan', '_profiles_empty_note', '_cmd_profiles', '_cmd_profiles_apply', '_cmd_tune', '_cmd_scorecard']
+def _cmd_dataset(args) -> int:
+    """Build redacted train/validation JSONL files without network access."""
+    from dataclasses import asdict
+    from .. import dataset
+
+    filt = dataset.DatasetFilter(
+        verified_only=not bool(getattr(args, "include_unverified", False)),
+        edit_formats=tuple(getattr(args, "edit_format", []) or ()),
+        min_turns=int(getattr(args, "min_turns", 2)),
+        max_tokens=int(getattr(args, "max_tokens", 0)),
+        dedupe=not bool(getattr(args, "no_dedupe", False)),
+        val_ratio=float(getattr(args, "val_ratio", 0.1)),
+        seed=int(getattr(args, "seed", 42)))
+    try:
+        report = dataset.build_dataset(
+            [Path(item) for item in (getattr(args, "sources", None) or ["."])],
+            Path(args.out), fmt=str(getattr(args, "dataset_format", "chatml")),
+            filt=filt)
+    except (OSError, ValueError) as exc:
+        print(f"dataset: {exc}", file=sys.stderr)
+        return 2
+    payload = asdict(report)
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        summary = (f"Dataset: {report.kept_count} kept "
+                   f"({report.train_count} train, {report.val_count} validation); "
+                   f"{report.dropped_unverified} unverified, "
+                   f"{report.dropped_duplicate} duplicates, "
+                   f"{report.dropped_secret} secret-bearing dropped")
+        if report.dropped_other > 0:
+            summary += f", {report.dropped_other} other dropped"
+        print(summary + ".")
+        print(f"  train: {report.train_path}\n  val:   {report.val_path}")
+    if report.kept_count == 0:
+        print("dataset: warning: no records were kept; train.jsonl and "
+              "val.jsonl are empty. Check the source paths, --include-"
+              "unverified and the filters.", file=sys.stderr)
+    elif report.train_count == 0 or report.val_count == 0:
+        empty = "train" if report.train_count == 0 else "validation"
+        print(f"dataset: warning: the {empty} split is empty "
+              f"({report.train_count} train, {report.val_count} validation); "
+              "adjust --val-ratio or add more verified records.",
+              file=sys.stderr)
+    return 0
+
+
+def _cmd_train(args) -> int:
+    """Plan or run optional-extra fine-tuning with consent and safety gates."""
+    from dataclasses import asdict
+    from .. import foundry
+
+    try:
+        cfg = _light_config(args)
+        backend = (getattr(args, "backend", None)
+                   or getattr(cfg, "train_backend", "") or "")
+        if not backend:
+            raise ValueError("choose --backend (or set train_backend in config)")
+        plan = foundry.plan_training(
+            cfg, backend=backend, base_model=args.base_model,
+            dataset_dir=Path(args.dataset_dir),
+            output_dir=Path(args.output),
+            qlora_r=int(getattr(args, "qlora_r", 16)),
+            max_seq_len=int(getattr(args, "max_seq_len", 8192)),
+            license_id=str(getattr(args, "license_id", "") or ""))
+        result = foundry.run_training(
+            plan, confirm=bool(getattr(args, "yes", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            timeout_s=int(getattr(args, "timeout", 14400)))
+        payload = {"plan": asdict(plan), "result": result}
+    except (ConfigError, OSError, ValueError) as exc:
+        print(f"train: {exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+    elif result.get("dry_run"):
+        print("Training dry run; no model was downloaded and no process was started.")
+        print("  argv: " + " ".join(result.get("argv") or ()))
+        print(f"  estimated VRAM: {plan.estimated_vram_gb:.2f} GB; "
+              f"available: {plan.available_vram_gb:.2f} GB")
+        if plan.available_vram_gb <= 0:
+            print("  VRAM unknown; fit was not rejected.")
+        for warning in result.get("warnings") or ():
+            print(f"  warning: {warning}")
+    elif result.get("ok"):
+        print("Training completed.")
+    else:
+        print(result.get("error") or "training failed", file=sys.stderr)
+    return 0 if result.get("ok") else (2 if result.get("refused") else 1)
+
+
+def _format_usd(value: float) -> str:
+    """Format a dollar amount without rounding tiny budget caps to $0.00."""
+    value = float(value)
+    if abs(value) < 0.01:
+        text = f"{value:.6f}".rstrip("0")
+        whole, _, fraction = text.partition(".")
+        if len(fraction) < 2:
+            text = f"{whole}.{fraction.ljust(2, '0')}"
+        return f"${text}"
+    return f"${value:.2f}"
+
+
+def _cmd_distill(args) -> int:
+    """Run a hosted teacher under the configured dollar cap."""
+    from dataclasses import asdict
+    from .. import foundry
+
+    try:
+        cfg = _light_config(args)
+        cap = getattr(args, "max_cost", None)
+        if cap is None:
+            cap = float(getattr(cfg, "distill_max_cost_usd", 5.0))
+        report = foundry.run_distillation(
+            _root(args), cfg,
+            teacher_profile=str(args.teacher_profile),
+            tasks=list(getattr(args, "task", []) or []),
+            max_cost_usd=float(cap),
+            dry_run=bool(getattr(args, "dry_run", False)))
+    except (ConfigError, OSError, ValueError) as exc:
+        print(f"distill: {exc}", file=sys.stderr)
+        return 2
+    payload = asdict(report)
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+    elif getattr(args, "dry_run", False):
+        print(f"Dry run: would distill {report.tasks_total} task(s) with "
+              f"teacher {report.teacher_profile!r} "
+              f"(max cost {_format_usd(report.budget_cap_usd)}).")
+    else:
+        print(f"Distilled {report.tasks_verified}/{report.tasks_attempted} "
+              f"verified task(s); cost {_format_usd(report.cost_usd)} of "
+              f"{_format_usd(report.budget_cap_usd)}.")
+        if report.stopped_by_budget:
+            print("Stopped at the configured cost cap.")
+        for path in report.trajectory_paths:
+            print(f"  {path}")
+    if (report.stopped_by_budget
+            and report.cost_usd > report.budget_cap_usd + 1e-9
+            and report.tasks_verified == 0):
+        print(f"distill: cost cap overrun: spent "
+              f"{_format_usd(report.cost_usd)} against "
+              f"{_format_usd(report.budget_cap_usd)} with no verified task; "
+              "raise --max-cost before retrying.", file=sys.stderr)
+        return 2
+    return 0
+
+
+__all__ = ['_cmd_profile', '_cmd_profile_advise', '_disable_auto_tune_opt_in', '_cmd_models_refresh', '_cmd_models_show', '_cmd_models_pull', '_cmd_models_serve', '_cmd_models_pack', '_cmd_image', '_cmd_calibrate', '_calibrate_all', '_profile_base_urls', '_scan_auth', '_ask_vram', '_scan_filter', '_interactive_pick', '_read_config_text', '_write_config_backup', '_scan_cfg', '_scan_calibrate', '_is_hosted_url', '_host_label', '_scan_hosted', '_to_scan_entry', '_cmd_models_scan', '_profiles_empty_note', '_cmd_profiles', '_cmd_profiles_apply', '_cmd_tune', '_cmd_scorecard', '_cmd_dataset', '_cmd_train', '_cmd_distill']
 
 _common.forward_handlers(globals(), __all__)

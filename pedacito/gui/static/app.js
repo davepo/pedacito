@@ -314,6 +314,7 @@ PDC.browse = (opts) => {
 const PERM_LABELS = {
   web: 'Web Access', package_install: 'Package Install',
   shell: 'Shell Command', sensitive_file: 'Sensitive File Read',
+  external_read: 'External Folder Read',
 };
 let permModal = null, permShownId = '';
 
@@ -337,15 +338,20 @@ function syncPermissionModal(s) {
 }
 
 function showPermissionModal(pp) {
-  const label = PERM_LABELS[pp.category] || pp.category;
+  const label = (pp.category === 'external_read'
+    ? PDC.t('gui.perm.external_read', null, PERM_LABELS.external_read)
+    : (PERM_LABELS[pp.category] || pp.category));
   const body = h('div', { class: 'perm' },
     h('div', { class: 'perm-badge pb-' + pp.category, text: label }),
     h('p', { class: 'perm-sum', text: pp.action_summary || 'The model requests this action.' }),
     pp.reason ? h('p', { class: 'perm-why' }, h('b', { text: 'Why: ' }), pp.reason) : null,
     h('pre', { class: 'perm-detail', text: pp.detail || '(no target shown)' }),
-    h('p', { class: 'perm-risk', text: 'Risk: ' + (pp.risk_level || 'medium') +
-      ' \u00B7 the run is paused until you decide. Deny & Redirect tells the ' +
-      'model to proceed with local project files only.' }));
+    (pp.category === 'external_read'
+      ? h('p', { class: 'perm-risk', text: PDC.t('gui.perm.external_read_hint', null,
+        'Read-only: the model can read and list this folder, but all writes, edits and moves stay inside the project.') })
+      : h('p', { class: 'perm-risk', text: 'Risk: ' + (pp.risk_level || 'medium') +
+        ' \u00B7 the run is paused until you decide. Deny & Redirect tells the ' +
+        'model to proceed with local project files only.' })));
   const btn = (label, decision, extra) => Object.assign(
     { label: label, stay: true,
       onclick: () => { PDC.decidePermission(pp.id, decision); return false; } },
@@ -831,6 +837,7 @@ function adoptNewProject(root) {
 function applyStatus(s) {
   const prev = S.status;
   S.status = s;
+  if (PDC.syncSettingsFromState) PDC.syncSettingsFromState(s);
   if (Array.isArray(s.gui_sessions)) S.guiSessions = s.gui_sessions;
   if (prev && prev.root !== s.root && S.pinned.length) S.pinned = [];
   syncPermissionModal(s);               // live permission requests open the modal
@@ -1605,6 +1612,18 @@ function askHow(query) {
     emit();
   });
 }
+function clearHow() {
+  // The How tab is not part of the project's coding thread, so clearing it
+  // must never POST /api/clear and wipe the active conversation.
+  S.how.query = '';
+  S.how.answer = null;
+  S.how.error = '';
+  S.how.loading = false;
+  S.drafts.how = '';
+  if (inputEl) inputEl.value = '';
+  clearDraft();
+  emit();
+}
 function copyText(text) {
   const done = () => PDC.toast('Copied to the clipboard.');
   if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -2119,7 +2138,7 @@ function calibrateProfile(name) {
   });
 }
 
-// Calibrate All lives in settings.js (it owns the settings payload); load
+// Calibrate Multiple lives in settings.js (it owns the settings payload); load
 // that module on demand, exactly like the Settings dialog itself.
 function calibrateAllProfiles() {
   if (PDC.calibrateAll) { PDC.calibrateAll(); return; }
@@ -3801,8 +3820,8 @@ function TopBar() {
             <${MenuItem} label=${activeImage ? PDC.t('gui.menu.probe_image_active', null, 'Probe active image profile') : PDC.t('gui.menu.calibrate_active', null, 'Calibrate active profile')} disabled=${!!j || !activeProf || activeHosted}
                        title=${activeHosted ? PDC.t('gui.menu.calibrate_hosted_disabled', null, 'Calibration disabled for hosted models') : ''}
                        action=${() => calibrateProfile(activeProf)} />
-            <${MenuItem} label=${PDC.t('gui.menu.calibrate_all', null, 'Calibrate All Local Models\u2026')} disabled=${!!j}
-                       title=${PDC.t('gui.menu.calibrate_all_title', null, 'Calibrate every local profile in turn (hosted models are skipped)')}
+             <${MenuItem} label=${PDC.t('gui.menu.calibrate_all', null, 'Calibrate Multiple\u2026')} disabled=${!!j}
+                        title=${PDC.t('gui.menu.calibrate_all_title', null, 'Choose local profiles to calibrate (hosted models are skipped)')}
                        action=${calibrateAllProfiles} />
             <${MenuItem} label=${PDC.t('gui.menu.check_model', null, 'Check model (loads it)')} disabled=${!!j || !s.root} action=${checkModel} />
             <${MenuItem} label=${PDC.t('gui.menu.index_project', null, 'Index project (with summaries)')} disabled=${!!j || !s.root} action=${() => buildIndex(true)} />
@@ -4692,19 +4711,19 @@ function App() {
                 \u29C6 ${s.review.pending ? PDC.t('gui.diff.review_staged', null, 'Review staged') : PDC.t('gui.diff.review', null, 'Review')}
                 ${(s.review.files || []).length ? ' \u00B7 ' + s.review.files.filter((f) => !f.source).length + ' ' + PDC.t('gui.files_unit', null, 'file(s)') : ''} \u2014 ${PDC.t('gui.expand', null, 'expand')}</button>` : null}
             <select id="threadSel" title=${PDC.t('gui.thread.select_title', null, "this project's saved conversations")}
-                    value=${s.active_thread_id || ''} disabled=${!!s.job}
+                    value=${s.active_thread_id || ''} disabled=${!!s.job || S.mode === 'how'}
                     onchange=${(e) => selectThread(e.target.value)}>
               ${(s.threads || []).map((t) => html`
                 <option key=${t.id} value=${t.id}>${t.title_custom ? '\u270E ' : ''}${t.title} \u00b7 ${t.message_count} msg${t.message_count === 1 ? '' : 's'}</option>`)}
             </select>
             <button class="ghost small" id="newThread" title=${PDC.t('gui.thread.new_title', null, 'start a new conversation (this one stays saved in the project)')}
-                    disabled=${!!s.job} onClick=${newThread}>+ ${PDC.t('gui.new', null, 'New')}</button>
+                    disabled=${!!s.job || S.mode === 'how'} onClick=${newThread}>+ ${PDC.t('gui.new', null, 'New')}</button>
             <button class="ghost small" id="renameThreadBtn" title=${PDC.t('gui.thread.rename_title', { title: s.thread_title || 'this conversation' }, 'rename \u201c' + (s.thread_title || 'this conversation') + '\u201d')}
-                    disabled=${!!s.job || !s.active_thread_id} onClick=${renameThread}>${PDC.t('gui.rename', null, 'Rename')}</button>
+                    disabled=${!!s.job || S.mode === 'how' || !s.active_thread_id} onClick=${renameThread}>${PDC.t('gui.rename', null, 'Rename')}</button>
             <button class="ghost small danger" id="delThread" title=${PDC.t('gui.thread.delete_title', null, 'delete this conversation and its saved thread')}
-                    disabled=${!!s.job} onClick=${deleteCurrentThread}>${PDC.t('gui.delete', null, 'Delete')}</button>
-            <button class="ghost small" id="clearChat" title=${PDC.t('gui.thread.clear_title', null, 'clear the conversation')}
-                    onClick=${() => PDC.api('/api/clear', {})}>${PDC.t('gui.clear', null, 'Clear')}</button>
+                    disabled=${!!s.job || S.mode === 'how'} onClick=${deleteCurrentThread}>${PDC.t('gui.delete', null, 'Delete')}</button>
+            <button class="ghost small" id="clearChat" title=${S.mode === 'how' ? PDC.t('gui.how.clear_title', null, 'Clear the How / Help answer') : PDC.t('gui.thread.clear_title', null, 'clear the conversation')}
+                    onClick=${() => (S.mode === 'how' ? clearHow() : PDC.api('/api/clear', {}))}>${PDC.t('gui.clear', null, 'Clear')}</button>
           </div>
           <${MessageList} />
           <${Composer} />

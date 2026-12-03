@@ -4,13 +4,13 @@ This is the checklist for cutting a Pedacito (`pdc`) release. It covers the
 two-file version contract, the pre-flight gates, and the merge → tag → build →
 publish sequence.
 
-## Current release: v0.5.3
+## Current release: v0.7.0
 
 | Item | State |
 |---|---|
-| Release branch | `v0.5.3-dev` (Milestone 5b: Windows sandbox spawn error propagation & deadline clamping, task-scoped verification inference, capability-aware evidence hints & planner visual-tool gating, post-edit `procedural_rerun` & environment-blocker retirement, and 4B-safe shareable Debug Reports via `pdc debug-report` and GUI modal) |
-| Version in the tree | `0.5.3` in `pyproject.toml` and `pedacito/__init__.py` |
-| CHANGELOG | `## v0.5.3 — 2026-11-30` covers all Milestone 5b items (5b.1–5b.5) |
+| Release branch | `v0.7.0-dev` (WP-7001–WP-7008: `dataset`/`train`/`distill`, open small-model leaderboard, persistent prefix KV cache & inference optimization, Linux `pedacito[desktop]` hardening, live Settings calibration sync & `inkling` defaults, `how` hosted synthesis/layout fixes, permission-gated `CAT_EXTERNAL_READ`, and final optimization/release gate) |
+| Version in the tree | `0.7.0` in `pyproject.toml` and `pedacito/__init__.py` |
+| CHANGELOG | `## v0.7.0 — 2026-12-02` covers all v0.7.0 items (WP-7001–WP-7008) |
 | Merged to `main`, tagged, built for upload, or published | No. Each of these happens only after the release is approved (steps 1, 5, 6 and 9 below) |
 
 Check PyPI and `git tag --list` before quoting what is published. This file

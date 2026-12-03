@@ -215,3 +215,32 @@ def test_failed_block_texts_echo_anchors():
         reply, [Result(False, "a.py", "boom")])
     assert "--- FILE: a.py LINES 3-4" in out
     assert "--- FILE: a.py SYMBOL foo" in out
+
+
+def test_empty_file_creation_via_empty_search_and_replace(tmp_path):
+    """P2-1: creating a brand-new 0-byte file (e.g. notes/__init__.py) via
+    empty SEARCH and empty REPLACE succeeds, while re-applying it to an
+    already-existing empty file is rejected as a no-op and non-empty
+    identical SEARCH/REPLACE blocks are still discarded."""
+    from pedacito.edits import apply_edits
+
+    block = "--- FILE: notes/__init__.py\n<<<<<<< SEARCH\n=======\n>>>>>>> REPLACE\n"
+    parsed = parse_edits(block)
+    assert len(parsed) == 1
+    assert parsed[0].file == "notes/__init__.py"
+    assert parsed[0].search == "" and parsed[0].replace == ""
+
+    res = apply_edits(tmp_path, parsed, dry_run=False)
+    assert len(res) == 1 and res[0].ok
+    target = tmp_path / "notes" / "__init__.py"
+    assert target.is_file()
+    assert target.read_text(encoding="utf-8") == ""
+
+    # Re-applying against the now-existing empty file is a no-op refusal.
+    res_again = apply_edits(tmp_path, parsed, dry_run=False)
+    assert len(res_again) == 1 and not res_again[0].ok
+    assert "no-op" in res_again[0].message.lower()
+
+    # Non-empty identical SEARCH == REPLACE is still discarded by parse_edits.
+    noop = "--- FILE: a.py\n<<<<<<< SEARCH\nx = 1\n=======\nx = 1\n>>>>>>> REPLACE\n"
+    assert parse_edits(noop) == []

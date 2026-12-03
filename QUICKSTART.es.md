@@ -942,6 +942,8 @@ pedacito bench --recent                                # past runs, no model nee
 pedacito bench rpn_expression_calc                     # one benchmark
 pedacito bench all --json --strict                     # all six, CI-friendly
 pedacito bench rpn_expression_calc --dir ~/benchmarks  # choose the output root
+pedacito bench submit --from-run benchmarks/run.json --out submission.json
+pedacito bench submit --import-harness aider .aider.results.json --table
 ```
 
 Cada ejecución construye el proyecto con el ciclo normal de Pedacito y luego califica las
@@ -950,6 +952,15 @@ tarjeta de puntuación (pruebas aprobadas, verificaciones de rúbrica, tokens, d
 stdout. `--json` imprime un resultado estructurado para scripts, y `--strict` sale con 1
 a menos que pasen tanto las pruebas del modelo como la rúbrica de evaluación. `--list` y `--recent`
 no necesitan servidor de modelos ni `vram_gb`.
+
+`pedacito bench submit` escribe localmente la entrada abierta de clasificación
+para modelos pequeños: `pass@1`, tasa de primera aplicación limpia, tokens por
+tarea resuelta, reloj de pared, porcentaje de aciertos de caché KV y VRAM
+máxima, además de un hash de procedencia determinista. Importa JSON de Aider,
+OpenCode, Claude Code o genérico con `--import-harness`, muestra una tabla
+comparativa con `--table`, y redacta y escanea cada campo antes de una escritura
+atómica. No se sube nada, y `bench_container/` ofrece un contenedor opcional y
+reproducible para ejecutar la misma suite en una máquina limpia.
 
 La CLI también mide un modelo con `pedacito calibrate` y `pedacito eval`,
 que se describen en la [guía de modelos](MODEL_GUIDE.es.md#cómo-medir).
@@ -1286,6 +1297,9 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito recipe list\|show\|run NAME` | Lista, muestra o ejecuta una receta de prompt parametrizada. Incluidas `review-pr`, `add-tests`, `fix-lint`, `explain-arch`; recetas del proyecto en `.pedacito/recipes/*.toml`. `--var K=V` rellena marcadores, `--dry-run` imprime el prompt sin conexión, `--json` es legible por máquina |
 | `pedacito eval` | Puntúa el arnés sobre repositorios de prueba. Usa `--baseline` como compuerta |
 | `pedacito bench [BENCHMARK\|all]` | Ejecuta los seis benchmarks de diagnóstico y la rúbrica de evaluación. `--list`/`--recent` son gratis; `--json`/`--strict` para CI |
+| `pedacito dataset [FUENTES...] --out DIR` | Filtra, deduplica, redacta secretos y divide trayectorias verificadas en conjuntos JSONL ChatML, ShareGPT o tool-call |
+| `pedacito train MODELO --backend B --dataset-dir DIR --output DIR --license ID` | Planifica o ejecuta ajuste fino QLoRA opcional (Unsloth, MLX-LM, LLaMA-Factory, Axolotl) con chequeo de VRAM/licencia y promoción por evaluación |
+| `pedacito distill --teacher-profile PERFIL --task TEXTO [--root DIR] [--max-cost USD]` | Ejecuta destilación de maestro hospedado con límite de costo verificada por compuertas determinísticas en trayectorias locales |
 | `pedacito memory PROJ` | Lista, agrega u olvida hechos recordados; `--consolidate` compacta el historial de sesiones en una entrega |
 | `pedacito skills [list\|show\|add\|draft\|rm] [PROJ]` | Explora y administra la biblioteca de skills (19 integradas + personalizadas); `--global` apunta a la biblioteca del usuario |
 | `pedacito tests PROJ --files F` | Comando de pruebas detectado, y las pruebas que una edición en F puede romper |

@@ -243,7 +243,11 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito eval` | Score the harness on fixture repositories. Use `--baseline` as a regression gate |
 | `pedacito bench [BENCHMARK\|all]` | Run the six-project diagnostic benchmark suite and hidden holdout rubric. `--list` and `--recent` need no model; `--json` and `--strict` fit CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` measures the stratified multi-language scorecard |
 | `pedacito bench compare BASELINE CURRENT` | Gate two eval scorecards written by `pedacito eval --scorecard`: exit 0 pass, 1 regression, 2 invalid or incomparable. Needs no model; `--max-prompt-growth` defaults to 0, and `--strict` (or `--tolerance 0`) gates any pass-rate drop |
+| `pedacito bench submit (--from-run FILE \| --import-harness NAME FILE) [--out FILE] [--table] [--json]` | Build, validate, redact and write an open leaderboard submission (`pass@1`, first-apply-clean, tokens per solved task, wall clock, KV-cache hit and peak VRAM) with its model, quantization, GPU and harness provenance. `--import-harness` adapts `aider`, `opencode`, `claude-code` or `generic` JSON; `--table` renders a cross-harness comparison without writing. Fully offline |
 | `pedacito tune [PROJECT] --from-traces [--optimize] [--apply] [--tier TIER] [--min-delta FLOAT] [--json]` | Offline trajectory insights plus an eval-gated skill/prompt diff: dry-run by default, `--apply` writes, only `.md`/`.txt` under `.pedacito/skills/` or `.pedacito/prompts/` (never `.py`) |
+| `pedacito dataset [SOURCE...] --out DIR [--format chatml\|sharegpt\|tool_calls]` | Filter, deduplicate, redact and split verified trajectories into `train.jsonl` and `val.jsonl`; offline by default |
+| `pedacito train MODEL --backend NAME --dataset-dir DIR --output DIR [--dry-run\|--yes]` | Plan or run optional QLoRA training (Unsloth, MLX-LM, LLaMA-Factory or Axolotl); checks license/provenance and VRAM, uses argv-only execution, and requires confirmation |
+| `pedacito distill --teacher-profile NAME --task TEXT [--max-cost USD]` | Ask a hosted teacher under `distill_max_cost_usd`; save only verified, redacted trajectories locally |
 | `pedacito scorecard render FILE` | Print the Markdown summary table of a stratified multi-language `scorecard.json` (offline) |
 | `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Run the deterministic prompt-injection redteam corpus against Pedacito's own guards (observation framing, injection flagging, path containment, sensitive-write refusal, the policy engine and secret scanning). Fully offline in deterministic mode and scores 1.0 in CI; `--mode live` runs it against a configured model. Exit 0 pass, 1 failure |
 | `pedacito artifacts audit [PROJECT] [--json]` | Scan the `.pedacito/` state directory (sessions, events, checkpoints, backups, scratch, trajectories, cache, prompt_reports, procs) for unredacted secrets and sensitive filenames. Findings carry masked previews only, and symlinks/junctions are never followed outside `.pedacito/`. Exit 0 clean, 1 findings |
@@ -2043,6 +2047,31 @@ pedacito scorecard render scorecard.json         # Markdown summary table, offli
 This is a different artifact from the eval A/B scorecard (`pedacito eval
 --scorecard` / `pedacito bench compare`): that one gates two runs of the same
 corpus; this one stratifies results across model classes and languages.
+
+### Open leaderboard submissions
+
+`pedacito bench submit` packages a completed run in the small-model
+leaderboard format. One entry records the model, quantization, GPU, harness and
+harness version together with `pass@1`, `first_apply_clean`,
+`tokens_per_solved`, `wall_clock_s`, `kv_cache_hit_pct` and `peak_vram_gb`.
+The document also carries a deterministic `provenance_sha256` so the same
+metrics and environment reproduce the same fingerprint.
+
+```bash
+pedacito bench submit --from-run benchmarks/run.json --out submission.json
+pedacito bench submit --from-run run.json --model-id qwen2.5-coder:7b \
+  --quantization q4_k_m --gpu-name "RTX 3060" --vram-gb 12
+pedacito bench submit --import-harness aider .aider.results.json --out entry.json
+pedacito bench submit --import-harness generic run.json --table
+```
+
+`--import-harness` accepts `aider`, `opencode`, `claude-code` or `generic`
+JSON. `--table` prints a Markdown comparison table instead of writing. Every
+exported field is passed through `safety.redact()` and
+`security.scan_text_for_secrets()` both per field and after serialisation; if a
+secret survives, the write is refused. Nothing is uploaded: the JSON bundle
+stays on disk for you to share. `bench_container/` holds an optional,
+reproducible Docker definition for running the same suite on a clean machine.
 
 ### GUI Run tab and Fix This Crash
 

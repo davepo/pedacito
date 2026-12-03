@@ -880,7 +880,7 @@ def _restore_rejected_files(root, backup_dir, rels, idx, cfg):
         return restored, deleted, idx
     from .. import security
     backup_dir = Path(backup_dir)
-    root = Path(root)
+    root = Path(root).resolve()
     try:
         created = set(fileio.created_manifest(backup_dir).read_text(
             encoding="utf-8").splitlines())
@@ -907,8 +907,20 @@ def _restore_rejected_files(root, backup_dir, rels, idx, cfg):
                 deleted.append(rel)
             except OSError:
                 continue
-            # A deleted file's stale index entry dies on the next refresh;
-            # re-indexing a path that no longer exists only logs a warning.
+            parent = dest.parent
+            while parent != root:
+                try:
+                    parent.relative_to(root)
+                    parent.rmdir()
+                except (OSError, ValueError):
+                    break
+                parent = parent.parent
+            # Remove deleted creations from the live index directly; trying to
+            # re-index a missing path only logs a stale-index warning.
+            try:
+                idx.forget(rel)
+            except Exception:
+                pass
             continue
         else:
             continue
@@ -1025,7 +1037,11 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         run that could not be attributed (WP-4105D) stays an error and says so."""
         if collect is None:
             return
-        if triage is not None and triage.unverified:
+        if (triage is not None
+                and triage.category == "collection_error"):
+            msg = ("the test run ended with a collection error before any "
+                   "test verdict was collected")
+        elif triage is not None and triage.unverified:
             msg = (f"the test run is red and NOT verified "
                    f"({triage.category}): {triage.summary or 'no attributable failure'}")
         elif diff.new:
@@ -1042,19 +1058,45 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         collect.append(verify_mod.Finding("tests", severity, "", msg))
 
     def rollback_frontend(errors) -> None:
-        """BUG-218: the frontend gate ended unresolved -- restore the files it
-        rejected to their pre-task bytes so a broken module graph is not left
-        in the tree. The wording above stays honest (the edits DID land); this
-        is the cleanup at the failure exit, not a claim the write was refused.
+        """Restore every path touched by this task after an unresolved
+        frontend failure, not only the file named in the contract diagnostic.
+        This keeps related assets and their references atomic.
         """
-        nonlocal idx
+        nonlocal idx, results
         from .. import spec as spec_mod
-        rels = [spec_mod.contract_error_file(e) for e in errors]
-        rels = [r for r in rels if r]
+        rels = [r.file for r in results if getattr(r, "ok", False)
+                and getattr(r, "file", "")]
+        rels.extend(edit_files or ())
+        if backup_dir is not None:
+            snapshot = Path(backup_dir)
+            try:
+                rels.extend(
+                    p.relative_to(snapshot).as_posix()
+                    for p in snapshot.rglob("*")
+                    if p.is_file() and not p.is_symlink())
+            except OSError:
+                pass
+            try:
+                rels.extend(fileio.created_manifest(snapshot).read_text(
+                    encoding="utf-8").splitlines())
+            except OSError:
+                pass
+        # Keep the contract paths as a fallback for callers whose result list
+        # or snapshot is incomplete.
+        rels.extend(spec_mod.contract_error_file(e) for e in errors)
+        rels = [fileio_norm(r) for r in rels if fileio_norm(r)]
         if not rels:
             return
         restored, deleted, idx = _loop_attr("_restore_rejected_files", _restore_rejected_files)(
             root, backup_dir, rels, idx, cfg)
+        rolled_back = {fileio_norm(r) for r in (*restored, *deleted)}
+        if rolled_back:
+            for result in results:
+                if (getattr(result, "ok", False)
+                        and fileio_norm(getattr(result, "file", "")) in rolled_back):
+                    result.ok = False
+                    result.message = ("rolled back after unresolved frontend "
+                                      f"contract failure: {result.message}")
         if restored or deleted:
             workspace.log_event(
                 root, "frontend gate unresolved: restored "
@@ -1468,8 +1510,11 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         score = 0 if ok else _loop_attr("_failure_score", _failure_score)(out)
         current = _loop_attr("failure_identities", failure_identities)(out)
         diff = _loop_attr("classify_failures", classify_failures)(base_out, out)
+        no_test_verdict = bool(test_classify.classify_output_kind(
+            out, has_node_failures=test_classify.has_test_node(current)))
         detail = ""
-        if diff.new or diff.fixed or diff.still_failing:
+        if not no_test_verdict and (
+                diff.new or diff.fixed or diff.still_failing):
             detail = (f"; {len(diff.new)} new, {len(diff.fixed)} fixed, "
                       f"{len(diff.still_failing)} still failing")
         print(f"  [tests: {'passed' if ok else 'FAILED'} -- {desc}{detail}]",
@@ -1477,10 +1522,12 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         workspace.log_event(root, f"tests {'passed' if ok else 'failed'}: "
                                   f"{desc}", "INFO" if ok else "ERROR")
         events_mod.get(root, cfg).emit(
-            "tests", ok=ok, score=score, baseline=base_score, round=round_,
-            new=len(diff.new), fixed=len(diff.fixed),
-            still_failing=len(diff.still_failing),
-            pre_existing=len(diff.pre_existing))
+            "tests", ok=ok, score=0 if no_test_verdict else score,
+            baseline=base_score, round=round_,
+            new=0 if no_test_verdict else len(diff.new),
+            fixed=0 if no_test_verdict else len(diff.fixed),
+            still_failing=0 if no_test_verdict else len(diff.still_failing),
+            pre_existing=0 if no_test_verdict else len(diff.pre_existing))
         if ok:
             break
         # Only a failing test that a rerun showed to be a real, attributable

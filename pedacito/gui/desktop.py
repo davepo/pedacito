@@ -16,13 +16,20 @@ browser GUI automatically.
 from __future__ import annotations
 
 import importlib.util
+import os
+import shutil
+import subprocess
 import sys
 import webbrowser
 from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "LINUX_QT_BACKENDS",
+    "LINUX_GTK_BACKENDS",
+    "probe_linux_backend",
     "desktop_available",
+    "last_launch_error",
     "DesktopBridge",
     "launch",
     "close_windows",
@@ -33,6 +40,15 @@ __all__ = [
 # Pop-out views the bridge may open; anything else is refused.
 _POPOUT_VIEWS = ("agent", "diff")
 
+LINUX_QT_BACKENDS: tuple[str, ...] = (
+    "PyQt6.QtWebEngineWidgets",
+    "PySide6.QtWebEngineWidgets",
+    "PyQt5.QtWebEngineWidgets",
+)
+LINUX_GTK_BACKENDS: tuple[str, ...] = ("gi",)
+
+_LAST_LAUNCH_ERROR: str = ""
+
 
 def _find_spec(module: str) -> bool:
     """True when `module` is importable, without importing it."""
@@ -42,19 +58,51 @@ def _find_spec(module: str) -> bool:
         return False
 
 
+def _linux_missing_backend_reason() -> str:
+    return (
+        "no Linux WebView backend found (PyQt6/PySide6/PyQt5 WebEngine or PyGObject `gi`); "
+        "install one in this virtualenv with `pip install \"pywebview[qt]\"` "
+        "(or `pip install \"pywebview[gtk]\"`), or recreate the venv with "
+        "`--system-site-packages` to expose your distro's Qt/GTK Python packages"
+    )
+
+
+def probe_linux_backend() -> tuple[str | None, str]:
+    """Probe for a usable Linux GUI backend without importing heavy toolkits.
+
+    Checks ``LINUX_QT_BACKENDS`` then ``LINUX_GTK_BACKENDS`` via
+    ``importlib.util.find_spec``. Returns ``("qt", module_name)``,
+    ``("gtk", module_name)``, or ``(None, reason)``.
+    """
+    for mod in LINUX_QT_BACKENDS:
+        if _find_spec(mod):
+            return "qt", mod
+    for mod in LINUX_GTK_BACKENDS:
+        if _find_spec(mod):
+            return "gtk", mod
+    return None, _linux_missing_backend_reason()
+
+
+def last_launch_error() -> str:
+    """Concise single-line error from the most recent ``launch()`` failure."""
+    return _LAST_LAUNCH_ERROR
+
+
 def desktop_available() -> tuple[bool, str]:
     """``(available, reason)`` for the pywebview desktop shell.
 
     Checks ``importlib.util.find_spec("webview")`` without importing it, and
-    notes the OS prerequisites. The real WebView runtime (WebView2 on Windows,
-    WKWebView on macOS, GTK/Qt on Linux) is only probed when ``webview.start``
-    actually runs; a missing runtime surfaces as an init failure there and
-    triggers the browser fallback in ``pedacito.gui.server.run``.
+    on Linux probes ``probe_linux_backend()`` before ``webview`` is imported or
+    ``webview.start`` is ever reached.
     """
     if not _find_spec("webview"):
         return False, (
             "pywebview is not installed; install it with "
             "`pip install \"pedacito[desktop]\"`")
+    if sys.platform.startswith("linux"):
+        backend, detail = probe_linux_backend()
+        if backend is None:
+            return False, detail or _linux_missing_backend_reason()
     try:
         import webview  # noqa: F401  (lazy: only reached when installed)
         _ = webview
@@ -123,6 +171,160 @@ def drag_drop_handler(files: Any) -> list[str]:
     reaches the GUI composer/project opener as a real local path.
     """
     return validate_drop_paths(files)
+
+
+def _read_clipboard_text() -> str | None:
+    """Best-effort clipboard read without importing heavy GUI toolkits eagerly."""
+    # 1. Reuse an already-running Qt GUI application if present.
+    for pkg in ("PyQt6", "PySide6", "PyQt5"):
+        if pkg in sys.modules:
+            try:
+                gui_mod = __import__(f"{pkg}.QtGui", fromlist=["QGuiApplication"])
+                app = gui_mod.QGuiApplication.instance()
+                if app is not None:
+                    cb = app.clipboard()
+                    if cb is not None:
+                        return str(cb.text() or "")
+            except Exception:
+                pass
+
+    # 2. Reuse an already-loaded GTK clipboard if present.
+    if "gi" in sys.modules or "gi.repository.Gtk" in sys.modules:
+        try:
+            gtk_mod = __import__("gi.repository", fromlist=["Gtk", "Gdk"])
+            gtk = getattr(gtk_mod, "Gtk", None)
+            gdk = getattr(gtk_mod, "Gdk", None)
+            if gtk is not None and gdk is not None and hasattr(gtk, "Clipboard"):
+                cb = gtk.Clipboard.get(gdk.SELECTION_CLIPBOARD)
+                if cb is not None:
+                    val = cb.wait_for_text()
+                    return "" if val is None else str(val)
+        except Exception:
+            pass
+
+    # 3. Platform clipboard commands (shell=False, bounded timeout).
+    cmds: list[list[str]] = []
+    if sys.platform.startswith("linux"):
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+            cmds.append(["wl-paste", "--no-newline"])
+        if os.environ.get("DISPLAY"):
+            if shutil.which("xclip"):
+                cmds.append(["xclip", "-selection", "clipboard", "-o"])
+            if shutil.which("xsel"):
+                cmds.append(["xsel", "--clipboard", "--output"])
+    elif sys.platform == "darwin" and shutil.which("pbpaste"):
+        cmds.append(["pbpaste"])
+
+    for argv in cmds:
+        try:
+            res = subprocess.run(
+                argv, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=2.0, check=False
+            )
+            if res.returncode == 0:
+                return res.stdout
+        except Exception:
+            continue
+
+    # 4. Stdlib tkinter fallback when a display is present.
+    if sys.platform.startswith("linux") and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    ):
+        return None
+    try:
+        import tkinter as tk
+
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            return str(root.clipboard_get())
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+    except Exception:
+        return None
+
+
+def _write_clipboard_text(text: str) -> bool:
+    """Best-effort clipboard write without importing heavy GUI toolkits eagerly."""
+    # 1. Reuse an already-running Qt GUI application if present.
+    for pkg in ("PyQt6", "PySide6", "PyQt5"):
+        if pkg in sys.modules:
+            try:
+                gui_mod = __import__(f"{pkg}.QtGui", fromlist=["QGuiApplication"])
+                app = gui_mod.QGuiApplication.instance()
+                if app is not None:
+                    cb = app.clipboard()
+                    if cb is not None:
+                        cb.setText(text)
+                        return True
+            except Exception:
+                pass
+
+    # 2. Reuse an already-loaded GTK clipboard if present.
+    if "gi" in sys.modules or "gi.repository.Gtk" in sys.modules:
+        try:
+            gtk_mod = __import__("gi.repository", fromlist=["Gtk", "Gdk"])
+            gtk = getattr(gtk_mod, "Gtk", None)
+            gdk = getattr(gtk_mod, "Gdk", None)
+            if gtk is not None and gdk is not None and hasattr(gtk, "Clipboard"):
+                cb = gtk.Clipboard.get(gdk.SELECTION_CLIPBOARD)
+                if cb is not None:
+                    cb.set_text(text, -1)
+                    if hasattr(cb, "store"):
+                        cb.store()
+                    return True
+        except Exception:
+            pass
+
+    # 3. Platform clipboard commands (shell=False, bounded timeout).
+    cmds: list[list[str]] = []
+    if sys.platform.startswith("linux"):
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+            cmds.append(["wl-copy"])
+        if os.environ.get("DISPLAY"):
+            if shutil.which("xclip"):
+                cmds.append(["xclip", "-selection", "clipboard", "-i"])
+            if shutil.which("xsel"):
+                cmds.append(["xsel", "--clipboard", "--input"])
+    elif sys.platform == "darwin" and shutil.which("pbcopy"):
+        cmds.append(["pbcopy"])
+
+    for argv in cmds:
+        try:
+            res = subprocess.run(
+                argv, input=text, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=2.0, check=False
+            )
+            if res.returncode == 0:
+                return True
+        except Exception:
+            continue
+
+    # 4. Stdlib tkinter fallback when a display is present.
+    if sys.platform.startswith("linux") and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    ):
+        return False
+    try:
+        import tkinter as tk
+
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            root.clipboard_clear()
+            root.clipboard_append(text)
+            root.update()
+            return True
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+    except Exception:
+        return False
 
 
 class DesktopBridge:
@@ -215,6 +417,277 @@ class DesktopBridge:
         """Close all native pywebview windows for this desktop session."""
         return {"ok": True, "closed": close_windows()}
 
+    def clipboard_read(self) -> dict:
+        """Optional clipboard read fallback; never raises when unavailable."""
+        try:
+            text = _read_clipboard_text()
+            if text is not None:
+                return {"ok": True, "text": text}
+        except Exception:
+            pass
+        return {"ok": False, "text": "", "detail": "clipboard unavailable"}
+
+    def clipboard_write(self, text: str) -> dict:
+        """Optional clipboard write fallback; never raises when unavailable."""
+        payload = "" if text is None else str(text)
+        try:
+            if _write_clipboard_text(payload):
+                return {"ok": True}
+        except Exception:
+            pass
+        return {"ok": False, "detail": "clipboard unavailable"}
+
+
+_QT_EDIT_ACTION_NAMES = ("Cut", "Copy", "Paste", "SelectAll")
+_GTK_EDIT_ACTION_NAMES = ("CUT", "COPY", "PASTE", "SELECT_ALL")
+
+
+def _find_qt_view(window: Any) -> Any:
+    native = getattr(window, "native", None)
+    for candidate in (
+        getattr(native, "view", None),
+        native,
+        getattr(window, "view", None),
+        window,
+    ):
+        if candidate is not None and callable(
+            getattr(candidate, "setContextMenuPolicy", None)
+        ):
+            return candidate
+    return None
+
+
+def _resolve_qt_classes(view: Any) -> tuple[Any, Any, Any]:
+    mod_name = (getattr(type(view), "__module__", "") or "").split(".")[0]
+    candidates = (
+        (mod_name,)
+        if mod_name in ("PyQt6", "PySide6", "PyQt5")
+        else ("PyQt6", "PySide6", "PyQt5")
+    )
+    for pkg in candidates:
+        if pkg not in sys.modules and not _find_spec(pkg):
+            continue
+        try:
+            qt_core = __import__(f"{pkg}.QtCore", fromlist=["Qt"])
+            qt_widgets = __import__(f"{pkg}.QtWidgets", fromlist=["QMenu"])
+            try:
+                qt_web = __import__(
+                    f"{pkg}.QtWebEngineCore", fromlist=["QWebEnginePage"]
+                )
+            except Exception:
+                qt_web = __import__(
+                    f"{pkg}.QtWebEngineWidgets", fromlist=["QWebEnginePage"]
+                )
+            return qt_core.Qt, qt_widgets.QMenu, qt_web.QWebEnginePage
+        except Exception:
+            continue
+    return None, None, None
+
+
+def _enable_qt_context_menu(view: Any) -> bool:
+    qt_cls, qmenu_cls, page_cls = _resolve_qt_classes(view)
+    if qt_cls is not None:
+        policy_enum = getattr(qt_cls, "ContextMenuPolicy", qt_cls)
+        custom_policy = getattr(policy_enum, "CustomContextMenu", 3)
+    else:
+        custom_policy = getattr(view, "CustomContextMenu", 3)
+
+    view.setContextMenuPolicy(custom_policy)
+
+    signal = getattr(view, "customContextMenuRequested", None)
+    if signal is not None and callable(getattr(signal, "connect", None)):
+
+        def _on_qt_context_menu(pos: Any = None) -> list[Any]:
+            page = (
+                view.page()
+                if callable(getattr(view, "page", None))
+                else getattr(view, "page", None)
+            )
+            web_action = (
+                getattr(page_cls, "WebAction", page_cls)
+                if page_cls is not None
+                else None
+            )
+            actions: list[Any] = []
+            if page is not None and callable(getattr(page, "action", None)):
+                for name in _QT_EDIT_ACTION_NAMES:
+                    act_id = (
+                        getattr(web_action, name, None)
+                        if web_action is not None
+                        else name
+                    )
+                    if act_id is None:
+                        act_id = name
+                    try:
+                        act = page.action(act_id)
+                    except Exception:
+                        act = None
+                    if act is not None:
+                        actions.append(act)
+
+            if qmenu_cls is not None:
+                menu = qmenu_cls(view)
+                for idx, act in enumerate(actions):
+                    if idx == 3 and hasattr(menu, "addSeparator"):
+                        menu.addSeparator()
+                    menu.addAction(act)
+                global_pos = (
+                    view.mapToGlobal(pos)
+                    if callable(getattr(view, "mapToGlobal", None))
+                    else pos
+                )
+                exec_fn = getattr(menu, "exec", None) or getattr(menu, "exec_", None)
+                if callable(exec_fn):
+                    exec_fn(global_pos)
+            elif callable(getattr(view, "show_context_menu", None)):
+                view.show_context_menu(actions, pos)
+            return actions
+
+        signal.connect(_on_qt_context_menu)
+        # Keep a reference on the view in case a signal wrapper uses weakrefs.
+        try:
+            view._pedacito_context_menu_cb = _on_qt_context_menu
+        except Exception:
+            pass
+    return True
+
+
+def _find_gtk_webview(window: Any) -> Any:
+    native = getattr(window, "native", None)
+    for candidate in (
+        getattr(native, "webview", None),
+        getattr(window, "webview", None),
+    ):
+        if candidate is not None and callable(getattr(candidate, "connect", None)):
+            return candidate
+    for candidate in (native, window):
+        if candidate is None:
+            continue
+        mod = getattr(type(candidate), "__module__", "") or ""
+        name = getattr(type(candidate), "__name__", "") or ""
+        if ("WebKit" in mod or "WebKit" in name) and callable(
+            getattr(candidate, "connect", None)
+        ):
+            return candidate
+    return None
+
+
+def _disconnect_gtk_context_menu_blockers(webkit_view: Any) -> None:
+    if "gi" in sys.modules or _find_spec("gi"):
+        try:
+            gi_repo = __import__("gi.repository", fromlist=["GObject"])
+            gobject = getattr(gi_repo, "GObject", None)
+            if gobject is not None:
+                sig_id = gobject.signal_lookup("context-menu", type(webkit_view))
+                while sig_id:
+                    hid = gobject.signal_handler_find(
+                        webkit_view,
+                        gobject.SignalMatchType.ID,
+                        sig_id,
+                        0,
+                        None,
+                        None,
+                        None,
+                    )
+                    if not hid:
+                        break
+                    gobject.signal_handler_disconnect(webkit_view, hid)
+                return
+        except Exception:
+            pass
+
+    # Fallback for test doubles that expose disconnect helpers.
+    if callable(getattr(webkit_view, "disconnect_context_menu", None)):
+        webkit_view.disconnect_context_menu()
+        return
+    for attr in ("handlers", "signal_handlers", "_handlers"):
+        mapping = getattr(webkit_view, attr, None)
+        if isinstance(mapping, dict) and "context-menu" in mapping:
+            existing = list(mapping.get("context-menu") or [])
+            disconnect = getattr(webkit_view, "disconnect", None)
+            if callable(disconnect):
+                for entry in existing:
+                    hid = entry[0] if isinstance(entry, tuple) else entry
+                    try:
+                        disconnect(hid)
+                    except Exception:
+                        pass
+            if isinstance(mapping.get("context-menu"), list):
+                mapping["context-menu"].clear()
+            return
+
+
+def _enable_gtk_context_menu(webkit_view: Any) -> bool:
+    _disconnect_gtk_context_menu_blockers(webkit_view)
+
+    allowed_actions: set[Any] = set()
+    inspect_action: Any = None
+    if "gi" in sys.modules or _find_spec("gi"):
+        try:
+            gi_repo = __import__("gi.repository", fromlist=["WebKit2"])
+            webkit2 = getattr(gi_repo, "WebKit2", None)
+            action_enum = getattr(webkit2, "ContextMenuAction", None)
+            if action_enum is not None:
+                for name in _GTK_EDIT_ACTION_NAMES:
+                    val = getattr(action_enum, name, None)
+                    if val is not None:
+                        allowed_actions.add(val)
+                inspect_action = getattr(action_enum, "INSPECT_ELEMENT", None)
+        except Exception:
+            pass
+
+    def _on_gtk_context_menu(web_view: Any, context_menu: Any, *args: Any) -> bool:
+        if context_menu is None:
+            return True
+        get_items = getattr(context_menu, "get_items", None)
+        remove_item = getattr(context_menu, "remove", None)
+        if not callable(get_items):
+            return False
+        items = list(get_items() or ())
+        for item in items:
+            stock = (
+                item.get_stock_action()
+                if callable(getattr(item, "get_stock_action", None))
+                else getattr(item, "action", None)
+            )
+            if allowed_actions:
+                keep = stock in allowed_actions and stock != inspect_action
+            else:
+                label = str(getattr(stock, "name", stock) or "").upper()
+                keep = (
+                    "INSPECT" not in label
+                    and "DEVTOOLS" not in label
+                    and any(tok in label for tok in ("CUT", "COPY", "PASTE", "SELECT_ALL", "SELECTALL"))
+                )
+            if not keep and callable(remove_item):
+                remove_item(item)
+        remaining = list(get_items() or ())
+        return len(remaining) == 0
+
+    webkit_view.connect("context-menu", _on_gtk_context_menu)
+    try:
+        webkit_view._pedacito_context_menu_cb = _on_gtk_context_menu
+    except Exception:
+        pass
+    return True
+
+
+def _enable_linux_context_menu(window: Any) -> bool:
+    """Enable Cut/Copy/Paste/Select All on Linux Qt/GTK WebViews while keeping
+    DevTools (Inspect Element) suppressed. Returns True when configured."""
+    if window is None:
+        return False
+    try:
+        qt_view = _find_qt_view(window)
+        if qt_view is not None:
+            return _enable_qt_context_menu(qt_view)
+        gtk_view = _find_gtk_webview(window)
+        if gtk_view is not None:
+            return _enable_gtk_context_menu(gtk_view)
+    except Exception:
+        return False
+    return False
+
 
 def close_windows() -> int:
     """Destroy every open pywebview window without importing webview eagerly.
@@ -241,7 +714,7 @@ def close_windows() -> int:
 
 
 def launch(server, url: str, *, project: str | None = None,
-           profile: str | None = None) -> str:
+           profile: str | None = None, debug: bool = False) -> str:
     """Run the native desktop shell for the already-bound `server`.
 
     ``server.serve_forever()`` runs on a daemon thread while ``webview.start``
@@ -252,25 +725,39 @@ def launch(server, url: str, *, project: str | None = None,
     ``"failed"`` when ``webview.start`` raised a WebView init error (the caller
     then falls back to the browser GUI). Never raises.
     """
+    global _LAST_LAUNCH_ERROR
     import threading
 
-    import webview  # lazy: only reached after desktop_available() passed
+    _LAST_LAUNCH_ERROR = ""
+    try:
+        import webview  # lazy: only reached after desktop_available() passed
 
-    bridge = DesktopBridge(base_url=url)
-    window = webview.create_window(
-        "Pedacito", url, js_api=bridge, width=1180, height=820,
-        min_size=(720, 480))
+        bridge = DesktopBridge(base_url=url)
+        window = webview.create_window(
+            "Pedacito", url, js_api=bridge, width=1180, height=820,
+            min_size=(720, 480))
+    except Exception as exc:
+        _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
+        return "failed"
+
+    def _on_started(win: Any = None) -> None:
+        target = window if win is None else win
+        drag_drop_handler(target)
+        if sys.platform.startswith("linux") and not debug:
+            _enable_linux_context_menu(target)
+
     # Serve HTTP on a daemon thread so the main thread is free for WebView.
     serve_thread = threading.Thread(
         target=server.serve_forever, name="pedacito-desktop-server",
         daemon=True)
     serve_thread.start()
     try:
-        webview.start(drag_drop_handler, window)
-    except Exception:
+        webview.start(_on_started, window, debug=debug)
+    except Exception as exc:
         # WebView runtime missing or failed to initialise: stop the HTTP thread
         # but leave the socket bound so the caller can fall back to browser
         # serving on the same server.
+        _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
         try:
             server.shutdown()
         except Exception:

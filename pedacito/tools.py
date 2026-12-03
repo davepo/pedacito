@@ -2242,6 +2242,288 @@ def _sensitive_read_gate(cfg, rel: str) -> str:
             "read yourself and paste what matters as an attachment.")
 
 
+# --- read-only external path access (CAT_EXTERNAL_READ) ----------------------
+
+def _is_external_read_candidate(target: str) -> bool:
+    """True when `target` is an explicit external path -- an absolute path or
+    one carrying a `..` component -- which is the only spelling that routes to
+    the external-read authorization path (a project-relative path that stays
+    inside the root keeps the normal index flow)."""
+    raw = str(target or "").strip().strip("`\"'")
+    if not raw:
+        return False
+    try:
+        cand = Path(raw)
+    except (TypeError, ValueError):
+        return False
+    return cand.is_absolute() or any(
+        part == ".." for part in raw.replace("\\", "/").split("/"))
+
+
+def _collect_approved_external_roots(index, cfg) -> tuple[Path, ...]:
+    """Approved external read roots: `cfg.allowed_read_roots` plus the
+    persisted Always-Allow roots for this project root. Empty entries are
+    dropped; a non-absolute entry is anchored to the project root later by
+    `resolve_external_read_path`."""
+    roots: list[Path] = []
+    for entry in (getattr(cfg, "allowed_read_roots", ()) or ()):
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        try:
+            roots.append(Path(text))
+        except (TypeError, ValueError):
+            continue
+    roots.extend(security.load_trusted_external_roots(index.root))
+    return tuple(roots)
+
+
+def _authorize_external_read(index, cfg, target: str) -> tuple[Path | None, str]:
+    """Authorize a read-only external `target`. Returns `(resolved, "")` when
+    the read may proceed, else `(None, message)`.
+
+    Approval order: (1) already under an `allowed_read_roots` / persisted
+    Always-Allow root (realpath containment enforced, so a symlink that
+    escapes an approved root is never treated as inside it); (2) the live
+    Permission Broker (GUI/TUI/RPC); (3) otherwise a hard refusal. The
+    directory-scoped grant key lets one "Allow for This Run" on a folder cover
+    every file under it. The resolved path is never added to the index."""
+    approved = _collect_approved_external_roots(index, cfg)
+    try:
+        resolved, matched = security.resolve_external_read_path(
+            index.root, target, approved_roots=approved)
+    except security.SecurityError as exc:
+        return None, f"ERROR: {exc}"
+    if matched is not None:
+        return resolved, ""
+    if security.permission_broker_active():
+        grant_dir = resolved if resolved.is_dir() else resolved.parent
+        if security.is_overly_broad_root(grant_dir):
+            # A file directly under `/` or a drive root: grant just that file
+            # (an exact key), never a prefix that covers the whole filesystem.
+            grant_dir = resolved
+        allowed, msg = security.request_permission(
+            category=security.CAT_EXTERNAL_READ,
+            action_summary=f"Read external path `{target}`",
+            detail=str(resolved),
+            risk_level="medium",
+            reason="reading outside the project root requires approval",
+            key=str(grant_dir),
+            project_root=str(index.root))
+        return (resolved, "") if allowed else (None, msg)
+    return None, security.EXTERNAL_READ_DENIED_MESSAGE
+
+
+def _external_link_escapes(path: Path, root: Path) -> bool:
+    """True when `path` is a symlink/junction whose target escapes `root`."""
+    if not (path.is_symlink() or security.is_junction_or_reparse(path)):
+        return False
+    try:
+        return not path.resolve().is_relative_to(root)
+    except OSError:
+        return True
+
+
+def _external_list_dir(resolved: Path) -> str:
+    """A read-only listing of one external directory, skipping links that
+    escape it."""
+    try:
+        entries = sorted(os.scandir(resolved), key=lambda e: e.name.lower())
+    except OSError as e:
+        return f"ERROR: could not list directory {resolved}: {e}"
+    root = resolved.resolve()
+    out = [f"Directory listing of {resolved}:"]
+    for e in entries:
+        path = Path(e.path)
+        if _external_link_escapes(path, root):
+            continue
+        # Never advertise `.env` or other credential filenames in an approved
+        # external directory listing, matching `_external_walk_files`.
+        if security.is_sensitive_path(path) \
+                or security.is_sensitive_path(path.resolve()):
+            continue
+        if e.is_symlink():
+            out.append(f"  link  {e.name}")
+        elif e.is_dir():
+            out.append(f"  dir   {e.name}")
+        elif e.is_file():
+            out.append(f"  file  {e.name}")
+        else:
+            out.append(f"  ?     {e.name}")
+    if len(out) == 1:
+        out.append("  (empty directory)")
+    return "\n".join(out)
+
+
+def _external_walk_files(resolved: Path, max_files: int = 200) -> list[Path]:
+    """Every regular file under `resolved`, in a stable order, skipping
+    symlinks/junctions (never followed, so a Windows junction cannot cycle)
+    and sensitive files/directories, and verifying every file still resolves
+    inside the root."""
+    root = resolved.resolve()
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(resolved, followlinks=False):
+        kept: list[str] = []
+        for d in dirnames:
+            d_path = Path(dirpath) / d
+            # Never follow a symlink or Windows junction, and never descend
+            # into a sensitive directory (`.ssh`, `.env` trees, ...).
+            if d_path.is_symlink() or security.is_junction_or_reparse(d_path):
+                continue
+            if security.is_sensitive_path(d_path):
+                continue
+            kept.append(d)
+        dirnames[:] = kept
+        for fn in sorted(filenames):
+            p = Path(dirpath) / fn
+            if p.is_symlink() or security.is_junction_or_reparse(p):
+                continue
+            if security.is_sensitive_path(p) \
+                    or security.is_sensitive_path(p.resolve()):
+                continue
+            try:
+                if not p.resolve().is_relative_to(root):
+                    continue
+            except OSError:
+                continue
+            if p.is_file():
+                files.append(p)
+                if len(files) >= max_files:
+                    return files
+    return files
+
+
+def _external_grep(resolved: Path, pattern: str) -> str:
+    """Grep every file under an approved external directory, read-only."""
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        rx = re.compile(re.escape(pattern))
+    root = resolved.resolve()
+    hits: list[str] = []
+    for path in _external_walk_files(resolved):
+        # Defensive re-check: the walk already prunes these, but a sensitive
+        # or escaping path must never reach a grep observation.
+        if security.is_sensitive_path(path) \
+                or security.is_sensitive_path(path.resolve()):
+            continue
+        try:
+            if not path.resolve().is_relative_to(root):
+                continue
+        except OSError:
+            continue
+        try:
+            lines = fileio.read_lines(path)
+        except OSError:
+            continue
+        rel = path.relative_to(root).as_posix()
+        for i, line in enumerate(lines, 1):
+            if rx.search(line):
+                hits.append(f"{rel}:{i}: {line.strip()[:200]}")
+                if len(hits) >= GREP_MAX_HITS:
+                    return _grep_result("", hits)
+    if not hits:
+        return f"No matches for /{pattern}/ under {resolved}."
+    return _grep_result("", hits)
+
+
+def _external_read(index, cfg, target: str, start: int, end: int,
+                   max_lines: int) -> str:
+    """Serve a read-only external file slice or directory listing, straight
+    from disk and never added to the index. Sensitive files stay gated even
+    inside an approved external root."""
+    resolved, err = _authorize_external_read(index, cfg, target)
+    if err:
+        return err
+    if security.is_sensitive_path(target) or security.is_sensitive_path(resolved):
+        blocked = _sensitive_read_gate(cfg, str(resolved))
+        if blocked:
+            return blocked
+    if resolved.is_dir():
+        return _external_list_dir(resolved)
+    if not resolved.is_file():
+        return f"ERROR: {target} is not a readable file or directory."
+    try:
+        lines = fileio.read_lines(resolved)
+    except OSError as e:
+        return f"ERROR: could not read {target}: {e}"
+    if lines and lines[-1] == "" and len(lines) > 1:
+        lines = lines[:-1]
+    elif lines == [""]:
+        lines = []
+    if not lines:
+        return f"{target} is empty (0 lines)."
+    start = max(1, start)
+    end = end or len(lines)
+    end = min(end, len(lines))
+    if start > len(lines):
+        return f"ERROR: {target} has only {len(lines)} lines."
+    if end < start:
+        return (f"ERROR: invalid line range L{start}-{end} "
+                "(start must be <= end).")
+    if end - start + 1 > max_lines:
+        end = start + max_lines - 1
+        note = f"\n[truncated to {max_lines} lines; read again from {end + 1} if needed]"
+    else:
+        note = ""
+    body = _numbered(lines[start - 1:end], start)
+    return f"{target} lines {start}-{end}:{note}\n{body}"
+
+
+def _external_grep_read(index, cfg, pattern: str, scope: str) -> str:
+    """Grep one external directory (or file) read-only, gated like a read."""
+    resolved, err = _authorize_external_read(index, cfg, scope)
+    if err:
+        return err
+    if security.is_sensitive_path(scope) or security.is_sensitive_path(resolved):
+        blocked = _sensitive_read_gate(cfg, str(resolved))
+        if blocked:
+            return blocked
+    if resolved.is_file():
+        try:
+            rx = re.compile(pattern)
+        except re.error:
+            rx = re.compile(re.escape(pattern))
+        try:
+            lines = fileio.read_lines(resolved)
+        except OSError as e:
+            return f"ERROR: could not read {scope}: {e}"
+        hits = [f"{scope}:{i}: {line.strip()[:200]}"
+                for i, line in enumerate(lines, 1) if rx.search(line)]
+        if not hits:
+            return f"No matches for /{pattern}/ in {scope}."
+        return _grep_result("", hits[:GREP_MAX_HITS])
+    if not resolved.is_dir():
+        return f"ERROR: {scope} is not a readable file or directory."
+    return _external_grep(resolved, pattern)
+
+
+def _external_find_read(index, cfg, target: str) -> str:
+    """List files under an external directory (or report a single external
+    file) read-only, gated like a read. External files are never indexed."""
+    resolved, err = _authorize_external_read(index, cfg, target)
+    if err:
+        return err
+    if security.is_sensitive_path(target) or security.is_sensitive_path(resolved):
+        blocked = _sensitive_read_gate(cfg, str(resolved))
+        if blocked:
+            return blocked
+    if resolved.is_file():
+        try:
+            lines = fileio.read_lines(resolved)
+        except OSError as e:
+            return f"ERROR: could not read {target}: {e}"
+        return f"external file: {resolved} ({len(lines)} lines)"
+    if not resolved.is_dir():
+        return f"ERROR: {target} is not a readable file or directory."
+    root = resolved.resolve()
+    files = _external_walk_files(resolved)
+    out = [f"{len(files)} file(s) under {resolved}:"]
+    for p in files:
+        out.append(f"  {p.relative_to(root).as_posix()}")
+    return "\n".join(out)
+
+
 def tool_read(index, cfg, file: str, start: int, end: int,
               symbol: str = "") -> str:
     """Return exact, line-numbered source for `file` between `start` and `end`
@@ -2269,6 +2551,13 @@ def tool_read(index, cfg, file: str, start: int, end: int,
     # read-only and never indexed: read it straight from disk.
     if file.strip() and is_scratch_log(file):
         return read_scratch_log(index.root, file, start, end, max_lines)
+    # An explicit external absolute/`..` path is served read-only (and gated)
+    # from disk when it escapes the project root -- never indexed.
+    if file.strip() and _is_external_read_candidate(file):
+        try:
+            security.resolve_safe_path(index.root, file)
+        except security.SecurityError:
+            return _external_read(index, cfg, file, start, end, max_lines)
     rel = None
     sensitive_approved = False
     if file.strip():
@@ -2536,6 +2825,13 @@ def tool_grep(index, pattern: str, scope: str = "", cfg=None,
             or scope.strip().rstrip("/").lower().startswith(".pedacito/scratch"):
         # The harness's spilled tool output is read-only and never indexed.
         return grep_scratch(index.root, pattern)
+    # An explicit external absolute/`..` scope is served read-only (and gated)
+    # from disk -- never adopted into the index.
+    if scope and _is_external_read_candidate(scope):
+        try:
+            security.resolve_safe_path(index.root, scope)
+        except security.SecurityError:
+            return _external_grep_read(index, cfg, pattern, scope)
     ref_target = _file_reference_target(index, pattern, scope)
     if ref_target:
         return _file_references(index, ref_target)
@@ -3086,18 +3382,27 @@ def tool_context(index, cfg, symbol: str = "", file: str = "") -> str:
 FIND_MAX_HITS = 40
 
 
-def tool_find(index, pattern: str) -> str:
+def tool_find(index, pattern: str, cfg=None) -> str:
     """Search indexed definitions by name, signature, or summary: navigation
     by concept, where grep needs the exact source spelling. Case-insensitive
     substring hits come first (name above signature above summary); the
     remaining slots are filled by BM25 over the same fields, so a multi-word
-    concept ('retry backoff') finds `retry_with_delay` too."""
+    concept ('retry backoff') finds `retry_with_delay` too.
+
+    An explicit external absolute/`..` `pattern` that escapes the project root
+    is instead served read-only from disk (a file listing or a single-file
+    report), gated by the external-read authorization path -- never indexed."""
     raw = _as_text(pattern).strip()
     q = raw.lower()
     if not q:
         return ("ERROR: `find` needs a pattern: a name fragment ('retry'), a "
                 "qualified name ('Server.start'), or a concept word likely "
                 "in a summary.")
+    if _is_external_read_candidate(raw):
+        try:
+            security.resolve_safe_path(index.root, raw)
+        except security.SecurityError:
+            return _external_find_read(index, cfg, raw)
     scored: list[tuple[int, str, int, object]] = []
     for c in index.chunks:
         if c.kind in ("module", "reference") \
@@ -6494,7 +6799,7 @@ def dispatch(index, cfg, step: dict, client=None, agent=None,
         return tool_grep(index, step.get("pattern", ""), step.get("file", ""),
                          cfg=cfg, client=client)
     if action == "find":
-        return tool_find(index, step.get("pattern", ""))
+        return tool_find(index, step.get("pattern", ""), cfg=cfg)
     if action == "callers":
         return tool_callers(index, step.get("symbol", ""))
     if action == USAGES_ACTION:

@@ -424,7 +424,7 @@ def parse_edits(text: str, discards: list | None = None) -> list[Edit]:
                 symbol_anchor = am.group("symbol").strip()
         fname = fileio.normalise_rel(raw_file)
         anchored = bool(lines_anchor or symbol_anchor)
-        if search == replace and not anchored:
+        if search == replace and not anchored and search != "":
             print(f"  [discarded a no-op edit block for {fname}: SEARCH and "
                   f"REPLACE are identical; it changes nothing]",
                   file=sys.stderr)
@@ -1779,6 +1779,12 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                         "with `--- FILE: <path> LINES <start>-<end>` (or "
                         "`SYMBOL <name>`) and put the full replacement text "
                         "in REPLACE."))
+                    continue
+                if original is not None and original == text and not srcs:
+                    results.append(Result(
+                        False, rel,
+                        "no-op edit block: file already exists with identical "
+                        "contents"))
                     continue
                 note = f"created with {len(text.splitlines())} line(s)"
                 if original is not None:

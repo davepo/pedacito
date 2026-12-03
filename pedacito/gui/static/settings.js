@@ -61,6 +61,8 @@
   var UPD = { data: null, loaded: false, busy: false, err: '' };
   // Optional extras (pedacito.deps): last GET /api/deps answer + install state.
   var DEPS = { data: null, loaded: false, busy: false, err: '', installing: '' };
+  var liveCalFingerprint = null, liveCalJob = '', liveSettingsBusy = false,
+      liveSettingsAgain = false;
 
   PDC.openSettings = function (opts) {
     opts = opts || {};
@@ -68,6 +70,8 @@
           tab: opts.tab || 'discovery', profile: opts.profile || '',
           target: opts.target || '', pending: {}, models: [],
           search: opts.search || '', focusSearch: !!opts.search };
+    liveCalFingerprint = null;
+    liveCalJob = '';
     UPD = { data: null, loaded: false, busy: false, err: '' };
     DEPS = { data: null, loaded: false, busy: false, err: '', installing: '' };
     X.modal = PDC.modal(t('gui.settings', null, 'Settings'), h('div', { class: 'tip', text: t('common.loading', null, 'Loading\u2026') }), [{ label: t('common.close', null, 'Close') }], { wide: true });
@@ -84,6 +88,53 @@
     }
     render();
   };
+
+  // A status poll can land while the Settings modal is open. Replace only the
+  // server snapshot: X.pending is deliberately left untouched so live card
+  // metadata can never discard edits the user has not saved.
+  PDC.syncSettingsFromState = function (status) {
+    if (!X || !X.data || !X.body || !document.body.contains(X.body) ||
+        !status) return;
+    var cal = status.calibration || {};
+    var fingerprint = JSON.stringify(Object.keys(cal).sort().map(function (name) {
+      var item = cal[name] || {};
+      return [name, item.calibrated_at || '', Number(item.card_score || 0),
+        !!item.calibrated_stale];
+    }));
+    var job = status.job && status.job.kind === 'calibrate'
+      ? String(status.job.id || '') + ':' + String(status.job.title || '') : '';
+    var changed = liveCalFingerprint !== null &&
+      fingerprint !== liveCalFingerprint;
+    var finished = !!liveCalJob && !job;
+    var jobChanged = job !== liveCalJob;
+    liveCalFingerprint = fingerprint;
+    liveCalJob = job;
+    // Keep the current progress signal visible immediately, even while the
+    // authoritative settings payload is being fetched.
+    X.data.calibration = cal;
+    if (changed || finished) refreshSettingsSnapshot();
+    else if (jobChanged) PDC.rerenderSettings();
+  };
+
+  function refreshSettingsSnapshot() {
+    if (liveSettingsBusy) { liveSettingsAgain = true; return; }
+    if (!X || !X.body || !document.body.contains(X.body)) return;
+    var instance = X;
+    liveSettingsBusy = true;
+    PDC.api('/api/settings').then(function (data) {
+      if (X !== instance || !X.body || !document.body.contains(X.body)) return;
+      X.data = data;
+      // Do not call pickDefaults or clear X.pending here: a state refresh is
+      // metadata synchronization, not a navigation or a user-initiated write.
+      PDC.rerenderSettings();
+    }).catch(function () {}).finally(function () {
+      liveSettingsBusy = false;
+      if (liveSettingsAgain) {
+        liveSettingsAgain = false;
+        refreshSettingsSnapshot();
+      }
+    });
+  }
 
   function file() { return X.data[X.which]; }
   function schemaItem(name) { return X.data.schema.filter(function (s) { return s.name === name; })[0]; }
@@ -766,6 +817,7 @@
       var cal = ((X.data && X.data.calibration) || {})[n] || {};
       var hosted = !!cal.is_hosted;
       var isImg = !!cal.is_image_model;
+      var calibrating = profileCalibrating(n);
       // Two-part card: the identity block (name + pills over the model line)
       // shrinks and ellipsises; the action buttons never wrap mid-label.
       var row = h('div', { class: 'prow' },
@@ -781,11 +833,16 @@
           h('div', { class: 'prow-cal small-text ' + (hosted ? 'muted' : cal.calibrated ? (cal.calibrated_stale ? 'stale' : 'ok') : 'muted'),
             text: calLine(cal), title: calTitle(cal) })),
         h('span', { class: 'prow-actions' },
-          h('button', { class: 'small', text: isImg ? t('settings.profile.probe_image', null, 'Probe image') : t('settings.profile.calibrate', null, 'Calibrate'), disabled: hosted,
+          h('button', { class: 'small', text: calibrating
+              ? t('settings.profile.calibrating', null, 'Calibrating\u2026')
+              : (isImg ? t('settings.profile.probe_image', null, 'Probe image') : t('settings.profile.calibrate', null, 'Calibrate')),
+            disabled: hosted || calibrating,
             title: hosted ? t('gui.menu.calibrate_hosted_disabled', null, 'Calibration disabled for hosted models')
                           : (isImg ? t('settings.profile.probe_image_title', null, 'Run a fast 1-call image check to verify endpoint readiness and latency')
-                                   : t('settings.profile.calibrate_title', null, 'Measure this model and store the scores in its model card')),
+                                    : t('settings.profile.calibrate_title', null, 'Measure this model and store the scores in its model card')),
             onclick: function () { calibrate(n, 'quick'); } }),
+          calibrating ? h('span', { class: 'muted small-text',
+            text: t('settings.profile.calibrating', null, 'Calibrating\u2026') }) : null,
           n === defName ? h('button', { class: 'small ghost', disabled: true, text: t('settings.profile.default', null, 'Default') })
             : h('button', { class: 'small', text: t('settings.profile.set_default', null, 'Set default'), onclick: function () { setDefaultProfile(n); } }),
           h('button', { class: 'small', text: t('gui.rename', null, 'Rename'), title: t('settings.profile.rename_title', null, 'Rename this profile (the default-profile and role references follow it)'), onclick: function () { renameProfileNamed(n); } }),
@@ -797,10 +854,18 @@
       h('button', { class: 'small', text: t('settings.profile.new', null, '+ New profile'), onclick: newProfile }),
       h('button', { class: 'small', text: t('settings.profile.add_hosted', null, '+ Add Hosted Provider\u2026'), onclick: openHostedDialog,
         title: t('settings.profile.add_hosted_title', null, 'Connect a hosted API key, verify it live, and import its models as profiles') }),
-      h('button', { class: 'small', text: t('gui.menu.calibrate_all', null, 'Calibrate All Local Models\u2026'), onclick: calibrateAll,
-        title: t('settings.profile.calibrate_all_title', null, 'Calibrate every local profile in turn (hosted models are skipped)') }),
+      h('button', { class: 'small', text: t('gui.menu.calibrate_all', null, 'Calibrate Multiple\u2026'), onclick: calibrateAll,
+        title: t('settings.profile.calibrate_all_title', null, 'Choose local profiles to calibrate (hosted models are skipped)') }),
       h('span', { class: 'muted small-text grow', text: t('settings.profile.calibrate_hint', null, 'Calibrating takes about a minute and streams to the Output tab.') })));
     return box;
+  }
+  function profileCalibrating(name) {
+    var job = PDC.S && PDC.S.status && PDC.S.status.job;
+    if (!job || job.kind !== 'calibrate') return false;
+    var title = String(job.title || '');
+    return title === 'calibrating profile ' + name ||
+      title.indexOf('calibrating ' + name + ' (') === 0 ||
+      title.indexOf('probing image ' + name + ' (') === 0;
   }
   // The calibration line under each profile row: when it was measured, the
   // score and the specialties the card tagged -- or the honest empty state.
@@ -1131,11 +1196,8 @@
       } }
     ], { narrow: true });
   }
-  // Calibrate All Local Models: one background job walks every LOCAL profile
-  // in turn (hosted ones use provider-table defaults and never calibrate).
-  // The modal lists the profiles, offers re-calibrating fresh cards, then
-  // polls /api/state: the job title names the profile in flight and each
-  // card's new timestamp ticks its row to done.
+  // Choose and calibrate one or more local profiles. Hosted profiles are
+  // excluded; the default selection prioritizes missing or stale cards.
   function calibrateAll() {
     PDC.api('/api/settings').then(function (d) {
       var cal = d.calibration || {};
@@ -1154,18 +1216,31 @@
       local.forEach(function (n) { before[n] = (cal[n] || {}).calibrated_at || ''; });
       var rows = {};
       var list = h('div', { class: 'calall-list' });
+      var checkboxes = {};
       local.forEach(function (n) {
         var meta = cal[n] || {};
         var body = ((d.project || {}).profiles || {})[n] || ((d.user || {}).profiles || {})[n] || {};
+        var checkbox = h('input', { type: 'checkbox',
+          checked: !meta.calibrated || !!meta.calibrated_stale,
+          'aria-label': n });
+        checkboxes[n] = checkbox;
         var state = h('span', { class: 'calall-state muted',
-          text: meta.calibrated ? (meta.calibrated_stale ? 'stale card' : 'fresh card') : 'not calibrated' });
-        var row = h('div', { class: 'calall-row' },
+          text: meta.calibrated
+            ? (meta.calibrated_stale
+              ? t('settings.calall.stale', null, 'stale card')
+              : t('settings.calall.fresh', null, 'fresh card'))
+            : t('settings.calall.not_calibrated', null, 'not calibrated') });
+        var row = h('label', { class: 'calall-row' },
+          checkbox,
           h('b', { class: 'calall-name', text: n }),
           h('span', { class: 'muted small-text mono ellip', text: body.model || '', title: body.model || '' }),
           state);
-        rows[n] = { state: state, row: row };
+        rows[n] = { state: state, row: row, checkbox: checkbox };
         list.appendChild(row);
       });
+      function selectedNow() {
+        return local.filter(function (n) { return checkboxes[n].checked; });
+      }
       var reChk = h('input', { type: 'checkbox' });
       var modeSel = h('select', { 'aria-label': t('gui.cal.mode_label', null, 'Calibration mode') }, [
         h('option', { value: 'quick', text: t('gui.cal.mode_quick', null, 'Quick (recommended)') }),
@@ -1173,27 +1248,57 @@
       ]);
       modeSel.value = 'quick';
       var progress = h('div', { class: 'calall-progress muted small-text' });
+      var selectAll = h('button', { class: 'small', text: t('settings.calall.select_all', null, 'Select all'),
+        onclick: function () { local.forEach(function (n) { checkboxes[n].checked = true; }); updateCount(); } });
+      var selectNeeded = h('button', { class: 'small', text: t('settings.calall.select_needed', null, 'Uncalibrated / stale'),
+        onclick: function () { local.forEach(function (n) {
+          var meta = cal[n] || {};
+          checkboxes[n].checked = !meta.calibrated || !!meta.calibrated_stale;
+        }); updateCount(); } });
+      var clearSelection = h('button', { class: 'small', text: t('settings.calall.clear', null, 'Clear'),
+        onclick: function () { local.forEach(function (n) { checkboxes[n].checked = false; }); updateCount(); } });
       var body = h('div', {},
-        h('p', { style: 'margin:0 0 8px', text: 'This loads each model in turn and may take several minutes. Each card is saved as soon as it finishes; progress streams to the Output tab.' }),
+        h('p', { style: 'margin:0 0 8px', text: t('settings.calall.description', null,
+          'Choose local profiles to calibrate. Models load one at a time; progress streams to the Output tab.') }),
+        h('div', { class: 'row', style: 'margin:0 0 6px;gap:6px;flex-wrap:wrap' },
+          selectAll, selectNeeded, clearSelection),
         list,
         h('div', { class: 'row', style: 'margin-top:8px;gap:12px;flex-wrap:wrap' },
           h('label', { class: 'chk' }, reChk,
-            'Re-calibrate models that already have a fresh card'),
+            t('settings.calall.recalibrate', null,
+              'Re-calibrate models that already have a fresh card')),
           h('label', { class: 'row', style: 'gap:6px;align-items:center' },
             h('span', { class: 'small-text muted', text: t('gui.cal.mode_label', null, 'Mode') }),
             modeSel)),
         hostedCount ? h('div', { class: 'muted small-text', style: 'margin-top:6px',
-          text: hostedCount + ' hosted profile(s) excluded \u2014 hosted provider models use provider-table defaults automatically.' }) : null,
+          text: t('settings.calall.hosted_excluded', { n: hostedCount },
+            hostedCount + ' hosted profile(s) excluded \u2014 hosted provider models use provider-table defaults automatically.') }) : null,
         progress);
-      var modal = PDC.modal(t('settings.calall.title', null, 'Calibrate All Local Models'), body, [
+      var modal = PDC.modal(t('settings.calall.title', null, 'Calibrate Multiple'), body, [
         { label: t('gui.cal.cancel', null, 'Cancel') },
         { label: t('settings.calall.stale_only', null, 'Re-calibrate Stale Only'), stay: true,
           onclick: function () { start(true); } },
-        { label: t('settings.calall.run', { n: local.length }, 'Calibrate ' + local.length + ' profile(s)'), primary: true, stay: true,
+        { label: t('settings.calall.run', { n: selectedNow().length },
+            'Calibrate ' + selectedNow().length + ' selected profile(s)'), primary: true, stay: true,
           onclick: function () { start(false); } }
       ], { onClose: function () { if (timer) clearTimeout(timer); } });
       var foot = modal.box.querySelector('.modal-foot');
+      var runButton = foot && foot.lastElementChild;
+      var staleButton = foot && foot.children.length > 1 ? foot.children[1] : null;
       var timer = 0, started = false;
+      local.forEach(function (n) {
+        checkboxes[n].addEventListener('change', updateCount);
+      });
+      function updateCount() {
+        if (!runButton) return;
+        var count = selectedNow().length;
+        var label = t('settings.calall.run', { n: count },
+          'Calibrate ' + count + ' selected profile(s)');
+        runButton.textContent = PDC.picardText ? PDC.picardText(label) : label;
+        runButton.disabled = count === 0 || started;
+        if (staleButton) staleButton.disabled = count === 0 || started;
+      }
+      updateCount();
       function setState(n, text, cls) {
         rows[n].state.textContent = text;
         rows[n].state.className = 'calall-state ' + (cls || 'muted');
@@ -1203,41 +1308,58 @@
         PDC.api('/api/state').then(function (st) {
           var cmap = st.calibration || {};
           var done = 0;
-          local.forEach(function (n) {
+          var selected = selectedNow();
+          selected.forEach(function (n) {
             var meta = cmap[n] || {};
             if (meta.calibrated && meta.calibrated_at && meta.calibrated_at !== before[n]) {
-              setState(n, '\u2713 calibrated', 'ok'); done++;
+              setState(n, t('settings.calall.calibrated', null, '\u2713 calibrated'), 'ok'); done++;
             }
           });
           var j = st.job;
           if (j && j.kind === 'calibrate') {
-            progress.textContent = (j.title || 'calibrating\u2026') + ' \u2014 ' + done + '/' + local.length + ' card(s) saved';
+            progress.textContent = (j.title || t('settings.profile.calibrating', null, 'Calibrating\u2026')) +
+              ' \u2014 ' + done + '/' + selected.length + ' ' +
+              t('settings.calall.saved', null, 'profile(s) calibrated');
             timer = setTimeout(poll, 2000);
             return;
           }
           // job ended: fresh cards that were skipped keep their old stamp
-          local.forEach(function (n) {
+          selected.forEach(function (n) {
             var meta = cmap[n] || {};
             if (meta.calibrated && meta.calibrated_at && meta.calibrated_at !== before[n]) return;
-            setState(n, before[n] && !meta.calibrated_stale ? 'skipped (fresh card)'
-              : (meta.calibrated ? 'stale card' : 'not calibrated'), 'muted');
+            setState(n, before[n] && !meta.calibrated_stale
+              ? t('settings.calall.skipped', null, 'skipped (fresh card)')
+              : (meta.calibrated
+                ? t('settings.calall.stale', null, 'stale card')
+                : t('settings.calall.not_calibrated', null, 'not calibrated')), 'muted');
           });
-          progress.textContent = 'Finished \u2014 ' + done + ' card(s) saved.';
+          progress.textContent = t('settings.calall.finished', { done: done },
+            'Finished \u2014 ' + done + ' profile(s) calibrated.');
+          PDC.refreshState();
           if (foot) foot.innerHTML = '';
           setTimeout(function () { modal.close(); PDC.refreshState(); }, 1600);
         }, function () { timer = setTimeout(poll, 3000); });
       }
       function start(staleOnly) {
         if (started) return;
+        var selected = selectedNow();
+        if (!selected.length) { updateCount(); return; }
         started = true;
-        PDC.api('/api/calibrate/all', { recalibrate: reChk.checked, stale_only: !!staleOnly, mode: modeSel.value || 'quick' }).then(function (j) {
+        selected.forEach(function (n) { checkboxes[n].disabled = true; });
+        selectAll.disabled = selectNeeded.disabled = clearSelection.disabled = true;
+        PDC.api('/api/calibrate/all', { profiles: selected,
+          recalibrate: reChk.checked, stale_only: !!staleOnly,
+          mode: modeSel.value || 'quick' }).then(function (j) {
           if (!j.ok) {
             PDC.toast(j.detail || 'could not start the calibration', true);
             started = false;
+            selected.forEach(function (n) { checkboxes[n].disabled = false; });
+            selectAll.disabled = selectNeeded.disabled = clearSelection.disabled = false;
+            updateCount();
             return;
           }
           if (foot) foot.innerHTML = '';
-          progress.textContent = 'Starting\u2026';
+          progress.textContent = t('settings.calall.starting', null, 'Starting\u2026');
           reChk.disabled = true;
           modeSel.disabled = true;
           poll();
