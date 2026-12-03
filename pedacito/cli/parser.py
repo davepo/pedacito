@@ -160,6 +160,21 @@ def _add_execution_mode(p):
                    help=i18n.t("cli.opt.execution_mode"))
 
 
+def _add_sandbox_mode(p):
+    """--sandbox-mode: the OS-sandbox strength for this run (ask/goal/auto/tui).
+
+    Kept separate from --permission/approval so a command can tighten (or
+    loosen) the filesystem sandbox without changing how approvals work. `off`
+    is the legacy `sandbox = false` opt-out."""
+    from ..config.schema import SANDBOX_MODES
+
+    p.add_argument("--sandbox-mode", dest="sandbox_mode",
+                   choices=SANDBOX_MODES, default=None,
+                   help="OS sandbox strength: read-only, workspace-write "
+                        "(default), danger-full-access, or off (sets "
+                        "sandbox = false)")
+
+
 def _add_background_flags(p):
     """--background / --worktree-branch / --no-worktree (ask/auto/new)."""
     p.add_argument("--background", action="store_true",
@@ -701,6 +716,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     _add_persona(p_ask)
     _add_background_flags(p_ask)
     _add_channels_flag(p_ask)
+    _add_sandbox_mode(p_ask)
 
     p_explain = sub.add_parser(
         "explain", help=t("cli.cmd.explain"))
@@ -841,6 +857,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     _add_execution_mode(p_auto)
     _add_allow_tool(p_auto)
     _add_background_flags(p_auto)
+    _add_sandbox_mode(p_auto)
 
     p_goal = sub.add_parser(
         "goal", help=t("cli.cmd.goal"),
@@ -859,6 +876,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                         help=t("cli.opt.goal_no_verifier"))
     p_goal.add_argument("--json", action="store_true",
                         help=t("cli.opt.goal_json"))
+    _add_sandbox_mode(p_goal)
 
     p_plan = sub.add_parser("plan", help=t("cli.cmd.plan"))
     _add_common(p_plan, paths_nargs="*")
@@ -991,6 +1009,7 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_tui.add_argument("--screen-reader", dest="screen_reader",
                        action="store_true", default=False,
                        help=t("cli.opt.screen_reader"))
+    _add_sandbox_mode(p_tui)
 
     p_rpc = sub.add_parser("rpc", help=t("cli.cmd.rpc"))
     _add_common(p_rpc, paths_nargs="?")

@@ -1057,7 +1057,9 @@ def _run_exec(root: Path, argv: list[str], environment, cfg, deadline, *,
         rc, out, stopped, _secs = proc.run(
             argv, cwd=root, timeout=remaining,
             idle_timeout=0, max_output=_MAX_EXEC_OUTPUT,
-            env=child_env, windows_sandbox=sandbox.windows_sandbox_active(cfg),
+            env=child_env, windows_sandbox=sandbox.windows_sandbox_active(
+                cfg, root=root),
+            sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
             bin_dirs=environment.bin_dirs)
     except (OSError, ValueError) as exc:
         return None, str(exc), "error"

@@ -31,12 +31,26 @@ from . import session_ctx
 PERMISSION_MODES = ("plan", "ask", "accept-edits", "workspace-write", "danger")
 APPROVAL_POLICIES = ("ask", "never", "auto-safe", "auto-classified")
 
+# Sandbox strength is ORTHOGONAL to `permission_mode` and `approval_policy`:
+# the latter decide HOW a capability request is approved, `sandbox_mode`
+# decides WHAT the OS sandbox lets the command do. Ordered strictest -> loosest
+# so a managed team policy can only ever narrow (never widen) the ceiling.
+SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access", "off")
+SANDBOX_MODE_ORDER = SANDBOX_MODES
+_SANDBOX_MODE_STRICTNESS = {
+    "read-only": 0, "workspace-write": 1, "danger-full-access": 2, "off": 3,
+}
+
 # Capabilities that mutate state or execute something: the budget gate and the
 # `plan` mode hard-deny apply to exactly these.
 _MUTATING_CAPABILITIES = (
     "write", "delete", "run", "hook", "mcp", "network", "subagent",
     "sensitive_write",
 )
+
+# Workspace-mutating capabilities denied outright by `sandbox_mode =
+# "read-only"` (edit/move/codemod funnel into `write`/`delete`).
+_WORKSPACE_MUTATING = ("write", "delete", "sensitive_write")
 
 # Every capability the engine knows. Anything else is refused outright
 # (`policy:unknown_capability`) -- never silently downgraded to "read".
@@ -175,7 +189,9 @@ def policy_active(cfg: Any, root: Path | str | None = None) -> bool:
 
     The engine is consulted only when something explicitly opts in: a policy
     attached to `cfg` or the session, `permission_mode`/`approval_policy`
-    differing from their defaults, or a *trusted* policy file under `root`.
+    differing from their defaults, a `sandbox_mode = "read-only"` ceiling
+    (which must deny workspace writes/deletes), or a *trusted* policy file
+    under `root`.
     """
     if getattr(cfg, "policy", None) is not None:
         return True
@@ -184,6 +200,11 @@ def policy_active(cfg: Any, root: Path | str | None = None) -> bool:
         return True
     mode, approval = _effective(root, cfg)
     if mode != "ask" or approval != "ask":
+        return True
+    # `sandbox_mode = "read-only"` (explicit or managed) must activate the
+    # engine so `write`/`delete`/`sensitive_write` are denied even under the
+    # default `ask`/`ask` permission/approval settings.
+    if effective_sandbox_mode(cfg, root=root) == "read-only":
         return True
     try:
         from .team_policy import managed_policy_path
@@ -484,6 +505,81 @@ def narrow_approval_policy(current: str, requested: str = "") -> str:
     return _stricter_approval(base, want)
 
 
+def narrow_sandbox_mode(current: str, requested: str = "") -> str:
+    """The stricter of two sandbox modes (``read-only`` is strictest, ``off``
+    loosest). Managed team policy uses this so it can only narrow (never
+    loosen) the effective `sandbox_mode`."""
+    base = str(current or "workspace-write").strip().lower()
+    if base not in SANDBOX_MODES:
+        base = "workspace-write"
+    want = str(requested or "").strip().lower()
+    if want not in SANDBOX_MODES:
+        return base
+    if _SANDBOX_MODE_STRICTNESS[base] <= _SANDBOX_MODE_STRICTNESS[want]:
+        return base
+    return want
+
+
+def _narrowed_sandbox_mode(cfg: Any, policy_doc: dict[str, Any],
+                           managed_policy_doc: dict[str, Any]) -> str:
+    """`cfg`'s sandbox mode narrowed by a policy doc and the managed policy.
+
+    `sandbox = false` reads as "off"; a trusted policy.toml or the managed
+    team policy can only NARROW the result (`read-only` is strictest)."""
+    if not getattr(cfg, "sandbox", True):
+        mode = "off"
+    else:
+        mode = str(getattr(cfg, "sandbox_mode", "workspace-write")
+                   or "workspace-write").strip().lower()
+        if mode not in SANDBOX_MODES:
+            mode = "workspace-write"
+    doc = policy_doc.get("policy") if isinstance(policy_doc, dict) else None
+    doc = doc if isinstance(doc, dict) else {}
+    doc_sandbox = str(doc.get("sandbox_mode") or "").strip().lower()
+    if doc_sandbox not in SANDBOX_MODES:
+        doc_sandbox = ""
+    managed = managed_policy_doc.get("policy") \
+        if isinstance(managed_policy_doc, dict) else None
+    managed = managed if isinstance(managed, dict) else {}
+    managed_sandbox = str(
+        managed.get("sandbox_mode")
+        or managed_policy_doc.get("sandbox_mode") or ""
+    ).strip().lower()
+    if managed_sandbox not in SANDBOX_MODES:
+        managed_sandbox = ""
+    if doc_sandbox:
+        mode = narrow_sandbox_mode(mode, doc_sandbox)
+    if managed_sandbox:
+        mode = narrow_sandbox_mode(mode, managed_sandbox)
+    return mode
+
+
+def effective_sandbox_mode(cfg: Any, root: Path | str | None = None) -> str:
+    """The effective `sandbox_mode` for `cfg`, narrowed by the trusted
+    policy.toml (when `root` is given) and the managed team policy.
+
+    This is the single source of truth both the `PolicyEngine` and
+    `sandbox.effective_sandbox_mode` share, so a managed ``sandbox_mode =
+    "read-only"`` ceiling is enforced at OS execution time even when
+    `cfg.sandbox_mode` is looser or `cfg.sandbox = False`.
+    """
+    if root is not None:
+        try:
+            policy_doc = load_policy_file(root, cfg)
+        except Exception:
+            policy_doc = {}
+    else:
+        policy_doc = {}
+    try:
+        from .team_policy import load_managed_policy
+        managed_policy_doc = load_managed_policy()
+    except Exception:
+        managed_policy_doc = {}
+    if not isinstance(managed_policy_doc, dict):
+        managed_policy_doc = {}
+    return _narrowed_sandbox_mode(cfg, policy_doc, managed_policy_doc)
+
+
 def _tool_set(value: Any) -> tuple[str, ...]:
     out: list[str] = []
     for item in tuple(value or ()):
@@ -622,6 +718,12 @@ class PolicyEngine:
             approval = _stricter_approval(approval, managed_approval)
         self.mode = mode
         self.approval_policy = approval
+
+        # `sandbox_mode` is orthogonal to `permission_mode`/`approval_policy`.
+        # It inherits `sandbox = false` as "off", and a trusted policy.toml or
+        # managed team policy can only NARROW it (read-only is strictest).
+        self.sandbox_mode = _narrowed_sandbox_mode(
+            cfg, self.policy_doc, self.managed_policy_doc)
 
     # -- public API ----------------------------------------------------------
     def evaluate(self, req: PolicyRequest | str | None = None,
@@ -902,6 +1004,15 @@ class PolicyEngine:
                 + "; ".join(self.schema_errors[:3])
                 + ("; …" if len(self.schema_errors) > 3 else "")
                 + ")", False)
+        # `sandbox_mode = "read-only"` refuses workspace-mutating capabilities
+        # outright (write/edit/move/delete/codemod), independent of the
+        # permission mode and approval policy.
+        if (self.sandbox_mode == "read-only"
+                and req.capability in _WORKSPACE_MUTATING):
+            return PolicyDecision(
+                "deny", "sandbox_mode:read-only",
+                f"capability {req.capability!r} is refused in "
+                "sandbox_mode=read-only", False)
         d = self._tool_policy_denied(req)
         if d is not None:
             return d
@@ -1106,9 +1217,14 @@ class PolicyEngine:
                                       "workspace write/delete auto-approved",
                                       False)
             if cap == "run":
-                return PolicyDecision("allow", "mode:workspace-write",
-                                      "sandboxed run allowed",
-                                      requires_sandbox=True)
+                # A sandboxed run in workspace-write mode needs an active OS
+                # sandbox only when the sandbox is enabled (`sandbox_mode`
+                # read-only or workspace-write); `off` / `danger-full-access`
+                # are the explicit no-sandbox opt-out.
+                return PolicyDecision(
+                    "allow", "mode:workspace-write", "sandboxed run allowed",
+                    requires_sandbox=self.sandbox_mode in (
+                        "read-only", "workspace-write"))
             if cap == "hook":
                 return PolicyDecision("allow", "mode:workspace-write",
                                       "configured hooks allowed", False)
@@ -1136,8 +1252,10 @@ class PolicyEngine:
 
         # mode == "danger"
         if cap == "run":
-            sandbox = bool(getattr(self.cfg, "sandbox", False)
-                           or getattr(self.cfg, "sandbox_strict", False))
+            # A run in danger mode still needs a sandbox behind it when the
+            # sandbox is enabled (`sandbox_mode` read-only or workspace-write);
+            # `off` / `danger-full-access` are the explicit no-sandbox opt-out.
+            sandbox = self.sandbox_mode in ("read-only", "workspace-write")
             return PolicyDecision("allow", "mode:danger",
                                   "run allowed in danger mode",
                                   requires_sandbox=sandbox)

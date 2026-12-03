@@ -5022,7 +5022,8 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
     rc, out, stopped, _elapsed = proc.run(
         run_argv, cwd=index.root, timeout=timeout, idle_timeout=idle,
         max_output=cap, env=env,
-        windows_sandbox=sandbox.windows_sandbox_active(cfg),
+        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=index.root),
+        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=index.root),
         bin_dirs=resolved.bin_dirs)
     if stopped == "error":
         return f"ERROR: could not run command: {out}"
@@ -5378,7 +5379,8 @@ def _maybe_run_test_node(root: Path, cfg, tgt: str, filt: str):
     rc, out, stopped, _elapsed = proc.run(
         run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
         max_output=cap, env=env,
-        windows_sandbox=sandbox.windows_sandbox_active(cfg),
+        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
         bin_dirs=resolved.bin_dirs)
     if stopped == "error":
         return f"ERROR: could not run the Node tests: {str(out)[:300]}"
@@ -5559,7 +5561,8 @@ def _run_polyglot_test(root: Path, cfg, argv: list[str], kind: str,
     rc, out, stopped, _elapsed = proc.run(
         run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
         max_output=cap, env=env,
-        windows_sandbox=sandbox.windows_sandbox_active(cfg),
+        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
         bin_dirs=resolved.bin_dirs)
     if stopped == "error":
         return f"ERROR: could not run the tests: {str(out)[:300]}"
@@ -5809,7 +5812,8 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
         rc, out, stopped, _elapsed = proc.run(
             run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
             max_output=cap, env=env,
-            windows_sandbox=sandbox.windows_sandbox_active(cfg),
+            windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+            sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
             writable_dirs=(Path(scratch),),
             bin_dirs=resolved.bin_dirs)
     finally:
