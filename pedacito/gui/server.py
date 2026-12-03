@@ -2353,6 +2353,31 @@ def _how_post(q, body):
     return _how_reply(str(body.get("query", "")), use_model)
 
 
+@post("/api/btw")
+def _btw_post(q, body):
+    """`POST /api/btw` `{"question": ...}`: one ephemeral side question.
+
+    The transcript is copied under STATE.lock and the lock is released before
+    the model call. Nothing is appended to STATE.messages, the thread store or
+    a job: the answer lives only in the page that asked."""
+    from .. import btw as btw_mod
+    question = str(body.get("question") or "").strip()
+    if not question:
+        return 400, {"ok": False, "detail": "Ask a side question first."}
+    with STATE.lock:
+        root = STATE.root
+        cfg = STATE.cfg
+        snapshot = [{"role": str(m.get("role") or ""),
+                     "content": str(m.get("text") or "")}
+                    for m in STATE.messages]
+    if cfg is None:
+        cfg = STATE.global_config()
+    ans = btw_mod.ask_btw(root, cfg, question, transcript_snapshot=snapshot)
+    return 200, {"ok": ans.ok, "question": ans.question, "answer": ans.answer,
+                 "model": ans.model, "elapsed_s": ans.elapsed_s,
+                 "error": ans.error}
+
+
 # --- named MCP servers ---------------------------------------------------------
 
 @get("/api/mcp/servers")
@@ -3009,13 +3034,16 @@ def _effort(q, body):
     from .. import config as config_mod
     level = str(body.get("level",
                          body.get("reasoning_effort", "default"))).strip().lower()
-    if level not in ("default", "low", "medium", "high"):
+    if level not in ("default", "off", "minimal", "low", "medium", "high", "max"):
         return 400, {"ok": False,
-                     "detail": "reasoning effort must be default, low, "
-                               "medium or high"}
+                     "detail": "reasoning effort must be default, off, minimal, "
+                               "low, medium, high or max"}
     with STATE.lock:
         cfg = STATE.cfg
         if cfg is not None:
+            if level != "default":
+                from ..llm.client import resolve_effective_effort
+                level = resolve_effective_effort(cfg, cli_effort=level)
             cfg.reasoning_effort = level
             cfg.sources["reasoning_effort"] = "GUI Effort selector"
     try:

@@ -263,9 +263,14 @@ class SessionStore:
             except (TypeError, ValueError):
                 prev_version = 0
             self._migrate(prev_version)
-            self._conn.execute(
-                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
-                ("schema_version", str(SCHEMA_VERSION)))
+            row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+            ).fetchone()
+            if row is None or str(row[0]) != str(SCHEMA_VERSION):
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) "
+                    "VALUES (?, ?)",
+                    ("schema_version", str(SCHEMA_VERSION)))
             self._conn.commit()
 
     # -- lifecycle ---------------------------------------------------------
@@ -1019,6 +1024,11 @@ class SessionStore:
                              f"{cp}: {preview}")
         return "\n".join(lines)
 
+    def list_turns(self, session_id: str) -> list[TurnNode]:
+        """Every recorded turn for a session in execution order (oldest
+        first), including turns on inactive branches."""
+        return self._all_turns(str(session_id or ""))
+
     def _all_turns(self, session_id: str) -> list[TurnNode]:
         with self._lock:
             rows = self._conn.execute(
@@ -1039,10 +1049,21 @@ class SessionStore:
             if sess is None:
                 raise ValueError(f"no such session: {session_id!r}")
             fork_turn = None
-            if from_turn_id:
-                fork_turn = self.get_turn(from_turn_id)
+            fork_id = str(from_turn_id or "").strip()
+            if fork_id:
+                fork_turn = self.get_turn(fork_id)
                 if fork_turn is None or fork_turn.session_id != sid:
-                    raise ValueError(f"no such turn {from_turn_id!r} in session {sid!r}")
+                    raise ValueError(f"no such turn {fork_id!r} in session {sid!r}")
+            else:
+                # `/fork NAME` without a turn id starts at the active branch's
+                # current head (docs/USAGE.md), not at an empty context.
+                branch = self._get_branch(sid, sess.active_branch)
+                head_id = (branch.head_turn_id if branch is not None
+                           else sess.head_turn_id)
+                if head_id:
+                    fork_turn = self.get_turn(head_id)
+                    if fork_turn is not None and fork_turn.session_id != sid:
+                        fork_turn = None
             parent_branch = fork_turn.branch_name if fork_turn else sess.active_branch
             head = fork_turn.turn_id if fork_turn else None
             now = _now()

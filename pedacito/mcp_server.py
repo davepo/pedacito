@@ -21,6 +21,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import __version__
 from . import index as index_mod
 from . import security
 
@@ -163,7 +164,7 @@ class _McpServer:
             return {"protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "pedacito",
-                                   "version": "0.5.2"}}
+                                   "version": __version__}}
         if method == "notifications/initialized":
             return None                      # no reply (notification)
         if method == "ping":

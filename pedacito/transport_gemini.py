@@ -19,7 +19,10 @@ import json
 from urllib.parse import quote, urlparse
 
 # Reasoning effort -> Gemini thinkingConfig.thinkingBudget token budgets.
-_EFFORT_BUDGET = {"low": 2048, "medium": 8192, "high": 24576}
+_EFFORT_BUDGET = {
+    "minimal": 512, "low": 2048, "medium": 8192,
+    "high": 16384, "max": 24576,
+}
 
 # Gemini finishReason -> OpenAI finish_reason vocabulary.
 _FINISH_REASON_MAP = {
@@ -378,6 +381,7 @@ def build_request(
     response_mime_type: str | None = None,
     response_schema: dict | None = None,
     cached_content: str | None = None,
+    effective_effort: str | None = None,
 ) -> dict:
     """Build a valid native Gemini ``generateContent`` request body."""
     want_off = (disable_thinking if disable_thinking is not None
@@ -390,8 +394,8 @@ def build_request(
     if temperature is not None:
         gen_config["temperature"] = temperature
 
-    effort = str(getattr(cfg, "reasoning_effort", "default")
-                 or "default").strip().lower()
+    effort = str(effective_effort or getattr(
+        cfg, "reasoning_effort", "default") or "default").strip().lower()
     if want_off:
         gen_config["thinkingConfig"] = {"thinkingBudget": 0}
     elif effort in _EFFORT_BUDGET:

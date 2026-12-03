@@ -83,8 +83,33 @@ def _float(value, default: float = 0.0) -> float:
         return default
 
 
-def _vram_available(snap: dict | None) -> tuple[float, float]:
-    """(total_gb, free_gb) from a snapshot's ``vram``/flat keys."""
+def _targets_remote_server(cfg) -> bool:
+    """True when the configured endpoint runs on another machine.
+
+    The local hardware probe only describes THIS host, so a LAN/Tailscale
+    endpoint counts as remote even though it is "local" to the user: configure
+    ``vram_gb`` to describe the machine that actually serves the model.
+    """
+    base_url = str(getattr(cfg, "base_url", "") or "").strip()
+    if not base_url:
+        return False
+    try:
+        from .config.endpoints import _LOCAL_HOSTS, _hostname
+        host = _hostname(base_url)
+        return not (host in _LOCAL_HOSTS or host.endswith(".local"))
+    except Exception:  # pragma: no cover - defensive
+        return False
+
+
+def _vram_available(snap: dict | None,
+                    cfg=None) -> tuple[float, float]:
+    """(total_gb, free_gb) from a snapshot's ``vram``/flat keys.
+
+    The hardware probe only describes the machine running pedacito. When the
+    profile targets a remote/LAN model server (or no probe is available), the
+    configured ``cfg.vram_gb`` describes the server that actually holds the
+    model, so it is used instead of guessing from the local GPU.
+    """
     snap = snap or {}
     vram = snap.get("vram") or {}
     total = _float(snap.get("vram_total_gb"), _float(vram.get("total_gb")))
@@ -92,6 +117,10 @@ def _vram_available(snap: dict | None) -> tuple[float, float]:
     free = _float(vram.get("free_gb"))
     if free <= 0 and total > 0:
         free = max(0.0, total - used)
+    configured = _float(getattr(cfg, "vram_gb", 0)) if cfg is not None else 0.0
+    if configured > 0 and (total <= 0 or not snap
+                           or _targets_remote_server(cfg)):
+        return configured, configured
     return total, free
 
 
@@ -184,7 +213,7 @@ def check_speculative_fit(cfg, *, draft_model: str,
     decoding is never enabled blind.
     """
     snap = snapshot if snapshot is not None else _snapshot()
-    total, free = _vram_available(snap)
+    total, free = _vram_available(snap, cfg)
     target_model = str(getattr(cfg, "model", "") or "")
     draft_model = str(draft_model or "").strip()
     target_gb = _model_size_gb(cfg, model_name=target_model)
@@ -298,7 +327,7 @@ def advise_server_flags(cfg, *, runtime: str = "llamacpp",
     tuple and a note explaining why, never a guess.
     """
     snap = snapshot if snapshot is not None else _snapshot()
-    total, free = _vram_available(snap)
+    total, free = _vram_available(snap, cfg)
     model_gb = _model_size_gb(cfg,
                               model_name=str(getattr(cfg, "model", "") or ""))
     kv_gb = _kv_cache_gb(cfg)

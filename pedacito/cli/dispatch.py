@@ -297,6 +297,8 @@ def _main(argv=None) -> int:
     _configure_stdio()
     active_lang = _preparse_lang(argv)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    from .parser import _normalize_package_alias
+    raw_argv = _normalize_package_alias(raw_argv)
     args = build_parser(lang=active_lang).parse_args(
         _default_codemod_action(raw_argv))
     if getattr(args, "lang", None):
@@ -595,6 +597,17 @@ def _main(argv=None) -> int:
         print(f"Config error: {e}", file=sys.stderr)
         return 2
 
+    cli_effort = getattr(args, "effort", None)
+    if cli_effort:
+        from ..llm.client import resolve_effective_effort
+        cfg._cli_effort = cli_effort
+        cfg.reasoning_effort = resolve_effective_effort(
+            cfg, cli_effort=cli_effort)
+        try:
+            cfg.sources["reasoning_effort"] = "--effort"
+        except Exception:
+            pass
+
     cfg._safe_mode_requested_apply = bool(
         getattr(cfg, "safe_mode", False) and getattr(args, "apply", False))
     if getattr(cfg, "safe_mode", False):
@@ -841,7 +854,14 @@ def _main(argv=None) -> int:
                   file=sys.stderr)
         else:
             client = LLMClient(cfg)
-            client.check()
+            # DF-026: a static `index --no-summaries` never talks to the
+            # server. DF-015: `acp` must answer initialize/session/new before
+            # a model is reachable; a real prompt turn still uses this client.
+            if not (args.cmd == "acp"
+                    or args.cmd in _OFFLINE_INDEX_COMMANDS
+                    or (args.cmd == "index"
+                        and getattr(args, "no_summaries", False))):
+                client.check()
             if getattr(args, "record", False):
                 from .. import replay as replay_mod
                 rpath = replay_mod.record_path(_root(args))
@@ -927,16 +947,23 @@ def _main(argv=None) -> int:
                   f"-> {index_mod.state_dir(root)}", file=sys.stderr)
             return 0
 
-        idx = _get_index(args, cfg, client, rebuild=getattr(args, "reindex", False))
+        # `acp` builds a static index (no summaries) so the protocol can answer
+        # initialize/session/new with no model server; a prompt turn still runs
+        # through the same engine and the already-built LLMClient (DF-015).
+        defer_model = args.cmd == "acp"
+        idx = _get_index(args, cfg, None if defer_model else client,
+                         rebuild=getattr(args, "reindex", False),
+                         summarise=not defer_model)
         # Evict resident models on other local servers (e.g. Strata <-> Lemonade)
         # before loading this profile so they never fight for VRAM/RAM.
-        if _evict_other_local_servers(cfg):
+        if not defer_model and _evict_other_local_servers(cfg):
             cfg = _refit_after_evict(args, cfg)
             client = LLMClient(cfg)
         # Load the model here with a clear message rather than stalling
         # silently inside the first gather step.
-        client.warmup()
-        if args.cmd in ("ask", "chat", "auto", "rpc", "acp") \
+        if not defer_model:
+            client.warmup()
+        if not defer_model and args.cmd in ("ask", "chat", "auto", "rpc") \
                 and cfg.refresh_summaries:
             index_mod.refresh_summaries(
                 idx, roles_mod.client_for(cfg, "summarizer", client), cfg,
@@ -1324,11 +1351,17 @@ def _main(argv=None) -> int:
                         print(f"ERROR: NOTHING APPLIED: {len(results)}/"
                               f"{len(results)} edit block(s) failed; zero "
                               "files were changed", file=sys.stderr)
+                        rejection = _schema_rejection_note(cfg, tr)
+                        if rejection:
+                            print(rejection, file=sys.stderr)
                         elog.emit("exit", code=1)
                         return _finish(1, ok=False)
                     if getattr(tr, "unaccepted", None):
                         print("ERROR: NOTHING APPLIED: no task clause was "
                               "addressed by an edit", file=sys.stderr)
+                        rejection = _schema_rejection_note(cfg, tr)
+                        if rejection:
+                            print(rejection, file=sys.stderr)
                         elog.emit("exit", code=1)
                         return _finish(1, ok=False)
             elog.emit("exit", code=0)

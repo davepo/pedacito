@@ -11,10 +11,12 @@ custom skills, named MCP servers, JSON hooks, and prompt overrides. Settings liv
 - [Bundled skills](#bundled-skills)
 - [Custom skills](#custom-skills)
 - [Named MCP servers](#named-mcp-servers)
+- [MCP Codemode (`mcp_code`)](#mcp-codemode-mcp_code)
 - [JSON hooks](#json-hooks)
 - [Image generation action](#image-generation-action)
 - [Gather formats and oversized observations (v0.3.3)](#gather-formats-and-oversized-observations-v033)
 - [Package manifests (`pedacito-package.toml`)](#package-manifests-pedacito-packagetoml)
+- [Skill doctor and package eval](#skill-doctor-and-package-eval)
 - [Prompt overrides](#prompt-overrides)
 
 ## Bundled skills
@@ -111,6 +113,48 @@ demand. Manage the lifecycle with `pedacito mcp status|login|logout|restart`, an
 Pedacito's own read-only tools (`find`, `outline`, `callers`, `context`, `read`) with
 `pedacito mcp serve --root .`.
 
+## MCP Codemode (`mcp_code`)
+
+Codemode is an opt-in gather action (`mcp_codemode = false` by default). It lets
+the model chain and filter several MCP tool calls in a single turn by sending one
+short Python snippet instead of one `mcp_call` per step. Enable it only after your
+named servers are working ([Named MCP servers](#named-mcp-servers)):
+
+```toml
+enable_mcp = true
+mcp_codemode = true            # the gather phase now offers the mcp_code action
+mcp_codemode_max_calls = 8     # tool calls one snippet may make (1..32)
+mcp_codemode_timeout = 20      # seconds one snippet may run (1..60)
+```
+
+Inside a snippet, `mcp.call(server, tool, args=None)` calls a configured tool and
+`mcp.search(query, limit=4)` finds matching tools. Both return plain data, so a
+snippet can loop, filter and combine results:
+
+```python
+docs = mcp.search("issue tracker", 2)
+issues = mcp.call("tracker", "list_open", {"label": "bug"})
+result = [i["title"] for i in issues if "crash" in i["title"]]
+```
+
+The snippet is parsed with `ast` and checked against an allowlist of node types.
+It is then walked by a small interpreter in `pedacito/mcp_codemode.py`, which never
+calls `exec`, `eval` or `compile`. Imports, class definitions, `with`, `try`,
+`async`, `yield`, lambdas, decorators, and attribute names that start with `_` are
+refused. The filesystem, network and subprocess are not reachable from a snippet.
+Only `mcp.search` and `mcp.call` are callable on the MCP object, and the builtin
+functions and methods the snippet may use are an explicit list.
+
+Every `mcp.call` goes through the same path as `mcp_call`: the permission broker
+(an untrusted server asks first), the taint check, redaction of the result, and the
+`enable_mcp` and configured-server checks. The per-snippet call cap and the
+wall-clock deadline apply to each call too. A snippet that exceeds a budget is
+stopped and reported. Because the feature is opt-in, a default install never loads
+the module and the gather prompt is unchanged. `mcp_codemode`,
+`mcp_codemode_max_calls` and `mcp_codemode_timeout` are trust-gated: a project's
+own `.pedacito.toml` cannot turn them on until you run `pedacito trust`. The
+security boundary is described in [SECURITY.md](SECURITY.md#mcp-codemode-ast-sandbox-boundary).
+
 ## Pluggable web search
 
 `web_search` runs a pluggable provider stack (`searxng` by default when `searxng_url` is set,
@@ -188,6 +232,34 @@ that hash in `trusted_packages.json` under the per-user state folder, and
 `is_manifest_trusted` returns `False` as soon as the file changes by even one
 byte. An untrusted or malformed package is refused before any entry point could
 run.
+
+## Skill doctor and package eval
+
+Two read-only tools show what your skills and packages cost before they slow
+down a run.
+
+**`/skill-doctor` and `pdc skills doctor`** audit the skill library. Each row shows
+the skill's scope (built-in, user or project), its prompt token cost, how often it
+has triggered, when it last triggered, and warnings such as `high_token_cost
+(>600)`. The TUI prints the table in the transcript. The CLI prints it as text, or
+as JSON with `--json`:
+
+```bash
+pedacito skills doctor --root . --json
+```
+
+Trigger counts are kept in `.pedacito/` and capped, so the stats file cannot grow
+without limit.
+
+**`pdc pkg eval` (also `pdc package eval`)** measures a package's prompt cost and
+its trigger behaviour before you install or publish it. The default `--offline`
+mode is a deterministic local audit that needs no model. `--live` runs the task ids
+given with `--tasks` against the configured model:
+
+```bash
+pdc pkg eval ./my-package --json
+pdc package eval my-package --live --tasks task-1 task-2
+```
 
 ## Prompt overrides
 

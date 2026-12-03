@@ -389,6 +389,18 @@ class Config:
     mcp_timeout: int = 30
     # Gate for the named-server `mcp_call` path, independent of allow_mcp.
     enable_mcp: bool = True
+    # Opt-in sandboxed Python MCP Codemode (`mcp_code` gather action): lets the
+    # model chain and filter multiple MCP tool calls in one turn inside a tiny
+    # AST-whitelisted, step-bounded Python subset (zero import/eval/exec/dunder,
+    # bounded loops, wall-clock timeout, per-snippet call cap). OFF by default:
+    # with it off, `mcp_code` never appears in the gather schema or prompt, so
+    # the small-model prompt prefix is byte-for-byte unchanged. It widens the
+    # MCP execution surface, so it is an EXEC_FIELDS setting (trust-gated).
+    mcp_codemode: bool = False
+    # Per-snippet ceiling on `mcp.call(...)` invocations (clamped 1..32).
+    mcp_codemode_max_calls: int = 8
+    # Wall-clock seconds allowed for one snippet (clamped 1..60).
+    mcp_codemode_timeout: int = 20
     # Optional LSP: exact definition/references/hover/diagnostics through a
     # language server on PATH (or `lsp_servers` per extension). Off by default:
     # a server can use significant RAM and is another external process.
@@ -713,6 +725,8 @@ class Config:
     # `reasoning_effort`. It never clamps sampling: a local MoE keeps its own
     # temperature. TUI: /effort LEVEL. GUI: the Effort selector.
     reasoning_effort: str = "default"
+    # Strict ceiling applied to CLI, inline model and UI effort requests.
+    max_effort_level: str = "high"
 
     # --- Editing --------------------------------------------------------------
     # Snapshot originals into .pedacito/backups/<timestamp>/ before writing;
@@ -1011,6 +1025,18 @@ class Config:
     # and `.pedacito/` read-only, credentials hidden. Needs bubblewrap (Linux)
     # or sandbox-exec (macOS); elsewhere commands run unsandboxed with a notice.
     sandbox: bool = True
+    # The sandbox strength applied to commands the model runs. Kept separate
+    # from `approval_policy` (which only decides HOW a request is approved):
+    #   "read-only"           the workspace is read-only; only a private temp
+    #                         directory is writable
+    #   "workspace-write"     writes limited to the project + a temp directory
+    #                         (the historical `sandbox = true` behaviour)
+    #   "danger-full-access"  disables the OS sandbox entirely: no filesystem
+    #                         restrictions AND no network restrictions
+    #   "off"                 equivalent to the legacy `sandbox = false`
+    # An untrusted `.pedacito.toml` cannot change this (EXEC_FIELDS): it must
+    # pass `pedacito trust` first, exactly like `sandbox` itself.
+    sandbox_mode: str = "workspace-write"
     # Let sandboxed commands use the network (off by default: no installs, no
     # exfiltration; tests that need a server on localhost need this).
     sandbox_network: bool = False
@@ -1485,6 +1511,13 @@ _JSON_MODE_ALIASES = {
 }
 
 
+# The sandbox strengths a command may run under (WP-7104). `sandbox_mode` is
+# orthogonal to `approval_policy`: the latter decides HOW a capability request
+# is approved, the former decides WHAT the OS sandbox lets the command do.
+# Ordered strictest -> loosest.
+SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access", "off")
+
+
 # Closed-vocabulary string settings; "" means "choose automatically" where the
 # empty string is listed in _ENUM_EMPTY_OK.
 _ENUM_FIELDS = {
@@ -1498,7 +1531,9 @@ _ENUM_FIELDS = {
     "gui_theme": ("slate", "light", "daylight", "nord", "midnight",
                   "jazz_solo", "trapper_keeper", "memphis_arcade", "windbreaker",
                   "high_contrast_dark", "high_contrast_light"),
-    "reasoning_effort": ("default", "low", "medium", "high"),
+    "reasoning_effort": ("default", "off", "minimal", "low", "medium",
+                         "high", "max"),
+    "max_effort_level": ("off", "minimal", "low", "medium", "high", "max"),
     "edit_mode": ("legacy", "structured"),
     "execution_mode": ("two_phase", "interleaved", "auto"),
     "update_channel": ("stable", "any"),
@@ -1508,6 +1543,7 @@ _ENUM_FIELDS = {
     "permission_mode": ("plan", "ask", "accept-edits", "workspace-write",
                         "danger"),
     "approval_policy": ("ask", "never", "auto-safe", "auto-classified"),
+    "sandbox_mode": SANDBOX_MODES,
     "taint_mode": ("off", "warn", "strict"),
     "web_search_provider": ("searxng", "brave", "tavily", "exa", "google",
                             "deepseek", "ddg"),
@@ -1606,10 +1642,13 @@ def normalize_specialty(tag, where: str = "") -> str:
 # by a project config or a PEDACITO_* variable once safe mode applies.
 _SAFE_MODE_FORCED: tuple[tuple[str, object], ...] = (
     ("permission_mode", "plan"),
+    ("sandbox", True),
+    ("sandbox_mode", "read-only"),
     ("allow_shell", False),
     ("allow_write", False),
     ("allow_mcp", False),
     ("enable_mcp", False),
+    ("mcp_codemode", False),
     ("enable_web", False),
     ("allow_fetch", False),
     ("hooks", {}),
@@ -1684,9 +1723,12 @@ def apply_safe_mode(cfg: Config) -> Config:
 EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "allow_serve", "allow_lsp", "lsp_servers",
                "lsp_diagnostics_gate", "api_oracle_exec", "sandbox",
-               "sandbox_network", "sandbox_writable", "sandbox_strict",
+               "sandbox_mode", "sandbox_network", "sandbox_writable",
+               "sandbox_strict",
                "allow_shell", "allow_write", "allow_browser",
                "allow_screenshots", "enable_mcp", "allow_mcp",
+               "mcp_codemode", "mcp_codemode_max_calls",
+               "mcp_codemode_timeout",
                "base_url", "api_key", "api_key_env", "api_key_keyring",
                "load_cmd", "unload_cmd",
                "scrub_env", "env_passthrough",

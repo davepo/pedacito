@@ -1,0 +1,469 @@
+"""Pure-Python Landlock sandbox (Linux only, stdlib `ctypes`).
+
+This module is the unprivileged Linux fallback for `sandbox.py` when
+bubblewrap (`bwrap`) is not installed or cannot start a process here (user
+namespaces disabled, nested containers, ...). It applies the same guarantees
+via the kernel Landlock LSM:
+
+    * read-only on ``/`` (everything readable/executable, nothing writable);
+    * read-write on the project root + `extra_rw` + a private temp directory
+      (``workspace-write`` mode), or only on a private temp directory
+      (``read-only`` mode);
+    * TCP bind/connect are denied when the kernel supports Landlock ABI v4+
+      and `network` is False.
+
+Landlock rules are strictly ADDITIVE: granting write access on `root` cannot
+be revoked for a subpath later. It therefore cannot enforce the `.git` /
+`.pedacito` / project-config read-only overlay or hide secret directories the
+way `bwrap` does -- `sandbox.status()` discloses that honestly.
+
+The wrapper is invoked as a FRESH child process:
+
+    `sys.executable -m pedacito.sandbox_linux --mode ... --root ... -- <cmd>`
+
+so `PR_SET_NO_NEW_PRIVS` + `landlock_restrict_self` run in the child before
+`os.execvp` -- never via a multithreaded-unsafe `preexec_fn`.
+
+Every `ctypes.CDLL(None)` / `syscall` / `prctl` call is guarded behind
+`sys.platform.startswith("linux")`, so importing this module on Windows or
+macOS is a safe no-op and `landlock_abi_version()` returns ``0``.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import platform
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+# --------------------------------------------------------------------------- #
+# Landlock constants (linux/landlock.h)                                       #
+# --------------------------------------------------------------------------- #
+
+LANDLOCK_CREATE_RULESET_VERSION = 1
+
+LANDLOCK_ACCESS_FS_EXECUTE = 1 << 0
+LANDLOCK_ACCESS_FS_WRITE_FILE = 1 << 1
+LANDLOCK_ACCESS_FS_READ_FILE = 1 << 2
+LANDLOCK_ACCESS_FS_READ_DIR = 1 << 3
+LANDLOCK_ACCESS_FS_REMOVE_DIR = 1 << 4
+LANDLOCK_ACCESS_FS_REMOVE_FILE = 1 << 5
+LANDLOCK_ACCESS_FS_MAKE_CHAR = 1 << 6
+LANDLOCK_ACCESS_FS_MAKE_DIR = 1 << 7
+LANDLOCK_ACCESS_FS_MAKE_REG = 1 << 8
+LANDLOCK_ACCESS_FS_MAKE_SOCK = 1 << 9
+LANDLOCK_ACCESS_FS_MAKE_FIFO = 1 << 10
+LANDLOCK_ACCESS_FS_MAKE_BLOCK = 1 << 11
+LANDLOCK_ACCESS_FS_MAKE_SYM = 1 << 12
+LANDLOCK_ACCESS_FS_REFER = 1 << 13        # ABI v2
+LANDLOCK_ACCESS_FS_TRUNCATE = 1 << 14     # ABI v3
+
+LANDLOCK_ACCESS_NET_BIND_TCP = 1 << 0     # ABI v4
+LANDLOCK_ACCESS_NET_CONNECT_TCP = 1 << 1  # ABI v4
+
+LANDLOCK_RULE_PATH_BENEATH = 1
+LANDLOCK_RULE_NET_PORT = 2
+
+PR_SET_NO_NEW_PRIVS = 38
+
+# Read / execute are the only rights left on `/` and any read-only path.
+_ACCESS_FS_READ = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR
+_ACCESS_FS_WRITE = (
+    LANDLOCK_ACCESS_FS_WRITE_FILE
+    | LANDLOCK_ACCESS_FS_REMOVE_DIR
+    | LANDLOCK_ACCESS_FS_REMOVE_FILE
+    | LANDLOCK_ACCESS_FS_MAKE_CHAR
+    | LANDLOCK_ACCESS_FS_MAKE_DIR
+    | LANDLOCK_ACCESS_FS_MAKE_REG
+    | LANDLOCK_ACCESS_FS_MAKE_SOCK
+    | LANDLOCK_ACCESS_FS_MAKE_FIFO
+    | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+    | LANDLOCK_ACCESS_FS_MAKE_SYM
+)
+# Rights that only make sense on a directory; `landlock_add_rule` returns
+# -EINVAL when any of these is granted on a regular file, so they are masked
+# out before adding a rule on a non-directory path.
+_DIRECTORY_ONLY_ACCESS = (
+    LANDLOCK_ACCESS_FS_READ_DIR
+    | LANDLOCK_ACCESS_FS_REMOVE_DIR
+    | LANDLOCK_ACCESS_FS_REMOVE_FILE
+    | LANDLOCK_ACCESS_FS_MAKE_CHAR
+    | LANDLOCK_ACCESS_FS_MAKE_DIR
+    | LANDLOCK_ACCESS_FS_MAKE_REG
+    | LANDLOCK_ACCESS_FS_MAKE_SOCK
+    | LANDLOCK_ACCESS_FS_MAKE_FIFO
+    | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+    | LANDLOCK_ACCESS_FS_MAKE_SYM
+    | LANDLOCK_ACCESS_FS_REFER
+)
+
+# Syscall numbers. x86_64, aarch64 and riscv64 all use the same asm-generic
+# numbers for the three Landlock syscalls.
+_SYSCALL_NUMBERS = {
+    "x86_64": {
+        "landlock_create_ruleset": 444,
+        "landlock_add_rule": 445,
+        "landlock_restrict_self": 446,
+    },
+    "aarch64": {
+        "landlock_create_ruleset": 444,
+        "landlock_add_rule": 445,
+        "landlock_restrict_self": 446,
+    },
+    "riscv64": {
+        "landlock_create_ruleset": 444,
+        "landlock_add_rule": 445,
+        "landlock_restrict_self": 446,
+    },
+}
+
+
+# --------------------------------------------------------------------------- #
+# ctypes structs (safe to define on every platform)                           #
+# --------------------------------------------------------------------------- #
+
+class _LandlockRulesetAttr(ctypes.Structure):
+    """ABI v1..v3: only `handled_access_fs`."""
+
+    _fields_ = [("handled_access_fs", ctypes.c_uint64)]
+
+
+class _LandlockRulesetAttrV4(ctypes.Structure):
+    """ABI v4+: adds `handled_access_net`."""
+
+    _fields_ = [("handled_access_fs", ctypes.c_uint64),
+                ("handled_access_net", ctypes.c_uint64)]
+
+
+class _LandlockPathBeneathAttr(ctypes.Structure):
+    """`struct landlock_path_beneath_attr` -- packed, 12 bytes, no reserved
+    field (the Linux UAPI packs it with `__attribute__((packed))`)."""
+
+    _pack_ = 1
+    _fields_ = [("allowed_access", ctypes.c_uint64),
+                ("parent_fd", ctypes.c_int32)]
+
+
+_libc_handle = None
+_libc_lock = threading.Lock()
+
+
+def _libc():
+    """The process's libc (global symbol table), loaded lazily and cached."""
+    global _libc_handle
+    if _libc_handle is None:
+        with _libc_lock:
+            if _libc_handle is None:
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.syscall.restype = ctypes.c_long
+                _libc_handle = libc
+    return _libc_handle
+
+
+def _sc(name) -> int | None:
+    """The syscall number for `name` on this machine, or None (unsupported)."""
+    numbers = _SYSCALL_NUMBERS.get(platform.machine().lower())
+    if numbers is None:
+        return None
+    return numbers[name]
+
+
+def _syscall(number, *args) -> int:
+    """`libc.syscall(number, *args)`; `args` must already be ctypes-typed
+    (`c_void_p`, `c_size_t`, `c_uint32`, `c_int`, ...) so a 64-bit `size_t`
+    marshals correctly on aarch64/riscv64 (raw Python ints default to c_int)."""
+    return int(_libc().syscall(ctypes.c_long(number), *args))
+
+
+def landlock_abi_version() -> int:
+    """The kernel Landlock ABI version (>= 1), or 0 when unsupported.
+
+    Queries `syscall(SYS_landlock_create_ruleset, NULL, 0,
+    LANDLOCK_CREATE_RULESET_VERSION)`. Returns 0 on non-Linux, an unknown
+    architecture, or a kernel that predates Landlock.
+    """
+    if not sys.platform.startswith("linux"):
+        return 0
+    number = _sc("landlock_create_ruleset")
+    if number is None:
+        return 0
+    try:
+        rc = _syscall(number, ctypes.c_void_p(None), ctypes.c_size_t(0),
+                      ctypes.c_uint32(LANDLOCK_CREATE_RULESET_VERSION))
+    except (AttributeError, OSError):
+        return 0
+    if rc < 1:
+        return 0
+    return rc
+
+
+# --------------------------------------------------------------------------- #
+# rule helpers (Linux only)                                                   #
+# --------------------------------------------------------------------------- #
+
+def _prctl() -> int:
+    """`prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)`; returns -1 off-Linux."""
+    if not sys.platform.startswith("linux"):
+        return -1
+    libc = _libc()
+    prctl = libc.prctl
+    prctl.restype = ctypes.c_int
+    prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                      ctypes.c_ulong, ctypes.c_ulong]
+    return int(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+
+
+def _create_ruleset(abi: int, handled_fs: int, handled_net: int) -> int:
+    number = _sc("landlock_create_ruleset")
+    if number is None:
+        return -1
+    if abi >= 4:
+        attr = _LandlockRulesetAttrV4(handled_fs, handled_net)
+        size = ctypes.sizeof(_LandlockRulesetAttrV4)
+    else:
+        attr = _LandlockRulesetAttr(handled_fs)
+        size = ctypes.sizeof(_LandlockRulesetAttr)
+    return _syscall(number, ctypes.c_void_p(ctypes.addressof(attr)),
+                    ctypes.c_size_t(size), ctypes.c_uint32(0))
+
+
+def _mask_directory_only(allowed_access: int, is_dir: bool) -> int:
+    """Mask out directory-only access bits for a non-directory path: granting
+    them there makes `landlock_add_rule` return -EINVAL."""
+    if is_dir:
+        return allowed_access
+    return allowed_access & ~_DIRECTORY_ONLY_ACCESS
+
+
+def _add_path_rule(ruleset_fd: int, path: str, allowed_access: int) -> int:
+    """Add a `LANDLOCK_RULE_PATH_BENEATH` rule; returns -1 on any failure.
+
+    Directory-only access bits are masked out when `path` is a regular file,
+    since granting them there makes `landlock_add_rule` return -EINVAL.
+    """
+    if not sys.platform.startswith("linux"):
+        return -1
+    number = _sc("landlock_add_rule")
+    if number is None:
+        return -1
+    try:
+        is_dir = Path(path).is_dir()
+    except OSError:
+        is_dir = False
+    allowed_access = _mask_directory_only(allowed_access, is_dir)
+    flags = getattr(os, "O_PATH", 0) | getattr(os, "O_CLOEXEC", 0)
+    if not flags:
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return -1
+    try:
+        attr = _LandlockPathBeneathAttr(allowed_access, fd)
+        return _syscall(number, ctypes.c_int(ruleset_fd),
+                        ctypes.c_uint32(LANDLOCK_RULE_PATH_BENEATH),
+                        ctypes.c_void_p(ctypes.addressof(attr)),
+                        ctypes.c_uint32(0))
+    finally:
+        os.close(fd)
+
+
+def _restrict_self(ruleset_fd: int) -> int:
+    number = _sc("landlock_restrict_self")
+    if number is None:
+        return -1
+    return _syscall(number, ctypes.c_int(ruleset_fd), ctypes.c_uint32(0))
+
+
+def _handled_access(abi: int, network: bool) -> tuple[int, int]:
+    """`(handled_access_fs, handled_access_net)` for this ABI / network flag."""
+    write = _ACCESS_FS_WRITE
+    if abi >= 2:
+        write |= LANDLOCK_ACCESS_FS_REFER
+    if abi >= 3:
+        write |= LANDLOCK_ACCESS_FS_TRUNCATE
+    handled_fs = _ACCESS_FS_READ | write | LANDLOCK_ACCESS_FS_EXECUTE
+    handled_net = 0
+    if abi >= 4 and not network:
+        # An empty allowlist on a handled access DENIES it: with no TCP rules
+        # added, every bind/connect is refused. On ABI < 4 there is no network
+        # filter at all, which `probe()`/`sandbox.shadow_network_isolation()`
+        # must report honestly rather than pretend.
+        handled_net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
+    return handled_fs, handled_net
+
+
+# --------------------------------------------------------------------------- #
+# public API                                                                  #
+# --------------------------------------------------------------------------- #
+
+def build_wrapper_argv(
+    argv: list[str],
+    *,
+    root: Path,
+    mode: str,               # "read-only" | "workspace-write"
+    extra_rw: list[Path],
+    guarded: tuple[str, ...],
+    network: bool = False,
+) -> list[str]:
+    """Return `[sys.executable, '-m', 'pedacito.sandbox_linux', ... , '--',
+    *argv]` so Landlock restrictions apply inside the fresh child process
+    before `os.execvp` without multithreaded `preexec_fn` hazards."""
+    args = [sys.executable, "-m", "pedacito.sandbox_linux"]
+    args += ["--mode", mode]
+    args += ["--root", str(root)]
+    for p in extra_rw:
+        args += ["--rw", str(p)]
+    for name in guarded:
+        args += ["--guarded", str(name)]
+    if network:
+        args.append("--network")
+    return args + ["--", *argv]
+
+
+def probe() -> tuple[bool, str]:
+    """Run a no-op child through `python -m pedacito.sandbox_linux` to prove
+    Landlock ruleset creation + `PR_SET_NO_NEW_PRIVS` + `landlock_restrict_self`
+    work in this environment. Returns `(ok, detail_or_error)`."""
+    if not sys.platform.startswith("linux"):
+        return False, "not Linux"
+    try:
+        abi = landlock_abi_version()
+        if abi < 1:
+            return False, "Landlock unavailable (ABI 0)"
+        root = Path(os.getcwd()).resolve()
+        argv = build_wrapper_argv(
+            [sys.executable, "-c", "pass"], root=root, mode="workspace-write",
+            extra_rw=[], guarded=(), network=False)
+        r = subprocess.run(argv, capture_output=True, timeout=10,
+                           stdin=subprocess.DEVNULL)
+        ok = r.returncode == 0
+        why = "" if ok else (r.stderr.decode("utf-8", "replace").strip()
+                             .splitlines() or ["failed to start"])[-1][:160]
+    except (OSError, subprocess.SubprocessError) as exc:
+        ok, why = False, str(exc)[:160]
+    return ok, why
+
+
+# --------------------------------------------------------------------------- #
+# entrypoint                                                                  #
+# --------------------------------------------------------------------------- #
+
+def _fail(message: str) -> "None":
+    print(f"[sandbox_linux] {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def _parse_argv(argv: list[str]):
+    """Parse the wrapper argv, failing closed on any unknown flag, missing
+    value, or an omitted `--mode`."""
+    mode: str | None = None
+    root: str | None = None
+    extra_rw: list[str] = []
+    guarded: list[str] = []
+    network = False
+    target: list[str] = []
+    i = 0
+    n = len(argv)
+
+    def _value(flag: str) -> str:
+        nonlocal i
+        if i + 1 >= n:
+            _fail(f"{flag} requires a value")
+        v = argv[i + 1]
+        if v == "--":
+            _fail(f"{flag} requires a value")
+        i += 2
+        return v
+
+    while i < n:
+        a = argv[i]
+        if a == "--":
+            target = argv[i + 1:]
+            break
+        if a == "--mode":
+            mode = _value("--mode")
+            continue
+        if a == "--root":
+            root = _value("--root")
+            continue
+        if a == "--rw":
+            extra_rw.append(_value("--rw"))
+            continue
+        if a == "--guarded":
+            guarded.append(_value("--guarded"))
+            continue
+        if a == "--network":
+            network = True
+            i += 1
+            continue
+        if a.startswith("-"):
+            _fail(f"unknown flag {a!r}")
+        _fail(f"unexpected argument {a!r}")
+    return mode, root, extra_rw, guarded, network, target
+
+
+def main(argv: list[str] | None = None) -> None:
+    if argv is None:
+        argv = sys.argv[1:]
+    mode, root, extra_rw, _guarded, network, target = _parse_argv(argv)
+    if mode is None:
+        _fail("--mode is required (read-only | workspace-write)")
+    if mode not in ("read-only", "workspace-write"):
+        _fail(f"unsupported --mode {mode!r}")
+    if not target:
+        _fail("missing target argv after '--'")
+    if root is None:
+        root = os.getcwd()
+    root_path = Path(root)
+
+    abi = landlock_abi_version()
+    if abi < 1:
+        _fail("Landlock is unavailable on this kernel (ABI 0)")
+
+    if _prctl() != 0:
+        _fail(f"prctl(PR_SET_NO_NEW_PRIVS) failed (errno {ctypes.get_errno()})")
+
+    handled_fs, handled_net = _handled_access(abi, network)
+    ruleset = _create_ruleset(abi, handled_fs, handled_net)
+    if ruleset < 0:
+        _fail(f"landlock_create_ruleset failed (errno {ctypes.get_errno()})")
+
+    read_exec = _ACCESS_FS_READ | LANDLOCK_ACCESS_FS_EXECUTE
+    try:
+        if _add_path_rule(ruleset, "/", read_exec) < 0:
+            _fail("landlock_add_rule(/) failed")
+        writable = [] if mode == "read-only" \
+            else [root_path, *[Path(p) for p in extra_rw]]
+        for path in writable:
+            if _add_path_rule(ruleset, str(path), handled_fs) < 0:
+                _fail(f"landlock_add_rule({path}) failed")
+        # `guarded` cannot be enforced (Landlock rules are additive-only), so
+        # it is intentionally not applied -- `sandbox.status()` discloses this.
+        tmp = Path(tempfile.gettempdir()).resolve()
+        if tmp == Path("/"):
+            _fail("private temp directory resolves to '/', refusing")
+        if _add_path_rule(ruleset, str(tmp), handled_fs) < 0:
+            _fail(f"landlock_add_rule({tmp}) failed")
+        # Allow writing to standard null/tty device nodes (needed by pytest
+        # capture, subprocess DEVNULL, and POSIX CLI tools).
+        dev_rw = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE
+        if abi >= 3:
+            dev_rw |= LANDLOCK_ACCESS_FS_TRUNCATE
+        for dev in ("/dev/null", "/dev/tty"):
+            if Path(dev).exists():
+                _add_path_rule(ruleset, dev, dev_rw)
+        if _restrict_self(ruleset) != 0:
+            _fail(f"landlock_restrict_self failed (errno {ctypes.get_errno()})")
+    finally:
+        os.close(ruleset)
+
+    os.execvp(target[0], target)
+
+
+if __name__ == "__main__":
+    main()

@@ -126,6 +126,7 @@ def parse_escape_sequence(buf: str) -> tuple[str, int]:
         "\x01": "HOME", "\x05": "END",
         "\x03": "CTRL_C", "\x04": "CTRL_D",
         "\x0b": "CTRL_K", "\x0c": "CTRL_L",
+        "\x10": "CTRL_P",
         "\x0f": "CTRL_O",
         "\x15": "CTRL_U", "\x17": "CTRL_W",
     }
@@ -530,9 +531,19 @@ class InputMixin:
         if not self.command_history or self.command_history[-1] != line:
             self.command_history.append(line)
         self._history_pos = len(self.command_history)
+        self._last_sent_input = line
         result = self.handle_line(line)
         self._dirty = True
         return result
+
+    def _restore_last_sent(self) -> None:
+        """Esc on an empty editor: pull the last sent line back for correction."""
+        self.input_buf = self._last_sent_input
+        self.cursor_pos = len(self.input_buf)
+        self._last_sent_input = ""
+        self._preferred_col = None
+        self._append("Restored last message for editing", "system")
+        self._dirty = True
 
     def _complete(self) -> None:
         text = self.input_buf
@@ -940,9 +951,10 @@ class InputMixin:
                 self.scroll_transcript(-half)
         elif key == "CTRL_K":
             self._toggle_session_switcher()
+        elif key == "CTRL_P":
+            self._cycle_profile(+1)
         elif key == "CTRL_L":
-            self._dirty = True
-            self._redraw(force=True)
+            self._cycle_profile(-1)
         elif key == "CTRL_W":
             pos = self.cursor_pos
             start = pos
@@ -979,8 +991,18 @@ class InputMixin:
         elif key == "ESC":
             if self.picker_open:
                 self.picker_dismiss()
+            elif self.btw_open:
+                self.btw_open = False
+                self._dirty = True
+            elif self._switcher_open:
+                self._close_session_switcher()
             elif self.input_buf:
                 self._dirty = True
+            elif self.scroll_offset > 0:
+                self.scroll_to_bottom()
+                self.sidebar_scroll_offset = 0
+            elif self._last_sent_input:
+                self._restore_last_sent()
             else:
                 self.scroll_to_bottom()
                 self.sidebar_scroll_offset = 0

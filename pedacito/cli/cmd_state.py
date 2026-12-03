@@ -300,6 +300,7 @@ def _cmd_tree(args) -> int:
                 target = latest.session_id
             tree_text = store.render_tree(target, ascii_only=ascii_only)
             if as_json:
+                from dataclasses import asdict
                 records = store.list_sessions(limit=100)
                 payload = {
                     "session_id": target,
@@ -309,9 +310,16 @@ def _cmd_tree(args) -> int:
                         {"session_id": rec.session_id, "title": rec.title,
                          "mode": rec.mode, "active_branch": rec.active_branch,
                          "head_turn_id": rec.head_turn_id,
-                         "updated_at": rec.updated_at}
+                         "updated_at": rec.updated_at,
+                         "branches": [b.branch_name for b in
+                                      store.list_branches(rec.session_id)]}
                         for rec in records
                     ],
+                    # Structured lineage beside the rendered ASCII tree, so
+                    # machine clients do not have to parse it.
+                    "branches": [asdict(b) for b in
+                                 store.list_branches(target)],
+                    "turns": [asdict(t) for t in store.list_turns(target)],
                     "count": len(records),
                 }
                 print(json.dumps(payload, indent=2, ensure_ascii=False))

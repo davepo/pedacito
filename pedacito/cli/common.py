@@ -164,17 +164,32 @@ def _fallback_profile_for_tui(root: Path, explicit: str | None) -> str:
     return order[0]
 
 
+# Index inspection commands read the local index only; they never call a model.
+_OFFLINE_INDEX_COMMANDS = frozenset({"map", "files", "cost"})
+
+
 def _config(args) -> Config:
     """Load the Config from files/profile, then apply command-line overrides."""
     # `config` must be able to inspect a file that lacks the mandatory vram_gb.
     cmd = getattr(args, "cmd", "")
+    # `index --no-summaries` is a purely local static build and `acp` must
+    # answer initialize/session/new before any model is reachable, so neither
+    # may demand vram_gb or a running server up front (DF-026, DF-015). A real
+    # ACP prompt still builds an LLMClient and reaches the server on the turn.
+    # `map`/`files`/`cost` only read the local index (DF-026).
+    offline_static = (cmd == "acp"
+                      or cmd in _OFFLINE_INDEX_COMMANDS
+                      or (cmd == "index"
+                          and getattr(args, "no_summaries", False)))
     root_dir = _root(args)
     explicit = getattr(args, "config", None)
     requested_profile = getattr(args, "profile", None)
     try:
         cfg = load_config(root=root_dir, explicit=explicit,
                           profile=requested_profile,
-                          require_hardware=(cmd not in ("config", "tui")))
+                          require_hardware=(cmd not in ("config", "tui")
+                                            and not offline_static),
+                          warn_budgets=not offline_static)
     except ConfigError as exc:
         if (cmd == "tui" and not requested_profile
                 and not os.environ.get("PEDACITO_PROFILE")
@@ -266,12 +281,23 @@ def _config(args) -> Config:
     if getattr(args, "strict_cost", False):
         cfg.strict_cost_budget = True
         cfg.sources["strict_cost_budget"] = "--strict-cost"
+    # `--sandbox-mode` applies BEFORE `apply_safe_mode` so that safe mode (which
+    # pins `sandbox_mode = "read-only"` and `sandbox = true` in
+    # `_SAFE_MODE_FORCED`) can never be weakened by `--safe-mode --sandbox-mode off`.
+    sandbox_mode = getattr(args, "sandbox_mode", None)
+    if sandbox_mode:
+        cfg.sandbox_mode = str(sandbox_mode).strip().lower()
+        # `--sandbox-mode off` is the legacy `sandbox = false` opt-out; any
+        # other value re-enables the sandbox.
+        cfg.sandbox = (cfg.sandbox_mode != "off")
+        cfg.sources["sandbox_mode"] = "--sandbox-mode"
+        cfg.sources["sandbox"] = "--sandbox-mode"
     if getattr(args, "safe_mode", False):
         apply_safe_mode(cfg)
     # Fit token budgets to the server's real context window before any request;
     # `config` skips this so it reports the true sources. `tui` starts before
     # any model connection and fits lazily when its first task runs.
-    if getattr(args, "cmd", "") not in ("config", "tui"):
+    if getattr(args, "cmd", "") not in ("config", "tui") and not offline_static:
         # BUG-013: only an actual model-run command may print the `[auto-fit]`
         # hardware banner. An explicit allowlist (rather than a denylist that
         # every new non-run command has to remember to join) keeps `diagnose`,
@@ -647,7 +673,8 @@ _RECOVER_MAY_HAVE_MUTATED = frozenset({
 })
 
 
-_SKILL_ACTIONS = ("list", "show", "add", "create", "draft", "rm", "delete")
+_SKILL_ACTIONS = ("list", "show", "add", "create", "draft", "rm", "delete",
+                  "doctor")
 
 
 def _sync_cli_overrides(target_globals: dict) -> None:

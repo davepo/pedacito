@@ -40,7 +40,10 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Sequence
 
 from . import fileio, security
 from .memory import _frontmatter
@@ -59,6 +62,120 @@ MAX_SELECTED_CHARS = 1200
 # These are the config/profile preset tiers (config.endpoints.effective_tier),
 # not the scorecard's stratified model classes.
 SKILL_TIERS = ("tiny", "small", "medium", "large", "local-moe", "hosted")
+SKILL_STATS_FILE = "skill_stats.json"
+MAX_SKILL_STATS_ENTRIES = 256
+
+
+@dataclass(frozen=True)
+class SkillDoctorEntry:
+    name: str
+    scope: str
+    tokens: int
+    trigger_count: int
+    last_triggered_at: str
+    triggers: tuple[str, ...]
+    warnings: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SkillDoctorReport:
+    entries: tuple[SkillDoctorEntry, ...]
+    total_tokens: int
+    active_budget_tokens: int
+    warnings: tuple[str, ...]
+
+
+def _skill_stats_path(root: Path | None) -> Path:
+    return (Path(root) if root is not None else Path.cwd()) / ".pedacito" / SKILL_STATS_FILE
+
+
+def _safe_trigger_count(value) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def record_skill_triggers(root: Path | None, names: Sequence[str]) -> None:
+    """Best-effort atomic trigger accounting; read-only workspaces are fine."""
+    path = _skill_stats_path(root)
+    try:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError, UnicodeDecodeError):
+            data = {}
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        for name in dict.fromkeys(str(n).strip().lower() for n in names if n):
+            row = data.get(name)
+            if not isinstance(row, dict):
+                row = {}
+            row["trigger_count"] = _safe_trigger_count(
+                row.get("trigger_count", 0)) + 1
+            row["last_triggered_at"] = now
+            data[name] = row
+        if len(data) > MAX_SKILL_STATS_ENTRIES:
+            ordered = sorted(
+                data.items(),
+                key=lambda item: (
+                    str((item[1] if isinstance(item[1], dict) else {}).get(
+                        "last_triggered_at") or ""),
+                    _safe_trigger_count(
+                        (item[1] if isinstance(item[1], dict) else {}).get(
+                            "trigger_count", 0))),
+                reverse=True)
+            data = dict(ordered[:MAX_SKILL_STATS_ENTRIES])
+        fileio.write(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    except (OSError, ValueError, TypeError):
+        return
+
+
+def skill_doctor(root: Path | None, cfg=None) -> SkillDoctorReport:
+    """Report skill prompt cost, usage, trigger metadata, and likely bloat."""
+    from .prompt_inspect import estimate_tokens
+    path = _skill_stats_path(root)
+    try:
+        stats = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(stats, dict):
+            stats = {}
+    except (OSError, ValueError, UnicodeDecodeError):
+        stats = {}
+    entries: list[SkillDoctorEntry] = []
+    for name, info in sorted(_scan(root, cfg).items()):
+        body = str(info.get("body") or "").strip()
+        header = f"## {name}\n{info.get('description', '')}\n"
+        tokens = estimate_tokens(header + body)
+        usage = stats.get(name, {})
+        if not isinstance(usage, dict):
+            usage = {}
+        count = _safe_trigger_count(usage.get("trigger_count", 0))
+        warnings = []
+        if tokens > 600:
+            warnings.append("high_token_cost (>600)")
+        if not count:
+            warnings.append("unused")
+        triggers = tuple(str(t) for t in info.get("triggers") or ())
+        if not triggers:
+            warnings.append("no_triggers")
+        source = str(info.get("source") or "")
+        if source == "bundled":
+            scope = "bundled"
+        elif "packages" in Path(source).parts:
+            scope = "package"
+        else:
+            scope = _scope_of(info, root)
+        entries.append(SkillDoctorEntry(
+            name=name, scope=scope, tokens=tokens, trigger_count=count,
+            last_triggered_at=str(usage.get("last_triggered_at") or ""),
+            triggers=triggers, warnings=tuple(warnings)))
+    total = sum(row.tokens for row in entries)
+    budget = max(0, int(getattr(cfg, "max_skill_tokens", MAX_SELECTED_CHARS // 4)
+                         or MAX_SELECTED_CHARS // 4))
+    report_warnings = tuple(
+        f"{row.name}: {warning}" for row in entries for warning in row.warnings
+        if warning == "high_token_cost (>600)")
+    return SkillDoctorReport(tuple(entries), total, budget, report_warnings)
 
 
 def _parse_tiers(raw) -> tuple[str, ...]:
@@ -622,6 +739,8 @@ def select_skills(root, task, cfg=None, limit: int = MAX_SELECTED_SKILLS,
                        "body": body, "source": info["source"],
                        "score": score})
         used += len(body)
+    if picked:
+        record_skill_triggers(root, [row["name"] for row in picked])
     return picked
 
 
@@ -652,6 +771,7 @@ def load(root, cfg, name: str) -> tuple[str, dict | None]:
         avail = ", ".join(sorted(found)) or "(none)"
         return (f"ERROR: no skill named '{name}'. Available: {avail}.", None)
     info = found[key]
+    record_skill_triggers(root, (key,))
     body = info["body"].strip()[:MAX_SKILL_CHARS]
     return (f"SKILL {key} ({info['source']}):\n{body}", info)
 

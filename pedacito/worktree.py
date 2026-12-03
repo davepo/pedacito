@@ -914,7 +914,7 @@ def merge_worktree(
         return WorktreeMergeResult(
             False, strategy, safe, branch, target, 0, False, (),
             "refusing to merge: the diff contains secrets (re-run with "
-            "allow_secrets=True to override)")
+            "--allow-secrets to override)")
 
     try:
         if strategy == "merge":

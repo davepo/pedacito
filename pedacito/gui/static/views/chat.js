@@ -3,7 +3,7 @@
 // Chat transcript, message cards and the composer.
 
 import { html, useCallback, useEffect, useMemo, useRef } from '../vendor.js';
-import { $, HowPane, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, callSettings, composerHeightNow, dismissUpdateReminder, dragComposer, emit, h, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
+import { $, HowPane, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, dismissUpdateReminder, dragComposer, emit, h, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
 
 let inputEl = null;
 
@@ -631,6 +631,22 @@ function PromptQueueDrawer() {
 }
 
 
+// The /btw side-question card: plain text only, collapsible with its close
+// button. It sits above the composer and never joins the message list.
+function BtwOverlay() {
+  const b = S.btw;
+  return html`<div id="btwOverlay" class="btw-overlay" role="dialog" aria-label="Side question">
+    <div class="btw-head">
+      <b>/btw</b>
+      <span class="muted small-text">${b.busy ? 'thinking\u2026' : (b.answer && b.answer.model ? b.answer.model : '')}</span>
+      <button class="small" title="Close" onClick=${btwClose}>\u00d7</button>
+    </div>
+    ${b.query ? html`<div class="btw-q"><span class="tag">question</span> ${b.query}</div>` : null}
+    ${b.error ? html`<div class="note-box err">${b.error}</div>` : null}
+    ${b.answer && !b.busy ? html`<div class="btw-a">${b.answer.answer}</div>` : null}
+  </div>`;
+}
+
 function Composer() {
   const s = S.status, j = job(), m = MODES[S.mode] || MODES.task;
   const taRef = useRef(null);
@@ -741,6 +757,7 @@ function Composer() {
          ondragleave=${(e) => { e.currentTarget.classList.remove('drop'); }}
          ondrop=${(e) => { e.preventDefault(); e.currentTarget.classList.remove('drop'); if (e.dataTransfer && e.dataTransfer.files.length) attachFiles(e.dataTransfer.files); }}>
       <${PromptQueueDrawer} />
+      ${S.btw.open ? BtwOverlay() : null}
       <div class="composer-resizer"
            title="Drag to resize composer (double-click to toggle expand/compact)"
            onMousedown=${dragComposer} onDblclick=${toggleComposer}></div>
@@ -863,11 +880,17 @@ function Composer() {
           <select value=${s.reasoning_effort || 'default'}
                   onChange=${(e) => setReasoningEffort(e.target.value)}>
             <option value="default">${PDC.t('gui.effort.default', null, 'Default')}</option>
+            <option value="off">${PDC.t('gui.effort.off', null, 'Off')}</option>
+            <option value="minimal">${PDC.t('gui.effort.minimal', null, 'Minimal')}</option>
             <option value="low">${PDC.t('gui.effort.low', null, 'Low')}</option>
             <option value="medium">${PDC.t('gui.effort.medium', null, 'Medium')}</option>
             <option value="high">${PDC.t('gui.effort.high', null, 'High')}</option>
+            <option value="max">${PDC.t('gui.effort.max', null, 'Max')}</option>
           </select>
         </label>
+        <button id="btwBtn" class="small btw-btn" aria-expanded=${S.btw.open ? 'true' : 'false'}
+                title="Ask a side question that never touches this chat (/btw QUESTION)"
+                onClick=${btwToggle}>/btw${S.btw.unread ? html`<span class="btw-dot" role="img" aria-label="new /btw answer"></span>` : null}</button>
         <button id="attachBtn" title=${PDC.t('gui.composer.attach_title', null, 'Attach text files or images (or drag/paste here)')}
                 hidden=${isHow}
                 disabled=${!!j} onClick=${() => $('filePick').click()}>\uD83D\uDCCE ${PDC.t('gui.composer.attach', null, 'Attach')}</button>

@@ -289,6 +289,8 @@ def build_request(
     previous_response_id: str | None = None,
     encrypted_reasoning_items: list[dict] | None = None,
     json_schema: dict | None = None,
+    effective_effort: str | None = None,
+    model: str | None = None,
 ) -> dict:
     """Build a valid ``/v1/responses`` request body."""
     want_off = (disable_thinking if disable_thinking is not None
@@ -297,7 +299,7 @@ def build_request(
         messages, encrypted_reasoning_items=encrypted_reasoning_items)
 
     body: dict = {
-        "model": getattr(cfg, "model", "") or "",
+        "model": model if model is not None else getattr(cfg, "model", "") or "",
         "input": input_items,
         "stream": bool(stream),
     }
@@ -310,10 +312,15 @@ def build_request(
     if prompt_cache_key:
         body["prompt_cache_key"] = prompt_cache_key
 
-    effort = str(getattr(cfg, "reasoning_effort", "default")
-                 or "default").strip().lower()
+    if effective_effort is None:
+        from .llm.client import resolve_effective_effort
+        effective_effort = resolve_effective_effort(cfg)
+    want_off = want_off or effective_effort == "off"
+    effort = str(effective_effort or "default").strip().lower()
+    if effort == "max":
+        effort = "high"
     reasoning_active = False
-    if not want_off and effort in ("low", "medium", "high"):
+    if not want_off and effort in ("minimal", "low", "medium", "high"):
         body["reasoning"] = {"effort": effort}
         body["include"] = ["reasoning.encrypted_content"]
         reasoning_active = True

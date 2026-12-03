@@ -327,7 +327,8 @@ _MAX_UNKNOWNS = 64
 _MAX_FIELD = 240
 _MAX_MESSAGE = 500
 
-_TASK_LINE_RE = re.compile(r"^(\s*[-*]\s*)\[([ xX!\-])\]\s*(.*)$")
+_TASK_LINE_RE = re.compile(
+    r"^(\s*(?:[-*]|\d+\.)\s*)\[([ xX!\-])\]\s*(.*)$")
 _FILE_TOKEN_RE = re.compile(
     r"(?:/|\.{1,2}[\\/]|\.?[\w@])[\w@./\\\-]*")
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
@@ -916,8 +917,8 @@ def _structured_errors(root: Path, text: str
     if not tasks:
         issues.append(_issue(
             "invalid_plan", ERROR, 0,
-            message="no `- [ ] task` checklist lines were found; this is not "
-                    "an executable plan"))
+            message="no `- [ ] task` or `1. [ ] task` checklist lines were "
+                    "found; this is not an executable plan"))
         return issues, [], []
 
     deps: dict[int, tuple[int, ...]] = {}

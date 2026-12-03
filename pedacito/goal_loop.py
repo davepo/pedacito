@@ -54,6 +54,9 @@ class GoalIteration:
     cost_usd: float
     elapsed_s: float
     failure_fingerprint: str = ""
+    # Bounded, redacted deterministic-gate output so `--json` can explain why
+    # an iteration was red (empty when the gates passed).
+    gate_report: str = ""
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,30 @@ def _task_ok(tr) -> bool:
     if getattr(tr, "ok", None) is False:
         return False
     return bool(getattr(tr, "applied", False) or getattr(tr, "changed", None))
+
+
+def _gate_report_text(report: str, limit: int = 1200) -> str:
+    """Bounded, redacted gate output for the JSON iteration record."""
+    text = str(report or "")
+    if not text:
+        return ""
+    try:
+        from . import safety
+        text = safety.redact(text)
+    except Exception:  # pragma: no cover - redaction is best-effort
+        pass
+    return text[:limit]
+
+
+def _goal_met(green: bool, task_ok: bool, verifier_met: bool | None, tr) -> bool:
+    """The goal holds when every deterministic gate is green and nothing
+    objected: an already-satisfied condition needs no edits to land."""
+    if not green:
+        return False
+    if task_ok or verifier_met is True:
+        return True
+    return (verifier_met is not False and tr is not None
+            and getattr(tr, "ok", None) is not False)
 
 
 def _iteration_cost(tr, client) -> float:
@@ -337,12 +364,13 @@ def run_goal_loop(
                 verifier_client, spec.condition,
                 evidence=_verifier_evidence(root, changed, tr))
 
+        goal_met = _goal_met(green, task_ok, verifier_met, tr)
         cost = _iteration_cost(tr, client)
         total_cost += cost
         elapsed = time.monotonic() - started
 
         # Stall detection: consecutive identical failure fingerprints.
-        if not (green and task_ok):
+        if not goal_met:
             fingerprint = gate_fingerprint or _fingerprint(failure_digest or gate_report)
             if fingerprint and fingerprint == last_fingerprint:
                 stall_count += 1
@@ -358,6 +386,7 @@ def run_goal_loop(
             verifier_met=verifier_met, verifier_reason=verifier_reason,
             changed_files=tuple(changed), cost_usd=cost, elapsed_s=elapsed,
             failure_fingerprint=last_fingerprint if not green else "",
+            gate_report=_gate_report_text(gate_report) if not green else "",
         )
         iterations.append(iteration)
         if on_iteration is not None:
@@ -386,7 +415,7 @@ def run_goal_loop(
             except Exception:
                 pass
 
-        if green and task_ok and (verifier_met is not False):
+        if goal_met:
             stop_reason = "goal_met"
             break
         if green and not task_ok:

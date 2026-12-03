@@ -595,6 +595,12 @@ allow_mcp = false
 # also accepts a list of stdio command strings, e.g. ["python server.py"].
 mcp_servers = {}
 mcp_timeout = 30
+# Opt-in sandboxed Python codemode (`mcp_code`): one short script chains MCP
+# tool calls through an AST whitelist (no exec/eval). mcp_codemode_max_calls
+# caps tool calls per script; mcp_codemode_timeout caps its seconds. Trust-gated.
+# mcp_codemode = false
+# mcp_codemode_max_calls = 8
+# mcp_codemode_timeout = 20
 # Named MCP servers (`mcp_call`, gated by enable_mcp): [mcp_servers.<name>]
 # tables with command + args (stdio) or url (HTTP), optional env, enabled
 # (default true) and trusted (default false; untrusted calls ask first).
@@ -783,6 +789,11 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # false for the surgical smallest-diff discipline everywhere.
 #
 # --- Reasoning models -------------------------------------------------------
+# reasoning_effort = "default" sends no field; off, minimal, low, medium, high
+# and max are forwarded where the model exposes them. max_effort_level (default
+# "high") is the ceiling for CLI --effort, inline model:effort and GUI requests.
+# reasoning_effort = "default"
+# max_effort_level = "high"
 # disable_thinking is family-aware. Local servers get enable_thinking=false and
 # thinking=false (a template ignores the variable it does not use); Magistral
 # also gets reasoning_effort=none and Seed-OSS thinking_budget=0. Recognised
@@ -985,7 +996,11 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # allows the network; sandbox_writable lists extra writable directories;
 # sandbox_strict refuses to run when no sandbox can be applied (the default is
 # one notice, then unsandboxed -- Windows has no backend). A project's own
-# config cannot change these until `pedacito trust`.
+# config cannot change these until `pedacito trust`. sandbox_mode sets how far
+# the OS sandbox confines commands (read-only, workspace-write, danger-full-access
+# or off); it is independent of approval_policy, which decides how capability
+# requests are approved.
+# sandbox_mode = "workspace-write"
 # log_events writes .pedacito/events/*.jsonl (local only); keep_events,
 # keep_sessions, keep_backups and log_max_bytes feed `pedacito prune`.
 # OTel export is off by default. To enable it, set otel_enabled = true,

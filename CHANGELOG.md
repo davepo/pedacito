@@ -2,6 +2,59 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.7.1 — 2026-12-03
+
+Release delivering **v0.7.1** sandboxed Python MCP Codemode, ephemeral `/btw` side questions, a live `/diff` pane, unified reasoning-effort caps, skill and package evaluation tools, kernel sandbox parity on Linux and macOS, and dogfood bug fixes across three validation rounds. Core installs remain pure Python 3.11+.
+
+### Sandboxed Python MCP Codemode (WP-7101)
+
+- **`mcp_code` gather action (`pedacito/mcp_codemode.py`)**: opt-in (`mcp_codemode = false` by default) short Python snippets that chain and filter several MCP tool calls in one turn. The interpreter walks an AST whitelist and never calls `exec`, `eval` or `compile`. Dunder attributes, imports and filesystem, network and subprocess access are refused, and every snippet runs under a call cap (`mcp_codemode_max_calls`, default 8) and a wall-clock limit (`mcp_codemode_timeout`, default 20 seconds). Each `mcp.call` goes through the same policy, permission, taint and redaction path as `mcp_call`.
+- **Trust-gated**: `mcp_codemode`, `mcp_codemode_max_calls` and `mcp_codemode_timeout` are `EXEC_FIELDS`, so a project's own `.pedacito.toml` cannot enable them without `pedacito trust`.
+
+### Ephemeral `/btw`, Live `/diff` Pane & Message Undo (WP-7102)
+
+- **`/btw QUESTION` (TUI and GUI)**: asks one tool-free side question. The answer stays in an overlay and is never written to the transcript, `SessionStore` or the coding prompt, so the main conversation's KV cache is untouched. `/btw` reopens the last answer, `/btw clear` discards it, and a composer dot marks an answer that arrived while the overlay was closed.
+- **`/diff pane` (alias `/diff live`)**: a live fullscreen working-tree diff beside the transcript at width 100 or more. `/diff off` closes it.
+- **`Esc` message undo (TUI)**: on an empty editor, `Esc` restores the last sent message for correction.
+
+### Skill Doctor, Package Eval, Unified Effort & Model Cycling (WP-7103)
+
+- **`/skill-doctor` and `pdc skills doctor`**: audit each skill's token cost, trigger count, last trigger time and bloat warnings (`--json` for machine output).
+- **`pdc pkg eval` (also `pdc package eval`)**: benchmark a package's prompt cost and trigger behaviour. The default `--offline` mode is a deterministic local audit; `--live` runs selected `--tasks` against the model. `--json` prints the report.
+- **Unified reasoning effort**: `--effort` on every run command, the inline `model:effort` syntax, `/effort`, and the GUI Effort selector all accept `default|off|minimal|low|medium|high|max`. The new `max_effort_level` setting (default `high`) caps every request. `reasoning_effort` now accepts the same seven levels.
+- **Mid-session cycling**: `Ctrl+P` and `Ctrl+L` move to the next and previous configured profile (model) at a safe turn boundary, and are refused while a turn is running.
+
+### Kernel Sandbox Parity & Independent `sandbox_mode` (WP-7104)
+
+- **Linux**: `bwrap` remains the primary backend. When bubblewrap is missing or cannot start, a pure-Python Landlock fallback (`pedacito/sandbox_linux.py`, stdlib `ctypes`) confines writes to the project and a private temp directory. Landlock rules are additive, so the `.git`/`.pedacito` read-only overlay and secret-directory hiding that `bwrap` provides are not enforced there, and TCP restriction needs Landlock ABI v4 or newer. `sandbox.status()` reports the backend honestly.
+- **macOS**: the `seatbelt` (`sandbox-exec`) backend follows the same `sandbox_mode` levels as Linux.
+- **`sandbox_mode` (`read-only`, `workspace-write`, `danger-full-access`, `off`)**: sets how strongly commands are confined and is independent of `approval_policy`, which still decides how capability requests are approved. `--sandbox-mode` sets it per run, and `sandbox = false` remains the legacy opt-out.
+
+### Dogfood Bug Fixes (WP-7100, WP-7106–WP-7108)
+
+- `pdc pkg registry` now imports `config.load` (replacing removed `load_config`) and handles `RegistryError` cleanly with exit `2` instead of a raw traceback.
+- `pkg audit` gives installed-store packages precedence over the bundled starter copy.
+- `/fork` preserves the active branch's head turn instead of creating an empty branch.
+- `pdc undo` records each checkpoint's `git_head` SHA and refuses to rewind past a newer commit without `--force`.
+- Offline commands (`pdc index --no-summaries`, `pdc map`, `pdc files`, `pdc cost`) and `pdc acp` startup no longer require `vram_gb` or a running model server.
+- Stock default configs and non-model commands no longer emit spurious `[config warning]` lines before `auto_fit`.
+- Read-only `SessionStore` opens and `pdc sessions gc --dry-run` no longer rewrite `.pedacito/sessions.db` bytes when the schema version is already current.
+- Numbered Markdown checklists (`1. [ ] ...`) in `plan.py` parse and validate cycles/path escapes identically to bullet checklists.
+- `pdc goal` recognizes already-satisfied goals as `goal_met` and includes `gate_report` in `--json` output.
+- `inference_opt` falls back to configured `vram_gb` when no local GPU probe is available or when targeting a remote server.
+- CLI `schema_rejection` events are surfaced to stderr when no edit blocks apply.
+- `WinError 2` is recognised as an environment blocker, and worktree secret refusals name `--allow-secrets`.
+- `pdc tree --json` includes structured `branches` and `turns` (plus per-session `branches` across clones).
+- `pdc tune --from-traces` matches `SEARCH/REPLACE mismatch` and scans structured `events` arrays.
+- `/theme` TUI receipts are localized across all seven UI locales.
+- `pdc mcp serve` reports its live `pedacito.__version__`, SQLite index connections enable `PRAGMA secure_delete=ON`, and `leaderboard` separates `vram_gb` capacity from measured `peak_vram_gb` while summing `elapsed_s`.
+
+### Release Gate (WP-7105)
+
+- **Version**: `pyproject.toml` and `pedacito/__init__.py` bumped to `0.7.1`.
+- **Docs and catalogs**: `CONFIG`, `USAGE`, `SECURITY` and `SKILLS_AND_TOOLS` (EN and ES) document the new settings and commands. The `how` index covers them, and the new GUI effort labels exist in all seven UI locales.
+- **Windows portability**: the skill-doctor tests read UTF-8 explicitly.
+
 ## v0.7.0 — 2026-12-02
 
 Release delivering **v0.7.0** trajectory curation & optional fine-tuning/distillation, open small-model leaderboard tooling, persistent prefix KV-cache & inference optimizations, Linux desktop hardening, live Settings calibration sync, How/Help synthesis fixes, and permission-gated read-only external path access. Core installs remain pure Python 3.11+ with zero ML or WebView dependency bloat.

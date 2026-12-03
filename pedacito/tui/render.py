@@ -279,6 +279,10 @@ class RenderMixin:
             picard_badge = f" {sep} {self._style('[Picard]', 'accent', bold=True)}"
         lease_badge = self._lease_wait_badge()
         queue_badge = self._queue_badge()
+        btw_badge = ""
+        if self.btw_unread and not self.btw_open:
+            btw_tag = "[btw \u2022]"
+            btw_badge = f" {sep} {self._style(btw_tag, 'accent', bold=True)}"
         line2 = (f" {self._style(line2_auto_route + ':', 'muted')} "
                  f"{self._style(routing, 'success' if routing == 'ON' else 'muted')} "
                  f"{sep} {self._style(line2_scout + ':', 'muted')} "
@@ -289,7 +293,8 @@ class RenderMixin:
                  f"{self._style(sidebar, 'text')} "
                  f"{sep} {self._style(lang_label + ':', 'muted')} "
                  f"{self._style(lang_pill, 'accent')}"
-                 f"{img_badge}{picard_badge}{lease_badge}{queue_badge}")
+                 f"{img_badge}{picard_badge}{lease_badge}{queue_badge}"
+                 f"{btw_badge}")
         return [line1, line2]
 
     def _lease_wait_badge(self) -> str:
@@ -869,6 +874,8 @@ class RenderMixin:
         self._clamp_scroll(width, height)
         show_sidebar = self.sidebar if sidebar is None else bool(sidebar)
         show_sidebar = show_sidebar and width >= 100
+        show_diff = bool(self.diff_pane_open) and width >= 100
+        show_sidebar = show_sidebar and not show_diff
 
         header = self.header_lines(width)
         footer = self.telemetry_lines(width)
@@ -877,6 +884,8 @@ class RenderMixin:
                     else "tui.hint_bar")
         hint = i18n.t(hint_key, lang=self.lang)
         transcript_heading = i18n.t("tui.transcript", lang=self.lang)
+        if self.diff_pane_open and not show_diff:
+            transcript_heading += "  [/diff pane needs width >= 100]"
         max_prompt_rows = max(
             1, min(MAX_PROMPT_ROWS, height - len(header) - len(footer) - 3))
         prompt_rows, _cursor_row, _cursor_col = self._prompt_lines(
@@ -884,12 +893,15 @@ class RenderMixin:
         body_height = max(
             2, height - len(header) - len(footer) - 1 - len(prompt_rows))
 
-        if show_sidebar:
-            side_width = min(46, max(32, width // 3))
+        if show_sidebar or show_diff:
+            side_width = (max(48, width // 2) if show_diff
+                          else min(46, max(32, width // 3)))
             left_width = width - side_width - 1
             left = [transcript_heading] + self._transcript_rows(
                 left_width - 1, body_height - 1)
-            right = self._sidebar_lines(side_width - 1, body_height)
+            right = (self._diff_pane_rows(side_width - 1, body_height)
+                     if show_diff
+                     else self._sidebar_lines(side_width - 1, body_height))
             popup = self._overlay_popup_lines(left_width - 1)
             if popup:
                 avail_t = max(1, body_height - 1)
@@ -1058,7 +1070,43 @@ class RenderMixin:
             return self._switcher_popup_lines(width)
         if self.picker_open and self.picker_items:
             return self._picker_popup_lines(width)
+        if self.btw_open:
+            return self._btw_popup_lines(width)
         return []
+
+    # --- /btw overlay and live /diff pane -----------------------------------
+    def _btw_popup_lines(self, width: int) -> list[str]:
+        """The ephemeral /btw answer: a header, the question and up to six
+        wrapped answer rows. Nothing here is part of the coding transcript."""
+        cap = max(10, width - 1)
+        busy = "  thinking..." if self.btw_busy else ""
+        head = f"  /btw{busy}  Esc close \u00b7 /btw clear"
+        lines = [self._style(_truncate_visible(head, cap), "accent", bold=True)]
+        question = _untrusted_text(self.btw_question)
+        lines.append(self._style(
+            _truncate_visible(f"  Q: {question}", cap), "muted"))
+        answer = _untrusted_text(self.btw_answer)
+        rows: list[str] = []
+        for para in (answer or "").splitlines() or [""]:
+            rows.extend(textwrap.wrap(para, max(10, cap - 4)) or [""])
+        for row in rows[:6]:
+            lines.append(self._style(
+                _truncate_visible(f"  {row}", cap), "text"))
+        return lines
+
+    def _diff_pane_rows(self, width: int, height: int) -> list[str]:
+        """The live /diff pane for the right split column."""
+        body = self.diff_pane_lines
+        room = max(0, int(height) - 1)
+        top = max(0, min(int(self.diff_pane_scroll), len(body) - room))
+        self.diff_pane_scroll = top
+        title = (f" /diff live  {len(body)} line(s)  /diff off closes")
+        rows = [self._style(_truncate_visible(title, max(10, width)),
+                            "accent", bold=True)]
+        for line in body[top:top + room]:
+            rows.append(style_unified_diff_line(
+                _untrusted_text(line), color=self._colors_on()))
+        return rows
 
     def _attention_badge(self, state: str) -> str:
         return {"running": "[running]", "waiting_permission": "[perm]",
