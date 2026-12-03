@@ -1408,7 +1408,7 @@ async function switchProfile(name) {
     if (!j.ok) {
       S.ui.pendingProfile = null;
       PDC.toast(j.detail || 'could not switch profile', true);
-    }
+    } else PDC.toast('Profile: ' + (name || 'default'));
   } catch (e) {
     S.ui.pendingProfile = null;
     PDC.toast('Could not switch profile.', true);
@@ -4850,6 +4850,27 @@ setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
 // pywebview (debug=False) disables the native reload shortcuts: F5 and
 // Ctrl/Cmd+R reload the UI in place; the desktop window and running jobs stay.
 document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
+      && (e.key === 'p' || e.key === 'P' || e.key === 'l' || e.key === 'L')) {
+    if (job()) {
+      e.preventDefault();
+      PDC.toast('Cannot switch model mid-run; wait for turn to finish.', true);
+      return;
+    }
+    const select = $('profile');
+    if (select && !select.disabled) {
+      const options = Array.from(select.options).filter((o) => !o.disabled);
+      const current = options.findIndex((o) => o.value === select.value);
+      const delta = (e.key === 'p' || e.key === 'P') ? 1 : -1;
+      const next = options[(Math.max(0, current) + delta + options.length) % options.length];
+      if (next && next.value !== select.value) {
+        e.preventDefault();
+        select.value = next.value;
+        switchProfile(next.value);
+      }
+    }
+    return;
+  }
   const reloadKey = e.key === 'F5'
     || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R'));
   if (!reloadKey) return;

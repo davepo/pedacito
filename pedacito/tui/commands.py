@@ -95,6 +95,7 @@ Pedacito TUI commands
                             test command, off clears it, status shows the
                             gates, repair rounds and ratchet
   /skills [list|show NAME|draft TEXT]
+  /skill-doctor             audit skill token cost, triggers and usage
   /skill NAME               load a skill's full checklist into the next
                             task through the pinned-context block; /pin
                             remove skill:NAME or /pin clear unpins it
@@ -258,6 +259,7 @@ Comandos de Pedacito TUI
   /apply [on|off]           escribir cambios en disco o solo previsualizar
   /verify [on|off|status]   verificación posterior a la edición
   /skills [list|show|draft] listar, inspeccionar o redactar habilidades
+  /skill-doctor             auditar coste, activaciones y uso de habilidades
   /skill NOMBRE             cargar la lista de verificación de una habilidad
   /memory [list|add|forget] consultar o actualizar la memoria del proyecto
   /procs [list|logs|stop]   administrar procesos en segundo plano
@@ -1598,6 +1600,9 @@ class CommandsMixin:
         if cmd == "effort":
             self._effort(arg)
             return
+        if cmd == "skill-doctor":
+            self._skill_doctor()
+            return
         if cmd in ("mode", "exec-mode"):
             self._mode(arg)
             return
@@ -1902,7 +1907,45 @@ class CommandsMixin:
         self._attach_runtime()
         self._sync_telemetry()
         self._append(f"now using profile {new_cfg.active_profile} "
-                     f"(model {new_cfg.model})", "system")
+                     f"(model {new_cfg.model}, effort "
+                     f"{getattr(new_cfg, 'reasoning_effort', 'default')})",
+                     "system")
+        self._dirty = True
+
+    def _cycle_profile(self, delta: int) -> None:
+        """Cycle configured profiles only at safe turn boundaries."""
+        if bool(getattr(self, "_busy", False) or getattr(self, "_running", False)):
+            self._append("Cannot switch model mid-run; wait for turn to finish.",
+                         "system")
+            self._dirty = True
+            return
+        profiles = list((getattr(self.cfg, "profiles", None) or {}).keys())
+        if not profiles:
+            self._append("No configured profiles to cycle.", "system")
+            return
+        active = str(getattr(self.cfg, "active_profile", "") or "")
+        if active in profiles:
+            index = profiles.index(active)
+        else:
+            index = -1 if delta >= 0 else 0
+        target = profiles[(index + int(delta)) % len(profiles)]
+        self._profiles(target)
+
+    def _skill_doctor(self) -> None:
+        report = skills_mod.skill_doctor(self.root, self.cfg)
+        self._append(
+            f"Skill doctor: {len(report.entries)} skills, "
+            f"{report.total_tokens} tokens total "
+            f"(active budget ~{report.active_budget_tokens} tokens).",
+            "system")
+        for row in report.entries:
+            warnings = f" — {', '.join(row.warnings)}" if row.warnings else ""
+            last = row.last_triggered_at or "never"
+            self._append(
+                f"{row.name} [{row.scope}]: {row.tokens} tokens, "
+                f"{row.trigger_count} triggers, last {last}{warnings}",
+                "system")
+        self._dirty = True
 
     def _model(self, arg: str) -> None:
         if not arg:
@@ -2031,7 +2074,7 @@ class CommandsMixin:
                      f"{'OFF' if self.cfg.disable_thinking else 'ON'}", "system")
 
     def _effort(self, arg: str) -> None:
-        """`/effort [default|low|medium|high]`: reasoning effort forwarded to
+        """`/effort [default|off|minimal|low|medium|high|max]`: effort forwarded to
         local-MoE runtimes and reasoning-capable hosted APIs."""
         value = arg.strip().lower()
         if not value:
@@ -2039,13 +2082,21 @@ class CommandsMixin:
                           or "default")
             self._append(
                 f"Reasoning effort: {current}\n"
-                "Usage: /effort default|low|medium|high", "system")
+                "Usage: /effort default|off|minimal|low|medium|high|max", "system")
             return
-        if value in ("auto", "none", "off"):
-            value = "default"
-        if value not in ("default", "low", "medium", "high"):
-            self._append("Usage: /effort default|low|medium|high", "error")
+        if value in ("auto", "none"):
+            value = "off" if value == "none" else "default"
+        if value not in ("default", "off", "minimal", "low", "medium",
+                         "high", "max"):
+            self._append(
+                "Usage: /effort default|off|minimal|low|medium|high|max",
+                "error")
             return
+        if self.client is not None:
+            self.client.inline_effort = ""
+        if value != "default":
+            from ..llm.client import resolve_effective_effort
+            value = resolve_effective_effort(self.cfg, cli_effort=value)
         self.cfg.reasoning_effort = value
         try:
             self.cfg.sources["reasoning_effort"] = "tui /effort"
@@ -2061,7 +2112,9 @@ class CommandsMixin:
             f"Reasoning effort: {value}"
             + (f" ({klass})" if klass else "")
             + (" \u2014 no field is sent at default"
-               if value == "default" else " \u2014 sent as reasoning_effort"),
+               if value == "default" else
+               " \u2014 sent as reasoning_effort, clamped by "
+               "max_effort_level"),
             "system")
 
     def _mode(self, arg: str) -> None:

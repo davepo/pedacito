@@ -26,6 +26,29 @@ class _ConfigInitHelp(str):
         return f"write a starter config to {config.USER_CONFIG}"
 
 
+def _normalize_package_alias(argv: list[str]) -> list[str]:
+    """Rewrite the command-position ``package`` alias before argparse sees it.
+
+    Keeping the alias out of argparse's registered command choices preserves
+    documentation/help discovery while accepting the historical long spelling.
+    """
+    args = list(argv)
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token == "--lang":
+            i += 2
+            continue
+        if token in ("--safe-mode", "--attach-daemon") \
+                or token.startswith("--lang="):
+            i += 1
+            continue
+        if token == "package":
+            args[i] = "pkg"
+        break
+    return args
+
+
 def _opt_text(key: str, fallback: str, lang: str | None = None) -> str:
     """Localized help when the catalog has the key, otherwise a clear
     English fallback (WP-5306 adds the debug-report keys)."""
@@ -67,6 +90,9 @@ def _add_common(p, paths_nargs="+", dest="paths"):
     p.add_argument("--config", metavar="FILE", help="use this config file as well")
     p.add_argument("--profile", metavar="NAME",
                    help="apply a [profiles.NAME] block from your config")
+    p.add_argument("--effort", choices=("default", "off", "minimal", "low", "medium",
+                                        "high", "max"), default=None,
+                   help="reasoning effort (clamped by max_effort_level)")
     p.add_argument("--steps", type=int,
                    help="hard lookup limit for the gather phase; 0 = no limit "
                         "(the default)")
@@ -1635,6 +1661,16 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                              help=t("cli.pkg.opt.dry_run"))
     p_pkg_audit.add_argument("--json", action="store_true",
                              help=t("cli.pkg.opt.json"))
+    p_pkg_eval = pkg_sub.add_parser("eval", help="benchmark package prompt cost and triggers")
+    p_pkg_eval.add_argument("target", metavar="NAME_OR_PATH")
+    mode_group = p_pkg_eval.add_mutually_exclusive_group()
+    mode_group.add_argument("--offline", dest="offline", action="store_true",
+                            default=True, help="deterministic local audit (default)")
+    mode_group.add_argument("--live", dest="offline", action="store_false",
+                            help="run selected eval tasks against the model")
+    p_pkg_eval.add_argument("--tasks", nargs="*", default=[], metavar="ID")
+    p_pkg_eval.add_argument("--root", default=None)
+    p_pkg_eval.add_argument("--json", action="store_true")
 
     p_import = sub.add_parser("import", help=t("cli.cmd.import"))
     p_import.add_argument("source", choices=("claude", "opencode", "pi", "cursor"))
@@ -1694,6 +1730,8 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_skills.add_argument("--root", default=None)
     p_skills.add_argument("--config", metavar="FILE")
     p_skills.add_argument("--profile", metavar="NAME")
+    p_skills.add_argument("--json", action="store_true",
+                          help="emit machine-readable output (skills doctor)")
 
     p_rename = sub.add_parser("rename", help=t("cli.cmd.rename"))
     p_rename.add_argument("old", help="the existing identifier")
@@ -1757,6 +1795,8 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_eval = sub.add_parser("eval", help=t("cli.cmd.eval"))
     p_eval.add_argument("--task", action="append", default=[], metavar="ID",
                         help="run only this task id; repeatable")
+    p_eval.add_argument("--effort", choices=("default", "off", "minimal", "low", "medium",
+                                             "high", "max"), default=None)
     p_eval.add_argument("--out", metavar="FILE", help="write the JSON report here")
     p_eval.add_argument("--baseline", metavar="FILE",
                         help="A/B gate: compare this run's metrics with an "
@@ -2020,5 +2060,5 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
 
 __all__ = ["_add_common", "_add_execution_mode", "_add_background_flags",
            "_add_allow_tool", "_add_channels_flag", "_finite_fraction",
-           "_reject_nonfinite", "build_parser"]
+           "_reject_nonfinite", "_normalize_package_alias", "build_parser"]
 

@@ -647,7 +647,8 @@ _RECOVER_MAY_HAVE_MUTATED = frozenset({
 })
 
 
-_SKILL_ACTIONS = ("list", "show", "add", "create", "draft", "rm", "delete")
+_SKILL_ACTIONS = ("list", "show", "add", "create", "draft", "rm", "delete",
+                  "doctor")
 
 
 def _sync_cli_overrides(target_globals: dict) -> None:

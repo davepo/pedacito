@@ -126,6 +126,7 @@ def parse_escape_sequence(buf: str) -> tuple[str, int]:
         "\x01": "HOME", "\x05": "END",
         "\x03": "CTRL_C", "\x04": "CTRL_D",
         "\x0b": "CTRL_K", "\x0c": "CTRL_L",
+        "\x10": "CTRL_P",
         "\x0f": "CTRL_O",
         "\x15": "CTRL_U", "\x17": "CTRL_W",
     }
@@ -950,9 +951,10 @@ class InputMixin:
                 self.scroll_transcript(-half)
         elif key == "CTRL_K":
             self._toggle_session_switcher()
+        elif key == "CTRL_P":
+            self._cycle_profile(+1)
         elif key == "CTRL_L":
-            self._dirty = True
-            self._redraw(force=True)
+            self._cycle_profile(-1)
         elif key == "CTRL_W":
             pos = self.cursor_pos
             start = pos

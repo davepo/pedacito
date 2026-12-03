@@ -3034,13 +3034,16 @@ def _effort(q, body):
     from .. import config as config_mod
     level = str(body.get("level",
                          body.get("reasoning_effort", "default"))).strip().lower()
-    if level not in ("default", "low", "medium", "high"):
+    if level not in ("default", "off", "minimal", "low", "medium", "high", "max"):
         return 400, {"ok": False,
-                     "detail": "reasoning effort must be default, low, "
-                               "medium or high"}
+                     "detail": "reasoning effort must be default, off, minimal, "
+                               "low, medium, high or max"}
     with STATE.lock:
         cfg = STATE.cfg
         if cfg is not None:
+            if level != "default":
+                from ..llm.client import resolve_effective_effort
+                level = resolve_effective_effort(cfg, cli_effort=level)
             cfg.reasoning_effort = level
             cfg.sources["reasoning_effort"] = "GUI Effort selector"
     try:

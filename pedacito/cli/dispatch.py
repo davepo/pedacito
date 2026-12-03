@@ -297,6 +297,8 @@ def _main(argv=None) -> int:
     _configure_stdio()
     active_lang = _preparse_lang(argv)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    from .parser import _normalize_package_alias
+    raw_argv = _normalize_package_alias(raw_argv)
     args = build_parser(lang=active_lang).parse_args(
         _default_codemod_action(raw_argv))
     if getattr(args, "lang", None):
@@ -594,6 +596,17 @@ def _main(argv=None) -> int:
     except ConfigError as e:
         print(f"Config error: {e}", file=sys.stderr)
         return 2
+
+    cli_effort = getattr(args, "effort", None)
+    if cli_effort:
+        from ..llm.client import resolve_effective_effort
+        cfg._cli_effort = cli_effort
+        cfg.reasoning_effort = resolve_effective_effort(
+            cfg, cli_effort=cli_effort)
+        try:
+            cfg.sources["reasoning_effort"] = "--effort"
+        except Exception:
+            pass
 
     cfg._safe_mode_requested_apply = bool(
         getattr(cfg, "safe_mode", False) and getattr(args, "apply", False))
