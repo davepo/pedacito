@@ -19,7 +19,8 @@ from ..llm import LLMError
 from .types import TaskResult, _loop_attr, _snapshot_stats, _task_stats
 
 
-_TASK_LINE = re.compile(r"^(\s*[-*]\s*)\[([ xX])\]\s*(.*)$")
+_TASK_LINE = re.compile(
+    r"^(\s*(?:[-*]|\d+\.)\s*)\[([ xX])\]\s*(.*)$")
 
 PLAN_HEADER = "# Plan\n\n"
 

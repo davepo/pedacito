@@ -440,17 +440,84 @@ def uninstall_package(name, *, scope="user", root=None) -> bool:
     return True
 
 
+def _audit_package_stores(root) -> list[Path]:
+    """Package containers to search for an installed package, best first.
+
+    `root` is the CLI's resolved package container for `pkg audit --scope
+    project`, but the public API also accepts a project root (the documented
+    meaning of `--root` elsewhere). Both spellings are searched, so an audit
+    by name always resolves the installed, pinned copy before any bundled
+    starter pack.
+    """
+    stores: list[Path] = []
+    if root is not None:
+        explicit = Path(root).expanduser().resolve()
+        stores.append(explicit)
+        if explicit.name != "packages":
+            try:
+                stores.append(security.resolve_safe_path(
+                    explicit, Path(".pedacito") / "packages"))
+            except (ValueError, security.SecurityError):
+                pass
+        else:
+            # `<project>/.pedacito/packages` -> also accept the project root.
+            project_root = explicit.parent.parent
+            try:
+                stores.append(security.resolve_safe_path(
+                    project_root, Path(".pedacito") / "packages"))
+            except (ValueError, security.SecurityError):
+                pass
+    else:
+        stores.append(_packages_root("user", None))
+        try:
+            stores.append(_packages_root("project", Path.cwd()))
+        except (ValueError, security.SecurityError):
+            pass
+    out: list[Path] = []
+    seen: set[str] = set()
+    for store in stores:
+        key = fileio.path_key(str(store))
+        if key and key not in seen:
+            seen.add(key)
+            out.append(store)
+    return out
+
+
 def audit_package(path_or_name, *, root=None) -> AuditReport:
     candidate = Path(str(path_or_name)).expanduser()
-    packages_root = (Path(root).expanduser().resolve() if root is not None
-                     else _packages_root("user", None))
-    bundled = None if candidate.exists() else starter_pack_path(path_or_name)
-    if bundled is not None:
-        path = bundled
-    elif candidate.exists():
+    stores = _audit_package_stores(root)
+    path: Path | None = None
+    packages_root = stores[0]
+    if candidate.exists():
+        # (a) An explicit filesystem path or manifest file always wins.
         path = security.resolve_safe_path(candidate.parent, candidate.name)
+        package_root = (path.parent if path.name == pkg_manifest.MANIFEST_FILENAME
+                        else path)
+        if (package_root.parent / LOCK_FILENAME).is_file():
+            packages_root = package_root.parent
     else:
-        path = security.resolve_safe_path(packages_root, str(path_or_name))
+        # (b) An installed package in a package store beats the bundled copy.
+        for store in stores:
+            try:
+                target = security.resolve_safe_path(store, str(path_or_name))
+            except (ValueError, security.SecurityError):
+                continue
+            if not target.exists() or target == store:
+                continue
+            try:
+                pkg_manifest.load_manifest(target)
+            except (ValueError, OSError):
+                continue
+            path = target
+            packages_root = store
+            break
+    if path is None:
+        # (c) Finally the bundled starter pack, resolved by name.
+        bundled = starter_pack_path(path_or_name)
+        if bundled is not None:
+            path = bundled
+        else:
+            path = security.resolve_safe_path(packages_root, str(path_or_name))
     manifest = pkg_manifest.load_manifest(path)
     warnings: list[str] = []
     risky = set(manifest.capabilities) & {

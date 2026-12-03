@@ -340,6 +340,9 @@ class TaskResult:
     budget_hit: bool = False
     # The specific task budget that caused the stop, for an honest CLI verdict.
     budget_reason: str = ""
+    # Bounded reasons the structured-edit validator refused a reply (the
+    # `schema_rejection` events). The CLI explains them when no edit landed.
+    schema_rejections: list = field(default_factory=list)
     # The post-edit impacted-tests verdict: None when the tests did not run
     # (verification off / no test command), else True/False from the last
     # verification round. `ask --strict` exits nonzero on False.

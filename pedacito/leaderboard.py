@@ -168,7 +168,11 @@ def _result_wall_clock(result: dict) -> float:
     duration = _number(result.get("duration"), -1.0)
     if duration >= 0:
         return duration
-    return _positive(_first(stats, "seconds", "wall_clock_s", default=0.0))
+    elapsed = _number(result.get("elapsed_s"), -1.0)
+    if elapsed >= 0:
+        return elapsed
+    return _positive(_first(stats, "seconds", "wall_clock_s", "elapsed_s",
+                            default=0.0))
 
 
 def _result_first_apply_clean(result: dict) -> float:
@@ -310,7 +314,8 @@ def build_submission(results: list[dict], *, model_id: str,
     prompt_tokens = 0.0
     cached_tokens = 0.0
     kv_values: list[float] = []
-    peak = _positive(vram_gb)
+    # `vram_gb` records GPU capacity; it must never inflate the MEASURED peak.
+    peak = 0.0
     for row in rows:
         stats = row.get("stats") if isinstance(row.get("stats"), dict) else {}
         prompt_tokens += _number(stats.get("prompt_tokens"))

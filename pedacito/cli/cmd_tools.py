@@ -756,8 +756,8 @@ def _cmd_trust(args) -> int:
 
 def _registry_config(args):
     """Config for registry lookups: project and user settings, no hardware."""
-    from ..config import load_config
-    return load_config(root=_root(args), require_hardware=False)
+    from ..config import load
+    return load(root=_root(args), require_hardware=False)
 
 
 def _install_package_or_registry(args, scope, root, packages_mod):
