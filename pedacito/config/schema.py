@@ -389,6 +389,18 @@ class Config:
     mcp_timeout: int = 30
     # Gate for the named-server `mcp_call` path, independent of allow_mcp.
     enable_mcp: bool = True
+    # Opt-in sandboxed Python MCP Codemode (`mcp_code` gather action): lets the
+    # model chain and filter multiple MCP tool calls in one turn inside a tiny
+    # AST-whitelisted, step-bounded Python subset (zero import/eval/exec/dunder,
+    # bounded loops, wall-clock timeout, per-snippet call cap). OFF by default:
+    # with it off, `mcp_code` never appears in the gather schema or prompt, so
+    # the small-model prompt prefix is byte-for-byte unchanged. It widens the
+    # MCP execution surface, so it is an EXEC_FIELDS setting (trust-gated).
+    mcp_codemode: bool = False
+    # Per-snippet ceiling on `mcp.call(...)` invocations (clamped 1..32).
+    mcp_codemode_max_calls: int = 8
+    # Wall-clock seconds allowed for one snippet (clamped 1..60).
+    mcp_codemode_timeout: int = 20
     # Optional LSP: exact definition/references/hover/diagnostics through a
     # language server on PATH (or `lsp_servers` per extension). Off by default:
     # a server can use significant RAM and is another external process.
@@ -1610,6 +1622,7 @@ _SAFE_MODE_FORCED: tuple[tuple[str, object], ...] = (
     ("allow_write", False),
     ("allow_mcp", False),
     ("enable_mcp", False),
+    ("mcp_codemode", False),
     ("enable_web", False),
     ("allow_fetch", False),
     ("hooks", {}),
@@ -1687,6 +1700,8 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "sandbox_network", "sandbox_writable", "sandbox_strict",
                "allow_shell", "allow_write", "allow_browser",
                "allow_screenshots", "enable_mcp", "allow_mcp",
+               "mcp_codemode", "mcp_codemode_max_calls",
+               "mcp_codemode_timeout",
                "base_url", "api_key", "api_key_env", "api_key_keyring",
                "load_cmd", "unload_cmd",
                "scrub_env", "env_passthrough",

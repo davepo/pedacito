@@ -55,7 +55,8 @@ def _oscillation_key(step: dict) -> tuple[str, str]:
         target = f"{srv}.{tl}" if srv or tl else ""
     else:
         target = ""
-        for k in ("file", "symbol", "pattern", "command", "target", "url", "query"):
+        for k in ("file", "symbol", "pattern", "command", "target", "url",
+                  "query", "code"):
             v = str(s.get(k) or "").strip()
             if v:
                 target = fileio.path_key(v) if k == "file" else v.lower()
