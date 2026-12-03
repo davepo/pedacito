@@ -283,8 +283,11 @@ own. These settings are ignored from a project file until you read it and run
   `unload_cmd`.
 - Capability switches: `allow_shell`, `allow_write`, `allow_browser`,
   `allow_screenshots`, `allow_fetch`, `allow_image_gen`, `enable_mcp`, `allow_mcp`.
-- Sandbox settings (`sandbox`, `sandbox_network`, `sandbox_writable`,
-  `sandbox_strict`) and the environment scrub (`scrub_env`, `env_passthrough`).
+- Sandbox settings (`sandbox`, `sandbox_mode`, `sandbox_network`,
+  `sandbox_writable`, `sandbox_strict`) and the environment scrub (`scrub_env`,
+  `env_passthrough`).
+- MCP Codemode (`mcp_codemode`, `mcp_codemode_max_calls`, `mcp_codemode_timeout`),
+  which lets the model run scripted MCP calls.
 - Endpoint redirection: `base_url`, `api_key`, `api_key_env`. A project cannot send
   your prompts to a different server.
 - Repo-code verification switches: `verify_tests`, `verify_dom`, `dom_entry`.
@@ -444,6 +447,82 @@ instead. `pedacito config --doctor` and `/status` show whether the sandbox is
 active. A failed command's observation says whether it ran sandboxed, so the model
 does not chase a blocked write as if it were a code bug.
 
+**Linux Landlock fallback (v0.7.1).** When `bwrap` is missing or cannot start,
+`pedacito/sandbox_linux.py` applies the same core rules with the kernel's Landlock
+LSM through stdlib `ctypes`, with no extra packages. The child process is started
+fresh and calls `PR_SET_NO_NEW_PRIVS` and `landlock_restrict_self` before it
+execs the command. The root filesystem is readable and executable but not writable.
+The project, `sandbox_writable` directories and a private temp directory are
+writable (in `read-only` mode only the temp directory is). Landlock rules are
+strictly additive, so this fallback is weaker than `bwrap` in three ways, and
+`sandbox.status()` reports the backend as `landlock`:
+
+- It cannot apply the `.git`, `.pedacito` and project-config read-only overlay,
+  because a granted write on the project root cannot be revoked for a subpath.
+- It cannot hide secret directories such as `~/.ssh` or `~/.aws`. Those stay
+  readable on this backend.
+- Network filtering needs Landlock ABI v4 or newer. Where it is available and
+  `sandbox_network = false`, TCP bind and connect are denied. Pedacito does not
+  count this as network isolation, so the Landlock backend makes no guarantee
+  about outbound traffic. Use `bwrap` when the network must be closed.
+
+Choose `sandbox_strict = true` when a run must not proceed unless `bwrap` or another
+full backend is active.
+
+### Sandbox mode and `approval_policy` compose independently
+
+Two settings control the sandbox from different sides, and they do not
+override each other:
+
+- `sandbox_mode` (`read-only`, `workspace-write`, `danger-full-access`, `off`)
+  decides **what the OS sandbox lets a command do**. The default is
+  `workspace-write`. `off` is the legacy `sandbox = false` opt-out.
+- `approval_policy` (`ask`, `never`, `auto-safe`, `auto-classified`) decides
+  **how a capability request is approved**.
+
+So `approval_policy = "never"` with `sandbox_mode = "read-only"` means no prompts
+and a read-only sandbox, and `approval_policy = "ask"` with
+`sandbox_mode = "danger-full-access"` still prompts but runs the approved command
+with no filesystem confinement. A stricter `sandbox_mode` always applies, and no
+approval setting widens it. `sandbox_mode` is a trust-gated setting: a project's
+own config cannot change it until `pedacito trust`. Safe mode (`--safe-mode`) forces
+`read-only` regardless of either setting. `--sandbox-mode` sets the mode for one
+run, and it is applied before safe mode, so `--safe-mode --sandbox-mode off` still
+ends read-only.
+
+### MCP Codemode AST sandbox boundary
+
+MCP Codemode (`mcp_codemode = true`, `mcp_code` gather action) runs a model-written
+Python snippet. It is **not** an OS sandbox, and it does not run the Python
+interpreter on the snippet at all. The boundary is a restricted AST interpreter in
+`pedacito/mcp_codemode.py`:
+
+- **Zero execution primitives.** The module never calls `exec`, `eval` or
+  `compile`. Source is parsed with `ast`, and each node type is evaluated by
+  explicit code. Attribute access is resolved only
+  through per-type method allowlists (`str`, `list`, `dict`, `set`, `tuple`) and
+  the two MCP methods `mcp.search` and `mcp.call`. `getattr` is never used.
+- **Node whitelist.** Imports, class definitions, decorators, `try`, `raise`,
+  `with`, `del`, `global`, `nonlocal`, `async`, `await`, `yield`, lambdas, walrus
+  assignment, `match`, starred unpacking and `**` dict unpacking are refused at
+  validation time. Plain `def` functions are allowed, with a recursion cap.
+- **Dunder and escape-hatch guards.** Any attribute name that starts with `_`, any
+  name that starts with `__`, and calls to builtins such as `open`, `__import__`,
+  `getattr`, `setattr`, `vars`, `globals`, `type`, `object` or `super` are refused.
+- **DoS guards.** The source is capped at 8,192 bytes. A shared loop counter
+  limits iterations, user-function recursion depth is capped, and `mcp.search`
+  has its own call cap. A wall-clock deadline is checked in loops, before each tool
+  call and inside the serializer. Exponentiation, shift, sequence repeat, string
+  padding, `%`-formatting and exponential DAG serialization each have size guards.
+- **MCP calls are gated.** Each `mcp.call` uses the same path as `mcp_call`: the
+  policy engine, the session permission broker, taint marking, redaction, and the
+  `enable_mcp` and configured-server checks. It never bypasses them.
+- **Trust.** `mcp_codemode`, `mcp_codemode_max_calls` and `mcp_codemode_timeout` are
+  in `EXEC_FIELDS`. A project's `.pedacito.toml` cannot enable the feature until you
+  run `pedacito trust`, and `pedacito trust` covers the three settings together.
+- **Off by default.** When `mcp_codemode = false`, the module is not imported and
+  `mcp_code` is absent from the gather schema and prompt.
+
 ### What is and is not sandboxed
 
 | Execution path | Sandboxed | Environment | Timeout |
@@ -453,6 +532,7 @@ does not chase a blocked write as if it were a code bug.
 | `verify_tests` after an edit | Yes | Scrubbed | Test timeout |
 | `pedacito serve` (background dev servers) | **No** | Scrubbed | Kept running until stopped |
 | `browser`, `lsp`, MCP servers | **No** | Scrubbed | `lsp_timeout` (10 s), MCP discovery 5 s per server; the diagnostics gate uses one 2.9 s budget per symbol batch and reaps a timed-out server |
+| `mcp_code` (MCP Codemode snippet) | **No** (in-process AST interpreter, not an OS sandbox; see [the boundary](#mcp-codemode-ast-sandbox-boundary)) | No environment; only `mcp.call` / `mcp.search` reach the outside, through the MCP gates | `mcp_codemode_timeout` (20 s default), `mcp_codemode_max_calls` (8 default) |
 | API oracle enrichment (`api_oracle_exec`) | Yes where a backend exists | Scrubbed | The remaining task deadline, capped at 12 s |
 | Hooks and `auto_verify` (your own commands) | **No** (by design) | Scrubbed for hooks (+ `PEDACITO_EVENT`); `auto_verify` also scrubbed | Hook timeout |
 | Server lifecycle `load_cmd` / `unload_cmd` (trusted config) | **No** (by design) | Scrubbed allow-list + `PEDACITO_SERVER_NAME` / `PEDACITO_MODEL_PATH` | 120 s |

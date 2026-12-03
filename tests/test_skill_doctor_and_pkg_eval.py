@@ -33,7 +33,7 @@ def test_skill_doctor_reports_tokens_usage_and_bloat(tmp_path):
     assert row.last_triggered_at.endswith("Z")
     assert "high_token_cost (>600)" in row.warnings
     assert report.total_tokens >= row.tokens
-    assert json.loads((root / ".pedacito" / skills.SKILL_STATS_FILE).read_text())["large"]["trigger_count"] == 1
+    assert json.loads((root / ".pedacito" / skills.SKILL_STATS_FILE).read_text(encoding="utf-8"))["large"]["trigger_count"] == 1
 
 
 def test_skills_doctor_cli_json_and_tui_command(tmp_path, capsys):
@@ -58,7 +58,7 @@ def test_select_and_load_record_skill_trigger(tmp_path):
            "one", "check the tests", "pytest")
     skills.select_skills(tmp_path, "please run pytest")
     skills.load(tmp_path, None, "one")
-    data = json.loads((tmp_path / ".pedacito" / skills.SKILL_STATS_FILE).read_text())
+    data = json.loads((tmp_path / ".pedacito" / skills.SKILL_STATS_FILE).read_text(encoding="utf-8"))
     assert data["one"]["trigger_count"] == 2
 
 

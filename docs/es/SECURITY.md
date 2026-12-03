@@ -288,8 +288,10 @@ solo. Estos ajustes se ignoran en un archivo de proyecto hasta que lo leas y eje
   `unload_cmd`.
 - Interruptores de capacidades: `allow_shell`, `allow_write`, `allow_browser`,
   `allow_screenshots`, `allow_fetch`, `allow_image_gen`, `enable_mcp`, `allow_mcp`.
-- Ajustes del sandbox (`sandbox`, `sandbox_network`, `sandbox_writable`,
+- Ajustes del sandbox (`sandbox`, `sandbox_mode`, `sandbox_network`, `sandbox_writable`,
   `sandbox_strict`) y la depuración del entorno (`scrub_env`, `env_passthrough`).
+- Codemode MCP (`mcp_codemode`, `mcp_codemode_max_calls`, `mcp_codemode_timeout`),
+  que permite al modelo ejecutar llamadas MCP con script.
 - Redirección de endpoints: `base_url`, `api_key`, `api_key_env`. Un proyecto no puede enviar
   tus prompts a un servidor distinto.
 - Interruptores de verificación del código del repositorio: `verify_tests`, `verify_dom`, `dom_entry`.
@@ -450,12 +452,96 @@ en su lugar. `pedacito config --doctor` y `/status` muestran si el sandbox está
 activo. La observación de un comando fallido indica si se ejecutó en sandbox, para que el modelo
 no persiga una escritura bloqueada como si fuera un error de código.
 
+**Respaldo Landlock en Linux (v0.7.1).** Cuando `bwrap` falta o no puede iniciarse,
+`pedacito/sandbox_linux.py` aplica las mismas reglas básicas con el LSM Landlock del
+kernel, mediante `ctypes` de la biblioteca estándar y sin paquetes adicionales. El
+proceso hijo se inicia de nuevo y llama a `PR_SET_NO_NEW_PRIVS` y a
+`landlock_restrict_self` antes de ejecutar el comando. La raíz del sistema de archivos
+se puede leer y ejecutar, pero no escribir. Son escribibles el proyecto, los
+directorios de `sandbox_writable` y un directorio temporal privado (en modo `read-only`
+solo el temporal). Las reglas de Landlock son estrictamente aditivas, así que este
+respaldo es más débil que `bwrap` en tres aspectos, y `sandbox.status()` informa del
+backend como `landlock`:
+
+- No puede aplicar la capa de solo lectura de `.git`, `.pedacito` ni de la
+  configuración del proyecto, porque un permiso de escritura concedido sobre la raíz
+  del proyecto no se puede revocar para un subdirectorio.
+- No puede ocultar directorios secretos como `~/.ssh` o `~/.aws`. En este backend
+  siguen siendo legibles.
+- El filtrado de red requiere Landlock ABI v4 o posterior. Cuando está disponible y
+  `sandbox_network = false`, se deniegan bind y connect TCP. Pedacito no considera esto
+  aislamiento de red, así que el backend Landlock no garantiza nada sobre el tráfico
+  saliente. Usa `bwrap` cuando la red deba quedar cerrada.
+
+Define `sandbox_strict = true` cuando una ejecución no deba continuar sin `bwrap` ni
+otro backend completo activo.
+
+### El modo de sandbox y `approval_policy` se combinan de forma independiente
+
+Dos ajustes controlan el sandbox desde lados distintos, y no se anulan entre sí:
+
+- `sandbox_mode` (`read-only`, `workspace-write`, `danger-full-access`, `off`) decide
+  **qué puede hacer un comando dentro del sandbox del sistema operativo**. Por defecto
+  es `workspace-write`. `off` es la opción heredada `sandbox = false`.
+- `approval_policy` (`ask`, `never`, `auto-safe`, `auto-classified`) decide **cómo se
+  aprueba una petición de capacidad**.
+
+Así, `approval_policy = "never"` con `sandbox_mode = "read-only"` significa sin avisos
+y sandbox de solo lectura, y `approval_policy = "ask"` con
+`sandbox_mode = "danger-full-access"` sigue pidiendo confirmación, pero ejecuta el
+comando aprobado sin confinamiento del sistema de archivos. Un `sandbox_mode` más
+estricto se aplica siempre, y ningún ajuste de aprobación lo amplía. `sandbox_mode`
+está controlado por confianza: la configuración de un proyecto no puede cambiarlo
+hasta que ejecutes `pedacito trust`. El modo seguro (`--safe-mode`) fuerza `read-only`
+con independencia de ambos ajustes. `--sandbox-mode` fija el modo para una sola
+corrida, y se aplica antes del modo seguro, así que `--safe-mode --sandbox-mode off`
+termina igualmente en solo lectura.
+
+### Frontera AST de MCP Codemode
+
+Codemode MCP (`mcp_codemode = true`, acción de recopilación `mcp_code`) ejecuta un
+fragmento de Python escrito por el modelo. **No** es un sandbox del sistema operativo,
+y no ejecuta el intérprete de Python sobre el fragmento. La frontera es un intérprete
+AST restringido en `pedacito/mcp_codemode.py`:
+
+- **Cero primitivas de ejecución.** El módulo nunca llama a `exec`, `eval` ni
+  `compile`. El código se analiza con `ast`, y cada tipo de nodo se evalúa con código
+  explícito. El acceso a atributos se resuelve solo mediante listas blancas de métodos
+  por tipo (`str`, `list`, `dict`, `set`, `tuple`) y los dos métodos MCP `mcp.search` y
+  `mcp.call`. Nunca se usa `getattr`.
+- **Lista blanca de nodos.** Se rechazan en la validación las importaciones, las
+  definiciones de clase, los decoradores, `try`, `raise`, `with`, `del`, `global`,
+  `nonlocal`, `async`, `await`, `yield`, las lambdas, la asignación walrus, `match`, el
+  desempaquetado con `*` y el desempaquetado de diccionarios con `**`. Las funciones
+  `def` simples están permitidas, con un límite de recursión.
+- **Protecciones contra dunder y escapes.** Se rechaza cualquier nombre de atributo que
+  empiece por `_`, cualquier nombre que empiece por `__`, y las llamadas a funciones
+  integradas como `open`, `__import__`, `getattr`, `setattr`, `vars`, `globals`, `type`,
+  `object` o `super`.
+- **Protección contra denegación de servicio.** El código fuente está limitado a 8 192
+  bytes. Un contador compartido limita las iteraciones, la profundidad de recursión de
+  las funciones de usuario tiene tope, y `mcp.search` tiene su propio límite de llamadas.
+  Un plazo de reloj se comprueba en los bucles, antes de cada llamada a herramienta y
+  dentro del serializador. La exponenciación, los desplazamientos, la repetición de
+  secuencias, el relleno de cadenas, el formato con `%` y la serialización exponencial
+  de grafos tienen cada uno sus propios límites de tamaño.
+- **Las llamadas MCP están controladas.** Cada `mcp.call` usa la misma ruta que
+  `mcp_call`: el motor de políticas, el intermediario de permisos de la sesión, el
+  marcado de contaminación, la redacción y las comprobaciones de `enable_mcp` y de
+  servidor configurado. Nunca las evita.
+- **Confianza.** `mcp_codemode`, `mcp_codemode_max_calls` y `mcp_codemode_timeout`
+  están en `EXEC_FIELDS`. La `.pedacito.toml` de un proyecto no puede activar la función
+  hasta que ejecutes `pedacito trust`, y `pedacito trust` cubre los tres ajustes a la vez.
+- **Desactivado por defecto.** Con `mcp_codemode = false`, el módulo no se importa y
+  `mcp_code` no aparece en el esquema ni en el prompt de recopilación.
+
 ### Qué está y qué no está en sandbox
 
 | Ruta de ejecución | En sandbox | Entorno | Tiempo límite |
 |---|---|---|---|
 | Acción `run` (comando elegido por el modelo) | Sí | Lista permitida depurada | `shell_timeout` (120 s), `shell_idle_seconds` (10 s) |
 | Comandos de prueba de `run_test` | Sí | Depurado | Techo de 15 s por ejecución |
+| `mcp_code` (fragmento de Codemode MCP) | **No** (intérprete AST en proceso, no es un sandbox del SO; véase [la frontera](#frontera-ast-de-mcp-codemode)) | Sin entorno; solo `mcp.call` / `mcp.search` llegan al exterior, a través de las puertas de MCP | `mcp_codemode_timeout` (20 s por defecto), `mcp_codemode_max_calls` (8 por defecto) |
 | `verify_tests` tras una edición | Sí | Depurado | Tiempo límite de las pruebas |
 | `pedacito serve` (servidores de desarrollo en segundo plano) | **No** | Depurado | Se mantiene en ejecución hasta que se detenga |
 | `browser`, `lsp`, servidores MCP | **No** | Depurado | `lsp_timeout` (10 s), descubrimiento MCP 5 s por servidor; la puerta de diagnósticos usa un único presupuesto de 2,9 s por lote de símbolos y termina un servidor que agota el tiempo |

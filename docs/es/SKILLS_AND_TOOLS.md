@@ -11,10 +11,12 @@ las skills personalizadas, los servidores MCP con nombre, los hooks JSON y la so
 - [Skills incluidas](#skills-incluidas)
 - [Skills personalizadas](#skills-personalizadas)
 - [Servidores MCP con nombre](#servidores-mcp-con-nombre)
+- [Codemode MCP (`mcp_code`)](#codemode-mcp-mcp_code)
 - [Hooks JSON](#hooks-json)
 - [Acción de generación de imágenes](#acción-de-generación-de-imágenes)
 - [Formatos de recolección y observaciones grandes (v0.3.3)](#formatos-de-recolección-y-observaciones-grandes-v033)
 - [Manifiestos de paquete (`pedacito-package.toml`)](#manifiestos-de-paquete-pedacito-packagetoml)
+- [Diagnóstico de skills y evaluación de paquetes](#diagnóstico-de-skills-y-evaluación-de-paquetes)
 - [Sobrescritura de prompts](#sobrescritura-de-prompts)
 
 ## Skills incluidas
@@ -111,6 +113,53 @@ acción `tool_search` que trae las mejores coincidencias a demanda. Gestiona el 
 con `pedacito mcp status|login|logout|restart`, y sirve las herramientas de solo lectura de
 Pedacito (`find`, `outline`, `callers`, `context`, `read`) con `pedacito mcp serve --root .`.
 
+## Codemode MCP (`mcp_code`)
+
+Codemode es una acción de recopilación opcional (`mcp_codemode = false` por
+defecto). Permite que el modelo encadene y filtre varias llamadas a herramientas
+MCP en un solo turno, enviando un fragmento corto de Python en lugar de un
+`mcp_call` por paso. Actívalo solo cuando tus servidores con nombre ya funcionen
+([Servidores MCP con nombre](#servidores-mcp-con-nombre)):
+
+```toml
+enable_mcp = true
+mcp_codemode = true            # la fase de recopilación ya ofrece la acción mcp_code
+mcp_codemode_max_calls = 8     # llamadas a herramientas que puede hacer un fragmento (1..32)
+mcp_codemode_timeout = 20      # segundos que puede ejecutarse un fragmento (1..60)
+```
+
+Dentro del fragmento, `mcp.call(servidor, herramienta, args=None)` llama a una
+herramienta configurada y `mcp.search(consulta, limit=4)` busca herramientas
+coincidentes. Ambas devuelven datos simples, así que un fragmento puede recorrer,
+filtrar y combinar resultados:
+
+```python
+docs = mcp.search("gestor de incidencias", 2)
+issues = mcp.call("tracker", "list_open", {"label": "bug"})
+result = [i["title"] for i in issues if "crash" in i["title"]]
+```
+
+El fragmento se analiza con `ast` y se compara con una lista blanca de tipos de
+nodo. Después lo recorre un pequeño intérprete en `pedacito/mcp_codemode.py`, que
+nunca llama a `exec`, `eval` ni `compile`. Se rechazan las importaciones, las
+definiciones de clase, `with`, `try`, `async`, `yield`, las lambdas, los
+decoradores y los nombres de atributo que empiezan por `_`. El sistema de archivos,
+la red y los subprocesos no son alcanzables desde un fragmento. Sobre el objeto MCP
+solo se pueden llamar `mcp.search` y `mcp.call`, y las funciones y métodos
+integrados que puede usar el fragmento forman una lista explícita.
+
+Cada `mcp.call` sigue la misma ruta que `mcp_call`: el intermediario de permisos (un
+servidor no confiable pide permiso primero), la comprobación de contaminación, la
+redacción del resultado y las comprobaciones de `enable_mcp` y de servidor
+configurado. El límite de llamadas por fragmento y el plazo de reloj se aplican
+también a cada llamada. Un fragmento que supera un presupuesto se detiene y se
+informa. Como la función es opcional, una instalación por defecto nunca carga el
+módulo y el prompt de recopilación no cambia. `mcp_codemode`,
+`mcp_codemode_max_calls` y `mcp_codemode_timeout` están controlados por confianza:
+el `.pedacito.toml` de un proyecto no puede activarlos hasta que ejecutes
+`pedacito trust`. El límite de seguridad se describe en
+[SECURITY.md](SECURITY.md#frontera-ast-de-mcp-codemode).
+
 ## Búsqueda web conectable
 
 `web_search` corre una pila de proveedores conectables (`searxng` por defecto cuando
@@ -188,6 +237,35 @@ ese hash en `trusted_packages.json` dentro de la carpeta de estado del usuario, 
 `is_manifest_trusted` devuelve `False` en cuanto el archivo cambia por un solo
 byte. Un paquete no confiable o malformado se rechaza antes de que pueda
 ejecutarse cualquier punto de entrada.
+
+## Diagnóstico de skills y evaluación de paquetes
+
+Dos herramientas de solo lectura muestran cuánto cuestan tus skills y paquetes antes
+de que ralenticen una corrida.
+
+**`/skill-doctor` y `pdc skills doctor`** auditan la biblioteca de skills. Cada fila
+muestra el ámbito de la skill (incluida, de usuario o de proyecto), su coste en
+tokens de prompt, cuántas veces se ha activado, cuándo se activó por última vez y
+advertencias como `high_token_cost (>600)`. La TUI imprime la tabla en la
+transcripción. La CLI la imprime como texto, o como JSON con `--json`:
+
+```bash
+pedacito skills doctor --root . --json
+```
+
+Los contadores de activación se guardan en `.pedacito/` y tienen un límite, así que
+el archivo de estadísticas no puede crecer sin fin.
+
+**`pdc pkg eval` (también `pdc package eval`)** mide el coste en prompt y el
+comportamiento de activación de un paquete antes de instalarlo o publicarlo. El modo
+por defecto, `--offline`, es una auditoría local determinista que no necesita
+modelo. `--live` ejecuta contra el modelo configurado los ids de tarea indicados con
+`--tasks`:
+
+```bash
+pdc pkg eval ./mi-paquete --json
+pdc package eval mi-paquete --live --tasks tarea-1 tarea-2
+```
 
 ## Sobrescritura de prompts
 

@@ -166,10 +166,11 @@ def _add_sandbox_mode(p):
     Kept separate from --permission/approval so a command can tighten (or
     loosen) the filesystem sandbox without changing how approvals work. `off`
     is the legacy `sandbox = false` opt-out."""
-    from ..config.schema import SANDBOX_MODES
-
+    # Matches config.schema.SANDBOX_MODES; kept local so parser stays import-light.
     p.add_argument("--sandbox-mode", dest="sandbox_mode",
-                   choices=SANDBOX_MODES, default=None,
+                   choices=("read-only", "workspace-write",
+                            "danger-full-access", "off"),
+                   default=None,
                    help="OS sandbox strength: read-only, workspace-write "
                         "(default), danger-full-access, or off (sets "
                         "sandbox = false)")
