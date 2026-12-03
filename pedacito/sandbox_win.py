@@ -554,6 +554,52 @@ def _label_low_integrity(path: Path, *, guarded=None) -> bool:
     return ok
 
 
+def _under_temp(path: Path) -> bool:
+    """True when `path` lies under the system temporary directory (the private
+    temp scratch space a `read-only` sandbox may still relabel Low)."""
+    try:
+        temp = Path(tempfile.gettempdir()).resolve()
+    except OSError:
+        return False
+    try:
+        return _under(path.resolve(), temp)
+    except OSError:
+        return False
+
+
+def _restore_medium_integrity(path: Path) -> None:
+    """Best-effort: relabel `path` (and its safe, non-reparse descendants) back
+    to Medium Integrity, undoing a prior Low-Integrity label so a `read-only`
+    run never finds the workspace still writable by the Low-Integrity child.
+    Reparse points/junctions are skipped exactly like `_label_low_integrity`."""
+    if not _is_safe_to_relabel(path):
+        return
+    _icacls_setintegrity(str(path), "M")
+    budget = _MAX_RELABEL_ENTRIES
+    stack = [path]
+    while stack and budget > 0:
+        d = stack.pop()
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for entry in entries:
+            budget -= 1
+            if budget <= 0:
+                break
+            if _entry_is_reparse(entry):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if _stat.S_ISDIR(st.st_mode):
+                _icacls_setintegrity(entry.path, "M")
+                stack.append(Path(entry.path))
+            elif _stat.S_ISREG(st.st_mode):
+                _icacls_setintegrity(entry.path, "M")
+
+
 # --------------------------------------------------------------------------- #
 # probe                                                                       #
 # --------------------------------------------------------------------------- #
@@ -703,12 +749,18 @@ def run_sandboxed(
     allow_network: bool = False,
     writable_dirs: tuple[Path, ...] = (),
     cancel_event: threading.Event | None = None,
+    sandbox_mode: str = "workspace-write",
 ) -> tuple[int | None, str, str, float]:
     """Run `argv` under the Windows Job Object + restricted token.
 
     Returns `(exit_code, stdout_str, stderr_str, elapsed_s)`. `exit_code` is
     None when the child could not be started or was killed without an exit
     code. The whole job is reaped atomically on exit/cancel/timeout.
+
+    `sandbox_mode` ("read-only" | "workspace-write") controls which trees are
+    relabeled Low Integrity: in "read-only" mode only the private temp dirs in
+    `writable_dirs` are relabeled, so the Low-Integrity child cannot write the
+    project root.
     """
     if os.name != "nt":
         return None, "", "not Windows", 0.0
@@ -716,12 +768,13 @@ def run_sandboxed(
         argv, cwd=Path(cwd), env=env, timeout=timeout,
         idle_timeout=idle_timeout, max_output=max_output,
         stdin_text=stdin_text, cancel_event=cancel_event,
-        writable_dirs=writable_dirs)
+        writable_dirs=writable_dirs, sandbox_mode=sandbox_mode)
     return rc, out, err, elapsed
 
 
 def _run_nt(argv, *, cwd, env, timeout, idle_timeout, max_output,
-            stdin_text, cancel_event, writable_dirs=()):
+            stdin_text, cancel_event, writable_dirs=(),
+            sandbox_mode="workspace-write"):
     """The shared orchestration. Returns
     `(rc, stdout, stderr, elapsed, stopped)` where `stopped` is one of "",
     "idle", "timeout", "cancelled", or "error"."""
@@ -734,7 +787,8 @@ def _run_nt(argv, *, cwd, env, timeout, idle_timeout, max_output,
 
     try:
         child = _spawn_child(argv, cwd=cwd, env=env, stdin_text=stdin_text,
-                             writable_dirs=writable_dirs)
+                             writable_dirs=writable_dirs,
+                             sandbox_mode=sandbox_mode)
     except Exception as exc:            # could not start
         return None, "", f"{type(exc).__name__}: {exc}", \
             time.monotonic() - started, "error"
@@ -950,7 +1004,8 @@ def _close_handle(h) -> None:
 
 def _spawn_child(argv, *, cwd: Path, env: dict[str, str],
                  stdin_text: str | None,
-                 writable_dirs: tuple[Path, ...] = ()) -> _WinChild:
+                 writable_dirs: tuple[Path, ...] = (),
+                 sandbox_mode: str = "workspace-write") -> _WinChild:
     if os.name != "nt":
         raise OSError("Windows-only sandbox backend")
     k = _kernel32()
@@ -959,9 +1014,21 @@ def _spawn_child(argv, *, cwd: Path, env: dict[str, str],
     # The Low Integrity token blocks writes to every Medium/High path, so the
     # dirs the child MAY write (the project + any writable dirs) are relabeled
     # Low Integrity first. This is the Windows "writes limited to the project"
-    # guarantee; a relabel failure just means the child cannot write.
-    for d in dict.fromkeys((Path(cwd), *[Path(p) for p in writable_dirs])):
-        _label_low_integrity(d)
+    # guarantee; a relabel failure just means the child cannot write. In
+    # "read-only" mode the project root is NEVER relabeled (it is restored to
+    # Medium best-effort, undoing any prior Low label), and only writable dirs
+    # that are genuinely under the system temp directory (the private temp
+    # scratch space) are relabeled -- so the Low-Integrity child cannot write
+    # the workspace or any extra writable dir outside temp.
+    if sandbox_mode == "read-only":
+        _restore_medium_integrity(Path(cwd))
+        for p in writable_dirs:
+            pp = Path(p)
+            if _under_temp(pp):
+                _label_low_integrity(pp)
+    else:
+        for d in dict.fromkeys((Path(cwd), *[Path(p) for p in writable_dirs])):
+            _label_low_integrity(d)
 
     job = None
     token = None

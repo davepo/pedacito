@@ -266,6 +266,17 @@ def _config(args) -> Config:
     if getattr(args, "strict_cost", False):
         cfg.strict_cost_budget = True
         cfg.sources["strict_cost_budget"] = "--strict-cost"
+    # `--sandbox-mode` applies BEFORE `apply_safe_mode` so that safe mode (which
+    # pins `sandbox_mode = "read-only"` and `sandbox = true` in
+    # `_SAFE_MODE_FORCED`) can never be weakened by `--safe-mode --sandbox-mode off`.
+    sandbox_mode = getattr(args, "sandbox_mode", None)
+    if sandbox_mode:
+        cfg.sandbox_mode = str(sandbox_mode).strip().lower()
+        # `--sandbox-mode off` is the legacy `sandbox = false` opt-out; any
+        # other value re-enables the sandbox.
+        cfg.sandbox = (cfg.sandbox_mode != "off")
+        cfg.sources["sandbox_mode"] = "--sandbox-mode"
+        cfg.sources["sandbox"] = "--sandbox-mode"
     if getattr(args, "safe_mode", False):
         apply_safe_mode(cfg)
     # Fit token budgets to the server's real context window before any request;

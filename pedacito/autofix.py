@@ -224,11 +224,13 @@ def _run(argv, *, cwd: Path, cfg, child_env: dict, bin_dirs, deadline: float):
         wrapped, _box = sandbox.wrap(list(argv), cfg, cwd)
     except sandbox.SandboxRefused as exc:
         return None, str(exc), "error"
+    smode = sandbox.effective_sandbox_mode(cfg, root=cwd)
     rc, out, stopped, _secs = proc.run(
         wrapped, cwd=str(cwd), timeout=timeout, idle_timeout=0,
         max_output=_MAX_OUTPUT, env=child_env,
-        windows_sandbox=sandbox.windows_sandbox_active(cfg),
-        writable_dirs=(cwd,),
+        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=cwd),
+        sandbox_mode=smode,
+        writable_dirs=() if smode == "read-only" else (cwd,),
         bin_dirs=bin_dirs)
     return rc, out, stopped
 

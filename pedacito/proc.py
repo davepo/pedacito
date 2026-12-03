@@ -278,7 +278,7 @@ def _cancel_requested_proc(cancel_event: threading.Event | None) -> bool:
 
 def _run_windows_sandboxed(command, *, cwd, timeout, idle_timeout, max_output,
                            env, stdin_text, cancel_event, writable_dirs=(),
-                           bin_dirs=None):
+                           bin_dirs=None, sandbox_mode="workspace-write"):
     """Run `command` through the Windows Job Object + restricted-token sandbox
     and map the result onto `run()`'s (rc, output, stopped, seconds) shape."""
     from . import sandbox_win
@@ -290,7 +290,8 @@ def _run_windows_sandboxed(command, *, cwd, timeout, idle_timeout, max_output,
             timeout=timeout or None, idle_timeout=idle_timeout,
             max_output=max_output, stdin_text=stdin_text,
             cancel_event=cancel_event,
-            writable_dirs=tuple(Path(p) for p in (writable_dirs or ())))
+            writable_dirs=tuple(Path(p) for p in (writable_dirs or ())),
+            sandbox_mode=sandbox_mode)
     except Exception as exc:            # sandbox unavailable at dispatch time
         return None, str(exc), "error", time.monotonic() - started
     if stopped == "error" or (err and not out):
@@ -310,6 +311,7 @@ def run(command, *, cwd, timeout: float | None = None,
         windows_sandbox: bool = False,
         writable_dirs: tuple = (),
         bin_dirs: tuple | list | None = None,
+        sandbox_mode: str = "workspace-write",
         ) -> tuple[int | None, str, str, float]:
     """Run `command` and return (returncode, output, stopped, seconds).
 
@@ -332,6 +334,9 @@ def run(command, *, cwd, timeout: float | None = None,
     Object + restricted-token sandbox instead of a plain `Popen`.
     `writable_dirs` (Windows sandbox only) lists extra directories the child
     may write; they come from `cfg.sandbox_writable`.
+    `sandbox_mode` (Windows sandbox only) is "read-only" or "workspace-write":
+    in "read-only" mode the project root is NOT relabeled Low Integrity, so the
+    child cannot write the workspace.
     `bin_dirs` overrides the legacy venv PATH probe with a resolved
     environment's bin directories (see `env_resolve.command_env`).
     """
@@ -343,7 +348,7 @@ def run(command, *, cwd, timeout: float | None = None,
             command, cwd=cwd, timeout=timeout, idle_timeout=idle_timeout,
             max_output=max_output, env=env, stdin_text=stdin_text,
             cancel_event=cancel_event, writable_dirs=writable_dirs,
-            bin_dirs=bin_dirs)
+            bin_dirs=bin_dirs, sandbox_mode=sandbox_mode)
     timeout = float(timeout or 0)
     idle_timeout = float(idle_timeout or 0)
     cap = max(200, int(max_output or 8000))

@@ -482,7 +482,8 @@ def run_command(root, cfg, command: str, timeout: int | None = None, *,
             argv, cwd=Path(root), timeout=timeout, idle_timeout=0,
             max_output=int(getattr(cfg, "max_shell_output_chars", 8000) or 8000) * 2,
             env=child_env,
-            windows_sandbox=sandbox.windows_sandbox_active(cfg),
+            windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+            sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
             writable_dirs=writable,
             bin_dirs=resolved.bin_dirs)
     finally:
