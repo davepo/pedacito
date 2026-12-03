@@ -35,6 +35,7 @@
     "pedacito/providers.py::local_runtime_ids": "public_api (tests/test_provider_matrix_v041.py)",
     "pedacito/refactor.py::codemod_apply": "public_api (tests/test_codemod_core_v041.py)",
     "pedacito/refactor.py::codemod_preview": "public_api (tests/test_codemod_core_v041.py)",
+    "pedacito/sandbox.py::reset_linux_probe": "platform_api / test helper (tests/test_sandbox_parity.py)",
     "pedacito/sandbox.py::reset_win_probe": "platform_api / test helper (tests/test_sandbox_windows.py)",
     "pedacito/sandbox_win.py::JOBOBJECT_BASIC_UI_RESTRICTIONS": "platform_api / ctypes structure",
     "pedacito/sandbox_win.py::run_sandboxed": "platform_api (tests/test_sandbox_windows.py)",

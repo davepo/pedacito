@@ -423,6 +423,90 @@ tab (`GET /api/prompt/report`), scoped to the current session. Pick a run (and
 optionally a comparison run) to see the section table, the pruned entries and
 the metadata-only diff.
 
+## v0.7.1 features
+
+### Ephemeral `/btw` side questions
+
+`/btw QUESTION` asks one tool-free side question. In the GUI, use the **/btw**
+button in the composer (or type `/btw QUESTION` there); the answer appears in an
+overlay. In the TUI, `/btw` reopens the last answer and `/btw clear` discards it.
+The answer is never written to the transcript, the SessionStore or the coding
+prompt, so the main conversation's KV cache is not disturbed. A dot on the button
+marks an answer that arrived while the overlay was closed. `Esc` closes the
+overlay in the TUI.
+
+### Live diff pane and message undo (TUI)
+
+`/diff pane` (alias `/diff live`) opens a fullscreen working-tree diff beside the
+transcript. It needs at least 100 columns; `/diff off` closes it, and a plain
+`/diff` prints the diff as text. On an empty prompt, `Esc` restores your last sent
+message into the editor for correction.
+
+### Reasoning effort: `--effort`, `/effort` and `model:effort`
+
+Effort is one scale across the CLI, the TUI and the GUI: `default`, `off`,
+`minimal`, `low`, `medium`, `high` or `max`. `default` sends no
+`reasoning_effort` field at all. Set it per run with `--effort LEVEL` on run
+commands, with `/effort LEVEL` in the TUI, or with the Effort selector in the GUI
+composer. You can also put a recognised effort as a trailing suffix on the model
+id, such as `my-model:high`; an unrecognised suffix stays part of the model name.
+Precedence is CLI, then inline suffix, then the `reasoning_effort` setting.
+
+`max_effort_level` (default `high`) is a strict ceiling on all of these, and a
+request above it is clamped down to the ceiling. See
+[CONFIG.md](CONFIG.md#unified-policy--capability-sandbox-permission_mode-approval_policy-policy_file).
+
+### Model cycling: `Ctrl+P` and `Ctrl+L`
+
+In the TUI, `Ctrl+P` moves to the next configured profile (and its model) and
+`Ctrl+L` moves to the previous one. Each switch happens at a safe turn boundary;
+while a turn is running, the switch is refused with a message to wait for the
+turn to finish.
+
+### Sandbox mode: `--sandbox-mode` and `sandbox_mode`
+
+`sandbox_mode` sets how far the OS sandbox confines the commands a run executes:
+
+| Value | Effect |
+|---|---|
+| `read-only` | the project is read-only; only a private temp directory is writable |
+| `workspace-write` (default) | the project and a private temp directory are writable |
+| `danger-full-access` | no filesystem confinement |
+| `off` | same as `sandbox = false`, the legacy opt-out |
+
+Set it per run with `--sandbox-mode MODE` on `ask`, `auto`, `goal` and `tui`, or
+in the config. It is independent of `approval_policy`, which decides how each
+capability request is approved, so a run can be `never` (no prompts) and still be
+sandboxed. Details, including the Linux Landlock fallback, are in
+[SECURITY.md](SECURITY.md#sandbox-mode-and-approval_policy-compose-independently).
+
+```bash
+pedacito ask . "fix the failing test" --sandbox-mode read-only
+```
+
+### Skill doctor and package eval
+
+`/skill-doctor` in the TUI, or `pdc skills doctor`, audits each skill's prompt
+token cost, trigger count, last trigger time and bloat warnings. Add `--json` for
+machine output.
+
+`pdc pkg eval NAME_OR_PATH` (also `pdc package eval`) measures a package's prompt
+cost and trigger behaviour. The default `--offline` mode is a deterministic local
+audit. `--live` runs the task ids you pass with `--tasks ID ...` against the model.
+Add `--json` for machine-readable output.
+
+```bash
+pdc skills doctor --json
+pdc pkg eval ./my-package --json
+pdc package eval my-package --live --tasks task-1 task-2
+```
+
+### MCP Codemode (`mcp_code`)
+
+Codemode is opt-in (`mcp_codemode = true`) and lets the model chain several MCP
+tool calls in one short Python snippet. It is described in
+[SKILLS_AND_TOOLS.md](SKILLS_AND_TOOLS.md#mcp-codemode-mcp_code).
+
 ## v0.6.0 features
 
 v0.6.0 adds multi-repo workspaces, resumable agent workflows, declarative personas,
@@ -1113,10 +1197,10 @@ MCP tool, sensitive file read or shell command asks in the prompt bar:
 Slash commands: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
 `/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,
 `/profiles`, `/model ID`, `/auto-route [on|off]`, `/think [on|off]`,
-`/effort [low|medium|high]`, `/creative [on|off|auto]`, `/servers`,
+`/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
-`/skill NAME`, `/memory`, `/procs`, `/security`, `/theme`, `/pin`, `/rules`,
-`/hybrid`, `/arena`, `/diff`, `/expand [N|all]`, `/collapse [N|all]`, `/git [status|stage PATH|unstage PATH|commit
+`/skill NAME`, `/skill-doctor`, `/btw QUESTION` (`/btw` reopens, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme`, `/pin`, `/rules`,
+`/hybrid`, `/arena`, `/diff [pane|live|off]`, `/expand [N|all]`, `/collapse [N|all]`, `/git [status|stage PATH|unstage PATH|commit
 [MSG]|branch NAME]`, `/checkpoints`, `/undo`, `/checkout ID`, `/run`,
 `/fix`, `/image PROMPT`, `/update`, `/reset`, `/sidebar`, `/scroll up|down|top|bottom|N`,
 `/mouse [on|off]`, `/a11y [on|off|status]`, `/lang CODE`, `/clear`, `/quit` (`/exit`). A plain line is a

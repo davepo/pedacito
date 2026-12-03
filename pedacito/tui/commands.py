@@ -184,7 +184,8 @@ Pedacito TUI keybindings
   Home / End            start / end of the current line (End returns to live)
   Esc                   jump to the live bottom
   Backspace / Delete    edit the prompt; Ctrl+W deletes a word
-  Ctrl+K / Ctrl+L       fuzzy session switcher / force a full repaint
+  Ctrl+K                fuzzy session switcher
+  Ctrl+P / Ctrl+L       cycle to next / previous configured profile (at idle)
   Ctrl+O                toggle expand/collapse on the latest tool-call card
   @                     open interactive fuzzy picker for files, symbols, images
   Tab                   complete slash commands, profiles, or @ fuzzy match
@@ -210,7 +211,8 @@ Atajos de teclado de Pedacito TUI
   Home / End            inicio / final de la línea actual (End vuelve en vivo)
   Esc                   ir al final en vivo
   Backspace / Delete    editar el prompt; Ctrl+W borra una palabra
-  Ctrl+K / Ctrl+L       selector difuso de sesiones / forzar repintado
+  Ctrl+K                selector difuso de sesiones
+  Ctrl+P / Ctrl+L       cambiar al perfil siguiente / anterior (en reposo)
   Ctrl+O                alternar expandir/contraer la última tarjeta de herramienta
   @                     abrir selector difuso de archivos, símbolos e imágenes
   Tab                   completar comandos con barra, perfiles o selección @

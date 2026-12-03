@@ -143,7 +143,8 @@ def test_foldmsg_memoizes_line_count():
 
 def test_reload_shortcut_handles_f5_and_ctrl_r():
     app = _read("app.js")
-    start = app.index("document.addEventListener('keydown', (e) => {\n  const reloadKey")
+    listener = app.index("document.addEventListener('keydown', (e) => {")
+    start = app.index("const reloadKey = e.key === 'F5'", listener)
     body = app[start:start + 400]
     assert "e.key === 'F5'" in body
     assert "(e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey" in body

@@ -437,6 +437,92 @@ panel Workspace (`GET /api/prompt/report`), acotada a la sesión actual. Elige
 una ejecución (y opcionalmente otra para comparar) para ver la tabla de
 secciones, las entradas podadas y la diferencia de solo metadatos.
 
+## Funciones de v0.7.1
+
+### `/btw` como preguntas laterales efímeras
+
+`/btw PREGUNTA` hace una pregunta lateral sin herramientas. En la GUI, usa el botón
+**/btw** del compositor (o escribe `/btw PREGUNTA` allí); la respuesta aparece en
+una superposición. En la TUI, `/btw` reabre la última respuesta y `/btw clear` la
+descarta. La respuesta nunca se escribe en la transcripción, en el SessionStore ni
+en el prompt de codificación, así que la caché KV de la conversación principal no
+se altera. Un punto en el botón marca una respuesta que llegó mientras la
+superposición estaba cerrada. `Esc` cierra la superposición en la TUI.
+
+### Panel de diferencias en vivo y deshacer mensaje (TUI)
+
+`/diff pane` (alias `/diff live`) abre un diff de pantalla completa del árbol de
+trabajo junto a la transcripción. Necesita al menos 100 columnas; `/diff off` lo
+cierra, y un `/diff` sin argumentos imprime el diff como texto. Con el prompt vacío,
+`Esc` restaura en el editor tu último mensaje enviado para corregirlo.
+
+### Esfuerzo de razonamiento: `--effort`, `/effort` y `model:effort`
+
+El esfuerzo usa una sola escala en la CLI, la TUI y la GUI: `default`, `off`,
+`minimal`, `low`, `medium`, `high` o `max`. `default` no envía ningún campo
+`reasoning_effort`. Defínelo por ejecución con `--effort NIVEL` en los comandos de
+ejecución, con `/effort NIVEL` en la TUI, o con el selector de Esfuerzo del
+compositor de la GUI. También puedes poner un esfuerzo reconocido como sufijo final
+del id del modelo, como `mi-modelo:high`; un sufijo no reconocido sigue formando
+parte del nombre del modelo. La precedencia es CLI, luego sufijo en línea, y después
+el ajuste `reasoning_effort`.
+
+`max_effort_level` (por defecto `high`) es un techo estricto para todos ellos: una
+petición por encima se reduce al techo. Consulta
+[CONFIG.md](CONFIG.md#política-unificada-y-sandbox-de-capacidades-permission_mode-approval_policy-policy_file).
+
+### Cambio de modelo: `Ctrl+P` y `Ctrl+L`
+
+En la TUI, `Ctrl+P` pasa al siguiente perfil configurado (y a su modelo) y `Ctrl+L`
+pasa al anterior. Cada cambio ocurre en un límite de turno seguro; mientras un turno
+está en marcha, el cambio se rechaza con un aviso para esperar a que termine.
+
+### Modo de sandbox: `--sandbox-mode` y `sandbox_mode`
+
+`sandbox_mode` fija hasta dónde confina el sandbox del sistema operativo los comandos
+que ejecuta una corrida:
+
+| Valor | Efecto |
+|---|---|
+| `read-only` | el proyecto es de solo lectura; solo es escribible un directorio temporal privado |
+| `workspace-write` (por defecto) | el proyecto y un directorio temporal privado son escribibles |
+| `danger-full-access` | sin confinamiento del sistema de archivos |
+| `off` | igual que `sandbox = false`, la opción heredada de desactivación |
+
+Defínelo por ejecución con `--sandbox-mode MODO` en `ask`, `auto`, `goal` y `tui`, o
+en la configuración. Es independiente de `approval_policy`, que decide cómo se
+aprueba cada petición de capacidad; por eso una corrida puede tener `never` (sin
+avisos) y aun así estar en sandbox. Los detalles, incluido el respaldo Landlock de
+Linux, están en
+[SECURITY.md](SECURITY.md#el-modo-de-sandbox-y-approval_policy-se-combinan-de-forma-independiente).
+
+```bash
+pedacito ask . "arregla la prueba que falla" --sandbox-mode read-only
+```
+
+### Diagnóstico de skills y evaluación de paquetes
+
+`/skill-doctor` en la TUI, o `pdc skills doctor`, audita el coste en tokens de cada
+skill, su número de activaciones, la última activación y las advertencias de
+exceso. Añade `--json` para una salida legible por máquinas.
+
+`pdc pkg eval NOMBRE_O_RUTA` (también `pdc package eval`) mide el coste en prompt y
+el comportamiento de activación de un paquete. El modo por defecto, `--offline`, es
+una auditoría local determinista. `--live` ejecuta contra el modelo los ids de tarea
+que pases con `--tasks ID ...`. Añade `--json` para una salida legible por máquinas.
+
+```bash
+pdc skills doctor --json
+pdc pkg eval ./mi-paquete --json
+pdc package eval mi-paquete --live --tasks tarea-1 tarea-2
+```
+
+### Codemode MCP (`mcp_code`)
+
+Codemode es opcional (`mcp_codemode = true`) y permite que el modelo encadene varias
+llamadas a herramientas MCP en un fragmento corto de Python. Se describe en
+[SKILLS_AND_TOOLS.md](SKILLS_AND_TOOLS.md#codemode-mcp-mcp_code).
+
 ## Funciones de v0.6.0
 
 v0.6.0 añade espacios multirrepositorio, flujos de agentes reanudables, personas
@@ -1132,10 +1218,10 @@ no confiable, la lectura de un archivo sensible o un comando de shell preguntan 
 Comandos slash: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
 `/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,
 `/profiles`, `/model ID`, `/auto-route [on|off]`, `/think [on|off]`,
-`/effort [low|medium|high]`, `/creative [on|off|auto]`, `/servers`,
+`/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
-`/skill NAME`, `/memory`, `/procs`, `/security`, `/theme`, `/pin`, `/rules`,
-`/hybrid`, `/arena`, `/diff`, `/expand [N|all]`, `/collapse [N|all]`, `/checkpoints`, `/undo`, `/checkout ID`, `/run`,
+`/skill NAME`, `/skill-doctor`, `/btw PREGUNTA` (`/btw` reabre, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme`, `/pin`, `/rules`,
+`/hybrid`, `/arena`, `/diff [pane|live|off]`, `/expand [N|all]`, `/collapse [N|all]`, `/checkpoints`, `/undo`, `/checkout ID`, `/run`,
 `/fix`, `/image PROMPT`, `/update`, `/reset`, `/sidebar`, `/scroll up|down|top|bottom|N`,
 `/mouse [on|off]`, `/a11y [on|off|status]`, `/lang CODE`, `/clear`, `/quit` (`/exit`). Una línea simple es una
 tarea y corre por el ciclo normal de recolección/edición/verificación. `/creative on` fuerza

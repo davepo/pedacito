@@ -289,12 +289,18 @@ COMMON_FLAGS = [
      "help": "read-only run: plan permissions; no shell, writes, MCP, web, "
              "hooks, skills or project instructions (config and environment "
              "cannot weaken it)"},
+    {"flag": "--effort LEVEL",
+     "help": "reasoning effort: default, off, minimal, low, medium, high or "
+             "max; capped by max_effort_level. Inline model:effort works too"},
+    {"flag": "--sandbox-mode MODE",
+     "help": "OS sandbox strength for this run: read-only, workspace-write, "
+             "danger-full-access or off (independent of approval_policy)"},
 ]
 
 CLI_COMMANDS = [
     {
         "name": "pkg",
-        "usage": "pdc pkg install|uninstall|list|audit|reload|search|registry ...",
+        "usage": "pdc pkg install|uninstall|list|audit|reload|search|registry|eval ...",
         "summary": "Install and audit local/Git packages or bundled starter "
                    "packs, inspect the package lockfile, or refresh the inert "
                    "package inventory. list and reload inspect BOTH the user "
@@ -303,13 +309,17 @@ CLI_COMMANDS = [
                    "and registry manage static registry.json indexes (local, "
                    "git+ or https); install <name> tries starter packs, then "
                    "registries, then a path or Git source. Registry packages "
-                   "must match their listed sha256 and pass the capability audit.",
+                   "must match their listed sha256 and pass the capability audit. "
+                   "eval (also `pdc package eval`) measures a package's prompt "
+                   "cost and trigger behaviour: offline by default, or --live "
+                   "against the model for selected --tasks.",
         "keywords": ["package", "plugin", "custom command", "install package",
                      "package trust", "reload", "starter pack",
                      "bundled starter pack", "pedacito-python",
                      "pedacito-web", "pedacito-git",
                      "pedacito-small-model-pack", "registry", "package registry",
-                     "search packages", "registry.json"],
+                     "search packages", "registry.json", "package eval",
+                     "prompt cost", "package benchmark"],
         "examples": [
             "pdc pkg install pedacito-python --scope project",
             "pdc pkg install ./my-package --scope project",
@@ -321,6 +331,8 @@ CLI_COMMANDS = [
             "pdc pkg list --scope project --json",
             "pdc pkg audit my-package",
             "pdc pkg reload",
+            "pdc pkg eval my-package --json",
+            "pdc package eval ./my-package --live --tasks task-1 task-2",
         ],
         "flags": [
             {"flag": "--scope user|project",
@@ -334,6 +346,11 @@ CLI_COMMANDS = [
              "help": "narrow pkg search to one tag or declared capability"},
             {"flag": "--dry-run", "help": "validate without installing"},
             {"flag": "--json", "help": "print machine-readable package data"},
+            {"flag": "--offline / --live",
+             "help": "eval: deterministic local audit (default) or run the "
+                     "selected --tasks against the model"},
+            {"flag": "--tasks ID ...",
+             "help": "eval: task ids to run with --live"},
         ],
         "common": False,
     },
@@ -908,7 +925,8 @@ CLI_COMMANDS = [
             "/fork NAME [TURN_ID], /clone [TURN_ID], /rewind TURN_ID, "
             "/consolidate (/compact), /profile, /model ID, "
             "/auto-route, /think, /creative, /apply, /verify on|off|status, "
-            "/skills, /memory, /procs, /diff, /undo, /image, /attach, "
+            "/skills, /skill-doctor, /memory, /procs, /diff [pane|live|off], "
+            "/btw QUESTION, /effort LEVEL, /undo, /image, /attach, "
             "/update, /reset, /sidebar, /scroll, /mouse, /lang, /picard, /clear, /quit",
             "/attach [PATH | list | clear] (or @image.png) stages "
             "PNG/JPEG/WebP/GIF images for the next task (max 4, 10 MB each)",
@@ -962,6 +980,18 @@ CLI_COMMANDS = [
             "enables capture and /mouse off restores native selection",
             "--headless is deterministic for CI: no PTY, no model server and "
             "explicit UTF-8 streams",
+            "/btw QUESTION asks one ephemeral, tool-free side question: the "
+            "answer shows in an overlay and is never saved to the transcript, "
+            "session store or coding prompt, so the main conversation's KV "
+            "cache is untouched; /btw reopens the answer, /btw clear discards it",
+            "/diff pane (alias /diff live) opens a live fullscreen working-tree "
+            "diff beside the transcript at width 100+; /diff off closes it",
+            "Esc on an empty prompt restores the last sent message for "
+            "correction",
+            "Ctrl+P and Ctrl+L step to the next and previous configured profile "
+            "(model) at a safe turn boundary; they are refused while a turn runs",
+            "/effort LEVEL (default, off, minimal, low, medium, high, max) sets "
+            "reasoning effort, capped by max_effort_level",
         ],
         "common": True,
     },
@@ -3243,19 +3273,23 @@ CLI_COMMANDS = [
     {
         "name": "skills",
         "usage": "pedacito skills [list | show NAME | add NAME | draft "
-                 "\"PROMPT\" | rm NAME] [PROJECT] [--global]",
+                 "\"PROMPT\" | rm NAME | doctor] [PROJECT] [--global] [--json]",
         "summary": "Browse and manage the skill library: nineteen bundled "
                    "starters plus your own user/project skills. list (the "
                    "default) shows every skill with its scope badge; show "
                    "prints one skill's triggers and checklist; add writes a "
                    "custom skill from flags; draft asks the active model to "
                    "write one from a sentence; rm deletes a custom skill "
-                   "(built-ins are immutable).",
+                   "(built-ins are immutable); doctor audits each skill's token "
+                   "cost, trigger count, last trigger time and bloat warnings "
+                   "(the same report as /skill-doctor in the TUI).",
         "keywords": ["skills", "capabilities", "catalog", "custom skill",
                      "create skill", "draft skill", "delete skill",
-                     "skill library", "triggers"],
+                     "skill library", "triggers", "skill doctor",
+                     "skill-doctor", "token cost", "bloat"],
         "examples": [
             "pedacito skills .",
+            "pedacito skills doctor --json",
             "pedacito skills show add-a-test",
             'pedacito skills add deploy-checklist --description "Ship a '
             'release safely" --triggers "deploy,release" --body "1. ..."',
@@ -4925,6 +4959,157 @@ GUI_TOPICS = [
         "cli": ["mcp", "trust", "config"],
     },
     {
+        "id": "btw-side-question",
+        "title": "Ask a side question without touching the chat (/btw)",
+        "summary": "/btw asks one tool-free side question. The answer appears in "
+                   "an overlay and is never written to the transcript, the "
+                   "session store or the coding prompt, so the main "
+                   "conversation's KV cache stays intact.",
+        "steps": [
+            "In the GUI: press the /btw button in the composer, or type "
+            "/btw QUESTION; a dot on the button marks an answer that arrived "
+            "while the overlay was closed",
+            "In the TUI: /btw QUESTION; /btw reopens the last answer and "
+            "/btw clear discards it",
+            "Esc closes the overlay in the TUI",
+        ],
+        "keywords": ["btw", "/btw", "side question", "side-question",
+                     "quick question", "ephemeral question", "ask aside",
+                     "aside question"],
+        "settings": [],
+        "cli": ["tui"],
+    },
+    {
+        "id": "live-diff-pane",
+        "title": "See the live working-tree diff beside the transcript (/diff pane)",
+        "summary": "/diff pane (alias /diff live) opens a live fullscreen diff of "
+                   "the working tree beside the transcript. It needs a terminal "
+                   "at least 100 columns wide.",
+        "steps": [
+            "In the TUI: /diff pane (or /diff live) opens the live pane beside "
+            "the transcript",
+            "/diff off closes it; /diff prints the diff as plain text in the "
+            "transcript instead",
+            "Esc on an empty prompt restores your last sent message for "
+            "correction",
+        ],
+        "keywords": ["diff pane", "live diff", "/diff pane", "/diff live",
+                     "working tree diff", "fullscreen diff", "message undo",
+                     "esc undo"],
+        "settings": [],
+        "cli": ["tui"],
+    },
+    {
+        "id": "mcp-codemode",
+        "title": "Chain MCP tool calls in a sandboxed Python snippet (mcp_code)",
+        "summary": "MCP Codemode is opt-in. The model sends one short Python "
+                   "snippet that calls MCP tools and filters their results. The "
+                   "snippet runs in an AST-whitelisted interpreter that never "
+                   "reaches exec, eval or compile, and it has no imports, "
+                   "filesystem, network or subprocess access.",
+        "steps": [
+            "Set up named servers first ([mcp_servers.<name>] with enable_mcp); "
+            "a project's own config needs pedacito trust before mcp_codemode "
+            "takes effect",
+            "Set mcp_codemode = true in the config; the gather phase then offers "
+            "the mcp_code action",
+            "Inside the snippet, mcp.call and mcp.search reach the same "
+            "permission broker, taint check and redaction as mcp_call",
+            "mcp_codemode_max_calls (default 8) caps tool calls per snippet and "
+            "mcp_codemode_timeout (default 20 seconds) caps its runtime",
+            "With mcp_codemode = false (the default) the codemode module is never "
+            "loaded and the prompt is unchanged",
+        ],
+        "keywords": ["codemode", "code mode", "mcp_code", "mcp_codemode",
+                     "python snippet", "chain mcp tools", "mcp script",
+                     "ast sandbox", "script mcp tools"],
+        "settings": ["mcp_codemode", "mcp_codemode_max_calls",
+                     "mcp_codemode_timeout", "enable_mcp", "mcp_servers"],
+        "cli": ["mcp"],
+    },
+    {
+        "id": "reasoning-effort",
+        "title": "Set reasoning effort and its ceiling (--effort, /effort)",
+        "summary": "Reasoning effort is one scale across the CLI, the TUI and the "
+                   "GUI: default, off, minimal, low, medium, high and max. "
+                   "max_effort_level (default high) is the ceiling for every "
+                   "request, so a higher request is clamped down to it.",
+        "steps": [
+            "GUI: the Effort selector in the composer options bar",
+            "TUI: /effort LEVEL",
+            "CLI: --effort LEVEL on run commands such as ask; an inline "
+            "model:effort suffix on the model name works as well",
+            "default sends no reasoning_effort field at all; the other levels "
+            "are forwarded where the model exposes them",
+        ],
+        "keywords": ["effort", "reasoning effort", "reasoning level",
+                     "thinking effort", "--effort", "/effort", "effort cap",
+                     "max effort", "model:effort", "effort ceiling"],
+        "settings": ["reasoning_effort", "max_effort_level"],
+        "cli": ["ask", "tui"],
+    },
+    {
+        "id": "sandbox-mode",
+        "title": "Choose how strongly commands are sandboxed (sandbox_mode)",
+        "summary": "sandbox_mode sets how far the OS sandbox confines commands: "
+                   "read-only, workspace-write (the default), danger-full-access "
+                   "or off. It is independent of approval_policy, which decides "
+                   "how each capability request is approved.",
+        "steps": [
+            "--sandbox-mode MODE on ask, auto, goal and tui sets it for one run",
+            "sandbox_mode in the config sets the default; sandbox = false is the "
+            "legacy opt-out and matches sandbox_mode = \"off\"",
+            "Linux uses bubblewrap (bwrap). When bwrap is missing or cannot "
+            "start, a pure-Python Landlock fallback confines writes, but it "
+            "cannot hide .git or .pedacito, and TCP limits need Landlock ABI v4 "
+            "or newer",
+            "macOS uses sandbox-exec (seatbelt)",
+            "sandbox_strict = true refuses to run when no sandbox can be applied",
+        ],
+        "keywords": ["sandbox mode", "sandbox strength", "read-only sandbox",
+                     "workspace-write", "danger-full-access", "landlock", "bwrap",
+                     "seatbelt", "sandbox-exec", "sandbox off",
+                     "filesystem sandbox"],
+        "settings": ["sandbox_mode", "sandbox", "sandbox_strict",
+                     "approval_policy"],
+        "cli": ["ask", "auto", "tui"],
+    },
+    {
+        "id": "skill-doctor",
+        "title": "Audit skill token cost and triggers (/skill-doctor)",
+        "summary": "The skill doctor reports what each skill costs in prompt "
+                   "tokens, how often it has triggered, and whether it is bloated, "
+                   "so you can trim skills that waste context.",
+        "steps": [
+            "In the TUI: /skill-doctor",
+            "In the CLI: pedacito skills doctor (add --json for machine output)",
+            "Each row shows the scope, tokens, trigger count, last trigger time "
+            "and warnings such as high_token_cost (>600)",
+        ],
+        "keywords": ["skill doctor", "skill-doctor", "/skill-doctor",
+                     "token cost", "skill bloat", "skill usage", "skill triggers"],
+        "settings": [],
+        "cli": ["skills"],
+    },
+    {
+        "id": "package-eval",
+        "title": "Benchmark a package's prompt cost and triggers (pkg eval)",
+        "summary": "pdc pkg eval measures a package's prompt cost and trigger "
+                   "behaviour. The default is a deterministic offline audit; "
+                   "--live runs selected tasks against the model.",
+        "steps": [
+            "pdc pkg eval NAME_OR_PATH runs the offline audit; add --json for "
+            "machine-readable output",
+            "pdc pkg eval NAME_OR_PATH --live --tasks ID ... runs the selected "
+            "task ids against the configured model",
+            "pdc package eval is the same command under its long name",
+        ],
+        "keywords": ["package eval", "pkg eval", "package benchmark",
+                     "prompt cost", "package trigger", "eval package"],
+        "settings": [],
+        "cli": ["pkg"],
+    },
+    {
         "id": "symbol-edits",
         "title": "Replace or add a whole function or class without retyping it",
         "summary": "An edit can name a definition, such as Order.total, and supply only "
@@ -5860,6 +6045,19 @@ _SETTING_KEYWORDS = {
                         "auto safe", "auto-classified", "auto classified",
                         "dual layer", "classifier", "injection probe",
                         "never ask", "unattended", "headless", "approve"],
+    "sandbox_mode": ["sandbox mode", "sandbox strength", "read-only sandbox",
+                     "workspace-write", "danger-full-access", "landlock",
+                     "bwrap", "seatbelt", "sandbox off", "filesystem sandbox"],
+    "mcp_codemode": ["codemode", "code mode", "mcp_code", "python mcp",
+                     "script mcp tools", "mcp script", "ast sandbox"],
+    "mcp_codemode_max_calls": ["codemode calls", "codemode call cap",
+                               "mcp call cap", "tool call limit"],
+    "mcp_codemode_timeout": ["codemode timeout", "codemode seconds",
+                             "script timeout"],
+    "reasoning_effort": ["effort", "reasoning level", "thinking effort",
+                         "/effort", "--effort", "reasoning budget"],
+    "max_effort_level": ["effort cap", "effort ceiling", "max effort",
+                         "effort limit", "--effort", "model:effort"],
     "goal_max_iterations": ["goal loop", "goal iterations", "max iterations",
                              "continuous goal", "loop cap"],
     "goal_max_minutes": ["goal minutes", "goal deadline", "max minutes",
