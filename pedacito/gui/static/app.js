@@ -576,6 +576,9 @@ const S = {
         updateDrawerOpen: false, updateManual: '', updateRunHidden: false },
   peek: null,
   how: { query: '', answer: null, loading: false, error: '', useModel: true },
+  // Ephemeral /btw side question: the overlay state only. Never part of the
+  // chat transcript, the thread store or the coding prompt.
+  btw: { open: false, unread: false, busy: false, query: '', answer: null, error: '' },
   prompt: { report: null, reports: [], diff: null, loading: false,
             error: '', compare: '', runId: '' },
 };
@@ -1612,6 +1615,50 @@ function askHow(query) {
     emit();
   });
 }
+// ---- /btw side question -----------------------------------------------------
+// POST /api/btw answers from a copy of the transcript; the reply stays in this
+// overlay. A reply that lands while the overlay is collapsed raises the unread
+// dot on the composer's /btw button.
+function askBtw(question) {
+  question = (question || '').trim();
+  if (!question) return;
+  S.btw.open = true;
+  S.btw.unread = false;
+  S.btw.busy = true;
+  S.btw.query = question;
+  S.btw.answer = null;
+  S.btw.error = '';
+  emit();
+  const landed = () => { if (!S.btw.open) S.btw.unread = true; };
+  PDC.api('/api/btw', { question: question }).then((j) => {
+    S.btw.busy = false;
+    if (j._status !== 200 || !j.ok) {
+      S.btw.error = j.error || j.detail || 'The side question failed.';
+    } else {
+      S.btw.answer = j;
+    }
+    landed();
+    emit();
+  }, () => {
+    S.btw.busy = false;
+    S.btw.error = 'The GUI server did not answer.';
+    landed();
+    emit();
+  });
+}
+function btwToggle() {
+  S.btw.open = !S.btw.open;
+  if (S.btw.open) S.btw.unread = false;
+  emit();
+}
+function btwClose() {
+  S.btw.open = false;
+  emit();
+}
+function btwClear() {
+  S.btw = { open: false, unread: false, busy: false, query: '', answer: null, error: '' };
+  emit();
+}
 function clearHow() {
   // The How tab is not part of the project's coding thread, so clearing it
   // must never POST /api/clear and wipe the active conversation.
@@ -1749,6 +1796,17 @@ async function securityPreflight(body) {
 async function send(forceAuto) {
   const s = S.status, j = s.job;
   const text = (S.drafts[S.mode] || '').trim();
+  const btwCmd = /^\/btw(?:\s+([\s\S]*))?$/i.exec(text);
+  if (btwCmd) {
+    S.drafts[S.mode] = '';
+    if (inputEl) inputEl.value = '';
+    clearDraft();
+    const arg = (btwCmd[1] || '').trim();
+    if (!arg) btwToggle();
+    else if (arg.toLowerCase() === 'clear') btwClear();
+    else askBtw(arg);
+    return;
+  }
   if (S.mode === 'how') {
     if (!text) { PDC.toast('Type a question first.', true); return; }
     S.drafts.how = '';
@@ -4827,4 +4885,4 @@ document.addEventListener('keydown', (e) => {
 })();
 
 
-export { $, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, callSettings, clear, composerHeightNow, consolidateSession, diffMode, dismissUpdateReminder, dragComposer, emit, h, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadRunnerTargets, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft };
+export { $, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, btwClose, btwToggle, buildIndex, callSettings, clear, composerHeightNow, consolidateSession, diffMode, dismissUpdateReminder, dragComposer, emit, h, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadRunnerTargets, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft };

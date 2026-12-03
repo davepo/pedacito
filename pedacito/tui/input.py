@@ -530,9 +530,19 @@ class InputMixin:
         if not self.command_history or self.command_history[-1] != line:
             self.command_history.append(line)
         self._history_pos = len(self.command_history)
+        self._last_sent_input = line
         result = self.handle_line(line)
         self._dirty = True
         return result
+
+    def _restore_last_sent(self) -> None:
+        """Esc on an empty editor: pull the last sent line back for correction."""
+        self.input_buf = self._last_sent_input
+        self.cursor_pos = len(self.input_buf)
+        self._last_sent_input = ""
+        self._preferred_col = None
+        self._append("Restored last message for editing", "system")
+        self._dirty = True
 
     def _complete(self) -> None:
         text = self.input_buf
@@ -979,8 +989,18 @@ class InputMixin:
         elif key == "ESC":
             if self.picker_open:
                 self.picker_dismiss()
+            elif self.btw_open:
+                self.btw_open = False
+                self._dirty = True
+            elif self._switcher_open:
+                self._close_session_switcher()
             elif self.input_buf:
                 self._dirty = True
+            elif self.scroll_offset > 0:
+                self.scroll_to_bottom()
+                self.sidebar_scroll_offset = 0
+            elif self._last_sent_input:
+                self._restore_last_sent()
             else:
                 self.scroll_to_bottom()
                 self.sidebar_scroll_offset = 0

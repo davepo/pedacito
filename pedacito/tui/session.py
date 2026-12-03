@@ -29,6 +29,8 @@ from .render import RenderMixin
 # their SessionStore id and may be opened from the Ctrl+K switcher.
 TUI_DEFAULT_SESSION_ID = "tui-current"
 SWITCHER_MAX_ROWS = 60
+# How often an open live /diff pane re-reads the working tree while idle.
+DIFF_PANE_REFRESH_S = 2.0
 
 def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
             initial_images: list[dict] | None = None,
@@ -213,6 +215,22 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._switcher_query = ""
         self._switcher_index = 0
         self._switcher_items: list[dict] = []
+        # Ephemeral /btw side-question overlay: never written to the transcript,
+        # SessionStore or the coding prompt. `_btw_seq` discards stale answers
+        # after /btw clear or a newer question.
+        self.btw_open = False
+        self.btw_unread = False
+        self.btw_question = ""
+        self.btw_answer = ""
+        self.btw_busy = False
+        self._btw_seq = 0
+        # Live fullscreen /diff pane (right split column, width >= 100).
+        self.diff_pane_open = False
+        self.diff_pane_lines: list[str] = []
+        self.diff_pane_scroll = 0
+        self.diff_pane_stamp = 0.0
+        # The last non-empty line submitted, restored into the editor by Esc.
+        self._last_sent_input = ""
         self._perm_waiting = False
         get_hook = getattr(security, "permission_handler", None)
         try:
@@ -1000,6 +1018,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self.last_telemetry = snapshot
             self._last_telemetry_key = key
             self._dirty = True
+        if (self.diff_pane_open
+                and time.monotonic() - self.diff_pane_stamp >= DIFF_PANE_REFRESH_S):
+            self.refresh_diff_pane()
         if self._dirty:
             self._redraw()
 
