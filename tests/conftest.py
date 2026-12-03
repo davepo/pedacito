@@ -73,3 +73,11 @@ def _isolate_environment(tmp_path, tmp_path_factory, monkeypatch):
         localappdata = iso / "localappdata"
         (localappdata / "pedacito").mkdir(parents=True)
         monkeypatch.setenv("LOCALAPPDATA", str(localappdata))
+    # Clear thread-local auto-classifier taint between tests so xdist workers
+    # never leak injection taint into subsequent unrelated tests.
+    from pedacito import auto_classifier
+    auto_classifier.clear_session_taint()
+    try:
+        yield
+    finally:
+        auto_classifier.clear_session_taint()

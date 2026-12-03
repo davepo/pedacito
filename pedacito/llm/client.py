@@ -867,6 +867,9 @@ class LLMClient:
         self._active_response = None
         self._active_response_lock = threading.Lock()
         self.echo_stream = True
+        # A hidden-reasoning runaway can fail one answer call and trigger a
+        # rebuild in the same task. Keep the fallback across those calls.
+        self._disable_thinking_after_empty = False
         # Called with one dict per finished request (events.py attaches here).
         self.on_call = None
         # Called with {provider, model, phase, stream} just BEFORE each request
@@ -1703,6 +1706,48 @@ class LLMClient:
         finally:
             _close(r)
 
+    def _kv_persist_enabled(self) -> bool:
+        """Whether persistent slot KV-cache save/restore applies to this client."""
+        return (bool(getattr(self.cfg, "kv_cache_persist", False))
+                and _is_local_server(self.cfg))
+
+    def _slot_cache_restore(self, messages: list[dict]) -> None:
+        """Best-effort restore of a saved llama.cpp slot KV cache (opt-in).
+
+        No-op unless `kv_cache_persist` is on and the endpoint is local; the
+        HTTP call is time-boxed and a server without the slot API is silently
+        skipped. Never mutates `messages` and never raises.
+        """
+        if not self._kv_persist_enabled():
+            return
+        if not messages or not isinstance(messages, list):
+            return
+        try:
+            from .. import kv_persist
+            kv_persist.restore_slot_cache(
+                self.cfg.base_url, backend="llamacpp",
+                model_id=str(getattr(self.cfg, "model", "") or ""),
+                prefix_sha=kv_persist.prefix_hash(messages),
+                headers=self.headers, timeout=5.0)
+        except Exception:
+            pass
+
+    def _slot_cache_save(self, messages: list[dict]) -> None:
+        """Best-effort save of the current prefix as a llama.cpp slot cache."""
+        if not self._kv_persist_enabled():
+            return
+        if not messages or not isinstance(messages, list):
+            return
+        try:
+            from .. import kv_persist
+            kv_persist.save_slot_cache(
+                self.cfg.base_url, backend="llamacpp",
+                model_id=str(getattr(self.cfg, "model", "") or ""),
+                prefix_sha=kv_persist.prefix_hash(messages),
+                headers=self.headers, timeout=5.0)
+        except Exception:
+            pass
+
     def chat(self, messages: list[dict], max_tokens: int, schema: dict | None = None,
              stream: bool | None = None, disable_thinking: bool | None = None,
              json_schema: dict | None = None, cancel_event=None,
@@ -1736,9 +1781,12 @@ class LLMClient:
                           or getattr(self, "on_stream_event", None)
                           or cancel_event is not None
                           or getattr(self, "cancel_event", None) is not None)
+        if self._disable_thinking_after_empty:
+            disable_thinking = True
         messages = merge_consecutive(messages)
         if self._no_system_role:
             messages = fold_system(messages)
+        self._slot_cache_restore(messages)
         delay = 2.0
         started = time.time()
         announced = False
@@ -1834,8 +1882,8 @@ class LLMClient:
                 # real turn, so a mid-run flip is the rare case.)
                 if any(m["role"] == "system" for m in messages):
                     if not self._no_system_role:
-                        print(f"['{self.cfg.model}' has no system role; folding "
-                              "it into the first user message]", file=sys.stderr)
+                        print(f"'{self.cfg.model}' has no system role; folding "
+                              "it into the first user message", file=sys.stderr)
                     self._no_system_role = True
                     messages = fold_system(messages)
                     continue
@@ -1886,6 +1934,7 @@ class LLMClient:
                 continue
 
             if not stream or (text or "").strip():
+                self._slot_cache_save(messages)
                 return text
             # An empty streamed answer is a provider flake or a thinking
             # runaway (budget spent on hidden reasoning), never a legitimate
@@ -1938,8 +1987,10 @@ class LLMClient:
                     raise LLMError(self._always_thinks_fit_error(max_tokens))
             elif self.last_reasoning_chars and not effective_thinking_off:
                 # Thinking runaway: re-rolling would think again; switch
-                # thinking off instead.
+                # thinking off instead. Latch it for the caller's continuation
+                # or rebuild too; `chat()` may raise before the answer lands.
                 disable_thinking = True
+                self._disable_thinking_after_empty = True
                 how = " with thinking disabled"
             else:
                 how = ""
@@ -2090,6 +2141,21 @@ class LLMClient:
         # (llama.cpp `timings`), else completion tokens over wall time.
         speed = float((timings or {}).get("predicted_per_second") or 0.0)
         self.last_timings = dict(timings or {})
+        # Speculative-decoding acceptance telemetry: llama.cpp reports how many
+        # draft tokens it proposed (draft_n) and how many the target accepted
+        # (draft_n_accepted). Fold those into a typed event, best-effort.
+        try:
+            draft_n = _positive_int((timings or {}).get("draft_n")) or 0
+            draft_accepted = _positive_int(
+                (timings or {}).get("draft_n_accepted")) or 0
+            if draft_n > 0:
+                from .. import inference_opt
+                inference_opt.record_speculative_acceptance(
+                    draft_accepted, draft_n,
+                    event_bus=lambda kind, **fields:
+                    self._emit_event(kind, **fields))
+        except Exception:
+            pass
         with self._stats_lock:      # summaries may run on several threads
             self.stats["prompt_tokens"] += pt
             self.stats["completion_tokens"] += ct

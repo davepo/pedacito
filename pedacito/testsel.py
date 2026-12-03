@@ -107,27 +107,25 @@ def _python_test_command(root: Path) -> str:
     A fresh project on a PEP 668 system has no .venv of its own and no PATH
     pytest (it sits inside Pedacito's venv), so a bare `pytest -q` dies with
     "command not found" -- which verify_and_fix classifies as an environment
-    issue and skips, never running the suite. Prefer the project's own venv
-    pytest, then the stdlib runner for unittest-only suites, then a pytest
-    we can actually launch, and fall back to unittest rather than emit a
-    command that cannot run."""
-    for cand in (root / ".venv" / "bin" / "pytest",
-                 root / ".venv" / "Scripts" / "pytest.exe",
-                 root / "venv" / "bin" / "pytest",
-                 root / "venv" / "Scripts" / "pytest.exe"):
+    issue and skips, never running the suite. Prefer the project's own Python
+    interpreter, then the stdlib runner for unittest-only suites, then a
+    pytest importable by Pedacito's interpreter, and fall back to unittest
+    rather than emit a command that cannot run."""
+    for cand in (root / ".venv" / "bin" / "python",
+                 root / ".venv" / "Scripts" / "python.exe",
+                 root / "venv" / "bin" / "python",
+                 root / "venv" / "Scripts" / "python.exe"):
         if cand.is_file():
-            return f"{shlex.quote(str(cand))} -q"
+            return f"{shlex.quote(str(cand))} -m pytest -q"
     if _unittest_only(_py_test_files(root)):
         return _unittest_command()
     resolved = env_resolve.resolve_environment(root)
     if resolved.python is not None:
         return f"{shlex.quote(str(resolved.python))} -m pytest -q"
-    if shutil.which("pytest"):
-        return "pytest -q"
-    # A PATH `python` is not necessarily the interpreter running Pedacito:
-    # on a fresh project it is often the system python with no pytest,
-    # while the harness's own interpreter has it as a core dependency
-    # (BUG-1012). Probe it before naming it.
+    # Prefer the interpreter module form to a bare pytest executable: on
+    # Windows, pytest.exe does not reliably put the project cwd on sys.path.
+    # A PATH `python` is not necessarily the interpreter running Pedacito, so
+    # probe the latter before naming it (BUG-1012).
     try:
         import importlib.util
         has_pytest = importlib.util.find_spec("pytest") is not None
@@ -505,6 +503,15 @@ def run_command(root, cfg, command: str, timeout: int | None = None, *,
         return False, f"could not run `{command}`: {out}"
     if stopped:
         return False, f"`{command}` was stopped ({stopped}) after {timeout}s\n{out}"
+    if (_is_pytest_command(command) and rc == 2
+            and not re.search(
+                r"(?m)\b\d+\s+(?:passed|failed|skipped|xfailed|xpassed)\b"
+                r"|^FAILED\s+\S+::",
+                out or "", re.IGNORECASE)):
+        # Pytest uses exit 2 for startup/collection failures. Preserve that
+        # distinction even when the runner's text has no normal summary.
+        out = ("[pytest exited 2 before test verdicts were collected]\n"
+               + (out or ""))
     try:
         from . import memory
         memory.observe_command(root, command, rc == 0, cfg, kind="test")

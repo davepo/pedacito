@@ -49,6 +49,33 @@ _ASSIGN_RE = re.compile(
         [A-Za-z0-9_.\-]{0,80}+["']?\s*+[:=]\s*+)
     (?P<q>["'])(?P<val>[^"'\s]{12,}+)(?P=q)
     """)
+
+# Credential-ish key names shared by the unquoted and prose rules below.
+_CRED_KEY = (
+    r"password|passwd|secret|token|api[_-]?key|apikey|auth[_-]?key|"
+    r"access[_-]?key|private[_-]?key|credential|api[_-]?secret|"
+    r"access[_-]?token|auth[_-]?token|authorization|client[_-]?secret"
+)
+
+# Unquoted `password=mySuperSecretValue99` / `API_SECRET: supersecretvalue`:
+# the key is a credential name and the value is a bare token of >= 12 chars
+# (letters, digits, and a few password-safe punctuation marks -- no quotes,
+# spaces, dots or slashes, so `password = get_password()` and file paths are
+# never touched). Placeholders, URLs, file paths and repeated fillers are
+# filtered out in the callback, not here.
+_ASSIGN_UNQUOTED_RE = re.compile(
+    r"(?P<key>(?<![A-Za-z0-9_.\-])(?:" + _CRED_KEY + r")(?![A-Za-z0-9_.\-])"
+    r"\s*[:=]\s*)(?P<val>[A-Za-z0-9_!@#$%^&*\-]{12,})(?![.(\[])",
+    re.IGNORECASE)
+
+# Prose `the password is mySuperSecretValue99.` The value is a compact token
+# with mixed character classes; trailing sentence punctuation is stripped.
+_PROSE_SECRET_RE = re.compile(
+    r"(?P<prefix>(?<![A-Za-z0-9_.\-])"
+    r"(?:password|passwd|api[_-]?key|api[_-]?secret|access[_-]?token|secret)"
+    r"\s+is\s+)(?P<val>[A-Za-z0-9_!@#$%^&*\-]{12,})",
+    re.IGNORECASE)
+
 # Values that are obviously placeholders, so documentation stays readable.
 _PLACEHOLDER_RE = re.compile(
     r"(?i)^(?:"
@@ -58,18 +85,57 @@ _PLACEHOLDER_RE = re.compile(
     r"|(?:env:|os\.|process\.env)[A-Za-z0-9_.\-]*"
     r")$")
 
-# Cheap literal prefilter for _ASSIGN_RE. Scanned over a whole file/diff it
-# keeps `redact` linear on long minified lines (the assignment regex itself
-# only needs to run when one of these words is present at all).
+# Cheap literal prefilter for the assignment regexes. Scanned over a whole
+# file/diff it keeps `redact` linear on long minified lines (the assignment
+# regexes only need to run when one of these words is present at all).
 _ASSIGN_HINTS = ("password", "passwd", "secret", "token", "apikey",
                  "api_key", "api-key", "auth_key", "auth-key", "access_key",
-                 "access-key", "private_key", "private-key", "credential")
+                 "access-key", "private_key", "private-key", "credential",
+                 "api_secret", "api-secret", "access_token", "access-token",
+                 "auth_token", "auth-token", "client_secret", "client-secret",
+                 "authorization")
+
+
+def _strip_trailing_punct(value: str) -> str:
+    """Drop sentence punctuation that trails a prose secret value."""
+    return value.rstrip(".,;)")
+
+
+def _mixed_char_classes(value: str) -> bool:
+    """True when `value` uses at least two of lower/upper/digit classes, so a
+    plain English word is never mistaken for a secret."""
+    return (any(c.islower() for c in value)
+            + any(c.isupper() for c in value)
+            + any(c.isdigit() for c in value)) >= 2
+
+
+def _unquoted_value_is_secret(value: str) -> bool:
+    """Whether an unquoted `key=value` token is a real secret, not a
+    placeholder, URL, file path or repeated filler."""
+    if _PLACEHOLDER_RE.match(value):
+        return False
+    low = value.lower()
+    if low in ("%3credacted%3e", "<redacted>", "[redacted]") or (
+        "%" in value and _PLACEHOLDER_RE.match(
+            re.sub(r"%3c", "<", re.sub(r"%3e", ">", low))
+        )
+    ):
+        return False
+    if low.startswith(("http://", "https://")):
+        return False
+    if "/" in value or "\\" in value:
+        return False
+    if not (re.search(r"[A-Za-z]", value) and re.search(r"\d", value)) \
+            and len(set(value)) < 6:
+        return False                     # a repeated filler, not a secret
+    return True
 
 
 def redact(text: str) -> str:
     """Mask secret-looking values: provider tokens, private-key blocks, and
-    quoted high-entropy values assigned to password/token/key-like names.
-    Placeholders and ordinary code are left alone."""
+    quoted or unquoted high-entropy values assigned to password/token/key-like
+    names, plus prose `the password is ...` statements. Placeholders and
+    ordinary code are left alone."""
     if not text:
         return text
     out = _PRIVATE_KEY_RE.sub(_REDACTED, text)
@@ -85,9 +151,24 @@ def redact(text: str) -> str:
             return m.group(0)          # a repeated filler, not a secret
         return f"{m.group('key')}{m.group('q')}{_REDACTED}{m.group('q')}"
 
+    def _assign_unquoted(m: "re.Match[str]") -> str:
+        val = m.group("val")
+        if not _unquoted_value_is_secret(val):
+            return m.group(0)
+        return f"{m.group('key')}{_REDACTED}"
+
+    def _prose(m: "re.Match[str]") -> str:
+        val = _strip_trailing_punct(m.group("val"))
+        if len(val) < 12 or not _mixed_char_classes(val) \
+                or _PLACEHOLDER_RE.match(val):
+            return m.group(0)
+        return f"{m.group('prefix')}{_REDACTED}"
+
     lowered = out.lower()
     if any(hint in lowered for hint in _ASSIGN_HINTS):
         out = _ASSIGN_RE.sub(_assign, out)
+        out = _ASSIGN_UNQUOTED_RE.sub(_assign_unquoted, out)
+        out = _PROSE_SECRET_RE.sub(_prose, out)
     return out
 
 

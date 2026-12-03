@@ -3068,22 +3068,90 @@ CLI_COMMANDS = [
         ],
     },
     {
+        "name": "dataset",
+        "usage": "pdc dataset [SOURCE...] --out DIR [--format chatml|sharegpt|tool_calls]",
+        "summary": "Offline export of verified Pedacito trajectories into "
+                   "redacted, deduplicated train.jsonl and val.jsonl files. "
+                   "Use --include-unverified only when explicitly intended.",
+        "keywords": ["dataset", "training", "trajectory", "ChatML", "ShareGPT",
+                     "tool calls", "redaction", "SFT", "distill"],
+        "examples": [
+            "pdc dataset . --out data/sft",
+            "pdc dataset .pedacito/trajectories --format sharegpt --out data",
+        ],
+        "flags": [
+            {"flag": "SOURCE...", "help": "trajectory JSON, directory or project root"},
+            {"flag": "--out DIR", "help": "write train.jsonl and val.jsonl"},
+            {"flag": "--format", "help": "chatml, sharegpt or tool_calls"},
+            {"flag": "--include-unverified", "help": "include records without a passing gate"},
+            {"flag": "--val-ratio FRAC", "help": "deterministic validation fraction"},
+            {"flag": "--seed N", "help": "deterministic split seed"},
+        ],
+    },
+    {
+        "name": "train",
+        "usage": "pdc train MODEL --backend BACKEND --dataset-dir DIR --output DIR [--dry-run | --yes]",
+        "summary": "Plan or run QLoRA fine-tuning through an optional Unsloth, "
+                   "MLX-LM, LLaMA-Factory or Axolotl extra. Training is "
+                   "confirmation-gated, license-checked, VRAM-aware and "
+                   "never downloads weights unless explicitly confirmed.",
+        "keywords": ["train", "fine-tune", "QLoRA", "Unsloth", "MLX-LM",
+                     "LLaMA-Factory", "Axolotl", "model", "VRAM", "license"],
+        "examples": [
+            "pdc train Qwen/Qwen3-8B --backend unsloth --dataset-dir data --output runs/qwen --dry-run",
+            "pdc train Qwen/Qwen3-8B --backend mlx --dataset-dir data --output runs/qwen --yes",
+        ],
+        "flags": [
+            {"flag": "--backend NAME", "help": "unsloth, mlx, llama_factory or axolotl"},
+            {"flag": "--dataset-dir DIR", "help": "training JSONL directory"},
+            {"flag": "--output DIR", "help": "adapter output directory"},
+            {"flag": "--license ID", "help": "license/provenance gate"},
+            {"flag": "--dry-run", "help": "print argv and plan without executing"},
+            {"flag": "--yes", "help": "confirm backend execution"},
+        ],
+    },
+    {
+        "name": "distill",
+        "usage": "pdc distill --teacher-profile NAME --task TEXT [--max-cost USD]",
+        "summary": "Run hosted-teacher tasks within the configured cost cap, "
+                   "apply a deterministic validity gate, redact transcripts, "
+                   "and save only verified trajectories locally.",
+        "keywords": ["distill", "distillation", "teacher", "hosted", "budget",
+                     "cost cap", "trajectories", "verification"],
+        "examples": [
+            "pdc distill --teacher-profile teacher --task 'Implement a parser' --max-cost 2",
+            "pdc distill --teacher-profile teacher --task 'Add a test' --dry-run",
+        ],
+        "flags": [
+            {"flag": "--teacher-profile NAME", "help": "teacher model profile"},
+            {"flag": "--task TEXT", "help": "task to send; repeatable"},
+            {"flag": "--max-cost USD", "help": "override distill_max_cost_usd"},
+            {"flag": "--dry-run", "help": "show task count without model calls"},
+        ],
+    },
+    {
         "name": "bench",
         "usage": "pedacito bench [BENCHMARK|all] [--list | --recent] "
                  "[--dir DIR] [--json] [--strict] | pedacito bench compare "
                  "BASELINE CURRENT [--json] [--tolerance FLOAT] [--strict] "
                  "| pedacito bench --scorecard [--out FILE] [--tiers LIST] "
-                 "[--languages LIST] [--dry-run] [--json]",
+                 "[--languages LIST] [--dry-run] [--json] | pedacito bench "
+                 "submit (--from-run FILE | --import-harness NAME FILE) "
+                 "[--out FILE] [--table] [--json]",
         "summary": "Run the six-project diagnostic benchmark suite with its "
                    "hidden holdout rubric, or list the benchmarks and recent "
                    "runs. A run builds the project through the normal loop, "
                    "then grades the model's own tests and 71 holdout checks. "
                    "--scorecard measures the stratified multi-language "
                    "rubrics (python, typescript, rust, go) for the active "
-                   "model's tier and writes scorecard.json.",
+                   "model's tier and writes scorecard.json. `bench submit` packages "
+                   "one run as a redacted, reproducible open leaderboard entry "
+                   "or compares imported Aider, OpenCode and Claude Code "
+                   "reports.",
         "keywords": ["benchmark", "bench", "suite", "holdout", "rubric",
                      "score", "compare models", "recent runs", "scorecard",
-                     "stratified", "tiers", "languages"],
+                     "stratified", "tiers", "languages", "leaderboard",
+                     "submit", "aider", "opencode", "claude code", "vram"],
         "examples": [
             "pedacito bench --list",
             "pedacito bench --recent",
@@ -3094,6 +3162,8 @@ CLI_COMMANDS = [
             "pedacito bench compare before.json after.json --strict",
             "pedacito bench --scorecard --dry-run --json",
             "pedacito bench --scorecard --out scorecard.json",
+            "pedacito bench submit --from-run benchmarks/run.json --out submission.json",
+            "pedacito bench submit --import-harness aider .aider.results.json --table",
         ],
         "flags": [
             {"flag": "BENCHMARK",
@@ -3117,6 +3187,31 @@ CLI_COMMANDS = [
             {"flag": "--dry-run",
              "help": "with --scorecard: print the stratified plan offline; "
                      "no model run, no write"},
+            {"flag": "--from-run FILE",
+             "help": "with submit: read a stored benchmark run or report "
+                     "JSON and build the leaderboard entry"},
+            {"flag": "--import-harness NAME FILE",
+             "help": "with submit: adapt a report from aider, opencode, "
+                     "claude-code or generic"},
+            {"flag": "--out FILE",
+             "help": "with submit: write the entry here (default "
+                     "leaderboard_submission.json)"},
+            {"flag": "--table",
+             "help": "with submit: render a Markdown cross-harness table "
+                     "instead of writing JSON"},
+            {"flag": "--model-id ID",
+             "help": "with submit: override the model id from the report"},
+            {"flag": "--quantization NAME",
+             "help": "with submit: record the quantization (for example "
+                     "q4_k_m)"},
+            {"flag": "--gpu-name NAME",
+             "help": "with submit: record the GPU name"},
+            {"flag": "--vram-gb GB",
+             "help": "with submit: record the GPU's VRAM"},
+            {"flag": "--harness-version VERSION",
+             "help": "with submit: record the harness version"},
+            {"flag": "--benchmark-suite NAME",
+             "help": "with submit: record the benchmark suite name"},
             {"flag": "--max-prompt-growth FRAC",
              "help": "compare: allowed prompt-token growth (default 0)"},
             {"flag": "--max-time-growth FRAC",
@@ -5818,6 +5913,17 @@ _SETTING_KEYWORDS = {
                            "remote session timeout", "token expiry"],
     "remote_read_only": ["remote read only", "remote review", "read only "
                          "remote", "remote write", "remote_write"],
+    "kv_cache_persist": ["persistent kv cache", "kv cache", "save kv cache",
+                          "warm start", "slot cache", "prefix cache"],
+    "draft_model": ["speculative decoding", "draft model", "spec decode",
+                    "prompt lookup", "model draft"],
+    "draft_profile": ["draft profile", "speculative profile",
+                      "draft model server"],
+    "prefix_affinity_routing": ["prefix affinity", "prefix routing",
+                                "warm server", "affinity routing"],
+    "allowed_read_roots": ["external read", "external folder", "read outside",
+                            "outside the project", "external file read",
+                            "allowed read roots", "read another folder"],
 }
 
 
@@ -6168,6 +6274,7 @@ _ES_SUMMARIES = {
     "cli:deps": "Muestra e instala los extras opcionales de Pedacito (vision, browser, keyring, full). La instalación es pipx inject (o pip install), siempre sin shell y solo tras tu confirmación.",
     "cli:tune": "Analiza sin conexión las trayectorias redactadas del proyecto y propone guardrails procedimentales como un diff de skill legible. Por defecto es un simulacro; --optimize aplica la puerta de evaluación dev/holdout (mejora en dev >= --min-delta y sin regresión en holdout) y --apply escribe el archivo .md/.txt. Nunca muta código de ejecución.",
     "cli:scorecard": "Imprime una tabla resumen Markdown de un scorecard.json estratificado multilenguaje (niveles 4b-9b, 24b-32b-moe, hosted-frontier; lenguajes python, typescript, rust, go). Totalmente sin conexión; la tarjeta la escribe `pedacito bench --scorecard`.",
+    "cli:bench": "Ejecuta la suite de benchmarks de diagnóstico, o empaqueta una ejecución como entrada abierta de clasificación con pass@1, primera aplicación limpia, tokens por tarea resuelta, reloj de pared, aciertos de caché KV y VRAM máxima. --submit redacta y verifica secretos antes de escribir en local; --table compara informes de Aider, OpenCode y Claude Code sin subir nada.",
     "gui:optional-extras": "Vision (Pillow), Browser (Playwright) y Keyring son paquetes opcionales. La CLI y el diálogo de Ajustes muestran el estado de cada extra y lo instalan con pipx inject (o pip install), siempre tras tu confirmación y nunca a través de un shell.",
 }
 

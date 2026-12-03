@@ -750,6 +750,15 @@ _NO_EDIT_TASK_RE = re.compile(
     r"(?=\s*(?:$|[.,;:!?\n]))"
     r"|\band\s+report\s+only(?=\s*(?:$|[.,;:!?\n]))")
 
+_INFORMATIONAL_TASK_RE = re.compile(
+    r"(?i)^\s*(?:what|why|how|when|where|who|which|explain|describe|"
+    r"summarize|summarise|tell\s+me|show\s+me|can\s+you\s+explain|"
+    r"could\s+you\s+explain)\b")
+_EDIT_INTENT_RE = re.compile(
+    r"(?i)\b(?:add|change|edit|fix|implement|modify|remove|refactor|"
+    r"rewrite|update|create|delete|rename|write|replace|move|convert|"
+    r"migrate|optimize|optimise|build)\b")
+
 
 def _report(results, dry_run: bool):
     """Print one reconciled edit-result line per file to stderr, with the
@@ -933,7 +942,9 @@ def _recover_no_edit_reply(root: Path, agent, task: str, gathered: str,
     A task that asks for no edits at all ("report only", "do not edit") is
     already answered: one more model call cannot produce blocks it forbade,
     so the recovery is skipped and the prose answer stands."""
-    if _NO_EDIT_TASK_RE.search(task or ""):
+    if (_NO_EDIT_TASK_RE.search(task or "")
+            or (dry_run and _INFORMATIONAL_TASK_RE.search(task or "")
+                and not _EDIT_INTENT_RE.search(task or ""))):
         return None
     asked = _read_requests(reply)
     for _round in range(_MAX_RECOVERY_ROUNDS):
@@ -1562,7 +1573,8 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
                       stats=stats, tests_ok=res.tests_green,
                       budget_hit=bool(getattr(res, "stop_reason", "") in (
                           "max_task_seconds", "max_task_completion_tokens",
-                          "max_total_model_calls")))
+                          "max_total_model_calls")),
+                      budget_reason=str(getattr(res, "stop_reason", "") or ""))
 
 
 def _bind_task_checkpoints(tr, pre_entry, post_entry) -> None:
@@ -2040,6 +2052,10 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
     when given, replaces the default edit brief (used to implement scaffold
     stubs rather than edit existing code)."""
     when = workspace.stamp()
+    # Keep the hidden-reasoning fallback through retries/rebuilds within this
+    # task, but don't carry it into the user's next independent task.
+    if hasattr(client, "_disable_thinking_after_empty"):
+        client._disable_thinking_after_empty = False
     wants_write = apply or review
     if (_loop_attr("_static_enabled", _static_enabled)(cfg) and not getattr(cfg, "_auto_step", 0)
             and getattr(cfg, "_static_baseline", None) is None):
@@ -2551,6 +2567,8 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                       findings=findings, stats=stats, tests_ok=tests_ok,
                       tests_preexisting_only=tests_preexisting_only,
                       budget_hit=bool(getattr(agent, "_task_budget_hit", False)),
+                      budget_reason=str(getattr(agent, "_task_budget_hit", "")
+                                        or ""),
                       clauses=clauses, clause_texts=clause_texts,
                       unaccepted=unaccepted, ok=task_ok)
 

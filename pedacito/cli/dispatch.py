@@ -19,6 +19,21 @@ _SKIP_OVERRIDE_NAMES = frozenset({
 })
 
 
+def _task_budget_stop_label(reason: str) -> str:
+    """Human-readable stop label that preserves which task cap was hit."""
+    if "max_task_completion_tokens" in (reason or ""):
+        return "max-task-completion-tokens"
+    if "max_total_model_calls" in (reason or ""):
+        return "max-total-model-calls"
+    return "max-minutes"
+
+
+def _ask_reply_for_stdout(reply: str, applied: bool) -> str:
+    """Drop edit-protocol output after application, retaining any prose."""
+    text = str(reply or "")
+    return text.split("--- FILE:", 1)[0].rstrip() if applied else text
+
+
 def _sync_runtime_overrides():
     if _RUNTIME is None:
         return
@@ -457,6 +472,14 @@ def _main(argv=None) -> int:
     # (install-method detection is purely local).
     if args.cmd == "deps":
         return _cmd_deps(args)
+    # Data export and foundry operations own their lightweight config reads;
+    # dataset construction is fully offline and does not require a model.
+    if args.cmd == "dataset":
+        return _cmd_dataset(args)
+    if args.cmd == "train":
+        return _cmd_train(args)
+    if args.cmd == "distill":
+        return _cmd_distill(args)
     # `models` and `profile` read hardware/measurement state and must work on
     # a machine with no valid config (they only inspect the active profile).
     if args.cmd == "bundle":
@@ -1036,9 +1059,29 @@ def _main(argv=None) -> int:
                     locals_ref["last_result"] = tr
                     return tr
                 return code
-            tr = loop.run_task(root, cfg, client, agent, idx, task,
-                               apply=want_apply, review=_wants_review(args, cfg),
-                               images=cli_images or None)
+            echo_stream = getattr(client, "echo_stream", None)
+            suppress_protocol_stream = bool(
+                args.cmd == "ask" and want_apply and echo_stream
+                and not getattr(args, "rpc", False))
+            if suppress_protocol_stream:
+                # Applied edit blocks are protocol, not user-facing prose.
+                # Buffer the answer so a clean apply cannot leak raw markers
+                # before the parser has a chance to consume them.
+                client.echo_stream = False
+            try:
+                tr = loop.run_task(root, cfg, client, agent, idx, task,
+                                   apply=want_apply,
+                                   review=_wants_review(args, cfg),
+                                   images=cli_images or None)
+            finally:
+                if suppress_protocol_stream:
+                    client.echo_stream = echo_stream
+            if suppress_protocol_stream and not getattr(args, "json", False):
+                reply = _ask_reply_for_stdout(
+                    getattr(tr, "reply", ""),
+                    bool(getattr(tr, "applied", False)))
+                if reply:
+                    print(reply)
             locals_ref["last_result"] = tr
             idx = tr.idx
             agent.index = idx
@@ -1267,11 +1310,9 @@ def _main(argv=None) -> int:
                     elog.emit("exit", code=1)
                     return _finish(1, ok=False)
                 if getattr(tr, "budget_hit", False):
-                    # The task stopped because it exhausted its wall-clock or
-                    # output-token budget (--max-minutes / max_task_seconds):
-                    # say so plainly and exit non-zero -- a run that was cut
-                    # short is not a clean finish even when some edits landed.
-                    print("stopped: max-minutes (task budget exhausted)",
+                    reason = str(getattr(tr, "budget_reason", "") or "")
+                    stopped = _task_budget_stop_label(reason)
+                    print(f"stopped: {stopped} (task budget exhausted)",
                           file=sys.stderr)
                     elog.emit("exit", code=1)
                     return _finish(1, ok=False)

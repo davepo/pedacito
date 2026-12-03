@@ -19,6 +19,14 @@ from pedacito.config import Config
 from pedacito.edits import Edit, apply_edits
 
 
+def test_starter_gitignore_excludes_python_bytecode(tmp_path):
+    (tmp_path / ".git").mkdir()
+    workspace.ensure(tmp_path)
+    entries = (tmp_path / ".gitignore").read_text(encoding="utf-8")
+    assert "__pycache__/" in entries
+    assert "*.pyc" in entries
+
+
 # ------------------------------------------------------------------ redaction
 def test_redact_masks_provider_tokens_keys_and_assignments():
     text = ("key = sk-abcdefghijklmnopqrstuvwxyz0123456789\n"
@@ -38,6 +46,29 @@ def test_redact_leaves_ordinary_code_and_placeholders_alone():
             'api_key = "your-api-key-here"\nsecret = os.environ["SECRET"]\n'
             'password = "<password>"\nkey = "aaaaaaaaaaaaaaaaaaaa"\n'
             "def token_count(text): return len(text)\n")
+    assert safety.redact(code) == code
+
+
+def test_redact_masks_unquoted_assignments_and_prose():
+    text = ("password=mySuperSecretValue99\n"
+            "password: mySuperSecretValue99\n"
+            "API_SECRET=supersecretvalue123456\n"
+            "Confirm the password is mySuperSecretValue99.\n")
+    out = safety.redact(text)
+    assert "mySuperSecretValue99" not in out
+    assert "supersecretvalue123456" not in out
+    assert out.count("[REDACTED]") == 4
+    assert "Confirm the password is [REDACTED]." in out
+
+
+def test_redact_unquoted_leaves_code_paths_and_placeholders_alone():
+    code = ("password = get_password()\n"
+            "token = None\n"
+            "API_SECRET=your_api_secret_value\n"
+            "password=myPassword1\n"
+            "token=https://example.com/abcdefghijklmnopqrstuvwxyz\n"
+            "secret=/etc/passwd\n"
+            "client_secret=AAAAAAAAAAAAAAAA\n")
     assert safety.redact(code) == code
 
 

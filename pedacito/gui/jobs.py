@@ -982,7 +982,7 @@ def run_calibrate(job: Job, opts: dict) -> None:
 
 
 def run_calibrate_all(job: Job, opts: dict) -> None:
-    """`pedacito calibrate --all` for the GUI: every LOCAL profile in turn,
+    """Calibrate requested LOCAL profiles in the GUI, or all when unspecified,
     hosted profiles excluded, fresh cards skipped unless `recalibrate`, and
     with `stale_only` only profiles whose card is missing or stale.
     Each card is saved as soon as it finishes and the model is unloaded
@@ -1002,18 +1002,26 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                            warn_budgets=False)
     names = [n for n in (base.profiles or {})
              if not roles.profile_is_hosted(base, n)]
+    requested = opts.get("profiles")
+    if requested is not None:
+        selected = {n for n in requested if isinstance(n, str)}
+        names = [n for n in names if n in selected]
     todo = _todo_profiles(names, root, recalibrate=recalibrate,
                           stale_only=stale_only)
     if not todo:
-        state = "every local profile already has a fresh card" if names else \
-            "no local profiles are configured (hosted provider models use " \
-            "provider-table defaults)"
+        if names:
+            state = "every selected local profile already has a fresh card"
+        elif requested is not None:
+            state = "none of the requested profiles is an eligible local profile"
+        else:
+            state = ("no local profiles are configured (hosted provider "
+                     "models use provider-table defaults)")
         hint = ""
         if names and stale_only:
-            hint = " \u2014 no local profile has a missing or stale card. Tick " \
+            hint = " \u2014 no selected local profile has a missing or stale card. Tick " \
                    "\u201cRe-calibrate\u201d to measure every one again."
         elif names:
-            hint = " \u2014 every local profile already has a fresh card. Tick " \
+            hint = " \u2014 every selected local profile already has a fresh card. Tick " \
                    "\u201cRe-calibrate\u201d to measure again."
         STATE.add_message(
             "system", "No local profiles need calibration"
@@ -1094,8 +1102,8 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
     fail_note = (f" ({len(failed)} failed: {', '.join(failed)})"
                  if failed else "")
     STATE.add_message(
-        "system", f"Calibrate-all finished: {done} of {len(todo)} local "
-        f"profile(s) calibrated{fail_note}.", kind="calibrated")
+        "system", f"Calibration batch finished: {done} of {len(todo)} selected "
+        f"local profile(s) calibrated{fail_note}.", kind="calibrated")
 
 
 def _todo_profiles(names, root, *, recalibrate, stale_only):

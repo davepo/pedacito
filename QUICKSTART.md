@@ -945,6 +945,8 @@ pedacito bench --recent                                # past runs, no model nee
 pedacito bench rpn_expression_calc                     # one benchmark
 pedacito bench all --json --strict                     # all six, CI-friendly
 pedacito bench rpn_expression_calc --dir ~/benchmarks  # choose the output root
+pedacito bench submit --from-run benchmarks/run.json --out submission.json
+pedacito bench submit --import-harness aider .aider.results.json --table
 ```
 
 Each run builds the project through the normal Pedacito loop, then grades the
@@ -953,6 +955,14 @@ scorecard (tests passed, rubric checks, tokens, duration and report path) goes t
 stdout. `--json` prints a structured result for scripts, and `--strict` exits 1
 unless both the model tests and the holdout rubric pass. `--list` and `--recent`
 need no model server or `vram_gb`.
+
+`pedacito bench submit` writes the open small-model leaderboard entry locally:
+`pass@1`, first-apply-clean rate, tokens per solved task, wall clock, KV-cache
+hit percentage and peak VRAM, plus a deterministic provenance hash. It imports
+Aider, OpenCode, Claude Code or generic JSON with `--import-harness`, renders a
+cross-harness table with `--table`, and redacts and scans every field before an
+atomic write. Nothing is uploaded, and `bench_container/` offers an optional
+reproducible container for running the same suite on a clean machine.
 
 The CLI also measures a model with `pedacito calibrate` and `pedacito eval`,
 which are described in the [model guide](MODEL_GUIDE.md#how-to-measure).
@@ -1301,6 +1311,9 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito recipe list\|show\|run NAME` | List, show or run a parameterised prompt recipe. Bundled `review-pr`, `add-tests`, `fix-lint`, `explain-arch`; project recipes in `.pedacito/recipes/*.toml`. `--var K=V` fills placeholders, `--dry-run` prints the rendered prompt offline, `--json` is machine-readable |
 | `pedacito eval` | Score the harness on fixture repositories. Use `--baseline` as a gate |
 | `pedacito bench [BENCHMARK\|all]` | Run the six diagnostic benchmarks and holdout rubric. `--list`/`--recent` are free; `--json`/`--strict` for CI |
+| `pedacito dataset [SOURCES...] --out DIR` | Filter, deduplicate, secret-redact, and split verified trajectories into ChatML, ShareGPT, or tool-call JSONL datasets |
+| `pedacito train MODEL --backend B --dataset-dir DIR --output DIR --license ID` | Plan or run optional-extra QLoRA fine-tuning (Unsloth, MLX-LM, LLaMA-Factory, Axolotl) with VRAM/license checks and eval-gated promotion |
+| `pedacito distill --teacher-profile PROFILE --task TEXT [--root DIR] [--max-cost USD]` | Run cost-capped hosted teacher distillation verified through deterministic gates into local trajectories |
 | `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Run the deterministic prompt-injection corpus against Pedacito's own guards (offline, scores 1.0 in CI); `--mode live` runs it against a configured model |
 | `pedacito artifacts audit [PROJECT] [--json]` | Scan `.pedacito/` state for unredacted secrets and sensitive filenames; exit 0 clean, 1 findings |
 | `pedacito memory PROJ` | List, add, or forget remembered facts; `--consolidate` compacts session history into a handoff |

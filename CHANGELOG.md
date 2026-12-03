@@ -2,6 +2,48 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.7.0 — 2026-12-02
+
+Release delivering **v0.7.0** trajectory curation & optional fine-tuning/distillation, open small-model leaderboard tooling, persistent prefix KV-cache & inference optimizations, Linux desktop hardening, live Settings calibration sync, How/Help synthesis fixes, and permission-gated read-only external path access. Core installs remain pure Python 3.11+ with zero ML or WebView dependency bloat.
+
+### Trajectory Dataset Curation, Optional Fine-Tuning & Teacher Distillation (WP-7001)
+
+- **`pedacito dataset` (`pedacito/dataset.py`)**: filters, deduplicates, secret-redacts (`safety.redact` + `security.scan_text_for_secrets`), and splits verified `.pedacito/trajectories/` runs into deterministic `train.jsonl` and `val.jsonl` exports in `chatml`, `sharegpt`, or `tool_calls` format, fully offline by default.
+- **`pedacito train` (`pedacito/foundry.py`)**: plans (`--dry-run`) or runs (`--yes`) optional-extra QLoRA fine-tuning via `train-unsloth`, `train-mlx`, `train-llama_factory`/`train-llamafactory`, or `train-axolotl` (`pyproject.toml` optional extras only — never imported by core). Enforces base-model license/provenance checks, VRAM fit checks, argv-only subprocess execution, and eval-gated model promotion (`train_backend` config setting).
+- **`pedacito distill` (`pedacito/foundry.py`)**: runs cost-capped (`distill_max_cost_usd`, `--max-cost`) hosted-teacher distillation whose outputs are verified through Pedacito's deterministic gates and stored locally as redacted trajectories.
+
+### Open Small-Model Leaderboard & Cross-Harness Benchmark Suite (WP-7002)
+
+- **`pedacito bench submit` (`pedacito/leaderboard.py`, `pedacito/cli/cmd_tools.py`)**: builds, validates, redacts, and writes local small-model leaderboard entries (`pass@1`, `first_apply_clean`, `tokens_per_solved`, `wall_clock_s`, `kv_cache_hit_pct`, `peak_vram_gb`, and deterministic `provenance_sha256`).
+- **Cross-harness adapters & container (`pedacito/leaderboard.py`, `bench_container/`)**: `--import-harness` adapts `aider`, `opencode`, `claude-code`, and `generic` JSON runs; `--table` renders a cross-harness Markdown comparison table offline; `bench_container/` provides an optional reproducible Docker runner.
+
+### Persistent Prefix KV Cache, Speculative Decoding & Flag Advisor (WP-7003)
+
+- **Persistent prefix KV cache (`pedacito/kv_persist.py`, `pedacito/llm/client.py`)**: opt-in (`kv_cache_persist = false` by default) save/restore over llama.cpp's slot API (`POST /slots/{id}?action=save|restore`) keyed by the SHA-256 of the stable `messages[0:2]` prefix (`<sha256[:16]>.bin`, pure hex, zero path traversal), time-boxed (≤ 5 s) and best-effort.
+- **Speculative decoding, prefix-affinity routing & server flag advisor (`pedacito/inference_opt.py`)**: opt-in `draft_model` / `draft_profile` and `prefix_affinity_routing` settings; `check_speculative_fit` validates target + draft + KV VRAM fit; `record_speculative_acceptance` emits `speculative_telemetry` events from llama.cpp `draft_n` / `draft_n_accepted` timings; `select_prefix_affinity_server` prefers warm servers holding a matching prefix; `advise_server_flags` (`pedacito profile --advise`) recommends `-ngl`, `-ctk`/`-ctv`, `-fa`, and `--n-cpu-moe` offline, abstaining when VRAM is unknown.
+
+### Linux Desktop Packaging & Qt/GTK Hardening (WP-7004)
+
+- **Linux `pedacito[desktop]` extras (`pyproject.toml`, `pedacito/deps.py`, `pedacito/gui/desktop.py`)**: adds `pywebview[qt]>=5.0` on Linux for `desktop`, plus explicit `desktop-qt` and `desktop-gtk` extras, a Linux WebView preflight probe with actionable install/system-site-packages diagnostics, and Qt/GTK context-menu hardening with automatic fallback to the browser GUI.
+
+### Live Settings Calibration Sync, Calibrate Multiple & `inkling` Defaults (WP-7005)
+
+- **Live GUI calibration sync & multi-profile picker (`pedacito/gui/jobs.py`, `pedacito/gui/server.py`, `pedacito/gui/static/settings.js`)**: live status/progress updates while calibrating in Settings and a **Calibrate Multiple** picker for selecting specific local profiles, with full 7-locale UI parity.
+- **`inkling` model family defaults (`pedacito/arch_defaults.py`)**: adds `inkling` (`inkling`, `inklingmoe`, `inkling2`) sampling/context presets and GGUF architecture mappings.
+
+### How/Help Hosted Model Synthesis & Layout Fixes (WP-7006)
+
+- **Hosted `pedacito how` synthesis & GUI layout (`pedacito/how.py`, `pedacito/gui/static/app.css`, `app.js`)**: skips local `/models` HTTP preflight for hosted/native-transport providers (preventing spurious failures with Gemini/Anthropic/OpenAI Responses), normalizes `models/` prefixes, fixes `#howPane` / `#composer` flex sizing, and adds a `clearHow()` thread guard.
+
+### Permission-Gated Read-Only External Path Access (WP-7007)
+
+- **`CAT_EXTERNAL_READ` & `allowed_read_roots` (`pedacito/security.py`, `pedacito/tools.py`, `pedacito/config/schema.py`)**: supports explicit read-only `read`, `find`, and `grep` access outside the project root when authorized via trusted `allowed_read_roots` (`EXEC_FIELDS`) or the GUI/TUI/RPC Permission Broker (`Allow for This Run` or per-project user-state `Always Allow` in `external_read_roots.json`), while keeping writes/edits/codemods strictly project-confined, refusing broad roots (`/`, drive/UNC roots, home dir), and enforcing `is_sensitive_path` and `realpath()` symlink containment.
+
+### Final Release Gate, Optimization & Hygiene (WP-7008)
+
+- **Zero core bloat & release verification (`tests/test_v070_release_gate.py`, `pedacito/llm/client.py`)**: verified `pyproject.toml` core dependencies remain strictly the 5 base packages with zero ML/WebView cold-import leakage, aligned `_no_system_role` folding before `_slot_cache_restore`, added deterministic warm-start KV-cache TTFT and speculative-acceptance gate tests, and verified `quality_gate.py --all`, `ruff`, i18n/a11y/docs integrity, and the full test suite.
+- **Version**: `pyproject.toml` and `pedacito/__init__.py` bumped to `0.7.0`.
+
 ## v0.6.0 — 2026-12-01
 
 Release shipping the **v0.6.0** index, workspace, agent-orchestration, editor, telemetry, team-policy, localization and accessibility work together. Each part is opt-in or additive, and existing commands and config keys keep their behaviour.

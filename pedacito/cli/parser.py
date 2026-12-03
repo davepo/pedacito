@@ -1406,8 +1406,12 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     prof_action.add_argument("--reset", action="store_true",
                              help="drop cached measurements and set an "
                                   "explicit auto_tune = true to false")
+    prof_action.add_argument("--advise", action="store_true",
+                             help="recommend hardware-aware server flags "
+                                  "(-ngl, -fa, KV quant, MoE) for the active "
+                                  "model; offline, no model call")
     p_profile.add_argument("--json", action="store_true",
-                           help="print structured JSON (show/run)")
+                           help="print structured JSON (show/run/advise)")
     p_profile.add_argument("--config", metavar="FILE")
     p_profile.add_argument("--profile", metavar="NAME")
 
@@ -1844,6 +1848,32 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                          help=i18n.t("cli.bench.opt.languages"))
     p_bench.add_argument("--dry-run", dest="dry_run", action="store_true",
                          help=i18n.t("cli.bench.opt.dry_run"))
+    # WP-7002: build, validate, redact and write an open leaderboard entry.
+    p_bench.add_argument("--from-run", dest="from_run", metavar="FILE",
+                         default=None,
+                         help=i18n.t("cli.bench.opt.from_run"))
+    p_bench.add_argument("--import-harness", dest="import_harness",
+                         nargs=2, metavar=("NAME", "FILE"), default=None,
+                         help=i18n.t("cli.bench.opt.import_harness"))
+    p_bench.add_argument("--table", action="store_true",
+                         help=i18n.t("cli.bench.opt.table"))
+    p_bench.add_argument("--model-id", dest="model_id", metavar="ID",
+                         default="",
+                         help=i18n.t("cli.bench.opt.model_id"))
+    p_bench.add_argument("--quantization", metavar="NAME", default="",
+                         help=i18n.t("cli.bench.opt.quantization"))
+    p_bench.add_argument("--gpu-name", dest="gpu_name", metavar="NAME",
+                         default="",
+                         help=i18n.t("cli.bench.opt.gpu_name"))
+    p_bench.add_argument("--vram-gb", dest="vram_gb", type=_finite_fraction,
+                         default=0.0, metavar="GB",
+                         help=i18n.t("cli.bench.opt.vram_gb"))
+    p_bench.add_argument("--harness-version", dest="harness_version",
+                         metavar="VERSION", default="",
+                         help=i18n.t("cli.bench.opt.harness_version"))
+    p_bench.add_argument("--benchmark-suite", dest="benchmark_suite",
+                         metavar="NAME", default="",
+                         help=i18n.t("cli.bench.opt.benchmark_suite"))
 
     p_tune = sub.add_parser("tune", help=t("cli.cmd.tune"))
     p_tune.add_argument("project", nargs="?", default=None,
@@ -1941,6 +1971,49 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_deps.set_defaults(apply=False, review=False, no_review=True,
                         refine=False, plan=False, no_plan=True,
                         resume=False, jsonl=False, rpc=False)
+
+    p_dataset = sub.add_parser("dataset", help=t("cli.cmd.dataset"))
+    p_dataset.add_argument("sources", nargs="*", default=["."],
+                           help="trajectory JSON files, trajectory directories, or project roots")
+    p_dataset.add_argument("--out", required=True, metavar="DIR",
+                           help="output directory for train.jsonl and val.jsonl")
+    p_dataset.add_argument("--format", choices=("chatml", "sharegpt", "tool_calls"),
+                           default="chatml", dest="dataset_format")
+    p_dataset.add_argument("--include-unverified", action="store_true")
+    p_dataset.add_argument("--edit-format", action="append", default=[])
+    p_dataset.add_argument("--min-turns", type=int, default=2)
+    p_dataset.add_argument("--max-tokens", type=int, default=0)
+    p_dataset.add_argument("--val-ratio", type=float, default=0.1)
+    p_dataset.add_argument("--seed", type=int, default=42)
+    p_dataset.add_argument("--no-dedupe", action="store_true")
+    p_dataset.add_argument("--json", action="store_true")
+
+    p_train = sub.add_parser("train", help=t("cli.cmd.train"))
+    p_train.add_argument("base_model", help="base model identifier")
+    p_train.add_argument("--backend", choices=("unsloth", "mlx", "llama_factory", "axolotl"),
+                         default=None)
+    p_train.add_argument("--dataset-dir", required=True, metavar="DIR")
+    p_train.add_argument("--output", required=True, metavar="DIR")
+    p_train.add_argument("--qlora-r", type=int, default=16)
+    p_train.add_argument("--max-seq-len", type=int, default=8192)
+    p_train.add_argument("--license", dest="license_id", default="")
+    p_train.add_argument("--yes", action="store_true")
+    p_train.add_argument("--dry-run", action="store_true")
+    p_train.add_argument("--timeout", type=int, default=14400)
+    p_train.add_argument("--config", metavar="FILE")
+    p_train.add_argument("--profile", metavar="NAME")
+    p_train.add_argument("--root", default=None)
+    p_train.add_argument("--json", action="store_true")
+
+    p_distill = sub.add_parser("distill", help=t("cli.cmd.distill"))
+    p_distill.add_argument("--teacher-profile", required=True)
+    p_distill.add_argument("--task", action="append", required=True, metavar="TEXT")
+    p_distill.add_argument("--max-cost", type=float, default=None, metavar="USD")
+    p_distill.add_argument("--dry-run", action="store_true")
+    p_distill.add_argument("--config", metavar="FILE")
+    p_distill.add_argument("--profile", metavar="NAME")
+    p_distill.add_argument("--root", default=None)
+    p_distill.add_argument("--json", action="store_true")
 
     return ap
 

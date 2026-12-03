@@ -4017,17 +4017,55 @@ POST_ROUTES["/api/calibrate"] = _models_calibrate
 
 @post("/api/calibrate/all")
 def _calibrate_all(q, body):
-    """Calibrate every LOCAL profile in turn as one background job. Hosted
-    profiles are excluded; `recalibrate` re-measures fresh cards too and
-    `stale_only` calibrates only local profiles whose card is missing or
-    stale. The modal polls /api/state's `calibration` map for progress."""
+    """Calibrate selected local profiles, or all when `profiles` is omitted.
+
+    Hosted profiles are excluded; `recalibrate` re-measures fresh cards too
+    and `stale_only` calibrates only profiles whose card is missing or stale.
+    An explicit selection that leaves no eligible local profile is refused
+    instead of spawning a job that silently does nothing.
+    """
     recalibrate = bool(body.get("recalibrate"))
     stale_only = bool(body.get("stale_only"))
     mode = "full" if str(body.get("mode", "")) == "full" else "quick"
-    job = jobs.spawn("calibrate", "calibrating all local profiles",
+    requested = body.get("profiles")
+    if isinstance(requested, list):
+        from .. import roles
+        selected = [name for name in requested if isinstance(name, str)]
+        with STATE.lock:
+            root = STATE.root
+        try:
+            base = config_mod.load(root=root, require_hardware=False,
+                                   warn_budgets=False)
+        except ConfigError:
+            base = config_mod.Config()
+        known = set((base.profiles or {}))
+        unknown = [name for name in selected if name not in known]
+        hosted_names = [name for name in selected
+                        if name in known and roles.profile_is_hosted(base, name)]
+        valid = [name for name in selected
+                 if name in known and name not in hosted_names]
+        if not valid:
+            reasons = []
+            if not selected:
+                reasons.append("no profiles were selected")
+            if unknown:
+                reasons.append("unknown: " + ", ".join(unknown))
+            if hosted_names:
+                reasons.append("hosted, calibration is local-only: "
+                               + ", ".join(hosted_names))
+            return 400, {"ok": False,
+                         "detail": "No valid local profile(s) matched: "
+                                   + "; ".join(reasons)}
+        profiles = valid
+    else:
+        profiles = None
+    title = ("calibrating selected local profiles" if profiles is not None
+             else "calibrating all local profiles")
+    job = jobs.spawn("calibrate", title,
                      lambda j: jobs.run_calibrate_all(
                          j, {"recalibrate": recalibrate, "mode": mode,
-                             "stale_only": stale_only}))
+                             "stale_only": stale_only,
+                             "profiles": profiles}))
     return _busy_reply(job)
 
 
@@ -4678,13 +4716,20 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         jobs.spawn("project", "opening project",
                    lambda job: jobs.open_project(path, profile or ""))
     if not browser_only:
-        from . import desktop as desktop_mod
-        available, reason = desktop_mod.desktop_available()
-        if available:
+        desktop_mod = None
+        try:
+            from . import desktop as desktop_mod
+            available, reason = desktop_mod.desktop_available()
+        except Exception as exc:
+            available, reason = False, str(exc)
+        if available and desktop_mod is not None:
             DESKTOP_ACTIVE = True
             try:
                 result = desktop_mod.launch(srv, url, project=project,
                                             profile=profile)
+            except Exception as exc:
+                result = "failed"
+                reason = str(exc)
             finally:
                 DESKTOP_ACTIVE = False
             if result == "started":
@@ -4693,7 +4738,10 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
                 uninstall_tee(originals)
                 STATE.bus.close()
                 return
-            print(_desktop_notice(), file=sys.stderr)
+            if not reason:
+                get_err = getattr(desktop_mod, "last_launch_error", None)
+                reason = get_err() if callable(get_err) else ""
+            print(_desktop_notice(reason), file=sys.stderr)
         else:
             print(_desktop_notice(reason), file=sys.stderr)
     if open_browser:
@@ -4710,7 +4758,9 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         uninstall_runner()
         uninstall_tee(originals)
         STATE.bus.close()
-        srv.shutdown()
+        # serve_forever() ran on this thread and has already exited (notably
+        # after Ctrl-C). BaseServer.shutdown() waits for that loop to signal
+        # its completion and deadlocks when called from the serving thread.
         srv.server_close()
 
 
@@ -4720,6 +4770,7 @@ def _desktop_notice(reason: str = "") -> str:
         lang = STATE.user_language()
     except Exception:
         lang = "en"
-    if reason:
-        return i18n.t("gui.desktop.unavailable", lang=lang, reason=reason)
+    clean = " ".join(str(reason or "").splitlines()).strip()
+    if clean:
+        return i18n.t("gui.desktop.unavailable", lang=lang, reason=clean)
     return i18n.t("gui.desktop.fallback", lang=lang)

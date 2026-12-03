@@ -44,6 +44,8 @@ GITIGNORE_ENTRIES = (
     ".pedacito.toml",
     "pedacito.toml",
     "pytest-of-*/",
+    "__pycache__/",
+    "*.pyc",
 )
 
 IGNORE_TEMPLATE = """\
@@ -146,12 +148,14 @@ def _add_to_gitignore(root: Path) -> None:
     if not to_add:
         return
 
+    has_header = any(ln.strip() == "# Pedacito" for ln in text.splitlines())
     with gi.open("a", encoding="utf-8") as fh:
         if text and not text.endswith("\n"):
             fh.write("\n")
-        if text:
-            fh.write("\n")           # blank separator
-        fh.write("# Pedacito\n")
+        if not has_header:
+            if text:
+                fh.write("\n")           # blank separator
+            fh.write("# Pedacito\n")
         for e in to_add:
             fh.write(f"{e}\n")
     n = len(to_add)

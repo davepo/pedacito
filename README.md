@@ -2,7 +2,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.6.0-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.7.0-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -61,6 +61,20 @@ Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
 
+## What's new in 0.7.0
+
+**v0.7.0** adds trajectory curation and opt-in fine-tuning/distillation, open small-model leaderboard tooling, persistent prefix KV caching and speculative-decoding optimizations, Linux desktop hardening, live Settings calibration sync, How/Help hosted-model fixes, and permission-gated read-only external path access — while keeping core installs pure Python with zero ML or WebView bloat:
+
+| Feature | Summary | Docs link |
+|---|---|---|
+| **Trajectory dataset, train & distill (v0.7.0)** | `pedacito dataset` filters, deduplicates, redacts and splits verified trajectories (`chatml`, `sharegpt`, `tool_calls`). `pedacito train` plans/runs optional-extra QLoRA fine-tuning (`unsloth`, `mlx`, `llama_factory`, `axolotl`) with license, VRAM and eval gates. `pedacito distill` runs cost-capped (`distill_max_cost_usd`) hosted-teacher distillation into verified local trajectories. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
+| **Open small-model leaderboard (v0.7.0)** | `pedacito bench submit` packages redacted leaderboard entries (`pass@1`, first-apply-clean, tokens/solved, wall clock, KV-cache hit %, peak VRAM, `provenance_sha256`), imports `aider`/`opencode`/`claude-code`/`generic` JSON via `--import-harness`, renders `--table` comparisons offline, and ships `bench_container/` for clean-machine runs. | [USAGE.md](docs/USAGE.md#open-leaderboard-submissions) |
+| **Persistent prefix KV cache & inference opt (v0.7.0)** | Opt-in `kv_cache_persist` saves/restores llama.cpp slot KV caches (`<sha256[:16]>.bin` over `messages[0:2]`). Opt-in `draft_model`/`draft_profile` and `prefix_affinity_routing` add VRAM-checked speculative decoding with acceptance telemetry and prefix-affinity server routing; `pedacito profile --advise` recommends `-ngl`, `-ctk`/`-ctv`, `-fa` and `--n-cpu-moe` offline. | [ARCHITECTURE.md](docs/ARCHITECTURE.md#persistent-prefix-kv-cache-and-inference-optimization-v070) |
+| **Linux desktop hardening (v0.7.0)** | `pedacito[desktop]` includes `pywebview[qt]>=5.0` on Linux alongside `desktop-qt` / `desktop-gtk` extras, a WebView preflight probe with clear diagnostics, Qt/GTK context-menu hardening, and automatic browser fallback. | [INSTALLATION.md](docs/INSTALLATION.md#install) |
+| **Live calibration sync & `inkling` defaults (v0.7.0)** | GUI Settings streams live calibration status, adds a **Calibrate Multiple** profile picker across all 7 UI locales, and adds `inkling` model family/GGUF defaults. | [CONFIG.md](docs/CONFIG.md#persistent-prefix-kv-cache-and-speculative-decoding) |
+| **How/Help hosted synthesis & layout (v0.7.0)** | `pedacito how` skips local `/models` preflight for hosted/native providers, normalizes `models/` prefixes, and fixes `#howPane` / `#composer` flex sizing. | [USAGE.md](docs/USAGE.md#built-in-help-pedacito-how) |
+| **Read-only external path access (v0.7.0)** | `CAT_EXTERNAL_READ` gates explicit out-of-tree `read`/`find`/`grep` behind trusted `allowed_read_roots` (`EXEC_FIELDS`) or the GUI/TUI/RPC Permission Broker, while keeping writes strictly confined to the project root and enforcing sensitive-file and symlink guards. | [SECURITY.md](docs/SECURITY.md#read-only-external-folders) |
+
 ## What's new in 0.6.0
 
 **v0.6.0** is a platform release. It moves the project index to SQLite with FTS5 search, adds multi-repo workspaces, declarative agent personas and resumable workflows, editor extensions over ACP, opt-in telemetry, managed team policy, shared model packs, more UI languages, high-contrast themes and a screen-reader mode:
@@ -107,7 +121,7 @@ Consolidated release combining **v0.5.0** (modular architecture & startup perfor
 | **CI helpers & post-PR watcher (v0.5.2)** | `pdc issue`, `pdc review`, `pdc fix-ci`, and `pdc pr --watch` plus GitHub Actions / GitLab CI recipes. `pr --watch` polls checks and review comments, stages bounded fixes in an isolated worktree, and writes `.pedacito/pr_watch/<pr>/proposal_<id>.json` without ever running `git push`. | [USAGE.md](docs/USAGE.md#ci-helpers-pr-watching-and-the-sdks) |
 | **MCP 2.0, web search & taint mode (v0.5.2)** | MCP `2025-03-26` with OAuth 2.1 + PKCE keyring refresh, `tool_search` deferred loading (≤4 active tools), risk annotations, opt-in sampling/elicitation, and `pdc mcp serve`. Pluggable `web_search` (`searxng`, `brave`, `tavily`, `exa`, `google`, `deepseek`, `ddg`) with SSRF pinning + citations, paired with `taint_mode` quarantine for untrusted observations. | [SECURITY.md](docs/SECURITY.md#mcp-20-pluggable-web-search-and-taint-quarantine-v052) |
 | **Static registries & review artifacts (v0.5.2)** | `pdc pkg search` and `pdc pkg registry list\|add\|remove\|sync` verify tree SHA-256 and capability audits before installing. Interactive HTML/SVG review artifacts (`diff_heatmap`, `coverage`, `diagram`) render in an opaque-origin sandboxed iframe in the GUI and embed via `pdc export --include-artifacts`. | [USAGE.md](docs/USAGE.md#package-registries) |
-| **Standalone desktop app (v0.5.2)** | `pip install "pedacito[desktop]"` and `pdc gui` open a native `pywebview` shell (Windows WebView2 / macOS WKWebView / Linux GTK-Qt) with native file/folder pickers, drag-and-drop paths, and pop-out windows; `pdc gui --browser` forces the browser GUI, and the desktop shell falls back automatically when unavailable. | [INSTALLATION.md](docs/INSTALLATION.md#install) |
+| **Standalone desktop app (v0.5.2)** | `pip install "pedacito[desktop]"` and `pdc gui` open a native `pywebview` shell (Windows WebView2 / macOS WKWebView / Linux Qt via `pywebview[qt]` or `pedacito[desktop-qt]`, or GTK via `pywebview[gtk]`, `pedacito[desktop-gtk]`, or `--system-site-packages`) with native file/folder pickers, drag-and-drop paths, and pop-out windows; `pdc gui --browser` forces the browser GUI, and the desktop shell falls back automatically when unavailable. | [INSTALLATION.md](docs/INSTALLATION.md#install) |
 | **Secure remote workspace & mobile PWA (v0.5.2)** | `pdc serve --host ADDR --allow-remote --tls-self-signed` serves the web GUI/PWA over TLS with one-time 8-char device pairing, short-lived HMAC tokens, CSRF, per-IP rate limiting, and read-only review by default; `pdc connect user@host:/project` opens an argv-only SSH tunnel. | [SECURITY.md](docs/SECURITY.md#secure-remote-workspace--mobile-pwa) |
 | **Model adaptation & stratified scorecard (v0.5.2)** | `pdc tune --from-traces` analyzes redacted trajectories to propose `.md`/`.txt` skill/prompt diffs (never mutating `.py` code) gated by a statistical holdout guard; `pdc bench --scorecard` and `pdc scorecard render` produce stratified `scorecard.json` metrics across `4b-9b`, `24b-32b-moe`, and `hosted-frontier` on Python, TS/JS, Rust, and Go. | [USAGE.md](docs/USAGE.md#model-adaptation-and-the-stratified-scorecard) |
 

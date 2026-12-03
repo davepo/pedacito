@@ -2814,6 +2814,11 @@ def test_streaming_empty_answer_with_hidden_reasoning_disables_thinking(
                                                 "thinking": False}
     assert posts[1]["think"] is False               # Ollama's spelling
     assert client.last_finish_reason == "stop"
+    # A later answer rebuild/retry in the same task must keep the workaround.
+    assert client.chat([{"role": "user", "content": "again"}],
+                       max_tokens=100, stream=True) == "REPORT"
+    assert posts[2]["chat_template_kwargs"] == {
+        "enable_thinking": False, "thinking": False}
 
 
 def test_streaming_empty_answer_retries_are_bounded(monkeypatch):

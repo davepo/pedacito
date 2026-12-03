@@ -56,10 +56,22 @@ headless browser (playwright). Or pick one: `pip install -e ".[vision]"` or
 `pip install -e ".[keyring]"` adds OS keychain support: `api_key = "keyring:<service>/<account>"` and `api_key_keyring` read the key from your keychain instead of a file.
 
 `pip install -e ".[desktop]"` adds the native pywebview desktop shell for
-`pedacito gui` (Windows WebView2 / macOS WKWebView / Linux GTK-Qt), with native
-file/folder pickers, drag-and-drop paths and pop-out windows. `pedacito gui`
-falls back to the browser GUI automatically when the extra (or its WebView
-runtime) is unavailable, and `pdc gui --browser` forces the browser GUI.
+`pedacito gui` (Windows WebView2 / macOS WKWebView / Linux Qt or GTK), with
+native file/folder pickers, drag-and-drop paths and pop-out windows. On
+Windows and macOS, `pywebview` uses the built-in OS WebView2 / WKWebView
+runtime; on **Linux**, `pywebview` requires a Qt WebEngine or GTK/GObject
+WebKit2 binding in the same Python environment:
+
+- `pip install "pedacito[desktop]"` (or `pip install "pedacito[desktop-qt]"` /
+  `pip install "pywebview[qt]"`) installs the Qt WebEngine backend on Linux.
+- For GTK (`WebKit2` / `PyGObject`), install `pip install "pedacito[desktop-gtk]"`
+  (`pip install "pywebview[gtk]"`), or create the virtualenv with
+  `--system-site-packages` so it sees your distribution's system Qt/GTK Python
+  packages.
+
+`pedacito gui` falls back to the browser GUI automatically when the extra (or
+its WebView/Qt/GTK backend) is unavailable, and `pdc gui --browser` forces the
+browser GUI.
 
 <details>
 <summary>Install from source (development)</summary>

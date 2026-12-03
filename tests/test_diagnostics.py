@@ -23,6 +23,31 @@ def test_detect_prefers_ruff_and_targets_python_files(tmp_path, monkeypatch):
     assert "web/app.ts" not in checks[0].argv
 
 
+def test_diagnose_detects_standalone_python_script_and_reports_f821(
+        tmp_path, monkeypatch, capsys):
+    from pedacito import cli
+
+    (tmp_path / "bad.py").write_text("print(undefined_name)\n",
+                                    encoding="utf-8")
+    monkeypatch.setattr(
+        diagnostics, "_which",
+        lambda name, environment=None: "/usr/bin/ruff" if name == "ruff" else "")
+    calls = []
+
+    def fake_run(argv, **_kwargs):
+        calls.append(argv)
+        return 1, "bad.py:1:7: F821 Undefined name `undefined_name`\n", "", 0.1
+
+    monkeypatch.setattr(diagnostics.proc, "run", fake_run)
+    rc = cli.main(["diagnose", str(tmp_path)])
+    output = capsys.readouterr().out
+
+    assert rc != 0
+    assert calls and calls[0][-1] == "bad.py"
+    assert "CHECK ruff: FAIL" in output
+    assert "F821" in output
+
+
 def test_flake8_fallback_argv_is_a_list(tmp_path, monkeypatch):
     (tmp_path / "setup.py").write_text("", encoding="utf-8")
     monkeypatch.setattr(diagnostics.shutil, "which",

@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import llm as llm_mod  # noqa: E402
 from pedacito import scaffold  # noqa: E402
+from pedacito.cli import dispatch as cli_dispatch  # noqa: E402
 from pedacito.config import Config  # noqa: E402
 from pedacito.llm import BudgetExceeded, LLMClient, LLMError  # noqa: E402
 from pedacito.session_ctx import (RunBudget, RunBudgetError, SessionContext,  # noqa: E402
@@ -29,6 +30,15 @@ from pedacito.session_ctx import (RunBudget, RunBudgetError, SessionContext,  # 
                                   use_session)
 
 _PRICES = {"input": 1.0, "output": 3.0, "cached": 0.25, "cache_write": 1.25}
+
+
+@pytest.mark.parametrize(("reason", "label"), [
+    ("48,000 output tokens >= max_task_completion_tokens=48,000",
+     "max-task-completion-tokens"),
+    ("60s wall clock >= max_task_seconds=60", "max-minutes"),
+])
+def test_task_budget_stop_label_preserves_the_exhausted_budget(reason, label):
+    assert cli_dispatch._task_budget_stop_label(reason) == label
 
 
 # ---------------------------------------------------------------- deadline

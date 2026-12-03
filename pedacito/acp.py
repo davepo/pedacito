@@ -1364,8 +1364,13 @@ def _decision_from(msg: dict) -> str:
         option = str(result.get("optionId") or result.get("decision") or "")
     if option == "allow_once":
         return "allow_once"
-    if option in ("allow_always", "always_allow", "allow_run"):
+    if option in ("allow_always", "always_allow"):
         return "allow_always"
+    if option == "allow_run":
+        # A run-only decision must never be persisted: it maps to the RPC
+        # broker's run-scoped grant, not to "allow_always" (which writes
+        # external_read_roots.json).
+        return "allow_run"
     return "deny"
 
 

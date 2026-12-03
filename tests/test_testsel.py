@@ -13,6 +13,7 @@ import importlib.util
 import shlex
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -73,12 +74,14 @@ def test_unittest_only_requires_testcase_and_no_pytest_refs(tmp_path,
     monkeypatch.setattr(testsel.shutil, "which",
                         lambda name: "/usr/bin/pytest" if name == "pytest"
                         else None)
-    assert testsel.detect_test_command(tmp_path, Config()) == "pytest -q"
+    assert testsel.detect_test_command(tmp_path, Config()) == \
+        f"{shlex.quote(sys.executable)} -m pytest -q"
     # A pytest reference anywhere means the suite may need pytest.
     _w(tmp_path, "test_a.py",
        "import unittest\nimport pytest\n\n"
        "class T(unittest.TestCase):\n    def test_ok(self):\n        pass\n")
-    assert testsel.detect_test_command(tmp_path, Config()) == "pytest -q"
+    assert testsel.detect_test_command(tmp_path, Config()) == \
+        f"{shlex.quote(sys.executable)} -m pytest -q"
 
 
 # --- both naming conventions are discovered ------------------------------------
@@ -102,27 +105,27 @@ def test_prefix_convention_still_detected(tmp_path, monkeypatch):
 
 # --- runner preference order ----------------------------------------------------
 
-def test_project_venv_pytest_is_preferred(tmp_path, monkeypatch):
+def test_project_venv_python_module_runner_is_preferred(tmp_path, monkeypatch):
     _w(tmp_path, "test_a.py", PYTEST_TEST)
     _no_pytest(monkeypatch)
-    venv_pytest = tmp_path / ".venv" / "bin" / "pytest"
-    _w(tmp_path, ".venv/bin/pytest", "#!/bin/sh\n")
+    venv_python = tmp_path / ".venv" / "bin" / "python"
+    _w(tmp_path, ".venv/bin/python", "#!/bin/sh\n")
     assert testsel.detect_test_command(tmp_path, Config()) == \
-        f"{shlex.quote(str(venv_pytest))} -q"
-    # The Windows layout is recognised too.
-    venv_pytest.unlink()
-    scripts_pytest = tmp_path / ".venv" / "Scripts" / "pytest.exe"
-    _w(tmp_path, ".venv/Scripts/pytest.exe", "")
+        f"{shlex.quote(str(venv_python))} -m pytest -q"
+    venv_python.unlink()
+    scripts_python = tmp_path / ".venv" / "Scripts" / "python.exe"
+    _w(tmp_path, ".venv/Scripts/python.exe", "")
     assert testsel.detect_test_command(tmp_path, Config()) == \
-        f"{shlex.quote(str(scripts_pytest))} -q"
+        f"{shlex.quote(str(scripts_python))} -m pytest -q"
 
 
-def test_path_pytest_used_when_available(tmp_path, monkeypatch):
+def test_path_pytest_is_not_invoked_as_bare_executable(tmp_path, monkeypatch):
     _w(tmp_path, "test_a.py", PYTEST_TEST)
     monkeypatch.setattr(testsel.shutil, "which",
                         lambda name: "/usr/bin/pytest" if name == "pytest"
                         else None)
-    assert testsel.detect_test_command(tmp_path, Config()) == "pytest -q"
+    assert testsel.detect_test_command(tmp_path, Config()) == \
+        f"{shlex.quote(sys.executable)} -m pytest -q"
 
 
 def test_interpreter_pytest_when_no_path_pytest(tmp_path, monkeypatch):
@@ -141,6 +144,29 @@ def test_clean_unittest_fallback_when_no_pytest_anywhere(tmp_path,
     _w(tmp_path, "test_a.py", PYTEST_TEST)
     _no_pytest(monkeypatch)
     assert testsel.detect_test_command(tmp_path, Config()) == UNITTEST_CMD
+
+
+def test_pytest_rc_two_without_verdict_is_marked_as_collection_error(
+        tmp_path, monkeypatch):
+    from pedacito import tools
+
+    monkeypatch.setattr(tools, "_run_gate", lambda *a, **k: "")
+    monkeypatch.setattr(testsel.sandbox, "wrap",
+                        lambda argv, *a, **k: (argv, ""))
+    monkeypatch.setattr(testsel.sandbox, "windows_sandbox_active",
+                        lambda *a, **k: False)
+    monkeypatch.setattr(
+        testsel.env_resolve, "resolve_environment",
+        lambda *a, **k: SimpleNamespace(bin_dirs=()))
+    monkeypatch.setattr(testsel.env_resolve, "command_env",
+                        lambda *a, **k: {})
+    monkeypatch.setattr(
+        testsel.proc, "run",
+        lambda *a, **k: (2, "ERROR: invalid test path", None, None))
+    ok, output = testsel.run_command(tmp_path, Config(allow_shell=True),
+                                     "python -m pytest -q")
+    assert not ok
+    assert "pytest exited 2 before test verdicts" in output
 
 
 def test_explicit_test_command_always_wins(tmp_path):

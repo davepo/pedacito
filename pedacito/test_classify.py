@@ -46,7 +46,10 @@ _TIMEOUT_RE = re.compile(
     r"was stopped \((?:timeout|idle)\b|\bTimeoutExpired\b"
     r"|^\+{3,} Timeout \+{3,}", re.M)
 _COLLECTION_RE = re.compile(
-    r"error(?:s)? during collection|ERROR collecting\b|collection error",
+    r"error(?:s)? during collection|ERROR collecting\b|collection error"
+    r"|no tests ran\b|collected 0 items\b|usage:\s*pytest\b"
+    r"|pytest:\s*error\b|ERROR:\s*(?:file or directory not found|"
+    r"unrecognized arguments)|pytest exited 2 before test verdicts",
     re.IGNORECASE)
 _MISSING_RE = re.compile(
     r"ModuleNotFoundError: No module named|No module named ['\"]?\w"
