@@ -201,13 +201,13 @@ def test_tui_effort_command_sets_reports_aliases_and_rejects(tmp_path):
         assert "sent as reasoning_effort" in text()
 
         session.handle_line("/effort off")
-        assert cfg.reasoning_effort == "default"
-        assert "no field is sent at default" in text()
+        assert cfg.reasoning_effort == "off"
+        assert "Reasoning effort: off" in text()
 
         before = cfg.reasoning_effort
         session.handle_line("/effort banana")
         assert cfg.reasoning_effort == before
-        assert "Usage: /effort default|low|medium|high" in text()
+        assert "Usage: /effort default|off|minimal|low|medium|high|max" in text()
     finally:
         session.close()
 

@@ -795,7 +795,9 @@ class _ModelIO:
     def _openai_request(self, msgs, tools, max_tokens) -> dict:
         from . import llm as llm_mod
         client, cfg = self.client, self.cfg
-        payload = {"model": cfg.model, "messages": msgs,
+        msgs = [dict(message) for message in msgs]
+        payload = {"model": getattr(client, "_wire_model", cfg.model),
+                   "messages": msgs,
                    "max_tokens": max_tokens, "stream": False,
                    "tools": tools, "tool_choice": "auto"}
         with contextlib.suppress(Exception):
@@ -816,12 +818,26 @@ class _ModelIO:
                 if hosted and k in llm_mod._HOSTED_SAMPLING_KEYS:
                     continue
                 payload[k] = v
-            effort = str(getattr(cfg, "reasoning_effort", "default")
-                         or "default").strip().lower()
-            if effort in ("low", "medium", "high") \
-                    and not cfg.disable_thinking \
-                    and llm_mod._supports_reasoning_effort(cfg):
-                payload["reasoning_effort"] = effort
+            effort = llm_mod.resolve_effective_effort(
+                cfg, inline_effort=getattr(client, "inline_effort", ""),
+                cli_effort=getattr(client, "cli_effort", ""))
+            want_off = bool(getattr(cfg, "disable_thinking", False)
+                            or effort == "off")
+            if want_off:
+                kwargs, top = llm_mod.thinking_off_fields(cfg)
+            else:
+                kwargs, top = llm_mod.effort_transport_fields(cfg, effort)
+            if kwargs:
+                current = payload.get("chat_template_kwargs")
+                merged = dict(current) if isinstance(current, dict) else {}
+                merged.update(kwargs)
+                payload["chat_template_kwargs"] = merged
+            payload.update(top)
+            if want_off and msgs:
+                suffix = llm_mod.thinking_suffix_for(cfg)
+                if suffix:
+                    llm_mod._append_message_text(
+                        msgs[-1], "\n\n" + suffix)
         with contextlib.suppress(Exception):
             key = getattr(cfg, "prompt_cache_key", "") or ""
             if key:

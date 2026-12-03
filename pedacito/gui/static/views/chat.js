@@ -880,9 +880,12 @@ function Composer() {
           <select value=${s.reasoning_effort || 'default'}
                   onChange=${(e) => setReasoningEffort(e.target.value)}>
             <option value="default">${PDC.t('gui.effort.default', null, 'Default')}</option>
+            <option value="off">${PDC.t('gui.effort.off', null, 'Off')}</option>
+            <option value="minimal">${PDC.t('gui.effort.minimal', null, 'Minimal')}</option>
             <option value="low">${PDC.t('gui.effort.low', null, 'Low')}</option>
             <option value="medium">${PDC.t('gui.effort.medium', null, 'Medium')}</option>
             <option value="high">${PDC.t('gui.effort.high', null, 'High')}</option>
+            <option value="max">${PDC.t('gui.effort.max', null, 'Max')}</option>
           </select>
         </label>
         <button id="btwBtn" class="small btw-btn" aria-expanded=${S.btw.open ? 'true' : 'false'}

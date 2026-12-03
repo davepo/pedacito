@@ -725,6 +725,8 @@ class Config:
     # `reasoning_effort`. It never clamps sampling: a local MoE keeps its own
     # temperature. TUI: /effort LEVEL. GUI: the Effort selector.
     reasoning_effort: str = "default"
+    # Strict ceiling applied to CLI, inline model and UI effort requests.
+    max_effort_level: str = "high"
 
     # --- Editing --------------------------------------------------------------
     # Snapshot originals into .pedacito/backups/<timestamp>/ before writing;
@@ -1510,7 +1512,9 @@ _ENUM_FIELDS = {
     "gui_theme": ("slate", "light", "daylight", "nord", "midnight",
                   "jazz_solo", "trapper_keeper", "memphis_arcade", "windbreaker",
                   "high_contrast_dark", "high_contrast_light"),
-    "reasoning_effort": ("default", "low", "medium", "high"),
+    "reasoning_effort": ("default", "off", "minimal", "low", "medium",
+                         "high", "max"),
+    "max_effort_level": ("off", "minimal", "low", "medium", "high", "max"),
     "edit_mode": ("legacy", "structured"),
     "execution_mode": ("two_phase", "interleaved", "auto"),
     "update_channel": ("stable", "any"),

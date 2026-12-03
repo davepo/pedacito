@@ -23,7 +23,10 @@ from urllib.parse import urlparse
 
 # Reasoning-effort -> Anthropic thinking budget tokens. The budgets are the
 # provider's documented tiers; "default" sends no thinking block at all.
-_EFFORT_BUDGET = {"low": 2048, "medium": 6144, "high": 12288}
+_EFFORT_BUDGET = {
+    "minimal": 1024, "low": 2048, "medium": 6144,
+    "high": 12288, "max": 24576,
+}
 
 # Anthropic allows at most 4 cache_control breakpoints per request.
 _MAX_BREAKPOINTS = 4
@@ -371,15 +374,17 @@ def build_payload(cfg, messages: list[dict], max_tokens: int, *,
                   stream: bool = False, disable_thinking: bool | None = None,
                   tools: list[dict] | None = None, tool_choice=None,
                   temperature=None, cache_enabled: bool = True,
-                  cache_ttl: str = "5m") -> dict:
+                  cache_ttl: str = "5m",
+                  effective_effort: str | None = None,
+                  model: str | None = None) -> dict:
     """Build a valid native ``/v1/messages`` request body from OpenAI inputs."""
     want_off = (disable_thinking if disable_thinking is not None
                 else bool(getattr(cfg, "disable_thinking", False)))
     system_blocks, translated = translate_messages(
         messages, cache_enabled=cache_enabled, cache_ttl=cache_ttl)
 
-    effort = str(getattr(cfg, "reasoning_effort", "default")
-                 or "default").strip().lower()
+    effort = str(effective_effort or getattr(
+        cfg, "reasoning_effort", "default") or "default").strip().lower()
     thinking = None
     if not want_off and effort in _EFFORT_BUDGET:
         budget = _EFFORT_BUDGET[effort]
@@ -392,7 +397,7 @@ def build_payload(cfg, messages: list[dict], max_tokens: int, *,
         tools, tool_choice, thinking_on=thinking is not None)
 
     body: dict = {
-        "model": getattr(cfg, "model", "") or "",
+        "model": model if model is not None else getattr(cfg, "model", "") or "",
         "max_tokens": int(max_tokens),
         "messages": translated,
         "stream": bool(stream),

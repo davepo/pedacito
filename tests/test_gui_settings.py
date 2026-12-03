@@ -576,7 +576,7 @@ def test_effort_endpoint_validates_live_value_and_persists(gui, monkeypatch):
         core.STATE.cfg = Config(reasoning_effort="medium")
     status, j = gui.post("/api/effort", {"level": "extreme"})
     assert status == 400 and j["ok"] is False
-    assert "default, low, medium or high" in j["detail"]
+    assert "default, off, minimal, low, medium, high or max" in j["detail"]
 
     status, j = gui.post("/api/effort", {"level": "high"})
     assert status == 200 and j["ok"] is True
