@@ -13,8 +13,9 @@ import shlex
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Sequence
 from urllib.parse import urlparse
 
 from . import config, fileio, pkg_manifest, safety, security
@@ -129,6 +130,141 @@ class AuditReport:
     risk_level: str
     warnings: tuple[str, ...]
     trusted: bool
+
+
+@dataclass(frozen=True)
+class PackageEvalReport:
+    package_name: str
+    version: str
+    mode: str
+    baseline_prompt_tokens: int
+    package_prompt_tokens: int
+    token_delta: int
+    trigger_hits: int
+    trigger_total: int
+    baseline_pass_rate: float | None
+    package_pass_rate: float | None
+    pass_rate_delta: float | None
+    verdict: str
+    notes: tuple[str, ...]
+
+
+def _eval_package_path(path_or_name: str, root: Path | None) -> Path:
+    candidate = Path(path_or_name).expanduser()
+    if candidate.exists():
+        candidate = candidate.resolve()
+        return candidate.parent if candidate.is_file() else candidate
+    starter = starter_pack_path(path_or_name)
+    if starter is not None:
+        return starter
+    for package in list_packages(root=root, scope=None):
+        if package.name == path_or_name:
+            return package.path
+    raise ValueError(f"package not found: {path_or_name}")
+
+
+def eval_package(path_or_name: str, *, root: Path | None = None, cfg=None,
+                 offline: bool = True,
+                 task_ids: Sequence[str] = ()) -> PackageEvalReport:
+    """Compare a package's prompt/trigger footprint with a no-plugin baseline."""
+    from . import prompt_inspect
+    notes: list[str] = []
+    try:
+        package_path = _eval_package_path(path_or_name, root)
+        manifest = pkg_manifest.load_manifest(package_path)
+    except (OSError, ValueError, security.SecurityError) as exc:
+        return PackageEvalReport(
+            str(path_or_name), "", "offline" if offline else "live", 0, 0, 0,
+            0, 0, None, None, None, "fail",
+            (f"invalid or unreadable package manifest: {exc}",))
+
+    skill_files = []
+    skills_root = package_path / "skills"
+    if skills_root.is_dir():
+        skill_files.extend(sorted(p for p in skills_root.rglob("*.md") if p.is_file()))
+    for p in sorted(package_path.glob("*.md")):
+        if p.name.lower() not in ("readme.md", "changelog.md"):
+            skill_files.append(p)
+    skill_texts = []
+    trigger_rows = []
+    from .memory import _frontmatter
+    from .skills import _parse_triggers, _trigger_score
+    for file in dict.fromkeys(skill_files):
+        try:
+            meta, body = _frontmatter(file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        title = str(meta.get("name") or file.stem)
+        description = str(meta.get("description") or "")
+        skill_texts.append(f"## {title}\n{description}\n{body.strip()}")
+        triggers = tuple(_parse_triggers(meta.get("triggers", "")))
+        trigger_rows.append((title, triggers))
+
+    baseline_text = ""
+    if root is not None:
+        try:
+            from . import skills
+            baseline_text = skills.catalog(root, cfg)
+        except Exception:
+            baseline_text = ""
+    baseline_tokens = prompt_inspect.estimate_tokens(baseline_text)
+    injected_text = "\n\n".join(skill_texts)
+    package_tokens = baseline_tokens + prompt_inspect.estimate_tokens(injected_text)
+    delta = package_tokens - baseline_tokens
+    trigger_total = sum(len(triggers) for _, triggers in trigger_rows)
+    trigger_hits = 0
+    for _name, triggers in trigger_rows:
+        for trigger in triggers:
+            # Audit one canonical sample per declared trigger. This checks the
+            # same phrase/whole-word rules as automatic skill selection.
+            trigger_hits += int(_trigger_score((trigger,), trigger.lower()) > 0)
+    if not trigger_total:
+        notes.append("package skills declare no triggers")
+    if delta > 2000:
+        verdict = "fail"
+        notes.append("package prompt token delta exceeds 2000")
+    elif delta > 600:
+        verdict = "warn"
+        notes.append("package prompt token delta exceeds 600")
+    else:
+        verdict = "pass"
+
+    baseline_rate = package_rate = rate_delta = None
+    mode = "offline" if offline else "live"
+    if not offline:
+        try:
+            from . import evalrun
+            from .llm import LLMClient
+            selected = [task for task in evalrun.TASKS
+                        if not task_ids or task.id in set(task_ids)]
+            if not selected:
+                raise ValueError("no matching eval tasks")
+            client = LLMClient(cfg)
+            baseline_rows = [evalrun.run_task(task, client, cfg)
+                             for task in selected]
+            package_prefix = ("\n\nPackage skill guidance:\n" + injected_text
+                              if injected_text else "")
+            package_rows = [
+                evalrun.run_task(replace(task, prompt=task.prompt + package_prefix),
+                                 client, cfg) for task in selected]
+            if not injected_text:
+                package_rows = baseline_rows
+            baseline_rate = sum(bool(row.get("passed")) for row in baseline_rows) / len(baseline_rows)
+            package_rate = sum(bool(row.get("passed")) for row in package_rows) / len(package_rows)
+            rate_delta = package_rate - baseline_rate
+            if rate_delta < -0.2:
+                verdict = "fail"
+                notes.append("live package pass rate regressed by more than 20 points")
+            elif rate_delta < 0:
+                verdict = "warn"
+                notes.append("live package pass rate regressed")
+        except Exception as exc:
+            verdict = "warn"
+            notes.append(f"live evaluation unavailable: {exc}")
+    return PackageEvalReport(
+        manifest.name, manifest.version, mode, baseline_tokens, package_tokens,
+        delta, trigger_hits, trigger_total, baseline_rate, package_rate,
+        rate_delta, verdict, tuple(notes))
 
 
 def _packages_root(scope: str, root: Path | str | None) -> Path:
@@ -440,17 +576,84 @@ def uninstall_package(name, *, scope="user", root=None) -> bool:
     return True
 
 
+def _audit_package_stores(root) -> list[Path]:
+    """Package containers to search for an installed package, best first.
+
+    `root` is the CLI's resolved package container for `pkg audit --scope
+    project`, but the public API also accepts a project root (the documented
+    meaning of `--root` elsewhere). Both spellings are searched, so an audit
+    by name always resolves the installed, pinned copy before any bundled
+    starter pack.
+    """
+    stores: list[Path] = []
+    if root is not None:
+        explicit = Path(root).expanduser().resolve()
+        stores.append(explicit)
+        if explicit.name != "packages":
+            try:
+                stores.append(security.resolve_safe_path(
+                    explicit, Path(".pedacito") / "packages"))
+            except (ValueError, security.SecurityError):
+                pass
+        else:
+            # `<project>/.pedacito/packages` -> also accept the project root.
+            project_root = explicit.parent.parent
+            try:
+                stores.append(security.resolve_safe_path(
+                    project_root, Path(".pedacito") / "packages"))
+            except (ValueError, security.SecurityError):
+                pass
+    else:
+        stores.append(_packages_root("user", None))
+        try:
+            stores.append(_packages_root("project", Path.cwd()))
+        except (ValueError, security.SecurityError):
+            pass
+    out: list[Path] = []
+    seen: set[str] = set()
+    for store in stores:
+        key = fileio.path_key(str(store))
+        if key and key not in seen:
+            seen.add(key)
+            out.append(store)
+    return out
+
+
 def audit_package(path_or_name, *, root=None) -> AuditReport:
     candidate = Path(str(path_or_name)).expanduser()
-    packages_root = (Path(root).expanduser().resolve() if root is not None
-                     else _packages_root("user", None))
-    bundled = None if candidate.exists() else starter_pack_path(path_or_name)
-    if bundled is not None:
-        path = bundled
-    elif candidate.exists():
+    stores = _audit_package_stores(root)
+    path: Path | None = None
+    packages_root = stores[0]
+    if candidate.exists():
+        # (a) An explicit filesystem path or manifest file always wins.
         path = security.resolve_safe_path(candidate.parent, candidate.name)
+        package_root = (path.parent if path.name == pkg_manifest.MANIFEST_FILENAME
+                        else path)
+        if (package_root.parent / LOCK_FILENAME).is_file():
+            packages_root = package_root.parent
     else:
-        path = security.resolve_safe_path(packages_root, str(path_or_name))
+        # (b) An installed package in a package store beats the bundled copy.
+        for store in stores:
+            try:
+                target = security.resolve_safe_path(store, str(path_or_name))
+            except (ValueError, security.SecurityError):
+                continue
+            if not target.exists() or target == store:
+                continue
+            try:
+                pkg_manifest.load_manifest(target)
+            except (ValueError, OSError):
+                continue
+            path = target
+            packages_root = store
+            break
+    if path is None:
+        # (c) Finally the bundled starter pack, resolved by name.
+        bundled = starter_pack_path(path_or_name)
+        if bundled is not None:
+            path = bundled
+        else:
+            path = security.resolve_safe_path(packages_root, str(path_or_name))
     manifest = pkg_manifest.load_manifest(path)
     warnings: list[str] = []
     risky = set(manifest.capabilities) & {

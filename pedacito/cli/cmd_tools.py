@@ -756,8 +756,8 @@ def _cmd_trust(args) -> int:
 
 def _registry_config(args):
     """Config for registry lookups: project and user settings, no hardware."""
-    from ..config import load_config
-    return load_config(root=_root(args), require_hardware=False)
+    from ..config import load
+    return load(root=_root(args), require_hardware=False, warn_budgets=False)
 
 
 def _install_package_or_registry(args, scope, root, packages_mod):
@@ -788,6 +788,20 @@ def _install_package_or_registry(args, scope, root, packages_mod):
 
 
 def _cmd_pkg_registry(args) -> int:
+    """Handle registry actions, converting registry refusals to CLI errors."""
+    from .. import registry as registry_mod, safety
+    try:
+        return _cmd_pkg_registry_impl(args)
+    except registry_mod.RegistryError as exc:
+        if getattr(args, "json", False):
+            print(safety.redact(json.dumps(
+                {"ok": False, "error": str(exc)})))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_pkg_registry_impl(args) -> int:
     """`pkg search` and `pkg registry list|add|remove|sync`."""
     from dataclasses import asdict
     from .. import registry as registry_mod, safety
@@ -883,6 +897,26 @@ def _cmd_pkg(args) -> int:
     root = getattr(args, "root", None)
     scope = getattr(args, "scope", "user")
     try:
+        if action == "eval":
+            report = packages_mod.eval_package(
+                args.target,
+                root=Path(root).expanduser() if root else None,
+                cfg=None if args.offline else _light_config(args),
+                offline=bool(args.offline),
+                task_ids=tuple(getattr(args, "tasks", ()) or ()))
+            payload = asdict(report)
+            if args.json:
+                print(safety.redact(json.dumps(payload, default=str)))
+            else:
+                print(f"{report.package_name} {report.version} "
+                      f"[{report.mode}]: {report.verdict}; "
+                      f"prompt tokens {report.baseline_prompt_tokens} -> "
+                      f"{report.package_prompt_tokens} "
+                      f"({report.token_delta:+d}); triggers "
+                      f"{report.trigger_hits}/{report.trigger_total}")
+                for note in report.notes:
+                    print(f"- {note}")
+            return 0 if report.verdict != "fail" else 1
         if action == "audit" and scope == "project":
             root = packages_mod._packages_root(
                 "project", Path(root).expanduser() if root else Path.cwd())
@@ -1500,6 +1534,23 @@ def _cmd_skills(args) -> int:
     root = _root(args)
     scope = "user" if getattr(args, "use_global", False) else "project"
     cfg = _light_config(args)
+
+    if action == "doctor":
+        from dataclasses import asdict
+        report = skills.skill_doctor(root, cfg)
+        payload = asdict(report)
+        if getattr(args, "json", False):
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(f"Skill doctor: {len(report.entries)} skills, "
+                  f"{report.total_tokens} tokens (budget "
+                  f"~{report.active_budget_tokens}).")
+            for entry in report.entries:
+                print(f"{entry.name} [{entry.scope}]: {entry.tokens} tokens; "
+                      f"{entry.trigger_count} triggers; last "
+                      f"{entry.last_triggered_at or 'never'}"
+                      f"{'; warnings: ' + ', '.join(entry.warnings) if entry.warnings else ''}")
+        return 0
 
     if action == "list":
         for row in skills.list_skills(root, cfg):

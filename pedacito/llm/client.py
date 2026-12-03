@@ -227,6 +227,93 @@ def _usage_tokens(usage: dict, *names: str) -> int:
 # provider/family gets a field, and an unknown host gets none (safer than a 400).
 _LOCAL_THINKING_OFF = {"enable_thinking": False, "thinking": False}
 
+EFFORT_LEVELS = ("off", "minimal", "low", "medium", "high", "max")
+EFFORT_ORDER = {level: index for index, level in enumerate(EFFORT_LEVELS)}
+_EFFORT_SUFFIXES = frozenset((*EFFORT_LEVELS, "none"))
+
+
+def parse_model_effort(model_spec: str) -> tuple[str, str]:
+    """Split only a recognized trailing effort suffix from a model id."""
+    value = str(model_spec or "")
+    if "://" in value:
+        return value, ""
+    model, sep, suffix = value.rpartition(":")
+    suffix = suffix.lower() if sep else ""
+    if sep and model and suffix in _EFFORT_SUFFIXES:
+        return model, "off" if suffix == "none" else suffix
+    return value, ""
+
+
+def resolve_effective_effort(cfg, *, inline_effort: str = "",
+                             cli_effort: str = "",
+                             policy_max: str = "") -> str:
+    """Apply request precedence and the strictest configured/policy ceiling."""
+    requested = (cli_effort or inline_effort
+                 or getattr(cfg, "reasoning_effort", "default") or "default")
+    requested = str(requested).strip().lower()
+    if requested == "none":
+        requested = "off"
+    if requested in ("", "default", "auto"):
+        requested = ""
+    elif requested not in EFFORT_ORDER:
+        requested = ""
+    caps = []
+    for cap in (getattr(cfg, "max_effort_level", "high"), policy_max):
+        cap = str(cap or "").strip().lower()
+        if cap == "none":
+            cap = "off"
+        if cap in EFFORT_ORDER:
+            caps.append(cap)
+    ceiling = min(caps, key=EFFORT_ORDER.get) if caps else "high"
+    if not requested:
+        return "default" if EFFORT_ORDER[ceiling] >= EFFORT_ORDER["high"] else ceiling
+    return min((requested, ceiling), key=EFFORT_ORDER.get)
+
+
+def effort_transport_fields(cfg, effective_effort: str) -> tuple[dict, dict]:
+    """Map a normalized effort to known provider request fields."""
+    effort = str(effective_effort or "default").lower()
+    if effort == "default":
+        return {}, {}
+    if effort == "off":
+        return thinking_off_fields(cfg)
+    anthropic_budgets = {
+        "minimal": 1024, "low": 2048, "medium": 8192,
+        "high": 16384, "max": 32768,
+    }
+    gemini_budgets = {
+        "off": 0, "minimal": 512, "low": 2048, "medium": 8192,
+        "high": 16384, "max": 24576,
+    }
+    host = _host_name(cfg)
+    provider = str(getattr(cfg, "provider", "") or "").lower()
+    if "anthropic" in host or provider == "anthropic":
+        return {}, {"thinking": {
+            "type": "enabled", "budget_tokens": anthropic_budgets[effort]}}
+    if "googleapis.com" in host or "generativelanguage" in host \
+            or provider in ("gemini", "google"):
+        return {}, {"generationConfig": {"thinkingConfig": {
+            "thinkingBudget": gemini_budgets[effort], "includeThoughts": True}}}
+    wire_effort = "high" if effort == "max" else effort
+    if wire_effort in ("minimal", "low", "medium", "high") \
+            and _supports_reasoning_effort(cfg):
+        top = {"reasoning_effort": wire_effort}
+    else:
+        top = {}
+    if not _is_remote(getattr(cfg, "base_url", "")):
+        model = _model_name(cfg)
+        kwargs = {}
+        if _is_qwen_soft(model) or "inkling" in model:
+            kwargs["enable_thinking"] = True
+            kwargs["thinking_budget"] = anthropic_budgets.get(
+                effort, anthropic_budgets["high"])
+        elif _is_deepseek(model):
+            kwargs["thinking"] = True
+            kwargs["thinking_budget"] = anthropic_budgets.get(
+                effort, anthropic_budgets["high"])
+        return kwargs, top
+    return {}, top
+
 
 def _model_name(cfg) -> str:
     """Lower-case model id with spaces/underscores normalised to hyphens, so
@@ -803,6 +890,11 @@ class LLMClient:
 
     def __init__(self, cfg):
         self.cfg = cfg
+        self.cli_effort = str(getattr(cfg, "_cli_effort", "") or "")
+        clean_model, inline_effort = parse_model_effort(
+            str(getattr(cfg, "model", "") or ""))
+        self._wire_model = clean_model
+        self.inline_effort = inline_effort
         from .. import context_manager as context_manager_mod
         self.context_manager = context_manager_mod.ContextManager(
             cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
@@ -2306,6 +2398,10 @@ class LLMClient:
             [dict(m) for m in messages], transport="openai")
         want_off = (disable_thinking if disable_thinking is not None
                     else self.cfg.disable_thinking)
+        effort = resolve_effective_effort(
+            self.cfg, inline_effort=self.inline_effort,
+            cli_effort=self.cli_effort)
+        want_off = want_off or effort == "off"
         # An explicit suffix is always applied (it may be a user's own
         # instruction). Otherwise use the family's soft switch only when we
         # are actually asking for non-thinking mode.
@@ -2333,7 +2429,7 @@ class LLMClient:
                 if self._temp_override is not None
                 else self.cfg.temperature)
         payload = {
-            "model": self.cfg.model,
+            "model": self._wire_model,
             "messages": msgs,
             "max_tokens": max_tokens,
             "stream": stream,
@@ -2368,11 +2464,14 @@ class LLMClient:
         # set AFTER the sampler merge so a profile value cannot be shadowed
         # by a sampler table, and before the thinking-off block so disabling
         # thinking always wins.
-        effort = str(getattr(self.cfg, "reasoning_effort", "default")
-                     or "default").strip().lower()
-        if effort in ("low", "medium", "high") and not want_off \
-                and _supports_reasoning_effort(self.cfg):
-            payload["reasoning_effort"] = effort
+        if not want_off:
+            kwargs, top = effort_transport_fields(self.cfg, effort)
+            if kwargs:
+                current = payload.get("chat_template_kwargs")
+                merged = dict(current) if isinstance(current, dict) else {}
+                merged.update(kwargs)
+                payload["chat_template_kwargs"] = merged
+            payload.update(top)
         if self._nudge_presence:
             # A repetition guard cut the previous reply: nudge the NEXT local
             # request with a gentle presence penalty rather than a cold
@@ -3095,10 +3194,15 @@ class LLMClient:
         if omit_temp or (self._provider().omit_temperature and float(temp) < 1.0):
             temp = None
 
+        effective_effort = resolve_effective_effort(
+            self.cfg, inline_effort=self.inline_effort,
+            cli_effort=self.cli_effort)
+        want_off = want_off or effective_effort == "off"
         payload = transport_anthropic.build_payload(
             self.cfg, msgs, max_tokens, stream=stream, disable_thinking=want_off,
             tools=openai_tools, tool_choice=openai_tool_choice, temperature=temp,
-            cache_enabled=cache_enabled, cache_ttl=cache_ttl)
+            cache_enabled=cache_enabled, cache_ttl=cache_ttl,
+            effective_effort=effective_effort, model=self._wire_model)
         headers = transport_anthropic.build_headers(_api_key(self.cfg),
                                                     ttl=cache_ttl,
                                                     idempotency_key=self.idempotency_key())
@@ -3652,12 +3756,17 @@ class LLMClient:
         if omit_temp:
             temp = None
 
+        effective_effort = resolve_effective_effort(
+            self.cfg, inline_effort=self.inline_effort,
+            cli_effort=self.cli_effort)
+        want_off = want_off or effective_effort == "off"
         payload = transport_gemini.build_request(
             self.cfg, msgs, max_tokens, stream=stream, disable_thinking=want_off,
             tools=openai_tools, tool_choice=openai_tool_choice, temperature=temp,
-            response_mime_type=resp_mime, response_schema=resp_schema)
+            response_mime_type=resp_mime, response_schema=resp_schema,
+            effective_effort=effective_effort)
         headers = transport_gemini.build_headers(_api_key(self.cfg))
-        url = transport_gemini.endpoint(self.cfg.base_url, self.cfg.model,
+        url = transport_gemini.endpoint(self.cfg.base_url, self._wire_model,
                                         stream=stream)
 
         if _count_call:
@@ -3818,6 +3927,10 @@ class LLMClient:
             [dict(m) for m in messages], transport="openai-responses")
         want_off = (disable_thinking if disable_thinking is not None
                     else self.cfg.disable_thinking)
+        effective_effort = resolve_effective_effort(
+            self.cfg, inline_effort=self.inline_effort,
+            cli_effort=self.cli_effort)
+        want_off = want_off or effective_effort == "off"
 
         native = self._native_for(schema, stream)
         openai_tools = None
@@ -3867,7 +3980,8 @@ class LLMClient:
         payload = transport_openai.build_request(
             self.cfg, msgs, max_tokens, stream=stream, disable_thinking=want_off,
             tools=openai_tools, tool_choice=openai_tool_choice, temperature=temp,
-            prompt_cache_key=pkey, json_schema=resp_schema)
+            prompt_cache_key=pkey, json_schema=resp_schema,
+            effective_effort=effective_effort, model=self._wire_model)
         headers = transport_openai.build_headers(
             _api_key(self.cfg), idempotency_key=self.idempotency_key())
         url = transport_openai.responses_endpoint(self.cfg.base_url)

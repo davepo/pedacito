@@ -90,7 +90,8 @@ _CACHEABLE_ACTIONS = {"grep", "find", "outline", "usages", "callers",
 # Steps that can change what the cacheable ones return.
 _MUTATING = {"write", "append", "move", "delete", "undo", "rename",
              "rename_symbol", "run",
-             "run_test", "browser", "screenshot", "mcp", "mcp_call", "task"}
+             "run_test", "browser", "screenshot", "mcp", "mcp_call", "mcp_code",
+             "task"}
 
 # Steps discarded for a cut-off payload before gather gives up.
 _MAX_PAYLOAD_CUTS = 2
@@ -1799,6 +1800,9 @@ def run_gather(agent, task: str, verbose: bool = True,
             # events file can answer "which tool ran at step N".
             detail = (f"{stepjson.get('server') or '(no server)'}."
                       f"{stepjson.get('tool') or '(no tool)'}")
+        elif action == "mcp_code":
+            snippet = (stepjson.get("code") or "").strip().replace("\n", " ")
+            detail = (snippet[:80] + "...") if len(snippet) > 80 else snippet
         elif action == "lsp":
             detail = (f"{stepjson.get('symbol') or 'definition'} "
                       f"{stepjson.get('file') or '(no file)'}")

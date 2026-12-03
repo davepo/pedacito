@@ -804,12 +804,14 @@ unrecognised family, add the switch your model expects under the profile's
 Mistral-style role alternation and Gemma's missing system role are handled
 automatically.
 
-`reasoning_effort` accepts `default`, `low`, `medium` and `high`. `default` is
-the shipped spelling of the plan's `off`: it sends no `reasoning_effort`
-parameter at all. The other three values are forwarded verbatim on local-MoE
-and reasoning-capable hosted models, never on models that do not expose the
-control, and they never change sampling. `disable_thinking = true` wins over
-any effort level.
+`reasoning_effort` accepts `default`, `off`, `minimal`, `low`, `medium`, `high`
+and `max`. `default` is the shipped spelling of the plan's `off` for "send
+nothing": it sends no `reasoning_effort` parameter at all. The other levels are
+forwarded on local-MoE and reasoning-capable hosted models, never on models that
+do not expose the control, and they never change sampling. `max_effort_level`
+(default `high`) is a strict ceiling on the effective level: CLI `--effort`, an
+inline `model:effort` suffix and the GUI/TUI effort selectors are all clamped to
+it. `disable_thinking = true` wins over any effort level.
 
 ## Advanced system profiling and auto-tune
 
@@ -1066,6 +1068,7 @@ Two keys set the default stance, and a per-project policy file can tighten it:
 |---|---|---|---|
 | `permission_mode` | `"plan"` \| `"ask"` \| `"accept-edits"` \| `"workspace-write"` \| `"danger"` | `"ask"` | The five-mode capability matrix. `plan` is read-only (reads + read-only subagents only); `ask` prompts for every mutation/execution; `accept-edits` auto-approves workspace writes/edits but still asks to run; `workspace-write` adds sandboxed `run` and configured hooks/subagents; `danger` allows everything the deny rules, safe-path and budget guards still permit. |
 | `approval_policy` | `"ask"` \| `"never"` \| `"auto-safe"` \| `"auto-classified"` | `"ask"` | How an `ask` verdict resolves: ask the human, refuse (unattended-safe), auto-approve known safe read-only/test commands (`pytest`, `ruff`, `git status`, `git diff`, or a trusted `[commands].allow`), or dual-layer auto mode (`auto-classified`): an input-layer injection probe plus a deterministic + optional fast-model output safety classifier. Any classifier ambiguity, timeout or error fails closed (block). |
+| `sandbox_mode` | `"read-only"` \| `"workspace-write"` \| `"danger-full-access"` \| `"off"` | `"workspace-write"` | The OS sandbox strength, set independently of `approval_policy`, which only decides how a capability request is approved. A stricter `sandbox_mode` is never widened by an approval setting. Trust-gated. See [SECURITY.md](SECURITY.md#sandbox-mode-and-approval_policy-compose-independently). |
 | `goal_max_iterations` | integer | `10` | Default max iterations for the continuous `pdc goal` / `/goal` loop. |
 | `goal_max_minutes` | float | `30.0` | Default wall-clock minute cap for the continuous `pdc goal` / `/goal` loop. |
 | `auto_classifier_model` | string | `""` | Optional fast model/profile for Layer-2 ambiguous-action classification in `auto-classified` mode (a profile name or a model id). Empty = no model classifier, so ambiguous actions fail closed. Trust-gated (an `EXEC_FIELDS` setting). |
@@ -1405,6 +1408,7 @@ config --reference` prints the annotated template. Key settings:
 | `step_reasoning_first` | true | `true` puts `reasoning` before the action in each lookup step (the model says what it needs, then picks); unset lets the model card decide. `calibrate` measures both orders with the same adopt-only-if-0.1-better rule as `tool_mode`. |
 | `fewshot_steps` | unset | `true` shows three worked steps from your project (grep a symbol, read it, done) once in the first user turn, even under grammar or native tool calls; unset lets the model card decide. About 70 extra prompt tokens on every lookup call (the server caches them after the first, but a prompt-token count such as `eval`'s still includes them on each call). `calibrate` adopts it only if it picks the right action 0.1 more often with no loss of well-formed steps. |
 | `edit_plan_brief` | true | The edit brief asks for 1-3 plan lines before the blocks (file, lines or symbol, why) and no other text between or inside blocks. A prompt override (`edit_format.md`, `answer.md`) bypasses it. |
+| `sandbox_mode` | `"read-only"` \| `"workspace-write"` \| `"danger-full-access"` \| `"off"` | `"workspace-write"` | How far the OS sandbox confines `run` and test commands: read-only (project read-only, private temp writable), workspace-write (project and temp writable), danger-full-access (no filesystem confinement), or off (same as `sandbox = false`). Independent of `approval_policy`. Trust-gated (an `EXEC_FIELDS` setting). Safe mode forces `read-only`. |
 | `sandbox` / `sandbox_network` | true / false | OS sandbox for `run` and test commands; allow network inside it. |
 | `sandbox_writable` / `sandbox_strict` | `[]` / false | Extra writable dirs; refuse to run when no sandbox can be applied. |
 | `atomic_edits` | false (auto for local small tiers) | Staged all-or-nothing multi-file apply: every file is validated and its preimage snapshotted to a durable WAL before the first write; a write failure rolls back the whole batch and a crash mid-commit is recovered on the next run. An explicit `true`/`false` always wins; left unset it turns itself on only for a local endpoint whose tier is tiny/small/medium. |
@@ -1448,7 +1452,8 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `auto_detect_context` | `true` | Probe the server for its configured context length and use it in place of `context_tokens`, unless you set that key explicitly. `false` trusts your file verbatim. |
 | `sampler` | `{}` | Extra sampler parameters (`top_k`, `min_p`, `repeat_penalty`, `seed`, `stop`, ...) merged verbatim into every `/chat/completions` body. `model`, `messages` and `stream` cannot be overridden. |
 | `thinking_suffix` | `""` | Soft switch appended to the last message, such as `/no_think`. Empty = automatic (`/no_think` for Qwen3 and SmolLM3 only). |
-| `reasoning_effort` | `"default"` | `default` sends no field. `low`, `medium` and `high` are forwarded as `reasoning_effort` on models that expose it. |
+| `reasoning_effort` | `"default"` | `default` sends no field. `off`, `minimal`, `low`, `medium`, `high` and `max` are forwarded as `reasoning_effort` on models that expose it; the effective level never exceeds `max_effort_level`. |
+| `max_effort_level` | `"high"` | Strict ceiling (`off`, `minimal`, `low`, `medium`, `high`, `max`) applied to CLI `--effort`, inline `model:effort` and UI effort requests. A higher request is clamped down to it. |
 | `gui_theme` | `"slate"` | Colour scheme of `pedacito gui`. Unknown names fall back to the built-in default. See [Color schemes](#color-schemes). |
 
 </details>
@@ -1561,6 +1566,9 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 |---|---|---|
 | `allow_mcp` | `false` | Optional MCP client: exposes one `mcp` action plus a short tool catalog. |
 | `mcp_timeout` | `30` | Seconds allowed for one MCP server request. |
+| `mcp_codemode` | `false` | Opt-in sandboxed Python codemode: the gather phase offers the `mcp_code` action, where one short AST-whitelisted snippet chains and filters MCP tool calls. Off means the module is never loaded. Trust-gated (an `EXEC_FIELDS` setting). |
+| `mcp_codemode_max_calls` | `8` | Maximum MCP tool calls one `mcp_code` snippet may make (1–32). Trust-gated. |
+| `mcp_codemode_timeout` | `20` | Wall-clock seconds one `mcp_code` snippet may run (1–60). Trust-gated. |
 | `screenshot_wait_seconds` | `5` | Seconds to wait after launching before capturing; the action's `start` value overrides it. |
 | `browser_wait_seconds` | `3` | Seconds to wait after navigation/interaction before capturing. |
 | `browser_server_wait_seconds` | `15` | Seconds to wait for a launched server to print its localhost URL. |

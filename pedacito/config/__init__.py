@@ -90,6 +90,7 @@ from .schema import (
     PRESET_TIERS,
     PROFILE_SECTION,
     RUNTIME_ONLY_FIELDS,
+    SANDBOX_MODES,
     SPECIALTIES,
     Config,
     ConfigError,

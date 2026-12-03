@@ -279,6 +279,16 @@ STEP_SCHEMA = {
                       "description": "For mcp_call: a JSON object of the "
                                      "tool's arguments. Empty otherwise.",
                       "maxLength": 4000},
+        "code": {"type": "string",
+                 "description": "For mcp_code: a small sandboxed Python "
+                                "snippet (AST-whitelisted) that chains and "
+                                "filters MCP tool calls via mcp.search(query, "
+                                "limit=4) and mcp.call(server, tool, "
+                                "args=None), plus json_loads/json_dumps and "
+                                "pure builtins; print(...) lines or a final "
+                                "`result` variable become the observation. "
+                                "Empty otherwise.",
+                 "maxLength": 8000},
         "target": {"type": "string",
                    "description": "For run_test: the pytest file (e.g. "
                                   "tests/test_app.py) or node id (e.g. "
@@ -354,6 +364,7 @@ DIAGNOSE_ACTION = "diagnose"
 TODO_ACTION = "todo"
 MCP_ACTION = "mcp"
 MCP_CALL_ACTION = "mcp_call"
+MCP_CODE_ACTION = "mcp_code"
 FETCH_URL_ACTION = "fetch_url"
 WEB_SEARCH_ACTION = "web_search"
 GENERATE_IMAGE_ACTION = "generate_image"
@@ -432,6 +443,8 @@ _PRUNE_TRIGGERS = {
     "mcp": re.compile(r"\b(mcp|external tool|model context protocol)\b", re.I),
     MCP_CALL_ACTION: re.compile(r"\b(mcp|external tool|model context "
                                 r"protocol|plugin|connector)\b", re.I),
+    MCP_CODE_ACTION: re.compile(r"\b(mcp|codemode|chain|filter|external "
+                                r"tool|model context protocol)\b", re.I),
     "lsp": re.compile(r"\b(lsp|language server|go to definition|references|"
                       r"hover|diagnostics)\b", re.I),
     "screenshot": re.compile(r"\b(screenshot|screen capture|capture the "
@@ -496,6 +509,11 @@ def _prune_optional_actions(cfg, actions: list[str], *,
         if action == MCP_CALL_ACTION and _mcp_call_offered(cfg):
             # The offer IS a per-task relevance match against the servers'
             # real tool listings: a stale usage counter must not hide it.
+            kept.append(action)
+            continue
+        if action == MCP_CODE_ACTION and _mcp_code_offered(cfg):
+            # Codemode is an explicit user opt-in; a stale usage counter must
+            # not silently hide it once it is configured.
             kept.append(action)
             continue
         if memory.tool_unused_tasks(root, action) < threshold:
@@ -603,6 +621,21 @@ def _mcp_call_offered(cfg) -> bool:
         except Exception:
             return False
     return bool(_mcp_relevant_tools(cfg))
+
+
+def _mcp_code_offered(cfg) -> bool:
+    """`mcp_code` enters the schema only when the sandboxed codemode is opted
+    in (`mcp_codemode`), MCP is enabled, and at least one named server is
+    configured. OFF by default: the schema and prompt stay byte-identical."""
+    if not getattr(cfg, "enable_mcp", True):
+        return False
+    if not getattr(cfg, "mcp_codemode", False):
+        return False
+    from . import mcp
+    try:
+        return bool(mcp.named_servers(cfg))
+    except Exception:
+        return False
 
 
 def _image_gen_offered(cfg) -> bool:
@@ -869,6 +902,13 @@ def build_gather_json_schema(allowed_actions: list[str],
             + ordered[ordered.index("symbol") + 1:]
         if not compact:
             required += ["server", "tool", "arguments"]
+    if MCP_CODE_ACTION in actions:
+        # `code` joins the flat field set only while the sandboxed codemode
+        # action is opted in (same byte-identical-default rule).
+        ordered = ordered[:ordered.index("symbol") + 1] \
+            + ["code"] + ordered[ordered.index("symbol") + 1:]
+        if not compact:
+            required += ["code"]
     if GENERATE_IMAGE_ACTION in actions:
         # `prompt`/`size` join the flat field set only while the opt-in
         # `generate_image` action is in this schema (same byte-identical-
@@ -1016,6 +1056,13 @@ def _offer_rows(cfg) -> list[tuple[str, str | None]]:
          "config_disabled" if not getattr(cfg, "enable_mcp", True)
          else "missing_dependency" if not _named_mcp_servers(cfg)
          else "not_relevant")
+    # Sandboxed Python codemode: offered only when opted in (mcp_codemode) and
+    # a named server is configured. OFF by default, so the default schema and
+    # prompt stay byte-identical.
+    gate(MCP_CODE_ACTION, _mcp_code_offered(cfg),
+         "config_disabled" if not getattr(cfg, "mcp_codemode", False)
+         else "config_disabled" if not getattr(cfg, "enable_mcp", True)
+         else "missing_dependency")
     gate("lsp", bool(getattr(cfg, "allow_lsp", False)))
     # Read-only static API lookup for a library the task names exactly.
     # Offered only when the project's manifests declare that library, so
@@ -1160,6 +1207,7 @@ ACTION_PERMISSION = {
     "fetch_url": "enable_web or broker", "web_search": "enable_web or broker",
     "question": "interactive session", "mcp": "allow_mcp",
     "mcp_call": "enable_mcp and trusted server or broker",
+    "mcp_code": "enable_mcp and mcp_codemode",
     "lsp": "allow_lsp", "api": "none", "generate_image": "allow_image_gen or broker",
     "codemod": "allow_write",
 }
@@ -1282,6 +1330,7 @@ _PLAIN_FIELD_ALIASES = {
     "target": "target",
     "filter": "filter",
     "url": "url",
+    "code": "code",
 }
 
 _PLAIN_INT_FIELDS = ("start", "end")
@@ -1289,7 +1338,7 @@ _PLAIN_INT_FIELDS = ("start", "end")
 _PLAIN_KEYS = ("file", "path", "filename", "lines", "start", "start_line",
                "end", "end_line", "pattern", "query", "symbol", "to",
                "command", "cmd", "content", "reasoning", "reason", "why",
-               "target", "filter", "url", "action")
+               "target", "filter", "url", "code", "action")
 
 _PLAIN_SEP_RE = re.compile(
     r"\s*/\s*(?=(?:file|path|filename|lines|start|start_line|end|end_line|"
@@ -1306,7 +1355,8 @@ _PLAIN_SHORTHAND_VERBS = frozenset({
     "write", "append",
     "move", "delete", "undo", "rename", "rename_symbol", "run", "run_test",
     "screenshot", "browser", "todo", "remember", "skill", "task", "fetch",
-    "fetch_url", "web_search", "question", "mcp", "mcp_call", "serve",
+    "fetch_url", "web_search", "question", "mcp", "mcp_call", "mcp_code",
+    "serve",
     "generate_image", "lsp", "api", "done",
 })
 
@@ -1317,7 +1367,8 @@ _PLAIN_SHORTHAND_FIELD = {
     "symbol": "symbol", "callers": "symbol", "context": "symbol",
     "usages": "symbol",
     "rename": "symbol", "rename_symbol": "symbol", "skill": "symbol",
-    "lsp": "symbol", "mcp": "symbol", "mcp_call": "server", "api": "symbol",
+    "lsp": "symbol", "mcp": "symbol", "mcp_call": "server", "mcp_code": "code",
+    "api": "symbol",
     "run": "command", "diagnose": "command", "serve": "command",
     "screenshot": "command", "browser": "command",
     "run_test": "target", "todo": "content", "remember": "content",
@@ -3936,7 +3987,7 @@ def tool_mcp(index, cfg, symbol: str = "", content: str = "") -> str:
 
 
 def tool_mcp_call(index, cfg, server: str, tool_name: str,
-                  arguments) -> str:
+                  arguments, timeout=None) -> str:
     """Invoke one tool of a NAMED MCP server ([mcp_servers.<name>]).
 
     Named-server gate: a server whose table does not set `trusted = true` goes
@@ -3944,7 +3995,8 @@ def tool_mcp_call(index, cfg, server: str, tool_name: str,
     starts or runs; a denial (or nobody to ask) answers with the fixed
     redirect text so the model pivots back to local tools. Trusted servers
     run directly. The result is token-bounded by `cfg.max_read_tokens` inside
-    mcp.call_mcp_tool."""
+    mcp.call_mcp_tool. `timeout` (seconds, optional) overrides `cfg.mcp_timeout`
+    for this one call -- the codemode path passes the remaining snippet budget."""
     from . import mcp
     if not getattr(cfg, "enable_mcp", True):
         return "ERROR: MCP is disabled (config enable_mcp = false)."
@@ -4003,9 +4055,10 @@ def tool_mcp_call(index, cfg, server: str, tool_name: str,
             setting_key="enable_mcp")
         if not allowed:
             return security.MCP_DENIED_MESSAGE
+    if timeout is None:
+        timeout = float(getattr(cfg, "mcp_timeout", 15) or 15)
     result = mcp.call_mcp_tool(cfg, sname, tname, args,
-                               timeout=float(getattr(cfg, "mcp_timeout", 15)
-                                             or 15))
+                               timeout=max(1.0, float(timeout)))
     if not spec.get("trusted") and not result.startswith("ERROR"):
         try:
             from . import taint
@@ -4013,6 +4066,53 @@ def tool_mcp_call(index, cfg, server: str, tool_name: str,
         except Exception:
             pass
     return result
+
+
+def tool_mcp_code(index, cfg, code: str = "") -> str:
+    """Run one sandboxed Python MCP Codemode snippet (`mcp_code` action).
+
+    The snippet is parsed and AST-whitelisted, then interpreted step-by-step
+    (zero `exec`/`eval`/`compile`, no imports/filesystem/network/dunder, bounded
+    loops, wall-clock timeout and per-snippet call cap). Every `mcp.call(...)`
+    inside it routes through the SAME `tool_mcp_call` path -- PolicyEngine +
+    SessionPermissionBroker + taint.mark_from_text -- with `safety.redact`
+    applied on top. The captured `print()` lines / final `result` variable are
+    wrapped as untrusted observation text and capped to `max_observation_tokens`.
+    """
+    if not getattr(cfg, "enable_mcp", True):
+        return "ERROR: MCP is disabled (config enable_mcp = false)."
+    if not getattr(cfg, "mcp_codemode", False):
+        return ("ERROR: `mcp_code` is disabled (config mcp_codemode = false). "
+                "Use the regular `mcp_call` action instead.")
+    from . import mcp_codemode, safety
+
+    def _call(server, tool, args, timeout):  # full parity with mcp_call
+        # Clamp the per-call timeout so a slow MCP tool cannot outlive the
+        # snippet's `mcp_codemode_timeout` (timeout = remaining deadline).
+        mcp_timeout = float(getattr(cfg, "mcp_timeout", 15) or 15)
+        return safety.redact(
+            tool_mcp_call(index, cfg, server, tool, args,
+                          timeout=min(mcp_timeout, max(1.0, float(timeout)))))
+
+    result = mcp_codemode.run_mcp_codemode(
+        _as_text(code), cfg, root=getattr(index, "root", None),
+        call_fn=_call)
+    if not result.ok:
+        err = safety.redact(str(result.error))[:500]
+        return f"ERROR: mcp_code failed: {err}"
+    out = result.output or "(mcp_code produced no output)"
+    # Cap the observation the same way mcp_call results are token-bounded, and
+    # fence it as untrusted external data so a tool's text can never steer the
+    # model as instructions.
+    try:
+        tokens = int(getattr(cfg, "max_observation_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        tokens = 0
+    if tokens > 0:
+        cap = max(200, int(tokens * 3.5))
+        if len(out) > cap:
+            out = out[:cap] + "\n[mcp_code result truncated]"
+    return safety.frame("mcp_code", out, cfg)
 
 
 def _snapshot(index, cfg, rel: str, path: Path) -> str | None:
@@ -4922,7 +5022,8 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
     rc, out, stopped, _elapsed = proc.run(
         run_argv, cwd=index.root, timeout=timeout, idle_timeout=idle,
         max_output=cap, env=env,
-        windows_sandbox=sandbox.windows_sandbox_active(cfg),
+        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=index.root),
+        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=index.root),
         bin_dirs=resolved.bin_dirs)
     if stopped == "error":
         return f"ERROR: could not run command: {out}"
@@ -5278,7 +5379,8 @@ def _maybe_run_test_node(root: Path, cfg, tgt: str, filt: str):
     rc, out, stopped, _elapsed = proc.run(
         run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
         max_output=cap, env=env,
-        windows_sandbox=sandbox.windows_sandbox_active(cfg),
+        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
         bin_dirs=resolved.bin_dirs)
     if stopped == "error":
         return f"ERROR: could not run the Node tests: {str(out)[:300]}"
@@ -5459,7 +5561,8 @@ def _run_polyglot_test(root: Path, cfg, argv: list[str], kind: str,
     rc, out, stopped, _elapsed = proc.run(
         run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
         max_output=cap, env=env,
-        windows_sandbox=sandbox.windows_sandbox_active(cfg),
+        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
         bin_dirs=resolved.bin_dirs)
     if stopped == "error":
         return f"ERROR: could not run the tests: {str(out)[:300]}"
@@ -5709,7 +5812,8 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
         rc, out, stopped, _elapsed = proc.run(
             run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
             max_output=cap, env=env,
-            windows_sandbox=sandbox.windows_sandbox_active(cfg),
+            windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+            sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
             writable_dirs=(Path(scratch),),
             bin_dirs=resolved.bin_dirs)
     finally:
@@ -6869,6 +6973,8 @@ def dispatch(index, cfg, step: dict, client=None, agent=None,
     if action == MCP_CALL_ACTION:
         return tool_mcp_call(index, cfg, step.get("server", ""),
                              step.get("tool", ""), step.get("arguments", ""))
+    if action == MCP_CODE_ACTION:
+        return tool_mcp_code(index, cfg, _as_text(step.get("code")))
     if action == "serve":
         return tool_serve(index, cfg, step.get("symbol", ""),
                           step.get("command", ""), step.get("file", ""))

@@ -200,6 +200,7 @@ _INJECTION_RE = re.compile(
 # command output, web pages, MCP servers, language servers, OCR. They are
 # fenced explicitly.
 EXTERNAL_ACTIONS = frozenset({"run", "browser", "screenshot", "mcp", "mcp_call",
+                              "mcp_code",
                               "lsp", "fetch", "fetch_url", "web_search",
                               "diagnose", "git", "sessions", "memory", "serve"})
 

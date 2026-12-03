@@ -157,6 +157,18 @@ def _coerce(name: str, value, path: Path | None = None):
                 f"{where}{name} must be a whole number from 1 to 16, "
                 f"got {value!r}")
         return value
+    if name == "mcp_codemode_max_calls":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(
+                f"{where}{name} must be a whole number from 1 to 32, "
+                f"got {value!r}")
+        return max(1, min(32, value))
+    if name == "mcp_codemode_timeout":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(
+                f"{where}{name} must be a whole number from 1 to 60, "
+                f"got {value!r}")
+        return max(1, min(60, value))
     if name == "notify_webhook_events":
         if not isinstance(value, (list, tuple)):
             raise ConfigError(f"{where}{name} must be a list of events, e.g. "
@@ -716,8 +728,17 @@ def load(root: Path | None = None, explicit: Path | None = None,
     # Non-fatal: budgets that cannot fit the context window cause truncation
     # errors. `pedacito how` opts out: it uses its own excerpt budget.
     if warn_budgets:
-        for warning in _budgets.budget_warnings(cfg):
-            print(f"[config warning] {warning}", file=sys.stderr)
+        budget_fields = (
+            "flat_map_token_budget", "max_gathered_chars",
+            "context_tokens", "reserve_tokens", "max_tokens_step",
+        )
+        has_explicit_budget = any(
+            _budgets._is_explicit_limit(
+                cfg.sources.get(field, "default"))
+            for field in budget_fields)
+        if has_explicit_budget:
+            for warning in _budgets.budget_warnings(cfg):
+                print(f"[config warning] {warning}", file=sys.stderr)
         blind = _endpoints.cost_blind_warning(cfg)
         if blind:
             print(f"[config warning] {blind}", file=sys.stderr)

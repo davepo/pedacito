@@ -287,6 +287,24 @@ def structured_mode(agent) -> bool:
     brief (scaffold/explain) always keeps the legacy block path."""
     return getattr(agent.cfg, "edit_mode", "legacy") == "structured"
 
+def _record_schema_rejection(agent, reason) -> None:
+    """Emit the schema_rejection event AND keep its bounded reason on the
+    agent, so the CLI can tell the user WHY no edit landed instead of only
+    reporting `[no edit blocks in the reply]`."""
+    text = str(reason or "")[:300]
+    agent._emit("schema_rejection", reason=text)
+    try:
+        kept = getattr(agent, "schema_rejections", None)
+        if not isinstance(kept, list):
+            kept = []
+            agent.schema_rejections = kept
+        if text:
+            kept.append(text)
+            del kept[:-8]
+    except Exception:  # pragma: no cover - never fail a run over bookkeeping
+        pass
+
+
 def answer_structured(agent, task: str, gathered: str,
                        max_tokens: int | None) -> str:
     """Structured-mode answer: request ONE strict JSON object, re-asking a
@@ -340,8 +358,8 @@ def answer_structured(agent, task: str, gathered: str,
         except CancelledError:
             raise
         except LLMError as e:
-            agent._emit("schema_rejection",
-                       reason=f"call failed: {str(e)[:120]}")
+            _record_schema_rejection(
+                agent, f"call failed: {str(e)[:120]}")
             feedback = f"the request failed ({str(e).splitlines()[0][:120]})"
             continue
         enforcement = getattr(agent.client, "last_schema_enforcement", "") \
@@ -352,7 +370,7 @@ def answer_structured(agent, task: str, gathered: str,
         try:
             intents, edits = parse_structured_reply(raw or "")
         except StructuredReplyError as e:
-            agent._emit("schema_rejection", reason=str(e)[:300])
+            _record_schema_rejection(agent, str(e))
             feedback = f"it is not one strict JSON object: {e}"
             continue
         errors = validate_structured_reply(
@@ -360,8 +378,7 @@ def answer_structured(agent, task: str, gathered: str,
             allowed_files=agent._write_allowlist(),
             read_spans=agent._read_spans or None, cfg=agent.cfg)
         if errors:
-            agent._emit("schema_rejection",
-                       reason="; ".join(errors[:5])[:300])
+            _record_schema_rejection(agent, "; ".join(errors[:5]))
             feedback = "; ".join(errors[:5])
             continue
         return raw.strip() if raw is not None else \
@@ -1830,7 +1847,7 @@ def apply_structured(agent, reply: str, dry_run: bool, task: str = "",
     try:
         intents, edits = parse_structured_reply(reply or "")
     except StructuredReplyError as e:
-        agent._emit("schema_rejection", reason=str(e)[:300])
+        _record_schema_rejection(agent, str(e))
         return [Result(False, "*",
                        f"structured reply rejected: {e}")], reply
     if not intents and not edits:
@@ -1841,15 +1858,14 @@ def apply_structured(agent, reply: str, dry_run: bool, task: str = "",
         agent.index.root, intents, edits, allowed_files=allowlist,
         read_spans=read_spans, cfg=agent.cfg)
     if errors:
-        agent._emit("schema_rejection", reason="; ".join(errors[:5])[:300])
+        _record_schema_rejection(agent, "; ".join(errors[:5]))
         return [Result(False, "*", "structured reply rejected: "
                        + "; ".join(errors[:5]))], reply
     mat = materialize_structured_edits(
         agent.index.root, intents, edits, allowed_files=allowlist,
         read_spans=read_spans, cfg=agent.cfg)
     if not mat.ok:
-        agent._emit("schema_rejection",
-                   reason="; ".join(mat.errors[:5])[:300])
+        _record_schema_rejection(agent, "; ".join(mat.errors[:5]))
         return [Result(False, "*", "structured reply rejected: "
                        + "; ".join(mat.errors[:5]))], reply
     if dry_run:

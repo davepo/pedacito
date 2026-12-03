@@ -79,7 +79,8 @@ def test_goal_iteration_and_result_contract():
     fields = {f.name for f in dataclasses.fields(goal_loop.GoalIteration)}
     assert fields == {"iteration", "task_ok", "deterministic_green",
                       "verifier_met", "verifier_reason", "changed_files",
-                      "cost_usd", "elapsed_s", "failure_fingerprint"}
+                      "cost_usd", "elapsed_s", "failure_fingerprint",
+                      "gate_report"}
     r = goal_loop.GoalResult(True, "goal_met")
     assert r.met is True and r.iterations == ()
 

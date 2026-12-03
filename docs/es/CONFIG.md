@@ -783,12 +783,14 @@ familia no reconocida, agrega el interruptor que tu modelo espera bajo la tabla 
 La alternancia de roles estilo Mistral y la falta de rol de sistema de Gemma se manejan
 automáticamente.
 
-`reasoning_effort` acepta `default`, `low`, `medium` y `high`. `default` es
-la grafía incluida del `off` del plan: no envía ningún parámetro `reasoning_effort`.
-Los otros tres valores se reenvían tal cual en los modelos local-MoE
+`reasoning_effort` acepta `default`, `off`, `minimal`, `low`, `medium`, `high`
+y `max`. `default` es la grafía incluida para «no enviar nada»: no envía ningún
+parámetro `reasoning_effort`. Los demás niveles se reenvían en los modelos local-MoE
 y alojados con capacidad de razonamiento, nunca en modelos que no exponen el
-control, y nunca cambian el muestreo. `disable_thinking = true` gana sobre
-cualquier nivel de esfuerzo.
+control, y nunca cambian el muestreo. `max_effort_level` (por defecto `high`) es un
+techo estricto del nivel efectivo: el `--effort` de la CLI, un sufijo `model:effort`
+en línea y los selectores de esfuerzo de la GUI y la TUI se limitan a él.
+`disable_thinking = true` gana sobre cualquier nivel de esfuerzo.
 
 ## Perfilado avanzado del sistema y auto-ajuste
 
@@ -1046,6 +1048,7 @@ de política por proyecto puede endurecerla:
 |---|---|---|---|
 | `permission_mode` | `"plan"` \| `"ask"` \| `"accept-edits"` \| `"workspace-write"` \| `"danger"` | `"ask"` | La matriz de capacidades de cinco modos. `plan` es de solo lectura (lecturas + subagentes de solo lectura); `ask` pide confirmación para cada mutación/ejecución; `accept-edits` aprueba automáticamente escrituras/ediciones del espacio de trabajo pero aún pregunta para ejecutar; `workspace-write` añade `run` en sandbox y hooks/subagentes configurados; `danger` permite todo lo que las reglas de denegación, las rutas seguras y los presupuestos sigan permitiendo. |
 | `approval_policy` | `"ask"` \| `"never"` \| `"auto-safe"` \| `"auto-classified"` | `"ask"` | Cómo se resuelve un veredicto `ask`: preguntar al humano, rechazar (seguro sin supervisión), aprobar automáticamente comandos seguros de solo lectura/test conocidos (`pytest`, `ruff`, `git status`, `git diff`, o un `[commands].allow` de confianza), o modo automático de doble capa (`auto-classified`): una sonda de inyección en la entrada más un clasificador de seguridad determinista + opcional de modelo rápido en la salida. Cualquier ambigüedad, tiempo de espera o error del clasificador falla cerrado (bloqueo). |
+| `sandbox_mode` | `"read-only"` \| `"workspace-write"` \| `"danger-full-access"` \| `"off"` | `"workspace-write"` | La fuerza del sandbox del sistema operativo, fijada de forma independiente de `approval_policy`, que solo decide cómo se aprueba una petición de capacidad. Un `sandbox_mode` más estricto nunca se amplía por un ajuste de aprobación. Controlado por confianza. Consulta [SECURITY.md](SECURITY.md#el-modo-de-sandbox-y-approval_policy-se-combinan-de-forma-independiente). |
 | `goal_max_iterations` | entero | `10` | Iteraciones máximas por defecto del ciclo continuo `pdc goal` / `/goal`. |
 | `goal_max_minutes` | flotante | `30.0` | Límite de minutos de reloj por defecto del ciclo continuo `pdc goal` / `/goal`. |
 | `auto_classifier_model` | cadena | `""` | Modelo/perfil rápido opcional para la clasificación de acciones ambiguas de Capa 2 en modo `auto-classified` (un nombre de perfil o un id de modelo). Vacío = sin clasificador de modelo, por lo que las acciones ambiguas fallan cerrado. Con puerta de confianza (ajuste `EXEC_FIELDS`). |
@@ -1392,6 +1395,7 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `step_reasoning_first` | true | `true` coloca `reasoning` antes de la acción en cada paso de búsqueda (el modelo dice qué necesita y luego elige); sin definir deja que decida la tarjeta del modelo. `calibrate` mide ambos órdenes con la misma regla de adoptar-solo-si-es-0.1-mejor que `tool_mode`. |
 | `fewshot_steps` | unset | `true` muestra tres pasos resueltos de tu proyecto (grep de un símbolo, leerlo, done) una vez en el primer turno del usuario, incluso con gramática o llamadas nativas a herramientas; sin definir deja que decida la tarjeta del modelo. Unos 70 tokens de prompt extra en cada llamada de búsqueda (el servidor los guarda en caché tras la primera, pero un conteo de tokens de prompt como el de `eval` aún los incluye en cada llamada). `calibrate` lo adopta solo si elige la acción correcta 0.1 más a menudo sin pérdida de pasos bien formados. |
 | `edit_plan_brief` | true | El resumen de edición pide 1-3 líneas de plan antes de los bloques (archivo, líneas o símbolo, por qué) y ningún otro texto entre los bloques ni dentro de ellos. Una sobrescritura de prompt (`edit_format.md`, `answer.md`) lo omite. |
+| `sandbox_mode` | `"read-only"` \| `"workspace-write"` \| `"danger-full-access"` \| `"off"` | `"workspace-write"` | Hasta dónde confina el sandbox del sistema operativo los `run` y los comandos de prueba: read-only (proyecto de solo lectura, temporal privado escribible), workspace-write (proyecto y temporal escribibles), danger-full-access (sin confinamiento del sistema de archivos) u off (igual que `sandbox = false`). Es independiente de `approval_policy`. Controlado por confianza (ajuste `EXEC_FIELDS`). El modo seguro fuerza `read-only`. |
 | `sandbox` / `sandbox_network` | true / false | Sandbox del sistema operativo para `run` y los comandos de prueba; permite la red dentro de él. |
 | `sandbox_writable` / `sandbox_strict` | `[]` / false | Directorios escribibles extra; se niega a ejecutar cuando no se puede aplicar ningún sandbox. |
 | `atomic_edits` | false (automático en tiers locales pequeños) | Aplicación por etapas de varios archivos todo o nada: cada archivo se valida y su imagen previa se guarda en un WAL duradero antes de la primera escritura; un fallo de escritura revierte todo el lote y un corte a mitad de la confirmación se recupera en la siguiente ejecución. Un `true`/`false` explícito siempre gana; sin configurar se activa solo para un endpoint local cuyo tier es tiny/small/medium. |
@@ -1435,7 +1439,8 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `auto_detect_context` | `true` | Sondea al servidor para conocer su longitud de contexto configurada y la usa en lugar de `context_tokens`, salvo que definas esa clave explícitamente. `false` usa tu archivo tal cual. |
 | `sampler` | `{}` | Parámetros extra del muestreador (`top_k`, `min_p`, `repeat_penalty`, `seed`, `stop`, ...) que se fusionan tal cual en cada cuerpo de `/chat/completions`. `model`, `messages` y `stream` no se pueden sobrescribir. |
 | `thinking_suffix` | `""` | Interruptor suave que se añade al último mensaje, como `/no_think`. Vacío = automático (`/no_think` solo para Qwen3 y SmolLM3). |
-| `reasoning_effort` | `"default"` | `default` no envía ningún campo. `low`, `medium` y `high` se reenvían como `reasoning_effort` en los modelos que lo exponen. |
+| `reasoning_effort` | `"default"` | `default` no envía ningún campo. `off`, `minimal`, `low`, `medium`, `high` y `max` se reenvían como `reasoning_effort` en los modelos que lo exponen; el nivel efectivo nunca supera `max_effort_level`. |
+| `max_effort_level` | `"high"` | Techo estricto (`off`, `minimal`, `low`, `medium`, `high`, `max`) aplicado al `--effort` de la CLI, al `model:effort` en línea y a las peticiones de esfuerzo de la interfaz. Una petición superior se reduce a él. |
 | `gui_theme` | `"slate"` | Esquema de color de `pedacito gui`. Los nombres desconocidos vuelven al valor integrado por defecto. Consulta [Esquemas de color](#esquemas-de-color). |
 
 </details>
@@ -1548,6 +1553,9 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 |---|---|---|
 | `allow_mcp` | `false` | Cliente MCP opcional: expone una acción `mcp` más un catálogo breve de herramientas. |
 | `mcp_timeout` | `30` | Segundos permitidos para una petición a un servidor MCP. |
+| `mcp_codemode` | `false` | Codemode de Python en sandbox opcional: la fase de recopilación ofrece la acción `mcp_code`, en la que un fragmento corto con lista blanca de AST encadena y filtra llamadas a herramientas MCP. Desactivado significa que el módulo nunca se carga. Controlado por confianza (ajuste `EXEC_FIELDS`). |
+| `mcp_codemode_max_calls` | `8` | Máximo de llamadas a herramientas MCP que puede hacer un fragmento `mcp_code` (1–32). Controlado por confianza. |
+| `mcp_codemode_timeout` | `20` | Segundos de reloj que puede tardar un fragmento `mcp_code` (1–60). Controlado por confianza. |
 | `screenshot_wait_seconds` | `5` | Segundos de espera tras el lanzamiento antes de capturar; el valor `start` de la acción lo anula. |
 | `browser_wait_seconds` | `3` | Segundos de espera tras la navegación/interacción antes de capturar. |
 | `browser_server_wait_seconds` | `15` | Segundos de espera a que un servidor lanzado imprima su URL de localhost. |

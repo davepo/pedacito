@@ -1370,6 +1370,18 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 .how-chip:hover { background: var(--accent); color: var(--accent-fg); }
 .how-model { font-size: 11.5px; color: var(--muted); }
 .how-question { display: flex; gap: 8px; align-items: center; font-size: 13px; }
+
+/* /btw side question: a card above the composer, never part of the chat. */
+.btw-overlay { border: 1px solid var(--border); border-radius: 10px;
+  background: var(--card, var(--soft, transparent)); padding: 8px 10px;
+  margin: 0 0 6px; max-height: 40vh; overflow: auto; font-size: 13px; }
+.btw-head { display: flex; gap: 8px; align-items: center; }
+.btw-head .small-text { flex: 1; }
+.btw-q { margin: 4px 0; display: flex; gap: 6px; flex-wrap: wrap; }
+.btw-a { white-space: pre-wrap; margin-top: 6px; line-height: 1.45; }
+.btw-btn { position: relative; }
+.btw-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--accent); margin-left: 5px; vertical-align: middle; }
 .how-answer { display: flex; flex-direction: column; gap: 10px; }
 .how-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .how-model.md { border-left: 3px solid var(--accent); padding: 2px 0 2px 12px; }

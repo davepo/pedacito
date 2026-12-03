@@ -931,7 +931,7 @@ def _capabilities(cfg, root: Path,
     sandbox_detail = ""
     try:
         from . import sandbox
-        windows_sandbox = bool(sandbox.windows_sandbox_active(cfg))
+        windows_sandbox = bool(sandbox.windows_sandbox_active(cfg, root=root))
         sandbox_status, sandbox_detail = sandbox.status(cfg, root)
     except Exception:
         pass
