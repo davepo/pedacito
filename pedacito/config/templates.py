@@ -352,14 +352,16 @@ TEMPLATE = '''\
 # setup: a 27B architect on a 24 GB card, a fast 9B scout on a 16 GB card.
 # scout_profile = ""    # e.g. scout_profile = "scout"
 
-# Specialist routing: tag each profile with `specialties = ["coding", ...]`
+# Specialist delegation: tag each profile with `specialties = ["coding", ...]`
 # (or let `pedacito calibrate` detect them), then set auto_route_specialties
-# or pass --auto-route: every task goes to the best-matching specialist at
+# or pass --auto-delegate: every task goes to the best-matching specialist at
 # task boundaries, with a clean VRAM handoff on a single local server.
 # auto_route_specialties = false
-# Hosted profiles are excluded from that routing by default: an --auto-route
-# run stays on your local models even when a cloud profile carries the matching
-# tag. Set auto_route_allow_hosted = true to include them (and their cost).
+# Hosted profiles are excluded from that delegation by default: an
+# --auto-delegate run stays on your local models even when a cloud profile
+# carries the matching tag. Set auto_route_allow_hosted = true to include them
+# (and their cost). The old --auto-route / --no-auto-route flags remain
+# compatibility aliases.
 # auto_route_allow_hosted = false
 
 [universal]
@@ -1017,14 +1019,15 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # (SVG/UI, math, translation, SQL, testing, planning) and saves the tags on
 # the card. An explicit
 # list always wins over the card. auto_route_specialties = true (or
-# --auto-route) sends each task to the best-matching specialist profile at
+# --auto-delegate) sends each task to the best-matching specialist profile at
 # task boundaries only -- never mid-gather, so the KV prefix cache survives
 # (TECHNIQUES.md #50). A task may force a tag with a "[specialty: TAG]"
 # prefix. On one local server the outgoing model is unloaded before the
 # specialist loads (clean VRAM handoff); profiles on different servers stay
 # warm together, and an unreachable specialist falls back to the worker.
+# --auto-route / --no-auto-route remain compatibility aliases.
 # auto_route_allow_hosted = false keeps hosted (remote API) profiles out of
-# that routing even when their tags match, so a local run never silently
+# that delegation even when their tags match, so a local run never silently
 # switches to a paid cloud model.
 # hooks = { post_edit = ["ruff format {file}"] }
 # runs your commands at events (see the README); in a PROJECT config, hooks,

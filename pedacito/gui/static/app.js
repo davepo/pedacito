@@ -1507,9 +1507,9 @@ function buildIndex(summarise) {
 function setAutoRoute(on) {           // topbar toggle -> user config + reload
   PDC.api('/api/settings/set', { file: 'user', changes: { auto_route_specialties: !!on } })
     .then((j) => {
-      if (!j.ok) { PDC.toast(j.detail || 'could not change auto-route', true); return; }
-      PDC.toast(on ? 'Specialist auto-routing on: tasks switch to the profile whose specialty fits.'
-                   : 'Specialist auto-routing off: every task stays on the active profile.');
+      if (!j.ok) { PDC.toast(j.detail || 'could not change Auto-delegate (specialist delegation)', true); return; }
+      PDC.toast(on ? 'Auto-delegate on: specialist delegation sends each task to the profile whose specialty fits.'
+                   : 'Auto-delegate off: specialist delegation is off; every task stays on the active profile.');
       refreshState();
     });
 }

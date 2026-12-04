@@ -85,7 +85,8 @@ _TAB_PREFIX = {
     "/pin": "/pin ",
     "/pic": "/picard ",
     "/ru": "/rules ",
-    "/aut": "/auto-route ",
+    "/aut": "/auto-delegate ",
+    "/auto-r": "/auto-route ",
     "/cre": "/creative ",
     "/eff": "/effort ",
     "/mod": "/mode ",
@@ -103,7 +104,7 @@ _TAB_PREFIX = {
 _SLASH_COMMANDS = [
     "/help", "/keys", "/status", "/telemetry", "/new", "/auto", "/auto!", "/plan",
     "/goal", "/consolidate", "/compact", "/profile", "/profiles", "/model",
-    "/auto-route", "/think", "/effort", "/mode", "/exec-mode",
+    "/auto-delegate", "/auto-route", "/think", "/effort", "/mode", "/exec-mode",
     "/creative", "/servers", "/unload",
     "/apply", "/verify", "/skills", "/skill", "/skill-doctor", "/memory",
     "/procs", "/security",

@@ -1216,10 +1216,10 @@ function Composer() {
                 title=${PDC.t('gui.composer.creative_title', null, 'Creative / UI-polish mode: warmer sampling, a designer persona and full-page rewrites for UI work. Off = design tasks are still auto-detected.')}
                 onClick=${toggleCreative}>${S.creative ? '\u2728 ' + PDC.t('gui.composer.creative_on', null, 'Creative: on') : '\u2728 ' + PDC.t('gui.composer.creative', null, 'Creative')}</button>
         <label class="chip composer-toggle" id="autoRouteChip"
-              title=${PDC.t('gui.auto_route_title', null, 'Specialist auto-routing (auto_route_specialties): each task runs on the profile whose specialty tags fit it best (model-card tags, or explicit specialties in Settings \u2192 Profiles). Switches happen at task boundaries only, with a clean VRAM handoff when the profiles share one local server.')}>
+              title=${PDC.t('gui.auto_route_title', null, 'Specialist model delegation (auto_route_specialties): each task is sent to the model profile whose specialties fit it best (model-card tags, or explicit specialties in Settings \u2192 Profiles). Separate from chat-mode routing (Ask/Task/Auto/Plan). Switches happen at task boundaries only, with a clean VRAM handoff when the profiles share one local server.')}>
           <input type="checkbox" checked=${!!s.auto_route_specialties}
                  onChange=${(e) => setAutoRoute(e.target.checked)} />
-          <b>\u2726 ${PDC.t('gui.auto_route', null, 'Auto-route')}</b>
+          <b>\u2726 ${PDC.t('gui.auto_route', null, 'Auto-delegate')}</b>
         </label>
         <label class="chip composer-toggle" id="postEditVerifyChip"
               title=${'Post-edit verification (auto_verify): '

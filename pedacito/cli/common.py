@@ -244,10 +244,12 @@ def _config(args) -> Config:
             cfg = derived
     if getattr(args, "auto_route", False):
         cfg.auto_route_specialties = True
-        cfg.sources["auto_route_specialties"] = "--auto-route"
+        cfg.sources["auto_route_specialties"] = (
+            getattr(args, "auto_route_source", None) or "--auto-delegate")
     if getattr(args, "no_auto_route", False):
         cfg.auto_route_specialties = False
-        cfg.sources["auto_route_specialties"] = "--no-auto-route"
+        cfg.sources["auto_route_specialties"] = (
+            getattr(args, "no_auto_route_source", None) or "--no-auto-delegate")
     if getattr(args, "creative", False):
         cfg.creative_mode = True
         cfg.sources["creative_mode"] = "--creative"

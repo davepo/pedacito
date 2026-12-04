@@ -298,9 +298,11 @@ Where the scout splits one task by *phase* (lookups vs. judgement), specialist
 routing splits a run by *task*: each task goes to the profile whose specialty
 tags fit it best. A coder model takes the implementation tasks, a vision model
 takes the SVG/layout tasks, a reasoning model takes the algorithm tasks. Turn it
-on with `auto_route_specialties = true`, or `--auto-route` on `ask`, `auto` and
-`new` (`--no-auto-route` forces it off for one run). The GUI has a **✦ Auto-route**
-checkbox in the top bar.
+on with `auto_route_specialties = true`, or `--auto-delegate` on `ask`, `auto` and
+`new` (`--no-auto-delegate` forces it off for one run; `--auto-route` / `--no-auto-route`
+remain working compatibility aliases). The GUI has a **✦ Auto-delegate** checkbox
+in the composer row. This is specialist model delegation, separate from the chat-mode
+Auto-route pill (Ask, Task, Auto, Plan).
 
 Routing needs at least two profiles. Each profile carries specialty tags, from
 three sources, in this order of precedence:

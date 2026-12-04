@@ -298,9 +298,11 @@ Mientras que el scout divide una tarea por *fase* (búsquedas vs. criterio), el 
 especialista divide una ejecución por *tarea*: cada tarea va al perfil cuyas etiquetas de
 especialidad le encajan mejor. Un modelo de código toma las tareas de implementación, un modelo de visión
 toma las tareas de SVG/diseño, un modelo de razonamiento toma las tareas de algoritmos. Actívalo
-con `auto_route_specialties = true`, o `--auto-route` en `ask`, `auto` y
-`new` (`--no-auto-route` lo fuerza a apagado para una ejecución). La GUI tiene una casilla **✦ Auto-route**
-en la barra superior.
+con `auto_route_specialties = true`, o `--auto-delegate` en `ask`, `auto` y
+`new` (`--no-auto-delegate` lo fuerza a apagado para una ejecución; `--auto-route` / `--no-auto-route`
+siguen funcionando como alias de compatibilidad). La GUI tiene una casilla **✦ Auto-delegate**
+en la fila del compositor. Es delegación a modelos especialistas, distinta de la píldora Auto-route
+de modo de chat (Ask, Task, Auto, Plan).
 
 El enrutamiento necesita al menos dos perfiles. Cada perfil lleva etiquetas de especialidad, de
 tres fuentes, en este orden de precedencia:

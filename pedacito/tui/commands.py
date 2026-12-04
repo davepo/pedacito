@@ -78,7 +78,8 @@ Pedacito TUI commands
   /profile show|run|reset   hardware snapshot + last probe + active auto-tune;
                             run forces a probe, reset drops cached measurements
   /model ID                 switch to a model id directly
-  /auto-route [on|off]      specialist auto-routing on/off
+  /auto-delegate [on|off]   specialist auto-delegation on/off
+                            (/auto-route is the compatibility alias)
   /hybrid [off | PROVIDER MODEL]
                             split-stage routing: an architect model plans
                             (Stage 1), the active editor implements (Stage 2);
@@ -261,7 +262,8 @@ Comandos de Pedacito TUI
   /profiles                 listar todos los perfiles configurados
   /profile show|run|reset   hardware + última sonda + auto-ajuste activo
   /model ID                 cambiar directamente a un id de modelo
-  /auto-route [on|off]      activar o desactivar el ruteo de especialistas
+  /auto-delegate [on|off]   activar o desactivar la delegación a especialistas
+                            (/auto-route es el alias de compatibilidad)
   /hybrid [off | PROV MOD]  ruteo híbrido: arquitecto planifica, editor edita
   /arena A:B PROMPT         comparar dos modelos en entornos aislados
   /arena apply a|b          aplicar los cambios del modelo ganador
@@ -1882,8 +1884,8 @@ class CommandsMixin:
         if cmd == "model":
             self._model(arg)
             return
-        if cmd in ("auto-route", "autoroute"):
-            self._toggle("auto_route_specialties", arg, "Auto-Route")
+        if cmd in ("auto-delegate", "autodelegate", "auto-route", "autoroute"):
+            self._toggle("auto_route_specialties", arg, "Auto-Delegate")
             return
         if cmd == "think":
             self._think(arg)

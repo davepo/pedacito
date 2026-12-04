@@ -102,7 +102,7 @@ def test_tui_frame_and_telemetry_bar_rendering(tmp_path):
         assert tmp_path.name in wide
         assert "profile: default" in wide
         assert "\u2713 Calibrated" in wide
-        assert "Auto-Route: ON" in wide
+        assert "Auto-Delegate: ON" in wide
         assert "Scout: none" in wide
         # Zone 2: the split viewport and its sidebar titles.
         assert "TRANSCRIPT" in wide
@@ -238,7 +238,7 @@ def test_tui_slash_commands_end_to_end(tmp_path):
     script = "\n".join([
         "/help",
         "/status",
-        "/auto-route on",
+        "/auto-delegate on",
         "/think off",
         "/skills",
         "/memory add Prefer pure stdlib",
@@ -254,7 +254,7 @@ def test_tui_slash_commands_end_to_end(tmp_path):
     text = out.getvalue()
     assert "Pedacito TUI commands" in text          # /help
     assert "Pedacito TUI telemetry" in text         # /status
-    assert "Auto-Route: ON" in text                 # /auto-route on
+    assert "Auto-Delegate: ON" in text               # /auto-delegate on
     assert "Thinking: OFF" in text                  # /think off
     assert "fastapi-rest-endpoint" in text          # /skills
     assert "remembered" in text                     # /memory add
@@ -272,6 +272,25 @@ def test_tui_slash_commands_end_to_end(tmp_path):
         encoding="utf-8")
     assert cfg.disable_thinking is True
     assert cfg.auto_route_specialties is True
+
+
+def test_tui_auto_route_aliases_toggle_auto_delegate(tmp_path):
+    cfg = _cfg(auto_route_specialties=False)
+    session = TuiSession(tmp_path, cfg, headless=True, stdout=io.StringIO())
+    try:
+        for command, expected in (
+                ("/auto-delegate on", "Auto-Delegate: ON"),
+                ("/auto-route off", "Auto-Delegate: OFF"),
+                ("/autoroute on", "Auto-Delegate: ON"),
+                ("/autodelegate off", "Auto-Delegate: OFF")):
+            session._slash(command)
+            assert session.transcript[-1] == ("system", expected)
+        assert cfg.auto_route_specialties is False
+        session._slash("/auto-route on")
+        assert cfg.auto_route_specialties is True
+        assert session.transcript[-1] == ("system", "Auto-Delegate: ON")
+    finally:
+        session.close()
 
 
 def test_tui_verify_detects_sets_reports_and_clears(tmp_path):
@@ -662,6 +681,12 @@ def test_input_buffer_editing_history_and_tab_completion(tmp_path):
         session.input_buf = ""
         session.cursor_pos = 0
         session.feed_keys("/aut")
+        session.handle_key("TAB")
+        assert session.input_buf == "/auto-delegate "
+
+        session.input_buf = ""
+        session.cursor_pos = 0
+        session.feed_keys("/auto-r")
         session.handle_key("TAB")
         assert session.input_buf == "/auto-route "
 

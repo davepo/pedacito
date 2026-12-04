@@ -56,6 +56,24 @@ def _opt_text(key: str, fallback: str, lang: str | None = None) -> str:
     return fallback if text == key else text
 
 
+class _StoreFlagSource(argparse.Action):
+    """Store True and remember the exact option spelling that was used.
+
+    `--auto-delegate` is the primary flag and `--auto-route` is its
+    compatibility alias, so both share one destination. Recording
+    ``<dest>_source`` keeps ``cfg.sources[...]`` truthful about which
+    spelling the user typed instead of hardcoding one of them.
+    """
+
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, default=False,
+                         **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, True)
+        setattr(namespace, f"{self.dest}_source", option_string)
+
+
 def _add_common(p, paths_nargs="+", dest="paths"):
     """Register the flags shared by the project subcommands. `paths_nargs="?"`
     lets a command run from the current directory with no argument (rpc); the
@@ -104,13 +122,17 @@ def _add_common(p, paths_nargs="+", dest="paths"):
                         "--role planner=big --role summarizer=tiny; repeatable "
                         "(roles: worker planner verifier summarizer repair "
                         "escalate fallback)")
-    p.add_argument("--auto-route", dest="auto_route", action="store_true",
-                   help="route each task to the specialist profile whose "
+    p.add_argument("--auto-delegate", "--auto-route", dest="auto_route",
+                   action=_StoreFlagSource,
+                   help="delegate each task to the specialist profile whose "
                         "specialties tags match it best (task boundaries "
-                        "only; clean VRAM handoff on one local server)")
-    p.add_argument("--no-auto-route", dest="no_auto_route", action="store_true",
+                        "only; clean VRAM handoff on one local server); "
+                        "--auto-route is a compatibility alias")
+    p.add_argument("--no-auto-delegate", "--no-auto-route",
+                   dest="no_auto_route", action=_StoreFlagSource,
                    help="keep every task on the active profile, even when "
-                        "auto_route_specialties is on in the config")
+                        "auto_route_specialties is on in the config; "
+                        "--no-auto-route is a compatibility alias")
     p.add_argument("--creative", action="store_true",
                    help="creative/design (Builder) mode for every task: the "
                         "designer persona, warmer answer sampling, an >=8192 "
@@ -781,13 +803,16 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_new.add_argument("--profile", metavar="NAME",
                        help="apply a [profiles.NAME] block from your config")
     p_new.add_argument("--no-review", dest="no_review", action="store_true")
-    p_new.add_argument("--auto-route", dest="auto_route", action="store_true",
-                       help="(with --complex) route each task to the "
-                            "best-matching specialist profile")
-    p_new.add_argument("--no-auto-route", dest="no_auto_route",
-                       action="store_true",
+    p_new.add_argument("--auto-delegate", "--auto-route", dest="auto_route",
+                       action=_StoreFlagSource,
+                       help="(with --complex) delegate each task to the "
+                            "best-matching specialist profile "
+                            "(--auto-route is a compatibility alias)")
+    p_new.add_argument("--no-auto-delegate", "--no-auto-route",
+                       dest="no_auto_route", action=_StoreFlagSource,
                        help="(with --complex) keep every task on the active "
-                            "profile")
+                            "profile (--no-auto-route is a compatibility "
+                            "alias)")
     p_new.add_argument("--creative", action="store_true",
                        help="creative/design (Builder) mode: the designer "
                             "persona, warmer answer sampling and whole-file "

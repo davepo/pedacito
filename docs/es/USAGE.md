@@ -90,7 +90,7 @@ La interfaz de Pedacito está disponible en inglés y español, y en traduccione
 | **Lecciones de reparación** | Una reparación que corrige una verificación fallida deja una lección sin duplicados y específica del repositorio en `.pedacito/micro_facts.json`; una lección que un directorio comprueba dos veces se promueve a una regla con alcance de ruta administrada automáticamente (`.pedacito/rules/auto_*.md`) que solo aparece cuando el modelo lee ese directorio | [Lecciones de reparación](ARCHITECTURE.md#lecciones-de-reparación-y-trampas-del-repositorio) |
 | **Ediciones a nivel de símbolo y renombrado** | Reemplaza una función completa por su nombre sin repetir su texto antiguo, o renombra un símbolo en todo el proyecto sin llamada al modelo (`pedacito rename`) | [Edición](ARCHITECTURE.md#edición-buscarreemplazar-no-diffs) |
 | **JSON impuesto por el motor y enrutamiento con scout** | Los pasos de búsqueda están restringidos por el soporte de esquema JSON del servidor, y `scout_profile` envía las búsquedas a un modelo rápido mientras el modelo grande planifica y edita | [Guía de modelos](../../MODEL_GUIDE.es.md#dual-gpu--dual-model-enrutamiento-scout--arquitecto-scout_profile) |
-| **Enrutamiento automático por especialista** | `auto_route_specialties` envía cada tarea al perfil cuyas etiquetas de especialidad le encajan mejor (código, UI/SVG, matemáticas, ...), solo en los límites de las tareas, con una transferencia limpia de VRAM en un servidor local; `pedacito calibrate` detecta las etiquetas | [Enrutamiento por especialista](ARCHITECTURE.md#enrutamiento-automático-por-especialista) |
+| **✦ Auto-delegate** (enrutamiento por especialista) | `auto_route_specialties` envía cada tarea al perfil cuyas etiquetas de especialidad le encajan mejor (código, UI/SVG, matemáticas, ...), solo en los límites de las tareas, con una transferencia limpia de VRAM en un servidor local; `pedacito calibrate` detecta las etiquetas | [Enrutamiento por especialista](ARCHITECTURE.md#enrutamiento-automático-por-especialista) |
 | **Insignias de calibración y telemetría en vivo** | Los perfiles muestran insignias ✓ Calibrated / ⚠ stale / ○ Not calibrated / ☁ Hosted; `calibrate --all` mide cada modelo local por turno; un pie de la GUI y una cinta de la CLI siguen en vivo el uso de contexto, los tokens, la velocidad y los aciertos de caché | [Medición y mantenimiento](#medición-y-mantenimiento) |
 
 ### El espacio de trabajo de la GUI
@@ -121,7 +121,7 @@ adicionales, así que funciona sin conexión. Ejecuta el mismo motor que los com
   ejecución de Task/Auto/New: el ojo de un diseñador, muestreo más cálido y reescrituras de HTML/CSS
   de archivo completo. Con él desactivado, las tareas de diseño se siguen detectando automáticamente (`creative_auto`).
   Consulta [Modo creativo / de diseño](#modo-creativo--de-diseño).
-- Los interruptores del compositor **✦ Auto-route** (enrutamiento por especialista) y **Post-edit verify** (ejecuta `auto_verify` tras cada tarea Auto) viven ahora junto a **✨ Creative**, debajo del cuadro de texto, y ya no en la barra superior; la barra superior se mantiene despejada con el selector `EN | ES`.
+- Los interruptores del compositor **✦ Auto-delegate** (delegación a modelos especialistas, distinta de la píldora Auto-route de modo de chat) y **Post-edit verify** (ejecuta `auto_verify` tras cada tarea Auto) viven ahora junto a **✨ Creative**, debajo del cuadro de texto, y ya no en la barra superior; la barra superior se mantiene despejada con el selector `EN | ES`.
 - **Project ▾ → 🎨 Generate image…** abre un diálogo para generar imágenes con tu perfil de imagen (consulta [Generación local de imágenes](#generación-local-de-imágenes)).
 - **Changes** muestra las ediciones propuestas como código antiguo y nuevo lado a lado, con
   aceptar, rechazar o editar a mano por archivo.
@@ -940,7 +940,7 @@ Otras opciones útiles: `--steps N` (límite de búsquedas), `--strict` (sale co
 aplicó ediciones pero dejó un bloque de edición fallido o pruebas afectadas que siguen fallando
 tras las rondas de reparación), `--model`, `--url`, `--profile`,
 `--role planner=big` (enruta un trabajo a otro perfil en esta ejecución),
-`--auto-route` / `--no-auto-route` (enrutamiento por especialista por ejecución; consulta
+`--auto-delegate` / `--no-auto-delegate` (delegación a especialistas por ejecución; `--auto-route` / `--no-auto-route` siguen funcionando como alias de compatibilidad; consulta
 [Enrutamiento automático por especialista](ARCHITECTURE.md#enrutamiento-automático-por-especialista)),
 `--creative` (modo Builder creativo/de diseño en esta ejecución; consulta
 [Modo creativo / de diseño](#modo-creativo--de-diseño)),
@@ -1329,7 +1329,7 @@ no confiable, la lectura de un archivo sensible o un comando de shell preguntan 
 
 Comandos slash: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
 `/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,
-`/profiles`, `/model ID`, `/auto-route [on|off]`, `/think [on|off]`,
+`/profiles`, `/model ID`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [on|off]`,
 `/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
 `/skill NAME`, `/skill-doctor`, `/btw PREGUNTA` (`/btw` reabre, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme`, `/pin`, `/rules`,
