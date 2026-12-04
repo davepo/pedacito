@@ -581,6 +581,11 @@ const S = {
   btw: { open: false, unread: false, busy: false, query: '', answer: null, error: '' },
   prompt: { report: null, reports: [], diff: null, loading: false,
             error: '', compare: '', runId: '' },
+  // Execution Trace Inspector (views/trace.js): run list, the loaded trace,
+  // filters and which spans are folded or expanded. `mounted` gates live events.
+  trace: { sid: '', run: '', runs: [], data: null, error: '', loading: false,
+           q: '', kind: 'all', seq: 0, liveSeq: 0, reloadTimer: 0, mounted: false,
+           collapsed: new Set(), open: new Set() },
 };
 PDC.S = S;
 
@@ -1183,6 +1188,11 @@ function connect(seq) {
   on('queue_updated', () => refreshState());      // a queued prompt was added/edited/removed
   // PLAN.md was created or a box was ticked: refresh the checklist now.
   on('plan', () => loadPlan());
+  // Execution Trace Inspector: step/call/fold/verify/gate events extend the open
+  // hierarchy in place; the view is lazy, so these are no-ops until it loads.
+  ['step', 'call', 'fold', 'verify', 'gate_error', 'rate_limit_pause', 'finish'].forEach((t) => on(t, (e) => {
+    if (PDC.traceEvent) PDC.traceEvent(t, e);
+  }));
   ['status', 'review', 'review_done'].forEach((t) => on(t, () => refreshState()));
   stream.addEventListener('resync', () => { stream.close(); es = null; loadSnapshot(); });
 }
@@ -2085,6 +2095,7 @@ function setWsTab(t) {
     else if (t === 'preview') loadPreview(true);  // click again = reload page
     else if (t === 'runner') { loadRunnerTargets(true); S.ws.runRev++; emit(); }
     else if (t === 'prompt') loadPromptReport(true);
+    else if (t === 'trace') { loadTraceView(); if (PDC.traceRefresh) PDC.traceRefresh(); }
     return;
   }
   S.ws.tab = t;
@@ -2095,6 +2106,7 @@ function setWsTab(t) {
   if (t === 'preview') loadPreview();
   if (t === 'runner') loadRunnerTargets(true);
   if (t === 'prompt') loadPromptReport();
+  if (t === 'trace') loadTraceView();
   if (t === 'logs' && term) { term.follow = S.ui.termFollow; term.schedule(); }
   emit();
 }
@@ -4283,6 +4295,7 @@ function WorkspacePane() {
   const tabs = [['files', PDC.t('gui.panel.files', null, 'Files')], ['runner', '\u25B6 ' + PDC.t('gui.run', null, 'Run')]]
     .concat(S.ws.pages.length ? [['preview', '\uD83C\uDF10 ' + PDC.t('gui.panel.preview', null, 'Preview')]] : [])
     .concat([['prompt', '\uD83E\uDDEA ' + PDC.t('gui.panel.prompt', null, 'Prompt')],
+             ['trace', '\u2315 ' + PDC.t('gui.panel.trace', null, 'Trace')],
              ['backups', PDC.t('gui.panel.backups', null, 'Backups')],
              ['logs', PDC.t('gui.panel.logs', null, 'Logs')]]);
   let tab = S.ws.tab;
@@ -4323,6 +4336,7 @@ function WorkspacePane() {
           : tab === 'backups' ? 'undo a Task/Edit or Auto write'
           : tab === 'runner' ? 'preview + one-click commands'
           : tab === 'prompt' ? PDC.t('gui.prompt.subtitle', null, 'read-only \\u00b7 hashes and counts, no prompt text')
+          : tab === 'trace' ? PDC.t('gui.trace.subtitle', null, 'live \u00b7 spans, timings, prompts, KV cache')
           : tab === 'preview' ? 'read-only \\u00B7 reloads when a run finishes'
           : 'live output'}
         </span>
@@ -4422,6 +4436,9 @@ function WorkspacePane() {
               </div>` : null}
           `;
         })()}
+      </div>
+      <div class="ws-body" id="wsTrace" hidden=${tab !== 'trace'}>
+        ${tab === 'trace' ? html`<${TraceTab} />` : null}
       </div>
       <div class="ws-body" id="wsPrompt" hidden=${tab !== 'prompt'}>
         <div class="ws-tools">
@@ -4736,6 +4753,32 @@ function PopoutAgents() {
     </div>`;
 }
 
+// Execution Trace Inspector (views/trace.js): fetched on first open only, so
+// the boot bundle and the /api/state poll never pay for it.
+let traceViewLoad = null;
+function loadTraceView() {
+  if (!traceViewLoad) {
+    traceViewLoad = import('./views/trace.js').then(() => emit(), () => {
+      traceViewLoad = null;
+      PDC.toast(PDC.t('gui.trace.load_failed', null, 'Could not load the Trace inspector.'), true);
+    });
+  }
+  return traceViewLoad;
+}
+function TraceTab() {
+  useEffect(() => { loadTraceView(); }, []);
+  const View = PDC.TraceView;
+  return View ? html`<${View} />`
+    : html`<div class="tip">${PDC.t('gui.trace.loading_view', null, 'Loading the Trace inspector\u2026')}</div>`;
+}
+function TracePopout() {
+  return html`
+    <div class="popout-head">
+      <h2>${PDC.t('gui.trace.title', null, 'Execution Trace')}</h2>
+    </div>
+    <div class="popout-body"><${TraceTab} /></div>`;
+}
+
 function App() {
   const [, force] = useState(0);
   const appRef = useRef(null);
@@ -4750,7 +4793,8 @@ function App() {
   const popout = S.ui.popout;
   return html`
     <div id="shell">
-      ${popout ? html`<div id="popout" data-popout=${popout}>${popout === 'diff' ? html`<${ReviewPane} />` : html`<${PopoutAgents} />`}</div>` : null}
+      ${popout ? html`<div id="popout" data-popout=${popout}>${popout === 'diff' ? html`<${ReviewPane} />`
+        : popout === 'trace' ? html`<${TracePopout} />` : html`<${PopoutAgents} />`}</div>` : null}
       <${TopBar} />
       <${SessionTabBar} />
       <${SecurityBanner} />
@@ -4826,14 +4870,14 @@ function initViewState() {
   if (S.ui.view) document.body.dataset.view = S.ui.view;
 }
 
-// Native pop-out routes (`?view=agent|diff&popout=1`): parsed before first
+// Native pop-out routes (`?view=agent|diff|trace&popout=1`): parsed before first
 // paint so the shell renders a full-viewport pop-out instead of the workspace.
 (function initPopout() {
   try {
     const params = new URLSearchParams(location.search);
     if (params.get('popout') !== '1') return;
     const view = params.get('view') || '';
-    if (view !== 'agent' && view !== 'diff') return;
+    if (view !== 'agent' && view !== 'diff' && view !== 'trace') return;
     S.ui.popout = view;
     S.ui.view = view;
     document.body.dataset.popout = '1';

@@ -947,3 +947,25 @@ def event_payload(report: PromptReport) -> dict[str, Any]:
             for s in report.sections[:40]
         ],
     }
+
+
+def trace_metadata(report: PromptReport) -> dict[str, Any]:
+    """Lightweight prefix/KV-cache boundary metadata for `trace_store`: the
+    stable prefix hash and message count (the `messages[0:2]` boundary), the
+    schema action names, and bounded section summaries. IDs, hashes, counts
+    and dispositions only -- never prompt text."""
+    return {
+        "prefix_message_count": int(report.prefix_message_count or 0),
+        "prefix_hash": _bounded(report.prefix_hash, 64),
+        "prefix_boundary_idx": (int(report.prefix_message_count)
+                                if report.prefix_message_count else 2),
+        "schema_actions": list(report.schema_actions[:24]),
+        "sections": [
+            {"name": _bounded(s.name, MAX_NAME), "ordinal": int(s.ordinal),
+             "token_count": s.token_count,
+             "count_method": _bounded(s.count_method, 80),
+             "content_hash": s.content_hash[:16],
+             "disposition": _bounded(s.disposition, 40)}
+            for s in report.sections[:40]
+        ],
+    }
