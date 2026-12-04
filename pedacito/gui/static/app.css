@@ -763,6 +763,15 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 #composerBtns .composer-toggle { flex: none; padding: 3px 9px; font-size: 11.5px; }
 #composerBtns #sendBtn { margin-left: auto; min-width: 92px; }
 #composerBtns #optsBtn { min-width: 86px; }
+#micBtn.recording { color: var(--danger); border-color: var(--danger); }
+/* Hosted rate-limit card above the mode tabs: wraps on narrow panels. */
+#rateLimitCard { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+  margin: 0 0 6px; padding: 6px 10px; border: 1px solid var(--warning); border-radius: 6px;
+  background: var(--surface-alt); font-size: 12px; }
+#rateLimitCard .rl-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px;
+  flex: 1 1 200px; min-width: 0; }
+#rateLimitCard .rl-countdown { color: var(--warning); font-variant-numeric: tabular-nums; }
+#rateLimitCard .composer-toggle { flex: none; }
 /* Refine Prompt: a ghost button that breathes while the architect call runs
  * (the animation overrides the dim `button:disabled` opacity while busy). */
 #refineBtn.busy { cursor: progress; animation: refine-pulse 1.2s ease-in-out infinite; }

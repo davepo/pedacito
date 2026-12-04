@@ -92,6 +92,8 @@ Pedacito TUI commands
   /picard [on|off]          toggle Captain Picard Mode ('Make it so.')
   /image PROMPT [--out FILE] [--size WxH]
                             generate an image with the configured image profile
+  /voice [WAV]              transcribe a local WAV file with an available
+                            offline speech-to-text backend
   /attach [PATH|list|clear] attach an image (PNG/JPEG/WebP/GIF, <=10 MB, max 4)
                             to the next task, list staged images, or clear them
                             (also auto-detects @path/to/image.png in prompts)
@@ -1729,6 +1731,9 @@ class CommandsMixin:
         if cmd == "skills":
             self._skills(arg)
             return
+        if cmd == "voice":
+            self._voice(arg)
+            return
         if cmd == "skill":
             self._skill(arg)
             return
@@ -2734,6 +2739,27 @@ class CommandsMixin:
             self._append(f"Drafted skill '{draft['name']}' -> {path}", "system")
             return
         self._append("Usage: /skills [list|show NAME|draft TEXT]", "error")
+
+    def _voice(self, arg: str) -> None:
+        """Show local dictation status or transcribe an explicitly named WAV."""
+        from ..voice import transcribe_wav, voice_status
+        status = voice_status(self.cfg)
+        target = str(arg or "").strip().strip("\"'")
+        if not target:
+            self._append(
+                f"Local voice: {'available' if status.available else 'unavailable'} "
+                f"({status.backend}; model {status.model}). "
+                f"{status.install_hint or 'Use /voice PATH.wav to transcribe locally.'}",
+                "system")
+            return
+        result = transcribe_wav(Path(target).expanduser(), self.cfg)
+        if not result.ok:
+            self._append(f"voice: {result.error}", "error")
+            return
+        self._append(result.text, "user")
+        self._append(
+            "Local dictation inserted into the transcript; it was not sent "
+            "to a model.", "system")
 
     def _skill(self, arg: str) -> None:
         """`/skill NAME` -- load a skill body into the next task's pinned

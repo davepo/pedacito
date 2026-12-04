@@ -65,6 +65,7 @@ TITLE_BOUND = 400
 JOURNAL_EVENT_TYPES = (
     "task_start", "step", "model_call", "edit", "checkpoint",
     "subprocess", "permission", "review", "task_end",
+    "rate_limit_pause", "rate_limit_resume", "cost_pause",
 )
 
 # Kinds written by the journal itself (not task events) that the recovery
@@ -303,6 +304,20 @@ class TaskJournal:
             self._closed = True
             self._append_locked("task_end",
                                 {"status": str(status), **summary})
+
+    def record_pause(self, reason: str, *, provider: str = "",
+                     retry_after_s: float = 0.0, reset_at: float = 0.0,
+                     checkpoint_id: str = "",
+                     resume_payload: dict | None = None) -> JournalRecord:
+        """Durably describe a rate-limit or budget pause."""
+        kind = "rate_limit_pause" if provider or retry_after_s or reset_at \
+            else "cost_pause"
+        return self.append(
+            kind, reason=str(reason or ""), provider=str(provider or ""),
+            retry_after_s=max(0.0, float(retry_after_s or 0.0)),
+            reset_at=max(0.0, float(reset_at or 0.0)),
+            checkpoint_id=str(checkpoint_id or ""),
+            resume_payload=dict(resume_payload or {}))
 
 
 def read_journal(path: Path) -> list[JournalRecord]:
@@ -1014,6 +1029,35 @@ def find_incomplete_tasks(root: Path | str) -> list[dict[str, Any]]:
             "non_durable": non_durable,
         })
     return out
+
+
+def find_paused_tasks(root: Path) -> list[dict]:
+    """Return durable pause records not followed by a resume or task end."""
+    root = Path(root)
+    jdir = _contained_journal_dir(root)
+    if jdir is None:
+        return []
+    paused: list[dict] = []
+    for path in sorted(jdir.glob("*.jsonl")):
+        safe = _contained_journal_file(root, jdir, path)
+        if safe is None:
+            continue
+        records, torn, corrupt, non_durable = _read_journal_with_status(safe)
+        if torn or corrupt or non_durable or not records:
+            continue
+        latest = None
+        for record in records:
+            if record.kind in ("rate_limit_pause", "cost_pause"):
+                latest = record
+            elif record.kind in ("rate_limit_resume", "task_end"):
+                latest = None
+        if latest is not None:
+            paused.append({
+                "task_id": latest.task_id, "session_id": latest.session_id,
+                "path": str(safe), "wal_id": latest.wal_id,
+                "kind": latest.kind, **dict(latest.data),
+            })
+    return paused
 
 
 def rollback_incomplete_task(root: Path | str, task_id: str) -> dict[str, Any]:

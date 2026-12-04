@@ -372,6 +372,21 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             phase = str(fields.get("phase") or "")
             tail = f" ({phase})" if phase else ""
             self.activity.append(f"[llm] Waiting for {label}...{tail}")
+        elif kind == "rate_limit":
+            provider = str(fields.get("provider") or "provider")
+            try:
+                wait = max(0.0, float(fields.get("retry_after_s") or 0.0))
+            except (TypeError, ValueError):
+                wait = 0.0
+            self._stream_status = f"[rate limited by {provider}; retry in {wait:.0f}s]"
+            self.activity.append(self._stream_status)
+            self._dirty = True
+            return
+        elif kind == "rate_limit_resume":
+            self._stream_status = "[rate limit reset; resuming]"
+            self.activity.append(self._stream_status)
+            self._dirty = True
+            return
         elif kind == "complex_auto":
             text = str(fields.get("text") or "")
             if text:

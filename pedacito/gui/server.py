@@ -12,6 +12,7 @@ server (CSRF).
 from __future__ import annotations
 
 import contextlib
+import base64
 import dataclasses
 import json
 import mimetypes
@@ -19,9 +20,11 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
+import wave
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
@@ -336,7 +339,8 @@ GET_ROUTES: dict = {}
 POST_ROUTES: dict = {}
 # A malformed JSON body is refused (400) on these routes instead of being
 # treated as an empty request that could still write or decide something.
-_STRICT_JSON_ROUTES = {"/api/settings/set", "/api/review/decide"}
+_STRICT_JSON_ROUTES = {"/api/settings/set", "/api/review/decide",
+                       "/api/voice/transcribe", "/api/rate-limit/auto-resume"}
 
 
 def get(path):
@@ -997,6 +1001,93 @@ def _state(q, body=None):
                  "plan": plan_payload()}
 
 
+@get("/api/voice/status")
+def _voice_status(q, body=None):
+    """Inspect local dictation availability without importing an optional model."""
+    from ..voice import voice_status
+    with STATE.lock:
+        cfg = STATE.cfg
+    return 200, {"ok": True, **dataclasses.asdict(voice_status(cfg))}
+
+
+@post("/api/voice/transcribe")
+def _voice_transcribe(q, body):
+    """Transcribe browser-captured audio locally; the temporary file is always removed."""
+    payload = str(body.get("audio") or body.get("data") or "")
+    if payload.startswith("data:") and "," in payload:
+        payload = payload.split(",", 1)[1]
+    try:
+        audio = base64.b64decode(payload, validate=True)
+    except (ValueError, TypeError):
+        return 400, {"ok": False, "error": "audio must be valid base64"}
+    if not audio or len(audio) > 25 * 1024 * 1024:
+        return (413 if audio else 400), {
+            "ok": False, "error": "audio must be non-empty and no larger than 25 MB"}
+    path = None
+    try:
+        handle = tempfile.NamedTemporaryFile(
+            mode="wb", suffix=".wav", prefix="pedacito-voice-",
+            dir=tempfile.gettempdir(), delete=False)
+        path = Path(handle.name)
+        try:
+            handle.write(audio)
+        finally:
+            handle.close()
+        with path.open("rb") as fh:
+            header = fh.read(12)
+        if not (len(header) >= 12 and header[:4] == b"RIFF"
+                and header[8:12] == b"WAVE"):
+            pcm = path.read_bytes()
+            try:
+                sample_rate = int(body.get("sample_rate") or 16000)
+                channels = int(body.get("channels") or 1)
+            except (TypeError, ValueError):
+                return 400, {"ok": False, "error": "invalid PCM format"}
+            sample_rate = max(8000, min(96000, sample_rate))
+            channels = max(1, min(2, channels))
+            with wave.open(str(path), "wb") as wav:
+                wav.setnchannels(channels)
+                wav.setsampwidth(2)
+                wav.setframerate(sample_rate)
+                wav.writeframes(pcm)
+        with STATE.lock:
+            cfg = STATE.cfg
+        from ..voice import transcribe_wav
+        result = transcribe_wav(
+            path, cfg, language=str(body.get("language") or "") or None)
+        return (200 if result.ok else 400), {
+            "ok": result.ok, "text": result.text, "backend": result.backend,
+            "language": result.language, "duration_s": result.duration_s,
+            "error": result.error}
+    except (OSError, ValueError, wave.Error) as exc:
+        return 400, {"ok": False, "error": safety.redact(str(exc))}
+    finally:
+        if path is not None:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+@post("/api/rate-limit/auto-resume")
+def _rate_limit_auto_resume(q, body):
+    enabled = body.get("enabled")
+    if not isinstance(enabled, bool):
+        return 400, {"ok": False, "detail": "enabled must be a boolean"}
+    target_state = STATE._resolve() if hasattr(STATE, "_resolve") else STATE
+    with target_state.lock:
+        cfg = target_state.cfg
+        if cfg is None:
+            return 409, {"ok": False, "detail": "no active session"}
+        bus = target_state.bus
+    jobs.set_auto_resume_rate_limits(target_state, enabled)
+    try:
+        bus.publish("rate_limit_auto_resume", enabled=enabled)
+    except Exception:
+        pass
+    return 200, {"ok": True, "auto_resume_rate_limits": enabled}
+
+
 @get("/api/gui/sessions")
 def _gui_sessions(q, body=None):
     """The open GUI tabs (tab bar and sidebar), with the addressed one."""
@@ -1024,6 +1115,7 @@ def _gui_sessions_close(q, body=None):
         return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
     with session_ctx.use_session(session_ctx.SessionContext(session_id=sid)):
         jobs.stop_job()
+    jobs.cancel_parked_rate_limit(sid)
     REGISTRY.remove(sid)
     return 200, {"ok": True, "sessions": REGISTRY.list_summaries()}
 
