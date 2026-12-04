@@ -156,27 +156,37 @@ class ContextManager:
     def compact(self, messages: list[dict], *, mode: str = "auto",
                 keep_pairs: int | None = None, max_chars: int = 1400,
                 hypotheses: list[tuple[str, str]] | None = None,
-                summary_client: Any = None) -> CompactionResult:
-        """Fold the older message band while preserving the stable prefix."""
+                summary_client: Any = None, anchors: dict | None = None,
+                sac_state: dict | None = None) -> CompactionResult:
+        """Fold the older band, write an EoCC handoff brief, or reset to a SAC
+        semantic state -- always preserving the stable ``messages[0:2]``
+        prefix."""
         from . import fold as fold_mod
 
         strategy = str(mode or "auto").strip().lower()
         if strategy not in ("auto", "fold_middle", "idle_compact",
-                            "consolidate", "none"):
+                            "consolidate", "none", "eocc", "sac"):
             raise ValueError(f"unknown compaction mode {mode!r}")
         before_count = len(messages)
         before_tokens = self._tokens(messages)
         prefix_before = self.prefix_hash(messages)
-        if keep_pairs is None:
-            keep_pairs = (2 if strategy in ("idle_compact", "consolidate")
-                          else fold_mod.tail_pairs_for(self.cfg))
         compacted = False
-        if strategy != "none":
+        if strategy == "eocc":
+            compacted = self._compact_eocc(messages, anchors=anchors,
+                                           summary_client=summary_client,
+                                           max_chars=max_chars)
+        elif strategy == "sac":
+            compacted = self._compact_sac(messages, sac_state=sac_state)
+        elif strategy != "none":
+            if keep_pairs is None:
+                keep_pairs = (2 if strategy in ("idle_compact", "consolidate")
+                              else fold_mod.tail_pairs_for(self.cfg))
             compacted = fold_mod.fold_middle(
                 messages, max(1, int(keep_pairs)), max(120, int(max_chars)),
                 hypotheses=hypotheses,
             )
-        if compacted and summary_client is not None and len(messages) > 3:
+        if compacted and summary_client is not None and len(messages) > 3 \
+                and strategy not in ("eocc", "sac"):
             # Optional model-written summary stays within the just-created
             # STATE slot and is best-effort; the deterministic digest survives
             # any client or response failure.
@@ -224,6 +234,54 @@ class ContextManager:
             prefix_preserved=prefix_before == prefix_after,
             cache_breakpoints=breakpoints,
         )
+
+    def _compact_eocc(self, messages: list[dict], *, anchors: dict | None,
+                      summary_client: Any, max_chars: int) -> bool:
+        """Replace ``messages[2:]`` with a hybrid-deterministic handoff brief.
+
+        The static ``messages[0:2]`` prefix is never touched; the brief carries
+        harness-injected anchors plus an optional bounded model continuation
+        block, never security state.
+        """
+        from . import fold as fold_mod
+        if len(messages) < 3 or messages[0].get("role") != "system":
+            return False
+        anchors = anchors if isinstance(anchors, dict) else {}
+        continuation = anchors.get("continuation")
+        if continuation is None and summary_client is not None:
+            continuation = _model_continuation(self.cfg, summary_client)
+        brief = build_eocc_handoff_brief(
+            self.cfg,
+            user_goal=anchors.get("user_goal", ""),
+            plan_progress=anchors.get("plan_progress", ""),
+            micro_facts=anchors.get("micro_facts"),
+            modified_files=anchors.get("modified_files", ()),
+            diff_stat=anchors.get("diff_stat", ""),
+            recent_failures=anchors.get("recent_failures", ()),
+            continuation=continuation,
+            max_chars=max(600, int(max_chars or 2400)),
+        )
+        messages[2:] = [
+            {"role": "assistant", "content": fold_mod._FOLDED_ACTION},
+            {"role": "user",
+             "content": fold_mod.EOCC_HANDOFF_HEAD + "\n" + brief},
+        ]
+        return True
+
+    def _compact_sac(self, messages: list[dict], *, sac_state: dict | None) -> bool:
+        """Reset ``messages[2:]`` to a single SAC semantic-state message.
+
+        The static ``messages[0:2]`` prefix is never touched.
+        """
+        from . import fold as fold_mod
+        if len(messages) < 3 or messages[0].get("role") != "system":
+            return False
+        compactor = SingleActionCompactor(state=sac_state)
+        messages[2:] = [
+            {"role": "assistant", "content": fold_mod._FOLDED_ACTION},
+            compactor.semantic_state_message(),
+        ]
+        return True
 
     def record_cache_metrics(self, usage: dict[str, Any]) -> dict[str, float]:
         """Accumulate cache usage and return the current hit-ratio snapshot."""
@@ -284,3 +342,163 @@ def _usage_int(usage: dict[str, Any], *keys: str) -> int:
         if number > 0:
             return number
     return 0
+
+
+def eocc_thresholds(cfg) -> tuple[int, int]:
+    """``(ceiling, trigger)`` for End-of-Conversation Compaction from the
+    model's open-ended band (``tiers.resolve_model_band``)."""
+    from . import tiers
+    band = tiers.resolve_model_band(cfg)
+    return band.eocc_ceiling_tokens, band.eocc_trigger_tokens
+
+
+def _bounded_continuation(continuation: dict | None) -> str:
+    """Render a model continuation block bounded to ~320 tokens."""
+    if not isinstance(continuation, dict):
+        return ""
+    out: list[str] = []
+    for key in ("current_hypothesis", "discarded_paths", "immediate_next_step"):
+        value = continuation.get(key)
+        if value:
+            out.append(f"{key}: {str(value).strip()}")
+    if not out:
+        return ""
+    return "\n".join(out)[:1280]
+
+
+def _model_continuation(cfg, summary_client) -> dict:
+    """Best-effort bounded continuation block; {} on any failure so the
+    deterministic anchors survive offline / no-client paths."""
+    if summary_client is None:
+        return {}
+    try:
+        response = summary_client.chat(
+            [{"role": "system", "content":
+              "You compress a coding task's state. Reply with JSON only, keys "
+              "current_hypothesis, discarded_paths (array), "
+              "immediate_next_step. No preamble."},
+             {"role": "user", "content": str(getattr(cfg, "_task_text", "") or "")}],
+            max_tokens=int(getattr(cfg, "max_tokens_summary", 220) or 220))
+        text = str(response or "").strip()
+        data = json.loads(text) if text else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def build_eocc_handoff_brief(
+    cfg,
+    *,
+    user_goal: str = "",
+    plan_progress: str = "",
+    micro_facts: dict | None = None,
+    modified_files: list[str] | tuple[str, ...] = (),
+    diff_stat: str = "",
+    recent_failures: list[str] | tuple[str, ...] = (),
+    continuation: dict | None = None,
+    max_chars: int = 2400,
+) -> str:
+    """Deterministic End-of-Conversation handoff brief.
+
+    Harness-injected anchors (verbatim user goal, PLAN.md progress,
+    micro-facts, modified files + diff stat, recent failures) plus an optional
+    bounded model continuation block. Zero LLM calls here; ``continuation`` is
+    already computed by the caller. Security state is never included.
+    """
+    lines: list[str] = []
+    if user_goal:
+        lines.append("GOAL (verbatim):")
+        lines.append(str(user_goal).strip())
+    if plan_progress:
+        lines.append("\nPLAN PROGRESS:")
+        lines.append(str(plan_progress).strip())
+    facts = micro_facts if isinstance(micro_facts, dict) else {}
+    if facts:
+        lines.append("\nMICRO FACTS:")
+        for key in sorted(facts):
+            lines.append(f"- {key}: {facts[key]}")
+    files = list(modified_files or ())
+    if files or diff_stat:
+        lines.append("\nMODIFIED FILES:")
+        if diff_stat:
+            lines.append(str(diff_stat).strip())
+        for name in files:
+            lines.append(f"- {name}")
+    failures = list(recent_failures or ())
+    if failures:
+        lines.append("\nRECENT FAILURES:")
+        for failure in failures:
+            lines.append(f"- {failure}")
+    cont = _bounded_continuation(continuation)
+    if cont:
+        lines.append("\nCONTINUATION (model-written):")
+        lines.append(cont)
+    body = "\n".join(lines).strip()
+    if not body:
+        body = "(no prior context)"
+    if len(body) > max(600, int(max_chars)):
+        body = body[:max(600, int(max_chars))].rstrip() + "…"
+    return body
+
+
+class SingleActionCompactor:
+    """Maintains compact JSON semantic state across tool steps (opt-in SAC).
+
+    The state (``goal``, ``known_facts``, ``open_questions``,
+    ``last_action_outcome``, ``next_step``) is updated after each tool step and
+    re-emitted as one bounded ``SAC_STATE_HEAD`` message. :meth:`reset_messages`
+    keeps ``messages[0:2]`` byte-identical.
+    """
+
+    _FIELDS = ("goal", "known_facts", "open_questions", "last_action_outcome",
+               "next_step")
+
+    def __init__(self, *, goal: str = "", state: dict | None = None) -> None:
+        self._state: dict[str, Any] = {
+            "goal": str(goal or ""),
+            "known_facts": [],
+            "open_questions": [],
+            "last_action_outcome": "",
+            "next_step": "",
+        }
+        if isinstance(state, dict):
+            for key in self._FIELDS:
+                if key in state:
+                    self._state[key] = state[key]
+
+    def update(self, *, goal: str | None = None,
+               known_facts: list[str] | tuple[str, ...] | None = None,
+               open_questions: list[str] | tuple[str, ...] | None = None,
+               last_action_outcome: str = "",
+               next_step: str = "") -> None:
+        if goal is not None:
+            self._state["goal"] = str(goal)
+        if known_facts is not None:
+            self._state["known_facts"] = list(known_facts)
+        if open_questions is not None:
+            self._state["open_questions"] = list(open_questions)
+        if last_action_outcome:
+            self._state["last_action_outcome"] = str(last_action_outcome)
+        if next_step:
+            self._state["next_step"] = str(next_step)
+
+    def state(self) -> dict:
+        return {key: (list(self._state[key]) if isinstance(
+            self._state[key], list) else self._state[key])
+                for key in self._FIELDS}
+
+    def semantic_state_message(self) -> dict:
+        from . import fold as fold_mod
+        return {
+            "role": "user",
+            "content": fold_mod.SAC_STATE_HEAD + "\n"
+                       + json.dumps(self._state, ensure_ascii=False),
+        }
+
+    def reset_messages(self, messages: list[dict]) -> None:
+        """Reset ``messages`` to the static prefix + one semantic state msg."""
+        from . import fold as fold_mod
+        messages[2:] = [
+            {"role": "assistant", "content": fold_mod._FOLDED_ACTION},
+            self.semantic_state_message(),
+        ]

@@ -101,10 +101,38 @@ def _parameter_count(model: str) -> float:
                                      == "b" else 1_000_000)
 
 
+def _float(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _total_params_b(cfg, base_model: str) -> float:
+    """MoE TOTAL weights in billions for VRAM / offload / training math.
+
+    Never the active experts: an explicit ``model_params_b`` wins, then
+    ``tiers.model_param_counts`` (which parses ``35B-A3B`` / ``104B`` / ``27B``
+    cleanly), then a raw regex on the model id.
+    """
+    total = _float(getattr(cfg, "model_params_b", 0))
+    if total > 0:
+        return total
+    try:
+        from . import tiers
+        total = tiers.model_param_counts(cfg)[0]
+        if total > 0:
+            return total
+    except Exception:
+        pass
+    raw = _parameter_count(base_model)
+    return raw / 1e9 if raw > 0 else 0.0
+
+
 def _estimate_vram(cfg, base_model: str, max_seq_len: int) -> float:
-    params = _parameter_count(base_model)
+    params_b = _total_params_b(cfg, base_model)
     # Four-bit base weights, adapters, activations and allocator headroom.
-    weights_gb = (params * 0.58 / _GIB) if params else 0.0
+    weights_gb = (params_b * 1e9 * 0.58 / _GIB) if params_b else 0.0
     kv_per_token = 0
     try:
         from . import profiler
@@ -121,7 +149,7 @@ def _estimate_vram(cfg, base_model: str, max_seq_len: int) -> float:
     except (ImportError, TypeError, ValueError, AttributeError):
         kv_per_token = int(getattr(cfg, "kv_cache_bytes_per_token", 0) or 0)
     kv_gb = kv_per_token * max_seq_len / _GIB
-    if not params and not kv_per_token:
+    if not params_b and not kv_per_token:
         return 0.0
     return round(weights_gb + kv_gb + 2.0, 2)
 

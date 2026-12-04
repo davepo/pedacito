@@ -34,8 +34,27 @@ from pathlib import Path
 from . import fileio, security
 
 SCHEMA_VERSION = 1
+# `SCORECARD_TIERS` remains the legacy schema-v1 canonical so reads/writes stay
+# fully backwards compatible; the open-ended bands (below) are accepted on
+# input via `normalize_scorecard_tier` and normalized to the legacy canonical
+# on write. `SCORECARD_BANDS` exposes the `tiers.py` open-ended bands.
 SCORECARD_TIERS = ("4b-9b", "24b-32b-moe", "hosted-frontier")
+SCORECARD_BANDS = ("<=14b", "15b-39b", "40b+", "hosted")
 SCORECARD_LANGUAGES = ("python", "typescript", "rust", "go")
+
+# Open-ended band -> legacy schema-v1 tier alias (read/validation).
+_BAND_TO_TIER = {
+    "<=14b": "4b-9b",
+    "15b-39b": "24b-32b-moe",
+    "40b+": "24b-32b-moe",
+    "hosted": "hosted-frontier",
+}
+# Legacy tier -> open-ended band (for band-aware reporting).
+_TIER_TO_BAND = {
+    "tiny": "<=14b", "small": "<=14b",
+    "medium": "15b-39b", "large": "40b+",
+    "local-moe": "15b-39b", "hosted": "hosted",
+}
 
 # Config/profile capability tier -> scorecard model class.
 _TIER_MAP = {
@@ -70,6 +89,48 @@ def scorecard_tier(cfg) -> str:
         tier = str(getattr(cfg, "active_tier", "")
                    or getattr(cfg, "tier", "") or "").strip().lower()
     return _TIER_MAP.get(tier, "")
+
+
+def normalize_scorecard_tier(name) -> str:
+    """The legacy canonical tier for any accepted name (legacy or open-ended
+    band). ``''`` when unknown, so callers can reject a typo."""
+    n = str(name or "").strip().lower()
+    if n in SCORECARD_TIERS:
+        return n
+    return _BAND_TO_TIER.get(n, "")
+
+
+def scorecard_band(cfg) -> str:
+    """The open-ended band (``<=14b``/``15b-39b``/``40b+``/``hosted``) of the
+    active model, resolved through ``tiers.resolve_model_band``."""
+    try:
+        from . import tiers
+        return tiers.resolve_model_band(cfg).band
+    except Exception:
+        tier = str(getattr(cfg, "active_tier", "")
+                   or getattr(cfg, "tier", "") or "").strip().lower()
+        return _TIER_TO_BAND.get(tier, "")
+
+
+def _parse_scorecard_tiers(raw) -> tuple[str, ...]:
+    """Parse a tier selection accepting open-ended bands AND legacy aliases,
+    returning the legacy canonical set (order follows `SCORECARD_TIERS`)."""
+    if raw is None:
+        return tuple(SCORECARD_TIERS)
+    parts = raw.split(",") if isinstance(raw, str) else [str(x) for x in raw]
+    wanted: set[str] = set()
+    for part in parts:
+        part = part.strip().lower()
+        if not part:
+            continue
+        canonical = normalize_scorecard_tier(part)
+        if not canonical:
+            raise ScorecardError(
+                f"unknown tier {part!r}; choose from "
+                f"{', '.join(SCORECARD_TIERS)} or "
+                f"{', '.join(SCORECARD_BANDS)}")
+        wanted.add(canonical)
+    return tuple(name for name in SCORECARD_TIERS if name in wanted)
 
 
 def parse_selection(raw, canonical: tuple[str, ...], label: str) -> tuple[str, ...]:
@@ -138,16 +199,17 @@ def build_scorecard(runs=(), *, tiers=SCORECARD_TIERS,
     sorted by canonical tier order, then language order, then model name, so
     the same runs always produce the same card. No runs -> no entries.
     """
-    tiers = parse_selection(tiers, SCORECARD_TIERS, "tier")
+    tiers = _parse_scorecard_tiers(tiers)
     languages = parse_selection(languages, SCORECARD_LANGUAGES, "language")
     groups: dict[tuple[str, str, str], list[dict]] = {}
     for run in runs or ():
         if not isinstance(run, dict):
             raise ScorecardError("a scorecard run must be an object")
-        tier = str(run.get("tier") or "").strip().lower()
+        raw_tier = str(run.get("tier") or "").strip().lower()
+        tier = normalize_scorecard_tier(raw_tier)
+        if not tier:
+            raise ScorecardError(f"unknown scorecard tier: {raw_tier!r}")
         language = str(run.get("language") or "").strip().lower()
-        if tier not in SCORECARD_TIERS:
-            raise ScorecardError(f"unknown scorecard tier: {tier!r}")
         if language not in SCORECARD_LANGUAGES:
             raise ScorecardError(f"unknown scorecard language: {language!r}")
         if tier not in tiers or language not in languages:
@@ -179,7 +241,7 @@ def plan_scorecard(tiers=SCORECARD_TIERS, languages=SCORECARD_LANGUAGES, *,
     (tier, language), showing the stratification a real run would fill. The
     configured model name appears only on its own tier's entries; nothing
     was measured."""
-    tiers = parse_selection(tiers, SCORECARD_TIERS, "tier")
+    tiers = _parse_scorecard_tiers(tiers)
     languages = parse_selection(languages, SCORECARD_LANGUAGES, "language")
     entries = [_entry(tier, model if tier == active_tier else "", language, [])
                for tier in tiers for language in languages]
@@ -206,9 +268,12 @@ def validate_scorecard(data) -> list[str]:
     tiers = data.get("tiers")
     languages = data.get("languages")
     if not isinstance(tiers, list) or not all(
-            isinstance(t, str) and t in SCORECARD_TIERS for t in tiers):
-        errors.append(f"tiers must be a list of {', '.join(SCORECARD_TIERS)}")
+            isinstance(t, str) and normalize_scorecard_tier(t) for t in tiers):
+        errors.append(f"tiers must be a list of {', '.join(SCORECARD_TIERS)}"
+                      f" (or {', '.join(SCORECARD_BANDS)})")
         tiers = []
+    else:
+        tiers = [normalize_scorecard_tier(t) for t in tiers]
     if not isinstance(languages, list) or not all(
             isinstance(lang, str) and lang in SCORECARD_LANGUAGES
             for lang in languages):
@@ -227,8 +292,9 @@ def validate_scorecard(data) -> list[str]:
         if missing:
             errors.append(f"entries[{n}] missing keys: {', '.join(missing)}")
             continue
-        if entry["tier"] not in tiers:
-            errors.append(f"entries[{n}] tier {entry['tier']!r} not in tiers")
+        entry_tier = normalize_scorecard_tier(entry.get("tier"))
+        if not entry_tier or entry_tier not in tiers:
+            errors.append(f"entries[{n}] tier {entry.get('tier')!r} not in tiers")
         if entry["language"] not in languages:
             errors.append(
                 f"entries[{n}] language {entry['language']!r} not in languages")
@@ -346,7 +412,7 @@ def run_scorecard(cfg, client, *, tiers=SCORECARD_TIERS,
     first_apply_clean, tokens, seconds, kv_cache_hit_pct). The default runs
     ``benchmarks.run_rubric_task`` -- offline scoring, no language toolchain.
     """
-    tiers = parse_selection(tiers, SCORECARD_TIERS, "tier")
+    tiers = _parse_scorecard_tiers(tiers)
     languages = parse_selection(languages, SCORECARD_LANGUAGES, "language")
     active = scorecard_tier(cfg)
     if not active:
@@ -381,6 +447,7 @@ def run_scorecard(cfg, client, *, tiers=SCORECARD_TIERS,
 
 __all__ = [
     "SCHEMA_VERSION", "SCORECARD_LANGUAGES", "SCORECARD_TIERS",
+    "SCORECARD_BANDS", "normalize_scorecard_tier", "scorecard_band",
     "ScorecardError", "build_scorecard", "load_scorecard", "parse_selection",
     "plan_scorecard", "render_scorecard_markdown", "run_scorecard",
     "scorecard_tier", "validate_scorecard", "write_scorecard",

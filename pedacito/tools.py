@@ -589,9 +589,11 @@ def _codemod_offered(cfg) -> bool:
 
 def _mcp_relevant_tools(cfg) -> list[dict]:
     """The named-server MCP tools that match the current task, capped by
-    dynamic tool pruning. The full listing is cached for the session inside
-    mcp.py; this only filters it against the task text (top 4). Servers that
-    are down contribute nothing (5s listing budget each, first time only)."""
+    the tier-aware active-tool budget (``mcp.active_tool_cap(cfg)``: 4 for
+    <=14b, 6 for 15b-39b, 8 for 40b+/hosted). The full listing is cached for
+    the session inside mcp.py; this only filters it against the task text.
+    Servers that are down contribute nothing (5s listing budget each, first
+    time only)."""
     if not getattr(cfg, "enable_mcp", True):
         return []
     from . import mcp
@@ -602,7 +604,8 @@ def _mcp_relevant_tools(cfg) -> list[dict]:
     except Exception:
         return []
     return mcp.relevant_tools(descriptors,
-                              str(getattr(cfg, "_task_text", "") or ""))
+                              str(getattr(cfg, "_task_text", "") or ""),
+                              limit=mcp.active_tool_cap(cfg))
 
 
 def _mcp_call_offered(cfg) -> bool:
@@ -954,6 +957,29 @@ def _lean_offer_rows(cfg, core) -> list[tuple[str, str | None]]:
     return rows
 
 
+def _tier_gate(cfg, pack: str) -> tuple[bool, bool]:
+    """``(tiny, compact_tier)`` with open-ended band + calibration awareness.
+
+    ``tiny`` stays tied to the prompt pack (prompt *density* is the model's
+    own choice); ``compact_tier`` (which hides ``git_diff``/``rename`` and
+    defers ``fetch``/``mcp``) is never applied to a 15b-39b or 40b+/hosted
+    model, and a well-calibrated ``<=14b`` model is promoted out of it.
+    """
+    tiny = pack == "tiny"
+    compact_tier = pack in ("tiny", "small")
+    try:
+        from . import tiers
+        band = tiers.resolve_model_band(cfg)
+        if band.band in ("15b-39b", "40b+", "hosted"):
+            compact_tier = False
+        elif band.band == "<=14b" and band.calibration_score is not None \
+                and band.calibration_score >= 0.85:
+            compact_tier = False
+    except Exception:
+        pass
+    return tiny, compact_tier
+
+
 def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     """Every action this run could offer, in schema order, each paired with
     None when its gate passes or with the reason it is absent. `schema_for`
@@ -963,13 +989,15 @@ def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     On compact tiers `git` already covers `git diff`/`git status`, so the
     overlapping `git_diff` alias is omitted; a tiny profile keeps the small
     core, and `rename`/`remember`/`task`/`fetch` wait for the larger tiers.
+    The compact-tier gate is band-aware (see `_tier_gate`): a 27B/35B or 40B+
+    model is never cramped to the 4B-9B core even when its prompt pack is
+    small.
     """
     from .prompts import pack_for, is_lean_profile, LEAN_CORE_ACTIONS_TWOPHASE
     if is_lean_profile(cfg):
         return _lean_offer_rows(cfg, LEAN_CORE_ACTIONS_TWOPHASE)
     pack = pack_for(cfg)
-    tiny = pack == "tiny"
-    compact_tier = pack in ("tiny", "small")
+    tiny, compact_tier = _tier_gate(cfg, pack)
     rows: list[tuple[str, str | None]] = []
 
     def gate(action: str, ok: bool, reason: str = "config_disabled") -> None:

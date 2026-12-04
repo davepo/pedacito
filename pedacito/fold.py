@@ -31,6 +31,15 @@ STATE_HEAD = ("RESULT:\nSTATE (earlier lookups, folded to free context -- the "
               "source they showed is no longer in this conversation; re-`read` "
               "anything you need to quote exactly):")
 TRIED_FAILED_HEAD = "TRIED & FAILED:"
+
+# End-of-Conversation Compaction: the handoff brief written by the harness
+# (deterministic anchors) plus an optional bounded model continuation block.
+EOCC_HANDOFF_HEAD = ("HANDOFF:\nEnd-of-conversation compaction -- the earlier "
+                     "conversation was archived and replaced with this brief. "
+                     "Security state is NOT here; it stays harness-owned.")
+
+# Single-Action Compaction: one compact JSON semantic state message.
+SAC_STATE_HEAD = ("STATE:\nSingle-action compaction semantic state (JSON):")
 _MAX_HYPOTHESES = 5
 _FOLDED_ACTION = '{"action": "outline", "reasoning": "earlier lookups folded"}'
 _LEGACY_FOLDED_ACTION = "{'action': 'outline', 'reasoning': 'earlier lookups folded'}"
@@ -38,12 +47,24 @@ _READ_HEAD_RX = re.compile(r"^(.+?) lines (\d+)-(\d+):")
 
 
 def tail_pairs_for(cfg) -> int:
-    """Recent (action, result) pairs kept verbatim, by tier."""
+    """Recent (action, result) pairs kept verbatim, by band.
+
+    ``fold_tail_steps`` wins; otherwise the open-ended band (via
+    ``tiers.resolve_model_band``) decides, falling back to the legacy tier
+    table so a config object that cannot be classified still gets a sane
+    default.
+    """
     n = int(getattr(cfg, "fold_tail_steps", 0) or 0)
     if n > 0:
         return n
-    return {"tiny": 2, "small": 3, "medium": 4, "large": 5,
-            "hosted": 6}.get(getattr(cfg, "active_tier", "") or "", 4)
+    try:
+        from . import tiers
+        band = tiers.resolve_model_band(cfg).band
+        return {"<=14b": 2, "15b-39b": 4, "40b+": 5,
+                "hosted": 6}.get(band, 4)
+    except Exception:
+        return {"tiny": 2, "small": 3, "medium": 4, "large": 5,
+                "hosted": 6}.get(getattr(cfg, "active_tier", "") or "", 4)
 
 
 def _parse_action(content: str) -> dict:
