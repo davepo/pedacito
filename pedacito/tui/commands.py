@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import difflib
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -36,7 +37,11 @@ from .. import themes as themes_mod
 from .. import update as update_mod
 from .. import workspace
 from .. import agent as agent_mod
+from . import common as _tui_common
 from .common import _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBOL_LIMIT, _SWAP_ARROW, _active_label, _as_int, _meter, _safe_glyph
+
+if "/create-skill" not in _tui_common._SLASH_COMMANDS:
+    _tui_common._SLASH_COMMANDS.append("/create-skill")
 
 HELP_TEXT = """\
 Pedacito TUI commands
@@ -147,6 +152,8 @@ Pedacito TUI commands
                              upgrade (run skips the confirmation; editable
                              installs get git-pull instructions)
   /reload                   refresh installed package metadata and themes
+  /create-skill NAME [--kind skill|command|hook|codemod] [--scope project|user]
+                            write, audit, evaluate and safely reload an artifact
   /NAME [ARGS...]           run a trusted package command template as a task
   /reset                    wipe .pedacito state (keeps memory and config)
   /sidebar                  toggle the activity / plan pane
@@ -299,6 +306,8 @@ Comandos de Pedacito TUI
   /fix                      enviar el último error de /run para repararlo
   /update [run]             buscar actualizaciones en PyPI y actualizar
   /reload                   actualizar metadatos de paquetes y temas instalados
+  /create-skill NOMBRE [--kind skill|command|hook|codemod] [--scope project|user]
+                            escribir, auditar, evaluar y recargar un artefacto
   /NOMBRE [ARGS...]         ejecutar una plantilla de comando de paquete como tarea
   /reset                    limpiar el estado de .pedacito (conserva memoria)
   /sidebar                  mostrar u ocultar el panel de actividad / plan
@@ -526,6 +535,89 @@ class CommandsMixin:
             self._append(i18n.t(
                 "tui.reload.error", lang=self.lang,
                 message=safety.redact(str(exc))), "error")
+
+    def _create_skill_command(self, arg: str) -> None:
+        """`/create-skill`: write, audit, evaluate and safely reload an artifact."""
+        from .. import creator as creator_mod
+        try:
+            tokens = shlex.split(str(arg or ""))
+        except ValueError as exc:
+            self._append(
+                safety.redact(f"create-skill: {exc}"), "error")
+            return
+        name = ""
+        kind = "skill"
+        scope = "project"
+        prompt = ""
+        dry_run = False
+        i = 0
+        while i < len(tokens):
+            token = tokens[i]
+            if token in ("--kind", "--scope", "--prompt"):
+                if i + 1 >= len(tokens):
+                    self._append(
+                        f"Usage: /create-skill NAME {token} VALUE", "error")
+                    return
+                value = tokens[i + 1]
+                if token == "--kind":
+                    kind = value.lower()
+                elif token == "--scope":
+                    scope = value.lower()
+                else:
+                    prompt = value
+                i += 2
+                continue
+            if token == "--dry-run":
+                dry_run = True
+                i += 1
+                continue
+            if token.startswith("--"):
+                self._append(f"Unknown option: {token}", "error")
+                return
+            if name:
+                self._append(
+                    "Usage: /create-skill NAME [--kind K] [--scope S] "
+                    "[--prompt TEXT] [--dry-run]", "error")
+                return
+            name = token
+            i += 1
+        if not name:
+            self._append(
+                "Usage: /create-skill NAME [--kind K] [--scope S] "
+                "[--prompt TEXT] [--dry-run]", "error")
+            return
+        description = prompt.strip() or f"Created {kind} {name}"
+        try:
+            artifact = creator_mod.scaffold_artifact(
+                self.root, kind=kind, name=name, description=description,
+                body=prompt or description, scope=scope, dry_run=dry_run)
+        except (creator_mod.CreatorError, ValueError, OSError,
+                security.SecurityError) as exc:
+            self._append(
+                safety.redact(f"Creator Mode failed: {exc}"), "error")
+            return
+        verb = "Would create" if dry_run else "Created"
+        self._append(
+            f"{verb} {artifact.kind} {artifact.name} at "
+            f"{artifact.target_path}", "system")
+        for relative in artifact.files_written:
+            self._append(f"  {relative}", "system")
+        for warning in artifact.warnings:
+            self._append("  ! " + safety.redact(warning), "system")
+        if artifact.requires_trust:
+            self._append(
+                f"Run `pdc trust --package {artifact.name}` to enable it; "
+                "hooks/codemods are never auto-trusted or auto-executed.",
+                "error")
+        elif artifact.reloaded:
+            self._reload_packages()
+        elif dry_run:
+            self._append("Dry run: no files or directories were created.",
+                         "system")
+        else:
+            self._append(
+                "Artifact was written but not reloaded (offline evaluation "
+                "did not pass, or auto-reload was disabled).", "system")
 
     def _custom_command(self, name: str, arguments: str) -> bool:
         """Run a command asset as a prompt template, never as executable code."""
@@ -1534,6 +1626,9 @@ class CommandsMixin:
             return
         if cmd == "reload":
             self._reload_packages()
+            return
+        if cmd == "create-skill":
+            self._create_skill_command(arg)
             return
         if cmd == "theme":
             self._theme(arg)
