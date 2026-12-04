@@ -284,11 +284,107 @@ def test_tui_auto_route_aliases_toggle_auto_delegate(tmp_path):
                 ("/autoroute on", "Auto-Delegate: ON"),
                 ("/autodelegate off", "Auto-Delegate: OFF")):
             session._slash(command)
-            assert session.transcript[-1] == ("system", expected)
+            kind, message = session.transcript[-1]
+            assert kind == "system"
+            assert message.endswith(expected)
+            assert message.startswith(("\u2726 ", "* "))
         assert cfg.auto_route_specialties is False
         session._slash("/auto-route on")
         assert cfg.auto_route_specialties is True
-        assert session.transcript[-1] == ("system", "Auto-Delegate: ON")
+        assert session.transcript[-1][1].endswith("Auto-Delegate: ON")
+    finally:
+        session.close()
+
+
+def test_tui_fork_switches_active_branch_and_preserves_lineage(tmp_path):
+    from pedacito import session_store
+
+    cfg = _cfg()
+    with session_store.SessionStore(tmp_path) as store:
+        sess = store.create_session(title="branching")
+        store.append_turn(sess.session_id, "user", "first turn")
+        head = store.append_turn(sess.session_id, "assistant", "answer")
+        sid, head_id = sess.session_id, head.turn_id
+
+    session = TuiSession(tmp_path, cfg, headless=True, stdout=io.StringIO())
+    try:
+        session._slash("/fork feature")
+        assert session.transcript[-1] == (
+            "system",
+            f"forked and switched to branch feature (head {head_id})")
+        with session_store.SessionStore(tmp_path) as store:
+            latest = store.latest_session()
+            assert latest is not None and latest.session_id == sid
+            assert latest.active_branch == "feature"
+            assert latest.head_turn_id == head_id
+            branches = {b.branch_name: b for b in store.list_branches(sid)}
+            assert branches["feature"].parent_branch == "main"
+            assert branches["feature"].fork_turn_id == head_id
+            # The parent branch keeps its own head; the fork only branches.
+            assert branches["main"].head_turn_id == head_id
+            # A turn with no explicit branch continues from the fork.
+            cont = store.append_turn(sid, "user", "continue on the fork")
+            assert cont.branch_name == "feature"
+            assert store.get_session(sid).active_branch == "feature"
+    finally:
+        session.close()
+
+
+def test_tui_branch_lists_and_switches_branches(tmp_path):
+    from pedacito import session_store
+
+    cfg = _cfg()
+    with session_store.SessionStore(tmp_path) as store:
+        sess = store.create_session(title="switchable")
+        store.append_turn(sess.session_id, "user", "first turn")
+        head = store.append_turn(sess.session_id, "assistant", "answer")
+        sid, main_head = sess.session_id, head.turn_id
+
+    session = TuiSession(tmp_path, cfg, headless=True, stdout=io.StringIO())
+    try:
+        session._slash("/fork gpu")
+        session._slash("/branch")
+        listing = "\n".join(line for _kind, line in session.transcript)
+        assert f"Branches for session {sid}:" in listing
+        active_lines = [ln for ln in listing.splitlines()
+                        if ln.lstrip().startswith("* ")]
+        assert len(active_lines) == 1
+        assert active_lines[0].lstrip().startswith("* gpu")
+        assert any(ln.lstrip().startswith("main") for ln in listing.splitlines())
+
+        session._slash("/branch main")
+        assert session.transcript[-1] == (
+            "system", f"switched to branch main (head {main_head})")
+        with session_store.SessionStore(tmp_path) as store:
+            assert store.get_session(sid).active_branch == "main"
+
+        session._slash("/switch gpu")
+        assert session.transcript[-1][1].startswith("switched to branch gpu ")
+        with session_store.SessionStore(tmp_path) as store:
+            assert store.get_session(sid).active_branch == "gpu"
+
+        assert "/branch" in tui_mod._SLASH_COMMANDS
+        assert "/switch" in tui_mod._SLASH_COMMANDS
+        assert "/branch [NAME]" in tui_mod.HELP_TEXT
+        assert "/branch [NOMBRE]" in tui_mod.HELP_TEXT_ES
+    finally:
+        session.close()
+
+
+def test_tui_auto_delegate_output_cp1252_safe(tmp_path, monkeypatch):
+    cfg = _cfg(auto_route_specialties=False)
+    session = TuiSession(tmp_path, cfg, headless=True, stdout=io.StringIO())
+    try:
+        monkeypatch.setattr(sys, "stdout", SimpleNamespace(encoding="cp1252"))
+        session._slash("/auto-delegate on")
+        line = session.transcript[-1][1]
+        assert line == "* Auto-Delegate: ON"
+        assert "\u2726" not in line
+        line.encode("cp1252")
+
+        monkeypatch.setattr(sys, "stdout", SimpleNamespace(encoding="utf-8"))
+        session._slash("/auto-delegate off")
+        assert session.transcript[-1][1] == "\u2726 Auto-Delegate: OFF"
     finally:
         session.close()
 
