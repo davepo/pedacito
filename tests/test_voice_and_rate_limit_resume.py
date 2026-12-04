@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import subprocess
 import sys
 import time
@@ -241,3 +242,47 @@ def test_gui_voice_and_rate_limit_auto_resume_endpoints(tmp_path, monkeypatch):
         assert ("rate_limit_auto_resume", {"enabled": True}) in published
     finally:
         server.STATE.cfg = old_cfg
+
+
+def test_tui_voice_status_argument_reports_backend_status(tmp_path, monkeypatch):
+    from pedacito.tui import TuiSession
+
+    session = TuiSession(tmp_path, Config(voice_backend="off"), headless=True,
+                         stdout=io.StringIO())
+    calls = []
+
+    def fake_transcribe(path, cfg, **kwargs):
+        calls.append(Path(path))
+        return voice.TranscriptionResult(True, "local dictated text", "stub")
+
+    monkeypatch.setattr(voice, "transcribe_wav", fake_transcribe)
+    try:
+        def transcript():
+            return "\n".join(line for _kind, line in session.transcript)
+
+        status = voice.voice_status(session.cfg)
+        expected = (f"Local voice: unavailable "
+                    f"({status.backend}; model {status.model})")
+        for command in ("/voice status", "/voice --status", "/voice"):
+            before = len(session.transcript)
+            session._slash(command)
+            text = "\n".join(
+                line for _kind, line in session.transcript[before:])
+            assert expected in text, (command, text)
+        assert calls == []
+        assert not (tmp_path / "status").exists()
+
+        session._slash("/voice help")
+        help_text = transcript()
+        assert "Usage: /voice [status|WAV]" in help_text
+        assert calls == []
+
+        wav = _wav(tmp_path / "clip.wav")
+        session._slash(f'/voice "{wav}"')
+        text = transcript()
+        assert "local dictated text" in text
+        assert "not sent to a model" in text
+        assert calls == [Path(str(wav))]
+    finally:
+        session.close()
+

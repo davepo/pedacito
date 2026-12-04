@@ -105,8 +105,9 @@ Pedacito TUI commands
   /picard [on|off]          toggle Captain Picard Mode ('Make it so.')
   /image PROMPT [--out FILE] [--size WxH]
                             generate an image with the configured image profile
-  /voice [WAV]              transcribe a local WAV file with an available
-                            offline speech-to-text backend
+  /voice [status|WAV]       report the local voice backend (bare /voice too)
+                            or transcribe a local WAV file with an available
+                            offline backend; /voice help shows usage
   /attach [PATH|list|clear] attach an image (PNG/JPEG/WebP/GIF, <=10 MB, max 4)
                             to the next task, list staged images, or clear them
                             (also auto-detects @path/to/image.png in prompts)
@@ -2934,7 +2935,14 @@ class CommandsMixin:
         from ..voice import transcribe_wav, voice_status
         status = voice_status(self.cfg)
         target = str(arg or "").strip().strip("\"'")
-        if not target:
+        lowered = target.lower()
+        if lowered in ("help", "-h", "--help"):
+            self._append(
+                "Usage: /voice [status|WAV] \u2014 status (or no argument) "
+                "reports the local voice backend; PATH.wav transcribes a local "
+                "file. help, -h and --help show this message.", "system")
+            return
+        if not target or lowered in ("status", "--status"):
             self._append(
                 f"Local voice: {'available' if status.available else 'unavailable'} "
                 f"({status.backend}; model {status.model}). "
