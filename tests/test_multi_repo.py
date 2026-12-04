@@ -56,6 +56,27 @@ def _cfg(**kw) -> Config:
     return cfg
 
 
+def _make_dir_link(target: Path, link: Path) -> bool:
+    """Create a directory symlink, or a Windows junction as a fallback."""
+    import os
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        pass
+    if os.name != "nt":
+        return False
+    import subprocess
+    try:
+        result = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 # --------------------------------------------------------------- repo keys
 def test_split_and_qualify_repo_keys():
     assert split_repo_key("core::src/a.py") == ("core", "src/a.py")
@@ -707,3 +728,187 @@ def test_r3_01_workspace_policy_file_fails_closed_when_untrusted_and_trusts_with
     assert "core_policy.toml" in out
     assert config_mod.is_trusted(manifest)
     assert config_mod.is_trusted(pf)
+
+
+# ------------------------------------------------- WP-8012 / DF-027 trust pinning
+def test_workspace_trust_pins_relative_policy_file_inside_declared_root(
+        tmp_path, capsys):
+    from pedacito import config as config_mod
+    from pedacito.cli import cmd_tools
+
+    primary = tmp_path / "app"
+    core = tmp_path / "core"
+    _write(primary, {"pyproject.toml": '[project]\nname="app"\n'})
+    _write(core, {
+        "pyproject.toml": '[project]\nname="core"\n',
+        "core_policy.toml": '[policy]\npermission_mode="plan"\n',
+    })
+    # `../core/core_policy.toml` is written relative to `primary_root`, but it
+    # lands inside the declared `core` root: it must be pinned as trusted.
+    _write(primary, {
+        ".pedacito/workspace.toml": (
+            '[[roots]]\nalias="core"\npath="../core"\n'
+            'policy_file="../core/core_policy.toml"\n'
+        ),
+    })
+    manifest = primary / ".pedacito" / "workspace.toml"
+    pf = core / "core_policy.toml"
+
+    args = SimpleNamespace(paths=[str(primary)], root=str(primary), yes=True,
+                           package=False, revoke=False)
+    assert cmd_tools._cmd_trust(args) == 0
+    out = capsys.readouterr().out
+    assert "workspace.toml" in out
+    assert "core_policy.toml" in out
+    assert config_mod.is_trusted(manifest)
+    assert config_mod.is_trusted(pf)
+
+
+def test_workspace_trust_pins_root_relative_policy_file(tmp_path, capsys):
+    from pedacito import config as config_mod
+    from pedacito.cli import cmd_tools
+
+    primary = tmp_path / "mono"
+    _write(primary, {
+        "pyproject.toml": '[project]\nname="mono"\n',
+        "packages/core/core_policy.toml":
+            '[policy]\npermission_mode="plan"\n',
+        ".pedacito/workspace.toml": (
+            '[[roots]]\nalias="core"\npath="packages/core"\n'
+            'policy_file="core_policy.toml"\n'
+        ),
+    })
+    manifest = primary / ".pedacito" / "workspace.toml"
+    pf = primary / "packages" / "core" / "core_policy.toml"
+
+    args = SimpleNamespace(paths=[str(primary)], root=str(primary), yes=True,
+                           package=False, revoke=False)
+    assert cmd_tools._cmd_trust(args) == 0
+    assert config_mod.is_trusted(manifest)
+    assert config_mod.is_trusted(pf)
+
+
+def test_workspace_trust_refuses_escaping_policy_file_loudly(tmp_path, capsys):
+    from pedacito import config as config_mod
+    from pedacito.cli import cmd_tools
+
+    primary = tmp_path / "app"
+    _write(primary, {"pyproject.toml": '[project]\nname="app"\n'})
+    (tmp_path / "core").mkdir()
+    _write(primary, {
+        ".pedacito/workspace.toml": (
+            '[[roots]]\nalias="core"\npath="../core"\n'
+            'policy_file="../../outside.toml"\n'
+        ),
+    })
+    manifest = primary / ".pedacito" / "workspace.toml"
+
+    args = SimpleNamespace(paths=[str(primary)], root=str(primary), yes=True,
+                           package=False, revoke=False)
+    assert cmd_tools._cmd_trust(args) == 2
+    err = capsys.readouterr().err
+    assert "Refusing to trust workspace policy_file" in err
+    assert "escapes workspace roots" in err
+    assert not config_mod.is_trusted(manifest)
+
+
+def test_policy_for_enforces_trusted_sibling_policy_file(tmp_path, monkeypatch):
+    """A trusted sibling-relative `policy_file` must apply its full deny rules,
+    resolved via the unified containment helper."""
+    primary = tmp_path / "app"
+    core = tmp_path / "core"
+    _write(primary, {"pyproject.toml": '[project]\nname="app"\n'})
+    _write(core, {
+        "pyproject.toml": '[project]\nname="acme_core"\n',
+        "core_policy.toml": (
+            '[paths]\ndeny = ["acme_core/crypto.py"]\n'
+            '[commands]\ndeny = ["rm *"]\n'
+        ),
+    })
+    monkeypatch.setattr("pedacito.config.is_trusted", lambda p: True)
+    cfg = _cfg(permission_mode="workspace-write")
+    ws = MultiRepoWorkspace(
+        primary,
+        [WorkspaceRoot("core", core.resolve(),
+                       policy_file="../core/core_policy.toml")],
+        cfg)
+    engine = ws.policy_for("core")
+    assert engine.evaluate("write", "acme_core/crypto.py").decision == "deny"
+    assert engine.evaluate("run", "rm -rf .").decision == "deny"
+    assert engine.evaluate("write", "acme_core/ok.py").decision == "allow"
+
+
+def test_policy_for_fails_closed_on_escaping_policy_file(tmp_path):
+    """An escaping workspace `policy_file` must surface a schema error, never
+    the 'run pedacito trust' untrusted hint."""
+    primary = tmp_path / "app"
+    _write(primary, {"pyproject.toml": '[project]\nname="app"\n'})
+    ws = MultiRepoWorkspace(
+        primary,
+        [WorkspaceRoot("core", primary.resolve(),
+                       policy_file="../../outside.toml")],
+        Config(permission_mode="workspace-write"))
+    engine = ws.policy_for("core")
+    decision = engine.evaluate("write", "anything.py")
+    assert decision.decision == "deny"
+    assert "schema_error" in decision.matched_rule
+    assert "pedacito trust" not in decision.reason
+
+
+def test_workspace_policy_file_symlink_escape_is_refused(tmp_path, capsys):
+    """DF-027: an escaping symlink/junction under `ws_root` must fail closed,
+    never be masked by a non-existent same-relative path under `primary_root`."""
+    from pedacito import config as config_mod
+    from pedacito.cli import cmd_tools
+
+    primary = tmp_path / "app"
+    core = tmp_path / "core"
+    outside = tmp_path / "outside"
+    _write(primary, {"pyproject.toml": '[project]\nname="app"\n'})
+    _write(core, {"pyproject.toml": '[project]\nname="core"\n'})
+    _write(outside, {"evil.toml": '[policy]\npermission_mode="danger"\n'})
+    if not _make_dir_link(outside, core / "link"):
+        pytest.skip("directory symlinks/junctions are not available here")
+    _write(primary, {
+        ".pedacito/workspace.toml": (
+            '[[roots]]\nalias="core"\npath="../core"\n'
+            'policy_file="link/evil.toml"\n'
+        ),
+    })
+    manifest = primary / ".pedacito" / "workspace.toml"
+
+    # policy_for() fails closed: a schema error, never the trust hint.
+    ws = MultiRepoWorkspace(
+        primary,
+        [WorkspaceRoot("core", core.resolve(),
+                       policy_file="link/evil.toml")],
+        Config(permission_mode="workspace-write"))
+    engine = ws.policy_for("core")
+    decision = engine.evaluate("write", "anything.py")
+    assert decision.decision == "deny"
+    assert "schema_error" in decision.matched_rule
+    assert "pedacito trust" not in decision.reason
+
+    # _cmd_trust() refuses loudly with exit code 2.
+    args = SimpleNamespace(paths=[str(primary)], root=str(primary), yes=True,
+                           package=False, revoke=False)
+    assert cmd_tools._cmd_trust(args) == 2
+    err = capsys.readouterr().err
+    assert "escapes workspace roots" in err
+    assert not config_mod.is_trusted(manifest)
+
+
+def test_resolve_workspace_policy_path_rejects_malformed_policy_file(tmp_path):
+    """DF-027: a malformed `policy_file` (NUL byte, etc.) must raise
+    `MultiRepoError`, never crash with an uncaught ValueError/RuntimeError."""
+    from pedacito.multi_repo import resolve_workspace_policy_path
+
+    primary = tmp_path / "app"
+    core = tmp_path / "core"
+    primary.mkdir()
+    core.mkdir()
+
+    for bad in ("../core/ok.toml\x00", "evil\x00.toml"):
+        ws_root = WorkspaceRoot("core", core.resolve(), policy_file=bad)
+        with pytest.raises(MultiRepoError):
+            resolve_workspace_policy_path(primary, ws_root)
