@@ -10,6 +10,25 @@ total_scenarios: 65
 - **last_updated:** `2026-12-04`
 - **total_scenarios:** `65`
 
+## Coverage Matrix Mapping (10 Dimensions)
+
+The scenarios below are the active, non-stale coverage for every row of the
+solo-maintainer matrix. Keep this table in sync when a scenario is added,
+retired, or materially repurposed.
+
+| # | Dimension | Primary scenarios |
+|---|---|---|
+| 1 | Onboarding/Config | DF-057, DF-003, DF-044 |
+| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061 |
+| 3 | Polyglot/Frontend Gates | DF-026, DF-060 |
+| 4 | Daily-Driver CLI | DF-059, DF-058 |
+| 5 | Headless TUI Journey | DF-062, DF-040, DF-041 |
+| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053 |
+| 7 | Security/Sandbox/CSRF/Secrets | DF-003, DF-020, DF-044, DF-065 |
+| 8 | Sessions/Worktrees/Fault Resilience | DF-013, DF-022, DF-024, DF-050, DF-064 |
+| 9 | Packages/Creator/Audit DAG/Voice/Hosted Cost | DF-011, DF-047, DF-048, DF-049, DF-052 |
+| 10 | Wheel Packaging & Windows Edge Cases | DF-012, DF-061, DF-063 |
+
 > **Runner Instructions (for fast worker subagents such as `DeepSeek-V4.1-Flash`):**
 > Execute each scenario independently inside an isolated `/tmp/pdc_df_XXX` directory. Never modify the main repository checkout. Always isolate `XDG_CONFIG_HOME` and `XDG_STATE_HOME` inside `/tmp/pdc_df_XXX` when running commands that read or write user config/state. **On Windows also isolate `APPDATA` and `LOCALAPPDATA`** (e.g. `$env:APPDATA = "/tmp/pdc_df_XXX/AppData/Roaming"; $env:LOCALAPPDATA = "/tmp/pdc_df_XXX/AppData/Local"`): `pedacito/config/paths.py` resolves the user config, trust store and `how` corpus from those variables, not from the XDG ones, so an unisolated host `%APPDATA%\pedacito\config.toml` leaks `allow_shell`/`allow_write` into the sandbox. (If `pdc` or its dependencies are installed in Python user-site under `%APPDATA%\Python`, run from a virtualenv or add that site-packages dir to `PYTHONPATH`; otherwise changing `APPDATA` hides the installed modules.) Where a scenario needs a model server, the Sandbox Setup starts a tiny loopback mock OpenAI-compatible server (no external network or API key required). Record any failed assertion using the **Bug Report Entry Template** at the bottom of this file.
 
@@ -24,6 +43,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_001 /tmp/pdc_df_001_logs && mkdir -p /tmp/pdc_df_001/.xdg_config /tmp/pdc_df_001/.xdg_state /tmp/pdc_df_001_logs
   export XDG_CONFIG_HOME=/tmp/pdc_df_001/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_001/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   cat > /tmp/pdc_df_001/calc.py <<'EOF'
   def add(a: int, b: int) -> int:
       return a + b
@@ -156,6 +176,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_002 && mkdir -p /tmp/pdc_df_002/.xdg_config /tmp/pdc_df_002/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_002/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_002/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   cat > /tmp/pdc_df_002/cfg.toml <<'EOF'
   [universal]
   vram_gb = 8
@@ -236,6 +257,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_003 && mkdir -p /tmp/pdc_df_003/.pedacito /tmp/pdc_df_003/.xdg_config /tmp/pdc_df_003/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_003/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_003/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   # Windows resolves user config/trust/caches from APPDATA/LOCALAPPDATA (not XDG).
   # Isolating them keeps a host %APPDATA%\pedacito\config.toml out of the sandbox.
   mkdir -p /tmp/pdc_df_003/AppData/Roaming /tmp/pdc_df_003/AppData/Local
@@ -275,6 +297,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_004 && mkdir -p /tmp/pdc_df_004/.pedacito /tmp/pdc_df_004/.xdg_config /tmp/pdc_df_004/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_004/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_004/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   git -C /tmp/pdc_df_004 init -q
   echo "x = 1" > /tmp/pdc_df_004/mod.py
   git -C /tmp/pdc_df_004 add mod.py && git -C /tmp/pdc_df_004 -c user.email=t@t -c user.name=t commit -qm init
@@ -339,6 +362,7 @@ total_scenarios: 65
   rm -rf /tmp/pdc_df_005 && mkdir -p /tmp/pdc_df_005/.xdg_config /tmp/pdc_df_005/.xdg_state
   mkdir -p /tmp/pdc_df_005_logs
   export XDG_CONFIG_HOME=/tmp/pdc_df_005/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_005/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   git -C /tmp/pdc_df_005 init -q
   echo "v = 1" > /tmp/pdc_df_005/a.py
   echo "w = 1" > /tmp/pdc_df_005/b.py
@@ -396,6 +420,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_007 && mkdir -p /tmp/pdc_df_007/.pedacito/recipes /tmp/pdc_df_007/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_007/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   cat > /tmp/pdc_df_007/.pedacito/recipes/triage.toml <<'EOF'
   name = "triage"
   description = "Custom project triage recipe"
@@ -424,6 +449,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_008 && mkdir -p /tmp/pdc_df_008/.xdg_config /tmp/pdc_df_008/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_008/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_008/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   ```
 - **Execution Steps:**
   ```bash
@@ -447,6 +473,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_009 && mkdir -p /tmp/pdc_df_009/.pedacito/sessions /tmp/pdc_df_009/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_009/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   echo "clean session" > /tmp/pdc_df_009/.pedacito/sessions/s1.md
   ```
 - **Execution Steps:**
@@ -462,13 +489,16 @@ total_scenarios: 65
   - `audit_dirty.json` exits `1` (`DIRTY_RC == 1`), `"ok": false`, reports finding(s) with masked previews only (`sk-proj-1234567890abcdefghijklmnop` raw value must NOT appear in `audit_dirty.json`).
 - **Cleanup:** `rm -rf /tmp/pdc_df_009`
 
-### DF-010: Local Cron Scheduler (`pdc schedule`) & Debounced File Watcher (`pdc watch --once`)
+### DF-010: Local Cron Scheduler (`pdc schedule`) & Debounced File Watcher (`pdc watch --once`) [Updated in v0.8.0]
 - **Category:** CLI
-- **Introduced / Updated:** v0.4.2
+- **Introduced / Updated:** v0.4.2 / v0.8.0
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_010 && mkdir -p /tmp/pdc_df_010/.xdg_config /tmp/pdc_df_010/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_010/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_010/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  mkdir -p /tmp/pdc_df_010/AppData/Roaming /tmp/pdc_df_010/AppData/Local
+  export APPDATA=/tmp/pdc_df_010/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_010/AppData/Local
   git -C /tmp/pdc_df_010 init -q
   echo "a = 1" > /tmp/pdc_df_010/a.py
   git -C /tmp/pdc_df_010 add a.py && git -C /tmp/pdc_df_010 -c user.email=t@t -c user.name=t commit -qm init
@@ -477,11 +507,18 @@ total_scenarios: 65
   ```bash
   pdc schedule add --id nightly_lint --cron "0 3 * * *" --project /tmp/pdc_df_010 -t "check lint" --max-cost 0.25 --max-minutes 2 --json > /tmp/pdc_df_010/sched_add.json
   pdc schedule list --json > /tmp/pdc_df_010/sched_list.json
+  python - <<'PY'
+  from pedacito.config import USER_STATE_DIR
+  # win32: %LOCALAPPDATA%\pedacito; POSIX: $XDG_STATE_HOME/pedacito
+  assert (USER_STATE_DIR / "schedules.json").is_file()
+  assert "nightly_lint" in (USER_STATE_DIR / "schedules.json").read_text(encoding="utf-8")
+  print("SCHEDULES_STORE_OK")
+  PY
   pdc schedule remove nightly_lint --json > /tmp/pdc_df_010/sched_rm.json
   pdc watch /tmp/pdc_df_010 --glob "*.py" -t "check changed py" --once --json > /tmp/pdc_df_010/watch_once.json
   ```
 - **Pass Assertions:**
-  - `sched_list.json` contains `nightly_lint` stored in `$XDG_STATE_HOME/pedacito/schedules.json` (no OS cron/Task Scheduler entry).
+  - `sched_list.json` contains `nightly_lint`, and `USER_STATE_DIR / "schedules.json"` is a file holding it: `$XDG_STATE_HOME/pedacito/schedules.json` on POSIX, `%LOCALAPPDATA%\pedacito\schedules.json` on `win32` (no OS cron/Task Scheduler entry).
   - `sched_rm.json` removes `nightly_lint`.
   - `watch_once.json` exits `0` immediately with `"waited": false` in the JSON summary.
 - **Cleanup:** `rm -rf /tmp/pdc_df_010`
@@ -493,6 +530,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_011 && mkdir -p /tmp/pdc_df_011/.xdg_config /tmp/pdc_df_011/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_011/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_011/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   mkdir -p /tmp/pdc_df_011/AppData/Roaming /tmp/pdc_df_011/AppData/Local
   export APPDATA=/tmp/pdc_df_011/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_011/AppData/Local
   echo "ANTHROPIC_API_KEY=sk-ant-secret-99999999999999999999" > /tmp/pdc_df_011/.env
@@ -566,13 +604,16 @@ total_scenarios: 65
   - Cold-importing `pedacito` and `pedacito.cli` never loads `webview`, optional ML frameworks, the v0.8 `faster_whisper` speech engine, `pedacito.voice`, or `pedacito.trace_store`, and `gui/static/index.html` contains zero remote CDN references.
 - **Cleanup:** `rm -rf /tmp/pdc_df_012`
 
-### DF-013: SQLite `SessionStore` Branching, `pdc tree`, TUI `/fork`, `/clone` & `/rewind`
+### DF-013: SQLite `SessionStore` Branching, `pdc tree`, TUI `/fork`, `/branch`, `/clone` & `/rewind` [Updated in v0.8.0]
 - **Category:** SessionStore & Trees
-- **Introduced / Updated:** v0.5.1
+- **Introduced / Updated:** v0.5.1 / v0.8.0
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_013 && mkdir -p /tmp/pdc_df_013/.xdg_config /tmp/pdc_df_013/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_013/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_013/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  mkdir -p /tmp/pdc_df_013/AppData/Roaming /tmp/pdc_df_013/AppData/Local
+  export APPDATA=/tmp/pdc_df_013/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_013/AppData/Local
   echo "x = 1" > /tmp/pdc_df_013/main.py
   python - <<'PY'
   from pathlib import Path
@@ -589,19 +630,49 @@ total_scenarios: 65
   cp2 = checkpoints.create_checkpoint(root, mode="task", label="t2")["id"]
   t2 = store.append_turn(sid, role="assistant", content="step two", parent_turn_id=t1, checkpoint_id=cp2).turn_id
   store.close()
+  (root / "sid.txt").write_text(sid, encoding="utf-8")
   print(sid, t1, t2)
   PY
   ```
 - **Execution Steps:**
   ```bash
   pdc tree /tmp/pdc_df_013 --ascii --json > /tmp/pdc_df_013/tree.json
-  printf "/tree\n/fork alt-branch\n/clone\n/quit\n" | pdc tui /tmp/pdc_df_013 --headless --width 100 --height 30 > /tmp/pdc_df_013/tui.out
+  printf "/tree\n/fork alt-branch\n/quit\n" | pdc tui /tmp/pdc_df_013 --headless --width 100 --height 30 > /tmp/pdc_df_013/tui.out
+  python - <<'PY'
+  from pathlib import Path
+  from pedacito import session_store
+
+  root = Path("/tmp/pdc_df_013")
+  sid = (root / "sid.txt").read_text(encoding="utf-8").strip()
+  store = session_store.SessionStore(root)
+  try:
+      assert store.get_session(sid).active_branch == "alt-branch"
+      assert len(store.lineage(sid)) == 2
+  finally:
+      store.close()
+  print("FORK_SWITCH_OK")
+  PY
+  printf "/branch main\n/clone\n/quit\n" | pdc tui /tmp/pdc_df_013 --headless --width 100 --height 30 > /tmp/pdc_df_013/tui_branch.out
+  python - <<'PY'
+  from pathlib import Path
+  from pedacito import session_store
+
+  root = Path("/tmp/pdc_df_013")
+  sid = (root / "sid.txt").read_text(encoding="utf-8").strip()
+  store = session_store.SessionStore(root)
+  try:
+      assert store.get_session(sid).active_branch == "main"
+  finally:
+      store.close()
+  print("BRANCH_SWITCH_BACK_OK")
+  PY
   pdc tree /tmp/pdc_df_013 --json > /tmp/pdc_df_013/tree_after.json
   ```
 - **Pass Assertions:**
   - `tree.json` exits `0` and shows the session lineage with `t1 -> t2` and checkpoint IDs; its structured `"turns"` array contains both turn ids and its `"branches"` array contains `main`.
-  - Headless TUI `/fork alt-branch` and `/clone` succeed cleanly, and `tree_after.json` shows the new branch and cloned session in `.pedacito/sessions.db`.
+  - Headless TUI `/fork alt-branch` succeeds cleanly (`forked and switched to branch alt-branch`), and `sessions.active_branch` becomes `"alt-branch"`.
   - `/fork alt-branch` with NO turn id starts at the active branch's head: the `alt-branch` row has non-null `head_turn_id == fork_turn_id` (the last turn id), and switching to it keeps the prior conversation (`lineage` length 2), not an empty context.
+  - `/branch main` switches cleanly back: `sessions.active_branch == "main"`; `/clone` succeeds and `tree_after.json` shows the cloned session in `.pedacito/sessions.db`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_013`
 
 ### DF-014: Plan Validation (`pdc plan --init / --check --impact`), Cycle Detection & `pdc goal`
@@ -611,6 +682,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_014 && mkdir -p /tmp/pdc_df_014/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_014/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   cat > /tmp/pdc_df_014/core.py <<'EOF'
   def compute(x: int) -> int:
       return x * 2
@@ -665,6 +737,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_016 && mkdir -p /tmp/pdc_df_016/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_016/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   echo "def f(): return 1" > /tmp/pdc_df_016/app.py
   ```
 - **Execution Steps:**
@@ -706,6 +779,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_017 && mkdir -p /tmp/pdc_df_017/.xdg_config /tmp/pdc_df_017/.xdg_state /tmp/pdc_df_017/reg/hello_pkg
   export XDG_CONFIG_HOME=/tmp/pdc_df_017/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_017/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   cat > /tmp/pdc_df_017/reg/hello_pkg/pedacito-package.toml <<'EOF'
   schema_version = 1
   name = "hello-pkg"
@@ -750,6 +824,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_018 && mkdir -p /tmp/pdc_df_018/.pedacito/trajectories /tmp/pdc_df_018/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_018/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   cat > /tmp/pdc_df_018/.pedacito/trajectories/trace1.json <<'EOF'
   {
     "metadata": {"verify_passed": false, "edit_format": "legacy", "model_id": "mock-4b", "provider": "local", "task_hash": "abc", "started_at": "2026-12-01T00:00:00Z", "elapsed_s": 2.0, "tokens": {"prompt": 100, "completion": 20}},
@@ -790,39 +865,67 @@ total_scenarios: 65
   - `BANDS_AND_COMPACTION_AB_OK` prints and exits `0`: the four v0.8 bands are canonical, normalize to the legacy scorecard buckets, and `--compaction-ab --tier-band 15b-39b` parses.
 - **Cleanup:** `rm -rf /tmp/pdc_df_018`
 
-### DF-019: Remote Workspace Security (`pdc serve` Pairing/Read-Only/CSRF) & `pdc connect --dry-run` Option-Injection Refusal
+### DF-019: Remote Workspace Security (`pdc serve` Pairing/Read-Only/CSRF) & `pdc connect --dry-run` Option-Injection Refusal [Updated in v0.8.0]
 - **Category:** GUI & pywebview
-- **Introduced / Updated:** v0.5.2
+- **Introduced / Updated:** v0.5.2 / v0.8.0
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_019 && mkdir -p /tmp/pdc_df_019/.xdg_config /tmp/pdc_df_019/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_019/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_019/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   echo "print('hi')" > /tmp/pdc_df_019/app.py
   ```
 - **Execution Steps:**
   ```bash
   pdc connect "alice@example.com:/srv/app" --port 8756 --local-port 18756 --no-browser --dry-run > /tmp/pdc_df_019/ssh_ok.txt
-  pdc connect -- "-oProxyCommand=id@evil:/tmp" --dry-run 2>/tmp/pdc_df_019/ssh_bad.err || SSH_RC=$?
+  pdc connect --dry-run -- "-oProxyCommand=id@evil:/tmp" 2>/tmp/pdc_df_019/ssh_bad.err || SSH_RC=$?
   # Refuse non-loopback bind without TLS or --insecure-lan-http
   pdc serve --host 0.0.0.0 --allow-remote --root /tmp/pdc_df_019 2>/tmp/pdc_df_019/remote_notls.err || TLS_RC=$?
+  python - <<'PY'
+  import re
+  from pathlib import Path
+
+  root = Path("/tmp/pdc_df_019")
+  ok = (root / "ssh_ok.txt").read_text(encoding="utf-8")
+  # `ssh` on POSIX/PATH; Windows may resolve to ...\OpenSSH\ssh.exe or ssh.EXE.
+  assert re.search(r"Would run: (?:.*[\\/])?ssh(?:\.(?i:exe))? -N -L 127\.0\.0\.1:18756:127\.0\.0\.1:8756 alice@example\.com", ok), ok
+  bad = (root / "ssh_bad.err").read_text(encoding="utf-8")
+  assert "invalid target" in bad, bad
+  print("CONNECT_ARGV_SAFE_OK")
+  PY
   ```
 - **Pass Assertions:**
-  - `ssh_ok.txt` prints an argv-safe `ssh -N -L 127.0.0.1:18756:127.0.0.1:8756 alice@example.com` command.
-  - Leading `-` in `pdc connect` target is refused (`SSH_RC != 0`) preventing SSH option injection.
+  - `ssh_ok.txt` prints an argv-safe `ssh -N -L 127.0.0.1:18756:127.0.0.1:8756 alice@example.com` command, where `ssh` is either bare `ssh` or a resolved `ssh.exe` / `ssh.EXE` path (Windows).
+  - `pdc connect --dry-run -- "-oProxyCommand=id@evil:/tmp"` is refused: `SSH_RC != 0` and stderr contains `invalid target`, preventing SSH option injection.
   - `pdc serve --host 0.0.0.0 --allow-remote` without TLS or `--insecure-lan-http` fails closed (`TLS_RC != 0`).
 - **Cleanup:** `rm -rf /tmp/pdc_df_019`
 
-### DF-020: Shareable `pdc debug-report` Multi-Layer Redaction & `--out` Path Containment
+### DF-020: Shareable `pdc debug-report` Multi-Layer Redaction & `--out` Path Containment [Updated in v0.8.0]
 - **Category:** CLI
-- **Introduced / Updated:** v0.5.3
+- **Introduced / Updated:** v0.5.3 / v0.8.0
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_020 && mkdir -p /tmp/pdc_df_020/.pedacito/events /tmp/pdc_df_020/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_020/.xdg_config
-  cat > /tmp/pdc_df_020/.pedacito/log.txt <<EOF
-  [ERROR] Authorization: Bearer sk-live-secret-abcdef1234567890
-  [INFO] path=$HOME/secret_repo user=$USER
-  EOF
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  python - <<'PY'
+  import getpass, os
+  from pathlib import Path
+
+  root = Path("/tmp/pdc_df_020").resolve()
+  home = Path.home()
+  lines = [
+      "[ERROR] Authorization: Bearer sk-proj-live-secret-abcdef1234567890",
+      f"[INFO] project={root}",
+      f"[INFO] home={home / 'secret_repo'}",
+  ]
+  if os.name == "nt":
+      # Git-Bash/MSYS spelling of the native home, e.g. /c/Users/<user>/secret_repo
+      drive = home.drive.rstrip(":").lower()
+      lines.append(f"[INFO] msys=/{drive}{home.as_posix()[len(home.drive):]}/secret_repo")
+  lines.append(f"[INFO] user={getpass.getuser()}")
+  (root / ".pedacito" / "log.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+  PY
   cat > /tmp/pdc_df_020/.pedacito/events/20261201T120000Z.jsonl <<'EOF'
   {"seq":1,"kind":"run_start","ts":0.0}
   {"seq":2,"kind":"budget_stop","ts":1.2,"reason":"max_task_seconds reached"}
@@ -834,9 +937,27 @@ total_scenarios: 65
   pdc debug-report /tmp/pdc_df_020 --no-model --json > /tmp/pdc_df_020/report.json
   pdc debug-report /tmp/pdc_df_020 --no-model --out ../escape.md 2>/tmp/pdc_df_020/escape.err || ESC_RC=$?
   pdc debug-report /tmp/pdc_df_020 --no-model --out .pedacito/bad.txt 2>/tmp/pdc_df_020/suf.err || SUF_RC=$?
+  python - <<'PY'
+  import getpass
+  from pathlib import Path
+
+  root = Path("/tmp/pdc_df_020").resolve()
+  report = (root / ".pedacito" / "debug-report.md").read_text(encoding="utf-8")
+  raw = [
+      "sk-proj-live-secret-abcdef1234567890",
+      str(root),
+      str(Path.home()),
+      getpass.getuser(),
+  ]
+  for value in raw:
+      assert value not in report, value
+  for token in ("<HOME>", "<USER>", "<PROJECT>"):
+      assert token in report, token
+  print("DEBUG_REPORT_REDACTION_OK")
+  PY
   ```
 - **Pass Assertions:**
-  - `.pedacito/debug-report.md` exists, contains all 5 sections (`Environment & Config`, `Failure Timeline`, `Classified Findings`, `Suspected Harness vs. Environment Causes`, `Redacted Evidence Excerpts`), and masks `sk-live-secret-abcdef1234567890` plus `$HOME` / `$USER` (`<HOME>`, `<USER>`, `<PROJECT>`).
+  - `.pedacito/debug-report.md` exists, contains all 5 sections (`Environment & Config`, `Failure Timeline`, `Classified Findings`, `Suspected Harness vs. Environment Causes`, `Redacted Evidence Excerpts`), and masks `sk-proj-live-secret-abcdef1234567890`, the native project path, the native home (and on Windows the MSYS `/c/Users/<user>/secret_repo` form), and the bare `user=<name>` value (`<PROJECT>`, `<HOME>`, `<USER>`).
   - `report.json` shows `"model_status": "skipped"`.
   - Relative traversal (`../escape.md`) and wrong suffix (`.txt`) both exit `2` (`ESC_RC == 2`, `SUF_RC == 2`).
 - **Cleanup:** `rm -rf /tmp/pdc_df_020`
@@ -894,6 +1015,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_022 && mkdir -p /tmp/pdc_df_022/.pedacito/scratch /tmp/pdc_df_022/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_022/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   python - <<'PY'
   import time
   from pathlib import Path
@@ -940,6 +1062,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_023 && mkdir -p /tmp/pdc_df_023/.xdg_config /tmp/pdc_df_023/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_023/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_023/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   echo "def f(): return 1" > /tmp/pdc_df_023/app.py
   SID=$(python - <<'PY'
   from pathlib import Path
@@ -985,6 +1108,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_024 && mkdir -p /tmp/pdc_df_024/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_024/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   git -C /tmp/pdc_df_024 init -q
   echo "base = 1" > /tmp/pdc_df_024/app.py
   git -C /tmp/pdc_df_024 add app.py && git -C /tmp/pdc_df_024 -c user.email=t@t -c user.name=t commit -qm init
@@ -1034,6 +1158,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_025 && mkdir -p /tmp/pdc_df_025/.xdg_config /tmp/pdc_df_025/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_025/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_025/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   mkdir -p /tmp/pdc_df_025/AppData/Roaming /tmp/pdc_df_025/AppData/Local
   export APPDATA=/tmp/pdc_df_025/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_025/AppData/Local
   git -C /tmp/pdc_df_025 init -q
@@ -1098,6 +1223,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_026 && mkdir -p /tmp/pdc_df_026/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_026/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   cat > /tmp/pdc_df_026/alpha.py <<'EOF'
   def compute_alpha(n: int) -> int:
       return n + 1
@@ -1119,13 +1245,14 @@ total_scenarios: 65
   - After deleting `obsolete.py` and re-indexing, `legacy_obsolete_fn` and `obsolete.py` are pruned from both `map.txt` and `index.db` (`grep -q "legacy_obsolete_fn" /tmp/pdc_df_026/map.txt` fails).
 - **Cleanup:** `rm -rf /tmp/pdc_df_026`
 
-### DF-027: Multi-Repo Workspace (`pdc workspace`), Trust-Gated External Roots & Policy Fail-Closed
+### DF-027: Multi-Repo Workspace (`pdc workspace`), Trust-Gated External Roots & Policy Fail-Closed [Updated in v0.8.0]
 - **Category:** Multi-Repo & Agents
-- **Introduced / Updated:** v0.6.0
+- **Introduced / Updated:** v0.6.0 / v0.8.0
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_027 /tmp/pdc_df_027_core && mkdir -p /tmp/pdc_df_027/packages/web /tmp/pdc_df_027_core /tmp/pdc_df_027/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_027/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   cat > /tmp/pdc_df_027/package.json <<'EOF'
   {"name": "mono", "private": true, "workspaces": ["packages/*"]}
   EOF
@@ -1151,10 +1278,26 @@ total_scenarios: 65
   pdc workspace list --root /tmp/pdc_df_027 --json > /tmp/pdc_df_027/ws_trusted.json
   pdc workspace index --root /tmp/pdc_df_027 --json > /tmp/pdc_df_027/ws_index.json
   pdc workspace status --root /tmp/pdc_df_027 --json > /tmp/pdc_df_027/ws_status.json
+  python - <<'PY'
+  from pathlib import Path
+  from pedacito import config
+  from pedacito.multi_repo import MultiRepoWorkspace
+
+  root = Path("/tmp/pdc_df_027")
+  cfg = config.load(root=root, require_hardware=False, warn_budgets=False,
+                    upgrade_user_config=False, use_env=False)
+  ws = MultiRepoWorkspace.discover(root, cfg)
+  engine = ws.policy_for("core")
+  assert engine.mode == "plan", engine.mode
+  decision = engine.evaluate("write", "core/core.ts")
+  assert "schema_error" not in decision.matched_rule, decision.matched_rule
+  print("POLICY_PINNED_OK")
+  PY
   ```
 - **Pass Assertions:**
   - Before `pdc trust`, `ws_untrusted.json` discovers in-tree `packages/web` but excludes external `core` root.
   - After `pdc trust --yes`, `ws_trusted.json` includes `core`, and `ws_index.json` indexes all roots without model calls.
+  - `pdc trust --yes` pins BOTH `.pedacito/workspace.toml` AND the external `../pdc_df_027_core/core_policy.toml` (it lands inside the declared root `../pdc_df_027_core`), so `policy_for("core")` loads `permission_mode = "plan"` with zero `_schema_error`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_027 /tmp/pdc_df_027_core`
 
 ### DF-028: Declarative Personas (`--persona`) & Resumable Workflow DAGs (`pdc workflow`)
@@ -1164,6 +1307,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_028 && mkdir -p /tmp/pdc_df_028/.pedacito/agents /tmp/pdc_df_028/.pedacito/workflows /tmp/pdc_df_028/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_028/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   cat > /tmp/pdc_df_028/.pedacito/workflows/review.toml <<'EOF'
   name = "review"
   max_cost_usd = 1.0
@@ -1217,6 +1361,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_029 && mkdir -p /tmp/pdc_df_029/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_029/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   cat > /tmp/pdc_df_029/managed.toml <<'EOF'
   [policy]
   permission_mode = "plan"
@@ -1282,6 +1427,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_030 && mkdir -p /tmp/pdc_df_030/.xdg_config /tmp/pdc_df_030/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_030/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_030/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   cat > /tmp/pdc_df_030/.xdg_config/pedacito/config.toml 2>/dev/null || mkdir -p /tmp/pdc_df_030/.xdg_config/pedacito
   cat > /tmp/pdc_df_030/.xdg_config/pedacito/config.toml <<'EOF'
   [universal]
@@ -1315,6 +1461,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_031 && mkdir -p /tmp/pdc_df_031/.xdg_config /tmp/pdc_df_031/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_031/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_031/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   echo "x = 1" > /tmp/pdc_df_031/app.py
   ```
 - **Execution Steps:**
@@ -1360,6 +1507,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_032 && mkdir -p /tmp/pdc_df_032/.pedacito/trajectories /tmp/pdc_df_032/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_032/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   cat > /tmp/pdc_df_032/.pedacito/trajectories/t1.json <<'EOF'
   {
     "metadata": {"verify_passed": true, "edit_format": "structured", "task_hash": "h1"},
@@ -1395,6 +1543,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_033 && mkdir -p /tmp/pdc_df_033/ds /tmp/pdc_df_033/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_033/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   echo '{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]}' > /tmp/pdc_df_033/ds/train.jsonl
   echo '{"messages":[{"role":"user","content":"c"},{"role":"assistant","content":"d"}]}' > /tmp/pdc_df_033/ds/val.jsonl
   cat > /tmp/pdc_df_033/cfg.toml <<'EOF'
@@ -1427,6 +1576,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_034 && mkdir -p /tmp/pdc_df_034/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_034/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   cat > /tmp/pdc_df_034/run.json <<'EOF'
   {
     "model": "qwen3-4b",
@@ -1461,6 +1611,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_035 && mkdir -p /tmp/pdc_df_035/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_035/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   cat > /tmp/pdc_df_035/cfg.toml <<'EOF'
   [universal]
   vram_gb = 24
@@ -1510,6 +1661,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_036 && mkdir -p /tmp/pdc_df_036/.xdg_config /tmp/pdc_df_036/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_036/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_036/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   # Windows: user config + the `how` corpus live under APPDATA/LOCALAPPDATA.
   mkdir -p /tmp/pdc_df_036/AppData/Roaming /tmp/pdc_df_036/AppData/Local
   export APPDATA=/tmp/pdc_df_036/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_036/AppData/Local
@@ -1612,6 +1764,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_038 && mkdir -p /tmp/pdc_df_038/.xdg_config /tmp/pdc_df_038/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_038/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_038/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   echo "def f(): return 1" > /tmp/pdc_df_038/app.py
   cat > /tmp/pdc_df_038/cfg.toml <<'EOF'
   [universal]
@@ -1651,6 +1804,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_039 && mkdir -p /tmp/pdc_df_039/.xdg_config /tmp/pdc_df_039/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_039/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_039/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   mkdir -p /tmp/pdc_df_039/AppData/Roaming /tmp/pdc_df_039/AppData/Local
   export APPDATA=/tmp/pdc_df_039/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_039/AppData/Local
   cat > /tmp/pdc_df_039/.pedacito.toml <<'EOF'
@@ -1739,6 +1893,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_040 && mkdir -p /tmp/pdc_df_040/.xdg_config /tmp/pdc_df_040/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_040/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_040/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   mkdir -p /tmp/pdc_df_040/AppData/Roaming /tmp/pdc_df_040/AppData/Local
   export APPDATA=/tmp/pdc_df_040/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_040/AppData/Local
   echo "def calc(): return 42" > /tmp/pdc_df_040/app.py
@@ -1855,6 +2010,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_041 && mkdir -p /tmp/pdc_df_041/.xdg_config /tmp/pdc_df_041/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_041/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_041/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   git -C /tmp/pdc_df_041 init -q
   echo "one" > /tmp/pdc_df_041/app.txt
   git -C /tmp/pdc_df_041 add app.txt && git -C /tmp/pdc_df_041 -c user.email=t@t -c user.name=t commit -qm init
@@ -1921,6 +2077,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_042 && mkdir -p /tmp/pdc_df_042/.pedacito/skills /tmp/pdc_df_042/sample_pkg/skills /tmp/pdc_df_042/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_042/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   python - <<'PY'
   from pathlib import Path
   from pedacito import skills
@@ -1965,6 +2122,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_043 && mkdir -p /tmp/pdc_df_043/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_043/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   echo "x = 1" > /tmp/pdc_df_043/app.py
   ```
 - **Execution Steps:**
@@ -2037,6 +2195,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_044 /tmp/pdc_df_044_home && mkdir -p /tmp/pdc_df_044/.git /tmp/pdc_df_044_home/.ssh /tmp/pdc_df_044/.xdg_config /tmp/pdc_df_044/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_044/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_044/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   mkdir -p /tmp/pdc_df_044/AppData/Roaming /tmp/pdc_df_044/AppData/Local
   export APPDATA=/tmp/pdc_df_044/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_044/AppData/Local
   echo "machine x" > /tmp/pdc_df_044_home/.netrc
@@ -2144,6 +2303,7 @@ total_scenarios: 65
   ```bash
   rm -rf /tmp/pdc_df_045 && mkdir -p /tmp/pdc_df_045/.pedacito /tmp/pdc_df_045/.xdg_config
   export XDG_CONFIG_HOME=/tmp/pdc_df_045/.xdg_config
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   echo "x = 1" > /tmp/pdc_df_045/app.py
   ```
 - **Execution Steps:**
@@ -2218,6 +2378,7 @@ total_scenarios: 65
   mkdir -p /tmp/pdc_df_046/.pedacito/events /tmp/pdc_df_046/.xdg_config /tmp/pdc_df_046/.xdg_state
   mkdir -p /tmp/pdc_df_046/AppData/Roaming /tmp/pdc_df_046/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_046/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_046/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_046/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_046/AppData/Local
   python - <<'PY'
   import json
@@ -2372,6 +2533,7 @@ total_scenarios: 65
   mkdir -p /tmp/pdc_df_047/.xdg_config /tmp/pdc_df_047/.xdg_state
   mkdir -p /tmp/pdc_df_047/AppData/Roaming /tmp/pdc_df_047/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_047/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_047/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_047/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_047/AppData/Local
   ```
 - **Execution Steps:**
@@ -2453,6 +2615,7 @@ total_scenarios: 65
   rm -rf /tmp/pdc_df_048 /tmp/pdc_df_048_out && mkdir -p /tmp/pdc_df_048/.xdg_config /tmp/pdc_df_048/.xdg_state /tmp/pdc_df_048_out
   mkdir -p /tmp/pdc_df_048/AppData/Roaming /tmp/pdc_df_048/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_048/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_048/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_048/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_048/AppData/Local
   cd /tmp/pdc_df_048
   cat > app.py <<'EOF'
@@ -2564,7 +2727,7 @@ total_scenarios: 65
   - `pdc audit` parses `--offline`, `--severity`, `--max-cost`, `--max-minutes` and `--fix ID...`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_048 /tmp/pdc_df_048_out`
 
-### DF-049: Local Voice (`/voice`, Dictate API), `whisper_cpp_bin` Trust Gate & Bad-Audio Faults
+### DF-049: Local Voice (`/voice`, Dictate API), `whisper_cpp_bin` Trust Gate & Bad-Audio Faults [Updated in v0.8.0]
 - **Category:** CLI
 - **Introduced / Updated:** v0.8.0
 - **Sandbox Setup:**
@@ -2572,27 +2735,34 @@ total_scenarios: 65
   rm -rf /tmp/pdc_df_049 && mkdir -p /tmp/pdc_df_049/.xdg_config /tmp/pdc_df_049/.xdg_state
   mkdir -p /tmp/pdc_df_049/AppData/Roaming /tmp/pdc_df_049/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_049/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_049/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_049/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_049/AppData/Local
-  cat > /tmp/pdc_df_049/whisper-cli <<'EOF'
-  #!/bin/sh
-  printf 'dictated local words'
-  EOF
-  chmod +x /tmp/pdc_df_049/whisper-cli
   python - <<'PY'
-  import wave
+  import os, wave
   from pathlib import Path
-  path = Path("/tmp/pdc_df_049/clip.wav")
+
+  root = Path("/tmp/pdc_df_049")
+  # Cross-platform whisper-cli shim: a .cmd batch file on Windows, a /bin/sh script elsewhere.
+  if os.name == "nt":
+      shim = root / "whisper-cli.cmd"
+      shim.write_bytes(b"@echo off\r\necho dictated local words\r\n")
+  else:
+      shim = root / "whisper-cli"
+      shim.write_text("#!/bin/sh\nprintf 'dictated local words'\n", encoding="utf-8")
+      shim.chmod(0o755)
+  path = root / "clip.wav"
   with wave.open(str(path), "wb") as stream:
       stream.setnchannels(1)
       stream.setsampwidth(2)
       stream.setframerate(16000)
       stream.writeframes(b"\0\0" * 1600)
+  # TOML basic strings: forward slashes avoid escaping Windows backslashes.
+  (root / ".pedacito.toml").write_text(
+      'voice_backend = "whisper-cpp"\n'
+      'voice_model = "ggml-test.bin"\n'
+      f'whisper_cpp_bin = "{shim.as_posix()}"\n',
+      encoding="utf-8")
   PY
-  cat > /tmp/pdc_df_049/.pedacito.toml <<'EOF'
-  voice_backend = "whisper-cpp"
-  voice_model = "ggml-test.bin"
-  whisper_cpp_bin = "/tmp/pdc_df_049/whisper-cli"
-  EOF
   ```
 - **Execution Steps:**
   ```bash
@@ -2618,7 +2788,8 @@ total_scenarios: 65
   root = Path("/tmp/pdc_df_049")
   cfg = config.load(root=root, require_hardware=False, warn_budgets=False,
                     upgrade_user_config=False, use_env=False)
-  assert cfg.whisper_cpp_bin.endswith("whisper-cli")
+  shim = next(p for p in (root / "whisper-cli", root / "whisper-cli.cmd") if p.is_file())
+  assert Path(cfg.whisper_cpp_bin) == shim, (cfg.whisper_cpp_bin, shim)
   assert cfg.voice_model == "ggml-test.bin"
   status = voice.voice_status(cfg)
   assert status.available is True and status.backend == "whisper-cpp"
@@ -2672,6 +2843,7 @@ total_scenarios: 65
   rm -rf /tmp/pdc_df_050 && mkdir -p /tmp/pdc_df_050/.xdg_config /tmp/pdc_df_050/.xdg_state
   mkdir -p /tmp/pdc_df_050/AppData/Roaming /tmp/pdc_df_050/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_050/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_050/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_050/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_050/AppData/Local
   ```
 - **Execution Steps:**
@@ -2775,6 +2947,7 @@ total_scenarios: 65
   rm -rf /tmp/pdc_df_051 && mkdir -p /tmp/pdc_df_051/.pedacito /tmp/pdc_df_051/.xdg_config /tmp/pdc_df_051/.xdg_state
   mkdir -p /tmp/pdc_df_051/AppData/Roaming /tmp/pdc_df_051/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_051/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_051/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_051/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_051/AppData/Local
   cat > /tmp/pdc_df_051/PLAN.md <<'EOF'
   - [x] reproduce the bug
@@ -3007,6 +3180,7 @@ total_scenarios: 65
   rm -rf /tmp/pdc_df_052 && mkdir -p /tmp/pdc_df_052/.xdg_config /tmp/pdc_df_052/.xdg_state
   mkdir -p /tmp/pdc_df_052/AppData/Roaming /tmp/pdc_df_052/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_052/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_052/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_052/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_052/AppData/Local
   ```
 - **Execution Steps:**
@@ -3201,6 +3375,7 @@ total_scenarios: 65
   rm -rf /tmp/pdc_df_053 && mkdir -p /tmp/pdc_df_053/.xdg_config /tmp/pdc_df_053/.xdg_state
   mkdir -p /tmp/pdc_df_053/AppData/Roaming /tmp/pdc_df_053/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_053/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_053/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_053/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_053/AppData/Local
   ```
 - **Execution Steps:**
@@ -3431,6 +3606,7 @@ total_scenarios: 65
   mkdir -p /tmp/pdc_df_054/.xdg_config /tmp/pdc_df_054/.xdg_state
   mkdir -p /tmp/pdc_df_054/AppData/Roaming /tmp/pdc_df_054/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_054/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_054/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_054/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_054/AppData/Local
   echo "outside-secret" > /tmp/pdc_df_054_secret.txt
   echo '{"api_key":"sk-proj-not-for-preview"}' > /tmp/pdc_df_054/secrets.json
@@ -3558,6 +3734,7 @@ total_scenarios: 65
   mkdir -p /tmp/pdc_df_055/.xdg_config /tmp/pdc_df_055/.xdg_state /tmp/pdc_df_055_logs
   mkdir -p /tmp/pdc_df_055/AppData/Roaming /tmp/pdc_df_055/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_055/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_055/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_055/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_055/AppData/Local
   cat > /tmp/pdc_df_055/calc.py <<'EOF'
   def add(a: int, b: int) -> int:
@@ -3638,7 +3815,7 @@ total_scenarios: 65
            "--config", str(root / "cfg.toml"),
            "--url", f"http://127.0.0.1:{port}/v1", "--model", "mock-7b",
            "--apply", "--verify", "python -m pytest -q", "--repair", "0", "--yes"],
-          capture_output=True, text=True, env=os.environ.copy(),
+          capture_output=True, text=True, env=os.environ.copy(), cwd=str(root),
       )
       (logs / "auto.err").write_text(proc.stderr, encoding="utf-8")
       assert proc.returncode == 1, proc.stderr
@@ -3670,6 +3847,7 @@ total_scenarios: 65
   mkdir -p /tmp/pdc_df_056/nonempty /tmp/pdc_df_056/.xdg_config /tmp/pdc_df_056/.xdg_state
   mkdir -p /tmp/pdc_df_056/AppData/Roaming /tmp/pdc_df_056/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_056/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_056/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_056/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_056/AppData/Local
   echo "keep" > /tmp/pdc_df_056/nonempty/existing.txt
   cat > /tmp/pdc_df_056/cfg.toml <<'EOF'
@@ -3769,6 +3947,7 @@ total_scenarios: 65
   mkdir -p /tmp/pdc_df_057/proj /tmp/pdc_df_057/.xdg_config/pedacito /tmp/pdc_df_057/.xdg_state
   mkdir -p /tmp/pdc_df_057/AppData/Roaming/pedacito /tmp/pdc_df_057/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_057/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_057/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_057/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_057/AppData/Local
   ```
 - **Execution Steps:**
@@ -3823,6 +4002,7 @@ total_scenarios: 65
   mkdir -p /tmp/pdc_df_058/.xdg_config /tmp/pdc_df_058/.xdg_state
   mkdir -p /tmp/pdc_df_058/AppData/Roaming /tmp/pdc_df_058/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_058/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_058/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_058/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_058/AppData/Local
   ```
 - **Execution Steps:**
@@ -3904,6 +4084,7 @@ total_scenarios: 65
   mkdir -p /tmp/pdc_df_059/.pedacito/sessions /tmp/pdc_df_059/.xdg_config /tmp/pdc_df_059/.xdg_state
   mkdir -p /tmp/pdc_df_059/AppData/Roaming /tmp/pdc_df_059/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_059/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_059/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_059/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_059/AppData/Local
   cat > /tmp/pdc_df_059/lib.py <<'EOF'
   def compute_total(a: int, b: int) -> int:
@@ -3965,6 +4146,7 @@ total_scenarios: 65
   mkdir -p /tmp/pdc_df_060/.xdg_config /tmp/pdc_df_060/.xdg_state
   mkdir -p /tmp/pdc_df_060/AppData/Roaming /tmp/pdc_df_060/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_060/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_060/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_060/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_060/AppData/Local
   cat > /tmp/pdc_df_060/mod.py <<'EOF'
   def greet(name: str, excited: bool) -> str:
@@ -3998,7 +4180,8 @@ total_scenarios: 65
 - **Execution Steps:**
   ```bash
   pdc index /tmp/pdc_df_060 --no-summaries
-  pdc webcheck /tmp/pdc_df_060 > /tmp/pdc_df_060/webcheck.out || WEB_RC=$?
+  pdc webcheck /tmp/pdc_df_060 > /tmp/pdc_df_060/webcheck.out 2>&1 || WEB_RC=$?
+  test "${WEB_RC:-0}" -eq 1
   python - <<'PY'
   from pathlib import Path
   from pedacito import apicheck, index, lang_gates
@@ -4006,10 +4189,11 @@ total_scenarios: 65
   root = Path("/tmp/pdc_df_060")
   idx = index.Index.load(root)
   assert idx is not None
-  chunk_files = {c.file: (c.start, c.end, c.name) for c in idx.chunks}
-  for rel in ("mod.py", "app.js", "main.go", "lib.rs"):
+  for rel, symbol in (("mod.py", "greet"), ("app.js", "initApp"),
+                      ("main.go", "computeGo"), ("lib.rs", "compute_rs")):
       matches = [c for c in idx.chunks if c.file == rel]
       assert matches, f"missing chunks for {rel}"
+      assert any(symbol in c.qualname for c in matches), (rel, symbol)
       assert all(1 <= c.start <= c.end for c in matches), rel
 
   wc_out = (root / "webcheck.out").read_text(encoding="utf-8")
@@ -4042,7 +4226,7 @@ total_scenarios: 65
   ```
 - **Pass Assertions:**
   - `WEB_RC == 1` (`pdc webcheck` catches `#missingBtn` deterministically with zero LLM call).
-  - `POLYGLOT_GATES_OK` prints and exits `0`: `pdc index` chunks Python, JS, Go, and Rust with valid 1-based line ranges; `apicheck.find_mismatches` detects the cross-file `greet` arity mismatch; `lang_gates` parses TypeScript, Go, and Rust diagnostics cleanly.
+  - `POLYGLOT_GATES_OK` prints and exits `0`: `pdc index` chunks Python, JS, Go, and Rust with valid 1-based line ranges and the expected symbol names (`greet`, `initApp`, `computeGo`, `compute_rs`); `apicheck.find_mismatches` detects the cross-file `greet` arity mismatch; `lang_gates` parses TypeScript, Go, and Rust diagnostics cleanly.
 - **Cleanup:** `rm -rf /tmp/pdc_df_060`
 
 ### DF-061: Windows & Cross-Platform Edge Cases (Spaces in Path, Unicode Filenames, CRLF vs LF, No Trailing Newline, Empty 0-File Repo, Binary File Skip) [Introduced in v0.8.0]
@@ -4054,6 +4238,7 @@ total_scenarios: 65
   mkdir -p "/tmp/pdc_df_061/My Project (v0.8)" /tmp/pdc_df_061/empty_repo /tmp/pdc_df_061/.xdg_config /tmp/pdc_df_061/.xdg_state
   mkdir -p /tmp/pdc_df_061/AppData/Roaming /tmp/pdc_df_061/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_061/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_061/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_061/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_061/AppData/Local
   python - <<'PY'
   from pathlib import Path
@@ -4081,7 +4266,7 @@ total_scenarios: 65
 
   store = IndexStore(proj)
   try:
-      assert store.db_path.is_file()
+      assert (proj / ".pedacito" / "index.db").is_file()
   finally:
       store.close()
 
@@ -4120,12 +4305,13 @@ total_scenarios: 65
   mkdir -p /tmp/pdc_df_062/.xdg_config /tmp/pdc_df_062/.xdg_state
   mkdir -p /tmp/pdc_df_062/AppData/Roaming /tmp/pdc_df_062/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_062/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_062/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_062/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_062/AppData/Local
   echo "def hello(): return 'hi'" > /tmp/pdc_df_062/app.py
   ```
 - **Execution Steps:**
   ```bash
-  printf "/status\n/help\n/keys\n/tools\n/profiles\n/mode\n/effort\n/chat-mode\n/auto-delegate status\n/voice status\n/checkpoints\n/security\n/telemetry\n/quit\n" \
+  printf "/status\n/help\n/keys\n/tools\n/profiles\n/mode\n/effort\n/chat-mode\n/auto-delegate on\n/auto-delegate off\n/voice status\n/checkpoints\n/security\n/telemetry\n/quit\n" \
     | pdc tui /tmp/pdc_df_062 --headless --width 120 --height 36 \
     > /tmp/pdc_df_062/tui_session.out 2> /tmp/pdc_df_062/tui_session.err
   python - <<'PY'
@@ -4136,12 +4322,14 @@ total_scenarios: 65
   assert "Traceback (most recent call last):" not in combined
   assert "Local voice:" in out
   assert "auto-route" in out.lower()
+  assert "Auto-Delegate: ON" in out
+  assert "Auto-Delegate: OFF" in out
   print("TUI_HEADLESS_JOURNEY_OK")
   PY
   ```
 - **Pass Assertions:**
   - `pdc tui --headless` exits `0`, `TUI_HEADLESS_JOURNEY_OK` prints, and zero Python tracebacks appear in stdout or stderr.
-  - All 14 daily-driver slash commands render cleanly as valid UTF-8 with `/voice status` reporting local voice status and `/chat-mode` showing `auto-route`.
+  - All 15 daily-driver slash commands render cleanly as valid UTF-8; `/auto-delegate on`/`off` print `Auto-Delegate: ON`/`OFF`, `/voice status` reports local voice status, and `/chat-mode` shows `auto-route`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_062`
 
 ### DF-063: Installed Wheel Packaging & Data-Files Verification [Introduced in v0.8.0]
@@ -4153,6 +4341,7 @@ total_scenarios: 65
   mkdir -p /tmp/pdc_df_063/dist /tmp/pdc_df_063/.xdg_config /tmp/pdc_df_063/.xdg_state
   mkdir -p /tmp/pdc_df_063/AppData/Roaming /tmp/pdc_df_063/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_063/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_063/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_063/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_063/AppData/Local
   ```
 - **Execution Steps:**
@@ -4193,6 +4382,7 @@ total_scenarios: 65
   mkdir -p /tmp/pdc_df_064/.pedacito /tmp/pdc_df_064/.xdg_config/pedacito /tmp/pdc_df_064/.xdg_state
   mkdir -p /tmp/pdc_df_064/AppData/Roaming/pedacito /tmp/pdc_df_064/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_064/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_064/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_064/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_064/AppData/Local
   echo "{truncated-json" > /tmp/pdc_df_064/.pedacito/micro_facts.json
   echo "{truncated-json" > /tmp/pdc_df_064/.pedacito/skill_stats.json
@@ -4251,6 +4441,7 @@ total_scenarios: 65
   mkdir -p /tmp/pdc_df_065/.pedacito/events /tmp/pdc_df_065/.pedacito/sessions /tmp/pdc_df_065/.xdg_config /tmp/pdc_df_065/.xdg_state
   mkdir -p /tmp/pdc_df_065/AppData/Roaming /tmp/pdc_df_065/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_065/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_065/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_065/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_065/AppData/Local
   python - <<'PY'
   import json

@@ -1035,7 +1035,7 @@ CLI_COMMANDS = [
             "Slash commands: /help, /keys, /status (/telemetry), /auto GOAL, "
             "/auto! GOAL (force the multi-step loop, skipping the Task-mode "
             "suggestion), /plan, /plan execute, /goal CONDITION, /tree, "
-            "/fork NAME [TURN_ID], /clone [TURN_ID], /rewind TURN_ID, "
+            "/fork NAME [TURN_ID], /branch [NAME] (alias /switch NAME), /clone [TURN_ID], /rewind TURN_ID, "
             "/consolidate (/compact), /profile, /model ID, "
             "/auto-delegate (/auto-route alias), /think, /creative, /apply, "
             "/verify on|off|status, "
@@ -3544,14 +3544,14 @@ GUI_TOPICS = [
         "steps": [
             "CLI: run pdc tree . (or --session ID) to inspect branches, turns "
             "and checkpoint links",
-            "TUI: /tree, then /fork NAME [TURN_ID], /clone [TURN_ID] or "
-            "/rewind TURN_ID",
+            "TUI: /tree, then /fork NAME [TURN_ID], /branch [NAME] to list or "
+            "switch branches, /clone [TURN_ID] or /rewind TURN_ID",
             "Resume with pdc chat . --resume [ID] or pdc ask . -t TASK "
             "--continue; GUI Ask/Scratchpad offers Send to Task and Send to Auto",
         ],
         "keywords": ["SessionStore", "session tree", "branch session",
                      "resume session", "clone session", "rewind session",
-                     "/tree", "/fork", "/clone", "/rewind", "--resume",
+                     "/tree", "/fork", "/branch", "/switch", "/clone", "/rewind", "--resume",
                      "--continue", "handoff"],
         "settings": ["fork_subagents", "session_worktree_per_branch"],
         "cli": ["tree", "chat", "ask", "tui"],
@@ -6810,8 +6810,8 @@ _ES_CARD_TEXT = {
         "Las llamadas contiguas de herramientas de solo lectura se agrupan en paralelo, hasta max_read_batch_workers (por defecto 4, limitado a 1..8); las mutaciones y ejecuciones siguen siendo barreras secuenciales",
     "CLI: run pdc tree . (or --session ID) to inspect branches, turns and checkpoint links":
         "CLI: ejecuta pdc tree . (o --session ID) para inspeccionar ramas, turnos y enlaces a checkpoints",
-    "TUI: /tree, then /fork NAME [TURN_ID], /clone [TURN_ID] or /rewind TURN_ID":
-        "TUI: usa /tree y luego /fork NAME [TURN_ID], /clone [TURN_ID] o /rewind TURN_ID",
+    "TUI: /tree, then /fork NAME [TURN_ID], /branch [NAME] to list or switch branches, /clone [TURN_ID] or /rewind TURN_ID":
+        "TUI: usa /tree y luego /fork NAME [TURN_ID], /branch [NAME] para listar o cambiar ramas, /clone [TURN_ID] o /rewind TURN_ID",
     "Resume with pdc chat . --resume [ID] or pdc ask . -t TASK --continue; GUI Ask/Scratchpad offers Send to Task and Send to Auto":
         "Reanuda con pdc chat . --resume [ID] o pdc ask . -t TASK --continue; Ask/Scratchpad en la GUI ofrece Send to Task y Send to Auto",
     "GUI: use Plan Mode / Code Mode in the Plan panel":
