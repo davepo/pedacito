@@ -15,6 +15,7 @@ from .. import checkpoints as checkpoints_mod
 from .. import events as events_mod
 from .. import gitinfo
 from .. import gitops
+from .. import how as how_mod
 from .. import i18n
 from .. import index as index_mod
 from .. import llm as llm_mod
@@ -42,6 +43,13 @@ from .common import _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBO
 
 if "/create-skill" not in _tui_common._SLASH_COMMANDS:
     _tui_common._SLASH_COMMANDS.append("/create-skill")
+for _chat_cmd in ("/ask", "/how", "/chat-mode"):
+    if _chat_cmd not in _tui_common._SLASH_COMMANDS:
+        _tui_common._SLASH_COMMANDS.append(_chat_cmd)
+for _prefix, _completion in (("/as", "/ask "),
+                             ("/ch", "/chat-mode "),
+                             ("/ho", "/how ")):
+    _tui_common._TAB_PREFIX.setdefault(_prefix, _completion)
 
 HELP_TEXT = """\
 Pedacito TUI commands
@@ -59,6 +67,11 @@ Pedacito TUI commands
   /goal <condition>         continuous /goal loop: iterate until the condition
                             holds, with deterministic gates and a bounded budget
   /plan [GOAL|execute]      review a diffable plan, or execute the reviewed plan
+  /ask QUESTION             read-only Q&A about the code (no edits)
+  /chat-mode [MODE]         unified composer mode: auto-route (default), ask,
+                            task, auto or plan; shown as the status-bar pill
+  /how QUESTION             ephemeral help overlay (CLI/GUI/settings); /how
+                            reopens, /how clear; never enters the transcript
   /consolidate /compact     compact the live context and save a handoff
   /profile [NAME]           list profiles, or switch to NAME
   /profiles                 list all configured profiles
@@ -174,7 +187,7 @@ Pedacito TUI commands
 
 Enter: send | PgUp/PgDn/Wheel: scroll | Up/Down: history | Tab: complete
 F2: mouse mode | F3: [EN|es] | Shift+Tab: Plan/Code | Esc/End: live bottom | Ctrl+C: cancel | /help | /quit
-Plain text is a task: it runs through the normal gather/edit/verify loop.
+Plain text is auto-routed (Ask/Task/Auto/Plan) unless /chat-mode pins a mode.
 Web: https://www.pedacito.dev · Contact: contact@pedacito.dev"""
 
 KEYS_TEXT = """\
@@ -1011,9 +1024,168 @@ class CommandsMixin:
         if rel and rel not in self.modified:
             self.modified.append(rel)
 
+    # --- unified chat routing (WP-8007) ------------------------------------
+    def _chat_mode_command(self, arg: str = "") -> None:
+        """`/chat-mode [auto-route|ask|task|auto|plan]`: show/cycle the pill."""
+        text = str(arg or "").strip().lower()
+        if not text or text == "show":
+            self._append(f"chat mode: {self.chat_mode}", "system")
+            return
+        if text not in ("auto-route", "ask", "task", "auto", "plan"):
+            self._append("Usage: /chat-mode [auto-route|ask|task|auto|plan]",
+                         "error")
+            return
+        self.chat_mode = text
+        self._append(f"chat mode = {text}", "system")
+        self._dirty = True
+
+    @staticmethod
+    def _route_ascii_badge(decision) -> str:
+        return {"ask": "[Ask]", "task": "[Task]", "auto": "[Auto]",
+                "plan": "[Plan]"}.get(decision.resolved_route, "[Ask]")
+
+    def _route_escalation_allowed(self, decision, prompt: str = "") -> bool:
+        """Enforce permission_mode before an ask -> task/auto turn."""
+        if not decision.escalation_required:
+            return True
+        preview = str(prompt or self._last_sent_input or "")[:240]
+        try:
+            from .. import policy as policy_mod
+            engine = policy_mod.PolicyEngine(self.cfg, root=self.root)
+            verdict = engine.evaluate_escalation(
+                from_route="ask", to_route=decision.resolved_route,
+                prompt_preview=preview)
+        except Exception:
+            self._append(
+                "route guard unavailable; refusing the mutating turn", "error")
+            return False
+        if verdict.decision == "deny":
+            self._append(
+                "route blocked by permission mode: " + verdict.reason, "error")
+            return False
+        if verdict.decision == "ask":
+            if not self.interactive:
+                self._append(
+                    "route escalation needs confirmation; refused in "
+                    "non-interactive mode", "error")
+                return False
+            allowed, message = security.request_permission(
+                security.CAT_SHELL,
+                "Unified chat: switch from read-only Q&A to edits",
+                detail=preview,
+                risk_level="medium", reason=verdict.reason,
+                key="unified_chat_escalation",
+                project_root=str(self.root))
+            if not allowed:
+                self._append(
+                    "route escalation denied: " + str(message or verdict.reason),
+                    "error")
+                return False
+        return True
+
+    def _route_plain_text(self, text: str) -> None:
+        """Route one plain-text prompt through the size-agnostic intent router."""
+        from .. import intent_router
+        decision = intent_router.route_intent(
+            text, self.root, self.cfg, pinned_mode=self.chat_mode,
+            previous_route=self._last_route)
+        self._append(
+            f"{self._route_ascii_badge(decision)} {decision.badge_label}",
+            "receipt")
+        if not self._route_escalation_allowed(decision, text):
+            self._dirty = True
+            self._redraw(force=True)
+            return
+        self._last_route = decision.resolved_route
+        try:
+            self.cfg._last_intent_route = decision.resolved_route
+            self.cfg._last_intent_badge = decision.badge_label
+        except Exception:
+            pass
+        if decision.resolved_route == "task":
+            self.run_task(text)
+        elif decision.resolved_route == "auto":
+            self.run_auto(text)
+        elif decision.resolved_route == "plan":
+            self.show_plan(text)
+        else:
+            self.run_ask(text)
+
+    def _guard_direct_escalation(self, prompt: str, target_route: str) -> bool:
+        """Guard direct run_task/run_auto entrypoints after an ask turn."""
+        if self._last_route != "ask":
+            return True
+        from .. import intent_router
+        decision = intent_router.route_intent(
+            prompt, self.root, self.cfg,
+            pinned_mode=target_route, previous_route="ask")
+        if not self._route_escalation_allowed(decision, prompt):
+            self._dirty = True
+            self._redraw(force=True)
+            return False
+        self._last_route = decision.resolved_route
+        try:
+            self.cfg._last_intent_route = decision.resolved_route
+            self.cfg._last_intent_badge = decision.badge_label
+        except Exception:
+            pass
+        return True
+
+    # --- read-only Q&A -----------------------------------------------------
+    def run_ask(self, question: str, *, plan: bool = False) -> None:
+        """Read-only Q&A turn (`ask`/`plan` routes): explain, never edit."""
+        question = " ".join(str(question or "").split())
+        if not question:
+            self._append("Usage: /ask QUESTION", "error")
+            return
+        self._last_route = "ask"
+        try:
+            self.cfg._last_intent_route = "ask"
+        except Exception:
+            pass
+        from .. import explain as explain_mod
+        self._evict_servers()
+        client, agent, idx = self._ensure_backend()
+        self._sync_pins()
+        self._append(f"\u00bb {'/plan' if plan else '/ask'} {question}", "user")
+        if not self._security_outbound_guard(question):
+            self._redraw(force=True)
+            return
+        self._refresh_warmup(client)
+
+        def work():
+            return explain_mod.answer(agent, question, verbose=False)
+
+        holder = self._run_in_worker(work)
+        error = holder.get("error")
+        if error is not None:
+            cancelled = (isinstance(error, llm_mod.LLMError)
+                         and getattr(error, "kind", "") == "cancelled")
+            if not isinstance(error, KeyboardInterrupt) and not cancelled:
+                self._append(f"ERROR: {error}", "error")
+            elif cancelled:
+                self._append("stopped by user (the session stays open)",
+                             "system")
+        else:
+            answer = str(holder.get("result") or "").strip()
+            if not answer:
+                answer = "The model finished without returning an answer."
+            self._append(answer, "assistant")
+        self._security_notice()
+        self._report_run_telemetry(holder)
+        self._sync_telemetry()
+        self._redraw(force=True)
+
     # --- tasks -------------------------------------------------------------
     def run_task(self, task: str) -> None:
         """Run one plain-text coding task, keeping the UI live while it runs."""
+        if not self._guard_direct_escalation(str(task or ""), "task"):
+            return
+        self._last_route = "task"
+        try:
+            self.cfg._last_intent_route = "task"
+        except Exception:
+            pass
         self._context_override = None
         self._event_active = ""
         self._current_task_text = str(task or "")
@@ -1135,6 +1307,13 @@ class CommandsMixin:
         if not goal:
             self._append("Usage: /auto <goal>", "error")
             return
+        if not self._guard_direct_escalation(goal, "auto"):
+            return
+        self._last_route = "auto"
+        try:
+            self.cfg._last_intent_route = "auto"
+        except Exception:
+            pass
         self._evict_servers()
         client, agent, idx = self._ensure_backend()
         cfg = self.cfg
@@ -1570,7 +1749,7 @@ class CommandsMixin:
         if text.startswith("/"):
             self._slash(text)
         else:
-            self.run_task(text)
+            self._route_plain_text(text)
         return not self._quit
 
     def _slash(self, line: str) -> None:
@@ -1580,6 +1759,13 @@ class CommandsMixin:
         if cmd == "btw":
             # Side questions never echo into the coding transcript.
             self._btw_command(arg)
+            return
+        if cmd == "how":
+            # Ephemeral help: zero transcript mutation / KV-cache safe.
+            self._how_command(arg)
+            return
+        if cmd == "ask":
+            self.run_ask(arg)
             return
         self._append(f"\u00bb {line}", "user")
 
@@ -1651,6 +1837,9 @@ class CommandsMixin:
             return
         if cmd == "new":
             self.run_new(arg)
+            return
+        if cmd == "chat-mode":
+            self._chat_mode_command(arg)
             return
         if cmd == "auto":
             self._auto_with_nudge(arg)
@@ -3202,6 +3391,59 @@ class CommandsMixin:
         self.diff_pane_lines = lines[:DIFF_PANE_MAX_LINES]
         self.diff_pane_stamp = time.monotonic()
         self._dirty = True
+
+    def _how_command(self, arg: str = "") -> None:
+        """`/how QUESTION` asks; `/how` toggles the last answer; `/how clear`.
+
+        The overlay is a side channel: nothing is appended to the coding
+        transcript, SessionStore or the active prompt prefix.
+        """
+        text = str(arg or "").strip()
+        if text.lower() == "clear":
+            self._how_seq += 1
+            self.how_open = False
+            self.how_busy = False
+            self.how_question = ""
+            self.how_answer = ""
+            self._dirty = True
+            return
+        if not text:
+            if not (self.how_question or self.how_busy):
+                self._append("Usage: /how QUESTION  (ephemeral: not saved to "
+                             "the transcript); /how reopens; /how clear",
+                             "system")
+                return
+            self.how_open = not self.how_open
+            self._dirty = True
+            return
+        self._start_how(text)
+
+    def _start_how(self, question: str) -> None:
+        self._how_seq += 1
+        seq = self._how_seq
+        self.how_question = question
+        self.how_answer = ""
+        self.how_busy = True
+        self.how_open = True
+        self._dirty = True
+        if self.headless:
+            self._run_how(seq, question)
+            return
+        threading.Thread(target=self._run_how, args=(seq, question),
+                         name="pedacito-tui-how", daemon=True).start()
+
+    def _run_how(self, seq: int, question: str) -> None:
+        try:
+            result = how_mod.ask_how_ephemeral(question, cfg=self.cfg)
+            text = str(result.get("answer") or "")
+        except Exception as exc:
+            text = f"error: {safety.redact(str(exc))}"
+        with self._write_lock:
+            if seq != self._how_seq:
+                return
+            self.how_answer = text
+            self.how_busy = False
+            self._dirty = True
 
     def _btw_command(self, arg: str = "") -> None:
         """`/btw QUESTION` asks; `/btw` toggles the last answer; `/btw clear`."""

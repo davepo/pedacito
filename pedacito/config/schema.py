@@ -1003,6 +1003,9 @@ class Config:
     # explicitly asks to rewrite that very file). 0 = off.
     small_context_tokens: int = 16384
     max_whole_file_lines: int = 120
+    # Default composer mode for unified chat (GUI/TUI): "auto-route" lets the
+    # size-agnostic intent router choose ask/task/auto/plan; a value pins it.
+    unified_chat_default_mode: str = "auto-route"
 
     # --- Retrieval ------------------------------------------------------------
     # Rank the project map by task relevance, import-graph importance, and
@@ -1561,6 +1564,7 @@ _ENUM_FIELDS = {
     "answer_mode": ("", "rebuild", "continue", "auto"),
     "compaction": ("deterministic", "model", "off"),
     "compaction_regime": ("eocc", "sac", "legacy", "off"),
+    "unified_chat_default_mode": ("auto-route", "ask", "task", "auto", "plan"),
     "verify_answer": ("off", "deterministic", "full"),
     "prompt_cache": ("auto", "implicit", "explicit", "off"),
     "prompt_cache_ttl": ("5m", "1h"),

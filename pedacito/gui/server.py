@@ -2482,7 +2482,7 @@ def _how_reply(query: str, use_model: bool):
     if not query:
         return 400, {"ok": False, "detail": "Ask a question first."}
     try:
-        return 200, how_mod.answer_structured(
+        return 200, how_mod.ask_how_ephemeral(
             query, cfg=_how_config(), use_model=use_model)
     except how_mod.HowError as e:
         return 400, {"ok": False, "detail": str(e)}
@@ -3456,9 +3456,61 @@ def _split_attachments(body: dict) -> tuple[list[dict], list[dict]]:
     return text_items, normalized
 
 
+_CHAT_JOB_MODES = {"ask": "explain", "plan": "auto",
+                   "task": "task", "auto": "auto"}
+
+
+def _chat_config_root():
+    """Live `(root, cfg)` for intent routing; no lock across model work."""
+    with STATE.lock:
+        root, cfg = STATE.root, STATE.cfg
+    if cfg is None:
+        cfg = _how_config()
+    return root, cfg
+
+
+def _resolve_chat_decision(prompt: str, mode: str):
+    """Route one unified-chat prompt and return `(decision, previous_route)`."""
+    from .. import intent_router
+    root, cfg = _chat_config_root()
+    with STATE.lock:
+        previous = str(getattr(STATE, "last_resolved_route", "") or "")
+    decision = intent_router.route_intent(
+        prompt, root, cfg, pinned_mode=mode, previous_route=previous)
+    return decision, previous
+
+
+def _routed_body(body: dict, decision, previous_route: str) -> dict:
+    """Map a unified route onto the legacy job mode and carry its metadata."""
+    prompt = str(body.get("text") or body.get("prompt") or "")
+    out = dict(body)
+    out["mode"] = _CHAT_JOB_MODES[decision.resolved_route]
+    out["text"] = prompt
+    out["resolved_route"] = decision.resolved_route
+    out["route_badge"] = decision.badge_label
+    out["pinned_mode"] = decision.pinned_mode
+    out["previous_route"] = previous_route
+    out["escalation_required"] = bool(decision.escalation_required)
+    if decision.resolved_route == "plan":
+        out["plan_only"] = True
+    return out
+
+
+def _chat_route_payload(decision) -> dict:
+    payload = decision.to_dict()
+    payload["route_confidence"] = payload.pop("confidence")
+    payload["route_reason"] = payload.pop("reason")
+    return payload
+
+
 @post("/api/run")
 def _run(q, body):
-    mode = body.get("mode", "")
+    mode = str(body.get("mode", "") or "").strip().lower()
+    if mode in ("auto-route", "plan"):
+        prompt = str(body.get("text") or body.get("prompt") or "")
+        decision, previous = _resolve_chat_decision(prompt, mode)
+        body = _routed_body(body, decision, previous)
+        mode = body["mode"]
     fns = {"task": (jobs.run_task, "running task"),
            "explain": (jobs.run_explain, "answering"),
            "auto": (jobs.run_auto, "running auto"),
@@ -3498,6 +3550,31 @@ def _run_auto(q, body):
 @post("/api/new")
 def _run_new(q, body):
     return _run(q, {**body, "mode": "new"})
+
+
+@post("/api/chat")
+def _chat(q, body):
+    """Unified composer endpoint (WP-8007).
+
+    `{"prompt": str, "mode": "auto-route"|"ask"|"task"|"auto"|"plan",
+    "session_id": optional}` -> the same payload as `POST /api/run` plus the
+    resolved route metadata. Legacy `/api/ask`, `/api/auto`, `/api/run`,
+    `/api/new` and `/api/how` keep their exact behaviour.
+    """
+    from .. import intent_router
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        return 400, {"ok": False, "detail": "Type a message first."}
+    raw_mode = str(body.get("mode") or "").strip().lower()
+    if raw_mode and raw_mode not in intent_router.UNIFIED_MODES:
+        return 400, {"ok": False, "detail": f"unknown mode {raw_mode!r}"}
+    decision, previous = _resolve_chat_decision(
+        prompt, raw_mode or intent_router.normalize_mode(""))
+    routed = _routed_body({**body, "text": prompt}, decision, previous)
+    status, payload = _run(q, routed)
+    if isinstance(payload, dict):
+        payload = {**payload, **_chat_route_payload(decision)}
+    return status, payload
 
 
 @post("/api/mode-check")

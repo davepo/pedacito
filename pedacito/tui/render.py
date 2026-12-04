@@ -291,6 +291,8 @@ class RenderMixin:
                  f"{self._style(branch + ('*' if dirty else ''), 'warning' if dirty else 'text')} "
                  f"{sep} {self._style(line2_sidebar + ':', 'muted')} "
                  f"{self._style(sidebar, 'text')} "
+                 f"{sep} {self._style('chat:', 'muted')} "
+                 f"{self._style('[' + str(getattr(self, 'chat_mode', 'auto-route')) + ']', 'accent')} "
                  f"{sep} {self._style(lang_label + ':', 'muted')} "
                  f"{self._style(lang_pill, 'accent')}"
                  f"{img_badge}{picard_badge}{lease_badge}{queue_badge}"
@@ -1072,6 +1074,8 @@ class RenderMixin:
             return self._picker_popup_lines(width)
         if self.btw_open:
             return self._btw_popup_lines(width)
+        if self.how_open:
+            return self._how_popup_lines(width)
         return []
 
     # --- /btw overlay and live /diff pane -----------------------------------
@@ -1090,6 +1094,23 @@ class RenderMixin:
         for para in (answer or "").splitlines() or [""]:
             rows.extend(textwrap.wrap(para, max(10, cap - 4)) or [""])
         for row in rows[:6]:
+            lines.append(self._style(
+                _truncate_visible(f"  {row}", cap), "text"))
+        return lines
+
+    def _how_popup_lines(self, width: int) -> list[str]:
+        """The ephemeral /how help answer, never part of the transcript."""
+        cap = max(10, width - 1)
+        busy = "  thinking..." if self.how_busy else ""
+        head = f"  /how{busy}  Esc close \u00b7 /how clear"
+        lines = [self._style(_truncate_visible(head, cap), "accent", bold=True)]
+        question = _untrusted_text(self.how_question)
+        lines.append(self._style(
+            _truncate_visible(f"  Q: {question}", cap), "muted"))
+        rows: list[str] = []
+        for para in (_untrusted_text(self.how_answer) or "").splitlines() or [""]:
+            rows.extend(textwrap.wrap(para, max(10, cap - 4)) or [""])
+        for row in rows[:8]:
             lines.append(self._style(
                 _truncate_visible(f"  {row}", cap), "text"))
         return lines

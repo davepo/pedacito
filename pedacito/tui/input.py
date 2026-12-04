@@ -994,6 +994,9 @@ class InputMixin:
             elif self.btw_open:
                 self.btw_open = False
                 self._dirty = True
+            elif self.how_open:
+                self.how_open = False
+                self._dirty = True
             elif self._switcher_open:
                 self._close_session_switcher()
             elif self.input_buf:

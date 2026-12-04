@@ -535,7 +535,6 @@ textarea { resize: none; background: var(--surface); }
   #tbRow2 .chip, #modelChip, #workspaceChip, #calChip, #hwChip {
     max-width: 100%; min-width: 0; flex: 0 1 auto;
   }
-  #modeTabs { flex-wrap: wrap; max-width: 100%; min-width: 0; }
 }
 #planPath { font-size: 10.5px; color: var(--muted); white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; }
@@ -626,12 +625,47 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
   display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto; min-height: 0;
   max-height: 55vh; overflow-y: auto; position: relative; }
 #composer.drop { outline: 2px dashed var(--accent); outline-offset: -4px; }
-#modeTabs { display: flex; gap: 2px; flex: none; }
-#modeTabs button { flex: 1; padding: 6px 4px; font-size: 12px; border: 1px solid var(--border);
-  border-bottom: none; border-radius: 8px 8px 0 0; background: var(--surface); color: var(--muted); }
-#modeTabs button.on { background: var(--surface-alt); color: var(--accent); font-weight: 700; }
+/* Unified composer (WP-8007): one compact mode pill; its menu floats fixed so
+ * the composer's own scroll box never clips it. */
+#modeBar { display: flex; align-items: center; gap: 8px; flex: none; min-width: 0; }
+.mode-pill { display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  padding: 4px 10px; font-size: 12px; border-radius: 999px; border: 1px solid var(--accent);
+  background: var(--surface); color: var(--text); cursor: pointer; }
+.mode-pill b { font-weight: 700; color: var(--accent); white-space: nowrap; }
+.mode-pill.open { background: var(--surface-alt); }
+.mode-pill-glyph { font-weight: 700; color: var(--accent); }
+#modeMenu { z-index: 230; display: flex; flex-direction: column; gap: 2px; width: min(320px, 90vw);
+  padding: 6px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface); box-shadow: 0 8px 24px rgba(0, 0, 0, .25); }
+.mode-item { display: flex; align-items: flex-start; gap: 8px; text-align: left; width: 100%;
+  padding: 6px 8px; border: 1px solid transparent; border-radius: 8px; background: none;
+  color: var(--text); font-size: 12px; }
+.mode-item.on { border-color: var(--accent); background: var(--surface-alt); }
+.mode-item-glyph { width: 1.2em; text-align: center; color: var(--accent); flex: none; }
+.mode-item-text { display: flex; flex-direction: column; min-width: 0; }
+.mode-item:focus-visible, .mode-pill:focus-visible, .help-btn:focus-visible,
+.help-drawer button:focus-visible, .help-drawer input:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px; }
 #modeHint { margin: 0; font-size: 11.5px; color: var(--muted); text-align: center; flex: none; }
 #modeHint button { margin: 0 3px; }
+.route-row { margin-bottom: 6px; }
+.route-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px;
+  font-weight: 700; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border);
+  color: var(--muted); background: var(--surface-alt); white-space: nowrap; }
+.route-badge.route-ask { color: var(--info, var(--accent)); }
+.route-badge.route-task { color: var(--success); }
+.route-badge.route-auto { color: var(--warning); }
+.route-badge.route-plan { color: var(--accent); }
+/* ? Help drawer: a bounded side panel above the composer, never inside its scroll box. */
+.help-drawer { flex: 0 1 auto; min-height: 0; max-height: min(45vh, 420px); display: flex;
+  flex-direction: column; gap: 8px; padding: 10px 12px; overflow: hidden;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
+  margin: 0 8px 4px; }
+.help-head { display: flex; align-items: center; gap: 8px; flex: none; flex-wrap: wrap; }
+.help-head .grow { flex: 1; min-width: 0; }
+.help-ask { display: flex; gap: 6px; flex: none; }
+.help-ask input { flex: 1; min-width: 0; font-size: 12px; }
+.help-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-wrap: anywhere; }
 /* Non-blocking security notice: unacknowledged secrets or unignored .env
  * files in the workspace. Yellow, dismissible, and never blocks a run. */
 #securityNotice { display: flex; flex-direction: column; gap: 6px;
