@@ -99,6 +99,8 @@ _TAB_PREFIX = {
     "/at": "/attach ",
     "/ex": "/expand ",
     "/col": "/collapse ",
+    "/br": "/branch ",
+    "/sw": "/switch ",
 }
 
 _SLASH_COMMANDS = [
@@ -111,7 +113,7 @@ _SLASH_COMMANDS = [
     "/theme", "/lang", "/picard", "/image", "/attach",
     "/pin", "/rules", "/hybrid", "/arena",
     "/diff", "/btw", "/checkpoints", "/export", "/undo", "/checkout", "/run", "/fix", "/tools",
-    "/tree", "/fork", "/clone", "/rewind",
+    "/tree", "/branch", "/switch", "/fork", "/clone", "/rewind",
     "/context", "/queue", "/worktree",
     "/git",
     "/update", "/reload",

@@ -157,8 +157,11 @@ Pedacito TUI commands
                             delete one safely, or prune orphaned worktrees
                             (flags: merge/cherry-pick --delete-after,
                             delete --force, prune [--dry-run] [--force])
-  /fork BRANCH [TURN]       fork a new session branch (optionally with a
-                            worktree when session_worktree_per_branch is on)
+  /branch [NAME]            list session branches, or switch to NAME
+                            (alias /switch NAME); /fork also switches
+  /fork BRANCH [TURN]       fork a new session branch and switch to it
+                            (optionally with a worktree when
+                            session_worktree_per_branch is on)
   /clone [TURN]             copy a session's lineage up to TURN into a new id
   /rewind TURN              restore the workspace + transcript to TURN
                             (lockstep with its checkpoint)
@@ -315,8 +318,11 @@ Comandos de Pedacito TUI
                             borrar uno de forma segura o podar huérfanos
                             (flags: --delete-after en merge/cherry-pick,
                             --force en delete, --dry-run/--force en prune)
-  /fork RAMA [TURNO]        bifurcar una nueva rama de sesión (con worktree si
-                            session_worktree_per_branch está activo)
+  /branch [NOMBRE]          listar ramas de sesión o cambiar a NOMBRE
+                            (alias /switch NOMBRE); /fork también cambia
+  /fork RAMA [TURNO]        bifurcar una nueva rama de sesión y cambiar a ella
+                            (con worktree si session_worktree_per_branch
+                            está activo)
   /clone [TURNO]            copiar el linaje de una sesión hasta TURNO en un id nuevo
   /rewind TURNO             restaurar el espacio de trabajo y la transcripción
                             hasta TURNO (en sincronía con su checkpoint)
@@ -1885,7 +1891,8 @@ class CommandsMixin:
             self._model(arg)
             return
         if cmd in ("auto-delegate", "autodelegate", "auto-route", "autoroute"):
-            self._toggle("auto_route_specialties", arg, "Auto-Delegate")
+            self._toggle("auto_route_specialties", arg, "Auto-Delegate",
+                         glyph="✦")
             return
         if cmd == "think":
             self._think(arg)
@@ -1957,6 +1964,9 @@ class CommandsMixin:
             return
         if cmd == "tree":
             self._tree(arg)
+            return
+        if cmd in ("branch", "switch"):
+            self._branch(arg)
             return
         if cmd == "fork":
             self._fork(arg)
@@ -2331,7 +2341,8 @@ class CommandsMixin:
         else:
             self._append("Usage: /mouse [on|off]", "error")
 
-    def _toggle(self, attr: str, arg: str, label: str) -> None:
+    def _toggle(self, attr: str, arg: str, label: str, *,
+                glyph: str = "") -> None:
         value = arg.strip().lower()
         if value in ("", "toggle"):
             setattr(self.cfg, attr, not bool(getattr(self.cfg, attr, False)))
@@ -2347,7 +2358,8 @@ class CommandsMixin:
             self.cfg.sources[attr] = "tui toggle"
         except Exception:
             pass
-        self._append(f"{label}: "
+        prefix = f"{_safe_glyph(glyph, '*')} " if glyph else ""
+        self._append(f"{prefix}{label}: "
                      f"{'ON' if getattr(self.cfg, attr, False) else 'OFF'}",
                      "system")
 
@@ -3744,10 +3756,46 @@ class CommandsMixin:
                 rec = store.fork_branch(
                     latest.session_id, branch, from_turn_id=turn_id or None,
                     create_worktree=create_wt)
-                self._append(f"forked branch {rec.branch_name} (head "
-                             f"{rec.head_turn_id or 'none'})", "system")
+                # DF-013: a fork without an explicit switch left the next turn
+                # on the old branch, so the forked lineage was unreachable.
+                store.switch_branch(latest.session_id, rec.branch_name)
+                self._append(f"forked and switched to branch {rec.branch_name} "
+                             f"(head {rec.head_turn_id or 'none'})", "system")
         except Exception as exc:
             self._append(f"fork: {exc}", "error")
+
+    def _branch(self, arg: str) -> None:
+        """`/branch [NAME]` (alias `/switch NAME`): list or switch branches."""
+        from .. import session_store
+        name = str(arg or "").strip()
+        try:
+            with session_store.SessionStore(self.root) as store:
+                latest = store.latest_session()
+                if latest is None:
+                    self._append("branch: no sessions recorded yet.", "system")
+                    return
+                if not name:
+                    branches = store.list_branches(latest.session_id)
+                    if not branches:
+                        self._append("branch: no branches recorded yet.",
+                                     "system")
+                        return
+                    lines = [f"Branches for session {latest.session_id}:"]
+                    for item in branches:
+                        marker = "*" if item.branch_name == latest.active_branch \
+                            else " "
+                        parent = (f" (forked from {item.fork_turn_id})"
+                                  if item.fork_turn_id else "")
+                        lines.append(
+                            f" {marker} {item.branch_name}{parent} "
+                            f"(head {item.head_turn_id or 'none'})")
+                    self._append("\n".join(lines), "system")
+                    return
+                rec = store.switch_branch(latest.session_id, name)
+                self._append(f"switched to branch {rec.branch_name} "
+                             f"(head {rec.head_turn_id or 'none'})", "system")
+        except Exception as exc:
+            self._append(f"branch: {exc}", "error")
 
     def _clone(self, arg: str) -> None:
         from .. import session_store
