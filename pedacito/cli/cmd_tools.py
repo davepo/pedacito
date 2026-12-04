@@ -710,11 +710,19 @@ def _cmd_trust(args) -> int:
                 if not ws_root.policy_file:
                     continue
                 try:
-                    pf_path = security_mod.resolve_safe_path(
-                        ws_root.path, ws_root.policy_file)
-                except (security_mod.SecurityError, OSError, ValueError):
+                    pf_path = multi_repo_mod.resolve_workspace_policy_path(
+                        root, ws_root)
+                except multi_repo_mod.MultiRepoError as exc:
+                    print(f"Refusing to trust workspace policy_file: {exc}",
+                          file=sys.stderr)
+                    return 2
+                if not pf_path.is_file():
+                    print(f"Warning: workspace policy_file "
+                          f"{ws_root.policy_file!r} for {ws_root.alias!r} "
+                          f"does not exist; not trusting it.",
+                          file=sys.stderr)
                     continue
-                if pf_path.is_file() and pf_path not in targets:
+                if pf_path not in targets:
                     targets.append(pf_path)
 
     if not targets:

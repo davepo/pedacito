@@ -482,6 +482,12 @@ _HOME_WIN_RE = re.compile(
     r"(?i)\b[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s\"'<>]+")
 _HOME_POSIX_RE = re.compile(
     r"(?<![\w.])/(?:home|Users)/[^/\s\"'<>]+")
+# Git-Bash/MSYS (`/c/Users/<name>`), WSL (`/mnt/c/Users/<name>`) and Cygwin
+# (`/cygdrive/c/Users/<name>`) spellings of a Windows home directory. The
+# `(?<![\w.])` guard keeps it from firing on a trailing component of a longer
+# token (e.g. `x/mnt/c/Users/alice`), and the drive letter is one `[A-Za-z]`.
+_HOME_MSYS_RE = re.compile(
+    r"(?i)(?<![\w.])/(?:(?:mnt|cygdrive)/)?[A-Za-z]/Users/[^/\s\"'<>]+")
 _TASK_CHECK_RE = re.compile(r"^\s*[-*]\s*\[([ xX!])\]\s*(.+?)\s*$")
 _LOUD_RE = re.compile(r"(?i)\b(error|warn|failed|failure|traceback|exception)\b")
 
@@ -575,9 +581,18 @@ def _scrub_headers(text: str, stats: dict[str, int] | None) -> str:
 
 
 def _path_variants(path: Path) -> set[str]:
+    """Native, forward-slash, MSYS (/c/...), and WSL (/mnt/c/...) spellings."""
     raw = str(path)
-    return {v for v in {raw, raw.replace("\\", "/"), Path(raw).as_posix()}
-            if len(v) > 3}
+    variants = {raw, raw.replace("\\", "/"), Path(raw).as_posix()}
+    fwd = raw.replace("\\", "/")
+    match = re.match(r"^([A-Za-z]):/(.*)$", fwd)
+    if match:
+        drive = match.group(1).lower()
+        rest = match.group(2)
+        variants.add(f"/{drive}/{rest}")
+        variants.add(f"/mnt/{drive}/{rest}")
+        variants.add(f"/cygdrive/{drive}/{rest}")
+    return {v for v in variants if len(v) > 3}
 
 
 def _scrub_home(text: str, root: Path | None,
@@ -597,6 +612,8 @@ def _scrub_home(text: str, root: Path | None,
     out, n = _HOME_WIN_RE.subn("<HOME>", out)
     home_hits += n
     out, n = _HOME_POSIX_RE.subn("<HOME>", out)
+    home_hits += n
+    out, n = _HOME_MSYS_RE.subn("<HOME>", out)
     home_hits += n
     _bump(stats, "home_paths", home_hits)
 
@@ -635,14 +652,32 @@ def _usernames() -> tuple[str, ...]:
     return tuple(sorted(names, key=len, reverse=True))
 
 
+# Characters adjacent to a name that mean it is part of a larger token (word
+# characters and the path/namespace separators `.`, `-`, `/`). A `\`
+# (`DOMAIN\user`) or `=` (`user=alice`) is deliberately NOT a boundary
+# blocker, so those forms scrub to `<USER>`, while `/usr/bin` and `/dev/null`
+# are left intact.
+_USERNAME_BOUNDARY = r"[\w.<>/-]"
+
+
 def _scrub_usernames(text: str, stats: dict[str, int] | None) -> str:
-    """Replace the OS account name(s) as standalone tokens with `<USER>`."""
+    """Replace the OS account name(s) as standalone tokens with `<USER>`.
+
+    Only a standalone token is scrubbed: `DOMAIN\\user` -> `DOMAIN\\<USER>`,
+    `user=<name>` -> `user=<USER>`, and `run as <name>` -> `run as <USER>`.
+    A name that is part of a path component (`/usr/bin`, `/dev/null`) or a
+    larger token (`<name>-helper`, `<name>.txt`) is never corrupted: `/`,
+    `-`, `.` and word characters are boundaries that suppress the match,
+    while `\\` and `=` deliberately are not.
+    """
     out = text
     total = 0
+    flags = re.IGNORECASE if os.name == "nt" else 0
     for name in _usernames():
         pattern = re.compile(
-            r"(?<![\w.<>/-])" + re.escape(name) + r"(?![\w.>/-])",
-            re.IGNORECASE if os.name == "nt" else 0)
+            r"(?<!%s)%s(?!%s)" % (_USERNAME_BOUNDARY, re.escape(name),
+                                  _USERNAME_BOUNDARY),
+            flags)
         out, n = pattern.subn("<USER>", out)
         total += n
     _bump(stats, "usernames", total)
