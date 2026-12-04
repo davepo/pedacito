@@ -308,8 +308,16 @@ class TaskJournal:
     def record_pause(self, reason: str, *, provider: str = "",
                      retry_after_s: float = 0.0, reset_at: float = 0.0,
                      checkpoint_id: str = "",
-                     resume_payload: dict | None = None) -> JournalRecord:
-        """Durably describe a rate-limit or budget pause."""
+                     resume_payload: dict | None = None,
+                     spent_usd: float = 0.0,
+                     max_cost_usd: float = 0.0,
+                     subagent_cost_usd: float = 0.0) -> JournalRecord:
+        """Durably describe a rate-limit or budget pause.
+
+        A ``cost_pause`` carries the live dollar telemetry (``spent_usd``,
+        ``max_cost_usd``, ``subagent_cost_usd``) so the resumed run can report
+        exactly what the ``--max-cost`` breaker stopped.
+        """
         kind = "rate_limit_pause" if provider or retry_after_s or reset_at \
             else "cost_pause"
         return self.append(
@@ -317,7 +325,10 @@ class TaskJournal:
             retry_after_s=max(0.0, float(retry_after_s or 0.0)),
             reset_at=max(0.0, float(reset_at or 0.0)),
             checkpoint_id=str(checkpoint_id or ""),
-            resume_payload=dict(resume_payload or {}))
+            resume_payload=dict(resume_payload or {}),
+            spent_usd=max(0.0, float(spent_usd or 0.0)),
+            max_cost_usd=max(0.0, float(max_cost_usd or 0.0)),
+            subagent_cost_usd=max(0.0, float(subagent_cost_usd or 0.0)))
 
 
 def read_journal(path: Path) -> list[JournalRecord]:
