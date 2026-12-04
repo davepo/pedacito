@@ -42,6 +42,12 @@ class Config:
     # defaulting the service to `pedacito`), resolved lazily via the optional
     # `pedacito[keyring]` package. Alternative to `api_key = "keyring:..."`.
     api_key_keyring: str = ""
+    # Local-only speech-to-text selection. Optional backends are loaded on use.
+    auto_resume_rate_limits: bool = False
+    voice_backend: str = "auto"
+    voice_model: str = "base"
+    # Explicit local whisper.cpp executable; project values are trust-gated.
+    whisper_cpp_bin: str = ""
     # Runtime/provider label for this server: "lemonade", "llama-server",
     # "strata", "avalon", "local-moe", "lmstudio", "ollama", ... It selects
     # the server-control endpoints in servers.py and the execution profile
@@ -1560,6 +1566,7 @@ _ENUM_FIELDS = {
     "taint_mode": ("off", "warn", "strict"),
     "web_search_provider": ("searxng", "brave", "tavily", "exa", "google",
                             "deepseek", "ddg"),
+    "voice_backend": ("auto", "faster-whisper", "whisper-cpp", "off"),
 }
 
 
@@ -1768,7 +1775,8 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                 "workspace_roots", "workspace_manifest",
                 "allowed_read_roots",
                "schedules", "watch_rules",
-               "remote_allow", "remote_token_ttl_s", "remote_read_only")
+               "remote_allow", "remote_token_ttl_s", "remote_read_only",
+               "whisper_cpp_bin")
 
 
 # Events the notifiers understand (pedacito/notify.py): run finished, run

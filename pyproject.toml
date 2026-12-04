@@ -52,6 +52,8 @@ browser = ["playwright>=1.40"]
 # Optional OS keychain support for `api_key = "keyring:<service>/<account>"`
 # and `api_key_keyring`.
 keyring = ["keyring>=25"]
+# Optional local speech recognition. Imported only by pedacito.voice at use time.
+voice = ["faster-whisper>=1.0"]
 # Optional native desktop shell (pywebview) for `pedacito gui`: wraps the same
 # local web GUI in an OS WebView window with native file pickers and pop-outs.
 # Lazy-imported; `pedacito gui` falls back to the browser GUI when unavailable.

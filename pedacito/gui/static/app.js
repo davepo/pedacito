@@ -575,6 +575,8 @@ const S = {
         reminderChecking: false,
         updateDrawerOpen: false, updateManual: '', updateRunHidden: false },
   peek: null,
+  // Hosted rate-limit pause for the active session (views/chat.js RateLimitCard).
+  rateLimit: null,
   how: { query: '', answer: null, loading: false, error: '', useModel: true },
   // Ephemeral /btw side question: the overlay state only. Never part of the
   // chat transcript, the thread store or the coding prompt.
@@ -863,6 +865,7 @@ function applyStatus(s) {
   const rkey = s.review ? s.review.id + ':' + s.review.outcome : '';
   if (rkey !== lastReviewKey) { lastReviewKey = rkey; loadReview(); }
   const j = s.job;
+  if (S.rateLimit && j && j.id !== S.rateLimit.jobId) S.rateLimit = null;  // a new run: the pause resolved
   // Fallback for a missed SSE job-end: the status carries the last completed
   // New project's root. The first sighting only records it -- a page reload
   // must not yank a mode the user deliberately picked after that build.
@@ -1193,6 +1196,15 @@ function connect(seq) {
   ['step', 'call', 'fold', 'verify', 'gate_error', 'rate_limit_pause', 'finish'].forEach((t) => on(t, (e) => {
     if (PDC.traceEvent) PDC.traceEvent(t, e);
   }));
+  // Hosted rate limit: jobs.py emits rate_limit_pause (provider, reset_at,
+  // retry_after_s, auto_resume) when the run parks; rate_limit_resume clears it.
+  on('rate_limit_pause', (e) => {
+    const resetAt = Number(e.reset_at) || (Date.now() / 1000 + Number(e.retry_after_s || 0));
+    S.rateLimit = { provider: String(e.provider || ''), reset_at: resetAt,
+      auto_resume: !!e.auto_resume, jobId: S.status && S.status.job ? S.status.job.id : 0 };
+    emit();
+  });
+  on('rate_limit_resume', () => { S.rateLimit = null; emit(); });
   ['status', 'review', 'review_done'].forEach((t) => on(t, () => refreshState()));
   stream.addEventListener('resync', () => { stream.close(); es = null; loadSnapshot(); });
 }
@@ -1212,6 +1224,7 @@ function switchGuiSession(sid, opts) {
   sessionEpoch++;
   S.activeSessionId = next;
   S.msgs = []; S.msgTick++;
+  S.rateLimit = null;
   S.pendingScroll = { sid: next, top: S.sessionScroll[next] || 0 };
   connect(0);
   refreshState({ full: true });

@@ -46,6 +46,7 @@ from .errors import (
     ContextOverflowError,
     LLMError,
     ModelLoadError,
+    RateLimitPausedError,
     RunCancelledError,
     SecretConfirmationRequired,
     TemplateError,
@@ -125,6 +126,7 @@ from .. import security as security_mod
 # Rate-limit retries (429/hosted 503) before giving up; separate from the
 # local model-load wait.
 _MAX_RATE_LIMIT_RETRIES = 5
+_MAX_INLINE_RATE_WAIT = 120.0
 
 # Mistral-family templates raise a Jinja exception on two user messages in a
 # row; Gemma has no system role. The fix is to reshape the request.
@@ -1991,13 +1993,38 @@ class LLMClient:
                     # A provider asking us to slow down is not a model load:
                     # own budget, honour Retry-After, add jitter.
                     rate_waits += 1
+                    retry_after_s = max(
+                        0.0, float(e.retry_after if e.retry_after is not None
+                                   else min(2.0 * 2 ** (rate_waits - 1), 30.0)))
+                    reset_at = time.time() + retry_after_s
+                    provider = (str(getattr(self.cfg, "provider", "") or "")
+                                or urlparse(str(getattr(
+                                    self.cfg, "base_url", "") or "")).hostname
+                                or "hosted")
+                    self._emit_event(
+                        "rate_limit", retry_after_s=retry_after_s,
+                        reset_at=reset_at, provider=provider)
+                    auto_resume = bool(getattr(
+                        self.cfg, "auto_resume_rate_limits", False))
+                    if auto_resume and retry_after_s > _MAX_INLINE_RATE_WAIT:
+                        raise RateLimitPausedError(
+                            f"Rate limit cooldown is {retry_after_s:.0f}s; "
+                            "task paused for automatic resume.",
+                            provider=provider, retry_after_s=retry_after_s,
+                            reset_at=reset_at) from e
                     if rate_waits > _MAX_RATE_LIMIT_RETRIES:
+                        if auto_resume:
+                            raise RateLimitPausedError(
+                                "Rate-limit retries exhausted; task paused "
+                                "for automatic resume.",
+                                provider=provider,
+                                retry_after_s=retry_after_s,
+                                reset_at=reset_at) from e
                         raise LLMError(
                             f"The server kept rate-limiting requests "
                             f"({_MAX_RATE_LIMIT_RETRIES} retries). Last "
                             f"response: {e}") from e
-                    wait = e.retry_after if e.retry_after is not None \
-                        else min(2.0 * 2 ** (rate_waits - 1), 30.0)
+                    wait = retry_after_s
                     wait += random.uniform(0, 0.25 * max(wait, 1.0))
                     print(f"[rate limited by the server; waiting {wait:.0f}s "
                           f"({rate_waits}/{_MAX_RATE_LIMIT_RETRIES})]",

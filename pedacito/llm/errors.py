@@ -27,6 +27,18 @@ class BudgetExceeded(LLMError):
 
     kind = "budget"
 
+class RateLimitPausedError(LLMError):
+    """A hosted request should park until its rate-limit cooldown expires."""
+
+    kind = "rate_limit_paused"
+
+    def __init__(self, message: str, *, provider: str = "",
+                 retry_after_s: float = 60.0, reset_at: float = 0.0) -> None:
+        super().__init__(message)
+        self.provider = str(provider or "")
+        self.retry_after_s = max(0.0, float(retry_after_s or 0.0))
+        self.reset_at = max(0.0, float(reset_at or 0.0))
+
 class CancelledError(LLMError):
     """The caller cancelled the in-flight call (`client.cancel()`); partial
     output is kept in `client.partial_text`."""
@@ -87,4 +99,4 @@ class _Transient(LLMError):
         self.retry_after = retry_after
         self.rate_limited = rate_limited
 
-__all__ = ['BudgetExceeded', 'CancelledError', 'CircuitOpenError', 'ContextOverflowError', 'LLMError', 'ModelLoadError', 'RunCancelledError', 'SecretConfirmationRequired', 'TemplateError', '_Transient']
+__all__ = ['BudgetExceeded', 'CancelledError', 'CircuitOpenError', 'ContextOverflowError', 'LLMError', 'ModelLoadError', 'RateLimitPausedError', 'RunCancelledError', 'SecretConfirmationRequired', 'TemplateError', '_Transient']
