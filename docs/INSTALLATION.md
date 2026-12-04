@@ -182,6 +182,41 @@ zero network calls, and a failed verification leaves the config untouched.
 Point `PEDACITO_DOCS` at the bundle when you also want `pedacito how` to read
 the docs from the carried folder.
 
+## Optional local voice
+
+Dictation is an optional extra. The core install never imports it, and nothing
+voice-related loads until you press Dictate or run `/voice`.
+
+### Install the voice extra
+
+```bash
+pip install "pedacito[voice]"       # adds faster-whisper (local speech-to-text)
+```
+
+The first transcription downloads the Whisper model you chose with `voice_model`
+(`tiny`, `base`, `small` or `medium`). Model files are cached on this machine.
+Audio is never sent to a remote service.
+
+### whisper.cpp offline setup
+
+Use whisper.cpp when you want a standalone binary and no Python voice package:
+
+1. Build or download a whisper.cpp command-line binary from the whisper.cpp project,
+   and download a Whisper model file for it.
+2. Put both files somewhere on this machine, for example under your user data folder.
+3. Point Pedacito at the binary and select the backend:
+
+```toml
+[universal]
+voice_backend = "whisper-cpp"
+whisper_cpp_bin = "/opt/whisper.cpp/build/bin/whisper-cli"   # your path
+```
+
+`whisper_cpp_bin` names an executable, so a project's own `.pedacito.toml` cannot
+set it until you run `pedacito trust`. Set it in your user config to keep it out of
+the project. Pedacito runs the binary without a shell, under a sanitized environment,
+with a timeout. Use `voice_backend = "off"` to disable voice completely.
+
 ## Which model fits your GPU?
 
 | VRAM | Pedacito tier | Models (Q4 to Q8) | What it is best at |

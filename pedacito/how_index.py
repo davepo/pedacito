@@ -355,6 +355,113 @@ CLI_COMMANDS = [
         "common": False,
     },
     {
+        "name": "package",
+        "usage": "pdc package install|uninstall|list|audit|reload|search|registry|eval ...",
+        "summary": "Alias of `pdc pkg`, with the same actions. `package eval` "
+                   "measures a package's prompt cost and trigger behaviour: "
+                   "offline by default with zero model calls, or --live for only "
+                   "the --tasks you name. See the pkg card for every flag.",
+        "keywords": ["package", "package eval", "pdc package", "prompt cost",
+                     "package benchmark", "trigger behaviour", "package alias"],
+        "examples": [
+            "pdc package eval ./my-package",
+            "pdc package eval pedacito-python --json",
+            "pdc package eval ./my-package --live --tasks task-1 task-2",
+        ],
+        "flags": [
+            {"flag": "--offline / --live",
+             "help": "deterministic local audit (default) or run the selected "
+                     "--tasks against the model"},
+            {"flag": "--tasks ID ...", "help": "task ids to run with --live"},
+            {"flag": "--json", "help": "print the report as JSON"},
+        ],
+        "common": False,
+    },
+    {
+        "name": "create-skill",
+        "usage": "pdc create-skill NAME [--kind skill|command|hook|codemod] "
+                 "[--scope project|user] [--prompt TEXT | --from-chat] "
+                 "[--dry-run] [--json]",
+        "summary": "Creator Mode: write a validated skill, command, hook or "
+                   "codemod package from a description. The package is written "
+                   "inside .pedacito/packages/NAME (or the user package store "
+                   "with --scope user), then audited and offline-evaluated. "
+                   "Prompt-only skills and commands reload when the verdict is "
+                   "clean. Generated code is never imported or run. The same flow "
+                   "is /create-skill in the TUI.",
+        "keywords": ["create skill", "create-skill", "creator mode", "new skill",
+                     "custom command", "codemod", "hook", "generate package",
+                     "skill creator"],
+        "examples": [
+            'pdc create-skill review-helper --prompt "Review diffs for missing tests"',
+            'pdc create-skill rename-helper --kind codemod --prompt "rename foo to bar" --dry-run',
+            'pdc create-skill notes --scope user --from-chat --json',
+        ],
+        "flags": [
+            {"flag": "NAME", "help": "artifact name (validated; no reserved "
+                                     "device names or trailing dots)"},
+            {"flag": "--kind skill|command|hook|codemod",
+             "help": "artifact kind (default skill); hooks and codemods stay "
+                     "untrusted until pedacito trust"},
+            {"flag": "--scope project|user",
+             "help": "write under the project (default) or the user store"},
+            {"flag": "--prompt TEXT",
+             "help": "description or body source for the artifact"},
+            {"flag": "--from-chat",
+             "help": "read the description from --prompt or piped stdin"},
+            {"flag": "--dry-run", "help": "validate and preview without writing"},
+            {"flag": "--json", "help": "print the result as JSON"},
+        ],
+        "notes": [
+            "Writes only inside a validated .pedacito/ or user package path; "
+            "every artifact passes the package audit before /reload",
+            "A hook or codemod sets requires_trust = true: it never runs until "
+            "pedacito trust",
+        ],
+        "common": False,
+    },
+    {
+        "name": "audit",
+        "usage": "pdc audit [PROJECT] [--offline] [--fix ID ...] "
+                 "[--severity critical|high|medium|low] [--max-cost USD] "
+                 "[--max-minutes M] [--json]",
+        "summary": "Security-review DAG: scan a repository, then optionally fix "
+                   "selected findings. The read-only pre-scan runs first; "
+                   "--offline stops there with zero model calls. Fixes apply only "
+                   "to the finding ids you pass to --fix, and only inside an "
+                   "isolated git worktree. Your branch is never edited.",
+        "keywords": ["audit", "security audit", "security review", "scan",
+                     "vulnerability", "findings", "pdc audit", "remediation",
+                     "worktree patch"],
+        "examples": [
+            "pdc audit .",
+            "pdc audit . --offline",
+            "pdc audit . --severity high --json",
+            "pdc audit . --max-cost 0.50 --max-minutes 10",
+        ],
+        "flags": [
+            {"flag": "PROJECT", "help": "repository to audit (default: current "
+                                       "directory)"},
+            {"flag": "--offline", "help": "deterministic pre-scan only; zero "
+                                          "model calls"},
+            {"flag": "--fix ID ...",
+             "help": "apply fixes for these finding ids in an isolated worktree"},
+            {"flag": "--severity LEVEL",
+             "help": "report only findings at or above this severity"},
+            {"flag": "--max-cost USD", "help": "cost ceiling for the agent DAG "
+                                              "(default 1.0)"},
+            {"flag": "--max-minutes M", "help": "wall-clock ceiling (default 15)"},
+            {"flag": "--json", "help": "print the report or patch result as JSON"},
+        ],
+        "notes": [
+            "The DAG comes from the pedacito-security-audit starter pack; the "
+            "unattended run passes the D14 sandbox gate",
+            "Every error, evidence string and diff is redacted before it is shown",
+            "Apply a fix only after reviewing the worktree diff; merge it yourself",
+        ],
+        "common": False,
+    },
+    {
         "name": "index",
         "usage": "pedacito index PROJECT [--no-summaries | --resummarise]",
         "summary": "Build or refresh the project index (map + summaries) that "
@@ -5755,6 +5862,174 @@ GUI_TOPICS = [
         "keywords": ["high contrast", "contrast", "wcag", "aaa", "low vision",
                      "dark theme", "light theme", "theme"],
         "settings": ["gui_theme"],
+    },
+    {
+        "id": "trace-inspector",
+        "title": "Inspect a run in the Execution Trace Inspector",
+        "summary": "The Trace view draws one run as a live, searchable span tree: "
+                   "turns, prompts, LLM calls, tools, gates, compactions and the "
+                   "autopsy verdict. It reads local logs only, makes no model call, "
+                   "and redacts every payload before display.",
+        "steps": [
+            "Open the Trace panel in the GUI workspace",
+            "Pick a run in the Run selector; Last run is the default",
+            "Filter by kind (LLM, Tools, Gates, Compaction, Errors) or search spans, payloads and hashes",
+            "Select a span to read its timing, token counts and redacted payload; the KV prefix badge marks the cache boundary",
+            "Use Debug Report to save a redacted report yourself; nothing is sent",
+        ],
+        "keywords": ["trace", "trace inspector", "execution trace", "spans",
+                     "timeline", "kv cache", "prompt sections", "autopsy trace"],
+        "settings": ["log_sessions"],
+        "cli": ["autopsy", "debug-report"],
+    },
+    {
+        "id": "rate-limit-auto-resume",
+        "title": "Auto-continue after a hosted rate limit",
+        "summary": "When a hosted provider rate-limits a run, the task pauses with a "
+                   "Rate limited notice and a reset countdown. Short cooldowns are "
+                   "waited out inline; longer ones park the task. Auto-continue "
+                   "resumes it when the cooldown expires. It is off by default.",
+        "steps": [
+            "Tick Auto-continue when limits reset in the chat composer to resume this task automatically",
+            "Or set auto_resume_rate_limits = true under Settings → All settings",
+            "Leave it off to keep the task paused until you run it again",
+            "A paused task keeps its journal entry, so a restart can still resume it",
+        ],
+        "keywords": ["rate limit", "rate-limited", "cooldown", "auto resume",
+                     "auto continue", "429", "limits reset", "retry after"],
+        "settings": ["auto_resume_rate_limits"],
+        "cli": ["gui"],
+    },
+    {
+        "id": "creator-mode",
+        "title": "Create a skill, command, hook or codemod with Creator Mode",
+        "summary": "Creator Mode turns a description into a validated, inert package. "
+                   "It writes only inside a validated package path, runs the package "
+                   "audit and an offline evaluation, and never imports or runs the "
+                   "generated code.",
+        "steps": [
+            "pdc create-skill NAME --prompt TEXT writes a skill under .pedacito/packages/NAME",
+            "--kind command, hook or codemod chooses the artifact; --scope user writes to the user store",
+            "--dry-run validates and previews without writing anything",
+            "Hooks and codemods stay untrusted until you run pedacito trust",
+            "In the TUI, /create-skill NAME does the same and reloads only when the audit is clean",
+        ],
+        "keywords": ["create skill", "creator mode", "new skill", "custom command",
+                     "codemod", "hook", "generate skill", "skill creator"],
+        "settings": ["allow_package_hooks", "allow_package_codemods"],
+        "cli": ["create-skill", "package"],
+    },
+    {
+        "id": "security-audit",
+        "title": "Run a security audit with pdc audit",
+        "summary": "pdc audit scans a repository with a deterministic pre-scan, then "
+                   "optionally runs the multi-agent security-review DAG. Fixes are "
+                   "applied only to findings you select, inside an isolated git "
+                   "worktree, and never to your branch.",
+        "steps": [
+            "pdc audit . --offline runs the deterministic pre-scan with zero model calls",
+            "pdc audit . runs the DAG from the pedacito-security-audit starter pack, bounded by --max-cost and --max-minutes",
+            "--severity high shows only the findings at or above that level",
+            "--fix ID applies one selected fix inside a worktree; review that worktree diff, then merge it yourself",
+        ],
+        "keywords": ["security audit", "audit", "security review", "vulnerability",
+                     "findings", "scan", "remediation", "worktree patch"],
+        "settings": ["max_cost"],
+        "cli": ["audit"],
+    },
+    {
+        "id": "eocc-compaction",
+        "title": "End-of-Conversation Compaction (EoCC)",
+        "summary": "When a conversation nears its ceiling, EoCC folds the older turns "
+                   "into one handoff brief. The first two messages (system prompt and "
+                   "task map) stay byte-identical, so the KV prefix cache survives. "
+                   "Security state is never written into the brief.",
+        "steps": [
+            "EoCC is on by default (short_context_compaction = true)",
+            "The brief carries your goal, plan progress, changed files, diff stat and recent failures",
+            "eocc_ceiling_tokens and eocc_trigger_tokens override the automatic thresholds; 0 means automatic",
+            "compaction_regime = \"sac\" opts into the experimental semantic state; \"legacy\" restores overflow-only folding",
+        ],
+        "keywords": ["eocc", "compaction", "compact", "handoff", "context window",
+                     "prefix cache", "sac", "long session"],
+        "settings": ["short_context_compaction", "compaction_regime",
+                     "eocc_ceiling_tokens", "eocc_trigger_tokens"],
+        "cli": ["chat"],
+    },
+    {
+        "id": "size-agnostic-tiers",
+        "title": "Size-agnostic model bands",
+        "summary": "Pedacito sorts every model into one of four bands: <=14b, 15b-39b, "
+                   "40b+ and hosted. The bands come from one module, not from fixed "
+                   "size cutoffs. Effective context and model-card calibration can "
+                   "override a parameter-count guess.",
+        "steps": [
+            "A 27B or 35B model is never treated like a 4B model, and a 70B is never treated like a 14B",
+            "MoE models report total parameters for VRAM and offload math and active parameters for loop behaviour",
+            "The band sets EoCC thresholds and how far the unified intent router may escalate",
+            "context_tokens and calibration results take precedence over the parameter count",
+        ],
+        "keywords": ["tiers", "bands", "model size", "moe", "active parameters",
+                     "total parameters", "14b", "27b", "35b", "70b"],
+        "settings": ["context_tokens"],
+        "cli": ["calibrate"],
+    },
+    {
+        "id": "hosted-cost-minimization",
+        "title": "Minimise hosted API cost",
+        "summary": "Hosted routing keeps the warm prompt cache, prefers flex or batch "
+                   "for work that can wait, and spills large tool output to disk "
+                   "instead of billing it as input. Local servers are never throttled.",
+        "steps": [
+            "cost_optimization = \"auto\" (default) keeps the cache-first ladder; \"aggressive\" also steps reasoning effort down under budget pressure; \"off\" disables it",
+            "service_tier = \"auto\" lets the router pick flex or batch for latency-tolerant work",
+            "Set provider_plan = \"glm-coding-plan\" (or \"flat-rate\") on a flat-rate plan: that plan is never throttled or downgraded",
+            "Verbose tool output spills to .pedacito/scratch/ above hosted_scratch_threshold_chars",
+            "role_max_tokens caps the reply length per role, e.g. scout, summarizer or subagent",
+        ],
+        "keywords": ["cost", "hosted cost", "cheaper", "budget", "flat rate",
+                     "glm coding plan", "service tier", "flex", "batch", "scratch"],
+        "settings": ["cost_optimization", "service_tier", "provider_plan",
+                     "hosted_scratch_threshold_chars", "role_max_tokens"],
+        "cli": ["cost"],
+    },
+    {
+        "id": "unified-chat-composer",
+        "title": "Use the unified chat composer and mode pills",
+        "summary": "One composer handles every message. In auto-route it chooses Ask, "
+                   "Task, Auto or Plan from the wording and the model band. A pinned "
+                   "pill always wins. A read-only question never edits files; moving "
+                   "to edits or shell execution goes through the permission policy.",
+        "steps": [
+            "Type in the chat composer; auto-route picks the mode for each message",
+            "Click a mode pill (Ask, Task, Auto or Plan) to pin the mode",
+            "In the TUI, /chat-mode [MODE] shows or changes the pill",
+            "Press ? Help (or type /how QUESTION) for an answer that stays out of the chat thread",
+        ],
+        "keywords": ["unified chat", "chat mode", "mode pill", "intent router",
+                     "auto-route", "ask task auto plan", "help drawer", "? help",
+                     "composer"],
+        "settings": ["unified_chat_default_mode", "permission_mode"],
+        "cli": ["tui", "how"],
+    },
+    {
+        "id": "local-voice",
+        "title": "Dictate with local voice (pedacito[voice])",
+        "summary": "Dictation runs on this computer. Install the optional voice extra "
+                   "or point at a whisper.cpp binary. Audio is transcribed locally "
+                   "and is never sent off the machine. The transcript goes into the "
+                   "draft and is never sent on its own.",
+        "steps": [
+            "Install the optional extra: pip install \"pedacito[voice]\"",
+            "Or set whisper_cpp_bin to a whisper.cpp executable you built or downloaded (trust-gated)",
+            "Set voice_backend (auto, faster-whisper, whisper-cpp or off) and voice_model (tiny, base, small or medium)",
+            "Press Dictate in the chat composer to start, press again to stop",
+            "In the TUI, /voice WAV transcribes a local WAV file",
+        ],
+        "keywords": ["voice", "dictate", "dictation", "speech", "whisper",
+                     "faster-whisper", "whisper.cpp", "microphone", "transcribe"],
+        "settings": ["voice_backend", "voice_model", "whisper_cpp_bin"],
+        "cli": ["tui"],
     },
 ]
 

@@ -182,6 +182,41 @@ camino hace cero llamadas de red, y una verificación fallida deja la
 configuración intacta. Apunta `PEDACITO_DOCS` al paquete si también quieres que
 `pedacito how` lea la documentación de la carpeta transportada.
 
+## Voz local opcional
+
+El dictado es un extra opcional. La instalación básica nunca lo importa, y nada relacionado con la
+voz se carga hasta que pulsas Dictar o ejecutas `/voice`.
+
+### Instalar el extra de voz
+
+```bash
+pip install "pedacito[voice]"       # añade faster-whisper (voz a texto local)
+```
+
+La primera transcripción descarga el modelo de Whisper que elegiste con `voice_model` (`tiny`,
+`base`, `small` o `medium`). Los archivos del modelo quedan en caché en esta máquina. El audio
+nunca se envía a un servicio remoto.
+
+### Configurar whisper.cpp sin conexión
+
+Usa whisper.cpp cuando quieras un binario independiente y ningún paquete de voz de Python:
+
+1. Compila o descarga un binario de línea de comandos de whisper.cpp desde el proyecto whisper.cpp,
+   y descarga un archivo de modelo de Whisper para él.
+2. Guarda ambos archivos en algún lugar de esta máquina, por ejemplo en tu carpeta de datos de usuario.
+3. Indica a Pedacito el binario y selecciona el backend:
+
+```toml
+[universal]
+voice_backend = "whisper-cpp"
+whisper_cpp_bin = "/opt/whisper.cpp/build/bin/whisper-cli"   # tu ruta
+```
+
+`whisper_cpp_bin` nombra un ejecutable, así que el `.pedacito.toml` de un proyecto no puede
+establecerla hasta que ejecutes `pedacito trust`. Establécela en tu configuración de usuario para
+mantenerla fuera del proyecto. Pedacito ejecuta el binario sin shell, con un entorno saneado y con un
+tiempo límite. Usa `voice_backend = "off"` para desactivar la voz por completo.
+
 ## ¿Qué modelo se ajusta a tu GPU?
 
 | VRAM | Nivel de Pedacito | Modelos (Q4 a Q8) | En qué destaca |

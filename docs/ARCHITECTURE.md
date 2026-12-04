@@ -1624,6 +1624,80 @@ and check the same secret pre-flight as the CLI.
 **TUI session switcher (`pedacito/tui/session.py`, `commands.py`).** `Ctrl+K`
 opens a fuzzy switcher over the SessionStore, and `Ctrl+L` forces a repaint.
 
+## v0.8.0 architecture
+
+Version 0.8.0 adds five cooperating parts. Each one reads its thresholds from
+`Config` and `pedacito/tiers.py`, so no size cutoff is hard-coded elsewhere.
+
+### EoCC and SAC compaction
+
+`ContextManager.compact(mode="eocc")` replaces the older turns (`messages[2:]`)
+with one handoff brief. The brief carries harness-injected anchors: the user goal,
+plan progress, changed files, the diff stat, recent failures and a bounded model
+continuation. The static `messages[0:2]` prefix is never touched, and
+`prefix_hash` proves it on every reset. Security state (taint, approval policy,
+permission mode and active constraints) is set by the harness and never copied
+into the brief. The replaced segment is archived in `SessionStore`, so `/tree` and
+rewind can still reach it.
+
+`compaction_regime = "sac"` is the opt-in experimental path. It keeps a
+`SingleActionCompactor` semantic state, updated after each gather step, and it also
+preserves the prefix. `legacy` restores the `fold_middle` overflow fold, and `off`
+disables both. The `eocc_ceiling_tokens` and `eocc_trigger_tokens` settings
+override the automatic thresholds when they are set above zero.
+
+### Size-agnostic bands and MoE parameters
+
+`pedacito/tiers.py` (`resolve_model_band`) is the only place that classifies a
+model. It returns one of four bands: `<=14b`, `15b-39b`, `40b+` or `hosted`. The
+`15b-39b` band covers 22B and 27B dense models and 32B and 35B MoE models, so it is
+never lumped in with a 4B or a 70B. Effective `context_tokens` and empirical
+model-card calibration override the parameter-count heuristic.
+
+MoE models keep two numbers apart. `total_params_b` drives VRAM, RAM, offload and
+training math. `active_params_b` drives runtime loop behaviour, such as how much
+reasoning a step can afford. The band feeds EoCC thresholds, the intent router and
+the per-band tool and edit discipline.
+
+### Hosted cost-minimization ladder
+
+`pedacito/cost_router.py` applies a cache-first ladder to hosted calls. It is
+additive and safe by default:
+
+1. Keep the warm prompt-prefix cache. A model switch is never made first, because
+   it would discard a 90-95% warm cache.
+2. Pick `flex` or `batch` for latency-tolerant work when `service_tier = "auto"`.
+3. Under `cost_optimization = "aggressive"`, step reasoning effort down under budget
+   pressure. The session model is switched only after that step.
+4. Spill verbose tool output above `hosted_scratch_threshold_chars` to
+   `.pedacito/scratch/`, and apply `role_max_tokens` caps per role.
+
+Local servers are never throttled. A flat-rate `provider_plan` is never downgraded.
+A `max_cost` circuit breaker pauses cleanly in `TaskJournal` instead of silently
+overspending.
+
+### Unified intent router
+
+`pedacito/intent_router.py` decides for each message whether it is an `ask`
+(read-only question), a `task` (single-pass edit), an `auto` (multi-step loop) or a
+`plan`. Explicit pins always win. In `auto-route`, the band decides how much
+autonomy the classifier may take. `<=14b` never promotes an ambiguous prompt to
+`auto`. `15b-39b` allows Task and Auto transitions behind the same deterministic
+gates. `40b+` and `hosted` may send a clear multi-step prompt straight to `auto`.
+Hypothetical and interrogative prompts always resolve to read-only, whatever the band.
+
+Changing from a read-only answer to edits or shell execution always goes through
+`PolicyEngine` and `permission_mode`.
+
+### Trace store, voice and lazy imports
+
+`pedacito/trace_store.py` builds the Execution Trace Inspector view. It is read-only,
+it assembles spans from the event logs and prompt reports, and it redacts every
+field. It is imported inside the GUI routes, so `import pedacito` and
+`pedacito.cli` never load it. The optional voice path (`pedacito/voice.py`) imports
+`faster_whisper` only inside transcription, and `pedacito[voice]` is never loaded by
+the core. Both are checked by `tests/test_v080_release_hygiene.py`.
+
 ## Known limits
 
 These are the real boundaries. Missing harness features are not on this list:

@@ -1173,6 +1173,48 @@ solo el mapa está desactualizado.
 
 ---
 
+## Recorrido de v0.8.0
+
+Cada apartado es un recorrido breve por una función de v0.8.0. La referencia completa está en [docs/](docs/).
+
+### Rastrear una ejecución
+
+Abre el panel **Trace** en `pdc gui`. Elige la última ejecución, filtra por tipo (LLM, Tools, Gates, Compaction, Errors) y selecciona un tramo. Verás la duración, los conteos de tokens y la carga útil redactada. Nada sale de tu máquina.
+
+### Crear una skill con el modo creador
+
+```bash
+pdc create-skill review-helper --prompt "Revisa los diffs en busca de pruebas faltantes" --dry-run
+pdc create-skill review-helper --prompt "Revisa los diffs en busca de pruebas faltantes"
+```
+
+El primer comando valida y previsualiza el paquete. El segundo lo escribe en `.pedacito/packages/review-helper`, lo audita y lo evalúa antes de recargarlo. Dentro de la TUI, `/create-skill review-helper` hace lo mismo.
+
+### Ejecutar una auditoría de seguridad
+
+```bash
+pdc audit . --offline          # escaneo previo determinista, sin llamadas al modelo
+pdc audit . --severity high    # añade el DAG de revisión de seguridad
+```
+
+Elige por identificador los hallazgos que quieres corregir con `--fix`. Cada corrección cae en un worktree de git aislado, y tu rama nunca se edita. Revisa el diff del worktree y fusiónalo tú mismo.
+
+### Dictar localmente (opcional)
+
+```bash
+pip install "pedacito[voice]"
+```
+
+Pulsa **🎤 Dictar** en el compositor del chat para empezar, y vuelve a pulsar para detener. La transcripción va a tu borrador y nunca se envía por sí sola. En la TUI, `/voice grabacion.wav` transcribe un archivo local.
+
+### Dejar que una tarea limitada continúe
+
+Cuando se alcanza el límite de un proveedor alojado, el chat muestra un aviso **Límite de tasa alcanzado**. Marca **Continuar automáticamente cuando se restablezcan los límites** para reanudar la tarea automáticamente cuando termine la espera. Por defecto está desactivado.
+
+### Elegir un modo de chat
+
+Escribe con normalidad; la auto-ruta elige Ask, Task, Auto o Plan para cada mensaje. Haz clic en una píldora de modo para fijar uno, o usa `/chat-mode ask` en la TUI. Una pregunta nunca edita archivos en silencio, y **? Help** responde preguntas sobre pedacito sin entrar en el hilo del chat.
+
 ## Recorrido de v0.6.0
 
 Cada elemento de abajo es un recorrido breve por una función de v0.6.0. La referencia completa está en [docs/es/](docs/es/).
@@ -1259,6 +1301,9 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 
 | Comando | Qué hace |
 |---|---|
+| `pedacito audit [PROJECT] [--offline]` | Revisión de seguridad: un escaneo previo determinista (`--offline`, sin llamadas al modelo) y luego el DAG de revisión; `--fix ID` aplica un hallazgo seleccionado en un worktree aislado |
+| `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--prompt TEXT]` | Modo creador: escribe una skill o un comando validado (los hooks y los codemods siguen sin confianza hasta `pedacito trust`), auditado antes de recargarse |
+| `pedacito package eval NAME_OR_PATH [--live]` | Alias de `pedacito pkg eval`: evalúa el costo en prompt y los disparadores de un paquete |
 | `pedacito gui [PROJECT]` | Panel de control en el navegador: Task/Edit, Ask, Auto, New, How ?, Benchmarks, Settings |
 | `pedacito config --setup` | Configuración inicial: encuentra servidores y escribe perfiles |
 | `pedacito bundle create OUT_DIR \| verify BUNDLE_DIR` | Crea o verifica un paquete sin conexión (documentación, idiomas, metadatos de parsers, wheels opcionales) con integridad SHA-256; `setup --offline BUNDLE_DIR` aprovisiona desde él con cero llamadas de red |

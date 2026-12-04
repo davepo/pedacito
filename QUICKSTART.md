@@ -1175,6 +1175,48 @@ only the map is stale.
 
 ---
 
+## v0.8.0 quick tour
+
+Each item below is a short tour of a v0.8.0 feature. The full reference is in [docs/](docs/).
+
+### Trace a run
+
+Open the **Trace** panel in `pdc gui`. Pick the last run, filter by kind (LLM, Tools, Gates, Compaction, Errors) and select a span. You see the timing, the token counts and the redacted payload. Nothing leaves your machine.
+
+### Create a skill with Creator Mode
+
+```bash
+pdc create-skill review-helper --prompt "Review diffs for missing tests" --dry-run
+pdc create-skill review-helper --prompt "Review diffs for missing tests"
+```
+
+The first command validates and previews the package. The second writes it under `.pedacito/packages/review-helper`, then audits and evaluates it before reload. Inside the TUI, `/create-skill review-helper` does the same.
+
+### Run a security audit
+
+```bash
+pdc audit . --offline          # deterministic pre-scan, zero model calls
+pdc audit . --severity high    # adds the security-review DAG
+```
+
+Pick the findings you want fixed by id with `--fix`. Each fix lands in an isolated git worktree, and your branch is never edited. Review the worktree diff, then merge it yourself.
+
+### Dictate locally (optional)
+
+```bash
+pip install "pedacito[voice]"
+```
+
+Press **🎤 Dictate** in the chat composer to start, and press again to stop. The transcript goes into your draft and is never sent on its own. In the TUI, `/voice recording.wav` transcribes a local file.
+
+### Let a rate-limited task continue
+
+When a hosted provider's limit is reached, the chat shows a **Rate limited** notice. Tick **Auto-continue when limits reset** to resume the task automatically when the cooldown ends. The default is off.
+
+### Pick a chat mode
+
+Type normally; auto-route chooses Ask, Task, Auto or Plan for each message. Click a mode pill to pin one, or use `/chat-mode ask` in the TUI. A question never edits files silently, and **? Help** answers questions about pedacito without entering the chat thread.
+
 ## v0.6.0 quick tour
 
 Each item below is a short tour of a v0.6.0 feature. The full reference is in [docs/](docs/).
@@ -1261,6 +1303,9 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 
 | Command | What it does |
 |---|---|
+| `pedacito audit [PROJECT] [--offline]` | Security review: a deterministic pre-scan (`--offline`, zero model calls), then the security-review DAG; `--fix ID` applies one selected fix in an isolated worktree |
+| `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--prompt TEXT]` | Creator Mode: write a validated skill or command (hooks and codemods stay untrusted until `pedacito trust`), audited before reload |
+| `pedacito package eval NAME_OR_PATH [--live]` | Alias of `pedacito pkg eval`: benchmark a package's prompt cost and triggers |
 | `pedacito gui [PROJECT]` | Browser control panel: Task/Edit, Ask, Auto, New, How ?, Benchmarks, Settings |
 | `pedacito config --setup` | First-time setup: find servers and write profiles |
 | `pedacito bundle create OUT_DIR \| verify BUNDLE_DIR` | Build or verify an air-gapped bundle (docs, locales, parser metadata, optional wheels) with SHA-256 integrity; `setup --offline BUNDLE_DIR` provisions from it with zero network calls |
