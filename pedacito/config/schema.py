@@ -961,6 +961,18 @@ class Config:
     # no model call), "model" (one small JSON call), or "off" (legacy
     # per-turn eviction only).
     compaction: str = "deterministic"
+    # Default-on End-of-Conversation Compaction (EoCC): off-switch for the
+    # proactive tier-tuned handoff compaction. False reverts to legacy
+    # `fold_middle` on window overflow only.
+    short_context_compaction: bool = True
+    # Compaction regime: "eocc" (default, hybrid-deterministic handoff brief),
+    # "sac" (opt-in experimental Single-Action Compaction semantic state),
+    # "legacy" (fold_middle on overflow only), or "off" (disable compaction).
+    compaction_regime: str = "eocc"
+    # Active-context ceiling for EoCC. 0 = auto from `tiers.resolve_model_band`.
+    eocc_ceiling_tokens: int = 0
+    # Proactive EoCC trigger. 0 = auto from `tiers.resolve_model_band`.
+    eocc_trigger_tokens: int = 0
     # Context-pressure edit discipline: an effective window at or below this
     # many tokens is "small" -- the answer brief then demands chunked/anchored
     # edits, and a whole-file rewrite of a file larger than
@@ -1525,6 +1537,7 @@ _ENUM_FIELDS = {
     "prompt_pack": ("", "tiny", "small", "full"),
     "answer_mode": ("", "rebuild", "continue", "auto"),
     "compaction": ("deterministic", "model", "off"),
+    "compaction_regime": ("eocc", "sac", "legacy", "off"),
     "verify_answer": ("off", "deterministic", "full"),
     "prompt_cache": ("auto", "implicit", "explicit", "off"),
     "prompt_cache_ttl": ("5m", "1h"),
@@ -1915,15 +1928,16 @@ def atomic_edits_enabled(cfg) -> bool:
        default -- the user (or a profile) wrote it explicitly, so legacy
        per-file apply wins.
     3. The implicit default (``cfg.sources`` says "default") -- atomic applies
-       only for a LOCAL endpoint whose effective tier is tiny/small/medium,
-       the models that most need a staged batch and cannot hold a huge
-       multi-file patch in one reply. Larger and hosted models keep legacy.
+       only for a LOCAL endpoint whose open-ended band is ``<=14b`` or
+       ``15b-39b`` (incl. 27B/35B), the models that most need a staged batch
+       and cannot hold a huge multi-file patch in one reply. Larger and hosted
+       models keep legacy.
 
     ``cfg.sources`` is populated by :func:`load`; a hand-built ``Config()``
     leaves it empty, which reads as "default" (the field was never explicitly
     set).
     """
-    from .endpoints import _endpoint_is_local, effective_tier
+    from .endpoints import _endpoint_is_local
 
     value = bool(getattr(cfg, "atomic_edits", False))
     if value:
@@ -1932,8 +1946,14 @@ def atomic_edits_enabled(cfg) -> bool:
     source = str(sources.get("atomic_edits", "default") or "default")
     if source != "default":
         return False                      # explicit false wins
-    if effective_tier(cfg) not in ("tiny", "small", "medium"):
-        return False
+    try:
+        from .. import tiers
+        if not tiers.resolve_model_band(cfg).atomic_edits_default:
+            return False
+    except Exception:
+        from .endpoints import effective_tier
+        if effective_tier(cfg) not in ("tiny", "small", "medium"):
+            return False
     try:
         return _endpoint_is_local(
             str(getattr(cfg, "base_url", "") or ""),

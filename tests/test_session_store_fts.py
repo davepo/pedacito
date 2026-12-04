@@ -75,9 +75,9 @@ def _v1_db(db_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# v1 -> v2 migration
+# v1 -> v3 migration
 # --------------------------------------------------------------------------- #
-def test_v1_to_v2_migration_adds_columns_and_backfills_fts(tmp_path):
+def test_v1_to_v3_migration_adds_columns_backfills_fts_and_archives(tmp_path):
     db = tmp_path / ".pedacito" / "sessions.db"
     _v1_db(db)
     s = ss.SessionStore(tmp_path)
@@ -88,7 +88,15 @@ def test_v1_to_v2_migration_adds_columns_and_backfills_fts(tmp_path):
         version = s._conn.execute(
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
         ).fetchone()[0]
-        assert int(version) == 2
+        assert int(version) == ss.SCHEMA_VERSION
+        # The v3 compaction_archives table exists with the full contract columns.
+        arch_cols = {r[1] for r in
+                     s._conn.execute("PRAGMA table_info(compaction_archives)").fetchall()}
+        for col in ("archive_id", "session_id", "branch_name", "regime",
+                    "pre_turn_id", "tokens_before", "tokens_after",
+                    "prefix_hash", "archived_messages_json", "handoff_brief",
+                    "created_at"):
+            assert col in arch_cols
         rec = s.get_session("ses_old")
         assert rec is not None
         assert rec.pinned is False and rec.archived is False
@@ -102,11 +110,11 @@ def test_v1_to_v2_migration_adds_columns_and_backfills_fts(tmp_path):
         s.close()
 
 
-def test_fresh_store_reports_schema_version_2(store):
+def test_fresh_store_reports_schema_version_3(store):
     version = store._conn.execute(
         "SELECT value FROM schema_meta WHERE key = 'schema_version'"
     ).fetchone()[0]
-    assert int(version) == 2
+    assert int(version) == ss.SCHEMA_VERSION
     rec = store.create_session(title="fresh")
     assert rec.pinned is False and rec.archived is False
     assert rec.git_branch == "" and rec.pr_url == ""
@@ -120,7 +128,7 @@ def test_migration_is_idempotent(tmp_path):
         version = s2._conn.execute(
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
         ).fetchone()[0]
-        assert int(version) == 2
+        assert int(version) == ss.SCHEMA_VERSION
     finally:
         s2.close()
 

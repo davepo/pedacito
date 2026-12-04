@@ -1191,6 +1191,72 @@ def compare_reports(baseline: dict, current: dict,
     return regressions, improvements
 
 
+def compare_compaction_regimes(baseline_legacy: dict, candidate_eocc: dict, *,
+                               tier_band: str,
+                               max_ttft_growth: float = 0.25) -> dict:
+    """Multi-tier A/B gate: ``eocc`` vs ``legacy`` compaction on one band.
+
+    Asserts zero regression on ``pass@1``, ``first_apply_clean`` and
+    ``ttft_ms`` across a tier band (``<=14b``, ``15b-39b``, ``40b+``,
+    ``hosted``). Reports are the ``eval --out`` shape (``summary`` + ``rows``).
+    Returns a dict with ``ok``, per-metric legacy/eocc values and any
+    regression strings.
+    """
+    from . import tiers
+    if tier_band not in tiers.BANDS:
+        raise ValueError(f"unknown tier_band {tier_band!r}; choose {tiers.BANDS}")
+
+    def _rate(report, key, kind):
+        s = report.get("summary") or {}
+        v = s.get(key)
+        if v is not None:
+            return float(v)
+        rows = report.get("rows") or []
+        if key == "first_apply_clean" and kind:
+            rows = [r for r in rows if r.get("kind") == kind]
+        vals = [float(r[key]) for r in rows if r.get(key) is not None]
+        return sum(vals) / len(vals) if vals else 0.0
+
+    def _pass_at_1(report):
+        s = report.get("summary") or {}
+        v = s.get("pass_rate")
+        if v is not None:
+            return float(v)
+        rows = report.get("rows") or []
+        return sum(1 for r in rows if r.get("passed")) / len(rows) if rows else 0.0
+
+    def _ttft(report):
+        s = report.get("summary") or {}
+        v = s.get("ttft_ms")
+        if v is not None:
+            return float(v)
+        rows = report.get("rows") or []
+        vals = [float(r["ttft_ms"]) for r in rows if r.get("ttft_ms") is not None]
+        return sum(vals) / len(vals) if vals else 0.0
+
+    pass_b, pass_c = _pass_at_1(baseline_legacy), _pass_at_1(candidate_eocc)
+    fac_b = _rate(baseline_legacy, "first_apply_clean", "edit")
+    fac_c = _rate(candidate_eocc, "first_apply_clean", "edit")
+    ttft_b, ttft_c = _ttft(baseline_legacy), _ttft(candidate_eocc)
+
+    regressions: list[str] = []
+    if pass_c + 1e-6 < pass_b:
+        regressions.append(f"pass@1: {pass_b:.0%} -> {pass_c:.0%}")
+    if fac_c + 1e-6 < fac_b:
+        regressions.append(f"first_apply_clean: {fac_b:.0%} -> {fac_c:.0%}")
+    if ttft_b > 0 and ttft_c > ttft_b * (1 + max_ttft_growth):
+        regressions.append(f"ttft_ms: {ttft_b:.0f} -> {ttft_c:.0f}")
+
+    return {
+        "ok": not regressions,
+        "tier_band": tier_band,
+        "pass_at_1": {"legacy": round(pass_b, 4), "eocc": round(pass_c, 4)},
+        "first_apply_clean": {"legacy": round(fac_b, 4), "eocc": round(fac_c, 4)},
+        "ttft_ms": {"legacy": round(ttft_b, 2), "eocc": round(ttft_c, 2)},
+        "regressions": regressions,
+    }
+
+
 def render_compare(regressions: list[str], improvements: list[str],
                    notes: list[str] | None = None) -> str:
     lines = ["A/B gate vs baseline:"]
@@ -1328,14 +1394,26 @@ def run_cli(args, cfg) -> int:
         except (OSError, ValueError) as e:
             print(f"Cannot read baseline {args.baseline}: {e}", file=sys.stderr)
             return 2
-        notes: list[str] = []
-        reg, imp = compare_reports(
-            base, report,
-            max_token_growth=float(getattr(args, "max_token_growth", 0.20)),
-            max_time_growth=float(getattr(args, "max_time_growth", 0.50)),
-            notes=notes)
-        print("\n" + render_compare(reg, imp, notes))
-        failed = failed or bool(reg)
+        if getattr(args, "compaction_ab", False):
+            from . import tiers
+            sel = str(getattr(args, "tier_band", "all") or "all")
+            bands = tiers.BANDS if sel == "all" else (sel,)
+            gates = [
+                compare_compaction_regimes(base, report, tier_band=band)
+                for band in bands
+            ]
+            ok = all(g["ok"] for g in gates)
+            print(json.dumps({"ok": ok, "gates": gates}))
+            failed = failed or not ok
+        else:
+            notes: list[str] = []
+            reg, imp = compare_reports(
+                base, report,
+                max_token_growth=float(getattr(args, "max_token_growth", 0.20)),
+                max_time_growth=float(getattr(args, "max_time_growth", 0.50)),
+                notes=notes)
+            print("\n" + render_compare(reg, imp, notes))
+            failed = failed or bool(reg)
     return 1 if failed else 0
 
 

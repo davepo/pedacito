@@ -1426,17 +1426,23 @@ def tool_risk(server: str, tool: str, cfg) -> str:
     return ""
 
 
-def tool_search(cfg, query: str, limit: int = MCP_MAX_ACTIVE_TOOLS) -> list[dict]:
-    """Deferred MCP tool loader for the <=4 active-tool budget (4B-9B models).
+def tool_search(cfg, query: str, limit: int | None = None) -> list[dict]:
+    """Deferred MCP tool loader for the active-tool budget.
+
+    The budget is tier-aware: ``<=14b`` keeps the classic 4, ``15b-39b`` gets
+    6, and ``40b+``/``hosted`` get 8 (see ``tiers.resolve_model_band``), so
+    27B/35B models are never cramped to the 4B-9B budget and larger models are
+    not locked out of context-saving deferred loading.
 
     When configured servers expose more tools than the prompt may carry, the
     gather prompt shows one lightweight `tool_search` action instead of the
     full catalog. This returns the top-K matching descriptors
     ``{server, name, description, risk, signature}`` on demand, so only the
     chosen tool is ever activated -- never mutating messages[0:2]."""
+    cap = active_tool_cap(cfg) if limit is None else limit
     descriptors = list_mcp_tools(cfg)
     ranked = relevant_tools(descriptors, str(query or ""),
-                            limit=max(1, int(limit or MCP_MAX_ACTIVE_TOOLS)))
+                            limit=max(1, int(cap or MCP_MAX_ACTIVE_TOOLS)))
     out: list[dict] = []
     for d in ranked:
         out.append({
@@ -1447,6 +1453,15 @@ def tool_search(cfg, query: str, limit: int = MCP_MAX_ACTIVE_TOOLS) -> list[dict
             "signature": signature(json.dumps(d.get("input_schema") or {})),
         })
     return out
+
+
+def active_tool_cap(cfg) -> int:
+    """The deferred MCP active-tool budget for this model's band (4/6/8)."""
+    try:
+        from . import tiers
+        return int(tiers.resolve_model_band(cfg).mcp_max_active_tools)
+    except Exception:
+        return MCP_MAX_ACTIVE_TOOLS
 
 
 def forget_server(name: str) -> None:

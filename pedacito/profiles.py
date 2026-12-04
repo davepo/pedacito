@@ -91,6 +91,29 @@ def list_profiles(cfg) -> list[dict]:
         rec.update(modelcard.card_meta(card if isinstance(card, dict) else None))
         if rec["status"] == "ok" and rec.get("calibrated_stale"):
             rec["status"] = "stale"
+        # Open-ended band + MoE total/active separation (tiers.py).
+        try:
+            from types import SimpleNamespace
+            from . import tiers
+            probe = SimpleNamespace(
+                model=model, base_url=base_url,
+                provider=body.get("provider", ""),
+                active_tier=body.get("tier", ""),
+                model_params_b=body.get("model_params_b", 0) or 0,
+                model_active_params_b=body.get("model_active_params_b", 0) or 0,
+                model_arch=body.get("model_arch", ""),
+                context_tokens=body.get("context_tokens", 8192) or 8192,
+                _hosted_server=False, json_mode="schema",
+            )
+            band = tiers.resolve_model_band(
+                probe, card=card if isinstance(card, dict) else None)
+            rec["band"] = band.band
+            rec["total_params_b"] = band.total_params_b
+            rec["active_params_b"] = band.active_params_b
+        except Exception:
+            rec["band"] = ""
+            rec["total_params_b"] = 0.0
+            rec["active_params_b"] = 0.0
         vram = body.get("vram_gb", getattr(cfg, "vram_gb", 0))
         local = rec["tier"] != "hosted"
         if rec["size_bytes"] and vram and local:

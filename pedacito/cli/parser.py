@@ -1864,6 +1864,13 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                         help="A/B gate: compare this run's metrics with an "
                              "earlier eval --out report; exit nonzero on a "
                              "regression")
+    from .. import tiers as _tiers
+    p_eval.add_argument("--compaction-ab", action="store_true",
+                        help="A/B gate: compare EoCC vs legacy compaction "
+                             "metrics against --baseline across tier bands")
+    p_eval.add_argument("--tier-band", choices=_tiers.BANDS + ("all",),
+                        default="all",
+                        help="tier band for --compaction-ab (default: all)")
     p_eval.add_argument("--max-token-growth", type=_finite_fraction, default=0.20,
                         metavar="FRAC",
                         help="allow this much token growth vs baseline "
