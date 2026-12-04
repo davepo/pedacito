@@ -1607,7 +1607,25 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_trust.add_argument("--package", metavar="NAME_OR_PATH",
                          help=t("cli.trust.package"))
 
-    p_pkg = sub.add_parser("pkg", help=t("cli.cmd.pkg"))
+    p_create_skill = sub.add_parser(
+        "create-skill",
+        help="create a validated skill, command, hook or codemod package")
+    p_create_skill.add_argument("name", nargs="?", default=None,
+                                metavar="NAME")
+    p_create_skill.add_argument(
+        "--kind", choices=("skill", "command", "hook", "codemod"),
+        default="skill")
+    p_create_skill.add_argument("--scope", choices=("project", "user"),
+                                default="project")
+    p_create_skill.add_argument("--prompt", default="",
+                                help="description/body source for the artifact")
+    p_create_skill.add_argument("--from-chat", action="store_true",
+                                dest="from_chat",
+                                help="read --prompt, or piped stdin when not a TTY")
+    p_create_skill.add_argument("--dry-run", action="store_true")
+    p_create_skill.add_argument("--json", action="store_true")
+
+    p_pkg = sub.add_parser("pkg", aliases=["package"], help=t("cli.cmd.pkg"))
     pkg_sub = p_pkg.add_subparsers(dest="action", required=True)
     p_pkg_install = pkg_sub.add_parser("install", help=t("cli.pkg.install"))
     p_pkg_install.add_argument("source")

@@ -66,7 +66,7 @@ def test_yaml_subset_rejects_outside_subset_content():
 
 def test_bundled_personas_are_complete_and_read_only_where_expected():
     assert personas.BUNDLED_PERSONAS == (
-        "planner", "builder", "reviewer", "tester", "documenter")
+        "planner", "builder", "reviewer", "tester", "documenter", "creator")
     for name in personas.BUNDLED_PERSONAS:
         item = personas.load_persona(name)
         assert item.source == "bundled"
