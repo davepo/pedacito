@@ -430,6 +430,18 @@ Costo: sin llamadas al modelo, sin nuevas formas de prompt; el precio es la disc
 
 ---
 
+## Técnicas de v0.8.0
+
+La versión 0.8.0 añade cuatro técnicas que ayudan a los modelos pequeños a mantenerse en el buen camino durante una sesión larga.
+
+**Traspaso, no historial.** Cuando una conversación se acerca a la ventana, la compactación de fin de conversación (EoCC) sustituye los turnos antiguos por un único resumen: el objetivo, el avance del plan, los archivos modificados, el resumen de diff y los fallos recientes. El arnés ensambla el resumen a partir de su propio estado. El modelo solo aporta un bloque de continuación breve y acotado, y únicamente cuando esa opción está activada. El prompt del sistema y el mapa de la tarea siguen siendo byte a byte idénticos, así que la caché de prefijo del servidor sigue funcionando tras cada reinicio. El estado de seguridad (taint, política de aprobación, modo de permisos) nunca forma parte del resumen, así que un resumen no puede debilitarlo.
+
+**Disciplina según la banda.** Los modelos pequeños reciben presupuestos más ajustados: un disparador de EoCC más temprano, ediciones troceadas en ventanas pequeñas y ninguna escalada silenciosa de prompts ambiguos. La banda sale de `pedacito/tiers.py`, no del nombre del modelo, y la tarjeta de calibración puede reemplazarla.
+
+**De solo lectura por defecto en el chat.** Una pregunta en el compositor unificado se responde sin ediciones ni comandos de shell. Pasar a un cambio pasa por la política de permisos, así que un modelo pequeño no puede pasar de "explica esto" a "reescribe esto" sin un punto de control y una aprobación.
+
+**Medido, no supuesto.** El Inspector de trazas muestra la duración y los conteos de tokens de cada tramo, y dónde termina el prefijo KV. Cuando una ejecución sale mal, puedes ver si la caché se rompió, qué herramienta se ejecutó y qué control falló, en lugar de adivinarlo a partir de la transcripción.
+
 ## Endurecimiento por auditoría (R1–R8)
 
 Una auditoría de seguimiento comprobó las promesas anteriores contra el código y encontró seis lugares donde el comportamiento quedaba por debajo de la documentación, más dos protecciones que valía la pena agregar. Cada elemento de abajo cierra una brecha. Extienden las técnicas existentes en lugar de reemplazarlas, y ninguna es un método rechazado disfrazado: cada una es una comprobación determinista del lado del arnés o una pasada acotada, en el espíritu del hilo conductor. Las dos protecciones solo de pruebas (§37, §38) no cuestan nada en tiempo de ejecución.

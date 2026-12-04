@@ -24,6 +24,7 @@
     "pedacito/how.py::HowSession": "public_api / interactive help session",
     "pedacito/fold.py::idle_compact": "public_api / compatibility helper exercised by tests/test_lean_prompt_and_idle_compact.py",
     "pedacito/index.py::_chunk_file": "test_helper / legacy wrapper (tests/test_chunker.py, test_golden_chunkers.py)",
+    "pedacito/journal.py::find_paused_tasks": "public_api (tests/test_voice_and_rate_limit_resume.py; durable pause-record lookup)",
     "pedacito/journal.py::read_journal": "public_api (tests/test_recovery_v041.py, test_task_journal.py)",
     "pedacito/journal.py::rollback_incomplete_task": "public_api (tests/test_task_journal.py, test_v040_acceptance_gates.py)",
     "pedacito/mcp.py::set_elicitation_handler": "public_api / MCP 2.0 elicitation hook (tests/test_mcp_v2.py)",

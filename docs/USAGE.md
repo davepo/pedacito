@@ -176,6 +176,9 @@ commands. Run `pedacito <command> --help` for every flag.
 
 | Command | What it does |
 |---|---|
+| `pedacito audit [PROJECT] [--offline] [--fix ID ...] [--severity LEVEL] [--max-cost USD] [--max-minutes M] [--json]` | Security review: a deterministic pre-scan (`--offline` makes zero model calls), then the multi-agent security-review DAG. `--fix` applies only the selected findings, inside an isolated git worktree. See [Security audit with pdc audit](#security-audit-with-pdc-audit) |
+| `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--scope project\|user] [--prompt TEXT \| --from-chat] [--dry-run] [--json]` | Creator Mode: write a validated skill, command, hook or codemod package, then audit and evaluate it before reload. See [Creator Mode and create-skill](#creator-mode-and-create-skill) |
+| `pedacito package eval NAME_OR_PATH [--offline \| --live] [--tasks ID ...] [--json]` | Alias of `pedacito pkg`: benchmark a package's prompt cost and trigger behaviour (see [Skill doctor and package eval](SKILLS_AND_TOOLS.md#skill-doctor-and-package-eval)) |
 | `pedacito gui [PROJECT]` | Open the browser control panel (or the native pywebview desktop shell when `pedacito[desktop]` is installed; `--browser` forces the browser, `--desktop` requests the shell) |
 | `pedacito setup [--offline BUNDLE_DIR] [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]` | Guided first-run wizard: probe hardware (labeling unknown VRAM `"unknown"`), recommend offline `tiny`/`small`/`medium` models, run consent-gated `models pull`/`serve`, write config, auto-calibrate, and run an optional smoke task. `--offline` verifies a bundle first, uses no server discovery, skips pull/serve/calibration, and pins `check_for_updates = false` plus `auto_refresh_model_catalog = false` for zero network calls |
 | `pedacito bundle create OUT_DIR [--include-wheels] [--json]` | Build an air-gapped bundle: docs, EN/ES locales, parser grammar metadata, prompt/model pack metadata and optional local wheels, with a SHA-256 `bundle-manifest.json` |
@@ -422,6 +425,112 @@ The GUI exposes the same read-only view in the Workspace panel's **🧪 Prompt**
 tab (`GET /api/prompt/report`), scoped to the current session. Pick a run (and
 optionally a comparison run) to see the section table, the pruned entries and
 the metadata-only diff.
+
+## v0.8.0 features
+
+Version 0.8.0 adds an execution trace view, Creator Mode, a security-audit DAG,
+optional local dictation, rate-limit auto-continue, the unified chat composer, and
+EoCC compaction with size-aware defaults. Every setting named below is listed in
+[CONFIG.md](CONFIG.md#v080-settings).
+
+### Execution Trace Inspector
+
+The **Trace** panel in the GUI workspace shows one run as a live, searchable span
+tree: turns, prompts, LLM calls, tool calls, gates, compactions and the autopsy
+verdict. Pick a run in the Run selector (Last run is the default), filter by kind
+(LLM, Tools, Gates, Compaction, Errors), or search spans, payloads and hashes.
+
+Each span shows its timing, token counts and the KV prefix boundary, which marks
+where the cached prompt prefix ends. The payload is redacted before display. The
+view reads local logs only and makes no model call. **Debug Report** saves a
+redacted report that you copy or share yourself; nothing is sent.
+
+### Creator Mode and create-skill
+
+`pedacito create-skill NAME` turns a description into a validated package. Pass
+the description with `--prompt TEXT`, or pipe it in with `--from-chat`.
+
+```bash
+pedacito create-skill review-helper --prompt "Review diffs for missing tests"
+pedacito create-skill rename-helper --kind codemod --prompt "rename foo to bar" --dry-run
+pedacito create-skill notes --scope user --from-chat --json
+```
+
+- The package is written only inside `.pedacito/packages/NAME` (or the user store
+  with `--scope user`), through the same containment checks as every other write.
+- Every artifact passes the package audit and an offline evaluation before reload.
+  Prompt-only skills and commands reload when the verdict is clean.
+- Generated code is never imported or run. A hook or codemod sets
+  `requires_trust`, so it stays inert until you run `pedacito trust`.
+- `--dry-run` validates and previews without writing.
+- In the TUI, `/create-skill NAME [--kind K] [--scope S]` runs the same flow.
+
+### Security audit with pdc audit
+
+`pedacito audit` (short form `pdc audit`) reviews a repository in two stages.
+
+```bash
+pdc audit . --offline          # deterministic pre-scan, zero model calls
+pdc audit .                    # adds the security-review DAG, bounded by --max-cost and --max-minutes
+pdc audit . --severity high --json
+pdc audit . --fix F-001        # apply one selected finding in an isolated worktree
+```
+
+The read-only pre-scan always runs first. The DAG comes from the
+`pedacito-security-audit` starter pack. It runs only when the unattended D14 gate
+passes. `--fix` applies only the ids you name, inside a separate git worktree. Your
+branch is never edited. Review that worktree diff, then merge it yourself. Every
+error, evidence string and diff is redacted before output.
+
+### Local voice
+
+Dictation is local. Install the optional extra, or point at a whisper.cpp binary:
+
+```bash
+pip install "pedacito[voice]"          # faster-whisper backend
+```
+
+- `voice_backend` chooses `auto`, `faster-whisper`, `whisper-cpp` or `off`.
+  `voice_model` chooses the Whisper size (`tiny`, `base`, `small` or `medium`).
+- `whisper_cpp_bin` names a whisper.cpp executable. It is trust-gated, so a
+  project's own `.pedacito.toml` cannot set it without `pedacito trust`.
+- In the chat composer, **🎤 Dictate** starts recording on the first press and
+  stops on the second. The transcript is added to the draft and never sent on its own.
+- `/voice WAV` in the TUI transcribes a local WAV file.
+
+Audio is never sent off the machine, and the optional packages load only when you
+use voice.
+
+### Rate-limit auto-continue
+
+When a hosted provider rate-limits a run, the chat shows a **Rate limited** notice
+with a reset countdown. Short cooldowns are waited out inline. Longer ones park the
+task. Tick **Auto-continue when limits reset** to resume the task automatically when
+the cooldown expires. The setting is `auto_resume_rate_limits`, and it is off by
+default. A paused task keeps its journal entry, so a restart can still resume it.
+
+### Unified chat composer
+
+One composer handles every message. In **auto-route** it chooses Ask, Task, Auto or
+Plan from the wording and from the model band. Click a mode pill to pin the mode.
+In the TUI, `/chat-mode [auto-route|ask|task|auto|plan]` shows or changes the pill.
+`unified_chat_default_mode` sets the starting mode.
+
+- A read-only question never edits files or runs commands. Moving to edits or shell
+  execution goes through `PolicyEngine` and `permission_mode`, so the agent asks first.
+- Press **? Help** (or `/how QUESTION` in the TUI) for an answer that stays out of
+  the chat thread.
+
+### Compaction, size bands and hosted cost
+
+- **EoCC** is on by default. Older turns fold into one handoff brief when the context
+  nears its ceiling. `compaction_regime = "sac"` opts into the experimental semantic
+  state, and `"legacy"` restores overflow-only folding.
+- **Size bands** are chosen by `pedacito/tiers.py`: `<=14b`, `15b-39b`, `40b+` and
+  `hosted`. Context and calibration results outrank the parameter count.
+- **Hosted cost**: `cost_optimization`, `service_tier`, `provider_plan` and
+  `hosted_scratch_threshold_chars` control spend. Local servers are never throttled,
+  and a flat-rate `provider_plan` is never downgraded.
 
 ## v0.7.1 features
 

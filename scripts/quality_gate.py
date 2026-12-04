@@ -1074,6 +1074,60 @@ def check_prompt_bloat(
     }
 
 
+def check_lazy_imports(root: Path = REPO_ROOT) -> dict[str, Any]:
+    """Verify optional/heavy modules are not eagerly imported on cold startup."""
+    forbidden = ("faster_whisper", "pedacito.voice", "pedacito.trace_store")
+    targets = ("pedacito", "pedacito.cli")
+    checks: dict[str, dict[str, Any]] = {}
+    all_ok = True
+
+    for mod in targets:
+        code = (
+            "import json, sys; "
+            f"import {mod}; "
+            f"loaded = [m for m in {list(forbidden)!r} if m in sys.modules]; "
+            "print(json.dumps(loaded))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(root),
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0:
+            all_ok = False
+            checks[mod] = {
+                "ok": False,
+                "loaded_forbidden": [],
+                "error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip(),
+            }
+            continue
+        try:
+            loaded = json.loads(proc.stdout.strip().splitlines()[-1])
+        except Exception as exc:
+            all_ok = False
+            checks[mod] = {
+                "ok": False,
+                "loaded_forbidden": [],
+                "error": f"invalid probe output: {exc}",
+            }
+            continue
+        ok = len(loaded) == 0
+        if not ok:
+            all_ok = False
+        checks[mod] = {
+            "ok": ok,
+            "loaded_forbidden": loaded,
+        }
+
+    return {"ok": all_ok, "checks": checks}
+
+
 def _print_human(results: dict[str, Any]) -> None:
     if "dead_code" in results:
         dc = results["dead_code"]
@@ -1109,6 +1163,17 @@ def _print_human(results: dict[str, Any]) -> None:
             mark = "OK" if c["ok"] else "FAIL"
             print(f"  {name}: {c['tokens']} <= {c['max_tokens']} tokens [{mark}]")
 
+    if "lazy_imports" in results:
+        li = results["lazy_imports"]
+        status = "PASS" if li["ok"] else "FAIL"
+        print(f"[lazy-imports] {status}")
+        for name, c in li["checks"].items():
+            mark = "OK" if c["ok"] else "FAIL"
+            if c.get("error"):
+                print(f"  {name}: error={c['error']} [{mark}]")
+            else:
+                print(f"  {name}: loaded_forbidden={c['loaded_forbidden']} [{mark}]")
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -1117,6 +1182,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dead-code", action="store_true", help="Run AST dead-code reachability sweep.")
     parser.add_argument("--perf", action="store_true", help="Run performance budget benchmarks.")
     parser.add_argument("--prompt-bloat", action="store_true", help="Run prompt-token bloat guards.")
+    parser.add_argument("--lazy-imports", action="store_true", help="Run cold-import lazy-loading checks.")
     parser.add_argument("--all", action="store_true", help="Run all quality gates.")
     parser.add_argument(
         "--multiplier",
@@ -1131,7 +1197,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    run_all = args.all or not (args.dead_code or args.perf or args.prompt_bloat)
+    run_all = args.all or not (
+        args.dead_code or args.perf or args.prompt_bloat or args.lazy_imports
+    )
 
     results: dict[str, Any] = {}
     if run_all or args.dead_code:
@@ -1142,6 +1210,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if run_all or args.prompt_bloat:
         results["prompt_bloat"] = check_prompt_bloat(REPO_ROOT, DEFAULT_BUDGET_PATH)
+    if run_all or args.lazy_imports:
+        results["lazy_imports"] = check_lazy_imports(REPO_ROOT)
 
     overall_ok = all(section["ok"] for section in results.values())
     payload = {"ok": overall_ok, "gates": results}

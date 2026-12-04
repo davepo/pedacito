@@ -1237,6 +1237,61 @@ duras:
 - **La telemetría de leases es de solo lectura.** El banner de espera del lease y el evento
   `lease_waiting` solo informan del estado. No conceden, revocan ni desalojan un lease de modelo.
 
+## Límites de confianza de v0.8.0
+
+La versión 0.8.0 añade funciones que ejecutan programas, escriben paquetes o entregan audio a un
+motor local. Cada una tiene un límite fijo.
+
+### whisper_cpp_bin está sujeta a confianza
+
+`whisper_cpp_bin` nombra un ejecutable, así que figura en `EXEC_FIELDS`. El `.pedacito.toml` de un
+proyecto no puede establecerla, y el valor se ignora hasta que ejecutes `pedacito trust` para ese
+proyecto. Pedacito inicia el binario con una lista de argumentos y `shell=False`, bajo el entorno
+hijo saneado y con un tiempo límite explícito. Ningún otro ajuste de v0.8.0 está sujeto a confianza,
+porque los demás son preferencias locales.
+
+### Límites del modo creador
+
+`pdc create-skill` y `/create-skill` escriben solo dentro de una ruta de paquete validada, bajo
+`.pedacito/` o en el almacén del usuario, resuelta mediante `security.resolve_safe_path`. El nombre
+del artefacto se valida primero, y se rechazan los nombres reservados de dispositivos de Windows y los
+puntos o espacios finales. El paquete se escribe de forma atómica. Después se ejecutan
+`packages.audit_package` y `packages.eval_package` sin conexión antes de cualquier recarga.
+
+El código generado es inerte. El modo creador nunca lo importa ni lo ejecuta, y nunca amplía los
+permisos del espacio de trabajo. Un hook o un codemod siempre marca `requires_trust`, así que
+permanece sin confianza hasta que ejecutes `pedacito trust`.
+
+### pdc audit: aislamiento en worktree y la compuerta D14
+
+`pdc audit` escanea primero en modo de solo lectura. El escaneo previo `--offline` no hace llamadas
+al modelo. El DAG solo se ejecuta cuando pasa la compuerta de sandbox D14 para ejecución desatendida.
+`--fix ID` aplica solo los hallazgos que selecciones, y cada corrección se aplica dentro de un
+worktree de git aislado, nunca en tu rama actual. El parche es un diff revisable que fusionas tú
+mismo. Cada error, cada cadena de evidencia y cada diff se redactan antes de mostrarse o guardarse.
+
+### Guardia de escalado del chat unificado
+
+En el compositor de chat unificado, una respuesta de solo lectura nunca cambia archivos ni ejecuta
+comandos de shell. Cualquier paso de una consulta de solo lectura a una edición o a la ejecución de
+shell pasa por `PolicyEngine` y `permission_mode`, y pide aprobación según la política activa. Una
+pregunta hipotética, como "¿y si refactorizamos X?", nunca modifica archivos en silencio. El enrutador
+de intención puede recomendar un modo, pero no puede conceder un permiso.
+
+### Privacidad de la voz solo local
+
+La voz es solo local. El audio se captura en esta máquina, lo transcribe un backend local (faster-whisper
+o whisper.cpp) y la transcripción se añade al borrador. El audio nunca se transmite fuera de la máquina,
+y una transcripción nunca se envía automáticamente. Los paquetes de voz opcionales solo se cargan cuando
+se usa la voz, así que el núcleo nunca los importa.
+
+### El inspector de trazas es de solo lectura
+
+El Inspector de trazas de ejecución lee los registros de eventos y los informes de prompts locales.
+Cada ruta se resuelve mediante `security.resolve_safe_path`, así que se rechaza un enlace simbólico
+o un junction que escape del proyecto. Cada cadena se redacta, y la vista no hace ninguna llamada de
+red ni al modelo. Un informe de depuración solo se escribe cuando decides guardarlo.
+
 ## Reportar una vulnerabilidad
 
 Por favor abre un aviso de seguridad privado en el repositorio de GitHub, o escribe a

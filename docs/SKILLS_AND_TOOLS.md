@@ -17,6 +17,7 @@ custom skills, named MCP servers, JSON hooks, and prompt overrides. Settings liv
 - [Gather formats and oversized observations (v0.3.3)](#gather-formats-and-oversized-observations-v033)
 - [Package manifests (`pedacito-package.toml`)](#package-manifests-pedacito-packagetoml)
 - [Skill doctor and package eval](#skill-doctor-and-package-eval)
+- [Creator Mode and the security-audit pack](#creator-mode-and-the-security-audit-pack)
 - [Prompt overrides](#prompt-overrides)
 
 ## Bundled skills
@@ -260,6 +261,35 @@ given with `--tasks` against the configured model:
 pdc pkg eval ./my-package --json
 pdc package eval my-package --live --tasks task-1 task-2
 ```
+
+## Creator Mode and the security-audit pack
+
+Creator Mode writes new skills, commands, hooks and codemods from a description,
+with `pedacito create-skill NAME` on the command line or `/create-skill` in the TUI.
+The output is a validated package. Prompt-only skills and commands are audited,
+evaluated and reloaded. Hooks and codemods stay inert until you run `pedacito trust`.
+
+```bash
+pedacito create-skill api-review --prompt "Check REST handlers for missing auth"
+pedacito create-skill lint-helper --kind command --prompt "Run the linter on changed files" --dry-run
+```
+
+`--scope project` (the default) writes to `.pedacito/packages/NAME`. `--scope user`
+writes to the user package store. `--dry-run` validates and previews without
+writing. Creator Mode never widens the workspace's permissions. See
+[SECURITY.md](SECURITY.md#v080-trust-boundaries) for the boundaries.
+
+The `pedacito-security-audit` starter pack is the review DAG that `pedacito audit`
+uses. It bundles four agents and a workflow:
+
+- `sec-recon`: read-only attack-surface and sink reconnaissance.
+- `sec-sast`: read-only static analysis for injection and unsafe execution.
+- `sec-secrets-deps`: read-only hardcoded-secret and dependency hygiene scan.
+- `sec-remediator`: applies the fixes you select, inside an isolated worktree.
+
+Install it with `pedacito pkg install pedacito-security-audit --scope project`, or run
+`pedacito audit` (see [USAGE.md](USAGE.md#security-audit-with-pdc-audit)). The pack
+is declarative and read-only until you choose a finding to fix.
 
 ## Prompt overrides
 

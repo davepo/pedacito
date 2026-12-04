@@ -2,7 +2,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.7.0-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.8.0-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -57,6 +57,24 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp).
 **Propiedad de la documentación.** `docs/` (INSTALLATION, ARCHITECTURE, USAGE, CONFIG, SKILLS_AND_TOOLS, SECURITY y CONTRIBUTING) es la referencia canónica de ajustes, comandos y garantías. Las tres guías de la raíz, [QUICKSTART.es.md](QUICKSTART.es.md), [MODEL_GUIDE.es.md](MODEL_GUIDE.es.md) y [TECHNIQUES.es.md](TECHNIQUES.es.md), siguen siendo las guías canónicas orientadas a tareas: primeras ejecuciones, combinación y ajuste de modelos, y técnicas para modelos pequeños. Este README es el índice, y [CHANGELOG.md](CHANGELOG.md) es el historial. La nueva prosa de referencia va en `docs/`, los nuevos tutoriales van en las guías de la raíz, y cada conjunto enlaza al otro en lugar de copiar texto.
 
 Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
+
+## Novedades en 0.8.0
+
+**v0.8.0** añade un inspector de trazas de ejecución, el modo creador y un DAG de auditoría de
+seguridad, dictado local opcional y reanudación automática tras límites de tasa, compactación EoCC
+con bandas de modelo según el tamaño, minimización del costo alojado, un compositor de chat
+unificado y paridad de documentación y de idiomas en las siete lenguas de la interfaz. El núcleo
+sigue siendo Python puro 3.11+:
+
+| Función | Resumen | Enlace a la documentación |
+|---|---|---|
+| **Inspector de trazas de ejecución (v0.8.0)** | El panel Trace de la GUI muestra una ejecución como un árbol de tramos en vivo (turnos, prompts, llamadas al LLM, herramientas, controles, compactaciones, autopsia), con marcadores de prefijo KV y cargas útiles redactadas. Solo lee registros locales. | [USAGE.md](docs/es/USAGE.md#inspector-de-trazas-de-ejecución) |
+| **Modo creador y `pdc audit` (v0.8.0)** | `pedacito create-skill` escribe una skill, un comando, un hook o un codemod validado, auditado y evaluado antes de recargarse. `pedacito audit` ejecuta un escaneo previo determinista y luego el DAG de revisión de seguridad; `--fix` aplica solo los hallazgos seleccionados dentro de un worktree aislado. `pedacito package eval` es un alias de `pedacito pkg eval`. | [USAGE.md](docs/es/USAGE.md#modo-creador-y-create-skill) |
+| **Voz local y reanudación tras límites de tasa (v0.8.0)** | El dictado opcional `pedacito[voice]` y `/voice` funcionan por completo sin conexión; `whisper_cpp_bin` está sujeta a confianza. `auto_resume_rate_limits` reanuda una tarea alojada limitada cuando termina su espera. | [USAGE.md](docs/es/USAGE.md#voz-local) |
+| **EoCC, SAC y bandas de tamaño (v0.8.0)** | EoCC pliega los turnos antiguos en un resumen de traspaso determinista con un prefijo `messages[0:2]` byte a byte idéntico. `tiers.py` define las bandas `<=14b`, `15b-39b`, `40b+` y `hosted`, y separa los parámetros totales y activos de los MoE. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#eocc-y-sac) |
+| **Minimización del costo alojado (v0.8.0)** | `cost_optimization`, `service_tier`, `provider_plan` y `hosted_scratch_threshold_chars` conservan la caché caliente, vuelcan la salida prolija y nunca limitan un plan de tarifa plana. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#escalera-de-costo-alojado) |
+| **Compositor de chat unificado (v0.8.0)** | Un solo compositor envía cada mensaje a Ask, Task, Auto o Plan, con píldoras de modo, `/chat-mode` y el cajón **? Help**. Las preguntas de solo lectura nunca editan archivos en silencio. | [USAGE.md](docs/es/USAGE.md#compositor-de-chat-unificado) |
+| **Documentación, idiomas y coherencia de versión (v0.8.0)** | Los 14 ajustes nuevos están documentados y reflejados en EN y ES. Los siete catálogos de la interfaz comparten el mismo conjunto de claves. La versión es `0.8.0`. | [CONFIG.md](docs/es/CONFIG.md#ajustes-de-v080) |
 
 ## Novedades en 0.7.0
 

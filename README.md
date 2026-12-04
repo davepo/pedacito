@@ -2,7 +2,7 @@
 
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.7.0-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.8.0-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -60,6 +60,20 @@ Run `pdc --help` for every command, or `pdc how "your question"` for built-in he
 Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
+
+## What's new in 0.8.0
+
+**v0.8.0** adds an Execution Trace Inspector, Creator Mode and a security-audit DAG, optional local voice and rate-limit auto-continue, End-of-Conversation Compaction with size-aware model bands, hosted cost minimization, a unified chat composer, and documentation and locale parity across all seven UI languages. Core installs stay pure Python 3.11+:
+
+| Feature | Summary | Docs link |
+|---|---|---|
+| **Execution Trace Inspector (v0.8.0)** | The GUI Trace panel draws one run as a live span tree (turns, prompts, LLM calls, tools, gates, compactions, autopsy), with KV-prefix markers and redacted payloads. It reads local logs only. | [USAGE.md](docs/USAGE.md#execution-trace-inspector) |
+| **Creator Mode & `pdc audit` (v0.8.0)** | `pedacito create-skill` writes a validated skill, command, hook or codemod, audited and evaluated before reload. `pedacito audit` runs a deterministic pre-scan, then the security-review DAG; `--fix` applies only selected findings inside an isolated worktree. `pedacito package eval` is an alias of `pedacito pkg eval`. | [USAGE.md](docs/USAGE.md#creator-mode-and-create-skill) |
+| **Local voice & rate-limit auto-continue (v0.8.0)** | Optional `pedacito[voice]` dictation and `/voice` run fully offline; `whisper_cpp_bin` is trust-gated. `auto_resume_rate_limits` resumes a rate-limited hosted task when its cooldown ends. | [USAGE.md](docs/USAGE.md#local-voice) |
+| **EoCC, SAC & size bands (v0.8.0)** | EoCC folds older turns into a deterministic handoff brief with a byte-identical `messages[0:2]` prefix. `tiers.py` sets the `<=14b`, `15b-39b`, `40b+` and `hosted` bands, keeping MoE total and active parameters apart. | [ARCHITECTURE.md](docs/ARCHITECTURE.md#eocc-and-sac-compaction) |
+| **Hosted cost minimization (v0.8.0)** | `cost_optimization`, `service_tier`, `provider_plan` and `hosted_scratch_threshold_chars` keep the warm cache, spill verbose output, and never throttle a flat-rate plan. | [ARCHITECTURE.md](docs/ARCHITECTURE.md#hosted-cost-minimization-ladder) |
+| **Unified chat composer (v0.8.0)** | One composer routes each message to Ask, Task, Auto or Plan, with mode pills, `/chat-mode`, and the **? Help** drawer. Read-only questions never edit files silently. | [USAGE.md](docs/USAGE.md#unified-chat-composer) |
+| **Docs, locales & version hygiene (v0.8.0)** | All 14 new settings are documented and mirrored in EN and ES. The seven UI catalogs share one key set. The version is `0.8.0`. | [CONFIG.md](docs/CONFIG.md#v080-settings) |
 
 ## What's new in 0.7.0
 

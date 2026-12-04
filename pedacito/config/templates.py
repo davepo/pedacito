@@ -186,6 +186,20 @@ _EXTRA_FIELD_HELP = {
 }
 
 
+# v0.8.0 fields whose `Config` comment is shared with a neighbour (or is not
+# theirs at all), so the generated reference states their own help.
+_V080_FIELD_HELP = {
+    "auto_resume_rate_limits": "Continue a task paused by a hosted provider rate "
+                               "limit once the cooldown expires. Off keeps the "
+                               "task paused until you run it again.",
+    "voice_backend": "Local speech-to-text backend for dictation: auto picks an "
+                     "installed one, faster-whisper or whisper-cpp forces one, off "
+                     "disables voice. Audio never leaves this machine.",
+    "voice_model": "Local Whisper model name or size, e.g. tiny, base, small or "
+                   "medium.",
+}
+
+
 def _config_field_help() -> dict[str, str]:
     """{field: help text} from the `Config` dataclass's own comment blocks,
     with `_EXTRA_FIELD_HELP` filling fields that share a paragraph."""
@@ -218,6 +232,7 @@ def _config_field_help() -> dict[str, str]:
             comment = []
             continue
         comment = []
+    help_by.update(_V080_FIELD_HELP)
     for name, text in _EXTRA_FIELD_HELP.items():
         help_by.setdefault(name, text)
     return help_by
@@ -928,6 +943,47 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # unconfigured role still surfaces the signal. escalation_zero_edit_runs is
 # how many zero-edit runs one profile accumulates before that suggestion
 # (the per-profile failure statistic, .pedacito/profile_stats.json); 0 = off.
+#
+# --- v0.8.0 settings ---------------------------------------------------------
+# Each value shown is the built-in default. whisper_cpp_bin is trust-gated
+# (EXEC_FIELDS): a project's own .pedacito.toml cannot set it until `pedacito
+# trust`. Every other key here is a local preference.
+# short_context_compaction: default-on End-of-Conversation Compaction (EoCC).
+# false reverts to legacy fold_middle compaction on window overflow only.
+# short_context_compaction = true
+# compaction_regime: "eocc" (default), "sac" (experimental semantic state),
+# "legacy" (overflow only) or "off".
+# compaction_regime = "eocc"
+# eocc_ceiling_tokens: active-context ceiling for EoCC; 0 = automatic from the
+# size band in tiers.py.
+# eocc_ceiling_tokens = 0
+# eocc_trigger_tokens: proactive EoCC trigger; 0 = automatic from the size band.
+# eocc_trigger_tokens = 0
+# auto_resume_rate_limits: opt in to automatic continuation when a hosted
+# rate-limit cooldown expires.
+# auto_resume_rate_limits = false
+# voice_backend: "auto", "faster-whisper", "whisper-cpp" or "off" (local only).
+# voice_backend = "auto"
+# voice_model: local Whisper model name or size (tiny, base, small, medium).
+# voice_model = "base"
+# whisper_cpp_bin: explicit whisper.cpp executable path (trust-gated).
+# whisper_cpp_bin = ""
+# cost_optimization: "auto", "aggressive" (also steps reasoning effort down under
+# budget pressure) or "off".
+# cost_optimization = "auto"
+# service_tier: "auto", "standard", "flex" or "batch".
+# service_tier = "auto"
+# provider_plan: flat-rate plan marker such as "glm-coding-plan"; that plan is
+# never throttled or downgraded. Empty means pay-per-token.
+# provider_plan = ""
+# hosted_scratch_threshold_chars: hosted profiles spill verbose tool, test and
+# grep output to .pedacito/scratch/ above this many characters.
+# hosted_scratch_threshold_chars = 6000
+# role_max_tokens: optional per-role reply caps keyed by role name. Empty by
+# default; for example, a scout cap of 1024 tokens and a subagent cap of 2048.
+# role_max_tokens = {}
+# unified_chat_default_mode: "auto-route", "ask", "task", "auto" or "plan".
+# unified_chat_default_mode = "auto-route"
 #
 # --- Verification, memory, helpers ------------------------------------------
 # verify_answer: "deterministic" checks edits before they are written (unread

@@ -1590,6 +1590,29 @@ drive `RpcServer` with fakes over `io.StringIO` and never spawn a process.
 
 ---
 
+## v0.8.0 techniques
+
+Version 0.8.0 adds four techniques that help small models stay on track across a long session.
+
+**Handoff, not history.** When a conversation nears the window, End-of-Conversation Compaction
+(EoCC) replaces the old turns with one brief: the goal, plan progress, changed files, diff stat
+and recent failures. The harness assembles the brief from its own state. The model contributes
+only a short, bounded continuation block, and only when that option is on. The system prompt and task map stay byte-identical, so the server's
+prefix cache keeps working across every reset. Security state (taint, approval policy, permission
+mode) is never part of the brief, so a summary cannot weaken it.
+
+**Band-aware discipline.** Small models get tighter budgets: an earlier EoCC trigger, chunked
+edits in small windows, and no silent escalation of ambiguous prompts. The band comes from
+`pedacito/tiers.py`, not from the model name, and the calibration card can override it.
+
+**Read-only by default in chat.** A question in the unified composer is answered without edits
+or shell commands. Moving to a change goes through the permission policy, so a small model cannot
+drift from "explain this" into "rewrite this" without a checkpoint and an approval.
+
+**Measured, not trusted.** The Trace inspector shows each span's timing and token counts, and where
+the KV prefix ends. When a run goes wrong, you can see whether the cache broke, which tool ran, and
+which gate failed, instead of guessing from the transcript.
+
 ## Audit hardening (R1–R8)
 
 A follow-up audit checked the promises above against the code and found six
