@@ -90,7 +90,7 @@ Pedacito's interface is available in English and Spanish, and in community trans
 | **Repair lessons** | A repair that fixes a failed check leaves a deduplicated, repo-specific lesson in `.pedacito/micro_facts.json`; a lesson a directory proves twice is promoted into an auto-managed path-scoped rule (`.pedacito/rules/auto_*.md`) that only shows up when the model reads that directory | [Repair lessons](ARCHITECTURE.md#repair-lessons-and-repo-gotchas) |
 | **Symbol-level edits and rename** | Replace a whole function by name without echoing its old text, or rename a symbol across the project with no model call (`pedacito rename`) | [Editing](ARCHITECTURE.md#editing-searchreplace-not-diffs) |
 | **Engine-enforced JSON and scout routing** | Lookup steps are constrained by the server's JSON schema support, and `scout_profile` sends the lookups to a fast model while the big model plans and edits | [Model guide](../MODEL_GUIDE.md#dual-gpu--dual-model-scout--architect-routing-scout_profile) |
-| **Specialist auto-routing** | `auto_route_specialties` sends each task to the profile whose specialty tags fit it best (coder, UI/SVG, math, ...), at task boundaries only, with a clean VRAM handoff on one local server; `pedacito calibrate` detects the tags | [Specialist routing](ARCHITECTURE.md#specialist-auto-routing) |
+| **✦ Auto-delegate** (specialist routing) | `auto_route_specialties` sends each task to the profile whose specialty tags fit it best (coder, UI/SVG, math, ...), at task boundaries only, with a clean VRAM handoff on one local server; `pedacito calibrate` detects the tags | [Specialist routing](ARCHITECTURE.md#specialist-auto-routing) |
 | **Calibration badges & live telemetry** | Profiles show ✓ Calibrated / ⚠ stale / ○ Not calibrated / ☁ Hosted badges; `calibrate --all` measures every local model in turn; a GUI footer and a CLI ribbon track context use, tokens, speed and cache hits live | [Measurement and upkeep](#measurement-and-upkeep) |
 
 ### The GUI workspace
@@ -121,7 +121,7 @@ dependencies, so it works offline. It runs the same engine as the commands.
   Task/Auto/New run: a designer's eye, warmer sampling and whole-file HTML/CSS
   rewrites. With it off, design tasks are still auto-detected (`creative_auto`).
   See [Creative / design mode](#creative--design-mode).
-- The **✦ Auto-route** (specialist routing) and **Post-edit verify** (runs `auto_verify` after each Auto task) toggles now sit beside **✨ Creative**, under the text box, instead of in the top bar, which stays uncrowded next to the `EN | ES` switcher.
+- The **✦ Auto-delegate** (specialist model delegation; separate from the chat-mode Auto-route pill) and **Post-edit verify** (runs `auto_verify` after each Auto task) toggles now sit beside **✨ Creative**, under the text box, instead of in the top bar, which stays uncrowded next to the `EN | ES` switcher.
 - **Project ▾ → 🎨 Generate image…** opens a dialog that draws an image with your image profile (see [Local image generation](#local-image-generation)).
 - **Changes** show proposed edits as old and new code side by side, with
   per-file accept, reject, or hand edits.
@@ -917,7 +917,7 @@ Other useful flags: `--steps N` (lookup limit), `--strict` (exit 1 when a task
 applied edits but left a failed edit block or impacted tests still failing
 after the repair rounds), `--model`, `--url`, `--profile`,
 `--role planner=big` (route one job to another profile for this run),
-`--auto-route` / `--no-auto-route` (specialist routing per run; see
+`--auto-delegate` / `--no-auto-delegate` (specialist delegation per run; `--auto-route` / `--no-auto-route` remain compatibility aliases; see
 [Specialist auto-routing](ARCHITECTURE.md#specialist-auto-routing)),
 `--creative` (creative/design Builder mode for this run; see
 [Creative / design mode](#creative--design-mode)),
@@ -1305,7 +1305,7 @@ MCP tool, sensitive file read or shell command asks in the prompt bar:
 
 Slash commands: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
 `/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,
-`/profiles`, `/model ID`, `/auto-route [on|off]`, `/think [on|off]`,
+`/profiles`, `/model ID`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [on|off]`,
 `/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
 `/skill NAME`, `/skill-doctor`, `/btw QUESTION` (`/btw` reopens, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme`, `/pin`, `/rules`,

@@ -258,12 +258,17 @@ COMMON_FLAGS = [
      "help": "stop before the next call at N prompt+completion tokens"},
     {"flag": "--role ROLE=PROFILE",
      "help": "route one job to another profile; repeatable"},
-    {"flag": "--auto-route",
-     "help": "route each task to the specialist profile whose specialties "
+    {"flag": "--auto-delegate",
+     "help": "delegate each task to the specialist profile whose specialties "
              "tags match it best (task boundaries only)"},
-    {"flag": "--no-auto-route",
+    {"flag": "--no-auto-delegate",
      "help": "keep every task on the active profile, even when "
              "auto_route_specialties is on in the config"},
+    {"flag": "--auto-route",
+     "help": "compatibility alias for --auto-delegate (specialist "
+             "delegation)"},
+    {"flag": "--no-auto-route",
+     "help": "compatibility alias for --no-auto-delegate"},
     {"flag": "--persona NAME",
      "help": "apply a declarative agent persona (planner, builder, reviewer, "
              "tester, documenter, or .pedacito/agents/NAME.md); ask/chat only, "
@@ -1006,7 +1011,8 @@ CLI_COMMANDS = [
             {"flag": "--width COLS", "help": "frame width for headless runs"},
             {"flag": "--height ROWS", "help": "frame height for headless runs"},
             {"flag": "--profile NAME", "help": "apply a profile block"},
-            {"flag": "--auto-route", "help": "turn specialist routing on"},
+            {"flag": "--auto-delegate",
+             "help": "turn specialist delegation on (--auto-route alias)"},
             {"flag": "--no-think", "help": "start with thinking disabled"},
             {"flag": "--creative",
              "help": "start in creative/design (Builder) mode; /creative "
@@ -1020,7 +1026,7 @@ CLI_COMMANDS = [
             "Screen-reader mode: /a11y on|off|status toggles the linear output "
             "mid-session; the tags are [STATUS], [TOOL], [DIFF], [PERMISSION], "
             "[ERROR] and [ANSWER]; output stays cp1252-safe",
-            "Zones: header (project/profile/model/calibration/Auto-Route/"
+            "Zones: header (project/profile/model/calibration/Auto-Delegate/"
             "Scout/git), transcript + activity/plan split, telemetry footer, "
             "prompt bar",
             "The footer shows Ctx: 6,420 / 32,768 (19.6%) with a green/amber/"
@@ -1031,7 +1037,8 @@ CLI_COMMANDS = [
             "suggestion), /plan, /plan execute, /goal CONDITION, /tree, "
             "/fork NAME [TURN_ID], /clone [TURN_ID], /rewind TURN_ID, "
             "/consolidate (/compact), /profile, /model ID, "
-            "/auto-route, /think, /creative, /apply, /verify on|off|status, "
+            "/auto-delegate (/auto-route alias), /think, /creative, /apply, "
+            "/verify on|off|status, "
             "/skills, /skill-doctor, /memory, /procs, /diff [pane|live|off], "
             "/btw QUESTION, /effort LEVEL, /undo, /image, /attach, "
             "/update, /reset, /sidebar, /scroll, /mouse, /lang, /picard, /clear, /quit",
@@ -4918,19 +4925,23 @@ GUI_TOPICS = [
     },
     {
         "id": "specialist-routing",
-        "title": "Route tasks to specialist profiles (auto_route_specialties)",
-        "summary": "With auto-routing on, each task runs on the profile whose "
-                   "specialty tags fit it best: a coder model for code tasks, a "
-                   "vision model for UI/SVG work, a reasoner for math. Tags come "
-                   "from the model card (calibrate probes) or an explicit "
-                   "specialties list, which always wins. Switches happen at task "
-                   "boundaries only -- never mid-gather -- and on one local "
-                   "server the outgoing model is unloaded first so the "
-                   "specialist fits in VRAM. Profiles on different servers stay "
-                   "warm together. Hosted (remote API) profiles are excluded by "
-                   "default (auto_route_allow_hosted = false), so a local pool "
-                   "never jumps to a paid cloud model; set it true to include "
-                   "them.",
+        "title": "✦ Auto-delegate tasks to specialist profiles "
+                 "(auto_route_specialties)",
+        "summary": "With ✦ Auto-delegate on, each task runs on the profile "
+                   "whose specialty tags fit it best: a coder model for code "
+                   "tasks, a vision model for UI/SVG work, a reasoner for "
+                   "math. Tags come from the model card (calibrate probes) or "
+                   "an explicit specialties list, which always wins. Switches "
+                   "happen at task boundaries only -- never mid-gather -- and "
+                   "on one local server the outgoing model is unloaded first "
+                   "so the specialist fits in VRAM. Profiles on different "
+                   "servers stay warm together. Hosted (remote API) profiles "
+                   "are excluded by default (auto_route_allow_hosted = false), "
+                   "so a local pool never jumps to a paid cloud model; set it "
+                   "true to include them. This is specialist model delegation, "
+                   "separate from chat-mode Auto-route; the "
+                   "auto_route_specialties config key and --auto-route / "
+                   "--no-auto-route flags remain compatibility aliases.",
         "steps": [
             "Tag your profiles: ⚙ Settings → Profiles → [Select Profile] → "
             "Connection & Capabilities → specialties → toggle the tag pills "
@@ -4938,9 +4949,11 @@ GUI_TOPICS = [
             "Or let pedacito calibrate detect the tags: six micro-probes "
             "(SVG/UI, math, translation, SQL, testing, planning) plus the "
             "model name; the card shows them under specialties",
-            "Turn routing on: the ✦ Auto-route checkbox in the composer row, or "
-            "auto_route_specialties = true in config.toml, or --auto-route "
-            "per run (--no-auto-route overrides the config)",
+            "Turn delegation on: the ✦ Auto-delegate checkbox in the composer "
+            "row, or auto_route_specialties = true in config.toml, or "
+            "--auto-delegate per run (--no-auto-delegate overrides the "
+            "config; --auto-route / --no-auto-route remain compatibility "
+            "aliases)",
             "Plans can prefix a task with [specialty: TAG] to force a "
             "specialist; the planner groups same-specialty tasks to avoid "
             "extra VRAM swaps",
@@ -4948,7 +4961,18 @@ GUI_TOPICS = [
             "running; an unreachable specialist falls back to the worker "
             "with one warning",
         ],
-        "keywords": ["specialist", "specialties", "auto route", "auto-route",
+        "flags": [
+            {"flag": "--auto-delegate",
+             "help": "delegate each task for this run"},
+            {"flag": "--no-auto-delegate",
+             "help": "keep every task on the active profile"},
+            {"flag": "--auto-route",
+             "help": "compatibility alias for --auto-delegate"},
+            {"flag": "--no-auto-route",
+             "help": "compatibility alias for --no-auto-delegate"},
+        ],
+        "keywords": ["specialist", "specialties", "auto delegate",
+                     "auto-delegate", "delegation", "delegate tasks",
                      "specialty routing", "route tasks", "coder model",
                      "model per task", "vram handoff", "model swap",
                      "unload model", "task routing"],
@@ -6094,7 +6118,7 @@ _SETTING_GUI = {
     "default_profile": "⚙ Settings → Profiles → [Select Profile] → Make default",
     "specialties": "⚙ Settings → Profiles → [Select Profile] → Connection & "
                    "Capabilities → specialties (tag pills + custom tag)",
-    "auto_route_specialties": "Composer row → ✦ Auto-route checkbox, or ⚙ Settings "
+    "auto_route_specialties": "Composer row → ✦ Auto-delegate checkbox, or ⚙ Settings "
                               "→ All settings → search auto_route_specialties",
     "auto_verify": "Composer row → Post-edit verify checkbox, TUI /verify on, or "
                    "⚙ Settings → All settings → search auto_verify",
@@ -6103,8 +6127,8 @@ _SETTING_GUI = {
     "creative_auto": "⚙ Settings → All settings → search creative_auto "
                      "(auto-detect design tasks when creative_mode is off)",
     "auto_route_allow_hosted": "⚙ Settings → All settings → search "
-                               "auto_route_allow_hosted (off = local-only "
-                               "routing)",
+                               "auto_route_allow_hosted (off = Auto-delegate "
+                               "stays local-only)",
     "gui_theme": "Topbar → theme dropdown, or ⚙ Settings → All settings → "
                  "Graphical interface → gui_theme",
     "picard_mode": "⚙ Settings → Captain Picard Mode checkbox, or TUI /picard "
@@ -6359,9 +6383,10 @@ _SETTING_KEYWORDS = {
     "scout_profile": ["scout", "two gpus", "fast lookup model", "architect"],
     "specialties": ["specialty", "specialist", "tags", "coding model",
                     "what is this model good at", "model tags"],
-    "auto_route_specialties": ["auto route", "auto-route", "specialist routing",
-                               "route tasks", "model per task", "vram handoff",
-                               "model swap"],
+    "auto_route_specialties": ["auto route", "auto-route", "auto delegate",
+                               "auto-delegate", "delegation", "delegate tasks",
+                               "specialist routing", "route tasks",
+                               "model per task", "vram handoff", "model swap"],
     "micro_facts": ["lessons", "gotchas", "anti patterns", "repo facts",
                     "remember commands", "micro facts"],
     "max_micro_fact_tokens": ["lesson budget", "micro fact budget"],

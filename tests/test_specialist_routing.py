@@ -913,6 +913,44 @@ def test_cli_auto_route_flags():
     assert args.auto_route is True
 
 
+def test_cli_auto_delegate_flags_are_primary():
+    from pedacito import cli
+    ap = cli.build_parser()
+    for argv in (["ask", "-t", "fix it", ".", "--auto-delegate"],
+                 ["new", "proj", "--auto-delegate"],
+                 ["auto", "-t", "goal", ".", "--auto-delegate"]):
+        args = ap.parse_args(argv)
+        assert args.auto_route is True
+        assert args.no_auto_route is False
+        assert args.auto_route_source == "--auto-delegate"
+    for argv in (["ask", "-t", "fix it", ".", "--no-auto-delegate"],
+                 ["new", "proj", "--no-auto-delegate"],
+                 ["auto", "-t", "goal", ".", "--no-auto-delegate"]):
+        args = ap.parse_args(argv)
+        assert args.no_auto_route is True
+        assert args.no_auto_route_source == "--no-auto-delegate"
+
+
+def test_cli_auto_delegate_source_records_the_exact_flag(tmp_path, monkeypatch):
+    from pedacito import cli
+    monkeypatch.setattr(config_mod, "USER_CONFIG",
+                        tmp_path / "home" / "config.toml")
+    monkeypatch.chdir(tmp_path)
+    cfgfile = tmp_path / "config.toml"
+    cfgfile.write_text('[universal]\nvram_gb = 24\n'
+                       'auto_route_specialties = false\n', encoding="utf-8")
+    ap = cli.build_parser()
+    for flag, enabled in (("--auto-delegate", True),
+                          ("--no-auto-delegate", False),
+                          ("--auto-route", True),
+                          ("--no-auto-route", False)):
+        args = ap.parse_args(["ask", "-t", "x", ".", "--config",
+                              str(cfgfile), flag])
+        cfg = cli._config(args)
+        assert cfg.auto_route_specialties is enabled
+        assert cfg.sources["auto_route_specialties"] == flag
+
+
 def test_cli_flag_overrides_config(tmp_path, monkeypatch):
     from pedacito import cli
     monkeypatch.setattr(config_mod, "USER_CONFIG",

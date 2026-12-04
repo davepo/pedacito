@@ -115,7 +115,7 @@ hardware y presupuesto.
 
 1. **100% local.** Ejecuta completamente sin conexión contra `llama.cpp`, Lemonade Server,
    LM Studio, Ollama o vLLM, sin dependencia de la nube.
-2. **Enrutamiento automático por especialista (`--auto-route`).** Un modelo orquestador rápido (por
+2. **Autodelegación a especialistas (`--auto-delegate`, antes `--auto-route`).** Un modelo orquestador rápido (por
    ejemplo, uno de clase 8B) planifica el trabajo y despacha cada tarea al
    mejor especialista local calibrado: código, matemáticas, SVG/3D, SQL o i18n. Entre
    tareas, el servidor descarga un modelo y carga el siguiente, de modo que la VRAM se mantenga limpia.
@@ -315,8 +315,8 @@ profile)"). Los tamaños a combinar y la salvedad de una sola GPU están en
 ### Enrutamiento automático por especialista
 
 Los roles dividen una tarea por *trabajo*; el enrutamiento por especialista divide una ejecución por *tarea*.
-Con `auto_route_specialties = true` (la casilla **✦ Auto-route** de la barra superior,
-o `--auto-route` por ejecución; `--no-auto-route` anula la configuración), cada tarea
+Con `auto_route_specialties = true` (la casilla **✦ Auto-delegate** de la fila del compositor,
+o `--auto-delegate` por ejecución; `--no-auto-delegate` anula la configuración; `--auto-route` / `--no-auto-route` siguen funcionando como alias de compatibilidad), cada tarea
 va al perfil cuyas etiquetas `specialties` le encajan mejor: un modelo de código para
 "refactor the parser", un modelo de visión para "fix the button layout in
 styles.css", un razonador para "optimize the sorting algorithm". Las tareas se

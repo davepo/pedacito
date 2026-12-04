@@ -115,7 +115,7 @@ hardware and budget allow.
 
 1. **100% local.** Run fully offline against `llama.cpp`, Lemonade Server,
    LM Studio, Ollama, or vLLM, with no cloud dependency.
-2. **Specialist auto-routing (`--auto-route`).** A fast orchestrator model (for
+2. **Specialist auto-delegation (`--auto-delegate`, formerly `--auto-route`).** A fast orchestrator model (for
    example, an 8B-class model) plans the work and dispatches each task to the
    best calibrated local specialist: coding, math, SVG/3D, SQL, or i18n. Between
    tasks, the server unloads one model and loads the next, so VRAM stays clean.
@@ -316,8 +316,8 @@ profile)"). Pairing sizes and the one-GPU caveat are in
 ### Specialist auto-routing
 
 Roles split one task by *job*; specialist routing splits a run by *task*.
-With `auto_route_specialties = true` (the topbar's **✦ Auto-route** checkbox,
-or `--auto-route` per run; `--no-auto-route` overrides the config), each task
+With `auto_route_specialties = true` (the composer's **✦ Auto-delegate** checkbox,
+or `--auto-delegate` per run; `--no-auto-delegate` overrides the config; `--auto-route` / `--no-auto-route` remain compatibility aliases), each task
 goes to the profile whose `specialties` tags fit it best: a coder model for
 "refactor the parser", a vision model for "fix the button layout in
 styles.css", a reasoner for "optimize the sorting algorithm". Tasks are

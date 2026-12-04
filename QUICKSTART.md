@@ -209,7 +209,7 @@ tasks (websites, restyles, `.html`/`.css`/UI-component work) are still
 auto-detected — that is `creative_auto`; `creative_mode = true` in the config
 forces it for every task (A21).
 
-**Routing and verification toggles.** **✦ Auto-route** (send each task to the specialist model whose tags fit) and **Post-edit verify** (run your `auto_verify` command after each Auto task) are checkboxes in the composer row, beside **✨ Creative**. The top bar only keeps the profile picker and the `EN | ES` switcher.
+**Routing and verification toggles.** **✦ Auto-delegate** (send each task to the specialist model whose tags fit) and **Post-edit verify** (run your `auto_verify` command after each Auto task) are checkboxes in the composer row, beside **✨ Creative**. The top bar only keeps the profile picker and the `EN | ES` switcher.
 
 **Generate an image.** With an image profile configured, open **Project ▾ → 🎨 Generate image…**, type a prompt, optionally set size, steps, seed or a save path, and click **Generate**. The file is saved under `.pedacito/images/` and previewed in the dialog.
 
@@ -407,15 +407,15 @@ layout", the reasoner takes "optimize the sorting algorithm".
    empty to let the model card decide: `pedacito calibrate` detects tags from the
    model name, the architecture library, and six micro-probes (SVG, math,
    translation, SQL, testing/QA, planning), and the form shows what it detected.
-2. Turn routing on with the **✦ Auto-route** checkbox in the topbar (or
-   `auto_route_specialties = true` in the config).
+2. Turn delegation on with the **✦ Auto-delegate** checkbox in the composer row (or
+   `auto_route_specialties = true` in the config). This is specialist model delegation, not chat-mode routing: the **Auto-route** pill in the chat composer still picks Ask, Task, Auto or Plan.
 
 Switches happen between tasks, never mid-investigation. On one GPU the outgoing
 model is unloaded before the specialist loads, so both fit in VRAM one after the
 other; on two GPUs (or with a hosted specialist) both stay loaded. The Activity
 panel shows which specialist is running, and an unreachable one falls back to the
-active model with a warning. On the CLI: `--auto-route` per run, `--no-auto-route`
-to override the config.
+active model with a warning. On the CLI: `--auto-delegate` per run, `--no-auto-delegate`
+to override the config. The older `--auto-route` / `--no-auto-route` flags remain working compatibility aliases.
 
 ### A19. Browse and create skills
 
@@ -926,7 +926,7 @@ files for the next task. The same works elsewhere: `--image PATH` on the CLI
 
 Type a task as usual, or use `/help`, `/keys`, `/status`, `/auto GOAL`
 (single-pass edits get a Task-mode suggestion first; `/auto! GOAL` forces the
-multi-step loop), `/plan`, `/consolidate`, `/profile`, `/auto-route`, `/think`,
+multi-step loop), `/plan`, `/consolidate`, `/profile`, `/auto-delegate` (alias `/auto-route`), `/think`,
 `/creative [on|off|auto]` (design mode: on = every task, auto = detect design
 tasks, off = surgical edits), `/apply`,
 `/image PROMPT` (draw an image with your image profile), `/skills`, `/memory`, `/procs`, `/diff`, `/undo`, `/reset`, `/sidebar`,
@@ -1107,10 +1107,10 @@ explains how to pair the sizes.
 
 To send whole *tasks* to specialist profiles instead, tag each profile with
 `specialties = ["coding", ...]` (or let `pedacito calibrate` detect the tags) and
-set `auto_route_specialties = true`, or pass `--auto-route` to `ask`, `auto` or
-`new --complex`. Each task then runs on the best-matching profile, switching only
+set `auto_route_specialties = true`, or pass `--auto-delegate` to `ask`, `auto` or
+`new --complex` (`--auto-route` is a working alias). Each task then runs on the best-matching profile, switching only
 at task boundaries; on one local server the previous model is unloaded first so
-the next one fits in VRAM. `--no-auto-route` keeps everything on the active
+the next one fits in VRAM. `--no-auto-delegate` (alias `--no-auto-route`) keeps everything on the active
 profile. A task title prefixed `[specialty: TAG]` forces that specialty.
 
 ---

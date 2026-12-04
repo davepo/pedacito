@@ -207,7 +207,7 @@ en lugar de la disciplina del diff más pequeño. Con el interruptor apagado, la
 detectando automáticamente: eso es `creative_auto`; `creative_mode = true` en la configuración
 lo fuerza para cada tarea (A21).
 
-**Interruptores de enrutamiento y verificación.** **✦ Auto-route** (enviar cada tarea al modelo especialista cuyas etiquetas encajen) y **Post-edit verify** (ejecutar tu comando `auto_verify` tras cada tarea Auto) son casillas en la fila del compositor, junto a **✨ Creative**. La barra superior solo conserva el selector de perfil y el selector `EN | ES`.
+**Interruptores de enrutamiento y verificación.** **✦ Auto-delegate** (enviar cada tarea al modelo especialista cuyas etiquetas encajen) y **Post-edit verify** (ejecutar tu comando `auto_verify` tras cada tarea Auto) son casillas en la fila del compositor, junto a **✨ Creative**. La barra superior solo conserva el selector de perfil y el selector `EN | ES`.
 
 **Genera una imagen.** Con un perfil de imagen configurado, abre **Project ▾ → 🎨 Generate image…**, escribe un prompt, define opcionalmente tamaño, pasos, semilla o una ruta de guardado y haz clic en **Generate**. El archivo se guarda en `.pedacito/images/` y se previsualiza en el diálogo.
 
@@ -405,15 +405,15 @@ layout", el razonador toma "optimize the sorting algorithm".
    vacío para que lo decida la tarjeta del modelo: `pedacito calibrate` detecta etiquetas a partir del
    nombre del modelo, la biblioteca de arquitecturas y seis microsondas (SVG, matemáticas,
    traducción, SQL, testing/QA, planificación), y el formulario muestra lo que detectó.
-2. Activa el enrutamiento con la casilla **✦ Auto-route** de la barra superior (o
-   `auto_route_specialties = true` en la configuración).
+2. Activa la delegación con la casilla **✦ Auto-delegate** de la fila del compositor (o
+   `auto_route_specialties = true` en la configuración). Es delegación a modelos especialistas, no enrutamiento por modo de chat: la píldora **Auto-route** del compositor sigue eligiendo Ask, Task, Auto o Plan.
 
 Los cambios ocurren entre tareas, nunca a mitad de una investigación. En una sola GPU el
 modelo saliente se descarga antes de que cargue el especialista, así que ambos caben en la VRAM uno después del
 otro; con dos GPU (o con un especialista alojado) ambos permanecen cargados. El panel de Activity
 muestra qué especialista está en ejecución, y uno inalcanzable recurre al
-modelo activo con una advertencia. En la CLI: `--auto-route` por ejecución, `--no-auto-route`
-para anular la configuración.
+modelo activo con una advertencia. En la CLI: `--auto-delegate` por ejecución, `--no-auto-delegate`
+para anular la configuración. Los flags anteriores `--auto-route` / `--no-auto-route` siguen funcionando como alias de compatibilidad.
 
 ### A19. Explora y crea skills
 
@@ -923,7 +923,7 @@ Límites: 4 imágenes, 10 MB cada una.
 
 Escribe una tarea como de costumbre, o usa `/help`, `/keys`, `/status`, `/auto GOAL`
 (las ediciones de una sola pasada reciben primero una sugerencia de modo Task; `/auto! GOAL` fuerza el
-ciclo de varios pasos), `/plan`, `/consolidate`, `/profile`, `/auto-route`, `/think`,
+ciclo de varios pasos), `/plan`, `/consolidate`, `/profile`, `/auto-delegate` (alias `/auto-route`), `/think`,
 `/creative [on|off|auto]` (modo de diseño: on = cada tarea, auto = detectar tareas de diseño,
 off = ediciones quirúrgicas), `/apply`,
 `/image PROMPT` (genera una imagen con tu perfil de imagen), `/skills`, `/memory`, `/procs`, `/diff`, `/undo`, `/reset`, `/sidebar`,
@@ -1105,10 +1105,10 @@ explica cómo combinar los tamaños.
 
 Para enviar *tareas* completas a perfiles especialistas, etiqueta cada perfil con
 `specialties = ["coding", ...]` (o deja que `pedacito calibrate` detecte las etiquetas) y
-define `auto_route_specialties = true`, o pasa `--auto-route` a `ask`, `auto` o
-`new --complex`. Cada tarea se ejecuta entonces en el perfil que mejor coincide, cambiando solo
+define `auto_route_specialties = true`, o pasa `--auto-delegate` a `ask`, `auto` o
+`new --complex` (`--auto-route` sigue funcionando como alias). Cada tarea se ejecuta entonces en el perfil que mejor coincide, cambiando solo
 en los límites de tareas; en un servidor local el modelo anterior se descarga primero para que
-el siguiente quepa en la VRAM. `--no-auto-route` mantiene todo en el perfil
+el siguiente quepa en la VRAM. `--no-auto-delegate` (alias `--no-auto-route`) mantiene todo en el perfil
 activo. Un título de tarea con el prefijo `[specialty: TAG]` fuerza esa especialidad.
 
 ---

@@ -11,8 +11,8 @@ The docs and the built-in `how` index must keep pace with the code:
   config --upgrade, the masked Raw file tab, the MCP Servers tab, the
   Scout + Architect pairing form, the Project ▾ upkeep dialogs) are
   documented in the user-facing docs and in the how-cards;
-* the specialist auto-routing pass (--auto-route, the ✦ Auto-route
-  topbar toggle, the specialist-routing how-card) stays documented;
+* the specialist auto-delegation pass (--auto-delegate, the ✦ Auto-delegate
+  composer toggle, the specialist-routing how-card) stays documented;
 * the calibration/telemetry pass (calibrate --all, the hosted lockout,
   the architecture library, the telemetry ribbon and GUI footer) stays
   documented;
@@ -197,8 +197,8 @@ FEATURE_NEEDLES = [
     ("MCP Servers", "Settings MCP Servers tab"),
     ("Dual-GPU / Scout + Architect Pairing", "Profiles pairing form"),
     ("Create starter Scout & pair…", "Auto-Tune dual-GPU pairing"),
-    ("--auto-route", "specialist auto-routing flag"),
-    ("✦ Auto-route", "Auto-route topbar toggle"),
+    ("--auto-delegate", "specialist auto-delegation flag"),
+    ("✦ Auto-delegate", "Auto-delegate composer toggle"),
     ("calibrate --all", "calibrate --all batch"),
     ("Calibrate All Local Models", "Calibrate All menu item"),
     ("provider-table defaults", "hosted calibration lockout"),
@@ -286,8 +286,8 @@ def test_how_cards_cover_the_new_features():
     assert "***REDACTED***" in key_steps
     specialist = topics["specialist-routing"]
     spec_steps = " ".join(specialist["steps"])
-    assert "✦ Auto-route" in spec_steps
-    assert "--auto-route" in spec_steps
+    assert "✦ Auto-delegate" in spec_steps
+    assert "--auto-delegate" in spec_steps
     assert "[specialty: TAG]" in spec_steps
     assert "auto_route_specialties" in specialist["settings"]
     assert "specialties" in specialist["settings"]
