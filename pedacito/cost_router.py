@@ -1,0 +1,314 @@
+"""Cache-first hosted cost routing (WP-8006).
+
+The module is deliberately import-light: the registry and config helpers are
+imported inside functions, so ``import pedacito`` never pays for pricing or
+provider metadata until a hosted request actually asks for a route.
+
+Every decision is additive and safe by default. Local servers are never
+throttled, a flat-rate plan is never downgraded, and the active session model
+is only switched after reasoning effort has already been stepped down (a model
+switch would throw away a 90-95% warm prompt-prefix cache).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+# DeepSeek's published peak windows (Mon-Fri, UTC): 01:00-04:00 and
+# 06:00-10:00. Everything outside them, plus weekends and listed holidays, is
+# off-peak and 50% cheaper.
+_DEEPSEEK_PEAK_WINDOWS = ((1, 4), (6, 10))
+
+# The public reasoning-effort ladder, cheapest last. "default" is a real
+# config value but not a ladder rung: the router treats it as "high".
+_EFFORT_LADDER = ("max", "high", "medium", "low", "minimal")
+_DEFAULT_EFFORT_RUNG = "high"
+
+# Roles that always run on the cheap subagent model when one is configured.
+_CHEAP_ROLES = ("subagent", "scout")
+
+# Roles whose work is latency tolerant, so flex/batch tiers are acceptable.
+_LATENCY_TOLERANT_ROLES = ("eval", "audit")
+
+
+@dataclass(frozen=True)
+class CacheTTLStatus:
+    """Live warm/cold view of a provider's prompt-prefix cache."""
+
+    state: str                     # "warm" | "expiring" | "cold" | "local"
+    remaining_s: float
+    ttl_s: int
+    provider_id: str
+    last_hit_at: float
+
+
+@dataclass(frozen=True)
+class CostRoutingDecision:
+    """One cache-first routing decision, safe to log (no prompts/secrets)."""
+
+    selected_model: str
+    selected_effort: str
+    service_tier: str
+    disable_thinking: bool | None
+    use_explicit_cache: bool
+    cache_ttl: str
+    off_peak_active: bool
+    flat_rate_plan: bool
+    context_cliff_warning: str
+    reason: str
+
+
+def _as_utc(now_utc: datetime | None) -> datetime:
+    """Normalise an optional datetime to an aware UTC value."""
+    if now_utc is None:
+        return datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        return now_utc.replace(tzinfo=timezone.utc)
+    return now_utc.astimezone(timezone.utc)
+
+
+def is_deepseek_off_peak(now_utc: datetime | None = None,
+                         holidays_utc: set[str] | None = None) -> bool:
+    """True on Sat/Sun, listed UTC holidays, or Mon-Fri outside the peak
+    windows 01:00-04:00 and 06:00-10:00 UTC."""
+    now = _as_utc(now_utc)
+    if now.weekday() >= 5:
+        return True
+    if holidays_utc and now.date().isoformat() in holidays_utc:
+        return True
+    for start, end in _DEEPSEEK_PEAK_WINDOWS:
+        if start <= now.hour < end:
+            return False
+    return True
+
+
+def _provider_for(cfg):
+    from . import providers
+
+    return providers.provider_for(
+        str(getattr(cfg, "base_url", "") or ""),
+        str(getattr(cfg, "model", "") or ""))
+
+
+def _is_hosted(cfg) -> bool:
+    try:
+        from .config import is_hosted
+        return bool(is_hosted(cfg))
+    except Exception:
+        return False
+
+
+def cheap_subagent_model(cfg) -> str:
+    """The provider's configured cheap helper model, or ""."""
+    try:
+        return str(_provider_for(cfg).economics.cheap_subagent_model or "")
+    except Exception:
+        return ""
+
+
+def cache_status_for(cfg, last_hit_at: float,
+                     now_utc: datetime | None = None,
+                     ttl_s: int | None = None) -> CacheTTLStatus:
+    """Build a :class:`CacheTTLStatus` from the last observed cache hit.
+
+    Purely in-memory: the GUI calls this on every ``/api/state`` poll and no
+    disk read happens here.
+    """
+    provider = _provider_for(cfg)
+    ttl = int(ttl_s if ttl_s is not None
+              else (provider.economics.cache_ttl_seconds or 300))
+    ttl = max(1, ttl)
+    last = float(last_hit_at or 0.0)
+    pid = str(provider.id or "local")
+    if not _is_hosted(cfg):
+        return CacheTTLStatus("local", 0.0, ttl, pid, last)
+    if last <= 0:
+        return CacheTTLStatus("cold", 0.0, ttl, pid, last)
+    now = _as_utc(now_utc).timestamp()
+    remaining = ttl - (now - last)
+    if remaining <= 0:
+        return CacheTTLStatus("cold", 0.0, ttl, pid, last)
+    expiring_under = max(60.0, ttl * 0.25)
+    state = "expiring" if remaining <= expiring_under else "warm"
+    return CacheTTLStatus(state, round(float(remaining), 3), ttl, pid, last)
+
+
+def _current_effort(cfg) -> str:
+    effort = str(getattr(cfg, "reasoning_effort", "default") or "default")
+    return effort if effort in _EFFORT_LADDER else _DEFAULT_EFFORT_RUNG
+
+
+def _step_down_effort(effort: str) -> str:
+    try:
+        index = _EFFORT_LADDER.index(effort)
+    except ValueError:
+        return "medium"
+    return _EFFORT_LADDER[min(index + 1, len(_EFFORT_LADDER) - 1)]
+
+
+def _budget_pressure(cfg, cache_status: CacheTTLStatus | None,
+                     prompt_tokens: int) -> bool:
+    """Whether to spend a reasoning-effort rung before touching the model."""
+    optimization = str(getattr(cfg, "cost_optimization", "auto") or "auto")
+    if optimization.strip().lower() == "aggressive":
+        return True
+    try:
+        max_cost = float(getattr(cfg, "max_cost", 0) or 0)
+    except (TypeError, ValueError):
+        max_cost = 0.0
+    if max_cost <= 0:
+        return False
+    if cache_status is not None and cache_status.state in ("cold", "expiring"):
+        return True
+    try:
+        window = int(getattr(cfg, "context_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        window = 0
+    return bool(window and prompt_tokens >= window * 0.6)
+
+
+def _strip_background_suffixes(model: str, suffixes) -> str:
+    out = str(model or "")
+    for suffix in suffixes or ():
+        if suffix and out.endswith(suffix):
+            return out[:-len(suffix)]
+    return out
+
+
+def select_cost_route(
+    cfg,
+    *,
+    role: str = "worker",
+    background: bool = False,
+    prompt_tokens: int = 0,
+    is_reasoning_turn: bool = True,
+    cache_status: CacheTTLStatus | None = None,
+    now_utc: datetime | None = None,
+) -> CostRoutingDecision:
+    """Choose the cheapest safe model/effort/tier for one hosted request.
+
+    Ladder (never applied to local servers or flat-rate plans):
+    0. Flat-rate plans keep the active model and effort untouched.
+    1. Fresh subagents/scouts go to the provider's cheap helper model first.
+    2. A budget-pressured active session steps effort down before switching
+       its model, protecting the warm 90-95% prompt-prefix cache.
+    3. Latency-tolerant work may use flex/batch, with the Qwen non-stacking
+       cache-vs-batch comparison.
+    4. DeepSeek non-reasoning turns disable thinking; off-peak is reported.
+    5. A context-cliff warning fires at >= 85% of the provider's cliff.
+    """
+    provider = _provider_for(cfg)
+    econ = provider.economics
+    provider_id = str(provider.id or "")
+    optimization = str(getattr(cfg, "cost_optimization", "auto")
+                       or "auto").strip().lower()
+    plan = str(getattr(cfg, "provider_plan", "") or "").strip().lower()
+    flat_rate = plan in ("glm-coding-plan", "flat-rate")
+    current_model = str(getattr(cfg, "model", "") or "")
+    selected_model = current_model
+    selected_effort = _current_effort(cfg)
+    service_tier = "standard"
+    disable_thinking: bool | None = None
+    reasons: list[str] = []
+
+    if not _is_hosted(cfg):
+        return CostRoutingDecision(
+            selected_model=current_model, selected_effort=selected_effort,
+            service_tier="standard", disable_thinking=None,
+            use_explicit_cache=False, cache_ttl="5m", off_peak_active=False,
+            flat_rate_plan=False, context_cliff_warning="",
+            reason="local endpoint: hosted cost routing is disabled")
+
+    off_peak_active = bool(
+        provider_id == "deepseek" and is_deepseek_off_peak(now_utc))
+
+    if flat_rate:
+        # Flat-rate plans already pay one price: throttling only hurts quality.
+        reasons.append("flat-rate plan: keeping the active model and effort")
+    elif optimization == "off":
+        reasons.append("cost optimization off")
+    else:
+        # 1. Cheap helpers first: zero parent-cache loss.
+        if role in _CHEAP_ROLES and econ.cheap_subagent_model:
+            selected_model = str(econ.cheap_subagent_model)
+            reasons.append(f"{role}: cheap helper model")
+        # Kimi's 2x highspeed variants are pointless on background work.
+        if background and econ.avoid_background_suffixes:
+            stripped = _strip_background_suffixes(
+                selected_model, econ.avoid_background_suffixes)
+            if stripped != selected_model:
+                selected_model = stripped
+                reasons.append("background: dropped a highspeed suffix")
+        # 2. Effort step-down before a model switch on the active session.
+        if role not in _CHEAP_ROLES and _budget_pressure(
+                cfg, cache_status, prompt_tokens):
+            stepped = _step_down_effort(selected_effort)
+            if stepped != selected_effort:
+                selected_effort = stepped
+                reasons.append("budget pressure: stepped effort down first")
+        # 3. Latency-tolerant service tiers.
+        latency_tolerant = background or role in _LATENCY_TOLERANT_ROLES
+        explicit_tier = str(getattr(cfg, "service_tier", "auto")
+                            or "auto").strip().lower()
+        if explicit_tier in ("standard", "flex", "batch"):
+            service_tier = explicit_tier
+            reasons.append(f"explicit service_tier={explicit_tier}")
+        elif latency_tolerant:
+            # Qwen/DashScope: cache and batch do not stack, so a warm cache
+            # (60% read discount) can beat the 50% batch discount.
+            warm_cache_wins = (
+                not econ.batch_stacks_with_cache
+                and cache_status is not None
+                and cache_status.state == "warm"
+                and econ.cached_discount_pct >= econ.batch_discount_pct > 0)
+            if warm_cache_wins:
+                service_tier = "standard"
+                reasons.append("warm cache beats a non-stacking batch")
+            elif econ.flex_discount_pct > 0 and (
+                    econ.batch_discount_pct <= 0
+                    or econ.flex_discount_pct >= econ.batch_discount_pct):
+                service_tier = "flex"
+                reasons.append("latency-tolerant: flex tier")
+            elif econ.batch_discount_pct > 0:
+                service_tier = "batch"
+                reasons.append("latency-tolerant: batch tier")
+        # 4. DeepSeek non-reasoning turns save the hidden-thinking spend.
+        if provider_id == "deepseek" and econ.supports_thinking_toggle \
+                and not is_reasoning_turn:
+            disable_thinking = True
+            reasons.append("DeepSeek non-reasoning turn: thinking disabled")
+
+    # 5. Context cliff guard is advisory here; ContextManager performs the
+    # proactive EoCC compaction before the request crosses the cliff.
+    warning = ""
+    try:
+        cliff = int(econ.context_cliff_tokens or 0)
+    except (TypeError, ValueError):
+        cliff = 0
+    if cliff > 0 and prompt_tokens >= int(cliff * 0.85):
+        warning = (
+            f"{prompt_tokens:,} prompt tokens is >= 85% of "
+            f"{provider.label or provider_id or 'provider'}'s "
+            f"{cliff:,}-token price cliff; compacting before the next turn.")
+
+    use_explicit_cache = (optimization != "off"
+                          and str(provider.cache_mode) == "explicit")
+    cache_ttl = "5m"
+    want_ttl = str(getattr(cfg, "prompt_cache_ttl", "5m") or "5m")
+    if want_ttl == "1h" and (not provider.ttls or "1h" in provider.ttls):
+        cache_ttl = "1h"
+    if not reasons:
+        reasons.append("no cheaper safe route for this request")
+    return CostRoutingDecision(
+        selected_model=selected_model,
+        selected_effort=selected_effort,
+        service_tier=service_tier,
+        disable_thinking=disable_thinking,
+        use_explicit_cache=use_explicit_cache,
+        cache_ttl=cache_ttl,
+        off_peak_active=off_peak_active,
+        flat_rate_plan=flat_rate,
+        context_cliff_warning=warning,
+        reason="; ".join(reasons),
+    )

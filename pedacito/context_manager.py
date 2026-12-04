@@ -76,6 +76,75 @@ class ContextManager:
             ratio = float(getattr(self.cfg, "context_compaction_ratio", ratio))
         return self._tokens(messages) >= window * ratio
 
+    def _economics(self):
+        """This endpoint's hosted economics entry (never raises)."""
+        try:
+            from . import providers
+            return providers.provider_for(
+                str(getattr(self.cfg, "base_url", "") or ""),
+                str(getattr(self.cfg, "model", "") or "")).economics
+        except Exception:
+            from .providers import ProviderEconomics
+            return ProviderEconomics()
+
+    def _is_hosted(self) -> bool:
+        try:
+            from .config import is_hosted
+            return bool(is_hosted(self.cfg))
+        except Exception:
+            return False
+
+    def context_cliff_warning(self, prompt_tokens: int = 0) -> str:
+        """A non-empty warning at >= 85% of a provider's context price cliff."""
+        if not self._is_hosted():
+            return ""
+        try:
+            cliff = int(self._economics().context_cliff_tokens or 0)
+        except (TypeError, ValueError):
+            cliff = 0
+        if cliff <= 0:
+            return ""
+        threshold = int(cliff * 0.85)
+        if int(prompt_tokens or 0) < threshold:
+            return ""
+        return (f"prompt is {prompt_tokens:,} tokens, >= 85% of the "
+                f"{cliff:,}-token provider context cliff")
+
+    def maybe_context_cliff_compact(
+            self, messages: list[dict], prompt_tokens: int = 0, *,
+            anchors: dict | None = None,
+            summary_client: Any = None) -> "CompactionResult | None":
+        """Proactively EoCC-compact a hosted prompt before a price cliff.
+
+        Returns the compaction result when it fired, else ``None``. The
+        static ``messages[0:2]`` prefix stays byte-identical; the
+        ``context_cliff_guard`` event is emitted for the GUI/autopsy stream.
+        """
+        if str(getattr(self.cfg, "cost_optimization", "auto")
+               or "auto").strip().lower() == "off":
+            return None
+        tokens = int(prompt_tokens or 0) or self._tokens(messages)
+        warning = self.context_cliff_warning(tokens)
+        if not warning:
+            return None
+        result = self.compact(
+            messages, mode="eocc", anchors=anchors,
+            summary_client=summary_client)
+        try:
+            from . import events
+            events.get(getattr(self.cfg, "_root", None), self.cfg).emit(
+                "context_cliff_guard",
+                provider_id=self._provider(),
+                prompt_tokens=tokens,
+                cliff_tokens=int(self._economics().context_cliff_tokens or 0),
+                compacted=bool(result.compacted),
+                tokens_reclaimed=int(result.tokens_reclaimed),
+                prefix_preserved=bool(result.prefix_preserved),
+                message=warning)
+        except Exception:
+            pass
+        return result
+
     def _provider(self, provider: str = "") -> str:
         kind = str(provider or self.provider_kind
                    or getattr(self.cfg, "provider", "") or "").lower()

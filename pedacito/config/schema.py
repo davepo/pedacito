@@ -927,6 +927,23 @@ class Config:
     # every billable call and refusing unknown pricing, unknown usage, or
     # unbounded output. Default False keeps the legacy estimate-only `max_cost`.
     strict_cost_budget: bool = False
+    # Hosted cost optimization (WP-8006): "auto" applies the cache-first
+    # routing ladder only when it is safe, "aggressive" also steps reasoning
+    # effort down under budget pressure, "off" disables every hosted saving.
+    cost_optimization: str = "auto"
+    # Provider service tier preference: "auto" lets the cost router pick
+    # flex/batch for latency-tolerant work; an explicit value pins it.
+    service_tier: str = "auto"
+    # Flat-rate plan marker (e.g. "glm-coding-plan", "flat-rate"): never
+    # throttle or downgrade the active session model on these plans.
+    provider_plan: str = ""
+    # Hosted profiles spill verbose tool/test/grep observations to
+    # `.pedacito/scratch/` above this many characters instead of inflating
+    # billed input tokens (local profiles keep the larger default).
+    hosted_scratch_threshold_chars: int = 6000
+    # Optional per-role reply caps, keyed by call site / role, e.g.
+    # {"scout": 1024, "summarizer": 512, "subagent": 2048}.
+    role_max_tokens: dict[str, int] = field(default_factory=dict)
     # Quietly refresh the local models.dev provider catalog cache
     # (`model_catalog.json`, 24 h TTL) when probing or refreshing hosted
     # providers so context windows and pricing stay current. Never blocks
@@ -1441,7 +1458,7 @@ PROFILE_SECTION = "profiles"
 # table when it uses the named [mcp_servers.<name>] format and a tuple when it
 # uses the legacy list-of-command-strings format, so it is coerced specially.
 _TABLE_FIELDS = ("sampler", "roles", "hooks", "lsp_servers", "mcp_servers",
-                 "shell_allowlist_by_project")
+                 "shell_allowlist_by_project", "role_max_tokens")
 
 
 _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
@@ -1567,6 +1584,8 @@ _ENUM_FIELDS = {
     "web_search_provider": ("searxng", "brave", "tavily", "exa", "google",
                             "deepseek", "ddg"),
     "voice_backend": ("auto", "faster-whisper", "whisper-cpp", "off"),
+    "cost_optimization": ("auto", "aggressive", "off"),
+    "service_tier": ("auto", "standard", "flex", "batch"),
 }
 
 
