@@ -1710,6 +1710,30 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_pkg_eval.add_argument("--root", default=None)
     p_pkg_eval.add_argument("--json", action="store_true")
 
+    p_audit = sub.add_parser(
+        "audit",
+        help="security-review DAG: scan a repository and fix selected findings")
+    p_audit.add_argument("project", nargs="?", default=None,
+                         help="project to audit (default: current directory)")
+    p_audit.add_argument("--offline", action="store_true",
+                         help="deterministic pre-scan only; zero model calls")
+    p_audit.add_argument("--fix", nargs="+", default=[], metavar="ID",
+                         help="apply fixes for these finding ids inside an "
+                              "isolated git worktree (never the user's branch)")
+    p_audit.add_argument("--severity",
+                         choices=("critical", "high", "medium", "low"),
+                         default=None,
+                         help="only report findings at or above this severity")
+    p_audit.add_argument("--max-cost", type=float, default=1.0, metavar="FLOAT",
+                         help="cost ceiling for the agent DAG (USD)")
+    p_audit.add_argument("--max-minutes", type=float, default=15.0,
+                         metavar="FLOAT", help="wall-clock ceiling for the DAG")
+    p_audit.add_argument("--json", action="store_true",
+                         help="print the report (or patch result) as JSON")
+    p_audit.add_argument("--root", default=None)
+    p_audit.add_argument("--config", metavar="FILE")
+    p_audit.add_argument("--profile", metavar="NAME")
+
     p_import = sub.add_parser("import", help=t("cli.cmd.import"))
     p_import.add_argument("source", choices=("claude", "opencode", "pi", "cursor"))
     p_import.add_argument("project", nargs="?", default=".")
