@@ -1,0 +1,11 @@
+schema_version = 1
+name = "pedacito-security-audit"
+version = "0.8.0"
+kind = "bundle"
+description = "Declarative multi-agent security-review DAG: read-only recon, SAST, secrets/deps scan and a gated remediator."
+capabilities = ["prompts"]
+min_pedacito_version = "0.8.0"
+
+[assets]
+skills = ["skills"]
+commands = ["commands"]

@@ -1,0 +1,31 @@
+name = "security-audit"
+description = "Read-only multi-agent security review DAG (recon, sast, secrets/deps, triage)."
+max_cost_usd = 1.0
+max_minutes = 15
+max_parallel = 2
+
+[[nodes]]
+id = "recon"
+kind = "persona_task"
+persona = "sec-recon"
+prompt = "Reconnoiter the repository read-only and report findings as a JSON array of {severity, category, file, line, title, evidence, recommendation}."
+
+[[nodes]]
+id = "sast"
+kind = "persona_task"
+persona = "sec-sast"
+prompt = "Static analysis for injection, unsafe execution, path traversal and unsafe deserialization. Report findings as a JSON array."
+depends_on = ["recon"]
+
+[[nodes]]
+id = "secrets_deps"
+kind = "persona_task"
+persona = "sec-secrets-deps"
+prompt = "Hardcoded secrets and dependency hygiene. Report findings as a JSON array."
+depends_on = ["recon"]
+
+[[nodes]]
+id = "triage_sync"
+kind = "blackboard_sync"
+prompt = "Merge and deduplicate findings from every scanner."
+depends_on = ["sast", "secrets_deps"]
