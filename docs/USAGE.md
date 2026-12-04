@@ -205,7 +205,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Show a run's prompt budget and provenance: section order, token counts, counting method, hashes and dispositions. `--compare` diffs ids/hashes/counts against an earlier run; never prompt text |
 | `pedacito new DIR -t "..."` | Start a project from scratch |
 | `pedacito chat PROJ [--resume [ID]] [--persona NAME]` | Interactive session that keeps the index warm; resume the newest or a matching SessionStore session. (`--rpc` turns the session into a machine protocol; `--persona` applies a [persona](#personas)) |
-| `pedacito tui PROJ` | Split-screen terminal UI: transcript, live activity/plan sidebar, and a Context Meter / token burn / tok/s telemetry footer. `Shift+Tab` toggles Plan Mode; `/tree`, `/fork`, `/clone`, `/rewind`, `/plan`, and `/goal` are available; `--headless` is scriptable; `--screen-reader` gives linear output for screen readers ([details](#screen-reader-mode)) |
+| `pedacito tui PROJ` | Split-screen terminal UI: transcript, live activity/plan sidebar, and a Context Meter / token burn / tok/s telemetry footer. `Shift+Tab` toggles Plan Mode; `/tree`, `/fork`, `/branch` (alias `/switch`), `/clone`, `/rewind`, `/plan`, and `/goal` are available; `--headless` is scriptable; `--screen-reader` gives linear output for screen readers ([details](#screen-reader-mode)) |
 | `pedacito rpc [PROJ]` | JSONL-RPC over stdin/stdout for editors and other agents: one request per line, streamed events, steering, permission prompts, cancel -- index, profiles and session warm the whole time. `--events off` keeps only terminal frames; `--describe` prints the protocol and exits |
 | `pedacito acp [PROJ]` | Agent Client Protocol (JSON-RPC 2.0) over stdin/stdout: `initialize` (advertising protocol `0.5.2` and its capabilities), `session/new`, `session/prompt` with text/`@file`/image blocks, streamed `session/update` notifications and `session/request_permission` round-trips; the same warm engine as `rpc` |
 | `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions, with HTTP/SSE control, Blackboard and optional Permission Relay endpoints. Bearer-token authenticated; `--channels` selects configured relay channels |
@@ -1328,7 +1328,10 @@ branches, turn ids and checkpoint links. Until the first `ask`/`chat` run create
 `.pedacito/sessions.db`, `pdc tree` lists the legacy `.pedacito/sessions/*.md`
 logs (and the checkpoint count) and says when branching history starts. In the
 TUI, `/fork NAME [TURN_ID]`
-starts a branch at the current or named turn, `/clone [TURN_ID]` copies a
+starts a branch at the current or named turn and switches to it. `/branch`
+lists the latest session's branches (the active one is marked `*`), and
+`/branch NAME` (alias `/switch NAME`) switches to an existing branch and prints
+`switched to branch NAME`. `/clone [TURN_ID]` copies a
 lineage into a new session, and `/rewind TURN_ID` restores the matching
 checkpoint and transcript head together. Use `pdc chat PROJECT --resume [ID]`
 to resume the newest or a matching chat session, or `pdc ask PROJECT -t "..."

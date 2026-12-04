@@ -206,7 +206,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Muestra el presupuesto y la procedencia del prompt de una ejecución: orden de secciones, conteos de tokens, método de conteo, hashes y disposiciones. `--compare` compara ids/hashes/conteos con una ejecución anterior; nunca muestra texto del prompt |
 | `pedacito new DIR -t "..."` | Inicia un proyecto desde cero |
 | `pedacito chat PROJ [--resume [ID]] [--persona NAME]` | Sesión interactiva que mantiene caliente el índice; reanuda la sesión SessionStore más reciente o una coincidente. (`--rpc` convierte la sesión en un protocolo de máquina; `--persona` aplica una [persona](#personas)) |
-| `pedacito tui PROJ` | TUI en pantalla dividida: transcripción, barra lateral de actividad/plan en vivo y un pie de telemetría con Context Meter / consumo de tokens / tok/s. `Shift+Tab` activa Plan Mode; están disponibles `/tree`, `/fork`, `/clone`, `/rewind`, `/plan` y `/goal`; `--headless` permite usarla en scripts; `--screen-reader` da salida lineal para lectores de pantalla ([detalles](#modo-lector-de-pantalla)) |
+| `pedacito tui PROJ` | TUI en pantalla dividida: transcripción, barra lateral de actividad/plan en vivo y un pie de telemetría con Context Meter / consumo de tokens / tok/s. `Shift+Tab` activa Plan Mode; están disponibles `/tree`, `/fork`, `/branch` (alias `/switch`), `/clone`, `/rewind`, `/plan` y `/goal`; `--headless` permite usarla en scripts; `--screen-reader` da salida lineal para lectores de pantalla ([detalles](#modo-lector-de-pantalla)) |
 | `pedacito rpc [PROJ]` | JSONL-RPC por stdin/stdout para editores y otros agentes: una petición por línea, eventos en streaming, dirección, avisos de permiso, cancelación; el índice, los perfiles y la sesión permanecen calientes todo el tiempo |
 | `pedacito acp [PROJ]` | Protocolo Agent Client Protocol (JSON-RPC 2.0) por stdin/stdout: `initialize` (anuncia el protocolo `0.5.2` y sus capacidades), `session/new`, `session/prompt` con bloques de texto, `@file` e imagen, notificaciones `session/update` y respuestas de `session/request_permission`; el mismo motor caliente que `rpc` |
 | `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Daemon headless solo en loopback: un índice caliente y leases de modelo compartidos por sesiones de espacio de trabajo aisladas, con control HTTP/SSE, Blackboard y endpoints opcionales de Permission Relay. Autenticado con bearer token; `--channels` selecciona canales de retransmisión configurados |
@@ -1351,7 +1351,10 @@ ramas, ids de turnos y enlaces a checkpoints. Hasta que la primera ejecución de
 `ask`/`chat` cree `.pedacito/sessions.db`, `pdc tree` lista los registros
 heredados `.pedacito/sessions/*.md` (y el número de puntos de control) y avisa
 cuándo empieza el historial con ramas. En la TUI, `/fork NAME [TURN_ID]`
-crea una rama desde el turno actual o uno indicado, `/clone [TURN_ID]` copia
+crea una rama desde el turno actual o uno indicado y cambia a ella; `/branch`
+lista las ramas de la sesión más reciente (la activa aparece marcada con `*`) y
+`/branch NOMBRE` (alias `/switch NOMBRE`) cambia a una rama existente e imprime
+`switched to branch NOMBRE`. `/clone [TURN_ID]` copia
 una línea de conversación a una sesión nueva y `/rewind TURN_ID` restaura
 juntos el checkpoint correspondiente y el final de la transcripción. Usa
 `pdc chat PROJECT --resume [ID]` para reanudar la sesión de chat más reciente
