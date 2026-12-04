@@ -29,7 +29,8 @@ def test_voice_module_not_imported_eagerly():
             "assert 'faster_whisper' not in sys.modules and "
             "'pedacito.voice' not in sys.modules")
     result = subprocess.run([sys.executable, "-c", code], shell=False,
-                            capture_output=True, text=True, timeout=20)
+                            capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=20)
     assert result.returncode == 0, result.stderr
 
 

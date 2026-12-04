@@ -73,7 +73,8 @@ def test_v080_optional_voice_and_trace_lazy_loaded():
     env = safety.child_env(SimpleNamespace(scrub_env=False))
     done = subprocess.run(
         [sys.executable, "-c", probe], cwd=str(ROOT), env=env,
-        capture_output=True, text=True, timeout=120, shell=False, check=False)
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=120, shell=False, check=False)
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout.strip().splitlines()[-1]) == []
 
