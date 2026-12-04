@@ -1,14 +1,14 @@
 # Pedacito Canonical Dogfooding Prompt Library
 
 <!--
-last_audited_version: 0.7.1
-last_updated: 2026-12-03
-total_scenarios: 45
+last_audited_version: 0.8.0
+last_updated: 2026-12-04
+total_scenarios: 65
 -->
 
-- **last_audited_version:** `0.7.1`
-- **last_updated:** `2026-12-03`
-- **total_scenarios:** `45`
+- **last_audited_version:** `0.8.0`
+- **last_updated:** `2026-12-04`
+- **total_scenarios:** `65`
 
 > **Runner Instructions (for fast worker subagents such as `DeepSeek-V4.1-Flash`):**
 > Execute each scenario independently inside an isolated `/tmp/pdc_df_XXX` directory. Never modify the main repository checkout. Always isolate `XDG_CONFIG_HOME` and `XDG_STATE_HOME` inside `/tmp/pdc_df_XXX` when running commands that read or write user config/state. **On Windows also isolate `APPDATA` and `LOCALAPPDATA`** (e.g. `$env:APPDATA = "/tmp/pdc_df_XXX/AppData/Roaming"; $env:LOCALAPPDATA = "/tmp/pdc_df_XXX/AppData/Local"`): `pedacito/config/paths.py` resolves the user config, trust store and `how` corpus from those variables, not from the XDG ones, so an unisolated host `%APPDATA%\pedacito\config.toml` leaks `allow_shell`/`allow_write` into the sandbox. (If `pdc` or its dependencies are installed in Python user-site under `%APPDATA%\Python`, run from a virtualenv or add that site-packages dir to `PYTHONPATH`; otherwise changing `APPDATA` hides the installed modules.) Where a scenario needs a model server, the Sandbox Setup starts a tiny loopback mock OpenAI-compatible server (no external network or API key required). Record any failed assertion using the **Bug Report Entry Template** at the bottom of this file.
@@ -17,9 +17,9 @@ total_scenarios: 45
 
 ## Scenarios (`v0.4.0` – `v0.7.0`)
 
-### DF-001: Structured Edit Mode, Lean Prompt Profile & Atomic Syntax-Gate Rollback
+### DF-001: Structured Edit Mode, Lean Prompt Profile & Atomic Syntax-Gate Rollback [Updated in v0.8.0]
 - **Category:** Core Loop
-- **Introduced / Updated:** v0.4.2
+- **Introduced / Updated:** v0.4.2; updated v0.8.0
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_001 /tmp/pdc_df_001_logs && mkdir -p /tmp/pdc_df_001/.xdg_config /tmp/pdc_df_001/.xdg_state /tmp/pdc_df_001_logs
@@ -114,11 +114,39 @@ total_scenarios: 45
   sleep 0.4
   pdc ask /tmp/pdc_df_001 --config /tmp/pdc_df_001/cfg.toml --url "http://127.0.0.1:$PORT/v1" --model mock-7b -t "update add in calc.py" --apply --json > /tmp/pdc_df_001_logs/good.json
   kill "$SRV_PID" 2>/dev/null || true
+  python - <<'PY'
+  import json
+  from pathlib import Path
+  from pedacito import edits
+
+  root = Path("/tmp/pdc_df_001")
+  good = json.loads(Path("/tmp/pdc_df_001_logs/good.json").read_text(encoding="utf-8"))
+  assert good["ok"] is True and good["files_changed"] == ["calc.py"]
+  diff = good.get("diff", "")
+  assert "-    return a + b" in diff and "+    return a + b + 0" in diff
+  for line in diff.splitlines():
+      assert not (line.startswith("-    return a + b+") and "return a + b + 0" in line), diff
+
+  # No-trailing-newline edits must terminate cleanly with `\ No newline at end of file`.
+  no_nl = root / "no_nl.py"
+  no_nl.write_bytes(b"def mul(a: int, b: int) -> int:\n    return a * b")
+  [res] = edits.apply_edits(
+      root,
+      [edits.Edit("no_nl.py", "    return a * b", "    return a * b * 1")],
+      backup=False,
+  )
+  assert res.ok is True
+  lines = res.diff.splitlines()
+  assert "-    return a * b" in lines and "+    return a * b * 1" in lines
+  assert res.diff.count("\\ No newline at end of file") == 2
+  assert "-    return a * b+" not in res.diff
+  print("DIFF_WELL_FORMED_OK")
+  PY
   ```
 - **Pass Assertions:**
   - After the `bad_syntax` run, `/tmp/pdc_df_001/calc.py` still contains `return a + b` (syntax gate + atomic rollback prevented broken syntax from landing on disk), and `/tmp/pdc_df_001_logs/bad.json` reports `"ok": false` and `"files_changed": []`.
   - `/tmp/pdc_df_001_logs/bad.err` shows the validator's actual reason (`[last edit rejection: ...]`, e.g. the syntax error) instead of only `[no edit blocks in the reply]` + `ERROR: NOTHING APPLIED`.
-  - After the `good` run, `/tmp/pdc_df_001_logs/good.json` parses as a single JSON object with `"ok": true` and `"files_changed": ["calc.py"]`, and `calc.py` parses cleanly via `python -m py_compile /tmp/pdc_df_001/calc.py`.
+  - After the `good` run, `/tmp/pdc_df_001_logs/good.json` parses as a single JSON object with `"ok": true` and `"files_changed": ["calc.py"]`, `good.json["diff"]` is well-formed (removed `-...` and added `+...` lines are never concatenated on one physical line), `calc.py` parses cleanly via `python -m py_compile /tmp/pdc_df_001/calc.py`, and editing a file without a trailing newline emits clean `\ No newline at end of file` markers and applies cleanly (`DIFF_WELL_FORMED_OK`, exit `0`).
 - **Cleanup:** `rm -rf /tmp/pdc_df_001 /tmp/pdc_df_001_logs`
 
 ### DF-002: Byte-Identical KV-Cache Prefix & `pdc prompt --explain / --compare` Provenance
@@ -487,9 +515,9 @@ total_scenarios: 45
   - `/tmp/pdc_df_011/diag.zip` is created, exits `0`, and inspecting its entries confirms zero `.env`, zero `app.py` source, and zero `sk-ant-secret-` strings inside the ZIP.
 - **Cleanup:** `rm -rf /tmp/pdc_df_011`
 
-### DF-012: Zero-Node / Zero-CDN Offline Guarantees & Cold-Import Lazy-Loading Gate
+### DF-012: Zero-Node / Zero-CDN Offline Guarantees & Cold-Import Lazy-Loading Gate [Updated in v0.8.0]
 - **Category:** Core Loop
-- **Introduced / Updated:** v0.5.0
+- **Introduced / Updated:** v0.5.0 / v0.8.0
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_012 && mkdir -p /tmp/pdc_df_012
@@ -507,7 +535,8 @@ total_scenarios: 45
       text=True,
   )
   mods = set(json.loads(out.strip().splitlines()[-1]))
-  forbidden = ("webview", "unsloth", "mlx_lm", "llamafactory", "axolotl", "torch")
+  forbidden = ("webview", "unsloth", "mlx_lm", "llamafactory", "axolotl", "torch",
+               "faster_whisper", "pedacito.voice", "pedacito.trace_store")
   leaks = [m for m in mods if any(m == b or m.startswith(b + ".") for b in forbidden)]
   assert not leaks, f"Unexpected cold imports: {leaks}"
 
@@ -534,7 +563,7 @@ total_scenarios: 45
   ```
 - **Pass Assertions:**
   - Outputs `ZERO_BLOAT_OFFLINE_OK` and exits `0`.
-  - Cold-importing `pedacito` and `pedacito.cli` never loads `webview` or optional ML frameworks, and `gui/static/index.html` contains zero remote CDN references.
+  - Cold-importing `pedacito` and `pedacito.cli` never loads `webview`, optional ML frameworks, the v0.8 `faster_whisper` speech engine, `pedacito.voice`, or `pedacito.trace_store`, and `gui/static/index.html` contains zero remote CDN references.
 - **Cleanup:** `rm -rf /tmp/pdc_df_012`
 
 ### DF-013: SQLite `SessionStore` Branching, `pdc tree`, TUI `/fork`, `/clone` & `/rewind`
@@ -629,9 +658,9 @@ total_scenarios: 45
   - In `acp.jsonl`, `id:1` (`initialize`) succeeds; `id:2` (`session/new` with foreign `cwd`) returns a JSON-RPC error refusing the foreign directory; `id:3` (`session/new` with project `cwd`) succeeds with a `sessionId`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_015 /tmp/pdc_df_015_ext`
 
-### DF-016: Taint Quarantine (`taint_mode = "strict"`) & Read-Only MCP Server (`pdc mcp serve`)
+### DF-016: Taint Quarantine (`taint_mode = "strict"`) & Read-Only MCP Server (`pdc mcp serve`) [Updated in v0.8.0]
 - **Category:** Security & Guardrails
-- **Introduced / Updated:** v0.5.2
+- **Introduced / Updated:** v0.5.2 / v0.8.0
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_016 && mkdir -p /tmp/pdc_df_016/.xdg_config
@@ -667,7 +696,7 @@ total_scenarios: 45
 - **Pass Assertions:**
   - Python check prints `TAINT_STRICT_OK` verifying `taint_mode = "strict"` blocks `auto-safe` shell approval.
   - `pdc mcp serve --root ... --read-only` returns valid JSON-RPC responses on stdout listing only read-only tools (zero mutating tools exposed).
-  - The `initialize` reply's `serverInfo.version` equals the installed `pdc --version` / `pedacito.__version__` (`0.7.x`), not a hardcoded older string.
+  - The `initialize` reply's `serverInfo.version` equals the installed `pdc --version` / `pedacito.__version__` (`0.8.x`), not a hardcoded older string.
 - **Cleanup:** `rm -rf /tmp/pdc_df_016`
 
 ### DF-017: Static Plugin Registry (`pdc pkg registry`), SHA-256 Verification & Plain-HTTP Refusal
@@ -714,9 +743,9 @@ total_scenarios: 45
   - Plain `http://` registry URL fails non-zero (`HTTP_RC != 0`) with a clear refusal error.
 - **Cleanup:** `rm -rf /tmp/pdc_df_017`
 
-### DF-018: Stratified Multi-Language Scorecard (`pdc bench --scorecard --dry-run`) & `pdc tune --from-traces`
+### DF-018: Stratified Multi-Language Scorecard (`pdc bench --scorecard --dry-run`) & `pdc tune --from-traces` [Updated in v0.8.0]
 - **Category:** CLI
-- **Introduced / Updated:** v0.5.2
+- **Introduced / Updated:** v0.5.2 / v0.8.0
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_018 && mkdir -p /tmp/pdc_df_018/.pedacito/trajectories /tmp/pdc_df_018/.xdg_config
@@ -733,10 +762,32 @@ total_scenarios: 45
   ```bash
   pdc bench --scorecard --dry-run --tiers 4b-9b --languages python,typescript,rust,go --json > /tmp/pdc_df_018/scorecard_plan.json
   pdc tune /tmp/pdc_df_018 --from-traces --tier small --json > /tmp/pdc_df_018/tune.json
+  python - <<'PY'
+  from pedacito import scorecard, tiers
+  from pedacito.cli.parser import build_parser
+
+  # v0.8 size-agnostic bands are the canonical vocabulary and normalize onto
+  # the legacy scorecard buckets when written.
+  assert scorecard.SCORECARD_BANDS == tiers.BANDS == (
+      "<=14b", "15b-39b", "40b+", "hosted")
+  assert scorecard.normalize_scorecard_tier("<=14b") == "4b-9b"
+  assert scorecard.normalize_scorecard_tier("15b-39b") == "24b-32b-moe"
+  assert scorecard.normalize_scorecard_tier("40b+") == "24b-32b-moe"
+  assert scorecard.normalize_scorecard_tier("hosted") == "hosted-frontier"
+  assert scorecard.normalize_scorecard_tier("bogus") == ""
+
+  # The new EoCC-vs-legacy A/B switch is accepted by the eval parser.
+  ns = build_parser().parse_args(
+      ["eval", "--baseline", "base.json", "--compaction-ab",
+       "--tier-band", "15b-39b"])
+  assert ns.compaction_ab is True and ns.tier_band == "15b-39b"
+  print("BANDS_AND_COMPACTION_AB_OK")
+  PY
   ```
 - **Pass Assertions:**
   - `scorecard_plan.json` exits `0`, includes all four languages (`python`, `typescript`, `rust`, `go`) without requiring Node/cargo/go installed, and performs zero model calls.
   - `tune.json` exits `0`, performs a dry-run only, and any proposed diff targets strictly `.md`/`.txt` under `.pedacito/skills/` or `.pedacito/prompts/` (never `.py` source files).
+  - `BANDS_AND_COMPACTION_AB_OK` prints and exits `0`: the four v0.8 bands are canonical, normalize to the legacy scorecard buckets, and `--compaction-ab --tier-band 15b-39b` parses.
 - **Cleanup:** `rm -rf /tmp/pdc_df_018`
 
 ### DF-019: Remote Workspace Security (`pdc serve` Pairing/Read-Only/CSRF) & `pdc connect --dry-run` Option-Injection Refusal
@@ -1257,9 +1308,9 @@ total_scenarios: 45
   - `bad-pack.json` with a raw secret value in a non-credential field is refused (`BAD_IMP_RC == 2`).
 - **Cleanup:** `rm -rf /tmp/pdc_df_030`
 
-### DF-031: Screen-Reader TUI (`--screen-reader`, `/a11y`), 7 Interface Locales & WCAG AAA High-Contrast Themes
+### DF-031: Screen-Reader TUI (`--screen-reader`, `/a11y`), 7 Interface Locales & WCAG AAA High-Contrast Themes [Updated in v0.8.0]
 - **Category:** CLI
-- **Introduced / Updated:** v0.6.0
+- **Introduced / Updated:** v0.6.0 / v0.8.0
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_031 && mkdir -p /tmp/pdc_df_031/.xdg_config /tmp/pdc_df_031/.xdg_state
@@ -1270,15 +1321,36 @@ total_scenarios: 45
   ```bash
   printf "/a11y status\n/theme high_contrast_dark\n/lang fr\n/quit\n" | pdc --lang pt-br tui /tmp/pdc_df_031 --screen-reader --headless > /tmp/pdc_df_031/sr_tui.out
   python - <<'PY'
+  import json
+  from pathlib import Path
   from pedacito import i18n, themes
+
   assert set(i18n.SUPPORTED_LANGUAGES) >= {"en", "es", "fr", "de", "pt-br", "ja", "zh"}
   assert "high_contrast_dark" in themes.BUILTIN_THEMES and "high_contrast_light" in themes.BUILTIN_THEMES
+
+  # v0.8 added trace/voice/rate-limit/chat-mode/? Help labels. Every catalog
+  # carries the identical key set and every v0.8 label is non-empty.
+  codes = ("en", "es", "fr", "de", "pt-br", "ja", "zh")
+  locale_dir = Path(__import__("pedacito").__file__).parent / "locales"
+  catalogs = {code: json.loads((locale_dir / f"{code}.json").read_text(encoding="utf-8"))
+              for code in codes}
+  english = catalogs["en"]
+  v080_keys = sorted(
+      key for key in english
+      if key.startswith(("gui.voice.", "gui.rate_limit.", "gui.trace.",
+                         "gui.route.", "gui.help.")))
+  assert len(v080_keys) >= 80, len(v080_keys)
+  for code in codes:
+      assert set(catalogs[code]) == set(english), code
+      assert all(catalogs[code][key].strip() for key in v080_keys), code
+      assert i18n.t("gui.mode.pill_aria", lang=code).strip(), code
   print("LOCALES_AND_A11Y_OK")
   PY
   ```
 - **Pass Assertions:**
   - `sr_tui.out` emits linear `[STATUS]` lines without ANSI CSI box-drawing cursor movement escapes.
   - `LOCALES_AND_A11Y_OK` prints: all 7 locales (`en`, `es`, `fr`, `de`, `pt-br`, `ja`, `zh`) and both WCAG AAA high-contrast themes (`high_contrast_dark`, `high_contrast_light`) are registered.
+  - All seven v0.8 catalogs share one key set, contain at least 80 non-empty trace/voice/rate-limit/route/help labels, and the chat-mode pill ARIA label resolves in every language.
 - **Cleanup:** `rm -rf /tmp/pdc_df_031`
 
 ### DF-032: `pdc dataset` Trajectory Curation, Multi-Layer Redaction & 0-Byte Split Warning
@@ -1958,16 +2030,16 @@ total_scenarios: 45
   - `--effort` parses across all primary run commands, `model:effort` preserves model tags/URLs, `max_effort_level` clamps higher requests, transport payloads map cleanly, and `Ctrl+P`/`Ctrl+L` cycle profiles while idle and refuse mid-run.
 - **Cleanup:** `rm -rf /tmp/pdc_df_043`
 
-### DF-044: Independent `sandbox_mode` x `approval_policy`, `--sandbox-mode` CLI & Linux bwrap/Landlock + Seatbelt Parity
+### DF-044: Independent `sandbox_mode` x `approval_policy`, `--sandbox-mode` CLI & Linux bwrap/Landlock + Seatbelt Parity [Updated in v0.8.0]
 - **Category:** Security & Guardrails
-- **Introduced / Updated:** v0.7.1
+- **Introduced / Updated:** v0.7.1; updated v0.8.0
 - **Sandbox Setup:**
   ```bash
-  rm -rf /tmp/pdc_df_044 && mkdir -p /tmp/pdc_df_044/.git /tmp/pdc_df_044/home/.ssh /tmp/pdc_df_044/.xdg_config /tmp/pdc_df_044/.xdg_state
+  rm -rf /tmp/pdc_df_044 /tmp/pdc_df_044_home && mkdir -p /tmp/pdc_df_044/.git /tmp/pdc_df_044_home/.ssh /tmp/pdc_df_044/.xdg_config /tmp/pdc_df_044/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_044/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_044/.xdg_state
   mkdir -p /tmp/pdc_df_044/AppData/Roaming /tmp/pdc_df_044/AppData/Local
   export APPDATA=/tmp/pdc_df_044/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_044/AppData/Local
-  echo "machine x" > /tmp/pdc_df_044/home/.netrc
+  echo "machine x" > /tmp/pdc_df_044_home/.netrc
   cat > /tmp/pdc_df_044/.pedacito.toml <<'EOF'
   sandbox_mode = "off"
   EOF
@@ -1988,6 +2060,7 @@ total_scenarios: 45
   from pedacito.config import Config
 
   root = Path("/tmp/pdc_df_044")
+  home_dir = Path("/tmp/pdc_df_044_home")
 
   # 2. Untrusted .pedacito.toml cannot set sandbox_mode = "off"
   assert "sandbox_mode" in config_mod.EXEC_FIELDS
@@ -2014,16 +2087,28 @@ total_scenarios: 45
       os.environ.pop("PEDACITO_MANAGED_POLICY", None)
 
   # 6. Linux bwrap args + Landlock struct/mask + macOS seatbelt profile parity
+  #    Fake HOME/USERPROFILE lives in sibling /tmp/pdc_df_044_home (outside project root).
   old_home = os.environ.get("HOME")
   old_up = os.environ.get("USERPROFILE")
-  os.environ["HOME"] = str(root / "home")
-  os.environ["USERPROFILE"] = str(root / "home")
+  os.environ["HOME"] = str(home_dir)
+  os.environ["USERPROFILE"] = str(home_dir)
   try:
       ro_args = sandbox._bwrap_args(root, False, [], mode="read-only")
       assert ro_args[ro_args.index(str(root)) - 1] == "--ro-bind"
       assert "--unshare-net" in ro_args
-      assert str((root / "home" / ".ssh").resolve()) in ro_args
-      assert str((root / "home" / ".netrc").resolve()) in ro_args
+      ssh_resolved = str((home_dir / ".ssh").resolve())
+      netrc_resolved = str((home_dir / ".netrc").resolve())
+      assert ssh_resolved in ro_args
+      assert ro_args[ro_args.index(ssh_resolved) - 1] == "--tmpfs"
+      assert netrc_resolved in ro_args
+      assert ro_args[ro_args.index(netrc_resolved) - 2:ro_args.index(netrc_resolved)] == ["--ro-bind", "/dev/null"]
+
+      # Contract half 2: a .ssh inside the project root is intentionally skipped by _existing_secrets.
+      (root / ".ssh").mkdir(exist_ok=True)
+      dirs, _files = sandbox._existing_secrets(root)
+      resolved_dirs = {str(d) for d in dirs}
+      assert ssh_resolved in resolved_dirs
+      assert str((root / ".ssh").resolve()) not in resolved_dirs
   finally:
       if old_home is not None:
           os.environ["HOME"] = old_home
@@ -2049,8 +2134,8 @@ total_scenarios: 45
   ```
 - **Pass Assertions:**
   - `safe_cfg.txt` shows `permission_mode` pinned to `"plan"` and `sandbox_mode` pinned to `"read-only"`.
-  - Outputs `SANDBOX_PARITY_OK` and exits `0`, confirming `EXEC_FIELDS` trust gating, independent `sandbox_mode` x `approval_policy`, managed ceiling override, `bwrap` read-only + secret hiding, `seatbelt` deny-after-allow ordering, and 12-byte packed Landlock ABI layout.
-- **Cleanup:** `rm -rf /tmp/pdc_df_044`
+  - Outputs `SANDBOX_PARITY_OK` and exits `0`, confirming `EXEC_FIELDS` trust gating, independent `sandbox_mode` x `approval_policy`, managed ceiling override, `bwrap` read-only + secret hiding from sibling `/tmp/pdc_df_044_home` (`.ssh` via `--tmpfs`, `.netrc` via `--ro-bind /dev/null`) while intentionally skipping a `.ssh` inside `root` in `_existing_secrets(root)`, `seatbelt` deny-after-allow ordering, and 12-byte packed Landlock ABI layout.
+- **Cleanup:** `rm -rf /tmp/pdc_df_044 /tmp/pdc_df_044_home`
 
 ### DF-045: Fault Injection: MCP Codemode Budget/DoS Rejection, Malformed Skill Stats & `sandbox_linux` Fail-Closed Argv
 - **Category:** Fault Injection
@@ -2119,6 +2204,2111 @@ total_scenarios: 45
   - `SB_RC == 2` and `EF_RC == 2` on invalid `--sandbox-mode` / `--effort` values.
   - Outputs `FAULT_INJECTION_V071_OK` and exits `0`: MCP Codemode call caps and pre-allocation/DAG bombs fail cleanly with `ok=False`, malformed `skill_stats.json` recovers without crashing and stays capped at `MAX_SKILL_STATS_ENTRIES`, and `sandbox_linux._parse_argv` fails closed.
 - **Cleanup:** `rm -rf /tmp/pdc_df_045`
+
+---
+
+## Scenarios (`v0.8.0`)
+
+### DF-046: Execution Trace Inspector — Live Span Tree, KV Prefix Boundary, Redaction & GUI Trace Pop-Out
+- **Category:** GUI & pywebview
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_046 /tmp/pdc_df_046_escape
+  mkdir -p /tmp/pdc_df_046/.pedacito/events /tmp/pdc_df_046/.xdg_config /tmp/pdc_df_046/.xdg_state
+  mkdir -p /tmp/pdc_df_046/AppData/Roaming /tmp/pdc_df_046/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_046/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_046/.xdg_state
+  export APPDATA=/tmp/pdc_df_046/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_046/AppData/Local
+  python - <<'PY'
+  import json
+  from pathlib import Path
+  from pedacito import events, prompt_inspect
+
+  root = Path("/tmp/pdc_df_046")
+  secret = "pypi-" + "A" * 24
+  event_dir = root / ".pedacito" / events.EVENT_DIR
+  event_dir.mkdir(parents=True, exist_ok=True)
+  records = [
+      {"t": 1.0, "kind": "step", "session_id": "s1", "seq": 1,
+       "action": "read", "file": "a.py"},
+      {"t": 2.0, "kind": "step", "session_id": "s1", "seq": 2,
+       "action": "write", "file": "b.py"},
+      {"t": 2.5, "kind": "step", "session_id": "s1", "seq": 3,
+       "action": "read", "file": f"src/{secret}.py"},
+      {"t": 3.0, "kind": "gate_error", "session_id": "s1", "seq": 4,
+       "gate": "syntax", "file": "a.py"},
+      {"t": 4.0, "kind": "call", "session_id": "s1", "seq": 5,
+       "prompt_tokens": 100, "completion_tokens": 20, "cached_tokens": 40,
+       "model": "mock-7b", "provider": "local", "seconds": 0.5},
+      {"t": 5.0, "kind": "exit", "session_id": "s1", "seq": 6, "code": 1},
+  ]
+  (event_dir / "20260101-000000-1.jsonl").write_text(
+      "".join(json.dumps(record) + "\n" for record in records),
+      encoding="utf-8")
+
+  cap = prompt_inspect.PromptCapture(
+      model="mock-7b", root=root, run_id=None, session_id="s1",
+      schema_actions=("read", "done"))
+  cap.add("system:gather", "SYSTEM TEXT", disposition="kept", reason="pack=full")
+  cap.prefix_message_count = 2
+  cap.prefix_hash = "a" * 64
+  prompt_inspect.save_report(root, cap.report(), session_id="s1")
+  PY
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json, threading, types
+  from pathlib import Path
+  from pedacito import trace_store
+  from pedacito.gui import desktop, server
+
+  root = Path("/tmp/pdc_df_046")
+  secret = "pypi-" + "A" * 24
+  event_dir = root / ".pedacito" / "events"
+
+  trace = trace_store.build_execution_trace(root)
+  assert trace.version == trace_store.TRACE_SCHEMA_VERSION == 1
+  assert trace.run_id == "s1" and trace.prefix_hash == "a" * 64
+  assert trace.autopsy_category == "format_error"
+  kinds = {span.kind for span in trace.spans}
+  assert {"turn", "tool", "llm_call", "gate", "autopsy"} <= kinds
+  root_span = next(span for span in trace.spans if span.kind == "turn")
+  assert root_span.parent_id == ""
+  assert all(span.parent_id == root_span.span_id
+             for span in trace.spans if span.kind != "turn")
+  llm = next(span for span in trace.spans if span.kind == "llm_call")
+  assert (llm.tokens_in, llm.tokens_out, llm.cache_read_tokens) == (100, 20, 40)
+  assert llm.prefix_hash == "a" * 64 and llm.prefix_boundary_idx == 2
+
+  payload = trace_store.trace_to_dict(trace)
+  assert payload["kv_cache_hit_pct"] == 40.0
+  assert secret not in json.dumps(payload)
+
+  filtered = trace_store.build_execution_trace(root, kind_filter="tool")
+  assert filtered.spans and all(span.kind == "tool" for span in filtered.spans)
+  searched = trace_store.build_execution_trace(root, search="write")
+  assert searched.spans and all(
+      "write" in (span.name + span.summary) for span in searched.spans)
+  assert trace_store.build_execution_trace(
+      root, search="zzz-not-there").spans == ()
+
+  # A credential-shaped run id falls back to an empty, redacted trace.
+  missing = trace_store.build_execution_trace(root, run_id="sk-" + "b" * 40)
+  assert missing.spans == ()
+  assert "sk-" not in json.dumps(trace_store.trace_to_dict(missing))
+
+  # An event-directory symlink that escapes the project is never followed.
+  outside = root.with_name(root.name + "_escape")
+  outside.mkdir(exist_ok=True)
+  leak = outside / "leak.jsonl"
+  leak.write_text(json.dumps({
+      "t": 1.0, "kind": "step", "session_id": "evil", "seq": 1,
+      "action": "read", "file": f"{secret}.py"}) + "\n", encoding="utf-8")
+  link = event_dir / "escape.jsonl"
+  try:
+      link.symlink_to(leak)
+  except OSError:
+      link = None
+  if link is not None:
+      escaped = trace_store.build_execution_trace(root, run_id="escape")
+      assert escaped.spans == ()
+      assert escaped.autopsy_category == "unknown"
+      assert all(row["run_id"] != "evil"
+                 for row in trace_store.list_trace_runs(root))
+
+  # GUI run picker and read-only trace routes.
+  state = types.SimpleNamespace(root=root, session_id="s1",
+                                lock=threading.RLock())
+  old_state = server.STATE
+  server.STATE = state
+  try:
+      status, runs = server._trace_runs({})
+      assert status == 200 and runs["ok"] is True
+      assert runs["runs"] and runs["runs"][0]["run_id"] == "s1"
+      status, body = server._trace({"run": ["last"]})
+      assert status == 200 and body["ok"] is True
+      assert body["debug_report_ready"] is True
+      assert body["trace"]["autopsy_category"] == "format_error"
+      status, body = server._trace({"kind": ["tool"]})
+      assert status == 200 and all(
+          span["kind"] == "tool" for span in body["trace"]["spans"])
+      status, body = server._trace({"run": ["../bad"]})
+      assert status == 400 and body["ok"] is False
+      state.root = None
+      status, body = server._trace({"run": ["last"]})
+      assert status == 400 and body["ok"] is False
+      status, runs = server._trace_runs({})
+      assert status == 200 and runs == {"ok": True, "runs": []}
+  finally:
+      server.STATE = old_state
+
+  # The desktop shell allows the Trace view as a pop-out.
+  opened = []
+  desktop.webbrowser.open = lambda url, **kw: (opened.append(url) or True)
+  desktop.desktop_available = lambda: (False, "")
+  assert "trace" in desktop._POPOUT_VIEWS
+  bridge = desktop.DesktopBridge(base_url="http://127.0.0.1:1234")
+  result = bridge.popout_window("trace")
+  assert result["ok"] is True and result["view"] == "trace"
+  assert "view=trace" in result["url"]
+  assert bridge.popout_window("nope")["ok"] is False
+  print("TRACE_INSPECTOR_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `TRACE_INSPECTOR_OK` prints and exits `0`.
+  - The trace has one root `turn` span parenting every tool, gate, LLM and autopsy span; the LLM span surfaces `100` input tokens, `20` output tokens, `40` cached tokens, `kv_cache_hit_pct == 40.0`, prefix hash `a...` and `prefix_boundary_idx == 2`.
+  - The credential-shaped filename and run id never appear in the redacted JSON, and an escaping event-directory symlink yields an empty `unknown` trace when symlinks are available.
+  - `GET /api/trace/runs` and `GET /api/trace` return `200` with `debug_report_ready: true`; `../bad` and a closed project return `400`; the `trace` pop-out is allowed and an unknown view is refused.
+- **Cleanup:** `rm -rf /tmp/pdc_df_046 /tmp/pdc_df_046_escape`
+
+### DF-047: Creator Mode `pdc create-skill` / TUI `/create-skill`, Inert Hooks & `pdc package eval`
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_047
+  mkdir -p /tmp/pdc_df_047/.xdg_config /tmp/pdc_df_047/.xdg_state
+  mkdir -p /tmp/pdc_df_047/AppData/Roaming /tmp/pdc_df_047/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_047/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_047/.xdg_state
+  export APPDATA=/tmp/pdc_df_047/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_047/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  cd /tmp/pdc_df_047
+  pdc create-skill review-helper --prompt "Review REST handlers for missing auth" --json > created.json
+  pdc create-skill guarded-hook --kind hook --prompt "Never run automatically" --json > hook.json
+  printf 'Run ruff on changed files.\n' | pdc create-skill lint-helper --kind command --from-chat --json > piped.json
+  pdc create-skill user-helper --scope user --prompt "User scope helper" --json > user.json
+  pdc create-skill dry-run --kind codemod --prompt "rename foo to bar" --dry-run --json > dry.json
+  pdc create-skill CON --json > reserved.json 2> reserved.err || RESERVED_RC=$?
+  printf "/create-skill tui-helper --prompt 'Check TODO markers'\n/quit\n" | pdc tui /tmp/pdc_df_047 --headless --width 110 --height 30 > tui_create.out
+  pdc package eval /tmp/pdc_df_047/.pedacito/packages/review-helper --offline --json > eval.json
+  python - <<'PY'
+  import json
+  from pathlib import Path
+
+  root = Path("/tmp/pdc_df_047")
+  created = json.loads((root / "created.json").read_text(encoding="utf-8"))
+  hook = json.loads((root / "hook.json").read_text(encoding="utf-8"))
+  piped = json.loads((root / "piped.json").read_text(encoding="utf-8"))
+  user = json.loads((root / "user.json").read_text(encoding="utf-8"))
+  dry = json.loads((root / "dry.json").read_text(encoding="utf-8"))
+  evaluated = json.loads((root / "eval.json").read_text(encoding="utf-8"))
+
+  assert created["kind"] == "skill" and created["name"] == "review-helper"
+  assert created["reloaded"] is True and created["requires_trust"] is False
+  assert created["eval_report"]["verdict"] == "pass"
+  assert created["files_written"] == [
+      "pedacito-package.toml", "skills/review-helper/SKILL.md"]
+  assert (root / ".pedacito" / "packages" / "review-helper" /
+          "skills" / "review-helper" / "SKILL.md").is_file()
+
+  assert hook["kind"] == "hook" and hook["requires_trust"] is True
+  assert hook["reloaded"] is False
+  assert hook["audit_report"]["risk_level"] == "high"
+  assert not (root / ".pedacito" / "packages" / "guarded-hook" /
+              "hooks.toml").exists()
+
+  assert piped["kind"] == "command" and piped["reloaded"] is True
+  assert (root / ".pedacito" / "packages" / "lint-helper" /
+          "commands" / "lint-helper.md").is_file()
+
+  assert user["kind"] == "skill" and user["reloaded"] is True
+  user_target = user["target_path"].replace("\\", "/")
+  assert user_target.endswith("/pedacito/packages/user-helper")
+  assert "/.pedacito/packages/" not in user_target
+  assert (Path(user["target_path"]) / "skills" / "user-helper" /
+          "SKILL.md").is_file()
+
+  assert dry["audit_report"]["simulated"] is True
+  assert dry["eval_report"]["verdict"] == "unknown"
+  assert dry["reloaded"] is False and dry["requires_trust"] is True
+  assert not (root / ".pedacito" / "packages" / "dry-run").exists()
+
+  assert evaluated["package_name"] == "review-helper"
+  assert evaluated["mode"] == "offline" and evaluated["verdict"] == "pass"
+  assert evaluated["package_prompt_tokens"] > evaluated["baseline_prompt_tokens"]
+
+  tui_text = (root / "tui_create.out").read_text(encoding="utf-8", errors="replace")
+  assert "Created skill tui-helper" in tui_text
+  assert (root / ".pedacito" / "packages" / "tui-helper" /
+          "skills" / "tui-helper" / "SKILL.md").is_file()
+  print("CREATOR_MODE_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `created.json`, `hook.json`, `piped.json`, `user.json`, `dry.json` and `eval.json` are valid JSON and the Python check prints `CREATOR_MODE_OK`, exiting `0`.
+  - A prompt-only skill reloads (`reloaded: true`, `requires_trust: false`); a hook writes `hooks.toml.example` only, reloads nothing, and stays `requires_trust: true` with high risk. Generated code is never executed.
+  - `--from-chat` accepts piped text, `--scope user` writes only the user package store, `--dry-run` writes no directory, `pdc package eval` is an alias-compatible pass, and the headless TUI `/create-skill` writes and reloads `tui-helper`.
+  - The reserved Windows name `CON` exits `2` (`RESERVED_RC == 2`), prints `reserved Windows device name`, and creates no package directory.
+- **Cleanup:** `rm -rf /tmp/pdc_df_047`
+
+### DF-048: Security Audit DAG (`pdc audit --offline`), Selected-Finding Worktree Fix & Severity/Path Refusals
+- **Category:** Security & Guardrails
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_048 /tmp/pdc_df_048_out && mkdir -p /tmp/pdc_df_048/.xdg_config /tmp/pdc_df_048/.xdg_state /tmp/pdc_df_048_out
+  mkdir -p /tmp/pdc_df_048/AppData/Roaming /tmp/pdc_df_048/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_048/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_048/.xdg_state
+  export APPDATA=/tmp/pdc_df_048/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_048/AppData/Local
+  cd /tmp/pdc_df_048
+  cat > app.py <<'EOF'
+  import subprocess
+  subprocess.run('ls', shell=True)
+  eval('1 + 1')
+  EOF
+  cat > .env <<'EOF'
+  API_KEY=sk-live-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  EOF
+  git init -q
+  git config user.email dogfood@example.test
+  git config user.name dogfood
+  git add app.py .env
+  git commit -qm init
+  ```
+- **Execution Steps:**
+  ```bash
+  pdc audit /tmp/pdc_df_048 --offline --json > /tmp/pdc_df_048_out/audit.json
+  pdc audit /tmp/pdc_df_048 --offline --severity high --json > /tmp/pdc_df_048_out/audit_high.json
+  pdc audit /tmp/pdc_df_048 --offline --fix SEC-999 --json > /tmp/pdc_df_048_out/unknown.json || UNKNOWN_RC=$?
+  FIX_ID=$(python -c 'import json; d=json.load(open("/tmp/pdc_df_048_out/audit.json")); print(next(f["finding_id"] for f in d["findings"] if "shell=True" in f["title"]))')
+  pdc audit /tmp/pdc_df_048 --offline --fix "$FIX_ID" --json > /tmp/pdc_df_048_out/fix.json
+  python - <<'PY'
+  import json
+  from pathlib import Path
+  from pedacito import security_audit, workflow_dag
+  from pedacito.config import Config
+
+  root = Path("/tmp/pdc_df_048")
+  out = Path("/tmp/pdc_df_048_out")
+  audit = json.loads((out / "audit.json").read_text(encoding="utf-8"))
+  high = json.loads((out / "audit_high.json").read_text(encoding="utf-8"))
+  unknown = json.loads((out / "unknown.json").read_text(encoding="utf-8"))
+  fixed = json.loads((out / "fix.json").read_text(encoding="utf-8"))
+  secret = "sk-live-" + "a" * 30
+
+  assert audit["cost_usd"] == 0.0
+  assert audit["workflow_name"] == ""
+  assert audit["findings"]
+  assert all(finding["source_agent"] == "deterministic"
+             for finding in audit["findings"])
+  assert any("shell=True" in finding["title"] for finding in audit["findings"])
+  assert any(finding["category"] == "unsafe_exec" for finding in audit["findings"])
+  assert all(finding["finding_id"].startswith("SEC-")
+             for finding in audit["findings"])
+  assert all(finding["severity"] == "high" for finding in high["findings"])
+  assert secret not in json.dumps(audit)
+  assert "sk-liv" in json.dumps(audit)  # masked preview only
+
+  # Unknown IDs refuse cleanly, before creating a worktree or touching the gate.
+  assert unknown["error"].startswith("unknown finding id(s): SEC-999")
+  assert unknown["worktree_path"] == "" and unknown["worktree_branch"] == ""
+  assert unknown["files_changed"] == [] and unknown["verified_green"] is False
+
+  # The selected shell=True finding is fixed only in an isolated worktree.
+  assert fixed["error"] == "" and fixed["verified_green"] is True
+  assert fixed["files_changed"] == ["app.py"]
+  assert len(fixed["finding_ids"]) == 1 and fixed["finding_ids"][0].startswith("SEC-")
+  assert "-subprocess.run('ls', shell=True)" in fixed["diff"]
+  assert "+subprocess.run('ls', shell=False)" in fixed["diff"]
+  worktree = Path(fixed["worktree_path"])
+  assert worktree.is_dir() and (root / ".pedacito" / "worktrees") in worktree.parents
+  assert fixed["worktree_branch"].startswith("pedacito/sec-audit-")
+  assert "shell=True" in (root / "app.py").read_text(encoding="utf-8")
+  assert "shell=False" in (worktree / "app.py").read_text(encoding="utf-8")
+
+  # The bundled DAG is declarative and its scan nodes are read-only.
+  spec = workflow_dag.load_bundled_workflow(
+      "pedacito-security-audit", "security-audit")
+  assert [node.id for node in spec.nodes] == [
+      "recon", "sast", "secrets_deps", "triage_sync"]
+  assert workflow_dag.validate_workflow_dag(spec) == []
+  for name in ("sec-recon", "sec-sast", "sec-secrets-deps"):
+      persona = workflow_dag.bundled_persona(name, "pedacito-security-audit")
+      assert persona is not None and persona.read_only is True
+      assert persona.permission_mode == "plan"
+
+  # Unsafe finding paths are dropped, never read or remediated.
+  for bad in ("../escape.py", "/etc/passwd", "C:/windows/evil.py",
+              ".git/config", ".", "./", ".pedacito/x"):
+      assert security_audit._safe_finding_path(root, bad) == "", bad
+
+  # The v0.8 audit flags parse: severity, cost/time ceilings and selected IDs.
+  from pedacito.cli.parser import build_parser
+  ns = build_parser().parse_args([
+      "audit", ".", "--offline", "--severity", "high",
+      "--max-cost", "0.5", "--max-minutes", "12", "--fix", "SEC-001"])
+  assert ns.offline is True and ns.severity == "high"
+  assert ns.max_cost == 0.5 and ns.max_minutes == 12.0
+  assert ns.fix == ["SEC-001"]
+
+  # Plan mode refuses remediation before any worktree write.
+  report = security_audit.run_security_audit(root, Config(), offline=True)
+  cfg = Config()
+  cfg.permission_mode = "plan"
+  refused = security_audit.remediate_findings(
+      root, cfg, report, [report.findings[0].finding_id])
+  assert refused.error and "plan" in refused.error
+  assert refused.worktree_path == ""
+  print("AUDIT_DAG_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `audit.json` exits `0` with zero model calls (`cost_usd == 0.0`, empty `workflow_name`), deterministic `SEC-*` findings for `shell=True`/`eval`, and the raw API key is absent while a masked `sk-liv...` preview remains.
+  - `--severity high` returns only high findings. `--fix SEC-999` exits `1` (`UNKNOWN_RC == 1`) with `unknown finding id(s)` and no worktree metadata.
+  - The selected `shell=True` fix exits `0`, reports `verified_green: true`, sets `diff` to `shell=False`, leaves the main `app.py` untouched, and writes the change under `.pedacito/worktrees/` on branch `pedacito/sec-audit-*`.
+  - The starter DAG has `recon -> sast/secrets_deps -> triage_sync`, scan personas are read-only, protected/traversal paths are rejected, and plan mode refuses remediation. `AUDIT_DAG_OK` prints.
+  - `pdc audit` parses `--offline`, `--severity`, `--max-cost`, `--max-minutes` and `--fix ID...`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_048 /tmp/pdc_df_048_out`
+
+### DF-049: Local Voice (`/voice`, Dictate API), `whisper_cpp_bin` Trust Gate & Bad-Audio Faults
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_049 && mkdir -p /tmp/pdc_df_049/.xdg_config /tmp/pdc_df_049/.xdg_state
+  mkdir -p /tmp/pdc_df_049/AppData/Roaming /tmp/pdc_df_049/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_049/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_049/.xdg_state
+  export APPDATA=/tmp/pdc_df_049/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_049/AppData/Local
+  cat > /tmp/pdc_df_049/whisper-cli <<'EOF'
+  #!/bin/sh
+  printf 'dictated local words'
+  EOF
+  chmod +x /tmp/pdc_df_049/whisper-cli
+  python - <<'PY'
+  import wave
+  from pathlib import Path
+  path = Path("/tmp/pdc_df_049/clip.wav")
+  with wave.open(str(path), "wb") as stream:
+      stream.setnchannels(1)
+      stream.setsampwidth(2)
+      stream.setframerate(16000)
+      stream.writeframes(b"\0\0" * 1600)
+  PY
+  cat > /tmp/pdc_df_049/.pedacito.toml <<'EOF'
+  voice_backend = "whisper-cpp"
+  voice_model = "ggml-test.bin"
+  whisper_cpp_bin = "/tmp/pdc_df_049/whisper-cli"
+  EOF
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  from pathlib import Path
+  from pedacito import config
+
+  root = Path("/tmp/pdc_df_049")
+  cfg = config.load(root=root, require_hardware=False, warn_budgets=False,
+                    upgrade_user_config=False, use_env=False)
+  assert cfg.voice_backend == "whisper-cpp"
+  assert cfg.whisper_cpp_bin == "", "untrusted project must not set whisper_cpp_bin"
+  print("UNTRUSTED_WHISPER_OK")
+  PY
+  pdc trust /tmp/pdc_df_049 --yes
+  printf "/voice status\n/voice /tmp/pdc_df_049/clip.wav\n/quit\n" | pdc tui /tmp/pdc_df_049 --headless --width 110 --height 30 > /tmp/pdc_df_049/tui_voice.out
+  python - <<'PY'
+  import base64, sys
+  from pathlib import Path
+  from pedacito import config, voice
+  from pedacito.gui import server
+
+  root = Path("/tmp/pdc_df_049")
+  cfg = config.load(root=root, require_hardware=False, warn_budgets=False,
+                    upgrade_user_config=False, use_env=False)
+  assert cfg.whisper_cpp_bin.endswith("whisper-cli")
+  assert cfg.voice_model == "ggml-test.bin"
+  status = voice.voice_status(cfg)
+  assert status.available is True and status.backend == "whisper-cpp"
+
+  result = voice.transcribe_wav(root / "clip.wav", cfg)
+  assert result.ok is True and result.text == "dictated local words"
+  assert result.backend == "whisper-cpp"
+  assert "faster_whisper" not in sys.modules
+
+  bad = root / "bad.wav"
+  bad.write_bytes(b"not a wav")
+  assert voice.transcribe_wav(bad, cfg).ok is False
+  missing = voice.transcribe_wav(root / "missing.wav", cfg)
+  assert missing.ok is False and "missing" in missing.error.lower()
+
+  old_cfg = server.STATE.cfg
+  server.STATE.cfg = cfg
+  try:
+      code, body = server.GET_ROUTES["/api/voice/status"]({}, None)
+      assert code == 200 and body["available"] is True
+      code, body = server.POST_ROUTES["/api/voice/transcribe"](
+          {}, {"audio": base64.b64encode((root / "clip.wav").read_bytes()).decode("ascii")})
+      assert code == 200 and body["ok"] is True
+      assert body["text"] == "dictated local words"
+      code, body = server.POST_ROUTES["/api/voice/transcribe"](
+          {}, {"audio": "not-base64!"})
+      assert code == 400 and body["ok"] is False
+  finally:
+      server.STATE.cfg = old_cfg
+
+  tui_text = (root / "tui_voice.out").read_text(encoding="utf-8", errors="replace")
+  flat = " ".join(tui_text.replace("\u2502", " ").split())
+  assert "Local voice: available" in flat
+  assert "dictated local words" in flat
+  assert "not sent to a model" in flat
+  print("VOICE_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - Before `pdc trust`, the project `.pedacito.toml` is rejected for `whisper_cpp_bin` and `UNTRUSTED_WHISPER_OK` prints; after `pdc trust --yes`, `VOICE_OK` prints and the explicit whisper.cpp binary is used.
+  - The TUI `/voice status` reports the local backend as available and `/voice clip.wav` inserts `dictated local words` while stating it was not sent to a model.
+  - `voice_status` and `transcribe_wav` succeed offline via the configured binary, optional `faster_whisper` stays unimported, and missing/invalid WAV files return clean `ok: false` errors.
+  - `GET /api/voice/status` returns `200`, `POST /api/voice/transcribe` transcribes base64 WAV audio with `200`, and malformed base64 returns `400` without leaking a temp path.
+- **Cleanup:** `rm -rf /tmp/pdc_df_049`
+
+### DF-050: Rate-Limit Cooldown Parking, Opt-In `auto_resume_rate_limits` & GUI Auto-Continue Toggle
+- **Category:** Fault Injection
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_050 && mkdir -p /tmp/pdc_df_050/.xdg_config /tmp/pdc_df_050/.xdg_state
+  mkdir -p /tmp/pdc_df_050/AppData/Roaming /tmp/pdc_df_050/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_050/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_050/.xdg_state
+  export APPDATA=/tmp/pdc_df_050/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_050/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import time
+  from pathlib import Path
+  from pedacito import daemon, journal
+  from pedacito.config import Config
+  from pedacito.gui import server
+
+  root = Path("/tmp/pdc_df_050")
+  assert Config().auto_resume_rate_limits is False
+
+  # A pause is durable and discoverable until its matching resume record.
+  task = journal.TaskJournal(root, "task", session_id="ses")
+  record = task.record_pause(
+      "provider cooldown", provider="example", retry_after_s=30,
+      reset_at=123.0, resume_payload={"task": "continue"})
+  assert record.kind == "rate_limit_pause" and record.durable
+  pending = journal.find_paused_tasks(root)
+  assert pending and pending[0]["provider"] == "example"
+  task.append("rate_limit_resume", provider="example")
+  assert journal.find_paused_tasks(root) == []
+  records = journal.read_journal(task.path)
+  assert [r.kind for r in records] == ["rate_limit_pause", "rate_limit_resume"]
+  task.close()
+
+  def daemon_session(base, runner, enabled):
+      project = base / ("project-" + str(enabled))
+      project.mkdir(parents=True)
+      srv = daemon.DaemonServer(state_dir=base / ("state-" + str(enabled)),
+                                runner=runner)
+      srv.start()
+      ws = srv.create_session(project)
+      ws.task = "resume task"
+      ws.state = "paused_rate_limit"
+      ws.auto_resume_rate_limits = enabled
+      ws.ctx.cfg.auto_resume_rate_limits = enabled
+      ws.rate_limit_reset_at = time.time() - 0.1
+      return srv, ws
+
+  # Opted in: an expired cooldown resumes the same task once.
+  calls = []
+  srv, ws = daemon_session(
+      root / "enabled",
+      lambda ctx, task, apply_: calls.append(task) or {"reply": "ok"}, True)
+  try:
+      deadline = time.monotonic() + 5
+      while time.monotonic() < deadline and not calls:
+          time.sleep(0.05)
+      assert calls == ["resume task"], calls
+  finally:
+      srv.stop()
+
+  # Default off: the task stays parked even after the reset time passes.
+  srv2, ws2 = daemon_session(root / "disabled", lambda *args: None, False)
+  try:
+      time.sleep(1.7)
+      assert ws2.state == "paused_rate_limit"
+  finally:
+      srv2.stop()
+
+  # GUI toggle writes the live config and publishes the change.
+  old_cfg = server.STATE.cfg
+  try:
+      server.STATE.cfg = Config(auto_resume_rate_limits=False)
+      published = []
+      original_publish = server.STATE.bus.publish
+      server.STATE.bus.publish = lambda kind, **payload: (
+          published.append((kind, payload))
+          or original_publish(kind, **payload))
+      try:
+          status, body = server.POST_ROUTES["/api/rate-limit/auto-resume"](
+              {}, {"enabled": True})
+          assert status == 200 and body["auto_resume_rate_limits"] is True
+          assert server.STATE.cfg.auto_resume_rate_limits is True
+          assert ("rate_limit_auto_resume", {"enabled": True}) in published
+          status, body = server.POST_ROUTES["/api/rate-limit/auto-resume"](
+              {}, {"enabled": "yes"})
+          assert status == 400 and body["ok"] is False
+      finally:
+          server.STATE.bus.publish = original_publish
+  finally:
+      server.STATE.cfg = old_cfg
+  print("RATE_LIMIT_RESUME_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `RATE_LIMIT_RESUME_OK` prints and exits `0`; `auto_resume_rate_limits` defaults to `false`.
+  - A rate-limit pause is durable (`record_pause`), listed by `journal.find_paused_tasks`, and cleared only by a matching `rate_limit_resume` record.
+  - With the opt-in enabled an expired cooldown resumes the parked task exactly once (`["resume task"]`); with the default disabled the session stays `paused_rate_limit`.
+  - `POST /api/rate-limit/auto-resume` with a boolean returns `200`, updates the live config, publishes `rate_limit_auto_resume`, and rejects a non-boolean body with `400`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_050`
+
+### DF-051: Default-On EoCC Compaction, Byte-Identical Prefix, SessionStore Archive & Size-Agnostic Bands
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_051 && mkdir -p /tmp/pdc_df_051/.pedacito /tmp/pdc_df_051/.xdg_config /tmp/pdc_df_051/.xdg_state
+  mkdir -p /tmp/pdc_df_051/AppData/Roaming /tmp/pdc_df_051/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_051/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_051/.xdg_state
+  export APPDATA=/tmp/pdc_df_051/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_051/AppData/Local
+  cat > /tmp/pdc_df_051/PLAN.md <<'EOF'
+  - [x] reproduce the bug
+  - [ ] apply the fix
+  EOF
+  cat > /tmp/pdc_df_051/.pedacito/micro_facts.json <<'EOF'
+  {"stack": "flask", "test_cmd": "pytest"}
+  EOF
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json
+  from pathlib import Path
+  from types import SimpleNamespace
+  from pedacito import evalrun, fold, tiers
+  from pedacito.config import Config
+  from pedacito.context_manager import (
+      ContextManager, SingleActionCompactor, eocc_thresholds)
+  from pedacito.loop import context as loop_context
+  from pedacito.session_store import SessionStore
+
+  root = Path("/tmp/pdc_df_051")
+  cfg = Config()
+  assert cfg.short_context_compaction is True
+  assert cfg.compaction_regime == "eocc"
+  ceiling, trigger = eocc_thresholds(cfg)
+  assert ceiling > 0 and trigger > 0
+
+  def band(model, **kw):
+      item = Config()
+      item.model = model
+      for key, value in kw.items():
+          setattr(item, key, value)
+      return tiers.resolve_model_band(item)
+
+  b14 = band("qwen2.5-coder-7b", context_tokens=16384)
+  assert (b14.band, b14.eocc_ceiling_tokens, b14.eocc_trigger_tokens) == (
+      "<=14b", 16384, 12288)
+  b27 = band("gemma-3-27b", context_tokens=32768)
+  assert b27.band == "15b-39b"
+  assert (b27.eocc_ceiling_tokens, b27.eocc_trigger_tokens) == (24576, 18432)
+  b35 = band("qwen3-35b-a3b", context_tokens=32768)
+  assert b35.band == "15b-39b" and b35.is_moe is True
+  assert (b35.total_params_b, b35.active_params_b) == (35.0, 3.0)
+  b70 = band("llama-3.3-70b", context_tokens=65536)
+  assert b70.band == "40b+"
+  assert (b70.eocc_ceiling_tokens, b70.eocc_trigger_tokens) == (32768, 24576)
+  hosted = Config()
+  hosted.base_url = "https://api.openai.com/v1"
+  hosted.context_tokens = 128000
+  hosted_band = tiers.resolve_model_band(hosted)
+  assert hosted_band.band == "hosted"
+  assert (hosted_band.eocc_ceiling_tokens,
+          hosted_band.eocc_trigger_tokens) == (32768, 24576)
+  capped = Config()
+  capped.context_tokens = 8192
+  capped.eocc_ceiling_tokens = 100000
+  capped.eocc_trigger_tokens = 90000
+  capped_band = tiers.resolve_model_band(capped)
+  assert capped_band.eocc_ceiling_tokens <= 8192
+  assert capped_band.eocc_trigger_tokens <= capped_band.eocc_ceiling_tokens
+  assert tiers.BANDS == ("<=14b", "15b-39b", "40b+", "hosted")
+
+  # EoCC rewrites messages[2:], injects anchors, excludes security state, and
+  # leaves messages[0:2] byte-identical.
+  manager = ContextManager(Config(
+      taint_mode="strict", approval_policy="ask",
+      permission_mode="danger", sandbox_mode="danger"))
+  messages = [
+      {"role": "system", "content": "stable system prompt"},
+      {"role": "user", "content": "stable map and task"},
+  ]
+  for index in range(4):
+      messages.append({"role": "assistant",
+                       "content": f'{{"action":"read","file":"f{index}.py"}}'})
+      messages.append({"role": "user",
+                       "content": f"RESULT:\n{index} " + "padding " * 40})
+  prefix_bytes = json.dumps(
+      messages[:2], sort_keys=True, separators=(",", ":")).encode("utf-8")
+  prefix_digest = manager.prefix_hash(messages)
+  result = manager.compact(messages, mode="eocc", anchors={
+      "user_goal": "fix the login bug",
+      "plan_progress": "- [x] reproduce\n- [ ] fix",
+      "micro_facts": {"stack": "flask"},
+      "modified_files": ["src/login.py"],
+      "diff_stat": "1 file changed, +2 -1",
+      "recent_failures": ["FAILED tests/test_login.py::test_submit"],
+      "continuation": {"current_hypothesis": "bad label wiring",
+                       "immediate_next_step": "rewrite labels"},
+  })
+  assert result.compacted is True and result.prefix_preserved is True
+  assert result.prefix_hash_before == result.prefix_hash_after
+  assert manager.prefix_hash(messages) == prefix_digest
+  assert json.dumps(messages[:2], sort_keys=True,
+                    separators=(",", ":")).encode("utf-8") == prefix_bytes
+  brief = messages[3]["content"]
+  assert "fix the login bug" in brief
+  assert "src/login.py" in brief
+  assert "FAILED tests/test_login.py::test_submit" in brief
+  assert "current_hypothesis" in brief
+  for token in ("strict", "danger", "approval_policy",
+                "permission_mode", "sandbox_mode"):
+      assert token not in brief, token
+
+  # SAC is opt-in and also preserves the prefix.
+  compactor = SingleActionCompactor(goal="fix login")
+  compactor.update(known_facts=["login is in src/login.py"],
+                   last_action_outcome="read src/login.py",
+                   next_step="edit the handler")
+  sac_messages = [
+      {"role": "system", "content": "stable system prompt"},
+      {"role": "user", "content": "stable map and task"},
+      {"role": "assistant", "content": "old"},
+      {"role": "user", "content": "old result"},
+  ]
+  sac_prefix = manager.prefix_hash(sac_messages)
+  compactor.reset_messages(sac_messages)
+  assert manager.prefix_hash(sac_messages) == sac_prefix
+  assert sac_messages[3]["content"].startswith(fold.SAC_STATE_HEAD)
+  sac_result = manager.compact(
+      sac_messages, mode="sac",
+      sac_state={"goal": "fix login", "next_step": "run tests"})
+  assert sac_result.compacted is True and sac_result.prefix_preserved is True
+  assert manager.prefix_hash(sac_messages) == sac_prefix
+
+  # Legacy/off regimes do not run EoCC.
+  class Client:
+      def estimate_tokens(self, text):
+          return max(1, len(str(text or "")) // 4)
+
+  class Agent:
+      def __init__(self, cfg):
+          self.cfg = cfg
+          self.fold_count = 0
+          self._lossy = False
+          self._gather_task = "fix the login bug"
+          self._changed_files = ["src/login.py"]
+          self._sac_state = None
+          self._failed_hypotheses = []
+          self.events = []
+      def _emit(self, kind, **fields):
+          self.events.append((kind, fields))
+      def _hook(self, name, **fields):
+          self.events.append((f"hook:{name}", fields))
+
+  for regime in ("legacy", "off"):
+      legacy_cfg = Config()
+      legacy_cfg.compaction_regime = regime
+      sample = [
+          {"role": "system", "content": "s"},
+          {"role": "user", "content": "u"},
+          {"role": "assistant", "content": "a"},
+          {"role": "user", "content": "r"},
+      ]
+      assert loop_context.maybe_eocc_compact(
+          Agent(legacy_cfg), sample, Client()) is False
+
+  # The live loop archives the replaced segment losslessly for /tree/rewind.
+  from pedacito import session_ctx
+  with SessionStore(root) as store:
+      session = store.create_session(title="compaction test")
+      store.append_turn(session.session_id, "user", "please fix the login bug")
+      store.append_turn(session.session_id, "assistant", '{"action":"read"}')
+      store.append_turn(session.session_id, "user", "RESULT: ...")
+      session_id = session.session_id
+
+  session_ctx.current_session = lambda: SimpleNamespace(session_id=session_id)
+  live_cfg = Config()
+  live_cfg._root = str(root)
+  live_cfg.eocc_ceiling_tokens = 100_000
+  live_cfg.eocc_trigger_tokens = 1
+  live_agent = Agent(live_cfg)
+  live_messages = [
+      {"role": "system", "content": "stable system prompt"},
+      {"role": "user", "content": "stable map and task"},
+  ]
+  for index in range(4):
+      live_messages.append({"role": "assistant",
+                            "content": f'{{"action":"read","file":"f{index}.py"}}'})
+      live_messages.append({"role": "user",
+                            "content": f"RESULT:\n{index} " + "padding " * 40})
+  assert loop_context.maybe_eocc_compact(
+      live_agent, live_messages, Client()) is True
+  with SessionStore(root) as store:
+      archives = store.list_compaction_archives(session_id)
+      assert len(archives) == 1
+      archive = archives[0]
+      assert archive.regime == "eocc"
+      assert archive.handoff_brief and archive.prefix_hash
+      assert archive.tokens_before > 0 and archive.tokens_after > 0
+      assert len(json.loads(archive.archived_messages_json)) == 8
+      assert store.count_compaction_archives(session_id) == 1
+      assert "compaction_archives: 1" in store.render_tree(
+          session_id, ascii_only=True)
+
+  # The eval A/B gate is pure and available across every band.
+  from pedacito.cli.parser import build_parser
+  ns = build_parser().parse_args([
+      "eval", "--baseline", "base.json", "--compaction-ab",
+      "--tier-band", "15b-39b"])
+  assert ns.compaction_ab is True and ns.tier_band == "15b-39b"
+  legacy = {"summary": {"pass_rate": 0.9, "first_apply_clean": 0.8,
+                        "ttft_ms": 300.0}, "rows": []}
+  eocc = {"summary": {"pass_rate": 0.9, "first_apply_clean": 0.8,
+                      "ttft_ms": 310.0}, "rows": []}
+  for name in tiers.BANDS:
+      gate = evalrun.compare_compaction_regimes(legacy, eocc, tier_band=name)
+      assert gate["ok"] is True and gate["tier_band"] == name
+  worse = {"summary": {"pass_rate": 0.8, "first_apply_clean": 0.8,
+                       "ttft_ms": 300.0}, "rows": []}
+  assert evalrun.compare_compaction_regimes(
+      legacy, worse, tier_band="hosted")["ok"] is False
+  print("EOCC_BANDS_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `EOCC_BANDS_OK` prints and exits `0`.
+  - EoCC is on by default (`short_context_compaction = true`, `compaction_regime = "eocc"`); a forced compaction reports `prefix_preserved: true`, leaves `messages[0:2]` byte-identical, and injects the user goal, plan progress, modified files, failures and continuation while omitting taint/approval/permission/sandbox state.
+  - Bands resolve as `<=14b`, `15b-39b`, `40b+`, `hosted`; `35B-A3B` keeps total 35B for memory and active 3B for loop behavior, and explicit EoCC overrides clamp below the effective window.
+  - A live compaction archives the replaced segment in `SessionStore` with `regime: "eocc"`, a non-empty brief/prefix hash, eight archived messages, `compaction_archives: 1` in the tree, and no live-lineage loss.
+  - SAC preserves the prefix; `legacy`/`off` do not run EoCC; `--compaction-ab` parses and the pure A/B gate passes all four bands but fails on a `pass@1` drop.
+- **Cleanup:** `rm -rf /tmp/pdc_df_051`
+
+### DF-052: Hosted Cost Minimization Ladder, Flat-Rate Plans, Scratch Spill & `max_cost` Circuit Breaker
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_052 && mkdir -p /tmp/pdc_df_052/.xdg_config /tmp/pdc_df_052/.xdg_state
+  mkdir -p /tmp/pdc_df_052/AppData/Roaming /tmp/pdc_df_052/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_052/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_052/.xdg_state
+  export APPDATA=/tmp/pdc_df_052/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_052/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  pdc config --reference > /tmp/pdc_df_052/reference.txt
+  python - <<'PY'
+  import json, time
+  from datetime import datetime, timezone
+  from pathlib import Path
+  from pedacito import cost_router, journal, providers, tools
+  from pedacito import events as events_mod
+  from pedacito.config import Config
+  from pedacito.context_manager import ContextManager
+  from pedacito.gui import core
+  from pedacito.llm import BudgetExceeded, LLMClient
+
+  root = Path("/tmp/pdc_df_052")
+  reference = (root / "reference.txt").read_text(encoding="utf-8")
+  for key in (
+      "short_context_compaction", "compaction_regime", "eocc_ceiling_tokens",
+      "eocc_trigger_tokens", "auto_resume_rate_limits", "voice_backend",
+      "voice_model", "whisper_cpp_bin", "cost_optimization", "service_tier",
+      "provider_plan", "hosted_scratch_threshold_chars", "role_max_tokens",
+      "unified_chat_default_mode"):
+      assert f"# {key} = " in reference, key
+
+  def cfg(**kw):
+      item = Config()
+      item.base_url = "https://generativelanguage.googleapis.com/v1beta"
+      item.model = "gemini-4-pro"
+      item.log_events = False
+      item._root = str(root)
+      for key, value in kw.items():
+          setattr(item, key, value)
+      return item
+
+  def route(item, **kw):
+      return cost_router.select_cost_route(item, **kw)
+
+  def cache(state="cold", remaining=0.0, pid="gemini", hit=0.0):
+      return cost_router.CacheTTLStatus(
+          state=state, remaining_s=remaining, ttl_s=300,
+          provider_id=pid, last_hit_at=hit)
+
+  # A local server is never throttled or downgraded.
+  local = Config(base_url="http://127.0.0.1:1234/v1", model="local-m")
+  local_decision = route(local, role="subagent", background=True,
+                         prompt_tokens=1000)
+  assert local_decision.selected_model == "local-m"
+  assert local_decision.service_tier == "standard"
+  assert "local endpoint" in local_decision.reason
+
+  # Aggressive hosted routing: cheap helper first, then effort down before a
+  # session model switch; the active session model identity is unchanged.
+  aggressive = cfg(cost_optimization="aggressive", reasoning_effort="high")
+  sub = route(aggressive, role="subagent", background=True, prompt_tokens=1000)
+  assert sub.selected_model == "gemini-4-flash"
+  worker = route(aggressive, role="worker", background=False,
+                 prompt_tokens=1000, cache_status=cache("cold"))
+  assert worker.selected_model == aggressive.model
+  assert worker.selected_effort == "medium" and "effort" in worker.reason
+
+  # A flat-rate plan is never downgraded, even under aggressive pressure.
+  flat = cfg(base_url="https://api.z.ai/api/paas/v4", model="glm-5.3",
+             provider_plan="glm-coding-plan",
+             cost_optimization="aggressive", reasoning_effort="high")
+  flat_decision = route(flat, role="worker", background=True,
+                        prompt_tokens=5000, cache_status=cache("cold"))
+  assert flat_decision.flat_rate_plan is True
+  assert flat_decision.selected_model == "glm-5.3"
+  assert flat_decision.selected_effort == "high"
+  assert flat_decision.service_tier == "standard"
+  assert flat_decision.disable_thinking is None
+
+  # DeepSeek off-peak windows and the non-reasoning thinking toggle.
+  monday_off = datetime(2026, 1, 5, 5, 0, tzinfo=timezone.utc)
+  monday_peak = datetime(2026, 1, 5, 2, 30, tzinfo=timezone.utc)
+  assert cost_router.is_deepseek_off_peak(monday_off) is True
+  assert cost_router.is_deepseek_off_peak(monday_peak) is False
+  assert cost_router.is_deepseek_off_peak(
+      datetime(2026, 1, 10, 3, 0, tzinfo=timezone.utc)) is True
+  deepseek = cfg(base_url="https://api.deepseek.com/v1",
+                 model="deepseek-v4.1", cost_optimization="auto")
+  reasoning = route(deepseek, prompt_tokens=100, is_reasoning_turn=True,
+                    now_utc=monday_off)
+  non_reasoning = route(deepseek, prompt_tokens=100, is_reasoning_turn=False,
+                        now_utc=monday_off)
+  assert reasoning.off_peak_active is True and reasoning.disable_thinking is None
+  assert non_reasoning.disable_thinking is True
+
+  # Qwen cache and batch do not stack: a warm cache beats batch.
+  qwen = cfg(base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+             model="qwen3.8-max", cost_optimization="auto")
+  econ = providers.provider_for(qwen.base_url, qwen.model).economics
+  assert econ.batch_stacks_with_cache is False
+  warm = route(qwen, background=True, cache_status=cache("warm", 240.0, "qwen"))
+  cold = route(qwen, background=True, cache_status=cache("cold", 0.0, "qwen"))
+  assert warm.service_tier == "standard" and cold.service_tier == "batch"
+
+  # The context cliff guard compacts proactively and preserves the prefix.
+  captured = []
+  class FakeLog:
+      def emit(self, kind, **fields):
+          captured.append((kind, fields))
+  old_get = events_mod.get
+  events_mod.get = lambda root=None, cfg=None: FakeLog()
+  try:
+      manager = ContextManager(cfg())
+      messages = [
+          {"role": "system", "content": "static system"},
+          {"role": "user", "content": "static first user"},
+          {"role": "assistant", "content": "old work"},
+          {"role": "user", "content": "current goal"},
+      ]
+      cliff = manager.maybe_context_cliff_compact(
+          messages, prompt_tokens=180_000)
+      assert cliff is not None and cliff.compacted is True
+      assert cliff.prefix_preserved is True
+      assert captured and captured[0][0] == "context_cliff_guard"
+  finally:
+      events_mod.get = old_get
+
+  # Hosted tool output spills to .pedacito/scratch; local keeps its cap.
+  assert tools.hosted_observation_cap(
+      Config(base_url="http://127.0.0.1:1234/v1"), 12000) == 12000
+  hosted = cfg()
+  assert tools.hosted_observation_cap(hosted, 12000) == 6000
+  stub = tools.spill_observation(
+      hosted, "line of verbose output\n" * 500, "grep",
+      tools.hosted_observation_cap(hosted, 12000))
+  assert ".pedacito/scratch/" in stub
+  assert len(list((root / ".pedacito" / "scratch").glob("*.log"))) == 1
+
+  # Per-role reply caps only lower a budget.
+  capped = cfg(role_max_tokens={"gather": 1024, "summarizer": 512})
+  client = LLMClient(capped)
+  client.site = "gather"
+  assert client._role_max_tokens(4096) == 1024
+  client.site = "summarizer"
+  assert client._role_max_tokens(4096) == 512
+  client.site = "answer"
+  assert client._role_max_tokens(4096) == 4096
+
+  # max_cost pauses cleanly in the TaskJournal instead of overspending.
+  budget = cfg(base_url="https://api.openai.com/v1", model="gpt-6",
+               max_cost=0.01, price_input_per_mtok=2.0,
+               price_output_per_mtok=10.0)
+  task_journal = journal.TaskJournal(root, "cost task", fsync=False)
+  budget._task_journal = task_journal
+  breaker = LLMClient(budget)
+  breaker.stats["cost"] = 0.02
+  try:
+      breaker._check_budget()
+      raise AssertionError("expected BudgetExceeded")
+  except BudgetExceeded:
+      pass
+  pauses = [record for record in journal.read_journal(task_journal.path)
+            if record.kind == "cost_pause"]
+  assert pauses and pauses[-1].data["spent_usd"] == 0.02
+  assert pauses[-1].data["max_cost_usd"] == 0.01
+  task_journal.close()
+
+  # GUI exposes cache TTL and per-role dollar telemetry.
+  telemetry_client = LLMClient(cfg(base_url="https://api.openai.com/v1",
+                                   model="gpt-6"))
+  telemetry_client.stats["cost"] = 0.0123
+  telemetry_client.stats["by_site"] = {
+      "subagent": {"calls": 1, "cost": 0.004},
+      "answer": {"calls": 2, "cost": 0.0083},
+  }
+  telemetry_client.last_cache_hit_at = time.time()
+  fields = core.cost_state_fields(telemetry_client)
+  assert fields["cache_ttl"]["state"] == "warm"
+  assert fields["session_cost_usd"] == 0.0123
+  assert fields["subagent_cost_usd"] == 0.004
+  print("HOSTED_COST_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `reference.txt` contains all 14 v0.8 settings and the Python check prints `HOSTED_COST_OK`, exiting `0`.
+  - Local servers keep their model/effort/`standard` tier; hosted `aggressive` routes a fresh subagent to the cheap helper and steps worker effort down before any model switch.
+  - A `provider_plan = "glm-coding-plan"` session keeps `glm-5.3` at `high` effort and `standard` tier; DeepSeek off-peak non-reasoning turns set `disable_thinking: true`; Qwen's warm cache wins over batch.
+  - The context cliff guard compacts proactively with `prefix_preserved: true`; verbose hosted output spills to exactly one `.pedacito/scratch/*.log`; `role_max_tokens` caps only lower reply budgets.
+  - `max_cost` raises `BudgetExceeded` and records a durable `cost_pause` with `spent_usd`/`max_cost_usd`; GUI telemetry reports a warm cache TTL plus session and subagent dollar totals.
+- **Cleanup:** `rm -rf /tmp/pdc_df_052`
+
+### DF-053: Unified Chat Composer, Size-Aware Intent Router, Escalation Guard, `/chat-mode` & Ephemeral `/how`
+- **Category:** GUI & pywebview
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_053 && mkdir -p /tmp/pdc_df_053/.xdg_config /tmp/pdc_df_053/.xdg_state
+  mkdir -p /tmp/pdc_df_053/AppData/Roaming /tmp/pdc_df_053/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_053/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_053/.xdg_state
+  export APPDATA=/tmp/pdc_df_053/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_053/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  pdc how --offline --json "create a skill" > /tmp/pdc_df_053/how_skill.json
+  pdc how --offline --json "security audit" > /tmp/pdc_df_053/how_audit.json
+  python - <<'PY'
+  import io, json
+  from pathlib import Path
+  from types import SimpleNamespace
+  from unittest.mock import patch
+  from pedacito import how, intent_router, kv_persist, policy
+  from pedacito.config import Config
+  from pedacito.gui import core, jobs, server
+  from pedacito.loop import orchestrator
+  from pedacito.tui import TuiSession
+
+  root = Path("/tmp/pdc_df_053")
+
+  def cfg(params=0.0, hosted=False, permission_mode="ask"):
+      item = Config()
+      item.model = "test-model"
+      item.context_tokens = 32768
+      item.model_params_b = params
+      item.permission_mode = permission_mode
+      if hosted:
+          item.base_url = "https://api.deepseek.com/v1"
+          item.active_tier = "hosted"
+      return item
+
+  # Hypothetical/interrogative prompts are always read-only, and an explicit
+  # pin always wins.
+  for prompt in (
+      "What if we refactored the parser?",
+      "How does the retry loop work?",
+      "Would changing the cache break tests?",
+      "Why does the build fail?",
+      "Explain the authentication flow.",
+      "Does the retry loop work?",
+  ):
+      decision = intent_router.route_intent(prompt, None, cfg(params=27))
+      assert decision.resolved_route == "ask"
+      assert decision.requires_mutation is False
+      assert decision.badge_label == "Read-only Q&A"
+      assert decision.confidence >= 0.9
+  pinned = intent_router.route_intent(
+      "What if we refactored the parser?", None, cfg(params=27),
+      pinned_mode="task")
+  assert pinned.resolved_route == "task" and pinned.requires_mutation is True
+  assert intent_router.route_intent(
+      "Fix the failing login test", None, cfg(params=27)).resolved_route == "task"
+
+  # The band decides how much autonomy auto-route may take.
+  for params, band, strictness, route_name in (
+      (14, "<=14b", "deterministic", "task"),
+      (27, "15b-39b", "hybrid", "auto"),
+      (40, "40b+", "autonomous", "auto"),
+  ):
+      decision = intent_router.route_intent(
+          "Add a dashboard and wire it into the API.", None, cfg(params=params))
+      assert (decision.band, decision.routing_strictness,
+              decision.resolved_route) == (band, strictness, route_name)
+  decision = intent_router.route_intent(
+      "Add a dashboard and wire it into the API.", None, cfg(hosted=True))
+  assert (decision.band, decision.routing_strictness,
+          decision.resolved_route) == ("hosted", "autonomous", "auto")
+
+  # Escalation from read-only Q&A to edits never happens silently.
+  with patch("pedacito.team_policy.load_managed_policy", lambda: {}):
+      plan = policy.PolicyEngine(cfg(permission_mode="plan"), root=root)
+      assert plan.evaluate_escalation(
+          from_route="ask", to_route="task").decision == "deny"
+      ask = policy.PolicyEngine(cfg(permission_mode="ask"), root=root)
+      assert ask.evaluate_escalation(
+          from_route="ask", to_route="auto").decision == "ask"
+      for mode in ("accept-edits", "workspace-write", "danger"):
+          allowed = policy.PolicyEngine(cfg(permission_mode=mode), root=root)
+          assert allowed.evaluate_escalation(
+              from_route="ask", to_route="task").decision == "allow"
+  refused_cfg = cfg(params=4, permission_mode="plan")
+  refused_cfg._last_intent_route = "ask"
+  refused = orchestrator.run_task(
+      root, refused_cfg, None, None, None, "Fix the failing login test")
+  assert refused.applied is False and refused.results == []
+  assert "blocked" in refused.reply.lower()
+
+  # TUI: plain text auto-routes, /chat-mode pins, /how stays out of the thread.
+  import pedacito.update as update_mod
+  import pedacito.tui.commands as tui_commands
+  update_mod.check_for_update_async = lambda *args, **kwargs: None
+  original_how = tui_commands.how_mod.ask_how_ephemeral
+  tui_commands.how_mod.ask_how_ephemeral = (
+      lambda question, cfg=None, **kwargs: {
+          "ok": True, "answer": "Use disable_thinking = true."})
+  out = io.StringIO()
+  tui = TuiSession(
+      root, cfg(params=4, permission_mode="accept-edits"),
+      headless=True, stdout=out)
+  try:
+      calls = []
+      tui.run_ask = lambda text, plan=False: calls.append(("ask", text, plan))
+      tui.run_task = lambda text: calls.append(("task", text))
+      tui.run_auto = lambda text: calls.append(("auto", text))
+      tui._auto_with_nudge = lambda text: calls.append(("auto-nudge", text))
+      tui.show_plan = lambda text="": calls.append(("plan", text))
+      assert tui.chat_mode == "auto-route"
+      assert "[auto-route]" in "\n".join(tui.header_lines(140))
+      tui.handle_line("How does the retry loop work?")
+      assert calls[-1][0] == "ask"
+      tui.handle_line("Fix the failing login test")
+      assert calls[-1][0] == "task"
+      tui.handle_line("/chat-mode plan")
+      assert tui.chat_mode == "plan"
+      tui.handle_line("Outline the migration")
+      assert calls[-1] == ("plan", "Outline the migration")
+      transcript_before = len(tui.transcript)
+      tui.handle_line("/how how do I disable thinking?")
+      assert tui.how_open is True
+      assert "disable_thinking" in tui.how_answer
+      assert len(tui.transcript) == transcript_before
+      for badge in ("[Ask]", "[Task]", "[Auto]", "[Plan]"):
+          badge.encode("cp1252")
+  finally:
+      tui.close()
+      tui_commands.how_mod.ask_how_ephemeral = original_how
+
+  # GUI /api/chat returns the route badge and keeps legacy endpoints intact.
+  old_state = server.STATE
+  old_cfg = core.STATE.cfg if hasattr(core.STATE, "cfg") else None
+  old_root = core.STATE.root if hasattr(core.STATE, "root") else None
+  old_route = (core.STATE.last_resolved_route
+               if hasattr(core.STATE, "last_resolved_route") else "")
+  old_spawn = jobs.spawn
+  spawned = []
+  try:
+      core.STATE.cfg = cfg(hosted=True)
+      core.STATE.root = None
+      core.STATE.last_resolved_route = ""
+      jobs.spawn = lambda kind, title, fn, *, echo=None, **kwargs: (
+          spawned.append(kind) or SimpleNamespace(id=101))
+      status, body = server.POST_ROUTES["/api/chat"](
+          {}, {"prompt": "What if we refactored the parser?",
+               "mode": "auto-route"})
+      assert status == 202 and body["ok"] is True and body["job"] == 101
+      assert body["resolved_route"] == "ask"
+      assert body["route_badge"] == "Read-only Q&A"
+      assert spawned[-1] == "explain"
+      status, body = server.POST_ROUTES["/api/chat"](
+          {}, {"prompt": "Fix the failing login test", "mode": "task"})
+      assert status == 202 and body["resolved_route"] == "task"
+      assert body["route_badge"] == "Single-step Task"
+      assert spawned[-1] == "task"
+      status, body = server.POST_ROUTES["/api/chat"](
+          {}, {"prompt": "Outline the migration", "mode": "plan"})
+      assert status == 202 and body["resolved_route"] == "plan"
+      assert body["route_badge"] == "Plan"
+      assert spawned[-1] == "auto"
+      status, body = server.POST_ROUTES["/api/how"](
+          {}, {"query": "how do I disable thinking?", "use_model": False})
+      assert status == 200 and body["ok"] is True
+      assert body["used_model"] is False
+  finally:
+      core.STATE.cfg = old_cfg
+      core.STATE.root = old_root
+      core.STATE.last_resolved_route = old_route
+      jobs.spawn = old_spawn
+      server.STATE = old_state
+
+  # /how is a KV-safe side channel: messages and prefix hash stay untouched.
+  messages = [
+      {"role": "system", "content": "static system prompt"},
+      {"role": "user", "content": "initial anchor"},
+      {"role": "assistant", "content": "prior answer"},
+  ]
+  before = json.dumps(messages, sort_keys=True)
+  before_hash = kv_persist.prefix_hash(messages)
+  answer = how.ask_how_ephemeral(
+      "how do I disable thinking?", cfg=cfg(params=4))
+  assert answer["ok"] is True and "disable_thinking" in answer["answer"]
+  assert json.dumps(messages, sort_keys=True) == before
+  assert kv_persist.prefix_hash(messages) == before_hash
+
+  skill_help = json.loads((root / "how_skill.json").read_text(encoding="utf-8"))
+  audit_help = json.loads((root / "how_audit.json").read_text(encoding="utf-8"))
+  for payload, needle in ((skill_help, "create-skill"),
+                          (audit_help, "pdc audit")):
+      assert payload["ok"] is True and payload["used_model"] is False
+      assert payload["mode"] == "deterministic"
+      assert needle in payload["answer"]
+
+  # The v0.8 help index covers every new topic, CLI card and setting.
+  from pedacito import how_index
+  topics = {topic["id"] for topic in how_index.GUI_TOPICS}
+  for topic_id in (
+      "trace-inspector", "rate-limit-auto-resume", "creator-mode",
+      "security-audit", "eocc-compaction", "size-agnostic-tiers",
+      "hosted-cost-minimization", "unified-chat-composer", "local-voice"):
+      assert topic_id in topics, topic_id
+  cli_cards = {card["name"] for card in how_index.CLI_COMMANDS}
+  assert {"create-skill", "audit", "package"} <= cli_cards
+  settings = {item["key"] for item in how_index.settings_dictionary()}
+  for key in (
+      "short_context_compaction", "compaction_regime", "eocc_ceiling_tokens",
+      "eocc_trigger_tokens", "auto_resume_rate_limits", "voice_backend",
+      "voice_model", "whisper_cpp_bin", "cost_optimization", "service_tier",
+      "provider_plan", "hosted_scratch_threshold_chars", "role_max_tokens",
+      "unified_chat_default_mode"):
+      assert key in settings, key
+  print("UNIFIED_CHAT_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `UNIFIED_CHAT_OK` prints and exits `0`.
+  - Every hypothetical/interrogative prompt resolves to `ask` with `requires_mutation: false`; an explicit `task` pin overrides that, and the `<=14b` / `15b-39b` / `40b+` / `hosted` bands route a clear multi-step prompt to `task`/`auto`/`auto`/`auto` respectively.
+  - Plan mode denies an ask -> task escalation, ask mode requires confirmation, editable modes allow it, and the orchestrator returns a blocked refusal without editing when `_last_intent_route = "ask"`.
+  - The TUI starts in `auto-route`, plain questions call the ask path, edits call task, `/chat-mode plan` pins plan, and `/how` opens an answer with zero new transcript entries.
+  - `POST /api/chat` returns `202` with `resolved_route`/`route_badge` and the matching job kind for ask, task and plan; `/api/how` stays model-free. `pdc how --offline` cards name `create-skill` and `pdc audit` with `used_model: false`.
+  - Every v0.8 help topic (`trace-inspector` through `local-voice`), the `create-skill`/`audit`/`package` CLI cards, and all 14 new settings are present in `how_index`.
+  - The `/how` side channel leaves the message list and `kv_persist.prefix_hash` byte-identical.
+- **Cleanup:** `rm -rf /tmp/pdc_df_053`
+
+### DF-054: Live Loopback HTTP GUI Server, Static ES-Module Integrity, CSP/CSRF/Host Security & Preview Sandbox [Introduced in v0.8.0]
+- **Category:** GUI & pywebview
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_054 /tmp/pdc_df_054_secret.txt
+  mkdir -p /tmp/pdc_df_054/.xdg_config /tmp/pdc_df_054/.xdg_state
+  mkdir -p /tmp/pdc_df_054/AppData/Roaming /tmp/pdc_df_054/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_054/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_054/.xdg_state
+  export APPDATA=/tmp/pdc_df_054/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_054/AppData/Local
+  echo "outside-secret" > /tmp/pdc_df_054_secret.txt
+  echo '{"api_key":"sk-proj-not-for-preview"}' > /tmp/pdc_df_054/secrets.json
+  echo '<h1>hello</h1>' > /tmp/pdc_df_054/index.html
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import http.client, json, re, threading, urllib.error, urllib.request
+  from pathlib import Path
+  from pedacito.gui import core, server
+
+  root = Path("/tmp/pdc_df_054")
+  old_root = core.STATE.root
+  old_cfg = core.STATE.cfg
+  core.STATE.set_root(str(root))
+  srv = server.create_server(0)
+  port = srv.server_address[1]
+  thread = threading.Thread(target=srv.serve_forever, daemon=True)
+  thread.start()
+  try:
+      base = f"http://127.0.0.1:{port}"
+      with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+          assert resp.status == 200
+          csp = resp.headers.get("Content-Security-Policy", "")
+          assert "default-src 'self'" in csp and "script-src 'self'" in csp
+          assert "frame-ancestors 'none'" in csp
+          index_html = resp.read().decode("utf-8", errors="replace")
+          assert not re.search(r'<script[^>]+src=["\']https?://', index_html, re.I)
+          assert not re.search(r'<link[^>]+href=["\']https?://', index_html, re.I)
+
+      cdn_re = re.compile(r"https?://(?:[^/]*cdn|unpkg\.com|cdn\.jsdelivr\.net|cdnjs\.cloudflare\.com|fonts\.googleapis\.com)", re.I)
+      for asset in ("/static/app.js", "/static/views/chat.js",
+                    "/static/views/trace.js", "/static/settings.js", "/static/app.css"):
+          with urllib.request.urlopen(f"{base}{asset}", timeout=5) as resp:
+              assert resp.status == 200, asset
+              body = resp.read().decode("utf-8")
+              assert body.strip(), asset
+              assert not cdn_re.search(body), f"CDN URL found in {asset}"
+              for marker in ("<<<<<<< ", ">>>>>>> "):
+                  assert marker not in body, f"conflict marker in {asset}"
+
+      # Foreign Host header must return 403.
+      conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+      conn.request("GET", "/api/state", headers={"Host": "evil.example"})
+      assert conn.getresponse().status == 403
+      conn.close()
+
+      # Cross-origin POST /api/clear must return 403.
+      req = urllib.request.Request(
+          f"{base}/api/clear", data=b"{}", method="POST",
+          headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+      )
+      try:
+          urllib.request.urlopen(req, timeout=5)
+          raise AssertionError("expected 403 for cross-origin POST /api/clear")
+      except urllib.error.HTTPError as exc:
+          assert exc.code == 403
+
+      # Path traversal on /preview/ must be refused (400/403/404), never 200;
+      # sensitive project files under /preview/ must return 403.
+      for trav in ("/preview/../secret.txt", "/preview/%2e%2e/pdc_df_054_secret.txt"):
+          conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+          conn.request("GET", trav, headers={"Host": f"127.0.0.1:{port}"})
+          st = conn.getresponse().status
+          conn.close()
+          assert st in (400, 403, 404), f"unexpected status {st} for {trav}"
+
+      conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+      conn.request("GET", "/preview/secrets.json", headers={"Host": f"127.0.0.1:{port}"})
+      assert conn.getresponse().status == 403
+      conn.close()
+
+      with urllib.request.urlopen(f"{base}/api/state", timeout=5) as resp:
+          assert resp.status == 200
+          state = json.loads(resp.read().decode("utf-8"))
+          for key in ("cache_ttl", "auto_route_specialties", "session_id"):
+              assert key in state, key
+
+      with urllib.request.urlopen(f"{base}/api/update", timeout=5) as resp:
+          assert resp.status == 200
+          upd = json.loads(resp.read().decode("utf-8"))
+          assert upd["ok"] is True and upd["current"]
+
+      # Optional headless browser check (auto-skips cleanly when Playwright is absent).
+      try:
+          from playwright.sync_api import sync_playwright
+      except Exception:
+          sync_playwright = None
+      if sync_playwright is not None:
+          try:
+              with sync_playwright() as pw:
+                  browser = pw.chromium.launch()
+                  page = browser.new_page()
+                  errors = []
+                  page.on("pageerror", lambda e: errors.append(str(e)))
+                  page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+                  page.goto(f"{base}/", wait_until="networkidle")
+                  assert not errors, errors
+                  browser.close()
+          except Exception as exc:
+              if "Executable doesn't exist" not in str(exc):
+                  raise
+      print("GUI_HTTP_SECURITY_OK")
+  finally:
+      srv.shutdown()
+      srv.server_close()
+      core.STATE.root = old_root
+      core.STATE.cfg = old_cfg
+  PY
+  ```
+- **Pass Assertions:**
+  - `GUI_HTTP_SECURITY_OK` prints and exits `0`.
+  - `GET /` serves `index.html` with strict CSP (`default-src 'self'`, `script-src 'self'`, `frame-ancestors 'none'`).
+  - `/static/app.js`, `/static/views/chat.js`, `/static/views/trace.js`, `/static/settings.js`, and `/static/app.css` return `200` with zero conflict markers and zero external CDN URLs.
+  - Foreign `Host` and cross-origin `POST /api/clear` both return `403`; `/preview/` traversal refuses outside reads (`400`/`403`/`404`) and sensitive files return `403`; `/api/state` returns `200` with `cache_ttl`, `auto_route_specialties`, and `session_id`, and `/api/update` returns `200` with `current` version.
+- **Cleanup:** `rm -rf /tmp/pdc_df_054 /tmp/pdc_df_054_secret.txt`
+
+### DF-055: End-to-End Multi-Step `pdc auto` Loop, `PLAN.md` Progression & Green-Ratchet Rollback [Introduced in v0.8.0]
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_055 /tmp/pdc_df_055_logs
+  mkdir -p /tmp/pdc_df_055/.xdg_config /tmp/pdc_df_055/.xdg_state /tmp/pdc_df_055_logs
+  mkdir -p /tmp/pdc_df_055/AppData/Roaming /tmp/pdc_df_055/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_055/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_055/.xdg_state
+  export APPDATA=/tmp/pdc_df_055/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_055/AppData/Local
+  cat > /tmp/pdc_df_055/calc.py <<'EOF'
+  def add(a: int, b: int) -> int:
+      return a + b
+  EOF
+  cat > /tmp/pdc_df_055/test_calc.py <<'EOF'
+  from calc import add
+  def test_add():
+      assert add(2, 3) == 5
+  EOF
+  cat > /tmp/pdc_df_055/PLAN.md <<'EOF'
+  # Goal: add sub and keep add green
+
+  - [ ] add sub(a, b) to calc.py
+  - [ ] break calc.py intentionally
+  EOF
+  cat > /tmp/pdc_df_055/cfg.toml <<'EOF'
+  [universal]
+  vram_gb = 8
+  edit_mode = "structured"
+  prompt_profile = "lean"
+  allow_shell = true
+  auto_repair_rounds = 0
+  check_for_updates = false
+  auto_refresh_model_catalog = false
+  EOF
+  pdc trust /tmp/pdc_df_055 --yes
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json, os, subprocess, sys, threading
+  from http.server import BaseHTTPRequestHandler, HTTPServer
+  from pathlib import Path
+  from pedacito import checkpoints
+
+  root = Path("/tmp/pdc_df_055")
+  logs = Path("/tmp/pdc_df_055_logs")
+
+  class H(BaseHTTPRequestHandler):
+      step_idx = 0
+      def log_message(self, *a): pass
+      def do_GET(self):
+          self.send_response(200); self.end_headers()
+          self.wfile.write(b'{"data":[{"id":"mock-7b","max_context_length":8192}]}')
+      def do_POST(self):
+          n = int(self.headers.get("Content-Length", 0))
+          body = json.loads(self.rfile.read(n) or b"{}")
+          js = (body.get("response_format") or {}).get("json_schema") or {}
+          props = ((js.get("schema") or {}).get("properties") or {})
+          msgs_text = json.dumps(body.get("messages", []))
+          if "intents" in props and "edits" in props:
+              if "break calc.py" in msgs_text:
+                  rep = "def add(a: int, b: int) -> int:\n    return a - b\n\ndef sub(a: int, b: int) -> int:\n    return a - b\n"
+                  c = json.dumps({"version": 1, "intents": [{"file": "calc.py", "symbol": "add", "why": "break"}],
+                                  "edits": [{"edit_action": "replace_symbol", "file": "calc.py", "symbol": "add", "search": "", "replacement": rep}]})
+              else:
+                  rep = "def add(a: int, b: int) -> int:\n    return a + b\n\ndef sub(a: int, b: int) -> int:\n    return a - b\n"
+                  c = json.dumps({"version": 1, "intents": [{"file": "calc.py", "symbol": "add", "why": "add sub"}],
+                                  "edits": [{"edit_action": "replace_symbol", "file": "calc.py", "symbol": "add", "search": "", "replacement": rep}]})
+          elif "action" in props:
+              H.step_idx += 1
+              c = json.dumps({"reasoning": "read", "action": "read", "file": "calc.py", "start": 1, "end": 10}
+                             if H.step_idx % 2 == 1 else {"reasoning": "done", "action": "done"})
+          else:
+              c = "ok"
+          raw = json.dumps({"choices": [{"message": {"role": "assistant", "content": c}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 50, "completion_tokens": 20}}).encode()
+          self.send_response(200); self.send_header("Content-Type", "application/json")
+          self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+
+  srv = HTTPServer(("127.0.0.1", 0), H)
+  port = srv.server_address[1]
+  threading.Thread(target=srv.serve_forever, daemon=True).start()
+  try:
+      proc = subprocess.run(
+          [sys.executable, "-m", "pedacito", "auto", str(root),
+           "--config", str(root / "cfg.toml"),
+           "--url", f"http://127.0.0.1:{port}/v1", "--model", "mock-7b",
+           "--apply", "--verify", "python -m pytest -q", "--repair", "0", "--yes"],
+          capture_output=True, text=True, env=os.environ.copy(),
+      )
+      (logs / "auto.err").write_text(proc.stderr, encoding="utf-8")
+      assert proc.returncode == 1, proc.stderr
+      plan_txt = (root / "PLAN.md").read_text(encoding="utf-8")
+      assert "- [x] add sub(a, b) to calc.py" in plan_txt, plan_txt
+      assert "- [ ] break calc.py intentionally" in plan_txt, plan_txt
+      calc_txt = (root / "calc.py").read_text(encoding="utf-8")
+      assert "def sub(a: int, b: int) -> int:" in calc_txt
+      assert "return a + b" in calc_txt
+      assert "1 task(s) done, 1 failed, 1 step(s) rolled back" in proc.stderr
+      assert checkpoints.list_checkpoints(root)
+      print("AUTO_GREEN_RATCHET_OK")
+  finally:
+      srv.shutdown(); srv.server_close()
+  PY
+  ```
+- **Pass Assertions:**
+  - `AUTO_GREEN_RATCHET_OK` prints and exits `0`.
+  - Task 1 (`add sub(a, b) to calc.py`) succeeds (`[x]` in `PLAN.md`, `sub` kept on disk, checkpoint recorded).
+  - Task 2 (`break calc.py intentionally`) fails `--verify`; green ratchet rolls Task 2 back cleanly, Task 1's `add` + `sub` code remains intact, and `pdc auto` exits `1` with `[1 task(s) done, 1 failed, 1 step(s) rolled back ...]`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_055 /tmp/pdc_df_055_logs`
+
+### DF-056: Project Scaffolding `pdc new` (Dry-Run Preview & Build) & Non-Empty Directory Refusal [Introduced in v0.8.0]
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_056
+  mkdir -p /tmp/pdc_df_056/nonempty /tmp/pdc_df_056/.xdg_config /tmp/pdc_df_056/.xdg_state
+  mkdir -p /tmp/pdc_df_056/AppData/Roaming /tmp/pdc_df_056/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_056/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_056/.xdg_state
+  export APPDATA=/tmp/pdc_df_056/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_056/AppData/Local
+  echo "keep" > /tmp/pdc_df_056/nonempty/existing.txt
+  cat > /tmp/pdc_df_056/cfg.toml <<'EOF'
+  [universal]
+  vram_gb = 8
+  edit_mode = "structured"
+  prompt_profile = "lean"
+  check_for_updates = false
+  auto_refresh_model_catalog = false
+  EOF
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json, os, subprocess, sys, threading
+  from http.server import BaseHTTPRequestHandler, HTTPServer
+  from pathlib import Path
+  from pedacito import checkpoints
+
+  base = Path("/tmp/pdc_df_056")
+  fresh = base / "fresh"
+  nonempty = base / "nonempty"
+
+  class H(BaseHTTPRequestHandler):
+      def log_message(self, *a): pass
+      def do_GET(self):
+          self.send_response(200); self.end_headers()
+          self.wfile.write(b'{"data":[{"id":"mock-7b","max_context_length":8192}]}')
+      def do_POST(self):
+          n = int(self.headers.get("Content-Length", 0))
+          body = json.loads(self.rfile.read(n) or b"{}")
+          js = (body.get("response_format") or {}).get("json_schema") or {}
+          props = ((js.get("schema") or {}).get("properties") or {})
+          msgs_text = json.dumps(body.get("messages", []))
+          if "summary" in props and "files" in props:
+              c = json.dumps({"project_name": "tinycalc", "summary": "tiny calculator",
+                              "files": [{"path": "calc.py", "purpose": "add two ints"}]})
+          elif "files" in props and "project_name" not in props:
+              c = json.dumps({"files": [{"path": "calc.py",
+                                         "code": "def add(a: int, b: int) -> int:\n    return 0\n"}]})
+          elif "build" in msgs_text.lower() or "calc.py" in msgs_text:
+              c = ("--- FILE: calc.py\n<<<<<<< SEARCH\ndef add(a: int, b: int) -> int:\n    return 0\n"
+                   "=======\ndef add(a: int, b: int) -> int:\n    return a + b\n>>>>>>> REPLACE\n")
+          else:
+              c = "ok"
+          if body.get("stream"):
+              chunk = json.dumps({"choices": [{"delta": {"content": c}, "finish_reason": None}]})
+              end = json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 50, "completion_tokens": 20}})
+              raw = f"data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n".encode()
+              self.send_response(200); self.send_header("Content-Type", "text/event-stream")
+          else:
+              raw = json.dumps({"choices": [{"message": {"role": "assistant", "content": c}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 50, "completion_tokens": 20}}).encode()
+              self.send_response(200); self.send_header("Content-Type", "application/json")
+          self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+
+  srv = HTTPServer(("127.0.0.1", 0), H)
+  port = srv.server_address[1]
+  threading.Thread(target=srv.serve_forever, daemon=True).start()
+  try:
+      common = ["--config", str(base / "cfg.toml"), "--url", f"http://127.0.0.1:{port}/v1",
+                "--model", "mock-7b", "-t", "tiny calculator", "--no-complex"]
+      cmd = [sys.executable, "-m", "pedacito", "new"]
+      dry = subprocess.run(cmd + [str(fresh)] + common, capture_output=True, text=True)
+      assert dry.returncode == 0, dry.stderr
+      assert not (fresh / "calc.py").exists() and not (fresh / ".pedacito").exists()
+      assert "Nothing was written" in dry.stderr
+
+      refused = subprocess.run(cmd + [str(nonempty)] + common, capture_output=True, text=True)
+      assert refused.returncode == 2
+      assert "is not empty" in refused.stderr
+
+      built = subprocess.run(cmd + [str(fresh)] + common + ["--apply", "--no-review"],
+                             capture_output=True, text=True)
+      assert built.returncode == 0, built.stderr
+      assert "return a + b" in (fresh / "calc.py").read_text(encoding="utf-8")
+      assert checkpoints.list_checkpoints(fresh)
+      print("SCAFFOLD_NEW_OK")
+  finally:
+      srv.shutdown(); srv.server_close()
+  PY
+  ```
+- **Pass Assertions:**
+  - `SCAFFOLD_NEW_OK` prints and exits `0`.
+  - Default `pdc new` dry-run preview writes zero project/state files and states `Nothing was written`.
+  - Non-empty target without `--force` exits `2` with `is not empty`.
+  - `pdc new --apply --no-review` builds `calc.py` cleanly (`return a + b`) and records checkpoints.
+- **Cleanup:** `rm -rf /tmp/pdc_df_056`
+
+### DF-057: First-Run Onboarding (`pdc setup --dry-run`, `pdc config --init`, `--check`, `pdc doctor`) & Malformed TOML Recovery [Introduced in v0.8.0]
+- **Category:** Fault Injection
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_057
+  mkdir -p /tmp/pdc_df_057/proj /tmp/pdc_df_057/.xdg_config/pedacito /tmp/pdc_df_057/.xdg_state
+  mkdir -p /tmp/pdc_df_057/AppData/Roaming/pedacito /tmp/pdc_df_057/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_057/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_057/.xdg_state
+  export APPDATA=/tmp/pdc_df_057/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_057/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  pdc setup --dry-run --non-interactive --runtime ollama --model qwen2.5-coder:7b --skip-smoke --json > /tmp/pdc_df_057/setup_dry.json
+  pdc config --init --path /tmp/pdc_df_057/user_cfg.toml > /tmp/pdc_df_057/init.out 2> /tmp/pdc_df_057/init.err
+  python - <<'PY'
+  import json, os, subprocess, sys
+  from pathlib import Path
+
+  base = Path("/tmp/pdc_df_057")
+  proj = base / "proj"
+  dry = json.loads((base / "setup_dry.json").read_text(encoding="utf-8"))
+  assert dry["ok"] is True and dry["dry_run"] is True
+  assert (base / "user_cfg.toml").is_file()
+  assert not (base / ".xdg_config" / "pedacito" / "config.toml").exists()
+
+  # Broken TOML in .pedacito.toml must fail with an actionable error and ZERO raw tracebacks.
+  (proj / ".pedacito.toml").write_text("[universal\nbroken =\n", encoding="utf-8")
+  for sub in (["config", "--root", str(proj)], ["doctor", "--root", str(proj)]):
+      res = subprocess.run([sys.executable, "-m", "pedacito"] + sub,
+                           capture_output=True, text=True, env=os.environ.copy())
+      assert res.returncode == 2, (sub, res.returncode, res.stderr)
+      assert "Traceback (most recent call last):" not in res.stderr
+      assert "invalid TOML" in res.stderr or "Config error" in res.stderr
+
+  # Invalid enum value in user config must fail with a clear enum hint and zero tracebacks.
+  bad_user = base / "bad_enum.toml"
+  bad_user.write_text('compaction_regime = "bogus"\n', encoding="utf-8")
+  for sub in (["config", "--config", str(bad_user), "--check"],
+              ["doctor", "--config", str(bad_user)]):
+      res = subprocess.run([sys.executable, "-m", "pedacito"] + sub,
+                           capture_output=True, text=True, env=os.environ.copy())
+      assert res.returncode == 2, (sub, res.returncode, res.stderr)
+      assert "Traceback (most recent call last):" not in res.stderr
+      assert "compaction_regime" in res.stderr and "bogus" in res.stderr
+  print("ONBOARDING_TOML_RECOVERY_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `ONBOARDING_TOML_RECOVERY_OK` prints and exits `0`.
+  - `pdc setup --dry-run` returns `ok: true`, `dry_run: true`, and leaves user `config.toml` unwritten; `pdc config --init` writes a valid starter config.
+  - Malformed TOML and invalid enums (`compaction_regime = "bogus"`) exit `2` across `pdc config --check` and `pdc doctor` with actionable messages and zero Python tracebacks.
+- **Cleanup:** `rm -rf /tmp/pdc_df_057`
+
+### DF-058: `Auto-route` (Chat Intent) vs. `✦ Auto-delegate` (Specialist Profile) Disambiguation & Backwards Compatibility [Introduced in v0.8.0]
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_058
+  mkdir -p /tmp/pdc_df_058/.xdg_config /tmp/pdc_df_058/.xdg_state
+  mkdir -p /tmp/pdc_df_058/AppData/Roaming /tmp/pdc_df_058/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_058/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_058/.xdg_state
+  export APPDATA=/tmp/pdc_df_058/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_058/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  pdc how --offline --json "auto-delegate" > /tmp/pdc_df_058/how_delegate.json
+  pdc how --offline --json "auto-route" > /tmp/pdc_df_058/how_route.json
+  python - <<'PY'
+  import io, json
+  from pathlib import Path
+  import pedacito
+  from pedacito import cli
+  from pedacito.config import Config
+  from pedacito.tui import TuiSession
+
+  root = Path("/tmp/pdc_df_058")
+  cfgfile = root / "cfg.toml"
+  cfgfile.write_text("[universal]\nvram_gb = 8\nauto_route_specialties = false\n", encoding="utf-8")
+  parser = cli.build_parser()
+
+  # 1. CLI primary --auto-delegate/--no-auto-delegate AND compat --auto-route/--no-auto-route
+  for flag, expected, expected_src in (
+      ("--auto-delegate", True, "--auto-delegate"),
+      ("--no-auto-delegate", False, "--no-auto-delegate"),
+      ("--auto-route", True, "--auto-route"),
+      ("--no-auto-route", False, "--no-auto-route"),
+  ):
+      args = parser.parse_args(["ask", str(root), "--config", str(cfgfile), flag, "-t", "x"])
+      cfg = cli._config(args)
+      assert cfg.auto_route_specialties is expected
+      assert cfg.sources["auto_route_specialties"] == expected_src
+
+  # 2. TUI /auto-delegate on|off AND compat /auto-route on|off alongside /chat-mode auto-route
+  out = io.StringIO()
+  tui = TuiSession(root, Config(), headless=True, stdout=out)
+  try:
+      tui.handle_line("/auto-delegate on")
+      assert tui.cfg.auto_route_specialties is True
+      assert any("Auto-Delegate: ON" in msg for _k, msg in tui.transcript)
+      tui.handle_line("/auto-route off")
+      assert tui.cfg.auto_route_specialties is False
+      assert any("Auto-Delegate: OFF" in msg for _k, msg in tui.transcript)
+      tui.handle_line("/chat-mode auto-route")
+      assert tui.chat_mode == "auto-route"
+  finally:
+      tui.close()
+
+  # 3. GUI views/chat.js & en.json disambiguation
+  pkg_root = Path(pedacito.__file__).resolve().parent
+  chat_js = (pkg_root / "gui" / "static" / "views" / "chat.js").read_text(encoding="utf-8")
+  en_json = json.loads((pkg_root / "locales" / "en.json").read_text(encoding="utf-8"))
+  assert 'id="autoRouteChip"' in chat_js and "Auto-delegate" in chat_js
+  assert en_json["gui.auto_route"] == "Auto-delegate"
+  assert "Auto-route" in en_json["gui.queue.pill_mode"]
+
+  # 4. pdc how returns distinct cards for auto-delegate vs auto-route
+  how_del = json.loads((root / "how_delegate.json").read_text(encoding="utf-8"))
+  how_rte = json.loads((root / "how_route.json").read_text(encoding="utf-8"))
+  assert how_del["ok"] is True and how_del["used_model"] is False
+  assert "auto-delegate" in how_del["answer"].lower()
+  assert how_rte["ok"] is True and how_rte["used_model"] is False
+  assert "auto-route" in how_rte["answer"].lower()
+  assert how_del["answer"] != how_rte["answer"]
+  print("AUTO_DELEGATE_DISAMBIGUATION_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `AUTO_DELEGATE_DISAMBIGUATION_OK` prints and exits `0`.
+  - Both `--auto-delegate`/`--no-auto-delegate` and compat `--auto-route`/`--no-auto-route` toggle `cfg.auto_route_specialties` and record the exact flag in `cfg.sources["auto_route_specialties"]`.
+  - Both `/auto-delegate` and `/auto-route` toggle specialist delegation (`Auto-Delegate: ON|OFF`) while `/chat-mode auto-route` keeps Unified Chat intent routing intact.
+  - `views/chat.js` / `en.json` label `#autoRouteChip` as `Auto-delegate` while keeping `Auto-route` for the Unified Chat pill, and `pdc how --offline` returns distinct answers for `"auto-delegate"` (`specialist-routing`) and `"auto-route"` (`unified-chat-composer`).
+- **Cleanup:** `rm -rf /tmp/pdc_df_058`
+
+### DF-059: Daily-Driver Code Navigation & Refactoring (`pdc index`, `map`, `files`, `rename --apply`, `undo`, `export`, `context`, `history`, `cost`) [Introduced in v0.8.0]
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_059
+  mkdir -p /tmp/pdc_df_059/.pedacito/sessions /tmp/pdc_df_059/.xdg_config /tmp/pdc_df_059/.xdg_state
+  mkdir -p /tmp/pdc_df_059/AppData/Roaming /tmp/pdc_df_059/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_059/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_059/.xdg_state
+  export APPDATA=/tmp/pdc_df_059/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_059/AppData/Local
+  cat > /tmp/pdc_df_059/lib.py <<'EOF'
+  def compute_total(a: int, b: int) -> int:
+      """Return the sum of two integers."""
+      return a + b
+  EOF
+  cat > /tmp/pdc_df_059/app.py <<'EOF'
+  from lib import compute_total
+
+  def run() -> int:
+      return compute_total(2, 3)
+  EOF
+  cat > /tmp/pdc_df_059/.pedacito/sessions/20261204-000001.md <<'EOF'
+  # Session
+  User: check sk-proj-1234567890abcdefghijklmnop
+  Assistant: inspected compute_total
+  EOF
+  ```
+- **Execution Steps:**
+  ```bash
+  pdc index /tmp/pdc_df_059 --no-summaries
+  pdc map /tmp/pdc_df_059 --tier ranked -t "compute_total" > /tmp/pdc_df_059/map.txt
+  pdc files /tmp/pdc_df_059 > /tmp/pdc_df_059/files.txt
+  pdc rename compute_total calc_sum --root /tmp/pdc_df_059 > /tmp/pdc_df_059/rename_preview.txt
+  python -c 'from pathlib import Path; assert "compute_total" in Path("/tmp/pdc_df_059/lib.py").read_text(encoding="utf-8")'
+  pdc rename compute_total calc_sum --root /tmp/pdc_df_059 --apply
+  python -c 'from pathlib import Path; assert "calc_sum" in Path("/tmp/pdc_df_059/lib.py").read_text(encoding="utf-8") and "calc_sum" in Path("/tmp/pdc_df_059/app.py").read_text(encoding="utf-8")'
+  pdc undo /tmp/pdc_df_059
+  python -c 'from pathlib import Path; assert "compute_total" in Path("/tmp/pdc_df_059/lib.py").read_text(encoding="utf-8") and "compute_total" in Path("/tmp/pdc_df_059/app.py").read_text(encoding="utf-8")'
+  pdc export last --root /tmp/pdc_df_059 --format md --out /tmp/pdc_df_059/export.md
+  pdc export last --root /tmp/pdc_df_059 --format json --out /tmp/pdc_df_059/export.json
+  pdc export last --root /tmp/pdc_df_059 --format html --out /tmp/pdc_df_059/export.html
+  pdc cost /tmp/pdc_df_059 > /tmp/pdc_df_059/cost.txt
+  pdc history /tmp/pdc_df_059 > /tmp/pdc_df_059/history.txt
+  pdc context /tmp/pdc_df_059 --task "check lib.py" > /tmp/pdc_df_059/context.txt
+  python - <<'PY'
+  from pathlib import Path
+  root = Path("/tmp/pdc_df_059")
+  assert "compute_total" in (root / "map.txt").read_text(encoding="utf-8")
+  assert "lib.py" in (root / "files.txt").read_text(encoding="utf-8")
+  for name in ("export.md", "export.json", "export.html"):
+      body = (root / name).read_text(encoding="utf-8")
+      assert "sk-proj-1234567890" not in body, name
+  print("DAILY_DRIVER_CLI_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `DAILY_DRIVER_CLI_OK` prints and all commands exit `0`.
+  - `pdc rename` preview leaves files untouched; `pdc rename --apply` renames `compute_total` -> `calc_sum` across both `lib.py` and `app.py`; `pdc undo` restores `compute_total` in both files.
+  - `pdc export` writes redacted `.md`, `.json`, and `.html` exports containing zero raw `sk-proj-` tokens; `pdc cost`, `pdc history`, and `pdc context` exit `0`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_059`
+
+### DF-060: Polyglot Parsing (`tree-sitter` JS/TS, Go, Rust) & Frontend Static Gates (`webcheck`, `apicheck`, `lang_gates`) [Introduced in v0.8.0]
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_060
+  mkdir -p /tmp/pdc_df_060/.xdg_config /tmp/pdc_df_060/.xdg_state
+  mkdir -p /tmp/pdc_df_060/AppData/Roaming /tmp/pdc_df_060/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_060/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_060/.xdg_state
+  export APPDATA=/tmp/pdc_df_060/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_060/AppData/Local
+  cat > /tmp/pdc_df_060/mod.py <<'EOF'
+  def greet(name: str, excited: bool) -> str:
+      return f"hi {name}"
+  EOF
+  cat > /tmp/pdc_df_060/caller.py <<'EOF'
+  from mod import greet
+  msg = greet("world")
+  EOF
+  cat > /tmp/pdc_df_060/index.html <<'EOF'
+  <!doctype html><html><body><div id="app"></div><script src="app.js"></script></body></html>
+  EOF
+  cat > /tmp/pdc_df_060/app.js <<'EOF'
+  function initApp() {
+      const btn = document.getElementById("missingBtn");
+      return btn;
+  }
+  EOF
+  cat > /tmp/pdc_df_060/main.go <<'EOF'
+  package main
+  func computeGo(x int) int {
+      return x + 1
+  }
+  EOF
+  cat > /tmp/pdc_df_060/lib.rs <<'EOF'
+  pub fn compute_rs(x: i32) -> i32 {
+      x + 1
+  }
+  EOF
+  ```
+- **Execution Steps:**
+  ```bash
+  pdc index /tmp/pdc_df_060 --no-summaries
+  pdc webcheck /tmp/pdc_df_060 > /tmp/pdc_df_060/webcheck.out || WEB_RC=$?
+  python - <<'PY'
+  from pathlib import Path
+  from pedacito import apicheck, index, lang_gates
+
+  root = Path("/tmp/pdc_df_060")
+  idx = index.Index.load(root)
+  assert idx is not None
+  chunk_files = {c.file: (c.start, c.end, c.name) for c in idx.chunks}
+  for rel in ("mod.py", "app.js", "main.go", "lib.rs"):
+      matches = [c for c in idx.chunks if c.file == rel]
+      assert matches, f"missing chunks for {rel}"
+      assert all(1 <= c.start <= c.end for c in matches), rel
+
+  wc_out = (root / "webcheck.out").read_text(encoding="utf-8")
+  assert "missingBtn" in wc_out, wc_out
+
+  mismatches = apicheck.find_mismatches({
+      "mod.py": (root / "mod.py").read_text(encoding="utf-8"),
+      "caller.py": (root / "caller.py").read_text(encoding="utf-8"),
+  })
+  assert len(mismatches) == 1 and mismatches[0].name == "greet"
+
+  tsc = lang_gates._parse_tsc(
+      "src/app.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+      root, {"src/app.ts"}, "typescript",
+  )
+  assert len(tsc) == 1 and tsc[0].line == 12 and tsc[0].code == "TS2322"
+
+  go = lang_gates._parse_go_vet("# pkg\n./main.go:3:2: unreachable code\n", root, {"main.go"})
+  assert len(go) == 1 and go[0].file == "main.go" and go[0].line == 3
+
+  cargo_msg = (
+      '{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0308"},'
+      '"message":"mismatched types","spans":[{"file_name":"lib.rs","line_start":2,'
+      '"column_start":5,"is_primary":true}]}}\n'
+  )
+  rust = lang_gates._parse_cargo(cargo_msg, root, {"lib.rs"})
+  assert len(rust) == 1 and rust[0].file == "lib.rs" and rust[0].code == "E0308"
+  print("POLYGLOT_GATES_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `WEB_RC == 1` (`pdc webcheck` catches `#missingBtn` deterministically with zero LLM call).
+  - `POLYGLOT_GATES_OK` prints and exits `0`: `pdc index` chunks Python, JS, Go, and Rust with valid 1-based line ranges; `apicheck.find_mismatches` detects the cross-file `greet` arity mismatch; `lang_gates` parses TypeScript, Go, and Rust diagnostics cleanly.
+- **Cleanup:** `rm -rf /tmp/pdc_df_060`
+
+### DF-061: Windows & Cross-Platform Edge Cases (Spaces in Path, Unicode Filenames, CRLF vs LF, No Trailing Newline, Empty 0-File Repo, Binary File Skip) [Introduced in v0.8.0]
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_061
+  mkdir -p "/tmp/pdc_df_061/My Project (v0.8)" /tmp/pdc_df_061/empty_repo /tmp/pdc_df_061/.xdg_config /tmp/pdc_df_061/.xdg_state
+  mkdir -p /tmp/pdc_df_061/AppData/Roaming /tmp/pdc_df_061/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_061/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_061/.xdg_state
+  export APPDATA=/tmp/pdc_df_061/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_061/AppData/Local
+  python - <<'PY'
+  from pathlib import Path
+  proj = Path("/tmp/pdc_df_061/My Project (v0.8)")
+  (proj / "crlf_mod.py").write_bytes(b"def crlf_fn():\r\n    return 1\r\n")
+  (proj / "caf\u00e9_util.py").write_text('def cafe_msg():\n    return "caf\u00e9"\n', encoding="utf-8")
+  (proj / "no_nl.py").write_bytes(b"def f():\n    return 1")
+  (proj / "blob.bin").write_bytes(b"\x00\x01\x02\xffbinary")
+  PY
+  ```
+- **Execution Steps:**
+  ```bash
+  pdc index "/tmp/pdc_df_061/My Project (v0.8)" --no-summaries
+  pdc index /tmp/pdc_df_061/empty_repo --no-summaries
+  python - <<'PY'
+  from pathlib import Path
+  from pedacito import checkpoints, edits, index
+  from pedacito.index_store import IndexStore
+
+  proj = Path("/tmp/pdc_df_061/My Project (v0.8)")
+  idx = index.Index.load(proj)
+  assert idx is not None
+  assert "crlf_mod.py" in idx.files and "caf\u00e9_util.py" in idx.files and "no_nl.py" in idx.files
+  assert "blob.bin" not in idx.files
+
+  store = IndexStore(proj)
+  try:
+      assert store.db_path.is_file()
+  finally:
+      store.close()
+
+  [r_crlf, r_nonl] = edits.apply_edits(
+      proj,
+      [
+          edits.Edit("crlf_mod.py", "    return 1", "    return 2"),
+          edits.Edit("no_nl.py", "    return 1", "    return 2"),
+      ],
+      backup=False,
+  )
+  assert r_crlf.ok is True and r_nonl.ok is True
+  crlf_bytes = (proj / "crlf_mod.py").read_bytes()
+  assert b"\r\n" in crlf_bytes and b"\n" not in crlf_bytes.replace(b"\r\n", b"")
+  assert "\\ No newline at end of file" in r_nonl.diff
+  assert "-    return 1+    return 2" not in r_nonl.diff
+
+  cp = checkpoints.create_checkpoint(proj, "edge-cases", mode="task")
+  assert cp["id"]
+  print("CROSS_PLATFORM_EDGE_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `CROSS_PLATFORM_EDGE_OK` prints and exits `0`.
+  - `pdc index` succeeds on both spaces+Unicode directory `"My Project (v0.8)"` (skipping `blob.bin`) and the empty 0-file repository `empty_repo`.
+  - `edits.apply_edits` preserves CRLF line endings in `crlf_mod.py` and emits clean `\ No newline at end of file` markers in `no_nl.py` without line concatenation.
+  - `checkpoints.create_checkpoint` succeeds and `IndexStore.close()` releases SQLite handles cleanly before cleanup.
+- **Cleanup:** `rm -rf /tmp/pdc_df_061`
+
+### DF-062: Full Interactive Headless TUI Daily-Driver Session [Introduced in v0.8.0]
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_062
+  mkdir -p /tmp/pdc_df_062/.xdg_config /tmp/pdc_df_062/.xdg_state
+  mkdir -p /tmp/pdc_df_062/AppData/Roaming /tmp/pdc_df_062/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_062/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_062/.xdg_state
+  export APPDATA=/tmp/pdc_df_062/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_062/AppData/Local
+  echo "def hello(): return 'hi'" > /tmp/pdc_df_062/app.py
+  ```
+- **Execution Steps:**
+  ```bash
+  printf "/status\n/help\n/keys\n/tools\n/profiles\n/mode\n/effort\n/chat-mode\n/auto-delegate status\n/voice status\n/checkpoints\n/security\n/telemetry\n/quit\n" \
+    | pdc tui /tmp/pdc_df_062 --headless --width 120 --height 36 \
+    > /tmp/pdc_df_062/tui_session.out 2> /tmp/pdc_df_062/tui_session.err
+  python - <<'PY'
+  from pathlib import Path
+  out = Path("/tmp/pdc_df_062/tui_session.out").read_text(encoding="utf-8", errors="strict")
+  err = Path("/tmp/pdc_df_062/tui_session.err").read_text(encoding="utf-8", errors="strict")
+  combined = out + "\n" + err
+  assert "Traceback (most recent call last):" not in combined
+  assert "Local voice:" in out
+  assert "auto-route" in out.lower()
+  print("TUI_HEADLESS_JOURNEY_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `pdc tui --headless` exits `0`, `TUI_HEADLESS_JOURNEY_OK` prints, and zero Python tracebacks appear in stdout or stderr.
+  - All 14 daily-driver slash commands render cleanly as valid UTF-8 with `/voice status` reporting local voice status and `/chat-mode` showing `auto-route`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_062`
+
+### DF-063: Installed Wheel Packaging & Data-Files Verification [Introduced in v0.8.0]
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_063
+  mkdir -p /tmp/pdc_df_063/dist /tmp/pdc_df_063/.xdg_config /tmp/pdc_df_063/.xdg_state
+  mkdir -p /tmp/pdc_df_063/AppData/Roaming /tmp/pdc_df_063/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_063/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_063/.xdg_state
+  export APPDATA=/tmp/pdc_df_063/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_063/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  REPO_ROOT="$(pwd)"
+  python -m pip wheel --no-deps --no-build-isolation -w /tmp/pdc_df_063/dist "$REPO_ROOT"
+  python - <<'PY'
+  import zipfile
+  from pathlib import Path
+
+  wheels = list(Path("/tmp/pdc_df_063/dist").glob("pedacito-*.whl"))
+  assert len(wheels) == 1, wheels
+  with zipfile.ZipFile(wheels[0]) as zf:
+      names = set(zf.namelist())
+
+  assert any(n.startswith("pedacito/starter_packs/pedacito-security-audit/") for n in names)
+  assert "pedacito/gui/static/views/trace.js" in names
+  for loc in ("en", "es", "fr", "de", "pt-br", "ja", "zh"):
+      assert f"pedacito/locales/{loc}.json" in names, loc
+  assert any(n.endswith("share/pedacito/docs/CONFIG.md") for n in names)
+  assert any(n.endswith("share/pedacito/docs/es/CONFIG.md") for n in names)
+  assert not any("__pycache__" in n for n in names)
+  assert not any(Path(n).name == ".env" for n in names)
+  print("WHEEL_MANIFEST_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `python -m pip wheel` exits `0` and `WHEEL_MANIFEST_OK` prints.
+  - Built `.whl` contains `pedacito/starter_packs/pedacito-security-audit/`, `pedacito/gui/static/views/trace.js`, all 7 `pedacito/locales/*.json` catalogs, `share/pedacito/docs/CONFIG.md`, and `share/pedacito/docs/es/CONFIG.md`, with zero `__pycache__` or `.env` entries.
+- **Cleanup:** `rm -rf /tmp/pdc_df_063`
+
+### DF-064: TUI & GUI Session Recovery, `/compact` / `/consolidate` / Idle Compaction & Corrupt State File Resilience [Introduced in v0.8.0]
+- **Category:** Fault Injection
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_064
+  mkdir -p /tmp/pdc_df_064/.pedacito /tmp/pdc_df_064/.xdg_config/pedacito /tmp/pdc_df_064/.xdg_state
+  mkdir -p /tmp/pdc_df_064/AppData/Roaming/pedacito /tmp/pdc_df_064/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_064/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_064/.xdg_state
+  export APPDATA=/tmp/pdc_df_064/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_064/AppData/Local
+  echo "{truncated-json" > /tmp/pdc_df_064/.pedacito/micro_facts.json
+  echo "{truncated-json" > /tmp/pdc_df_064/.pedacito/skill_stats.json
+  echo "{truncated-json" > /tmp/pdc_df_064/.xdg_config/pedacito/themes.json
+  echo "{truncated-json" > /tmp/pdc_df_064/AppData/Roaming/pedacito/themes.json
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import io
+  from pathlib import Path
+  from pedacito import memory, skills, themes
+  from pedacito.config import Config
+  from pedacito.gui import core, server
+  from pedacito.tui import TuiSession
+
+  root = Path("/tmp/pdc_df_064")
+  assert memory.load_micro_facts(root) == []
+  report = skills.skill_doctor(root, Config())
+  assert report.entries and all(entry.trigger_count == 0 for entry in report.entries)
+  assert "themes" in themes.list_themes(root)
+
+  tui = TuiSession(root, Config(), headless=True, stdout=io.StringIO())
+  try:
+      tui.handle_line("/compact")
+      tui.handle_line("/consolidate")
+      assert (root / ".pedacito" / "handoff.md").is_file() or any(
+          "consolidated:" in msg for _k, msg in tui.transcript
+      )
+  finally:
+      tui.close()
+
+  old_root = core.STATE.root
+  old_cfg = core.STATE.cfg
+  try:
+      core.STATE.set_root(str(root))
+      code, state = server.GET_ROUTES["/api/state"]({}, None)
+      assert code == 200 and isinstance(state, dict)
+  finally:
+      core.STATE.root = old_root
+      core.STATE.cfg = old_cfg
+  print("CORRUPT_STATE_RESILIENCE_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `CORRUPT_STATE_RESILIENCE_OK` prints and exits `0`.
+  - Corrupt/truncated `.pedacito/micro_facts.json`, `.pedacito/skill_stats.json`, and `themes.json` degrade safely to empty/default structures without crashing `memory`, `skills`, `themes`, headless `TuiSession` (`/compact` and `/consolidate`), or GUI `/api/state`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_064`
+
+### DF-065: End-to-End Outbound Secret Guard (`warn` / `redact` / `allow`) Across Hosted Transport, Debug Report & Trace Inspector [Introduced in v0.8.0]
+- **Category:** Security & Guardrails
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_065
+  mkdir -p /tmp/pdc_df_065/.pedacito/events /tmp/pdc_df_065/.pedacito/sessions /tmp/pdc_df_065/.xdg_config /tmp/pdc_df_065/.xdg_state
+  mkdir -p /tmp/pdc_df_065/AppData/Roaming /tmp/pdc_df_065/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_065/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_065/.xdg_state
+  export APPDATA=/tmp/pdc_df_065/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_065/AppData/Local
+  python - <<'PY'
+  import json
+  from pathlib import Path
+  root = Path("/tmp/pdc_df_065")
+  sk = "sk-proj-" + "A" * 24
+  gh = "ghp_" + "B" * 36
+  (root / "secrets.py").write_text(f'OPENAI="{sk}"\nGH="{gh}"\n', encoding="utf-8")
+  (root / ".pedacito" / "events" / "20261204-000001-1.jsonl").write_text(
+      json.dumps({"t": 1.0, "kind": "step", "session_id": "s1", "seq": 1, "action": "read", "file": f"{sk}.py"}) + "\n"
+      + json.dumps({"t": 2.0, "kind": "error", "session_id": "s1", "seq": 2, "message": gh}) + "\n",
+      encoding="utf-8",
+  )
+  (root / ".pedacito" / "sessions" / "20261204-000001.md").write_text(
+      f"# Session\nUser: token {sk} and {gh}\n", encoding="utf-8"
+  )
+  PY
+  ```
+- **Execution Steps:**
+  ```bash
+  pdc debug-report /tmp/pdc_df_065 --no-model --json > /tmp/pdc_df_065/debug_report.json
+  pdc export last --root /tmp/pdc_df_065 --format md --out /tmp/pdc_df_065/export.md
+  python - <<'PY'
+  import json
+  from pathlib import Path
+  from pedacito import trace_store
+  from pedacito.config import Config
+  from pedacito.llm import LLMClient
+
+  root = Path("/tmp/pdc_df_065")
+  sk = "sk-proj-" + "A" * 24
+  gh = "ghp_" + "B" * 36
+  payload = {"messages": [{"role": "user", "content": f"use {sk} and {gh}"}]}
+
+  for mode, expect_redacted in (("warn", True), ("redact", True), ("allow", False)):
+      cfg = Config(base_url="https://api.openai.com/v1", model="gpt-6",
+                   security_outbound_mode=mode)
+      cfg._root = str(root)
+      guarded = LLMClient(cfg)._apply_outbound_guard(payload)
+      text = guarded["messages"][0]["content"]
+      if expect_redacted:
+          assert sk not in text and gh not in text, (mode, text)
+      else:
+          assert sk in text and gh in text, (mode, text)
+
+  dbg = (root / "debug_report.json").read_text(encoding="utf-8")
+  exp = (root / "export.md").read_text(encoding="utf-8")
+  trace_json = json.dumps(trace_store.trace_to_dict(trace_store.build_execution_trace(root)))
+  for blob in (dbg, exp, trace_json):
+      assert sk not in blob and gh not in blob
+  print("OUTBOUND_SECRET_GUARD_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `OUTBOUND_SECRET_GUARD_OK` prints and exits `0`.
+  - Non-interactive hosted requests auto-redact `sk-proj-...` and `ghp_...` under `warn` and `redact`, and pass through only under explicit `allow`.
+  - `pdc debug-report --no-model --json`, `trace_store.build_execution_trace`, and `pdc export` leak zero raw `sk-proj-...` or `ghp_...` tokens.
+- **Cleanup:** `rm -rf /tmp/pdc_df_065`
 
 ---
 
