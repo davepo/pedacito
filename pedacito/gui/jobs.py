@@ -329,6 +329,71 @@ def _dispatch_queued_prompt(target_state, nxt: dict) -> None:
                                                      "pinned": pinned}))
 
 
+def _route_fields(opts: dict) -> dict:
+    """Route metadata persisted on assistant messages (WP-8007)."""
+    out: dict = {}
+    for key in ("resolved_route", "route_badge"):
+        value = str(opts.get(key) or "").strip()
+        if value:
+            out[key] = value
+    if "escalation_required" in opts:
+        out["escalation_required"] = bool(opts.get("escalation_required"))
+    return out
+
+
+def _record_resolved_route(cfg, route: str) -> None:
+    """Advance GUI and config route state once a turn is permitted."""
+    with STATE.lock:
+        STATE.last_resolved_route = route
+    try:
+        cfg._last_intent_route = route
+    except Exception:
+        pass
+
+
+def _escalation_blocked(cfg, root, opts: dict, to_route: str) -> str:
+    """Enforce PolicyEngine.evaluate_escalation on ask -> task/auto.
+
+    Returns an explanatory string when the turn must not run, else "".
+    """
+    previous = str(opts.get("previous_route") or "").strip().lower()
+    if not previous:
+        with STATE.lock:
+            previous = str(
+                getattr(STATE, "last_resolved_route", "") or ""
+            ).strip().lower()
+    if previous != "ask" or to_route not in ("task", "auto"):
+        return ""
+    from .. import policy as policy_mod
+    try:
+        engine = policy_mod.PolicyEngine(cfg, root=root)
+        decision = engine.evaluate_escalation(
+            from_route=previous, to_route=to_route,
+            prompt_preview=str(opts.get("text") or "")[:240])
+    except Exception:
+        return ("Route escalation guard unavailable; refusing the mutating "
+                "turn.")
+    if decision.decision == "deny":
+        return ("Permission mode blocked the switch from read-only Q&A to "
+                f"edits: {decision.reason}")
+    if decision.decision == "ask":
+        detail = str(opts.get("text") or "")[:240]
+        allowed, message = security_mod.request_permission(
+            security_mod.CAT_SHELL,
+            "Unified chat: switch from read-only Q&A to edits",
+            detail=detail, risk_level="medium",
+            reason=decision.reason, key="unified_chat_escalation",
+            project_root=str(root or ""))
+        if not allowed:
+            return ("Permission denied for the switch from read-only Q&A to "
+                    f"edits: {message or decision.reason}")
+    try:
+        cfg._last_intent_route = to_route
+    except Exception:
+        pass
+    return ""
+
+
 def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
     """Finished, failed or budget-stopped run: every notification channel.
     A run the user stopped is not news; the dispatch never raises."""
@@ -886,6 +951,7 @@ def open_project(path: str, profile: str, announce: bool = True) -> None:
         STATE.review = None
         STATE.plan_path = None
         STATE.last_auto = {}
+        STATE.last_resolved_route = ""
         # A project that opts out of update checks must not keep showing the
         # startup check's banner (pedacito.update).
         if not update_mod.updates_enabled(cfg):
@@ -1538,6 +1604,12 @@ def run_task(job: Job, opts: dict) -> None:
     cfg, client, root = p.cfg, p.client, p.root
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
+    blocked = _escalation_blocked(cfg, root, opts, "task")
+    if blocked:
+        STATE.add_message("assistant", blocked, kind="error", level="warn",
+                          **_route_fields(opts))
+        return
+    _record_resolved_route(cfg, "task")
 
     _evict_other_servers(cfg)
     sess = session_ctx.current_session()
@@ -1588,7 +1660,8 @@ def run_task(job: Job, opts: dict) -> None:
                     "Plan stopped before every step finished \u2014 see the "
                     "Plan tab and terminal.",
                     kind="result", level="ok" if code == 0 else "warn",
-                    plan=True, stats=_usage_stats(client))
+                    plan=True, stats=_usage_stats(client),
+                    **_route_fields(opts))
                 return
             tr = loop.run_task(root, cfg, client, p.agent, idx, task,
                                apply=apply, review=reviewing,
@@ -1600,7 +1673,7 @@ def run_task(job: Job, opts: dict) -> None:
                 # count are current the moment the job ends.
                 _refresh_index(p)
             feed.end_stream()
-            _post_task_result(tr, client, reviewing)
+            _post_task_result(tr, client, reviewing, opts)
     finally:
         lease.release()
         cfg.max_steps = saved_steps
@@ -1639,7 +1712,7 @@ def _usage_stats(client) -> dict:
     return out
 
 
-def _post_task_result(tr, client, reviewing: bool) -> None:
+def _post_task_result(tr, client, reviewing: bool, opts: dict | None = None) -> None:
     results = [{"file": r.file, "ok": r.ok, "message": r.message}
                for r in tr.results
                if r.ok or "renamed" not in (r.message or "")]
@@ -1663,7 +1736,7 @@ def _post_task_result(tr, client, reviewing: bool) -> None:
         prose = head or "The task finished. See the diff and activity panes."
     STATE.add_message("assistant", prose, kind="result", level=level,
                       head=head, results=results, stats=tr.stats or
-                      _usage_stats(client))
+                      _usage_stats(client), **_route_fields(opts or {}))
 
 
 SCRATCH_SYSTEM = """\
@@ -1696,6 +1769,7 @@ def run_explain(job: Job, opts: dict) -> None:
     _echo_user("explain", opts.get("text", "") or question,
                opts.get("attachments"), opts, images=images)
     _set_pinned_refs(p.cfg, opts)
+    _record_resolved_route(p.cfg, "ask")
     _evict_other_servers(p.cfg)
     with session(p, job, interactive=False, lock=False) as feed:
         p.client.warmup()
@@ -1714,7 +1788,8 @@ def run_explain(job: Job, opts: dict) -> None:
         text = STATE.message_text(feed.stream_mid).strip()
     if not text:
         text = "The model finished without returning an answer."
-    feed.finish(text, kind="answer", stats=_usage_stats(p.client))
+    feed.finish(text, kind="answer", stats=_usage_stats(p.client),
+                **_route_fields(opts))
 
 
 def auto_plan_only(opts: dict) -> bool:
@@ -1822,6 +1897,15 @@ def run_auto(job: Job, opts: dict) -> None:
         STATE.plan_path = plan_path
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
+    if apply:
+        blocked = _escalation_blocked(cfg, root, opts, "auto")
+        if blocked:
+            STATE.add_message("assistant", blocked, kind="error", level="warn",
+                              **_route_fields(opts))
+            return
+        _record_resolved_route(cfg, "auto")
+    else:
+        _record_resolved_route(cfg, "plan")
     _evict_other_servers(cfg)
     # Snapshot the backup names before the run so the files this run writes
     # can be reported afterwards. Forcing cfg.backup on while applying makes
@@ -1872,7 +1956,7 @@ def run_auto(job: Job, opts: dict) -> None:
         STATE.add_message(
             "assistant", f"Plan ready: {total} task(s). Review or edit it in "
             "the Plan tab, then run it.", kind="plan_ready", level="info",
-            auto=True, files=[])
+            auto=True, files=[], **_route_fields(opts))
     else:
         text = (f"Auto finished: {done}/{total} task(s) done."
                 if code == 0 else
@@ -1890,7 +1974,7 @@ def run_auto(job: Job, opts: dict) -> None:
             "assistant", text, kind="result",
             level="ok" if code == 0 else "warn", auto=True,
             files=changed, changed=changed, git=git_status,
-            stats=_usage_stats(client))
+            stats=_usage_stats(client), **_route_fields(opts))
     _security_post_run(root, cfg, files=changed or None)
 
 

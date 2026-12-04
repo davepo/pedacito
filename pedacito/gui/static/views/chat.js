@@ -3,7 +3,7 @@
 // Chat transcript, message cards and the composer.
 
 import { html, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
-import { $, HowPane, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, dismissUpdateReminder, dragComposer, emit, h, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
+import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, dismissUpdateReminder, dragComposer, emit, h, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
 
 let inputEl = null;
 
@@ -170,7 +170,6 @@ function MessageList() {
     const el = listRef.current;
     stick.current = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 90;
   };
-  if (S.mode === 'how') return html`<${HowPane} />`;
   const msgs = S.msgs;
   return html`
     <div id="messages" ref=${listRef} onscroll=${onscroll}>
@@ -273,12 +272,31 @@ function UserMsg(props) {
 }
 
 
+// Per-turn route badge (WP-8007). Old transcripts carry no route fields, so
+// they render without a badge; the label is text, never color alone.
+const ROUTE_BADGES = {
+  ask: { glyph: '?', label: 'Read-only Q&A' },
+  task: { glyph: '\u270E', label: 'Single-step Task' },
+  auto: { glyph: '\u27F3', label: 'Multi-step Auto' },
+  plan: { glyph: '\u2630', label: 'Plan' }
+};
+function RouteBadge(props) {
+  const route = String(props.route || '').toLowerCase();
+  const info = ROUTE_BADGES[route];
+  if (!info) return null;
+  const label = PDC.t('gui.route.' + route, null, info.label);
+  return html`<span class=${'route-badge route-' + route} data-route=${route}
+                     title=${PDC.t('gui.route.title', null, 'How pedacito handled this message')}>
+    <span aria-hidden="true">${info.glyph}</span> ${label}</span>`;
+}
+
 function AssistantMsg(props) {
   const m = props.m;
   const parsed = useMemo(() => md(m.text), [m.rev]);
   return html`
     <div class=${'msg assistant' + (m.kind ? ' ' + m.kind : '')}>
       <div class="bubble">
+        ${m.resolved_route ? html`<div class="route-row"><${RouteBadge} route=${m.resolved_route} /></div>` : null}
         ${m.head ? html`<div class=${'head ' + (m.level || '')}>${m.head}</div>` : null}
         ${m.text ? html`<div class="md">${parsed}</div>` : null}
         ${(m.results && m.results.length) ? html`
@@ -579,7 +597,13 @@ function queueEndpoint(action, body) {
 function queuePrompt() {
   const text = (S.drafts[S.mode] || '').trim();
   if (!text) { PDC.toast(PDC.t('gui.queue.empty', null, 'Type a follow-up prompt first.'), true); return; }
-  const mode = S.mode === 'new' ? 'task' : (S.mode === 'how' ? 'explain' : S.mode);
+  if (S.mode === 'auto-route' || S.mode === 'plan') {
+    // The queue stores one legacy mode per prompt; Auto-route and Plan decide
+    // at send time, so they run now or pick Ask, Task or Auto to queue.
+    PDC.toast(PDC.t('gui.queue.pill_mode', null, 'Auto-route and Plan send now. Pick Ask, Task or Auto to queue a follow-up.'), true);
+    return;
+  }
+  const mode = S.mode === 'new' ? 'task' : S.mode;
   const pinned = (S.pinned || []).map((p) => p.insert || p.label).filter(Boolean)
     .map((s) => String(s).replace(/^@/, ''));
   queueEndpoint('enqueue', { text: text, mode: mode, pinned: pinned }).then((j) => {
@@ -854,7 +878,7 @@ function VoiceMic(props) {
   };
   return html`
     <button id="micBtn" class=${'ghost' + (st.recording ? ' recording' : '')}
-            hidden=${!st.available || !!props.isHow}
+            hidden=${!st.available}
             aria-pressed=${st.recording ? 'true' : 'false'}
             disabled=${st.busy}
             title=${PDC.t('gui.voice.title', null, 'Push to dictate: press to start, press again to stop. Speech is transcribed on this computer and added to the prompt; it is never sent automatically.')}
@@ -864,23 +888,55 @@ function VoiceMic(props) {
 }
 
 function Composer() {
-  const s = S.status, j = job(), m = MODES[S.mode] || MODES.task;
+  const s = S.status, j = job(), m = MODES[S.mode] || MODES['auto-route'];
   const taRef = useRef(null);
+  const [menuOpen, setMenuOpen] = useState(false);
   useEffect(() => {                       // swap drafts on mode change (the DOM
     if (taRef.current) {                   // textarea is never re-created, so its
       taRef.current.value = S.drafts[S.mode] || '';
       inputEl = taRef.current;
     }
   }, [S.mode]);
+  useEffect(() => {                       // the mode menu: Esc / Tab / outside click close it
+    if (!menuOpen) return undefined;
+    const items = () => Array.from(document.querySelectorAll('#modeMenu [role="menuitemradio"]'));
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault(); setMenuOpen(false);
+        const pill = $('modePill'); if (pill) pill.focus();
+      } else if (e.key === 'Tab') setMenuOpen(false);
+      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const list = items();
+        if (!list.length) return;
+        e.preventDefault();
+        const at = list.indexOf(document.activeElement);
+        const next = e.key === 'ArrowDown' ? (at + 1) % list.length : (at <= 0 ? list.length - 1 : at - 1);
+        list[next].focus();
+      }
+    };
+    const onDown = (e) => {
+      if (!e.target.closest || !e.target.closest('#modeBar')) setMenuOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('mousedown', onDown);
+    const current = document.querySelector('#modeMenu [aria-checked="true"]');
+    if (current) current.focus();
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('mousedown', onDown);
+    };
+  }, [menuOpen]);
   const needIndex = s.root && !s.has_index && S.mode !== 'new' && S.mode !== 'how';
   const steerable = j && j.kind === 'task' && s.allow_steering;
-  const isHow = S.mode === 'how';
   const hasImageProfile = Object.values(s.calibration || {}).some((c) => c && c.is_image_model);
   const setMode = (k) => {
-    if (taRef.current) {
-      S.drafts[S.mode] = taRef.current.value;
-      writeDraft(taRef.current.value);
-    }
+    // One shared draft across the pill modes: the text in the box follows
+    // the user into whichever mode they pick.
+    const text = taRef.current ? taRef.current.value : (S.drafts[S.mode] || '');
+    S.drafts[S.mode] = text;
+    S.drafts[k] = text;
+    writeDraft(text);
+    S.howDrawer.open = false;              // leaving legacy How closes its drawer
     S.mode = k;
     if (k === 'new' && !opt('new', 'project')) {
       S.opts.new.project = s.suggested_new_project || '';
@@ -993,13 +1049,40 @@ function Composer() {
                   onClick=${() => { S.ui.autoAck = autoText; emit(); }}>${PDC.t('gui.mode_nudge.continue', null, 'Continue with Auto')}</button>
         </div>` : null)}
       <${RateLimitCard} />
-      <div id="modeTabs">
-        ${MODE_ORDER.map((k) => html`
-          <button key=${k} class=${k === S.mode ? 'on' : ''} title=${PDC.t('gui.mode.' + k + '.title', null, MODES[k].title)}
-                  onClick=${() => setMode(k)}>${PDC.t('gui.mode.' + k + '.label', null, MODES[k].label)}</button>`)}
+      <div id="modeBar">
+        <button id="modePill" type="button" class=${'mode-pill' + (menuOpen ? ' open' : '')}
+                aria-haspopup="menu" aria-expanded=${menuOpen ? 'true' : 'false'}
+                aria-label=${PDC.t('gui.mode.pill_aria', null, 'Chat mode: ' + (S.mode === 'new' ? 'New Project' : (MODES[S.mode] || m).label) + '. Change mode')}
+                title=${PDC.t('gui.mode.pill_title', null, 'Choose how your message is handled')}
+                onClick=${() => setMenuOpen(!menuOpen)}>
+          <span class="mode-pill-glyph" aria-hidden="true">${m.glyph || ''}</span>
+          <b>${S.mode === 'new' ? PDC.t('gui.mode.new.label', null, 'New Project') : PDC.t('gui.mode.' + S.mode + '.label', null, m.label)}</b>
+          <span aria-hidden="true">\u25BE</span>
+        </button>
+        ${!menuOpen ? null : (() => {
+          let style = '';
+          const pill = document.getElementById('modePill');
+          if (pill) {
+            const r = pill.getBoundingClientRect();
+            style = 'position:fixed;left:' + Math.round(r.left) + 'px;bottom:'
+              + Math.round(window.innerHeight - r.top + 6) + 'px;';
+          }
+          return html`
+            <div id="modeMenu" role="menu" aria-label=${PDC.t('gui.mode.menu_aria', null, 'Chat mode')} style=${style}>
+              ${MODE_ORDER.map((k) => html`
+                <button key=${k} type="button" role="menuitemradio" aria-checked=${k === S.mode ? 'true' : 'false'}
+                        class=${'mode-item' + (k === S.mode ? ' on' : '')}
+                        title=${PDC.t('gui.mode.' + k + '.title', null, MODES[k].title)}
+                        onClick=${() => { setMenuOpen(false); setMode(k); }}>
+                  <span class="mode-item-glyph" aria-hidden="true">${MODES[k].glyph}</span>
+                  <span class="mode-item-text"><b>${PDC.t('gui.mode.' + k + '.label', null, MODES[k].label)}</b>
+                    <span class="muted small-text">${PDC.t('gui.mode.' + k + '.desc', null, MODES[k].desc)}</span></span>
+                </button>`)}
+            </div>`;
+        })()}
       </div>
       <p id="modeHint">
-        ${!s.root && (S.mode === 'task' || S.mode === 'auto') ? PDC.t('gui.composer.open_project_first', null, 'Open a project first. ') : null}
+        ${!s.root && (S.mode === 'task' || S.mode === 'auto' || S.mode === 'plan' || S.mode === 'auto-route') ? PDC.t('gui.composer.open_project_first', null, 'Open a project first. ') : null}
         ${!s.root && S.mode === 'explain'
           ? html`${PDC.t('gui.composer.scratchpad_prefix', null, 'Workspace: ')}<b>${PDC.t('gui.composer.scratchpad_name', null, 'Scratchpad (no project open)')}</b> \u2014 ${PDC.t('gui.composer.scratchpad_runs_on', null, 'answers run on ')}<b>${s.model || PDC.t('gui.composer.selected_profile', null, 'the selected profile')}</b>. `
           : null}
@@ -1054,8 +1137,8 @@ function Composer() {
           <button class="pin-clear" title="unpin everything" onClick=${() => { S.pinned = []; emit(); }}>clear</button>
         </div>` : null}
       <textarea id="input" rows="3" spellcheck="true" ref=${taRef}
-                placeholder=${isHow ? PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph) : (j ? (steerable ? PDC.t('gui.composer.steer_ph', null, 'Type a note to steer the model (Enter)\u2026') : PDC.t('gui.composer.queue_ph', null, 'Type a follow-up to queue (Enter)\u2026')) : PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph))}
-                disabled=${!!(j && j.cancelled && !isHow)}
+                placeholder=${j ? (steerable ? PDC.t('gui.composer.steer_ph', null, 'Type a note to steer the model (Enter)\u2026') : PDC.t('gui.composer.queue_ph', null, 'Type a follow-up to queue (Enter)\u2026')) : PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph)}
+                disabled=${!!(j && j.cancelled)}
                 onpaste=${handlePromptPaste}
                 oninput=${(e) => { S.drafts[S.mode] = e.target.value;
                   writeDraft(e.target.value);       // F5 must not lose it
@@ -1086,7 +1169,7 @@ function Composer() {
                   }
                   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
                     e.preventDefault(); clearContextSuggest();
-                    if (j && !steerable && !isHow) queuePrompt();
+                    if (j && !steerable) queuePrompt();
                     else send();
                   }
                 }} />
@@ -1108,25 +1191,27 @@ function Composer() {
         <button id="btwBtn" class="small btw-btn" aria-expanded=${S.btw.open ? 'true' : 'false'}
                 title="Ask a side question that never touches this chat (/btw QUESTION)"
                 onClick=${btwToggle}>/btw${S.btw.unread ? html`<span class="btw-dot" role="img" aria-label="new /btw answer"></span>` : null}</button>
-        <${VoiceMic} isHow=${isHow} />
+        <button id="helpBtn" class="small help-btn" aria-haspopup="dialog" aria-expanded=${S.howDrawer.open ? 'true' : 'false'}
+                title=${PDC.t('gui.help.button_title', null, 'Ask how to use pedacito (/how QUESTION). Answers stay out of this chat thread.')}
+                onClick=${helpToggle}>? ${PDC.t('gui.help.button', null, 'Help')}</button>
+        <${VoiceMic} />
         <button id="attachBtn" title=${PDC.t('gui.composer.attach_title', null, 'Attach text files or images (or drag/paste here)')}
-                hidden=${isHow}
                 disabled=${!!j} onClick=${() => $('filePick').click()}>\uD83D\uDCCE ${PDC.t('gui.composer.attach', null, 'Attach')}</button>
         ${hasImageProfile ? html`
-          <button id="imageGenBtn" class="ghost" hidden=${isHow}
+          <button id="imageGenBtn" class="ghost"
                   title=${PDC.t('gui.composer.image_title', null, 'Generate an image')}
                   onClick=${imageGenDialog}>\uD83C\uDFA8</button>` : null}
         <button id="optsBtn" class="ghost" hidden=${!OPTS[S.mode].length}
                 onClick=${() => { S.ui.optsOpen = !S.ui.optsOpen; emit(); }}>${PDC.t('gui.composer.options', null, 'Options')} \u25BE</button>
-        <button id="refineBtn" class="ghost${S.ui.refining ? ' busy' : ''}" hidden=${isHow}
+        <button id="refineBtn" class="ghost${S.ui.refining ? ' busy' : ''}"
                 title=${PDC.t('gui.composer.refine_title', null, 'expand this brief into a full spec with interface contracts (one architect call)')}
                 disabled=${!!j || S.ui.refining || !(S.drafts[S.mode] || '').trim()}
                 onClick=${refinePrompt}>${S.ui.refining ? '\u2726 ' + PDC.t('gui.composer.refining', null, 'Refining\u2026') : '\u2726 ' + PDC.t('gui.composer.refine', null, 'Refine Prompt')}</button>
-        <button id="undoRefineBtn" class="ghost" hidden=${isHow || S.ui.previousPrompt == null}
+        <button id="undoRefineBtn" class="ghost" hidden=${S.ui.previousPrompt == null}
                 title=${PDC.t('gui.composer.undo_refine_title', null, 'restore the prompt as it was before refining')}
                 onClick=${undoRefine}>\u21B6 ${PDC.t('gui.composer.undo_refine', null, 'Undo Refine')}</button>
         <button id="creativeBtn" class=${'ghost' + (S.creative ? ' on' : '')}
-                hidden=${isHow || S.mode === 'explain'}
+                hidden=${S.mode === 'explain'}
                 aria-pressed=${S.creative ? 'true' : 'false'}
                 title=${PDC.t('gui.composer.creative_title', null, 'Creative / UI-polish mode: warmer sampling, a designer persona and full-page rewrites for UI work. Off = design tasks are still auto-detected.')}
                 onClick=${toggleCreative}>${S.creative ? '\u2728 ' + PDC.t('gui.composer.creative_on', null, 'Creative: on') : '\u2728 ' + PDC.t('gui.composer.creative', null, 'Creative')}</button>
@@ -1148,22 +1233,21 @@ function Composer() {
                  onChange=${(e) => setPostEditVerify(e.target.checked)} />
           <b>${PDC.t('gui.post_edit_verify', null, 'Post-edit verify')}</b>
         </label>
-        <span class="grow muted small-text" id="sendHint">${isHow ? PDC.t('gui.composer.how_hint', null, 'answers stay out of this chat thread') : (steerable ? PDC.t('gui.composer.steer_hint', null, 'delivered at the next lookup step') : '')}</span>
-        ${j && !isHow ? html`<button id="queueBtn" class="ghost"
+        <span class="grow muted small-text" id="sendHint">${steerable ? PDC.t('gui.composer.steer_hint', null, 'delivered at the next lookup step') : ''}</span>
+        ${j ? html`<button id="queueBtn" class="ghost"
               title=${PDC.t('gui.queue.queue_title', null, 'queue this follow-up prompt to run after the current job finishes')}
               disabled=${!!(j && j.cancelled)}
               onClick=${queuePrompt}>${PDC.t('gui.queue.queue', null, 'Queue')}</button>` : null}
         ${(() => {
-          const sendSem = isHow ? (S.how.loading ? PDC.t('gui.composer.asking', null, 'Asking\u2026') : PDC.t('gui.mode.explain.send', null, 'Ask'))
-            : (j ? (j.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop'))
-            : (S.mode === 'auto' ? (opt('auto', 'plan_only') ? PDC.t('gui.composer.plan_only', null, 'Plan only') : PDC.t('gui.mode.auto.send', null, 'Apply & run')) : PDC.t('gui.mode.' + S.mode + '.send', null, m.send)));
-          const usePicard = !j && !(isHow && S.how.loading);
+          const sendSem = j ? (j.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop'))
+            : (S.mode === 'auto' ? (opt('auto', 'plan_only') ? PDC.t('gui.composer.plan_only', null, 'Plan only') : PDC.t('gui.mode.auto.send', null, 'Apply & run')) : PDC.t('gui.mode.' + S.mode + '.send', null, m.send));
+          const usePicard = !j;
           const sendLabel = usePicard ? PDC.picardText(sendSem) : sendSem;
           const sendTitle = usePicard ? PDC.picardTitle(sendSem) : '';
-          return html`<button id="sendBtn" class=${isHow ? 'primary' : (j ? 'danger' : 'primary')}
+          return html`<button id="sendBtn" class=${j ? 'danger' : 'primary'}
                   title=${sendTitle || null}
-                  disabled=${!!(j && j.cancelled && !isHow)}
-                  onClick=${() => { if (isHow) send(); else if (j) stop(); else send(); }}>
+                  disabled=${!!(j && j.cancelled)}
+                  onClick=${() => { if (j) stop(); else send(); }}>
             ${sendLabel}
           </button>`;
         })()}

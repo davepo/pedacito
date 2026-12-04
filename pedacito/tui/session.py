@@ -78,6 +78,14 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                  screen_reader: bool | None = None):
         self.root = Path(str(root)).expanduser().resolve()
         self.cfg = cfg if cfg is not None else config_mod.Config()
+        # Unified composer (WP-8007): plain text defaults to auto-route; an
+        # explicit mode pins it. `_last_route` feeds the ask -> task/auto
+        # escalation guard, and `/chat-mode` cycles the mode pill.
+        mode = str(getattr(self.cfg, "unified_chat_default_mode", "auto-route")
+                   or "auto-route").strip().lower()
+        self.chat_mode = mode if mode in (
+            "auto-route", "ask", "task", "auto", "plan") else "auto-route"
+        self._last_route = ""
         self._active_plan_path: Path | None = None
         self._permission_mode_before_plan = str(
             getattr(self.cfg, "_permission_mode_before_plan", "") or "ask")
@@ -224,6 +232,12 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self.btw_answer = ""
         self.btw_busy = False
         self._btw_seq = 0
+        # Ephemeral /how help overlay: same zero-transcript contract as /btw.
+        self.how_open = False
+        self.how_question = ""
+        self.how_answer = ""
+        self.how_busy = False
+        self._how_seq = 0
         # Live fullscreen /diff pane (right split column, width >= 100).
         self.diff_pane_open = False
         self.diff_pane_lines: list[str] = []

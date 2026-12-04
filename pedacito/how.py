@@ -1009,6 +1009,30 @@ def answer_structured(question: str, cfg: Config | None = None,
     return result
 
 
+def ask_how_ephemeral(
+    question: str,
+    cfg: Config | None = None,
+    *,
+    use_model: bool = False,
+    client=None,
+    lang: str | None = None,
+) -> dict:
+    """Answer one help question on a side channel with zero transcript mutation.
+
+    This is the `/how` and GUI `? Help` path (WP-8007): it reuses the same
+    deterministic structured reference as :func:`answer_structured` but never
+    appends to ``STATE.messages``, ``SessionStore``, the TUI transcript or the
+    coding thread, so the active conversation's KV-cache prefix
+    (``messages[0:2]``) stays byte-identical. Model synthesis, when enabled,
+    is a standalone call; its result lives only in the caller's overlay.
+    """
+    text = " ".join(str(question or "").split())
+    if not text:
+        raise HowError("No question given.")
+    return answer_structured(text, cfg=cfg or Config(), use_model=use_model,
+                             client=client, lang=lang)
+
+
 def _history_messages(history: list[tuple[str, str]]) -> list[dict]:
     out: list[dict] = []
     for question, answer in history[-2:]:
