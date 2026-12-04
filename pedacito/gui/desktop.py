@@ -38,7 +38,7 @@ __all__ = [
 ]
 
 # Pop-out views the bridge may open; anything else is refused.
-_POPOUT_VIEWS = ("agent", "diff")
+_POPOUT_VIEWS = ("agent", "diff", "trace")
 
 LINUX_QT_BACKENDS: tuple[str, ...] = (
     "PyQt6.QtWebEngineWidgets",
@@ -380,8 +380,8 @@ class DesktopBridge:
         return [str(p) for p in (selected or [])]
 
     def popout_window(self, view: str, title: str = "") -> dict:
-        """Open a secondary window for `view` ("agent" | "diff") on the same
-        loopback server URL, requested as ``?view=<view>&popout=1``.
+        """Open a secondary window for `view` ("agent" | "diff" | "trace") on
+        the same loopback server URL, requested as ``?view=<view>&popout=1``.
 
         A native secondary WebView window is attempted when webview is running;
         otherwise (and always as a safe fallback) the URL opens in the default

@@ -83,6 +83,21 @@ _SCALAR_FIELDS = (
     "steps", "signal", "reason_code", "timeout_s", "stage", "stop_reason",
 )
 
+# Scalar fields the trace inspector (pedacito.trace_store) correlates into a
+# span tree: token/cache accounting, explicit durations, the KV-cache prefix
+# hash, and gate/verify metadata. Additive to `_SCALAR_FIELDS`.
+_TIMELINE_FIELDS = (
+    "file", "action", "gate", "n", "step", "field", "stopped", "ok",
+    "applied", "failed", "errors", "code", "obs_code", "phase", "rc",
+    "steps", "signal", "reason_code", "timeout_s", "stage", "stop_reason",
+    "prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens",
+    "cached_tokens", "cache_write_tokens", "tokens_in", "tokens_out",
+    "cache_read_tokens", "duration_ms", "elapsed_ms", "seconds",
+    "prefix_hash", "prefix_message_count", "model", "provider", "site",
+    "finish", "reason", "decision", "kinds", "run_id", "section_count",
+    "schema_actions",
+)
+
 _NEXT_STEPS = {
     "unread_edit": ("read_file_before_edit",),
     "format_error": ("fix_syntax_then_retry",),
@@ -208,11 +223,12 @@ def _read_file(path: Path) -> list[dict]:
     return out
 
 
-def _select_run(root: Path, run_id: str) -> tuple[list[dict], str] | None:
-    """Events of one run and its id. `last` is the newest log file's final
-    session; any other value matches a session id, a session prefix, or a log
-    file stem (the run's process). Every file is contained with
-    `security.resolve_safe_path`, so an escaping symlink/junction is skipped."""
+def _select_run(root: Path, run_id: str) -> tuple[list[dict], str, Path] | None:
+    """`(events, key, source_file)` of one run. `last` is the newest log
+    file's final session; any other value matches a session id, a session
+    prefix, or a log file stem (the run's process). Every file is contained
+    with `security.resolve_safe_path`, so an escaping symlink/junction is
+    skipped."""
     try:
         d = security.resolve_safe_path(
             root, f".pedacito/{events_mod.EVENT_DIR}")
@@ -248,7 +264,7 @@ def _select_run(root: Path, run_id: str) -> tuple[list[dict], str] | None:
                 continue
             key = matched[-1]
         group = [ev for ev, k in zip(evs, keys) if k == key]
-        return group, key
+        return group, key, path
     return None
 
 
@@ -297,7 +313,7 @@ def autopsy(root: Path, run_id: str = "last") -> Autopsy:
     selected = _select_run(Path(root), run_id)
     if selected is None:
         return Autopsy("unknown", (), _NEXT_STEPS["unknown"], True)
-    evs, run_key = selected
+    evs, run_key, _source = selected
     ranked: list[tuple[int, int, str, int, dict]] = []
     for position, ev in enumerate(evs):
         category = typed_category(ev)
@@ -320,6 +336,54 @@ def autopsy(root: Path, run_id: str = "last") -> Autopsy:
     if incomplete:
         steps = steps + ("check_run_log_completeness",)
     return Autopsy(chosen, evidence, steps, incomplete)
+
+
+def _file_started_at(path: Path) -> float:
+    """Absolute start epoch seconds, parsed from the log-file name stamp
+    (`YYYYmmdd-HHMMSS-pid.jsonl`), else the file's mtime, else 0.0."""
+    try:
+        date_part, time_part = path.stem.split("-")[:2]
+        dt = datetime.strptime(f"{date_part}-{time_part}", "%Y%m%d-%H%M%S")
+        return dt.replace(tzinfo=timezone.utc).timestamp()
+    except (ValueError, IndexError, AttributeError):
+        pass
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def timeline_events(root: Path, run_id: str = "last") -> tuple[tuple[dict, ...], str, float]:
+    """`(events, run_key, started_at)`: structured, redacted per-run timeline
+    events for the trace inspector.
+
+    One dict per event with `seq`, `t`, `kind`, `category`, plus the scalar
+    fields trace_store correlates (tokens, durations, prefix hash, gate/verify
+    metadata). Read-only, zero model calls; every path is contained via
+    `security.resolve_safe_path`. Missing/empty logs yield `((), "", 0.0)`.
+    """
+    selected = _select_run(Path(root), run_id)
+    if selected is None:
+        return (), "", 0.0
+    evs, run_key, source = selected
+    out: list[dict] = []
+    for position, ev in enumerate(evs):
+        seq = ev.get("seq")
+        seq_val = int(seq) if isinstance(seq, int) and seq > 0 else position
+        item: dict[str, Any] = {
+            "seq": seq_val,
+            "t": _clean_scalar(ev.get("t")),
+            "kind": str(ev.get("kind") or "")[:60],
+            "category": typed_category(ev),
+        }
+        for key in _TIMELINE_FIELDS:
+            if key in ev:
+                value = _clean_scalar(ev[key])
+                if isinstance(value, (list, dict)):
+                    continue
+                item[key] = value
+        out.append(item)
+    return tuple(out), run_key, _file_started_at(source)
 
 
 _RENDER_FIELDS = ("file", "action", "gate", "n", "field", "stopped",

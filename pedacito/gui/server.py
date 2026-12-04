@@ -2197,6 +2197,66 @@ def _debug_report(q, body=None):
                  "filename": f"pedacito-debug-report-{stamp}.md"}
 
 
+# --- execution trace inspector (WP-8001) ---------------------------------------
+# `trace_store` is imported lazily inside each route so cold startup never pays
+# for the trace assembly path; both routes are strictly read-only.
+
+def _run_id_ok(run_id: str) -> bool:
+    """A run id that may address the trace store: `last` or a plain session /
+    file-stem token. `..` and path separators are refused so a run id can never
+    double as a traversal attempt."""
+    r = str(run_id or "")
+    if not r or len(r) > 200:
+        return False
+    if r == "last":
+        return True
+    return (".." not in r and "/" not in r and "\\" not in r
+            and not any(c in r for c in "\x00\r\n\t"))
+
+
+@get("/api/trace/runs")
+def _trace_runs(q, body=None):
+    """The trace picker's run list, scoped to the open project and the active
+    session unless `?all=1`."""
+    from .. import trace_store
+    with STATE.lock:
+        root = STATE.root
+        session_id = STATE.session_id
+    if root is None:
+        return 200, {"ok": True, "runs": []}
+    all_runs = str((q.get("all") or ["0"])[0]).lower() in ("1", "true", "yes")
+    try:
+        limit = int((q.get("limit") or ["30"])[0])
+    except (TypeError, ValueError):
+        limit = 30
+    runs = trace_store.list_trace_runs(
+        Path(root), session_id="" if all_runs else session_id, limit=limit)
+    return 200, {"ok": True, "runs": runs}
+
+
+@get("/api/trace")
+def _trace(q, body=None):
+    """One unified, redacted execution trace for `?run=<id|last>` with optional
+    `?q=` search and `?kind=` span-kind filter. Read-only, zero model calls."""
+    from .. import trace_store
+    with STATE.lock:
+        root = STATE.root
+        session_id = STATE.session_id
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    run_id = str((q.get("run") or ["last"])[0] or "last").strip()[:200] or "last"
+    if not _run_id_ok(run_id):
+        return 400, {"ok": False, "detail": "Invalid run id."}
+    search = str((q.get("q") or [""])[0] or "").strip()
+    kind = str((q.get("kind") or [""])[0] or "").strip()
+    trace = trace_store.build_execution_trace(
+        Path(root), session_id=session_id, run_id=run_id,
+        search=search, kind_filter=kind)
+    return 200, {"ok": True,
+                 "trace": trace_store.trace_to_dict(trace),
+                 "debug_report_ready": True}
+
+
 # --- non-blocking secret & credential guard ------------------------------------
 
 def _security_cfg():
