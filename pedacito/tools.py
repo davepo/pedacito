@@ -967,16 +967,21 @@ def _tier_gate(cfg, pack: str) -> tuple[bool, bool]:
     """
     tiny = pack == "tiny"
     compact_tier = pack in ("tiny", "small")
-    try:
-        from . import tiers
-        band = tiers.resolve_model_band(cfg)
-        if band.band in ("15b-39b", "40b+", "hosted"):
-            compact_tier = False
-        elif band.band == "<=14b" and band.calibration_score is not None \
-                and band.calibration_score >= 0.85:
-            compact_tier = False
-    except Exception:
-        pass
+    explicit_compact = (
+        str(getattr(cfg, "prompt_pack", "") or "").strip().lower()
+        in ("tiny", "small")
+    )
+    if not explicit_compact:
+        try:
+            from . import tiers
+            band = tiers.resolve_model_band(cfg)
+            if band.band in ("15b-39b", "40b+", "hosted"):
+                compact_tier = False
+            elif band.band == "<=14b" and band.calibration_score is not None \
+                    and band.calibration_score >= 0.85:
+                compact_tier = False
+        except Exception:
+            pass
     return tiny, compact_tier
 
 

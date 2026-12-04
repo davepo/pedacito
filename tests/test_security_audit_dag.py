@@ -255,7 +255,8 @@ def test_remediate_refuses_protected_and_symlink_paths(tmp_path, monkeypatch):
     if os.name == "nt":
         proc = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(link_dir), str(real_dir)],
-            shell=False, capture_output=True, text=True, timeout=30)
+            shell=False, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=30)
         created_real_link = proc.returncode == 0 and link_dir.exists()
     else:
         try:
@@ -497,7 +498,8 @@ def test_preexisting_detached_worktree_survives_apply_failure(tmp_path):
     dest.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         ["git", "worktree", "add", "--detach", str(dest), "HEAD"],
-        cwd=str(repo), check=True, capture_output=True, text=True)
+        cwd=str(repo), check=True, capture_output=True, text=True,
+        encoding="utf-8", errors="replace")
     assert not worktree.branch_exists(repo, "sec-detached")
     assert (dest / ".git").exists()
 
@@ -515,4 +517,5 @@ def test_preexisting_detached_worktree_survives_apply_failure(tmp_path):
     finally:
         subprocess.run(
             ["git", "worktree", "remove", "--force", str(dest)],
-            cwd=str(repo), check=False, capture_output=True, text=True)
+            cwd=str(repo), check=False, capture_output=True, text=True,
+            encoding="utf-8", errors="replace")
