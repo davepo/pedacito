@@ -52,3 +52,19 @@ def test_path_variants_emit_msys_wsl_cygdrive_spellings():
     assert "/c/Users/bob/projects/x" in variants
     assert "/mnt/c/Users/bob/projects/x" in variants
     assert "/cygdrive/c/Users/bob/projects/x" in variants
+
+
+def test_scrub_home_masks_nested_project_root_as_project_before_home():
+    # A project nested inside home must scrub to <PROJECT>, while a sibling
+    # home path still scrubs to <HOME>.
+    root = Path.home() / "projects" / "demo"
+    text = f"{root / 'app.py'} and {Path.home() / 'secret_repo'}"
+    stats: dict[str, int] = {}
+    out = autopsy.redact_debug_text(text, root=root, stats=stats)
+    assert "<PROJECT>" in out
+    assert out.startswith("<PROJECT>")
+    assert "<HOME>" in out
+    assert "demo" not in out
+    assert "secret_repo" in out
+    assert stats.get("project_paths", 0) >= 1
+    assert stats.get("home_paths", 0) >= 1

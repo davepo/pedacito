@@ -3248,7 +3248,7 @@ retired, or materially repurposed.
   - SAC preserves the prefix; `legacy`/`off` do not run EoCC; `--compaction-ab` parses and the pure A/B gate passes all four bands but fails on a `pass@1` drop.
 - **Cleanup:** `rm -rf /tmp/pdc_df_051`
 
-### DF-052: Hosted Cost Minimization Ladder, Flat-Rate Plans, Scratch Spill & `max_cost` Circuit Breaker
+### DF-052: Hosted Cost Minimization Ladder, Flat-Rate Plans, Scratch Spill & `max_cost` Circuit Breaker [Updated in v0.8.0]
 - **Category:** Core Loop
 - **Introduced / Updated:** v0.8.0
 - **Sandbox Setup:**
@@ -3368,7 +3368,9 @@ retired, or materially repurposed.
       messages = [
           {"role": "system", "content": "static system"},
           {"role": "user", "content": "static first user"},
-          {"role": "assistant", "content": "old work"},
+          {"role": "assistant", "content": "old work " * 80},
+          {"role": "user", "content": "tool result " * 80},
+          {"role": "assistant", "content": "more work " * 80},
           {"role": "user", "content": "current goal"},
       ]
       cliff = manager.maybe_context_cliff_compact(

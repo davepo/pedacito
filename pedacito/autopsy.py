@@ -597,15 +597,39 @@ def _path_variants(path: Path) -> set[str]:
 
 def _scrub_home(text: str, root: Path | None,
                 stats: dict[str, int] | None) -> str:
-    """Replace the current home (and any Windows/POSIX home) with `<HOME>`."""
+    """Replace the project root with `<PROJECT>` before home with `<HOME>`.
+
+    A project nested inside the home directory must be masked as `<PROJECT>`
+    first; otherwise the home prefix wins and the private subpath leaks.
+    Home paths outside the project still scrub to `<HOME>`.
+    """
     out = text
-    home_hits = 0
     try:
-        home = Path.home()
+        home = Path.home().resolve()
     except (OSError, RuntimeError):
         home = None
+    resolved = None
+    if root is not None:
+        try:
+            resolved = Path(root).expanduser().resolve()
+        except (OSError, RuntimeError):
+            resolved = None
+
+    flags = re.IGNORECASE if os.name == "nt" else 0
+
+    # Step A: the project root first (unless it is the home directory itself).
+    if (resolved is not None and str(resolved) not in ("", os.sep)
+            and (home is None or resolved != home)):
+        project_hits = 0
+        for variant in sorted(_path_variants(resolved), key=len, reverse=True):
+            out, n = re.subn(re.escape(variant), "<PROJECT>", out,
+                             flags=flags)
+            project_hits += n
+        _bump(stats, "project_paths", project_hits)
+
+    # Step B: home, including all non-project paths under it.
+    home_hits = 0
     if home is not None:
-        flags = re.IGNORECASE if os.name == "nt" else 0
         for variant in sorted(_path_variants(home), key=len, reverse=True):
             out, n = re.subn(re.escape(variant), "<HOME>", out, flags=flags)
             home_hits += n
@@ -616,21 +640,6 @@ def _scrub_home(text: str, root: Path | None,
     out, n = _HOME_MSYS_RE.subn("<HOME>", out)
     home_hits += n
     _bump(stats, "home_paths", home_hits)
-
-    if root is not None:
-        try:
-            resolved = Path(root).expanduser().resolve()
-        except (OSError, RuntimeError):
-            resolved = None
-        if resolved is not None and str(resolved) not in ("", os.sep):
-            flags = re.IGNORECASE if os.name == "nt" else 0
-            project_hits = 0
-            for variant in sorted(_path_variants(resolved), key=len,
-                                  reverse=True):
-                out, n = re.subn(re.escape(variant), "<PROJECT>", out,
-                                 flags=flags)
-                project_hits += n
-            _bump(stats, "project_paths", project_hits)
     return out
 
 
