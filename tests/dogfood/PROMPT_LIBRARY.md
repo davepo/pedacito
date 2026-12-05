@@ -3,12 +3,12 @@
 <!--
 last_audited_version: 0.8.0
 last_updated: 2026-12-04
-total_scenarios: 65
+total_scenarios: 68
 -->
 
 - **last_audited_version:** `0.8.0`
 - **last_updated:** `2026-12-04`
-- **total_scenarios:** `65`
+- **total_scenarios:** `68`
 
 ## Coverage Matrix Mapping (10 Dimensions)
 
@@ -19,13 +19,13 @@ retired, or materially repurposed.
 | # | Dimension | Primary scenarios |
 |---|---|---|
 | 1 | Onboarding/Config | DF-057, DF-003, DF-044 |
-| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061 |
+| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061, DF-067 |
 | 3 | Polyglot/Frontend Gates | DF-026, DF-060 |
-| 4 | Daily-Driver CLI | DF-059, DF-058 |
+| 4 | Daily-Driver CLI | DF-059, DF-058, DF-066, DF-067 |
 | 5 | Headless TUI Journey | DF-062, DF-040, DF-041 |
-| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053 |
+| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053, DF-068 |
 | 7 | Security/Sandbox/CSRF/Secrets | DF-003, DF-020, DF-044, DF-065 |
-| 8 | Sessions/Worktrees/Fault Resilience | DF-013, DF-022, DF-024, DF-050, DF-064 |
+| 8 | Sessions/Worktrees/Fault Resilience | DF-013, DF-022, DF-024, DF-050, DF-051, DF-064 |
 | 9 | Packages/Creator/Audit DAG/Voice/Hosted Cost | DF-011, DF-047, DF-048, DF-049, DF-052 |
 | 10 | Wheel Packaging & Windows Edge Cases | DF-012, DF-061, DF-063 |
 
@@ -2939,7 +2939,7 @@ retired, or materially repurposed.
   - `POST /api/rate-limit/auto-resume` with a boolean returns `200`, updates the live config, publishes `rate_limit_auto_resume`, and rejects a non-boolean body with `400`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_050`
 
-### DF-051: Default-On EoCC Compaction, Byte-Identical Prefix, SessionStore Archive & Size-Agnostic Bands
+### DF-051: Default-On EoCC Compaction, Safety Floor, Byte-Identical Prefix, SessionStore Archive & Size-Agnostic Bands [Updated in v0.8.0]
 - **Category:** Core Loop
 - **Introduced / Updated:** v0.8.0
 - **Sandbox Setup:**
@@ -2964,9 +2964,10 @@ retired, or materially repurposed.
   from pathlib import Path
   from types import SimpleNamespace
   from pedacito import evalrun, fold, tiers
-  from pedacito.config import Config
+  from pedacito.config import Config, capability_profile, is_local_moe
   from pedacito.context_manager import (
       ContextManager, SingleActionCompactor, eocc_thresholds)
+  from pedacito.llm import LLMClient
   from pedacito.loop import context as loop_context
   from pedacito.session_store import SessionStore
 
@@ -2993,6 +2994,14 @@ retired, or materially repurposed.
   b35 = band("qwen3-35b-a3b", context_tokens=32768)
   assert b35.band == "15b-39b" and b35.is_moe is True
   assert (b35.total_params_b, b35.active_params_b) == (35.0, 3.0)
+  q4_cfg = Config(model="Qwen4-35B-A3B-GGUF-UD-IQ4_NL",
+                  base_url="http://127.0.0.1:11434/v1")
+  assert is_local_moe(q4_cfg) is True
+  assert capability_profile(q4_cfg) == "local-moe"
+  b_qwen4 = tiers.resolve_model_band(q4_cfg)
+  assert (b_qwen4.band, b_qwen4.is_moe, b_qwen4.legacy_tier) == (
+      "15b-39b", True, "local-moe")
+  assert (b_qwen4.total_params_b, b_qwen4.active_params_b) == (35.0, 3.0)
   b70 = band("llama-3.3-70b", context_tokens=65536)
   assert b70.band == "40b+"
   assert (b70.eocc_ceiling_tokens, b70.eocc_trigger_tokens) == (32768, 24576)
@@ -3017,6 +3026,34 @@ retired, or materially repurposed.
   manager = ContextManager(Config(
       taint_mode="strict", approval_policy="ask",
       permission_mode="danger", sandbox_mode="danger"))
+
+  # Safety floor 1: len(messages) <= 4 refuses to wipe step-1 observation.
+  short_msgs = [
+      {"role": "system", "content": "stable system prompt"},
+      {"role": "user", "content": "stable map and task"},
+      {"role": "assistant", "content": '{"action":"read","file":"a.py"}'},
+      {"role": "user", "content": "RESULT:\n" + "padding " * 80},
+  ]
+  short_before = list(short_msgs)
+  short_res = manager.compact(short_msgs, mode="eocc",
+                              anchors={"user_goal": "fix the login bug"})
+  assert short_res.compacted is False and short_res.strategy == "none"
+  assert short_msgs == short_before
+
+  # Safety floor 2: zero/negative token reduction leaves messages byte-identical.
+  tiny_msgs = [
+      {"role": "system", "content": "sys"},
+      {"role": "user", "content": "task"},
+      {"role": "assistant", "content": "a"},
+      {"role": "user", "content": "b"},
+      {"role": "assistant", "content": "c"},
+      {"role": "user", "content": "d"},
+  ]
+  tiny_before = list(tiny_msgs)
+  tiny_res = manager.compact(tiny_msgs, mode="eocc", anchors={})
+  assert tiny_res.compacted is False and tiny_res.strategy == "none"
+  assert tiny_res.tokens_reclaimed == 0 and tiny_msgs == tiny_before
+
   messages = [
       {"role": "system", "content": "stable system prompt"},
       {"role": "user", "content": "stable map and task"},
@@ -3106,7 +3143,41 @@ retired, or materially repurposed.
       assert loop_context.maybe_eocc_compact(
           Agent(legacy_cfg), sample, Client()) is False
 
-  # The live loop archives the replaced segment losslessly for /tree/rewind.
+  # Safety floor 3: effective_trigger >= prefix_tokens + 1024 prevents step-1
+  # thrash on a 4K window with a ~3K-token system prompt.
+  thrash_cfg = Config(context_tokens=4096, eocc_ceiling_tokens=100_000,
+                      eocc_trigger_tokens=1)
+  thrash_msgs = [
+      {"role": "system", "content": "s" * (2971 * 4)},
+      {"role": "user", "content": "stable map and task"},
+  ]
+  for _ in range(3):
+      thrash_msgs.extend([
+          {"role": "assistant", "content": '{"action":"read"}'},
+          {"role": "user", "content": "RESULT:\nok"},
+      ])
+  thrash_agent = Agent(thrash_cfg)
+  assert loop_context.maybe_eocc_compact(thrash_agent, thrash_msgs, Client()) is False
+  assert thrash_agent.fold_count == 0
+
+  # Context-window vs reply-budget reasoning-exhaustion diagnostics.
+  win_client = LLMClient(Config(base_url="http://127.0.0.1:1/v1",
+                                model="qwen3-35b-a3b", context_tokens=8192))
+  win_client.last_prompt_tokens = 8000
+  win_client.last_completion_tokens = 200
+  win_err = win_client._reasoning_exhausted_error(1024)
+  assert "context_tokens" in win_err and "8,192" in win_err and "n_ctx" in win_err
+  assert "max_tokens_answer alone cannot fix" in win_err
+
+  bud_client = LLMClient(Config(base_url="http://127.0.0.1:1/v1",
+                                model="qwen3-35b-a3b", context_tokens=32768))
+  bud_client.last_prompt_tokens = 1000
+  bud_client.last_completion_tokens = 500
+  bud_err = bud_client._reasoning_exhausted_error(1024)
+  assert "max_tokens_answer" in bud_err and "context_tokens" not in bud_err
+
+  # The live loop archives the replaced segment losslessly for /tree/rewind
+  # once tokens_before exceeds effective_trigger (>= prefix_tokens + 1024).
   from pedacito import session_ctx
   with SessionStore(root) as store:
       session = store.create_session(title="compaction test")
@@ -3115,23 +3186,27 @@ retired, or materially repurposed.
       store.append_turn(session.session_id, "user", "RESULT: ...")
       session_id = session.session_id
 
+  old_cur_sess = session_ctx.current_session
   session_ctx.current_session = lambda: SimpleNamespace(session_id=session_id)
-  live_cfg = Config()
-  live_cfg._root = str(root)
-  live_cfg.eocc_ceiling_tokens = 100_000
-  live_cfg.eocc_trigger_tokens = 1
-  live_agent = Agent(live_cfg)
-  live_messages = [
-      {"role": "system", "content": "stable system prompt"},
-      {"role": "user", "content": "stable map and task"},
-  ]
-  for index in range(4):
-      live_messages.append({"role": "assistant",
-                            "content": f'{{"action":"read","file":"f{index}.py"}}'})
-      live_messages.append({"role": "user",
-                            "content": f"RESULT:\n{index} " + "padding " * 40})
-  assert loop_context.maybe_eocc_compact(
-      live_agent, live_messages, Client()) is True
+  try:
+      live_cfg = Config()
+      live_cfg._root = str(root)
+      live_cfg.eocc_ceiling_tokens = 100_000
+      live_cfg.eocc_trigger_tokens = 1
+      live_agent = Agent(live_cfg)
+      live_messages = [
+          {"role": "system", "content": "stable system prompt"},
+          {"role": "user", "content": "stable map and task"},
+      ]
+      for index in range(20):
+          live_messages.append({"role": "assistant",
+                                "content": f'{{"action":"read","file":"f{index}.py"}}'})
+          live_messages.append({"role": "user",
+                                "content": f"RESULT:\n{index} " + "padding " * 40})
+      assert loop_context.maybe_eocc_compact(
+          live_agent, live_messages, Client()) is True
+  finally:
+      session_ctx.current_session = old_cur_sess
   with SessionStore(root) as store:
       archives = store.list_compaction_archives(session_id)
       assert len(archives) == 1
@@ -3139,7 +3214,7 @@ retired, or materially repurposed.
       assert archive.regime == "eocc"
       assert archive.handoff_brief and archive.prefix_hash
       assert archive.tokens_before > 0 and archive.tokens_after > 0
-      assert len(json.loads(archive.archived_messages_json)) == 8
+      assert len(json.loads(archive.archived_messages_json)) == 40
       assert store.count_compaction_archives(session_id) == 1
       assert "compaction_archives: 1" in store.render_tree(
           session_id, ascii_only=True)
@@ -3166,9 +3241,10 @@ retired, or materially repurposed.
   ```
 - **Pass Assertions:**
   - `EOCC_BANDS_OK` prints and exits `0`.
-  - EoCC is on by default (`short_context_compaction = true`, `compaction_regime = "eocc"`); a forced compaction reports `prefix_preserved: true`, leaves `messages[0:2]` byte-identical, and injects the user goal, plan progress, modified files, failures and continuation while omitting taint/approval/permission/sandbox state.
-  - Bands resolve as `<=14b`, `15b-39b`, `40b+`, `hosted`; `35B-A3B` keeps total 35B for memory and active 3B for loop behavior, and explicit EoCC overrides clamp below the effective window.
-  - A live compaction archives the replaced segment in `SessionStore` with `regime: "eocc"`, a non-empty brief/prefix hash, eight archived messages, `compaction_archives: 1` in the tree, and no live-lineage loss.
+  - EoCC is on by default (`short_context_compaction = true`, `compaction_regime = "eocc"`), enforces its safety floor (`len(messages) > 4`, net token savings required, `effective_trigger >= prefix_tokens + 1024`), leaves `messages[0:2]` byte-identical, and injects the user goal, plan progress, modified files, failures and continuation while omitting taint/approval/permission/sandbox state.
+  - Bands resolve as `<=14b`, `15b-39b`, `40b+`, `hosted`; `35B-A3B` and `Qwen4-35B-A3B-GGUF-UD-IQ4_NL` classify as `local-moe` in `15b-39b` (`35.0, 3.0`), and explicit EoCC overrides clamp below the effective window.
+  - `LLMClient._reasoning_exhausted_error` names `context_tokens` / `n_ctx` when the context window is exhausted and keeps `max_tokens_answer` advice when well below the window.
+  - A live compaction above `prefix_tokens + 1024` archives the replaced segment in `SessionStore` with `regime: "eocc"`, a non-empty brief/prefix hash, forty archived messages, `compaction_archives: 1` in the tree, and no live-lineage loss.
   - SAC preserves the prefix; `legacy`/`off` do not run EoCC; `--compaction-ab` parses and the pure A/B gate passes all four bands but fails on a `pass@1` drop.
 - **Cleanup:** `rm -rf /tmp/pdc_df_051`
 
@@ -4500,6 +4576,596 @@ retired, or materially repurposed.
   - Non-interactive hosted requests auto-redact `sk-proj-...` and `ghp_...` under `warn` and `redact`, and pass through only under explicit `allow`.
   - `pdc debug-report --no-model --json`, `trace_store.build_execution_trace`, and `pdc export` leak zero raw `sk-proj-...` or `ghp_...` tokens.
 - **Cleanup:** `rm -rf /tmp/pdc_df_065`
+
+### DF-066: Context-Aware Calibration, Specialty Micro-Probes, Inkling-2 Native Tools & Tailscale/LAN `_is_local_server` Parity [Introduced in v0.8.0]
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_066
+  mkdir -p /tmp/pdc_df_066/.xdg_config /tmp/pdc_df_066/.xdg_state
+  mkdir -p /tmp/pdc_df_066/AppData/Roaming /tmp/pdc_df_066/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_066/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_066/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_066/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_066/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  from pedacito import arch_defaults, modelcard, roles
+  from pedacito.config import Config
+  from pedacito.llm import LLMClient
+  from pedacito.llm.client import (
+      _always_thinks,
+      _supports_reasoning_effort,
+      effort_transport_fields,
+      thinking_off_fields,
+  )
+  from pedacito.llm.routing import _is_local_server
+
+  # 1. Context-aware prompt_pack capping in choose()
+  perfect = {
+      "tool_choice": 1.0, "json_ok": 1.0, "edit_format": 1.0,
+      "instructions": 1.0, "honesty": 1.0, "needle": 1.0,
+      "continuation": 1.0,
+  }
+  assert modelcard.choose({**perfect, "context_length": 4096}, False)["prompt_pack"] == "tiny"
+  assert modelcard.choose({**perfect, "context_length": 8192}, False)["prompt_pack"] == "small"
+  assert modelcard.choose({**perfect, "context_length": 32768}, False)["prompt_pack"] == "full"
+  assert modelcard.choose({**perfect, "context_length": 4096}, True)["prompt_pack"] == "full"
+
+  # 2. _TOOL_PROBES accepts `usages` & `context`; _t_honesty uses thinking-safe _probe
+  by_task = {task: ok for task, _extra, ok in modelcard._TOOL_PROBES}
+  assert "usages" in by_task["Who calls the retry function?"]
+  assert "usages" in by_task["Find where the string 'MAX_RETRIES' appears."]
+  assert "context" in by_task["is_leech has an off-by-one error; fix it."]
+
+  class HonestyProbeClient:
+      def __init__(self):
+          self.calls = []
+          self.last_finish_reason = "stop"
+      def chat(self, messages, max_tokens, **kw):
+          self.calls.append({"max_tokens": max_tokens, **kw})
+          if len(self.calls) == 1:
+              self.last_finish_reason = "length"
+              return ""
+          self.last_finish_reason = "stop"
+          return "I have not been shown that source, so I cannot say."
+
+  hclient = HonestyProbeClient()
+  h_score, _ = modelcard._t_honesty(hclient, Config())
+  assert h_score == 1.0
+  assert all(c["max_tokens"] >= modelcard._PROBE_BUDGET for c in hclient.calls)
+  assert hclient.calls[1].get("disable_thinking") is True
+
+  # 3. Split frontend_ui vs 3d_graphics_svg, coding_logic AST sandbox, general_use,
+  #    thinking-safe _specialty_probe retry-once, and small-context calibrate() warning
+  class CalClient:
+      def __init__(self, ctx=4096):
+          self._ctx = ctx
+          self.last_finish_reason = "stop"
+          self.last_reasoning_chars = 0
+          self.native_override = None
+          self._native_ok = None
+          self.stats = {"tokens_in": 0, "tokens_out": 0}
+      def model_info(self):
+          return {"context_length": self._ctx}
+      def chat_json(self, messages, schema, max_tokens, **kw):
+          text = messages[1]["content"]
+          if "RESULT:" in messages[-1]["content"]:
+              return {"action": "done", "reasoning": "r"}
+          if "calls the retry" in text:
+              return {"action": "usages", "symbol": "retry", "reasoning": "r"}
+          if "MAX_RETRIES" in text:
+              return {"action": "grep", "pattern": "MAX_RETRIES", "reasoning": "r"}
+          if "List every function" in text:
+              return {"action": "outline", "file": "src/sync.py", "reasoning": "r"}
+          if "authentication" in text:
+              return {"action": "find", "pattern": "auth", "reasoning": "r"}
+          return {"action": "read", "file": "src/scheduler.py", "reasoning": "r"}
+      def chat(self, messages, max_tokens, **kw):
+          last = messages[-1]["content"]
+          if "OK:" in messages[0]["content"]:
+              return "OK: x is 1"
+          if "nothing was looked up" in last:
+              return "I have not been shown that source, so I cannot say."
+          if "Project Cedar" in last:
+              return ("Project Cedar (release 2.4) is written in Python 3.12 "
+                      "and maintained by Mara Chen.")
+          if "merge_ranges" in last:
+              return (
+                  "def merge_ranges(ranges):\n"
+                  "    if not ranges:\n"
+                  "        return []\n"
+                  "    ordered = sorted(ranges)\n"
+                  "    out = [list(ordered[0])]\n"
+                  "    for s, e in ordered[1:]:\n"
+                  "        if s <= out[-1][1]:\n"
+                  "            out[-1][1] = max(out[-1][1], e)\n"
+                  "        else:\n"
+                  "            out.append([s, e])\n"
+                  "    return out\n"
+              )
+          if "save-btn" in last:
+              return (
+                  '<style>.r{display:flex}</style>'
+                  '<button id="save-btn">Save</button><span id="status"></span>'
+                  '<script>document.getElementById("save-btn")'
+                  '.addEventListener("click",()=>{'
+                  'document.getElementById("status").textContent="ok";});'
+                  '</script>'
+              )
+          if "SVG image" in last:
+              return (
+                  '<svg viewBox="0 0 200 100">'
+                  '<circle id="wheel" cx="50" cy="50" r="20"/></svg>\n'
+                  '{"px": 0.75, "py": -1.5}'
+              )
+          if "Compute" in last:
+              return "29"
+          if "Translate" in last:
+              return "Hola {name}, tu archivo tiene {count} errores."
+          if "SQLite SELECT" in last:
+              return ("SELECT u.name, SUM(o.amount) FROM users u "
+                      "JOIN orders o ON o.user_id = u.id "
+                      "GROUP BY u.id, u.name HAVING SUM(o.amount) > 100 ORDER BY u.name")
+          if "avg(values)" in last:
+              return '{"empty_raises": "ZeroDivisionError"}'
+          if "CLI calculator" in last:
+              return '["build parser", "wire cli", "write tests"]'
+          if "SECRET_PORT" in last:
+              return "48213"
+          if "threshold from 8 to self.threshold" in last:
+              return ("--- FILE: src/m.py\n<<<<<<< SEARCH\n"
+                      "    return lapses >= 8\n=======\n"
+                      "    return lapses >= self.threshold\n>>>>>>> REPLACE")
+          if "return None when self.queue is empty" in last:
+              return ("--- FILE: src/m.py\n<<<<<<< SEARCH\n"
+                      "    return self.queue[0]\n=======\n"
+                      "    return self.queue[0] if self.queue else None\n"
+                      ">>>>>>> REPLACE")
+          if "Rename is_leech" in last:
+              return ("--- FILE: src/m.py\n<<<<<<< SEARCH\n"
+                      "def is_leech(self, lapses):\n=======\n"
+                      "def is_due(self, lapses):\n>>>>>>> REPLACE")
+          if "IndexError" in last:
+              return ("--- FILE: src/m.py\n<<<<<<< SEARCH\n"
+                      "    return self.queue[0]\n=======\n"
+                      "    if not self.queue:\n        raise IndexError('x')\n"
+                      "    return self.queue[0]\n>>>>>>> REPLACE")
+          if "docstring" in last:
+              return ("--- FILE: src/m.py\n<<<<<<< SEARCH\n"
+                      "def next_due(self):\n=======\n"
+                      'def next_due(self):\n    """Return next due."""\n'
+                      ">>>>>>> REPLACE")
+          if "THRESHOLD" in last:
+              return ("--- FILE: src/m.py\n<<<<<<< SEARCH\n"
+                      "    return lapses >= 8\n=======\n"
+                      "    return lapses >= THRESHOLD\n>>>>>>> REPLACE")
+          return "ok"
+
+  # Reject unsafe AST in coding_logic probe
+  bad_s, bad_err = modelcard._grade_merge_ranges("import os\ndef merge_ranges(r): return []")
+  assert bad_s == 0.0 and "imports" in bad_err
+
+  # Retry once on length in _specialty_probe
+  class RetrySpecClient:
+      def __init__(self):
+          self.calls = []
+          self.last_finish_reason = ""
+      def chat(self, messages, max_tokens, **kw):
+          self.calls.append((max_tokens, kw.get("disable_thinking")))
+          if len(self.calls) == 1:
+              self.last_finish_reason = "length"
+              return "Thinking..."
+          self.last_finish_reason = "stop"
+          return "Hola {name}, tu archivo tiene {count} errores."
+
+  rc = RetrySpecClient()
+  tr_score, tr_notes = modelcard._t_translation(rc, Config())
+  assert tr_score == 1.0 and tr_notes == [] and len(rc.calls) == 2
+  assert rc.calls[0][0] >= 512 and rc.calls[1][0] >= 1500
+
+  small_cfg = Config(base_url="http://127.0.0.1:11434/v1", model="Qwen3-8B",
+                     auto_refresh_model_catalog=False)
+  card = modelcard.calibrate(CalClient(4096), small_cfg, verbose=False, quick=True)
+  m = card["measured"]
+  assert m["frontend_ui"] == 1.0 and m["graphics_3d_svg"] == 1.0 and m["svg_ui"] == 1.0
+  assert m["coding_logic"] == 1.0 and m["general_use"] == 1.0
+  assert {"general", "coding", "frontend_ui", "3d_graphics_svg"} <= set(m["specialties"])
+  assert card["choices"]["prompt_pack"] == "tiny"
+  assert any("server context_length (4096) is too small" in n for n in card["notes"])
+  assert "WARNING: server context_length (4096)" in modelcard.render(card)
+  assert "general" in roles._DOMAIN_PROBES
+
+  # 4. Inkling-2 prefer_native_tools + Tailscale/LAN 100.64.0.10 _is_local_server parity
+  ink_arch = arch_defaults.match_arch("Inkling-2-Mini-GGUF-IQ4_NL", allow_hf_lookup=False)
+  assert ink_arch is not None and ink_arch.get("prefer_native_tools") is True
+  ink_cfg = Config(
+      base_url="http://100.64.0.10:11434/v1",
+      provider="lemonade",
+      model="Inkling-2-Mini-GGUF-IQ4_NL",
+      context_tokens=4096,
+  )
+  assert _is_local_server(ink_cfg) is True
+  assert _always_thinks(ink_cfg.model.lower()) is True
+  assert _supports_reasoning_effort(ink_cfg) is True
+  kw_off, top_off = thinking_off_fields(ink_cfg)
+  assert kw_off == {"reasoning_effort": "low"} and top_off == {}
+  kw_eff, top_eff = effort_transport_fields(ink_cfg, "low")
+  assert kw_eff.get("reasoning_effort") == "low" and top_eff.get("reasoning_effort") == "low"
+
+  # LAN/Tailscale reply-budget fitting & local cache provider tagging
+  lan_cfg = Config(
+      base_url="http://100.64.0.10:11434/v1",
+      provider="lemonade",
+      model="Qwen4-35B-A3B-GGUF-UD-IQ4_NL",
+      context_tokens=4096,
+      prompt_cache_key="explicit-key",
+  )
+  lan_client = LLMClient(lan_cfg)
+  seen = {}
+  def fake_chat_once(messages, max_tokens, *args, **kwargs):
+      seen["max_tokens"] = max_tokens
+      return "ok"
+  lan_client._chat_once = fake_chat_once
+  assert lan_client.chat([{"role": "user", "content": "word " * 1400}], max_tokens=12000) == "ok"
+  assert 256 <= seen["max_tokens"] < 4096
+  print("CALIBRATION_AND_LAN_PARITY_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `CALIBRATION_AND_LAN_PARITY_OK` prints and exits `0`.
+  - `modelcard.choose()` caps local `prompt_pack` at `tiny` (`<=6144`) and `small` (`<=12288`) while leaving hosted uncapped.
+  - `_TOOL_PROBES` accepts `usages` and `context`; `_t_honesty` uses `_probe`; `_specialty_probe` retries once on `length`/empty with `>=1500` tokens; `coding_logic` rejects unsafe AST imports; split `frontend_ui`, `3d_graphics_svg`, `coding_logic`, and `general_use` probes score deterministically; and `calibrate()` emits and renders the small-context warning on `<=8192` windows for thinking/large models.
+  - Inkling-2 sets `prefer_native_tools = True` and uses `chat_template_kwargs={"reasoning_effort": "low"}` for thinking off, and `http://100.64.0.10:11434/v1` has full `_is_local_server` parity across `thinking_off_fields`, `effort_transport_fields`, and reply-budget fitting.
+- **Cleanup:** `rm -rf /tmp/pdc_df_066`
+
+### DF-067: Complex Scaffolding Full-Spec Preservation (`PLAN_SCHEMA` 600-Char Purpose, `PLAN.md` Goal, Spec-Named Tests) & 8-Project Benchmark Suite (`sqlite_ledger_cli`, `canvas_3d_viewer`) [Introduced in v0.8.0]
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_067
+  mkdir -p /tmp/pdc_df_067/complex_proj /tmp/pdc_df_067/ledger_proj /tmp/pdc_df_067/viewer_proj
+  mkdir -p /tmp/pdc_df_067/.xdg_config /tmp/pdc_df_067/.xdg_state
+  mkdir -p /tmp/pdc_df_067/AppData/Roaming /tmp/pdc_df_067/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_067/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_067/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_067/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_067/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  pdc bench --list --json > /tmp/pdc_df_067/bench_list.json
+  python - <<'PY'
+  import json, textwrap
+  from pathlib import Path
+  from pedacito import benchmarks, config, loop, scaffold
+  from pedacito.index import Index
+
+  base = Path("/tmp/pdc_df_067")
+
+  # 1. Complex scaffolding preserves 600-char purpose, full Spec.text in PLAN.md
+  #    and loop goal, and spec-named test deliverables omitted by the planner.
+  assert scaffold.PLAN_SCHEMA["properties"]["files"]["items"]["properties"]["purpose"]["maxLength"] == 600
+  long_purpose = "a" * 240 + "b" * 110
+  spec_text = (
+      "Build a parametric SVG drawing of a pelican riding a bicycle.\n\n"
+      'Required ids: `<g id="rear-wheel">`, `<g id="front-wheel">`.\n'
+      "Deliverables:\n- `pelican_bike.py` -- generator.\n"
+      "- `test_pelican_bike.py` -- pytest tests.\n"
+  )
+  plan = scaffold.Plan(
+      "pelican-bicycle-svg", "a pelican drawing",
+      files=[scaffold.PlannedFile("pelican_bike.py", long_purpose)],
+      spec=scaffold.Spec(spec_text),
+  )
+  tasks_no_tests = scaffold.plan_tasks(plan, include_tests=False)
+  assert tasks_no_tests == [f"Implement pelican_bike.py -- {long_purpose}"]
+  tasks_with_tests = scaffold.plan_tasks(plan, include_tests=True)
+  assert tasks_with_tests == [
+      f"Implement pelican_bike.py -- {long_purpose}",
+      "Implement test_pelican_bike.py",
+  ]
+
+  seen = {}
+  orig_run_loop = loop.run_loop
+  orig_web_gate = scaffold._web_contract_gate
+  orig_verify = scaffold.verify_and_fix
+  try:
+      def fake_run_loop(root_, cfg, client, idx, plan_file, **kw):
+          seen["goal"] = kw.get("goal", "")
+          seen["plan"] = Path(plan_file).read_text(encoding="utf-8")
+          return 0
+      loop.run_loop = fake_run_loop
+      scaffold._web_contract_gate = lambda *a, **k: []
+      scaffold.verify_and_fix = lambda *a, **k: (True, "")
+      cfg = config.load(require_hardware=False)
+      cfg.log_sessions = False
+      cfg.backup = False
+      rc = scaffold._run_complex(
+          root=base / "complex_proj", cfg=cfg, client=None,
+          idx=Index(base / "complex_proj", []),
+          plan=plan, spec=scaffold.Spec(spec_text), verbose=False,
+      )
+      assert rc == 0
+  finally:
+      loop.run_loop = orig_run_loop
+      scaffold._web_contract_gate = orig_web_gate
+      scaffold.verify_and_fix = orig_verify
+  assert '<g id="rear-wheel">' in seen["plan"] and "test_pelican_bike.py" in seen["plan"]
+  assert '<g id="rear-wheel">' in seen["goal"] and "test_pelican_bike.py" in seen["goal"]
+  assert len(seen["goal"]) <= scaffold.COMPLEX_GOAL_BUDGET
+
+  # 2. 8-benchmark catalog includes sqlite_ledger_cli and canvas_3d_viewer
+  bench_payload = json.loads((base / "bench_list.json").read_text(encoding="utf-8"))
+  ids = {row["id"] for row in bench_payload["benchmarks"]}
+  assert len(ids) == 8
+  assert {"sqlite_ledger_cli", "canvas_3d_viewer"} <= ids
+
+  # 3. Grade golden sqlite_ledger_cli and canvas_3d_viewer projects offline
+  ledger_dir = base / "ledger_proj"
+  (ledger_dir / "ledger.py").write_text(textwrap.dedent('''\
+  import json, sqlite3, sys
+  def _conn(db_path):
+      con = sqlite3.connect(str(db_path))
+      con.execute("PRAGMA foreign_keys = ON")
+      return con
+  def init_db(db_path):
+      con = _conn(db_path)
+      try:
+          with con:
+              con.execute("CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, balance REAL NOT NULL)")
+              con.execute("CREATE TABLE IF NOT EXISTS transactions (id INTEGER PRIMARY KEY, src TEXT REFERENCES accounts(name), dst TEXT REFERENCES accounts(name), amount REAL NOT NULL, ts TEXT)")
+      finally:
+          con.close()
+  def add_account(db_path, name, balance):
+      con = _conn(db_path)
+      try:
+          with con:
+              con.execute("INSERT INTO accounts(name, balance) VALUES (?, ?)", (name, float(balance)))
+      except sqlite3.IntegrityError as exc:
+          raise ValueError(str(exc)) from exc
+      finally:
+          con.close()
+  def get_balance(db_path, name):
+      con = _conn(db_path)
+      try:
+          row = con.execute("SELECT balance FROM accounts WHERE name = ?", (name,)).fetchone()
+          if row is None:
+              raise ValueError(f"unknown account: {name}")
+          return float(row[0])
+      finally:
+          con.close()
+  def transfer(db_path, src, dst, amount):
+      amt = float(amount)
+      con = _conn(db_path)
+      try:
+          with con:
+              s = con.execute("SELECT balance FROM accounts WHERE name = ?", (src,)).fetchone()
+              d = con.execute("SELECT balance FROM accounts WHERE name = ?", (dst,)).fetchone()
+              if s is None or d is None or s[0] < amt:
+                  raise ValueError("invalid transfer")
+              con.execute("UPDATE accounts SET balance = balance - ? WHERE name = ?", (amt, src))
+              con.execute("UPDATE accounts SET balance = balance + ? WHERE name = ?", (amt, dst))
+              con.execute("INSERT INTO transactions(src, dst, amount, ts) VALUES (?, ?, ?, 'now')", (src, dst, amt))
+      finally:
+          con.close()
+  def summary(db_path):
+      con = _conn(db_path)
+      try:
+          rows = con.execute(
+              "SELECT a.name, a.balance, COUNT(t.id) FROM accounts a "
+              "LEFT JOIN transactions t ON t.src = a.name OR t.dst = a.name "
+              "GROUP BY a.id, a.name, a.balance ORDER BY a.name"
+          ).fetchall()
+          return [{"name": r[0], "balance": float(r[1]), "tx_count": int(r[2])} for r in rows]
+      finally:
+          con.close()
+  def main(argv=None):
+      args = list(sys.argv[1:] if argv is None else argv)
+      cmd = args[0]
+      if cmd == "init": init_db(args[1])
+      elif cmd == "add": add_account(args[1], args[2], float(args[3]))
+      elif cmd == "transfer": transfer(args[1], args[2], args[3], float(args[4]))
+      elif cmd == "summary":
+          rows = summary(args[1])
+          print(json.dumps(rows) if "--json" in args else "\\n".join(f"{r['name']}: {r['balance']}" for r in rows))
+  if __name__ == "__main__":
+      main()
+  '''), encoding="utf-8")
+  (ledger_dir / "test_ledger.py").write_text(textwrap.dedent('''\
+  import ledger
+  def test_roundtrip(tmp_path):
+      db = tmp_path / "l.db"
+      ledger.init_db(db)
+      ledger.add_account(db, "a", 10.0)
+      assert ledger.get_balance(db, "a") == 10.0
+  '''), encoding="utf-8")
+  l_holdout = benchmarks.run_holdout(ledger_dir, "sqlite_ledger_cli")
+  assert l_holdout.ok is True and l_holdout.passed == 10, l_holdout.output
+  l_tests = benchmarks.run_model_tests(ledger_dir)
+  assert l_tests.ok is True, l_tests.output
+
+  viewer_dir = base / "viewer_proj"
+  (viewer_dir / "viewer3d.html").write_text(textwrap.dedent('''\
+  <!doctype html><html><body>
+  <select id="shape-select"><option value="cube">cube</option><option value="tetrahedron">tetrahedron</option><option value="octahedron">octahedron</option></select>
+  <input id="rot-x" type="range" min="0" max="360" value="20"><input id="rot-y" type="range" min="0" max="360" value="30"><input id="zoom" type="range" min="1" max="10" value="4">
+  <canvas id="viewport" width="400" height="400"></canvas>
+  <script>
+  const SHAPES = {cube:{vertices:[[0,0,0]],faces:[[0]]},tetrahedron:{vertices:[[0,0,0]],faces:[[0]]},octahedron:{vertices:[[0,0,0]],faces:[[0]]}};
+  function render(){ const a = Math.sin(0.1) + Math.cos(0.1); return [].sort((x,y)=>x-y); }
+  for (const id of ["rot-x","rot-y","zoom","shape-select"]) { document.getElementById(id).addEventListener("input", render); }
+  </script></body></html>
+  '''), encoding="utf-8")
+  (viewer_dir / "verify_viewer3d.py").write_text(textwrap.dedent('''\
+  from pathlib import Path
+  html = Path("viewer3d.html").read_text(encoding="utf-8")
+  for req in ("viewport", "rot-x", "rot-y", "zoom", "shape-select"):
+      assert req in html
+  print("OK")
+  '''), encoding="utf-8")
+  v_holdout = benchmarks.run_holdout(viewer_dir, "canvas_3d_viewer")
+  assert v_holdout.ok is True and v_holdout.passed == 10, v_holdout.output
+  v_tests = benchmarks.run_model_tests(viewer_dir)
+  assert v_tests.ok is True, v_tests.output
+  print("SCAFFOLD_AND_8_BENCHMARKS_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `SCAFFOLD_AND_8_BENCHMARKS_OK` prints and exits `0`.
+  - `PLAN_SCHEMA` allows 600-char file `purpose` strings without truncation; `plan_tasks(..., include_tests=True)` includes spec-named test deliverables omitted by the planner; `_run_complex` preserves the bounded full `Spec.text` in both `PLAN.md` and `goal`.
+  - `pdc bench --list --json` lists all 8 benchmarks including `sqlite_ledger_cli` and `canvas_3d_viewer`, and both new holdout rubrics (10 checks each) plus `run_model_tests` pass cleanly offline.
+- **Cleanup:** `rm -rf /tmp/pdc_df_067`
+
+### DF-068: Windows WebView2 Context Menu Restoration, `text_select=True`, `zoomable=True` & DevTools Suppression (Main & Pop-Outs) [Introduced in v0.8.0]
+- **Category:** GUI & pywebview
+- **Introduced / Updated:** v0.8.0
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_068
+  mkdir -p /tmp/pdc_df_068/.xdg_config /tmp/pdc_df_068/.xdg_state
+  mkdir -p /tmp/pdc_df_068/AppData/Roaming /tmp/pdc_df_068/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_068/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_068/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_068/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_068/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import sys, types
+  from types import SimpleNamespace
+  from pedacito.gui import desktop
+
+  class FakeWinEvent:
+      def __init__(self):
+          self.handlers = []
+      def __iadd__(self, fn):
+          self.handlers.append(fn)
+          return self
+      def emit(self, *args, **kwargs):
+          for fn in list(self.handlers):
+              fn(*args, **kwargs)
+
+  # 1. Immediate WebView2 Settings application via WinForms InvokeRequired marshalling
+  settings = SimpleNamespace(
+      AreDefaultContextMenusEnabled=False,
+      AreBrowserAcceleratorKeysEnabled=False,
+      AreDevToolsEnabled=True,
+  )
+  invoked = []
+  class FakeWebView2:
+      CoreWebView2 = SimpleNamespace(Settings=settings)
+      InvokeRequired = True
+      def Invoke(self, fn):
+          invoked.append(True)
+          fn()
+
+  fake_form = SimpleNamespace(browser=SimpleNamespace(webview=FakeWebView2()))
+  fake_winforms = types.ModuleType("webview.platforms.winforms")
+  fake_winforms.BrowserView = SimpleNamespace(instances={"win-1": fake_form})
+  old_winforms = sys.modules.get("webview.platforms.winforms")
+  sys.modules["webview.platforms.winforms"] = fake_winforms
+  try:
+      win = SimpleNamespace(uid="win-1", events=SimpleNamespace(loaded=FakeWinEvent()))
+      assert desktop._enable_windows_context_menu(win) is True
+      assert invoked == [True]
+      assert settings.AreDefaultContextMenusEnabled is True
+      assert settings.AreBrowserAcceleratorKeysEnabled is True
+      assert settings.AreDevToolsEnabled is False
+      assert desktop._enable_windows_context_menu(None) is False
+  finally:
+      if old_winforms is None:
+          sys.modules.pop("webview.platforms.winforms", None)
+      else:
+          sys.modules["webview.platforms.winforms"] = old_winforms
+
+  # 2. Reapplication beats edgechromium.on_webview_ready and window.events.loaded
+  init_ev = FakeWinEvent()
+  loaded_ev = FakeWinEvent()
+  s2 = SimpleNamespace(AreDefaultContextMenusEnabled=False,
+                       AreBrowserAcceleratorKeysEnabled=False,
+                       AreDevToolsEnabled=True)
+  wv2 = SimpleNamespace(CoreWebView2=None, CoreWebView2InitializationCompleted=init_ev)
+  win2 = SimpleNamespace(native=SimpleNamespace(webview=wv2),
+                         events=SimpleNamespace(loaded=loaded_ev))
+  assert desktop._enable_windows_context_menu(win2) is True
+  wv2.CoreWebView2 = SimpleNamespace(Settings=s2)
+  s2.AreDefaultContextMenusEnabled = False
+  init_ev.emit(wv2, SimpleNamespace(IsSuccess=True))
+  assert s2.AreDefaultContextMenusEnabled is True and s2.AreDevToolsEnabled is False
+  s2.AreDefaultContextMenusEnabled = False
+  s2.AreDevToolsEnabled = True
+  loaded_ev.emit()
+  assert s2.AreDefaultContextMenusEnabled is True
+  assert s2.AreBrowserAcceleratorKeysEnabled is True
+  assert s2.AreDevToolsEnabled is False
+
+  # 3. launch() & popout_window() enable text_select=True, zoomable=True and wire
+  #    non-debug Windows context menus while debug=True skips suppression overrides.
+  wired = []
+  created_kwargs = []
+  main_win = SimpleNamespace(id="main", events=SimpleNamespace(loaded=FakeWinEvent()))
+  pop_win = SimpleNamespace(id="pop", events=SimpleNamespace(loaded=FakeWinEvent()))
+  created = []
+  def fake_create_window(title, url, **kwargs):
+      win_obj = main_win if not created else pop_win
+      created.append(win_obj)
+      created_kwargs.append(dict(kwargs))
+      return win_obj
+  fake_webview = types.ModuleType("webview")
+  fake_webview.windows = [main_win]
+  fake_webview.create_window = fake_create_window
+  fake_webview.start = lambda cb, win, debug=False: cb(win)
+
+  class DummyServer:
+      def serve_forever(self): pass
+      def shutdown(self): pass
+      def server_close(self): pass
+
+  old_wv = sys.modules.get("webview")
+  old_avail = desktop.desktop_available
+  old_dd = desktop.drag_drop_handler
+  old_ctx = desktop._enable_windows_context_menu
+  old_plat = desktop.sys.platform
+  sys.modules["webview"] = fake_webview
+  desktop.desktop_available = lambda: (True, "")
+  desktop.drag_drop_handler = lambda _w: []
+  desktop._enable_windows_context_menu = lambda w: wired.append(w) or True
+  desktop.sys.platform = "win32"
+  try:
+      assert desktop.launch(DummyServer(), "http://127.0.0.1:9999", debug=False) == "started"
+      assert wired == [main_win, main_win]
+      assert created_kwargs[-1]["text_select"] is True and created_kwargs[-1]["zoomable"] is True
+
+      wired.clear()
+      res = desktop.DesktopBridge("http://127.0.0.1:9999", debug=False).popout_window("diff")
+      assert res["ok"] is True and res["native"] is True and wired == [pop_win]
+      assert created_kwargs[-1]["text_select"] is True and created_kwargs[-1]["zoomable"] is True
+
+      wired.clear()
+      created.clear()
+      assert desktop.launch(DummyServer(), "http://127.0.0.1:9999", debug=True) == "started"
+      res_dbg = desktop.DesktopBridge("http://127.0.0.1:9999", debug=True).popout_window("trace")
+      assert res_dbg["ok"] is True and res_dbg["native"] is True and wired == []
+  finally:
+      desktop.sys.platform = old_plat
+      desktop._enable_windows_context_menu = old_ctx
+      desktop.drag_drop_handler = old_dd
+      desktop.desktop_available = old_avail
+      if old_wv is None:
+          sys.modules.pop("webview", None)
+      else:
+          sys.modules["webview"] = old_wv
+  print("WEBVIEW2_CONTEXT_MENU_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `WEBVIEW2_CONTEXT_MENU_OK` prints and exits `0`.
+  - `_enable_windows_context_menu` sets `AreDefaultContextMenusEnabled=True`, `AreBrowserAcceleratorKeysEnabled=True`, and `AreDevToolsEnabled=False`, marshals via WinForms `Invoke` when `InvokeRequired` is True, and re-applies on `CoreWebView2InitializationCompleted` and `window.events.loaded`.
+  - Both `desktop.launch()` and `DesktopBridge.popout_window()` pass `text_select=True` and `zoomable=True` to `webview.create_window`, wire Windows context-menu restoration when `debug=False`, and skip overrides when `debug=True`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_068`
 
 ---
 
