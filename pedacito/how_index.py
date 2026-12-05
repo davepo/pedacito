@@ -1570,7 +1570,10 @@ CLI_COMMANDS = [
         "usage": "pedacito calibrate [--quick] [--recalibrate] [--repeats N] "
                  "| --all [-y]",
         "summary": "Measure the configured model (tool choice, edit format, "
-                   "honesty, long context, six specialty micro-probes) and save "
+                   "honesty, long context, expanded specialty probes including "
+                   "coding_logic, frontend_ui, 3d_graphics_svg, general_use, "
+                   "SQL, math, translation, testing and planning, plus "
+                   "small-context warnings) and save "
                    "a model card that tunes the defaults, including the "
                    "architecture library's recommended sampler and window for "
                    "local models. Hosted provider models are refused: they use "
@@ -1578,7 +1581,9 @@ CLI_COMMANDS = [
                    "local profile in turn.",
         "keywords": ["model card", "measure", "benchmark", "tune", "quick",
                      "calibrate all", "hosted", "architecture defaults",
-                     "calibration badge", "stale"],
+                     "calibration badge", "stale", "coding_logic",
+                     "frontend_ui", "3d_graphics_svg", "general_use",
+                     "small context warning"],
         "examples": [
             "pedacito calibrate",
             "pedacito calibrate --quick",
@@ -3282,10 +3287,11 @@ CLI_COMMANDS = [
                  "[--languages LIST] [--dry-run] [--json] | pedacito bench "
                  "submit (--from-run FILE | --import-harness NAME FILE) "
                  "[--out FILE] [--table] [--json]",
-        "summary": "Run the six-project diagnostic benchmark suite with its "
+        "summary": "Run the eight-project diagnostic benchmark suite "
+                   "(including sqlite_ledger_cli and canvas_3d_viewer) with its "
                    "hidden holdout rubric, or list the benchmarks and recent "
                    "runs. A run builds the project through the normal loop, "
-                   "then grades the model's own tests and 71 holdout checks. "
+                   "then grades the model's own tests and the holdout checks. "
                    "--scorecard measures the stratified multi-language "
                    "rubrics (python, typescript, rust, go) for the active "
                    "model's tier and writes scorecard.json. `bench submit` packages "
@@ -3295,11 +3301,14 @@ CLI_COMMANDS = [
         "keywords": ["benchmark", "bench", "suite", "holdout", "rubric",
                      "score", "compare models", "recent runs", "scorecard",
                      "stratified", "tiers", "languages", "leaderboard",
-                     "submit", "aider", "opencode", "claude code", "vram"],
+                     "submit", "aider", "opencode", "claude code", "vram",
+                     "sqlite_ledger_cli", "canvas_3d_viewer"],
         "examples": [
             "pedacito bench --list",
             "pedacito bench --recent",
             "pedacito bench rpn_expression_calc",
+            "pedacito bench sqlite_ledger_cli",
+            "pedacito bench canvas_3d_viewer",
             "pedacito bench all --json --strict",
             "pedacito bench rpn_expression_calc --dir ~/benchmarks --json",
             "pedacito bench compare before.json after.json",
@@ -3311,7 +3320,8 @@ CLI_COMMANDS = [
         ],
         "flags": [
             {"flag": "BENCHMARK",
-             "help": "one benchmark id, or 'all' for all six (default: all)"},
+             "help": "one benchmark id (e.g. sqlite_ledger_cli or canvas_3d_viewer), "
+                     "or 'all' for all eight (default: all)"},
             {"flag": "compare BASELINE CURRENT",
              "help": "gate two eval scorecards: exit 0 pass, 1 regression, "
                      "2 invalid or incomparable"},
@@ -3363,7 +3373,7 @@ CLI_COMMANDS = [
             {"flag": "--tolerance FLOAT",
              "help": "compare: allowed pass/locate/first-apply drop in "
                      "task-equivalents (default 1.0); 0 gates any drop"},
-            {"flag": "--list", "help": "list the six benchmarks and exit"},
+            {"flag": "--list", "help": "list the eight benchmarks and exit"},
             {"flag": "--recent",
              "help": "list recent runs under the benchmarks root and exit"},
             {"flag": "--dir DIR / --out-dir DIR",
@@ -4115,7 +4125,10 @@ GUI_TOPICS = [
             "Watch Bottom-right Workspace → Logs; the model card tunes the "
             "remaining defaults, including the architecture library's "
             "recommended temperature, sampler and context window for local "
-            "models",
+            "models, runs specialty probes (coding_logic, frontend_ui, "
+            "3d_graphics_svg, general_use, plus SQL, math, translation, "
+            "testing and planning) and surfaces small-context warnings when "
+            "a tight window is detected",
             "A calibrated temperature replaces only default-level values: a "
             "temperature you set on a profile, a PEDACITO_* environment "
             "variable or a CLI flag always wins over the card",
@@ -4123,7 +4136,8 @@ GUI_TOPICS = [
         "keywords": ["calibrate", "model card", "measure model", "tune model",
                      "benchmark", "calibrate all", "calibration badge",
                      "stale card", "hosted calibration", "architecture "
-                     "defaults"],
+                     "defaults", "coding_logic", "frontend_ui",
+                     "3d_graphics_svg", "general_use", "small context warning"],
         "settings": ["use_model_card"],
         "cli": ["calibrate", "models scan", "profiles"],
     },
@@ -4729,21 +4743,24 @@ GUI_TOPICS = [
     },
     {
         "id": "run-benchmarks",
-        "title": "Compare models with the six diagnostic benchmarks",
+        "title": "Compare models with the eight diagnostic benchmarks",
         "summary": "▦ Benchmarks builds one small project with the chosen profile and "
-                   "grades it with a hidden rubric. The pelican SVG benchmark also "
+                   "grades it with a hidden rubric, including sqlite_ledger_cli "
+                   "and canvas_3d_viewer. The pelican SVG benchmark also "
                    "shows the drawing the model produced.",
         "steps": [
             "Top bar → ▦ Benchmarks",
-            "Pick a profile and one of the six benchmarks, then Run Benchmark",
+            "Pick a profile and one of the eight benchmarks (including "
+            "sqlite_ledger_cli and canvas_3d_viewer), then Run Benchmark",
             "Read the holdout score, the shortcomings and the report. The pelican "
             "benchmark shows its SVG inline",
             "Open Generated Project keeps the folder on disk to inspect or run",
         ],
         "keywords": ["benchmark", "benchmarks", "score", "rubric", "compare models",
-                     "pelican", "svg", "bicycle", "holdout", "test model", "grade"],
+                     "pelican", "svg", "bicycle", "holdout", "test model", "grade",
+                     "sqlite_ledger_cli", "canvas_3d_viewer"],
         "settings": [],
-        "cli": ["calibrate", "eval"],
+        "cli": ["calibrate", "eval", "bench"],
     },
     {
         "id": "run-test-gather",
@@ -4946,9 +4963,10 @@ GUI_TOPICS = [
             "Tag your profiles: ⚙ Settings → Profiles → [Select Profile] → "
             "Connection & Capabilities → specialties → toggle the tag pills "
             "(or type a custom lowercase slug and press Enter)",
-            "Or let pedacito calibrate detect the tags: six micro-probes "
-            "(SVG/UI, math, translation, SQL, testing, planning) plus the "
-            "model name; the card shows them under specialties",
+            "Or let pedacito calibrate detect the tags: expanded specialty "
+            "probes (coding_logic, frontend_ui, 3d_graphics_svg, general_use, "
+            "math, translation, SQL, testing, planning) plus the model name "
+            "and small-context warnings; the card shows them under specialties",
             "Turn delegation on: the ✦ Auto-delegate checkbox in the composer "
             "row, or auto_route_specialties = true in config.toml, or "
             "--auto-delegate per run (--no-auto-delegate overrides the "
@@ -4975,7 +4993,9 @@ GUI_TOPICS = [
                      "auto-delegate", "delegation", "delegate tasks",
                      "specialty routing", "route tasks", "coder model",
                      "model per task", "vram handoff", "model swap",
-                     "unload model", "task routing"],
+                     "unload model", "task routing", "coding_logic",
+                     "frontend_ui", "3d_graphics_svg", "general_use",
+                     "small context warning"],
         "settings": ["auto_route_specialties", "auto_route_allow_hosted",
                      "specialties", "use_model_card"],
         "cli": ["profiles", "calibrate", "ask", "auto"],

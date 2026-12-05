@@ -330,8 +330,9 @@ def _write_clipboard_text(text: str) -> bool:
 class DesktopBridge:
     """The JS-visible API, exposed to the page as ``window.pywebview.api``."""
 
-    def __init__(self, base_url: str = "") -> None:
+    def __init__(self, base_url: str = "", debug: bool = False) -> None:
         self.base_url = (base_url or "http://127.0.0.1/").rstrip("/")
+        self._debug = bool(debug)
 
     def get_capabilities(self) -> dict:
         """The desktop shell's capabilities, reported by the page."""
@@ -401,7 +402,13 @@ class DesktopBridge:
                 import webview
 
                 if _active_window(webview) is not None:
-                    webview.create_window(title, url)
+                    pop = webview.create_window(title, url)
+                    is_debug = self._debug or bool(
+                        getattr(getattr(webview, "_state", None), "get",
+                                lambda *_: False)("debug")
+                    )
+                    if sys.platform == "win32" and not is_debug:
+                        _enable_windows_context_menu(pop)
                     opened_native = True
         except Exception:
             opened_native = False
@@ -689,6 +696,174 @@ def _enable_linux_context_menu(window: Any) -> bool:
     return False
 
 
+def _find_windows_webview2(window: Any) -> Any:
+    """Locate the WinForms EdgeChromium WebView2 control for `window`, or None."""
+    if window is None:
+        return None
+    form = None
+    try:
+        uid = getattr(window, "uid", None)
+        winforms_mod = sys.modules.get("webview.platforms.winforms")
+        if winforms_mod is None and sys.platform == "win32":
+            try:
+                import webview.platforms.winforms as winforms_mod
+            except Exception:
+                winforms_mod = None
+        if winforms_mod is not None:
+            instances = getattr(
+                getattr(winforms_mod, "BrowserView", None), "instances", None
+            )
+            if isinstance(instances, dict):
+                form = instances.get(uid)
+    except Exception:
+        form = None
+
+    for container in (
+        form,
+        getattr(window, "native", None),
+        getattr(window, "gui", None),
+        window,
+    ):
+        if container is None:
+            continue
+        try:
+            browser = getattr(container, "browser", None)
+            for candidate in (
+                getattr(browser, "webview", None),
+                getattr(container, "webview", None),
+            ):
+                if candidate is not None:
+                    return candidate
+            if (
+                hasattr(container, "CoreWebView2")
+                or hasattr(container, "CoreWebView2InitializationCompleted")
+            ):
+                return container
+        except Exception:
+            continue
+    return None
+
+
+def _apply_webview2_context_menu(wv2_control: Any) -> bool:
+    """Enable native right-click Cut/Copy/Paste/Select All on WebView2 while
+    keeping DevTools suppressed. Dispatches onto the WinForms UI thread when
+    ``InvokeRequired`` is True. Returns True when applied, False otherwise."""
+    if wv2_control is None:
+        return False
+    try:
+        applied = [False]
+
+        def _apply() -> bool:
+            core = getattr(wv2_control, "CoreWebView2", None)
+            settings = getattr(core, "Settings", None)
+            if settings is None:
+                return False
+            settings.AreDefaultContextMenusEnabled = True
+            settings.AreDevToolsEnabled = False
+            applied[0] = True
+            return True
+
+        if getattr(wv2_control, "InvokeRequired", False) and callable(
+            getattr(wv2_control, "Invoke", None)
+        ):
+            action: Any = _apply
+            if "clr" in sys.modules:
+                try:
+                    import System  # type: ignore[import-not-found]
+
+                    action = System.Action(lambda: _apply())
+                except Exception:
+                    action = _apply
+            wv2_control.Invoke(action)
+            return applied[0]
+        return _apply()
+    except Exception:
+        return False
+
+
+def _enable_windows_context_menu(window: Any) -> bool:
+    """Restore native Cut/Copy/Paste/Select All on Windows WebView2 while
+    keeping DevTools suppressed.
+
+    Because pywebview's ``edgechromium.on_webview_ready`` disables
+    ``AreDefaultContextMenusEnabled`` when ``debug=False``, this applies
+    immediately if ``CoreWebView2`` is ready, binds
+    ``CoreWebView2InitializationCompleted`` when not yet initialized, and binds
+    ``window.events.loaded`` so our setting always wins after init and load.
+    Never raises.
+    """
+    if window is None:
+        return False
+    try:
+        wv2 = _find_windows_webview2(window)
+        applied = _apply_webview2_context_menu(wv2) if wv2 is not None else False
+        configured = applied
+
+        def _reapply(*_args: Any, **_kwargs: Any) -> None:
+            try:
+                target = _find_windows_webview2(window) or wv2
+                if target is not None:
+                    _apply_webview2_context_menu(target)
+            except Exception:
+                pass
+
+        # Keep strong references on window so .NET / Python weakrefs don't GC.
+        try:
+            refs = getattr(window, "_pedacito_win_context_menu_cbs", None)
+            if not isinstance(refs, list):
+                refs = []
+                window._pedacito_win_context_menu_cbs = refs
+            refs.append(_reapply)
+        except Exception:
+            pass
+
+        if wv2 is not None and not applied:
+            try:
+                if not getattr(wv2, "_pedacito_win_ctx_init_bound", False):
+                    init_ev = getattr(
+                        wv2, "CoreWebView2InitializationCompleted", None
+                    )
+                    if init_ev is not None:
+                        try:
+                            wv2.CoreWebView2InitializationCompleted += _reapply
+                            configured = True
+                        except Exception:
+                            if callable(getattr(init_ev, "connect", None)):
+                                init_ev.connect(_reapply)
+                                configured = True
+                        try:
+                            wv2._pedacito_win_ctx_init_bound = True
+                            wv2._pedacito_win_context_menu_cb = _reapply
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        try:
+            events = getattr(window, "events", None)
+            loaded_ev = getattr(events, "loaded", None)
+            if loaded_ev is not None and not getattr(
+                window, "_pedacito_win_ctx_loaded_bound", False
+            ):
+                try:
+                    events.loaded += _reapply
+                    configured = True
+                except Exception:
+                    if callable(getattr(loaded_ev, "connect", None)):
+                        loaded_ev.connect(_reapply)
+                        configured = True
+                try:
+                    window._pedacito_win_ctx_loaded_bound = True
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        return configured
+    except Exception:
+        return False
+
+
 def close_windows() -> int:
     """Destroy every open pywebview window without importing webview eagerly.
 
@@ -732,7 +907,7 @@ def launch(server, url: str, *, project: str | None = None,
     try:
         import webview  # lazy: only reached after desktop_available() passed
 
-        bridge = DesktopBridge(base_url=url)
+        bridge = DesktopBridge(base_url=url, debug=debug)
         window = webview.create_window(
             "Pedacito", url, js_api=bridge, width=1180, height=820,
             min_size=(720, 480))
@@ -740,11 +915,16 @@ def launch(server, url: str, *, project: str | None = None,
         _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
         return "failed"
 
+    if sys.platform == "win32" and not debug:
+        _enable_windows_context_menu(window)
+
     def _on_started(win: Any = None) -> None:
         target = window if win is None else win
         drag_drop_handler(target)
         if sys.platform.startswith("linux") and not debug:
             _enable_linux_context_menu(target)
+        elif sys.platform == "win32" and not debug:
+            _enable_windows_context_menu(target)
 
     # Serve HTTP on a daemon thread so the main thread is free for WebView.
     serve_thread = threading.Thread(

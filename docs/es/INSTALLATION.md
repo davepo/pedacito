@@ -55,6 +55,8 @@ navegador headless (playwright). O elige una: `pip install -e ".[vision]"` o
 
 `pip install -e ".[keyring]"` agrega soporte del llavero del sistema: `api_key = "keyring:<servicio>/<cuenta>"` y `api_key_keyring` leen la clave desde tu llavero en lugar de un archivo.
 
+### Shell de escritorio (`pedacito[desktop]`)
+
 `pip install -e ".[desktop]"` agrega el shell de escritorio nativo pywebview para
 `pedacito gui` (Windows WebView2 / macOS WKWebView / Linux Qt o GTK), con
 selectores nativos de archivos/carpetas, rutas de arrastrar y soltar y ventanas
@@ -71,7 +73,9 @@ WebEngine o GTK/GObject WebKit2 en el mismo entorno de Python:
 
 `pedacito gui` vuelve automáticamente a la interfaz del navegador cuando el extra
 (o su runtime WebView/Qt/GTK) no está disponible, y `pdc gui --browser` fuerza la
-interfaz del navegador.
+interfaz del navegador. El clic derecho (Cortar/Copiar/Pegar/Seleccionar todo)
+funciona de forma nativa en Windows WebView2 y Linux Qt/GTK, manteniendo
+desactivadas las DevTools.
 
 <details>
 <summary>Instalar desde el código fuente (desarrollo)</summary>
