@@ -31,7 +31,7 @@ from pedacito.config import Config
 # URLs on RFC 6598 CGNAT/Tailscale, RFC 1918, ULA, mDNS and loopback all mean
 # "the user self-hosts this server".
 LOCAL_URLS = {
-    "tailscale_mid": "http://100.107.251.107:11434/v1",
+    "tailscale_mid": "http://100.64.0.10:11434/v1",
     "cgnat_start": "http://100.64.0.1:1234/v1",
     "cgnat_end": "http://100.127.255.254:1234/v1",
     "rfc1918_192": "http://192.168.1.50:1234/v1",
@@ -107,13 +107,13 @@ def test_load_tailscale_lemonade_stays_local(tmp_path):
     cfg_path.write_text(
         '[universal]\nvram_gb = 24\n\n'
         '[profiles.default]\n'
-        'base_url = "http://100.107.251.107:11434/v1"\n'
+        'base_url = "http://100.64.0.10:11434/v1"\n'
         'provider = "lemonade"\n'
         'model = "qwen3-8b"\n',
         encoding="utf-8")
     cfg = config_mod.load(explicit=cfg_path, require_hardware=False,
                           warn_budgets=False, upgrade_user_config=False)
-    assert cfg.base_url == "http://100.107.251.107:11434/v1"
+    assert cfg.base_url == "http://100.64.0.10:11434/v1"
     assert cfg.provider == "lemonade"
     assert cfg.json_mode == "schema"          # NOT downgraded to "object"
     assert cfg._hosted_server is False
@@ -124,7 +124,7 @@ def test_load_tailscale_lemonade_skips_hosted_price_fill(tmp_path):
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
         '[profiles.default]\n'
-        'base_url = "http://100.107.251.107:11434/v1"\n'
+        'base_url = "http://100.64.0.10:11434/v1"\n'
         'provider = "lemonade"\n'
         'model = "qwen3-8b"\n',
         encoding="utf-8")
@@ -136,7 +136,7 @@ def test_load_tailscale_lemonade_skips_hosted_price_fill(tmp_path):
 
 
 @pytest.mark.parametrize("url", [
-    "http://100.107.251.107:11434/v1",   # Tailscale CGNAT
+    "http://100.64.0.10:11434/v1",   # Tailscale CGNAT
     "http://192.168.1.50:11434/v1",      # RFC 1918 LAN
 ])
 def test_missing_hardware_treats_lan_as_local(url, tmp_path):
@@ -233,7 +233,7 @@ class _ProbeClient:
 
 
 def _tailscale_cfg(model, **kw):
-    cfg = Config(base_url="http://100.107.251.107:11434/v1",
+    cfg = Config(base_url="http://100.64.0.10:11434/v1",
                  provider="lemonade", model=model, vram_gb=24)
     cfg.sources = {}
     for k, v in kw.items():
@@ -296,8 +296,8 @@ def _card(model, url, choices=None, version=None, modality=None,
 
 
 def test_stale_card_detection_local_tailscale_missing_temperatures(home):
-    _card("m", "http://100.107.251.107:11434/v1", choices={"prompt_pack": "tiny"})
-    cfg = Config(base_url="http://100.107.251.107:11434/v1", model="m")
+    _card("m", "http://100.64.0.10:11434/v1", choices={"prompt_pack": "tiny"})
+    cfg = Config(base_url="http://100.64.0.10:11434/v1", model="m")
     loaded = modelcard.load(cfg)
     assert loaded is not None
     assert loaded["calibrated_stale"] is True
@@ -314,18 +314,18 @@ def test_stale_card_detection_hosted_card_not_stale(home):
 
 
 def test_stale_card_detection_image_card_not_stale(home):
-    _card("m", "http://100.107.251.107:11434/v1", choices={},
+    _card("m", "http://100.64.0.10:11434/v1", choices={},
           modality="image", measured={"overall": 10.0, "image_ok": True})
-    cfg = Config(base_url="http://100.107.251.107:11434/v1", model="m")
+    cfg = Config(base_url="http://100.64.0.10:11434/v1", model="m")
     loaded = modelcard.load(cfg)
     assert loaded is not None
     assert loaded["calibrated_stale"] is False
 
 
 def test_stale_card_detection_local_card_with_temperatures_not_stale(home):
-    _card("m", "http://100.107.251.107:11434/v1",
+    _card("m", "http://100.64.0.10:11434/v1",
           choices={"temperature": 0.3, "temperature_answer": 0.3})
-    cfg = Config(base_url="http://100.107.251.107:11434/v1", model="m")
+    cfg = Config(base_url="http://100.64.0.10:11434/v1", model="m")
     loaded = modelcard.load(cfg)
     assert loaded is not None
     assert loaded["calibrated_stale"] is False
@@ -340,8 +340,8 @@ def test_stale_card_detection_no_url_card_not_stale(home):
 
 
 def test_stale_card_detection_v1_card_stale_via_version(home):
-    _card("m", "http://100.107.251.107:11434/v1", choices={}, version=1)
-    cfg = Config(base_url="http://100.107.251.107:11434/v1", model="m")
+    _card("m", "http://100.64.0.10:11434/v1", choices={}, version=1)
+    cfg = Config(base_url="http://100.64.0.10:11434/v1", model="m")
     loaded = modelcard.load(cfg)
     assert loaded is not None
     assert loaded["calibrated_stale"] is True

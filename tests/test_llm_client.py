@@ -76,7 +76,7 @@ def test_inkling_and_tailscale_lan_thinking_off_fields():
         thinking_off_fields,
     )
     cfg = _cfg(
-        base_url="http://100.107.251.107:11434/v1",
+        base_url="http://100.64.0.10:11434/v1",
         provider="lemonade",
         model="Inkling-2-Mini-GGUF-IQ4_NL",
     )
@@ -94,7 +94,7 @@ def test_tailscale_lan_local_server_fits_reply_budget_to_context_window(monkeypa
     """A Tailscale/LAN self-hosted server (100.64.0.0/10) must fit max_tokens
     to context_tokens just like localhost, never skipped as a cloud endpoint."""
     cfg = _cfg(
-        base_url="http://100.107.251.107:11434/v1",
+        base_url="http://100.64.0.10:11434/v1",
         provider="lemonade",
         model="Qwen4-35B-A3B-GGUF-UD-IQ4_NL",
         context_tokens=4096,
