@@ -285,7 +285,7 @@ def test_static_pages_and_security_headers(gui):
 def test_favicon_is_the_cake_emoji(gui):
     status, _h, body = gui.req("GET", "/")
     assert status == 200
-    assert b'rel="icon"' in body and "🍰".encode("utf-8") in body
+    assert b'rel="icon"' in body and b"/static/icons/pedacito.png" in body
     # The browser's own /favicon.ico probe answers 200 with the same SVG,
     # never a 404 in the console.
     status, headers, body = gui.req("GET", "/favicon.ico")
