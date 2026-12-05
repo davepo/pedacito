@@ -204,3 +204,161 @@ def test_settings_modal_is_wide_resizable_and_profile_names_wrap():
     assert "settings-modal" in js
     assert "{ wide: true }" in js
     assert "class: 'pname grow'" in js
+
+
+# --- Windows WebView2 context-menu restoration (WP-8018) -----------------------
+
+class _FakeWinEvent:
+    def __init__(self) -> None:
+        self.handlers: list = []
+
+    def __iadd__(self, fn):
+        self.handlers.append(fn)
+        return self
+
+    def emit(self, *args, **kwargs) -> None:
+        for fn in list(self.handlers):
+            fn(*args, **kwargs)
+
+
+def test_windows_context_menu_enables_default_menu_and_keeps_devtools_off(monkeypatch):
+    from types import SimpleNamespace
+    import types
+    from pedacito.gui import desktop
+
+    settings = SimpleNamespace(
+        AreDefaultContextMenusEnabled=False,
+        AreDevToolsEnabled=True,
+    )
+    invoked: list[bool] = []
+
+    class FakeWebView2:
+        CoreWebView2 = SimpleNamespace(Settings=settings)
+        InvokeRequired = True
+
+        def Invoke(self, fn):
+            invoked.append(True)
+            fn()
+
+    wv2 = FakeWebView2()
+    fake_form = SimpleNamespace(browser=SimpleNamespace(webview=wv2))
+    fake_winforms = types.ModuleType("webview.platforms.winforms")
+    fake_winforms.BrowserView = SimpleNamespace(instances={"win-1": fake_form})
+    monkeypatch.setitem(sys.modules, "webview.platforms.winforms", fake_winforms)
+
+    win = SimpleNamespace(uid="win-1", events=SimpleNamespace(loaded=_FakeWinEvent()))
+    assert desktop._enable_windows_context_menu(win) is True
+    assert invoked == [True]
+    assert settings.AreDefaultContextMenusEnabled is True
+    assert settings.AreDevToolsEnabled is False
+
+    # None and empty window objects never raise and return False.
+    assert desktop._enable_windows_context_menu(None) is False
+    assert desktop._enable_windows_context_menu(SimpleNamespace()) is False
+
+
+def test_windows_context_menu_reapplies_after_loaded_event_beats_edgechromium(monkeypatch):
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    settings = SimpleNamespace(
+        AreDefaultContextMenusEnabled=False,
+        AreDevToolsEnabled=True,
+    )
+    init_ev = _FakeWinEvent()
+    loaded_ev = _FakeWinEvent()
+
+    # CoreWebView2 is initially None before initialization completes.
+    wv2 = SimpleNamespace(
+        CoreWebView2=None,
+        CoreWebView2InitializationCompleted=init_ev,
+    )
+    form = SimpleNamespace(webview=wv2)
+    win = SimpleNamespace(
+        native=form,
+        events=SimpleNamespace(loaded=loaded_ev),
+    )
+
+    # Ensure we do not touch real webview.platforms.winforms if not needed.
+    monkeypatch.setattr(desktop.sys, "platform", "linux")
+    assert desktop._enable_windows_context_menu(win) is True
+    assert len(init_ev.handlers) == 1
+    assert len(loaded_ev.handlers) == 1
+
+    # Simulate edgechromium.on_webview_ready running during CoreWebView2 init
+    # and forcing AreDefaultContextMenusEnabled = False.
+    wv2.CoreWebView2 = SimpleNamespace(Settings=settings)
+    settings.AreDefaultContextMenusEnabled = False
+    settings.AreDevToolsEnabled = False
+    init_ev.emit(wv2, SimpleNamespace(IsSuccess=True))
+    assert settings.AreDefaultContextMenusEnabled is True
+    assert settings.AreDevToolsEnabled is False
+
+    # Simulate edgechromium or another hook flipping it back to False before
+    # page load finishes: window.events.loaded must restore it and beat it.
+    settings.AreDefaultContextMenusEnabled = False
+    settings.AreDevToolsEnabled = True
+    loaded_ev.emit()
+    assert settings.AreDefaultContextMenusEnabled is True
+    assert settings.AreDevToolsEnabled is False
+
+
+def test_launch_and_popout_wire_windows_context_menu_on_win32(monkeypatch):
+    import types
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    wired: list[object] = []
+    main_loaded = _FakeWinEvent()
+    main_win = SimpleNamespace(id="main", events=SimpleNamespace(loaded=main_loaded))
+    pop_win = SimpleNamespace(id="pop", events=SimpleNamespace(loaded=_FakeWinEvent()))
+
+    created: list[SimpleNamespace] = []
+
+    def fake_create_window(title, url, **kwargs):
+        win = main_win if not created else pop_win
+        created.append(win)
+        return win
+
+    fake_webview = types.ModuleType("webview")
+    fake_webview.windows = [main_win]
+    fake_webview.create_window = fake_create_window
+    fake_webview.start = lambda cb, win, debug=False: cb(win)
+
+    monkeypatch.setitem(sys.modules, "webview", fake_webview)
+    monkeypatch.setattr(desktop, "desktop_available", lambda: (True, ""))
+    monkeypatch.setattr(desktop, "drag_drop_handler", lambda _w: [])
+    monkeypatch.setattr(
+        desktop, "_enable_windows_context_menu",
+        lambda w: wired.append(w) or True,
+    )
+
+    class DummyServer:
+        def serve_forever(self):
+            return None
+
+        def shutdown(self):
+            return None
+
+        def server_close(self):
+            return None
+
+    monkeypatch.setattr(desktop.sys, "platform", "win32")
+
+    # Non-debug launch wires both pre-start (loaded binding) and _on_started.
+    assert desktop.launch(DummyServer(), "http://127.0.0.1:9999", debug=False) == "started"
+    assert wired == [main_win, main_win]
+
+    # Non-debug popout wires the newly created pop-out window.
+    wired.clear()
+    res = desktop.DesktopBridge("http://127.0.0.1:9999", debug=False).popout_window("diff")
+    assert res["ok"] is True and res["native"] is True
+    assert wired == [pop_win]
+
+    # Debug mode skips Windows context-menu suppression overrides so DevTools stay on.
+    wired.clear()
+    created.clear()
+    assert desktop.launch(DummyServer(), "http://127.0.0.1:9999", debug=True) == "started"
+    res_dbg = desktop.DesktopBridge("http://127.0.0.1:9999", debug=True).popout_window("trace")
+    assert res_dbg["ok"] is True and res_dbg["native"] is True
+    assert wired == []

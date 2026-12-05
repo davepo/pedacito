@@ -55,6 +55,8 @@ headless browser (playwright). Or pick one: `pip install -e ".[vision]"` or
 
 `pip install -e ".[keyring]"` adds OS keychain support: `api_key = "keyring:<service>/<account>"` and `api_key_keyring` read the key from your keychain instead of a file.
 
+### Desktop shell (`pedacito[desktop]`)
+
 `pip install -e ".[desktop]"` adds the native pywebview desktop shell for
 `pedacito gui` (Windows WebView2 / macOS WKWebView / Linux Qt or GTK), with
 native file/folder pickers, drag-and-drop paths and pop-out windows. On
@@ -71,7 +73,8 @@ WebKit2 binding in the same Python environment:
 
 `pedacito gui` falls back to the browser GUI automatically when the extra (or
 its WebView/Qt/GTK backend) is unavailable, and `pdc gui --browser` forces the
-browser GUI.
+browser GUI. Right-click Cut/Copy/Paste/Select All works natively on Windows
+WebView2 and Linux Qt/GTK while keeping DevTools disabled.
 
 <details>
 <summary>Install from source (development)</summary>

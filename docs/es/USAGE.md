@@ -74,7 +74,7 @@ La interfaz de Pedacito está disponible en inglés y español, y en traduccione
 | **Enrutamiento de roles** | Envía el trabajo de planificador, verificador o escalamiento a un perfil distinto, por trabajo o por proyecto | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#enrutamiento-de-roles-híbrido-local--nube) |
 | **Asistente Auto-Tune** | Responde cuatro preguntas sobre tu hardware y tu base de código, previsualiza los presupuestos y luego aplícalos | [../../QUICKSTART.es.md](../../QUICKSTART.es.md#parte-a-la-gui) |
 | **Razonamiento por perfil** | Activa o desactiva el razonamiento para cada perfil de modelo, desde la GUI o con `disable_thinking` | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#razonamiento-por-perfil) |
-| **Benchmarks de modelos** | Seis proyectos pequeños con una rúbrica oculta de evaluación, puntuados por perfil, incluida una prueba de dibujo SVG paramétrico cuyo resultado se muestra en línea, para que puedas comparar modelos en tu propio hardware | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#compara-modelos-con-los-benchmarks-de-diagnóstico) |
+| **Benchmarks de modelos** | Ocho proyectos pequeños con una rúbrica oculta de evaluación, puntuados por perfil —incluidos `sqlite_ledger_cli`, `canvas_3d_viewer` y una prueba de dibujo SVG paramétrico cuyo resultado se muestra en línea—, para que puedas comparar modelos en tu propio hardware | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#compara-modelos-con-los-benchmarks-de-diagnóstico) |
 | **Arquitecto de prompts** | `✦ Refine Prompt` convierte una idea de una línea en una especificación consciente del repositorio con archivos objetivo fijados y firmas de interfaz. `↶ Undo Refine` restaura tu texto | [../../TECHNIQUES.es.md](../../TECHNIQUES.es.md) |
 | **Contratos de interfaz** | Auto fija las firmas públicas del proyecto en cada paso, y verifica las importaciones entre archivos y la aridad de las llamadas antes de que corran las pruebas | [../../TECHNIQUES.es.md](../../TECHNIQUES.es.md) |
 | **Compuerta estática** | Una verificación rápida de nombres no definidos y sintaxis (`ruff` F821 y E999, con una alternativa en Python puro) se ejecuta antes de cualquier subproceso de pruebas | [../../TECHNIQUES.es.md](../../TECHNIQUES.es.md) |
@@ -130,7 +130,8 @@ adicionales, así que funciona sin conexión. Ejecuta el mismo motor que los com
   Consulta [Seguridad y confianza](SECURITY.md).
 - **Settings** edita tus perfiles, cada ajuste, el asistente Auto-Tune, los servidores
   MCP con nombre y el archivo de configuración sin procesar, sin borrar tus comentarios.
-- **Benchmarks** ejecuta los seis proyectos de diagnóstico contra cualquier perfil. El
+- **Benchmarks** ejecuta los ocho proyectos de diagnóstico (incluidos
+  `sqlite_ledger_cli` y `canvas_3d_viewer`) contra cualquier perfil. El
   resultado del SVG del pelícano se dibuja en línea en su tarjeta de puntuación.
 - **Project ▾** contiene las acciones del proyecto: **Rename symbol…** renombra un identificador
   en todo el proyecto sin llamada al modelo, y muestra los diffs por archivo antes de
@@ -192,7 +193,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito models refresh` | Actualiza ahora la caché del catálogo models.dev (ventanas de contexto y precios de proveedores alojados); si la descarga falla, se conserva la caché anterior |
 | `pedacito config --check` | Prueba la conexión y la generación. `--doctor` también sondea la salida estructurada y muestra el entorno resuelto del proyecto. `--setup` ejecuta la configuración inicial; `--upgrade [--dry-run]` agrega a tu archivo las opciones recién documentadas |
 | `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]]` | Alias de `pedacito config --doctor`: sondas de modelo/salida estructurada más el sandbox, el comando de pruebas detectado y el entorno resuelto sin conexión (intérprete, PATH, gestor de paquetes, evidencia). La detección nunca ejecuta un gestor de entornos. `--bundle` escribe un ZIP de diagnóstico determinista y redactado, y sale sin conectar; no incluye código fuente, `.env` ni secretos sin procesar |
-| `pedacito calibrate` | Mide el modelo activo (o los perfiles locales con `--all`) y guarda una tarjeta de modelo que ajusta los valores por defecto. Los modelos alojados se rechazan |
+| `pedacito calibrate` | Mide el modelo activo (o los perfiles locales con `--all`) en las sondas de especialidad (`coding_logic`, `frontend_ui`, `3d_graphics_svg`, `general_use`, además de SQL, matemáticas, traducción, pruebas y planificación), emite advertencias de contexto pequeño cuando hace falta y guarda una tarjeta de modelo que ajusta los valores por defecto. Los modelos alojados se rechazan |
 | `pedacito profiles [--recommend]` | Lista los perfiles con sus puntuaciones y sugiere enrutamiento de roles |
 | `pedacito profile [--show\|--run\|--reset]` | Muestra la instantánea de hardware, la última sonda de velocidad y el auto-ajuste activo; `--run` fuerza una sonda, `--reset` descarta las mediciones en caché |
 | `pedacito ask PROJ -t "..."` | Ejecuta una tarea. Simulación por defecto. Agrega `--review`, `--apply`, `--plan`, `--refine`, `--continue` (reanuda la sesión ask más reciente), `--jsonl`, `--json` o `--persona NAME` ([personas](#personas)) |
@@ -245,7 +246,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito fix-ci [PROJECT] [--pr NUM] [--run-id ID] [--log FILE] [--worktree] [--dry-run] [--json]` | Lee un registro de CI fallido, lo diagnostica y con `--worktree` prepara una corrección acotada en un worktree aislado y una propuesta redactada. Nunca confirma ni hace push |
 | `pedacito index`, `map`, `files`, `cost` | Construyen e inspeccionan el índice. No necesitan llamada al modelo, salvo los resúmenes de `index` |
 | `pedacito eval` | Puntúa el arnés sobre repositorios de prueba. Usa `--baseline` como compuerta de regresión |
-| `pedacito bench [BENCHMARK\|all]` | Ejecuta la suite de benchmarks de diagnóstico de seis proyectos y la rúbrica oculta de evaluación. `--list` y `--recent` no necesitan modelo; `--json` y `--strict` encajan en CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` mide el scorecard estratificado multilenguaje |
+| `pedacito bench [BENCHMARK\|all]` | Ejecuta la suite de benchmarks de diagnóstico de ocho proyectos (incluidos `sqlite_ledger_cli` y `canvas_3d_viewer`) y la rúbrica oculta de evaluación. `--list` y `--recent` no necesitan modelo; `--json` y `--strict` encajan en CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` mide el scorecard estratificado multilenguaje |
 | `pedacito bench compare BASELINE CURRENT` | Compara dos scorecards de eval escritas con `pedacito eval --scorecard`: salida 0 aprobado, 1 regresión, 2 inválido o no comparable. No necesita modelo; `--max-prompt-growth` vale 0 por defecto y `--strict` (o `--tolerance 0`) falla ante cualquier caída de la tasa de aprobados |
 | `pedacito bench submit (--from-run ARCHIVO \| --import-harness NOMBRE ARCHIVO) [--out ARCHIVO] [--table] [--json]` | Crea, valida, redacta y escribe un envío abierto de clasificación (`pass@1`, primera aplicación limpia, tokens por tarea resuelta, reloj de pared, aciertos de caché KV y VRAM máxima) con la procedencia del modelo, cuantización, GPU y arnés. `--import-harness` adapta JSON de `aider`, `opencode`, `claude-code` o `generic`; `--table` muestra una tabla comparativa entre arneses sin escribir. Totalmente sin conexión |
 | `pedacito tune [PROJECT] --from-traces [--optimize] [--apply] [--tier TIER] [--min-delta FLOAT] [--json]` | Insights de trayectorias sin conexión más un diff de skill/prompt con puerta de evaluación: simulacro por defecto, `--apply` escribe, solo `.md`/`.txt` bajo `.pedacito/skills/` o `.pedacito/prompts/` (nunca `.py`) |
@@ -2137,7 +2138,11 @@ El A/B de razonamiento luego hace la misma pregunta corta de edición con el pre
 de respuesta real, una vez con el razonamiento activado y otra desactivado: un modelo que solo es utilizable con
 el razonamiento desactivado obtiene `disable_thinking = true` persistido en la tarjeta, de modo que las
 ejecuciones posteriores comiencen en el modo ganador en lugar de redescubrirlo con una respuesta vacía
-(un viaje de ida y vuelta desperdiciado) a la vez.
+(un viaje de ida y vuelta desperdiciado) a la vez. `calibrate` también ejecuta las sondas
+ampliadas de especialidad (`coding_logic`, `frontend_ui`, `3d_graphics_svg`, `general_use`,
+además de matemáticas, traducción, SQL, pruebas y planificación) para asignar etiquetas de
+especialidad a los perfiles para `✦ Auto-delegate`, y emite advertencias de contexto pequeño
+cuando la ventana efectiva de un modelo local cae en el rango de contexto reducido.
 
 ### Telemetría en vivo
 

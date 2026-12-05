@@ -74,7 +74,7 @@ Pedacito's interface is available in English and Spanish, and in community trans
 | **Role routing** | Send planner, verifier, or escalation work to a different profile, per job or per project | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#hybrid-local--cloud-role-routing) |
 | **Auto-Tune wizard** | Answer four questions about your hardware and codebase, preview the budgets, then apply them | [../QUICKSTART.md](../QUICKSTART.md#part-a-the-gui) |
 | **Per-profile thinking** | Turn reasoning on or off for each model profile, from the GUI or `disable_thinking` | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#thinking-per-profile) |
-| **Model benchmarks** | Six small projects with a hidden holdout rubric, scored per profile, including a parametric SVG drawing test whose result is shown inline, so you can compare models on your own hardware | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#compare-models-with-the-diagnostic-benchmarks) |
+| **Model benchmarks** | Eight small projects with a hidden holdout rubric, scored per profile — including `sqlite_ledger_cli`, `canvas_3d_viewer`, and a parametric SVG drawing test whose result is shown inline — so you can compare models on your own hardware | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#compare-models-with-the-diagnostic-benchmarks) |
 | **Prompt architect** | `✦ Refine Prompt` turns a one-line idea into a repo-aware spec with locked file targets and interface signatures. `↶ Undo Refine` restores your text | [../TECHNIQUES.md](../TECHNIQUES.md#17-the-promptspec-architect) |
 | **Interface contracts** | Auto locks the project's public signatures into every step, and checks cross-file imports and call arity before the tests run | [../TECHNIQUES.md](../TECHNIQUES.md#18-contract-first-interface-locking--cross-file-verification) |
 | **Static gate** | A fast undefined-name and syntax check (`ruff` F821 and E999, with a pure-Python fallback) runs before any test subprocess | [../TECHNIQUES.md](../TECHNIQUES.md#19-the-static-analysis-gate-a-linter-shaped-repair-trigger-for-free) |
@@ -130,8 +130,9 @@ dependencies, so it works offline. It runs the same engine as the commands.
   See [Safety and trust](SECURITY.md).
 - **Settings** edits your profiles, every setting, the Auto-Tune wizard, named
   MCP servers, and the raw config file, without deleting your comments.
-- **Benchmarks** runs the six diagnostic projects against any profile. The
-  pelican SVG result is drawn inline in its scorecard.
+- **Benchmarks** runs the eight diagnostic projects (including `sqlite_ledger_cli`
+  and `canvas_3d_viewer`) against any profile. The pelican SVG result is drawn
+  inline in its scorecard.
 - **Project ▾** holds project actions: **Rename symbol…** renames an identifier
   across the project with no model call, and shows the per-file diffs before it
   writes. **Calibrate All Local Models…** measures every local profile in turn
@@ -191,7 +192,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito models refresh` | Refresh the cached models.dev catalog (hosted context windows and prices) now; a failed fetch keeps the old cache |
 | `pedacito config --check` | Test the connection and generation. `--doctor` also probes structured output and reports the resolved project environment. `--setup` runs first-time setup; `--upgrade [--dry-run]` adds newly documented options to your file |
 | `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]]` | Alias of `pedacito config --doctor`: model/structured-output probes plus the sandbox, detected test command and offline-resolved environment (interpreter, PATH, package manager, evidence). Detection never runs an environment manager. `--bundle` writes a deterministic, redacted diagnostic ZIP and exits without connecting; no source, `.env` or raw secret is included |
-| `pedacito calibrate` | Measure the active model (or `--all` local profiles) and save a model card that tunes defaults. Hosted models are refused |
+| `pedacito calibrate` | Measure the active model (or `--all` local profiles) across specialty probes (`coding_logic`, `frontend_ui`, `3d_graphics_svg`, `general_use`, plus SQL, math, translation, testing and planning), emit small-context warnings when needed, and save a model card that tunes defaults. Hosted models are refused |
 | `pedacito profiles [--recommend]` | List profiles with their scores, and suggest role routing |
 | `pedacito profile [--show\|--run\|--reset]` | Show the hardware snapshot, last speed probe and active auto-tune; `--run` forces one probe, `--reset` drops cached measurements |
 | `pedacito ask PROJ -t "..."` | Run one task. Dry run by default. Add `--review`, `--apply`, `--plan`, `--refine`, `--continue` (resume the newest ask session), `--jsonl`, `--json`, or `--persona NAME` ([personas](#personas)) |
@@ -244,7 +245,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito diag [PATH]` | Alias of `pedacito diagnose`: run the project's detected linter or typechecker |
 | `pedacito parsers prefetch [--languages ...]` | Pre-warm the tree-sitter grammars for offline or air-gapped use and report ok or failed per language |
 | `pedacito eval` | Score the harness on fixture repositories. Use `--baseline` as a regression gate |
-| `pedacito bench [BENCHMARK\|all]` | Run the six-project diagnostic benchmark suite and hidden holdout rubric. `--list` and `--recent` need no model; `--json` and `--strict` fit CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` measures the stratified multi-language scorecard |
+| `pedacito bench [BENCHMARK\|all]` | Run the eight-project diagnostic benchmark suite (including `sqlite_ledger_cli` and `canvas_3d_viewer`) and hidden holdout rubric. `--list` and `--recent` need no model; `--json` and `--strict` fit CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` measures the stratified multi-language scorecard |
 | `pedacito bench compare BASELINE CURRENT` | Gate two eval scorecards written by `pedacito eval --scorecard`: exit 0 pass, 1 regression, 2 invalid or incomparable. Needs no model; `--max-prompt-growth` defaults to 0, and `--strict` (or `--tolerance 0`) gates any pass-rate drop |
 | `pedacito bench submit (--from-run FILE \| --import-harness NAME FILE) [--out FILE] [--table] [--json]` | Build, validate, redact and write an open leaderboard submission (`pass@1`, first-apply-clean, tokens per solved task, wall clock, KV-cache hit and peak VRAM) with its model, quantization, GPU and harness provenance. `--import-harness` adapts `aider`, `opencode`, `claude-code` or `generic` JSON; `--table` renders a cross-harness comparison without writing. Fully offline |
 | `pedacito tune [PROJECT] --from-traces [--optimize] [--apply] [--tier TIER] [--min-delta FLOAT] [--json]` | Offline trajectory insights plus an eval-gated skill/prompt diff: dry-run by default, `--apply` writes, only `.md`/`.txt` under `.pedacito/skills/` or `.pedacito/prompts/` (never `.py`) |
@@ -2113,7 +2114,11 @@ The thinking A/B then asks the same short edit question at the real answer
 budget, once with thinking on and once off: a model that is only usable with
 thinking off gets `disable_thinking = true` persisted on the card, so later
 runs start in the winning mode instead of rediscovering it one empty reply
-(one wasted round-trip) at a time.
+(one wasted round-trip) at a time. `calibrate` also runs expanded specialty
+probes (`coding_logic`, `frontend_ui`, `3d_graphics_svg`, `general_use`, plus
+math, translation, SQL, testing and planning) to assign profile specialty tags
+for `✦ Auto-delegate`, and emits small-context warnings when a local model's
+effective window falls in the tight-context range.
 
 ### Live telemetry
 
