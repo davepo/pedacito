@@ -450,14 +450,17 @@ def _task_specialty_scores(task: str, idx=None) -> dict[str, float]:
 
 # Which measured micro-probe speaks for each specialty tag (item 16): the
 # domain probe, not the name, is the evidence that a profile can do the work.
+# Split probes (`frontend_ui`, `graphics_3d_svg`, `coding_logic`) fall back to
+# their legacy keys when reading older saved cards.
 _DOMAIN_PROBES = {
-    "frontend_ui": "svg_ui",
-    "3d_graphics_svg": "svg_ui",
-    "math_algorithms": "math_algo",
-    "sql_data": "sql_data",
-    "testing_qa": "testing_qa",
-    "coding": "edit_format",
-    "translation_i18n": "translation",
+    "frontend_ui": ("frontend_ui", "svg_ui"),
+    "3d_graphics_svg": ("graphics_3d_svg", "svg_ui"),
+    "math_algorithms": ("math_algo",),
+    "sql_data": ("sql_data",),
+    "testing_qa": ("testing_qa",),
+    "coding": ("coding_logic", "edit_format"),
+    "translation_i18n": ("translation",),
+    "general": ("general_use",),
 }
 
 # A larger preset tier is a small tie-break bonus, never enough to outvote a
@@ -483,8 +486,14 @@ def _specialist_skill(cfg, profiles: dict, name: str, tag: str) -> float:
     plus a small tier bonus. An uncalibrated profile scores only its tier."""
     card = _profile_card(cfg, name) or {}
     m = card.get("measured") or {}
-    probe = _DOMAIN_PROBES.get(tag, "")
-    domain = float(m.get(probe, 0.0) or 0.0) if probe else 0.0
+    probes = _DOMAIN_PROBES.get(tag, ())
+    if isinstance(probes, str):
+        probes = (probes,)
+    domain = 0.0
+    for probe in probes:
+        if probe in m and m[probe] is not None:
+            domain = float(m[probe] or 0.0)
+            break
     ed = float(m.get("edit_format", 0.0) or 0.0)
     overall = float(m.get("overall", 0.0) or 0.0)
     tier = str((profiles.get(name) or {}).get("tier") or "")
@@ -539,6 +548,9 @@ def select_specialist_profile(task: str, idx, cfg, explicit_tag: str = "",
         if best <= 0:
             return [], []
         winners = [t for t, s in score_set.items() if s == best]
+        specific = [t for t in winners if t != "general"]
+        if specific:
+            winners = specific
         rows = []
         for name in profiles:
             if not allow_hosted and profile_is_hosted(cfg, name):

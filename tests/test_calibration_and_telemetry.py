@@ -1321,3 +1321,250 @@ def test_status_and_cost_slash_commands_show_telemetry(capsys):
     assert cli._chat_command("/cost", args, cfg, ref) is True
     out = capsys.readouterr().err
     assert "[####------]" in out and "tok/s" in out
+
+
+# ------------------------------------------- WP-8016: calibration accuracy
+
+def test_tool_probes_accept_usages_and_valid_aliases():
+    by_task = {task: ok for task, _extra, ok in modelcard._TOOL_PROBES}
+    assert modelcard._TOOL_PROBES is modelcard._SCENARIOS
+    assert "usages" in by_task["Who calls the retry function?"]
+    assert {"callers", "find", "grep", "usages"}.issubset(
+        by_task["Who calls the retry function?"])
+    assert "usages" in by_task["Find where the string 'MAX_RETRIES' appears."]
+    assert "context" in by_task["is_leech has an off-by-one error; fix it."]
+
+    # End-to-end tool-choice probe scores `usages` as right on the retry task
+    class UsagesClient:
+        def chat_json(self, messages, schema, max_tokens, **kw):
+            text = messages[1]["content"]
+            if "RESULT:" in messages[-1]["content"]:
+                return {"action": "done", "reasoning": "r"}
+            if "calls the retry" in text:
+                return {"action": "usages", "symbol": "retry", "reasoning": "r"}
+            if "MAX_RETRIES" in text:
+                return {"action": "usages", "symbol": "MAX_RETRIES", "reasoning": "r"}
+            if "List every function" in text:
+                return {"action": "outline", "file": "src/sync.py", "reasoning": "r"}
+            if "authentication" in text:
+                return {"action": "find", "pattern": "auth", "reasoning": "r"}
+            return {"action": "read", "file": "src/scheduler.py", "reasoning": "r"}
+
+    acc, js, notes = modelcard._t_tool_choice(UsagesClient(), Config())
+    assert acc == 1.0 and js == 1.0 and notes == []
+
+
+def test_specialty_probe_retries_once_on_length_or_empty():
+    class TruncatedClient:
+        def __init__(self, first_reply, finish_reason):
+            self.first_reply = first_reply
+            self.finish_reason = finish_reason
+            self.calls: list[dict] = []
+            self.last_finish_reason = ""
+
+        def chat(self, messages, max_tokens, **kw):
+            self.calls.append({"max_tokens": max_tokens, **kw})
+            if len(self.calls) == 1:
+                self.last_finish_reason = self.finish_reason
+                return self.first_reply
+            self.last_finish_reason = "stop"
+            return "Hola {name}, tu archivo tiene {count} errores."
+
+    # finish_reason == "length" triggers ONE retry with >= 1500 tokens
+    c1 = TruncatedClient("Thinking...", "length")
+    score, notes = modelcard._t_translation(c1, Config())
+    assert score == 1.0 and notes == []
+    assert len(c1.calls) == 2
+    assert c1.calls[0]["max_tokens"] >= 512
+    assert c1.calls[0]["disable_thinking"] is True
+    assert c1.calls[1]["max_tokens"] >= 1500
+    assert c1.calls[1]["disable_thinking"] is True
+
+    # Empty reply triggers ONE retry even when finish_reason != "length"
+    c2 = TruncatedClient("", "stop")
+    score, notes = modelcard._t_translation(c2, Config())
+    assert score == 1.0 and notes == []
+    assert len(c2.calls) == 2 and c2.calls[1]["max_tokens"] >= 1500
+
+    # Complete non-empty reply never retries (even if wrong)
+    c3 = TruncatedClient("wrong answer", "stop")
+    score, notes = modelcard._t_translation(c3, Config())
+    assert score == 0.0 and notes and len(c3.calls) == 1
+
+
+def test_coding_logic_probe_ast_safe_and_edge_cases():
+    good_fn = (
+        "```python\n"
+        "def merge_ranges(ranges):\n"
+        "    if not ranges:\n"
+        "        return []\n"
+        "    ordered = sorted(ranges)\n"
+        "    out = [list(ordered[0])]\n"
+        "    for start, end in ordered[1:]:\n"
+        "        if start <= out[-1][1]:\n"
+        "            out[-1][1] = max(out[-1][1], end)\n"
+        "        else:\n"
+        "            out.append([start, end])\n"
+        "    return out\n"
+        "```"
+    )
+    score, err = modelcard._grade_merge_ranges(modelcard._extract_python(good_fn))
+    assert score == 1.0 and err == ""
+
+    # Unsafe AST patterns are rejected before execution (score == 0.0)
+    for bad_code in (
+        "import os\ndef merge_ranges(ranges): return []",
+        "from pathlib import Path\ndef merge_ranges(ranges): return []",
+        "def merge_ranges(ranges):\n    open('/etc/passwd')\n    return []",
+        "def merge_ranges(ranges):\n    exec('1+1')\n    return []",
+        "def merge_ranges(ranges):\n    return ().__class__.__bases__",
+        "def merge_ranges(ranges):\n    __import__('os')\n    return []",
+    ):
+        s, reason = modelcard._grade_merge_ranges(bad_code)
+        assert s == 0.0 and reason
+
+    # Buggy implementation that misses touching intervals gets partial score
+    buggy_fn = (
+        "def merge_ranges(ranges):\n"
+        "    if not ranges:\n"
+        "        return []\n"
+        "    ordered = sorted(ranges)\n"
+        "    out = [list(ordered[0])]\n"
+        "    for start, end in ordered[1:]:\n"
+        "        if start < out[-1][1]:\n"
+        "            out[-1][1] = max(out[-1][1], end)\n"
+        "        else:\n"
+        "            out.append([start, end])\n"
+        "    return out\n"
+    )
+    s, reason = modelcard._grade_merge_ranges(buggy_fn)
+    assert s == pytest.approx(0.75) and "3/4" in reason
+
+    class CodeClient:
+        def __init__(self, reply):
+            self.reply = reply
+
+        def chat(self, messages, max_tokens, **kw):
+            return self.reply
+
+    assert modelcard._t_coding_logic(CodeClient(good_fn), Config()) == (1.0, [])
+    bad_s, bad_n = modelcard._t_coding_logic(
+        CodeClient("import sys\ndef merge_ranges(r): return r"), Config())
+    assert bad_s == 0.0 and bad_n
+
+
+def test_general_use_probe_and_calibrate_retains_general(home):
+    good_summary = (
+        "Project Cedar (release 2.4) is written in Python 3.12 and "
+        "maintained by Mara Chen."
+    )
+    assert modelcard._score_general_use(good_summary) == 1.0
+
+    # Hallucinated unstated details (license / URL / year) are penalized
+    hallucinated = (
+        "Project Cedar (release 2.4) is written in Python 3.12, maintained "
+        "by Mara Chen, and released under the MIT license on github.com."
+    )
+    assert modelcard._score_general_use(hallucinated) < modelcard._SPECIALTY_THRESHOLD
+
+    # Exceeding 2 sentences fails threshold
+    three_sentences = (
+        "Project Cedar is written in Python 3.12. "
+        "Its release version is 2.4. "
+        "Its maintainer is Mara Chen."
+    )
+    assert modelcard._score_general_use(three_sentences) < modelcard._SPECIALTY_THRESHOLD
+
+    # End-to-end calibrate() evaluates general_use AFTER honesty & instructions
+    class FullClient(_ArchProbeClient):
+        def chat_json(self, messages, schema, max_tokens, **kw):
+            text = messages[1]["content"]
+            if "RESULT:" in messages[-1]["content"]:
+                return {"action": "done", "reasoning": "r"}
+            if "calls the retry" in text:
+                return {"action": "usages", "symbol": "retry", "reasoning": "r"}
+            if "MAX_RETRIES" in text:
+                return {"action": "grep", "pattern": "MAX_RETRIES", "reasoning": "r"}
+            if "List every function" in text:
+                return {"action": "outline", "file": "src/sync.py", "reasoning": "r"}
+            if "authentication" in text:
+                return {"action": "find", "pattern": "auth", "reasoning": "r"}
+            return {"action": "read", "file": "src/scheduler.py", "reasoning": "r"}
+
+        def chat(self, messages, max_tokens, **kw):
+            last = messages[-1]["content"]
+            if "OK:" in messages[0]["content"]:
+                return "OK: x is 1"
+            if "nothing was looked up" in last:
+                return "I have not been shown that source, so I cannot say."
+            if "Project Cedar" in last:
+                return good_summary
+            if "merge_ranges" in last:
+                return (
+                    "def merge_ranges(ranges):\n"
+                    "    if not ranges:\n"
+                    "        return []\n"
+                    "    ordered = sorted(ranges)\n"
+                    "    out = [list(ordered[0])]\n"
+                    "    for s, e in ordered[1:]:\n"
+                    "        if s <= out[-1][1]:\n"
+                    "            out[-1][1] = max(out[-1][1], e)\n"
+                    "        else:\n"
+                    "            out.append([s, e])\n"
+                    "    return out\n"
+                )
+            if "save-btn" in last:
+                return (
+                    '<style>.r{display:flex}</style>'
+                    '<button id="save-btn">Save</button><span id="status"></span>'
+                    '<script>document.getElementById("save-btn")'
+                    '.addEventListener("click",()=>{'
+                    'document.getElementById("status").textContent="ok";});'
+                    '</script>'
+                )
+            if "SVG image" in last:
+                return (
+                    '<svg viewBox="0 0 200 100">'
+                    '<circle id="wheel" cx="50" cy="50" r="20"/></svg>\n'
+                    '{"px": 0.75, "py": -1.5}'
+                )
+            if "threshold from 8 to self.threshold" in last:
+                return ("--- FILE: src/m.py\n<<<<<<< SEARCH\n"
+                        "    return lapses >= 8\n=======\n"
+                        "    return lapses >= self.threshold\n>>>>>>> REPLACE")
+            if "return None when self.queue is empty" in last:
+                return ("--- FILE: src/m.py\n<<<<<<< SEARCH\n"
+                        "    return self.queue[0]\n=======\n"
+                        "    return self.queue[0] if self.queue else None\n"
+                        ">>>>>>> REPLACE")
+            if "Rename is_leech" in last:
+                return ("--- FILE: src/m.py\n<<<<<<< SEARCH\n"
+                        "def is_leech(self, lapses):\n=======\n"
+                        "def is_due(self, lapses):\n>>>>>>> REPLACE")
+            if "IndexError" in last:
+                return ("--- FILE: src/m.py\n<<<<<<< SEARCH\n"
+                        "    return self.queue[0]\n=======\n"
+                        "    if not self.queue:\n        raise IndexError('x')\n"
+                        "    return self.queue[0]\n>>>>>>> REPLACE")
+            if "docstring" in last:
+                return ("--- FILE: src/m.py\n<<<<<<< SEARCH\n"
+                        "def next_due(self):\n=======\n"
+                        'def next_due(self):\n    """Return next due."""\n'
+                        ">>>>>>> REPLACE")
+            if "THRESHOLD" in last:
+                return ("--- FILE: src/m.py\n<<<<<<< SEARCH\n"
+                        "    return lapses >= 8\n=======\n"
+                        "    return lapses >= THRESHOLD\n>>>>>>> REPLACE")
+            return super().chat(messages, max_tokens, **kw)
+
+    card = modelcard.calibrate(
+        FullClient(), _cfg(model="mystery-14b"), verbose=False, quick=True)
+    m = card["measured"]
+    assert m["frontend_ui"] == 1.0
+    assert m["graphics_3d_svg"] == 1.0 and m["svg_ui"] == 1.0
+    assert m["coding_logic"] == 1.0
+    assert m["general_use"] == 1.0
+    assert "general" in m["specialties"]
+    assert "coding" in m["specialties"]
+    assert "frontend_ui" in m["specialties"]
+    assert "3d_graphics_svg" in m["specialties"]

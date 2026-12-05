@@ -124,6 +124,112 @@ def test_choose_legacy_fallback_keeps_flat_key_gain():
         {**base, "edit_format_anchor": 0.55}, False)
 
 
+def test_choose_caps_prompt_pack_by_local_context_length():
+    perfect = {"tool_choice": 1.0, "json_ok": 1.0, "edit_format": 1.0,
+               "instructions": 1.0, "honesty": 1.0, "needle": 1.0,
+               "continuation": 1.0}
+    # 4096 window (<= 6144): always capped to "tiny" on local models
+    assert modelcard.choose({**perfect, "context_length": 4096},
+                            False)["prompt_pack"] == "tiny"
+    # 8192 window (<= 12288): capped at "small"
+    assert modelcard.choose({**perfect, "context_length": 8192},
+                            False)["prompt_pack"] == "small"
+    # 32768 window: uncapped -> "full"
+    assert modelcard.choose({**perfect, "context_length": 32768},
+                            False)["prompt_pack"] == "full"
+    # Weak model at 8192 stays "tiny" (never upgraded to "small")
+    weak = {"tool_choice": 0.2, "json_ok": 0.2, "edit_format": 0.2,
+            "instructions": 0.2, "honesty": 0.2, "needle": 0.2,
+            "continuation": 0.0, "context_length": 8192}
+    assert modelcard.choose(weak, False)["prompt_pack"] == "tiny"
+    # Hosted models are never capped by local context_length heuristics
+    assert modelcard.choose({**perfect, "context_length": 4096},
+                            True)["prompt_pack"] == "full"
+
+
+def test_calibrate_warns_on_small_window_thinking_or_large_model(home, capsys):
+    class _SmallCtxClient(_CalClient):
+        def __init__(self, ctx, size_bytes=0, reasoning=False):
+            self._ctx = ctx
+            self._size_bytes = size_bytes
+            self._reasoning = reasoning
+            self.last_reasoning_chars = 0
+            self.last_finish_reason = "stop"
+
+        def model_info(self):
+            info = {"context_length": self._ctx}
+            if self._size_bytes:
+                info["size_bytes"] = self._size_bytes
+            return info
+
+        def chat(self, messages, max_tokens, **kw):
+            if self._reasoning and "Reply with the two new lines." in messages[-1]["content"] \
+                    and not kw.get("disable_thinking"):
+                self.last_finish_reason = "length"
+                self.last_reasoning_chars = 2000
+                return ""
+            self.last_finish_reason = "stop"
+            self.last_reasoning_chars = 0
+            return "ok"
+
+    # 1) Arch family with thinking_temperature + 4096 ctx -> warning printed,
+    #    stored in notes, and shown in render()
+    card = modelcard.calibrate(
+        _SmallCtxClient(4096), _cal_cfg(model="Qwen3-8B"),
+        verbose=True, quick=True)
+    out = capsys.readouterr().out
+    expected = ("WARNING: server context_length (4096) is too small for a "
+                "thinking/large model; raise server n_ctx to >=16384 and "
+                "re-calibrate")
+    assert expected in out
+    assert expected in card["notes"]
+    assert expected in modelcard.render(card)
+    assert card["choices"]["prompt_pack"] == "tiny"
+
+    # 2) Unlisted large model (>= 15 GB) at 8192 ctx -> warning
+    card_large = modelcard.calibrate(
+        _SmallCtxClient(8192, size_bytes=18_000_000_000),
+        _cal_cfg(model="mystery-27b"), verbose=False, quick=True)
+    assert any("server context_length (8192) is too small" in n
+               for n in card_large["notes"])
+
+    # 3) Unlisted reasoning model (emitted hidden reasoning) at 4096 -> warning
+    card_think = modelcard.calibrate(
+        _SmallCtxClient(4096, reasoning=True),
+        _cal_cfg(model="mystery-7b"), verbose=False, quick=True)
+    assert any("server context_length (4096) is too small" in n
+               for n in card_think["notes"])
+
+    # 4) Adequate window (>= 16384) -> no warning
+    card_big = modelcard.calibrate(
+        _SmallCtxClient(16384, size_bytes=18_000_000_000),
+        _cal_cfg(model="Qwen3-8B"), verbose=False, quick=True)
+    assert not any("too small for a thinking/large model" in n
+                   for n in card_big["notes"])
+
+    # 5) Small non-thinking unlisted model at 4096 -> no warning
+    card_tiny = modelcard.calibrate(
+        _SmallCtxClient(4096, size_bytes=2_000_000_000),
+        _cal_cfg(model="mystery-2b"), verbose=False, quick=True)
+    assert not any("too small for a thinking/large model" in n
+                   for n in card_tiny["notes"])
+
+
+def test_calibrate_surfaces_zero_continuation_and_structured_notes(home):
+    class _ZeroContClient(_CalClient):
+        def chat(self, messages, max_tokens, **kw):
+            if "THE LOOKUP PHASE IS OVER" in messages[-1]["content"]:
+                return '{"action": "read", "file": "src/m.py"}'
+            return "ok"
+
+    card = modelcard.calibrate(_ZeroContClient(), _cal_cfg(), verbose=False,
+                               quick=True)
+    assert card["measured"]["continuation"] == 0.0
+    assert card["measured"]["edit_format_structured"] == 0.0
+    assert any("continuation scored 0.0" in n for n in card["notes"])
+    assert any("edit_format_structured scored 0.0" in n for n in card["notes"])
+
+
 def _cal_cfg(**kw):
     cfg = Config(base_url="http://127.0.0.1:11434/v1", model="mystery-7b")
     cfg.auto_refresh_model_catalog = False
