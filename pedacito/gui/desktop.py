@@ -1203,6 +1203,26 @@ def close_windows() -> int:
     return closed
 
 
+def _desktop_icon_path(platform: str | None = None) -> str | None:
+    """Return the OS-appropriate desktop window icon path, or ``None``."""
+    try:
+        plat = (platform or sys.platform).lower()
+        icons_dir = Path(__file__).resolve().parent / "static" / "icons"
+        if plat == "win32":
+            candidates = ("pedacito.ico", "pedacito.png")
+        elif plat == "darwin":
+            candidates = ("pedacito.icns", "pedacito.png")
+        else:
+            candidates = ("pedacito.png",)
+        for name in candidates:
+            candidate = icons_dir / name
+            if candidate.is_file():
+                return str(candidate)
+    except Exception:
+        pass
+    return None
+
+
 def launch(server, url: str, *, project: str | None = None,
            profile: str | None = None, debug: bool = False) -> str:
     """Run the native desktop shell for the already-bound `server`.
@@ -1249,7 +1269,21 @@ def launch(server, url: str, *, project: str | None = None,
         daemon=True)
     serve_thread.start()
     try:
-        webview.start(_on_started, window, debug=debug)
+        start_kwargs: dict[str, Any] = {"debug": debug}
+        icon_path = _desktop_icon_path()
+        if icon_path is not None:
+            try:
+                import inspect
+
+                params = inspect.signature(webview.start).parameters
+                if "icon" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD
+                    for p in params.values()
+                ):
+                    start_kwargs["icon"] = icon_path
+            except Exception:
+                pass
+        webview.start(_on_started, window, **start_kwargs)
     except Exception as exc:
         # WebView runtime missing or failed to initialise: stop the HTTP thread
         # but leave the socket bound so the caller can fall back to browser

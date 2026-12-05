@@ -479,3 +479,70 @@ def test_launch_and_popout_wire_windows_context_menu_on_win32(monkeypatch):
     res_dbg = desktop.DesktopBridge("http://127.0.0.1:9999", debug=True).popout_window("trace")
     assert res_dbg["ok"] is True and res_dbg["native"] is True
     assert wired == []
+
+
+def test_desktop_icon_path_per_platform():
+    from pathlib import Path
+    from pedacito.gui import desktop
+
+    win_icon = desktop._desktop_icon_path("win32")
+    assert win_icon is not None and win_icon.endswith("pedacito.ico")
+    assert Path(win_icon).is_file()
+    assert Path(win_icon).read_bytes()[:4] == b"\x00\x00\x01\x00"
+
+    mac_icon = desktop._desktop_icon_path("darwin")
+    assert mac_icon is not None and mac_icon.endswith("pedacito.icns")
+    assert Path(mac_icon).is_file()
+    assert Path(mac_icon).read_bytes()[:4] == b"icns"
+
+    linux_icon = desktop._desktop_icon_path("linux")
+    assert linux_icon is not None and linux_icon.endswith("pedacito.png")
+    assert Path(linux_icon).is_file()
+    assert Path(linux_icon).read_bytes()[:4] == b"\x89PNG"
+
+
+def test_launch_passes_icon_when_supported_and_omits_when_not(monkeypatch):
+    import types
+    from pedacito.gui import desktop
+
+    calls = []
+
+    class DummyWin:
+        pass
+
+    class DummyServer:
+        def serve_forever(self):
+            return None
+
+        def shutdown(self):
+            return None
+
+        def server_close(self):
+            return None
+
+    monkeypatch.setattr(desktop, "drag_drop_handler", lambda _w: [])
+    monkeypatch.setattr(desktop, "_enable_windows_context_menu", lambda _w: True)
+    monkeypatch.setattr(desktop, "_enable_linux_context_menu", lambda _w: True)
+
+    fake_with_icon = types.SimpleNamespace(
+        create_window=lambda *_a, **_kw: DummyWin(),
+        start=lambda cb, win, debug=False, icon=None: calls.append(("with", icon)) or cb(win),
+    )
+    monkeypatch.setitem(sys.modules, "webview", fake_with_icon)
+    assert desktop.launch(DummyServer(), "http://127.0.0.1:9999") == "started"
+    assert calls[-1] == ("with", desktop._desktop_icon_path())
+
+    fake_without_icon = types.SimpleNamespace(
+        create_window=lambda *_a, **_kw: DummyWin(),
+        start=lambda cb, win, debug=False: calls.append(("without", debug)) or cb(win),
+    )
+    monkeypatch.setitem(sys.modules, "webview", fake_without_icon)
+    assert desktop.launch(DummyServer(), "http://127.0.0.1:9999") == "started"
+    assert calls[-1] == ("without", False)
+
+
+def test_pyproject_bundles_static_icons():
+    from pathlib import Path
+
+    text = Path("pyproject.toml").read_text(encoding="utf-8")
+    assert '"static/icons/*"' in text
