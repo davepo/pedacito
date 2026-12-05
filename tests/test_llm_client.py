@@ -66,3 +66,25 @@ def test_reasoning_exhausted_error_requires_positive_context_window():
     msg = client._reasoning_exhausted_error(1024)
     assert "context_tokens" not in msg
     assert "max_tokens_answer" in msg
+
+
+def test_inkling_and_tailscale_lan_thinking_off_fields():
+    from pedacito.llm.client import (
+        _always_thinks,
+        _supports_reasoning_effort,
+        effort_transport_fields,
+        thinking_off_fields,
+    )
+    cfg = _cfg(
+        base_url="http://100.107.251.107:11434/v1",
+        provider="lemonade",
+        model="Inkling-2-Mini-GGUF-IQ4_NL",
+    )
+    assert _always_thinks(cfg.model.lower()) is True
+    assert _supports_reasoning_effort(cfg) is True
+    kwargs, top = thinking_off_fields(cfg)
+    assert kwargs == {"reasoning_effort": "low"}
+    assert top == {}
+    eff_kwargs, eff_top = effort_transport_fields(cfg, "low")
+    assert eff_top.get("reasoning_effort") == "low"
+    assert eff_kwargs.get("reasoning_effort") == "low"

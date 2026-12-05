@@ -100,6 +100,7 @@ ARCH_LIBRARY: tuple[dict, ...] = (
         "thinking_temperature": 0.65, "thinking_temperature_answer": 0.6,
         "sampler": {"top_p": 0.95},
         "context_tokens": 32768,
+        "prefer_native_tools": True,
         "specialties": ("general", "coding"),
     },
     {
