@@ -17,6 +17,7 @@ las skills personalizadas, los servidores MCP con nombre, los hooks JSON y la so
 - [Formatos de recolección y observaciones grandes (v0.3.3)](#formatos-de-recolección-y-observaciones-grandes-v033)
 - [Manifiestos de paquete (`pedacito-package.toml`)](#manifiestos-de-paquete-pedacito-packagetoml)
 - [Diagnóstico de skills y evaluación de paquetes](#diagnóstico-de-skills-y-evaluación-de-paquetes)
+- [Modo creador y el paquete de auditoría de seguridad](#modo-creador-y-el-paquete-de-auditoría-de-seguridad)
 - [Sobrescritura de prompts](#sobrescritura-de-prompts)
 
 ## Skills incluidas
@@ -266,6 +267,35 @@ modelo. `--live` ejecuta contra el modelo configurado los ids de tarea indicados
 pdc pkg eval ./mi-paquete --json
 pdc package eval mi-paquete --live --tasks tarea-1 tarea-2
 ```
+
+## Modo creador y el paquete de auditoría de seguridad
+
+El modo creador escribe skills, comandos, hooks y codemods nuevos a partir de una descripción, con
+`pedacito create-skill NAME` en la línea de comandos o con `/create-skill` en la TUI. El resultado es
+un paquete validado. Las skills y los comandos que solo contienen prompts se auditan, se evalúan y se
+recargan. Los hooks y los codemods permanecen inertes hasta que ejecutes `pedacito trust`.
+
+```bash
+pedacito create-skill api-review --prompt "Revisa los manejadores REST en busca de autenticación faltante"
+pedacito create-skill lint-helper --kind command --prompt "Ejecuta el linter sobre los archivos cambiados" --dry-run
+```
+
+`--scope project` (el valor por defecto) escribe en `.pedacito/packages/NAME`. `--scope user` escribe
+en el almacén de paquetes del usuario. `--dry-run` valida y previsualiza sin escribir. El modo creador
+nunca amplía los permisos del espacio de trabajo. Consulta
+[SECURITY.md](SECURITY.md#límites-de-confianza-de-v080) para ver los límites.
+
+El paquete inicial `pedacito-security-audit` es el DAG de revisión que usa `pedacito audit`. Incluye
+cuatro agentes y un flujo de trabajo:
+
+- `sec-recon`: reconocimiento de solo lectura de la superficie de ataque y de los puntos de salida.
+- `sec-sast`: análisis estático de solo lectura para inyección y ejecución insegura.
+- `sec-secrets-deps`: análisis de solo lectura de secretos codificados y de higiene de dependencias.
+- `sec-remediator`: aplica las correcciones que selecciones, dentro de un worktree aislado.
+
+Instálalo con `pedacito pkg install pedacito-security-audit --scope project`, o ejecuta
+`pedacito audit` (ver [USAGE.md](USAGE.md#auditoría-de-seguridad-con-pdc-audit)). El paquete es
+declarativo y de solo lectura hasta que eliges un hallazgo para corregir.
 
 ## Sobrescritura de prompts
 

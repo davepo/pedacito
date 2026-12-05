@@ -56,6 +56,24 @@ def _opt_text(key: str, fallback: str, lang: str | None = None) -> str:
     return fallback if text == key else text
 
 
+class _StoreFlagSource(argparse.Action):
+    """Store True and remember the exact option spelling that was used.
+
+    `--auto-delegate` is the primary flag and `--auto-route` is its
+    compatibility alias, so both share one destination. Recording
+    ``<dest>_source`` keeps ``cfg.sources[...]`` truthful about which
+    spelling the user typed instead of hardcoding one of them.
+    """
+
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, default=False,
+                         **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, True)
+        setattr(namespace, f"{self.dest}_source", option_string)
+
+
 def _add_common(p, paths_nargs="+", dest="paths"):
     """Register the flags shared by the project subcommands. `paths_nargs="?"`
     lets a command run from the current directory with no argument (rpc); the
@@ -104,13 +122,17 @@ def _add_common(p, paths_nargs="+", dest="paths"):
                         "--role planner=big --role summarizer=tiny; repeatable "
                         "(roles: worker planner verifier summarizer repair "
                         "escalate fallback)")
-    p.add_argument("--auto-route", dest="auto_route", action="store_true",
-                   help="route each task to the specialist profile whose "
+    p.add_argument("--auto-delegate", "--auto-route", dest="auto_route",
+                   action=_StoreFlagSource,
+                   help="delegate each task to the specialist profile whose "
                         "specialties tags match it best (task boundaries "
-                        "only; clean VRAM handoff on one local server)")
-    p.add_argument("--no-auto-route", dest="no_auto_route", action="store_true",
+                        "only; clean VRAM handoff on one local server); "
+                        "--auto-route is a compatibility alias")
+    p.add_argument("--no-auto-delegate", "--no-auto-route",
+                   dest="no_auto_route", action=_StoreFlagSource,
                    help="keep every task on the active profile, even when "
-                        "auto_route_specialties is on in the config")
+                        "auto_route_specialties is on in the config; "
+                        "--no-auto-route is a compatibility alias")
     p.add_argument("--creative", action="store_true",
                    help="creative/design (Builder) mode for every task: the "
                         "designer persona, warmer answer sampling, an >=8192 "
@@ -781,13 +803,16 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_new.add_argument("--profile", metavar="NAME",
                        help="apply a [profiles.NAME] block from your config")
     p_new.add_argument("--no-review", dest="no_review", action="store_true")
-    p_new.add_argument("--auto-route", dest="auto_route", action="store_true",
-                       help="(with --complex) route each task to the "
-                            "best-matching specialist profile")
-    p_new.add_argument("--no-auto-route", dest="no_auto_route",
-                       action="store_true",
+    p_new.add_argument("--auto-delegate", "--auto-route", dest="auto_route",
+                       action=_StoreFlagSource,
+                       help="(with --complex) delegate each task to the "
+                            "best-matching specialist profile "
+                            "(--auto-route is a compatibility alias)")
+    p_new.add_argument("--no-auto-delegate", "--no-auto-route",
+                       dest="no_auto_route", action=_StoreFlagSource,
                        help="(with --complex) keep every task on the active "
-                            "profile")
+                            "profile (--no-auto-route is a compatibility "
+                            "alias)")
     p_new.add_argument("--creative", action="store_true",
                        help="creative/design (Builder) mode: the designer "
                             "persona, warmer answer sampling and whole-file "
@@ -1607,7 +1632,25 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_trust.add_argument("--package", metavar="NAME_OR_PATH",
                          help=t("cli.trust.package"))
 
-    p_pkg = sub.add_parser("pkg", help=t("cli.cmd.pkg"))
+    p_create_skill = sub.add_parser(
+        "create-skill",
+        help="create a validated skill, command, hook or codemod package")
+    p_create_skill.add_argument("name", nargs="?", default=None,
+                                metavar="NAME")
+    p_create_skill.add_argument(
+        "--kind", choices=("skill", "command", "hook", "codemod"),
+        default="skill")
+    p_create_skill.add_argument("--scope", choices=("project", "user"),
+                                default="project")
+    p_create_skill.add_argument("--prompt", default="",
+                                help="description/body source for the artifact")
+    p_create_skill.add_argument("--from-chat", action="store_true",
+                                dest="from_chat",
+                                help="read --prompt, or piped stdin when not a TTY")
+    p_create_skill.add_argument("--dry-run", action="store_true")
+    p_create_skill.add_argument("--json", action="store_true")
+
+    p_pkg = sub.add_parser("pkg", aliases=["package"], help=t("cli.cmd.pkg"))
     pkg_sub = p_pkg.add_subparsers(dest="action", required=True)
     p_pkg_install = pkg_sub.add_parser("install", help=t("cli.pkg.install"))
     p_pkg_install.add_argument("source")
@@ -1691,6 +1734,30 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_pkg_eval.add_argument("--tasks", nargs="*", default=[], metavar="ID")
     p_pkg_eval.add_argument("--root", default=None)
     p_pkg_eval.add_argument("--json", action="store_true")
+
+    p_audit = sub.add_parser(
+        "audit",
+        help="security-review DAG: scan a repository and fix selected findings")
+    p_audit.add_argument("project", nargs="?", default=None,
+                         help="project to audit (default: current directory)")
+    p_audit.add_argument("--offline", action="store_true",
+                         help="deterministic pre-scan only; zero model calls")
+    p_audit.add_argument("--fix", nargs="+", default=[], metavar="ID",
+                         help="apply fixes for these finding ids inside an "
+                              "isolated git worktree (never the user's branch)")
+    p_audit.add_argument("--severity",
+                         choices=("critical", "high", "medium", "low"),
+                         default=None,
+                         help="only report findings at or above this severity")
+    p_audit.add_argument("--max-cost", type=float, default=1.0, metavar="FLOAT",
+                         help="cost ceiling for the agent DAG (USD)")
+    p_audit.add_argument("--max-minutes", type=float, default=15.0,
+                         metavar="FLOAT", help="wall-clock ceiling for the DAG")
+    p_audit.add_argument("--json", action="store_true",
+                         help="print the report (or patch result) as JSON")
+    p_audit.add_argument("--root", default=None)
+    p_audit.add_argument("--config", metavar="FILE")
+    p_audit.add_argument("--profile", metavar="NAME")
 
     p_import = sub.add_parser("import", help=t("cli.cmd.import"))
     p_import.add_argument("source", choices=("claude", "opencode", "pi", "cursor"))
@@ -1822,6 +1889,13 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                         help="A/B gate: compare this run's metrics with an "
                              "earlier eval --out report; exit nonzero on a "
                              "regression")
+    from .. import tiers as _tiers
+    p_eval.add_argument("--compaction-ab", action="store_true",
+                        help="A/B gate: compare EoCC vs legacy compaction "
+                             "metrics against --baseline across tier bands")
+    p_eval.add_argument("--tier-band", choices=_tiers.BANDS + ("all",),
+                        default="all",
+                        help="tier band for --compaction-ab (default: all)")
     p_eval.add_argument("--max-token-growth", type=_finite_fraction, default=0.20,
                         metavar="FRAC",
                         help="allow this much token growth vs baseline "

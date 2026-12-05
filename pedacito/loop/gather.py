@@ -46,6 +46,7 @@ from .context import (
     _read_has_new_lines,
     _split_read_obs,
     _step_signature,
+    sac_step_update,
 )
 from .types import (
     _FILE_CTX_RX,
@@ -2293,6 +2294,7 @@ def run_gather(agent, task: str, verbose: bool = True,
         messages.append({"role": "assistant", "content": _compact(stepjson)})
         messages.append({"role": "user",
                          "content": f"RESULT:\n{obs}\n\n{nudge(step + 1)}"})
+        sac_step_update(agent, stepjson, obs)
 
         # The live conversation can outgrow the server's window even when
         # the char budget has room (some servers reject the request,

@@ -61,7 +61,7 @@ DISCOVERY_FILENAME = "daemon.json"
 # WP-4202A: the extended WorkspaceSession lifecycle states.
 DAEMON_SESSION_STATES = (
     "idle", "running", "waiting_permission", "done", "failed",
-    "draining", "closed",
+    "draining", "closed", "paused_rate_limit", "paused_budget",
 )
 # States that count as "busy" for the max_parallel_sessions ceiling.
 _ACTIVE_STATES = ("running", "waiting_permission")
@@ -200,6 +200,11 @@ class WorkspaceSession:
     tokens: dict = field(default_factory=lambda: {
         "prompt": 0, "completion": 0, "total": 0})
     cost_usd: float = 0.0
+    auto_resume_rate_limits: bool = False
+    rate_limit_reset_at: float = 0.0
+    rate_limit_provider: str = ""
+    journal_wal_id: str = ""
+    rate_limit_apply: bool = True
     changed_files: list[str] = field(default_factory=list)
     background: bool = False
     # WP-5104: the per-session webhook permission relay (None when the session
@@ -241,6 +246,11 @@ class WorkspaceSession:
             "cost_usd": float(self.cost_usd or 0.0),
             "changed_files": list(self.changed_files),
             "error": self.error,
+            "auto_resume_rate_limits": bool(self.auto_resume_rate_limits),
+            "rate_limit_reset_at": float(self.rate_limit_reset_at or 0.0),
+            "rate_limit_provider": self.rate_limit_provider,
+            "journal_wal_id": self.journal_wal_id,
+            "rate_limit_apply": bool(self.rate_limit_apply),
             "background": bool(self.background),
             # --- WP-5104 additive relay supervision field ------------------
             "relay_channels": self._relay_channel_names(),
@@ -361,6 +371,8 @@ class DaemonServer:
         self._thread: threading.Thread | None = None
         self._started = False
         self._stopped = threading.Event()
+        self._cooldown_stop = threading.Event()
+        self._cooldown_thread: threading.Thread | None = None
         self._stop_guard = threading.Lock()
         self._quiesce_hook = self._hook_active_sessions
         # WP-5104: the cross-session blackboard and the default relay channels
@@ -417,6 +429,10 @@ class DaemonServer:
             workspace.register_quiesce_hook(self._quiesce_hook)
             self._started = True
             self._stopped.clear()
+            self._cooldown_stop.clear()
+            self._cooldown_thread = spawn_thread_with_context(
+                self._cooldown_watch, name="pedacito-rate-limit-watcher",
+                daemon=True)
             self._write_discovery()
             return self._info()
 
@@ -432,6 +448,11 @@ class DaemonServer:
                 return
             self._started = False
             sessions = list(self._sessions.values())
+        self._cooldown_stop.set()
+        watcher = self._cooldown_thread
+        if watcher is not None and watcher is not threading.current_thread():
+            watcher.join(timeout=2.0)
+        self._cooldown_thread = None
         deadline = time.monotonic() + max(0.0, float(drain_timeout_s or 0.0))
         for ws in sessions:
             if ws.state != "closed":
@@ -965,6 +986,8 @@ class DaemonServer:
                     "ok": bool(ok), "session_id": sid}
             if len(parts) == 4 and method == "POST":
                 action = parts[3]
+                if action == "auto-resume":
+                    return self._auto_resume(ws, body)
                 if action == "prompt":
                     return self._prompt(ws, body)
                 if action == "cancel":
@@ -1371,6 +1394,47 @@ class DaemonServer:
             name=f"pedacito-daemon-{ws.session_id[-6:]}", daemon=True)
         ws.workers.append(worker)
 
+    def _auto_resume(self, ws: WorkspaceSession,
+                     body: dict[str, Any]) -> tuple[int, Any]:
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            return 400, {"ok": False, "error": "enabled must be a boolean"}
+        with self._lock:
+            ws.auto_resume_rate_limits = enabled
+            try:
+                ws.ctx.cfg.auto_resume_rate_limits = enabled
+            except Exception:
+                pass
+        return 200, {"ok": True, "session_id": ws.session_id,
+                     "auto_resume_rate_limits": enabled}
+
+    def _cooldown_watch(self) -> None:
+        """Re-dispatch opted-in sessions after provider cooldown expiry."""
+        while not self._cooldown_stop.wait(1.5):
+            now = time.time()
+            with self._lock:
+                due = [ws for ws in self._sessions.values()
+                       if ws.state == "paused_rate_limit"
+                       and ws.auto_resume_rate_limits
+                       and now >= ws.rate_limit_reset_at]
+                for ws in due:
+                    ws.state = "idle"  # claim this cooldown exactly once
+            for ws in due:
+                root = Path(ws.ctx.root or ws.project_root or Path.cwd())
+                try:
+                    from .journal import TaskJournal
+                    journal = TaskJournal(root, ws.task or "rate-limit resume",
+                                          session_id=ws.session_id,
+                                          wal_id=ws.journal_wal_id or None)
+                    journal.append("rate_limit_resume",
+                                   provider=ws.rate_limit_provider)
+                    journal.close(status="paused_resumed")
+                except Exception:
+                    pass
+                with self._lock:
+                    if ws.state == "idle" and not self._cooldown_stop.is_set():
+                        self._spawn_prompt(ws, ws.task, ws.rate_limit_apply)
+
     def _on_bus_event(self, session_id: str, env: Any) -> None:
         """Mirror permission traffic and live run progress into the session."""
         kind = str(getattr(env, "kind", "") or "")
@@ -1500,7 +1564,31 @@ class DaemonServer:
             drained_cleanly = not ctx.cancel_event.is_set()
         except Exception as exc:
             ws.error = f"{type(exc).__name__}: {exc}"
-            ws.state = "failed" if ws.background else "idle"
+            from .llm.errors import RateLimitPausedError
+            if isinstance(exc, RateLimitPausedError):
+                ws.rate_limit_provider = exc.provider
+                ws.rate_limit_reset_at = exc.reset_at or (
+                    time.time() + exc.retry_after_s)
+                ws.rate_limit_apply = bool(apply_)
+                ws.auto_resume_rate_limits = bool(
+                    getattr(cfg, "auto_resume_rate_limits", False))
+                ws.state = "paused_rate_limit"
+                try:
+                    from .journal import TaskJournal
+                    journal = TaskJournal(
+                        Path(ctx.root or ws.project_root or Path.cwd()),
+                        task or "rate-limited task", session_id=ws.session_id)
+                    journal.record_pause(
+                        str(exc), provider=exc.provider,
+                        retry_after_s=exc.retry_after_s,
+                        reset_at=ws.rate_limit_reset_at,
+                        resume_payload={"task": task, "apply": bool(apply_)})
+                    ws.journal_wal_id = journal.wal_id
+                    # A pause is intentionally non-terminal and remains discoverable.
+                except Exception:
+                    pass
+            else:
+                ws.state = "failed" if ws.background else "idle"
             ws.progress = {"phase": "failed", "step": 0, "max_steps": 0}
             if bus is not None:
                 bus.emit("prompt_error", ok=False, error=ws.error[:1000])

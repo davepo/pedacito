@@ -506,8 +506,8 @@ function isNewerVersion(candidate, base) {
 const savedDraft = readDraft();
 const savedUpdateDismissed = readUpdateDismissed();
 const savedMode = (() => {
-  try { return localStorage.getItem('pedacito_mode') || 'task'; }
-  catch (e) { return 'task'; }
+  try { return localStorage.getItem('pedacito_mode') || 'auto-route'; }
+  catch (e) { return 'auto-route'; }
 })();
 const savedCreative = (() => {
   try { return localStorage.getItem('pedacito_creative') === '1'; }
@@ -575,12 +575,22 @@ const S = {
         reminderChecking: false,
         updateDrawerOpen: false, updateManual: '', updateRunHidden: false },
   peek: null,
-  how: { query: '', answer: null, loading: false, error: '', useModel: true },
+  // Hosted rate-limit pause for the active session (views/chat.js RateLimitCard).
+  rateLimit: null,
+  how: { query: '', answer: null, loading: false, error: '', useModel: true, draft: '' },
+  // Ephemeral ? Help drawer (/how): open flag only. Its answers never join
+  // STATE.messages, the SessionStore or the coding thread's KV-cache prefix.
+  howDrawer: { open: false },
   // Ephemeral /btw side question: the overlay state only. Never part of the
   // chat transcript, the thread store or the coding prompt.
   btw: { open: false, unread: false, busy: false, query: '', answer: null, error: '' },
   prompt: { report: null, reports: [], diff: null, loading: false,
             error: '', compare: '', runId: '' },
+  // Execution Trace Inspector (views/trace.js): run list, the loaded trace,
+  // filters and which spans are folded or expanded. `mounted` gates live events.
+  trace: { sid: '', run: '', runs: [], data: null, error: '', loading: false,
+           q: '', kind: 'all', seq: 0, liveSeq: 0, reloadTimer: 0, mounted: false,
+           collapsed: new Set(), open: new Set() },
 };
 PDC.S = S;
 
@@ -702,29 +712,48 @@ function termFeed(text) {                 // batch raw SSE terminal traffic
 // Each mode carries a `title` tooltip and a one-line `hint` under the mode
 // selector so Task (one pass) vs Auto (plan + per-item loop) is unmistakable.
 const PLAN_HINT = 'Generates or updates PLAN.md without editing code yet.';
+// The unified composer (WP-8007): one draft, one mode pill. `api` is the
+// POST /api/chat mode the pill sends; `run` is the legacy /api/run mode used
+// when a message has no text (attachments only) or for New Project.
 const MODES = {
-  task: { label: 'Task/Edit', send: 'Run',
-    title: 'Task (ask): single-pass edit \u2014 one turn reads and applies your whole prompt',
+  'auto-route': { label: 'Auto-route', send: 'Send', api: 'auto-route', run: 'task',
+    glyph: '\u2726', desc: 'The router picks Ask, Task, Auto or Plan for each message.',
+    title: 'Auto-route: the router reads each message and picks read-only Q&A, a single-step Task, a multi-step Auto run or a Plan',
+    hint: 'Auto-route picks the right handling for each message. Questions stay read-only; edits need an explicit change request.',
+    ph: 'Ask a question or describe a change\u2026' },
+  task: { label: 'Task', send: 'Run', api: 'task', run: 'task', glyph: '\u270E',
+    desc: 'One single-pass edit for 1\u20133 files or a bug fix.',
+    title: 'Task: single-pass edit \u2014 one turn reads and applies your whole prompt',
     hint: 'Single-pass edit \u2014 reads & applies all parts of your prompt together in 1 turn (best for tweaking 1\u20133 files, HTML/CSS, & bug fixes).',
     ph: 'e.g. make the sync client retry three times and update its callers\u2026' },
-  explain: { label: 'Ask', send: 'Ask',
+  explain: { label: 'Ask', send: 'Ask', api: 'ask', run: 'explain', glyph: '?',
+    desc: 'Read-only answers about the code. Nothing is written.',
     title: 'Ask: read-only questions about the code \u2014 nothing is written',
     hint: 'Ask how the code works. Read-only \u2014 nothing is written.',
     ph: 'e.g. how does the sync client retry?' },
-  auto: { label: 'Auto', send: 'Apply & run',
+  auto: { label: 'Auto', send: 'Apply & run', api: 'auto', run: 'auto', glyph: '\u27F3',
+    desc: 'Multi-step loop with a PLAN.md checklist and a test check per item.',
     title: 'Auto: autonomous multi-step loop \u2014 PLAN.md checklist, a separate turn + test check per item',
     hint: 'Autonomous multi-step loop \u2014 splits big goals into a PLAN.md checklist and runs a separate turn + test check per item (best for large multi-file features). Tick \u201cPlan only\u201d in Options to review the plan first. By using Auto mode you accept the tool trust boundary: it may write files and run commands in this project.',
     ph: 'e.g. add CSV export to the report page, with tests' },
-  'new': { label: 'New', send: 'Create',
+  plan: { label: 'Plan', send: 'Plan only', api: 'plan', run: 'auto', glyph: '\u2630',
+    desc: 'Writes a PLAN.md checklist. No code is changed.',
+    title: 'Plan: write a PLAN.md checklist for review \u2014 no files are changed',
+    hint: 'Writes a PLAN.md checklist for review. Nothing is applied until you run it as Task or Auto.',
+    ph: 'e.g. plan a CSV export for the report page' },
+  'new': { label: 'New', send: 'Create', api: 'new', run: 'new', glyph: '+',
     title: 'New: scaffold a brand-new project in a target directory',
     hint: 'Scaffolds a brand-new project in a target directory.',
     ph: 'e.g. a CLI todo manager with sqlite storage and a --json flag' },
-  how: { label: 'How ?', send: 'Ask',
+  // Legacy How mode: kept only so a saved pedacito_mode = "how" still loads.
+  // It is hidden from the pill menu (MODE_ORDER) and opens the Help drawer.
+  how: { label: 'Help', send: 'Ask', api: 'ask', run: 'explain', glyph: '?',
+    desc: 'Help about pedacito itself: CLI commands, GUI features, settings.',
     title: 'How: help about pedacito itself \u2014 CLI commands, GUI features, settings',
-    hint: 'Ask how to do anything in the CLI or where a setting/feature lives in the GUI. Answers stay out of your coding thread and work even before a model is configured.',
+    hint: 'Ask how to do anything in the CLI or where a setting/feature lives in the GUI. Answers stay out of your coding thread.',
     ph: 'e.g. how do I disable thinking?' }
 };
-const MODE_ORDER = ['explain', 'task', 'auto', 'new', 'how'];
+const MODE_ORDER = ['auto-route', 'explain', 'task', 'auto', 'plan'];
 const HOW_TOPICS = [
   ['Switch or import models', 'How do I switch models or import a new model?'],
   ['Tune settings for small models', 'How do I tune settings for small models?'],
@@ -770,9 +799,14 @@ const OPTS = {
     { k: 'keep_going', label: 'Keep going after a failure', type: 'check', def: false },
     { k: 'auto_install', label: 'Pip-install missing modules', type: 'check', def: false }
   ],
-  how: []
+  'auto-route': []
 };
-if (!MODES[S.mode]) S.mode = 'task';
+// Plan writes the checklist only, so it offers the Auto options minus the
+// "Plan only" tick (Plan is always plan-only).
+OPTS.plan = OPTS.auto.filter((o) => o.k !== 'plan_only');
+OPTS.how = [];
+if (!MODES[S.mode]) S.mode = 'auto-route';
+if (S.mode === 'how') S.howDrawer.open = true;
 function opt(mode, k) {
   const o = (S.opts[mode] = S.opts[mode] || {});
   if (!(k in o)) {
@@ -858,6 +892,7 @@ function applyStatus(s) {
   const rkey = s.review ? s.review.id + ':' + s.review.outcome : '';
   if (rkey !== lastReviewKey) { lastReviewKey = rkey; loadReview(); }
   const j = s.job;
+  if (S.rateLimit && j && j.id !== S.rateLimit.jobId) S.rateLimit = null;  // a new run: the pause resolved
   // Fallback for a missed SSE job-end: the status carries the last completed
   // New project's root. The first sighting only records it -- a page reload
   // must not yank a mode the user deliberately picked after that build.
@@ -1183,6 +1218,20 @@ function connect(seq) {
   on('queue_updated', () => refreshState());      // a queued prompt was added/edited/removed
   // PLAN.md was created or a box was ticked: refresh the checklist now.
   on('plan', () => loadPlan());
+  // Execution Trace Inspector: step/call/fold/verify/gate events extend the open
+  // hierarchy in place; the view is lazy, so these are no-ops until it loads.
+  ['step', 'call', 'fold', 'verify', 'gate_error', 'rate_limit_pause', 'finish'].forEach((t) => on(t, (e) => {
+    if (PDC.traceEvent) PDC.traceEvent(t, e);
+  }));
+  // Hosted rate limit: jobs.py emits rate_limit_pause (provider, reset_at,
+  // retry_after_s, auto_resume) when the run parks; rate_limit_resume clears it.
+  on('rate_limit_pause', (e) => {
+    const resetAt = Number(e.reset_at) || (Date.now() / 1000 + Number(e.retry_after_s || 0));
+    S.rateLimit = { provider: String(e.provider || ''), reset_at: resetAt,
+      auto_resume: !!e.auto_resume, jobId: S.status && S.status.job ? S.status.job.id : 0 };
+    emit();
+  });
+  on('rate_limit_resume', () => { S.rateLimit = null; emit(); });
   ['status', 'review', 'review_done'].forEach((t) => on(t, () => refreshState()));
   stream.addEventListener('resync', () => { stream.close(); es = null; loadSnapshot(); });
 }
@@ -1202,6 +1251,7 @@ function switchGuiSession(sid, opts) {
   sessionEpoch++;
   S.activeSessionId = next;
   S.msgs = []; S.msgTick++;
+  S.rateLimit = null;
   S.pendingScroll = { sid: next, top: S.sessionScroll[next] || 0 };
   connect(0);
   refreshState({ full: true });
@@ -1422,6 +1472,10 @@ async function switchProfile(name) {
   }
 }
 function startNewProject() {
+  // One shared draft: the description typed in the composer follows into New.
+  const text = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
+  S.drafts.new = text;
+  writeDraft(text);
   S.mode = 'new';
   if (!opt('new', 'project')) {
     const s = S.status;
@@ -1453,9 +1507,9 @@ function buildIndex(summarise) {
 function setAutoRoute(on) {           // topbar toggle -> user config + reload
   PDC.api('/api/settings/set', { file: 'user', changes: { auto_route_specialties: !!on } })
     .then((j) => {
-      if (!j.ok) { PDC.toast(j.detail || 'could not change auto-route', true); return; }
-      PDC.toast(on ? 'Specialist auto-routing on: tasks switch to the profile whose specialty fits.'
-                   : 'Specialist auto-routing off: every task stays on the active profile.');
+      if (!j.ok) { PDC.toast(j.detail || 'could not change Auto-delegate (specialist delegation)', true); return; }
+      PDC.toast(on ? 'Auto-delegate on: specialist delegation sends each task to the profile whose specialty fits.'
+                   : 'Auto-delegate off: specialist delegation is off; every task stays on the active profile.');
       refreshState();
     });
 }
@@ -1572,9 +1626,9 @@ function markPlanGenerating(payload) {
                        mtime: S.plan.mtime || 0 };
   emit();
 }
-PDC.startRun = (payload) => {
+PDC.startRun = (payload, path) => {
   markPlanGenerating(payload);
-  return PDC.api('/api/run', payload).then((j) => {
+  return PDC.api(path || '/api/run', payload).then((j) => {
     if (!j.ok) {
       PDC.toast(j.detail || 'could not start', true);
       if (!job()) { S.ui.planGenerating = false; S.ui.planGenFrom = null; }
@@ -1659,18 +1713,20 @@ function btwClear() {
   S.btw = { open: false, unread: false, busy: false, query: '', answer: null, error: '' };
   emit();
 }
+// The ? Help drawer is not part of the coding thread: clearing it resets only
+// the drawer's own answer state and never POSTs /api/clear or touches the
+// composer draft.
 function clearHow() {
-  // The How tab is not part of the project's coding thread, so clearing it
-  // must never POST /api/clear and wipe the active conversation.
   S.how.query = '';
   S.how.answer = null;
   S.how.error = '';
   S.how.loading = false;
-  S.drafts.how = '';
-  if (inputEl) inputEl.value = '';
-  clearDraft();
+  S.how.draft = '';
   emit();
 }
+function helpOpen() { S.howDrawer.open = true; emit(); }
+function helpClose() { S.howDrawer.open = false; emit(); }
+function helpToggle() { if (S.howDrawer.open) helpClose(); else helpOpen(); }
 function copyText(text) {
   const done = () => PDC.toast('Copied to the clipboard.');
   if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1807,12 +1863,16 @@ async function send(forceAuto) {
     else askBtw(arg);
     return;
   }
-  if (S.mode === 'how') {
-    if (!text) { PDC.toast('Type a question first.', true); return; }
-    S.drafts.how = '';
+  // /how <question> opens the ephemeral ? Help drawer. It never enters the
+  // transcript, so the composer draft is the only thing it clears.
+  const howCmd = /^\/how(?:\s+([\s\S]*))?$/i.exec(text);
+  if (howCmd) {
+    S.drafts[S.mode] = '';
     if (inputEl) inputEl.value = '';
     clearDraft();
-    askHow(text);
+    const question = (howCmd[1] || '').trim();
+    helpOpen();
+    if (question) askHow(question);
     return;
   }
   if (j) {
@@ -1833,7 +1893,7 @@ async function send(forceAuto) {
   if (S.mode === 'new' && !(opt('new', 'project') || '').trim()) {
     PDC.toast('Choose a target directory for the new project.', true); return;
   }
-  const body = { mode: S.mode, text: text, attachments: S.attachments.slice() };
+  const body = { mode: MODES[S.mode].run, text: text, attachments: S.attachments.slice() };
   OPTS[S.mode].forEach((d) => { body[d.k] = opt(S.mode, d.k); });
   // Explicit context pins from the `@` picker ride as a request-level list so
   // they survive edits to the prompt text. Prompt @mentions are parsed again
@@ -1858,6 +1918,7 @@ async function send(forceAuto) {
   // Send the topbar's model selection explicitly so a no-project New/Ask uses
   // the profile the user just picked, even before /api/state catches up.
   body.profile = S.ui.pendingProfile !== null ? S.ui.pendingProfile : (s.profile || '');
+  if (S.mode === 'plan') { body.plan_only = true; body.apply = false; }
   if (S.mode === 'auto') {
     body.plan_only = !!body.plan_only;
     body.apply = !body.plan_only;      // Auto applies unless Plan only is ticked
@@ -1887,15 +1948,18 @@ async function send(forceAuto) {
   if (!pre.send) return;
   if (pre.choice === 'ack') body.acknowledge_secrets = true;
   else if (pre.choice === 'redact') body.redact_secrets = true;
-  // "Run Auto Anyway" addresses the Auto alias directly with force_auto:true;
-  // every other run goes through the shared /api/run starter.
+  // "Run Auto Anyway" addresses the Auto alias directly with force_auto:true.
+  // Pill modes with a text prompt go through the unified POST /api/chat with
+  // the pill's mode; New Project and attachment-only runs keep /api/run.
+  const viaChat = !!text && S.mode !== 'new' && !(S.mode === 'auto' && forceAuto);
+  if (viaChat) { body.prompt = text; body.mode = MODES[S.mode].api; }
   const starter = (S.mode === 'auto' && forceAuto)
     ? PDC.api('/api/auto', body).then((j) => {
         if (!j.ok) PDC.toast(j.detail || 'could not start', true);
         refreshState();
         return j;
       })
-    : PDC.startRun(body);
+    : PDC.startRun(body, viaChat ? '/api/chat' : '/api/run');
   starter.then((r) => {
     if (r.ok) {
       // A real New build switches the workspace on the server IMMEDIATELY
@@ -2046,7 +2110,7 @@ function setPromptDraft(text, mode) {
   try { localStorage.setItem('pedacito_mode', S.mode); } catch (e) {}
   emit();
   setTimeout(() => {
-    if (inputEl && S.mode !== 'how') {
+    if (inputEl) {
       inputEl.value = text;
       inputEl.focus();
       inputEl.selectionStart = inputEl.selectionEnd = text.length;
@@ -2085,6 +2149,7 @@ function setWsTab(t) {
     else if (t === 'preview') loadPreview(true);  // click again = reload page
     else if (t === 'runner') { loadRunnerTargets(true); S.ws.runRev++; emit(); }
     else if (t === 'prompt') loadPromptReport(true);
+    else if (t === 'trace') { loadTraceView(); if (PDC.traceRefresh) PDC.traceRefresh(); }
     return;
   }
   S.ws.tab = t;
@@ -2095,6 +2160,7 @@ function setWsTab(t) {
   if (t === 'preview') loadPreview();
   if (t === 'runner') loadRunnerTargets(true);
   if (t === 'prompt') loadPromptReport();
+  if (t === 'trace') loadTraceView();
   if (t === 'logs' && term) { term.follow = S.ui.termFollow; term.schedule(); }
   emit();
 }
@@ -4001,6 +4067,13 @@ function TopBar() {
             ${indexed ? html`<span class="muted small-text">${PDC.fmtInt(s.index_files)} ${PDC.t('gui.files_unit', null, 'files')} \u00B7 ${PDC.fmtInt(s.index_chunks)} ${PDC.t('gui.units', null, 'units')}</span>` : null}
             <i class="reidx" aria-hidden="true">\u21BB</i>
           </button>
+          ${(s.cache_ttl && s.cache_ttl.state && s.cache_ttl.state !== 'local') ? html`
+            <span class="chip" id="costTtlChip" title=${'hosted prompt-cache TTL and live session spend'
+              + (s.subagent_cost_usd ? ' (subagents $' + Number(s.subagent_cost_usd).toFixed(4) + ')' : '')}>
+              <b>${'\u23F1 ' + s.cache_ttl.state
+                + (s.cache_ttl.remaining_s > 0 ? ' ' + Math.round(s.cache_ttl.remaining_s) + 's' : '')
+                + ' \u00B7 $' + Number(s.session_cost_usd || 0).toFixed(4)}</b>
+            </span>` : null}
           ${(!teleVisible && s.usage && s.usage.calls) ? html`
             <span class="chip" id="usageChip" title=${'model usage this session (' + Math.round(s.usage.seconds) + 's)'}>
               <b>${s.usage.calls + ' ' + PDC.t('gui.calls', null, 'calls') + ' \u00B7 ' + PDC.fmtTokens(s.usage.tokens_in) + ' in / ' + PDC.fmtTokens(s.usage.tokens_out) + ' out'
@@ -4140,24 +4213,14 @@ function HowAnswer(props) {
 
 function HowPane() {
   const hw = S.how;
-  const ask = (q) => {
-    S.drafts.how = q;
-    if (inputEl) {
-      inputEl.value = q;
-      inputEl.focus();
-      inputEl.selectionStart = inputEl.selectionEnd = q.length;
-    }
-    askHow(q);
-  };
   return html`<div id="howPane">
     <div class="how-hero">
-      <h3>How / Help</h3>
       <div class="how-lede">Ask how to do anything in the CLI, where a feature
-        lives in the GUI, or what a setting does. This pane never touches your
+        lives in the GUI, or what a setting does. This drawer never touches your
         coding thread, and the reference answer works without a model.</div>
       <div class="how-chips">
         ${HOW_TOPICS.map((t, i) => html`<button key=${i} class="how-chip"
-          onClick=${() => ask(t[1])}>${t[0]}</button>`)}
+          onClick=${() => askHow(t[1])}>${t[0]}</button>`)}
       </div>
       <label class="chk how-model"><input type="checkbox" checked=${hw.useModel}
         onchange=${(e) => { S.how.useModel = e.target.checked; emit(); }} />
@@ -4171,6 +4234,48 @@ function HowPane() {
     ${hw.error ? html`<div class="note-box err">${hw.error}</div>` : null}
     ${hw.answer && !hw.loading ? html`<${HowAnswer} r=${hw.answer} />` : null}
   </div>`;
+}
+
+// The ? Help drawer: an ephemeral side panel above the composer. Esc closes
+// it and focus returns to the ? Help button. It owns its own question input,
+// so the composer draft is never read or written here.
+function HelpDrawer() {
+  const inRef = useRef(null);
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); helpClose(); }
+    };
+    document.addEventListener('keydown', onKey);
+    if (inRef.current) inRef.current.focus();
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      const active = document.activeElement;
+      if (!active || active === document.body || (active.closest && active.closest('#helpDrawer'))) {
+        const btn = $('helpBtn');
+        if (btn) btn.focus();
+      }
+    };
+  }, []);
+  const label = PDC.t('gui.help.close', null, 'Close help (Esc)');
+  return html`<section id="helpDrawer" class="help-drawer" role="dialog" aria-modal="false"
+      aria-labelledby="helpTitle">
+    <div class="help-head">
+      <b id="helpTitle">? ${PDC.t('gui.help.title', null, 'Help')}</b>
+      <span class="muted small-text grow">${PDC.t('gui.help.subtitle', null, 'Answers stay out of this chat thread.')}</span>
+      <button class="ghost small" onClick=${clearHow}>${PDC.t('gui.clear', null, 'Clear')}</button>
+      <button class="small" title=${label} aria-label=${label} onClick=${helpClose}>\u00d7</button>
+    </div>
+    <div class="help-ask">
+      <input ref=${inRef} id="helpInput" type="text" spellcheck="false" autocomplete="off"
+             aria-label=${PDC.t('gui.help.input_label', null, 'Ask about pedacito')}
+             placeholder=${PDC.t('gui.help.placeholder', null, 'e.g. how do I disable thinking?')}
+             defaultValue=${S.how.draft || ''}
+             oninput=${(e) => { S.how.draft = e.target.value; }}
+             onkeydown=${(e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); askHow(S.how.draft); } }} />
+      <button class="small primary" onClick=${() => askHow(S.how.draft)}>${PDC.t('gui.help.ask', null, 'Ask')}</button>
+    </div>
+    <div class="help-body"><${HowPane} /></div>
+  </section>`;
 }
 
 // ------------------------------------------------------------------- chat ----
@@ -4283,6 +4388,7 @@ function WorkspacePane() {
   const tabs = [['files', PDC.t('gui.panel.files', null, 'Files')], ['runner', '\u25B6 ' + PDC.t('gui.run', null, 'Run')]]
     .concat(S.ws.pages.length ? [['preview', '\uD83C\uDF10 ' + PDC.t('gui.panel.preview', null, 'Preview')]] : [])
     .concat([['prompt', '\uD83E\uDDEA ' + PDC.t('gui.panel.prompt', null, 'Prompt')],
+             ['trace', '\u2315 ' + PDC.t('gui.panel.trace', null, 'Trace')],
              ['backups', PDC.t('gui.panel.backups', null, 'Backups')],
              ['logs', PDC.t('gui.panel.logs', null, 'Logs')]]);
   let tab = S.ws.tab;
@@ -4323,6 +4429,7 @@ function WorkspacePane() {
           : tab === 'backups' ? 'undo a Task/Edit or Auto write'
           : tab === 'runner' ? 'preview + one-click commands'
           : tab === 'prompt' ? PDC.t('gui.prompt.subtitle', null, 'read-only \\u00b7 hashes and counts, no prompt text')
+          : tab === 'trace' ? PDC.t('gui.trace.subtitle', null, 'live \u00b7 spans, timings, prompts, KV cache')
           : tab === 'preview' ? 'read-only \\u00B7 reloads when a run finishes'
           : 'live output'}
         </span>
@@ -4422,6 +4529,9 @@ function WorkspacePane() {
               </div>` : null}
           `;
         })()}
+      </div>
+      <div class="ws-body" id="wsTrace" hidden=${tab !== 'trace'}>
+        ${tab === 'trace' ? html`<${TraceTab} />` : null}
       </div>
       <div class="ws-body" id="wsPrompt" hidden=${tab !== 'prompt'}>
         <div class="ws-tools">
@@ -4736,6 +4846,32 @@ function PopoutAgents() {
     </div>`;
 }
 
+// Execution Trace Inspector (views/trace.js): fetched on first open only, so
+// the boot bundle and the /api/state poll never pay for it.
+let traceViewLoad = null;
+function loadTraceView() {
+  if (!traceViewLoad) {
+    traceViewLoad = import('./views/trace.js').then(() => emit(), () => {
+      traceViewLoad = null;
+      PDC.toast(PDC.t('gui.trace.load_failed', null, 'Could not load the Trace inspector.'), true);
+    });
+  }
+  return traceViewLoad;
+}
+function TraceTab() {
+  useEffect(() => { loadTraceView(); }, []);
+  const View = PDC.TraceView;
+  return View ? html`<${View} />`
+    : html`<div class="tip">${PDC.t('gui.trace.loading_view', null, 'Loading the Trace inspector\u2026')}</div>`;
+}
+function TracePopout() {
+  return html`
+    <div class="popout-head">
+      <h2>${PDC.t('gui.trace.title', null, 'Execution Trace')}</h2>
+    </div>
+    <div class="popout-body"><${TraceTab} /></div>`;
+}
+
 function App() {
   const [, force] = useState(0);
   const appRef = useRef(null);
@@ -4750,7 +4886,8 @@ function App() {
   const popout = S.ui.popout;
   return html`
     <div id="shell">
-      ${popout ? html`<div id="popout" data-popout=${popout}>${popout === 'diff' ? html`<${ReviewPane} />` : html`<${PopoutAgents} />`}</div>` : null}
+      ${popout ? html`<div id="popout" data-popout=${popout}>${popout === 'diff' ? html`<${ReviewPane} />`
+        : popout === 'trace' ? html`<${TracePopout} />` : html`<${PopoutAgents} />`}</div>` : null}
       <${TopBar} />
       <${SessionTabBar} />
       <${SecurityBanner} />
@@ -4758,32 +4895,32 @@ function App() {
       <main id="app" ref=${appRef} data-diff=${dm}>
         <section class="panel" id="chatPanel">
           <div class="panel-head">
-            <h2>${S.mode === 'how' ? PDC.t('gui.panel.how', null, 'How / Help') : PDC.t('gui.panel.chat', null, 'Chat')}</h2>
+            <h2>${PDC.t('gui.panel.chat', null, 'Chat')}</h2>
             <span class="muted small-text grow" id="busyLbl">
               ${s.job ? (s.job.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : s.job.title + '\u2026') : ''}</span>
             <${LlmHeartbeat} />
-            ${S.mode === 'how' ? html`<span class="muted small-text">${PDC.t('gui.how.subtitle', null, 'CLI commands \u00b7 GUI paths \u00b7 settings')}</span>` : null}
             ${dm === 'collapsed' ? html`
               <button class="small primary" id="diffPill" title=${PDC.t('gui.diff.pill_title', null, 'show the staged diff beside the chat')}
                       onClick=${() => { S.ui.diffOpen = true; emit(); }}>
                 \u29C6 ${s.review.pending ? PDC.t('gui.diff.review_staged', null, 'Review staged') : PDC.t('gui.diff.review', null, 'Review')}
                 ${(s.review.files || []).length ? ' \u00B7 ' + s.review.files.filter((f) => !f.source).length + ' ' + PDC.t('gui.files_unit', null, 'file(s)') : ''} \u2014 ${PDC.t('gui.expand', null, 'expand')}</button>` : null}
             <select id="threadSel" title=${PDC.t('gui.thread.select_title', null, "this project's saved conversations")}
-                    value=${s.active_thread_id || ''} disabled=${!!s.job || S.mode === 'how'}
+                    value=${s.active_thread_id || ''} disabled=${!!s.job}
                     onchange=${(e) => selectThread(e.target.value)}>
               ${(s.threads || []).map((t) => html`
                 <option key=${t.id} value=${t.id}>${t.title_custom ? '\u270E ' : ''}${t.title} \u00b7 ${t.message_count} msg${t.message_count === 1 ? '' : 's'}</option>`)}
             </select>
             <button class="ghost small" id="newThread" title=${PDC.t('gui.thread.new_title', null, 'start a new conversation (this one stays saved in the project)')}
-                    disabled=${!!s.job || S.mode === 'how'} onClick=${newThread}>+ ${PDC.t('gui.new', null, 'New')}</button>
+                    disabled=${!!s.job} onClick=${newThread}>+ ${PDC.t('gui.new', null, 'New')}</button>
             <button class="ghost small" id="renameThreadBtn" title=${PDC.t('gui.thread.rename_title', { title: s.thread_title || 'this conversation' }, 'rename \u201c' + (s.thread_title || 'this conversation') + '\u201d')}
-                    disabled=${!!s.job || S.mode === 'how' || !s.active_thread_id} onClick=${renameThread}>${PDC.t('gui.rename', null, 'Rename')}</button>
+                    disabled=${!!s.job || !s.active_thread_id} onClick=${renameThread}>${PDC.t('gui.rename', null, 'Rename')}</button>
             <button class="ghost small danger" id="delThread" title=${PDC.t('gui.thread.delete_title', null, 'delete this conversation and its saved thread')}
-                    disabled=${!!s.job || S.mode === 'how'} onClick=${deleteCurrentThread}>${PDC.t('gui.delete', null, 'Delete')}</button>
+                    disabled=${!!s.job} onClick=${deleteCurrentThread}>${PDC.t('gui.delete', null, 'Delete')}</button>
             <button class="ghost small" id="clearChat" title=${S.mode === 'how' ? PDC.t('gui.how.clear_title', null, 'Clear the How / Help answer') : PDC.t('gui.thread.clear_title', null, 'clear the conversation')}
                     onClick=${() => (S.mode === 'how' ? clearHow() : PDC.api('/api/clear', {}))}>${PDC.t('gui.clear', null, 'Clear')}</button>
           </div>
           <${MessageList} />
+          ${S.howDrawer.open ? html`<${HelpDrawer} />` : null}
           <${Composer} />
         </section>
         <div class="splitter" title="drag to resize" onMousedown=${dragChat(appRef)}></div>
@@ -4826,14 +4963,14 @@ function initViewState() {
   if (S.ui.view) document.body.dataset.view = S.ui.view;
 }
 
-// Native pop-out routes (`?view=agent|diff&popout=1`): parsed before first
+// Native pop-out routes (`?view=agent|diff|trace&popout=1`): parsed before first
 // paint so the shell renders a full-viewport pop-out instead of the workspace.
 (function initPopout() {
   try {
     const params = new URLSearchParams(location.search);
     if (params.get('popout') !== '1') return;
     const view = params.get('view') || '';
-    if (view !== 'agent' && view !== 'diff') return;
+    if (view !== 'agent' && view !== 'diff' && view !== 'trace') return;
     S.ui.popout = view;
     S.ui.view = view;
     document.body.dataset.popout = '1';
@@ -4906,4 +5043,4 @@ document.addEventListener('keydown', (e) => {
 })();
 
 
-export { $, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, btwClose, btwToggle, buildIndex, callSettings, clear, composerHeightNow, consolidateSession, diffMode, dismissUpdateReminder, dragComposer, emit, h, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadRunnerTargets, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft };
+export { $, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, btwClose, btwToggle, buildIndex, callSettings, clear, composerHeightNow, consolidateSession, diffMode, dismissUpdateReminder, dragComposer, emit, h, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadRunnerTargets, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft };

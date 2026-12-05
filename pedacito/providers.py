@@ -103,6 +103,32 @@ UNKNOWN_CAPABILITIES = ProviderCapabilities()
 
 
 @dataclass(frozen=True)
+class ProviderEconomics:
+    """Cost-saving levers a hosted provider exposes (WP-8006).
+
+    Every field is additive and defaulted, so older provider construction
+    sites and tests keep working unchanged. Values are informational: the
+    cache-first router in ``pedacito/cost_router.py`` consumes them, and none
+    of them changes a request unless the user opts into cost optimization.
+    """
+
+    cached_discount_pct: float = 0.0
+    flex_discount_pct: float = 0.0
+    batch_discount_pct: float = 0.0
+    batch_stacks_with_cache: bool = False
+    off_peak_discount_pct: float = 0.0
+    # DeepSeek peak windows Mon-Fri UTC: (1, 4) and (6, 10); outside + weekends
+    # are off-peak (50% cheaper).
+    peak_utc_windows: tuple[tuple[int, int], ...] = ()
+    cache_ttl_seconds: int = 300
+    cache_1h_write_multiplier: float = 1.0
+    context_cliff_tokens: int = 0
+    cheap_subagent_model: str = ""
+    avoid_background_suffixes: tuple[str, ...] = ()
+    supports_thinking_toggle: bool = False
+
+
+@dataclass(frozen=True)
 class Provider:
     # "implicit" (the provider caches on its own; send nothing extra),
     # "explicit" (opt-in `cache_control` markers), or "unsupported" (this
@@ -131,6 +157,7 @@ class Provider:
     label: str = ""
     local: bool = False
     gateway_only: bool = False
+    economics: ProviderEconomics = field(default_factory=ProviderEconomics)
 
     @property
     def native(self) -> bool:
@@ -173,6 +200,11 @@ PROVIDERS: tuple[Provider, ...] = (
             native_tools=True, parallel_tools=True, json_schema=False,
             reasoning_blocks=True, vision=True, cache_mode="explicit",
             context_tokens=200_000),
+        economics=ProviderEconomics(
+            cached_discount_pct=90.0, batch_discount_pct=50.0,
+            cache_ttl_seconds=300, cache_1h_write_multiplier=2.0,
+            context_cliff_tokens=200_000,
+            cheap_subagent_model="claude-haiku-5-5"),
     ),
     Provider(
         cache_mode="implicit", cache_key_ok=True, min_tokens=1024,
@@ -183,6 +215,11 @@ PROVIDERS: tuple[Provider, ...] = (
             native_tools=True, parallel_tools=True, json_schema=True,
             reasoning_blocks=True, vision=True, cache_mode="implicit",
             context_tokens=400_000),
+        economics=ProviderEconomics(
+            cached_discount_pct=95.0, flex_discount_pct=50.0,
+            batch_discount_pct=50.0, cache_ttl_seconds=300,
+            context_cliff_tokens=272_000,
+            cheap_subagent_model="gpt-6-mini"),
     ),
     Provider(
         cache_mode="implicit",
@@ -192,6 +229,10 @@ PROVIDERS: tuple[Provider, ...] = (
         capabilities=_caps(
             native_tools=True, json_schema=False, reasoning_blocks=True,
             cache_mode="implicit", context_tokens=128_000),
+        economics=ProviderEconomics(
+            cached_discount_pct=90.0, off_peak_discount_pct=50.0,
+            peak_utc_windows=((1, 4), (6, 10)),
+            supports_thinking_toggle=True),
     ),
     Provider(
         cache_mode="explicit", max_markers=4, min_tokens=1024, ttls=("5m",),
@@ -206,6 +247,10 @@ PROVIDERS: tuple[Provider, ...] = (
         capabilities=_caps(
             native_tools=True, reasoning_blocks=True, vision=True,
             cache_mode="explicit", context_tokens=256_000),
+        economics=ProviderEconomics(
+            cached_discount_pct=60.0, batch_discount_pct=50.0,
+            batch_stacks_with_cache=False, cache_ttl_seconds=300,
+            cheap_subagent_model="qwen3.8-flash"),
     ),
     Provider(
         cache_mode="implicit",
@@ -218,6 +263,11 @@ PROVIDERS: tuple[Provider, ...] = (
             native_tools=True, parallel_tools=True, json_schema=True,
             reasoning_blocks=True, vision=True, cache_mode="implicit",
             context_tokens=1_000_000),
+        economics=ProviderEconomics(
+            cached_discount_pct=95.0, flex_discount_pct=50.0,
+            batch_discount_pct=50.0, cache_ttl_seconds=300,
+            context_cliff_tokens=200_000,
+            cheap_subagent_model="gemini-4-flash"),
     ),
     Provider(
         cache_mode="implicit",
@@ -247,11 +297,19 @@ PROVIDERS: tuple[Provider, ...] = (
     ),
     Provider(
         cache_mode="implicit",
+        usage_read=("cache_read_input_tokens", "cached_tokens",
+                    "prompt_cache_hit_tokens"),
+        usage_write=("cache_creation_input_tokens", "cache_write_tokens"),
         id="moonshot", label="Moonshot / Kimi", transport="openai",
         auth_kind="bearer", base_url_template="https://api.moonshot.ai/v1",
         hosts=("api.moonshot.ai", "api.moonshot.cn"),
         capabilities=_caps(
             native_tools=True, reasoning_blocks=True, cache_mode="implicit"),
+        economics=ProviderEconomics(
+            cached_discount_pct=90.0, batch_discount_pct=40.0,
+            cache_ttl_seconds=300, cache_1h_write_multiplier=2.0,
+            avoid_background_suffixes=("-highspeed",),
+            cheap_subagent_model="kimi-k2-flash"),
     ),
     Provider(
         cache_mode="implicit",
@@ -296,11 +354,17 @@ PROVIDERS: tuple[Provider, ...] = (
     ),
     Provider(
         cache_mode="implicit",
+        usage_read=("cache_read_input_tokens", "cached_tokens",
+                    "prompt_cache_hit_tokens"),
+        usage_write=("cache_creation_input_tokens", "cache_write_tokens"),
         id="zai", label="Z.ai / GLM", transport="openai",
         auth_kind="bearer", base_url_template="https://api.z.ai/api/paas/v4",
         hosts=("api.z.ai",),
         capabilities=_caps(
             native_tools=True, reasoning_blocks=True, cache_mode="implicit"),
+        economics=ProviderEconomics(
+            cached_discount_pct=90.0, cache_ttl_seconds=300,
+            cheap_subagent_model="glm-5.3-flash"),
     ),
     Provider(
         cache_mode="implicit",
@@ -1297,6 +1361,7 @@ _MODEL_PRICES: tuple[tuple[str, float, float, float], ...] = (
     # Anthropic Claude 4.5 / 4.6 / 5.5
     ("claude-opus-5", 15.00, 1.50, 75.00),
     ("claude-sonnet-5", 3.00, 0.30, 15.00),
+    ("claude-haiku-5-5", 1.00, 0.10, 5.00),
     ("claude-haiku-4-5", 1.00, 0.10, 5.00),
     ("claude-haiku-4", 0.80, 0.08, 4.00),
     ("claude-opus-4-6", 5.00, 0.50, 25.00),
@@ -1312,7 +1377,8 @@ _MODEL_PRICES: tuple[tuple[str, float, float, float], ...] = (
     ("gemini-3-pro", 1.25, 0.31, 10.00),
     ("gemini-2.5-flash", 0.15, 0.0375, 0.60),
     ("gemini-2.5-pro", 1.25, 0.31, 10.00),
-    # DeepSeek V4 / Flash / Reasoner / Chat
+    # DeepSeek V4.1 / V4 / Flash / Reasoner / Chat
+    ("deepseek-v4.1", 0.27, 0.07, 1.10),
     ("deepseek-v4-flash", 0.14, 0.035, 0.55),
     ("deepseek-v4", 0.27, 0.07, 1.10),
     ("deepseek-reasoner", 0.55, 0.14, 2.19),
@@ -1320,6 +1386,9 @@ _MODEL_PRICES: tuple[tuple[str, float, float, float], ...] = (
     # Qwen 3.8 / 4 / Coder
     ("qwen3-coder-plus", 1.00, 0.20, 4.00),
     ("qwen3-coder", 0.50, 0.10, 2.00),
+    ("qwen3.8-max", 2.40, 0.48, 9.60),
+    ("qwen3.8-27b", 0.80, 0.16, 3.20),
+    ("qwen3.8-flash", 0.05, 0.01, 0.20),
     ("qwen3.8", 0.80, 0.16, 3.20),
     ("qwen-3.8", 0.80, 0.16, 3.20),
     ("qwen-4", 1.60, 0.32, 6.40),
@@ -1327,7 +1396,18 @@ _MODEL_PRICES: tuple[tuple[str, float, float, float], ...] = (
     ("qwen-max", 2.40, 0.48, 9.60),
     ("qwen-plus", 0.40, 0.08, 1.20),
     ("qwen-flash", 0.05, 0.01, 0.20),
-    # OpenAI GPT-5 / o3 / o4 / 4.1 / 4o
+    # Moonshot / Kimi K2
+    ("kimi-k2-flash", 0.15, 0.015, 0.60),
+    ("kimi-k2", 0.60, 0.06, 2.40),
+    ("kimi-k1.5", 0.60, 0.06, 2.40),
+    ("moonshot-v1", 1.70, 0.17, 1.70),
+    # Z.ai / GLM 5.3
+    ("glm-5.3-flash", 0.10, 0.01, 0.40),
+    ("glm-5.3", 0.60, 0.06, 2.20),
+    ("glm-5", 0.60, 0.06, 2.20),
+    # OpenAI GPT-6 / GPT-5 / o3 / o4 / 4.1 / 4o
+    ("gpt-6-mini", 0.30, 0.03, 1.20),
+    ("gpt-6", 2.50, 0.25, 10.00),
     ("gpt-5.4-mini", 0.40, 0.10, 1.60),
     ("gpt-5.4", 2.50, 0.625, 10.00),
     ("gpt-5-mini", 0.25, 0.025, 2.00),
@@ -1346,9 +1426,12 @@ _MODEL_PRICES: tuple[tuple[str, float, float, float], ...] = (
 _HOST_PRICES: dict[str, tuple[float, float, float]] = {
     "api.deepseek.com": (0.27, 0.07, 1.10),
     ".aliyuncs.com": (2.40, 0.48, 9.60),
-    "api.openai.com": (2.50, 1.25, 10.00),
+    "api.openai.com": (2.50, 0.25, 10.00),
     "api.anthropic.com": (3.00, 0.30, 15.00),
     "generativelanguage.googleapis.com": (1.25, 0.31, 10.00),
+    "api.moonshot.ai": (0.60, 0.06, 2.40),
+    "api.moonshot.cn": (0.60, 0.06, 2.40),
+    "api.z.ai": (0.60, 0.06, 2.20),
 }
 
 

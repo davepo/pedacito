@@ -41,6 +41,11 @@ from . import safety, session_ctx
 EVENT_DIR = "events"
 TEST_CATEGORY_KIND = "test_category"
 
+# `_clean_value` leaves numbers untouched and only redacts/caps strings, so
+# scalar telemetry fields the trace inspector reads back (`duration_ms`,
+# `elapsed_ms` as numbers, `prefix_hash` as a hex digest) already pass through
+# the emit path unchanged and survive a write/read round trip.
+
 
 def _clean_value(v: Any, *, redact: bool, cap: int) -> Any:
     if isinstance(v, str):

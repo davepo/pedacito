@@ -514,7 +514,9 @@ def _main(argv=None) -> int:
             print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
             return 2
     light = {"prune": _cmd_prune, "reset": _cmd_reset, "memory": _cmd_memory,
-              "trust": _cmd_trust, "pkg": _cmd_pkg, "tests": _cmd_tests,
+              "trust": _cmd_trust, "pkg": _cmd_pkg,
+             "create-skill": _cmd_create_skill,
+             "tests": _cmd_tests,
              "webcheck": _cmd_webcheck, "domcheck": _cmd_domcheck,
              "skills": _cmd_skills, "plan": _cmd_plan,
              "autopsy": _cmd_autopsy, "debug-report": _cmd_debug_report,
@@ -534,7 +536,7 @@ def _main(argv=None) -> int:
              "schedule": _cmd_schedule, "watch": _cmd_watch,
              "pr": _cmd_pr, "issue": _cmd_issue, "review": _cmd_review,
              "fix-ci": _cmd_fix_ci, "tune": _cmd_tune,
-             "scorecard": _cmd_scorecard}
+             "scorecard": _cmd_scorecard, "audit": _cmd_audit}
     if args.cmd in light:
         try:
             return light[args.cmd](args)

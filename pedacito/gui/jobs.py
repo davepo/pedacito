@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import re
+import threading
 import time
 import traceback
 from contextlib import contextmanager
@@ -32,7 +33,8 @@ from .. import update as update_mod
 from ..agent import Agent
 from ..config import ConfigError
 from ..llm import CancelledError, LLMClient, LLMError
-from .core import RUN_KINDS, STATE, Job, args_for, remember_recent
+from ..llm.errors import RateLimitPausedError
+from .core import REGISTRY, RUN_KINDS, STATE, Job, args_for, remember_recent
 
 MAX_TEXT_CHARS = 60000
 _EDIT_BLOCK_RE = re.compile(
@@ -43,6 +45,83 @@ _EDIT_BLOCK_RE = re.compile(
 # how to populate it instead of being left on a dead "no index" banner.
 EMPTY_INDEX_MESSAGE = ("Index ready (0 files in workspace — run a Task or Auto "
                        "prompt to create files).")
+
+_PARKED_RATE_LIMITS: dict[str, dict] = {}
+_PARKED_RATE_LIMITS_LOCK = threading.RLock()
+
+
+def cancel_parked_rate_limit(session_id: str) -> None:
+    """Drop a parked prompt and cancel its cooldown timer, if any."""
+    with _PARKED_RATE_LIMITS_LOCK:
+        record = _PARKED_RATE_LIMITS.pop(str(session_id), None)
+    if record and record.get("timer") is not None:
+        record["timer"].cancel()
+
+
+def _arm_parked_rate_limit(session_id: str) -> None:
+    """Arm an opted-in, settled parked prompt exactly once."""
+    with _PARKED_RATE_LIMITS_LOCK:
+        record = _PARKED_RATE_LIMITS.get(str(session_id))
+        if record is None or not record["ready"] or record.get("timer") is not None:
+            return
+        state = record["state"]
+        with state.lock:
+            cfg = state.cfg
+            enabled = bool(getattr(cfg, "auto_resume_rate_limits", False))
+        if not enabled:
+            return
+        delay = max(0.0, record["reset_at"] - time.time())
+        timer = threading.Timer(
+            delay, _resume_parked_rate_limit,
+            args=(str(session_id), record))
+        timer.daemon = True
+        record["timer"] = timer
+        timer.start()
+
+
+def _resume_parked_rate_limit(session_id: str, record: dict) -> None:
+    """Claim and re-dispatch a due prompt only if its GUI session is unchanged."""
+    with _PARKED_RATE_LIMITS_LOCK:
+        if _PARKED_RATE_LIMITS.get(session_id) is not record:
+            return
+        _PARKED_RATE_LIMITS.pop(session_id, None)
+    state = record["state"]
+    if REGISTRY.get(session_id, create=False) is not state:
+        return
+    with state.lock:
+        cfg = state.cfg
+        job = state.job
+        valid = (
+            str(state.session_id) == session_id
+            and state.root == record["root"]
+            and bool(getattr(cfg, "auto_resume_rate_limits", False))
+            and not (job is not None and job.active)
+        )
+    if not valid:
+        return
+    resumed = spawn(record["kind"], record["title"], record["fn"],
+                    _target_state=state)
+    if resumed is not None:
+        state.bus.publish("rate_limit_resume", reset_at=record["reset_at"])
+
+
+def set_auto_resume_rate_limits(target_state, enabled: bool) -> None:
+    """Update the active GUI config and arm/cancel its parked prompt."""
+    with target_state.lock:
+        cfg = target_state.cfg
+        if cfg is not None:
+            cfg.auto_resume_rate_limits = bool(enabled)
+        sid = str(getattr(target_state, "session_id", "") or "")
+    if enabled:
+        _arm_parked_rate_limit(sid)
+    else:
+        with _PARKED_RATE_LIMITS_LOCK:
+            record = _PARKED_RATE_LIMITS.get(sid)
+            timer = record.get("timer") if record else None
+            if record is not None:
+                record["timer"] = None
+        if timer is not None:
+            timer.cancel()
 
 
 def _uninterruptible(fn, *args, **kwargs):
@@ -56,13 +135,16 @@ def _uninterruptible(fn, *args, **kwargs):
 
 # --- running jobs -------------------------------------------------------------
 
-def spawn(kind: str, title: str, fn, *, echo=None) -> Job | None:
+def spawn(kind: str, title: str, fn, *, echo=None,
+          _target_state=None) -> Job | None:
     """Run `fn(job)` on a background thread; None while another job runs.
 
     `echo` (when given) runs synchronously after the job slot is claimed and
     before the thread starts, so a submitted prompt reaches the chat
     transcript -- and the SSE stream -- without waiting for the worker."""
-    target_state = STATE._resolve() if hasattr(STATE, "_resolve") else STATE
+    target_state = (_target_state or
+                    (STATE._resolve() if hasattr(STATE, "_resolve") else STATE))
+    cancel_parked_rate_limit(str(getattr(target_state, "session_id", "")))
     job = target_state.begin_job(kind, title)
     if job is None:
         return None
@@ -104,6 +186,7 @@ def spawn(kind: str, title: str, fn, *, echo=None) -> Job | None:
 
     def worker():
         err = ""
+        parked_record = None
         # One run-scoped telemetry collector per job: every LLM call the job
         # makes folds into it (events.note_call), and the result cards read
         # the aggregate while the run is still open.
@@ -125,6 +208,37 @@ def spawn(kind: str, title: str, fn, *, echo=None) -> Job | None:
                     "system", "Stopped by user. Anything already written can "
                     "be undone with Restore (project menu).",
                     kind="cancelled")
+            except RateLimitPausedError as e:
+                err = str(e)
+                fields = {
+                    "provider": e.provider,
+                    "retry_after_s": e.retry_after_s,
+                    "reset_at": e.reset_at,
+                    "auto_resume": bool(getattr(run_cfg,
+                                                "auto_resume_rate_limits",
+                                                False)),
+                }
+                reset_at = e.reset_at or time.time() + e.retry_after_s
+                with _PARKED_RATE_LIMITS_LOCK:
+                    parked_record = {
+                        "fn": fn, "kind": kind, "title": title,
+                        "session_id": sid, "reset_at": reset_at,
+                        "state": target_state, "root": root, "timer": None,
+                        "ready": False,
+                    }
+                    _PARKED_RATE_LIMITS[sid] = parked_record
+                reset_label = time.strftime("%H:%M:%S", time.localtime(reset_at))
+                STATE.add_message(
+                    "system",
+                    f"Rate limited by {e.provider or 'provider'}; task "
+                    f"paused until {reset_label}."
+                    + (" Auto-resume is enabled." if fields["auto_resume"]
+                       else " Enable auto-resume to continue automatically."),
+                    kind="rate_limit_pause")
+                try:
+                    target_state.bus.publish("rate_limit_pause", **fields)
+                except Exception:
+                    pass
             except (ConfigError, LLMError) as e:
                 err = str(e)
                 STATE.add_message("error", err)
@@ -146,6 +260,11 @@ def spawn(kind: str, title: str, fn, *, echo=None) -> Job | None:
             _uninterruptible(_notify_job, job, err, run_cfg,
                              Path(str(root or "")).name, sid)
             _uninterruptible(STATE.end_job, job, err)
+            if parked_record is not None:
+                with _PARKED_RATE_LIMITS_LOCK:
+                    if _PARKED_RATE_LIMITS.get(sid) is parked_record:
+                        parked_record["ready"] = True
+                _arm_parked_rate_limit(sid)
             # Auto-fire the next queued prompt once this run settled cleanly.
             # A user Stop/Cancel or job error leaves the queue intact: never
             # auto-fire into a cancelled or failed run (the queued items stay
@@ -208,6 +327,71 @@ def _dispatch_queued_prompt(target_state, nxt: dict) -> None:
     return spawn(kind, title, lambda job: fn(job, opts),
                  echo=lambda: echo_submission(kind, {"text": text,
                                                      "pinned": pinned}))
+
+
+def _route_fields(opts: dict) -> dict:
+    """Route metadata persisted on assistant messages (WP-8007)."""
+    out: dict = {}
+    for key in ("resolved_route", "route_badge"):
+        value = str(opts.get(key) or "").strip()
+        if value:
+            out[key] = value
+    if "escalation_required" in opts:
+        out["escalation_required"] = bool(opts.get("escalation_required"))
+    return out
+
+
+def _record_resolved_route(cfg, route: str) -> None:
+    """Advance GUI and config route state once a turn is permitted."""
+    with STATE.lock:
+        STATE.last_resolved_route = route
+    try:
+        cfg._last_intent_route = route
+    except Exception:
+        pass
+
+
+def _escalation_blocked(cfg, root, opts: dict, to_route: str) -> str:
+    """Enforce PolicyEngine.evaluate_escalation on ask -> task/auto.
+
+    Returns an explanatory string when the turn must not run, else "".
+    """
+    previous = str(opts.get("previous_route") or "").strip().lower()
+    if not previous:
+        with STATE.lock:
+            previous = str(
+                getattr(STATE, "last_resolved_route", "") or ""
+            ).strip().lower()
+    if previous != "ask" or to_route not in ("task", "auto"):
+        return ""
+    from .. import policy as policy_mod
+    try:
+        engine = policy_mod.PolicyEngine(cfg, root=root)
+        decision = engine.evaluate_escalation(
+            from_route=previous, to_route=to_route,
+            prompt_preview=str(opts.get("text") or "")[:240])
+    except Exception:
+        return ("Route escalation guard unavailable; refusing the mutating "
+                "turn.")
+    if decision.decision == "deny":
+        return ("Permission mode blocked the switch from read-only Q&A to "
+                f"edits: {decision.reason}")
+    if decision.decision == "ask":
+        detail = str(opts.get("text") or "")[:240]
+        allowed, message = security_mod.request_permission(
+            security_mod.CAT_SHELL,
+            "Unified chat: switch from read-only Q&A to edits",
+            detail=detail, risk_level="medium",
+            reason=decision.reason, key="unified_chat_escalation",
+            project_root=str(root or ""))
+        if not allowed:
+            return ("Permission denied for the switch from read-only Q&A to "
+                    f"edits: {message or decision.reason}")
+    try:
+        cfg._last_intent_route = to_route
+    except Exception:
+        pass
+    return ""
 
 
 def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
@@ -767,6 +951,7 @@ def open_project(path: str, profile: str, announce: bool = True) -> None:
         STATE.review = None
         STATE.plan_path = None
         STATE.last_auto = {}
+        STATE.last_resolved_route = ""
         # A project that opts out of update checks must not keep showing the
         # startup check's banner (pedacito.update).
         if not update_mod.updates_enabled(cfg):
@@ -1419,6 +1604,12 @@ def run_task(job: Job, opts: dict) -> None:
     cfg, client, root = p.cfg, p.client, p.root
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
+    blocked = _escalation_blocked(cfg, root, opts, "task")
+    if blocked:
+        STATE.add_message("assistant", blocked, kind="error", level="warn",
+                          **_route_fields(opts))
+        return
+    _record_resolved_route(cfg, "task")
 
     _evict_other_servers(cfg)
     sess = session_ctx.current_session()
@@ -1469,7 +1660,8 @@ def run_task(job: Job, opts: dict) -> None:
                     "Plan stopped before every step finished \u2014 see the "
                     "Plan tab and terminal.",
                     kind="result", level="ok" if code == 0 else "warn",
-                    plan=True, stats=_usage_stats(client))
+                    plan=True, stats=_usage_stats(client),
+                    **_route_fields(opts))
                 return
             tr = loop.run_task(root, cfg, client, p.agent, idx, task,
                                apply=apply, review=reviewing,
@@ -1481,7 +1673,7 @@ def run_task(job: Job, opts: dict) -> None:
                 # count are current the moment the job ends.
                 _refresh_index(p)
             feed.end_stream()
-            _post_task_result(tr, client, reviewing)
+            _post_task_result(tr, client, reviewing, opts)
     finally:
         lease.release()
         cfg.max_steps = saved_steps
@@ -1520,7 +1712,7 @@ def _usage_stats(client) -> dict:
     return out
 
 
-def _post_task_result(tr, client, reviewing: bool) -> None:
+def _post_task_result(tr, client, reviewing: bool, opts: dict | None = None) -> None:
     results = [{"file": r.file, "ok": r.ok, "message": r.message}
                for r in tr.results
                if r.ok or "renamed" not in (r.message or "")]
@@ -1544,7 +1736,7 @@ def _post_task_result(tr, client, reviewing: bool) -> None:
         prose = head or "The task finished. See the diff and activity panes."
     STATE.add_message("assistant", prose, kind="result", level=level,
                       head=head, results=results, stats=tr.stats or
-                      _usage_stats(client))
+                      _usage_stats(client), **_route_fields(opts or {}))
 
 
 SCRATCH_SYSTEM = """\
@@ -1577,6 +1769,7 @@ def run_explain(job: Job, opts: dict) -> None:
     _echo_user("explain", opts.get("text", "") or question,
                opts.get("attachments"), opts, images=images)
     _set_pinned_refs(p.cfg, opts)
+    _record_resolved_route(p.cfg, "ask")
     _evict_other_servers(p.cfg)
     with session(p, job, interactive=False, lock=False) as feed:
         p.client.warmup()
@@ -1595,7 +1788,8 @@ def run_explain(job: Job, opts: dict) -> None:
         text = STATE.message_text(feed.stream_mid).strip()
     if not text:
         text = "The model finished without returning an answer."
-    feed.finish(text, kind="answer", stats=_usage_stats(p.client))
+    feed.finish(text, kind="answer", stats=_usage_stats(p.client),
+                **_route_fields(opts))
 
 
 def auto_plan_only(opts: dict) -> bool:
@@ -1703,6 +1897,15 @@ def run_auto(job: Job, opts: dict) -> None:
         STATE.plan_path = plan_path
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
+    if apply:
+        blocked = _escalation_blocked(cfg, root, opts, "auto")
+        if blocked:
+            STATE.add_message("assistant", blocked, kind="error", level="warn",
+                              **_route_fields(opts))
+            return
+        _record_resolved_route(cfg, "auto")
+    else:
+        _record_resolved_route(cfg, "plan")
     _evict_other_servers(cfg)
     # Snapshot the backup names before the run so the files this run writes
     # can be reported afterwards. Forcing cfg.backup on while applying makes
@@ -1753,7 +1956,7 @@ def run_auto(job: Job, opts: dict) -> None:
         STATE.add_message(
             "assistant", f"Plan ready: {total} task(s). Review or edit it in "
             "the Plan tab, then run it.", kind="plan_ready", level="info",
-            auto=True, files=[])
+            auto=True, files=[], **_route_fields(opts))
     else:
         text = (f"Auto finished: {done}/{total} task(s) done."
                 if code == 0 else
@@ -1771,7 +1974,7 @@ def run_auto(job: Job, opts: dict) -> None:
             "assistant", text, kind="result",
             level="ok" if code == 0 else "warn", auto=True,
             files=changed, changed=changed, git=git_status,
-            stats=_usage_stats(client))
+            stats=_usage_stats(client), **_route_fields(opts))
     _security_post_run(root, cfg, files=changed or None)
 
 

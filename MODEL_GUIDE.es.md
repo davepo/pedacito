@@ -298,9 +298,11 @@ Mientras que el scout divide una tarea por *fase* (búsquedas vs. criterio), el 
 especialista divide una ejecución por *tarea*: cada tarea va al perfil cuyas etiquetas de
 especialidad le encajan mejor. Un modelo de código toma las tareas de implementación, un modelo de visión
 toma las tareas de SVG/diseño, un modelo de razonamiento toma las tareas de algoritmos. Actívalo
-con `auto_route_specialties = true`, o `--auto-route` en `ask`, `auto` y
-`new` (`--no-auto-route` lo fuerza a apagado para una ejecución). La GUI tiene una casilla **✦ Auto-route**
-en la barra superior.
+con `auto_route_specialties = true`, o `--auto-delegate` en `ask`, `auto` y
+`new` (`--no-auto-delegate` lo fuerza a apagado para una ejecución; `--auto-route` / `--no-auto-route`
+siguen funcionando como alias de compatibilidad). La GUI tiene una casilla **✦ Auto-delegate**
+en la fila del compositor. Es delegación a modelos especialistas, distinta de la píldora Auto-route
+de modo de chat (Ask, Task, Auto, Plan).
 
 El enrutamiento necesita al menos dos perfiles. Cada perfil lleva etiquetas de especialidad, de
 tres fuentes, en este orden de precedencia:
@@ -679,6 +681,46 @@ trabajo en segundo plano. `pedacito models scan` también calibra cada modelo lo
 una ejecución rápida por defecto, de modo que obtienes una tarjeta al agregar modelos.
 
 ---
+
+## Bandas de tamaño y costo (v0.8.0)
+
+La versión 0.8.0 deja de adivinar a partir del nombre del modelo. Pedacito coloca cada modelo en una
+de cuatro bandas, y cada banda define sus propios valores por defecto para compactación, enrutamiento
+y disciplina de herramientas:
+
+| Banda | Modelos típicos | Qué cambia |
+|---|---|---|
+| `<=14b` | Modelos densos de 4B a 14B | Contexto ajustado. EoCC se activa pronto y las ediciones pequeñas se trocean. Un prompt ambiguo nunca se promueve a Auto. |
+| `15b-39b` | Densos de 22B y 27B, MoE de 32B y 35B | Se permiten las transiciones a Task y Auto tras las mismas compuertas de seguridad. |
+| `40b+` | Densos de 40B, 70B y 104B, o MoE grandes | Un prompt de varios pasos claro puede ir directo a Auto. Presupuestos de contexto mayores. |
+| `hosted` | Cualquier modelo de API alojada | Aplican las reglas de costo alojado, y la escalera con caché primero conserva el prefijo de prompt caliente. |
+
+Dos reglas mantienen honesta la banda. El `context_tokens` efectivo y la tarjeta de calibración de
+`pedacito calibrate` reemplazan el número de parámetros, así que un modelo de 27B con una ventana
+corta se comporta como un modelo de ventana corta. En los modelos MoE, Pedacito separa los parámetros
+totales (que determinan la VRAM, la RAM y las necesidades de descarga) de los parámetros activos (que
+determinan cuánto razonamiento puede permitirse un paso del bucle). Un modelo MoE disperso con un total
+grande y pocos parámetros activos se dimensiona para la memoria según su total, y no se trata como un
+modelo denso de su tamaño activo.
+
+La compactación sigue a la banda, así que normalmente no la tocas. EoCC está activada por defecto
+(`short_context_compaction = true`). Cuando una conversación se acerca a su límite, los turnos antiguos
+se convierten en un único resumen de traspaso, y los dos primeros mensajes permanecen byte a byte idénticos,
+para que la caché de prefijo KV sobreviva. `eocc_ceiling_tokens` y `eocc_trigger_tokens` reemplazan los
+valores de la banda cuando necesitas ajustarlos.
+
+Para los modelos alojados, define el plan y la política de gasto en el perfil:
+
+- `provider_plan = "glm-coding-plan"` (o `"flat-rate"`) en una suscripción de tarifa plana, para que
+  Pedacito nunca limite ni degrade ese modelo.
+- `cost_optimization = "auto"` (el valor por defecto) mantiene el enrutamiento con caché primero.
+  Usa `"aggressive"` solo cuando quieras reducir el esfuerzo de razonamiento bajo presión de presupuesto.
+- `service_tier = "auto"` deja que el enrutador elija `flex` o `batch` para el trabajo que puede esperar.
+  Fija `standard` cuando necesites la latencia más baja.
+- `role_max_tokens = { scout = 1024, summarizer = 512, subagent = 2048 }` limita la longitud de respuesta de
+  los roles auxiliares. Un límite solo reduce un presupuesto.
+
+Los servidores locales nunca se limitan con ninguno de estos ajustes.
 
 ## Modelos pequeños, MoE disperso y equipos remotos (v0.3.3)
 

@@ -140,6 +140,49 @@ _TIER_SPECS: tuple[dict, ...] = (
             "lmstudio": "qwen2.5-coder-14b-instruct",
         },
     },
+    {
+        # 15b-39b band: 27B dense / 30B MoE. The VRAM/RAM fit uses the MoE
+        # TOTAL weights (30B -> ~18 GB Q4), never the 3B active experts.
+        "tier": "large",
+        "band": "15b-39b",
+        "quant": "Q4_K_M",
+        "context_tokens": 32768,
+        "license": "Apache-2.0",
+        "min_vram_gb": 18.0,
+        "min_ram_gb": 32.0,
+        "gpu_tok_s": "8-20 tok/s",
+        "cpu_tok_s": "1-4 tok/s (CPU/unknown VRAM)",
+        "total_params_b": 30.0,
+        "active_params_b": 3.0,
+        "is_moe": True,
+        "models": {
+            "ollama": "qwen3:30b-a3b",
+            "lemonade": "Qwen3-30B-A3B-Instruct-GGUF",
+            "llama.cpp": "Qwen/Qwen3-30B-A3B-Instruct-GGUF:Q4_K_M",
+            "lmstudio": "qwen3-30b-a3b-instruct",
+        },
+    },
+    {
+        # 40b+ band: 40B/72B multi-GPU / high-RAM rigs.
+        "tier": "large",
+        "band": "40b+",
+        "quant": "Q4_K_M",
+        "context_tokens": 32768,
+        "license": "Apache-2.0",
+        "min_vram_gb": 24.0,
+        "min_ram_gb": 48.0,
+        "gpu_tok_s": "4-12 tok/s (multi-GPU)",
+        "cpu_tok_s": "1-3 tok/s (CPU/unknown VRAM)",
+        "total_params_b": 72.0,
+        "active_params_b": 0.0,
+        "is_moe": False,
+        "models": {
+            "ollama": "qwen2.5:72b",
+            "lemonade": "Qwen2.5-72B-Instruct-GGUF",
+            "llama.cpp": "Qwen/Qwen2.5-72B-Instruct-GGUF:Q4_K_M",
+            "lmstudio": "qwen2.5-72b-instruct",
+        },
+    },
 )
 
 

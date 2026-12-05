@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import difflib
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -14,6 +15,7 @@ from .. import checkpoints as checkpoints_mod
 from .. import events as events_mod
 from .. import gitinfo
 from .. import gitops
+from .. import how as how_mod
 from .. import i18n
 from .. import index as index_mod
 from .. import llm as llm_mod
@@ -36,7 +38,18 @@ from .. import themes as themes_mod
 from .. import update as update_mod
 from .. import workspace
 from .. import agent as agent_mod
+from . import common as _tui_common
 from .common import _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBOL_LIMIT, _SWAP_ARROW, _active_label, _as_int, _meter, _safe_glyph
+
+if "/create-skill" not in _tui_common._SLASH_COMMANDS:
+    _tui_common._SLASH_COMMANDS.append("/create-skill")
+for _chat_cmd in ("/ask", "/how", "/chat-mode"):
+    if _chat_cmd not in _tui_common._SLASH_COMMANDS:
+        _tui_common._SLASH_COMMANDS.append(_chat_cmd)
+for _prefix, _completion in (("/as", "/ask "),
+                             ("/ch", "/chat-mode "),
+                             ("/ho", "/how ")):
+    _tui_common._TAB_PREFIX.setdefault(_prefix, _completion)
 
 HELP_TEXT = """\
 Pedacito TUI commands
@@ -54,13 +67,19 @@ Pedacito TUI commands
   /goal <condition>         continuous /goal loop: iterate until the condition
                             holds, with deterministic gates and a bounded budget
   /plan [GOAL|execute]      review a diffable plan, or execute the reviewed plan
+  /ask QUESTION             read-only Q&A about the code (no edits)
+  /chat-mode [MODE]         unified composer mode: auto-route (default), ask,
+                            task, auto or plan; shown as the status-bar pill
+  /how QUESTION             ephemeral help overlay (CLI/GUI/settings); /how
+                            reopens, /how clear; never enters the transcript
   /consolidate /compact     compact the live context and save a handoff
   /profile [NAME]           list profiles, or switch to NAME
   /profiles                 list all configured profiles
   /profile show|run|reset   hardware snapshot + last probe + active auto-tune;
                             run forces a probe, reset drops cached measurements
   /model ID                 switch to a model id directly
-  /auto-route [on|off]      specialist auto-routing on/off
+  /auto-delegate [on|off]   specialist auto-delegation on/off
+                            (/auto-route is the compatibility alias)
   /hybrid [off | PROVIDER MODEL]
                             split-stage routing: an architect model plans
                             (Stage 1), the active editor implements (Stage 2);
@@ -87,6 +106,9 @@ Pedacito TUI commands
   /picard [on|off]          toggle Captain Picard Mode ('Make it so.')
   /image PROMPT [--out FILE] [--size WxH]
                             generate an image with the configured image profile
+  /voice [status|WAV]       report the local voice backend (bare /voice too)
+                            or transcribe a local WAV file with an available
+                            offline backend; /voice help shows usage
   /attach [PATH|list|clear] attach an image (PNG/JPEG/WebP/GIF, <=10 MB, max 4)
                             to the next task, list staged images, or clear them
                             (also auto-detects @path/to/image.png in prompts)
@@ -135,8 +157,11 @@ Pedacito TUI commands
                             delete one safely, or prune orphaned worktrees
                             (flags: merge/cherry-pick --delete-after,
                             delete --force, prune [--dry-run] [--force])
-  /fork BRANCH [TURN]       fork a new session branch (optionally with a
-                            worktree when session_worktree_per_branch is on)
+  /branch [NAME]            list session branches, or switch to NAME
+                            (alias /switch NAME); /fork also switches
+  /fork BRANCH [TURN]       fork a new session branch and switch to it
+                            (optionally with a worktree when
+                            session_worktree_per_branch is on)
   /clone [TURN]             copy a session's lineage up to TURN into a new id
   /rewind TURN              restore the workspace + transcript to TURN
                             (lockstep with its checkpoint)
@@ -147,6 +172,8 @@ Pedacito TUI commands
                              upgrade (run skips the confirmation; editable
                              installs get git-pull instructions)
   /reload                   refresh installed package metadata and themes
+  /create-skill NAME [--kind skill|command|hook|codemod] [--scope project|user]
+                            write, audit, evaluate and safely reload an artifact
   /NAME [ARGS...]           run a trusted package command template as a task
   /reset                    wipe .pedacito state (keeps memory and config)
   /sidebar                  toggle the activity / plan pane
@@ -165,7 +192,7 @@ Pedacito TUI commands
 
 Enter: send | PgUp/PgDn/Wheel: scroll | Up/Down: history | Tab: complete
 F2: mouse mode | F3: [EN|es] | Shift+Tab: Plan/Code | Esc/End: live bottom | Ctrl+C: cancel | /help | /quit
-Plain text is a task: it runs through the normal gather/edit/verify loop.
+Plain text is auto-routed (Ask/Task/Auto/Plan) unless /chat-mode pins a mode.
 Web: https://www.pedacito.dev · Contact: contact@pedacito.dev"""
 
 KEYS_TEXT = """\
@@ -238,7 +265,8 @@ Comandos de Pedacito TUI
   /profiles                 listar todos los perfiles configurados
   /profile show|run|reset   hardware + última sonda + auto-ajuste activo
   /model ID                 cambiar directamente a un id de modelo
-  /auto-route [on|off]      activar o desactivar el ruteo de especialistas
+  /auto-delegate [on|off]   activar o desactivar la delegación a especialistas
+                            (/auto-route es el alias de compatibilidad)
   /hybrid [off | PROV MOD]  ruteo híbrido: arquitecto planifica, editor edita
   /arena A:B PROMPT         comparar dos modelos en entornos aislados
   /arena apply a|b          aplicar los cambios del modelo ganador
@@ -290,8 +318,11 @@ Comandos de Pedacito TUI
                             borrar uno de forma segura o podar huérfanos
                             (flags: --delete-after en merge/cherry-pick,
                             --force en delete, --dry-run/--force en prune)
-  /fork RAMA [TURNO]        bifurcar una nueva rama de sesión (con worktree si
-                            session_worktree_per_branch está activo)
+  /branch [NOMBRE]          listar ramas de sesión o cambiar a NOMBRE
+                            (alias /switch NOMBRE); /fork también cambia
+  /fork RAMA [TURNO]        bifurcar una nueva rama de sesión y cambiar a ella
+                            (con worktree si session_worktree_per_branch
+                            está activo)
   /clone [TURNO]            copiar el linaje de una sesión hasta TURNO en un id nuevo
   /rewind TURNO             restaurar el espacio de trabajo y la transcripción
                             hasta TURNO (en sincronía con su checkpoint)
@@ -299,6 +330,8 @@ Comandos de Pedacito TUI
   /fix                      enviar el último error de /run para repararlo
   /update [run]             buscar actualizaciones en PyPI y actualizar
   /reload                   actualizar metadatos de paquetes y temas instalados
+  /create-skill NOMBRE [--kind skill|command|hook|codemod] [--scope project|user]
+                            escribir, auditar, evaluar y recargar un artefacto
   /NOMBRE [ARGS...]         ejecutar una plantilla de comando de paquete como tarea
   /reset                    limpiar el estado de .pedacito (conserva memoria)
   /sidebar                  mostrar u ocultar el panel de actividad / plan
@@ -526,6 +559,89 @@ class CommandsMixin:
             self._append(i18n.t(
                 "tui.reload.error", lang=self.lang,
                 message=safety.redact(str(exc))), "error")
+
+    def _create_skill_command(self, arg: str) -> None:
+        """`/create-skill`: write, audit, evaluate and safely reload an artifact."""
+        from .. import creator as creator_mod
+        try:
+            tokens = shlex.split(str(arg or ""))
+        except ValueError as exc:
+            self._append(
+                safety.redact(f"create-skill: {exc}"), "error")
+            return
+        name = ""
+        kind = "skill"
+        scope = "project"
+        prompt = ""
+        dry_run = False
+        i = 0
+        while i < len(tokens):
+            token = tokens[i]
+            if token in ("--kind", "--scope", "--prompt"):
+                if i + 1 >= len(tokens):
+                    self._append(
+                        f"Usage: /create-skill NAME {token} VALUE", "error")
+                    return
+                value = tokens[i + 1]
+                if token == "--kind":
+                    kind = value.lower()
+                elif token == "--scope":
+                    scope = value.lower()
+                else:
+                    prompt = value
+                i += 2
+                continue
+            if token == "--dry-run":
+                dry_run = True
+                i += 1
+                continue
+            if token.startswith("--"):
+                self._append(f"Unknown option: {token}", "error")
+                return
+            if name:
+                self._append(
+                    "Usage: /create-skill NAME [--kind K] [--scope S] "
+                    "[--prompt TEXT] [--dry-run]", "error")
+                return
+            name = token
+            i += 1
+        if not name:
+            self._append(
+                "Usage: /create-skill NAME [--kind K] [--scope S] "
+                "[--prompt TEXT] [--dry-run]", "error")
+            return
+        description = prompt.strip() or f"Created {kind} {name}"
+        try:
+            artifact = creator_mod.scaffold_artifact(
+                self.root, kind=kind, name=name, description=description,
+                body=prompt or description, scope=scope, dry_run=dry_run)
+        except (creator_mod.CreatorError, ValueError, OSError,
+                security.SecurityError) as exc:
+            self._append(
+                safety.redact(f"Creator Mode failed: {exc}"), "error")
+            return
+        verb = "Would create" if dry_run else "Created"
+        self._append(
+            f"{verb} {artifact.kind} {artifact.name} at "
+            f"{artifact.target_path}", "system")
+        for relative in artifact.files_written:
+            self._append(f"  {relative}", "system")
+        for warning in artifact.warnings:
+            self._append("  ! " + safety.redact(warning), "system")
+        if artifact.requires_trust:
+            self._append(
+                f"Run `pdc trust --package {artifact.name}` to enable it; "
+                "hooks/codemods are never auto-trusted or auto-executed.",
+                "error")
+        elif artifact.reloaded:
+            self._reload_packages()
+        elif dry_run:
+            self._append("Dry run: no files or directories were created.",
+                         "system")
+        else:
+            self._append(
+                "Artifact was written but not reloaded (offline evaluation "
+                "did not pass, or auto-reload was disabled).", "system")
 
     def _custom_command(self, name: str, arguments: str) -> bool:
         """Run a command asset as a prompt template, never as executable code."""
@@ -917,9 +1033,168 @@ class CommandsMixin:
         if rel and rel not in self.modified:
             self.modified.append(rel)
 
+    # --- unified chat routing (WP-8007) ------------------------------------
+    def _chat_mode_command(self, arg: str = "") -> None:
+        """`/chat-mode [auto-route|ask|task|auto|plan]`: show/cycle the pill."""
+        text = str(arg or "").strip().lower()
+        if not text or text == "show":
+            self._append(f"chat mode: {self.chat_mode}", "system")
+            return
+        if text not in ("auto-route", "ask", "task", "auto", "plan"):
+            self._append("Usage: /chat-mode [auto-route|ask|task|auto|plan]",
+                         "error")
+            return
+        self.chat_mode = text
+        self._append(f"chat mode = {text}", "system")
+        self._dirty = True
+
+    @staticmethod
+    def _route_ascii_badge(decision) -> str:
+        return {"ask": "[Ask]", "task": "[Task]", "auto": "[Auto]",
+                "plan": "[Plan]"}.get(decision.resolved_route, "[Ask]")
+
+    def _route_escalation_allowed(self, decision, prompt: str = "") -> bool:
+        """Enforce permission_mode before an ask -> task/auto turn."""
+        if not decision.escalation_required:
+            return True
+        preview = str(prompt or self._last_sent_input or "")[:240]
+        try:
+            from .. import policy as policy_mod
+            engine = policy_mod.PolicyEngine(self.cfg, root=self.root)
+            verdict = engine.evaluate_escalation(
+                from_route="ask", to_route=decision.resolved_route,
+                prompt_preview=preview)
+        except Exception:
+            self._append(
+                "route guard unavailable; refusing the mutating turn", "error")
+            return False
+        if verdict.decision == "deny":
+            self._append(
+                "route blocked by permission mode: " + verdict.reason, "error")
+            return False
+        if verdict.decision == "ask":
+            if not self.interactive:
+                self._append(
+                    "route escalation needs confirmation; refused in "
+                    "non-interactive mode", "error")
+                return False
+            allowed, message = security.request_permission(
+                security.CAT_SHELL,
+                "Unified chat: switch from read-only Q&A to edits",
+                detail=preview,
+                risk_level="medium", reason=verdict.reason,
+                key="unified_chat_escalation",
+                project_root=str(self.root))
+            if not allowed:
+                self._append(
+                    "route escalation denied: " + str(message or verdict.reason),
+                    "error")
+                return False
+        return True
+
+    def _route_plain_text(self, text: str) -> None:
+        """Route one plain-text prompt through the size-agnostic intent router."""
+        from .. import intent_router
+        decision = intent_router.route_intent(
+            text, self.root, self.cfg, pinned_mode=self.chat_mode,
+            previous_route=self._last_route)
+        self._append(
+            f"{self._route_ascii_badge(decision)} {decision.badge_label}",
+            "receipt")
+        if not self._route_escalation_allowed(decision, text):
+            self._dirty = True
+            self._redraw(force=True)
+            return
+        self._last_route = decision.resolved_route
+        try:
+            self.cfg._last_intent_route = decision.resolved_route
+            self.cfg._last_intent_badge = decision.badge_label
+        except Exception:
+            pass
+        if decision.resolved_route == "task":
+            self.run_task(text)
+        elif decision.resolved_route == "auto":
+            self.run_auto(text)
+        elif decision.resolved_route == "plan":
+            self.show_plan(text)
+        else:
+            self.run_ask(text)
+
+    def _guard_direct_escalation(self, prompt: str, target_route: str) -> bool:
+        """Guard direct run_task/run_auto entrypoints after an ask turn."""
+        if self._last_route != "ask":
+            return True
+        from .. import intent_router
+        decision = intent_router.route_intent(
+            prompt, self.root, self.cfg,
+            pinned_mode=target_route, previous_route="ask")
+        if not self._route_escalation_allowed(decision, prompt):
+            self._dirty = True
+            self._redraw(force=True)
+            return False
+        self._last_route = decision.resolved_route
+        try:
+            self.cfg._last_intent_route = decision.resolved_route
+            self.cfg._last_intent_badge = decision.badge_label
+        except Exception:
+            pass
+        return True
+
+    # --- read-only Q&A -----------------------------------------------------
+    def run_ask(self, question: str, *, plan: bool = False) -> None:
+        """Read-only Q&A turn (`ask`/`plan` routes): explain, never edit."""
+        question = " ".join(str(question or "").split())
+        if not question:
+            self._append("Usage: /ask QUESTION", "error")
+            return
+        self._last_route = "ask"
+        try:
+            self.cfg._last_intent_route = "ask"
+        except Exception:
+            pass
+        from .. import explain as explain_mod
+        self._evict_servers()
+        client, agent, idx = self._ensure_backend()
+        self._sync_pins()
+        self._append(f"\u00bb {'/plan' if plan else '/ask'} {question}", "user")
+        if not self._security_outbound_guard(question):
+            self._redraw(force=True)
+            return
+        self._refresh_warmup(client)
+
+        def work():
+            return explain_mod.answer(agent, question, verbose=False)
+
+        holder = self._run_in_worker(work)
+        error = holder.get("error")
+        if error is not None:
+            cancelled = (isinstance(error, llm_mod.LLMError)
+                         and getattr(error, "kind", "") == "cancelled")
+            if not isinstance(error, KeyboardInterrupt) and not cancelled:
+                self._append(f"ERROR: {error}", "error")
+            elif cancelled:
+                self._append("stopped by user (the session stays open)",
+                             "system")
+        else:
+            answer = str(holder.get("result") or "").strip()
+            if not answer:
+                answer = "The model finished without returning an answer."
+            self._append(answer, "assistant")
+        self._security_notice()
+        self._report_run_telemetry(holder)
+        self._sync_telemetry()
+        self._redraw(force=True)
+
     # --- tasks -------------------------------------------------------------
     def run_task(self, task: str) -> None:
         """Run one plain-text coding task, keeping the UI live while it runs."""
+        if not self._guard_direct_escalation(str(task or ""), "task"):
+            return
+        self._last_route = "task"
+        try:
+            self.cfg._last_intent_route = "task"
+        except Exception:
+            pass
         self._context_override = None
         self._event_active = ""
         self._current_task_text = str(task or "")
@@ -1041,6 +1316,13 @@ class CommandsMixin:
         if not goal:
             self._append("Usage: /auto <goal>", "error")
             return
+        if not self._guard_direct_escalation(goal, "auto"):
+            return
+        self._last_route = "auto"
+        try:
+            self.cfg._last_intent_route = "auto"
+        except Exception:
+            pass
         self._evict_servers()
         client, agent, idx = self._ensure_backend()
         cfg = self.cfg
@@ -1476,7 +1758,7 @@ class CommandsMixin:
         if text.startswith("/"):
             self._slash(text)
         else:
-            self.run_task(text)
+            self._route_plain_text(text)
         return not self._quit
 
     def _slash(self, line: str) -> None:
@@ -1486,6 +1768,13 @@ class CommandsMixin:
         if cmd == "btw":
             # Side questions never echo into the coding transcript.
             self._btw_command(arg)
+            return
+        if cmd == "how":
+            # Ephemeral help: zero transcript mutation / KV-cache safe.
+            self._how_command(arg)
+            return
+        if cmd == "ask":
+            self.run_ask(arg)
             return
         self._append(f"\u00bb {line}", "user")
 
@@ -1535,6 +1824,9 @@ class CommandsMixin:
         if cmd == "reload":
             self._reload_packages()
             return
+        if cmd == "create-skill":
+            self._create_skill_command(arg)
+            return
         if cmd == "theme":
             self._theme(arg)
             return
@@ -1554,6 +1846,9 @@ class CommandsMixin:
             return
         if cmd == "new":
             self.run_new(arg)
+            return
+        if cmd == "chat-mode":
+            self._chat_mode_command(arg)
             return
         if cmd == "auto":
             self._auto_with_nudge(arg)
@@ -1595,8 +1890,9 @@ class CommandsMixin:
         if cmd == "model":
             self._model(arg)
             return
-        if cmd in ("auto-route", "autoroute"):
-            self._toggle("auto_route_specialties", arg, "Auto-Route")
+        if cmd in ("auto-delegate", "autodelegate", "auto-route", "autoroute"):
+            self._toggle("auto_route_specialties", arg, "Auto-Delegate",
+                         glyph="✦")
             return
         if cmd == "think":
             self._think(arg)
@@ -1634,6 +1930,9 @@ class CommandsMixin:
         if cmd == "skills":
             self._skills(arg)
             return
+        if cmd == "voice":
+            self._voice(arg)
+            return
         if cmd == "skill":
             self._skill(arg)
             return
@@ -1665,6 +1964,9 @@ class CommandsMixin:
             return
         if cmd == "tree":
             self._tree(arg)
+            return
+        if cmd in ("branch", "switch"):
+            self._branch(arg)
             return
         if cmd == "fork":
             self._fork(arg)
@@ -2039,7 +2341,8 @@ class CommandsMixin:
         else:
             self._append("Usage: /mouse [on|off]", "error")
 
-    def _toggle(self, attr: str, arg: str, label: str) -> None:
+    def _toggle(self, attr: str, arg: str, label: str, *,
+                glyph: str = "") -> None:
         value = arg.strip().lower()
         if value in ("", "toggle"):
             setattr(self.cfg, attr, not bool(getattr(self.cfg, attr, False)))
@@ -2055,7 +2358,8 @@ class CommandsMixin:
             self.cfg.sources[attr] = "tui toggle"
         except Exception:
             pass
-        self._append(f"{label}: "
+        prefix = f"{_safe_glyph(glyph, '*')} " if glyph else ""
+        self._append(f"{prefix}{label}: "
                      f"{'ON' if getattr(self.cfg, attr, False) else 'OFF'}",
                      "system")
 
@@ -2640,6 +2944,34 @@ class CommandsMixin:
             return
         self._append("Usage: /skills [list|show NAME|draft TEXT]", "error")
 
+    def _voice(self, arg: str) -> None:
+        """Show local dictation status or transcribe an explicitly named WAV."""
+        from ..voice import transcribe_wav, voice_status
+        status = voice_status(self.cfg)
+        target = str(arg or "").strip().strip("\"'")
+        lowered = target.lower()
+        if lowered in ("help", "-h", "--help"):
+            self._append(
+                "Usage: /voice [status|WAV] \u2014 status (or no argument) "
+                "reports the local voice backend; PATH.wav transcribes a local "
+                "file. help, -h and --help show this message.", "system")
+            return
+        if not target or lowered in ("status", "--status"):
+            self._append(
+                f"Local voice: {'available' if status.available else 'unavailable'} "
+                f"({status.backend}; model {status.model}). "
+                f"{status.install_hint or 'Use /voice PATH.wav to transcribe locally.'}",
+                "system")
+            return
+        result = transcribe_wav(Path(target).expanduser(), self.cfg)
+        if not result.ok:
+            self._append(f"voice: {result.error}", "error")
+            return
+        self._append(result.text, "user")
+        self._append(
+            "Local dictation inserted into the transcript; it was not sent "
+            "to a model.", "system")
+
     def _skill(self, arg: str) -> None:
         """`/skill NAME` -- load a skill body into the next task's pinned
         context. The body is read through `skills.load`, validated now, and
@@ -3082,6 +3414,59 @@ class CommandsMixin:
         self.diff_pane_stamp = time.monotonic()
         self._dirty = True
 
+    def _how_command(self, arg: str = "") -> None:
+        """`/how QUESTION` asks; `/how` toggles the last answer; `/how clear`.
+
+        The overlay is a side channel: nothing is appended to the coding
+        transcript, SessionStore or the active prompt prefix.
+        """
+        text = str(arg or "").strip()
+        if text.lower() == "clear":
+            self._how_seq += 1
+            self.how_open = False
+            self.how_busy = False
+            self.how_question = ""
+            self.how_answer = ""
+            self._dirty = True
+            return
+        if not text:
+            if not (self.how_question or self.how_busy):
+                self._append("Usage: /how QUESTION  (ephemeral: not saved to "
+                             "the transcript); /how reopens; /how clear",
+                             "system")
+                return
+            self.how_open = not self.how_open
+            self._dirty = True
+            return
+        self._start_how(text)
+
+    def _start_how(self, question: str) -> None:
+        self._how_seq += 1
+        seq = self._how_seq
+        self.how_question = question
+        self.how_answer = ""
+        self.how_busy = True
+        self.how_open = True
+        self._dirty = True
+        if self.headless:
+            self._run_how(seq, question)
+            return
+        threading.Thread(target=self._run_how, args=(seq, question),
+                         name="pedacito-tui-how", daemon=True).start()
+
+    def _run_how(self, seq: int, question: str) -> None:
+        try:
+            result = how_mod.ask_how_ephemeral(question, cfg=self.cfg)
+            text = str(result.get("answer") or "")
+        except Exception as exc:
+            text = f"error: {safety.redact(str(exc))}"
+        with self._write_lock:
+            if seq != self._how_seq:
+                return
+            self.how_answer = text
+            self.how_busy = False
+            self._dirty = True
+
     def _btw_command(self, arg: str = "") -> None:
         """`/btw QUESTION` asks; `/btw` toggles the last answer; `/btw clear`."""
         text = str(arg or "").strip()
@@ -3371,10 +3756,46 @@ class CommandsMixin:
                 rec = store.fork_branch(
                     latest.session_id, branch, from_turn_id=turn_id or None,
                     create_worktree=create_wt)
-                self._append(f"forked branch {rec.branch_name} (head "
-                             f"{rec.head_turn_id or 'none'})", "system")
+                # DF-013: a fork without an explicit switch left the next turn
+                # on the old branch, so the forked lineage was unreachable.
+                store.switch_branch(latest.session_id, rec.branch_name)
+                self._append(f"forked and switched to branch {rec.branch_name} "
+                             f"(head {rec.head_turn_id or 'none'})", "system")
         except Exception as exc:
             self._append(f"fork: {exc}", "error")
+
+    def _branch(self, arg: str) -> None:
+        """`/branch [NAME]` (alias `/switch NAME`): list or switch branches."""
+        from .. import session_store
+        name = str(arg or "").strip()
+        try:
+            with session_store.SessionStore(self.root) as store:
+                latest = store.latest_session()
+                if latest is None:
+                    self._append("branch: no sessions recorded yet.", "system")
+                    return
+                if not name:
+                    branches = store.list_branches(latest.session_id)
+                    if not branches:
+                        self._append("branch: no branches recorded yet.",
+                                     "system")
+                        return
+                    lines = [f"Branches for session {latest.session_id}:"]
+                    for item in branches:
+                        marker = "*" if item.branch_name == latest.active_branch \
+                            else " "
+                        parent = (f" (forked from {item.fork_turn_id})"
+                                  if item.fork_turn_id else "")
+                        lines.append(
+                            f" {marker} {item.branch_name}{parent} "
+                            f"(head {item.head_turn_id or 'none'})")
+                    self._append("\n".join(lines), "system")
+                    return
+                rec = store.switch_branch(latest.session_id, name)
+                self._append(f"switched to branch {rec.branch_name} "
+                             f"(head {rec.head_turn_id or 'none'})", "system")
+        except Exception as exc:
+            self._append(f"branch: {exc}", "error")
 
     def _clone(self, arg: str) -> None:
         from .. import session_store

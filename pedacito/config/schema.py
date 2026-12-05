@@ -42,6 +42,12 @@ class Config:
     # defaulting the service to `pedacito`), resolved lazily via the optional
     # `pedacito[keyring]` package. Alternative to `api_key = "keyring:..."`.
     api_key_keyring: str = ""
+    # Local-only speech-to-text selection. Optional backends are loaded on use.
+    auto_resume_rate_limits: bool = False
+    voice_backend: str = "auto"
+    voice_model: str = "base"
+    # Explicit local whisper.cpp executable; project values are trust-gated.
+    whisper_cpp_bin: str = ""
     # Runtime/provider label for this server: "lemonade", "llama-server",
     # "strata", "avalon", "local-moe", "lmstudio", "ollama", ... It selects
     # the server-control endpoints in servers.py and the execution profile
@@ -921,6 +927,23 @@ class Config:
     # every billable call and refusing unknown pricing, unknown usage, or
     # unbounded output. Default False keeps the legacy estimate-only `max_cost`.
     strict_cost_budget: bool = False
+    # Hosted cost optimization (WP-8006): "auto" applies the cache-first
+    # routing ladder only when it is safe, "aggressive" also steps reasoning
+    # effort down under budget pressure, "off" disables every hosted saving.
+    cost_optimization: str = "auto"
+    # Provider service tier preference: "auto" lets the cost router pick
+    # flex/batch for latency-tolerant work; an explicit value pins it.
+    service_tier: str = "auto"
+    # Flat-rate plan marker (e.g. "glm-coding-plan", "flat-rate"): never
+    # throttle or downgrade the active session model on these plans.
+    provider_plan: str = ""
+    # Hosted profiles spill verbose tool/test/grep observations to
+    # `.pedacito/scratch/` above this many characters instead of inflating
+    # billed input tokens (local profiles keep the larger default).
+    hosted_scratch_threshold_chars: int = 6000
+    # Optional per-role reply caps, keyed by call site / role, e.g.
+    # {"scout": 1024, "summarizer": 512, "subagent": 2048}.
+    role_max_tokens: dict[str, int] = field(default_factory=dict)
     # Quietly refresh the local models.dev provider catalog cache
     # (`model_catalog.json`, 24 h TTL) when probing or refreshing hosted
     # providers so context windows and pricing stay current. Never blocks
@@ -961,6 +984,18 @@ class Config:
     # no model call), "model" (one small JSON call), or "off" (legacy
     # per-turn eviction only).
     compaction: str = "deterministic"
+    # Default-on End-of-Conversation Compaction (EoCC): off-switch for the
+    # proactive tier-tuned handoff compaction. False reverts to legacy
+    # `fold_middle` on window overflow only.
+    short_context_compaction: bool = True
+    # Compaction regime: "eocc" (default, hybrid-deterministic handoff brief),
+    # "sac" (opt-in experimental Single-Action Compaction semantic state),
+    # "legacy" (fold_middle on overflow only), or "off" (disable compaction).
+    compaction_regime: str = "eocc"
+    # Active-context ceiling for EoCC. 0 = auto from `tiers.resolve_model_band`.
+    eocc_ceiling_tokens: int = 0
+    # Proactive EoCC trigger. 0 = auto from `tiers.resolve_model_band`.
+    eocc_trigger_tokens: int = 0
     # Context-pressure edit discipline: an effective window at or below this
     # many tokens is "small" -- the answer brief then demands chunked/anchored
     # edits, and a whole-file rewrite of a file larger than
@@ -968,6 +1003,9 @@ class Config:
     # explicitly asks to rewrite that very file). 0 = off.
     small_context_tokens: int = 16384
     max_whole_file_lines: int = 120
+    # Default composer mode for unified chat (GUI/TUI): "auto-route" lets the
+    # size-agnostic intent router choose ask/task/auto/plan; a value pins it.
+    unified_chat_default_mode: str = "auto-route"
 
     # --- Retrieval ------------------------------------------------------------
     # Rank the project map by task relevance, import-graph importance, and
@@ -1423,7 +1461,7 @@ PROFILE_SECTION = "profiles"
 # table when it uses the named [mcp_servers.<name>] format and a tuple when it
 # uses the legacy list-of-command-strings format, so it is coerced specially.
 _TABLE_FIELDS = ("sampler", "roles", "hooks", "lsp_servers", "mcp_servers",
-                 "shell_allowlist_by_project")
+                 "shell_allowlist_by_project", "role_max_tokens")
 
 
 _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
@@ -1525,6 +1563,8 @@ _ENUM_FIELDS = {
     "prompt_pack": ("", "tiny", "small", "full"),
     "answer_mode": ("", "rebuild", "continue", "auto"),
     "compaction": ("deterministic", "model", "off"),
+    "compaction_regime": ("eocc", "sac", "legacy", "off"),
+    "unified_chat_default_mode": ("auto-route", "ask", "task", "auto", "plan"),
     "verify_answer": ("off", "deterministic", "full"),
     "prompt_cache": ("auto", "implicit", "explicit", "off"),
     "prompt_cache_ttl": ("5m", "1h"),
@@ -1547,6 +1587,9 @@ _ENUM_FIELDS = {
     "taint_mode": ("off", "warn", "strict"),
     "web_search_provider": ("searxng", "brave", "tavily", "exa", "google",
                             "deepseek", "ddg"),
+    "voice_backend": ("auto", "faster-whisper", "whisper-cpp", "off"),
+    "cost_optimization": ("auto", "aggressive", "off"),
+    "service_tier": ("auto", "standard", "flex", "batch"),
 }
 
 
@@ -1755,7 +1798,8 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                 "workspace_roots", "workspace_manifest",
                 "allowed_read_roots",
                "schedules", "watch_rules",
-               "remote_allow", "remote_token_ttl_s", "remote_read_only")
+               "remote_allow", "remote_token_ttl_s", "remote_read_only",
+               "whisper_cpp_bin")
 
 
 # Events the notifiers understand (pedacito/notify.py): run finished, run
@@ -1915,15 +1959,16 @@ def atomic_edits_enabled(cfg) -> bool:
        default -- the user (or a profile) wrote it explicitly, so legacy
        per-file apply wins.
     3. The implicit default (``cfg.sources`` says "default") -- atomic applies
-       only for a LOCAL endpoint whose effective tier is tiny/small/medium,
-       the models that most need a staged batch and cannot hold a huge
-       multi-file patch in one reply. Larger and hosted models keep legacy.
+       only for a LOCAL endpoint whose open-ended band is ``<=14b`` or
+       ``15b-39b`` (incl. 27B/35B), the models that most need a staged batch
+       and cannot hold a huge multi-file patch in one reply. Larger and hosted
+       models keep legacy.
 
     ``cfg.sources`` is populated by :func:`load`; a hand-built ``Config()``
     leaves it empty, which reads as "default" (the field was never explicitly
     set).
     """
-    from .endpoints import _endpoint_is_local, effective_tier
+    from .endpoints import _endpoint_is_local
 
     value = bool(getattr(cfg, "atomic_edits", False))
     if value:
@@ -1932,8 +1977,14 @@ def atomic_edits_enabled(cfg) -> bool:
     source = str(sources.get("atomic_edits", "default") or "default")
     if source != "default":
         return False                      # explicit false wins
-    if effective_tier(cfg) not in ("tiny", "small", "medium"):
-        return False
+    try:
+        from .. import tiers
+        if not tiers.resolve_model_band(cfg).atomic_edits_default:
+            return False
+    except Exception:
+        from .endpoints import effective_tier
+        if effective_tier(cfg) not in ("tiny", "small", "medium"):
+            return False
     try:
         return _endpoint_is_local(
             str(getattr(cfg, "base_url", "") or ""),

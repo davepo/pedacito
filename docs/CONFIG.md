@@ -1268,6 +1268,67 @@ documentation exists only in English and Spanish, so the other five languages ar
 interface-only. See [Language & localization](#language--localization-language-llm_reply_language)
 for how the value is chosen.
 
+## v0.8.0 settings
+
+Version 0.8.0 adds fourteen settings. The defaults below are the built-in values,
+and the allowed values are the only ones the loader accepts. Every key is listed
+in the `pedacito config --reference` output and in the Settings GUI. Only
+`whisper_cpp_bin` is trust-gated: it names an executable, so an untrusted
+`.pedacito.toml` cannot set it until you run `pedacito trust`. The other thirteen
+are local preferences.
+
+### Compaction and context bands
+
+| Key | Default | Allowed values | What it does |
+|---|---|---|---|
+| `short_context_compaction` | `true` | `true`, `false` | Default-on End-of-Conversation Compaction (EoCC). `false` reverts to legacy `fold_middle` compaction on window overflow only. |
+| `compaction_regime` | `"eocc"` | `"eocc"`, `"sac"`, `"legacy"`, `"off"` | `eocc` writes a deterministic handoff brief. `sac` is the opt-in experimental Single-Action Compaction semantic state. `legacy` compacts on overflow only, and `off` disables compaction. |
+| `eocc_ceiling_tokens` | `0` | `0` or a positive integer | Active-context ceiling for EoCC. `0` derives it from the size band in `pedacito/tiers.py`; an explicit value overrides it. |
+| `eocc_trigger_tokens` | `0` | `0` or a positive integer | When EoCC fires. `0` derives it from the size band; an explicit value overrides it. |
+
+The `messages[0:2]` prefix (system prompt and task map) is never rewritten, so the
+KV prefix cache survives every EoCC reset. Security state (taint, approval policy,
+permission mode and active constraints) is never placed in the handoff brief.
+
+```toml
+[universal]
+short_context_compaction = true
+compaction_regime = "eocc"
+eocc_ceiling_tokens = 0      # 0 = automatic from the size band
+eocc_trigger_tokens = 0      # 0 = automatic from the size band
+```
+
+### Voice and rate limits
+
+| Key | Default | Allowed values | What it does |
+|---|---|---|---|
+| `voice_backend` | `"auto"` | `"auto"`, `"faster-whisper"`, `"whisper-cpp"`, `"off"` | Local speech-to-text backend. `auto` picks an installed backend. Audio never leaves the machine. Install the `pedacito[voice]` extra for faster-whisper. |
+| `voice_model` | `"base"` | `"tiny"`, `"base"`, `"small"`, `"medium"` and other Whisper names | Local Whisper model used by the selected backend. |
+| `whisper_cpp_bin` | `""` | path to a whisper.cpp executable, or empty | Explicit whisper.cpp executable. **Trust-gated (`EXEC_FIELDS`):** a project's own `.pedacito.toml` is ignored for this key until `pedacito trust`. Empty means "not configured". |
+| `auto_resume_rate_limits` | `false` | `true`, `false` | Opt in to automatic continuation of a task paused by a hosted rate limit once the cooldown expires. Off keeps the task paused until you run it again. |
+
+`whisper_cpp_bin` is the only v0.8.0 key that runs a program. Pedacito starts it
+with an argument list and no shell, and it runs with the sanitized child
+environment.
+
+### Hosted cost and plans
+
+| Key | Default | Allowed values | What it does |
+|---|---|---|---|
+| `cost_optimization` | `"auto"` | `"auto"`, `"aggressive"`, `"off"` | `auto` applies the cache-first routing ladder only when it is safe. `aggressive` also steps reasoning effort down under budget pressure. `off` disables every hosted saving. |
+| `service_tier` | `"auto"` | `"auto"`, `"standard"`, `"flex"`, `"batch"` | Provider service-tier preference. `auto` lets the cost router choose `flex` or `batch` for latency-tolerant work; an explicit value pins it. |
+| `provider_plan` | `""` | `""`, `"glm-coding-plan"`, `"flat-rate"` | Flat-rate plan marker. On a flat-rate plan the active model is never throttled or downgraded. Empty means pay per token. |
+| `hosted_scratch_threshold_chars` | `6000` | positive integer | Hosted profiles spill verbose tool, test and grep output to `.pedacito/scratch/` above this many characters, instead of billing it as input tokens. Local profiles keep their larger default. |
+| `role_max_tokens` | `{}` (empty) | a table of role name to integer, e.g. `{ scout = 1024, summarizer = 512, subagent = 2048 }` | Optional per-role `max_tokens` caps for call sites such as `scout`, `summarizer` and `subagent`. A cap only lowers a call's reply budget and never raises it. Empty means no extra cap. |
+
+Local servers are never throttled by these settings.
+
+### Unified chat
+
+| Key | Default | Allowed values | What it does |
+|---|---|---|---|
+| `unified_chat_default_mode` | `"auto-route"` | `"auto-route"`, `"ask"`, `"task"`, `"auto"`, `"plan"` | Starting mode of the unified chat composer. `auto-route` lets the intent router choose per message; any other value pins the mode until you change it. |
+
 ## Configuration reference
 
 `pedacito config` lists every setting with its value and origin; `pedacito
@@ -1342,7 +1403,7 @@ config --reference` prints the annotated template. Key settings:
 | `default_persona` | `""` | Persona applied to `ask`/`chat` (and workflow nodes with no persona) when `--persona` isn't given: a name from `.pedacito/agents/NAME.md`, the user agents directory, or a bundled persona (`planner`, `builder`, `reviewer`, `tester`, `documenter`). A persona can only narrow permissions, tools and budgets. |
 | `scout_profile` | `""` | Profile whose client runs gather's lookup steps while the active (architect) profile plans and edits; empty = no scout. |
 | `specialties` | `()` | What this profile's model is good at, e.g. `["coding", "testing_qa"]`; empty = the model card detects them (name heuristics + architecture library + six micro-probes). An explicit list always beats the card. See [Specialist auto-routing](ARCHITECTURE.md#specialist-auto-routing). |
-| `auto_route_specialties` | false | Route each task to the best-matching specialist profile at task boundaries (clean VRAM handoff on one local server); `--auto-route` / `--no-auto-route` flip it per run. |
+| `auto_route_specialties` | false | Route each task to the best-matching specialist profile at task boundaries (clean VRAM handoff on one local server); `--auto-delegate` / `--no-auto-delegate` flip it per run (`--auto-route` / `--no-auto-route` are compatibility aliases). Chat-mode routing (`unified_chat_default_mode`) is a separate setting. |
 | `prompt_profile` | `"standard"` | `standard` (the full pack / schema / skill catalog) or `lean` (a ~1.4k-token imperative system prompt and a 4-tool core — read/write/run/done in two-phase, read/edit/write/run/finish interleaved — with zero skill catalog, auto-injected skills, or web/browser/MCP/LSP boilerplate). `standard` is byte-identical to the behavior before this setting existed. |
 | `prompt_pack` | `""` | `tiny` / `small` / `full` instruction density; empty = model card, then tier. |
 | `answer_mode` | `""` | `rebuild` / `continue` / `auto`; empty = model card, then `auto` (hosted) or `rebuild` (local). |

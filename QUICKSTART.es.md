@@ -207,7 +207,7 @@ en lugar de la disciplina del diff más pequeño. Con el interruptor apagado, la
 detectando automáticamente: eso es `creative_auto`; `creative_mode = true` en la configuración
 lo fuerza para cada tarea (A21).
 
-**Interruptores de enrutamiento y verificación.** **✦ Auto-route** (enviar cada tarea al modelo especialista cuyas etiquetas encajen) y **Post-edit verify** (ejecutar tu comando `auto_verify` tras cada tarea Auto) son casillas en la fila del compositor, junto a **✨ Creative**. La barra superior solo conserva el selector de perfil y el selector `EN | ES`.
+**Interruptores de enrutamiento y verificación.** **✦ Auto-delegate** (enviar cada tarea al modelo especialista cuyas etiquetas encajen) y **Post-edit verify** (ejecutar tu comando `auto_verify` tras cada tarea Auto) son casillas en la fila del compositor, junto a **✨ Creative**. La barra superior solo conserva el selector de perfil y el selector `EN | ES`.
 
 **Genera una imagen.** Con un perfil de imagen configurado, abre **Project ▾ → 🎨 Generate image…**, escribe un prompt, define opcionalmente tamaño, pasos, semilla o una ruta de guardado y haz clic en **Generate**. El archivo se guarda en `.pedacito/images/` y se previsualiza en el diálogo.
 
@@ -405,15 +405,15 @@ layout", el razonador toma "optimize the sorting algorithm".
    vacío para que lo decida la tarjeta del modelo: `pedacito calibrate` detecta etiquetas a partir del
    nombre del modelo, la biblioteca de arquitecturas y seis microsondas (SVG, matemáticas,
    traducción, SQL, testing/QA, planificación), y el formulario muestra lo que detectó.
-2. Activa el enrutamiento con la casilla **✦ Auto-route** de la barra superior (o
-   `auto_route_specialties = true` en la configuración).
+2. Activa la delegación con la casilla **✦ Auto-delegate** de la fila del compositor (o
+   `auto_route_specialties = true` en la configuración). Es delegación a modelos especialistas, no enrutamiento por modo de chat: la píldora **Auto-route** del compositor sigue eligiendo Ask, Task, Auto o Plan.
 
 Los cambios ocurren entre tareas, nunca a mitad de una investigación. En una sola GPU el
 modelo saliente se descarga antes de que cargue el especialista, así que ambos caben en la VRAM uno después del
 otro; con dos GPU (o con un especialista alojado) ambos permanecen cargados. El panel de Activity
 muestra qué especialista está en ejecución, y uno inalcanzable recurre al
-modelo activo con una advertencia. En la CLI: `--auto-route` por ejecución, `--no-auto-route`
-para anular la configuración.
+modelo activo con una advertencia. En la CLI: `--auto-delegate` por ejecución, `--no-auto-delegate`
+para anular la configuración. Los flags anteriores `--auto-route` / `--no-auto-route` siguen funcionando como alias de compatibilidad.
 
 ### A19. Explora y crea skills
 
@@ -923,7 +923,7 @@ Límites: 4 imágenes, 10 MB cada una.
 
 Escribe una tarea como de costumbre, o usa `/help`, `/keys`, `/status`, `/auto GOAL`
 (las ediciones de una sola pasada reciben primero una sugerencia de modo Task; `/auto! GOAL` fuerza el
-ciclo de varios pasos), `/plan`, `/consolidate`, `/profile`, `/auto-route`, `/think`,
+ciclo de varios pasos), `/plan`, `/consolidate`, `/profile`, `/auto-delegate` (alias `/auto-route`), `/think`,
 `/creative [on|off|auto]` (modo de diseño: on = cada tarea, auto = detectar tareas de diseño,
 off = ediciones quirúrgicas), `/apply`,
 `/image PROMPT` (genera una imagen con tu perfil de imagen), `/skills`, `/memory`, `/procs`, `/diff`, `/undo`, `/reset`, `/sidebar`,
@@ -1105,10 +1105,10 @@ explica cómo combinar los tamaños.
 
 Para enviar *tareas* completas a perfiles especialistas, etiqueta cada perfil con
 `specialties = ["coding", ...]` (o deja que `pedacito calibrate` detecte las etiquetas) y
-define `auto_route_specialties = true`, o pasa `--auto-route` a `ask`, `auto` o
-`new --complex`. Cada tarea se ejecuta entonces en el perfil que mejor coincide, cambiando solo
+define `auto_route_specialties = true`, o pasa `--auto-delegate` a `ask`, `auto` o
+`new --complex` (`--auto-route` sigue funcionando como alias). Cada tarea se ejecuta entonces en el perfil que mejor coincide, cambiando solo
 en los límites de tareas; en un servidor local el modelo anterior se descarga primero para que
-el siguiente quepa en la VRAM. `--no-auto-route` mantiene todo en el perfil
+el siguiente quepa en la VRAM. `--no-auto-delegate` (alias `--no-auto-route`) mantiene todo en el perfil
 activo. Un título de tarea con el prefijo `[specialty: TAG]` fuerza esa especialidad.
 
 ---
@@ -1172,6 +1172,48 @@ skills, prompts e instrucciones. Un simple `--reindex` es la opción más ligera
 solo el mapa está desactualizado.
 
 ---
+
+## Recorrido de v0.8.0
+
+Cada apartado es un recorrido breve por una función de v0.8.0. La referencia completa está en [docs/](docs/).
+
+### Rastrear una ejecución
+
+Abre el panel **Trace** en `pdc gui`. Elige la última ejecución, filtra por tipo (LLM, Tools, Gates, Compaction, Errors) y selecciona un tramo. Verás la duración, los conteos de tokens y la carga útil redactada. Nada sale de tu máquina.
+
+### Crear una skill con el modo creador
+
+```bash
+pdc create-skill review-helper --prompt "Revisa los diffs en busca de pruebas faltantes" --dry-run
+pdc create-skill review-helper --prompt "Revisa los diffs en busca de pruebas faltantes"
+```
+
+El primer comando valida y previsualiza el paquete. El segundo lo escribe en `.pedacito/packages/review-helper`, lo audita y lo evalúa antes de recargarlo. Dentro de la TUI, `/create-skill review-helper` hace lo mismo.
+
+### Ejecutar una auditoría de seguridad
+
+```bash
+pdc audit . --offline          # escaneo previo determinista, sin llamadas al modelo
+pdc audit . --severity high    # añade el DAG de revisión de seguridad
+```
+
+Elige por identificador los hallazgos que quieres corregir con `--fix`. Cada corrección cae en un worktree de git aislado, y tu rama nunca se edita. Revisa el diff del worktree y fusiónalo tú mismo.
+
+### Dictar localmente (opcional)
+
+```bash
+pip install "pedacito[voice]"
+```
+
+Pulsa **🎤 Dictar** en el compositor del chat para empezar, y vuelve a pulsar para detener. La transcripción va a tu borrador y nunca se envía por sí sola. En la TUI, `/voice grabacion.wav` transcribe un archivo local.
+
+### Dejar que una tarea limitada continúe
+
+Cuando se alcanza el límite de un proveedor alojado, el chat muestra un aviso **Límite de tasa alcanzado**. Marca **Continuar automáticamente cuando se restablezcan los límites** para reanudar la tarea automáticamente cuando termine la espera. Por defecto está desactivado.
+
+### Elegir un modo de chat
+
+Escribe con normalidad; la auto-ruta elige Ask, Task, Auto o Plan para cada mensaje. Haz clic en una píldora de modo para fijar uno, o usa `/chat-mode ask` en la TUI. Una pregunta nunca edita archivos en silencio, y **? Help** responde preguntas sobre pedacito sin entrar en el hilo del chat.
 
 ## Recorrido de v0.6.0
 
@@ -1259,6 +1301,9 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 
 | Comando | Qué hace |
 |---|---|
+| `pedacito audit [PROJECT] [--offline]` | Revisión de seguridad: un escaneo previo determinista (`--offline`, sin llamadas al modelo) y luego el DAG de revisión; `--fix ID` aplica un hallazgo seleccionado en un worktree aislado |
+| `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--prompt TEXT]` | Modo creador: escribe una skill o un comando validado (los hooks y los codemods siguen sin confianza hasta `pedacito trust`), auditado antes de recargarse |
+| `pedacito package eval NAME_OR_PATH [--live]` | Alias de `pedacito pkg eval`: evalúa el costo en prompt y los disparadores de un paquete |
 | `pedacito gui [PROJECT]` | Panel de control en el navegador: Task/Edit, Ask, Auto, New, How ?, Benchmarks, Settings |
 | `pedacito config --setup` | Configuración inicial: encuentra servidores y escribe perfiles |
 | `pedacito bundle create OUT_DIR \| verify BUNDLE_DIR` | Crea o verifica un paquete sin conexión (documentación, idiomas, metadatos de parsers, wheels opcionales) con integridad SHA-256; `setup --offline BUNDLE_DIR` aprovisiona desde él con cero llamadas de red |

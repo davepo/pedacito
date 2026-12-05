@@ -2,6 +2,60 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.8.0 — 2026-12-05
+
+Release delivering **v0.8.0** an Execution Trace Inspector, Creator Mode and a security-audit DAG, optional local voice and rate-limit auto-continue, End-of-Conversation Compaction (EoCC) with size-agnostic model bands, hosted cost minimization, a unified chat composer with intent routing, context-aware model calibration with Tailscale/LAN parity, native cross-platform desktop icons and right-click restoration, and documentation, locale and version hygiene across all seven UI languages. Core installs remain pure Python 3.11+, and `faster_whisper`, `pedacito.voice` and `pedacito.trace_store` load only on use.
+
+### Execution Trace Inspector (WP-8001)
+
+- **Trace view (GUI) and `pedacito/trace_store.py`**: one run as a live, searchable span tree (turn, prompt, LLM call, tool, gate, compaction, autopsy). The inspector reads the local event logs and prompt reports, makes no model call, and redacts every payload before display. Spans show timing, token counts, and the KV prefix boundary.
+- **Debug Report from the trace**: saves a redacted report that you copy or share yourself; nothing is sent.
+
+### Creator Mode & Security Audit (WP-8002, WP-8003)
+
+- **`pdc create-skill NAME` (also `/create-skill` in the TUI)**: writes a validated skill, command, hook or codemod inside `.pedacito/packages/` or the user package store, then runs the package audit and an offline evaluation before reload. Generated code is never imported or run. Hooks and codemods stay untrusted until `pedacito trust`.
+- **`pdc audit` (`pedacito/security_audit.py`)**: a deterministic pre-scan (`--offline`, zero model calls), then the multi-agent security-review DAG from the `pedacito-security-audit` starter pack. `--fix ID` applies only the selected findings, inside an isolated git worktree, with the D14 unattended gate. Your branch is never edited.
+- **`pdc package eval` alias**: `pdc package` is an alias of `pdc pkg`, so `package eval` benchmarks prompt cost and triggers under either name.
+
+### Local Voice & Rate-Limit Auto-Continue (WP-8004)
+
+- **Local dictation (`pedacito[voice]`)**: `voice_backend` (`auto`, `faster-whisper`, `whisper-cpp`, `off`) and `voice_model` select an offline Whisper backend. Audio is transcribed on this machine and never leaves it. `/voice WAV` transcribes a local file in the TUI, and the composer's Dictate button is push-to-talk.
+- **`whisper_cpp_bin`**: an explicit whisper.cpp executable path. It is an `EXEC_FIELDS` setting, so an untrusted `.pedacito.toml` cannot set it without `pedacito trust`.
+- **`auto_resume_rate_limits`**: opt-in automatic continuation when a hosted rate-limit cooldown expires. The default is off, and the task stays paused until you run it again.
+
+### End-of-Conversation Compaction, SAC & Size-Agnostic Tiers (WP-8005)
+
+- **EoCC on by default**: `short_context_compaction` (default `true`) folds older turns into one deterministic handoff brief when the context nears its ceiling. The `messages[0:2]` prefix is byte-identical, so the KV prefix cache survives each reset. Security state (taint, approval policy, permission mode) stays out of the brief.
+- **`compaction_regime`** (`eocc`, `sac`, `legacy`, `off`): `sac` is the opt-in experimental semantic state. `eocc_ceiling_tokens` and `eocc_trigger_tokens` default to `0`, which derives both from the size band.
+- **Size-agnostic bands (`pedacito/tiers.py`)**: `<=14b`, `15b-39b`, `40b+` and `hosted`. Effective context and model-card calibration override parameter-count heuristics, and MoE total parameters (VRAM and offload) are kept separate from active parameters (loop behaviour).
+
+### Hosted Cost Minimization (WP-8006)
+
+- **`cost_optimization`** (`auto`, `aggressive`, `off`): a cache-first routing ladder. `aggressive` also steps reasoning effort down under budget pressure. Local servers are never throttled.
+- **`service_tier`** (`auto`, `standard`, `flex`, `batch`) and **`provider_plan`** (for example `glm-coding-plan`): a flat-rate plan is never throttled or downgraded.
+- **`hosted_scratch_threshold_chars`** (default `6000`) and **`role_max_tokens`**: spill verbose hosted tool output to `.pedacito/scratch/` and cap per-role reply length.
+
+### Unified Chat Composer & Intent Router (WP-8007)
+
+- **One composer for every message**: auto-route picks Ask, Task, Auto or Plan. `unified_chat_default_mode` sets the default, and the mode pills, `/chat-mode`, and the `? Help` drawer (`/how`) pin or inspect it.
+- **Escalation guard**: a read-only question never edits files or runs shell commands silently. Any move to edits goes through `PolicyEngine` and `permission_mode`.
+
+### Documentation, Locale & Version Hygiene (WP-8008)
+
+- **Config reference**: all 14 new `Config` fields are documented in `docs/CONFIG.md` and `docs/es/CONFIG.md`, in the generated `--reference` template, and in the `how` settings dictionary. `whisper_cpp_bin` is marked trust-gated.
+- **`how` index**: new CLI cards for `create-skill`, `audit` and `package`, plus GUI topics for the trace inspector, rate-limit auto-continue, Creator Mode, `pdc audit`, EoCC, size-agnostic tiers, hosted cost minimization, the unified composer and local voice.
+- **Seven UI locales**: the v0.8 GUI labels (trace inspector, voice, rate-limit notice, chat mode pills, route badges, `? Help`) ship in `en`, `es`, `fr`, `de`, `pt-br`, `ja` and `zh` with identical key sets and placeholders.
+- **Version**: `pyproject.toml` and `pedacito/__init__.py` are both `0.8.0`.
+
+### Polish, Calibration, Desktop & Dogfood Fixes (WP-8009–WP-8022)
+
+- **`✦ Auto-delegate` disambiguation**: specialist model routing is labeled `✦ Auto-delegate` (`--auto-delegate`, `/auto-delegate`) to distinguish it clearly from the Unified Chat Composer's `Auto-route` intent pill; `auto_route_specialties`, `--auto-route`, and `/auto-route` remain backwards-compatible aliases.
+- **EoCC safety floor & accurate reasoning diagnostics**: EoCC refuses to compact when `len(messages) <= 4` or compaction would not reduce tokens, clamps `effective_trigger >= prefix_tokens + 1024` to stop 4K-window thrashing, classifies `qwen4-*-a*b` MoE models cleanly as `local-moe`, and distinguishes context-window exhaustion from reply-budget exhaustion.
+- **Context-aware calibration, specialty probes & Tailscale/LAN parity**: caps `prompt_pack` on small local windows (`<=6144` → `tiny`, `<=12288` → `small`), warns on small-window thinking models, makes `_specialty_probe` thinking-safe, splits `frontend_ui` vs `3d_graphics_svg`, adds AST-sandboxed `coding_logic` and `general_use` probes, adds `Inkling-2` native-tool + reasoning-effort defaults, and replaces all remaining loopback-only `_is_remote` checks with `_is_local_server` for full Tailscale/LAN (`100.64.0.0/10`, RFC 1918) parity.
+- **Complex scaffolding & 2 new benchmarks**: preserves full user specifications in complex `PLAN.md` and spec-named test deliverables, and adds `sqlite_ledger_cli` and `canvas_3d_viewer` (8 benchmarks total).
+- **Native desktop shell (Windows, Linux & macOS)**: enables text selection and zoom (`text_select=True`, `zoomable=True`), restores right-click Cut/Copy/Paste/Select All before `NavigationStarting` on Windows WebView2 and via `before_show` + real GTK/Qt widget lookup on Linux while keeping DevTools suppressed, bundles cross-platform cake logo icons (`.ico`, `.icns`, `.png`), and forces the OS taskbar/dock icon on Windows (`AppUserModelID` + `WM_SETICON`/`SetClassLongPtrW`), macOS (`NSApplication` + `dockTile`), and Linux (XDG `.desktop` + Wayland/X11 Qt & GTK identity).
+- **Debug report & docs**: `pdc debug-report` scrubs `<PROJECT>` before `<HOME>` so projects inside the home directory never expose subpaths; `README.md` / `README.es.md` and GUI/TUI screenshots are refreshed for v0.8.0.
+
 ## v0.7.1 — 2026-12-03
 
 Release delivering **v0.7.1** sandboxed Python MCP Codemode, ephemeral `/btw` side questions, a live `/diff` pane, unified reasoning-effort caps, skill and package evaluation tools, kernel sandbox parity on Linux and macOS, and dogfood bug fixes across three validation rounds. Core installs remain pure Python 3.11+.

@@ -142,6 +142,26 @@ _SYMBOL_MARK_RE = re.compile(
 _SYMBOL_MARK_LEAD_RE = re.compile(r"^\s*<{5,}\s*(?:AFTER_|INSERT_AFTER_)?SYMBOL\s+")
 
 
+def _unified_diff(before: str, after: str, fromfile: str, tofile: str) -> str:
+    """Join a unified diff, terminating any side that has no final newline.
+
+    ``difflib`` yields a file's last line without its terminator when that file
+    does not end in a newline, so joining the hunks directly glues a removed
+    and an added line onto one row. Emit the standard ``\\ No newline at end of
+    file`` marker after such a line instead, keeping every diff row separate.
+    """
+    out: list[str] = []
+    for line in difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile=fromfile, tofile=tofile):
+        if line.endswith(("\n", "\r")):
+            out.append(line)
+        else:
+            out.append(line + "\n\\ No newline at end of file\n")
+    return "".join(out)
+
+
 def _is_anchored(e: "Edit") -> bool:
     """True for a LINES/SYMBOL-anchored block: a line-range replacement, never
     a creation, a rename half, or a no-op."""
@@ -1595,10 +1615,8 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
             return Result(False, rel, f"edit produced {err}; {verb}",
                           fuzzy=fuzzy)
 
-        diff = "".join(difflib.unified_diff(
-            moved_original.splitlines(keepends=True), text.splitlines(keepends=True),
-            fromfile=f"a/{rel}", tofile=f"b/{rel}",
-        ))
+        diff = _unified_diff(
+            moved_original, text, f"a/{rel}", f"b/{rel}")
         sha = hashlib.sha256(moved_original.encode("utf-8")).hexdigest()
         if dry_run:
             return Result(True, rel, note + " (dry run)", diff, moved_original,
@@ -1667,9 +1685,8 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                 original, _sty = fileio.read(path, errors="replace")
             except OSError:
                 original = ""
-            diff = "".join(difflib.unified_diff(
-                original.splitlines(keepends=True), [],
-                fromfile=f"a/{rel}", tofile="/dev/null"))
+            diff = _unified_diff(
+                original, "", f"a/{rel}", "/dev/null")
             sha = hashlib.sha256(original.encode("utf-8")).hexdigest()
             note = (f"deleted ({len(original.splitlines())} line(s)); backed "
                     "up first -- undo / `pedacito restore` brings it back")
@@ -3015,9 +3032,7 @@ def materialize_structured_edits(root, intents: list[StructuredIntent],
         before = original if exists else ""
         whole_file = exists and any(
             s == 0 and e == len(original) for (_i, s, e, _n, _k) in ops)
-        diff = "".join(difflib.unified_diff(
-            before.splitlines(keepends=True), final.splitlines(keepends=True),
-            fromfile=f"a/{rel}", tofile=f"b/{rel}"))
+        diff = _unified_diff(before, final, f"a/{rel}", f"b/{rel}")
         sha = hashlib.sha256(before.encode("utf-8")).hexdigest()
         note = (f"applied {len(group)} structured edit(s)"
                 if exists else f"created with {len(final.splitlines())} line(s)")

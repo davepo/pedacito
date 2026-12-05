@@ -1,6 +1,6 @@
 [project]
 name = "pedacito"
-version = "0.7.1"
+version = "0.8.0"
 description = "Local-first AI coding harness and multi-model specialist orchestrator"
 readme = "README.md"
 requires-python = ">=3.11"   # tomllib
@@ -52,6 +52,8 @@ browser = ["playwright>=1.40"]
 # Optional OS keychain support for `api_key = "keyring:<service>/<account>"`
 # and `api_key_keyring`.
 keyring = ["keyring>=25"]
+# Optional local speech recognition. Imported only by pedacito.voice at use time.
+voice = ["faster-whisper>=1.0"]
 # Optional native desktop shell (pywebview) for `pedacito gui`: wraps the same
 # local web GUI in an OS WebView window with native file pickers and pop-outs.
 # Lazy-imported; `pedacito gui` falls back to the browser GUI when unavailable.
@@ -109,7 +111,7 @@ include-package-data = false
 
 # The browser GUI's page, stylesheet and scripts are served from the package.
 [tool.setuptools.package-data]
-"pedacito.gui" = ["static/*", "static/views/*"]
+"pedacito.gui" = ["static/*", "static/views/*", "static/icons/*"]
 "pedacito" = ["locales/*.json", "starter_packs/**/*"]
 
 # `pedacito how` reads these files at runtime. Keep them in a normal

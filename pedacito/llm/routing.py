@@ -109,4 +109,25 @@ def _is_local_moe(cfg) -> bool:
     except Exception:
         return False
 
-__all__ = ['_api_key', '_is_local_moe', '_is_local_server', '_is_remote', '_native_transport', '_server_root', 'is_external_provider', 'requests']
+
+def cost_route(cfg, **kwargs):
+    """The cache-first hosted routing decision (WP-8006).
+
+    Kept here as the stable transport-facing seam so call sites never import
+    ``pedacito.cost_router`` eagerly."""
+    from .. import cost_router
+    return cost_router.select_cost_route(cfg, **kwargs)
+
+
+def cheap_subagent_model(cfg) -> str:
+    """The provider's cheap helper model for fresh subagents/scouts."""
+    from .. import cost_router
+    return cost_router.cheap_subagent_model(cfg)
+
+
+def cache_status_for(cfg, last_hit_at: float, **kwargs):
+    """Live in-memory prompt-cache warm/cold status for a hosted endpoint."""
+    from .. import cost_router
+    return cost_router.cache_status_for(cfg, last_hit_at, **kwargs)
+
+__all__ = ['_api_key', '_is_local_moe', '_is_local_server', '_is_remote', '_native_transport', '_server_root', 'cache_status_for', 'cheap_subagent_model', 'cost_route', 'is_external_provider', 'requests']

@@ -1,4 +1,4 @@
-"""`pedacito bench`: the CLI surface for the six-project benchmark suite."""
+"""`pedacito bench`: the CLI surface for the eight-project benchmark suite."""
 from __future__ import annotations
 
 import json
@@ -41,7 +41,7 @@ def test_bench_list_json(monkeypatch, tmp_path, capsys):
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
     ids = {row["id"] for row in payload["benchmarks"]}
-    assert len(ids) == 6 and "rpn_expression_calc" in ids
+    assert len(ids) == 8 and "rpn_expression_calc" in ids
 
 
 def _fake_run(base_dir: Path, benchmark_id: str, report: bool = True):

@@ -710,11 +710,19 @@ def _cmd_trust(args) -> int:
                 if not ws_root.policy_file:
                     continue
                 try:
-                    pf_path = security_mod.resolve_safe_path(
-                        ws_root.path, ws_root.policy_file)
-                except (security_mod.SecurityError, OSError, ValueError):
+                    pf_path = multi_repo_mod.resolve_workspace_policy_path(
+                        root, ws_root)
+                except multi_repo_mod.MultiRepoError as exc:
+                    print(f"Refusing to trust workspace policy_file: {exc}",
+                          file=sys.stderr)
+                    return 2
+                if not pf_path.is_file():
+                    print(f"Warning: workspace policy_file "
+                          f"{ws_root.policy_file!r} for {ws_root.alias!r} "
+                          f"does not exist; not trusting it.",
+                          file=sys.stderr)
                     continue
-                if pf_path.is_file() and pf_path not in targets:
+                if pf_path not in targets:
                     targets.append(pf_path)
 
     if not targets:
@@ -885,6 +893,91 @@ def _display_or_raw(item) -> str:
         return registry_mod.display_source(registry_mod.normalize_source(item))
     except registry_mod.RegistryError:
         return safety.redact(str(item))[:200]
+
+
+def _creator_name_from_prompt(prompt: str) -> str:
+    """A deterministic, valid artifact name derived from free text."""
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", str(prompt or ""))
+    candidate = "-".join(words[:6])[:64].strip(".-_")
+    return candidate or "created-artifact"
+
+
+def _cmd_create_skill(args) -> int:
+    """`pedacito create-skill`: write, audit, evaluate and maybe reload one
+    validated Creator Mode artifact. Validation errors exit 2 without a
+    traceback; no model or config is required.
+    """
+    from dataclasses import asdict
+    from .. import creator as creator_mod, safety, security
+
+    kind = str(getattr(args, "kind", "skill") or "skill")
+    scope = str(getattr(args, "scope", "project") or "project")
+    prompt = str(getattr(args, "prompt", "") or "").strip()
+    from_chat = bool(getattr(args, "from_chat", False))
+    if from_chat and not prompt:
+        stdin = getattr(sys, "stdin", None)
+        if stdin is not None and not stdin.isatty():
+            try:
+                prompt = stdin.read(65_537).strip()
+            except OSError as exc:
+                print(safety.redact(f"could not read stdin: {exc}"),
+                      file=sys.stderr)
+                return 2
+            if len(prompt) > 65_536:
+                print("create-skill: piped prompt is larger than 64 KiB",
+                      file=sys.stderr)
+                return 2
+        else:
+            print("create-skill: --from-chat needs --prompt TEXT or piped "
+                  "stdin (an interactive terminal cannot answer here)",
+                  file=sys.stderr)
+            return 2
+    name = getattr(args, "name", None)
+    if not name:
+        if not prompt:
+            print("create-skill: NAME is required", file=sys.stderr)
+            return 2
+        name = _creator_name_from_prompt(prompt)
+    root = Path(getattr(args, "root", None) or Path.cwd())
+    description = next((line.strip() for line in prompt.splitlines()
+                        if line.strip()), f"Created {kind} {name}")
+    body = prompt or description
+    try:
+        artifact = creator_mod.scaffold_artifact(
+            root,
+            kind=kind,
+            name=str(name),
+            description=description,
+            body=body,
+            scope=scope,
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+    except (creator_mod.CreatorError, ValueError, OSError,
+            security.SecurityError) as exc:
+        print(safety.redact(str(exc)), file=sys.stderr)
+        return 2
+
+    as_json = bool(getattr(args, "json", False))
+    if as_json:
+        payload = asdict(artifact)
+        payload["target_path"] = artifact.target_path.as_posix()
+        payload["package_dir"] = artifact.package_dir.as_posix()
+        print(safety.redact(json.dumps(payload, default=str,
+                                       ensure_ascii=False)))
+        return 0
+    verb = "Would create" if getattr(args, "dry_run", False) else "Created"
+    print(f"{verb} {artifact.kind} {artifact.name} at "
+          f"{artifact.target_path}")
+    for relative in artifact.files_written:
+        print(f"  {relative}")
+    for warning in artifact.warnings:
+        print("  ! " + safety.redact(warning))
+    if artifact.requires_trust:
+        print(f"  Next: pdc trust --package {artifact.name} (never "
+              "auto-trusted or auto-executed)")
+    elif artifact.reloaded:
+        print("  Reloaded prompt-only package metadata.")
+    return 0
 
 
 def _cmd_pkg(args) -> int:
@@ -2562,6 +2655,6 @@ def _cmd_config(args, cfg) -> int:
     return 0
 
 
-__all__ = ['_cmd_autopsy', '_cmd_debug_report', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_skills', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_config']
+__all__ = ['_cmd_autopsy', '_cmd_debug_report', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_create_skill', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_skills', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_config']
 
 _common.forward_handlers(globals(), __all__)

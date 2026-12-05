@@ -743,6 +743,114 @@ class PolicyEngine:
         self._emit(request, decision)
         return decision
 
+    def evaluate_escalation(
+        self,
+        *,
+        from_route: str,
+        to_route: str,
+        prompt_preview: str = "",
+    ) -> PolicyDecision:
+        """Enforce `permission_mode` on a unified-chat read-only -> mutating turn.
+
+        Called by the orchestrator, GUI jobs and TUI composer before a turn
+        that escalates from read-only Q&A (`ask`) to edits or shell execution
+        (`task`/`auto`). A `plan` permission mode is a hard deny; `ask` needs
+        explicit confirmation/broker approval; `accept-edits`,
+        `workspace-write` and `danger` allow the escalation only when the
+        managed team policy, taint quarantine and read-only sandbox ceiling
+        also allow it.
+        """
+        source = str(from_route or "").strip().lower()
+        target = str(to_route or "").strip().lower()
+        preview = str(prompt_preview or "").strip()
+
+        if target not in ("task", "auto"):
+            decision = PolicyDecision(
+                "allow", "escalation:none",
+                "destination route is read-only; no escalation needed", False)
+            self._emit(PolicyRequest("write", preview), decision)
+            return decision
+
+        # `plan` is the harness-enforced read-only ceiling: never mutate.
+        if self.mode == "plan":
+            decision = PolicyDecision(
+                "deny", "escalation:plan",
+                "permission_mode=plan keeps unified chat strictly read-only",
+                False)
+            self._emit(PolicyRequest("write", preview), decision)
+            return decision
+
+        # A malformed trusted policy (project or managed) fails closed.
+        if self.schema_errors:
+            decision = PolicyDecision(
+                "deny", "escalation:policy_schema_error",
+                "trusted policy is malformed", False)
+            self._emit(PolicyRequest("write", preview), decision)
+            return decision
+        capabilities = self._managed_capabilities()
+        if capabilities.get("allow_write") is False:
+            decision = PolicyDecision(
+                "deny", "escalation:managed_write_disabled",
+                "managed team policy disables workspace writes", False)
+            self._emit(PolicyRequest("write", preview), decision)
+            return decision
+
+        # OS sandbox ceiling: read-only refuses workspace-mutating turns.
+        if self.sandbox_mode == "read-only":
+            decision = PolicyDecision(
+                "deny", "escalation:sandbox_read_only",
+                "sandbox_mode=read-only refuses mutating unified-chat turns",
+                False)
+            self._emit(PolicyRequest("write", preview), decision)
+            return decision
+
+        # Taint quarantine: a poisoned observation may not auto-approve edits.
+        taint_need, taint_reason = self._taint_gate(
+            PolicyRequest("write", preview))
+        if taint_need:
+            if self.approval_policy == "never":
+                decision = PolicyDecision(
+                    "deny", "escalation:taint_quarantined", taint_reason,
+                    False)
+            else:
+                decision = PolicyDecision(
+                    "ask", "escalation:taint_quarantined", taint_reason,
+                    False)
+            if self.parent_policy is not None:
+                parent = self.parent_policy.evaluate_escalation(
+                    from_route=source, to_route=target,
+                    prompt_preview=preview)
+                decision = _stricter(parent, decision)
+            self._emit(PolicyRequest("write", preview), decision)
+            return decision
+
+        if source == "ask" and self.mode == "ask":
+            if self.approval_policy == "never":
+                decision = PolicyDecision(
+                    "deny", "escalation:never",
+                    "approval_policy=never refuses an unattended escalation",
+                    False)
+            else:
+                decision = PolicyDecision(
+                    "ask", "escalation:ask",
+                    "read-only Q&A -> edits needs explicit confirmation",
+                    False)
+        elif source == "ask":
+            decision = PolicyDecision(
+                "allow", "escalation:allowed",
+                f"permission_mode={self.mode} allows the escalation", False)
+        else:
+            decision = PolicyDecision(
+                "allow", "escalation:allowed",
+                "no read-only -> mutating transition", False)
+
+        if self.parent_policy is not None:
+            parent = self.parent_policy.evaluate_escalation(
+                from_route=source, to_route=target, prompt_preview=preview)
+            decision = _stricter(parent, decision)
+        self._emit(PolicyRequest("write", preview), decision)
+        return decision
+
     def child_policy(
         self,
         *,

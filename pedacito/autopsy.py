@@ -83,6 +83,21 @@ _SCALAR_FIELDS = (
     "steps", "signal", "reason_code", "timeout_s", "stage", "stop_reason",
 )
 
+# Scalar fields the trace inspector (pedacito.trace_store) correlates into a
+# span tree: token/cache accounting, explicit durations, the KV-cache prefix
+# hash, and gate/verify metadata. Additive to `_SCALAR_FIELDS`.
+_TIMELINE_FIELDS = (
+    "file", "action", "gate", "n", "step", "field", "stopped", "ok",
+    "applied", "failed", "errors", "code", "obs_code", "phase", "rc",
+    "steps", "signal", "reason_code", "timeout_s", "stage", "stop_reason",
+    "prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens",
+    "cached_tokens", "cache_write_tokens", "tokens_in", "tokens_out",
+    "cache_read_tokens", "duration_ms", "elapsed_ms", "seconds",
+    "prefix_hash", "prefix_message_count", "model", "provider", "site",
+    "finish", "reason", "decision", "kinds", "run_id", "section_count",
+    "schema_actions",
+)
+
 _NEXT_STEPS = {
     "unread_edit": ("read_file_before_edit",),
     "format_error": ("fix_syntax_then_retry",),
@@ -208,11 +223,12 @@ def _read_file(path: Path) -> list[dict]:
     return out
 
 
-def _select_run(root: Path, run_id: str) -> tuple[list[dict], str] | None:
-    """Events of one run and its id. `last` is the newest log file's final
-    session; any other value matches a session id, a session prefix, or a log
-    file stem (the run's process). Every file is contained with
-    `security.resolve_safe_path`, so an escaping symlink/junction is skipped."""
+def _select_run(root: Path, run_id: str) -> tuple[list[dict], str, Path] | None:
+    """`(events, key, source_file)` of one run. `last` is the newest log
+    file's final session; any other value matches a session id, a session
+    prefix, or a log file stem (the run's process). Every file is contained
+    with `security.resolve_safe_path`, so an escaping symlink/junction is
+    skipped."""
     try:
         d = security.resolve_safe_path(
             root, f".pedacito/{events_mod.EVENT_DIR}")
@@ -248,7 +264,7 @@ def _select_run(root: Path, run_id: str) -> tuple[list[dict], str] | None:
                 continue
             key = matched[-1]
         group = [ev for ev, k in zip(evs, keys) if k == key]
-        return group, key
+        return group, key, path
     return None
 
 
@@ -297,7 +313,7 @@ def autopsy(root: Path, run_id: str = "last") -> Autopsy:
     selected = _select_run(Path(root), run_id)
     if selected is None:
         return Autopsy("unknown", (), _NEXT_STEPS["unknown"], True)
-    evs, run_key = selected
+    evs, run_key, _source = selected
     ranked: list[tuple[int, int, str, int, dict]] = []
     for position, ev in enumerate(evs):
         category = typed_category(ev)
@@ -320,6 +336,54 @@ def autopsy(root: Path, run_id: str = "last") -> Autopsy:
     if incomplete:
         steps = steps + ("check_run_log_completeness",)
     return Autopsy(chosen, evidence, steps, incomplete)
+
+
+def _file_started_at(path: Path) -> float:
+    """Absolute start epoch seconds, parsed from the log-file name stamp
+    (`YYYYmmdd-HHMMSS-pid.jsonl`), else the file's mtime, else 0.0."""
+    try:
+        date_part, time_part = path.stem.split("-")[:2]
+        dt = datetime.strptime(f"{date_part}-{time_part}", "%Y%m%d-%H%M%S")
+        return dt.replace(tzinfo=timezone.utc).timestamp()
+    except (ValueError, IndexError, AttributeError):
+        pass
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def timeline_events(root: Path, run_id: str = "last") -> tuple[tuple[dict, ...], str, float]:
+    """`(events, run_key, started_at)`: structured, redacted per-run timeline
+    events for the trace inspector.
+
+    One dict per event with `seq`, `t`, `kind`, `category`, plus the scalar
+    fields trace_store correlates (tokens, durations, prefix hash, gate/verify
+    metadata). Read-only, zero model calls; every path is contained via
+    `security.resolve_safe_path`. Missing/empty logs yield `((), "", 0.0)`.
+    """
+    selected = _select_run(Path(root), run_id)
+    if selected is None:
+        return (), "", 0.0
+    evs, run_key, source = selected
+    out: list[dict] = []
+    for position, ev in enumerate(evs):
+        seq = ev.get("seq")
+        seq_val = int(seq) if isinstance(seq, int) and seq > 0 else position
+        item: dict[str, Any] = {
+            "seq": seq_val,
+            "t": _clean_scalar(ev.get("t")),
+            "kind": str(ev.get("kind") or "")[:60],
+            "category": typed_category(ev),
+        }
+        for key in _TIMELINE_FIELDS:
+            if key in ev:
+                value = _clean_scalar(ev[key])
+                if isinstance(value, (list, dict)):
+                    continue
+                item[key] = value
+        out.append(item)
+    return tuple(out), run_key, _file_started_at(source)
 
 
 _RENDER_FIELDS = ("file", "action", "gate", "n", "field", "stopped",
@@ -418,6 +482,12 @@ _HOME_WIN_RE = re.compile(
     r"(?i)\b[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s\"'<>]+")
 _HOME_POSIX_RE = re.compile(
     r"(?<![\w.])/(?:home|Users)/[^/\s\"'<>]+")
+# Git-Bash/MSYS (`/c/Users/<name>`), WSL (`/mnt/c/Users/<name>`) and Cygwin
+# (`/cygdrive/c/Users/<name>`) spellings of a Windows home directory. The
+# `(?<![\w.])` guard keeps it from firing on a trailing component of a longer
+# token (e.g. `x/mnt/c/Users/alice`), and the drive letter is one `[A-Za-z]`.
+_HOME_MSYS_RE = re.compile(
+    r"(?i)(?<![\w.])/(?:(?:mnt|cygdrive)/)?[A-Za-z]/Users/[^/\s\"'<>]+")
 _TASK_CHECK_RE = re.compile(r"^\s*[-*]\s*\[([ xX!])\]\s*(.+?)\s*$")
 _LOUD_RE = re.compile(r"(?i)\b(error|warn|failed|failure|traceback|exception)\b")
 
@@ -511,22 +581,55 @@ def _scrub_headers(text: str, stats: dict[str, int] | None) -> str:
 
 
 def _path_variants(path: Path) -> set[str]:
+    """Native, forward-slash, MSYS (/c/...), and WSL (/mnt/c/...) spellings."""
     raw = str(path)
-    return {v for v in {raw, raw.replace("\\", "/"), Path(raw).as_posix()}
-            if len(v) > 3}
+    variants = {raw, raw.replace("\\", "/"), Path(raw).as_posix()}
+    fwd = raw.replace("\\", "/")
+    match = re.match(r"^([A-Za-z]):/(.*)$", fwd)
+    if match:
+        drive = match.group(1).lower()
+        rest = match.group(2)
+        variants.add(f"/{drive}/{rest}")
+        variants.add(f"/mnt/{drive}/{rest}")
+        variants.add(f"/cygdrive/{drive}/{rest}")
+    return {v for v in variants if len(v) > 3}
 
 
 def _scrub_home(text: str, root: Path | None,
                 stats: dict[str, int] | None) -> str:
-    """Replace the current home (and any Windows/POSIX home) with `<HOME>`."""
+    """Replace the project root with `<PROJECT>` before home with `<HOME>`.
+
+    A project nested inside the home directory must be masked as `<PROJECT>`
+    first; otherwise the home prefix wins and the private subpath leaks.
+    Home paths outside the project still scrub to `<HOME>`.
+    """
     out = text
-    home_hits = 0
     try:
-        home = Path.home()
+        home = Path.home().resolve()
     except (OSError, RuntimeError):
         home = None
+    resolved = None
+    if root is not None:
+        try:
+            resolved = Path(root).expanduser().resolve()
+        except (OSError, RuntimeError):
+            resolved = None
+
+    flags = re.IGNORECASE if os.name == "nt" else 0
+
+    # Step A: the project root first (unless it is the home directory itself).
+    if (resolved is not None and str(resolved) not in ("", os.sep)
+            and (home is None or resolved != home)):
+        project_hits = 0
+        for variant in sorted(_path_variants(resolved), key=len, reverse=True):
+            out, n = re.subn(re.escape(variant), "<PROJECT>", out,
+                             flags=flags)
+            project_hits += n
+        _bump(stats, "project_paths", project_hits)
+
+    # Step B: home, including all non-project paths under it.
+    home_hits = 0
     if home is not None:
-        flags = re.IGNORECASE if os.name == "nt" else 0
         for variant in sorted(_path_variants(home), key=len, reverse=True):
             out, n = re.subn(re.escape(variant), "<HOME>", out, flags=flags)
             home_hits += n
@@ -534,22 +637,9 @@ def _scrub_home(text: str, root: Path | None,
     home_hits += n
     out, n = _HOME_POSIX_RE.subn("<HOME>", out)
     home_hits += n
+    out, n = _HOME_MSYS_RE.subn("<HOME>", out)
+    home_hits += n
     _bump(stats, "home_paths", home_hits)
-
-    if root is not None:
-        try:
-            resolved = Path(root).expanduser().resolve()
-        except (OSError, RuntimeError):
-            resolved = None
-        if resolved is not None and str(resolved) not in ("", os.sep):
-            flags = re.IGNORECASE if os.name == "nt" else 0
-            project_hits = 0
-            for variant in sorted(_path_variants(resolved), key=len,
-                                  reverse=True):
-                out, n = re.subn(re.escape(variant), "<PROJECT>", out,
-                                 flags=flags)
-                project_hits += n
-            _bump(stats, "project_paths", project_hits)
     return out
 
 
@@ -571,14 +661,32 @@ def _usernames() -> tuple[str, ...]:
     return tuple(sorted(names, key=len, reverse=True))
 
 
+# Characters adjacent to a name that mean it is part of a larger token (word
+# characters and the path/namespace separators `.`, `-`, `/`). A `\`
+# (`DOMAIN\user`) or `=` (`user=alice`) is deliberately NOT a boundary
+# blocker, so those forms scrub to `<USER>`, while `/usr/bin` and `/dev/null`
+# are left intact.
+_USERNAME_BOUNDARY = r"[\w.<>/-]"
+
+
 def _scrub_usernames(text: str, stats: dict[str, int] | None) -> str:
-    """Replace the OS account name(s) as standalone tokens with `<USER>`."""
+    """Replace the OS account name(s) as standalone tokens with `<USER>`.
+
+    Only a standalone token is scrubbed: `DOMAIN\\user` -> `DOMAIN\\<USER>`,
+    `user=<name>` -> `user=<USER>`, and `run as <name>` -> `run as <USER>`.
+    A name that is part of a path component (`/usr/bin`, `/dev/null`) or a
+    larger token (`<name>-helper`, `<name>.txt`) is never corrupted: `/`,
+    `-`, `.` and word characters are boundaries that suppress the match,
+    while `\\` and `=` deliberately are not.
+    """
     out = text
     total = 0
+    flags = re.IGNORECASE if os.name == "nt" else 0
     for name in _usernames():
         pattern = re.compile(
-            r"(?<![\w.<>/-])" + re.escape(name) + r"(?![\w.>/-])",
-            re.IGNORECASE if os.name == "nt" else 0)
+            r"(?<!%s)%s(?!%s)" % (_USERNAME_BOUNDARY, re.escape(name),
+                                  _USERNAME_BOUNDARY),
+            flags)
         out, n = pattern.subn("<USER>", out)
         total += n
     _bump(stats, "usernames", total)

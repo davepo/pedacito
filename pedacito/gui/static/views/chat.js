@@ -2,8 +2,8 @@
 // Shared state and actions live in ../app.js (one store, one PDC surface).
 // Chat transcript, message cards and the composer.
 
-import { html, useCallback, useEffect, useMemo, useRef } from '../vendor.js';
-import { $, HowPane, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, dismissUpdateReminder, dragComposer, emit, h, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
+import { html, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
+import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, S, add, buildIndex, btwClose, btwToggle, callSettings, composerHeightNow, dismissUpdateReminder, dragComposer, emit, h, helpToggle, imageGenDialog, isNewerVersion, isReminderDismissed, job, jobActive, md, opt, refreshState, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAutoRoute, setComposerH, setPostEditVerify, setReasoningEffort, setView, stop, switchToTaskMode, toggleComposer, writeDraft } from '../app.js';
 
 let inputEl = null;
 
@@ -170,7 +170,6 @@ function MessageList() {
     const el = listRef.current;
     stick.current = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 90;
   };
-  if (S.mode === 'how') return html`<${HowPane} />`;
   const msgs = S.msgs;
   return html`
     <div id="messages" ref=${listRef} onscroll=${onscroll}>
@@ -273,12 +272,31 @@ function UserMsg(props) {
 }
 
 
+// Per-turn route badge (WP-8007). Old transcripts carry no route fields, so
+// they render without a badge; the label is text, never color alone.
+const ROUTE_BADGES = {
+  ask: { glyph: '?', label: 'Read-only Q&A' },
+  task: { glyph: '\u270E', label: 'Single-step Task' },
+  auto: { glyph: '\u27F3', label: 'Multi-step Auto' },
+  plan: { glyph: '\u2630', label: 'Plan' }
+};
+function RouteBadge(props) {
+  const route = String(props.route || '').toLowerCase();
+  const info = ROUTE_BADGES[route];
+  if (!info) return null;
+  const label = PDC.t('gui.route.' + route, null, info.label);
+  return html`<span class=${'route-badge route-' + route} data-route=${route}
+                     title=${PDC.t('gui.route.title', null, 'How pedacito handled this message')}>
+    <span aria-hidden="true">${info.glyph}</span> ${label}</span>`;
+}
+
 function AssistantMsg(props) {
   const m = props.m;
   const parsed = useMemo(() => md(m.text), [m.rev]);
   return html`
     <div class=${'msg assistant' + (m.kind ? ' ' + m.kind : '')}>
       <div class="bubble">
+        ${m.resolved_route ? html`<div class="route-row"><${RouteBadge} route=${m.resolved_route} /></div>` : null}
         ${m.head ? html`<div class=${'head ' + (m.level || '')}>${m.head}</div>` : null}
         ${m.text ? html`<div class="md">${parsed}</div>` : null}
         ${(m.results && m.results.length) ? html`
@@ -579,7 +597,13 @@ function queueEndpoint(action, body) {
 function queuePrompt() {
   const text = (S.drafts[S.mode] || '').trim();
   if (!text) { PDC.toast(PDC.t('gui.queue.empty', null, 'Type a follow-up prompt first.'), true); return; }
-  const mode = S.mode === 'new' ? 'task' : (S.mode === 'how' ? 'explain' : S.mode);
+  if (S.mode === 'auto-route' || S.mode === 'plan') {
+    // The queue stores one legacy mode per prompt; Auto-route and Plan decide
+    // at send time, so they run now or pick Ask, Task or Auto to queue.
+    PDC.toast(PDC.t('gui.queue.pill_mode', null, 'Auto-route and Plan send now. Pick Ask, Task or Auto to queue a follow-up.'), true);
+    return;
+  }
+  const mode = S.mode === 'new' ? 'task' : S.mode;
   const pinned = (S.pinned || []).map((p) => p.insert || p.label).filter(Boolean)
     .map((s) => String(s).replace(/^@/, ''));
   queueEndpoint('enqueue', { text: text, mode: mode, pinned: pinned }).then((j) => {
@@ -647,24 +671,272 @@ function BtwOverlay() {
   </div>`;
 }
 
+// Hosted rate-limit pause card: a live countdown to reset_at plus the opt-in
+// auto-continue toggle (POST /api/rate-limit/auto-resume). S.rateLimit is set
+// by the rate_limit_pause SSE event and cleared by app.js on a new run or a
+// session switch. Once reset_at has passed the countdown clamps at 00:00: with
+// auto-continue on the card clears itself (the resume path publishes
+// rate_limit_resume); with it off the card stays so the toggle can still resume.
+function fmtRemaining(sec) {
+  const t = Math.max(0, Math.ceil(sec));
+  const hh = Math.floor(t / 3600), mm = Math.floor((t % 3600) / 60), ss = t % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return (hh ? hh + ':' + pad(mm) : String(mm)) + ':' + pad(ss);
+}
+
+function RateLimitCard() {
+  const rl = S.rateLimit;
+  const [, setTick] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const autoResume = !!(rl && rl.auto_resume);
+  useEffect(() => {
+    if (!rl) return undefined;
+    const tick = setInterval(() => {
+      if (Date.now() / 1000 >= rl.reset_at) {
+        if (rl.auto_resume) {
+          if (S.rateLimit === rl) { S.rateLimit = null; emit(); }
+          return;
+        }
+        clearInterval(tick);
+        setTick((n) => n + 1);
+      } else setTick((n) => n + 1);
+    }, 1000);
+    return () => clearInterval(tick);
+  }, [rl, autoResume]);
+  if (!rl) return null;
+  const toggle = (e) => {
+    const box = e.currentTarget;
+    setBusy(true);
+    PDC.api('/api/rate-limit/auto-resume', { enabled: !!box.checked }, 'POST').then((j) => {
+      if (j && j.ok) rl.auto_resume = !!j.auto_resume_rate_limits;
+      else {
+        box.checked = !!rl.auto_resume;
+        PDC.toast(PDC.t('gui.rate_limit.toggle_failed', null, 'Could not change auto-continue.'), true);
+      }
+    }).catch(() => {
+      box.checked = !!rl.auto_resume;
+      PDC.toast(PDC.t('gui.rate_limit.toggle_failed', null, 'Could not change auto-continue.'), true);
+    }).finally(() => { setBusy(false); emit(); });
+  };
+  const provider = rl.provider || PDC.t('gui.rate_limit.provider_fallback', null, 'hosted provider');
+  return html`
+    <div id="rateLimitCard" role="status">
+      <div class="rl-main">
+        <b>${PDC.t('gui.rate_limit.title', null, 'Rate limited')}</b>
+        <span class="muted">${provider}</span>
+        <span class="rl-countdown">${PDC.t('gui.rate_limit.resets_in', null, 'Limits reset in')} ${fmtRemaining(rl.reset_at - Date.now() / 1000)}</span>
+      </div>
+      <label class="chip composer-toggle" title=${PDC.t('gui.rate_limit.auto_resume_title', null, 'Resume this task automatically when the provider cooldown expires. Off = the task stays paused until you run it again.')}>
+        <input type="checkbox" checked=${!!rl.auto_resume} disabled=${busy} onChange=${toggle} />
+        <b>${PDC.t('gui.rate_limit.auto_resume', null, 'Auto-continue when limits reset')}</b>
+      </label>
+    </div>`;
+}
+
+// Push-to-talk dictation. Audio is captured with MediaRecorder, decoded and
+// resampled to 16 kHz mono WAV in the page, then POSTed to the loopback
+// /api/voice/transcribe endpoint. The transcript is inserted into the draft
+// and never sent automatically.
+const DICTATION_RATE = 16000;
+const DICTATION_MAX_MS = 60000;
+
+function encodeWav(samples, rate) {
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const v = new DataView(buf);
+  const str = (o, text) => { for (let i = 0; i < text.length; i++) v.setUint8(o + i, text.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + samples.length * 2, true); str(8, 'WAVE');
+  str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, samples.length * 2, true);
+  for (let i = 0, o = 44; i < samples.length; i++, o += 2) {
+    const x = Math.max(-1, Math.min(1, samples[i]));
+    v.setInt16(o, x < 0 ? x * 0x8000 : x * 0x7fff, true);
+  }
+  return buf;
+}
+
+async function blobToWavBase64(blob) {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (!Ctx || !Offline) throw new Error('unsupported');
+  const ctx = new Ctx();
+  let decoded;
+  try { decoded = await ctx.decodeAudioData(await blob.arrayBuffer()); }
+  finally { ctx.close().catch(() => {}); }
+  const off = new Offline(1, Math.max(1, Math.ceil(decoded.duration * DICTATION_RATE)), DICTATION_RATE);
+  const src = off.createBufferSource();
+  src.buffer = decoded;
+  src.connect(off.destination);
+  src.start();
+  const rendered = await off.startRendering();
+  const bytes = new Uint8Array(encodeWav(rendered.getChannelData(0), DICTATION_RATE));
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+function insertDictation(text) {
+  const base = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
+  const next = base + (base && !/\s$/.test(base) ? ' ' : '') + text;
+  S.drafts[S.mode] = next;
+  if (inputEl) { inputEl.value = next; inputEl.focus(); }
+  writeDraft(next);
+  if (S.mode === 'auto') scheduleModeCheck(next);
+  emit();
+}
+
+function VoiceMic(props) {
+  const [st, setSt] = useState({ available: false, recording: false, busy: false });
+  const live = useRef(null);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    PDC.api('/api/voice/status', undefined, 'GET').then((j) => {
+      if (alive.current && j && j.available === true) setSt((x) => ({ ...x, available: true }));
+    }).catch(() => {});
+    return () => {
+      alive.current = false;
+      const cap = live.current;
+      live.current = null;
+      if (cap) {
+        clearTimeout(cap.timer);
+        try { cap.recorder.stop(); } catch (e) { /* already inactive */ }
+        cap.stream.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, []);
+
+  const finish = async (cap) => {
+    cap.stream.getTracks().forEach((t) => t.stop());
+    if (!alive.current) return;
+    try {
+      if (!cap.chunks.length) {
+        PDC.toast(PDC.t('gui.voice.no_audio', null, 'No audio was captured.'), true);
+        return;
+      }
+      const blob = new Blob(cap.chunks, { type: cap.recorder.mimeType || 'audio/webm' });
+      const audio = await blobToWavBase64(blob);
+      const j = await PDC.api('/api/voice/transcribe', {
+        audio, sample_rate: DICTATION_RATE, channels: 1 }, 'POST');
+      if (!alive.current) return;
+      const text = String((j && j.text) || '').trim();
+      if (j && j.ok && text) insertDictation(text);
+      else if (j && j.ok) PDC.toast(PDC.t('gui.voice.no_speech', null, 'No speech was recognized.'), true);
+      else PDC.toast(PDC.t('gui.voice.failed', null, 'Dictation failed.') + ' ' + String((j && j.error) || ''), true);
+    } catch (e) {
+      if (alive.current) PDC.toast(PDC.t('gui.voice.failed', null, 'Dictation failed.'), true);
+    } finally {
+      if (alive.current) setSt((x) => ({ ...x, busy: false }));
+    }
+  };
+
+  const stop = () => {
+    const cap = live.current;
+    if (!cap) return;
+    live.current = null;
+    clearTimeout(cap.timer);
+    setSt((x) => ({ ...x, recording: false, busy: true }));
+    cap.recorder.onstop = () => finish(cap);
+    try { cap.recorder.stop(); } catch (e) { finish(cap); }
+  };
+
+  const start = async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      PDC.toast(PDC.t('gui.voice.unsupported', null, 'Microphone capture is not supported in this window.'), true);
+      return;
+    }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (e) {
+      const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
+      PDC.toast(denied
+        ? PDC.t('gui.voice.denied', null, 'Microphone permission was denied.')
+        : PDC.t('gui.voice.no_mic', null, 'No microphone is available.'), true);
+      return;
+    }
+    if (!alive.current) { stream.getTracks().forEach((t) => t.stop()); return; }
+    let recorder;
+    try {
+      recorder = new MediaRecorder(stream);
+    } catch (e) {
+      stream.getTracks().forEach((t) => t.stop());
+      PDC.toast(PDC.t('gui.voice.unsupported', null, 'Microphone capture is not supported in this window.'), true);
+      return;
+    }
+    const cap = { recorder, stream, chunks: [], timer: 0 };
+    recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) cap.chunks.push(ev.data); };
+    live.current = cap;
+    recorder.start();
+    cap.timer = setTimeout(stop, DICTATION_MAX_MS);
+    setSt((x) => ({ ...x, recording: true }));
+  };
+
+  const toggle = () => {
+    if (st.busy) return;
+    if (st.recording) stop(); else start();
+  };
+  return html`
+    <button id="micBtn" class=${'ghost' + (st.recording ? ' recording' : '')}
+            hidden=${!st.available}
+            aria-pressed=${st.recording ? 'true' : 'false'}
+            disabled=${st.busy}
+            title=${PDC.t('gui.voice.title', null, 'Push to dictate: press to start, press again to stop. Speech is transcribed on this computer and added to the prompt; it is never sent automatically.')}
+            onClick=${toggle}>${st.recording
+              ? '\u23F9 ' + PDC.t('gui.voice.stop', null, 'Stop')
+              : (st.busy ? '\u2026' : '\uD83C\uDFA4 ' + PDC.t('gui.voice.dictate', null, 'Dictate'))}</button>`;
+}
+
 function Composer() {
-  const s = S.status, j = job(), m = MODES[S.mode] || MODES.task;
+  const s = S.status, j = job(), m = MODES[S.mode] || MODES['auto-route'];
   const taRef = useRef(null);
+  const [menuOpen, setMenuOpen] = useState(false);
   useEffect(() => {                       // swap drafts on mode change (the DOM
     if (taRef.current) {                   // textarea is never re-created, so its
       taRef.current.value = S.drafts[S.mode] || '';
       inputEl = taRef.current;
     }
   }, [S.mode]);
+  useEffect(() => {                       // the mode menu: Esc / Tab / outside click close it
+    if (!menuOpen) return undefined;
+    const items = () => Array.from(document.querySelectorAll('#modeMenu [role="menuitemradio"]'));
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault(); setMenuOpen(false);
+        const pill = $('modePill'); if (pill) pill.focus();
+      } else if (e.key === 'Tab') setMenuOpen(false);
+      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const list = items();
+        if (!list.length) return;
+        e.preventDefault();
+        const at = list.indexOf(document.activeElement);
+        const next = e.key === 'ArrowDown' ? (at + 1) % list.length : (at <= 0 ? list.length - 1 : at - 1);
+        list[next].focus();
+      }
+    };
+    const onDown = (e) => {
+      if (!e.target.closest || !e.target.closest('#modeBar')) setMenuOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('mousedown', onDown);
+    const current = document.querySelector('#modeMenu [aria-checked="true"]');
+    if (current) current.focus();
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('mousedown', onDown);
+    };
+  }, [menuOpen]);
   const needIndex = s.root && !s.has_index && S.mode !== 'new' && S.mode !== 'how';
   const steerable = j && j.kind === 'task' && s.allow_steering;
-  const isHow = S.mode === 'how';
   const hasImageProfile = Object.values(s.calibration || {}).some((c) => c && c.is_image_model);
   const setMode = (k) => {
-    if (taRef.current) {
-      S.drafts[S.mode] = taRef.current.value;
-      writeDraft(taRef.current.value);
-    }
+    // One shared draft across the pill modes: the text in the box follows
+    // the user into whichever mode they pick.
+    const text = taRef.current ? taRef.current.value : (S.drafts[S.mode] || '');
+    S.drafts[S.mode] = text;
+    S.drafts[k] = text;
+    writeDraft(text);
+    S.howDrawer.open = false;              // leaving legacy How closes its drawer
     S.mode = k;
     if (k === 'new' && !opt('new', 'project')) {
       S.opts.new.project = s.suggested_new_project || '';
@@ -776,13 +1048,41 @@ function Composer() {
           <button class="small ghost" title=${PDC.t('gui.mode_nudge.keep_title', null, 'Keep Auto mode for this prompt')}
                   onClick=${() => { S.ui.autoAck = autoText; emit(); }}>${PDC.t('gui.mode_nudge.continue', null, 'Continue with Auto')}</button>
         </div>` : null)}
-      <div id="modeTabs">
-        ${MODE_ORDER.map((k) => html`
-          <button key=${k} class=${k === S.mode ? 'on' : ''} title=${PDC.t('gui.mode.' + k + '.title', null, MODES[k].title)}
-                  onClick=${() => setMode(k)}>${PDC.t('gui.mode.' + k + '.label', null, MODES[k].label)}</button>`)}
+      <${RateLimitCard} />
+      <div id="modeBar">
+        <button id="modePill" type="button" class=${'mode-pill' + (menuOpen ? ' open' : '')}
+                aria-haspopup="menu" aria-expanded=${menuOpen ? 'true' : 'false'}
+                aria-label=${PDC.t('gui.mode.pill_aria', null, 'Chat mode: ' + (S.mode === 'new' ? 'New Project' : (MODES[S.mode] || m).label) + '. Change mode')}
+                title=${PDC.t('gui.mode.pill_title', null, 'Choose how your message is handled')}
+                onClick=${() => setMenuOpen(!menuOpen)}>
+          <span class="mode-pill-glyph" aria-hidden="true">${m.glyph || ''}</span>
+          <b>${S.mode === 'new' ? PDC.t('gui.mode.new.label', null, 'New Project') : PDC.t('gui.mode.' + S.mode + '.label', null, m.label)}</b>
+          <span aria-hidden="true">\u25BE</span>
+        </button>
+        ${!menuOpen ? null : (() => {
+          let style = '';
+          const pill = document.getElementById('modePill');
+          if (pill) {
+            const r = pill.getBoundingClientRect();
+            style = 'position:fixed;left:' + Math.round(r.left) + 'px;bottom:'
+              + Math.round(window.innerHeight - r.top + 6) + 'px;';
+          }
+          return html`
+            <div id="modeMenu" role="menu" aria-label=${PDC.t('gui.mode.menu_aria', null, 'Chat mode')} style=${style}>
+              ${MODE_ORDER.map((k) => html`
+                <button key=${k} type="button" role="menuitemradio" aria-checked=${k === S.mode ? 'true' : 'false'}
+                        class=${'mode-item' + (k === S.mode ? ' on' : '')}
+                        title=${PDC.t('gui.mode.' + k + '.title', null, MODES[k].title)}
+                        onClick=${() => { setMenuOpen(false); setMode(k); }}>
+                  <span class="mode-item-glyph" aria-hidden="true">${MODES[k].glyph}</span>
+                  <span class="mode-item-text"><b>${PDC.t('gui.mode.' + k + '.label', null, MODES[k].label)}</b>
+                    <span class="muted small-text">${PDC.t('gui.mode.' + k + '.desc', null, MODES[k].desc)}</span></span>
+                </button>`)}
+            </div>`;
+        })()}
       </div>
       <p id="modeHint">
-        ${!s.root && (S.mode === 'task' || S.mode === 'auto') ? PDC.t('gui.composer.open_project_first', null, 'Open a project first. ') : null}
+        ${!s.root && (S.mode === 'task' || S.mode === 'auto' || S.mode === 'plan' || S.mode === 'auto-route') ? PDC.t('gui.composer.open_project_first', null, 'Open a project first. ') : null}
         ${!s.root && S.mode === 'explain'
           ? html`${PDC.t('gui.composer.scratchpad_prefix', null, 'Workspace: ')}<b>${PDC.t('gui.composer.scratchpad_name', null, 'Scratchpad (no project open)')}</b> \u2014 ${PDC.t('gui.composer.scratchpad_runs_on', null, 'answers run on ')}<b>${s.model || PDC.t('gui.composer.selected_profile', null, 'the selected profile')}</b>. `
           : null}
@@ -837,8 +1137,8 @@ function Composer() {
           <button class="pin-clear" title="unpin everything" onClick=${() => { S.pinned = []; emit(); }}>clear</button>
         </div>` : null}
       <textarea id="input" rows="3" spellcheck="true" ref=${taRef}
-                placeholder=${isHow ? PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph) : (j ? (steerable ? PDC.t('gui.composer.steer_ph', null, 'Type a note to steer the model (Enter)\u2026') : PDC.t('gui.composer.queue_ph', null, 'Type a follow-up to queue (Enter)\u2026')) : PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph))}
-                disabled=${!!(j && j.cancelled && !isHow)}
+                placeholder=${j ? (steerable ? PDC.t('gui.composer.steer_ph', null, 'Type a note to steer the model (Enter)\u2026') : PDC.t('gui.composer.queue_ph', null, 'Type a follow-up to queue (Enter)\u2026')) : PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph)}
+                disabled=${!!(j && j.cancelled)}
                 onpaste=${handlePromptPaste}
                 oninput=${(e) => { S.drafts[S.mode] = e.target.value;
                   writeDraft(e.target.value);       // F5 must not lose it
@@ -869,7 +1169,7 @@ function Composer() {
                   }
                   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
                     e.preventDefault(); clearContextSuggest();
-                    if (j && !steerable && !isHow) queuePrompt();
+                    if (j && !steerable) queuePrompt();
                     else send();
                   }
                 }} />
@@ -891,32 +1191,35 @@ function Composer() {
         <button id="btwBtn" class="small btw-btn" aria-expanded=${S.btw.open ? 'true' : 'false'}
                 title="Ask a side question that never touches this chat (/btw QUESTION)"
                 onClick=${btwToggle}>/btw${S.btw.unread ? html`<span class="btw-dot" role="img" aria-label="new /btw answer"></span>` : null}</button>
+        <button id="helpBtn" class="small help-btn" aria-haspopup="dialog" aria-expanded=${S.howDrawer.open ? 'true' : 'false'}
+                title=${PDC.t('gui.help.button_title', null, 'Ask how to use pedacito (/how QUESTION). Answers stay out of this chat thread.')}
+                onClick=${helpToggle}>? ${PDC.t('gui.help.button', null, 'Help')}</button>
+        <${VoiceMic} />
         <button id="attachBtn" title=${PDC.t('gui.composer.attach_title', null, 'Attach text files or images (or drag/paste here)')}
-                hidden=${isHow}
                 disabled=${!!j} onClick=${() => $('filePick').click()}>\uD83D\uDCCE ${PDC.t('gui.composer.attach', null, 'Attach')}</button>
         ${hasImageProfile ? html`
-          <button id="imageGenBtn" class="ghost" hidden=${isHow}
+          <button id="imageGenBtn" class="ghost"
                   title=${PDC.t('gui.composer.image_title', null, 'Generate an image')}
                   onClick=${imageGenDialog}>\uD83C\uDFA8</button>` : null}
         <button id="optsBtn" class="ghost" hidden=${!OPTS[S.mode].length}
                 onClick=${() => { S.ui.optsOpen = !S.ui.optsOpen; emit(); }}>${PDC.t('gui.composer.options', null, 'Options')} \u25BE</button>
-        <button id="refineBtn" class="ghost${S.ui.refining ? ' busy' : ''}" hidden=${isHow}
+        <button id="refineBtn" class="ghost${S.ui.refining ? ' busy' : ''}"
                 title=${PDC.t('gui.composer.refine_title', null, 'expand this brief into a full spec with interface contracts (one architect call)')}
                 disabled=${!!j || S.ui.refining || !(S.drafts[S.mode] || '').trim()}
                 onClick=${refinePrompt}>${S.ui.refining ? '\u2726 ' + PDC.t('gui.composer.refining', null, 'Refining\u2026') : '\u2726 ' + PDC.t('gui.composer.refine', null, 'Refine Prompt')}</button>
-        <button id="undoRefineBtn" class="ghost" hidden=${isHow || S.ui.previousPrompt == null}
+        <button id="undoRefineBtn" class="ghost" hidden=${S.ui.previousPrompt == null}
                 title=${PDC.t('gui.composer.undo_refine_title', null, 'restore the prompt as it was before refining')}
                 onClick=${undoRefine}>\u21B6 ${PDC.t('gui.composer.undo_refine', null, 'Undo Refine')}</button>
         <button id="creativeBtn" class=${'ghost' + (S.creative ? ' on' : '')}
-                hidden=${isHow || S.mode === 'explain'}
+                hidden=${S.mode === 'explain'}
                 aria-pressed=${S.creative ? 'true' : 'false'}
                 title=${PDC.t('gui.composer.creative_title', null, 'Creative / UI-polish mode: warmer sampling, a designer persona and full-page rewrites for UI work. Off = design tasks are still auto-detected.')}
                 onClick=${toggleCreative}>${S.creative ? '\u2728 ' + PDC.t('gui.composer.creative_on', null, 'Creative: on') : '\u2728 ' + PDC.t('gui.composer.creative', null, 'Creative')}</button>
         <label class="chip composer-toggle" id="autoRouteChip"
-              title=${PDC.t('gui.auto_route_title', null, 'Specialist auto-routing (auto_route_specialties): each task runs on the profile whose specialty tags fit it best (model-card tags, or explicit specialties in Settings \u2192 Profiles). Switches happen at task boundaries only, with a clean VRAM handoff when the profiles share one local server.')}>
+              title=${PDC.t('gui.auto_route_title', null, 'Specialist model delegation (auto_route_specialties): each task is sent to the model profile whose specialties fit it best (model-card tags, or explicit specialties in Settings \u2192 Profiles). Separate from chat-mode routing (Ask/Task/Auto/Plan). Switches happen at task boundaries only, with a clean VRAM handoff when the profiles share one local server.')}>
           <input type="checkbox" checked=${!!s.auto_route_specialties}
                  onChange=${(e) => setAutoRoute(e.target.checked)} />
-          <b>\u2726 ${PDC.t('gui.auto_route', null, 'Auto-route')}</b>
+          <b>\u2726 ${PDC.t('gui.auto_route', null, 'Auto-delegate')}</b>
         </label>
         <label class="chip composer-toggle" id="postEditVerifyChip"
               title=${'Post-edit verification (auto_verify): '
@@ -930,22 +1233,21 @@ function Composer() {
                  onChange=${(e) => setPostEditVerify(e.target.checked)} />
           <b>${PDC.t('gui.post_edit_verify', null, 'Post-edit verify')}</b>
         </label>
-        <span class="grow muted small-text" id="sendHint">${isHow ? PDC.t('gui.composer.how_hint', null, 'answers stay out of this chat thread') : (steerable ? PDC.t('gui.composer.steer_hint', null, 'delivered at the next lookup step') : '')}</span>
-        ${j && !isHow ? html`<button id="queueBtn" class="ghost"
+        <span class="grow muted small-text" id="sendHint">${steerable ? PDC.t('gui.composer.steer_hint', null, 'delivered at the next lookup step') : ''}</span>
+        ${j ? html`<button id="queueBtn" class="ghost"
               title=${PDC.t('gui.queue.queue_title', null, 'queue this follow-up prompt to run after the current job finishes')}
               disabled=${!!(j && j.cancelled)}
               onClick=${queuePrompt}>${PDC.t('gui.queue.queue', null, 'Queue')}</button>` : null}
         ${(() => {
-          const sendSem = isHow ? (S.how.loading ? PDC.t('gui.composer.asking', null, 'Asking\u2026') : PDC.t('gui.mode.explain.send', null, 'Ask'))
-            : (j ? (j.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop'))
-            : (S.mode === 'auto' ? (opt('auto', 'plan_only') ? PDC.t('gui.composer.plan_only', null, 'Plan only') : PDC.t('gui.mode.auto.send', null, 'Apply & run')) : PDC.t('gui.mode.' + S.mode + '.send', null, m.send)));
-          const usePicard = !j && !(isHow && S.how.loading);
+          const sendSem = j ? (j.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop'))
+            : (S.mode === 'auto' ? (opt('auto', 'plan_only') ? PDC.t('gui.composer.plan_only', null, 'Plan only') : PDC.t('gui.mode.auto.send', null, 'Apply & run')) : PDC.t('gui.mode.' + S.mode + '.send', null, m.send));
+          const usePicard = !j;
           const sendLabel = usePicard ? PDC.picardText(sendSem) : sendSem;
           const sendTitle = usePicard ? PDC.picardTitle(sendSem) : '';
-          return html`<button id="sendBtn" class=${isHow ? 'primary' : (j ? 'danger' : 'primary')}
+          return html`<button id="sendBtn" class=${j ? 'danger' : 'primary'}
                   title=${sendTitle || null}
-                  disabled=${!!(j && j.cancelled && !isHow)}
-                  onClick=${() => { if (isHow) send(); else if (j) stop(); else send(); }}>
+                  disabled=${!!(j && j.cancelled)}
+                  onClick=${() => { if (j) stop(); else send(); }}>
             ${sendLabel}
           </button>`;
         })()}

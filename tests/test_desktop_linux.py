@@ -356,19 +356,135 @@ def test_enable_linux_context_menu_handles_none_and_unknown_windows():
     assert desktop_mod._enable_linux_context_menu(SimpleNamespace()) is False
 
 
+class _FakeLinuxEvent:
+    def __init__(self) -> None:
+        self.handlers: list = []
+
+    def __iadd__(self, fn):
+        self.handlers.append(fn)
+        return self
+
+    def emit(self, *args, **kwargs) -> None:
+        for fn in list(self.handlers):
+            fn(*args, **kwargs)
+
+
+def test_enable_linux_context_menu_gtk_real_pywebview_layout_and_before_show(monkeypatch):
+    """Reproduces real pywebview/platforms/gtk.py: window.native is a
+    Gtk.ApplicationWindow (no .webview attr), the WebKit2.WebView lives on
+    BrowserView.instances[uid].webview, and neither exists until before_show."""
+    before_show = _FakeLinuxEvent()
+    shown = _FakeLinuxEvent()
+    loaded = _FakeLinuxEvent()
+    window = SimpleNamespace(
+        uid="master",
+        native=None,
+        events=SimpleNamespace(before_show=before_show, shown=shown, loaded=loaded),
+    )
+
+    fake_gtk_mod = types.ModuleType("webview.platforms.gtk")
+    fake_gtk_mod.BrowserView = SimpleNamespace(instances={})
+    monkeypatch.setitem(sys.modules, "webview.platforms.gtk", fake_gtk_mod)
+
+    # Pre-start: BrowserView does not exist yet; lifecycle events get wired.
+    assert desktop_mod._enable_linux_context_menu(window) is True
+    assert len(before_show.handlers) == 1
+
+    # BrowserView.__init__ creates Gtk.ApplicationWindow (no .webview!) and
+    # registers BrowserView.instances["master"] with .webview = WebKit2.WebView,
+    # connects pywebview's blanket blocker, then fires before_show.
+    webkit_view = _FakeGtkWebKitView()
+    gtk_app_window = SimpleNamespace()  # intentionally has NO .webview attribute
+    window.native = gtk_app_window
+    fake_gtk_mod.BrowserView.instances["master"] = SimpleNamespace(
+        window=gtk_app_window, webview=webkit_view
+    )
+    before_show.emit()
+
+    assert webkit_view.disconnected == [1]
+    assert len(webkit_view.handlers["context-menu"]) == 1
+
+    # Subsequent shown/loaded events are idempotent and don't double-connect.
+    shown.emit()
+    loaded.emit()
+    assert len(webkit_view.handlers["context-menu"]) == 1
+
+
+def test_enable_linux_context_menu_gtk_walks_container_children_when_instances_missing(monkeypatch):
+    """Even without BrowserView.instances, walking Gtk.ApplicationWindow ->
+    Gtk.ScrolledWindow -> WebKit2.WebView locates the WebView widget."""
+
+    class FakeWebKit2WebView(_FakeGtkWebKitView):
+        pass
+
+    webkit_view = FakeWebKit2WebView()
+    scrolled = SimpleNamespace(get_children=lambda: [webkit_view])
+    app_window = SimpleNamespace(get_children=lambda: [scrolled])
+    window = SimpleNamespace(uid="unknown", native=app_window)
+
+    monkeypatch.setattr(desktop_mod.sys, "platform", "win32")
+    assert desktop_mod._enable_linux_context_menu(window) is True
+    assert webkit_view.disconnected == [1]
+    assert len(webkit_view.handlers["context-menu"]) == 1
+
+
+def test_enable_linux_context_menu_qt_targets_webview_not_qmainwindow(monkeypatch):
+    """Reproduces real pywebview/platforms/qt.py: window.native is BrowserView
+    (a QMainWindow which ALSO has setContextMenuPolicy), while the actual
+    QWebEngineView with NoContextMenu lives at native.webview."""
+
+    class FakeMainWindow:
+        def __init__(self, wv) -> None:
+            self.webview = wv
+            self.policy = 1  # DefaultContextMenu on QMainWindow
+
+        def setContextMenuPolicy(self, policy: int) -> None:
+            self.policy = policy
+
+    qt_webview = _FakeQtWebEngineView()
+    main_win = FakeMainWindow(qt_webview)
+    before_show = _FakeLinuxEvent()
+    window = SimpleNamespace(
+        uid="master",
+        native=None,
+        events=SimpleNamespace(before_show=before_show),
+    )
+
+    assert desktop_mod._enable_linux_context_menu(window) is True
+    window.native = main_win
+    before_show.emit()
+
+    # Must update the QWebEngineView, NOT the outer QMainWindow!
+    assert qt_webview.contextMenuPolicy() == 3
+    assert len(qt_webview.customContextMenuRequested.slots) == 1
+    assert main_win.policy == 1
+
+    # Re-emitting before_show does not duplicate signal connections.
+    before_show.emit()
+    assert len(qt_webview.customContextMenuRequested.slots) == 1
+
+
 def test_launch_startup_callback_runs_linux_context_menu_only_on_linux_non_debug(monkeypatch):
     calls: list[tuple[str, object]] = []
     fake_window = SimpleNamespace(id="win")
+    pop_window = SimpleNamespace(id="pop")
+    created: list[SimpleNamespace] = []
+
+    def fake_create_window(*_a, **_k):
+        win = fake_window if not created else pop_window
+        created.append(win)
+        return win
 
     fake_webview = types.ModuleType("webview")
     fake_webview.windows = [fake_window]
-    fake_webview.create_window = lambda *a, **k: fake_window
+    fake_webview.create_window = fake_create_window
 
     def fake_start(cb, win, debug=False):
         cb(win)
 
     fake_webview.start = fake_start
     monkeypatch.setitem(sys.modules, "webview", fake_webview)
+    monkeypatch.setattr(desktop_mod, "desktop_available", lambda: (True, ""))
     monkeypatch.setattr(desktop_mod, "drag_drop_handler", lambda w: calls.append(("dnd", w)))
     monkeypatch.setattr(desktop_mod, "_enable_linux_context_menu", lambda w: calls.append(("ctx", w)) or True)
 
@@ -384,13 +500,22 @@ def test_launch_startup_callback_runs_linux_context_menu_only_on_linux_non_debug
 
     monkeypatch.setattr(desktop_mod.sys, "platform", "linux")
     assert desktop_mod.launch(DummyServer(), "http://127.0.0.1:9999", debug=False) == "started"
-    assert calls == [("dnd", fake_window), ("ctx", fake_window)]
+    # Pre-start hook + _on_started hook both wire Linux context menu.
+    assert calls == [("ctx", fake_window), ("dnd", fake_window), ("ctx", fake_window)]
+
+    # Linux non-debug pop-out window also wires Linux context menu.
+    calls.clear()
+    res = desktop_mod.DesktopBridge("http://127.0.0.1:9999", debug=False).popout_window("diff")
+    assert res["ok"] is True and res["native"] is True
+    assert calls == [("ctx", pop_window)]
 
     calls.clear()
+    created.clear()
     assert desktop_mod.launch(DummyServer(), "http://127.0.0.1:9999", debug=True) == "started"
     assert calls == [("dnd", fake_window)]
 
     calls.clear()
+    created.clear()
     monkeypatch.setattr(desktop_mod.sys, "platform", "win32")
     assert desktop_mod.launch(DummyServer(), "http://127.0.0.1:9999", debug=False) == "started"
     assert calls == [("dnd", fake_window)]

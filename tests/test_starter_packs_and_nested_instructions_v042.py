@@ -21,10 +21,11 @@ from pedacito.agent import Agent
 
 ROOT = Path(__file__).resolve().parents[1]
 STARTER_NAMES = (
-    "pedacito-small-model-pack",
-    "pedacito-python",
-    "pedacito-web",
     "pedacito-git",
+    "pedacito-python",
+    "pedacito-security-audit",
+    "pedacito-small-model-pack",
+    "pedacito-web",
 )
 
 
