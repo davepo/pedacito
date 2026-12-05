@@ -1,0 +1,68 @@
+"""LLMClient diagnostics: accurate context-window reasoning-exhaustion errors.
+
+Hermetic and offline: `_reasoning_exhausted_error` is a pure string builder over
+the last call's recorded prompt/completion tokens, so no network is touched.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from pedacito import config as config_mod
+from pedacito.llm import LLMClient
+
+
+def _cfg(**kw):
+    cfg = config_mod.Config()
+    cfg.base_url = "http://127.0.0.1:1/v1"
+    cfg.model = "qwen3-35b-a3b"
+    for key, value in kw.items():
+        setattr(cfg, key, value)
+    return cfg
+
+
+def _client(**kw):
+    return LLMClient(_cfg(**kw))
+
+
+def test_reasoning_exhausted_error_names_context_tokens_when_window_hit():
+    client = _client(context_tokens=8192)
+    client.last_prompt_tokens = 8000
+    client.last_completion_tokens = 200
+    client.last_reasoning_chars = 5000
+    msg = client._reasoning_exhausted_error(1024)
+    assert "context_tokens" in msg
+    assert "8,192" in msg
+    assert "8,000" in msg      # prompt tokens, formatted
+    assert "200" in msg        # completion tokens
+    assert "n_ctx" in msg
+    assert "16,384" in msg
+    assert "max_tokens_answer alone cannot fix" in msg
+
+
+def test_reasoning_exhausted_error_keeps_budget_message_when_below_window():
+    # Prompt + completion is far under the window: this was a reply-budget
+    # runaway, not a window exhaustion, so the context_tokens advice must not
+    # appear.
+    client = _client(context_tokens=32768)
+    client.last_prompt_tokens = 1000
+    client.last_completion_tokens = 500
+    client.last_reasoning_chars = 5000
+    msg = client._reasoning_exhausted_error(1024)
+    assert "max_tokens_answer" in msg
+    assert "disable_thinking" in msg
+    assert "context_tokens" not in msg
+
+
+def test_reasoning_exhausted_error_requires_positive_context_window():
+    # context_tokens == 0 (unknown window) must not trip the window branch.
+    client = _client(context_tokens=0)
+    client.last_prompt_tokens = 8000
+    client.last_completion_tokens = 200
+    client.last_reasoning_chars = 5000
+    msg = client._reasoning_exhausted_error(1024)
+    assert "context_tokens" not in msg
+    assert "max_tokens_answer" in msg

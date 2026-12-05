@@ -811,7 +811,13 @@ def maybe_eocc_compact(agent, messages: list[dict], client=None) -> bool:
         return False
     est = getattr(client, "estimate_tokens", None) or estimate_tokens
     tokens_before = estimate_messages(messages, est)
-    if tokens_before < trigger:
+    # Safety floor: EoCC never fires below the static prompt prefix plus 1024
+    # tokens of headroom. On a 4K window with a ~3K-token system prompt the
+    # band trigger alone would fire on step 1, compact, re-add one
+    # observation, and fire again forever; this floor breaks that loop.
+    prefix_tokens = estimate_messages(messages[:2], est)
+    effective_trigger = max(trigger, prefix_tokens + 1024)
+    if tokens_before < effective_trigger:
         return False
     prefix_before = cm_prefix_hash(agent, messages)
     archived_messages = [dict(m) for m in messages[2:]]
