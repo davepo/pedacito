@@ -208,7 +208,9 @@ def test_gemini_openai_anthropic_flex_batch_and_context_cliff_eocc_trigger(
     messages = [
         {"role": "system", "content": "static system"},
         {"role": "user", "content": "static first user"},
-        {"role": "assistant", "content": "old work"},
+        {"role": "assistant", "content": "old work " * 80},
+        {"role": "user", "content": "tool result " * 80},
+        {"role": "assistant", "content": "more work " * 80},
         {"role": "user", "content": "current goal"},
     ]
     result = cm.maybe_context_cliff_compact(messages, prompt_tokens=180_000)
@@ -231,7 +233,9 @@ def test_context_cliff_compaction_respects_cost_optimization_off(tmp_path,
     messages = [
         {"role": "system", "content": "static system"},
         {"role": "user", "content": "static first user"},
-        {"role": "assistant", "content": "old work"},
+        {"role": "assistant", "content": "old work " * 80},
+        {"role": "user", "content": "tool result " * 80},
+        {"role": "assistant", "content": "more work " * 80},
         {"role": "user", "content": "current goal"},
     ]
     assert cm.maybe_context_cliff_compact(
