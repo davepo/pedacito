@@ -2,9 +2,9 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
-## v0.8.0 — 2026-12-04
+## v0.8.0 — 2026-12-05
 
-Release delivering **v0.8.0** an Execution Trace Inspector, Creator Mode and a security-audit DAG, optional local voice and rate-limit auto-continue, End-of-Conversation Compaction (EoCC) with size-agnostic model bands, hosted cost minimization, a unified chat composer with intent routing, and documentation, locale and version hygiene across all seven UI languages. Core installs remain pure Python 3.11+, and `faster_whisper`, `pedacito.voice` and `pedacito.trace_store` load only on use.
+Release delivering **v0.8.0** an Execution Trace Inspector, Creator Mode and a security-audit DAG, optional local voice and rate-limit auto-continue, End-of-Conversation Compaction (EoCC) with size-agnostic model bands, hosted cost minimization, a unified chat composer with intent routing, context-aware model calibration with Tailscale/LAN parity, native cross-platform desktop icons and right-click restoration, and documentation, locale and version hygiene across all seven UI languages. Core installs remain pure Python 3.11+, and `faster_whisper`, `pedacito.voice` and `pedacito.trace_store` load only on use.
 
 ### Execution Trace Inspector (WP-8001)
 
@@ -46,6 +46,15 @@ Release delivering **v0.8.0** an Execution Trace Inspector, Creator Mode and a s
 - **`how` index**: new CLI cards for `create-skill`, `audit` and `package`, plus GUI topics for the trace inspector, rate-limit auto-continue, Creator Mode, `pdc audit`, EoCC, size-agnostic tiers, hosted cost minimization, the unified composer and local voice.
 - **Seven UI locales**: the v0.8 GUI labels (trace inspector, voice, rate-limit notice, chat mode pills, route badges, `? Help`) ship in `en`, `es`, `fr`, `de`, `pt-br`, `ja` and `zh` with identical key sets and placeholders.
 - **Version**: `pyproject.toml` and `pedacito/__init__.py` are both `0.8.0`.
+
+### Polish, Calibration, Desktop & Dogfood Fixes (WP-8009–WP-8022)
+
+- **`✦ Auto-delegate` disambiguation**: specialist model routing is labeled `✦ Auto-delegate` (`--auto-delegate`, `/auto-delegate`) to distinguish it clearly from the Unified Chat Composer's `Auto-route` intent pill; `auto_route_specialties`, `--auto-route`, and `/auto-route` remain backwards-compatible aliases.
+- **EoCC safety floor & accurate reasoning diagnostics**: EoCC refuses to compact when `len(messages) <= 4` or compaction would not reduce tokens, clamps `effective_trigger >= prefix_tokens + 1024` to stop 4K-window thrashing, classifies `qwen4-*-a*b` MoE models cleanly as `local-moe`, and distinguishes context-window exhaustion from reply-budget exhaustion.
+- **Context-aware calibration, specialty probes & Tailscale/LAN parity**: caps `prompt_pack` on small local windows (`<=6144` → `tiny`, `<=12288` → `small`), warns on small-window thinking models, makes `_specialty_probe` thinking-safe, splits `frontend_ui` vs `3d_graphics_svg`, adds AST-sandboxed `coding_logic` and `general_use` probes, adds `Inkling-2` native-tool + reasoning-effort defaults, and replaces all remaining loopback-only `_is_remote` checks with `_is_local_server` for full Tailscale/LAN (`100.64.0.0/10`, RFC 1918) parity.
+- **Complex scaffolding & 2 new benchmarks**: preserves full user specifications in complex `PLAN.md` and spec-named test deliverables, and adds `sqlite_ledger_cli` and `canvas_3d_viewer` (8 benchmarks total).
+- **Native desktop shell (Windows, Linux & macOS)**: enables text selection and zoom (`text_select=True`, `zoomable=True`), restores right-click Cut/Copy/Paste/Select All before `NavigationStarting` on Windows WebView2 and via `before_show` + real GTK/Qt widget lookup on Linux while keeping DevTools suppressed, bundles cross-platform cake logo icons (`.ico`, `.icns`, `.png`), and forces the OS taskbar/dock icon on Windows (`AppUserModelID` + `WM_SETICON`/`SetClassLongPtrW`), macOS (`NSApplication` + `dockTile`), and Linux (XDG `.desktop` + Wayland/X11 Qt & GTK identity).
+- **Debug report & docs**: `pdc debug-report` scrubs `<PROJECT>` before `<HOME>` so projects inside the home directory never expose subpaths; `README.md` / `README.es.md` and GUI/TUI screenshots are refreshed for v0.8.0.
 
 ## v0.7.1 — 2026-12-03
 
