@@ -844,7 +844,7 @@ class _ModelIO:
                 from .providers import cache_key, provider_for
                 key = cache_key(cfg)
                 if key and provider_for(cfg.base_url, cfg.model).cache_key_ok \
-                        and llm_mod._is_remote(cfg.base_url):
+                        and not llm_mod._is_local_server(cfg):
                     payload["prompt_cache_key"] = key
         r = client._post(payload)
         try:

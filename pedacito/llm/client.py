@@ -93,7 +93,6 @@ from .routing import (
     _api_key,
     _is_local_moe,
     _is_local_server,
-    _is_remote,
     _native_transport,
     _server_root,
     cache_status_for,
@@ -2035,7 +2034,7 @@ class LLMClient:
             # Fit the REPLY to the window: llama.cpp/LM Studio reject requests
             # whose prompt + max_tokens exceed it. Only max_tokens moves.
             window = self.cfg.context_tokens
-            if window > 0 and not _is_remote(self.cfg.base_url):
+            if window > 0 and _is_local_server(self.cfg):
                 total = estimate_messages(messages, self.estimate_tokens)
                 fit = window - total - 32
                 if fit < max_tokens and fit >= 256:
@@ -2234,7 +2233,7 @@ class LLMClient:
                                   self.cfg.max_tokens_answer, max_tokens * 4),
                               max(usable, max_tokens))
                 window = self.cfg.context_tokens
-                if window > 0 and not _is_remote(self.cfg.base_url):
+                if window > 0 and _is_local_server(self.cfg):
                     total = estimate_messages(messages, self.estimate_tokens)
                     cap = min(cap, max(256, window - total - 32))
                 cap = max(cap, max_tokens)
@@ -2788,7 +2787,8 @@ class LLMClient:
                         "\n\nReply with one JSON object only, no prose. "
                         f"Fields: {fields}.\nExample of a well-formed "
                         "reply:\n" + _schema_example(fmt_schema))
-        cache_provider = ("openai" if _is_remote(self.cfg.base_url) else "local")
+        is_local = _is_local_server(self.cfg)
+        cache_provider = ("local" if is_local else "openai")
         cached_msgs = self.context_manager.apply_cache_breakpoints(
             msgs, provider=cache_provider,
             ttl=str(getattr(self.cfg, "prompt_cache_ttl", "5m") or "5m"))
@@ -2806,13 +2806,13 @@ class LLMClient:
             key = cache_key(self.cfg)
             if key and provider_for(self.cfg.base_url,
                                     self.cfg.model).cache_key_ok \
-                    and _is_remote(self.cfg.base_url):
+                    and not is_local:
                 payload["prompt_cache_key"] = key
         elif cache_hint.get("prompt_cache_key"):
             from ..providers import provider_for
             if provider_for(self.cfg.base_url,
                             self.cfg.model).cache_key_ok \
-                    and _is_remote(self.cfg.base_url):
+                    and not is_local:
                 payload["prompt_cache_key"] = cache_hint["prompt_cache_key"]
         self._apply_acceleration(payload)
 
@@ -4175,9 +4175,9 @@ class LLMClient:
             temp = None
 
         pkey = ""
+        is_local = _is_local_server(self.cfg)
         cache_provider = (str(getattr(self.cfg, "provider", "") or "")
-                         or ("openai" if _is_remote(self.cfg.base_url)
-                             else "local"))
+                         or ("local" if is_local else "openai"))
         tagged_msgs = self.context_manager.apply_cache_breakpoints(
             msgs, provider=cache_provider,
             ttl=str(getattr(self.cfg, "prompt_cache_ttl", "5m") or "5m"))
@@ -4187,10 +4187,9 @@ class LLMClient:
         for message in msgs:
             message.pop("_pedacito_cache", None)
             message.pop("cache_control", None)
-        if getattr(self.cfg, "prompt_cache_key", "") and _is_remote(self.cfg.base_url):
+        if getattr(self.cfg, "prompt_cache_key", "") and not is_local:
             pkey = cache_key(self.cfg)
-        elif cache_hint.get("prompt_cache_key") \
-                and _is_remote(self.cfg.base_url):
+        elif cache_hint.get("prompt_cache_key") and not is_local:
             from ..providers import provider_for
             if provider_for(self.cfg.base_url,
                             self.cfg.model).cache_key_ok:

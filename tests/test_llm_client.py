@@ -88,3 +88,26 @@ def test_inkling_and_tailscale_lan_thinking_off_fields():
     eff_kwargs, eff_top = effort_transport_fields(cfg, "low")
     assert eff_top.get("reasoning_effort") == "low"
     assert eff_kwargs.get("reasoning_effort") == "low"
+
+
+def test_tailscale_lan_local_server_fits_reply_budget_to_context_window(monkeypatch):
+    """A Tailscale/LAN self-hosted server (100.64.0.0/10) must fit max_tokens
+    to context_tokens just like localhost, never skipped as a cloud endpoint."""
+    cfg = _cfg(
+        base_url="http://100.107.251.107:11434/v1",
+        provider="lemonade",
+        model="Qwen4-35B-A3B-GGUF-UD-IQ4_NL",
+        context_tokens=4096,
+    )
+    client = LLMClient(cfg)
+    seen_max: list[int] = []
+
+    def fake_chat_once(messages, max_tokens, *args, **kwargs):
+        seen_max.append(max_tokens)
+        return "ok"
+
+    monkeypatch.setattr(client, "_chat_once", fake_chat_once)
+    # ~2000 tokens of prompt inside a 4096 window with max_tokens=12000 asked:
+    msgs = [{"role": "user", "content": "word " * 1400}]
+    assert client.chat(msgs, max_tokens=12000) == "ok"
+    assert seen_max and seen_max[0] < 4096 and seen_max[0] >= 256
