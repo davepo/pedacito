@@ -115,7 +115,7 @@ hardware y presupuesto.
 
 1. **100% local.** Ejecuta completamente sin conexión contra `llama.cpp`, Lemonade Server,
    LM Studio, Ollama o vLLM, sin dependencia de la nube.
-2. **Enrutamiento automático por especialista (`--auto-route`).** Un modelo orquestador rápido (por
+2. **Autodelegación a especialistas (`--auto-delegate`, antes `--auto-route`).** Un modelo orquestador rápido (por
    ejemplo, uno de clase 8B) planifica el trabajo y despacha cada tarea al
    mejor especialista local calibrado: código, matemáticas, SVG/3D, SQL o i18n. Entre
    tareas, el servidor descarga un modelo y carga el siguiente, de modo que la VRAM se mantenga limpia.
@@ -315,8 +315,8 @@ profile)"). Los tamaños a combinar y la salvedad de una sola GPU están en
 ### Enrutamiento automático por especialista
 
 Los roles dividen una tarea por *trabajo*; el enrutamiento por especialista divide una ejecución por *tarea*.
-Con `auto_route_specialties = true` (la casilla **✦ Auto-route** de la barra superior,
-o `--auto-route` por ejecución; `--no-auto-route` anula la configuración), cada tarea
+Con `auto_route_specialties = true` (la casilla **✦ Auto-delegate** de la fila del compositor,
+o `--auto-delegate` por ejecución; `--no-auto-delegate` anula la configuración; `--auto-route` / `--no-auto-route` siguen funcionando como alias de compatibilidad), cada tarea
 va al perfil cuyas etiquetas `specialties` le encajan mejor: un modelo de código para
 "refactor the parser", un modelo de visión para "fix the button layout in
 styles.css", un razonador para "optimize the sorting algorithm". Las tareas se
@@ -1653,6 +1653,78 @@ verificación previa de secretos que la CLI.
 
 **Selector de sesiones de la TUI (`pedacito/tui/session.py`, `commands.py`).** `Ctrl+K` abre un
 selector difuso sobre el SessionStore, y `Ctrl+L` fuerza un repintado.
+
+## Arquitectura de v0.8.0
+
+La versión 0.8.0 añade cinco piezas que colaboran entre sí. Cada una lee sus umbrales de
+`Config` y de `pedacito/tiers.py`, así que ningún límite de tamaño queda fijo en otro lugar.
+
+### EoCC y SAC
+
+`ContextManager.compact(mode="eocc")` sustituye los turnos antiguos (`messages[2:]`) por un único
+resumen de traspaso. El resumen lleva anclas inyectadas por el arnés: el objetivo del usuario, el
+avance del plan, los archivos modificados, el resumen de diff, los fallos recientes y un bloque de
+continuación acotado del modelo. El prefijo estático `messages[0:2]` nunca se toca, y `prefix_hash`
+lo comprueba en cada reinicio. El estado de seguridad (taint, política de aprobación, modo de
+permisos y restricciones activas) lo fija el arnés y nunca se copia al resumen. El segmento
+reemplazado se archiva en `SessionStore`, así que `/tree` y el rebobinado aún pueden llegar a él.
+
+`compaction_regime = "sac"` es la ruta experimental opcional. Mantiene un estado semántico
+`SingleActionCompactor` que se actualiza tras cada paso de recolección, y también conserva el
+prefijo. `legacy` restaura el plegado `fold_middle` al desbordar, y `off` desactiva ambos. Los
+ajustes `eocc_ceiling_tokens` y `eocc_trigger_tokens` reemplazan los umbrales automáticos cuando
+se establecen por encima de cero.
+
+### Bandas independientes del tamaño y parámetros MoE
+
+`pedacito/tiers.py` (`resolve_model_band`) es el único lugar que clasifica un modelo. Devuelve una
+de cuatro bandas: `<=14b`, `15b-39b`, `40b+` o `hosted`. La banda `15b-39b` cubre modelos densos de
+22B y 27B y modelos MoE de 32B y 35B, así que nunca se mezcla con un 4B ni con un 70B. El `context_tokens`
+efectivo y la calibración empírica de la tarjeta del modelo tienen prioridad sobre la heurística
+del número de parámetros.
+
+Los modelos MoE mantienen separados dos números. `total_params_b` alimenta los cálculos de VRAM,
+RAM, descarga y entrenamiento. `active_params_b` alimenta el comportamiento del bucle en tiempo de
+ejecución, como cuánto razonamiento puede permitirse un paso. La banda alimenta los umbrales de EoCC,
+el enrutador de intención y la disciplina de herramientas y ediciones de cada banda.
+
+### Escalera de costo alojado
+
+`pedacito/cost_router.py` aplica una escalera con caché primero a las llamadas alojadas. Es aditiva
+y segura por defecto:
+
+1. Conserva la caché de prefijo de prompt caliente. Nunca se cambia primero de modelo, porque eso
+   desecharía una caché caliente del 90-95 %.
+2. Elige `flex` o `batch` para el trabajo tolerante a la latencia cuando `service_tier = "auto"`.
+3. Con `cost_optimization = "aggressive"`, reduce el esfuerzo de razonamiento bajo presión de
+   presupuesto. El modelo de la sesión solo cambia después de ese paso.
+4. Vuelca la salida prolija de herramientas por encima de `hosted_scratch_threshold_chars` a
+   `.pedacito/scratch/`, y aplica los límites `role_max_tokens` por rol.
+
+Los servidores locales nunca se limitan. Un `provider_plan` de tarifa plana nunca se degrada. Un
+corte de seguridad `max_cost` pausa limpiamente en `TaskJournal` en lugar de gastar en silencio por encima del límite.
+
+### Enrutador de intención unificado
+
+`pedacito/intent_router.py` decide para cada mensaje si es una pregunta `ask` de solo lectura, una
+edición `task` de una sola pasada, un bucle `auto` de varios pasos o un `plan`. Los modos fijados
+explícitamente siempre ganan. En `auto-route`, la banda decide cuánta autonomía puede tomar el
+clasificador. `<=14b` nunca promueve un prompt ambiguo a `auto`. `15b-39b` permite las transiciones
+a Task y Auto tras las mismas compuertas deterministas. `40b+` y `hosted` pueden enviar directamente
+a `auto` un prompt de varios pasos que sea claro. Los prompts hipotéticos e interrogativos siempre se
+resuelven como de solo lectura, sea cual sea la banda.
+
+Pasar de una respuesta de solo lectura a ediciones o a la ejecución de shell siempre pasa por
+`PolicyEngine` y `permission_mode`.
+
+### Almacén de trazas, voz e importaciones diferidas
+
+`pedacito/trace_store.py` construye la vista del Inspector de trazas de ejecución. Es de solo lectura,
+ensambla los tramos a partir de los registros de eventos y los informes de prompts, y redacta cada
+campo. Se importa dentro de las rutas de la GUI, así que `import pedacito` y `pedacito.cli` nunca lo
+cargan. La ruta de voz opcional (`pedacito/voice.py`) importa `faster_whisper` solo dentro de la
+transcripción, y el núcleo nunca carga `pedacito[voice]`. Ambas cosas las verifica
+`tests/test_v080_release_hygiene.py`.
 
 ## Límites conocidos
 

@@ -135,17 +135,40 @@ def _params_from_name(name: str) -> tuple[float, float, bool]:
     return profiler._parse_params_from_name(name)
 
 
+def total_active_params(cfg) -> tuple[float, float, bool]:
+    """``(total_b, active_b, is_moe)`` via ``tiers.model_param_counts``.
+
+    MoE ``total`` weights drive VRAM / offload / training math; ``active``
+    per-token experts drive runtime loop behavior. Dense models report
+    ``active == total``.
+    """
+    try:
+        from . import tiers
+        return tiers.model_param_counts(cfg)
+    except Exception:
+        total, active, is_moe = _params_from_name(
+            str(getattr(cfg, "model", "") or ""))
+        if total <= 0:
+            total = _float(getattr(cfg, "model_params_b", 0))
+        if active <= 0 and not is_moe:
+            active = total
+        return total, active, is_moe
+
+
 def _model_size_gb(cfg, *, model_name: str = "") -> float:
     """The model's weight residency in GiB, from the best evidence available.
 
-    Prefers the server-reported file size, then an explicit parameter count,
-    then a parameter count parsed from the model id. Returns 0.0 when nothing
-    is known.
+    Uses the MoE TOTAL weights (not the active experts) for VRAM/offload math:
+    prefers the server-reported file size, then an explicit parameter count,
+    then the total parameter count parsed from the model id. Returns 0.0 when
+    nothing is known.
     """
     size_bytes = int(getattr(cfg, "model_size_bytes", 0) or 0)
     if size_bytes > 0:
         return size_bytes / GIB
     params_b = _float(getattr(cfg, "model_params_b", 0))
+    if params_b <= 0:
+        params_b = total_active_params(cfg)[0]
     if params_b <= 0 and model_name:
         total, _active, _moe = _params_from_name(model_name)
         params_b = total
@@ -188,8 +211,8 @@ def _is_moe(cfg) -> bool:
         return True
     if provider in _LOCAL_MOE_PROVIDERS:
         return True
-    total, active, is_moe = _params_from_name(str(getattr(cfg, "model", "") or ""))
-    return is_moe or (total > 0 and active > 0)
+    total, active, is_moe = total_active_params(cfg)
+    return is_moe or (total > 0 and active > 0 and active < total)
 
 
 def _spec_flags(runtime: str, draft_model: str) -> tuple[str, ...]:
@@ -383,5 +406,5 @@ def advise_server_flags(cfg, *, runtime: str = "llamacpp",
 __all__ = [
     "SpeculativeFit", "ServerFlagAdvice", "check_speculative_fit",
     "record_speculative_acceptance", "select_prefix_affinity_server",
-    "advise_server_flags",
+    "advise_server_flags", "total_active_params",
 ]

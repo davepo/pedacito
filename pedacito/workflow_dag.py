@@ -48,7 +48,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from . import fileio, personas, safety, security, session_ctx
 
@@ -61,9 +61,12 @@ __all__ = [
     "NodeExecution",
     "WorkflowRun",
     "WorkflowRunContext",
+    "bundled_agent_dirs",
+    "bundled_persona",
     "find_workflow_spec",
     "list_workflow_runs",
     "list_workflow_specs",
+    "load_bundled_workflow",
     "load_workflow_run",
     "load_workflow_spec",
     "run_workflow",
@@ -343,6 +346,115 @@ def list_workflow_specs(root: Path) -> list[WorkflowSpec]:
             continue
     specs.sort(key=lambda spec: spec.name)
     return specs
+
+
+# --------------------------------------------------------------------------- #
+# bundled starter-pack workflows                                               #
+# --------------------------------------------------------------------------- #
+
+def load_bundled_workflow(
+    pack_name: str,
+    workflow_name: str,
+) -> WorkflowSpec:
+    """Load a workflow spec bundled in a starter pack's ``workflows/`` dir.
+
+    ``pack_name`` is resolved through ``packages.starter_pack_path`` and the
+    workflow document (``<name>.toml`` / ``.yaml`` / ``.yml``) is contained by
+    the pack via ``security.resolve_safe_path``, so a bundled document can
+    never read a path outside its own pack. The spec's personas are resolved
+    through `bundled_persona` (which never lets a bundled persona shadow a
+    user/project override).
+    """
+    from . import packages
+
+    pack = packages.starter_pack_path(pack_name)
+    if pack is None:
+        raise WorkflowSpecError(f"bundled starter pack not found: {pack_name}")
+    workflows_dir = packages.starter_pack_workflows_dir(pack_name)
+    if workflows_dir is None:
+        raise WorkflowSpecError(
+            f"starter pack {pack_name!r} has no workflows directory")
+    name = _as_str(workflow_name)
+    if not name:
+        raise WorkflowSpecError("workflow name is required")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        raise WorkflowSpecError(f"invalid workflow name {name!r}")
+    for suffix in _SPEC_SUFFIXES:
+        try:
+            resolved = security.resolve_safe_path(workflows_dir, f"{name}{suffix}")
+        except security.SecurityError:
+            continue
+        if resolved.is_file():
+            return load_workflow_spec(resolved, pack)
+    raise WorkflowSpecError(
+        f"workflow {name!r} not found in starter pack {pack_name!r}")
+
+
+def bundled_agent_dirs(
+    pack_name: str,
+    *,
+    extra_agent_dirs: Sequence[Path | str] = (),
+) -> tuple[Path, ...]:
+    """The persona directories for a bundled starter pack, in precedence order:
+    the pack's own ``agents/`` dir first, then each ``extra_agent_dirs`` entry
+    that resolves to a real directory."""
+    from . import packages
+
+    out: list[Path] = []
+    agents = packages.starter_pack_agents_dir(pack_name)
+    if agents is not None:
+        out.append(agents)
+    for raw in extra_agent_dirs:
+        try:
+            directory = Path(raw).expanduser()
+        except (TypeError, ValueError):
+            continue
+        try:
+            if directory.is_dir() and not directory.is_symlink() \
+                    and not security.is_junction_or_reparse(directory):
+                out.append(directory)
+        except OSError:
+            continue
+    seen: list[Path] = []
+    for directory in out:
+        if directory not in seen:
+            seen.append(directory)
+    return tuple(seen)
+
+
+def bundled_persona(
+    name: str,
+    pack_name: str,
+    *,
+    root: Path | None = None,
+    extra_agent_dirs: Sequence[Path | str] = (),
+) -> personas.AgentPersona | None:
+    """Resolve a starter-pack persona without shadowing user/project personas.
+
+    A user or project persona with the same name always wins (exactly like
+    `personas.load_persona`); otherwise the bundled pack's ``agents/`` dir (and
+    any ``extra_agent_dirs``) are searched in order. Returns ``None`` when the
+    persona cannot be found, and raises `PersonaError` only for a malformed
+    bundled document.
+    """
+    if root is not None:
+        try:
+            return personas.load_persona(name, root)
+        except personas.PersonaError:
+            pass
+    clean = _as_str(name)
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", clean):
+        return None
+    for directory in bundled_agent_dirs(pack_name,
+                                         extra_agent_dirs=extra_agent_dirs):
+        try:
+            persona = personas._persona_from_dir(directory, clean,
+                                                 "bundled_pack")
+        except personas.PersonaError:
+            continue
+        if persona is not None:
+            return persona
+    return None
 
 
 def validate_workflow_dag(spec: WorkflowSpec, root: Path | None = None) -> list[str]:

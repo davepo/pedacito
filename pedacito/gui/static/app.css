@@ -535,7 +535,6 @@ textarea { resize: none; background: var(--surface); }
   #tbRow2 .chip, #modelChip, #workspaceChip, #calChip, #hwChip {
     max-width: 100%; min-width: 0; flex: 0 1 auto;
   }
-  #modeTabs { flex-wrap: wrap; max-width: 100%; min-width: 0; }
 }
 #planPath { font-size: 10.5px; color: var(--muted); white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; }
@@ -626,12 +625,47 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
   display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto; min-height: 0;
   max-height: 55vh; overflow-y: auto; position: relative; }
 #composer.drop { outline: 2px dashed var(--accent); outline-offset: -4px; }
-#modeTabs { display: flex; gap: 2px; flex: none; }
-#modeTabs button { flex: 1; padding: 6px 4px; font-size: 12px; border: 1px solid var(--border);
-  border-bottom: none; border-radius: 8px 8px 0 0; background: var(--surface); color: var(--muted); }
-#modeTabs button.on { background: var(--surface-alt); color: var(--accent); font-weight: 700; }
+/* Unified composer (WP-8007): one compact mode pill; its menu floats fixed so
+ * the composer's own scroll box never clips it. */
+#modeBar { display: flex; align-items: center; gap: 8px; flex: none; min-width: 0; }
+.mode-pill { display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  padding: 4px 10px; font-size: 12px; border-radius: 999px; border: 1px solid var(--accent);
+  background: var(--surface); color: var(--text); cursor: pointer; }
+.mode-pill b { font-weight: 700; color: var(--accent); white-space: nowrap; }
+.mode-pill.open { background: var(--surface-alt); }
+.mode-pill-glyph { font-weight: 700; color: var(--accent); }
+#modeMenu { z-index: 230; display: flex; flex-direction: column; gap: 2px; width: min(320px, 90vw);
+  padding: 6px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface); box-shadow: 0 8px 24px rgba(0, 0, 0, .25); }
+.mode-item { display: flex; align-items: flex-start; gap: 8px; text-align: left; width: 100%;
+  padding: 6px 8px; border: 1px solid transparent; border-radius: 8px; background: none;
+  color: var(--text); font-size: 12px; }
+.mode-item.on { border-color: var(--accent); background: var(--surface-alt); }
+.mode-item-glyph { width: 1.2em; text-align: center; color: var(--accent); flex: none; }
+.mode-item-text { display: flex; flex-direction: column; min-width: 0; }
+.mode-item:focus-visible, .mode-pill:focus-visible, .help-btn:focus-visible,
+.help-drawer button:focus-visible, .help-drawer input:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px; }
 #modeHint { margin: 0; font-size: 11.5px; color: var(--muted); text-align: center; flex: none; }
 #modeHint button { margin: 0 3px; }
+.route-row { margin-bottom: 6px; }
+.route-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px;
+  font-weight: 700; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border);
+  color: var(--muted); background: var(--surface-alt); white-space: nowrap; }
+.route-badge.route-ask { color: var(--info, var(--accent)); }
+.route-badge.route-task { color: var(--success); }
+.route-badge.route-auto { color: var(--warning); }
+.route-badge.route-plan { color: var(--accent); }
+/* ? Help drawer: a bounded side panel above the composer, never inside its scroll box. */
+.help-drawer { flex: 0 1 auto; min-height: 0; max-height: min(45vh, 420px); display: flex;
+  flex-direction: column; gap: 8px; padding: 10px 12px; overflow: hidden;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
+  margin: 0 8px 4px; }
+.help-head { display: flex; align-items: center; gap: 8px; flex: none; flex-wrap: wrap; }
+.help-head .grow { flex: 1; min-width: 0; }
+.help-ask { display: flex; gap: 6px; flex: none; }
+.help-ask input { flex: 1; min-width: 0; font-size: 12px; }
+.help-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-wrap: anywhere; }
 /* Non-blocking security notice: unacknowledged secrets or unignored .env
  * files in the workspace. Yellow, dismissible, and never blocks a run. */
 #securityNotice { display: flex; flex-direction: column; gap: 6px;
@@ -763,6 +797,15 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 #composerBtns .composer-toggle { flex: none; padding: 3px 9px; font-size: 11.5px; }
 #composerBtns #sendBtn { margin-left: auto; min-width: 92px; }
 #composerBtns #optsBtn { min-width: 86px; }
+#micBtn.recording { color: var(--danger); border-color: var(--danger); }
+/* Hosted rate-limit card above the mode tabs: wraps on narrow panels. */
+#rateLimitCard { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+  margin: 0 0 6px; padding: 6px 10px; border: 1px solid var(--warning); border-radius: 6px;
+  background: var(--surface-alt); font-size: 12px; }
+#rateLimitCard .rl-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px;
+  flex: 1 1 200px; min-width: 0; }
+#rateLimitCard .rl-countdown { color: var(--warning); font-variant-numeric: tabular-nums; }
+#rateLimitCard .composer-toggle { flex: none; }
 /* Refine Prompt: a ghost button that breathes while the architect call runs
  * (the animation overrides the dim `button:disabled` opacity while busy). */
 #refineBtn.busy { cursor: progress; animation: refine-pulse 1.2s ease-in-out infinite; }
@@ -1114,6 +1157,90 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 @media (max-width: 900px) {
   .prompt-head, .prompt-row { grid-template-columns: 28px minmax(150px, 2fr) 58px 70px; min-width: 0; }
   .prompt-method, .prompt-hash { display: none; }
+}
+
+/* Execution Trace Inspector (views/trace.js): hierarchy, timing bars, KV
+   prefix badges and prompt tables. Status always pairs an icon and a word
+   with its color, so meaning survives without color. */
+.tr-view { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.tr-tools select.tr-run { max-width: 58%; }
+.tr-filters { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 6px 8px;
+  flex: none; border-bottom: 1px solid var(--border); background: var(--surface-alt); }
+.tr-search { flex: 1 1 160px; min-width: 0; font-size: 12px; background: var(--surface); }
+.tr-chips { display: flex; gap: 4px; flex-wrap: wrap; }
+.tr-chip { font-size: 11px; padding: 1px 8px; border-radius: 999px; color: var(--muted);
+  background: var(--surface); border: 1px solid var(--border); }
+.tr-chip.on { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); font-weight: 700; }
+.tr-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 6px 8px 10px; }
+.tr-summary-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  padding: 6px 8px; margin-bottom: 6px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--surface-alt); }
+.tr-model { font-size: 11.5px; color: var(--text); }
+.tr-stat { font-size: 11.5px; white-space: nowrap; }
+.tr-stat b { color: var(--accent); font-weight: 700; }
+.tr-badge { display: inline-flex; align-items: center; gap: 3px; flex: none; white-space: nowrap;
+  font-size: 10.5px; line-height: 16px; padding: 0 6px; border-radius: 999px;
+  border: 1px solid var(--line2); color: var(--muted); background: var(--surface); }
+.tr-st-ok { color: var(--success); border-color: var(--success); }
+.tr-st-warn { color: var(--warning); border-color: var(--warning); }
+.tr-st-error { color: var(--danger); border-color: var(--danger); font-weight: 700; }
+.tr-st-paused { color: var(--accent); border-color: var(--accent); border-style: dashed; }
+.tr-kvb { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+  font-family: var(--mono); }
+.tr-card { margin: 6px 0; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
+.tr-card > summary { cursor: pointer; padding: 5px 8px; font-size: 12px; font-weight: 700; }
+.tr-card > :not(summary) { margin: 0 8px 8px; }
+.tr-autopsy { padding: 8px 10px; border-color: var(--warning); }
+.tr-autopsy h4 { margin: 0 0 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); }
+.tr-verdict { font-size: 13px; color: var(--text); }
+.tr-steps, .tr-list { margin: 4px 0 0; padding-left: 18px; font-size: 12px; }
+.tr-list { list-style: disc; }
+.tr-table-wrap { overflow-x: auto; }
+.tr-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+.tr-table th { text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: .04em;
+  color: var(--muted); padding: 3px 6px; border-bottom: 1px solid var(--border); }
+.tr-table td { padding: 3px 6px; border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+  vertical-align: top; }
+.tr-table .tr-num { text-align: right; }
+.tr-src { display: block; font-size: 10px; color: var(--muted); }
+.tr-state { font-size: 10px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); }
+.tr-tree-head { margin: 8px 2px 4px; }
+.tr-tree, .tr-children { list-style: none; margin: 0; padding: 0; }
+.tr-node { border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent); }
+.tr-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 3px 4px; font-size: 12px; }
+.tr-row:hover { background: var(--surface-alt); }
+.tr-toggle, .tr-toggle-gap { flex: none; width: 18px; height: 18px; padding: 0; line-height: 16px;
+  font-size: 11px; text-align: center; border-radius: 4px; }
+.tr-toggle-gap { display: inline-block; }
+.tr-title { display: inline-flex; gap: 6px; align-items: baseline; min-width: 0; flex: 0 1 auto;
+  border: none; background: transparent; padding: 0; text-align: left; }
+.tr-title:hover .tr-name { color: var(--accent); text-decoration: underline; }
+.tr-kind { font-size: 9.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); flex: none; }
+.tr-name { font-family: var(--mono); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tr-timing { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+.tr-tok { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+.tr-bar { flex: 1 1 120px; min-width: 60px; height: 6px; position: relative; border-radius: 3px;
+  background: var(--surface-alt); overflow: hidden; }
+.tr-fill { position: absolute; top: 0; bottom: 0; min-width: 2px; border-radius: 3px; background: var(--accent); }
+.tr-kind-llm_call .tr-fill { background: var(--accent); }
+.tr-kind-tool .tr-fill { background: var(--success); }
+.tr-kind-gate .tr-fill { background: var(--warning); }
+.tr-kind-compaction .tr-fill { background: var(--muted); }
+.tr-kind-autopsy .tr-fill { background: var(--danger); }
+.tr-detail { margin: 2px 0 6px 28px; padding: 6px 8px; border-left: 2px solid var(--accent);
+  background: var(--surface); font-size: 11.5px; }
+.tr-summary { margin-bottom: 4px; color: var(--text); }
+.tr-meta { display: flex; gap: 10px; flex-wrap: wrap; font-size: 10.5px; color: var(--muted); margin-bottom: 4px; }
+.tr-payload { margin: 0; max-height: 40vh; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  font-family: var(--mono); font-size: 11px; color: var(--text); background: var(--code-bg); padding: 6px 8px;
+  border-radius: 4px; }
+.tr-payload:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.tr-view .tr-tools button:focus-visible, .tr-view .tr-chip:focus-visible, .tr-view .tr-title:focus-visible,
+.tr-view .tr-toggle:focus-visible, .tr-view summary:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (max-width: 900px) {
+  .tr-tok { display: none; }
+  .tr-bar { flex-basis: 100%; order: 9; }
 }
 .wsrow { display: flex; gap: 7px; align-items: center; padding: 2px 6px;
   border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent); font-size: 12px; }

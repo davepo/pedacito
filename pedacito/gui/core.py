@@ -51,6 +51,31 @@ MAX_LIVE_CHARS = 200_000
 # The `?lite=1` status poll ships only this newest tail of the live buffers;
 # the drawer shows less than this, so the poll stays small during long runs.
 MAX_LITE_LIVE_CHARS = 32_768
+
+
+def cost_state_fields(client) -> dict:
+    """Pure in-memory cache-TTL and dollar telemetry for ``/api/state``.
+
+    Never reads disk and never calls a model: the GUI polls this once a second
+    and the data comes from the client's own state counters (WP-8006).
+    """
+    if client is None:
+        return {"cache_ttl": None, "session_cost_usd": 0.0,
+                "subagent_cost_usd": 0.0}
+    try:
+        tel = client.telemetry()
+    except Exception:
+        tel = {}
+    ttl = tel.get("cache_ttl")
+    return {
+        "cache_ttl": dict(ttl) if isinstance(ttl, dict) else None,
+        "session_cost_usd": round(float(tel.get("session_cost_usd", 0.0)
+                                        or 0.0), 6),
+        "subagent_cost_usd": round(float(tel.get("subagent_cost_usd", 0.0)
+                                         or 0.0), 6),
+    }
+
+
 # Cap for the upgrade drawer's subprocess output (pedacito.update): keep the
 # newest tail so a chatty pip/pipx cannot grow process memory without bound.
 MAX_UPDATE_OUTPUT = 100_000
@@ -2636,6 +2661,7 @@ class State:
                             telemetry[k] = st[k]
                     except Exception:
                         pass
+            cost_fields = cost_state_fields(client)
             profile_models = {}
             if cfg:
                 for name, body in (cfg.profiles or {}).items():
@@ -2812,6 +2838,11 @@ class State:
                 # telemetry footer + drawer, calibration badges, and the
                 # planner profile the topbar's orchestrator badge names
                 "telemetry": telemetry,
+                # hosted cost pill (WP-8006): warm/cold cache TTL plus live
+                # session/subagent dollar spend, all in-memory.
+                "cache_ttl": cost_fields["cache_ttl"],
+                "session_cost_usd": cost_fields["session_cost_usd"],
+                "subagent_cost_usd": cost_fields["subagent_cost_usd"],
                 "calibration": calibration,
                 "folds": self.folds,
                 "planner_profile": (str((getattr(cfg, "roles", None) or {})

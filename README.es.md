@@ -1,35 +1,38 @@
 🌐 [English](README.md) | **Español**
 
+<p align="center">
+  <img src="pedacito/gui/static/icons/pedacito.png" alt="Pedacito" width="96" />
+</p>
+
 # Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.7.0-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.8.0-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
 ![EN / ES](https://img.shields.io/badge/Docs-EN%20%2F%20ES-orange)
 
-**Pedacito** (`pdc`) es un agente de programación con IA, local primero, pensado para los modelos que puedes
-ejecutar en la GPU que ya tienes, de 4B a 27B parámetros. Corta tu código en piezas pequeñas y
-con límites precisos, de modo que un modelo pequeño lee y edita solo las líneas que importan, en lugar de
-necesitar un modelo de frontera con una ventana de 200k tokens.
+**Pedacito** (`pdc`) es un arnés de programación con IA, local primero, y orquestador especialista multimodelo diseñado para GPUs locales (desde modelos densos de 4B hasta modelos MoE dispersos de 35B+), servidores de inferencia en LAN/Tailscale y modelos alojados de frontera opcionales — todo en un núcleo puro de Python 3.11+ sin Node.js. Corta tu código en piezas pequeñas y con límites precisos para que los modelos locales lean y editen solo las líneas que importan.
 
-- **Servidores locales e híbridos:** LM Studio, Ollama, Lemonade Server, llama.cpp, vLLM, Strata/Avalon
-  y cualquier endpoint compatible con OpenAI.
-- **Modelos alojados cuando quieras:** Claude, ChatGPT, DeepSeek, Qwen, Gemini y OpenRouter para planificar,
-  verificar o escalar, con un tope de gasto.
-- **Seguro por defecto:** escaneo de secretos, sandbox del sistema operativo y checkpoints a los que puedes volver.
+### Capacidades principales
 
-![Espacio de trabajo de la GUI de Pedacito: chat con un diff preparado, paneles de actividad y plan en vivo, el compositor con Auto-route, Post-edit verify y Creative, y la barra de telemetría](docs/assets/gui-workspace.png)
+1. **Cada interfaz, un solo motor:** Aplicación de escritorio nativa independiente (`pedacito[desktop]` con `pywebview` en Windows, macOS y Linux), GUI web sin compilación, TUI en pantalla dividida sin dependencias, CLI de un solo comando, daemon de sesiones headless y puentes `rpc`/`acp` para VS Code y Zed.
+2. **Diseñado para modelos locales, LAN/Tailscale e híbridos:** Recuperación acotada por AST e indexación multirepo en SQLite FTS5, calibración automática de modelos, enrutamiento especialista **✦ Auto-delegate**, compactación **EoCC** con prefijo caliente, orquestación de VRAM entre servidores (LM Studio, Ollama, Lemonade Server, llama.cpp, vLLM, Strata/Avalon) y minimización del costo alojado con topes de gasto (Claude, OpenAI, DeepSeek, Qwen, Gemini, OpenRouter).
+3. **Transparente, revisable y extensible:** Compositor de chat unificado (Ask / Task / Auto-route / Plan + cajón `? Help`), Inspector de Trazas de Ejecución, Inspector del Presupuesto del Prompt, revisión por bloque preparado, árbol de checkpoints con reversión, Modo Creador (`pedacito create-skill`), DAG de auditoría de seguridad (`pedacito audit`) y DAGs de flujos de trabajo y personas declarativas.
+4. **Seguro y sin conexión por defecto:** Sandbox del sistema operativo en Linux, macOS y Windows (`win_restricted`), escaneo de secretos salientes, configuraciones de proyecto sujetas a confianza, voz local opcional (`pedacito[voice]`), 7 idiomas de interfaz (EN, ES, FR, DE, PT-BR, JA, ZH) con documentación completa en EN y ES.
 
-![TUI de Pedacito en pantalla dividida: transcripción junto a la barra lateral Activity & Plan, con el medidor de contexto y el selector de idioma EN|ES en el encabezado](docs/assets/tui-split.png)
+![Espacio de trabajo de la GUI de Pedacito v0.8.0: Compositor de chat unificado con píldoras de modo Ask/Task/Auto-route/Plan, ✦ Auto-delegate, paneles Activity/Trace/Plan/Files, revisión de diff preparado y barra de telemetría en vivo](docs/assets/gui-workspace.png)
+
+![TUI de Pedacito v0.8.0 en pantalla dividida: transcripción junto a la barra lateral Activity & Plan, medidor de contexto y selector de idioma EN|ES en el encabezado](docs/assets/tui-split.png)
 
 ## Inicio rápido en 30 segundos
 
 ```bash
-pip install pedacito                 # Windows: py -m pip install pedacito
-pdc gui ~/code/your-project          # browser control panel
-pdc tui ~/code/your-project          # split-screen terminal
-pdc ask "where is login handled?"    # one-shot CLI, from the project folder
+pip install pedacito                 # CLI, TUI y GUI web base (Windows: py -m pip install pedacito)
+pip install "pedacito[desktop]"      # app de escritorio nativa independiente opcional (pywebview)
+pdc gui ~/code/your-project          # app de escritorio nativa (o panel de control en navegador)
+pdc tui ~/code/your-project          # terminal en pantalla dividida
+pdc ask "where is login handled?"    # CLI de un solo comando, desde la carpeta del proyecto
 ```
 
 Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp). Luego, en la GUI abre
@@ -58,6 +61,28 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp).
 
 Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
 
+## Novedades en 0.8.0
+
+**v0.8.0** añade un inspector de trazas de ejecución, el modo creador y un DAG de auditoría de
+seguridad, dictado local opcional y reanudación automática tras límites de tasa, compactación EoCC
+con bandas de modelo según el tamaño, minimización del costo alojado, un compositor de chat
+unificado y paridad de documentación y de idiomas en las siete lenguas de la interfaz. El núcleo
+sigue siendo Python puro 3.11+:
+
+| Función | Resumen | Enlace a la documentación |
+|---|---|---|
+| **Inspector de trazas de ejecución (v0.8.0)** | El panel Trace de la GUI muestra una ejecución como un árbol de tramos en vivo (turnos, prompts, llamadas al LLM, herramientas, controles, compactaciones, autopsia), con marcadores de prefijo KV y cargas útiles redactadas. Solo lee registros locales. | [USAGE.md](docs/es/USAGE.md#inspector-de-trazas-de-ejecución) |
+| **Modo creador y `pdc audit` (v0.8.0)** | `pedacito create-skill` escribe una skill, un comando, un hook o un codemod validado, auditado y evaluado antes de recargarse. `pedacito audit` ejecuta un escaneo previo determinista y luego el DAG de revisión de seguridad; `--fix` aplica solo los hallazgos seleccionados dentro de un worktree aislado. `pedacito package eval` es un alias de `pedacito pkg eval`. | [USAGE.md](docs/es/USAGE.md#modo-creador-y-create-skill) |
+| **Voz local y reanudación tras límites de tasa (v0.8.0)** | El dictado opcional `pedacito[voice]` y `/voice` funcionan por completo sin conexión; `whisper_cpp_bin` está sujeta a confianza. `auto_resume_rate_limits` reanuda una tarea alojada limitada cuando termina su espera. | [USAGE.md](docs/es/USAGE.md#voz-local) |
+| **EoCC, SAC y bandas de tamaño (v0.8.0)** | EoCC pliega los turnos antiguos en un resumen de traspaso determinista con un prefijo `messages[0:2]` byte a byte idéntico. `tiers.py` define las bandas `<=14b`, `15b-39b`, `40b+` y `hosted`, y separa los parámetros totales y activos de los MoE. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#eocc-y-sac) |
+| **Minimización del costo alojado (v0.8.0)** | `cost_optimization`, `service_tier`, `provider_plan` y `hosted_scratch_threshold_chars` conservan la caché caliente, vuelcan la salida prolija y nunca limitan un plan de tarifa plana. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#escalera-de-costo-alojado) |
+| **Compositor de chat unificado (v0.8.0)** | Un solo compositor envía cada mensaje a Ask, Task, Auto o Plan, con píldoras de modo, `/chat-mode` y el cajón **? Help**. Las preguntas de solo lectura nunca editan archivos en silencio. | [USAGE.md](docs/es/USAGE.md#compositor-de-chat-unificado) |
+| **Documentación, idiomas y coherencia de versión (v0.8.0)** | Los 14 ajustes nuevos están documentados y reflejados en EN y ES. Los siete catálogos de la interfaz comparten el mismo conjunto de claves. La versión es `0.8.0`. | [CONFIG.md](docs/es/CONFIG.md#ajustes-de-v080) |
+| **Paridad de calibración, benchmark y escritorio (v0.8.0)** | Sincronización automática de calibración, scorecards estratificados de benchmark, paridad de endpoints Tailscale/LAN y pulido de la app de escritorio nativa `pywebview` en Windows, macOS y Linux. | [USAGE.md](docs/es/USAGE.md#funciones-de-v080) |
+
+<details>
+<summary>Versiones anteriores (v0.3.0 – v0.7.0)</summary>
+
 ## Novedades en 0.7.0
 
 **v0.7.0** añade curación de trayectorias y ajuste fino/destilación opcional, herramientas abiertas de clasificación para modelos pequeños, caché KV de prefijo persistente y optimizaciones de inferencia, endurecimiento de escritorio en Linux, sincronización en vivo de calibración en Ajustes, mejoras en `how` con modelos alojados y acceso externo de solo lectura controlado por permisos — manteniendo una instalación base en Python puro sin dependencias de ML ni WebView:
@@ -66,6 +91,7 @@ Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para
 |---|---|---|
 | **Datasets, entrenamiento y destilación (v0.7.0)** | `pedacito dataset` filtra, deduplica, redacta y divide trayectorias verificadas (`chatml`, `sharegpt`, `tool_calls`). `pedacito train` planifica/ejecuta QLoRA mediante extras opcionales (`unsloth`, `mlx`, `llama_factory`, `axolotl`) con compuertas de licencia, VRAM y eval. `pedacito distill` ejecuta destilación con tope de gasto (`distill_max_cost_usd`) en trayectorias locales verificadas. | [USAGE.md](docs/es/USAGE.md#la-cli-de-un-vistazo) |
 | **Clasificación abierta de modelos pequeños (v0.7.0)** | `pedacito bench submit` empaqueta envíos redactados (`pass@1`, primera aplicación limpia, tokens/resuelto, tiempo, % acierto KV, VRAM pico, `provenance_sha256`), importa JSON de `aider`/`opencode`/`claude-code`/`generic` con `--import-harness`, renderiza `--table` sin conexión e incluye `bench_container/`. | [USAGE.md](docs/es/USAGE.md#envíos-abiertos-de-clasificación) |
+| **✦ Auto-delegate (enrutamiento por especialista)** | `auto_route_specialties` opcional envía cada tarea al perfil de modelo cuyos `specialties` le encajan mejor, cambiando en los límites de las tareas. Actívalo con `--auto-delegate` / `--no-auto-delegate` (`--auto-route` / `--no-auto-route` siguen funcionando como alias) o con el comando TUI `/auto-delegate` (alias `/auto-route`). Es distinto de la píldora Auto-route de modo de chat. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#enrutamiento-automático-por-especialista) |
 | **Caché KV persistente y optimización (v0.7.0)** | `kv_cache_persist` opcional guarda/restaura slots KV de llama.cpp (`<sha256[:16]>.bin` sobre `messages[0:2]`). `draft_model`/`draft_profile` y `prefix_affinity_routing` opcionales añaden decodificación especulativa con telemetría y enrutamiento por afinidad; `pedacito profile --advise` recomienda `-ngl`, `-ctk`/`-ctv`, `-fa` y `--n-cpu-moe` sin conexión. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md#caché-kv-de-prefijo-persistente-y-optimización-de-inferencia-v070) |
 | **Escritorio en Linux reforzado (v0.7.0)** | `pedacito[desktop]` incluye `pywebview[qt]>=5.0` en Linux junto con extras `desktop-qt` / `desktop-gtk`, una sonda previa con diagnósticos claros, menú contextual Qt/GTK reforzado y respaldo automático al navegador. | [INSTALLATION.md](docs/es/INSTALLATION.md#instalar) |
 | **Calibración en vivo e `inkling` (v0.7.0)** | Ajustes en la GUI sincroniza el estado de calibración en vivo, añade el selector **Calibrar múltiples** en los 7 idiomas de interfaz y suma preajustes de familia/GGUF para `inkling`. | [CONFIG.md](docs/es/CONFIG.md#caché-kv-de-prefijo-persistente-y-decodificación-especulativa) |
@@ -213,6 +239,8 @@ Notas completas: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 | **Anclaje con `@`** | Escribe `@file.py` o `@Class.method` en un prompt para fijar ese código exacto en cada fase de la ejecución. | [Fijar contexto](docs/es/USAGE.md#fijar-contexto-con-) |
 | **Árbol de checkpoints** | Cada ejecución genera un checkpoint. Inspecciona cada cambio como un diff unificado y luego vuelve atrás con `pdc undo` o `pdc checkout`. | [Checkpoints y reversión](docs/es/SECURITY.md#pilar-4-registro-de-auditoría-inmutable-y-viaje-en-el-tiempo) |
 | **Enrutamiento híbrido** | Un modelo arquitecto potente planifica una tarea y un editor local rápido la implementa. En una sola GPU, el servidor del arquitecto se expulsa entre las dos etapas. | [Enrutamiento híbrido](docs/es/ARCHITECTURE.md#enrutamiento-híbrido-un-arquitecto-planifica-un-editor-implementa) |
+
+</details>
 
 ## Contribuir
 

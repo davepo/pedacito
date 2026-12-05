@@ -74,7 +74,7 @@ La interfaz de Pedacito está disponible en inglés y español, y en traduccione
 | **Enrutamiento de roles** | Envía el trabajo de planificador, verificador o escalamiento a un perfil distinto, por trabajo o por proyecto | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#enrutamiento-de-roles-híbrido-local--nube) |
 | **Asistente Auto-Tune** | Responde cuatro preguntas sobre tu hardware y tu base de código, previsualiza los presupuestos y luego aplícalos | [../../QUICKSTART.es.md](../../QUICKSTART.es.md#parte-a-la-gui) |
 | **Razonamiento por perfil** | Activa o desactiva el razonamiento para cada perfil de modelo, desde la GUI o con `disable_thinking` | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#razonamiento-por-perfil) |
-| **Benchmarks de modelos** | Seis proyectos pequeños con una rúbrica oculta de evaluación, puntuados por perfil, incluida una prueba de dibujo SVG paramétrico cuyo resultado se muestra en línea, para que puedas comparar modelos en tu propio hardware | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#compara-modelos-con-los-benchmarks-de-diagnóstico) |
+| **Benchmarks de modelos** | Ocho proyectos pequeños con una rúbrica oculta de evaluación, puntuados por perfil —incluidos `sqlite_ledger_cli`, `canvas_3d_viewer` y una prueba de dibujo SVG paramétrico cuyo resultado se muestra en línea—, para que puedas comparar modelos en tu propio hardware | [../../MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md#compara-modelos-con-los-benchmarks-de-diagnóstico) |
 | **Arquitecto de prompts** | `✦ Refine Prompt` convierte una idea de una línea en una especificación consciente del repositorio con archivos objetivo fijados y firmas de interfaz. `↶ Undo Refine` restaura tu texto | [../../TECHNIQUES.es.md](../../TECHNIQUES.es.md) |
 | **Contratos de interfaz** | Auto fija las firmas públicas del proyecto en cada paso, y verifica las importaciones entre archivos y la aridad de las llamadas antes de que corran las pruebas | [../../TECHNIQUES.es.md](../../TECHNIQUES.es.md) |
 | **Compuerta estática** | Una verificación rápida de nombres no definidos y sintaxis (`ruff` F821 y E999, con una alternativa en Python puro) se ejecuta antes de cualquier subproceso de pruebas | [../../TECHNIQUES.es.md](../../TECHNIQUES.es.md) |
@@ -90,7 +90,7 @@ La interfaz de Pedacito está disponible en inglés y español, y en traduccione
 | **Lecciones de reparación** | Una reparación que corrige una verificación fallida deja una lección sin duplicados y específica del repositorio en `.pedacito/micro_facts.json`; una lección que un directorio comprueba dos veces se promueve a una regla con alcance de ruta administrada automáticamente (`.pedacito/rules/auto_*.md`) que solo aparece cuando el modelo lee ese directorio | [Lecciones de reparación](ARCHITECTURE.md#lecciones-de-reparación-y-trampas-del-repositorio) |
 | **Ediciones a nivel de símbolo y renombrado** | Reemplaza una función completa por su nombre sin repetir su texto antiguo, o renombra un símbolo en todo el proyecto sin llamada al modelo (`pedacito rename`) | [Edición](ARCHITECTURE.md#edición-buscarreemplazar-no-diffs) |
 | **JSON impuesto por el motor y enrutamiento con scout** | Los pasos de búsqueda están restringidos por el soporte de esquema JSON del servidor, y `scout_profile` envía las búsquedas a un modelo rápido mientras el modelo grande planifica y edita | [Guía de modelos](../../MODEL_GUIDE.es.md#dual-gpu--dual-model-enrutamiento-scout--arquitecto-scout_profile) |
-| **Enrutamiento automático por especialista** | `auto_route_specialties` envía cada tarea al perfil cuyas etiquetas de especialidad le encajan mejor (código, UI/SVG, matemáticas, ...), solo en los límites de las tareas, con una transferencia limpia de VRAM en un servidor local; `pedacito calibrate` detecta las etiquetas | [Enrutamiento por especialista](ARCHITECTURE.md#enrutamiento-automático-por-especialista) |
+| **✦ Auto-delegate** (enrutamiento por especialista) | `auto_route_specialties` envía cada tarea al perfil cuyas etiquetas de especialidad le encajan mejor (código, UI/SVG, matemáticas, ...), solo en los límites de las tareas, con una transferencia limpia de VRAM en un servidor local; `pedacito calibrate` detecta las etiquetas | [Enrutamiento por especialista](ARCHITECTURE.md#enrutamiento-automático-por-especialista) |
 | **Insignias de calibración y telemetría en vivo** | Los perfiles muestran insignias ✓ Calibrated / ⚠ stale / ○ Not calibrated / ☁ Hosted; `calibrate --all` mide cada modelo local por turno; un pie de la GUI y una cinta de la CLI siguen en vivo el uso de contexto, los tokens, la velocidad y los aciertos de caché | [Medición y mantenimiento](#medición-y-mantenimiento) |
 
 ### El espacio de trabajo de la GUI
@@ -121,7 +121,7 @@ adicionales, así que funciona sin conexión. Ejecuta el mismo motor que los com
   ejecución de Task/Auto/New: el ojo de un diseñador, muestreo más cálido y reescrituras de HTML/CSS
   de archivo completo. Con él desactivado, las tareas de diseño se siguen detectando automáticamente (`creative_auto`).
   Consulta [Modo creativo / de diseño](#modo-creativo--de-diseño).
-- Los interruptores del compositor **✦ Auto-route** (enrutamiento por especialista) y **Post-edit verify** (ejecuta `auto_verify` tras cada tarea Auto) viven ahora junto a **✨ Creative**, debajo del cuadro de texto, y ya no en la barra superior; la barra superior se mantiene despejada con el selector `EN | ES`.
+- Los interruptores del compositor **✦ Auto-delegate** (delegación a modelos especialistas, distinta de la píldora Auto-route de modo de chat) y **Post-edit verify** (ejecuta `auto_verify` tras cada tarea Auto) viven ahora junto a **✨ Creative**, debajo del cuadro de texto, y ya no en la barra superior; la barra superior se mantiene despejada con el selector `EN | ES`.
 - **Project ▾ → 🎨 Generate image…** abre un diálogo para generar imágenes con tu perfil de imagen (consulta [Generación local de imágenes](#generación-local-de-imágenes)).
 - **Changes** muestra las ediciones propuestas como código antiguo y nuevo lado a lado, con
   aceptar, rechazar o editar a mano por archivo.
@@ -130,7 +130,8 @@ adicionales, así que funciona sin conexión. Ejecuta el mismo motor que los com
   Consulta [Seguridad y confianza](SECURITY.md).
 - **Settings** edita tus perfiles, cada ajuste, el asistente Auto-Tune, los servidores
   MCP con nombre y el archivo de configuración sin procesar, sin borrar tus comentarios.
-- **Benchmarks** ejecuta los seis proyectos de diagnóstico contra cualquier perfil. El
+- **Benchmarks** ejecuta los ocho proyectos de diagnóstico (incluidos
+  `sqlite_ledger_cli` y `canvas_3d_viewer`) contra cualquier perfil. El
   resultado del SVG del pelícano se dibuja en línea en su tarjeta de puntuación.
 - **Project ▾** contiene las acciones del proyecto: **Rename symbol…** renombra un identificador
   en todo el proyecto sin llamada al modelo, y muestra los diffs por archivo antes de
@@ -177,6 +178,9 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 
 | Comando | Qué hace |
 |---|---|
+| `pedacito audit [PROJECT] [--offline] [--fix ID ...] [--severity LEVEL] [--max-cost USD] [--max-minutes M] [--json]` | Revisión de seguridad: un escaneo previo determinista (`--offline` no hace llamadas al modelo) y luego el DAG de revisión de seguridad multiagente. `--fix` aplica solo los hallazgos seleccionados, dentro de un worktree de git aislado. Ver [Auditoría de seguridad con pdc audit](#auditoría-de-seguridad-con-pdc-audit) |
+| `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--scope project\|user] [--prompt TEXT \| --from-chat] [--dry-run] [--json]` | Modo creador: escribe un paquete validado de skill, comando, hook o codemod, y lo audita y evalúa antes de recargarlo. Ver [Modo creador y create-skill](#modo-creador-y-create-skill) |
+| `pedacito package eval NAME_OR_PATH [--offline \| --live] [--tasks ID ...] [--json]` | Alias de `pedacito pkg`: evalúa el costo en prompt y los disparadores de un paquete (ver [Diagnóstico de skills y evaluación de paquetes](SKILLS_AND_TOOLS.md#diagnóstico-de-skills-y-evaluación-de-paquetes)) |
 | `pedacito gui [PROJECT]` | Abre el panel de control en el navegador (o el shell de escritorio nativo pywebview cuando `pedacito[desktop]` está instalado; `--browser` fuerza el navegador, `--desktop` solicita el shell) |
 | `pedacito setup [--offline BUNDLE_DIR] [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]` | Asistente guiado de primera ejecución: inspecciona el hardware (etiquetando la VRAM desconocida como `"unknown"`), recomienda modelos `tiny`/`small`/`medium` sin conexión, ejecuta `models pull`/`serve` con consentimiento, escribe la configuración, autocalibra y ejecuta una prueba rápida opcional. `--offline` verifica primero un paquete, no descubre servidores, omite pull/serve/calibración y fija `check_for_updates = false` y `auto_refresh_model_catalog = false` para cero llamadas de red |
 | `pedacito bundle create OUT_DIR [--include-wheels] [--json]` | Crea un paquete sin conexión: documentación, idiomas EN/ES, metadatos de gramáticas de parsers, metadatos de paquetes de prompts/modelos y wheels locales opcionales, con un `bundle-manifest.json` SHA-256 |
@@ -189,7 +193,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito models refresh` | Actualiza ahora la caché del catálogo models.dev (ventanas de contexto y precios de proveedores alojados); si la descarga falla, se conserva la caché anterior |
 | `pedacito config --check` | Prueba la conexión y la generación. `--doctor` también sondea la salida estructurada y muestra el entorno resuelto del proyecto. `--setup` ejecuta la configuración inicial; `--upgrade [--dry-run]` agrega a tu archivo las opciones recién documentadas |
 | `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]]` | Alias de `pedacito config --doctor`: sondas de modelo/salida estructurada más el sandbox, el comando de pruebas detectado y el entorno resuelto sin conexión (intérprete, PATH, gestor de paquetes, evidencia). La detección nunca ejecuta un gestor de entornos. `--bundle` escribe un ZIP de diagnóstico determinista y redactado, y sale sin conectar; no incluye código fuente, `.env` ni secretos sin procesar |
-| `pedacito calibrate` | Mide el modelo activo (o los perfiles locales con `--all`) y guarda una tarjeta de modelo que ajusta los valores por defecto. Los modelos alojados se rechazan |
+| `pedacito calibrate` | Mide el modelo activo (o los perfiles locales con `--all`) en las sondas de especialidad (`coding_logic`, `frontend_ui`, `3d_graphics_svg`, `general_use`, además de SQL, matemáticas, traducción, pruebas y planificación), emite advertencias de contexto pequeño cuando hace falta y guarda una tarjeta de modelo que ajusta los valores por defecto. Los modelos alojados se rechazan |
 | `pedacito profiles [--recommend]` | Lista los perfiles con sus puntuaciones y sugiere enrutamiento de roles |
 | `pedacito profile [--show\|--run\|--reset]` | Muestra la instantánea de hardware, la última sonda de velocidad y el auto-ajuste activo; `--run` fuerza una sonda, `--reset` descarta las mediciones en caché |
 | `pedacito ask PROJ -t "..."` | Ejecuta una tarea. Simulación por defecto. Agrega `--review`, `--apply`, `--plan`, `--refine`, `--continue` (reanuda la sesión ask más reciente), `--jsonl`, `--json` o `--persona NAME` ([personas](#personas)) |
@@ -203,7 +207,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Muestra el presupuesto y la procedencia del prompt de una ejecución: orden de secciones, conteos de tokens, método de conteo, hashes y disposiciones. `--compare` compara ids/hashes/conteos con una ejecución anterior; nunca muestra texto del prompt |
 | `pedacito new DIR -t "..."` | Inicia un proyecto desde cero |
 | `pedacito chat PROJ [--resume [ID]] [--persona NAME]` | Sesión interactiva que mantiene caliente el índice; reanuda la sesión SessionStore más reciente o una coincidente. (`--rpc` convierte la sesión en un protocolo de máquina; `--persona` aplica una [persona](#personas)) |
-| `pedacito tui PROJ` | TUI en pantalla dividida: transcripción, barra lateral de actividad/plan en vivo y un pie de telemetría con Context Meter / consumo de tokens / tok/s. `Shift+Tab` activa Plan Mode; están disponibles `/tree`, `/fork`, `/clone`, `/rewind`, `/plan` y `/goal`; `--headless` permite usarla en scripts; `--screen-reader` da salida lineal para lectores de pantalla ([detalles](#modo-lector-de-pantalla)) |
+| `pedacito tui PROJ` | TUI en pantalla dividida: transcripción, barra lateral de actividad/plan en vivo y un pie de telemetría con Context Meter / consumo de tokens / tok/s. `Shift+Tab` activa Plan Mode; están disponibles `/tree`, `/fork`, `/branch` (alias `/switch`), `/clone`, `/rewind`, `/plan` y `/goal`; `--headless` permite usarla en scripts; `--screen-reader` da salida lineal para lectores de pantalla ([detalles](#modo-lector-de-pantalla)) |
 | `pedacito rpc [PROJ]` | JSONL-RPC por stdin/stdout para editores y otros agentes: una petición por línea, eventos en streaming, dirección, avisos de permiso, cancelación; el índice, los perfiles y la sesión permanecen calientes todo el tiempo |
 | `pedacito acp [PROJ]` | Protocolo Agent Client Protocol (JSON-RPC 2.0) por stdin/stdout: `initialize` (anuncia el protocolo `0.5.2` y sus capacidades), `session/new`, `session/prompt` con bloques de texto, `@file` e imagen, notificaciones `session/update` y respuestas de `session/request_permission`; el mismo motor caliente que `rpc` |
 | `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Daemon headless solo en loopback: un índice caliente y leases de modelo compartidos por sesiones de espacio de trabajo aisladas, con control HTTP/SSE, Blackboard y endpoints opcionales de Permission Relay. Autenticado con bearer token; `--channels` selecciona canales de retransmisión configurados |
@@ -242,7 +246,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito fix-ci [PROJECT] [--pr NUM] [--run-id ID] [--log FILE] [--worktree] [--dry-run] [--json]` | Lee un registro de CI fallido, lo diagnostica y con `--worktree` prepara una corrección acotada en un worktree aislado y una propuesta redactada. Nunca confirma ni hace push |
 | `pedacito index`, `map`, `files`, `cost` | Construyen e inspeccionan el índice. No necesitan llamada al modelo, salvo los resúmenes de `index` |
 | `pedacito eval` | Puntúa el arnés sobre repositorios de prueba. Usa `--baseline` como compuerta de regresión |
-| `pedacito bench [BENCHMARK\|all]` | Ejecuta la suite de benchmarks de diagnóstico de seis proyectos y la rúbrica oculta de evaluación. `--list` y `--recent` no necesitan modelo; `--json` y `--strict` encajan en CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` mide el scorecard estratificado multilenguaje |
+| `pedacito bench [BENCHMARK\|all]` | Ejecuta la suite de benchmarks de diagnóstico de ocho proyectos (incluidos `sqlite_ledger_cli` y `canvas_3d_viewer`) y la rúbrica oculta de evaluación. `--list` y `--recent` no necesitan modelo; `--json` y `--strict` encajan en CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` mide el scorecard estratificado multilenguaje |
 | `pedacito bench compare BASELINE CURRENT` | Compara dos scorecards de eval escritas con `pedacito eval --scorecard`: salida 0 aprobado, 1 regresión, 2 inválido o no comparable. No necesita modelo; `--max-prompt-growth` vale 0 por defecto y `--strict` (o `--tolerance 0`) falla ante cualquier caída de la tasa de aprobados |
 | `pedacito bench submit (--from-run ARCHIVO \| --import-harness NOMBRE ARCHIVO) [--out ARCHIVO] [--table] [--json]` | Crea, valida, redacta y escribe un envío abierto de clasificación (`pass@1`, primera aplicación limpia, tokens por tarea resuelta, reloj de pared, aciertos de caché KV y VRAM máxima) con la procedencia del modelo, cuantización, GPU y arnés. `--import-harness` adapta JSON de `aider`, `opencode`, `claude-code` o `generic`; `--table` muestra una tabla comparativa entre arneses sin escribir. Totalmente sin conexión |
 | `pedacito tune [PROJECT] --from-traces [--optimize] [--apply] [--tier TIER] [--min-delta FLOAT] [--json]` | Insights de trayectorias sin conexión más un diff de skill/prompt con puerta de evaluación: simulacro por defecto, `--apply` escribe, solo `.md`/`.txt` bajo `.pedacito/skills/` o `.pedacito/prompts/` (nunca `.py`) |
@@ -436,6 +440,115 @@ La GUI expone la misma vista de solo lectura en la pestaña **🧪 Prompt** del
 panel Workspace (`GET /api/prompt/report`), acotada a la sesión actual. Elige
 una ejecución (y opcionalmente otra para comparar) para ver la tabla de
 secciones, las entradas podadas y la diferencia de solo metadatos.
+
+## Funciones de v0.8.0
+
+La versión 0.8.0 añade una vista de trazas de ejecución, el modo creador, un DAG de
+auditoría de seguridad, dictado local opcional, reanudación automática tras límites de
+tasa, el compositor de chat unificado y la compactación EoCC con valores según el
+tamaño del modelo. Todos los ajustes mencionados aquí figuran en
+[CONFIG.md](CONFIG.md#ajustes-de-v080).
+
+### Inspector de trazas de ejecución
+
+El panel **Trace** del espacio de trabajo de la GUI muestra una ejecución como un árbol de
+tramos en vivo y con búsqueda: turnos, prompts, llamadas al LLM, herramientas, controles,
+compactaciones y el veredicto de la autopsia. Elige una ejecución en el selector Run (Last
+run es la predeterminada), filtra por tipo (LLM, Tools, Gates, Compaction, Errors) o busca
+en tramos, cargas útiles y hashes.
+
+Cada tramo muestra su duración, los conteos de tokens y el límite del prefijo KV, es decir,
+el punto donde termina el prefijo de prompt en caché. La carga útil se redacta antes de
+mostrarse. La vista lee solo los registros locales y no hace ninguna llamada al modelo.
+**Informe de depuración** guarda un informe redactado que copias o compartes tú; no se envía nada.
+
+### Modo creador y create-skill
+
+`pedacito create-skill NAME` convierte una descripción en un paquete validado. Pasa la
+descripción con `--prompt TEXTO`, o envíala por tubería con `--from-chat`.
+
+```bash
+pedacito create-skill review-helper --prompt "Revisa los diffs en busca de pruebas faltantes"
+pedacito create-skill rename-helper --kind codemod --prompt "renombra foo a bar" --dry-run
+pedacito create-skill notes --scope user --from-chat --json
+```
+
+- El paquete solo se escribe dentro de `.pedacito/packages/NAME` (o en el almacén de
+  paquetes del usuario con `--scope user`), con las mismas comprobaciones de contención que
+  cualquier otra escritura.
+- Cada artefacto pasa la auditoría del paquete y una evaluación sin conexión antes de
+  recargarse. Las skills y los comandos que solo contienen prompts se recargan si el veredicto es limpio.
+- El código generado nunca se importa ni se ejecuta. Un hook o un codemod marca
+  `requires_trust`, así que permanece inerte hasta que ejecutes `pedacito trust`.
+- `--dry-run` valida y previsualiza sin escribir nada.
+- En la TUI, `/create-skill NAME [--kind K] [--scope S]` ejecuta el mismo flujo.
+
+### Auditoría de seguridad con pdc audit
+
+`pedacito audit` (forma corta `pdc audit`) revisa un repositorio en dos etapas.
+
+```bash
+pdc audit . --offline          # escaneo previo determinista, sin llamadas al modelo
+pdc audit .                    # añade el DAG de revisión de seguridad, acotado por --max-cost y --max-minutes
+pdc audit . --severity high --json
+pdc audit . --fix F-001        # aplica un hallazgo seleccionado en un worktree aislado
+```
+
+El escaneo previo de solo lectura siempre se ejecuta primero. El DAG proviene del paquete
+inicial `pedacito-security-audit` y solo se ejecuta si pasa la comprobación D14 para ejecución
+desatendida. `--fix` aplica solo los identificadores que indiques, dentro de un worktree de git
+separado. Tu rama nunca se edita: revisa ese diff de worktree y fusiónalo tú mismo. Cada error,
+cada cadena de evidencia y cada diff se redactan antes de mostrarse.
+
+### Voz local
+
+El dictado es local. Instala el extra opcional o indica un binario de whisper.cpp:
+
+```bash
+pip install "pedacito[voice]"          # backend faster-whisper
+```
+
+- `voice_backend` elige `auto`, `faster-whisper`, `whisper-cpp` u `off`. `voice_model` elige el
+  tamaño de Whisper (`tiny`, `base`, `small` o `medium`).
+- `whisper_cpp_bin` indica un ejecutable de whisper.cpp. Está sujeto a confianza: el
+  `.pedacito.toml` de un proyecto no puede establecerlo sin `pedacito trust`.
+- En el compositor del chat, **🎤 Dictar** empieza a grabar al primer toque y se detiene al
+  segundo. La transcripción se añade al borrador y nunca se envía por sí sola.
+- `/voice WAV` en la TUI transcribe un archivo WAV local.
+
+El audio nunca sale de la máquina, y los paquetes opcionales solo se cargan cuando usas la voz.
+
+### Reanudación automática tras límites de tasa
+
+Cuando un proveedor alojado limita una ejecución, el chat muestra un aviso **Límite de tasa
+alcanzado** con una cuenta regresiva. Las esperas cortas se esperan en línea; las largas dejan
+la tarea en pausa. Marca **Continuar automáticamente cuando se restablezcan los límites** para
+reanudar la tarea cuando termine la espera. El ajuste es `auto_resume_rate_limits` y viene
+desactivado por defecto. Una tarea en pausa conserva su entrada en el diario, así que un
+reinicio aún puede reanudarla.
+
+### Compositor de chat unificado
+
+Un solo compositor atiende cada mensaje. En **auto-ruta** elige Ask, Task, Auto o Plan según la
+redacción y según la banda del modelo. Haz clic en una píldora de modo para fijar el modo. En la
+TUI, `/chat-mode [auto-route|ask|task|auto|plan]` muestra o cambia la píldora.
+`unified_chat_default_mode` define el modo inicial.
+
+- Una pregunta de solo lectura nunca edita archivos ni ejecuta comandos. Pasar a cambios o a la
+  ejecución de shell pasa por `PolicyEngine` y `permission_mode`, así que el agente pregunta primero.
+- Pulsa **? Help** (o escribe `/how PREGUNTA` en la TUI) para obtener una respuesta que no entra en
+  el hilo del chat.
+
+### Compactación, bandas de tamaño y costo alojado
+
+- **EoCC** está activada por defecto. Los turnos antiguos se pliegan en un único resumen de traspaso
+  cuando el contexto se acerca a su límite. `compaction_regime = "sac"` activa el estado semántico
+  experimental, y `"legacy"` restaura el plegado solo al desbordar.
+- **Bandas de tamaño**: las elige `pedacito/tiers.py`: `<=14b`, `15b-39b`, `40b+` y `hosted`. El
+  contexto y los resultados de calibración pesan más que el número de parámetros.
+- **Costo alojado**: `cost_optimization`, `service_tier`, `provider_plan` y
+  `hosted_scratch_threshold_chars` controlan el gasto. Los servidores locales nunca se limitan, y un
+  `provider_plan` de tarifa plana nunca se degrada.
 
 ## Funciones de v0.7.1
 
@@ -828,7 +941,7 @@ Otras opciones útiles: `--steps N` (límite de búsquedas), `--strict` (sale co
 aplicó ediciones pero dejó un bloque de edición fallido o pruebas afectadas que siguen fallando
 tras las rondas de reparación), `--model`, `--url`, `--profile`,
 `--role planner=big` (enruta un trabajo a otro perfil en esta ejecución),
-`--auto-route` / `--no-auto-route` (enrutamiento por especialista por ejecución; consulta
+`--auto-delegate` / `--no-auto-delegate` (delegación a especialistas por ejecución; `--auto-route` / `--no-auto-route` siguen funcionando como alias de compatibilidad; consulta
 [Enrutamiento automático por especialista](ARCHITECTURE.md#enrutamiento-automático-por-especialista)),
 `--creative` (modo Builder creativo/de diseño en esta ejecución; consulta
 [Modo creativo / de diseño](#modo-creativo--de-diseño)),
@@ -1217,7 +1330,7 @@ no confiable, la lectura de un archivo sensible o un comando de shell preguntan 
 
 Comandos slash: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
 `/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,
-`/profiles`, `/model ID`, `/auto-route [on|off]`, `/think [on|off]`,
+`/profiles`, `/model ID`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [on|off]`,
 `/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
 `/skill NAME`, `/skill-doctor`, `/btw PREGUNTA` (`/btw` reabre, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme`, `/pin`, `/rules`,
@@ -1239,7 +1352,10 @@ ramas, ids de turnos y enlaces a checkpoints. Hasta que la primera ejecución de
 `ask`/`chat` cree `.pedacito/sessions.db`, `pdc tree` lista los registros
 heredados `.pedacito/sessions/*.md` (y el número de puntos de control) y avisa
 cuándo empieza el historial con ramas. En la TUI, `/fork NAME [TURN_ID]`
-crea una rama desde el turno actual o uno indicado, `/clone [TURN_ID]` copia
+crea una rama desde el turno actual o uno indicado y cambia a ella; `/branch`
+lista las ramas de la sesión más reciente (la activa aparece marcada con `*`) y
+`/branch NOMBRE` (alias `/switch NOMBRE`) cambia a una rama existente e imprime
+`switched to branch NOMBRE`. `/clone [TURN_ID]` copia
 una línea de conversación a una sesión nueva y `/rewind TURN_ID` restaura
 juntos el checkpoint correspondiente y el final de la transcripción. Usa
 `pdc chat PROJECT --resume [ID]` para reanudar la sesión de chat más reciente
@@ -2022,7 +2138,11 @@ El A/B de razonamiento luego hace la misma pregunta corta de edición con el pre
 de respuesta real, una vez con el razonamiento activado y otra desactivado: un modelo que solo es utilizable con
 el razonamiento desactivado obtiene `disable_thinking = true` persistido en la tarjeta, de modo que las
 ejecuciones posteriores comiencen en el modo ganador en lugar de redescubrirlo con una respuesta vacía
-(un viaje de ida y vuelta desperdiciado) a la vez.
+(un viaje de ida y vuelta desperdiciado) a la vez. `calibrate` también ejecuta las sondas
+ampliadas de especialidad (`coding_logic`, `frontend_ui`, `3d_graphics_svg`, `general_use`,
+además de matemáticas, traducción, SQL, pruebas y planificación) para asignar etiquetas de
+especialidad a los perfiles para `✦ Auto-delegate`, y emite advertencias de contexto pequeño
+cuando la ventana efectiva de un modelo local cae en el rango de contexto reducido.
 
 ### Telemetría en vivo
 

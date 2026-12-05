@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import time
+from pathlib import Path
 
 from .. import fileio
 from .. import fold as fold_mod
@@ -701,6 +702,35 @@ def format_hypothesis_ledger(agent) -> str:
     return fold_mod.format_hypotheses(
         agent._failed_hypotheses, max_items=_MAX_HYPOTHESIS_LEDGER)
 
+def sac_step_update(agent, step: dict, obs: str) -> None:
+    """Update the opt-in SAC semantic state after one gather step.
+
+    A no-op unless ``compaction_regime == "sac"``; the state is later written
+    into the conversation by ``maybe_eocc_compact`` on reset.
+    """
+    if str(getattr(agent.cfg, "compaction_regime", "eocc")
+           or "eocc").strip().lower() != "sac":
+        return
+    try:
+        from .. import context_manager as cm
+        compactor = getattr(agent, "_sac_compactor", None)
+        if compactor is None:
+            compactor = cm.SingleActionCompactor(
+                goal=str(getattr(agent, "_gather_task", "") or ""))
+            agent._sac_compactor = compactor
+        step = step or {}
+        action = str(step.get("action") or "unknown")
+        arg = (step.get("file") or step.get("pattern") or step.get("symbol")
+               or step.get("command") or "")
+        outcome = f"{action} {arg}".strip()
+        if obs:
+            outcome += f" -> {str(obs).strip().splitlines()[0][:120]}"
+        compactor.update(last_action_outcome=outcome,
+                         next_step="continue")
+        agent._sac_state = compactor.state()
+    except Exception:
+        pass
+
 def context_room(agent) -> int:
     cfg = agent.cfg
     return max(cfg.context_tokens - cfg.max_tokens_step
@@ -716,10 +746,15 @@ def fit_messages(agent, messages: list[dict], client=None) -> bool:
     client = agent.client if client is None else client
     est = getattr(client, "estimate_tokens", None) or estimate_tokens
     room = context_room(agent)
+    if maybe_eocc_compact(agent, messages, client):
+        # A proactive EoCC/SAC reset happened; re-check the window.
+        if estimate_messages(messages, est) <= room:
+            return True
     if estimate_messages(messages, est) <= room:
         return False
     changed = False
-    if getattr(cfg, "compaction", "deterministic") != "off":
+    regime = str(getattr(cfg, "compaction_regime", "eocc") or "eocc").strip().lower()
+    if getattr(cfg, "compaction", "deterministic") != "off" and regime != "off":
         from .. import context_manager as context_manager_mod
         manager = context_manager_mod.ContextManager(
             cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
@@ -744,6 +779,231 @@ def fit_messages(agent, messages: list[dict], client=None) -> bool:
             agent._lossy = True
             changed = True
     return changed
+
+def maybe_eocc_compact(agent, messages: list[dict], client=None) -> bool:
+    """Proactive End-of-Conversation / Single-Action compaction.
+
+    Fires BEFORE the window overflows when the estimated prompt reaches the
+    band's ``eocc_trigger_tokens``. The handoff brief is computed once, the
+    pre-compaction ``messages[2:]`` are saved, compaction runs, and only then
+    is the segment archived (with the real brief, token counts and prefix
+    hash) so ``/rewind``/``/tree`` keep the lossless lineage. Returns True
+    when it compacted.
+    """
+    cfg = agent.cfg
+    if not getattr(cfg, "short_context_compaction", True):
+        return False
+    # Legacy `compaction = "off"` (the fold-summary off-switch) also disables
+    # EoCC/SAC: a user who opted out of compaction wants legacy eviction only.
+    if str(getattr(cfg, "compaction", "deterministic") or "deterministic") == "off":
+        return False
+    regime = str(getattr(cfg, "compaction_regime", "eocc") or "eocc").strip().lower()
+    if regime not in ("eocc", "sac"):
+        return False
+    if len(messages) < 4:
+        return False
+    try:
+        from .. import context_manager as cm
+        _ceiling, trigger = cm.eocc_thresholds(cfg)
+    except Exception:
+        return False
+    if trigger <= 0:
+        return False
+    est = getattr(client, "estimate_tokens", None) or estimate_tokens
+    tokens_before = estimate_messages(messages, est)
+    # Safety floor: EoCC never fires below the static prompt prefix plus 1024
+    # tokens of headroom. On a 4K window with a ~3K-token system prompt the
+    # band trigger alone would fire on step 1, compact, re-add one
+    # observation, and fire again forever; this floor breaks that loop.
+    prefix_tokens = estimate_messages(messages[:2], est)
+    effective_trigger = max(trigger, prefix_tokens + 1024)
+    if tokens_before < effective_trigger:
+        return False
+    prefix_before = cm_prefix_hash(agent, messages)
+    archived_messages = [dict(m) for m in messages[2:]]
+    anchors = _eocc_anchors(agent, messages)
+    from .. import context_manager as cm
+    if regime == "sac":
+        brief = _sac_brief(agent)
+    else:
+        brief = cm.build_eocc_handoff_brief(cfg, **anchors)
+    manager = cm.ContextManager(cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
+    if regime == "sac":
+        state = getattr(agent, "_sac_state", None)
+        result = manager.compact(messages, mode="sac", sac_state=state)
+    else:
+        result = manager.compact(messages, mode="eocc", anchors=anchors)
+    if not result.compacted:
+        return False
+    if not result.prefix_preserved:
+        raise RuntimeError("EoCC compaction changed messages[0:2]")
+    tokens_after = estimate_messages(messages, est)
+    try:
+        _archive_pre_compaction(agent, archived_messages, regime=regime,
+                                prefix_hash=prefix_before,
+                                tokens_before=tokens_before,
+                                tokens_after=tokens_after,
+                                handoff_brief=brief)
+    except Exception:
+        pass
+    agent.fold_count += 1
+    agent._lossy = True
+    try:
+        agent._emit("compaction", regime=regime,
+                    tokens_before=tokens_before,
+                    tokens_after=tokens_after)
+    except Exception:
+        pass
+    return True
+
+def _eocc_anchors(agent, messages: list[dict]) -> dict:
+    """Deterministic harness anchors for the handoff brief: verbatim goal,
+    PLAN.md checklist progress, micro-facts, modified files + compact diff
+    stat, and recent failures. No model calls, no network, and NEVER any
+    security state (taint/approval/permission/sandbox)."""
+    cfg = agent.cfg
+    modified = getattr(agent, "_changed_files", None)
+    if modified is None:
+        try:
+            modified = list(getattr(cfg, "_changed_files", None) or ())
+        except Exception:
+            modified = []
+    modified = [str(m) for m in (modified or ()) if m]
+    return {
+        "user_goal": str(getattr(agent, "_gather_task", "") or ""),
+        "plan_progress": _plan_progress(cfg),
+        "micro_facts": _micro_facts(cfg),
+        "modified_files": modified,
+        "diff_stat": _diff_stat(modified),
+        "recent_failures": _recent_failures(agent, messages),
+    }
+
+def _project_root(cfg) -> str:
+    for attr in ("_root", "project_root", "root"):
+        try:
+            root = getattr(cfg, attr, None)
+        except Exception:
+            root = None
+        if root:
+            return str(root)
+    return ""
+
+def _plan_progress(cfg) -> str:
+    root = _project_root(cfg)
+    if not root:
+        return ""
+    path = Path(root) / "PLAN.md"
+    if not path.is_file():
+        return ""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = [ln.strip() for ln in text.splitlines()
+             if re.match(r"^\s*[-*]\s*\[[ xX]\]", ln)]
+    return "\n".join(lines[:20])
+
+def _micro_facts(cfg) -> dict:
+    root = _project_root(cfg)
+    if not root:
+        return {}
+    path = Path(root) / ".pedacito" / "micro_facts.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: data[k] for k in sorted(data)[:20]}
+
+def _diff_stat(modified: list[str]) -> str:
+    if not modified:
+        return ""
+    preview = ", ".join(modified[:8])
+    return f"{len(modified)} file(s) modified: {preview}"
+
+def _recent_failures(agent, messages: list[dict]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for message in messages[2:]:
+        content = str(message.get("content") or "")
+        for line in content.splitlines():
+            if re.search(r"FAILED|ERROR|Traceback|AssertionError", line):
+                key = line.strip()[:80]
+                if key and key not in seen:
+                    seen.add(key)
+                    out.append(line.strip()[:160])
+    for target, error in (getattr(agent, "_failed_hypotheses", None) or ()):
+        text = f"{target} -> {error}".strip()[:160]
+        key = text[:80]
+        if key and key not in seen:
+            seen.add(key)
+            out.append(text)
+    return out[:5]
+
+def _sac_brief(agent) -> str:
+    state = getattr(agent, "_sac_state", None)
+    if isinstance(state, dict) and state:
+        return "SAC semantic state: " + json.dumps(state, ensure_ascii=False)
+    return ""
+
+def _archive_pre_compaction(agent, archived_messages: list[dict], *, regime: str,
+                            prefix_hash: str = "", tokens_before: int = 0,
+                            tokens_after: int = 0, handoff_brief: str = "") -> None:
+    """Best-effort lossless archival of the pre-compaction ``messages[2:]``."""
+    root = _project_root(agent.cfg)
+    if not root:
+        try:
+            root = str(getattr(getattr(agent, "index", None), "root", None) or "")
+        except Exception:
+            root = ""
+    if not root:
+        return
+    sid = ""
+    branch_name = ""
+    pre_turn_id = ""
+    try:
+        from .. import session_ctx
+        sess = session_ctx.current_session()
+        if sess is not None:
+            sid = str(getattr(sess, "session_id", "") or "")
+            branch_name = str(getattr(sess, "active_branch", "")
+                              or getattr(sess, "branch_name", "") or "")
+            pre_turn_id = str(getattr(sess, "head_turn_id", "")
+                              or getattr(sess, "pre_turn_id", "") or "")
+    except Exception:
+        sid = ""
+    if not sid:
+        return
+    try:
+        from .. import session_store
+        with session_store.SessionStore(root) as store:
+            if not branch_name or not pre_turn_id:
+                rec = store.get_session(sid)
+                if rec is not None:
+                    if not branch_name:
+                        branch_name = str(rec.active_branch or "")
+                    if not pre_turn_id:
+                        pre_turn_id = str(rec.head_turn_id or "")
+            store.archive_compaction_segment(
+                sid,
+                branch_name=branch_name,
+                regime=regime,
+                pre_turn_id=pre_turn_id,
+                tokens_before=int(tokens_before),
+                tokens_after=int(tokens_after),
+                prefix_hash=str(prefix_hash or ""),
+                archived_messages=list(archived_messages),
+                handoff_brief=str(handoff_brief or ""),
+            )
+    except Exception:
+        pass
+
+def cm_prefix_hash(agent, messages: list[dict]) -> str:
+    from .. import context_manager as cm
+    return cm.ContextManager(agent.cfg).prefix_hash(messages)
 
 def after_fold(agent, messages: list[dict], est, before: int,
                 client=None) -> None:

@@ -103,7 +103,8 @@ def test_gather_folds_once_under_pressure_and_keeps_the_prefix_stable(tmp_path):
     steps = [_read("big.py", 1 + 100 * i, 100 + 100 * i) for i in range(8)]
     client = Scripted(steps)
     agent = _agent(tmp_path, client, BIG, context_tokens=6000, max_tokens_step=300,
-                   reserve_tokens=300, max_read_lines=100, stuck_recovery=False)
+                   reserve_tokens=300, max_read_lines=100, stuck_recovery=False,
+                   short_context_compaction=False, compaction_regime="legacy")
     agent.gather("read every part of big.py", verbose=False)
     assert agent.fold_count >= 1 and agent._lossy
     first_head = client.json_calls[0][:2]
@@ -118,6 +119,29 @@ def test_gather_folds_once_under_pressure_and_keeps_the_prefix_stable(tmp_path):
     last = client.json_calls[-1]
     assert sum(1 for m in last if m["content"].startswith(fold.STATE_HEAD)) == 1
     assert all(m["content"] in seen for m in last)
+
+
+def test_gather_eocc_default_on_produces_one_handoff_brief_and_no_state_fold(
+        tmp_path):
+    steps = [_read("big.py", 1 + 100 * i, 100 + 100 * i) for i in range(8)]
+    client = Scripted(steps)
+    agent = _agent(tmp_path, client, BIG, context_tokens=6000, max_tokens_step=300,
+                   reserve_tokens=300, max_read_lines=100, stuck_recovery=False)
+    agent.gather("read every part of big.py", verbose=False)
+    # Default-on EoCC compacts at least once and marks the run lossy.
+    assert agent.fold_count >= 1 and agent._lossy
+    first_head = client.json_calls[0][:2]
+    for call in client.json_calls:
+        assert call[:2] == first_head                    # prefix byte-identical
+    handoff = [c for c in client.json_calls
+               if any(m["content"].startswith(fold.EOCC_HANDOFF_HEAD) for m in c)]
+    assert handoff
+    legacy = [c for c in client.json_calls
+              if any(m["content"].startswith(fold.STATE_HEAD) for m in c)]
+    assert not legacy
+    # exactly one handoff brief remains in the final prompt
+    last = client.json_calls[-1]
+    assert sum(1 for m in last if m["content"].startswith(fold.EOCC_HANDOFF_HEAD)) == 1
 
 
 def test_legacy_eviction_still_runs_when_compaction_is_off(tmp_path):

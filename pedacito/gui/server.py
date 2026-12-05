@@ -12,6 +12,7 @@ server (CSRF).
 from __future__ import annotations
 
 import contextlib
+import base64
 import dataclasses
 import json
 import mimetypes
@@ -19,9 +20,11 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
+import wave
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
@@ -336,7 +339,8 @@ GET_ROUTES: dict = {}
 POST_ROUTES: dict = {}
 # A malformed JSON body is refused (400) on these routes instead of being
 # treated as an empty request that could still write or decide something.
-_STRICT_JSON_ROUTES = {"/api/settings/set", "/api/review/decide"}
+_STRICT_JSON_ROUTES = {"/api/settings/set", "/api/review/decide",
+                       "/api/voice/transcribe", "/api/rate-limit/auto-resume"}
 
 
 def get(path):
@@ -997,6 +1001,93 @@ def _state(q, body=None):
                  "plan": plan_payload()}
 
 
+@get("/api/voice/status")
+def _voice_status(q, body=None):
+    """Inspect local dictation availability without importing an optional model."""
+    from ..voice import voice_status
+    with STATE.lock:
+        cfg = STATE.cfg
+    return 200, {"ok": True, **dataclasses.asdict(voice_status(cfg))}
+
+
+@post("/api/voice/transcribe")
+def _voice_transcribe(q, body):
+    """Transcribe browser-captured audio locally; the temporary file is always removed."""
+    payload = str(body.get("audio") or body.get("data") or "")
+    if payload.startswith("data:") and "," in payload:
+        payload = payload.split(",", 1)[1]
+    try:
+        audio = base64.b64decode(payload, validate=True)
+    except (ValueError, TypeError):
+        return 400, {"ok": False, "error": "audio must be valid base64"}
+    if not audio or len(audio) > 25 * 1024 * 1024:
+        return (413 if audio else 400), {
+            "ok": False, "error": "audio must be non-empty and no larger than 25 MB"}
+    path = None
+    try:
+        handle = tempfile.NamedTemporaryFile(
+            mode="wb", suffix=".wav", prefix="pedacito-voice-",
+            dir=tempfile.gettempdir(), delete=False)
+        path = Path(handle.name)
+        try:
+            handle.write(audio)
+        finally:
+            handle.close()
+        with path.open("rb") as fh:
+            header = fh.read(12)
+        if not (len(header) >= 12 and header[:4] == b"RIFF"
+                and header[8:12] == b"WAVE"):
+            pcm = path.read_bytes()
+            try:
+                sample_rate = int(body.get("sample_rate") or 16000)
+                channels = int(body.get("channels") or 1)
+            except (TypeError, ValueError):
+                return 400, {"ok": False, "error": "invalid PCM format"}
+            sample_rate = max(8000, min(96000, sample_rate))
+            channels = max(1, min(2, channels))
+            with wave.open(str(path), "wb") as wav:
+                wav.setnchannels(channels)
+                wav.setsampwidth(2)
+                wav.setframerate(sample_rate)
+                wav.writeframes(pcm)
+        with STATE.lock:
+            cfg = STATE.cfg
+        from ..voice import transcribe_wav
+        result = transcribe_wav(
+            path, cfg, language=str(body.get("language") or "") or None)
+        return (200 if result.ok else 400), {
+            "ok": result.ok, "text": result.text, "backend": result.backend,
+            "language": result.language, "duration_s": result.duration_s,
+            "error": result.error}
+    except (OSError, ValueError, wave.Error) as exc:
+        return 400, {"ok": False, "error": safety.redact(str(exc))}
+    finally:
+        if path is not None:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+@post("/api/rate-limit/auto-resume")
+def _rate_limit_auto_resume(q, body):
+    enabled = body.get("enabled")
+    if not isinstance(enabled, bool):
+        return 400, {"ok": False, "detail": "enabled must be a boolean"}
+    target_state = STATE._resolve() if hasattr(STATE, "_resolve") else STATE
+    with target_state.lock:
+        cfg = target_state.cfg
+        if cfg is None:
+            return 409, {"ok": False, "detail": "no active session"}
+        bus = target_state.bus
+    jobs.set_auto_resume_rate_limits(target_state, enabled)
+    try:
+        bus.publish("rate_limit_auto_resume", enabled=enabled)
+    except Exception:
+        pass
+    return 200, {"ok": True, "auto_resume_rate_limits": enabled}
+
+
 @get("/api/gui/sessions")
 def _gui_sessions(q, body=None):
     """The open GUI tabs (tab bar and sidebar), with the addressed one."""
@@ -1024,6 +1115,7 @@ def _gui_sessions_close(q, body=None):
         return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
     with session_ctx.use_session(session_ctx.SessionContext(session_id=sid)):
         jobs.stop_job()
+    jobs.cancel_parked_rate_limit(sid)
     REGISTRY.remove(sid)
     return 200, {"ok": True, "sessions": REGISTRY.list_summaries()}
 
@@ -2197,6 +2289,66 @@ def _debug_report(q, body=None):
                  "filename": f"pedacito-debug-report-{stamp}.md"}
 
 
+# --- execution trace inspector (WP-8001) ---------------------------------------
+# `trace_store` is imported lazily inside each route so cold startup never pays
+# for the trace assembly path; both routes are strictly read-only.
+
+def _run_id_ok(run_id: str) -> bool:
+    """A run id that may address the trace store: `last` or a plain session /
+    file-stem token. `..` and path separators are refused so a run id can never
+    double as a traversal attempt."""
+    r = str(run_id or "")
+    if not r or len(r) > 200:
+        return False
+    if r == "last":
+        return True
+    return (".." not in r and "/" not in r and "\\" not in r
+            and not any(c in r for c in "\x00\r\n\t"))
+
+
+@get("/api/trace/runs")
+def _trace_runs(q, body=None):
+    """The trace picker's run list, scoped to the open project and the active
+    session unless `?all=1`."""
+    from .. import trace_store
+    with STATE.lock:
+        root = STATE.root
+        session_id = STATE.session_id
+    if root is None:
+        return 200, {"ok": True, "runs": []}
+    all_runs = str((q.get("all") or ["0"])[0]).lower() in ("1", "true", "yes")
+    try:
+        limit = int((q.get("limit") or ["30"])[0])
+    except (TypeError, ValueError):
+        limit = 30
+    runs = trace_store.list_trace_runs(
+        Path(root), session_id="" if all_runs else session_id, limit=limit)
+    return 200, {"ok": True, "runs": runs}
+
+
+@get("/api/trace")
+def _trace(q, body=None):
+    """One unified, redacted execution trace for `?run=<id|last>` with optional
+    `?q=` search and `?kind=` span-kind filter. Read-only, zero model calls."""
+    from .. import trace_store
+    with STATE.lock:
+        root = STATE.root
+        session_id = STATE.session_id
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    run_id = str((q.get("run") or ["last"])[0] or "last").strip()[:200] or "last"
+    if not _run_id_ok(run_id):
+        return 400, {"ok": False, "detail": "Invalid run id."}
+    search = str((q.get("q") or [""])[0] or "").strip()
+    kind = str((q.get("kind") or [""])[0] or "").strip()
+    trace = trace_store.build_execution_trace(
+        Path(root), session_id=session_id, run_id=run_id,
+        search=search, kind_filter=kind)
+    return 200, {"ok": True,
+                 "trace": trace_store.trace_to_dict(trace),
+                 "debug_report_ready": True}
+
+
 # --- non-blocking secret & credential guard ------------------------------------
 
 def _security_cfg():
@@ -2330,7 +2482,7 @@ def _how_reply(query: str, use_model: bool):
     if not query:
         return 400, {"ok": False, "detail": "Ask a question first."}
     try:
-        return 200, how_mod.answer_structured(
+        return 200, how_mod.ask_how_ephemeral(
             query, cfg=_how_config(), use_model=use_model)
     except how_mod.HowError as e:
         return 400, {"ok": False, "detail": str(e)}
@@ -3304,9 +3456,61 @@ def _split_attachments(body: dict) -> tuple[list[dict], list[dict]]:
     return text_items, normalized
 
 
+_CHAT_JOB_MODES = {"ask": "explain", "plan": "auto",
+                   "task": "task", "auto": "auto"}
+
+
+def _chat_config_root():
+    """Live `(root, cfg)` for intent routing; no lock across model work."""
+    with STATE.lock:
+        root, cfg = STATE.root, STATE.cfg
+    if cfg is None:
+        cfg = _how_config()
+    return root, cfg
+
+
+def _resolve_chat_decision(prompt: str, mode: str):
+    """Route one unified-chat prompt and return `(decision, previous_route)`."""
+    from .. import intent_router
+    root, cfg = _chat_config_root()
+    with STATE.lock:
+        previous = str(getattr(STATE, "last_resolved_route", "") or "")
+    decision = intent_router.route_intent(
+        prompt, root, cfg, pinned_mode=mode, previous_route=previous)
+    return decision, previous
+
+
+def _routed_body(body: dict, decision, previous_route: str) -> dict:
+    """Map a unified route onto the legacy job mode and carry its metadata."""
+    prompt = str(body.get("text") or body.get("prompt") or "")
+    out = dict(body)
+    out["mode"] = _CHAT_JOB_MODES[decision.resolved_route]
+    out["text"] = prompt
+    out["resolved_route"] = decision.resolved_route
+    out["route_badge"] = decision.badge_label
+    out["pinned_mode"] = decision.pinned_mode
+    out["previous_route"] = previous_route
+    out["escalation_required"] = bool(decision.escalation_required)
+    if decision.resolved_route == "plan":
+        out["plan_only"] = True
+    return out
+
+
+def _chat_route_payload(decision) -> dict:
+    payload = decision.to_dict()
+    payload["route_confidence"] = payload.pop("confidence")
+    payload["route_reason"] = payload.pop("reason")
+    return payload
+
+
 @post("/api/run")
 def _run(q, body):
-    mode = body.get("mode", "")
+    mode = str(body.get("mode", "") or "").strip().lower()
+    if mode in ("auto-route", "plan"):
+        prompt = str(body.get("text") or body.get("prompt") or "")
+        decision, previous = _resolve_chat_decision(prompt, mode)
+        body = _routed_body(body, decision, previous)
+        mode = body["mode"]
     fns = {"task": (jobs.run_task, "running task"),
            "explain": (jobs.run_explain, "answering"),
            "auto": (jobs.run_auto, "running auto"),
@@ -3346,6 +3550,31 @@ def _run_auto(q, body):
 @post("/api/new")
 def _run_new(q, body):
     return _run(q, {**body, "mode": "new"})
+
+
+@post("/api/chat")
+def _chat(q, body):
+    """Unified composer endpoint (WP-8007).
+
+    `{"prompt": str, "mode": "auto-route"|"ask"|"task"|"auto"|"plan",
+    "session_id": optional}` -> the same payload as `POST /api/run` plus the
+    resolved route metadata. Legacy `/api/ask`, `/api/auto`, `/api/run`,
+    `/api/new` and `/api/how` keep their exact behaviour.
+    """
+    from .. import intent_router
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        return 400, {"ok": False, "detail": "Type a message first."}
+    raw_mode = str(body.get("mode") or "").strip().lower()
+    if raw_mode and raw_mode not in intent_router.UNIFIED_MODES:
+        return 400, {"ok": False, "detail": f"unknown mode {raw_mode!r}"}
+    decision, previous = _resolve_chat_decision(
+        prompt, raw_mode or intent_router.normalize_mode(""))
+    routed = _routed_body({**body, "text": prompt}, decision, previous)
+    status, payload = _run(q, routed)
+    if isinstance(payload, dict):
+        payload = {**payload, **_chat_route_payload(decision)}
+    return status, payload
 
 
 @post("/api/mode-check")

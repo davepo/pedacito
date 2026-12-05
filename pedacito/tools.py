@@ -589,9 +589,11 @@ def _codemod_offered(cfg) -> bool:
 
 def _mcp_relevant_tools(cfg) -> list[dict]:
     """The named-server MCP tools that match the current task, capped by
-    dynamic tool pruning. The full listing is cached for the session inside
-    mcp.py; this only filters it against the task text (top 4). Servers that
-    are down contribute nothing (5s listing budget each, first time only)."""
+    the tier-aware active-tool budget (``mcp.active_tool_cap(cfg)``: 4 for
+    <=14b, 6 for 15b-39b, 8 for 40b+/hosted). The full listing is cached for
+    the session inside mcp.py; this only filters it against the task text.
+    Servers that are down contribute nothing (5s listing budget each, first
+    time only)."""
     if not getattr(cfg, "enable_mcp", True):
         return []
     from . import mcp
@@ -602,7 +604,8 @@ def _mcp_relevant_tools(cfg) -> list[dict]:
     except Exception:
         return []
     return mcp.relevant_tools(descriptors,
-                              str(getattr(cfg, "_task_text", "") or ""))
+                              str(getattr(cfg, "_task_text", "") or ""),
+                              limit=mcp.active_tool_cap(cfg))
 
 
 def _mcp_call_offered(cfg) -> bool:
@@ -954,6 +957,34 @@ def _lean_offer_rows(cfg, core) -> list[tuple[str, str | None]]:
     return rows
 
 
+def _tier_gate(cfg, pack: str) -> tuple[bool, bool]:
+    """``(tiny, compact_tier)`` with open-ended band + calibration awareness.
+
+    ``tiny`` stays tied to the prompt pack (prompt *density* is the model's
+    own choice); ``compact_tier`` (which hides ``git_diff``/``rename`` and
+    defers ``fetch``/``mcp``) is never applied to a 15b-39b or 40b+/hosted
+    model, and a well-calibrated ``<=14b`` model is promoted out of it.
+    """
+    tiny = pack == "tiny"
+    compact_tier = pack in ("tiny", "small")
+    explicit_compact = (
+        str(getattr(cfg, "prompt_pack", "") or "").strip().lower()
+        in ("tiny", "small")
+    )
+    if not explicit_compact:
+        try:
+            from . import tiers
+            band = tiers.resolve_model_band(cfg)
+            if band.band in ("15b-39b", "40b+", "hosted"):
+                compact_tier = False
+            elif band.band == "<=14b" and band.calibration_score is not None \
+                    and band.calibration_score >= 0.85:
+                compact_tier = False
+        except Exception:
+            pass
+    return tiny, compact_tier
+
+
 def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     """Every action this run could offer, in schema order, each paired with
     None when its gate passes or with the reason it is absent. `schema_for`
@@ -963,13 +994,15 @@ def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     On compact tiers `git` already covers `git diff`/`git status`, so the
     overlapping `git_diff` alias is omitted; a tiny profile keeps the small
     core, and `rename`/`remember`/`task`/`fetch` wait for the larger tiers.
+    The compact-tier gate is band-aware (see `_tier_gate`): a 27B/35B or 40B+
+    model is never cramped to the 4B-9B core even when its prompt pack is
+    small.
     """
     from .prompts import pack_for, is_lean_profile, LEAN_CORE_ACTIONS_TWOPHASE
     if is_lean_profile(cfg):
         return _lean_offer_rows(cfg, LEAN_CORE_ACTIONS_TWOPHASE)
     pack = pack_for(cfg)
-    tiny = pack == "tiny"
-    compact_tier = pack in ("tiny", "small")
+    tiny, compact_tier = _tier_gate(cfg, pack)
     rows: list[tuple[str, str | None]] = []
 
     def gate(action: str, ok: bool, reason: str = "config_disabled") -> None:
@@ -1617,6 +1650,34 @@ SCRATCH_SPILL_ACTIONS = frozenset(
 
 SCRATCH_REL_PREFIX = ".pedacito/scratch/"
 
+# Legacy/global observation ceiling. Hosted profiles lower this to
+# `cfg.hosted_scratch_threshold_chars` (WP-8006) so verbose pytest/grep output
+# spills to `.pedacito/scratch/` instead of inflating billed input tokens.
+DEFAULT_OBSERVATION_CHARS = 12000
+
+
+def hosted_observation_cap(cfg, default_cap: int) -> int:
+    """The spill threshold for this config: the lower hosted floor applies
+    only on a remote endpoint, leaving local profiles unchanged."""
+    try:
+        cap = int(default_cap or 0)
+    except (TypeError, ValueError):
+        cap = DEFAULT_OBSERVATION_CHARS
+    if cap <= 0:
+        return cap
+    try:
+        from .config import is_hosted
+        if not is_hosted(cfg):
+            return cap
+    except Exception:
+        return cap
+    try:
+        threshold = int(getattr(cfg, "hosted_scratch_threshold_chars", 6000)
+                        or 0)
+    except (TypeError, ValueError):
+        threshold = 6000
+    return min(cap, threshold) if threshold > 0 else cap
+
 
 def scratch_dir(root) -> Path:
     """`.pedacito/scratch/` under `root` (the only `.pedacito/` subtree the
@@ -1639,6 +1700,7 @@ def is_scratch_log(rel: str) -> bool:
 def spill_observation(cfg, obs: str, action: str, cap: int) -> str:
     """Spill an oversized observation to a scratch log and return the compact
     stub, or return `obs` unchanged when it fits / cannot be spilled."""
+    cap = hosted_observation_cap(cfg, cap)
     if not obs or len(obs) <= cap:
         return obs
     root = getattr(cfg, "_root", None)
@@ -6879,8 +6941,34 @@ def tool_generate_image(index, cfg, prompt: str, file: str = "",
             f"{result.get('height', 0)}, {result.get('bytes', 0)} bytes).")
 
 
+def _spill_hosted_observation(cfg, action: str, text: str) -> str:
+    """Spill a verbose hosted observation above the hosted scratch floor."""
+    if action not in SCRATCH_SPILL_ACTIONS or not isinstance(text, str):
+        return text
+    try:
+        from .config import is_hosted
+        if not is_hosted(cfg):
+            return text
+    except Exception:
+        return text
+    cap = hosted_observation_cap(cfg, DEFAULT_OBSERVATION_CHARS)
+    if len(text) <= cap:
+        return text
+    return spill_observation(cfg, text, action, cap)
+
+
 def dispatch(index, cfg, step: dict, client=None, agent=None,
              parent=None) -> str:
+    """Route one parsed agent step and apply hosted scratchpad offloading."""
+    action = (_as_text(step.get("action")).strip()
+              if isinstance(step, dict) else "")
+    result = _dispatch_impl(index, cfg, step, client=client, agent=agent,
+                            parent=parent)
+    return _spill_hosted_observation(cfg, action, result)
+
+
+def _dispatch_impl(index, cfg, step: dict, client=None, agent=None,
+                   parent=None) -> str:
     """Route one parsed agent step (matching STEP_SCHEMA) to its tool_*
     function and return the text observation. `client` is only needed for
     semantic search, screenshot and browser vision descriptions. `agent`/

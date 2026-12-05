@@ -764,7 +764,11 @@ class TestGate08SensitiveArtifactZeroLeak:
 
 _SLEEPER = (
     "import os, sys, time\n"
-    "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+    "tmp = sys.argv[1] + '.tmp'\n"
+    "with open(tmp, 'w', encoding='utf-8') as f:\n"
+    "    f.write(str(os.getpid()))\n"
+    "    f.flush()\n"
+    "os.replace(tmp, sys.argv[1])\n"
     "time.sleep(float(sys.argv[2]))\n"
 )
 
@@ -793,8 +797,12 @@ class TestGate09CancellationCascade:
 
         th_a = spawn_thread_with_context(run_child, args=("a", ctx_a, pid_a_file, 60))
         th_b = spawn_thread_with_context(run_child, args=("b", ctx_b, pid_b_file, 2))
-        assert _wait_for(lambda: pid_a_file.exists() and pid_b_file.exists())
-        pid_a = int(pid_a_file.read_text(encoding="utf-8"))
+        assert _wait_for(
+            lambda: pid_a_file.exists() and pid_b_file.exists()
+            and pid_a_file.read_text(encoding="utf-8").strip().isdigit()
+            and pid_b_file.read_text(encoding="utf-8").strip().isdigit()
+        )
+        pid_a = int(pid_a_file.read_text(encoding="utf-8").strip())
 
         report = ctx_a.cancel("gate9")
         th_a.join(60)

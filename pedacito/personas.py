@@ -59,7 +59,8 @@ __all__ = [
 
 AGENTS_SUBDIR = Path(".pedacito") / "agents"
 USER_AGENTS_SUBDIR = Path("agents")
-BUNDLED_PERSONAS = ("planner", "builder", "reviewer", "tester", "documenter")
+BUNDLED_PERSONAS = ("planner", "builder", "reviewer", "tester", "documenter",
+                    "creator")
 
 _PERSONA_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _MAX_PROMPT_CHARS = 20000
@@ -577,6 +578,28 @@ _BUNDLED_SPECS: dict[str, dict[str, Any]] = {
             "actually affects, in both English and Spanish when the project "
             "ships paired docs. Keep examples runnable, do not invent features, "
             "and preserve existing anchors and links."
+        ),
+    },
+    "creator": {
+        "description": "Designs skills, commands, hooks and codemod recipes "
+                       "read-only; the harness writes validated artifacts.",
+        "read_only": True,
+        "permission_mode": "plan",
+        "allowed_tools": ("read", "grep", "find", "outline", "callers",
+                          "usages", "context", "diff"),
+        "denied_tools": ("write", "append", "move", "delete", "run", "mcp",
+                         "fetch", "browser", "screenshot", "shell"),
+        "max_steps": 16,
+        "prompt": (
+            "You are the Creator. Inspect the repository read-only and produce "
+            "a complete, structured specification for one reusable artifact: "
+            "its kind (skill, command, hook, codemod or package), a valid name, "
+            "a one-line description, the trigger phrases, and the full Markdown "
+            "or TOML body. Never edit repository files, never run shell "
+            "commands, and never claim an artifact was written. The harness "
+            "validates names and paths, writes the package atomically, and runs "
+            "the package audit and offline evaluation before any reload. Hooks "
+            "and codemods stay untrusted until the user runs `pdc trust`."
         ),
     },
 }

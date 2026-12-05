@@ -403,6 +403,96 @@ def _config_roots(primary_root: Path, cfg: Any) -> list[WorkspaceRoot]:
     return out
 
 
+def resolve_workspace_policy_path(
+    primary_root: Path,
+    ws_root: WorkspaceRoot,
+) -> Path:
+    """Resolve `ws_root.policy_file` with strict containment.
+
+    1. Try `security.resolve_safe_path(ws_root.path, ws_root.policy_file)`
+       (canonical root-relative form, e.g. `core_policy.toml` or
+       `.pedacito/policy.toml`). For a RELATIVE value with no `..` component
+       this step is authoritative: any `SecurityError` is a hard escape (an
+       escaping symlink/junction under `ws_root`) and is never masked by a
+       non-existent same-relative path under `primary_root`.
+    2. For a `..`-relative value (e.g. the manifest author wrote
+       `policy_file = '../sibling_repo/core_policy.toml'` relative to
+       `primary_root`) or an absolute value, resolve the raw value against
+       BOTH `primary_root` and `ws_root.path`:
+       - Reject any symlink/junction along the resolved target that escapes
+         containment.
+       - Accept ONLY if the resolved real path is strictly inside
+         `ws_root.path.resolve()` or `primary_root.resolve()`.
+       - Otherwise raise `MultiRepoError`.
+    """
+    raw = str(ws_root.policy_file or "").strip().strip("`\"'")
+    if not raw:
+        raise MultiRepoError(
+            f"workspace policy_file for {ws_root.alias!r} is empty")
+    if "\x00" in raw:
+        raise MultiRepoError(
+            f"workspace policy_file {raw!r} for {ws_root.alias!r} "
+            f"escapes workspace roots")
+
+    has_parent = any(part == ".."
+                     for part in raw.replace("\\", "/").split("/"))
+    try:
+        candidate = Path(raw).expanduser()
+        is_absolute = candidate.is_absolute()
+    except (OSError, ValueError, RuntimeError):
+        candidate = None
+        is_absolute = False
+
+    # 1. canonical root-relative form (authoritative for a relative, no-`..`
+    #    value: an escaping symlink/junction under ws_root fails closed).
+    try:
+        return security.resolve_safe_path(ws_root.path, raw)
+    except (security.SecurityError, OSError, ValueError, RuntimeError):
+        if not has_parent and not is_absolute:
+            raise MultiRepoError(
+                f"workspace policy_file {raw!r} for {ws_root.alias!r} "
+                f"escapes workspace roots")
+
+    # 2. `..`-relative and absolute forms: dual-base resolution.
+    try:
+        primary_real = Path(primary_root).expanduser().resolve()
+    except (OSError, ValueError, RuntimeError):
+        primary_real = Path(primary_root).expanduser()
+    try:
+        ws_real = Path(ws_root.path).expanduser().resolve()
+    except (OSError, ValueError, RuntimeError):
+        ws_real = Path(ws_root.path).expanduser()
+
+    if candidate is not None:
+        bases = [candidate] if is_absolute else [
+            primary_root / candidate, ws_root.path / candidate]
+        for base in bases:
+            try:
+                resolved = base.resolve()
+            except (OSError, ValueError, RuntimeError):
+                continue
+            # `resolve()` already follows symlinks/junctions, so the
+            # containment test below is the real gate; this also refuses a
+            # bare junction/reparse point `resolve()` may leave in place.
+            try:
+                if resolved.is_symlink() or \
+                        security.is_junction_or_reparse(resolved):
+                    continue
+            except (OSError, ValueError):
+                pass
+            try:
+                contained = (resolved.is_relative_to(ws_real)
+                             or resolved.is_relative_to(primary_real))
+            except (OSError, ValueError):
+                contained = False
+            if contained:
+                return resolved
+
+    raise MultiRepoError(
+        f"workspace policy_file {raw!r} for {ws_root.alias!r} "
+        f"escapes workspace roots")
+
+
 class MultiRepoWorkspace:
     """Coordinates multiple :class:`WorkspaceRoot` objects with isolated containment,
     per-package narrowing policies, and cross-repo import/symbol resolution."""
@@ -566,24 +656,31 @@ class MultiRepoWorkspace:
         doc_mode = ""
         doc_approval = ""
         if root.policy_file:
-            proxy = SimpleNamespace(policy_file=root.policy_file)
-            p_path = policy_mod.policy_path(root.path, proxy)
-            doc = policy_mod.load_policy_file(root.path, proxy)
-            if not doc and p_path.is_file():
-                try:
-                    from . import config as config_mod
-                    trusted_pf = config_mod.is_trusted(p_path)
-                except Exception:
-                    trusted_pf = False
-                if not trusted_pf:
-                    package_doc = {
-                        "_schema_error": (
-                            f"workspace policy file {root.policy_file!r} for "
-                            f"{root.alias!r} is untrusted; run 'pedacito trust'"
-                        )
-                    }
-            elif isinstance(doc, dict):
-                package_doc = doc
+            try:
+                p_path = resolve_workspace_policy_path(self.primary_root, root)
+            except MultiRepoError as exc:
+                # A policy_file that escapes both workspace roots is a hard
+                # schema error -- NEVER the "run 'pedacito trust'" untrusted
+                # hint, since trusting it would not make it contained.
+                package_doc = {"_schema_error": str(exc)}
+            else:
+                proxy = SimpleNamespace(policy_file=str(p_path))
+                doc = policy_mod.load_policy_file(root.path, proxy)
+                if not doc and p_path.is_file():
+                    try:
+                        from . import config as config_mod
+                        trusted_pf = config_mod.is_trusted(p_path)
+                    except Exception:
+                        trusted_pf = False
+                    if not trusted_pf:
+                        package_doc = {
+                            "_schema_error": (
+                                f"workspace policy file {root.policy_file!r} for "
+                                f"{root.alias!r} is untrusted; run 'pedacito trust'"
+                            )
+                        }
+                elif isinstance(doc, dict):
+                    package_doc = doc
             table = package_doc.get("policy")
             table = table if isinstance(table, dict) else {}
             dm = str(table.get("permission_mode") or "").strip().lower()

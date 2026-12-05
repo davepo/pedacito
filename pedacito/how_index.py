@@ -258,12 +258,17 @@ COMMON_FLAGS = [
      "help": "stop before the next call at N prompt+completion tokens"},
     {"flag": "--role ROLE=PROFILE",
      "help": "route one job to another profile; repeatable"},
-    {"flag": "--auto-route",
-     "help": "route each task to the specialist profile whose specialties "
+    {"flag": "--auto-delegate",
+     "help": "delegate each task to the specialist profile whose specialties "
              "tags match it best (task boundaries only)"},
-    {"flag": "--no-auto-route",
+    {"flag": "--no-auto-delegate",
      "help": "keep every task on the active profile, even when "
              "auto_route_specialties is on in the config"},
+    {"flag": "--auto-route",
+     "help": "compatibility alias for --auto-delegate (specialist "
+             "delegation)"},
+    {"flag": "--no-auto-route",
+     "help": "compatibility alias for --no-auto-delegate"},
     {"flag": "--persona NAME",
      "help": "apply a declarative agent persona (planner, builder, reviewer, "
              "tester, documenter, or .pedacito/agents/NAME.md); ask/chat only, "
@@ -351,6 +356,113 @@ CLI_COMMANDS = [
                      "selected --tasks against the model"},
             {"flag": "--tasks ID ...",
              "help": "eval: task ids to run with --live"},
+        ],
+        "common": False,
+    },
+    {
+        "name": "package",
+        "usage": "pdc package install|uninstall|list|audit|reload|search|registry|eval ...",
+        "summary": "Alias of `pdc pkg`, with the same actions. `package eval` "
+                   "measures a package's prompt cost and trigger behaviour: "
+                   "offline by default with zero model calls, or --live for only "
+                   "the --tasks you name. See the pkg card for every flag.",
+        "keywords": ["package", "package eval", "pdc package", "prompt cost",
+                     "package benchmark", "trigger behaviour", "package alias"],
+        "examples": [
+            "pdc package eval ./my-package",
+            "pdc package eval pedacito-python --json",
+            "pdc package eval ./my-package --live --tasks task-1 task-2",
+        ],
+        "flags": [
+            {"flag": "--offline / --live",
+             "help": "deterministic local audit (default) or run the selected "
+                     "--tasks against the model"},
+            {"flag": "--tasks ID ...", "help": "task ids to run with --live"},
+            {"flag": "--json", "help": "print the report as JSON"},
+        ],
+        "common": False,
+    },
+    {
+        "name": "create-skill",
+        "usage": "pdc create-skill NAME [--kind skill|command|hook|codemod] "
+                 "[--scope project|user] [--prompt TEXT | --from-chat] "
+                 "[--dry-run] [--json]",
+        "summary": "Creator Mode: write a validated skill, command, hook or "
+                   "codemod package from a description. The package is written "
+                   "inside .pedacito/packages/NAME (or the user package store "
+                   "with --scope user), then audited and offline-evaluated. "
+                   "Prompt-only skills and commands reload when the verdict is "
+                   "clean. Generated code is never imported or run. The same flow "
+                   "is /create-skill in the TUI.",
+        "keywords": ["create skill", "create-skill", "creator mode", "new skill",
+                     "custom command", "codemod", "hook", "generate package",
+                     "skill creator"],
+        "examples": [
+            'pdc create-skill review-helper --prompt "Review diffs for missing tests"',
+            'pdc create-skill rename-helper --kind codemod --prompt "rename foo to bar" --dry-run',
+            'pdc create-skill notes --scope user --from-chat --json',
+        ],
+        "flags": [
+            {"flag": "NAME", "help": "artifact name (validated; no reserved "
+                                     "device names or trailing dots)"},
+            {"flag": "--kind skill|command|hook|codemod",
+             "help": "artifact kind (default skill); hooks and codemods stay "
+                     "untrusted until pedacito trust"},
+            {"flag": "--scope project|user",
+             "help": "write under the project (default) or the user store"},
+            {"flag": "--prompt TEXT",
+             "help": "description or body source for the artifact"},
+            {"flag": "--from-chat",
+             "help": "read the description from --prompt or piped stdin"},
+            {"flag": "--dry-run", "help": "validate and preview without writing"},
+            {"flag": "--json", "help": "print the result as JSON"},
+        ],
+        "notes": [
+            "Writes only inside a validated .pedacito/ or user package path; "
+            "every artifact passes the package audit before /reload",
+            "A hook or codemod sets requires_trust = true: it never runs until "
+            "pedacito trust",
+        ],
+        "common": False,
+    },
+    {
+        "name": "audit",
+        "usage": "pdc audit [PROJECT] [--offline] [--fix ID ...] "
+                 "[--severity critical|high|medium|low] [--max-cost USD] "
+                 "[--max-minutes M] [--json]",
+        "summary": "Security-review DAG: scan a repository, then optionally fix "
+                   "selected findings. The read-only pre-scan runs first; "
+                   "--offline stops there with zero model calls. Fixes apply only "
+                   "to the finding ids you pass to --fix, and only inside an "
+                   "isolated git worktree. Your branch is never edited.",
+        "keywords": ["audit", "security audit", "security review", "scan",
+                     "vulnerability", "findings", "pdc audit", "remediation",
+                     "worktree patch"],
+        "examples": [
+            "pdc audit .",
+            "pdc audit . --offline",
+            "pdc audit . --severity high --json",
+            "pdc audit . --max-cost 0.50 --max-minutes 10",
+        ],
+        "flags": [
+            {"flag": "PROJECT", "help": "repository to audit (default: current "
+                                       "directory)"},
+            {"flag": "--offline", "help": "deterministic pre-scan only; zero "
+                                          "model calls"},
+            {"flag": "--fix ID ...",
+             "help": "apply fixes for these finding ids in an isolated worktree"},
+            {"flag": "--severity LEVEL",
+             "help": "report only findings at or above this severity"},
+            {"flag": "--max-cost USD", "help": "cost ceiling for the agent DAG "
+                                              "(default 1.0)"},
+            {"flag": "--max-minutes M", "help": "wall-clock ceiling (default 15)"},
+            {"flag": "--json", "help": "print the report or patch result as JSON"},
+        ],
+        "notes": [
+            "The DAG comes from the pedacito-security-audit starter pack; the "
+            "unattended run passes the D14 sandbox gate",
+            "Every error, evidence string and diff is redacted before it is shown",
+            "Apply a fix only after reviewing the worktree diff; merge it yourself",
         ],
         "common": False,
     },
@@ -899,7 +1011,8 @@ CLI_COMMANDS = [
             {"flag": "--width COLS", "help": "frame width for headless runs"},
             {"flag": "--height ROWS", "help": "frame height for headless runs"},
             {"flag": "--profile NAME", "help": "apply a profile block"},
-            {"flag": "--auto-route", "help": "turn specialist routing on"},
+            {"flag": "--auto-delegate",
+             "help": "turn specialist delegation on (--auto-route alias)"},
             {"flag": "--no-think", "help": "start with thinking disabled"},
             {"flag": "--creative",
              "help": "start in creative/design (Builder) mode; /creative "
@@ -913,7 +1026,7 @@ CLI_COMMANDS = [
             "Screen-reader mode: /a11y on|off|status toggles the linear output "
             "mid-session; the tags are [STATUS], [TOOL], [DIFF], [PERMISSION], "
             "[ERROR] and [ANSWER]; output stays cp1252-safe",
-            "Zones: header (project/profile/model/calibration/Auto-Route/"
+            "Zones: header (project/profile/model/calibration/Auto-Delegate/"
             "Scout/git), transcript + activity/plan split, telemetry footer, "
             "prompt bar",
             "The footer shows Ctx: 6,420 / 32,768 (19.6%) with a green/amber/"
@@ -922,9 +1035,10 @@ CLI_COMMANDS = [
             "Slash commands: /help, /keys, /status (/telemetry), /auto GOAL, "
             "/auto! GOAL (force the multi-step loop, skipping the Task-mode "
             "suggestion), /plan, /plan execute, /goal CONDITION, /tree, "
-            "/fork NAME [TURN_ID], /clone [TURN_ID], /rewind TURN_ID, "
+            "/fork NAME [TURN_ID], /branch [NAME] (alias /switch NAME), /clone [TURN_ID], /rewind TURN_ID, "
             "/consolidate (/compact), /profile, /model ID, "
-            "/auto-route, /think, /creative, /apply, /verify on|off|status, "
+            "/auto-delegate (/auto-route alias), /think, /creative, /apply, "
+            "/verify on|off|status, "
             "/skills, /skill-doctor, /memory, /procs, /diff [pane|live|off], "
             "/btw QUESTION, /effort LEVEL, /undo, /image, /attach, "
             "/update, /reset, /sidebar, /scroll, /mouse, /lang, /picard, /clear, /quit",
@@ -1456,7 +1570,10 @@ CLI_COMMANDS = [
         "usage": "pedacito calibrate [--quick] [--recalibrate] [--repeats N] "
                  "| --all [-y]",
         "summary": "Measure the configured model (tool choice, edit format, "
-                   "honesty, long context, six specialty micro-probes) and save "
+                   "honesty, long context, expanded specialty probes including "
+                   "coding_logic, frontend_ui, 3d_graphics_svg, general_use, "
+                   "SQL, math, translation, testing and planning, plus "
+                   "small-context warnings) and save "
                    "a model card that tunes the defaults, including the "
                    "architecture library's recommended sampler and window for "
                    "local models. Hosted provider models are refused: they use "
@@ -1464,7 +1581,9 @@ CLI_COMMANDS = [
                    "local profile in turn.",
         "keywords": ["model card", "measure", "benchmark", "tune", "quick",
                      "calibrate all", "hosted", "architecture defaults",
-                     "calibration badge", "stale"],
+                     "calibration badge", "stale", "coding_logic",
+                     "frontend_ui", "3d_graphics_svg", "general_use",
+                     "small context warning"],
         "examples": [
             "pedacito calibrate",
             "pedacito calibrate --quick",
@@ -3168,10 +3287,11 @@ CLI_COMMANDS = [
                  "[--languages LIST] [--dry-run] [--json] | pedacito bench "
                  "submit (--from-run FILE | --import-harness NAME FILE) "
                  "[--out FILE] [--table] [--json]",
-        "summary": "Run the six-project diagnostic benchmark suite with its "
+        "summary": "Run the eight-project diagnostic benchmark suite "
+                   "(including sqlite_ledger_cli and canvas_3d_viewer) with its "
                    "hidden holdout rubric, or list the benchmarks and recent "
                    "runs. A run builds the project through the normal loop, "
-                   "then grades the model's own tests and 71 holdout checks. "
+                   "then grades the model's own tests and the holdout checks. "
                    "--scorecard measures the stratified multi-language "
                    "rubrics (python, typescript, rust, go) for the active "
                    "model's tier and writes scorecard.json. `bench submit` packages "
@@ -3181,11 +3301,14 @@ CLI_COMMANDS = [
         "keywords": ["benchmark", "bench", "suite", "holdout", "rubric",
                      "score", "compare models", "recent runs", "scorecard",
                      "stratified", "tiers", "languages", "leaderboard",
-                     "submit", "aider", "opencode", "claude code", "vram"],
+                     "submit", "aider", "opencode", "claude code", "vram",
+                     "sqlite_ledger_cli", "canvas_3d_viewer"],
         "examples": [
             "pedacito bench --list",
             "pedacito bench --recent",
             "pedacito bench rpn_expression_calc",
+            "pedacito bench sqlite_ledger_cli",
+            "pedacito bench canvas_3d_viewer",
             "pedacito bench all --json --strict",
             "pedacito bench rpn_expression_calc --dir ~/benchmarks --json",
             "pedacito bench compare before.json after.json",
@@ -3197,7 +3320,8 @@ CLI_COMMANDS = [
         ],
         "flags": [
             {"flag": "BENCHMARK",
-             "help": "one benchmark id, or 'all' for all six (default: all)"},
+             "help": "one benchmark id (e.g. sqlite_ledger_cli or canvas_3d_viewer), "
+                     "or 'all' for all eight (default: all)"},
             {"flag": "compare BASELINE CURRENT",
              "help": "gate two eval scorecards: exit 0 pass, 1 regression, "
                      "2 invalid or incomparable"},
@@ -3249,7 +3373,7 @@ CLI_COMMANDS = [
             {"flag": "--tolerance FLOAT",
              "help": "compare: allowed pass/locate/first-apply drop in "
                      "task-equivalents (default 1.0); 0 gates any drop"},
-            {"flag": "--list", "help": "list the six benchmarks and exit"},
+            {"flag": "--list", "help": "list the eight benchmarks and exit"},
             {"flag": "--recent",
              "help": "list recent runs under the benchmarks root and exit"},
             {"flag": "--dir DIR / --out-dir DIR",
@@ -3430,14 +3554,14 @@ GUI_TOPICS = [
         "steps": [
             "CLI: run pdc tree . (or --session ID) to inspect branches, turns "
             "and checkpoint links",
-            "TUI: /tree, then /fork NAME [TURN_ID], /clone [TURN_ID] or "
-            "/rewind TURN_ID",
+            "TUI: /tree, then /fork NAME [TURN_ID], /branch [NAME] to list or "
+            "switch branches, /clone [TURN_ID] or /rewind TURN_ID",
             "Resume with pdc chat . --resume [ID] or pdc ask . -t TASK "
             "--continue; GUI Ask/Scratchpad offers Send to Task and Send to Auto",
         ],
         "keywords": ["SessionStore", "session tree", "branch session",
                      "resume session", "clone session", "rewind session",
-                     "/tree", "/fork", "/clone", "/rewind", "--resume",
+                     "/tree", "/fork", "/branch", "/switch", "/clone", "/rewind", "--resume",
                      "--continue", "handoff"],
         "settings": ["fork_subagents", "session_worktree_per_branch"],
         "cli": ["tree", "chat", "ask", "tui"],
@@ -4001,7 +4125,10 @@ GUI_TOPICS = [
             "Watch Bottom-right Workspace → Logs; the model card tunes the "
             "remaining defaults, including the architecture library's "
             "recommended temperature, sampler and context window for local "
-            "models",
+            "models, runs specialty probes (coding_logic, frontend_ui, "
+            "3d_graphics_svg, general_use, plus SQL, math, translation, "
+            "testing and planning) and surfaces small-context warnings when "
+            "a tight window is detected",
             "A calibrated temperature replaces only default-level values: a "
             "temperature you set on a profile, a PEDACITO_* environment "
             "variable or a CLI flag always wins over the card",
@@ -4009,7 +4136,8 @@ GUI_TOPICS = [
         "keywords": ["calibrate", "model card", "measure model", "tune model",
                      "benchmark", "calibrate all", "calibration badge",
                      "stale card", "hosted calibration", "architecture "
-                     "defaults"],
+                     "defaults", "coding_logic", "frontend_ui",
+                     "3d_graphics_svg", "general_use", "small context warning"],
         "settings": ["use_model_card"],
         "cli": ["calibrate", "models scan", "profiles"],
     },
@@ -4615,21 +4743,24 @@ GUI_TOPICS = [
     },
     {
         "id": "run-benchmarks",
-        "title": "Compare models with the six diagnostic benchmarks",
+        "title": "Compare models with the eight diagnostic benchmarks",
         "summary": "▦ Benchmarks builds one small project with the chosen profile and "
-                   "grades it with a hidden rubric. The pelican SVG benchmark also "
+                   "grades it with a hidden rubric, including sqlite_ledger_cli "
+                   "and canvas_3d_viewer. The pelican SVG benchmark also "
                    "shows the drawing the model produced.",
         "steps": [
             "Top bar → ▦ Benchmarks",
-            "Pick a profile and one of the six benchmarks, then Run Benchmark",
+            "Pick a profile and one of the eight benchmarks (including "
+            "sqlite_ledger_cli and canvas_3d_viewer), then Run Benchmark",
             "Read the holdout score, the shortcomings and the report. The pelican "
             "benchmark shows its SVG inline",
             "Open Generated Project keeps the folder on disk to inspect or run",
         ],
         "keywords": ["benchmark", "benchmarks", "score", "rubric", "compare models",
-                     "pelican", "svg", "bicycle", "holdout", "test model", "grade"],
+                     "pelican", "svg", "bicycle", "holdout", "test model", "grade",
+                     "sqlite_ledger_cli", "canvas_3d_viewer"],
         "settings": [],
-        "cli": ["calibrate", "eval"],
+        "cli": ["calibrate", "eval", "bench"],
     },
     {
         "id": "run-test-gather",
@@ -4811,29 +4942,36 @@ GUI_TOPICS = [
     },
     {
         "id": "specialist-routing",
-        "title": "Route tasks to specialist profiles (auto_route_specialties)",
-        "summary": "With auto-routing on, each task runs on the profile whose "
-                   "specialty tags fit it best: a coder model for code tasks, a "
-                   "vision model for UI/SVG work, a reasoner for math. Tags come "
-                   "from the model card (calibrate probes) or an explicit "
-                   "specialties list, which always wins. Switches happen at task "
-                   "boundaries only -- never mid-gather -- and on one local "
-                   "server the outgoing model is unloaded first so the "
-                   "specialist fits in VRAM. Profiles on different servers stay "
-                   "warm together. Hosted (remote API) profiles are excluded by "
-                   "default (auto_route_allow_hosted = false), so a local pool "
-                   "never jumps to a paid cloud model; set it true to include "
-                   "them.",
+        "title": "✦ Auto-delegate tasks to specialist profiles "
+                 "(auto_route_specialties)",
+        "summary": "With ✦ Auto-delegate on, each task runs on the profile "
+                   "whose specialty tags fit it best: a coder model for code "
+                   "tasks, a vision model for UI/SVG work, a reasoner for "
+                   "math. Tags come from the model card (calibrate probes) or "
+                   "an explicit specialties list, which always wins. Switches "
+                   "happen at task boundaries only -- never mid-gather -- and "
+                   "on one local server the outgoing model is unloaded first "
+                   "so the specialist fits in VRAM. Profiles on different "
+                   "servers stay warm together. Hosted (remote API) profiles "
+                   "are excluded by default (auto_route_allow_hosted = false), "
+                   "so a local pool never jumps to a paid cloud model; set it "
+                   "true to include them. This is specialist model delegation, "
+                   "separate from chat-mode Auto-route; the "
+                   "auto_route_specialties config key and --auto-route / "
+                   "--no-auto-route flags remain compatibility aliases.",
         "steps": [
             "Tag your profiles: ⚙ Settings → Profiles → [Select Profile] → "
             "Connection & Capabilities → specialties → toggle the tag pills "
             "(or type a custom lowercase slug and press Enter)",
-            "Or let pedacito calibrate detect the tags: six micro-probes "
-            "(SVG/UI, math, translation, SQL, testing, planning) plus the "
-            "model name; the card shows them under specialties",
-            "Turn routing on: the ✦ Auto-route checkbox in the composer row, or "
-            "auto_route_specialties = true in config.toml, or --auto-route "
-            "per run (--no-auto-route overrides the config)",
+            "Or let pedacito calibrate detect the tags: expanded specialty "
+            "probes (coding_logic, frontend_ui, 3d_graphics_svg, general_use, "
+            "math, translation, SQL, testing, planning) plus the model name "
+            "and small-context warnings; the card shows them under specialties",
+            "Turn delegation on: the ✦ Auto-delegate checkbox in the composer "
+            "row, or auto_route_specialties = true in config.toml, or "
+            "--auto-delegate per run (--no-auto-delegate overrides the "
+            "config; --auto-route / --no-auto-route remain compatibility "
+            "aliases)",
             "Plans can prefix a task with [specialty: TAG] to force a "
             "specialist; the planner groups same-specialty tasks to avoid "
             "extra VRAM swaps",
@@ -4841,10 +4979,23 @@ GUI_TOPICS = [
             "running; an unreachable specialist falls back to the worker "
             "with one warning",
         ],
-        "keywords": ["specialist", "specialties", "auto route", "auto-route",
+        "flags": [
+            {"flag": "--auto-delegate",
+             "help": "delegate each task for this run"},
+            {"flag": "--no-auto-delegate",
+             "help": "keep every task on the active profile"},
+            {"flag": "--auto-route",
+             "help": "compatibility alias for --auto-delegate"},
+            {"flag": "--no-auto-route",
+             "help": "compatibility alias for --no-auto-delegate"},
+        ],
+        "keywords": ["specialist", "specialties", "auto delegate",
+                     "auto-delegate", "delegation", "delegate tasks",
                      "specialty routing", "route tasks", "coder model",
                      "model per task", "vram handoff", "model swap",
-                     "unload model", "task routing"],
+                     "unload model", "task routing", "coding_logic",
+                     "frontend_ui", "3d_graphics_svg", "general_use",
+                     "small context warning"],
         "settings": ["auto_route_specialties", "auto_route_allow_hosted",
                      "specialties", "use_model_card"],
         "cli": ["profiles", "calibrate", "ask", "auto"],
@@ -5756,6 +5907,174 @@ GUI_TOPICS = [
                      "dark theme", "light theme", "theme"],
         "settings": ["gui_theme"],
     },
+    {
+        "id": "trace-inspector",
+        "title": "Inspect a run in the Execution Trace Inspector",
+        "summary": "The Trace view draws one run as a live, searchable span tree: "
+                   "turns, prompts, LLM calls, tools, gates, compactions and the "
+                   "autopsy verdict. It reads local logs only, makes no model call, "
+                   "and redacts every payload before display.",
+        "steps": [
+            "Open the Trace panel in the GUI workspace",
+            "Pick a run in the Run selector; Last run is the default",
+            "Filter by kind (LLM, Tools, Gates, Compaction, Errors) or search spans, payloads and hashes",
+            "Select a span to read its timing, token counts and redacted payload; the KV prefix badge marks the cache boundary",
+            "Use Debug Report to save a redacted report yourself; nothing is sent",
+        ],
+        "keywords": ["trace", "trace inspector", "execution trace", "spans",
+                     "timeline", "kv cache", "prompt sections", "autopsy trace"],
+        "settings": ["log_sessions"],
+        "cli": ["autopsy", "debug-report"],
+    },
+    {
+        "id": "rate-limit-auto-resume",
+        "title": "Auto-continue after a hosted rate limit",
+        "summary": "When a hosted provider rate-limits a run, the task pauses with a "
+                   "Rate limited notice and a reset countdown. Short cooldowns are "
+                   "waited out inline; longer ones park the task. Auto-continue "
+                   "resumes it when the cooldown expires. It is off by default.",
+        "steps": [
+            "Tick Auto-continue when limits reset in the chat composer to resume this task automatically",
+            "Or set auto_resume_rate_limits = true under Settings → All settings",
+            "Leave it off to keep the task paused until you run it again",
+            "A paused task keeps its journal entry, so a restart can still resume it",
+        ],
+        "keywords": ["rate limit", "rate-limited", "cooldown", "auto resume",
+                     "auto continue", "429", "limits reset", "retry after"],
+        "settings": ["auto_resume_rate_limits"],
+        "cli": ["gui"],
+    },
+    {
+        "id": "creator-mode",
+        "title": "Create a skill, command, hook or codemod with Creator Mode",
+        "summary": "Creator Mode turns a description into a validated, inert package. "
+                   "It writes only inside a validated package path, runs the package "
+                   "audit and an offline evaluation, and never imports or runs the "
+                   "generated code.",
+        "steps": [
+            "pdc create-skill NAME --prompt TEXT writes a skill under .pedacito/packages/NAME",
+            "--kind command, hook or codemod chooses the artifact; --scope user writes to the user store",
+            "--dry-run validates and previews without writing anything",
+            "Hooks and codemods stay untrusted until you run pedacito trust",
+            "In the TUI, /create-skill NAME does the same and reloads only when the audit is clean",
+        ],
+        "keywords": ["create skill", "creator mode", "new skill", "custom command",
+                     "codemod", "hook", "generate skill", "skill creator"],
+        "settings": ["allow_package_hooks", "allow_package_codemods"],
+        "cli": ["create-skill", "package"],
+    },
+    {
+        "id": "security-audit",
+        "title": "Run a security audit with pdc audit",
+        "summary": "pdc audit scans a repository with a deterministic pre-scan, then "
+                   "optionally runs the multi-agent security-review DAG. Fixes are "
+                   "applied only to findings you select, inside an isolated git "
+                   "worktree, and never to your branch.",
+        "steps": [
+            "pdc audit . --offline runs the deterministic pre-scan with zero model calls",
+            "pdc audit . runs the DAG from the pedacito-security-audit starter pack, bounded by --max-cost and --max-minutes",
+            "--severity high shows only the findings at or above that level",
+            "--fix ID applies one selected fix inside a worktree; review that worktree diff, then merge it yourself",
+        ],
+        "keywords": ["security audit", "audit", "security review", "vulnerability",
+                     "findings", "scan", "remediation", "worktree patch"],
+        "settings": ["max_cost"],
+        "cli": ["audit"],
+    },
+    {
+        "id": "eocc-compaction",
+        "title": "End-of-Conversation Compaction (EoCC)",
+        "summary": "When a conversation nears its ceiling, EoCC folds the older turns "
+                   "into one handoff brief. The first two messages (system prompt and "
+                   "task map) stay byte-identical, so the KV prefix cache survives. "
+                   "Security state is never written into the brief.",
+        "steps": [
+            "EoCC is on by default (short_context_compaction = true)",
+            "The brief carries your goal, plan progress, changed files, diff stat and recent failures",
+            "eocc_ceiling_tokens and eocc_trigger_tokens override the automatic thresholds; 0 means automatic",
+            "compaction_regime = \"sac\" opts into the experimental semantic state; \"legacy\" restores overflow-only folding",
+        ],
+        "keywords": ["eocc", "compaction", "compact", "handoff", "context window",
+                     "prefix cache", "sac", "long session"],
+        "settings": ["short_context_compaction", "compaction_regime",
+                     "eocc_ceiling_tokens", "eocc_trigger_tokens"],
+        "cli": ["chat"],
+    },
+    {
+        "id": "size-agnostic-tiers",
+        "title": "Size-agnostic model bands",
+        "summary": "Pedacito sorts every model into one of four bands: <=14b, 15b-39b, "
+                   "40b+ and hosted. The bands come from one module, not from fixed "
+                   "size cutoffs. Effective context and model-card calibration can "
+                   "override a parameter-count guess.",
+        "steps": [
+            "A 27B or 35B model is never treated like a 4B model, and a 70B is never treated like a 14B",
+            "MoE models report total parameters for VRAM and offload math and active parameters for loop behaviour",
+            "The band sets EoCC thresholds and how far the unified intent router may escalate",
+            "context_tokens and calibration results take precedence over the parameter count",
+        ],
+        "keywords": ["tiers", "bands", "model size", "moe", "active parameters",
+                     "total parameters", "14b", "27b", "35b", "70b"],
+        "settings": ["context_tokens"],
+        "cli": ["calibrate"],
+    },
+    {
+        "id": "hosted-cost-minimization",
+        "title": "Minimise hosted API cost",
+        "summary": "Hosted routing keeps the warm prompt cache, prefers flex or batch "
+                   "for work that can wait, and spills large tool output to disk "
+                   "instead of billing it as input. Local servers are never throttled.",
+        "steps": [
+            "cost_optimization = \"auto\" (default) keeps the cache-first ladder; \"aggressive\" also steps reasoning effort down under budget pressure; \"off\" disables it",
+            "service_tier = \"auto\" lets the router pick flex or batch for latency-tolerant work",
+            "Set provider_plan = \"glm-coding-plan\" (or \"flat-rate\") on a flat-rate plan: that plan is never throttled or downgraded",
+            "Verbose tool output spills to .pedacito/scratch/ above hosted_scratch_threshold_chars",
+            "role_max_tokens caps the reply length per role, e.g. scout, summarizer or subagent",
+        ],
+        "keywords": ["cost", "hosted cost", "cheaper", "budget", "flat rate",
+                     "glm coding plan", "service tier", "flex", "batch", "scratch"],
+        "settings": ["cost_optimization", "service_tier", "provider_plan",
+                     "hosted_scratch_threshold_chars", "role_max_tokens"],
+        "cli": ["cost"],
+    },
+    {
+        "id": "unified-chat-composer",
+        "title": "Use the unified chat composer and mode pills",
+        "summary": "One composer handles every message. In auto-route it chooses Ask, "
+                   "Task, Auto or Plan from the wording and the model band. A pinned "
+                   "pill always wins. A read-only question never edits files; moving "
+                   "to edits or shell execution goes through the permission policy.",
+        "steps": [
+            "Type in the chat composer; auto-route picks the mode for each message",
+            "Click a mode pill (Ask, Task, Auto or Plan) to pin the mode",
+            "In the TUI, /chat-mode [MODE] shows or changes the pill",
+            "Press ? Help (or type /how QUESTION) for an answer that stays out of the chat thread",
+        ],
+        "keywords": ["unified chat", "chat mode", "mode pill", "intent router",
+                     "auto-route", "ask task auto plan", "help drawer", "? help",
+                     "composer"],
+        "settings": ["unified_chat_default_mode", "permission_mode"],
+        "cli": ["tui", "how"],
+    },
+    {
+        "id": "local-voice",
+        "title": "Dictate with local voice (pedacito[voice])",
+        "summary": "Dictation runs on this computer. Install the optional voice extra "
+                   "or point at a whisper.cpp binary. Audio is transcribed locally "
+                   "and is never sent off the machine. The transcript goes into the "
+                   "draft and is never sent on its own.",
+        "steps": [
+            "Install the optional extra: pip install \"pedacito[voice]\"",
+            "Or set whisper_cpp_bin to a whisper.cpp executable you built or downloaded (trust-gated)",
+            "Set voice_backend (auto, faster-whisper, whisper-cpp or off) and voice_model (tiny, base, small or medium)",
+            "Press Dictate in the chat composer to start, press again to stop",
+            "In the TUI, /voice WAV transcribes a local WAV file",
+        ],
+        "keywords": ["voice", "dictate", "dictation", "speech", "whisper",
+                     "faster-whisper", "whisper.cpp", "microphone", "transcribe"],
+        "settings": ["voice_backend", "voice_model", "whisper_cpp_bin"],
+        "cli": ["tui"],
+    },
 ]
 
 TOPICS = [
@@ -5819,7 +6138,7 @@ _SETTING_GUI = {
     "default_profile": "⚙ Settings → Profiles → [Select Profile] → Make default",
     "specialties": "⚙ Settings → Profiles → [Select Profile] → Connection & "
                    "Capabilities → specialties (tag pills + custom tag)",
-    "auto_route_specialties": "Composer row → ✦ Auto-route checkbox, or ⚙ Settings "
+    "auto_route_specialties": "Composer row → ✦ Auto-delegate checkbox, or ⚙ Settings "
                               "→ All settings → search auto_route_specialties",
     "auto_verify": "Composer row → Post-edit verify checkbox, TUI /verify on, or "
                    "⚙ Settings → All settings → search auto_verify",
@@ -5828,8 +6147,8 @@ _SETTING_GUI = {
     "creative_auto": "⚙ Settings → All settings → search creative_auto "
                      "(auto-detect design tasks when creative_mode is off)",
     "auto_route_allow_hosted": "⚙ Settings → All settings → search "
-                               "auto_route_allow_hosted (off = local-only "
-                               "routing)",
+                               "auto_route_allow_hosted (off = Auto-delegate "
+                               "stays local-only)",
     "gui_theme": "Topbar → theme dropdown, or ⚙ Settings → All settings → "
                  "Graphical interface → gui_theme",
     "picard_mode": "⚙ Settings → Captain Picard Mode checkbox, or TUI /picard "
@@ -6084,9 +6403,10 @@ _SETTING_KEYWORDS = {
     "scout_profile": ["scout", "two gpus", "fast lookup model", "architect"],
     "specialties": ["specialty", "specialist", "tags", "coding model",
                     "what is this model good at", "model tags"],
-    "auto_route_specialties": ["auto route", "auto-route", "specialist routing",
-                               "route tasks", "model per task", "vram handoff",
-                               "model swap"],
+    "auto_route_specialties": ["auto route", "auto-route", "auto delegate",
+                               "auto-delegate", "delegation", "delegate tasks",
+                               "specialist routing", "route tasks",
+                               "model per task", "vram handoff", "model swap"],
     "micro_facts": ["lessons", "gotchas", "anti patterns", "repo facts",
                     "remember commands", "micro facts"],
     "max_micro_fact_tokens": ["lesson budget", "micro fact budget"],
@@ -6510,8 +6830,8 @@ _ES_CARD_TEXT = {
         "Las llamadas contiguas de herramientas de solo lectura se agrupan en paralelo, hasta max_read_batch_workers (por defecto 4, limitado a 1..8); las mutaciones y ejecuciones siguen siendo barreras secuenciales",
     "CLI: run pdc tree . (or --session ID) to inspect branches, turns and checkpoint links":
         "CLI: ejecuta pdc tree . (o --session ID) para inspeccionar ramas, turnos y enlaces a checkpoints",
-    "TUI: /tree, then /fork NAME [TURN_ID], /clone [TURN_ID] or /rewind TURN_ID":
-        "TUI: usa /tree y luego /fork NAME [TURN_ID], /clone [TURN_ID] o /rewind TURN_ID",
+    "TUI: /tree, then /fork NAME [TURN_ID], /branch [NAME] to list or switch branches, /clone [TURN_ID] or /rewind TURN_ID":
+        "TUI: usa /tree y luego /fork NAME [TURN_ID], /branch [NAME] para listar o cambiar ramas, /clone [TURN_ID] o /rewind TURN_ID",
     "Resume with pdc chat . --resume [ID] or pdc ask . -t TASK --continue; GUI Ask/Scratchpad offers Send to Task and Send to Auto":
         "Reanuda con pdc chat . --resume [ID] o pdc ask . -t TASK --continue; Ask/Scratchpad en la GUI ofrece Send to Task y Send to Auto",
     "GUI: use Plan Mode / Code Mode in the Plan panel":

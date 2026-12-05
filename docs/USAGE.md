@@ -74,7 +74,7 @@ Pedacito's interface is available in English and Spanish, and in community trans
 | **Role routing** | Send planner, verifier, or escalation work to a different profile, per job or per project | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#hybrid-local--cloud-role-routing) |
 | **Auto-Tune wizard** | Answer four questions about your hardware and codebase, preview the budgets, then apply them | [../QUICKSTART.md](../QUICKSTART.md#part-a-the-gui) |
 | **Per-profile thinking** | Turn reasoning on or off for each model profile, from the GUI or `disable_thinking` | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#thinking-per-profile) |
-| **Model benchmarks** | Six small projects with a hidden holdout rubric, scored per profile, including a parametric SVG drawing test whose result is shown inline, so you can compare models on your own hardware | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#compare-models-with-the-diagnostic-benchmarks) |
+| **Model benchmarks** | Eight small projects with a hidden holdout rubric, scored per profile — including `sqlite_ledger_cli`, `canvas_3d_viewer`, and a parametric SVG drawing test whose result is shown inline — so you can compare models on your own hardware | [../MODEL_GUIDE.md](../MODEL_GUIDE.md#compare-models-with-the-diagnostic-benchmarks) |
 | **Prompt architect** | `✦ Refine Prompt` turns a one-line idea into a repo-aware spec with locked file targets and interface signatures. `↶ Undo Refine` restores your text | [../TECHNIQUES.md](../TECHNIQUES.md#17-the-promptspec-architect) |
 | **Interface contracts** | Auto locks the project's public signatures into every step, and checks cross-file imports and call arity before the tests run | [../TECHNIQUES.md](../TECHNIQUES.md#18-contract-first-interface-locking--cross-file-verification) |
 | **Static gate** | A fast undefined-name and syntax check (`ruff` F821 and E999, with a pure-Python fallback) runs before any test subprocess | [../TECHNIQUES.md](../TECHNIQUES.md#19-the-static-analysis-gate-a-linter-shaped-repair-trigger-for-free) |
@@ -90,7 +90,7 @@ Pedacito's interface is available in English and Spanish, and in community trans
 | **Repair lessons** | A repair that fixes a failed check leaves a deduplicated, repo-specific lesson in `.pedacito/micro_facts.json`; a lesson a directory proves twice is promoted into an auto-managed path-scoped rule (`.pedacito/rules/auto_*.md`) that only shows up when the model reads that directory | [Repair lessons](ARCHITECTURE.md#repair-lessons-and-repo-gotchas) |
 | **Symbol-level edits and rename** | Replace a whole function by name without echoing its old text, or rename a symbol across the project with no model call (`pedacito rename`) | [Editing](ARCHITECTURE.md#editing-searchreplace-not-diffs) |
 | **Engine-enforced JSON and scout routing** | Lookup steps are constrained by the server's JSON schema support, and `scout_profile` sends the lookups to a fast model while the big model plans and edits | [Model guide](../MODEL_GUIDE.md#dual-gpu--dual-model-scout--architect-routing-scout_profile) |
-| **Specialist auto-routing** | `auto_route_specialties` sends each task to the profile whose specialty tags fit it best (coder, UI/SVG, math, ...), at task boundaries only, with a clean VRAM handoff on one local server; `pedacito calibrate` detects the tags | [Specialist routing](ARCHITECTURE.md#specialist-auto-routing) |
+| **✦ Auto-delegate** (specialist routing) | `auto_route_specialties` sends each task to the profile whose specialty tags fit it best (coder, UI/SVG, math, ...), at task boundaries only, with a clean VRAM handoff on one local server; `pedacito calibrate` detects the tags | [Specialist routing](ARCHITECTURE.md#specialist-auto-routing) |
 | **Calibration badges & live telemetry** | Profiles show ✓ Calibrated / ⚠ stale / ○ Not calibrated / ☁ Hosted badges; `calibrate --all` measures every local model in turn; a GUI footer and a CLI ribbon track context use, tokens, speed and cache hits live | [Measurement and upkeep](#measurement-and-upkeep) |
 
 ### The GUI workspace
@@ -121,7 +121,7 @@ dependencies, so it works offline. It runs the same engine as the commands.
   Task/Auto/New run: a designer's eye, warmer sampling and whole-file HTML/CSS
   rewrites. With it off, design tasks are still auto-detected (`creative_auto`).
   See [Creative / design mode](#creative--design-mode).
-- The **✦ Auto-route** (specialist routing) and **Post-edit verify** (runs `auto_verify` after each Auto task) toggles now sit beside **✨ Creative**, under the text box, instead of in the top bar, which stays uncrowded next to the `EN | ES` switcher.
+- The **✦ Auto-delegate** (specialist model delegation; separate from the chat-mode Auto-route pill) and **Post-edit verify** (runs `auto_verify` after each Auto task) toggles now sit beside **✨ Creative**, under the text box, instead of in the top bar, which stays uncrowded next to the `EN | ES` switcher.
 - **Project ▾ → 🎨 Generate image…** opens a dialog that draws an image with your image profile (see [Local image generation](#local-image-generation)).
 - **Changes** show proposed edits as old and new code side by side, with
   per-file accept, reject, or hand edits.
@@ -130,8 +130,9 @@ dependencies, so it works offline. It runs the same engine as the commands.
   See [Safety and trust](SECURITY.md).
 - **Settings** edits your profiles, every setting, the Auto-Tune wizard, named
   MCP servers, and the raw config file, without deleting your comments.
-- **Benchmarks** runs the six diagnostic projects against any profile. The
-  pelican SVG result is drawn inline in its scorecard.
+- **Benchmarks** runs the eight diagnostic projects (including `sqlite_ledger_cli`
+  and `canvas_3d_viewer`) against any profile. The pelican SVG result is drawn
+  inline in its scorecard.
 - **Project ▾** holds project actions: **Rename symbol…** renames an identifier
   across the project with no model call, and shows the per-file diffs before it
   writes. **Calibrate All Local Models…** measures every local profile in turn
@@ -176,6 +177,9 @@ commands. Run `pedacito <command> --help` for every flag.
 
 | Command | What it does |
 |---|---|
+| `pedacito audit [PROJECT] [--offline] [--fix ID ...] [--severity LEVEL] [--max-cost USD] [--max-minutes M] [--json]` | Security review: a deterministic pre-scan (`--offline` makes zero model calls), then the multi-agent security-review DAG. `--fix` applies only the selected findings, inside an isolated git worktree. See [Security audit with pdc audit](#security-audit-with-pdc-audit) |
+| `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--scope project\|user] [--prompt TEXT \| --from-chat] [--dry-run] [--json]` | Creator Mode: write a validated skill, command, hook or codemod package, then audit and evaluate it before reload. See [Creator Mode and create-skill](#creator-mode-and-create-skill) |
+| `pedacito package eval NAME_OR_PATH [--offline \| --live] [--tasks ID ...] [--json]` | Alias of `pedacito pkg`: benchmark a package's prompt cost and trigger behaviour (see [Skill doctor and package eval](SKILLS_AND_TOOLS.md#skill-doctor-and-package-eval)) |
 | `pedacito gui [PROJECT]` | Open the browser control panel (or the native pywebview desktop shell when `pedacito[desktop]` is installed; `--browser` forces the browser, `--desktop` requests the shell) |
 | `pedacito setup [--offline BUNDLE_DIR] [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]` | Guided first-run wizard: probe hardware (labeling unknown VRAM `"unknown"`), recommend offline `tiny`/`small`/`medium` models, run consent-gated `models pull`/`serve`, write config, auto-calibrate, and run an optional smoke task. `--offline` verifies a bundle first, uses no server discovery, skips pull/serve/calibration, and pins `check_for_updates = false` plus `auto_refresh_model_catalog = false` for zero network calls |
 | `pedacito bundle create OUT_DIR [--include-wheels] [--json]` | Build an air-gapped bundle: docs, EN/ES locales, parser grammar metadata, prompt/model pack metadata and optional local wheels, with a SHA-256 `bundle-manifest.json` |
@@ -188,7 +192,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito models refresh` | Refresh the cached models.dev catalog (hosted context windows and prices) now; a failed fetch keeps the old cache |
 | `pedacito config --check` | Test the connection and generation. `--doctor` also probes structured output and reports the resolved project environment. `--setup` runs first-time setup; `--upgrade [--dry-run]` adds newly documented options to your file |
 | `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]]` | Alias of `pedacito config --doctor`: model/structured-output probes plus the sandbox, detected test command and offline-resolved environment (interpreter, PATH, package manager, evidence). Detection never runs an environment manager. `--bundle` writes a deterministic, redacted diagnostic ZIP and exits without connecting; no source, `.env` or raw secret is included |
-| `pedacito calibrate` | Measure the active model (or `--all` local profiles) and save a model card that tunes defaults. Hosted models are refused |
+| `pedacito calibrate` | Measure the active model (or `--all` local profiles) across specialty probes (`coding_logic`, `frontend_ui`, `3d_graphics_svg`, `general_use`, plus SQL, math, translation, testing and planning), emit small-context warnings when needed, and save a model card that tunes defaults. Hosted models are refused |
 | `pedacito profiles [--recommend]` | List profiles with their scores, and suggest role routing |
 | `pedacito profile [--show\|--run\|--reset]` | Show the hardware snapshot, last speed probe and active auto-tune; `--run` forces one probe, `--reset` drops cached measurements |
 | `pedacito ask PROJ -t "..."` | Run one task. Dry run by default. Add `--review`, `--apply`, `--plan`, `--refine`, `--continue` (resume the newest ask session), `--jsonl`, `--json`, or `--persona NAME` ([personas](#personas)) |
@@ -202,7 +206,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Show a run's prompt budget and provenance: section order, token counts, counting method, hashes and dispositions. `--compare` diffs ids/hashes/counts against an earlier run; never prompt text |
 | `pedacito new DIR -t "..."` | Start a project from scratch |
 | `pedacito chat PROJ [--resume [ID]] [--persona NAME]` | Interactive session that keeps the index warm; resume the newest or a matching SessionStore session. (`--rpc` turns the session into a machine protocol; `--persona` applies a [persona](#personas)) |
-| `pedacito tui PROJ` | Split-screen terminal UI: transcript, live activity/plan sidebar, and a Context Meter / token burn / tok/s telemetry footer. `Shift+Tab` toggles Plan Mode; `/tree`, `/fork`, `/clone`, `/rewind`, `/plan`, and `/goal` are available; `--headless` is scriptable; `--screen-reader` gives linear output for screen readers ([details](#screen-reader-mode)) |
+| `pedacito tui PROJ` | Split-screen terminal UI: transcript, live activity/plan sidebar, and a Context Meter / token burn / tok/s telemetry footer. `Shift+Tab` toggles Plan Mode; `/tree`, `/fork`, `/branch` (alias `/switch`), `/clone`, `/rewind`, `/plan`, and `/goal` are available; `--headless` is scriptable; `--screen-reader` gives linear output for screen readers ([details](#screen-reader-mode)) |
 | `pedacito rpc [PROJ]` | JSONL-RPC over stdin/stdout for editors and other agents: one request per line, streamed events, steering, permission prompts, cancel -- index, profiles and session warm the whole time. `--events off` keeps only terminal frames; `--describe` prints the protocol and exits |
 | `pedacito acp [PROJ]` | Agent Client Protocol (JSON-RPC 2.0) over stdin/stdout: `initialize` (advertising protocol `0.5.2` and its capabilities), `session/new`, `session/prompt` with text/`@file`/image blocks, streamed `session/update` notifications and `session/request_permission` round-trips; the same warm engine as `rpc` |
 | `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions, with HTTP/SSE control, Blackboard and optional Permission Relay endpoints. Bearer-token authenticated; `--channels` selects configured relay channels |
@@ -241,7 +245,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito diag [PATH]` | Alias of `pedacito diagnose`: run the project's detected linter or typechecker |
 | `pedacito parsers prefetch [--languages ...]` | Pre-warm the tree-sitter grammars for offline or air-gapped use and report ok or failed per language |
 | `pedacito eval` | Score the harness on fixture repositories. Use `--baseline` as a regression gate |
-| `pedacito bench [BENCHMARK\|all]` | Run the six-project diagnostic benchmark suite and hidden holdout rubric. `--list` and `--recent` need no model; `--json` and `--strict` fit CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` measures the stratified multi-language scorecard |
+| `pedacito bench [BENCHMARK\|all]` | Run the eight-project diagnostic benchmark suite (including `sqlite_ledger_cli` and `canvas_3d_viewer`) and hidden holdout rubric. `--list` and `--recent` need no model; `--json` and `--strict` fit CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` measures the stratified multi-language scorecard |
 | `pedacito bench compare BASELINE CURRENT` | Gate two eval scorecards written by `pedacito eval --scorecard`: exit 0 pass, 1 regression, 2 invalid or incomparable. Needs no model; `--max-prompt-growth` defaults to 0, and `--strict` (or `--tolerance 0`) gates any pass-rate drop |
 | `pedacito bench submit (--from-run FILE \| --import-harness NAME FILE) [--out FILE] [--table] [--json]` | Build, validate, redact and write an open leaderboard submission (`pass@1`, first-apply-clean, tokens per solved task, wall clock, KV-cache hit and peak VRAM) with its model, quantization, GPU and harness provenance. `--import-harness` adapts `aider`, `opencode`, `claude-code` or `generic` JSON; `--table` renders a cross-harness comparison without writing. Fully offline |
 | `pedacito tune [PROJECT] --from-traces [--optimize] [--apply] [--tier TIER] [--min-delta FLOAT] [--json]` | Offline trajectory insights plus an eval-gated skill/prompt diff: dry-run by default, `--apply` writes, only `.md`/`.txt` under `.pedacito/skills/` or `.pedacito/prompts/` (never `.py`) |
@@ -422,6 +426,112 @@ The GUI exposes the same read-only view in the Workspace panel's **🧪 Prompt**
 tab (`GET /api/prompt/report`), scoped to the current session. Pick a run (and
 optionally a comparison run) to see the section table, the pruned entries and
 the metadata-only diff.
+
+## v0.8.0 features
+
+Version 0.8.0 adds an execution trace view, Creator Mode, a security-audit DAG,
+optional local dictation, rate-limit auto-continue, the unified chat composer, and
+EoCC compaction with size-aware defaults. Every setting named below is listed in
+[CONFIG.md](CONFIG.md#v080-settings).
+
+### Execution Trace Inspector
+
+The **Trace** panel in the GUI workspace shows one run as a live, searchable span
+tree: turns, prompts, LLM calls, tool calls, gates, compactions and the autopsy
+verdict. Pick a run in the Run selector (Last run is the default), filter by kind
+(LLM, Tools, Gates, Compaction, Errors), or search spans, payloads and hashes.
+
+Each span shows its timing, token counts and the KV prefix boundary, which marks
+where the cached prompt prefix ends. The payload is redacted before display. The
+view reads local logs only and makes no model call. **Debug Report** saves a
+redacted report that you copy or share yourself; nothing is sent.
+
+### Creator Mode and create-skill
+
+`pedacito create-skill NAME` turns a description into a validated package. Pass
+the description with `--prompt TEXT`, or pipe it in with `--from-chat`.
+
+```bash
+pedacito create-skill review-helper --prompt "Review diffs for missing tests"
+pedacito create-skill rename-helper --kind codemod --prompt "rename foo to bar" --dry-run
+pedacito create-skill notes --scope user --from-chat --json
+```
+
+- The package is written only inside `.pedacito/packages/NAME` (or the user store
+  with `--scope user`), through the same containment checks as every other write.
+- Every artifact passes the package audit and an offline evaluation before reload.
+  Prompt-only skills and commands reload when the verdict is clean.
+- Generated code is never imported or run. A hook or codemod sets
+  `requires_trust`, so it stays inert until you run `pedacito trust`.
+- `--dry-run` validates and previews without writing.
+- In the TUI, `/create-skill NAME [--kind K] [--scope S]` runs the same flow.
+
+### Security audit with pdc audit
+
+`pedacito audit` (short form `pdc audit`) reviews a repository in two stages.
+
+```bash
+pdc audit . --offline          # deterministic pre-scan, zero model calls
+pdc audit .                    # adds the security-review DAG, bounded by --max-cost and --max-minutes
+pdc audit . --severity high --json
+pdc audit . --fix F-001        # apply one selected finding in an isolated worktree
+```
+
+The read-only pre-scan always runs first. The DAG comes from the
+`pedacito-security-audit` starter pack. It runs only when the unattended D14 gate
+passes. `--fix` applies only the ids you name, inside a separate git worktree. Your
+branch is never edited. Review that worktree diff, then merge it yourself. Every
+error, evidence string and diff is redacted before output.
+
+### Local voice
+
+Dictation is local. Install the optional extra, or point at a whisper.cpp binary:
+
+```bash
+pip install "pedacito[voice]"          # faster-whisper backend
+```
+
+- `voice_backend` chooses `auto`, `faster-whisper`, `whisper-cpp` or `off`.
+  `voice_model` chooses the Whisper size (`tiny`, `base`, `small` or `medium`).
+- `whisper_cpp_bin` names a whisper.cpp executable. It is trust-gated, so a
+  project's own `.pedacito.toml` cannot set it without `pedacito trust`.
+- In the chat composer, **🎤 Dictate** starts recording on the first press and
+  stops on the second. The transcript is added to the draft and never sent on its own.
+- `/voice WAV` in the TUI transcribes a local WAV file.
+
+Audio is never sent off the machine, and the optional packages load only when you
+use voice.
+
+### Rate-limit auto-continue
+
+When a hosted provider rate-limits a run, the chat shows a **Rate limited** notice
+with a reset countdown. Short cooldowns are waited out inline. Longer ones park the
+task. Tick **Auto-continue when limits reset** to resume the task automatically when
+the cooldown expires. The setting is `auto_resume_rate_limits`, and it is off by
+default. A paused task keeps its journal entry, so a restart can still resume it.
+
+### Unified chat composer
+
+One composer handles every message. In **auto-route** it chooses Ask, Task, Auto or
+Plan from the wording and from the model band. Click a mode pill to pin the mode.
+In the TUI, `/chat-mode [auto-route|ask|task|auto|plan]` shows or changes the pill.
+`unified_chat_default_mode` sets the starting mode.
+
+- A read-only question never edits files or runs commands. Moving to edits or shell
+  execution goes through `PolicyEngine` and `permission_mode`, so the agent asks first.
+- Press **? Help** (or `/how QUESTION` in the TUI) for an answer that stays out of
+  the chat thread.
+
+### Compaction, size bands and hosted cost
+
+- **EoCC** is on by default. Older turns fold into one handoff brief when the context
+  nears its ceiling. `compaction_regime = "sac"` opts into the experimental semantic
+  state, and `"legacy"` restores overflow-only folding.
+- **Size bands** are chosen by `pedacito/tiers.py`: `<=14b`, `15b-39b`, `40b+` and
+  `hosted`. Context and calibration results outrank the parameter count.
+- **Hosted cost**: `cost_optimization`, `service_tier`, `provider_plan` and
+  `hosted_scratch_threshold_chars` control spend. Local servers are never throttled,
+  and a flat-rate `provider_plan` is never downgraded.
 
 ## v0.7.1 features
 
@@ -808,7 +918,7 @@ Other useful flags: `--steps N` (lookup limit), `--strict` (exit 1 when a task
 applied edits but left a failed edit block or impacted tests still failing
 after the repair rounds), `--model`, `--url`, `--profile`,
 `--role planner=big` (route one job to another profile for this run),
-`--auto-route` / `--no-auto-route` (specialist routing per run; see
+`--auto-delegate` / `--no-auto-delegate` (specialist delegation per run; `--auto-route` / `--no-auto-route` remain compatibility aliases; see
 [Specialist auto-routing](ARCHITECTURE.md#specialist-auto-routing)),
 `--creative` (creative/design Builder mode for this run; see
 [Creative / design mode](#creative--design-mode)),
@@ -1196,7 +1306,7 @@ MCP tool, sensitive file read or shell command asks in the prompt bar:
 
 Slash commands: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
 `/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,
-`/profiles`, `/model ID`, `/auto-route [on|off]`, `/think [on|off]`,
+`/profiles`, `/model ID`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [on|off]`,
 `/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
 `/skill NAME`, `/skill-doctor`, `/btw QUESTION` (`/btw` reopens, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme`, `/pin`, `/rules`,
@@ -1219,7 +1329,10 @@ branches, turn ids and checkpoint links. Until the first `ask`/`chat` run create
 `.pedacito/sessions.db`, `pdc tree` lists the legacy `.pedacito/sessions/*.md`
 logs (and the checkpoint count) and says when branching history starts. In the
 TUI, `/fork NAME [TURN_ID]`
-starts a branch at the current or named turn, `/clone [TURN_ID]` copies a
+starts a branch at the current or named turn and switches to it. `/branch`
+lists the latest session's branches (the active one is marked `*`), and
+`/branch NAME` (alias `/switch NAME`) switches to an existing branch and prints
+`switched to branch NAME`. `/clone [TURN_ID]` copies a
 lineage into a new session, and `/rewind TURN_ID` restores the matching
 checkpoint and transcript head together. Use `pdc chat PROJECT --resume [ID]`
 to resume the newest or a matching chat session, or `pdc ask PROJECT -t "..."
@@ -2001,7 +2114,11 @@ The thinking A/B then asks the same short edit question at the real answer
 budget, once with thinking on and once off: a model that is only usable with
 thinking off gets `disable_thinking = true` persisted on the card, so later
 runs start in the winning mode instead of rediscovering it one empty reply
-(one wasted round-trip) at a time.
+(one wasted round-trip) at a time. `calibrate` also runs expanded specialty
+probes (`coding_logic`, `frontend_ui`, `3d_graphics_svg`, `general_use`, plus
+math, translation, SQL, testing and planning) to assign profile specialty tags
+for `✦ Auto-delegate`, and emits small-context warnings when a local model's
+effective window falls in the tight-context range.
 
 ### Live telemetry
 

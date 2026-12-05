@@ -249,6 +249,83 @@ def _cmd_workflow(args) -> int:
     return 0 if run.status == "done" else 1
 
 
+def _audit_root(args) -> Path:
+    raw = getattr(args, "root", None) or getattr(args, "project", None) or "."
+    return Path(str(raw)).expanduser().resolve()
+
+
+def _print_audit_findings(findings) -> None:
+    if not findings:
+        print("No security findings.")
+        return
+    for finding in findings:
+        loc = f"{finding.file}:{finding.line}" if finding.line else finding.file
+        print(f"{finding.finding_id} [{finding.severity}] "
+              f"{finding.category} {loc}")
+        print(f"    {finding.title}")
+        if finding.evidence:
+            print(f"    evidence: {finding.evidence}")
+
+
+def _cmd_audit(args) -> int:
+    """`pedacito audit [PROJECT] [--offline] [--fix ID ...]`: run the security
+    review DAG (deterministic pre-scan by default, zero model calls with
+    `--offline`) and, with `--fix`, apply selected findings inside an isolated
+    git worktree (never the user's working tree)."""
+    from .. import sandbox as sandbox_mod
+    from .. import security_audit
+
+    root = _audit_root(args)
+    json_out = bool(getattr(args, "json", False))
+    cfg = _light_config(args)
+    fix_ids = list(getattr(args, "fix", None) or ())
+    offline = bool(getattr(args, "offline", False))
+
+    report = security_audit.run_security_audit(
+        root, cfg, offline=offline,
+        max_cost_usd=float(getattr(args, "max_cost", 1.0) or 1.0),
+        max_minutes=float(getattr(args, "max_minutes", 15.0) or 15.0))
+
+    min_severity = str(getattr(args, "severity", None) or "").strip().lower()
+    findings = report.findings
+    if min_severity and min_severity in security_audit.SEVERITY_LEVELS:
+        floor = security_audit.SEVERITY_LEVELS.index(min_severity)
+        findings = tuple(
+            finding for finding in findings
+            if security_audit.SEVERITY_LEVELS.index(finding.severity) <= floor)
+
+    if fix_ids:
+        try:
+            result = security_audit.remediate_findings(root, cfg, report,
+                                                       fix_ids)
+        except sandbox_mod.SandboxRefused as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if json_out:
+            print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+            return 0 if (not result.error and result.verified_green) else 1
+        if result.error:
+            print(f"audit --fix: {result.error}", file=sys.stderr)
+            return 1
+        print(f"Worktree: {result.worktree_path}")
+        print(f"Branch:   {result.worktree_branch}")
+        print(f"Changed:  {', '.join(result.files_changed) or '(none)'}")
+        print("Verified: " + ("green" if result.verified_green
+                              else "needs review"))
+        if result.diff:
+            print("Diff:")
+            print(result.diff)
+        return 0 if result.verified_green else 1
+
+    if json_out:
+        payload = report.to_dict()
+        payload["findings"] = [finding.to_dict() for finding in findings]
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        _print_audit_findings(findings)
+    return 0
+
+
 def _workspace_root(args) -> Path:
     raw = getattr(args, "root", None)
     return Path(raw).expanduser().resolve() if raw else Path(".").resolve()

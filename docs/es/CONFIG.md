@@ -1255,6 +1255,66 @@ completa en Markdown existe solo en inglés y en español, así que los otros ci
 interfaz. Consulta [Idioma y localización](#idioma-y-localización-language-llm_reply_language) para
 ver cómo se elige el valor.
 
+## Ajustes de v0.8.0
+
+La versión 0.8.0 añade catorce ajustes. Los valores por defecto que aparecen aquí son los
+integrados, y los valores permitidos son los únicos que acepta el cargador. Todas las claves
+aparecen en la salida de `pedacito config --reference` y en la GUI de ajustes. Solo
+`whisper_cpp_bin` está sujeta a confianza: nombra un ejecutable, así que un `.pedacito.toml`
+no confiable no puede establecerla hasta que ejecutes `pedacito trust`. Los otros trece son
+preferencias locales.
+
+### Compactación y bandas de contexto
+
+| Clave | Por defecto | Valores permitidos | Qué hace |
+|---|---|---|---|
+| `short_context_compaction` | `true` | `true`, `false` | Compactación de fin de conversación (EoCC) activada por defecto. `false` vuelve a la compactación heredada `fold_middle`, que solo actúa al desbordar la ventana. |
+| `compaction_regime` | `"eocc"` | `"eocc"`, `"sac"`, `"legacy"`, `"off"` | `eocc` escribe un resumen de traspaso determinista. `sac` es el estado semántico experimental de Single-Action Compaction, activado por opción. `legacy` compacta solo al desbordar, y `off` desactiva la compactación. |
+| `eocc_ceiling_tokens` | `0` | `0` o un entero positivo | Límite del contexto activo para EoCC. `0` lo deriva de la banda de tamaño en `pedacito/tiers.py`; un valor explícito lo reemplaza. |
+| `eocc_trigger_tokens` | `0` | `0` o un entero positivo | Cuándo se activa EoCC. `0` lo deriva de la banda de tamaño; un valor explícito lo reemplaza. |
+
+El prefijo `messages[0:2]` (prompt del sistema y mapa de la tarea) nunca se reescribe, así que
+la caché de prefijo KV sobrevive a cada reinicio de EoCC. El estado de seguridad (taint, política
+de aprobación, modo de permisos y restricciones activas) nunca se coloca en el resumen de traspaso.
+
+```toml
+[universal]
+short_context_compaction = true
+compaction_regime = "eocc"
+eocc_ceiling_tokens = 0      # 0 = automático según la banda de tamaño
+eocc_trigger_tokens = 0      # 0 = automático según la banda de tamaño
+```
+
+### Voz y límites de tasa
+
+| Clave | Por defecto | Valores permitidos | Qué hace |
+|---|---|---|---|
+| `voice_backend` | `"auto"` | `"auto"`, `"faster-whisper"`, `"whisper-cpp"`, `"off"` | Backend local de voz a texto. `auto` elige uno instalado. El audio nunca sale de la máquina. Instala el extra `pedacito[voice]` para faster-whisper. |
+| `voice_model` | `"base"` | `"tiny"`, `"base"`, `"small"`, `"medium"` y otros nombres de Whisper | Modelo local de Whisper que usa el backend seleccionado. |
+| `whisper_cpp_bin` | `""` | ruta a un ejecutable de whisper.cpp, o vacío | Ejecutable explícito de whisper.cpp. **Sujeta a confianza (`EXEC_FIELDS`):** el `.pedacito.toml` de un proyecto se ignora para esta clave hasta `pedacito trust`. Vacío significa "no configurado". |
+| `auto_resume_rate_limits` | `false` | `true`, `false` | Activa la continuación automática de una tarea pausada por un límite de tasa alojado cuando termina la espera. Si está desactivada, la tarea sigue en pausa hasta que la vuelvas a ejecutar. |
+
+`whisper_cpp_bin` es la única clave de v0.8.0 que ejecuta un programa. Pedacito lo inicia con una
+lista de argumentos y sin shell, con el entorno hijo saneado y un tiempo límite explícito.
+
+### Costo y planes alojados
+
+| Clave | Por defecto | Valores permitidos | Qué hace |
+|---|---|---|---|
+| `cost_optimization` | `"auto"` | `"auto"`, `"aggressive"`, `"off"` | `auto` aplica la escalera de enrutamiento con caché primero solo cuando es seguro. `aggressive` además reduce el esfuerzo de razonamiento bajo presión de presupuesto. `off` desactiva todos los ahorros alojados. |
+| `service_tier` | `"auto"` | `"auto"`, `"standard"`, `"flex"`, `"batch"` | Preferencia de nivel de servicio del proveedor. `auto` deja que el enrutador de costos elija `flex` o `batch` para trabajo tolerante a la latencia; un valor explícito lo fija. |
+| `provider_plan` | `""` | `""`, `"glm-coding-plan"`, `"flat-rate"` | Marca de plan de tarifa plana. En un plan así, el modelo activo nunca se limita ni se degrada. Vacío significa pago por token. |
+| `hosted_scratch_threshold_chars` | `6000` | entero positivo | Los perfiles alojados vuelcan la salida prolija de herramientas, pruebas y grep a `.pedacito/scratch/` por encima de este número de caracteres, en lugar de cobrarla como tokens de entrada. Los perfiles locales mantienen su valor mayor por defecto. |
+| `role_max_tokens` | `{}` (vacío) | una tabla de nombre de rol a entero, p. ej. `{ scout = 1024, summarizer = 512, subagent = 2048 }` | Límites opcionales de `max_tokens` por rol para puntos de llamada como `scout`, `summarizer` y `subagent`. Un límite solo reduce el presupuesto de respuesta de una llamada y nunca lo aumenta. Vacío significa sin límite adicional. |
+
+Los servidores locales nunca se limitan con estos ajustes.
+
+### Chat unificado
+
+| Clave | Por defecto | Valores permitidos | Qué hace |
+|---|---|---|---|
+| `unified_chat_default_mode` | `"auto-route"` | `"auto-route"`, `"ask"`, `"task"`, `"auto"`, `"plan"` | Modo inicial del compositor de chat unificado. `auto-route` deja que el enrutador de intención elija por mensaje; cualquier otro valor fija el modo hasta que lo cambies. |
+
 ## Referencia de configuración
 
 `pedacito config` lista cada ajuste con su valor y origen; `pedacito
@@ -1329,7 +1389,7 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `default_persona` | `""` | Persona aplicada a `ask`/`chat` (y a los nodos de un workflow sin persona) cuando no se da `--persona`: un nombre de `.pedacito/agents/NAME.md`, del directorio de agentes del usuario o una persona incluida (`planner`, `builder`, `reviewer`, `tester`, `documenter`). Una persona solo puede reducir permisos, herramientas y presupuestos. |
 | `scout_profile` | `""` | Perfil cuyo cliente ejecuta los pasos de búsqueda de la recolección mientras el perfil activo (arquitecto) planifica y edita; vacío = sin scout. |
 | `specialties` | `()` | En qué es bueno el modelo de este perfil, p. ej. `["coding", "testing_qa"]`; vacío = la tarjeta del modelo las detecta (heurísticas de nombre + biblioteca de arquitecturas + seis microsondas). Una lista explícita siempre gana sobre la tarjeta. Consulta [Enrutamiento automático por especialista](ARCHITECTURE.md#enrutamiento-automático-por-especialista). |
-| `auto_route_specialties` | false | Enruta cada tarea al perfil especialista que mejor coincida en los límites de las tareas (transferencia limpia de VRAM en un servidor local); `--auto-route` / `--no-auto-route` lo alternan por ejecución. |
+| `auto_route_specialties` | false | Enruta cada tarea al perfil especialista que mejor coincida en los límites de las tareas (transferencia limpia de VRAM en un servidor local); `--auto-delegate` / `--no-auto-delegate` lo alternan por ejecución (`--auto-route` / `--no-auto-route` son alias de compatibilidad). El enrutamiento por modo de chat (`unified_chat_default_mode`) es un ajuste aparte. |
 | `prompt_profile` | `"standard"` | `standard` (el paquete / esquema / catálogo de habilidades completo) o `lean` (un prompt de sistema imperativo de ~1.4k tokens y un núcleo de 4 herramientas — read/write/run/done en dos fases, read/edit/write/run/finish intercalado — con cero catálogo de habilidades, cero habilidades auto-inyectadas y cero boilerplate de web/navegador/MCP/LSP). `standard` es byte a byte idéntico al comportamiento anterior a que existiera este ajuste. |
 | `prompt_pack` | `""` | Densidad de instrucciones `tiny` / `small` / `full`; vacío = tarjeta del modelo y luego nivel. |
 | `answer_mode` | `""` | `rebuild` / `continue` / `auto`; vacío = tarjeta del modelo y luego `auto` (alojado) o `rebuild` (local). |

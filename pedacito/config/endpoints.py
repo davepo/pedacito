@@ -97,7 +97,15 @@ def is_hosted(cfg: Config) -> bool:
 
 
 def _guess_tier(name: str, body: dict) -> str | None:
-    """Infer which PRESETS tier a profile is for, from its model/base_url."""
+    """Infer which PRESETS tier a profile is for, from its model/base_url.
+
+    This maps to the LEGACY preset keys only (``tiny``/``small``/``medium``/
+    ``large``/``local-moe``/``hosted``), which downstream callers (``pack_for``,
+    ``scorecard_tier``) still read. Open-ended size-agnostic band decisions
+    (``<=14b`` / ``15b-39b`` / ``40b+`` / ``hosted``) are made by
+    ``pedacito/tiers.py::resolve_model_band``, so the legacy preset keys and
+    their pinned boundary test stay intact.
+    """
     hay = " ".join([name.lower(),
                     str(body.get("model", "")).lower(),
                     str(body.get("base_url", "")).lower()])
@@ -235,6 +243,10 @@ _LOCAL_MOE_PATTERNS = (
                re.IGNORECASE),
     re.compile(r"qwen[\s._-]*(?:3[\s._-]*)?35[\s._-]*b[\s._-]*a[\s._-]*3"
                r"[\s._-]*b", re.IGNORECASE),
+    # General Qwen3/Qwen4 tiered-MoE id: `<total>b-a<active>b`, e.g.
+    # qwen3-30b-a3b, qwen4-35b-a3b, Qwen4-35B-A3B-GGUF-UD-IQ4_NL.
+    re.compile(r"qwen[\s._-]*(?:3|4)(?:\.\d+)?[\s._-]*\d+[\s._-]*b"
+               r"[\s._-]*a[\s._-]*\d+[\s._-]*b", re.IGNORECASE),
     re.compile(r"(?:^|[\s/_.-])moe(?:$|[\s/_.-])", re.IGNORECASE),
 )
 

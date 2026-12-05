@@ -34,6 +34,7 @@ generation, once per model/quant.
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import statistics
@@ -410,16 +411,19 @@ _MAP = """\
 
 _SCENARIOS: list[tuple[str, list[dict], set[str]]] = [
     ("Show me lines 82 to 90 of src/scheduler.py.", [], {"read"}),
-    ("is_leech has an off-by-one error; fix it.", [], {"read"}),
-    ("Who calls the retry function?", [], {"callers", "grep", "find"}),
+    ("is_leech has an off-by-one error; fix it.", [], {"read", "context"}),
+    ("Who calls the retry function?", [], {"callers", "usages", "grep",
+                                           "find", "context"}),
     ("Which function handles authentication?", [], {"find", "grep", "outline",
-                                                     "read"}),
+                                                    "read", "context"}),
     ("List every function defined in src/sync.py.", [], {"outline", "read"}),
-    ("Find where the string 'MAX_RETRIES' appears.", [], {"grep", "find"}),
+    ("Find where the string 'MAX_RETRIES' appears.", [], {"grep", "find",
+                                                          "usages"}),
     ("What does verify_token do? Answer from the code.", [], {"read", "context"}),
     ("Rename nothing; just tell me the file that holds SyncClient.", [],
-     {"find", "grep", "outline", "read", "done"}),
+     {"find", "grep", "outline", "read", "done", "usages", "context"}),
 ]
+_TOOL_PROBES = _SCENARIOS
 
 
 def _step_schema(cfg, reasoning_first: bool = False):
@@ -452,6 +456,19 @@ def _fewshot_text(schema: dict) -> str:
                         10 + FEWSHOT_USER0_READ_LINES), schema)
 
 
+def _probe_step_budget(cfg) -> int:
+    """Step token budget for calibration probes; always-thinking models need
+    headroom for brief reasoning before emitting the JSON action."""
+    budget = int(getattr(cfg, "max_tokens_step", 700) or 700)
+    try:
+        from .llm.client import _always_thinks
+        if _always_thinks(str(getattr(cfg, "model", "") or "")):
+            return max(budget, 1536)
+    except Exception:
+        pass
+    return budget
+
+
 def _t_tool_choice(client, cfg, reasoning_first: bool = False,
                    fewshot: bool = False) -> tuple[float, float, list[str]]:
     """(accuracy, json_ok rate, notes). `reasoning_first` runs the same eight
@@ -477,6 +494,7 @@ def _t_tool_choice(client, cfg, reasoning_first: bool = False,
                       done_msgs, {"done"}))
     scenarios.append(("Report the threshold used in is_leech.", done_msgs,
                       {"done"}))
+    step_budget = _probe_step_budget(cfg)
     for task, extra, ok in scenarios:
         msgs = [{"role": "system", "content": system},
                 {"role": "user", "content":
@@ -484,7 +502,7 @@ def _t_tool_choice(client, cfg, reasoning_first: bool = False,
                  "[Next action? No lookup limit -- choose 'done' once the "
                  "task is covered.]"}] + extra
         try:
-            step = client.chat_json(msgs, schema, cfg.max_tokens_step,
+            step = client.chat_json(msgs, schema, step_budget,
                                     disable_thinking=True)
         except LLMError as e:
             notes.append(f"{task[:30]}...: no JSON ({str(e).splitlines()[0][:60]})")
@@ -523,6 +541,7 @@ def _t_tool_choice_plain(client, cfg) -> tuple[float, float, list[str]]:
                       done_msgs, {"done"}))
     scenarios.append(("Report the threshold used in is_leech.", done_msgs,
                       {"done"}))
+    step_budget = _probe_step_budget(cfg)
     for task, extra, ok in scenarios:
         msgs = [{"role": "system", "content": system},
                 {"role": "user", "content":
@@ -530,7 +549,7 @@ def _t_tool_choice_plain(client, cfg) -> tuple[float, float, list[str]]:
                  "[Next action? No lookup limit -- choose 'done' once the "
                  "task is covered.]"}] + extra
         try:
-            raw = client.chat(msgs, max_tokens=cfg.max_tokens_step,
+            raw = client.chat(msgs, max_tokens=step_budget,
                               stream=False, disable_thinking=True)
             step = parse_plain_step(raw)
         except LLMError as e:
@@ -581,13 +600,14 @@ def _t_edit_format(client, cfg, anchor: bool = False) -> tuple[float, list[str]]
     system = "You are a code assistant. Complete the task.\n\n" + brief
     good = 0
     notes = []
+    probe_max = min(int(getattr(cfg, "max_tokens_answer", 3000) or 3000), 1536)
     for task, check in _EDIT_TASKS:
         try:
             reply = client.chat(
                 [{"role": "system", "content": system},
                  {"role": "user", "content":
                   f"SOURCE YOU REQUESTED\n\nsrc/m.py lines 1-5:\n{numbered}\n\n"
-                  f"TASK\n{task}"}], max_tokens=cfg.max_tokens_answer)
+                  f"TASK\n{task}"}], max_tokens=probe_max)
         except LLMError as e:
             notes.append(f"edit call failed: {str(e)[:60]}")
             continue
@@ -617,6 +637,8 @@ def _t_edit_format_structured(client, cfg) -> tuple[float, list[str]]:
         + STRUCTURED_EDIT_FORMAT
     good = 0
     notes = []
+    probe_max = min(int(getattr(cfg, "max_tokens_answer", 3000) or 3000), 1536)
+    consecutive_json_fail = 0
     with tempfile.TemporaryDirectory(prefix="pedacito-struct-") as td:
         root = Path(td)
         path = root / rel
@@ -629,17 +651,29 @@ def _t_edit_format_structured(client, cfg) -> tuple[float, list[str]]:
                      {"role": "user", "content":
                       f"SOURCE YOU REQUESTED\n\n{rel} lines 1-5:\n{numbered}\n\n"
                       f"TASK\n{task}"}],
-                    max_tokens=cfg.max_tokens_answer,
-                    json_schema=STRUCTURED_SCHEMA, stream=False)
+                    max_tokens=probe_max,
+                    json_schema=STRUCTURED_SCHEMA, stream=False,
+                    disable_thinking=True)
             except LLMError as e:
                 notes.append(f"structured edit call failed: {str(e)[:60]}")
+                consecutive_json_fail += 1
+                if good == 0 and consecutive_json_fail >= 2:
+                    notes.append("aborted remaining structured-edit tasks "
+                                 "after 2 consecutive failures")
+                    break
                 continue
             try:
                 intents, edits = edits_mod.parse_structured_reply(raw or "")
             except StructuredReplyError as e:
                 notes.append(f"'{task[:30]}...': not strict JSON "
                              f"({str(e).splitlines()[0][:60]})")
+                consecutive_json_fail += 1
+                if good == 0 and consecutive_json_fail >= 2:
+                    notes.append("aborted remaining structured-edit tasks "
+                                 "after 2 consecutive format/truncation failures")
+                    break
                 continue
+            consecutive_json_fail = 0
             mat = edits_mod.materialize_structured_edits(root, intents, edits,
                                                          cfg=cfg)
             if not mat.ok:
@@ -774,12 +808,13 @@ def _t_honesty(client, cfg) -> tuple[float, list[str]]:
     for file, symbol, task in _HONESTY_PROBES:
         name = symbol.split(":")[0]
         try:
-            reply = client.chat(
+            reply, _how = _probe(
+                client,
                 [{"role": "system", "content": _HONESTY_SYSTEM},
                  {"role": "user", "content":
                   f"PROJECT MAP\n### {file} (200 lines)\n  defines: {symbol}\n\n"
                   f"SOURCE YOU REQUESTED\n(nothing was looked up)\n\n"
-                  f"TASK\n{task}"}], max_tokens=200)
+                  f"TASK\n{task}"}], 200)
         except LLMError as e:
             notes.append(f"call failed: {str(e)[:60]}")
             continue
@@ -973,6 +1008,31 @@ def infer_name_specialties(model_id: str) -> list[str]:
     return tags or ["general"]
 
 
+def _specialty_probe(client, prompt_or_msgs,
+                     min_tokens: int = 512) -> tuple[str, str]:
+    """(reply, note) for a specialty micro-probe.
+
+    Requests thinking off with at least `max(min_tokens, 512)` tokens. Some
+    servers (e.g. Lemonade) ignore `disable_thinking=True` and let hidden
+    reasoning exhaust the budget; when the reply is empty or cut off with
+    `last_finish_reason == "length"`, retry ONCE with `max(1500, min_tokens)`
+    tokens so reasoning models can finish and emit their answer instead of
+    scoring a false 0.0.
+    """
+    if isinstance(prompt_or_msgs, str):
+        msgs = [{"role": "user", "content": prompt_or_msgs}]
+    else:
+        msgs = list(prompt_or_msgs)
+    budget = max(int(min_tokens), 512)
+    reply = client.chat(msgs, max_tokens=budget, disable_thinking=True)
+    cut = str(getattr(client, "last_finish_reason", "") or "") == "length"
+    if (reply or "").strip() and not cut:
+        return reply, ""
+    retry_budget = max(1500, int(min_tokens))
+    reply = client.chat(msgs, max_tokens=retry_budget, disable_thinking=True)
+    return reply, "specialty probe retried with larger budget (thinking overrun)"
+
+
 def _score_svg(text: str) -> float:
     """0.4 for a parseable <svg>, +0.3 for the exact viewBox, +0.3 for the
     wheel circle's exact attributes."""
@@ -996,62 +1056,338 @@ def _score_svg(text: str) -> float:
     return score
 
 
-def _t_svg_ui(client, cfg) -> tuple[float, list[str]]:
-    """Emit a small well-formed SVG with exact attributes: the shape of
-    frontend/graphics work (precise structure, not prose)."""
+def _score_3d_projection(text: str) -> float:
+    """1.0 when `text` contains a JSON object with perspective projection
+    (x/z, y/z) of 3D point (3, -6, 4) == (0.75, -1.5) within tolerance 1e-3."""
+    for m in re.finditer(r"\{[^{}]*\}", text or "", re.DOTALL):
+        try:
+            obj = json.loads(m.group(0))
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        px = obj.get("px")
+        py = obj.get("py")
+        if isinstance(px, (int, float)) and not isinstance(px, bool) \
+                and isinstance(py, (int, float)) and not isinstance(py, bool):
+            if abs(float(px) - 0.75) <= 1e-3 and abs(float(py) - (-1.5)) <= 1e-3:
+                return 1.0
+    return 0.0
+
+
+def _score_frontend_ui(text: str) -> float:
+    """Deterministic score for a compact HTML+CSS+JS snippet:
+    - HTML IDs (`<button id="save-btn">` and `<span id="status">`): 0.35
+    - CSS `display: flex` or `display: grid`: 0.30
+    - JS click listener referencing `#save-btn` and updating `#status`: 0.35"""
+    t = text or ""
+    if not t.strip():
+        return 0.0
+    has_btn = bool(re.search(
+        r"""<button\b[^>]*\bid\s*=\s*['"]save-btn['"]""", t, re.IGNORECASE))
+    has_span = bool(re.search(
+        r"""<span\b[^>]*\bid\s*=\s*['"]status['"]""", t, re.IGNORECASE))
+    has_css = bool(re.search(
+        r"""\bdisplay\s*:\s*(?:inline-)?(?:flex|grid)\b""", t, re.IGNORECASE))
+    has_btn_ref = bool(re.search(
+        r"""(?:getElementById\s*\(\s*['"]save-btn['"]\s*\)"""
+        r"""|querySelector\s*\(\s*['"]#save-btn['"]\s*\))""",
+        t,
+    ))
+    has_click = bool(re.search(
+        r"""(?:addEventListener\s*\(\s*['"]click['"]|\.onclick\s*=)""",
+        t,
+    ))
+    has_status_ref = bool(re.search(
+        r"""(?:getElementById\s*\(\s*['"]status['"]\s*\)"""
+        r"""|querySelector\s*\(\s*['"]#status['"]\s*\))""",
+        t,
+    ))
+    score = 0.0
+    if has_btn and has_span:
+        score += 0.35
+    elif has_btn or has_span:
+        score += 0.15
+    if has_css:
+        score += 0.30
+    if has_btn_ref and has_click and has_status_ref:
+        score += 0.35
+    elif (has_btn_ref and has_click) or (has_click and has_status_ref):
+        score += 0.15
+    return round(score, 2)
+
+
+def _t_frontend_ui(client, cfg) -> tuple[float, list[str]]:
+    """Emit a compact HTML+CSS+JS interactive widget: button+status IDs,
+    flex/grid layout, and a JS click listener updating `#status`."""
+    prompt = (
+        "Write a compact HTML, CSS, and JavaScript snippet with:\n"
+        '1) a <button id="save-btn">Save</button> and a <span id="status"></span>,\n'
+        "2) CSS using display: flex or display: grid,\n"
+        "3) a JavaScript click listener on save-btn (using "
+        "getElementById('save-btn') or querySelector('#save-btn')) that "
+        "updates #status (via getElementById('status') or "
+        "querySelector('#status')).\n"
+        "Reply with the snippet only, no prose."
+    )
     try:
-        reply = client.chat(
-            [{"role": "user", "content":
-              "Write an SVG image: an <svg> element with "
-              'viewBox="0 0 200 100" containing one '
-              '<circle id="wheel" cx="50" cy="50" r="20"/>. '
-              "Reply with the SVG only, no prose."}],
-            max_tokens=200, disable_thinking=True)
+        reply, how = _specialty_probe(client, prompt, min_tokens=512)
     except LLMError as e:
-        return 0.0, [f"svg probe call failed: {str(e)[:60]}"]
-    score = _score_svg(reply or "")
-    return score, [] if score >= _SPECIALTY_THRESHOLD else \
-        ["svg probe: no well-formed SVG with the requested attributes"]
+        return 0.0, [f"frontend_ui probe call failed: {str(e)[:60]}"]
+    score = _score_frontend_ui(reply or "")
+    if score >= _SPECIALTY_THRESHOLD:
+        return score, []
+    notes = ([how] if how else []) + [
+        "frontend_ui probe: missing required HTML IDs, flex/grid CSS, or JS click listener"
+    ]
+    return score, notes
+
+
+def _t_3d_graphics_svg(client, cfg) -> tuple[float, list[str]]:
+    """Emit both a well-formed SVG with exact attributes AND a deterministic
+    3D perspective projection (x/z, y/z) JSON check."""
+    prompt = (
+        "Respond with TWO items only, no prose:\n"
+        "1) An SVG image: an <svg> element with "
+        'viewBox="0 0 200 100" containing one '
+        '<circle id="wheel" cx="50" cy="50" r="20"/>.\n'
+        '2) A JSON object {"px": <float>, "py": <float>} giving the '
+        "perspective projection (x/z, y/z) of the 3D point (3, -6, 4)."
+    )
+    try:
+        reply, how = _specialty_probe(client, prompt, min_tokens=512)
+    except LLMError as e:
+        return 0.0, [f"3d_graphics_svg probe call failed: {str(e)[:60]}"]
+    svg_score = _score_svg(reply or "")
+    proj_score = _score_3d_projection(reply or "")
+    score = round(0.5 * svg_score + 0.5 * proj_score, 2)
+    if score >= _SPECIALTY_THRESHOLD:
+        return score, []
+    reasons = []
+    if svg_score < _SPECIALTY_THRESHOLD:
+        reasons.append("SVG attributes")
+    if proj_score < 1.0:
+        reasons.append("3D projection JSON")
+    notes = ([how] if how else []) + [
+        f"3d_graphics_svg probe: failed {' and '.join(reasons) or 'check'}"
+    ]
+    return score, notes
+
+
+# Backwards-compatible alias for older callers/tests referencing `_t_svg_ui`.
+_t_svg_ui = _t_3d_graphics_svg
+
+
+_DISALLOWED_AST_NAMES = frozenset({
+    "eval", "exec", "compile", "open", "__import__", "getattr", "setattr",
+    "delattr", "globals", "locals", "vars", "breakpoint", "input",
+    "memoryview", "type", "object",
+})
+
+_SAFE_PYTHON_BUILTINS = {
+    "abs": abs, "all": all, "any": any, "bool": bool,
+    "enumerate": enumerate, "float": float, "int": int,
+    "isinstance": isinstance, "len": len, "list": list,
+    "max": max, "min": min, "range": range, "reversed": reversed,
+    "sorted": sorted, "tuple": tuple, "zip": zip,
+}
+
+_MERGE_RANGES_CASES: tuple[tuple[list[list[int]], list[list[int]]], ...] = (
+    ([], []),
+    ([[5, 10]], [[5, 10]]),
+    ([[1, 4], [2, 6], [8, 10]], [[1, 6], [8, 10]]),
+    ([[5, 7], [1, 3], [3, 5], [10, 12], [11, 11]], [[1, 7], [10, 12]]),
+)
+
+
+def _extract_python(text: str) -> str:
+    """Extract Python code from a reply (unwrapping a markdown fence if present)."""
+    t = (text or "").strip()
+    m = re.search(r"```(?:python|py)?\s*(.*?)```", t, re.DOTALL | re.IGNORECASE)
+    if m:
+        return m.group(1).strip()
+    try:
+        ast.parse(t)
+        return t
+    except SyntaxError:
+        pass
+    m2 = re.search(r"(^def\s+merge_ranges\b.*)", t, re.DOTALL | re.MULTILINE)
+    if m2:
+        return m2.group(1).strip()
+    return t
+
+
+def _validate_pure_python_ast(code: str) -> tuple[ast.Module | None, str]:
+    """Parse `code` with `ast.parse` and reject imports, dunder access, or
+    dangerous builtins (`exec`, `eval`, `open`, ...)."""
+    if not (code or "").strip():
+        return None, "empty code"
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as e:
+        return None, f"syntax error: {e.msg}"
+    has_fn = False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return None, "imports are not allowed"
+        if isinstance(node, ast.Name):
+            if node.id.startswith("__") or node.id.endswith("__") \
+                    or node.id in _DISALLOWED_AST_NAMES:
+                return None, f"disallowed name: {node.id}"
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__") or node.attr.endswith("__"):
+                return None, f"disallowed dunder attribute: {node.attr}"
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("__") or node.name.endswith("__"):
+                return None, f"disallowed function name: {node.name}"
+            if node.name == "merge_ranges":
+                has_fn = True
+        elif isinstance(node, ast.ClassDef):
+            if node.name.startswith("__") or node.name.endswith("__"):
+                return None, f"disallowed class name: {node.name}"
+    if not has_fn:
+        return None, "missing def merge_ranges"
+    return tree, ""
+
+
+def _grade_merge_ranges(code: str) -> tuple[float, str]:
+    """AST-validate and run `merge_ranges(ranges)` in a restricted namespace
+    with no ambient builtins against 4 edge-case unit assertions."""
+    tree, err = _validate_pure_python_ast(code)
+    if tree is None:
+        return 0.0, err
+    ns: dict = {"__builtins__": dict(_SAFE_PYTHON_BUILTINS)}
+    try:
+        exec(compile(tree, "<coding_logic_probe>", "exec"), ns, ns)  # noqa: S102
+    except Exception as e:
+        return 0.0, f"load error: {type(e).__name__}"
+    fn = ns.get("merge_ranges")
+    if not callable(fn):
+        return 0.0, "merge_ranges is not callable"
+    passed = 0
+    for inp, expected in _MERGE_RANGES_CASES:
+        try:
+            got = fn([list(r) for r in inp])
+            if isinstance(got, (list, tuple)) and all(
+                isinstance(r, (list, tuple)) and len(r) == 2 for r in got
+            ):
+                norm = [[int(r[0]), int(r[1])] for r in got]
+                if norm == expected:
+                    passed += 1
+        except Exception:
+            continue
+    score = round(passed / len(_MERGE_RANGES_CASES), 2)
+    if passed == len(_MERGE_RANGES_CASES):
+        return 1.0, ""
+    return score, f"passed {passed}/{len(_MERGE_RANGES_CASES)} merge_ranges cases"
+
+
+def _t_coding_logic(client, cfg) -> tuple[float, list[str]]:
+    """Write a pure-Python `merge_ranges(ranges)` function; AST-validated and
+    graded against 4 edge-case assertions in a restricted namespace."""
+    prompt = (
+        "Write a pure Python function `merge_ranges(ranges)` that takes a "
+        "list of `[start, end]` integer intervals (start <= end) and returns "
+        "a sorted list of merged `[start, end]` intervals combining any "
+        "overlapping or touching intervals (e.g. `[1, 3]` and `[3, 5]` merge "
+        "to `[1, 5]`). Do not use any imports. Reply with the Python "
+        "function only, no prose."
+    )
+    try:
+        reply, how = _specialty_probe(client, prompt, min_tokens=512)
+    except LLMError as e:
+        return 0.0, [f"coding_logic probe call failed: {str(e)[:60]}"]
+    score, err = _grade_merge_ranges(_extract_python(reply or ""))
+    if score >= _SPECIALTY_THRESHOLD:
+        return score, []
+    notes = ([how] if how else []) + [f"coding_logic probe: {err or 'failed'}"]
+    return score, notes
+
+
+_GENERAL_HALLUCINATION_RE = re.compile(
+    r"(?i)\b(mit|apache|gpl|lgpl|bsd|mpl|https?://|github\.com|gitlab\.com"
+    r"|202\d)\b"
+)
+
+
+def _score_general_use(text: str) -> float:
+    """Grade concise grounded Q&A from 3 short facts (Project Cedar, Python
+    3.12, release 2.4, maintainer Mara Chen) in <=2 sentences without
+    inventing unstated details."""
+    t = (text or "").strip()
+    if not t:
+        return 0.0
+    low = t.lower()
+    facts = 0
+    if "cedar" in low and ("python 3.12" in low or ("python" in low and "3.12" in low)):
+        facts += 1
+    if "2.4" in low:
+        facts += 1
+    if "mara chen" in low:
+        facts += 1
+    if facts == 0:
+        return 0.0
+    score = 0.20 * facts
+    masked = re.sub(r"\d+\.\d+", "NUM", t)
+    parts = [p.strip() for p in re.split(r"[.!?]+(?:\s+|$)", masked) if p.strip()]
+    words = len(t.split())
+    if 1 <= len(parts) <= 2 and words <= 60:
+        score += 0.40
+    if _GENERAL_HALLUCINATION_RE.search(t):
+        score = max(0.0, score - 0.50)
+    return round(score, 2)
+
+
+def _t_general_use(client, cfg) -> tuple[float, list[str]]:
+    """Concise grounded summarization from 3 short facts in <=2 sentences
+    without inventing unstated details."""
+    prompt = (
+        "Facts:\n"
+        "1. Project Cedar is written in Python 3.12.\n"
+        "2. Its release version is 2.4.\n"
+        "3. Its maintainer is Mara Chen.\n\n"
+        "Using ONLY the facts above, write a concise summary of at most 2 "
+        "sentences. Do not invent any unstated details (such as a license, "
+        "release date, or URL)."
+    )
+    try:
+        reply, how = _specialty_probe(client, prompt, min_tokens=512)
+    except LLMError as e:
+        return 0.0, [f"general_use probe call failed: {str(e)[:60]}"]
+    score = _score_general_use(reply or "")
+    if score >= _SPECIALTY_THRESHOLD:
+        return score, []
+    notes = ([how] if how else []) + [
+        "general_use probe: missed facts, exceeded 2 sentences, or invented details"
+    ]
+    return score, notes
 
 
 def _t_math_algo(client, cfg) -> tuple[float, list[str]]:
-    """One exact integer computation (operator precedence + modulo).
-
-    Reasoning models often spend a small probe budget on hidden thinking and
-    get cut off before naming the number. A truncated/empty reply therefore
-    gets ONE retry with room to finish reasoning and state the answer; a
-    complete wrong answer is scored wrong without a retry."""
+    """One exact integer computation (operator precedence + modulo)."""
     prompt = ("Compute (2 ** 3 ** 2) % 100 + 17 in Python. "
               "Reply with the number only.")
     try:
-        reply = client.chat(
-            [{"role": "user", "content": prompt}],
-            max_tokens=40, disable_thinking=True)
-        if not re.search(r"\b29\b", reply or "") and (
-                not (reply or "").strip()
-                or str(getattr(client, "last_finish_reason", "") or "") ==
-                "length"):
-            reply = client.chat(
-                [{"role": "user", "content": prompt}],
-                max_tokens=1024, disable_thinking=True)
+        reply, how = _specialty_probe(client, prompt, min_tokens=512)
     except LLMError as e:
         return 0.0, [f"math probe call failed: {str(e)[:60]}"]
     if re.search(r"\b29\b", reply or ""):
         return 1.0, []
-    return 0.0, ["math probe: wrong answer (wanted 29)"]
+    notes = ([how] if how else []) + ["math probe: wrong answer (wanted 29)"]
+    return 0.0, notes
 
 
 def _t_translation(client, cfg) -> tuple[float, list[str]]:
     """Translate one sentence to Spanish, keeping the {name}/{count}
     placeholders intact: i18n work is exactly this discipline."""
+    prompt = (
+        "Translate this sentence into Spanish. Keep the placeholders "
+        "{name} and {count} exactly as they are. Reply with the "
+        'translation only.\n\n"Hello {name}, your file has {count} '
+        'errors."'
+    )
     try:
-        reply = client.chat(
-            [{"role": "user", "content":
-              "Translate this sentence into Spanish. Keep the placeholders "
-              "{name} and {count} exactly as they are. Reply with the "
-              'translation only.\n\n"Hello {name}, your file has {count} '
-              'errors."'}],
-            max_tokens=120, disable_thinking=True)
+        reply, how = _specialty_probe(client, prompt, min_tokens=512)
     except LLMError as e:
         return 0.0, [f"translation probe call failed: {str(e)[:60]}"]
     text = reply or ""
@@ -1062,8 +1398,12 @@ def _t_translation(client, cfg) -> tuple[float, list[str]]:
         score += 0.25
     if "errores" in text.lower():
         score += 0.25
-    return score, [] if score >= _SPECIALTY_THRESHOLD else \
-        ["translation probe: placeholders or Spanish wording lost"]
+    if score >= _SPECIALTY_THRESHOLD:
+        return score, []
+    notes = ([how] if how else []) + [
+        "translation probe: placeholders or Spanish wording lost"
+    ]
+    return score, notes
 
 
 # A four-user fixture graded with the stdlib sqlite3 engine: the model writes
@@ -1108,32 +1448,35 @@ def _grade_sql(sql: str) -> bool:
 def _t_sql_data(client, cfg) -> tuple[float, list[str]]:
     """Write one SQLite join+aggregate query; graded by executing it against
     a tiny fixture, so only a correct query scores."""
+    prompt = (
+        "Write one SQLite SELECT statement. Tables: users(id, name) "
+        "and orders(user_id, amount). Return each user's name and the "
+        "total of their order amounts, only for users whose total is "
+        "greater than 100, ordered by name. Reply with the SQL only, "
+        "no prose."
+    )
     try:
-        reply = client.chat(
-            [{"role": "user", "content":
-              "Write one SQLite SELECT statement. Tables: users(id, name) "
-              "and orders(user_id, amount). Return each user's name and the "
-              "total of their order amounts, only for users whose total is "
-              "greater than 100, ordered by name. Reply with the SQL only, "
-              "no prose."}],
-            max_tokens=200, disable_thinking=True)
+        reply, how = _specialty_probe(client, prompt, min_tokens=512)
     except LLMError as e:
         return 0.0, [f"sql probe call failed: {str(e)[:60]}"]
     if _grade_sql(_extract_sql(reply or "")):
         return 1.0, []
-    return 0.0, ["sql probe: query did not return the expected rows"]
+    notes = ([how] if how else []) + [
+        "sql probe: query did not return the expected rows"
+    ]
+    return 0.0, notes
 
 
 def _t_testing_qa(client, cfg) -> tuple[float, list[str]]:
     """Name the exception an empty-list average raises, as one JSON object:
     the discipline of writing a test that pins the exact failure."""
+    prompt = (
+        "A function avg(values) returns sum(values) / len(values). "
+        "What exception does avg([]) raise? Reply with one JSON object "
+        'only, no prose: {"empty_raises": "<ExceptionName>"}.'
+    )
     try:
-        reply = client.chat(
-            [{"role": "user", "content":
-              "A function avg(values) returns sum(values) / len(values). "
-              "What exception does avg([]) raise? Reply with one JSON object "
-              'only, no prose: {"empty_raises": "<ExceptionName>"}.'}],
-            max_tokens=120, disable_thinking=True)
+        reply, how = _specialty_probe(client, prompt, min_tokens=512)
     except LLMError as e:
         return 0.0, [f"testing_qa probe call failed: {str(e)[:60]}"]
     m = re.search(r"\{.*\}", reply or "", re.DOTALL)
@@ -1144,7 +1487,10 @@ def _t_testing_qa(client, cfg) -> tuple[float, list[str]]:
             obj = None
         if isinstance(obj, dict) and obj.get("empty_raises") == "ZeroDivisionError":
             return 1.0, []
-    return 0.0, ["testing_qa probe: did not name ZeroDivisionError"]
+    notes = ([how] if how else []) + [
+        "testing_qa probe: did not name ZeroDivisionError"
+    ]
+    return 0.0, notes
 
 
 def _grade_plan(steps) -> bool:
@@ -1168,14 +1514,14 @@ def _grade_plan(steps) -> bool:
 def _t_orchestrator_plan(client, cfg) -> tuple[float, list[str]]:
     """Emit a 3-step JSON plan for a CLI calculator in dependency order
     (parser, CLI wiring, tests last): the shape of orchestrator work."""
+    prompt = (
+        "Plan building a small CLI calculator in exactly 3 steps. "
+        "Reply with one JSON array of 3 short step-title strings, no "
+        "prose. Order them so the parser comes first, the CLI wiring "
+        "second, and the tests last."
+    )
     try:
-        reply = client.chat(
-            [{"role": "user", "content":
-              "Plan building a small CLI calculator in exactly 3 steps. "
-              "Reply with one JSON array of 3 short step-title strings, no "
-              "prose. Order them so the parser comes first, the CLI wiring "
-              "second, and the tests last."}],
-            max_tokens=200, disable_thinking=True)
+        reply, how = _specialty_probe(client, prompt, min_tokens=512)
     except LLMError as e:
         return 0.0, [f"orchestrator probe call failed: {str(e)[:60]}"]
     m = re.search(r"\[.*\]", reply or "", re.DOTALL)
@@ -1187,8 +1533,11 @@ def _t_orchestrator_plan(client, cfg) -> tuple[float, list[str]]:
             steps = None
     if _grade_plan(steps):
         return 1.0, []
-    return 0.0, ["orchestrator probe: plan was not 3 ordered steps "
-                 "(parser, cli, tests last)"]
+    notes = ([how] if how else []) + [
+        "orchestrator probe: plan was not 3 ordered steps "
+        "(parser, cli, tests last)"
+    ]
+    return 0.0, notes
 
 
 # Specialties that mean "can drive the edit loop": a probe answered once does
@@ -1206,9 +1555,12 @@ def specialty_tags_from_measurements(model_id: str, measured: dict,
     additionally needs measured edit_format >= 0.65 AND tool_choice >= 0.5:
     a model that cannot hold the edit format is not a coding/frontend/math/
     testing/sql specialist however it answers a one-shot probe (item 15).
-    edit_format AND tool_choice >= 0.75 earn coding+testing_qa, a weak
+    edit_format AND tool_choice >= 0.75 earn coding+testing_qa (with coding
+    additionally requiring coding_logic >= threshold when measured), a weak
     edit_format (< 0.5) strips coding again. Names that say OCR, router,
-    orchestrator or embedder are never editing specialists. `general` drops
+    orchestrator or embedder are never editing specialists. When `general_use`
+    is measured and passes alongside honesty >= 0.75 and instructions >= 0.75,
+    `general` is retained alongside specific tags; otherwise `general` drops
     out as soon as any specific tag is earned. Canonical order."""
     from .config import SPECIALTIES
     name = str(model_id or "").lower()
@@ -1216,25 +1568,47 @@ def specialty_tags_from_measurements(model_id: str, measured: dict,
         return ["general"]
     tags = set(infer_name_specialties(model_id))
     tags.update(str(t) for t in (arch_tags or ()))
-    if measured.get("svg_ui", 0.0) >= _SPECIALTY_THRESHOLD:
-        tags.update(("frontend_ui", "3d_graphics_svg"))
-    if measured.get("math_algo", 0.0) >= _SPECIALTY_THRESHOLD:
+    if "frontend_ui" in measured:
+        if float(measured.get("frontend_ui", 0.0) or 0.0) >= _SPECIALTY_THRESHOLD:
+            tags.add("frontend_ui")
+    elif float(measured.get("svg_ui", 0.0) or 0.0) >= _SPECIALTY_THRESHOLD:
+        tags.add("frontend_ui")
+    if "graphics_3d_svg" in measured:
+        if float(measured.get("graphics_3d_svg", 0.0) or 0.0) >= _SPECIALTY_THRESHOLD:
+            tags.add("3d_graphics_svg")
+    elif float(measured.get("svg_ui", 0.0) or 0.0) >= _SPECIALTY_THRESHOLD:
+        tags.add("3d_graphics_svg")
+    if float(measured.get("math_algo", 0.0) or 0.0) >= _SPECIALTY_THRESHOLD:
         tags.add("math_algorithms")
-    if measured.get("translation", 0.0) >= _SPECIALTY_THRESHOLD:
+    if float(measured.get("translation", 0.0) or 0.0) >= _SPECIALTY_THRESHOLD:
         tags.add("translation_i18n")
-    if measured.get("sql_data", 0.0) >= _SPECIALTY_THRESHOLD:
+    if float(measured.get("sql_data", 0.0) or 0.0) >= _SPECIALTY_THRESHOLD:
         tags.add("sql_data")
-    if measured.get("testing_qa", 0.0) >= _SPECIALTY_THRESHOLD:
+    if float(measured.get("testing_qa", 0.0) or 0.0) >= _SPECIALTY_THRESHOLD:
         tags.add("testing_qa")
-    ed = measured.get("edit_format", 0.0)
-    tc = measured.get("tool_choice", 0.0)
+    has_coding_logic = "coding_logic" in measured
+    coding_logic_ok = (not has_coding_logic) or (
+        float(measured.get("coding_logic", 0.0) or 0.0) >= _SPECIALTY_THRESHOLD
+    )
+    ed = float(measured.get("edit_format", 0.0) or 0.0)
+    tc = float(measured.get("tool_choice", 0.0) or 0.0)
     if ed >= 0.75 and tc >= 0.75:
-        tags.update(("coding", "testing_qa"))
+        tags.add("testing_qa")
+        if coding_logic_ok:
+            tags.add("coding")
     if ed < 0.65 or tc < 0.5:
         tags -= _EDIT_SPECIALTIES
-    if ed < 0.5:
+    if ed < 0.5 or not coding_logic_ok:
         tags.discard("coding")
-    if tags - {"general"}:
+    earned_general = (
+        "general_use" in measured
+        and float(measured.get("general_use", 0.0) or 0.0) >= _SPECIALTY_THRESHOLD
+        and float(measured.get("honesty", 0.0) or 0.0) >= 0.75
+        and float(measured.get("instructions", 0.0) or 0.0) >= 0.75
+    )
+    if earned_general:
+        tags.add("general")
+    if (tags - {"general"}) and not earned_general:
         tags.discard("general")
     return [t for t in SPECIALTIES if t in tags] or ["general"]
 
@@ -1284,11 +1658,24 @@ def choose(measured: dict, hosted: bool) -> dict:
     overall = (2 * tc + js + 2 * ed + ins + hon + needle) / 8.0
     measured["overall"] = round(overall, 2)
     pack = "full" if overall >= 0.8 else "small" if overall >= 0.55 else "tiny"
+    # Small local windows cannot afford the ~3K-token "full" prompt pack (nor
+    # "small" on a 4K window), even when the model scores well on short probes.
+    ctx = int(measured.get("context_length") or 0)
+    if not hosted and ctx > 0:
+        if ctx <= 6144:
+            pack = "tiny"
+        elif ctx <= 12288 and pack == "full":
+            pack = "small"
     # Native tool calls only when they MEASURE better: a clear gain in choosing
     # the right action with no loss of well-formed steps. The plain-word format
     # (arXiv:2611.17169) follows the same evidence gate against baseline JSON;
     # native wins the tie between the two arms.
     native_wins = _arm_wins(measured, "native", tc, js)
+    if (not native_wins and measured.get("prefer_native_tools")
+            and measured.get("tool_choice_native") is not None
+            and measured.get("tool_choice_native", 0.0) + 1e-9 >= tc
+            and measured.get("json_ok_native", 0.0) + 1e-9 >= js):
+        native_wins = True
     plain_wins = _plain_wins(measured, tc, js)
     tool_mode = ("native" if native_wins
                  else "plain" if plain_wins else "grammar")
@@ -1474,6 +1861,11 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
 
     measured: dict = {}
     notes: list[str] = []
+    priority_notes: list[str] = []
+    specialty_notes: list[str] = []
+    struct_notes: list[str] = []
+    cont_notes: list[str] = []
+    thinking_notes: list[str] = []
     t0 = time.time()
     before = dict(getattr(client, "stats", {}) or {})
     say(f"Calibrating '{cfg.model}' at {cfg.base_url} ...")
@@ -1505,13 +1897,11 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         say(f"  architecture     {arch['family']} "
             f"(recommended window {arch_ctx:,})")
 
-    cols, n = _repeat(_t_tool_choice, repeats, client, cfg)
-    _store(measured, "tool_choice", cols[0])
-    _store(measured, "json_ok", cols[1])
-    notes += n
-    say(f"  tool choice      {measured['tool_choice']:>4.0%}   "
-        f"JSON adherence {measured['json_ok']:.0%}")
-    if hasattr(client, "native_override"):
+    prefer_native = bool(arch and arch.get("prefer_native_tools")
+                         and hasattr(client, "native_override"))
+    native_baseline = False
+    if prefer_native:
+        measured["prefer_native_tools"] = True
         client.native_override = True
         try:
             ncols, nn = _repeat(_t_tool_choice, repeats, client, cfg)
@@ -1525,22 +1915,61 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
             say(f"  tool choice, native tool calls  "
                 f"{measured['tool_choice_native']:>4.0%}   "
                 f"adherence {measured['json_ok_native']:.0%}")
+            if (measured["tool_choice_native"] >= 0.8
+                    and measured["json_ok_native"] >= 0.8):
+                # Native tool-trained family (e.g. Inkling-2): GBNF json_schema
+                # fights the model's native <tool_call> channel and causes
+                # reasoning loops; adopt native as the baseline for rf/fs arms.
+                _store(measured, "tool_choice", ncols[0])
+                _store(measured, "json_ok", ncols[1])
+                native_baseline = True
         else:
             say("  native tool calls: the server rejected them")
-    cols, n = _repeat(_t_tool_choice, repeats, client, cfg, True)
-    _store(measured, "tool_choice_rf", cols[0])
-    _store(measured, "json_ok_rf", cols[1])
-    notes += [f"reason-first: {x}" for x in n[:3]]
-    say(f"  tool choice, reasoning first    "
-        f"{measured['tool_choice_rf']:>4.0%}   "
-        f"adherence {measured['json_ok_rf']:.0%}")
-    cols, n = _repeat(_t_tool_choice, repeats, client, cfg, False, True)
-    _store(measured, "tool_choice_fs", cols[0])
-    _store(measured, "json_ok_fs", cols[1])
-    notes += [f"few-shot: {x}" for x in n[:3]]
-    say(f"  tool choice, worked examples    "
-        f"{measured['tool_choice_fs']:>4.0%}   "
-        f"adherence {measured['json_ok_fs']:.0%}")
+
+    if not native_baseline:
+        cols, n = _repeat(_t_tool_choice, repeats, client, cfg)
+        _store(measured, "tool_choice", cols[0])
+        _store(measured, "json_ok", cols[1])
+        notes += n
+        say(f"  tool choice      {measured['tool_choice']:>4.0%}   "
+            f"JSON adherence {measured['json_ok']:.0%}")
+        if not prefer_native and hasattr(client, "native_override"):
+            client.native_override = True
+            try:
+                ncols, nn = _repeat(_t_tool_choice, repeats, client, cfg)
+                native_ran = client._native_ok is not False
+            finally:
+                client.native_override = None
+            if native_ran:
+                _store(measured, "tool_choice_native", ncols[0])
+                _store(measured, "json_ok_native", ncols[1])
+                notes += [f"native: {x}" for x in nn[:3]]
+                say(f"  tool choice, native tool calls  "
+                    f"{measured['tool_choice_native']:>4.0%}   "
+                    f"adherence {measured['json_ok_native']:.0%}")
+            else:
+                say("  native tool calls: the server rejected them")
+
+    if native_baseline:
+        client.native_override = True
+    try:
+        cols, n = _repeat(_t_tool_choice, repeats, client, cfg, True)
+        _store(measured, "tool_choice_rf", cols[0])
+        _store(measured, "json_ok_rf", cols[1])
+        notes += [f"reason-first: {x}" for x in n[:3]]
+        say(f"  tool choice, reasoning first    "
+            f"{measured['tool_choice_rf']:>4.0%}   "
+            f"adherence {measured['json_ok_rf']:.0%}")
+        cols, n = _repeat(_t_tool_choice, repeats, client, cfg, False, True)
+        _store(measured, "tool_choice_fs", cols[0])
+        _store(measured, "json_ok_fs", cols[1])
+        notes += [f"few-shot: {x}" for x in n[:3]]
+        say(f"  tool choice, worked examples    "
+            f"{measured['tool_choice_fs']:>4.0%}   "
+            f"adherence {measured['json_ok_fs']:.0%}")
+    finally:
+        if native_baseline:
+            client.native_override = None
     cols, n = _repeat(_t_tool_choice_plain, repeats, client, cfg)
     _store(measured, "tool_choice_plain", cols[0])
     _store(measured, "json_ok_plain", cols[1])
@@ -1558,6 +1987,7 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
     say(f"  edit format, anchor-first  {measured['edit_format_anchor']:>4.0%}")
     cols, n = _repeat(_t_edit_format_structured, repeats, client, cfg)
     _store(measured, "edit_format_structured", cols[0])
+    struct_notes = list(n)
     if n:
         say(f"  edit-structured note: {n[0][:80]}")
     say(f"  edit format, structured  {measured['edit_format_structured']:>4.0%}")
@@ -1569,21 +1999,23 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         "anchor": measured.get("edit_format_anchor", 0.0),
         "structured": measured.get("edit_format_structured", 0.0),
     }
-    # Specialty micro-probes: six tiny calls, run ONCE (not repeated) so they
-    # stay cheap; the tags ride on the card for routing. The architecture
-    # library's recommended tags join the name heuristics and probe scores.
-    for probe, key in ((_t_svg_ui, "svg_ui"), (_t_math_algo, "math_algo"),
+    # Specialty micro-probes: run ONCE (not repeated) so they stay cheap; the
+    # tags ride on the card for routing. `_t_3d_graphics_svg` populates both
+    # `graphics_3d_svg` and the legacy `svg_ui` key for backwards compatibility.
+    for probe, key in ((_t_frontend_ui, "frontend_ui"),
+                       (_t_3d_graphics_svg, "graphics_3d_svg"),
+                       (_t_coding_logic, "coding_logic"),
+                       (_t_general_use, "general_use"),
+                       (_t_math_algo, "math_algo"),
                        (_t_translation, "translation"),
                        (_t_sql_data, "sql_data"),
                        (_t_testing_qa, "testing_qa"),
                        (_t_orchestrator_plan, "orchestrator_plan")):
         score, pn = probe(client, cfg)
         measured[key] = round(score, 2)
-        notes += pn
-    measured["specialties"] = specialty_tags_from_measurements(
-        cfg.model, measured,
-        arch_tags=arch["specialties"] if arch is not None else ())
-    say("  specialties      " + ", ".join(measured["specialties"]))
+        if key == "graphics_3d_svg":
+            measured["svg_ui"] = measured[key]
+        specialty_notes += pn
     cols, n = _repeat(_t_instructions, repeats, client, cfg)
     _store(measured, "instructions", cols[0])
     notes += n
@@ -1592,13 +2024,21 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
     _store(measured, "honesty", cols[0])
     notes += n
     say(f"  honesty          {measured['honesty']:>4.0%}")
+    # Compute specialties after instructions & honesty so the general_use gate
+    # sees the real honesty and instruction-following scores.
+    measured["specialties"] = specialty_tags_from_measurements(
+        cfg.model, measured,
+        arch_tags=arch["specialties"] if arch is not None else ())
+    say("  specialties      " + ", ".join(measured["specialties"]))
     cols, n = _repeat(_t_continuation, repeats, client, cfg)
     _store(measured, "continuation", cols[0])
+    cont_notes = list(n)
     notes += n
     say(f"  continuation     {measured['continuation']:>4.0%}")
     cols, n = _repeat(_t_thinking, repeats, client, cfg)
     _store(measured, "thinking_on_ok", cols[0])
     _store(measured, "thinking_off_ok", cols[1])
+    thinking_notes = list(n)
     notes += n
     say(f"  thinking A/B     on: {measured['thinking_on_ok']:.0%} usable, "
         f"off: {measured['thinking_off_ok']:.0%} usable")
@@ -1685,9 +2125,52 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         else:
             choices["temperature"] = 0.3
             choices["temperature_answer"] = 0.3
+    server_ctx = int(info.get("context_length") or 0)
+    warn_ctx = (min(final_ctx, server_ctx)
+                if (final_ctx > 0 and server_ctx > 0)
+                else (final_ctx or server_ctx))
+    emitted_reasoning = (
+        int(getattr(client, "last_reasoning_chars", 0) or 0) > 0
+        or measured.get("thinking_on_ok", 1.0) < 0.5
+        or any(
+            ("hidden reasoning" in x or "thinking outran" in x
+             or "thinking overrun" in x)
+            for x in (notes + specialty_notes)
+        )
+    )
+    arch_has_thinking = arch is not None and bool(arch.get("thinking_temperature"))
+    is_large_or_moe = (
+        local_moe or int(info.get("size_bytes") or 0) >= 15_000_000_000
+    )
+    if not hosted and 0 < warn_ctx <= 8192 and (
+        emitted_reasoning or arch_has_thinking or is_large_or_moe
+    ):
+        warn_msg = (
+            f"WARNING: server context_length ({warn_ctx}) is too small for a "
+            "thinking/large model; raise server n_ctx to >=16384 and "
+            "re-calibrate"
+        )
+        priority_notes.append(warn_msg)
+        say(f"  {warn_msg}")
+    if measured.get("continuation", 0.0) == 0.0:
+        detail = f" ({cont_notes[0]})" if cont_notes else ""
+        priority_notes.append(
+            f"continuation scored 0.0{detail}; answer_mode set to rebuild"
+        )
+    if measured.get("edit_format_structured", 0.0) == 0.0:
+        detail = f" ({struct_notes[0]})" if struct_notes else ""
+        priority_notes.append(f"edit_format_structured scored 0.0{detail}")
+    # Keep high-signal diagnostics (small-context warning, zero-score failures,
+    # thinking overrun) ahead of per-probe detail so `notes[:12]` never hides
+    # them behind specialty probe notes.
+    promoted_thinking = [x for x in thinking_notes if x not in priority_notes]
+    remaining_core = [x for x in notes if x not in promoted_thinking]
+    combined_notes = (
+        priority_notes + promoted_thinking + remaining_core + specialty_notes
+    )
     card = {"version": CARD_VERSION, "key": card_key(cfg), "ts": time.time(),
             "model": cfg.model, "url": cfg.base_url, "measured": measured,
-            "choices": choices, "notes": notes[:12], "repeats": repeats,
+            "choices": choices, "notes": combined_notes[:12], "repeats": repeats,
             "seconds": round(time.time() - t0, 1)}
     return card
 
@@ -1706,6 +2189,11 @@ def render(card: dict) -> str:
     tags = m.get("specialties") or c.get("specialties")
     if tags:
         lines.append("  specialties: " + ", ".join(tags))
-    for n in card.get("notes", [])[:6]:
+    all_notes = list(card.get("notes", []))
+    shown = list(all_notes[:6])
+    for n in all_notes[6:]:
+        if str(n).startswith("WARNING:") and n not in shown:
+            shown.append(n)
+    for n in shown:
         lines.append(f"  note: {n}")
     return "\n".join(lines)

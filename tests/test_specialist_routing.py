@@ -33,6 +33,15 @@ DEEPSEEK = "https://api.deepseek.com/v1"
 
 GOOD_SVG = ('<svg viewBox="0 0 200 100">'
             '<circle id="wheel" cx="50" cy="50" r="20"/></svg>')
+GOOD_3D_SVG = GOOD_SVG + '\n{"px": 0.75, "py": -1.5}'
+GOOD_FRONTEND = (
+    '<style>.row { display: flex; gap: 8px; }</style>\n'
+    '<div class="row"><button id="save-btn">Save</button>'
+    '<span id="status"></span></div>\n'
+    '<script>document.getElementById("save-btn").addEventListener("click", '
+    '() => { document.getElementById("status").textContent = "Saved"; });'
+    '</script>'
+)
 GOOD_ES = "Hola {name}, tu archivo tiene {count} errores."
 
 
@@ -216,12 +225,14 @@ def test_svg_probe_scoring():
 
 
 class ProbeClient:
-    """Answers the three specialty probes; everything else gets 'ok'."""
+    """Answers the specialty probes; everything else gets 'ok'."""
 
     chars_per_token = 3.2
 
-    def __init__(self, svg=GOOD_SVG, math="29", es=GOOD_ES):
+    def __init__(self, svg=GOOD_3D_SVG, math="29", es=GOOD_ES,
+                 frontend=GOOD_FRONTEND):
         self.svg, self.math, self.es = svg, math, es
+        self.frontend = frontend
         self.prompts: list[str] = []
         self.kw: list[dict] = []
 
@@ -234,6 +245,8 @@ class ProbeClient:
         self.kw.append({"max_tokens": max_tokens, **kw})
         if "SVG image" in text:
             return self.svg
+        if "save-btn" in text:
+            return self.frontend
         if "Compute" in text:
             return self.math
         if "Translate" in text:
@@ -248,22 +261,45 @@ def test_specialty_probes_pass_and_fail():
     cfg = Config()
     good = ProbeClient()
     assert modelcard._t_svg_ui(good, cfg) == (1.0, [])
+    assert modelcard._t_3d_graphics_svg(good, cfg) == (1.0, [])
+    assert modelcard._t_frontend_ui(good, cfg) == (1.0, [])
     assert modelcard._t_math_algo(good, cfg) == (1.0, [])
     assert modelcard._t_translation(good, cfg) == (1.0, [])
-    # thinking off and small caps on every probe call
-    for i in good.probe_calls("SVG image") + good.probe_calls("Compute") \
-            + good.probe_calls("Translate"):
+    # thinking off and thinking-safe (>=512) token budget on every probe call
+    for i in (good.probe_calls("SVG image") + good.probe_calls("save-btn")
+              + good.probe_calls("Compute") + good.probe_calls("Translate")):
         assert good.kw[i]["disable_thinking"] is True
-        assert good.kw[i]["max_tokens"] <= 200
+        assert good.kw[i]["max_tokens"] >= 512
 
     bad = ProbeClient(svg="sorry, no svg", math="512",
-                      es="Hello {name}, your file has errors.")
+                      es="Hello {name}, your file has errors.",
+                      frontend="<p>plain text only</p>")
     score, notes = modelcard._t_svg_ui(bad, cfg)
+    assert score == 0.0 and notes
+    score, notes = modelcard._t_frontend_ui(bad, cfg)
     assert score == 0.0 and notes
     score, notes = modelcard._t_math_algo(bad, cfg)
     assert score == 0.0 and notes
     score, notes = modelcard._t_translation(bad, cfg)
     assert score == 0.0 and notes          # placeholders AND wording lost
+
+    # 3d_graphics_svg requires BOTH valid SVG AND 3D projection JSON
+    svg_only = ProbeClient(svg=GOOD_SVG)
+    score, notes = modelcard._t_3d_graphics_svg(svg_only, cfg)
+    assert score == pytest.approx(0.5) and notes
+    proj_only = ProbeClient(svg='{"px": 0.75, "py": -1.5}')
+    score, notes = modelcard._t_3d_graphics_svg(proj_only, cfg)
+    assert score == pytest.approx(0.5) and notes
+    # Float tolerance 1e-3 on 3D projection
+    close_proj = ProbeClient(svg=GOOD_SVG + '\n{"px": 0.7504, "py": -1.4995}')
+    assert modelcard._t_3d_graphics_svg(close_proj, cfg) == (1.0, [])
+
+    # frontend_ui rejects HTML+CSS without a JS click listener
+    no_js = ProbeClient(
+        frontend='<style>.x{display:grid}</style>'
+                 '<button id="save-btn">Save</button><span id="status"></span>')
+    score, notes = modelcard._t_frontend_ui(no_js, cfg)
+    assert score < modelcard._SPECIALTY_THRESHOLD and notes
 
     # word boundary: 129 is not 29
     assert modelcard._t_math_algo(ProbeClient(math="129"), cfg)[0] == 0.0
@@ -321,6 +357,71 @@ def test_tags_from_measurements_combine_name_probes_and_harness_skills():
     assert f("llama3.1-8b", {"svg_ui": 0.66, "math_algo": 0.5,
                              "edit_format": 0.7,
                              "tool_choice": 0.6}) == ["general"]
+    # split frontend_ui vs 3d_graphics_svg probes gate independently
+    assert f("mystery-7b", {"frontend_ui": 1.0, "graphics_3d_svg": 0.0,
+                            "svg_ui": 0.0, "edit_format": 0.7,
+                            "tool_choice": 0.6}) == ["frontend_ui"]
+    assert f("mystery-7b", {"frontend_ui": 0.0, "graphics_3d_svg": 1.0,
+                            "svg_ui": 1.0, "edit_format": 0.7,
+                            "tool_choice": 0.6}) == ["3d_graphics_svg"]
+    # coding_logic gates "coding" when present (while omitting it stays legacy)
+    assert "coding" not in f("qwen2.5-coder-14b", {
+        "edit_format": 0.9, "tool_choice": 0.9, "coding_logic": 0.25})
+    assert "coding" in f("mystery-7b", {
+        "edit_format": 0.9, "tool_choice": 0.9, "coding_logic": 1.0})
+    # general_use retains "general" alongside specific tags when honesty &
+    # instructions also pass (>= 0.75)
+    tags = f("mystery-7b", {
+        "edit_format": 0.9, "tool_choice": 0.9, "coding_logic": 1.0,
+        "general_use": 1.0, "honesty": 1.0, "instructions": 1.0})
+    assert "general" in tags and "coding" in tags
+    # failing honesty or instructions drops "general" when specific tags exist
+    tags_low_hon = f("mystery-7b", {
+        "edit_format": 0.9, "tool_choice": 0.9, "coding_logic": 1.0,
+        "general_use": 1.0, "honesty": 0.5, "instructions": 1.0})
+    assert "general" not in tags_low_hon and "coding" in tags_low_hon
+
+
+def test_routing_prioritizes_specific_specialties_over_general(home):
+    cfg = _routed_cfg()
+    cfg.profiles = {
+        "worker": {"model": "general-8b", "specialties": ["general"]},
+        "coder": {"model": "coder-14b", "specialties": ["general", "coding"]},
+        "ui": {"model": "ui-12b", "specialties": ["general", "frontend_ui"]},
+        "gfx": {"model": "gfx-12b", "specialties": ["3d_graphics_svg"]},
+    }
+    _card("general-8b", overall=0.95)
+    c_ui = _card("ui-12b", overall=0.85, specialties=["general", "frontend_ui"])
+    c_ui["measured"].update({"frontend_ui": 1.0, "graphics_3d_svg": 0.0,
+                             "svg_ui": 0.0, "general_use": 1.0,
+                             "edit_format": 0.8, "tool_choice": 0.8,
+                             "honesty": 1.0, "instructions": 1.0})
+    modelcard.save_card(c_ui)
+    c_gfx = _card("gfx-12b", overall=0.85, specialties=["3d_graphics_svg"])
+    c_gfx["measured"].update({"frontend_ui": 0.0, "graphics_3d_svg": 1.0,
+                              "svg_ui": 1.0, "edit_format": 0.8,
+                              "tool_choice": 0.8})
+    modelcard.save_card(c_gfx)
+    # Specific frontend_ui task picks ui (not general-only worker, not gfx)
+    assert roles.select_specialist_profile(
+        "fix the button layout in styles.css", None, cfg) == ("ui", "frontend_ui")
+    # Specific 3d_graphics_svg task picks gfx (not ui)
+    assert roles.select_specialist_profile(
+        "draw an svg sprite animation", None, cfg) == ("gfx", "3d_graphics_svg")
+    # Specific coding task picks coder over general-only worker
+    assert roles.select_specialist_profile(
+        "refactor parser in app.py", None, cfg) == ("coder", "coding")
+    # Explicit general task still allows profiles carrying "general"
+    cfg.active_profile = "gfx"
+    cfg.model = "gfx-12b"
+    name, tag = roles.select_specialist_profile(
+        "[specialty: general] summarize the README", None, cfg)
+    assert tag == "general" and name in ("worker", "coder", "ui")
+    # Split domain probes feed _specialist_skill independently
+    assert roles._specialist_skill(cfg, cfg.profiles, "ui", "frontend_ui") > \
+        roles._specialist_skill(cfg, cfg.profiles, "ui", "3d_graphics_svg")
+    assert roles._specialist_skill(cfg, cfg.profiles, "gfx", "3d_graphics_svg") > \
+        roles._specialist_skill(cfg, cfg.profiles, "gfx", "frontend_ui")
 
 
 def test_calibrate_records_specialties_once(home):
@@ -911,6 +1012,44 @@ def test_cli_auto_route_flags():
     assert args.auto_route is True
     args = ap.parse_args(["auto", "-t", "goal", ".", "--auto-route"])
     assert args.auto_route is True
+
+
+def test_cli_auto_delegate_flags_are_primary():
+    from pedacito import cli
+    ap = cli.build_parser()
+    for argv in (["ask", "-t", "fix it", ".", "--auto-delegate"],
+                 ["new", "proj", "--auto-delegate"],
+                 ["auto", "-t", "goal", ".", "--auto-delegate"]):
+        args = ap.parse_args(argv)
+        assert args.auto_route is True
+        assert args.no_auto_route is False
+        assert args.auto_route_source == "--auto-delegate"
+    for argv in (["ask", "-t", "fix it", ".", "--no-auto-delegate"],
+                 ["new", "proj", "--no-auto-delegate"],
+                 ["auto", "-t", "goal", ".", "--no-auto-delegate"]):
+        args = ap.parse_args(argv)
+        assert args.no_auto_route is True
+        assert args.no_auto_route_source == "--no-auto-delegate"
+
+
+def test_cli_auto_delegate_source_records_the_exact_flag(tmp_path, monkeypatch):
+    from pedacito import cli
+    monkeypatch.setattr(config_mod, "USER_CONFIG",
+                        tmp_path / "home" / "config.toml")
+    monkeypatch.chdir(tmp_path)
+    cfgfile = tmp_path / "config.toml"
+    cfgfile.write_text('[universal]\nvram_gb = 24\n'
+                       'auto_route_specialties = false\n', encoding="utf-8")
+    ap = cli.build_parser()
+    for flag, enabled in (("--auto-delegate", True),
+                          ("--no-auto-delegate", False),
+                          ("--auto-route", True),
+                          ("--no-auto-route", False)):
+        args = ap.parse_args(["ask", "-t", "x", ".", "--config",
+                              str(cfgfile), flag])
+        cfg = cli._config(args)
+        assert cfg.auto_route_specialties is enabled
+        assert cfg.sources["auto_route_specialties"] == flag
 
 
 def test_cli_flag_overrides_config(tmp_path, monkeypatch):

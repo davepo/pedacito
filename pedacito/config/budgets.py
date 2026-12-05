@@ -556,13 +556,29 @@ def resolve_execution_mode(cfg) -> str:
     interleaved for hosted APIs, local-MoE servers and calibrated large
     local models whose card chose native tool calls, and two_phase for
     tiny/small/medium local models and anything uncalibrated or
-    unclassifiable (the safe default)."""
+    unclassifiable (the safe default). The open-ended band comes from
+    ``tiers.resolve_model_band``, so a calibrated 27B/35B (``15b-39b``) or
+    40B+ model is handled the same as a legacy ``large`` model.
+    """
     mode = str(getattr(cfg, "execution_mode", "two_phase")
                or "two_phase").strip().lower()
     if mode in ("two_phase", "interleaved"):
         return mode
     if mode != "auto":
         return "two_phase"
+    try:
+        from .. import tiers
+        card = getattr(cfg, "_card", None)
+        band = tiers.resolve_model_band(cfg, card=card if isinstance(card, dict) else None)
+    except Exception:
+        band = None
+    if band is not None:
+        if band.band == "hosted" or band.legacy_tier == "local-moe":
+            return "interleaved"
+        if band.band not in ("15b-39b", "40b+"):
+            return "two_phase"
+        return "interleaved" if _calibrated_native(cfg) else "two_phase"
+    # Fallback to the legacy tier-based logic (should not be reached).
     try:
         if _live("is_hosted")(cfg) or _endpoints.is_local_moe(cfg):
             return "interleaved"
@@ -579,8 +595,12 @@ def resolve_execution_mode(cfg) -> str:
         tier = _endpoints._guess_tier(name, body) or ""
     if tier != "large":
         return "two_phase"
-    # A large local model only interleaves when calibration says its native
-    # tool-call channel works; an uncalibrated one stays on two_phase.
+    return "interleaved" if _calibrated_native(cfg) else "two_phase"
+
+
+def _calibrated_native(cfg) -> bool:
+    """A large local model only interleaves when calibration says its native
+    tool-call channel works; an uncalibrated one stays on two_phase."""
     card = getattr(cfg, "_card", None)
     if not isinstance(card, dict):
         try:
@@ -589,18 +609,18 @@ def resolve_execution_mode(cfg) -> str:
         except Exception:
             card = None
     if not isinstance(card, dict) or card.get("_needs_recalibrate"):
-        return "two_phase"
+        return False
     choices = card.get("choices") or {}
     if choices.get("tool_mode") != "native":
-        return "two_phase"
+        return False
     measured = card.get("measured") or {}
     native = measured.get("tool_choice_native")
     try:
         if native is not None and float(native) < 0.85:
-            return "two_phase"
+            return False
     except (TypeError, ValueError):
-        return "two_phase"
-    return "interleaved"
+        return False
+    return True
 
 
 def apply_local_moe_defaults(cfg) -> bool:

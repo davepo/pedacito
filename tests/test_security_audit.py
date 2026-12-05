@@ -908,18 +908,27 @@ def test_tool_run_enforces_deny_before_execution(tmp_path):
 # =============================================================================
 
 def test_shell_true_only_in_user_auto_verify():
+    import ast
     pkg = Path(__file__).resolve().parents[1] / "pedacito"
     hits = []
     for p in sorted(pkg.rglob("*.py")):
         text = p.read_text(encoding="utf-8")
-        for m in re.finditer(r"shell\s*=\s*True", text):
-            hits.append((p, m.start(), text))
-    assert len(hits) == 1, [(str(p), pos) for p, pos, _ in hits]
-    p, pos, text = hits[0]
+        tree = ast.parse(text, filename=str(p))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            for kw in node.keywords:
+                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    hits.append((p, node.lineno, text))
+    assert len(hits) == 1, [(str(p), lineno) for p, lineno, _ in hits]
+    p, lineno, text = hits[0]
     assert p.name == "verify.py" and p.parent.name == "loop"
+    lines = text.splitlines()
     last_def = None
-    for m in re.finditer(r"^def (\w+)", text[:pos], re.M):
-        last_def = m.group(1)
+    for line in lines[:lineno]:
+        m = re.match(r"^def (\w+)", line)
+        if m:
+            last_def = m.group(1)
     assert last_def == "run_verify"
 
 

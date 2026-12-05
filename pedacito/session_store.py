@@ -37,7 +37,7 @@ from .index import state_dir
 
 DB_NAME = "sessions.db"
 GLOBAL_SESSIONS_SUBDIR = Path("sessions") / "global"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # `distill_summary()` never returns more than this many characters, whatever
 # a caller asks for (the moat: a pinned summary must stay small).
@@ -165,6 +165,23 @@ class GcReport:
     preserved_summaries: int = 0
 
 
+@dataclass(frozen=True)
+class CompactionArchive:
+    """One EoCC/SAC pre-compaction segment archived for lossless `/rewind`."""
+
+    archive_id: str
+    session_id: str
+    branch_name: str
+    regime: str
+    pre_turn_id: str
+    tokens_before: int
+    tokens_after: int
+    prefix_hash: str
+    archived_messages_json: str
+    handoff_brief: str
+    created_at: float
+
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,
@@ -219,6 +236,23 @@ CREATE TABLE IF NOT EXISTS turns (
 CREATE INDEX IF NOT EXISTS idx_turns_session_branch ON turns(session_id, branch_name, seq);
 CREATE INDEX IF NOT EXISTS idx_turns_parent ON turns(parent_turn_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS compaction_archives (
+    archive_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    branch_name TEXT NOT NULL,
+    regime TEXT NOT NULL,
+    pre_turn_id TEXT,
+    tokens_before INTEGER,
+    tokens_after INTEGER,
+    prefix_hash TEXT,
+    archived_messages_json TEXT NOT NULL,
+    handoff_brief TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_compaction_archives_session
+    ON compaction_archives(session_id, branch_name);
 """
 
 
@@ -300,6 +334,7 @@ class SessionStore:
         to parameterized `LIKE`."""
         cols = {row[1] for row in
                 self._conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        self._create_compaction_archives()
         for name, decl in (
             ("pinned", "INTEGER NOT NULL DEFAULT 0"),
             ("archived", "INTEGER NOT NULL DEFAULT 0"),
@@ -329,6 +364,25 @@ class SessionStore:
         except sqlite3.OperationalError:
             self._fts5_enabled = False
             self._drop_fts()
+
+    def _create_compaction_archives(self) -> None:
+        """Idempotent v3 table + index (also covered by ``_SCHEMA_SQL``)."""
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS compaction_archives ("
+            " archive_id TEXT PRIMARY KEY,"
+            " session_id TEXT NOT NULL,"
+            " branch_name TEXT NOT NULL,"
+            " regime TEXT NOT NULL,"
+            " pre_turn_id TEXT,"
+            " tokens_before INTEGER,"
+            " tokens_after INTEGER,"
+            " prefix_hash TEXT,"
+            " archived_messages_json TEXT NOT NULL,"
+            " handoff_brief TEXT NOT NULL,"
+            " created_at REAL NOT NULL)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_compaction_archives_session"
+            " ON compaction_archives(session_id, branch_name)")
 
     def _create_fts(self) -> None:
         self._conn.execute(
@@ -1002,12 +1056,23 @@ class SessionStore:
             f"session {sid} [{sess.mode}] {sess.title or '(untitled)'}",
             f"  project_root: {sess.project_root or '(global)'}",
         ]
+        total_archives = self.count_compaction_archives(sid)
+        if total_archives > 0:
+            lines.append(f"  compaction_archives: {total_archives}")
         for b in branches:
             active = b.branch_name == sess.active_branch
             marker = f"{branch_mark} " if active else "  "
             parent = f" (forked from {b.fork_turn_id})" if b.fork_turn_id else ""
+            b_archives = (self.count_compaction_archives(sid, b.branch_name)
+                          if total_archives > 0 else 0)
+            archived_tag = (
+                f" [{b_archives} archived compaction{'s' if b_archives != 1 else ''}]"
+                if b_archives > 0 else ""
+            )
             summary = f" -- {b.summary}" if b.summary else ""
-            lines.append(f"  {marker}{b.branch_name}{' (active)' if active else ''}{parent}{summary}")
+            lines.append(
+                f"  {marker}{b.branch_name}{' (active)' if active else ''}"
+                f"{parent}{archived_tag}{summary}")
             head = b.head_turn_id
             chain: list[TurnNode] = []
             seen: set[str] = set()
@@ -1324,6 +1389,103 @@ class SessionStore:
             "char_count": len(text),
             "truncated": truncated,
         }
+
+    # -- compaction archives (SCHEMA_VERSION 3) -----------------------------
+    def archive_compaction_segment(
+        self,
+        session_id: str,
+        *,
+        branch_name: str = "",
+        regime: str = "eocc",
+        pre_turn_id: str = "",
+        tokens_before: int = 0,
+        tokens_after: int = 0,
+        prefix_hash: str = "",
+        archived_messages: list[dict] | None = None,
+        handoff_brief: str = "",
+    ) -> CompactionArchive:
+        """Durably archive the messages replaced by an EoCC/SAC compaction, so
+        `/rewind` and `/tree` can restore the pre-compaction lineage losslessly.
+
+        `archived_messages` is stored redacted; the archived segment never
+        affects the live turn lineage (`turns`), only the archive table.
+        """
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id is required")
+        branch = str(branch_name or "").strip() or _DEFAULT_BRANCH
+        regime = str(regime or "eocc").strip().lower() or "eocc"
+        messages = archived_messages if isinstance(archived_messages, list) else []
+        payload = json.dumps(self._redact_data(list(messages)),
+                             ensure_ascii=False)
+        archive_id = _new_id("cmp")
+        now = _now()
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO compaction_archives"
+                    "(archive_id, session_id, branch_name, regime, pre_turn_id,"
+                    " tokens_before, tokens_after, prefix_hash,"
+                    " archived_messages_json, handoff_brief, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (archive_id, sid, branch, regime, str(pre_turn_id or ""),
+                     int(tokens_before or 0), int(tokens_after or 0),
+                     str(prefix_hash or ""), payload,
+                     self._redact(str(handoff_brief or "")), now))
+        return self.get_compaction_archive(archive_id)  # type: ignore[return-value]
+
+    def get_compaction_archive(self, archive_id: str) -> CompactionArchive | None:
+        aid = str(archive_id or "").strip()
+        if not aid:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM compaction_archives WHERE archive_id = ?",
+                (aid,)).fetchone()
+            return self._archive_from_row(row)
+
+    @staticmethod
+    def _archive_from_row(row: sqlite3.Row | None) -> CompactionArchive | None:
+        if row is None:
+            return None
+        return CompactionArchive(
+            archive_id=str(row["archive_id"]),
+            session_id=str(row["session_id"]),
+            branch_name=str(row["branch_name"]),
+            regime=str(row["regime"]),
+            pre_turn_id=str(row["pre_turn_id"]) if row["pre_turn_id"] else "",
+            tokens_before=int(row["tokens_before"] or 0),
+            tokens_after=int(row["tokens_after"] or 0),
+            prefix_hash=str(row["prefix_hash"] or ""),
+            archived_messages_json=str(row["archived_messages_json"]),
+            handoff_brief=str(row["handoff_brief"]),
+            created_at=float(row["created_at"]),
+        )
+
+    def list_compaction_archives(self, session_id: str,
+                                 branch_name: str | None = None
+                                 ) -> list[CompactionArchive]:
+        """Archived pre-compaction segments for a session (oldest first)."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return []
+        with self._lock:
+            if branch_name:
+                rows = self._conn.execute(
+                    "SELECT * FROM compaction_archives"
+                    " WHERE session_id = ? AND branch_name = ?"
+                    " ORDER BY created_at ASC, rowid ASC",
+                    (sid, str(branch_name))).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM compaction_archives WHERE session_id = ?"
+                    " ORDER BY created_at ASC, rowid ASC", (sid,)).fetchall()
+        return [a for a in (self._archive_from_row(r) for r in rows) if a is not None]
+
+    def count_compaction_archives(self, session_id: str,
+                                  branch_name: str | None = None) -> int:
+        """Number of archived compaction segments (surfaced by `/tree`)."""
+        return len(self.list_compaction_archives(session_id, branch_name))
 
     def gc(self, *, auto_archive_days: int = 30,
            tool_output_gc_days: int = 14,

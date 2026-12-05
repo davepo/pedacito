@@ -46,6 +46,7 @@ from .errors import (
     ContextOverflowError,
     LLMError,
     ModelLoadError,
+    RateLimitPausedError,
     RunCancelledError,
     SecretConfirmationRequired,
     TemplateError,
@@ -92,9 +93,10 @@ from .routing import (
     _api_key,
     _is_local_moe,
     _is_local_server,
-    _is_remote,
     _native_transport,
     _server_root,
+    cache_status_for,
+    cost_route,
     is_external_provider,
     requests,
 )
@@ -125,6 +127,11 @@ from .. import security as security_mod
 # Rate-limit retries (429/hosted 503) before giving up; separate from the
 # local model-load wait.
 _MAX_RATE_LIMIT_RETRIES = 5
+_MAX_INLINE_RATE_WAIT = 120.0
+
+# Effort values the transport knows how to send (cost routing never emits
+# "default", which means "send no field").
+_EFFORT_WIRE_VALUES = ("max", "high", "medium", "low", "minimal")
 
 # Mistral-family templates raise a Jinja exception on two user messages in a
 # row; Gemma has no system role. The fix is to reshape the request.
@@ -300,10 +307,12 @@ def effort_transport_fields(cfg, effective_effort: str) -> tuple[dict, dict]:
         top = {"reasoning_effort": wire_effort}
     else:
         top = {}
-    if not _is_remote(getattr(cfg, "base_url", "")):
+    if _is_local_server(cfg):
         model = _model_name(cfg)
         kwargs = {}
-        if _is_qwen_soft(model) or "inkling" in model:
+        if _is_inkling(model):
+            kwargs["reasoning_effort"] = wire_effort
+        elif _is_qwen_soft(model):
             kwargs["enable_thinking"] = True
             kwargs["thinking_budget"] = anthropic_budgets.get(
                 effort, anthropic_budgets["high"])
@@ -334,8 +343,8 @@ def _has(text: str, *needles: str) -> bool:
 
 
 def _is_qwen_soft(model: str) -> bool:
-    """Qwen3/SmolLM3 are the families trained on the /no_think soft switch."""
-    return _has(model, "qwen3", "qwen-3", "smollm3", "smollm-3")
+    """Qwen3/Qwen4/SmolLM3 are the families trained on the /no_think soft switch."""
+    return _has(model, "qwen3", "qwen-3", "qwen4", "qwen-4", "smollm3", "smollm-3")
 
 
 def _is_gemma_reasoning(model: str) -> bool:
@@ -387,6 +396,10 @@ def _is_gpt_oss(model: str) -> bool:
     return _has(model, "gpt-oss", "gptoss")
 
 
+def _is_inkling(model: str) -> bool:
+    return "inkling" in model
+
+
 def _is_effort_model(model: str) -> bool:
     """Hosted models with a reasoning_effort control (not every GPT-4.x)."""
     return _has(model, "gpt-5", "gpt5", "gpt-6", "gpt6",
@@ -395,9 +408,9 @@ def _is_effort_model(model: str) -> bool:
 
 def _always_thinks(model: str) -> bool:
     """Families with no off switch. Hosted Kimi K2.7/K3 reject a disabled
-    thinking object; LFM2.5-24B-A2B and GPT-OSS still reason at low effort."""
+    thinking object; LFM2.5-24B-A2B, GPT-OSS and Inkling-2 still reason at low effort."""
     if _has(model, "kimi-k2.7", "kimi-k3", "kimi-k2-thinking",
-            "gpt-oss", "gptoss"):
+            "gpt-oss", "gptoss", "inkling"):
         return True
     # LFM2.5-24B-A2B: servers spell the version with a dot, a hyphen or an
     # underscore (lfm2.5 / lfm2-5 / lfm-2.5), in any case. Canonicalise so
@@ -419,6 +432,11 @@ def thinking_suffix_for(cfg) -> str:
 
 def _local_thinking_off(cfg) -> tuple[dict, dict]:
     model = _model_name(cfg)
+    if _is_inkling(model):
+        # Inkling-2's Jinja template ignores enable_thinking=False / think=False
+        # (sending them inflates reasoning 3-4x), and honours
+        # chat_template_kwargs.reasoning_effort="low" cleanly.
+        return {"reasoning_effort": "low"}, {}
     kwargs = dict(_LOCAL_THINKING_OFF)
     top = {"think": False}
     if _is_magistral(model):
@@ -441,7 +459,7 @@ def _hosted_thinking_off(cfg) -> tuple[dict, dict]:
         if not _is_kimi_reasoning(model) or _always_thinks(model):
             return {}, {}
         return {}, {"thinking": {"type": "disabled"}}
-    if _is_gpt_oss(model):
+    if _is_gpt_oss(model) or _is_inkling(model):
         return {}, {"reasoning_effort": "low"}      # no true off
     if _is_deepseek(model) or "deepseek" in host:
         if "api.deepseek.com" in host:
@@ -467,10 +485,12 @@ def _hosted_thinking_off(cfg) -> tuple[dict, dict]:
 def thinking_off_fields(cfg) -> tuple[dict, dict]:
     """(chat_template_kwargs, top-level fields) asking for non-thinking mode.
 
-    Local servers get every template spelling; hosted APIs get only the field
-    their provider/family is known to accept. An unknown hosted model gets
-    nothing, because a strict API would 400 on an unknown field."""
-    if not _is_remote(getattr(cfg, "base_url", "")):
+    Local servers (loopback, LAN, Tailscale/CGNAT, or explicit local runtime
+    providers such as lemonade/ollama/llama.cpp) get every template spelling;
+    hosted APIs get only the field their provider/family is known to accept.
+    An unknown hosted model gets nothing, because a strict API would 400 on
+    an unknown field."""
+    if _is_local_server(cfg):
         return _local_thinking_off(cfg)
     return _hosted_thinking_off(cfg)
 
@@ -543,10 +563,12 @@ def _supports_reasoning_effort(cfg) -> bool:
         # Dense local runtimes vary: only the families with a native control.
         model = _model_name(cfg)
         return _is_effort_model(model) or _is_gpt_oss(model) \
-            or _is_qwen_soft(model) or _is_gemma_reasoning(model)
+            or _is_inkling(model) or _is_qwen_soft(model) \
+            or _is_gemma_reasoning(model)
     model = _model_name(cfg)
     return _is_effort_model(model) or _is_gpt_oss(model) \
-        or _is_qwen_soft(model) or _is_gemma_reasoning(model) \
+        or _is_inkling(model) or _is_qwen_soft(model) \
+        or _is_gemma_reasoning(model) \
         or _is_deepseek(model) or _has(model, "reasoner", "thinking", "qwq")
 
 
@@ -1066,6 +1088,11 @@ class LLMClient:
         self.last_reasoning_tokens = 0
         self.last_elapsed_s = 0.0
         self.last_tok_per_s = 0.0
+        # Hosted cost telemetry (WP-8006): the last observed prompt-cache hit
+        # timestamp (wall clock, seconds) and the most recent routing decision.
+        # Both are in-memory only, so /api/state never touches disk for them.
+        self.last_cache_hit_at = 0.0
+        self.last_cost_route = None
         self.active_model_role = {
             "profile": str(getattr(cfg, "active_profile", "") or ""),
             "model": str(cfg.model or ""),
@@ -1096,6 +1123,87 @@ class LLMClient:
             seconds = self.stats.get("seconds", 0.0)
         return ct / seconds if seconds > 0 else 0.0
 
+    def _cost_role(self) -> str:
+        """Map a call site to the routing role vocabulary (WP-8006)."""
+        site = str(self.site or "").strip().lower()
+        if site in ("subagent", "scout", "summarizer", "eval", "audit"):
+            return site
+        return "worker"
+
+    def _routed_wire_model(self, cost_decision) -> str:
+        """The model to send for THIS request without changing session identity.
+
+        ``self._wire_model`` stays the session's cleaned model; only a routed
+        cheap helper / Kimi suffix-stripped variant is substituted here.
+        """
+        selected = str(getattr(cost_decision, "selected_model", "") or "")
+        configured = str(getattr(self.cfg, "model", "") or "")
+        if not selected or selected == configured:
+            return self._wire_model
+        return selected
+
+    def _routed_effort(self, cost_decision) -> str:
+        """The effective reasoning effort, honouring a routed step-down."""
+        effort = resolve_effective_effort(
+            self.cfg, inline_effort=self.inline_effort,
+            cli_effort=self.cli_effort)
+        configured = str(getattr(self.cfg, "reasoning_effort", "default")
+                         or "default").strip().lower()
+        # Only a real ladder setting can be stepped down. "default" means
+        # "send no effort field", and must never be turned into "high".
+        if effort != "off" and configured in _EFFORT_WIRE_VALUES \
+                and cost_decision is not None \
+                and cost_decision.selected_effort in _EFFORT_WIRE_VALUES \
+                and cost_decision.selected_effort != configured:
+            effort = cost_decision.selected_effort
+        return effort
+
+    def _openai_service_tier(self, cost_decision) -> str:
+        """Only ``flex`` is valid on a synchronous OpenAI request.
+
+        ``batch`` belongs to a separate async endpoint, so emitting it here
+        would 400; it may still be the routing decision for providers that
+        support it.
+        """
+        if cost_decision is None or cost_decision.service_tier != "flex":
+            return ""
+        return "flex" if str(self._provider().id or "") == "openai" else ""
+
+    def _role_max_tokens(self, max_tokens: int) -> int:
+        """Clamp one reply budget to ``cfg.role_max_tokens`` (site or role)."""
+        caps = getattr(self.cfg, "role_max_tokens", None)
+        if not isinstance(caps, dict) or not caps:
+            return int(max_tokens)
+        cap = None
+        for key in (str(self.site or "").strip().lower(), self._cost_role()):
+            if key and key in caps:
+                try:
+                    cap = int(caps[key])
+                except (TypeError, ValueError):
+                    cap = None
+                break
+        if cap is None or cap <= 0:
+            return int(max_tokens)
+        return min(int(max_tokens), cap)
+
+    def cache_ttl_status(self, now_utc=None):
+        """Live warm/cold prompt-cache status from in-memory timestamps."""
+        return cache_status_for(self.cfg, self.last_cache_hit_at,
+                                now_utc=now_utc)
+
+    def subagent_cost_usd(self) -> float:
+        """Dollar spend attributed to subagent/scout call sites this session."""
+        with self._stats_lock:
+            rows = dict(self.stats.get("by_site") or {})
+        total = 0.0
+        for site, row in rows.items():
+            if str(site) in ("subagent", "scout") and isinstance(row, dict):
+                try:
+                    total += float(row.get("cost", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    pass
+        return total
+
     def telemetry(self) -> dict:
         """One snapshot for the GUI footer / CLI ribbon / `/status`: the
         last call, the session totals, the context window and who is
@@ -1104,6 +1212,7 @@ class LLMClient:
             stats = dict(self.stats)
         cached = stats.get("cached_tokens", 0)
         pt_total = stats.get("prompt_tokens", 0)
+        ttl = self.cache_ttl_status()
         return {
             "last_prompt_tokens": self.last_prompt_tokens,
             "last_completion_tokens": self.last_completion_tokens,
@@ -1121,6 +1230,16 @@ class LLMClient:
             "session_seconds": round(stats.get("seconds", 0.0), 1),
             "cache_hit_pct": round(cached / pt_total * 100, 1)
             if pt_total else 0.0,
+            "session_cost_usd": round(float(stats.get("cost", 0.0) or 0.0), 6),
+            "subagent_cost_usd": round(self.subagent_cost_usd(), 6),
+            "last_cache_hit_at": float(self.last_cache_hit_at or 0.0),
+            "cache_ttl": {
+                "state": ttl.state,
+                "remaining_s": ttl.remaining_s,
+                "ttl_s": ttl.ttl_s,
+                "provider_id": ttl.provider_id,
+                "last_hit_at": ttl.last_hit_at,
+            },
             "provider": self.provider_label(),
             "active_model_role": dict(self.active_model_role),
         }
@@ -1210,6 +1329,26 @@ class LLMClient:
         server's body text. Never raises."""
         self._emit_event("llm_error", code=code)
 
+    def _record_cost_pause(self) -> None:
+        """Write a durable ``cost_pause`` before the --max-cost breaker stops.
+
+        The journal metadata carries the live dollar telemetry so a resumed run
+        knows exactly what was spent, not just that it stopped.
+        """
+        journal = getattr(self.cfg, "_task_journal", None)
+        if journal is None:
+            return
+        try:
+            with self._stats_lock:
+                spent = float(self.stats.get("cost", 0.0) or 0.0)
+            journal.record_pause(
+                "max_cost",
+                spent_usd=spent,
+                max_cost_usd=float(getattr(self.cfg, "max_cost", 0) or 0),
+                subagent_cost_usd=self.subagent_cost_usd())
+        except Exception:
+            pass
+
     def _budget_refusal(self, message: str, reason_code: str) -> BudgetExceeded:
         """The BudgetExceeded for a refused call, after its typed event: a
         `timeout` when the run's deadline refused it, else a `budget_stop`."""
@@ -1217,6 +1356,8 @@ class LLMClient:
             self._emit_event("timeout", reason_code="run_deadline")
         else:
             self._emit_event("budget_stop", reason_code=reason_code)
+            if reason_code == "max_cost":
+                self._record_cost_pause()
         return BudgetExceeded(message)
 
     def _timeout_error(self, req_timeout: float) -> LLMError:
@@ -1875,6 +2016,7 @@ class LLMClient:
                           or getattr(self, "cancel_event", None) is not None)
         if self._disable_thinking_after_empty:
             disable_thinking = True
+        max_tokens = self._role_max_tokens(max_tokens)
         messages = merge_consecutive(messages)
         if self._no_system_role:
             messages = fold_system(messages)
@@ -1892,7 +2034,7 @@ class LLMClient:
             # Fit the REPLY to the window: llama.cpp/LM Studio reject requests
             # whose prompt + max_tokens exceed it. Only max_tokens moves.
             window = self.cfg.context_tokens
-            if window > 0 and not _is_remote(self.cfg.base_url):
+            if window > 0 and _is_local_server(self.cfg):
                 total = estimate_messages(messages, self.estimate_tokens)
                 fit = window - total - 32
                 if fit < max_tokens and fit >= 256:
@@ -1991,13 +2133,38 @@ class LLMClient:
                     # A provider asking us to slow down is not a model load:
                     # own budget, honour Retry-After, add jitter.
                     rate_waits += 1
+                    retry_after_s = max(
+                        0.0, float(e.retry_after if e.retry_after is not None
+                                   else min(2.0 * 2 ** (rate_waits - 1), 30.0)))
+                    reset_at = time.time() + retry_after_s
+                    provider = (str(getattr(self.cfg, "provider", "") or "")
+                                or urlparse(str(getattr(
+                                    self.cfg, "base_url", "") or "")).hostname
+                                or "hosted")
+                    self._emit_event(
+                        "rate_limit", retry_after_s=retry_after_s,
+                        reset_at=reset_at, provider=provider)
+                    auto_resume = bool(getattr(
+                        self.cfg, "auto_resume_rate_limits", False))
+                    if auto_resume and retry_after_s > _MAX_INLINE_RATE_WAIT:
+                        raise RateLimitPausedError(
+                            f"Rate limit cooldown is {retry_after_s:.0f}s; "
+                            "task paused for automatic resume.",
+                            provider=provider, retry_after_s=retry_after_s,
+                            reset_at=reset_at) from e
                     if rate_waits > _MAX_RATE_LIMIT_RETRIES:
+                        if auto_resume:
+                            raise RateLimitPausedError(
+                                "Rate-limit retries exhausted; task paused "
+                                "for automatic resume.",
+                                provider=provider,
+                                retry_after_s=retry_after_s,
+                                reset_at=reset_at) from e
                         raise LLMError(
                             f"The server kept rate-limiting requests "
                             f"({_MAX_RATE_LIMIT_RETRIES} retries). Last "
                             f"response: {e}") from e
-                    wait = e.retry_after if e.retry_after is not None \
-                        else min(2.0 * 2 ** (rate_waits - 1), 30.0)
+                    wait = retry_after_s
                     wait += random.uniform(0, 0.25 * max(wait, 1.0))
                     print(f"[rate limited by the server; waiting {wait:.0f}s "
                           f"({rate_waits}/{_MAX_RATE_LIMIT_RETRIES})]",
@@ -2066,7 +2233,7 @@ class LLMClient:
                                   self.cfg.max_tokens_answer, max_tokens * 4),
                               max(usable, max_tokens))
                 window = self.cfg.context_tokens
-                if window > 0 and not _is_remote(self.cfg.base_url):
+                if window > 0 and _is_local_server(self.cfg):
                     total = estimate_messages(messages, self.estimate_tokens)
                     cap = min(cap, max(256, window - total - 32))
                 cap = max(cap, max_tokens)
@@ -2111,6 +2278,22 @@ class LLMClient:
         """The diagnostic for a streamed reply that stayed empty after the
         bounded retries because hidden reasoning used the whole reply budget
         (finish 'length'). Retrying the same call again would not help."""
+        ctx = int(getattr(self.cfg, "context_tokens", 0) or 0)
+        last_prompt = int(self.last_prompt_tokens or 0)
+        last_comp = int(self.last_completion_tokens or 0)
+        if ctx > 0 and last_prompt + last_comp >= max(1, ctx) - 16:
+            # The reply hit the server's whole context window, not just its
+            # reply budget: there is no headroom left for an answer no matter
+            # how the output budget is split. Only a bigger window helps.
+            return (
+                f"'{self.cfg.model}' streamed no answer after 2 retries: the "
+                f"reply hit the server's context_tokens window ({ctx:,} "
+                f"tokens: {last_prompt:,} prompt + {last_comp:,} completion) "
+                "and emitted nothing.\n"
+                "  Raise your server's n_ctx and this profile's "
+                "context_tokens (e.g. to >=16,384). Raising max_tokens_answer "
+                "alone cannot fix a context window too small to hold both the "
+                "prompt and a reply.")
         return (
             f"'{self.cfg.model}' streamed no answer after 2 retries: each reply "
             f"spent the {max_tokens}-token reply budget on hidden reasoning "
@@ -2267,14 +2450,19 @@ class LLMClient:
             self.last_elapsed_s = float(seconds or 0.0)
             self.last_tok_per_s = speed if speed > 0 else (
                 ct / seconds if seconds > 0 else 0.0)
+            if cached > 0:
+                # A cache read means the provider's prefix window is warm now.
+                self.last_cache_hit_at = time.time()
             row = self.stats["by_site"].setdefault(
                 site, {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
-                       "cached_tokens": 0, "cache_write_tokens": 0})
+                       "cached_tokens": 0, "cache_write_tokens": 0,
+                       "cost": 0.0})
             row["calls"] += 1
             row["prompt_tokens"] += pt
             row["completion_tokens"] += ct
             row["cached_tokens"] += cached
             row["cache_write_tokens"] += written
+            row["cost"] = float(row.get("cost", 0.0) or 0.0) + cost
         record = {"site": site, "prompt_tokens": pt, "completion_tokens": ct,
                   "total_tokens": total, "reasoning_tokens": reasoning,
                   "cached_tokens": cached, "cache_write_tokens": written,
@@ -2344,6 +2532,7 @@ class LLMClient:
         and the request is re-sent one tier down immediately, so no call ever
         fails over server schema support differences."""
         self._check_budget()
+        max_tokens = self._role_max_tokens(max_tokens)
         self._reserve_call(messages, max_tokens)
         # Reset the structured-output rung; a schema-less call stays "prompt_only"
         # (the meaning of the field is the ladder a JSON request actually used).
@@ -2365,6 +2554,29 @@ class LLMClient:
             prompt_inspect.note_request(messages, schema)
         except Exception:
             pass
+        # Hosted cost routing (WP-8006): compact before a context price cliff,
+        # then let the cache-first ladder choose effort/tier/thinking. Any
+        # failure falls back to the existing behavior unchanged.
+        cost_decision = None
+        try:
+            prompt_est = estimate_messages(messages, self.estimate_tokens)
+            cliff_result = self.context_manager.maybe_context_cliff_compact(
+                messages, prompt_est)
+            if cliff_result is not None and cliff_result.compacted:
+                prompt_est = estimate_messages(messages, self.estimate_tokens)
+            cost_decision = cost_route(
+                self.cfg, role=self._cost_role(),
+                background=bool(getattr(self.cfg, "_background_task", False)),
+                prompt_tokens=prompt_est,
+                is_reasoning_turn=not bool(
+                    getattr(self.cfg, "disable_thinking", False)),
+                cache_status=self.cache_ttl_status())
+            self.last_cost_route = cost_decision
+            if cost_decision.disable_thinking is not None \
+                    and disable_thinking is None:
+                disable_thinking = cost_decision.disable_thinking
+        except Exception:
+            cost_decision = None
         # Native provider transports: OpenAI /v1/responses, Anthropic
         # /v1/messages, and Google Gemini /v1beta generateContent. The outbound
         # secret guard, replay digest, telemetry and cost accounting still run
@@ -2380,27 +2592,28 @@ class LLMClient:
                 messages, max_tokens, schema=schema, stream=stream,
                 disable_thinking=disable_thinking, json_schema=json_schema,
                 cancel_event=cancel_event, on_stream=on_stream,
-                _count_call=_count_call, trip_circuit=trip_circuit)
+                _count_call=_count_call, trip_circuit=trip_circuit,
+                cost_decision=cost_decision)
         if native_transport == "anthropic":
             return self._chat_once_anthropic(
                 messages, max_tokens, schema=schema, stream=stream,
                 disable_thinking=disable_thinking, json_schema=json_schema,
                 cancel_event=cancel_event, on_stream=on_stream,
-                _count_call=_count_call, trip_circuit=trip_circuit)
+                _count_call=_count_call, trip_circuit=trip_circuit,
+                cost_decision=cost_decision)
         if native_transport == "gemini":
             return self._chat_once_gemini(
                 messages, max_tokens, schema=schema, stream=stream,
                 disable_thinking=disable_thinking, json_schema=json_schema,
                 cancel_event=cancel_event, on_stream=on_stream,
-                _count_call=_count_call, trip_circuit=trip_circuit)
+                _count_call=_count_call, trip_circuit=trip_circuit,
+                cost_decision=cost_decision)
         fmt_schema = json_schema if json_schema is not None else schema
         msgs = self._attach_cached_reasoning_items(
             [dict(m) for m in messages], transport="openai")
         want_off = (disable_thinking if disable_thinking is not None
                     else self.cfg.disable_thinking)
-        effort = resolve_effective_effort(
-            self.cfg, inline_effort=self.inline_effort,
-            cli_effort=self.cli_effort)
+        effort = self._routed_effort(cost_decision)
         want_off = want_off or effort == "off"
         # An explicit suffix is always applied (it may be a user's own
         # instruction). Otherwise use the family's soft switch only when we
@@ -2429,7 +2642,7 @@ class LLMClient:
                 if self._temp_override is not None
                 else self.cfg.temperature)
         payload = {
-            "model": self._wire_model,
+            "model": self._routed_wire_model(cost_decision),
             "messages": msgs,
             "max_tokens": max_tokens,
             "stream": stream,
@@ -2445,6 +2658,11 @@ class LLMClient:
         cap = getattr(self.cfg, "request_max_tokens_cap", 0) or 0
         if cap and max_tokens > cap:
             payload["max_tokens"] = cap
+        # Synchronous OpenAI accepts only "flex"; "batch" is an async endpoint
+        # and must never be emitted here. Other transports keep standard.
+        service_tier = self._openai_service_tier(cost_decision)
+        if service_tier:
+            payload["service_tier"] = service_tier
         # Sampler parameters are merged verbatim (an unsupported one 400s the
         # request); structural keys (output cap, grammar, tools, streaming)
         # are protected so a sampler table cannot defeat them.
@@ -2569,7 +2787,8 @@ class LLMClient:
                         "\n\nReply with one JSON object only, no prose. "
                         f"Fields: {fields}.\nExample of a well-formed "
                         "reply:\n" + _schema_example(fmt_schema))
-        cache_provider = ("openai" if _is_remote(self.cfg.base_url) else "local")
+        is_local = _is_local_server(self.cfg)
+        cache_provider = ("local" if is_local else "openai")
         cached_msgs = self.context_manager.apply_cache_breakpoints(
             msgs, provider=cache_provider,
             ttl=str(getattr(self.cfg, "prompt_cache_ttl", "5m") or "5m"))
@@ -2587,13 +2806,13 @@ class LLMClient:
             key = cache_key(self.cfg)
             if key and provider_for(self.cfg.base_url,
                                     self.cfg.model).cache_key_ok \
-                    and _is_remote(self.cfg.base_url):
+                    and not is_local:
                 payload["prompt_cache_key"] = key
         elif cache_hint.get("prompt_cache_key"):
             from ..providers import provider_for
             if provider_for(self.cfg.base_url,
                             self.cfg.model).cache_key_ok \
-                    and _is_remote(self.cfg.base_url):
+                    and not is_local:
                 payload["prompt_cache_key"] = cache_hint["prompt_cache_key"]
         self._apply_acceleration(payload)
 
@@ -3139,7 +3358,8 @@ class LLMClient:
                              json_schema: dict | None = None,
                              cancel_event=None, on_stream=None,
                              _count_call: bool = True,
-                             trip_circuit: bool = True) -> str:
+                             trip_circuit: bool = True,
+                             cost_decision=None) -> str:
         """One native /v1/messages request (see `_chat_once` for the contract).
 
         Step schemas become a forced `step` tool (Anthropic has no
@@ -3194,15 +3414,14 @@ class LLMClient:
         if omit_temp or (self._provider().omit_temperature and float(temp) < 1.0):
             temp = None
 
-        effective_effort = resolve_effective_effort(
-            self.cfg, inline_effort=self.inline_effort,
-            cli_effort=self.cli_effort)
+        effective_effort = self._routed_effort(cost_decision)
         want_off = want_off or effective_effort == "off"
         payload = transport_anthropic.build_payload(
             self.cfg, msgs, max_tokens, stream=stream, disable_thinking=want_off,
             tools=openai_tools, tool_choice=openai_tool_choice, temperature=temp,
             cache_enabled=cache_enabled, cache_ttl=cache_ttl,
-            effective_effort=effective_effort, model=self._wire_model)
+            effective_effort=effective_effort,
+            model=self._routed_wire_model(cost_decision))
         headers = transport_anthropic.build_headers(_api_key(self.cfg),
                                                     ttl=cache_ttl,
                                                     idempotency_key=self.idempotency_key())
@@ -3249,7 +3468,8 @@ class LLMClient:
                         messages, max_tokens, schema=schema, stream=stream,
                         disable_thinking=disable_thinking, json_schema=json_schema,
                         cancel_event=cancel_event, on_stream=on_stream,
-                        _count_call=False, trip_circuit=trip_circuit)
+                        _count_call=False, trip_circuit=trip_circuit,
+                        cost_decision=cost_decision)
                 raise
             try:
                 data = r.json()
@@ -3361,7 +3581,7 @@ class LLMClient:
                     messages, max_tokens, schema=schema, stream=stream,
                     disable_thinking=disable_thinking, json_schema=json_schema,
                     cancel_event=cancel_event, on_stream=on_stream,
-                    _count_call=False)
+                    _count_call=False, cost_decision=cost_decision)
             raise
 
         with self._active_response_lock:
@@ -3710,7 +3930,8 @@ class LLMClient:
                           json_schema: dict | None = None,
                           cancel_event=None, on_stream=None,
                           _count_call: bool = True,
-                          trip_circuit: bool = True) -> str:
+                          trip_circuit: bool = True,
+                          cost_decision=None) -> str:
         """One native Google Gemini ``/v1beta`` request."""
         from .. import transport_gemini
 
@@ -3756,9 +3977,7 @@ class LLMClient:
         if omit_temp:
             temp = None
 
-        effective_effort = resolve_effective_effort(
-            self.cfg, inline_effort=self.inline_effort,
-            cli_effort=self.cli_effort)
+        effective_effort = self._routed_effort(cost_decision)
         want_off = want_off or effective_effort == "off"
         payload = transport_gemini.build_request(
             self.cfg, msgs, max_tokens, stream=stream, disable_thinking=want_off,
@@ -3766,8 +3985,9 @@ class LLMClient:
             response_mime_type=resp_mime, response_schema=resp_schema,
             effective_effort=effective_effort)
         headers = transport_gemini.build_headers(_api_key(self.cfg))
-        url = transport_gemini.endpoint(self.cfg.base_url, self._wire_model,
-                                        stream=stream)
+        url = transport_gemini.endpoint(
+            self.cfg.base_url, self._routed_wire_model(cost_decision),
+            stream=stream)
 
         if _count_call:
             with self._stats_lock:
@@ -3915,6 +4135,7 @@ class LLMClient:
         cancel_event=None, on_stream=None,
         _count_call: bool = True,
         trip_circuit: bool = True,
+        cost_decision=None,
     ) -> str:
         """One OpenAI ``/v1/responses`` request."""
         from .. import transport_openai
@@ -3927,9 +4148,7 @@ class LLMClient:
             [dict(m) for m in messages], transport="openai-responses")
         want_off = (disable_thinking if disable_thinking is not None
                     else self.cfg.disable_thinking)
-        effective_effort = resolve_effective_effort(
-            self.cfg, inline_effort=self.inline_effort,
-            cli_effort=self.cli_effort)
+        effective_effort = self._routed_effort(cost_decision)
         want_off = want_off or effective_effort == "off"
 
         native = self._native_for(schema, stream)
@@ -3956,9 +4175,9 @@ class LLMClient:
             temp = None
 
         pkey = ""
+        is_local = _is_local_server(self.cfg)
         cache_provider = (str(getattr(self.cfg, "provider", "") or "")
-                         or ("openai" if _is_remote(self.cfg.base_url)
-                             else "local"))
+                         or ("local" if is_local else "openai"))
         tagged_msgs = self.context_manager.apply_cache_breakpoints(
             msgs, provider=cache_provider,
             ttl=str(getattr(self.cfg, "prompt_cache_ttl", "5m") or "5m"))
@@ -3968,10 +4187,9 @@ class LLMClient:
         for message in msgs:
             message.pop("_pedacito_cache", None)
             message.pop("cache_control", None)
-        if getattr(self.cfg, "prompt_cache_key", "") and _is_remote(self.cfg.base_url):
+        if getattr(self.cfg, "prompt_cache_key", "") and not is_local:
             pkey = cache_key(self.cfg)
-        elif cache_hint.get("prompt_cache_key") \
-                and _is_remote(self.cfg.base_url):
+        elif cache_hint.get("prompt_cache_key") and not is_local:
             from ..providers import provider_for
             if provider_for(self.cfg.base_url,
                             self.cfg.model).cache_key_ok:
@@ -3981,7 +4199,11 @@ class LLMClient:
             self.cfg, msgs, max_tokens, stream=stream, disable_thinking=want_off,
             tools=openai_tools, tool_choice=openai_tool_choice, temperature=temp,
             prompt_cache_key=pkey, json_schema=resp_schema,
-            effective_effort=effective_effort, model=self._wire_model)
+            effective_effort=effective_effort,
+            model=self._routed_wire_model(cost_decision))
+        service_tier = self._openai_service_tier(cost_decision)
+        if service_tier:
+            payload["service_tier"] = service_tier
         headers = transport_openai.build_headers(
             _api_key(self.cfg), idempotency_key=self.idempotency_key())
         url = transport_openai.responses_endpoint(self.cfg.base_url)

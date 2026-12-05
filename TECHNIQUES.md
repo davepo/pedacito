@@ -1590,6 +1590,29 @@ drive `RpcServer` with fakes over `io.StringIO` and never spawn a process.
 
 ---
 
+## v0.8.0 techniques
+
+Version 0.8.0 adds four techniques that help small models stay on track across a long session.
+
+**Handoff, not history.** When a conversation nears the window, End-of-Conversation Compaction
+(EoCC) replaces the old turns with one brief: the goal, plan progress, changed files, diff stat
+and recent failures. The harness assembles the brief from its own state. The model contributes
+only a short, bounded continuation block, and only when that option is on. The system prompt and task map stay byte-identical, so the server's
+prefix cache keeps working across every reset. Security state (taint, approval policy, permission
+mode) is never part of the brief, so a summary cannot weaken it.
+
+**Band-aware discipline.** Small models get tighter budgets: an earlier EoCC trigger, chunked
+edits in small windows, and no silent escalation of ambiguous prompts. The band comes from
+`pedacito/tiers.py`, not from the model name, and the calibration card can override it.
+
+**Read-only by default in chat.** A question in the unified composer is answered without edits
+or shell commands. Moving to a change goes through the permission policy, so a small model cannot
+drift from "explain this" into "rewrite this" without a checkpoint and an approval.
+
+**Measured, not trusted.** The Trace inspector shows each span's timing and token counts, and where
+the KV prefix ends. When a run goes wrong, you can see whether the cache broke, which tool ran, and
+which gate failed, instead of guessing from the transcript.
+
 ## Audit hardening (R1–R8)
 
 A follow-up audit checked the promises above against the code and found six
@@ -1946,7 +1969,7 @@ Zero impact on green runs. Covered by `tests/test_strategy_shift.py`.
 The scout (§28) splits one task by phase; a multi-profile setup can also split a
 run by *task*. A coder model edits better than a generalist, a vision model
 draws better SVG, a reasoning model handles the algorithm task -- but only if
-each task actually reaches that model. `auto_route_specialties` makes the
+each task actually reaches that model. `auto_route_specialties` (the **✦ Auto-delegate** switch; `--auto-delegate`, alias `--auto-route`) makes the
 assignment deterministic: every task is scored against the profiles' specialty
 tags, and the best fit runs it.
 
@@ -2039,7 +2062,7 @@ unload/load, so clustering is throughput, but a task never moves before its
 dependencies. Each switch emits `specialist_routed` and `model_swap`
 (unloaded/loaded/elapsed_s) events plus a `[specialist router: ...]` telemetry
 line; the GUI shows the active specialist in the top bar and Activity panel
-and offers the toggle as **✦ Auto-route**, with per-profile tag pills in
+and offers the toggle as **✦ Auto-delegate**, with per-profile tag pills in
 Settings → Profiles. `pedacito profiles` lists the effective tags. Covered by
 `tests/test_specialist_routing.py` (tagging, probes, scoring, handoff vs.
 dual-server, fallback, GUI endpoints).
@@ -2284,7 +2307,7 @@ conversation into one `STATE` digest once it has been idle that long, using
 | Shell mutations feed the task ledger | §47 | No flag (part of the gather-mutation ledger) | Post-edit hooks/impacted tests/lint run after a shell-only task; `[run] index refreshed` lines |
 | Cargo test narrowing (integration-only changes) | §48 | No flag; fires only when provably safe (`test_command` wins) | `cargo test --test NAME` in the post-edit hook and `pedacito tests` output |
 | Strategy shift when no `escalate` role exists | §49 | `auto_escalate = false` | `strategy_shift` event; one same-model retry with the edit style flipped after an escalation reason |
-| Specialist auto-routing + clean VRAM handoff | §50 | `auto_route_specialties = false` (default), or `--no-auto-route` per run | `specialist_routed` / `model_swap` events; **✦ Auto-route** in the GUI top bar; Specialties column in `pedacito profiles` |
+| Specialist auto-routing + clean VRAM handoff | §50 | `auto_route_specialties = false` (default), or `--no-auto-delegate` per run (alias `--no-auto-route`) | `specialist_routed` / `model_swap` events; **✦ Auto-delegate** in the GUI composer row; Specialties column in `pedacito profiles` |
 | Windows process-tree reaping (suspended job wrap + retained handle + orphan walk) | §51 | None (always on; it is the Windows `stop` path) | `job_note` / `born_ft` / `descendants` / `stop_note` / `stop_incomplete` in `.pedacito/procs/*.json`; the orphan crucible + fake-kernel32 portability tests |
 | Structured edit mode (one strict JSON reply, locally validated then applied atomically) | §57 | `edit_mode = "legacy"` (default) | `edit_mode = "structured"`; `schema_enforcement` (`strict`/`json_object`/`prompt_only`) and `schema_rejection` events; the three-arm `edit_mode_scores` on the model card |
 | Lean prompt profile + idle compaction (`prompt_profile`, `idle_compact_seconds`) | §58 | `prompt_profile = "standard"`, `idle_compact_seconds = 0` (both default) | A ~1.4k-token system prompt with the 4-tool core in Settings → Profiles → Reasoning & Execution Overrides; the redacted `idle_compacted` event |

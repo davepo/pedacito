@@ -54,7 +54,7 @@ PLAN_SCHEMA = {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "maxLength": 200},
-                    "purpose": {"type": "string", "maxLength": 240},
+                    "purpose": {"type": "string", "maxLength": 600},
                 },
                 "required": ["path", "purpose"],
                 "additionalProperties": False,
@@ -701,7 +701,9 @@ def plan_tasks(plan: Plan, idx=None, max_lines: int = 0,
     whose stub is longer is split into one task per group of top-level
     definitions, so a whole-file write cannot overflow the output budget.
     `include_tests` adds planned test files; `tests_first` puts them before
-    sources (used by spec-driven scaffolding)."""
+    sources (used by spec-driven scaffolding). A test file the spec names
+    but the planner omitted is still added (as a creation task) when
+    `include_tests` is set."""
     sources = list(plan.sources or plan.files)
     tests = [t for t in plan.tests if t not in sources]
     files = (tests + sources) if (include_tests and tests_first) else (
@@ -720,6 +722,13 @@ def plan_tasks(plan: Plan, idx=None, max_lines: int = 0,
                              f"(lines {group[0][1]}-{group[-1][2]})")
         else:
             tasks.append(f"Implement {f.path}{purpose}")
+    # WP-8017: a spec-named test deliverable the planner omitted still gets a
+    # task, so `new --complex` writes it instead of reporting "0 tests". The
+    # plan gate marks any test-file mention as a creation, so a missing file
+    # here is treated as a planned creation, never a missing_file error.
+    if include_tests:
+        for rel in _spec_named_test_files(plan):
+            tasks.append(f"Implement {rel}")
     return tasks
 
 
@@ -737,6 +746,39 @@ def _group_units(units: list[tuple[str, int, int]],
     if cur:
         groups.append(cur)
     return groups
+
+
+_SPEC_TEST_TOKEN_RE = re.compile(r"`([^`\n]+)`")
+
+
+def _spec_named_test_files(plan: Plan) -> list[str]:
+    """Test files the spec explicitly names (`` `test_calc.py` ``) that the
+    planner omitted from `plan.files`.
+
+    `new --complex` hands the autonomous loop one task per file, so a
+    spec-named test the planner dropped would otherwise never be written
+    (WP-8017). Only flat, backtick-quoted code filenames that
+    `testlinks.classify` recognises as tests are returned, in first-mention
+    order and deduplicated; a nested path is left to the planner rather than
+    invented here."""
+    from .testlinks import classify
+    planned = {f.path for f in plan.files}
+    spec_text = plan.spec.text if plan.spec else ""
+    found: list[str] = []
+    seen: set[str] = set()
+    for token in _SPEC_TEST_TOKEN_RE.findall(spec_text):
+        rel = token.strip().replace("\\", "/").lstrip("./")
+        if not rel or rel in seen:
+            continue
+        if "/" in rel:
+            continue
+        if not classify(rel)[0]:
+            continue
+        if rel in planned:
+            continue
+        seen.add(rel)
+        found.append(rel)
+    return found
 
 
 STARTER_GITIGNORE = """\
@@ -3066,6 +3108,22 @@ def verify_receipt(root: Path, explicit_cmd: str, smoke: bool,
             "smoke-run)", False)
 
 
+# The full spec travels into PLAN.md's `Goal:` block and every complex task's
+# `ORIGINAL USER GOAL` context. Bounded so a tiny context window is never
+# swamped, while a full benchmark spec (pelican_bicycle_svg ~1.6k chars)
+# survives verbatim. `loop.run_loop` clips a goal it carries at the same
+# budget, so keeping the write and the run identical avoids a double cut.
+COMPLEX_GOAL_BUDGET = 4000
+
+
+def _complex_goal(spec: Spec, budget: int = COMPLEX_GOAL_BUDGET) -> str:
+    """The bounded spec text carried by `new --complex` into PLAN.md and each
+    task's background goal, so the exact requirements, ids and deliverables
+    survive instead of collapsing to the project name (WP-8017)."""
+    text = (spec.text if spec is not None else "").strip()
+    return text if len(text) <= budget else text[:budget]
+
+
 def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
                  verify: str = "", repair_rounds: int | None = None,
                  max_tasks: int | None = None,
@@ -3096,7 +3154,8 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
     split_lines = int(getattr(cfg, "auto_split_lines", 0) or 0)
     titles = plan_tasks(plan, idx=idx, max_lines=split_lines,
                         include_tests=True, tests_first=design)
-    loop.write_plan(plan_file, plan.project_name or spec.title, titles)
+    goal = _complex_goal(spec)
+    loop.write_plan(plan_file, goal, titles)
     loop.emit_plan_updated(plan_file, root=root, cfg=cfg, reason="created")
 
     # WP-4104C: validate the generated checklist against the skeleton index
@@ -3128,6 +3187,7 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
         answer_system=AUTO_IMPLEMENT_SYSTEM,
         auto_install=auto_install,
         validate_plan=False,
+        goal=goal,
     )
     if code:
         issues.append(("build loop", f"the autonomous loop exited {code} "

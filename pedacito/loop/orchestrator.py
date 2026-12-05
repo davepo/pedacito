@@ -1174,6 +1174,69 @@ def _prose_collapse(reply: str) -> bool:
     return len(set(words)) / len(words) < 0.22
 
 
+def _enforce_unified_escalation(root: Path, cfg, task: str, *, idx=None,
+                                pinned_mode: str = "task",
+                                previous_route: str = "") -> TaskResult | None:
+    """Block a silent ask -> task/auto escalation before any mutating turn.
+
+    Unified chat records the last resolved route on the config. When the new
+    turn would move from read-only Q&A into edits/shell execution, ask
+    :meth:`PolicyEngine.evaluate_escalation` for the verdict: `plan` denies
+    hard, `ask` goes through the existing permission broker, and the looser
+    modes allow it subject to managed policy/taint/sandbox ceilings.
+    """
+    previous = str(previous_route or "").strip().lower()
+    if previous != "ask":
+        return None
+    try:
+        from .. import intent_router
+        decision = intent_router.route_intent(
+            task, root, cfg, pinned_mode=pinned_mode,
+            previous_route=previous)
+    except Exception:
+        return TaskResult(
+            [], "Unified-chat intent router unavailable; refusing the "
+            "mutating turn after read-only Q&A.", False, [], idx)
+    if not decision.escalation_required:
+        try:
+            cfg._last_intent_route = decision.resolved_route
+            cfg._last_intent_badge = decision.badge_label
+        except Exception:
+            pass
+        return None
+    try:
+        from .. import policy as policy_mod
+        verdict = policy_mod.PolicyEngine(
+            cfg, root=root).evaluate_escalation(
+                from_route=previous, to_route=decision.resolved_route,
+                prompt_preview=task[:240])
+    except Exception:
+        return TaskResult(
+            [], "Unified-chat escalation guard unavailable; refusing the "
+            "mutating turn after read-only Q&A.", False, [], idx)
+    if verdict.decision == "deny":
+        return TaskResult(
+            [], "Permission mode blocked the switch from read-only Q&A to "
+            f"edits: {verdict.reason}", False, [], idx)
+    if verdict.decision == "ask":
+        allowed, message = security_mod.request_permission(
+            security_mod.CAT_SHELL,
+            "Unified chat: switch from read-only Q&A to edits",
+            detail=task[:240], risk_level="medium",
+            reason=verdict.reason, key="unified_chat_escalation",
+            project_root=str(root or ""))
+        if not allowed:
+            return TaskResult(
+                [], message or "Permission denied for the switch from "
+                "read-only Q&A to edits.", False, [], idx)
+    try:
+        cfg._last_intent_route = decision.resolved_route
+        cfg._last_intent_badge = decision.badge_label
+    except Exception:
+        pass
+    return None
+
+
 def run_investigation_task(root: Path, cfg, agent, idx, task: str, *,
                            answer_system: str | None = None) -> TaskResult:
     """Run a reproduction/diagnosis task whose deliverable is a report.
@@ -1618,6 +1681,11 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
         config_mod.apply_safe_mode(cfg)
         apply = False
         review = False
+    blocked = _enforce_unified_escalation(
+        root, cfg, task, idx=idx, pinned_mode="task",
+        previous_route=str(getattr(cfg, "_last_intent_route", "") or ""))
+    if blocked is not None:
+        return blocked
     from .. import memory as memory_mod
     has_saved_pinned = hasattr(cfg, "_pinned_refs")
     saved_pinned = getattr(cfg, "_pinned_refs", None)

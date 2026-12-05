@@ -1201,6 +1201,64 @@ mobile-review PWA, strictly opt-in and read-only by default. The hard invariants
 - **Lease telemetry is read-only.** The lease wait banner and the `lease_waiting` event
   report state only. They do not grant, revoke or evict a model lease.
 
+## v0.8.0 trust boundaries
+
+Version 0.8.0 adds features that run programs, write packages, or hand audio to a
+local engine. Each one has a fixed boundary.
+
+### whisper_cpp_bin is trust-gated
+
+`whisper_cpp_bin` names an executable, so it is listed in `EXEC_FIELDS`. A project's
+own `.pedacito.toml` cannot set it, and the value is ignored until you run
+`pedacito trust` for that project. Pedacito starts the binary with an argument list
+and `shell=False`, under the sanitized child environment and an explicit timeout.
+No other v0.8.0 setting is trust-gated, because the others are local preferences.
+
+### Creator Mode boundaries
+
+`pdc create-skill` and `/create-skill` write only inside a validated
+`.pedacito/` or user package path, resolved through `security.resolve_safe_path`.
+The artifact name is validated first, and reserved Windows device names and
+trailing dots or spaces are refused. The package is written atomically. Then
+`packages.audit_package` and an offline `packages.eval_package` run before any reload.
+
+Generated code is inert. Creator Mode never imports or executes it, and it never
+widens workspace permissions. A hook or codemod always sets `requires_trust`, so it
+stays untrusted until you run `pedacito trust`.
+
+### pdc audit: worktree isolation and the D14 gate
+
+`pdc audit` scans read-only first. The `--offline` pre-scan makes zero model calls.
+The DAG runs only when the unattended D14 sandbox gate passes. `--fix ID` applies
+only the findings you select, and each fix is applied inside an isolated git
+worktree, never on your current branch. The patch is a reviewable diff that you
+merge yourself. Every error, evidence string and diff is redacted before it is
+shown or stored.
+
+### Unified Chat escalation guard
+
+In the unified chat composer, a read-only answer never changes files or runs shell
+commands. Any transition from read-only Q&A to an edit or to shell execution goes
+through `PolicyEngine` and `permission_mode`, and it asks for approval under the
+active policy. A hypothetical question such as "what if we refactored X?" never
+mutates files silently. The intent router can recommend a mode, but it cannot grant
+a permission.
+
+### Local-only voice privacy
+
+Voice is local only. Audio is captured on this machine, transcribed by a local
+backend (faster-whisper or whisper.cpp), and the transcript is added to the draft.
+Audio is never transmitted off the machine, and a transcript is never sent
+automatically. Optional voice packages load only when voice is used, so the core
+never imports them.
+
+### Trace inspector is read-only
+
+The Execution Trace Inspector reads the local event logs and prompt reports. Every
+path is resolved through `security.resolve_safe_path`, so an escaping symlink or a
+junction is refused. Every string is redacted, and the view makes no network or
+model call. A debug report is written only when you choose to save it.
+
 ## Reporting a vulnerability
 
 Please open a private security advisory on the GitHub repository, or email

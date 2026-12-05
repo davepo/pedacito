@@ -298,9 +298,11 @@ Where the scout splits one task by *phase* (lookups vs. judgement), specialist
 routing splits a run by *task*: each task goes to the profile whose specialty
 tags fit it best. A coder model takes the implementation tasks, a vision model
 takes the SVG/layout tasks, a reasoning model takes the algorithm tasks. Turn it
-on with `auto_route_specialties = true`, or `--auto-route` on `ask`, `auto` and
-`new` (`--no-auto-route` forces it off for one run). The GUI has a **✦ Auto-route**
-checkbox in the top bar.
+on with `auto_route_specialties = true`, or `--auto-delegate` on `ask`, `auto` and
+`new` (`--no-auto-delegate` forces it off for one run; `--auto-route` / `--no-auto-route`
+remain working compatibility aliases). The GUI has a **✦ Auto-delegate** checkbox
+in the composer row. This is specialist model delegation, separate from the chat-mode
+Auto-route pill (Ask, Task, Auto, Plan).
 
 Routing needs at least two profiles. Each profile carries specialty tags, from
 three sources, in this order of precedence:
@@ -679,6 +681,46 @@ background job. `pedacito models scan` also calibrates each new local model with
 a quick run by default, so you get a card as you add models.
 
 ---
+
+## Size bands and cost (v0.8.0)
+
+Version 0.8.0 stops guessing from the model name. Pedacito places each model in one
+of four bands, and each band sets its own defaults for compaction, routing and tool
+discipline:
+
+| Band | Typical models | What changes |
+|---|---|---|
+| `<=14b` | 4B to 14B dense models | Tight context. EoCC triggers early and small edits are chunked. An ambiguous prompt is never promoted to Auto. |
+| `15b-39b` | 22B and 27B dense, 32B and 35B MoE | Task and Auto transitions are allowed behind the same safety gates. |
+| `40b+` | 40B, 70B and 104B dense or large MoE | A clear multi-step prompt can go straight to Auto. Larger context budgets. |
+| `hosted` | Any hosted API model | Hosted cost rules apply, and the cache-first ladder keeps the warm prompt prefix. |
+
+Two rules keep the band honest. Effective `context_tokens` and the calibration card
+from `pedacito calibrate` override the parameter count, so a 27B model with a short
+window behaves like a short-window model. For MoE models, Pedacito keeps the total
+parameters (which set VRAM, RAM and offload needs) apart from the active parameters
+(which set how much reasoning a loop step can afford). A sparse MoE model with a
+large total and a small active count is therefore sized for memory by its total,
+and it is not treated as a dense model of its active size.
+
+Compaction follows the band, so you normally leave it alone. EoCC is on by default
+(`short_context_compaction = true`). When a conversation nears its ceiling, older
+turns become one handoff brief, and the first two messages stay byte-identical so the
+KV prefix cache survives. `eocc_ceiling_tokens` and `eocc_trigger_tokens` override the
+band defaults when you need to tune them.
+
+For hosted models, set the plan and the spend policy in the profile:
+
+- `provider_plan = "glm-coding-plan"` (or `"flat-rate"`) on a flat-rate subscription,
+  so Pedacito never throttles or downgrades that model.
+- `cost_optimization = "auto"` (the default) keeps the cache-first routing. Use
+  `"aggressive"` only when you want reasoning effort reduced under budget pressure.
+- `service_tier = "auto"` lets the router choose `flex` or `batch` for work that can
+  wait. Pin `standard` when you need the lowest latency.
+- `role_max_tokens = { scout = 1024, summarizer = 512, subagent = 2048 }` caps the
+  reply length of helper roles. A cap only lowers a budget.
+
+Local servers are never throttled by any of these settings.
 
 ## Small models, sparse MoE and remote boxes (v0.3.3)
 
