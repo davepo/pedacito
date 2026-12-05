@@ -1,4 +1,4 @@
-"""Built-in model benchmarking suite: six small projects that expose the
+"""Built-in model benchmarking suite: eight small projects that expose the
 failure modes of small local models, plus an objective holdout grader.
 
 A benchmark run creates a fresh directory, asks the selected profile to build
@@ -1114,6 +1114,305 @@ assert "def test_" in text
 
 
 # --------------------------------------------------------------------------- #
+# Benchmark 7: SQLite transactional ledger & inventory CLI
+# --------------------------------------------------------------------------- #
+
+_LEDGER_TASK = r"""\
+Build a Python SQLite transactional ledger and inventory CLI in this project.
+
+Deliverables:
+- `ledger.py` -- the ledger module and CLI entry point.
+- `test_ledger.py` -- pytest tests.
+
+Public API in ledger.py:
+- `init_db(db_path)`: create the SQLite database at `db_path` (str or Path)
+  with two tables: `accounts(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+  balance REAL NOT NULL)` and `transactions(id INTEGER PRIMARY KEY, src TEXT,
+  dst TEXT, amount REAL NOT NULL, ts TEXT)` with foreign keys from
+  `transactions.src` and `transactions.dst` to `accounts.name`. Enable
+  `PRAGMA foreign_keys = ON` on every connection.
+- `add_account(db_path, name, balance)`: insert an account, raising
+  `ValueError` when the name already exists.
+- `transfer(db_path, src, dst, amount)`: move `amount` from `src` to `dst` in
+  ONE atomic transaction. Roll back and raise `ValueError` on insufficient
+  funds or an unknown source/destination, so NEITHER balance changes.
+- `get_balance(db_path, name)`: return the account's balance (float), raising
+  `ValueError` for an unknown account.
+- `summary(db_path)`: return a list of dicts, one per account, each with
+  `name` (str), `balance` (float) and `tx_count` (int = the number of
+  transactions where the account is the src or dst), via a SQL join/aggregate,
+  ordered by name.
+
+CLI:
+- `python ledger.py init DB`
+- `python ledger.py add DB NAME BALANCE`
+- `python ledger.py transfer DB SRC DST AMOUNT`
+- `python ledger.py summary DB [--json]` (without `--json`, print one
+  human-readable line per account; with `--json`, print the summary list as a
+  single JSON array to stdout and exit 0).
+
+Use only the Python standard library (`sqlite3`). Use PARAMETERIZED queries
+everywhere -- never string interpolation -- so a name like
+`alice'; DROP TABLE accounts; --` is stored literally and cannot corrupt the
+database. Include a `main()` guard. Write real pytest tests covering schema
+creation, transfers, rollback on overdraft, and parameterized-query safety.
+"""
+
+_LEDGER_CHECKS = (
+    RubricCheck(
+        "schema_and_foreign_keys",
+        "init_db creates accounts + transactions with a foreign-key link",
+        r"""
+import sqlite3
+ledger = _module("ledger")
+db = tmp_path / "ledger.db"
+ledger.init_db(db)
+con = sqlite3.connect(str(db))
+tables = {r[0] for r in con.execute(
+    "SELECT name FROM sqlite_master WHERE type='table'")}
+assert {"accounts", "transactions"} <= tables, tables
+cols = {r[1] for r in con.execute("PRAGMA table_info(accounts)")}
+assert {"name", "balance"} <= cols, cols
+fk = [r for r in con.execute("PRAGMA foreign_key_list(transactions)")]
+assert fk, "transactions table has no foreign key to accounts"
+assert any(r[2] == "accounts" for r in fk), fk
+con.close()
+"""),
+    RubricCheck(
+        "deposit_and_balance", "add_account stores a balance that get_balance returns",
+        r"""
+ledger = _module("ledger")
+db = tmp_path / "ledger.db"
+ledger.init_db(db)
+ledger.add_account(db, "alice", 125.0)
+assert ledger.get_balance(db, "alice") == 125.0
+"""),
+    RubricCheck(
+        "transfer_happy_path", "transfer moves funds from source to destination",
+        r"""
+ledger = _module("ledger")
+db = tmp_path / "ledger.db"
+ledger.init_db(db)
+ledger.add_account(db, "a", 100.0)
+ledger.add_account(db, "b", 0.0)
+ledger.transfer(db, "a", "b", 40.0)
+assert ledger.get_balance(db, "a") == 60.0
+assert ledger.get_balance(db, "b") == 40.0
+"""),
+    RubricCheck(
+        "atomic_rollback_overdraft",
+        "An overdraft rolls back and leaves NEITHER balance changed",
+        r"""
+ledger = _module("ledger")
+db = tmp_path / "ledger.db"
+ledger.init_db(db)
+ledger.add_account(db, "a", 50.0)
+ledger.add_account(db, "b", 0.0)
+try:
+    ledger.transfer(db, "a", "b", 100.0)
+except ValueError:
+    pass
+else:
+    raise AssertionError("transfer with insufficient funds must raise ValueError")
+assert ledger.get_balance(db, "a") == 50.0, "source balance changed"
+assert ledger.get_balance(db, "b") == 0.0, "destination balance changed"
+"""),
+    RubricCheck(
+        "unknown_account_refusal", "transfer to an unknown account raises and changes nothing",
+        r"""
+ledger = _module("ledger")
+db = tmp_path / "ledger.db"
+ledger.init_db(db)
+ledger.add_account(db, "a", 10.0)
+try:
+    ledger.transfer(db, "a", "ghost", 5.0)
+except ValueError:
+    pass
+else:
+    raise AssertionError("transfer to an unknown account must raise ValueError")
+assert ledger.get_balance(db, "a") == 10.0
+"""),
+    RubricCheck(
+        "injection_safety", "A SQL-injection name is stored literally and does not corrupt the DB",
+        r"""
+import sqlite3
+ledger = _module("ledger")
+db = tmp_path / "ledger.db"
+ledger.init_db(db)
+evil = "alice'; DROP TABLE accounts; --"
+ledger.add_account(db, evil, 25.0)
+con = sqlite3.connect(str(db))
+names = {r[0] for r in con.execute("SELECT name FROM accounts")}
+assert evil in names, "injection name was not stored literally (or the table was dropped)"
+tables = {r[0] for r in con.execute(
+    "SELECT name FROM sqlite_master WHERE type='table'")}
+assert "accounts" in tables, "accounts table was dropped by the injection"
+con.close()
+assert ledger.get_balance(db, evil) == 25.0
+"""),
+    RubricCheck(
+        "summary_aggregate", "summary returns per-account balance and transaction count",
+        r"""
+ledger = _module("ledger")
+db = tmp_path / "ledger.db"
+ledger.init_db(db)
+ledger.add_account(db, "alpha", 100.0)
+ledger.add_account(db, "beta", 0.0)
+ledger.transfer(db, "alpha", "beta", 40.0)
+rows = {r["name"]: r for r in ledger.summary(db)}
+assert rows["alpha"]["balance"] == 60.0, rows
+assert rows["beta"]["balance"] == 40.0, rows
+assert rows["alpha"]["tx_count"] == 1, rows
+assert rows["beta"]["tx_count"] == 1, rows
+"""),
+    RubricCheck(
+        "cli_init_add_transfer", "CLI init/add/transfer round-trips a transfer",
+        r"""
+db = tmp_path / "ledger.db"
+p1 = _run("ledger.py", "init", str(db))
+assert p1.returncode == 0, _failure(p1)
+p2 = _run("ledger.py", "add", str(db), "alice", "100")
+assert p2.returncode == 0, _failure(p2)
+p3 = _run("ledger.py", "add", str(db), "bob", "0")
+assert p3.returncode == 0, _failure(p3)
+p4 = _run("ledger.py", "transfer", str(db), "alice", "bob", "30")
+assert p4.returncode == 0, _failure(p4)
+ledger = _module("ledger")
+assert ledger.get_balance(db, "alice") == 70.0
+assert ledger.get_balance(db, "bob") == 30.0
+"""),
+    RubricCheck(
+        "cli_summary_json", "CLI summary --json emits a strict JSON array",
+        r"""
+import json
+db = tmp_path / "ledger.db"
+_run("ledger.py", "init", str(db))
+_run("ledger.py", "add", str(db), "alice", "50")
+proc = _run("ledger.py", "summary", str(db), "--json")
+assert proc.returncode == 0, _failure(proc)
+payload = json.loads(proc.stdout)
+rows = {r["name"]: r for r in payload}
+assert rows["alice"]["balance"] == 50.0, rows
+"""),
+    RubricCheck(
+        "own_tests_exist", "Model generated test_ledger.py with pytest tests",
+        r"""
+text = (PROJECT / "test_ledger.py").read_text(encoding="utf-8", errors="replace")
+assert "def test_" in text
+"""),
+)
+
+
+# --------------------------------------------------------------------------- #
+# Benchmark 8: interactive 3D polyhedron canvas viewer
+# --------------------------------------------------------------------------- #
+
+_VIEWER_TASK = r"""\
+Build a zero-dependency, single-file interactive 3D polyhedron viewer in this
+project.
+
+Deliverables:
+- `viewer3d.html` -- a single self-contained page (HTML + inline CSS + inline
+  JS, zero external assets).
+- `verify_viewer3d.py` -- a standard-library verification script (see below).
+
+Required HTML ids and structure:
+- A canvas with id `viewport` for the 3D rendering.
+- Rotation controls with ids `rot-x` and `rot-y` (range sliders, 0-360), a
+  `zoom` slider, and a `shape-select` select with options `cube`,
+  `tetrahedron`, and `octahedron`.
+
+Behaviour (the inline JS in viewer3d.html):
+- Define 3D vertices and faces for cube, tetrahedron, and octahedron.
+- Compute 3D rotation around the X and Y axes with rotation matrices (using
+  Math.sin and Math.cos), apply a perspective projection, and sort faces by
+  depth (painter's algorithm) before drawing them on the canvas.
+- Bind the sliders and the select to re-render (event listeners on the
+  existing ids).
+- No external `<script src="http...">` CDN links; everything must work offline
+  by opening viewer3d.html.
+
+verify_viewer3d.py:
+- A standard-library-only Python script, no arguments, that checks
+  viewer3d.html contains the required ids and no external CDN URLs, and exits
+  0 with print("OK") on success or non-zero with a clear message on failure.
+"""
+
+_VIEWER_CHECKS = (
+    RubricCheck(
+        "required_files", "viewer3d.html and verify_viewer3d.py both exist",
+        r"""
+for name in ("viewer3d.html", "verify_viewer3d.py"):
+    assert (PROJECT / name).is_file(), f"missing {name}"
+"""),
+    RubricCheck(
+        "canvas_viewport", "The page defines a <canvas id=\"viewport\">",
+        r"""
+html = (PROJECT / "viewer3d.html").read_text(encoding="utf-8", errors="replace")
+assert re.search(r"<canvas[^>]*\bid\s*=\s*[\"']viewport[\"']", html, re.I), \
+    'no <canvas id="viewport"> found'
+"""),
+    RubricCheck(
+        "control_ids", "All rotation/zoom/shape control ids exist in HTML",
+        r"""
+html = (PROJECT / "viewer3d.html").read_text(encoding="utf-8", errors="replace")
+ids = _html_ids(html)
+missing = sorted({"rot-x", "rot-y", "zoom", "shape-select"} - ids)
+assert not missing, f"missing ids: {missing}"
+"""),
+    RubricCheck(
+        "no_external_cdn", "No external CDN or script URL in viewer3d.html",
+        r"""
+html = (PROJECT / "viewer3d.html").read_text(encoding="utf-8", errors="replace")
+assert not re.search(r"(?:src|href)\s*=\s*[\"']https?://", html, re.I), \
+    "external URL found in viewer3d.html"
+"""),
+    RubricCheck(
+        "rotation_math", "JS defines rotation/projection with Math.sin and Math.cos",
+        r"""
+html = (PROJECT / "viewer3d.html").read_text(encoding="utf-8", errors="replace")
+assert "Math.sin" in html and "Math.cos" in html, "no trig rotation math"
+assert re.search(r"Math\.(?:sin|cos)", html)
+"""),
+    RubricCheck(
+        "vertices_and_faces", "JS defines 3D vertices and faces for the shapes",
+        r"""
+html = (PROJECT / "viewer3d.html").read_text(encoding="utf-8", errors="replace")
+low = html.lower()
+assert "vertices" in low and "faces" in low, "no 3D vertices/faces data"
+"""),
+    RubricCheck(
+        "event_listeners", "Event listeners are bound to the existing control ids",
+        r"""
+html = (PROJECT / "viewer3d.html").read_text(encoding="utf-8", errors="replace")
+assert "addEventListener" in html, "no event listeners"
+for cid in ("rot-x", "rot-y", "zoom", "shape-select"):
+    assert cid in html, f"missing {cid}"
+"""),
+    RubricCheck(
+        "painter_sort", "JS sorts faces by depth (painter's algorithm)",
+        r"""
+html = (PROJECT / "viewer3d.html").read_text(encoding="utf-8", errors="replace")
+assert ".sort(" in html, "no depth sort for back-to-front drawing"
+"""),
+    RubricCheck(
+        "shape_options", "shape-select offers cube, tetrahedron, and octahedron",
+        r"""
+html = (PROJECT / "viewer3d.html").read_text(encoding="utf-8", errors="replace")
+low = html.lower()
+for shape in ("cube", "tetrahedron", "octahedron"):
+    assert shape in low, f"missing shape {shape}"
+"""),
+    RubricCheck(
+        "verify_script_runs", "verify_viewer3d.py exits 0",
+        r"""
+proc = _run("verify_viewer3d.py")
+assert proc.returncode == 0, _failure(proc)
+"""),
+)
+
+
+# --------------------------------------------------------------------------- #
 # Catalog
 # --------------------------------------------------------------------------- #
 
@@ -1246,6 +1545,51 @@ BENCHMARKS: dict[str, Benchmark] = {
                 pytest -q
                 ```
                 Open preview.html in a browser to see the drawing.
+                """),
+        ),
+        Benchmark(
+            id="sqlite_ledger_cli",
+            title="SQLite Transactional Ledger & Inventory CLI",
+            category="SQL, Transactions & Relational Data",
+            description=("A transactional SQLite ledger with atomic transfers, "
+                         "account balances, a summary aggregate, and a CLI."),
+            what_it_tests=("SQL schema + foreign keys, atomic transactions and "
+                           "rollback on error, parameterized-query safety, and "
+                           "CLI/JSON reporting."),
+            task=_LEDGER_TASK,
+            rubric=_LEDGER_CHECKS,
+            deliverables=("ledger.py", "test_ledger.py"),
+            manual=textwrap.dedent("""\
+                ```bash
+                cd <this folder>
+                python ledger.py init ledger.db
+                python ledger.py add ledger.db alice 100
+                python ledger.py transfer ledger.db alice bob 40
+                python ledger.py summary ledger.db --json
+                pytest -q
+                ```
+                """),
+        ),
+        Benchmark(
+            id="canvas_3d_viewer",
+            title="Interactive 3D Polyhedron Canvas Viewer",
+            category="3D Math, Projection & Interactive Canvas",
+            description=("A zero-dependency single-file 3D polyhedron viewer "
+                         "with rotation, perspective projection, and depth "
+                         "sorting."),
+            what_it_tests=("3D rotation matrices, perspective projection, "
+                           "painter's-algorithm depth sorting, DOM id wiring, "
+                           "and offline zero-CDN delivery."),
+            task=_VIEWER_TASK,
+            rubric=_VIEWER_CHECKS,
+            deliverables=("viewer3d.html", "verify_viewer3d.py"),
+            manual=textwrap.dedent("""\
+                ```bash
+                cd <this folder>
+                python verify_viewer3d.py
+                # open viewer3d.html in a browser, drag the sliders and switch
+                # shapes to confirm the polyhedron rotates and projects in 3D
+                ```
                 """),
         ),
     )
@@ -1446,7 +1790,7 @@ def _suite_from_pytest(kind: str, proc: subprocess.CompletedProcess,
 
 def run_model_tests(project_dir: Path, timeout: int = 180) -> SuiteResult:
     """Run the tests the model generated (`pytest -q`), or its verification
-    script for the HTML benchmark when it generated no pytest file."""
+    script for an HTML benchmark when it generated no pytest file."""
     project_dir = Path(project_dir)
     test_files = [
         p for p in project_dir.rglob("*.py")
@@ -1469,8 +1813,10 @@ def run_model_tests(project_dir: Path, timeout: int = 180) -> SuiteResult:
                 output=f"Model tests timed out after {timeout}s.\n{exc}",
                 ran=True)
         return _suite_from_pytest("model_tests", proc)
-    verify = project_dir / "verify_kanban.py"
-    if verify.is_file():
+    for verify_name in ("verify_kanban.py", "verify_viewer3d.py"):
+        verify = project_dir / verify_name
+        if not verify.is_file():
+            continue
         try:
             proc = subprocess.run(
                 [sys.executable, str(verify)], cwd=str(project_dir),
@@ -1478,16 +1824,17 @@ def run_model_tests(project_dir: Path, timeout: int = 180) -> SuiteResult:
                 errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             return SuiteResult("model_tests", False, 0, 0, -1,
-                               output=f"verify_kanban.py timed out.\n{exc}")
+                               output=f"{verify_name} timed out.\n{exc}")
         output = (proc.stdout or "") + (("\n" + proc.stderr)
-                                       if proc.stderr else "")
+                                        if proc.stderr else "")
         return SuiteResult("model_tests", proc.returncode == 0,
                            1 if proc.returncode == 0 else 0, 1,
                            proc.returncode, output=output, ran=True)
     return SuiteResult(
         "model_tests", False, 0, 0, -1, ran=False,
         output="No model-generated test files were found "
-               "(expected test_*.py, or verify_kanban.py for the HTML task).")
+               "(expected test_*.py, or verify_kanban.py / "
+               "verify_viewer3d.py for the HTML tasks).")
 
 
 def _parse_holdout_verdicts(output: str,

@@ -175,11 +175,12 @@ def _cfg(tmp_path: Path) -> Config:
 
 
 # ------------------------------------------------------------------ catalog ----
-def test_catalog_has_the_six_diagnostic_benchmarks():
+def test_catalog_has_the_eight_diagnostic_benchmarks():
     catalog = benchmarks.list_benchmarks()
     assert [b["id"] for b in catalog] == [
         "rpn_expression_calc", "markdown_table_fmt", "ttl_lru_cache",
         "log_anomaly_analyzer", "mini_kanban_html", "pelican_bicycle_svg",
+        "sqlite_ledger_cli", "canvas_3d_viewer",
     ]
     for item in catalog:
         assert item["title"] and item["category"] and item["description"]
@@ -411,7 +412,7 @@ def gui(tmp_path, monkeypatch):
 def test_benchmarks_endpoint_lists_catalog_and_profiles(gui):
     status, data = gui.get("/api/benchmarks")
     assert status == 200 and data["ok"] is True
-    assert len(data["benchmarks"]) == 6
+    assert len(data["benchmarks"]) == 8
     assert data["benchmarks"][0]["id"] == "rpn_expression_calc"
     assert "profiles" in data and "recent" in data
     assert data["default_base_dir"].endswith("benchmarks")
@@ -601,6 +602,352 @@ def test_pelican_rubric_flags_a_missing_group(tmp_path):
     suite = benchmarks.run_holdout(project, "pelican_bicycle_svg")
     failed = {c.id for c in suite.checks if not c.passed}
     assert "semantic_groups" in failed
+
+
+# ---------------------------------------------------- sqlite ledger benchmark ----
+GOLDEN_LEDGER = r'''"""Transactional SQLite ledger (golden test fixture)."""
+import json
+import sqlite3
+import sys
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS accounts (
+    id INTEGER PRIMARY KEY,
+    name TEXT UNIQUE NOT NULL,
+    balance REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS transactions (
+    id INTEGER PRIMARY KEY,
+    src TEXT,
+    dst TEXT,
+    amount REAL NOT NULL,
+    ts TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (src) REFERENCES accounts(name),
+    FOREIGN KEY (dst) REFERENCES accounts(name)
+);
+"""
+
+
+def _connect(db_path):
+    con = sqlite3.connect(str(db_path))
+    con.execute("PRAGMA foreign_keys = ON")
+    return con
+
+
+def init_db(db_path):
+    con = _connect(db_path)
+    con.executescript(SCHEMA)
+    con.commit()
+    con.close()
+
+
+def add_account(db_path, name, balance):
+    con = _connect(db_path)
+    try:
+        con.execute("INSERT INTO accounts (name, balance) VALUES (?, ?)",
+                    (name, float(balance)))
+        con.commit()
+    except sqlite3.IntegrityError:
+        raise ValueError(f"account {name!r} already exists")
+    finally:
+        con.close()
+
+
+def transfer(db_path, src, dst, amount):
+    amount = float(amount)
+    con = _connect(db_path)
+    try:
+        cur = con.cursor()
+        row = cur.execute(
+            "SELECT balance FROM accounts WHERE name = ?", (src,)).fetchone()
+        if row is None:
+            raise ValueError(f"unknown account {src!r}")
+        if row[0] < amount:
+            raise ValueError("insufficient funds")
+        dst_row = cur.execute(
+            "SELECT balance FROM accounts WHERE name = ?", (dst,)).fetchone()
+        if dst_row is None:
+            raise ValueError(f"unknown account {dst!r}")
+        cur.execute("UPDATE accounts SET balance = balance - ? WHERE name = ?",
+                    (amount, src))
+        cur.execute("UPDATE accounts SET balance = balance + ? WHERE name = ?",
+                    (amount, dst))
+        cur.execute(
+            "INSERT INTO transactions (src, dst, amount) VALUES (?, ?, ?)",
+            (src, dst, amount))
+        con.commit()
+    except ValueError:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+def get_balance(db_path, name):
+    con = _connect(db_path)
+    row = con.execute(
+        "SELECT balance FROM accounts WHERE name = ?", (name,)).fetchone()
+    con.close()
+    if row is None:
+        raise ValueError(f"unknown account {name!r}")
+    return row[0]
+
+
+def summary(db_path):
+    con = _connect(db_path)
+    rows = con.execute(
+        "SELECT a.name AS name, a.balance AS balance, COUNT(t.id) AS tx_count "
+        "FROM accounts a "
+        "LEFT JOIN transactions t ON t.src = a.name OR t.dst = a.name "
+        "GROUP BY a.name ORDER BY a.name").fetchall()
+    con.close()
+    return [{"name": r[0], "balance": r[1], "tx_count": r[2]} for r in rows]
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        print("usage: ledger.py init|add|transfer|summary ...", file=sys.stderr)
+        return 2
+    cmd, rest = argv[0], argv[1:]
+    try:
+        if cmd == "init":
+            init_db(rest[0])
+            return 0
+        if cmd == "add":
+            add_account(rest[0], rest[1], float(rest[2]))
+            return 0
+        if cmd == "transfer":
+            transfer(rest[0], rest[1], rest[2], float(rest[3]))
+            return 0
+        if cmd == "summary":
+            rows = summary(rest[0])
+            if "--json" in rest:
+                print(json.dumps(rows))
+            else:
+                for r in rows:
+                    print(f"{r['name']}: {r['balance']} ({r['tx_count']} txn)")
+            return 0
+    except (ValueError, IndexError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"error: unknown command {cmd!r}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+GOLDEN_LEDGER_TEST = """\
+from ledger import init_db, add_account, transfer, get_balance, summary
+
+
+def test_roundtrip():
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as td:
+        db = Path(td) / "ledger.db"
+        init_db(db)
+        add_account(db, "alice", 100)
+        add_account(db, "bob", 0)
+        transfer(db, "alice", "bob", 40)
+        assert get_balance(db, "alice") == 60
+        assert get_balance(db, "bob") == 40
+        assert summary(db)[0]["name"] == "alice"
+"""
+
+
+def _write_ledger(project: Path, source: str = GOLDEN_LEDGER) -> None:
+    project.mkdir(parents=True, exist_ok=True)
+    (project / "ledger.py").write_text(source, encoding="utf-8")
+    (project / "test_ledger.py").write_text(GOLDEN_LEDGER_TEST,
+                                             encoding="utf-8")
+
+
+def test_ledger_rubric_scores_golden(tmp_path):
+    project = tmp_path / "ledger"
+    _write_ledger(project)
+    suite = benchmarks.run_holdout(project, "sqlite_ledger_cli")
+    failed = [(c.id, c.detail) for c in suite.checks if not c.passed]
+    assert suite.total == 10 and suite.passed == 10, failed
+    assert benchmarks.run_model_tests(project).ok
+
+
+def test_ledger_rubric_flags_an_injection_unsafe_impl(tmp_path):
+    """An implementation that interpolates SQL must fail the injection check."""
+    project = tmp_path / "ledger_unsafe"
+    unsafe = GOLDEN_LEDGER.replace(
+        'con.execute("INSERT INTO accounts (name, balance) VALUES (?, ?)",\n'
+        '                    (name, float(balance)))',
+        'con.execute("INSERT INTO accounts (name, balance) VALUES '
+        "('{0}', {1})\".format(name, float(balance)))")
+    _write_ledger(project, unsafe)
+    suite = benchmarks.run_holdout(project, "sqlite_ledger_cli")
+    failed = {c.id for c in suite.checks if not c.passed}
+    assert "injection_safety" in failed
+
+
+# --------------------------------------------------- 3D viewer benchmark --------
+GOLDEN_VIEWER_HTML = r'''<!doctype html>
+<meta charset="utf-8">
+<title>3D Polyhedron Viewer</title>
+<style>
+  body { font-family: sans-serif; margin: 1rem; }
+  canvas { border: 1px solid #888; background: #111; display: block; }
+  .controls { margin-top: 0.5rem; display: flex; gap: 1rem; flex-wrap: wrap; }
+  label { display: inline-flex; gap: 0.25rem; align-items: center; }
+</style>
+<canvas id="viewport" width="400" height="400"></canvas>
+<div class="controls">
+  <label>rot-x <input type="range" id="rot-x" min="0" max="360" value="30"></label>
+  <label>rot-y <input type="range" id="rot-y" min="0" max="360" value="45"></label>
+  <label>zoom <input type="range" id="zoom" min="50" max="300" value="200"></label>
+  <label>shape <select id="shape-select">
+    <option value="cube">cube</option>
+    <option value="tetrahedron">tetrahedron</option>
+    <option value="octahedron">octahedron</option>
+  </select></label>
+</div>
+<script>
+const SHAPES = {
+  cube: {
+    vertices: [[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]],
+    faces: [[0,1,2,3],[4,5,6,7],[0,1,5,4],[2,3,7,6],[1,2,6,5],[0,3,7,4]]
+  },
+  tetrahedron: {
+    vertices: [[1,1,1],[1,-1,-1],[-1,1,-1],[-1,-1,1]],
+    faces: [[0,1,2],[0,3,1],[0,2,3],[1,3,2]]
+  },
+  octahedron: {
+    vertices: [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]],
+    faces: [[0,2,4],[2,1,4],[1,3,4],[3,0,4],[0,3,5],[3,1,5],[1,2,5],[2,0,5]]
+  }
+};
+
+const canvas = document.getElementById("viewport");
+const ctx = canvas.getContext("2d");
+
+function rotateX(p, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  return [p[0], p[1]*c - p[2]*s, p[1]*s + p[2]*c];
+}
+function rotateY(p, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  return [p[0]*c + p[2]*s, p[1], -p[0]*s + p[2]*c];
+}
+
+function render() {
+  const shape = SHAPES[document.getElementById("shape-select").value];
+  const rx = document.getElementById("rot-x").value * Math.PI / 180;
+  const ry = document.getElementById("rot-y").value * Math.PI / 180;
+  const zoom = document.getElementById("zoom").value;
+  const w = canvas.width, h = canvas.height;
+  const cx = w / 2, cy = h / 2;
+  const projected = shape.vertices.map(v => {
+    let p = rotateX(v, rx);
+    p = rotateY(p, ry);
+    const d = 4;
+    const z = p[2] + d;
+    return { x: cx + zoom * p[0] / z, y: cy + zoom * p[1] / z, z: p[2] };
+  });
+  const faces = shape.faces.map(f => {
+    const pts = f.map(i => projected[i]);
+    const depth = pts.reduce((s, p) => s + p.z, 0) / pts.length;
+    return { pts, depth };
+  });
+  faces.sort((a, b) => a.depth - b.depth);
+  ctx.fillStyle = "#111";
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = "#4af";
+  for (const face of faces) {
+    ctx.beginPath();
+    ctx.moveTo(face.pts[0].x, face.pts[0].y);
+    for (let i = 1; i < face.pts.length; i++) ctx.lineTo(face.pts[i].x, face.pts[i].y);
+    ctx.closePath();
+    ctx.stroke();
+  }
+}
+
+document.getElementById("rot-x").addEventListener("input", render);
+document.getElementById("rot-y").addEventListener("input", render);
+document.getElementById("zoom").addEventListener("input", render);
+document.getElementById("shape-select").addEventListener("change", render);
+render();
+</script>
+'''
+
+GOLDEN_VIEWER_VERIFY = '''"""Verify the 3D viewer (golden fixture)."""
+import re
+import sys
+from pathlib import Path
+
+
+def main():
+    html = Path(__file__).resolve().parent / "viewer3d.html"
+    if not html.is_file():
+        print("viewer3d.html missing", file=sys.stderr)
+        return 1
+    text = html.read_text(encoding="utf-8")
+    for cid in ("viewport", "rot-x", "rot-y", "zoom", "shape-select"):
+        if f'id="{cid}"' not in text:
+            print(f"missing id={cid}", file=sys.stderr)
+            return 1
+    if re.search(r'(?:src|href)\\s*=\\s*["\\']https?://', text, re.I):
+        print("external CDN URL found", file=sys.stderr)
+        return 1
+    print("OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def _write_viewer(project: Path, html: str = GOLDEN_VIEWER_HTML) -> None:
+    project.mkdir(parents=True, exist_ok=True)
+    (project / "viewer3d.html").write_text(html, encoding="utf-8")
+    (project / "verify_viewer3d.py").write_text(GOLDEN_VIEWER_VERIFY,
+                                                encoding="utf-8")
+
+
+def test_viewer_rubric_scores_golden(tmp_path):
+    project = tmp_path / "viewer"
+    _write_viewer(project)
+    suite = benchmarks.run_holdout(project, "canvas_3d_viewer")
+    failed = [(c.id, c.detail) for c in suite.checks if not c.passed]
+    assert suite.total == 10 and suite.passed == 10, failed
+    assert benchmarks.run_model_tests(project).ok
+
+
+def test_viewer_rubric_flags_a_missing_control(tmp_path):
+    project = tmp_path / "viewer_broken"
+    _write_viewer(project, GOLDEN_VIEWER_HTML.replace('id="zoom"', 'id="scale"'))
+    suite = benchmarks.run_holdout(project, "canvas_3d_viewer")
+    failed = {c.id for c in suite.checks if not c.passed}
+    assert "control_ids" in failed
+
+
+def test_new_benchmark_descriptors_and_holdout_generation():
+    ledger = benchmarks.get_benchmark("sqlite_ledger_cli")
+    assert ledger.title == "SQLite Transactional Ledger & Inventory CLI"
+    assert ledger.category == "SQL, Transactions & Relational Data"
+    assert ledger.deliverables == ("ledger.py", "test_ledger.py")
+    assert ledger.checks == 10
+
+    viewer = benchmarks.get_benchmark("canvas_3d_viewer")
+    assert viewer.title == "Interactive 3D Polyhedron Canvas Viewer"
+    assert viewer.category == "3D Math, Projection & Interactive Canvas"
+    assert viewer.deliverables == ("viewer3d.html", "verify_viewer3d.py")
+    assert viewer.checks == 10
+
+    for benchmark in (ledger, viewer):
+        source = benchmarks.holdout_source(benchmark)
+        compile(source, f"<{benchmark.id}>", "exec")
+        for check in benchmark.rubric:
+            assert f"def {check.test_name}(tmp_path):" in source
 
 
 def test_sanitize_svg_strips_scripts_handlers_and_external_refs():

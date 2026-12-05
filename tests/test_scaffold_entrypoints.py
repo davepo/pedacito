@@ -189,3 +189,82 @@ def test_run_new_removes_broken_starter_script(tmp_path, monkeypatch,
     assert "[tool.pytest.ini_options]" in text
     err = capsys.readouterr().err
     assert "entry point removed from pyproject.toml" in err
+
+
+# ---------------------------------------------------------------------------
+# WP-8017: `new --complex` must carry the full spec into PLAN.md and every
+# task's background goal, and must not truncate long file purposes.
+# ---------------------------------------------------------------------------
+
+def test_purpose_schema_allows_600_chars_and_is_not_truncated():
+    maxlen = scaffold.PLAN_SCHEMA["properties"]["files"]["items"][
+        "properties"]["purpose"]["maxLength"]
+    assert maxlen == 600, maxlen
+
+    # 350 chars: a 240-char head plus a 110-char tail that the old schema would
+    # have clipped entirely.
+    long_purpose = "a" * 240 + "b" * 110
+    assert len(long_purpose) == 350
+    plan = scaffold.Plan("x", "y",
+                         files=[scaffold.PlannedFile("main.py", long_purpose)],
+                         spec=scaffold.Spec("y"))
+    tasks = scaffold.plan_tasks(plan)
+    assert tasks == [f"Implement main.py -- {long_purpose}"]
+    assert tasks[0].endswith("b" * 110)
+
+
+def test_plan_tasks_includes_a_spec_named_test_deliverable():
+    spec_text = (
+        "Build a calculator.\n\nDeliverables:\n- `calc.py` -- the module.\n"
+        "- `test_calc.py` -- pytest tests.\n")
+    plan = scaffold.Plan("calc", "a calculator",
+                         files=[scaffold.PlannedFile("calc.py", "the module")],
+                         spec=scaffold.Spec(spec_text))
+    # Without include_tests the planner omission is left alone...
+    assert scaffold.plan_tasks(plan) == ["Implement calc.py -- the module"]
+    # ...but with include_tests the spec-named test file still gets a task.
+    tasks = scaffold.plan_tasks(plan, include_tests=True)
+    assert tasks == ["Implement calc.py -- the module", "Implement test_calc.py"]
+
+
+def test_complex_preserves_full_spec_text_in_plan_goal(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from pedacito import loop as loop_mod
+
+    spec_text = (
+        "Build a parametric SVG drawing of a pelican riding a bicycle.\n\n"
+        "The root `<svg>` element has a viewBox, and distinctly labelled "
+        "semantic groups with exactly these ids: `<g id=\"rear-wheel\">`, "
+        "`<g id=\"front-wheel\">`, and `<g id=\"pelican-body\">`.\n\n"
+        "Deliverables: `pelican_bike.py` and `test_pelican_bike.py`.")
+    plan = scaffold.Plan("pelican-bicycle-svg", "a pelican drawing",
+                         [scaffold.PlannedFile("index.html", "drawing page")],
+                         spec=scaffold.Spec(spec_text))
+    seen = {}
+
+    def fake_run_loop(root_, cfg, client, idx, plan_file, **kw):
+        seen["goal"] = kw.get("goal", "")
+        seen["plan"] = Path(plan_file).read_text(encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(loop_mod, "run_loop", fake_run_loop)
+    monkeypatch.setattr(scaffold, "_web_contract_gate", lambda *a, **k: [])
+    monkeypatch.setattr(scaffold, "verify_and_fix", lambda *a, **k: (True, ""))
+    cfg = config.load(require_hardware=False)
+    cfg.log_sessions = False
+    cfg.backup = False
+    code = scaffold._run_complex(root=tmp_path, cfg=cfg, client=None, idx=None,
+                                 plan=plan, spec=scaffold.Spec(spec_text),
+                                 verbose=False)
+    assert code == 0
+    # The exact requirement survived into PLAN.md's goal block, not collapsed
+    # to just the project name.
+    assert '<g id="rear-wheel">' in seen["plan"]
+    assert "test_pelican_bike.py" in seen["plan"]
+    # And the same bounded full spec is what every task's ORIGINAL USER GOAL
+    # carries.
+    assert '<g id="rear-wheel">' in seen["goal"]
+    assert "test_pelican_bike.py" in seen["goal"]
+    # A long spec is bounded so tiny context windows are not swamped.
+    assert len(seen["goal"]) <= scaffold.COMPLEX_GOAL_BUDGET
