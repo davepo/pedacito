@@ -1,5 +1,9 @@
 🌐 **English** | [Español](README.es.md)
 
+<p align="center">
+  <img src="pedacito/gui/static/icons/pedacito.png" alt="Pedacito" width="96" />
+</p>
+
 # Pedacito
 
 [![PyPI](https://img.shields.io/badge/PyPI-v0.8.0-blue)](https://pypi.org/project/pedacito/)
@@ -8,26 +12,25 @@
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
 ![EN / ES](https://img.shields.io/badge/Docs-EN%20%2F%20ES-orange)
 
-**Pedacito** (`pdc`) is a local-first AI coding agent for the models you can run on the GPU you
-already own, from 4B to 27B parameters. It cuts your codebase into small, precisely bounded
-pieces, so a small model reads and edits only the lines that matter, instead of needing a
-frontier model with a 200k-token window.
+**Pedacito** (`pdc`) is a local-first AI coding harness and multi-model specialist orchestrator built for local GPUs (from 4B dense models to 35B+ sparse MoE models), LAN/Tailscale inference servers, and optional frontier hosted models — all in a pure Python 3.11+ core with zero Node.js. It cuts your codebase into small, precisely bounded pieces so local models read and edit only the lines that matter.
 
-- **Local and hybrid servers:** LM Studio, Ollama, Lemonade Server, llama.cpp, vLLM, Strata/Avalon,
-  and any OpenAI-compatible endpoint.
-- **Hosted when you want it:** Claude, ChatGPT, DeepSeek, Qwen, Gemini and OpenRouter for planning,
-  verification or escalation, with a spend cap.
-- **Safe by default:** secret scanning, OS sandbox, checkpoints you can roll back.
+### Core Capabilities
 
-![Pedacito GUI workspace: chat with a staged diff, live activity and plan panes, the Composer with ✦ Auto-delegate, Post-edit verify and Creative toggles, and the telemetry bar](docs/assets/gui-workspace.png)
+1. **Every interface, one engine:** Standalone native desktop app (`pedacito[desktop]` via `pywebview` on Windows, macOS, and Linux), zero-build browser GUI, zero-dependency split-screen TUI, one-shot CLI, headless session daemon, and `rpc`/`acp` bridges for VS Code & Zed.
+2. **Engineered for local, LAN/Tailscale & hybrid models:** AST-bounded retrieval and SQLite FTS5 multi-repo indexing, automated model calibration, **✦ Auto-delegate** specialist routing, **EoCC** warm-prefix compaction, cross-server VRAM orchestration (LM Studio, Ollama, Lemonade Server, llama.cpp, vLLM, Strata/Avalon), and hosted cost minimization with spend caps (Claude, OpenAI, DeepSeek, Qwen, Gemini, OpenRouter).
+3. **Transparent, reviewable & extensible:** Unified chat composer (Ask / Task / Auto-route / Plan + `? Help` drawer), Execution Trace Inspector, Prompt Budget Inspector, staged hunk review, branching checkpoints & rollback, Creator Mode (`pedacito create-skill`), security-audit DAG (`pedacito audit`), and declarative workflow DAGs & personas.
+4. **Safe & offline by default:** OS sandboxing across Linux, macOS, and Windows (`win_restricted`), outbound secret scanning, trust-gated project configs, optional offline voice (`pedacito[voice]`), 7 UI languages (EN, ES, FR, DE, PT-BR, JA, ZH) with full EN/ES documentation.
 
-![Pedacito split-screen terminal UI: transcript beside the Activity & Plan sidebar, with the context meter and the EN|ES language switch in the header](docs/assets/tui-split.png)
+![Pedacito v0.8.0 GUI workspace: Unified Chat Composer with Ask/Task/Auto-route/Plan mode pills, ✦ Auto-delegate, Activity/Trace/Plan/Files panes, staged diff review, and live telemetry bar](docs/assets/gui-workspace.png)
+
+![Pedacito v0.8.0 split-screen terminal UI: transcript beside the Activity & Plan sidebar, context meter, and EN|ES language switch in the header](docs/assets/tui-split.png)
 
 ## 30-second quickstart
 
 ```bash
-pip install pedacito                 # Windows: py -m pip install pedacito
-pdc gui ~/code/your-project          # browser control panel
+pip install pedacito                 # core CLI, TUI & browser GUI (Windows: py -m pip install pedacito)
+pip install "pedacito[desktop]"      # optional standalone native desktop app (pywebview)
+pdc gui ~/code/your-project          # native desktop app (or browser control panel)
 pdc tui ~/code/your-project          # split-screen terminal
 pdc ask "where is login handled?"    # one-shot CLI, from the project folder
 ```
@@ -74,6 +77,10 @@ Client Protocol for editors and agent hosts.
 | **Hosted cost minimization (v0.8.0)** | `cost_optimization`, `service_tier`, `provider_plan` and `hosted_scratch_threshold_chars` keep the warm cache, spill verbose output, and never throttle a flat-rate plan. | [ARCHITECTURE.md](docs/ARCHITECTURE.md#hosted-cost-minimization-ladder) |
 | **Unified chat composer (v0.8.0)** | One composer routes each message to Ask, Task, Auto or Plan, with mode pills, `/chat-mode`, and the **? Help** drawer. Read-only questions never edit files silently. | [USAGE.md](docs/USAGE.md#unified-chat-composer) |
 | **Docs, locales & version hygiene (v0.8.0)** | All 14 new settings are documented and mirrored in EN and ES. The seven UI catalogs share one key set. The version is `0.8.0`. | [CONFIG.md](docs/CONFIG.md#v080-settings) |
+| **Calibration, benchmark & desktop parity (v0.8.0)** | Automated calibration sync, stratified benchmark scorecards, Tailscale/LAN endpoint parity, and native `pywebview` desktop app polish across Windows, macOS, and Linux. | [USAGE.md](docs/USAGE.md#v080-features) |
+
+<details>
+<summary>Previous releases (v0.3.0 – v0.7.0)</summary>
 
 ## What's new in 0.7.0
 
@@ -214,12 +221,7 @@ Full notes: [CHANGELOG.md](CHANGELOG.md#v040--2026-11-26).
 | Feature | What you get | Read more |
 |---|---|---|
 | **Bilingual EN / ES UI, TUI & docs** | Switch the GUI with the EN/ES top-bar toggle, the TUI with `F3` or `/lang`, the CLI with `--lang es` or `PEDACITO_LANG`. `llm_reply_language` controls the language of the model's explanations. Every guide has a Spanish edition. | [Language & localization](docs/CONFIG.md#language--localization-language-llm_reply_language) |
-
-Manage local packages with `pdc pkg install PATH`, `pdc pkg audit NAME`,
-`pdc pkg list`, and `pdc pkg uninstall NAME`. Package code is not imported;
-reviewed manifests can be pinned with `pdc trust --package NAME_OR_PATH`.
-The TUI supports package command templates as `/NAME` and refreshes metadata
-with `/reload`.
+| **Local packages & custom commands** | Manage local packages with `pdc pkg install PATH`, `pdc pkg audit NAME`, `pdc pkg list`, and `pdc pkg uninstall NAME`. Package code is not imported; reviewed manifests can be pinned with `pdc trust --package NAME_OR_PATH`. The TUI supports package command templates as `/NAME` and refreshes metadata with `/reload`. | [Local packages](docs/USAGE.md#local-packages-and-custom-commands) |
 | **Advanced system profiling & auto-tune** | `pedacito profile` shows a vendor-neutral RAM/VRAM snapshot with a source per number (Linux sysfs, NVIDIA `nvidia-smi`, macOS `vm_stat`, Windows `winapi`), a cached prefill/generation probe and the active profile's tuning. `auto_tune = true` (opt-in) fits context, retrieval budgets and timeout to free memory; missing telemetry makes it abstain, and existing configs do not change. | [System profiling and auto-tune](docs/CONFIG.md#advanced-system-profiling-and-auto-tune) |
 | **Context-aware auto-update** | A quiet, opt-out release check: one anonymous PyPI GET at startup (2 s timeout, cached 24 h), a dismissible GUI banner with a streamed upgrade and Restart, `pdc update --run`, and the TUI `/update`. The command matches your install method (pipx, venv, pip --user, or git for editable checkouts). `check_for_updates = false` keeps Pedacito fully offline. | [Upgrading](docs/INSTALLATION.md#upgrading) |
 | **Local image generation** | `pedacito image` and the GUI/TUI `/image` generate images on a local Lemonade Server, with calibration for image models. | [Local image generation](docs/USAGE.md#local-image-generation) |
@@ -239,6 +241,8 @@ with `/reload`.
 | **`@` pinning** | Write `@file.py` or `@Class.method` in a prompt to pin that exact code into every phase of the run. | [Pinning context](docs/USAGE.md#pinning-context-with-) |
 | **Checkpoint tree** | Every run is checkpointed. Inspect each change as a unified diff, then roll back with `pdc undo` or `pdc checkout`. `pedacito tree` renders the branching session tree. | [Checkpoints and rollback](docs/SECURITY.md#pillar-4-immutable-audit-trail-and-time-travel) |
 | **Hybrid routing** | A strong architect model plans a task and a fast local editor implements it. On one GPU, the architect's server is evicted between the two stages. | [Hybrid routing](docs/ARCHITECTURE.md#hybrid-routing-an-architect-plans-an-editor-implements) |
+
+</details>
 
 ## Contributing
 
