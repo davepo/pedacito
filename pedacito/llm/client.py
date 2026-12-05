@@ -308,10 +308,12 @@ def effort_transport_fields(cfg, effective_effort: str) -> tuple[dict, dict]:
         top = {"reasoning_effort": wire_effort}
     else:
         top = {}
-    if not _is_remote(getattr(cfg, "base_url", "")):
+    if _is_local_server(cfg):
         model = _model_name(cfg)
         kwargs = {}
-        if _is_qwen_soft(model) or "inkling" in model:
+        if _is_inkling(model):
+            kwargs["reasoning_effort"] = wire_effort
+        elif _is_qwen_soft(model):
             kwargs["enable_thinking"] = True
             kwargs["thinking_budget"] = anthropic_budgets.get(
                 effort, anthropic_budgets["high"])
@@ -342,8 +344,8 @@ def _has(text: str, *needles: str) -> bool:
 
 
 def _is_qwen_soft(model: str) -> bool:
-    """Qwen3/SmolLM3 are the families trained on the /no_think soft switch."""
-    return _has(model, "qwen3", "qwen-3", "smollm3", "smollm-3")
+    """Qwen3/Qwen4/SmolLM3 are the families trained on the /no_think soft switch."""
+    return _has(model, "qwen3", "qwen-3", "qwen4", "qwen-4", "smollm3", "smollm-3")
 
 
 def _is_gemma_reasoning(model: str) -> bool:
@@ -395,6 +397,10 @@ def _is_gpt_oss(model: str) -> bool:
     return _has(model, "gpt-oss", "gptoss")
 
 
+def _is_inkling(model: str) -> bool:
+    return "inkling" in model
+
+
 def _is_effort_model(model: str) -> bool:
     """Hosted models with a reasoning_effort control (not every GPT-4.x)."""
     return _has(model, "gpt-5", "gpt5", "gpt-6", "gpt6",
@@ -403,9 +409,9 @@ def _is_effort_model(model: str) -> bool:
 
 def _always_thinks(model: str) -> bool:
     """Families with no off switch. Hosted Kimi K2.7/K3 reject a disabled
-    thinking object; LFM2.5-24B-A2B and GPT-OSS still reason at low effort."""
+    thinking object; LFM2.5-24B-A2B, GPT-OSS and Inkling-2 still reason at low effort."""
     if _has(model, "kimi-k2.7", "kimi-k3", "kimi-k2-thinking",
-            "gpt-oss", "gptoss"):
+            "gpt-oss", "gptoss", "inkling"):
         return True
     # LFM2.5-24B-A2B: servers spell the version with a dot, a hyphen or an
     # underscore (lfm2.5 / lfm2-5 / lfm-2.5), in any case. Canonicalise so
@@ -427,6 +433,11 @@ def thinking_suffix_for(cfg) -> str:
 
 def _local_thinking_off(cfg) -> tuple[dict, dict]:
     model = _model_name(cfg)
+    if _is_inkling(model):
+        # Inkling-2's Jinja template ignores enable_thinking=False / think=False
+        # (sending them inflates reasoning 3-4x), and honours
+        # chat_template_kwargs.reasoning_effort="low" cleanly.
+        return {"reasoning_effort": "low"}, {}
     kwargs = dict(_LOCAL_THINKING_OFF)
     top = {"think": False}
     if _is_magistral(model):
@@ -449,7 +460,7 @@ def _hosted_thinking_off(cfg) -> tuple[dict, dict]:
         if not _is_kimi_reasoning(model) or _always_thinks(model):
             return {}, {}
         return {}, {"thinking": {"type": "disabled"}}
-    if _is_gpt_oss(model):
+    if _is_gpt_oss(model) or _is_inkling(model):
         return {}, {"reasoning_effort": "low"}      # no true off
     if _is_deepseek(model) or "deepseek" in host:
         if "api.deepseek.com" in host:
@@ -475,10 +486,12 @@ def _hosted_thinking_off(cfg) -> tuple[dict, dict]:
 def thinking_off_fields(cfg) -> tuple[dict, dict]:
     """(chat_template_kwargs, top-level fields) asking for non-thinking mode.
 
-    Local servers get every template spelling; hosted APIs get only the field
-    their provider/family is known to accept. An unknown hosted model gets
-    nothing, because a strict API would 400 on an unknown field."""
-    if not _is_remote(getattr(cfg, "base_url", "")):
+    Local servers (loopback, LAN, Tailscale/CGNAT, or explicit local runtime
+    providers such as lemonade/ollama/llama.cpp) get every template spelling;
+    hosted APIs get only the field their provider/family is known to accept.
+    An unknown hosted model gets nothing, because a strict API would 400 on
+    an unknown field."""
+    if _is_local_server(cfg):
         return _local_thinking_off(cfg)
     return _hosted_thinking_off(cfg)
 
@@ -551,10 +564,12 @@ def _supports_reasoning_effort(cfg) -> bool:
         # Dense local runtimes vary: only the families with a native control.
         model = _model_name(cfg)
         return _is_effort_model(model) or _is_gpt_oss(model) \
-            or _is_qwen_soft(model) or _is_gemma_reasoning(model)
+            or _is_inkling(model) or _is_qwen_soft(model) \
+            or _is_gemma_reasoning(model)
     model = _model_name(cfg)
     return _is_effort_model(model) or _is_gpt_oss(model) \
-        or _is_qwen_soft(model) or _is_gemma_reasoning(model) \
+        or _is_inkling(model) or _is_qwen_soft(model) \
+        or _is_gemma_reasoning(model) \
         or _is_deepseek(model) or _has(model, "reasoner", "thinking", "qwq")
 
 

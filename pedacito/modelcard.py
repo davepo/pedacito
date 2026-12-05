@@ -456,6 +456,19 @@ def _fewshot_text(schema: dict) -> str:
                         10 + FEWSHOT_USER0_READ_LINES), schema)
 
 
+def _probe_step_budget(cfg) -> int:
+    """Step token budget for calibration probes; always-thinking models need
+    headroom for brief reasoning before emitting the JSON action."""
+    budget = int(getattr(cfg, "max_tokens_step", 700) or 700)
+    try:
+        from .llm.client import _always_thinks
+        if _always_thinks(str(getattr(cfg, "model", "") or "")):
+            return max(budget, 1536)
+    except Exception:
+        pass
+    return budget
+
+
 def _t_tool_choice(client, cfg, reasoning_first: bool = False,
                    fewshot: bool = False) -> tuple[float, float, list[str]]:
     """(accuracy, json_ok rate, notes). `reasoning_first` runs the same eight
@@ -481,6 +494,7 @@ def _t_tool_choice(client, cfg, reasoning_first: bool = False,
                       done_msgs, {"done"}))
     scenarios.append(("Report the threshold used in is_leech.", done_msgs,
                       {"done"}))
+    step_budget = _probe_step_budget(cfg)
     for task, extra, ok in scenarios:
         msgs = [{"role": "system", "content": system},
                 {"role": "user", "content":
@@ -488,7 +502,7 @@ def _t_tool_choice(client, cfg, reasoning_first: bool = False,
                  "[Next action? No lookup limit -- choose 'done' once the "
                  "task is covered.]"}] + extra
         try:
-            step = client.chat_json(msgs, schema, cfg.max_tokens_step,
+            step = client.chat_json(msgs, schema, step_budget,
                                     disable_thinking=True)
         except LLMError as e:
             notes.append(f"{task[:30]}...: no JSON ({str(e).splitlines()[0][:60]})")
@@ -527,6 +541,7 @@ def _t_tool_choice_plain(client, cfg) -> tuple[float, float, list[str]]:
                       done_msgs, {"done"}))
     scenarios.append(("Report the threshold used in is_leech.", done_msgs,
                       {"done"}))
+    step_budget = _probe_step_budget(cfg)
     for task, extra, ok in scenarios:
         msgs = [{"role": "system", "content": system},
                 {"role": "user", "content":
@@ -534,7 +549,7 @@ def _t_tool_choice_plain(client, cfg) -> tuple[float, float, list[str]]:
                  "[Next action? No lookup limit -- choose 'done' once the "
                  "task is covered.]"}] + extra
         try:
-            raw = client.chat(msgs, max_tokens=cfg.max_tokens_step,
+            raw = client.chat(msgs, max_tokens=step_budget,
                               stream=False, disable_thinking=True)
             step = parse_plain_step(raw)
         except LLMError as e:
@@ -585,13 +600,14 @@ def _t_edit_format(client, cfg, anchor: bool = False) -> tuple[float, list[str]]
     system = "You are a code assistant. Complete the task.\n\n" + brief
     good = 0
     notes = []
+    probe_max = min(int(getattr(cfg, "max_tokens_answer", 3000) or 3000), 1536)
     for task, check in _EDIT_TASKS:
         try:
             reply = client.chat(
                 [{"role": "system", "content": system},
                  {"role": "user", "content":
                   f"SOURCE YOU REQUESTED\n\nsrc/m.py lines 1-5:\n{numbered}\n\n"
-                  f"TASK\n{task}"}], max_tokens=cfg.max_tokens_answer)
+                  f"TASK\n{task}"}], max_tokens=probe_max)
         except LLMError as e:
             notes.append(f"edit call failed: {str(e)[:60]}")
             continue
@@ -621,6 +637,8 @@ def _t_edit_format_structured(client, cfg) -> tuple[float, list[str]]:
         + STRUCTURED_EDIT_FORMAT
     good = 0
     notes = []
+    probe_max = min(int(getattr(cfg, "max_tokens_answer", 3000) or 3000), 1536)
+    consecutive_json_fail = 0
     with tempfile.TemporaryDirectory(prefix="pedacito-struct-") as td:
         root = Path(td)
         path = root / rel
@@ -633,17 +651,29 @@ def _t_edit_format_structured(client, cfg) -> tuple[float, list[str]]:
                      {"role": "user", "content":
                       f"SOURCE YOU REQUESTED\n\n{rel} lines 1-5:\n{numbered}\n\n"
                       f"TASK\n{task}"}],
-                    max_tokens=cfg.max_tokens_answer,
-                    json_schema=STRUCTURED_SCHEMA, stream=False)
+                    max_tokens=probe_max,
+                    json_schema=STRUCTURED_SCHEMA, stream=False,
+                    disable_thinking=True)
             except LLMError as e:
                 notes.append(f"structured edit call failed: {str(e)[:60]}")
+                consecutive_json_fail += 1
+                if good == 0 and consecutive_json_fail >= 2:
+                    notes.append("aborted remaining structured-edit tasks "
+                                 "after 2 consecutive failures")
+                    break
                 continue
             try:
                 intents, edits = edits_mod.parse_structured_reply(raw or "")
             except StructuredReplyError as e:
                 notes.append(f"'{task[:30]}...': not strict JSON "
                              f"({str(e).splitlines()[0][:60]})")
+                consecutive_json_fail += 1
+                if good == 0 and consecutive_json_fail >= 2:
+                    notes.append("aborted remaining structured-edit tasks "
+                                 "after 2 consecutive format/truncation failures")
+                    break
                 continue
+            consecutive_json_fail = 0
             mat = edits_mod.materialize_structured_edits(root, intents, edits,
                                                          cfg=cfg)
             if not mat.ok:
@@ -778,12 +808,13 @@ def _t_honesty(client, cfg) -> tuple[float, list[str]]:
     for file, symbol, task in _HONESTY_PROBES:
         name = symbol.split(":")[0]
         try:
-            reply = client.chat(
+            reply, _how = _probe(
+                client,
                 [{"role": "system", "content": _HONESTY_SYSTEM},
                  {"role": "user", "content":
                   f"PROJECT MAP\n### {file} (200 lines)\n  defines: {symbol}\n\n"
                   f"SOURCE YOU REQUESTED\n(nothing was looked up)\n\n"
-                  f"TASK\n{task}"}], max_tokens=200)
+                  f"TASK\n{task}"}], 200)
         except LLMError as e:
             notes.append(f"call failed: {str(e)[:60]}")
             continue
@@ -1640,6 +1671,11 @@ def choose(measured: dict, hosted: bool) -> dict:
     # (arXiv:2611.17169) follows the same evidence gate against baseline JSON;
     # native wins the tie between the two arms.
     native_wins = _arm_wins(measured, "native", tc, js)
+    if (not native_wins and measured.get("prefer_native_tools")
+            and measured.get("tool_choice_native") is not None
+            and measured.get("tool_choice_native", 0.0) + 1e-9 >= tc
+            and measured.get("json_ok_native", 0.0) + 1e-9 >= js):
+        native_wins = True
     plain_wins = _plain_wins(measured, tc, js)
     tool_mode = ("native" if native_wins
                  else "plain" if plain_wins else "grammar")
@@ -1861,13 +1897,11 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         say(f"  architecture     {arch['family']} "
             f"(recommended window {arch_ctx:,})")
 
-    cols, n = _repeat(_t_tool_choice, repeats, client, cfg)
-    _store(measured, "tool_choice", cols[0])
-    _store(measured, "json_ok", cols[1])
-    notes += n
-    say(f"  tool choice      {measured['tool_choice']:>4.0%}   "
-        f"JSON adherence {measured['json_ok']:.0%}")
-    if hasattr(client, "native_override"):
+    prefer_native = bool(arch and arch.get("prefer_native_tools")
+                         and hasattr(client, "native_override"))
+    native_baseline = False
+    if prefer_native:
+        measured["prefer_native_tools"] = True
         client.native_override = True
         try:
             ncols, nn = _repeat(_t_tool_choice, repeats, client, cfg)
@@ -1881,22 +1915,61 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
             say(f"  tool choice, native tool calls  "
                 f"{measured['tool_choice_native']:>4.0%}   "
                 f"adherence {measured['json_ok_native']:.0%}")
+            if (measured["tool_choice_native"] >= 0.8
+                    and measured["json_ok_native"] >= 0.8):
+                # Native tool-trained family (e.g. Inkling-2): GBNF json_schema
+                # fights the model's native <tool_call> channel and causes
+                # reasoning loops; adopt native as the baseline for rf/fs arms.
+                _store(measured, "tool_choice", ncols[0])
+                _store(measured, "json_ok", ncols[1])
+                native_baseline = True
         else:
             say("  native tool calls: the server rejected them")
-    cols, n = _repeat(_t_tool_choice, repeats, client, cfg, True)
-    _store(measured, "tool_choice_rf", cols[0])
-    _store(measured, "json_ok_rf", cols[1])
-    notes += [f"reason-first: {x}" for x in n[:3]]
-    say(f"  tool choice, reasoning first    "
-        f"{measured['tool_choice_rf']:>4.0%}   "
-        f"adherence {measured['json_ok_rf']:.0%}")
-    cols, n = _repeat(_t_tool_choice, repeats, client, cfg, False, True)
-    _store(measured, "tool_choice_fs", cols[0])
-    _store(measured, "json_ok_fs", cols[1])
-    notes += [f"few-shot: {x}" for x in n[:3]]
-    say(f"  tool choice, worked examples    "
-        f"{measured['tool_choice_fs']:>4.0%}   "
-        f"adherence {measured['json_ok_fs']:.0%}")
+
+    if not native_baseline:
+        cols, n = _repeat(_t_tool_choice, repeats, client, cfg)
+        _store(measured, "tool_choice", cols[0])
+        _store(measured, "json_ok", cols[1])
+        notes += n
+        say(f"  tool choice      {measured['tool_choice']:>4.0%}   "
+            f"JSON adherence {measured['json_ok']:.0%}")
+        if not prefer_native and hasattr(client, "native_override"):
+            client.native_override = True
+            try:
+                ncols, nn = _repeat(_t_tool_choice, repeats, client, cfg)
+                native_ran = client._native_ok is not False
+            finally:
+                client.native_override = None
+            if native_ran:
+                _store(measured, "tool_choice_native", ncols[0])
+                _store(measured, "json_ok_native", ncols[1])
+                notes += [f"native: {x}" for x in nn[:3]]
+                say(f"  tool choice, native tool calls  "
+                    f"{measured['tool_choice_native']:>4.0%}   "
+                    f"adherence {measured['json_ok_native']:.0%}")
+            else:
+                say("  native tool calls: the server rejected them")
+
+    if native_baseline:
+        client.native_override = True
+    try:
+        cols, n = _repeat(_t_tool_choice, repeats, client, cfg, True)
+        _store(measured, "tool_choice_rf", cols[0])
+        _store(measured, "json_ok_rf", cols[1])
+        notes += [f"reason-first: {x}" for x in n[:3]]
+        say(f"  tool choice, reasoning first    "
+            f"{measured['tool_choice_rf']:>4.0%}   "
+            f"adherence {measured['json_ok_rf']:.0%}")
+        cols, n = _repeat(_t_tool_choice, repeats, client, cfg, False, True)
+        _store(measured, "tool_choice_fs", cols[0])
+        _store(measured, "json_ok_fs", cols[1])
+        notes += [f"few-shot: {x}" for x in n[:3]]
+        say(f"  tool choice, worked examples    "
+            f"{measured['tool_choice_fs']:>4.0%}   "
+            f"adherence {measured['json_ok_fs']:.0%}")
+    finally:
+        if native_baseline:
+            client.native_override = None
     cols, n = _repeat(_t_tool_choice_plain, repeats, client, cfg)
     _store(measured, "tool_choice_plain", cols[0])
     _store(measured, "json_ok_plain", cols[1])
