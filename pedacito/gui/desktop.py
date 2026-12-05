@@ -745,10 +745,19 @@ def _find_windows_webview2(window: Any) -> Any:
     return None
 
 
-def _apply_webview2_context_menu(wv2_control: Any) -> bool:
+def _apply_webview2_context_menu(
+    wv2_control: Any, *, reload_if_needed: bool = False
+) -> bool:
     """Enable native right-click Cut/Copy/Paste/Select All on WebView2 while
     keeping DevTools suppressed. Dispatches onto the WinForms UI thread when
-    ``InvokeRequired`` is True. Returns True when applied, False otherwise."""
+    ``InvokeRequired`` is True.
+
+    In Microsoft WebView2, ``AreDefaultContextMenusEnabled`` changes made
+    after ``NavigationStarting`` do not take effect until the next top-level
+    navigation. When ``reload_if_needed=True`` (used only as a late fallback on
+    ``loaded``) and the setting was still ``False``, triggers a one-shot
+    ``CoreWebView2.Reload()`` so the active page picks up the enabled menu.
+    Returns True when applied, False otherwise."""
     if wv2_control is None:
         return False
     try:
@@ -759,9 +768,27 @@ def _apply_webview2_context_menu(wv2_control: Any) -> bool:
             settings = getattr(core, "Settings", None)
             if settings is None:
                 return False
+            was_disabled = (
+                getattr(settings, "AreDefaultContextMenusEnabled", None) is False
+            )
             settings.AreDefaultContextMenusEnabled = True
             settings.AreBrowserAcceleratorKeysEnabled = True
             settings.AreDevToolsEnabled = False
+            if (
+                reload_if_needed
+                and was_disabled
+                and not getattr(wv2_control, "_pedacito_win_ctx_reloaded", False)
+            ):
+                reload_fn = getattr(core, "Reload", None)
+                if callable(reload_fn):
+                    try:
+                        wv2_control._pedacito_win_ctx_reloaded = True
+                    except Exception:
+                        pass
+                    try:
+                        reload_fn()
+                    except Exception:
+                        pass
             applied[0] = True
             return True
 
@@ -788,78 +815,140 @@ def _enable_windows_context_menu(window: Any) -> bool:
     keeping DevTools suppressed.
 
     Because pywebview's ``edgechromium.on_webview_ready`` disables
-    ``AreDefaultContextMenusEnabled`` when ``debug=False``, this applies
-    immediately if ``CoreWebView2`` is ready, binds
-    ``CoreWebView2InitializationCompleted`` when not yet initialized, and binds
-    ``window.events.loaded`` so our setting always wins after init and load.
-    Never raises.
+    ``AreDefaultContextMenusEnabled`` when ``debug=False`` and Microsoft
+    WebView2 only applies ``AreDefaultContextMenusEnabled`` changes made
+    before or during ``NavigationStarting`` (ignoring changes made only at
+    ``loaded`` until the next navigation), this hooks ``before_show`` /
+    ``shown`` (where ``window.native`` is first created before
+    ``CoreWebView2InitializationCompleted`` fires) to attach both
+    ``CoreWebView2InitializationCompleted`` and ``NavigationStarting`` on the
+    underlying ``WebView2`` control, plus ``before_load`` and ``loaded`` as
+    fallbacks. Never raises.
     """
     if window is None:
         return False
     try:
-        wv2 = _find_windows_webview2(window)
-        applied = _apply_webview2_context_menu(wv2) if wv2 is not None else False
-        configured = applied
+        configured = False
+
+        def _keep_ref(obj: Any, cb: Any) -> None:
+            try:
+                refs = getattr(obj, "_pedacito_win_context_menu_cbs", None)
+                if not isinstance(refs, list):
+                    refs = []
+                    obj._pedacito_win_context_menu_cbs = refs
+                if cb not in refs:
+                    refs.append(cb)
+            except Exception:
+                pass
 
         def _reapply(*_args: Any, **_kwargs: Any) -> None:
             try:
-                target = _find_windows_webview2(window) or wv2
+                target = _find_windows_webview2(window)
+                if target is None and _args:
+                    cand = _args[0]
+                    if hasattr(cand, "CoreWebView2"):
+                        target = cand
                 if target is not None:
-                    _apply_webview2_context_menu(target)
+                    _apply_webview2_context_menu(target, reload_if_needed=False)
             except Exception:
                 pass
 
-        # Keep strong references on window so .NET / Python weakrefs don't GC.
-        try:
-            refs = getattr(window, "_pedacito_win_context_menu_cbs", None)
-            if not isinstance(refs, list):
-                refs = []
-                window._pedacito_win_context_menu_cbs = refs
-            refs.append(_reapply)
-        except Exception:
-            pass
-
-        if wv2 is not None and not applied:
-            try:
-                if not getattr(wv2, "_pedacito_win_ctx_init_bound", False):
-                    init_ev = getattr(
-                        wv2, "CoreWebView2InitializationCompleted", None
-                    )
-                    if init_ev is not None:
-                        try:
-                            wv2.CoreWebView2InitializationCompleted += _reapply
-                            configured = True
-                        except Exception:
-                            if callable(getattr(init_ev, "connect", None)):
-                                init_ev.connect(_reapply)
-                                configured = True
-                        try:
-                            wv2._pedacito_win_ctx_init_bound = True
-                            wv2._pedacito_win_context_menu_cb = _reapply
-                        except Exception:
-                            pass
-            except Exception:
-                pass
-
-        try:
-            events = getattr(window, "events", None)
-            loaded_ev = getattr(events, "loaded", None)
-            if loaded_ev is not None and not getattr(
-                window, "_pedacito_win_ctx_loaded_bound", False
+        def _bind_wv2(target: Any, *, reload_if_needed: bool = False) -> bool:
+            if target is None:
+                return False
+            bound_any = _apply_webview2_context_menu(
+                target, reload_if_needed=reload_if_needed
+            )
+            _keep_ref(window, _reapply)
+            for ev_name, flag_name in (
+                (
+                    "CoreWebView2InitializationCompleted",
+                    "_pedacito_win_ctx_init_bound",
+                ),
+                ("NavigationStarting", "_pedacito_win_ctx_nav_bound"),
             ):
                 try:
-                    events.loaded += _reapply
-                    configured = True
-                except Exception:
-                    if callable(getattr(loaded_ev, "connect", None)):
-                        loaded_ev.connect(_reapply)
-                        configured = True
-                try:
-                    window._pedacito_win_ctx_loaded_bound = True
+                    if getattr(target, flag_name, False):
+                        continue
+                    ev = getattr(target, ev_name, None)
+                    if ev is None:
+                        continue
+                    attached = False
+                    try:
+                        if ev_name == "CoreWebView2InitializationCompleted":
+                            target.CoreWebView2InitializationCompleted += _reapply
+                        else:
+                            target.NavigationStarting += _reapply
+                        attached = True
+                    except Exception:
+                        connect = getattr(ev, "connect", None)
+                        if callable(connect):
+                            connect(_reapply)
+                            attached = True
+                    if attached:
+                        bound_any = True
+                        try:
+                            setattr(target, flag_name, True)
+                            _keep_ref(target, _reapply)
+                        except Exception:
+                            pass
                 except Exception:
                     pass
-        except Exception:
-            pass
+            return bound_any
+
+        def _on_window_ready(*_args: Any, **_kwargs: Any) -> None:
+            try:
+                _bind_wv2(_find_windows_webview2(window))
+            except Exception:
+                pass
+
+        def _on_loaded(*_args: Any, **_kwargs: Any) -> None:
+            try:
+                target = _find_windows_webview2(window)
+                if target is not None:
+                    _bind_wv2(target, reload_if_needed=True)
+            except Exception:
+                pass
+
+        _keep_ref(window, _reapply)
+        _keep_ref(window, _on_window_ready)
+        _keep_ref(window, _on_loaded)
+
+        wv2 = _find_windows_webview2(window)
+        if wv2 is not None and _bind_wv2(wv2):
+            configured = True
+
+        events = getattr(window, "events", None)
+        if events is not None:
+            for ev_name, handler, flag_name in (
+                ("before_show", _on_window_ready, "_pedacito_win_ctx_bshow_bound"),
+                ("shown", _on_window_ready, "_pedacito_win_ctx_shown_bound"),
+                ("before_load", _on_window_ready, "_pedacito_win_ctx_bload_bound"),
+                ("loaded", _on_loaded, "_pedacito_win_ctx_loaded_bound"),
+            ):
+                try:
+                    if getattr(window, flag_name, False):
+                        continue
+                    ev = getattr(events, ev_name, None)
+                    if ev is None:
+                        continue
+                    attached = False
+                    try:
+                        ev += handler
+                        attached = True
+                    except Exception:
+                        connect = getattr(ev, "connect", None)
+                        if callable(connect):
+                            connect(handler)
+                            attached = True
+                    if attached:
+                        configured = True
+                        try:
+                            setattr(window, flag_name, True)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
 
         return configured
     except Exception:

@@ -304,6 +304,115 @@ def test_windows_context_menu_reapplies_after_loaded_event_beats_edgechromium(mo
     assert settings.AreDevToolsEnabled is False
 
 
+def test_windows_context_menu_binds_on_before_show_before_navigation_starting(monkeypatch):
+    """Reproduces the real pywebview WinForms lifecycle: window.native is None
+    when _enable_windows_context_menu() runs pre-start, becomes populated at
+    before_show (before CoreWebView2InitializationCompleted), and must enable
+    AreDefaultContextMenusEnabled BEFORE NavigationStarting commits."""
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    settings = SimpleNamespace(
+        AreDefaultContextMenusEnabled=False,
+        AreBrowserAcceleratorKeysEnabled=False,
+        AreDevToolsEnabled=True,
+    )
+    reloads: list[bool] = []
+    init_ev = _FakeWinEvent()
+    nav_ev = _FakeWinEvent()
+    before_show_ev = _FakeWinEvent()
+    shown_ev = _FakeWinEvent()
+    loaded_ev = _FakeWinEvent()
+
+    # Pre-start: window.native is None (BrowserForm not yet constructed).
+    win = SimpleNamespace(
+        native=None,
+        events=SimpleNamespace(
+            before_show=before_show_ev,
+            shown=shown_ev,
+            loaded=loaded_ev,
+        ),
+    )
+
+    monkeypatch.setattr(desktop.sys, "platform", "linux")
+    assert desktop._enable_windows_context_menu(win) is True
+    assert len(before_show_ev.handlers) == 1
+    assert len(shown_ev.handlers) == 1
+    assert len(loaded_ev.handlers) == 1
+
+    # BrowserForm.__init__ creates EdgeChrome (WebView2) and fires before_show.
+    wv2 = SimpleNamespace(
+        CoreWebView2=None,
+        CoreWebView2InitializationCompleted=init_ev,
+        NavigationStarting=nav_ev,
+    )
+    win.native = SimpleNamespace(browser=SimpleNamespace(webview=wv2))
+    before_show_ev.emit()
+    assert len(init_ev.handlers) == 1
+    assert len(nav_ev.handlers) == 1
+
+    # EdgeChrome.on_webview_ready sets settings=False then our init handler runs
+    # synchronously on the UI thread BEFORE NavigationStarting.
+    core = SimpleNamespace(Settings=settings, Reload=lambda: reloads.append(True))
+    wv2.CoreWebView2 = core
+    settings.AreDefaultContextMenusEnabled = False
+    settings.AreBrowserAcceleratorKeysEnabled = False
+    settings.AreDevToolsEnabled = False
+    init_ev.emit(wv2, SimpleNamespace(IsSuccess=True))
+    assert settings.AreDefaultContextMenusEnabled is True
+    assert settings.AreBrowserAcceleratorKeysEnabled is True
+    assert settings.AreDevToolsEnabled is False
+
+    # NavigationStarting sees AreDefaultContextMenusEnabled=True and enforces it.
+    nav_ev.emit(wv2, SimpleNamespace())
+    assert settings.AreDefaultContextMenusEnabled is True
+    assert reloads == []
+
+    # Because context menus were already enabled before NavigationStarting,
+    # loaded does NOT trigger a redundant reload.
+    loaded_ev.emit()
+    assert reloads == []
+
+
+def test_windows_context_menu_late_loaded_fallback_reloads_once_if_still_disabled(monkeypatch):
+    """If an ultra-fast pop-out window missed before_show/init/NavigationStarting
+    and still has AreDefaultContextMenusEnabled=False at loaded, a one-shot
+    CoreWebView2.Reload() applies the enabled context menu immediately."""
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    settings = SimpleNamespace(
+        AreDefaultContextMenusEnabled=False,
+        AreBrowserAcceleratorKeysEnabled=False,
+        AreDevToolsEnabled=True,
+    )
+    reloads: list[bool] = []
+    loaded_ev = _FakeWinEvent()
+    core = SimpleNamespace(Settings=settings, Reload=lambda: reloads.append(True))
+    wv2 = SimpleNamespace(CoreWebView2=None)
+    win = SimpleNamespace(
+        native=None,
+        events=SimpleNamespace(loaded=loaded_ev),
+    )
+
+    monkeypatch.setattr(desktop.sys, "platform", "linux")
+    assert desktop._enable_windows_context_menu(win) is True
+
+    # CoreWebView2 appears only after NavigationStarting already ran with False.
+    wv2.CoreWebView2 = core
+    win.native = SimpleNamespace(webview=wv2)
+    loaded_ev.emit()
+    assert settings.AreDefaultContextMenusEnabled is True
+    assert settings.AreBrowserAcceleratorKeysEnabled is True
+    assert settings.AreDevToolsEnabled is False
+    assert reloads == [True]
+
+    # A second loaded event (from the reload itself) must not loop.
+    settings.AreDefaultContextMenusEnabled = False
+    loaded_ev.emit()
+    assert reloads == [True]
+
+
 def test_launch_and_popout_wire_windows_context_menu_on_win32(monkeypatch):
     import types
     from types import SimpleNamespace
