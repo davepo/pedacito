@@ -546,3 +546,224 @@ def test_pyproject_bundles_static_icons():
 
     text = Path("pyproject.toml").read_text(encoding="utf-8")
     assert '"static/icons/*"' in text
+
+
+def test_windows_taskbar_icon_sets_aumid_and_win32_wm_seticon(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    aumids: list[str] = []
+    sent: list[tuple[int, int, int, int]] = []
+    cls_set: list[tuple[int, int, int]] = []
+
+    class FakeSetter:
+        argtypes = None
+        restype = None
+
+        def __call__(self, val):
+            aumids.append(val)
+            return 0
+
+    class FakeLoadImage:
+        argtypes = None
+        restype = None
+
+        def __call__(self, _hinst, path, img_type, cx, cy, flags):
+            assert img_type == 1 and (flags & 0x0010)
+            return 1001 if cx >= 32 else 1002
+
+    class FakeSendMessage:
+        argtypes = None
+        restype = None
+
+        def __call__(self, hwnd, msg, wparam, lparam):
+            sent.append((hwnd, msg, wparam, lparam))
+            return 0
+
+    class FakeSetClassLong:
+        argtypes = None
+        restype = None
+
+        def __call__(self, hwnd, idx, val):
+            cls_set.append((hwnd, idx, val))
+            return 0
+
+    fake_shell32 = SimpleNamespace(
+        SetCurrentProcessExplicitAppUserModelID=FakeSetter()
+    )
+    fake_user32 = SimpleNamespace(
+        LoadImageW=FakeLoadImage(),
+        SendMessageW=FakeSendMessage(),
+        SetClassLongPtrW=FakeSetClassLong(),
+        GetSystemMetrics=lambda m: 32 if m in (11, 12) else 16,
+    )
+    monkeypatch.setattr(
+        ctypes, "windll", SimpleNamespace(shell32=fake_shell32, user32=fake_user32),
+        raising=False,
+    )
+
+    icon_path = desktop._desktop_icon_path("win32")
+    assert desktop._prepare_desktop_app_identity(icon_path, platform="win32") is True
+    assert aumids == [desktop._DESKTOP_APP_ID]
+
+    before_show = _FakeWinEvent()
+    shown = _FakeWinEvent()
+    win = SimpleNamespace(
+        uid="master",
+        native=None,
+        events=SimpleNamespace(before_show=before_show, shown=shown),
+    )
+    assert desktop._wire_desktop_taskbar_icon(win, icon_path, platform="win32") is True
+
+    # Simulate BrowserForm creating its Win32 HWND before before_show fires.
+    win.native = SimpleNamespace(Handle=SimpleNamespace(ToInt64=lambda: 0xABCD))
+    before_show.emit()
+    assert (0xABCD, 0x0080, 1, 1001) in sent
+    assert (0xABCD, 0x0080, 0, 1002) in sent
+    assert (0xABCD, -14, 1001) in cls_set
+    assert (0xABCD, -34, 1002) in cls_set
+
+
+def test_macos_dock_icon_forces_regular_policy_and_refreshes_dock_tile(monkeypatch):
+    import types
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    events_log: list[tuple] = []
+
+    class FakeDockTile:
+        def display(self):
+            events_log.append(("dock_display",))
+
+    class FakeNSApp:
+        def setActivationPolicy_(self, pol):
+            events_log.append(("policy", pol))
+
+        def setApplicationIconImage_(self, img):
+            events_log.append(("set_icon", img))
+
+        def dockTile(self):
+            return FakeDockTile()
+
+    class FakeNSImageAlloc:
+        def initWithContentsOfFile_(self, path):
+            events_log.append(("load", path))
+            return f"NSImage<{path}>"
+
+    fake_appkit = types.ModuleType("AppKit")
+    fake_appkit.NSApplicationActivationPolicyRegular = 0
+    fake_appkit.NSApplication = SimpleNamespace(sharedApplication=lambda: FakeNSApp())
+    fake_appkit.NSImage = SimpleNamespace(alloc=lambda: FakeNSImageAlloc())
+    monkeypatch.setitem(sys.modules, "AppKit", fake_appkit)
+
+    icon_path = desktop._desktop_icon_path("darwin")
+    before_show = _FakeWinEvent()
+    win = SimpleNamespace(events=SimpleNamespace(before_show=before_show))
+    assert desktop._wire_desktop_taskbar_icon(win, icon_path, platform="darwin") is True
+    assert ("policy", 0) in events_log
+    assert ("load", icon_path) in events_log
+    assert ("set_icon", f"NSImage<{icon_path}>") in events_log
+    assert ("dock_display",) in events_log
+
+
+def test_linux_taskbar_icon_writes_xdg_desktop_entry_and_sets_qt_and_gtk_identity(
+    tmp_path, monkeypatch
+):
+    import types
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_data"))
+    icon_path = desktop._desktop_icon_path("linux")
+    assert icon_path is not None
+
+    # 1. Process-level prep writes XDG icon + valid .desktop entry and sets GLib prgname.
+    glib_calls: list[tuple] = []
+    gtk_calls: list[tuple] = []
+    fake_glib = SimpleNamespace(
+        set_prgname=lambda v: glib_calls.append(("prgname", v)),
+        set_application_name=lambda v: glib_calls.append(("appname", v)),
+    )
+    fake_gtk_mod = SimpleNamespace(
+        Window=SimpleNamespace(
+            set_default_icon_from_file=lambda p: gtk_calls.append(("default_icon", p))
+        )
+    )
+    fake_gi = types.ModuleType("gi")
+    fake_gi_repo = types.ModuleType("gi.repository")
+    fake_gi_repo.GLib = fake_glib
+    fake_gi_repo.Gtk = fake_gtk_mod
+    monkeypatch.setitem(sys.modules, "gi", fake_gi)
+    monkeypatch.setitem(sys.modules, "gi.repository", fake_gi_repo)
+
+    assert desktop._prepare_desktop_app_identity(icon_path, platform="linux") is True
+    assert ("prgname", desktop._DESKTOP_APP_ID) in glib_calls
+    desktop_file = (
+        tmp_path / "xdg_data" / "applications" / f"{desktop._DESKTOP_APP_ID}.desktop"
+    )
+    copied_icon = (
+        tmp_path / "xdg_data" / "icons" / "hicolor" / "256x256" / "apps"
+        / f"{desktop._DESKTOP_APP_ID}.png"
+    )
+    assert desktop_file.is_file()
+    assert copied_icon.is_file()
+    text = desktop_file.read_text(encoding="utf-8")
+    assert "Exec=pedacito gui" in text
+    assert f"Icon={copied_icon}" in text
+    assert f"StartupWMClass={desktop._DESKTOP_APP_ID}" in text
+    assert not desktop._DESKTOP_APP_ID.endswith(".desktop")
+
+    # 2. Qt backend sets QApplication.setDesktopFileName + app/window QIcon on before_show.
+    qt_calls: list[tuple] = []
+
+    class FakeQApp:
+        def setDesktopFileName(self, name):
+            qt_calls.append(("desktop_file", name))
+
+        def setApplicationName(self, name):
+            qt_calls.append(("app_name", name))
+
+        def setApplicationDisplayName(self, name):
+            qt_calls.append(("display_name", name))
+
+        def setWindowIcon(self, ic):
+            qt_calls.append(("app_icon", ic))
+
+    fake_qapp = FakeQApp()
+    fake_qtpy = types.ModuleType("qtpy")
+    fake_qtpy_w = types.ModuleType("qtpy.QtWidgets")
+    fake_qtpy_w.QApplication = SimpleNamespace(instance=lambda: fake_qapp)
+    fake_qtpy_g = types.ModuleType("qtpy.QtGui")
+    fake_qtpy_g.QIcon = lambda p: f"QIcon<{p}>"
+    monkeypatch.setitem(sys.modules, "qtpy", fake_qtpy)
+    monkeypatch.setitem(sys.modules, "qtpy.QtWidgets", fake_qtpy_w)
+    monkeypatch.setitem(sys.modules, "qtpy.QtGui", fake_qtpy_g)
+
+    qt_win = SimpleNamespace(
+        setWindowIcon=lambda ic: qt_calls.append(("win_icon", ic))
+    )
+    before_show = _FakeWinEvent()
+    win_qt = SimpleNamespace(
+        uid="master",
+        native=None,
+        events=SimpleNamespace(before_show=before_show),
+    )
+    assert desktop._wire_desktop_taskbar_icon(win_qt, icon_path, platform="linux") is True
+    win_qt.native = qt_win
+    before_show.emit()
+    assert ("desktop_file", desktop._DESKTOP_APP_ID) in qt_calls
+    assert ("app_icon", f"QIcon<{icon_path}>") in qt_calls
+    assert ("win_icon", f"QIcon<{icon_path}>") in qt_calls
+
+    # 3. GTK backend sets wmclass + icon_from_file on the Gtk.ApplicationWindow.
+    gtk_win = SimpleNamespace(
+        set_wmclass=lambda a, b: gtk_calls.append(("wmclass", a, b)),
+        set_icon_from_file=lambda p: gtk_calls.append(("icon", p)),
+        set_default_icon_from_file=lambda p: gtk_calls.append(("win_default", p)),
+    )
+    win_gtk = SimpleNamespace(uid="gtk1", native=gtk_win, events=SimpleNamespace())
+    assert desktop._wire_desktop_taskbar_icon(win_gtk, icon_path, platform="linux") is True
+    assert ("wmclass", desktop._DESKTOP_APP_ID, "Pedacito") in gtk_calls
+    assert ("icon", icon_path) in gtk_calls
+    assert ("default_icon", icon_path) in gtk_calls

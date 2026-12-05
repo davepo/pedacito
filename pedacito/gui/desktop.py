@@ -412,6 +412,7 @@ class DesktopBridge:
                         _enable_windows_context_menu(pop)
                     elif sys.platform.startswith("linux") and not is_debug:
                         _enable_linux_context_menu(pop)
+                    _wire_desktop_taskbar_icon(pop, _desktop_icon_path())
                     opened_native = True
         except Exception:
             opened_native = False
@@ -1203,6 +1204,9 @@ def close_windows() -> int:
     return closed
 
 
+_DESKTOP_APP_ID = "dev.pedacito.gui"
+
+
 def _desktop_icon_path(platform: str | None = None) -> str | None:
     """Return the OS-appropriate desktop window icon path, or ``None``."""
     try:
@@ -1223,6 +1227,476 @@ def _desktop_icon_path(platform: str | None = None) -> str | None:
     return None
 
 
+def _ensure_linux_desktop_entry(icon_path: str | None) -> Path | None:
+    """Write a user-local XDG icon and ``.desktop`` entry for ``_DESKTOP_APP_ID``
+    so Wayland compositors (GNOME, KDE, Sway, Hyprland) and X11 docks resolve
+    Pedacito's cake icon instead of falling back to the generic Python icon.
+
+    Writes strictly inside ``$XDG_DATA_HOME`` (default ``~/.local/share``).
+    Idempotent and never raises.
+    """
+    if not icon_path:
+        return None
+    try:
+        src = Path(icon_path)
+        if not src.is_file():
+            return None
+        xdg_data = Path(
+            os.environ.get("XDG_DATA_HOME")
+            or (Path.home() / ".local" / "share")
+        )
+        icons_dir = xdg_data / "icons" / "hicolor" / "256x256" / "apps"
+        apps_dir = xdg_data / "applications"
+        icons_dir.mkdir(parents=True, exist_ok=True)
+        apps_dir.mkdir(parents=True, exist_ok=True)
+
+        dst_icon = icons_dir / f"{_DESKTOP_APP_ID}.png"
+        src_bytes = src.read_bytes()
+        if not dst_icon.is_file() or dst_icon.read_bytes() != src_bytes:
+            dst_icon.write_bytes(src_bytes)
+
+        desktop_file = apps_dir / f"{_DESKTOP_APP_ID}.desktop"
+        entry = (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Pedacito\n"
+            "Comment=Local-first AI coding harness\n"
+            "Exec=pedacito gui\n"
+            f"Icon={dst_icon}\n"
+            "NoDisplay=true\n"
+            "StartupNotify=true\n"
+            f"StartupWMClass={_DESKTOP_APP_ID}\n"
+        )
+        if (
+            not desktop_file.is_file()
+            or desktop_file.read_text(encoding="utf-8", errors="ignore") != entry
+        ):
+            desktop_file.write_text(entry, encoding="utf-8")
+        return desktop_file
+    except Exception:
+        return None
+
+
+def _prepare_desktop_app_identity(
+    icon_path: str | None, platform: str | None = None
+) -> bool:
+    """Configure process-level OS desktop identity BEFORE any native window is
+    created so the OS taskbar/dock does not override our icon with Python's.
+
+    - Windows: ``SetCurrentProcessExplicitAppUserModelID`` detaches the taskbar
+      button from ``python.exe`` / ``pdc.exe``.
+    - Linux: registers user-local XDG icon + ``.desktop`` file and sets
+      ``GLib.set_prgname`` / ``GLib.set_application_name`` when ``gi`` is
+      available so Wayland ``app_id`` and X11 ``WM_CLASS`` match
+      ``dev.pedacito.desktop``.
+    - macOS: eagerly applies ``NSApplication.setApplicationIconImage_`` if
+      AppKit is already loaded.
+    Never raises.
+    """
+    plat = (platform or sys.platform).lower()
+    try:
+        if plat == "win32":
+            import ctypes
+
+            shell32 = getattr(getattr(ctypes, "windll", None), "shell32", None)
+            setter = getattr(
+                shell32, "SetCurrentProcessExplicitAppUserModelID", None
+            )
+            if setter is not None:
+                setter.argtypes = [ctypes.c_wchar_p]
+                setter.restype = ctypes.c_long
+                setter(_DESKTOP_APP_ID)
+                return True
+            return False
+
+        if plat.startswith("linux"):
+            ok = _ensure_linux_desktop_entry(icon_path) is not None
+            if "gi" in sys.modules or _find_spec("gi"):
+                try:
+                    gi_repo = __import__("gi.repository", fromlist=["GLib"])
+                    glib = getattr(gi_repo, "GLib", None)
+                    if glib is not None:
+                        if callable(getattr(glib, "set_prgname", None)):
+                            glib.set_prgname(_DESKTOP_APP_ID)
+                            ok = True
+                        if callable(getattr(glib, "set_application_name", None)):
+                            glib.set_application_name("Pedacito")
+                except Exception:
+                    pass
+            return ok
+
+        if plat == "darwin" and icon_path and "AppKit" in sys.modules:
+            return _apply_macos_dock_icon(None, icon_path)
+    except Exception:
+        return False
+    return False
+
+
+def _extract_win32_hwnd(form: Any) -> int:
+    """Return an integer Win32 HWND from a WinForms Form, or 0."""
+    if form is None:
+        return 0
+    handle = getattr(form, "Handle", None)
+    if handle is None:
+        return 0
+    for meth in ("ToInt64", "ToInt32"):
+        fn = getattr(handle, meth, None)
+        if callable(fn):
+            try:
+                val = int(fn())
+                if val:
+                    return val
+            except Exception:
+                pass
+    try:
+        return int(handle)
+    except Exception:
+        return 0
+
+
+def _apply_windows_taskbar_icon(window: Any, icon_path: str | None) -> bool:
+    """Force Windows titlebar, high-DPI taskbar, and Alt+Tab icons via Win32
+    ``LoadImageW`` + ``WM_SETICON`` (``ICON_BIG`` & ``ICON_SMALL``) +
+    ``SetClassLongPtrW`` (``GCLP_HICON`` & ``GCLP_HICONSM``). Never raises."""
+    if window is None or not icon_path:
+        return False
+    try:
+        form = _find_platform_browser_instance(
+            window, "webview.platforms.winforms"
+        ) or getattr(window, "native", None)
+        hwnd = _extract_win32_hwnd(form)
+        if not hwnd:
+            return False
+
+        import ctypes
+
+        user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+        if user32 is None:
+            return False
+
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        LR_DEFAULTSIZE = 0x0040
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        SM_CXICON = 11
+        SM_CYICON = 12
+        SM_CXSMICON = 49
+        SM_CYSMICON = 50
+        GCLP_HICON = -14
+        GCLP_HICONSM = -34
+
+        load_image = user32.LoadImageW
+        load_image.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        load_image.restype = ctypes.c_void_p
+
+        send_msg = user32.SendMessageW
+        send_msg.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+        ]
+        send_msg.restype = ctypes.c_ssize_t
+
+        get_metric = getattr(user32, "GetSystemMetrics", None)
+        cx_big = int(get_metric(SM_CXICON)) if callable(get_metric) else 0
+        cy_big = int(get_metric(SM_CYICON)) if callable(get_metric) else 0
+        cx_sm = int(get_metric(SM_CXSMICON)) if callable(get_metric) else 0
+        cy_sm = int(get_metric(SM_CYSMICON)) if callable(get_metric) else 0
+
+        big_flags = LR_LOADFROMFILE | (0 if (cx_big and cy_big) else LR_DEFAULTSIZE)
+        sm_flags = LR_LOADFROMFILE | (0 if (cx_sm and cy_sm) else LR_DEFAULTSIZE)
+        hicon_big = load_image(
+            None, icon_path, IMAGE_ICON, cx_big or 0, cy_big or 0, big_flags
+        )
+        hicon_small = load_image(
+            None, icon_path, IMAGE_ICON, cx_sm or 0, cy_sm or 0, sm_flags
+        )
+        if not hicon_big and not hicon_small:
+            return False
+
+        # Keep handles alive on the window so Windows can draw them until close.
+        try:
+            window._pedacito_win_hicons = (hicon_big, hicon_small)
+        except Exception:
+            pass
+
+        set_class_long = getattr(user32, "SetClassLongPtrW", None) or getattr(
+            user32, "SetClassLongW", None
+        )
+        if set_class_long is not None:
+            set_class_long.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_ssize_t,
+            ]
+            set_class_long.restype = ctypes.c_ssize_t
+
+        if hicon_big:
+            send_msg(hwnd, WM_SETICON, ICON_BIG, int(hicon_big))
+            if set_class_long is not None:
+                set_class_long(hwnd, GCLP_HICON, int(hicon_big))
+        if hicon_small:
+            send_msg(hwnd, WM_SETICON, ICON_SMALL, int(hicon_small))
+            if set_class_long is not None:
+                set_class_long(hwnd, GCLP_HICONSM, int(hicon_small))
+        return True
+    except Exception:
+        return False
+
+
+def _apply_macos_dock_icon(window: Any, icon_path: str | None) -> bool:
+    """Force the macOS Dock icon via AppKit ``NSApplication.setApplicationIconImage_``
+    and ``dockTile().display()`` so running under Python/CLI does not show the
+    default Python rocket icon. Never raises."""
+    if not icon_path:
+        return False
+    try:
+        appkit = sys.modules.get("AppKit")
+        if appkit is None:
+            appkit = __import__("AppKit")
+        ns_app_cls = getattr(appkit, "NSApplication", None)
+        ns_img_cls = getattr(appkit, "NSImage", None)
+        if ns_app_cls is None or ns_img_cls is None:
+            return False
+        app = ns_app_cls.sharedApplication()
+        if app is None:
+            return False
+        if callable(getattr(app, "setActivationPolicy_", None)):
+            regular = getattr(appkit, "NSApplicationActivationPolicyRegular", 0)
+            try:
+                app.setActivationPolicy_(regular)
+            except Exception:
+                pass
+        alloc = ns_img_cls.alloc()
+        ns_image = None
+        if callable(getattr(alloc, "initWithContentsOfFile_", None)):
+            ns_image = alloc.initWithContentsOfFile_(icon_path)
+        elif callable(getattr(alloc, "initByReferencingFile_", None)):
+            ns_image = alloc.initByReferencingFile_(icon_path)
+        if ns_image is None:
+            return False
+        app.setApplicationIconImage_(ns_image)
+        dock = app.dockTile() if callable(getattr(app, "dockTile", None)) else None
+        if dock is not None and callable(getattr(dock, "display", None)):
+            dock.display()
+        if window is not None:
+            try:
+                window._pedacito_macos_icon = ns_image
+            except Exception:
+                pass
+        return True
+    except Exception:
+        return False
+
+
+def _apply_linux_taskbar_icon(window: Any, icon_path: str | None) -> bool:
+    """Force the Linux taskbar/dock icon on both Wayland and X11 for Qt and
+    GTK backends (setting desktop file name / prgname / WM_CLASS / window icon
+    and user-local XDG ``.desktop`` entry). Never raises."""
+    if window is None or not icon_path:
+        return False
+    applied = False
+    try:
+        _ensure_linux_desktop_entry(icon_path)
+
+        # Qt backend (Wayland desktopFileName + app-wide & window QIcon)
+        qt_browser = _find_platform_browser_instance(
+            window, "webview.platforms.qt"
+        )
+        native = getattr(window, "native", None)
+        qt_win = qt_browser or (
+            native if callable(getattr(native, "setWindowIcon", None)) else None
+        )
+        if qt_win is not None:
+            qapp = None
+            qicon = None
+            for pkg in ("qtpy", "PyQt6", "PySide6", "PyQt5"):
+                if pkg not in sys.modules and not _find_spec(pkg):
+                    continue
+                try:
+                    qt_widgets = __import__(
+                        f"{pkg}.QtWidgets", fromlist=["QApplication"]
+                    )
+                    qt_gui = __import__(f"{pkg}.QtGui", fromlist=["QIcon"])
+                    qapp_cls = getattr(qt_widgets, "QApplication", None)
+                    qicon_cls = getattr(qt_gui, "QIcon", None)
+                    if qapp_cls is not None and callable(
+                        getattr(qapp_cls, "instance", None)
+                    ):
+                        qapp = qapp_cls.instance()
+                    if qicon_cls is not None:
+                        qicon = qicon_cls(icon_path)
+                    if qapp is not None or qicon is not None:
+                        break
+                except Exception:
+                    continue
+            if qapp is not None:
+                for meth, val in (
+                    ("setDesktopFileName", _DESKTOP_APP_ID),
+                    ("setApplicationName", "Pedacito"),
+                    ("setApplicationDisplayName", "Pedacito"),
+                ):
+                    fn = getattr(qapp, meth, None)
+                    if callable(fn):
+                        try:
+                            fn(val)
+                            applied = True
+                        except Exception:
+                            pass
+                if qicon is not None and callable(
+                    getattr(qapp, "setWindowIcon", None)
+                ):
+                    try:
+                        qapp.setWindowIcon(qicon)
+                        applied = True
+                    except Exception:
+                        pass
+            if qicon is not None and callable(
+                getattr(qt_win, "setWindowIcon", None)
+            ):
+                try:
+                    qt_win.setWindowIcon(qicon)
+                    applied = True
+                except Exception:
+                    pass
+            elif callable(getattr(qt_win, "setWindowIcon", None)):
+                try:
+                    qt_win.setWindowIcon(icon_path)
+                    applied = True
+                except Exception:
+                    pass
+
+        # GTK backend (Wayland prgname -> dev.pedacito.desktop + X11 icon/wmclass)
+        gtk_browser = _find_platform_browser_instance(
+            window, "webview.platforms.gtk"
+        )
+        gtk_win = getattr(gtk_browser, "window", None) or (
+            native
+            if callable(getattr(native, "set_icon_from_file", None))
+            else None
+        )
+        if gtk_win is not None:
+            if "gi" in sys.modules or _find_spec("gi"):
+                try:
+                    gi_repo = __import__(
+                        "gi.repository", fromlist=["GLib", "Gtk"]
+                    )
+                    glib = getattr(gi_repo, "GLib", None)
+                    if glib is not None:
+                        if callable(getattr(glib, "set_prgname", None)):
+                            glib.set_prgname(_DESKTOP_APP_ID)
+                            applied = True
+                        if callable(getattr(glib, "set_application_name", None)):
+                            glib.set_application_name("Pedacito")
+                    gtk_mod = getattr(gi_repo, "Gtk", None)
+                    gtk_win_cls = getattr(gtk_mod, "Window", None)
+                    set_def = getattr(
+                        gtk_win_cls, "set_default_icon_from_file", None
+                    )
+                    if callable(set_def):
+                        set_def(icon_path)
+                        applied = True
+                except Exception:
+                    pass
+            if callable(getattr(gtk_win, "set_wmclass", None)):
+                try:
+                    gtk_win.set_wmclass(_DESKTOP_APP_ID, "Pedacito")
+                    applied = True
+                except Exception:
+                    pass
+            for meth in ("set_default_icon_from_file", "set_icon_from_file"):
+                fn = getattr(gtk_win, meth, None)
+                if callable(fn):
+                    try:
+                        fn(icon_path)
+                        applied = True
+                    except Exception:
+                        pass
+    except Exception:
+        return applied
+    return applied
+
+
+def _wire_desktop_taskbar_icon(
+    window: Any, icon_path: str | None, platform: str | None = None
+) -> bool:
+    """Force-apply the OS taskbar/dock icon immediately (if the native window
+    already exists) and on ``before_show`` / ``shown`` lifecycle events so it
+    always beats the OS's default Python logo. Never raises."""
+    if window is None or not icon_path:
+        return False
+    plat = (platform or sys.platform).lower()
+    try:
+
+        def _apply_now(*_args: Any, **_kwargs: Any) -> bool:
+            if plat == "win32":
+                return _apply_windows_taskbar_icon(window, icon_path)
+            if plat == "darwin":
+                return _apply_macos_dock_icon(window, icon_path)
+            if plat.startswith("linux"):
+                return _apply_linux_taskbar_icon(window, icon_path)
+            return False
+
+        configured = _apply_now()
+
+        def _on_icon_event(*_args: Any, **_kwargs: Any) -> None:
+            _apply_now()
+
+        try:
+            refs = getattr(window, "_pedacito_icon_cbs", None)
+            if not isinstance(refs, list):
+                refs = []
+                window._pedacito_icon_cbs = refs
+            if _on_icon_event not in refs:
+                refs.append(_on_icon_event)
+        except Exception:
+            pass
+
+        events = getattr(window, "events", None)
+        if events is not None:
+            for ev_name, flag_name in (
+                ("before_show", "_pedacito_icon_bshow_bound"),
+                ("shown", "_pedacito_icon_shown_bound"),
+            ):
+                try:
+                    if getattr(window, flag_name, False):
+                        continue
+                    ev = getattr(events, ev_name, None)
+                    if ev is None:
+                        continue
+                    attached = False
+                    try:
+                        ev += _on_icon_event
+                        attached = True
+                    except Exception:
+                        connect = getattr(ev, "connect", None)
+                        if callable(connect):
+                            connect(_on_icon_event)
+                            attached = True
+                    if attached:
+                        configured = True
+                        try:
+                            setattr(window, flag_name, True)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+        return configured
+    except Exception:
+        return False
+
+
 def launch(server, url: str, *, project: str | None = None,
            profile: str | None = None, debug: bool = False) -> str:
     """Run the native desktop shell for the already-bound `server`.
@@ -1239,6 +1713,11 @@ def launch(server, url: str, *, project: str | None = None,
     import threading
 
     _LAST_LAUNCH_ERROR = ""
+    icon_path = _desktop_icon_path()
+    # Set OS process identity BEFORE creating any native window so Windows
+    # Explorer, macOS Dock, and Linux Wayland/X11 do not override our icon
+    # with the default Python interpreter logo.
+    _prepare_desktop_app_identity(icon_path)
     try:
         import webview  # lazy: only reached after desktop_available() passed
 
@@ -1250,6 +1729,7 @@ def launch(server, url: str, *, project: str | None = None,
         _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
         return "failed"
 
+    _wire_desktop_taskbar_icon(window, icon_path)
     if sys.platform == "win32" and not debug:
         _enable_windows_context_menu(window)
     elif sys.platform.startswith("linux") and not debug:
@@ -1258,6 +1738,7 @@ def launch(server, url: str, *, project: str | None = None,
     def _on_started(win: Any = None) -> None:
         target = window if win is None else win
         drag_drop_handler(target)
+        _wire_desktop_taskbar_icon(target, icon_path)
         if sys.platform.startswith("linux") and not debug:
             _enable_linux_context_menu(target)
         elif sys.platform == "win32" and not debug:
@@ -1270,7 +1751,6 @@ def launch(server, url: str, *, project: str | None = None,
     serve_thread.start()
     try:
         start_kwargs: dict[str, Any] = {"debug": debug}
-        icon_path = _desktop_icon_path()
         if icon_path is not None:
             try:
                 import inspect
