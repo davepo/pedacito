@@ -410,6 +410,8 @@ class DesktopBridge:
                     )
                     if sys.platform == "win32" and not is_debug:
                         _enable_windows_context_menu(pop)
+                    elif sys.platform.startswith("linux") and not is_debug:
+                        _enable_linux_context_menu(pop)
                     opened_native = True
         except Exception:
             opened_native = False
@@ -447,15 +449,58 @@ class DesktopBridge:
 
 
 _QT_EDIT_ACTION_NAMES = ("Cut", "Copy", "Paste", "SelectAll")
-_GTK_EDIT_ACTION_NAMES = ("CUT", "COPY", "PASTE", "SELECT_ALL")
+_GTK_EDIT_ACTION_NAMES = (
+    "CUT",
+    "COPY",
+    "PASTE",
+    "PASTE_AS_PLAIN_TEXT",
+    "DELETE",
+    "SELECT_ALL",
+)
+
+
+def _find_platform_browser_instance(window: Any, module_name: str) -> Any:
+    """Look up pywebview's ``BrowserView.instances[window.uid]`` without
+    triggering eager imports unless the platform module is already loaded or
+    matches the current OS."""
+    uid = getattr(window, "uid", None)
+    if uid is None:
+        return None
+    try:
+        mod = sys.modules.get(module_name)
+        if mod is None:
+            if module_name.endswith(".winforms") and sys.platform == "win32":
+                mod = __import__(module_name, fromlist=["BrowserView"])
+            elif (
+                module_name.endswith((".gtk", ".qt"))
+                and sys.platform.startswith("linux")
+            ):
+                mod = __import__(module_name, fromlist=["BrowserView"])
+        if mod is not None:
+            instances = getattr(
+                getattr(mod, "BrowserView", None), "instances", None
+            )
+            if isinstance(instances, dict):
+                return instances.get(uid)
+    except Exception:
+        return None
+    return None
 
 
 def _find_qt_view(window: Any) -> Any:
+    browser = _find_platform_browser_instance(window, "webview.platforms.qt")
     native = getattr(window, "native", None)
+    # In pywebview/platforms/qt.py, `window.native` is `BrowserView` (a
+    # QMainWindow, which also implements setContextMenuPolicy), while the
+    # actual QWebEngineView lives at `browser.webview` / `native.webview`.
+    # Always prefer `.webview` / `.view` before falling back to `native`.
     for candidate in (
+        getattr(browser, "webview", None),
+        getattr(native, "webview", None),
+        getattr(window, "webview", None),
         getattr(native, "view", None),
-        native,
         getattr(window, "view", None),
+        native,
         window,
     ):
         if candidate is not None and callable(
@@ -468,9 +513,9 @@ def _find_qt_view(window: Any) -> Any:
 def _resolve_qt_classes(view: Any) -> tuple[Any, Any, Any]:
     mod_name = (getattr(type(view), "__module__", "") or "").split(".")[0]
     candidates = (
-        (mod_name,)
-        if mod_name in ("PyQt6", "PySide6", "PyQt5")
-        else ("PyQt6", "PySide6", "PyQt5")
+        (mod_name, "qtpy")
+        if mod_name in ("PyQt6", "PySide6", "PyQt5", "qtpy")
+        else ("qtpy", "PyQt6", "PySide6", "PyQt5")
     )
     for pkg in candidates:
         if pkg not in sys.modules and not _find_spec(pkg):
@@ -478,15 +523,16 @@ def _resolve_qt_classes(view: Any) -> tuple[Any, Any, Any]:
         try:
             qt_core = __import__(f"{pkg}.QtCore", fromlist=["Qt"])
             qt_widgets = __import__(f"{pkg}.QtWidgets", fromlist=["QMenu"])
-            try:
-                qt_web = __import__(
-                    f"{pkg}.QtWebEngineCore", fromlist=["QWebEnginePage"]
-                )
-            except Exception:
-                qt_web = __import__(
-                    f"{pkg}.QtWebEngineWidgets", fromlist=["QWebEnginePage"]
-                )
-            return qt_core.Qt, qt_widgets.QMenu, qt_web.QWebEnginePage
+            qt_web = None
+            for sub in ("QtWebEngineCore", "QtWebEngineWidgets"):
+                try:
+                    qt_web = __import__(f"{pkg}.{sub}", fromlist=["QWebEnginePage"])
+                    if getattr(qt_web, "QWebEnginePage", None) is not None:
+                        break
+                except Exception:
+                    qt_web = None
+            page_cls = getattr(qt_web, "QWebEnginePage", None) if qt_web else None
+            return qt_core.Qt, qt_widgets.QMenu, page_cls
         except Exception:
             continue
     return None, None, None
@@ -501,6 +547,9 @@ def _enable_qt_context_menu(view: Any) -> bool:
         custom_policy = getattr(view, "CustomContextMenu", 3)
 
     view.setContextMenuPolicy(custom_policy)
+
+    if getattr(view, "_pedacito_qt_ctx_connected", False):
+        return True
 
     signal = getattr(view, "customContextMenuRequested", None)
     if signal is not None and callable(getattr(signal, "connect", None)):
@@ -555,28 +604,75 @@ def _enable_qt_context_menu(view: Any) -> bool:
         # Keep a reference on the view in case a signal wrapper uses weakrefs.
         try:
             view._pedacito_context_menu_cb = _on_qt_context_menu
+            view._pedacito_qt_ctx_connected = True
         except Exception:
             pass
     return True
 
 
+def _is_webkit_widget(obj: Any) -> bool:
+    if obj is None or not callable(getattr(obj, "connect", None)):
+        return False
+    mod = getattr(type(obj), "__module__", "") or ""
+    name = getattr(type(obj), "__name__", "") or ""
+    return "WebKit" in mod or "WebKit" in name
+
+
+def _walk_gtk_children_for_webkit(root: Any, *, max_depth: int = 8) -> Any:
+    """Walk a GTK container hierarchy (Gtk.ApplicationWindow -> ScrolledWindow
+    -> WebKit2.WebView) to locate the embedded WebKit WebView widget."""
+    if root is None:
+        return None
+    queue: list[tuple[Any, int]] = [(root, 0)]
+    seen: set[int] = set()
+    while queue:
+        node, depth = queue.pop(0)
+        if node is None or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if _is_webkit_widget(node):
+            return node
+        if depth >= max_depth:
+            continue
+        children: list[Any] = []
+        get_children = getattr(node, "get_children", None)
+        if callable(get_children):
+            try:
+                children.extend(get_children() or ())
+            except Exception:
+                pass
+        get_child = getattr(node, "get_child", None)
+        if callable(get_child):
+            try:
+                child = get_child()
+                if child is not None:
+                    children.append(child)
+            except Exception:
+                pass
+        for child in children:
+            if child is not None and id(child) not in seen:
+                queue.append((child, depth + 1))
+    return None
+
+
 def _find_gtk_webview(window: Any) -> Any:
+    # In pywebview/platforms/gtk.py, `window.native` is the
+    # `Gtk.ApplicationWindow` (which has no `.webview` attribute), while the
+    # `WebKit2.WebView` lives on `BrowserView.instances[window.uid].webview`
+    # and inside `window.native`'s child `Gtk.ScrolledWindow`.
+    browser = _find_platform_browser_instance(window, "webview.platforms.gtk")
     native = getattr(window, "native", None)
     for candidate in (
+        getattr(browser, "webview", None),
         getattr(native, "webview", None),
         getattr(window, "webview", None),
     ):
         if candidate is not None and callable(getattr(candidate, "connect", None)):
             return candidate
-    for candidate in (native, window):
-        if candidate is None:
-            continue
-        mod = getattr(type(candidate), "__module__", "") or ""
-        name = getattr(type(candidate), "__name__", "") or ""
-        if ("WebKit" in mod or "WebKit" in name) and callable(
-            getattr(candidate, "connect", None)
-        ):
-            return candidate
+    for container in (native, window):
+        found = _walk_gtk_children_for_webkit(container)
+        if found is not None:
+            return found
     return None
 
 
@@ -586,21 +682,54 @@ def _disconnect_gtk_context_menu_blockers(webkit_view: Any) -> None:
             gi_repo = __import__("gi.repository", fromlist=["GObject"])
             gobject = getattr(gi_repo, "GObject", None)
             if gobject is not None:
-                sig_id = gobject.signal_lookup("context-menu", type(webkit_view))
-                while sig_id:
-                    hid = gobject.signal_handler_find(
-                        webkit_view,
-                        gobject.SignalMatchType.ID,
-                        sig_id,
-                        0,
-                        None,
-                        None,
-                        None,
+                gtype = getattr(webkit_view, "__gtype__", None) or type(webkit_view)
+                sig_id = gobject.signal_lookup("context-menu", gtype)
+                if not sig_id and gtype is not type(webkit_view):
+                    sig_id = gobject.signal_lookup("context-menu", type(webkit_view))
+                if sig_id:
+                    mask = gobject.SignalMatchType.ID
+                    # Prefer disconnecting via signal_handler_find loop; some
+                    # PyGObject builds expect `0` rather than `None` for C
+                    # gpointer args so try both cleanly.
+                    for ptr_null in (None, 0):
+                        try:
+                            while True:
+                                hid = gobject.signal_handler_find(
+                                    webkit_view,
+                                    mask,
+                                    sig_id,
+                                    0,
+                                    None,
+                                    ptr_null,
+                                    ptr_null,
+                                )
+                                if not hid:
+                                    break
+                                gobject.signal_handler_disconnect(webkit_view, hid)
+                            return
+                        except TypeError:
+                            continue
+                    # Secondary GObject path: disconnect all matching handlers
+                    # in a single call.
+                    disc_matched = getattr(
+                        gobject, "signal_handlers_disconnect_matched", None
                     )
-                    if not hid:
-                        break
-                    gobject.signal_handler_disconnect(webkit_view, hid)
-                return
+                    if callable(disc_matched):
+                        for ptr_null in (None, 0):
+                            try:
+                                disc_matched(
+                                    webkit_view,
+                                    mask,
+                                    sig_id,
+                                    0,
+                                    None,
+                                    ptr_null,
+                                    ptr_null,
+                                )
+                                return
+                            except TypeError:
+                                continue
+                    return
         except Exception:
             pass
 
@@ -625,24 +754,47 @@ def _disconnect_gtk_context_menu_blockers(webkit_view: Any) -> None:
             return
 
 
+def _resolve_gtk_webkit_action_enum(webkit_view: Any) -> Any:
+    """Resolve ``WebKit2.ContextMenuAction`` (or WebKit 6 ``WebKit.ContextMenuAction``)
+    without triggering a ``gi.require_version`` mismatch."""
+    mod_name = getattr(type(webkit_view), "__module__", "") or ""
+    if mod_name:
+        mod = sys.modules.get(mod_name)
+        action_enum = getattr(mod, "ContextMenuAction", None)
+        if action_enum is not None:
+            return action_enum
+    for candidate in ("gi.repository.WebKit2", "gi.repository.WebKit"):
+        mod = sys.modules.get(candidate)
+        action_enum = getattr(mod, "ContextMenuAction", None)
+        if action_enum is not None:
+            return action_enum
+    if "gi" in sys.modules or _find_spec("gi"):
+        for attr in ("WebKit2", "WebKit"):
+            try:
+                gi_repo = __import__("gi.repository", fromlist=[attr])
+                wk = getattr(gi_repo, attr, None)
+                action_enum = getattr(wk, "ContextMenuAction", None)
+                if action_enum is not None:
+                    return action_enum
+            except Exception:
+                continue
+    return None
+
+
 def _enable_gtk_context_menu(webkit_view: Any) -> bool:
+    if getattr(webkit_view, "_pedacito_gtk_ctx_enabled", False):
+        return True
     _disconnect_gtk_context_menu_blockers(webkit_view)
 
     allowed_actions: set[Any] = set()
     inspect_action: Any = None
-    if "gi" in sys.modules or _find_spec("gi"):
-        try:
-            gi_repo = __import__("gi.repository", fromlist=["WebKit2"])
-            webkit2 = getattr(gi_repo, "WebKit2", None)
-            action_enum = getattr(webkit2, "ContextMenuAction", None)
-            if action_enum is not None:
-                for name in _GTK_EDIT_ACTION_NAMES:
-                    val = getattr(action_enum, name, None)
-                    if val is not None:
-                        allowed_actions.add(val)
-                inspect_action = getattr(action_enum, "INSPECT_ELEMENT", None)
-        except Exception:
-            pass
+    action_enum = _resolve_gtk_webkit_action_enum(webkit_view)
+    if action_enum is not None:
+        for name in _GTK_EDIT_ACTION_NAMES:
+            val = getattr(action_enum, name, None)
+            if val is not None:
+                allowed_actions.add(val)
+        inspect_action = getattr(action_enum, "INSPECT_ELEMENT", None)
 
     def _on_gtk_context_menu(web_view: Any, context_menu: Any, *args: Any) -> bool:
         if context_menu is None:
@@ -665,7 +817,17 @@ def _enable_gtk_context_menu(webkit_view: Any) -> bool:
                 keep = (
                     "INSPECT" not in label
                     and "DEVTOOLS" not in label
-                    and any(tok in label for tok in ("CUT", "COPY", "PASTE", "SELECT_ALL", "SELECTALL"))
+                    and any(
+                        tok in label
+                        for tok in (
+                            "CUT",
+                            "COPY",
+                            "PASTE",
+                            "DELETE",
+                            "SELECT_ALL",
+                            "SELECTALL",
+                        )
+                    )
                 )
             if not keep and callable(remove_item):
                 remove_item(item)
@@ -675,6 +837,7 @@ def _enable_gtk_context_menu(webkit_view: Any) -> bool:
     webkit_view.connect("context-menu", _on_gtk_context_menu)
     try:
         webkit_view._pedacito_context_menu_cb = _on_gtk_context_menu
+        webkit_view._pedacito_gtk_ctx_enabled = True
     except Exception:
         pass
     return True
@@ -682,19 +845,80 @@ def _enable_gtk_context_menu(webkit_view: Any) -> bool:
 
 def _enable_linux_context_menu(window: Any) -> bool:
     """Enable Cut/Copy/Paste/Select All on Linux Qt/GTK WebViews while keeping
-    DevTools (Inspect Element) suppressed. Returns True when configured."""
+    DevTools (Inspect Element) suppressed.
+
+    Because pywebview creates the native GTK/Qt ``BrowserView`` asynchronously
+    during ``webview.start()`` (after pre-start setup and often after
+    ``_on_started`` begins), this applies immediately when the view already
+    exists and hooks ``before_show``, ``shown``, ``before_load``, and
+    ``loaded`` so the blocker is stripped right after ``BrowserView.__init__``
+    finishes on the GUI main thread. Returns True when configured."""
     if window is None:
         return False
     try:
-        qt_view = _find_qt_view(window)
-        if qt_view is not None:
-            return _enable_qt_context_menu(qt_view)
-        gtk_view = _find_gtk_webview(window)
-        if gtk_view is not None:
-            return _enable_gtk_context_menu(gtk_view)
+
+        def _apply_now(*_args: Any, **_kwargs: Any) -> bool:
+            try:
+                qt_view = _find_qt_view(window)
+                if qt_view is not None:
+                    return _enable_qt_context_menu(qt_view)
+                gtk_view = _find_gtk_webview(window)
+                if gtk_view is not None:
+                    return _enable_gtk_context_menu(gtk_view)
+            except Exception:
+                return False
+            return False
+
+        configured = _apply_now()
+
+        def _on_linux_event(*_args: Any, **_kwargs: Any) -> None:
+            _apply_now()
+
+        try:
+            refs = getattr(window, "_pedacito_linux_context_menu_cbs", None)
+            if not isinstance(refs, list):
+                refs = []
+                window._pedacito_linux_context_menu_cbs = refs
+            if _on_linux_event not in refs:
+                refs.append(_on_linux_event)
+        except Exception:
+            pass
+
+        events = getattr(window, "events", None)
+        if events is not None:
+            for ev_name, flag_name in (
+                ("before_show", "_pedacito_linux_ctx_bshow_bound"),
+                ("shown", "_pedacito_linux_ctx_shown_bound"),
+                ("before_load", "_pedacito_linux_ctx_bload_bound"),
+                ("loaded", "_pedacito_linux_ctx_loaded_bound"),
+            ):
+                try:
+                    if getattr(window, flag_name, False):
+                        continue
+                    ev = getattr(events, ev_name, None)
+                    if ev is None:
+                        continue
+                    attached = False
+                    try:
+                        ev += _on_linux_event
+                        attached = True
+                    except Exception:
+                        connect = getattr(ev, "connect", None)
+                        if callable(connect):
+                            connect(_on_linux_event)
+                            attached = True
+                    if attached:
+                        configured = True
+                        try:
+                            setattr(window, flag_name, True)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+        return configured
     except Exception:
         return False
-    return False
 
 
 def _find_windows_webview2(window: Any) -> Any:
@@ -1008,6 +1232,8 @@ def launch(server, url: str, *, project: str | None = None,
 
     if sys.platform == "win32" and not debug:
         _enable_windows_context_menu(window)
+    elif sys.platform.startswith("linux") and not debug:
+        _enable_linux_context_menu(window)
 
     def _on_started(win: Any = None) -> None:
         target = window if win is None else win
