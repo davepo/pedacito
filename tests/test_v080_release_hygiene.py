@@ -105,7 +105,9 @@ def test_v080_eocc_warm_prefix_stability_over_long_session():
         assert _prefix_bytes(msgs) == prefix_bytes, f"turn {turn}"
         assert manager.prefix_hash(msgs) == prefix_digest, f"turn {turn}"
         compacted_turns += int(result.compacted)
-    assert compacted_turns == 12
+    # Turn 0 has only 4 messages (static prefix + 1 lookup pair) and is skipped
+    # by the EoCC safety floor (`len(messages) > 4`); turns 1..11 compact cleanly.
+    assert compacted_turns == 11
     assert any(str(m.get("content", "")).startswith(fold.EOCC_HANDOFF_HEAD)
                for m in msgs)
 

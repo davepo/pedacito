@@ -21,6 +21,7 @@ from pedacito import tiers  # noqa: E402
 from pedacito import tools  # noqa: E402
 from pedacito.config import Config  # noqa: E402
 from pedacito.config import atomic_edits_enabled  # noqa: E402
+from pedacito.config import capability_profile, is_local_moe  # noqa: E402
 
 
 def _cfg(model, **kw):
@@ -48,6 +49,18 @@ def test_band_classification_22b_27b_35b_moe_40b_70b_104b_and_hosted():
     moe = tiers.resolve_model_band(_cfg("qwen3-35b-a3b"))
     assert moe.is_moe and moe.total_params_b == 35.0 and moe.active_params_b == 3.0
     assert moe.band == "15b-39b"
+
+    # Qwen4 35B-A3B (GGUF filename spelling) is detected as local-moe and sits
+    # in the 15b-39b band with total/active separated.
+    qwen4 = tiers.resolve_model_band(_cfg("Qwen4-35B-A3B-GGUF-UD-IQ4_NL"))
+    assert qwen4.is_moe and qwen4.total_params_b == 35.0 and qwen4.active_params_b == 3.0
+    assert qwen4.band == "15b-39b"
+    assert qwen4.legacy_tier == "local-moe"
+
+    # The endpoints classifier itself names it local-moe (not local-dense).
+    q4_cfg = _cfg("Qwen4-35B-A3B-GGUF-UD-IQ4_NL")
+    assert is_local_moe(q4_cfg) is True
+    assert capability_profile(q4_cfg) == "local-moe"
 
     hosted = Config()
     hosted.base_url = "https://api.openai.com/v1"

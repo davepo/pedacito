@@ -2264,6 +2264,22 @@ class LLMClient:
         """The diagnostic for a streamed reply that stayed empty after the
         bounded retries because hidden reasoning used the whole reply budget
         (finish 'length'). Retrying the same call again would not help."""
+        ctx = int(getattr(self.cfg, "context_tokens", 0) or 0)
+        last_prompt = int(self.last_prompt_tokens or 0)
+        last_comp = int(self.last_completion_tokens or 0)
+        if ctx > 0 and last_prompt + last_comp >= max(1, ctx) - 16:
+            # The reply hit the server's whole context window, not just its
+            # reply budget: there is no headroom left for an answer no matter
+            # how the output budget is split. Only a bigger window helps.
+            return (
+                f"'{self.cfg.model}' streamed no answer after 2 retries: the "
+                f"reply hit the server's context_tokens window ({ctx:,} "
+                f"tokens: {last_prompt:,} prompt + {last_comp:,} completion) "
+                "and emitted nothing.\n"
+                "  Raise your server's n_ctx and this profile's "
+                "context_tokens (e.g. to >=16,384). Raising max_tokens_answer "
+                "alone cannot fix a context window too small to hold both the "
+                "prompt and a reply.")
         return (
             f"'{self.cfg.model}' streamed no answer after 2 retries: each reply "
             f"spent the {max_tokens}-token reply budget on hidden reasoning "

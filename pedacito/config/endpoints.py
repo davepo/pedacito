@@ -243,6 +243,10 @@ _LOCAL_MOE_PATTERNS = (
                re.IGNORECASE),
     re.compile(r"qwen[\s._-]*(?:3[\s._-]*)?35[\s._-]*b[\s._-]*a[\s._-]*3"
                r"[\s._-]*b", re.IGNORECASE),
+    # General Qwen3/Qwen4 tiered-MoE id: `<total>b-a<active>b`, e.g.
+    # qwen3-30b-a3b, qwen4-35b-a3b, Qwen4-35B-A3B-GGUF-UD-IQ4_NL.
+    re.compile(r"qwen[\s._-]*(?:3|4)(?:\.\d+)?[\s._-]*\d+[\s._-]*b"
+               r"[\s._-]*a[\s._-]*\d+[\s._-]*b", re.IGNORECASE),
     re.compile(r"(?:^|[\s/_.-])moe(?:$|[\s/_.-])", re.IGNORECASE),
 )
 

@@ -94,11 +94,12 @@ def test_eocc_default_on_and_off_switch_reverts_to_legacy():
     legacy.eocc_trigger_tokens = 1
     assert loop_context.maybe_eocc_compact(_Agent(legacy), _messages(), _Client()) is False
 
-    # default-on eocc DOES fire when the threshold is exceeded.
+    # default-on eocc DOES fire when the threshold is exceeded (past the
+    # prefix + 1024 safety floor).
     on = config_mod.Config()
     on.eocc_ceiling_tokens = 100_000
     on.eocc_trigger_tokens = 1
-    on_msgs = _messages()
+    on_msgs = _messages(turns=20)
     assert loop_context.maybe_eocc_compact(_Agent(on), on_msgs, _Client()) is True
     assert on_msgs[3]["content"].startswith(fold.EOCC_HANDOFF_HEAD)
 
@@ -185,6 +186,72 @@ def test_eocc_hybrid_deterministic_brief_injects_anchors_and_preserves_prefix():
     assert manager.prefix_hash(msgs) == head
     assert msgs[3]["content"].startswith(fold.EOCC_HANDOFF_HEAD)
     assert "fix the login bug" in msgs[3]["content"]
+
+
+# ------------------------------------------- EoCC compaction safety floor
+def test_eocc_refuses_to_fire_when_len_messages_lte_4():
+    manager = ContextManager(SimpleNamespace())
+    # turns=0 -> 2 messages (bare prefix), turns=1 -> 4 messages (one pair).
+    # Neither holds 2 full assistant/user pairs after messages[0:2], so EoCC
+    # must never wipe a single just-read step 1 observation.
+    for turns in (0, 1):
+        msgs = _messages(turns=turns)
+        before = list(msgs)
+        result = manager.compact(msgs, mode="eocc",
+                                 anchors={"user_goal": "fix the login bug"})
+        assert result.compacted is False
+        assert result.strategy == "none"
+        assert msgs == before
+
+
+def test_eocc_refuses_to_fire_when_it_would_not_reduce_tokens():
+    # A tiny conversation: the handoff brief (EOCC_HANDOFF_HEAD + folded
+    # action) is longer than the history it would replace, so compaction nets
+    # no savings and must leave messages byte-identical.
+    manager = ContextManager(SimpleNamespace())
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "a"},
+        {"role": "user", "content": "b"},
+        {"role": "assistant", "content": "c"},
+        {"role": "user", "content": "d"},
+    ]
+    before = list(msgs)
+    result = manager.compact(msgs, mode="eocc", anchors={})
+    assert result.compacted is False
+    assert result.strategy == "none"
+    assert result.tokens_reclaimed == 0
+    assert msgs == before
+
+
+def test_eocc_effective_trigger_floor_prevents_step1_thrash_on_4k_window():
+    # A 4096 window with a ~2971-token system prompt must NOT fire EoCC on the
+    # first gathered steps: the static prefix + 1024 tokens of headroom is the
+    # real floor, so a tiny trigger cannot compact -> re-add -> compact forever.
+    cfg = config_mod.Config()
+    cfg.context_tokens = 4096
+    cfg.short_context_compaction = True
+    cfg.compaction_regime = "eocc"
+    cfg.eocc_ceiling_tokens = 100_000
+    cfg.eocc_trigger_tokens = 1  # far below any sane floor
+    agent = _Agent(cfg)
+    system = "s" * (2971 * 4)  # ~2971 tokens under _Client (len // 4)
+    msgs = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": "stable map and task"},
+    ]
+    for _ in range(3):
+        msgs.extend([
+            {"role": "assistant", "content": '{"action":"read"}'},
+            {"role": "user", "content": "RESULT:\nok"},
+        ])
+    before = list(msgs)
+    assert loop_context.maybe_eocc_compact(agent, msgs, _Client()) is False
+    assert msgs == before
+    assert agent.fold_count == 0
+    assert agent._lossy is False
+    assert not any(kind == "compaction" for kind, _ in agent.events)
 
 
 # ------------------------------------------------- security stays out of brief
@@ -318,7 +385,7 @@ def test_live_eocc_anchors_and_archive_inject_plan_microfacts_files_failures(
     cfg = _live_setup(tmp_path, monkeypatch)
     agent = _Agent(cfg)
     agent._failed_hypotheses = [("patch A", "AssertionError: expected 1")]
-    msgs = _messages(turns=4)
+    msgs = _messages(turns=20)
     msgs[3]["content"] = "RESULT:\nERROR: build failed\npadding"
     assert loop_context.maybe_eocc_compact(agent, msgs, _Client()) is True
     brief = msgs[3]["content"]
@@ -338,7 +405,7 @@ def test_live_eocc_anchors_and_archive_inject_plan_microfacts_files_failures(
         assert a.tokens_before > 0 and a.tokens_after > 0
         assert a.prefix_hash
         archived = json.loads(a.archived_messages_json)
-        assert len(archived) == 8                  # the pre-compaction segment
+        assert len(archived) == 40                 # the pre-compaction segment
 
 
 def test_live_eocc_never_includes_security_fields(tmp_path, monkeypatch):
@@ -348,7 +415,7 @@ def test_live_eocc_never_includes_security_fields(tmp_path, monkeypatch):
     cfg.permission_mode = "danger"
     cfg.sandbox_mode = "danger"
     agent = _Agent(cfg)
-    msgs = _messages(turns=4)
+    msgs = _messages(turns=20)
     assert loop_context.maybe_eocc_compact(agent, msgs, _Client()) is True
     brief = msgs[3]["content"]
     for token in ("strict", "danger", "approval_policy", "permission_mode",
@@ -546,7 +613,7 @@ def test_live_archive_records_branch_and_pre_turn_and_render_tree_shows_count(
                         lambda: SimpleNamespace(session_id=sess.session_id))
 
     agent = _Agent(cfg)
-    msgs = _messages(turns=4)
+    msgs = _messages(turns=20)
     assert loop_context.maybe_eocc_compact(agent, msgs, _Client()) is True
 
     with SessionStore(tmp_path) as store:

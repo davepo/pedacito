@@ -313,7 +313,10 @@ class ContextManager:
         block, never security state.
         """
         from . import fold as fold_mod
-        if len(messages) < 3 or messages[0].get("role") != "system":
+        # Safety floor: never wipe a single just-read step 1 observation. We
+        # need at least 2 assistant/user pairs after messages[0:2] before a
+        # handoff brief can possibly be worth writing.
+        if len(messages) <= 4 or messages[0].get("role") != "system":
             return False
         anchors = anchors if isinstance(anchors, dict) else {}
         continuation = anchors.get("continuation")
@@ -330,11 +333,18 @@ class ContextManager:
             continuation=continuation,
             max_chars=max(600, int(max_chars or 2400)),
         )
-        messages[2:] = [
+        candidate = list(messages[:2]) + [
             {"role": "assistant", "content": fold_mod._FOLDED_ACTION},
             {"role": "user",
              "content": fold_mod.EOCC_HANDOFF_HEAD + "\n" + brief},
         ]
+        # Only commit the rewrite when it actually shrinks the prompt: a
+        # compaction that nets zero or negative savings must leave the
+        # conversation byte-identical (the caller then reports
+        # compacted=False, strategy="none").
+        if self._tokens(candidate) >= self._tokens(messages):
+            return False
+        messages[2:] = candidate[2:]
         return True
 
     def _compact_sac(self, messages: list[dict], *, sac_state: dict | None) -> bool:
