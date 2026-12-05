@@ -402,7 +402,8 @@ class DesktopBridge:
                 import webview
 
                 if _active_window(webview) is not None:
-                    pop = webview.create_window(title, url)
+                    pop = webview.create_window(
+                        title, url, text_select=True, zoomable=True)
                     is_debug = self._debug or bool(
                         getattr(getattr(webview, "_state", None), "get",
                                 lambda *_: False)("debug")
@@ -759,6 +760,7 @@ def _apply_webview2_context_menu(wv2_control: Any) -> bool:
             if settings is None:
                 return False
             settings.AreDefaultContextMenusEnabled = True
+            settings.AreBrowserAcceleratorKeysEnabled = True
             settings.AreDevToolsEnabled = False
             applied[0] = True
             return True
@@ -910,7 +912,7 @@ def launch(server, url: str, *, project: str | None = None,
         bridge = DesktopBridge(base_url=url, debug=debug)
         window = webview.create_window(
             "Pedacito", url, js_api=bridge, width=1180, height=820,
-            min_size=(720, 480))
+            min_size=(720, 480), text_select=True, zoomable=True)
     except Exception as exc:
         _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
         return "failed"

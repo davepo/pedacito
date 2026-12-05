@@ -250,6 +250,7 @@ def test_windows_context_menu_enables_default_menu_and_keeps_devtools_off(monkey
     assert desktop._enable_windows_context_menu(win) is True
     assert invoked == [True]
     assert settings.AreDefaultContextMenusEnabled is True
+    assert settings.AreBrowserAcceleratorKeysEnabled is True
     assert settings.AreDevToolsEnabled is False
 
     # None and empty window objects never raise and return False.
@@ -314,10 +315,12 @@ def test_launch_and_popout_wire_windows_context_menu_on_win32(monkeypatch):
     pop_win = SimpleNamespace(id="pop", events=SimpleNamespace(loaded=_FakeWinEvent()))
 
     created: list[SimpleNamespace] = []
+    create_kwargs: list[dict] = []
 
     def fake_create_window(title, url, **kwargs):
         win = main_win if not created else pop_win
         created.append(win)
+        create_kwargs.append(dict(kwargs))
         return win
 
     fake_webview = types.ModuleType("webview")
@@ -345,15 +348,20 @@ def test_launch_and_popout_wire_windows_context_menu_on_win32(monkeypatch):
 
     monkeypatch.setattr(desktop.sys, "platform", "win32")
 
-    # Non-debug launch wires both pre-start (loaded binding) and _on_started.
+    # Non-debug launch wires both pre-start (loaded binding) and _on_started,
+    # and enables text selection + zoom on the pywebview window.
     assert desktop.launch(DummyServer(), "http://127.0.0.1:9999", debug=False) == "started"
     assert wired == [main_win, main_win]
+    assert create_kwargs[-1].get("text_select") is True
+    assert create_kwargs[-1].get("zoomable") is True
 
-    # Non-debug popout wires the newly created pop-out window.
+    # Non-debug popout wires the newly created pop-out window with text_select.
     wired.clear()
     res = desktop.DesktopBridge("http://127.0.0.1:9999", debug=False).popout_window("diff")
     assert res["ok"] is True and res["native"] is True
     assert wired == [pop_win]
+    assert create_kwargs[-1].get("text_select") is True
+    assert create_kwargs[-1].get("zoomable") is True
 
     # Debug mode skips Windows context-menu suppression overrides so DevTools stay on.
     wired.clear()
