@@ -657,15 +657,6 @@ def _lemonade_health_residents(root: str, headers: dict, left
     return None
 
 
-def _lemonade_pinned_models(root: str, headers: dict, left) -> list[str]:
-    """Loaded pinned model ids from Lemonade's health endpoint.
-
-    Kept as a small compatibility wrapper: the evict handshake only needs the
-    pins, while `_probe_server` also uses the resident set."""
-    parsed = _lemonade_health_residents(root, headers, left)
-    return parsed[1] if parsed is not None else []
-
-
 # --- per-runtime adapters (WP-8110) ------------------------------------------
 #
 # Each self-hosted runtime exposes health/residency/load/unload (and, where

@@ -22,8 +22,6 @@ import binascii
 import struct
 from pathlib import Path
 
-import pytest
-
 from pedacito.edits import (
     Edit,
     Result,
@@ -480,4 +478,3 @@ def test_review_queue_stage_dedupes_canonical_duplicates(tmp_path):
                      writer=lambda: (True, "ok"))
     assert len([d for d in staged.diffs if not d.removed_source]) == 1
     assert len(staged.diffs[0].hunks) == 2
-

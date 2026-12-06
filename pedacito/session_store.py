@@ -309,7 +309,14 @@ class SessionStore:
                     "INSERT OR REPLACE INTO schema_meta(key, value) "
                     "VALUES (?, ?)",
                     ("schema_version", str(SCHEMA_VERSION)))
-            self._conn.execute(f"PRAGMA user_version = {USER_VERSION}")
+            # Stamp the user_version marker only when it differs: writing it
+            # unconditionally dirties page 1 (bumping the file-change counter)
+            # on every open, so a read-only inspection -- `sessions gc
+            # --dry-run`, a reopen, anything that opens the store without
+            # changing a row -- would alter the DB bytes (DF-022).
+            uv = self._conn.execute("PRAGMA user_version").fetchone()[0]
+            if int(uv or 0) != USER_VERSION:
+                self._conn.execute(f"PRAGMA user_version = {USER_VERSION}")
             self._conn.commit()
 
     # -- lifecycle ---------------------------------------------------------

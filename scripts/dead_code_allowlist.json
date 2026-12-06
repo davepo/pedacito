@@ -6,6 +6,10 @@
     "pedacito.sdk.conformance": "public_api / versioned RPC conformance suite (tests/test_sdk_conformance.py)"
   },
   "symbols": {
+    "pedacito/edits.py::duplicate_tail_refusal": "public_api / duplicate-tail safety validator (tests/test_wp8103_edits_honesty.py)",
+    "pedacito/events.py::close": "public_api / release a project's shared event log at lifecycle close",
+    "pedacito/imagegen.py::verify_png_asset": "public_api / generated-asset PNG verifier (tests/test_wp8103_edits_honesty.py)",
+    "pedacito/index.py::close_cache": "public_api / evict one project's summary-cache memo (tests/test_wp8102_concurrency.py)",
     "pedacito/loop/context.py::_first_seen_spans": "public_api / test helper (tests/test_fuzz_invariants.py)",
     "pedacito/checkpoint.py::render_list": "public_api / conversation-checkpoint listing (tests/test_checkpoint.py::test_save_latest_render_and_list)",
     "pedacito/cli/cmd_ops.py::_cmd_audit": "dynamic_cli_entrypoint / registered through the command dispatch table",
@@ -58,6 +62,12 @@
     "pedacito/importers.py::plan_to_dict": "CLI shared namespace / import command",
     "pedacito/loop/planner.py::archive_plan": "CLI shared namespace / plan state helpers",
     "pedacito/profiles.py::apply_roles": "CLI shared namespace / profile role routing",
-    "pedacito/roles.py::describe": "CLI shared namespace / profile role display"
+    "pedacito/providers.py::cache_control_allowed": "public_api / provider wire-field contract (tests/test_cross_platform_provider_matrix.py)",
+    "pedacito/providers.py::reasoning_fields_for": "public_api / provider wire-field contract (tests/test_cross_platform_provider_matrix.py)",
+    "pedacito/roles.py::describe": "CLI shared namespace / profile role display",
+    "pedacito/sandbox.py::network_off_status": "public_api / cross-platform network-isolation capability contract (tests/test_wp8109_cross_platform.py)",
+    "pedacito/semantic.py::reset_disabled": "public_api / clear endpoint capability memo (tests/test_wp8102_concurrency.py)",
+    "pedacito/testsel.py::verdict_kind": "public_api / typed test-run verdict contract (tests/test_wp8104_gates_runner.py)",
+    "pedacito/watcher.py::reset_watch_warnings": "test_helper / deterministic watch-warning reset (tests/test_wp8109_cross_platform.py)"
   }
 }

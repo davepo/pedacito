@@ -111,15 +111,38 @@ def _has(root: Path, *names: str) -> bool:
     return any((root / n).exists() for n in names)
 
 
+# JS/TS test-file suffixes: `.test.` / `.spec.` plus one of these names a file
+# a JS runner (Vitest/Jest/`node --test`) can collect. Broader than
+# _JS_TEST_SUFFIXES below (which also accepts a bare `.ts` path) because a
+# test FILE must carry the `.test.`/`.spec.` marker; the JSX/TSX forms a
+# Vitest/Jest project uses are included.
+_JS_TEST_FILE_SUFFIXES = (
+    ".test.js", ".test.jsx", ".test.mjs", ".test.cjs",
+    ".test.ts", ".test.tsx", ".test.mts", ".test.cts",
+    ".spec.js", ".spec.jsx", ".spec.mjs", ".spec.cjs",
+    ".spec.ts", ".spec.tsx", ".spec.mts", ".spec.cts",
+)
+
+
 def _has_js_tests(root: Path) -> bool:
-    """True when the tree has Node-style test files (`*.test.js`/`.mjs` or a
-    `test*/` dir of them) that `node --test` can run."""
-    for pattern in ("*.test.js", "*.test.mjs", "tests/*.test.js",
-                    "test/*.test.js", "tests/*.test.mjs", "test/*.test.mjs",
-                    "src/**/*.test.js", "tests/**/*.test.js",
-                    "test/**/*.test.js"):
-        if any(root.glob(pattern)):
+    """True when the tree has a Node/Vitest/Jest-style test file (`.test.*`/
+    `.spec.*` with a JS/TS extension) that a JS runner can collect. Scoped to
+    the root (one level) plus `src/`, `tests/` and `test/` (recursive) so a
+    `node_modules` tree is never walked."""
+    def _found(base: Path, recurse: bool) -> bool:
+        items = base.rglob("*") if recurse else base.glob("*")
+        return any(p.is_file()
+                   and p.name.lower().endswith(_JS_TEST_FILE_SUFFIXES)
+                   for p in items)
+    try:
+        if _found(root, recurse=False):
             return True
+        for sub in ("src", "tests", "test"):
+            d = root / sub
+            if d.is_dir() and _found(d, recurse=True):
+                return True
+    except OSError:
+        return False
     return False
 
 
