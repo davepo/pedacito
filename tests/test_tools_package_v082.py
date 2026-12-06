@@ -124,7 +124,8 @@ def test_every_submodule_imports_in_a_fresh_interpreter():
     for name in SUBMODULES:
         result = subprocess.run(
             [sys.executable, "-c", code, f"pedacito.tools.{name}"],
-            cwd=ROOT, env=env, capture_output=True, text=True)
+            cwd=ROOT, env=env, capture_output=True, text=True,
+            encoding="utf-8")
         assert result.returncode == 0, (
             f"pedacito.tools.{name} did not import cleanly:\n"
             f"{result.stderr}")

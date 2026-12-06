@@ -107,13 +107,27 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["pedacito", "pedacito.cli", "pedacito.config", "pedacito.gui", "pedacito.llm", "pedacito.loop", "pedacito.sdk", "pedacito.tui"]
+packages = [
+    "pedacito",
+    "pedacito.cli",
+    "pedacito.config",
+    "pedacito.edits",
+    "pedacito.gui",
+    "pedacito.gui.routes",
+    "pedacito.llm",
+    "pedacito.llm.transports",
+    "pedacito.loop",
+    "pedacito.loop.phases",
+    "pedacito.sdk",
+    "pedacito.tools",
+    "pedacito.tui",
+]
 include-package-data = false
 
 # The browser GUI's page, stylesheet and scripts are served from the package.
 [tool.setuptools.package-data]
 "pedacito.gui" = ["static/*", "static/views/*", "static/icons/*"]
-"pedacito" = ["locales/*.json", "starter_packs/**/*"]
+"pedacito" = ["locales/*.json", "starter_packs/**/*", "data/how/*.json"]
 
 # `pedacito how` reads these files at runtime. Keep them in a normal
 # (non-editable) install as well as in a checkout. The modular guides keep
