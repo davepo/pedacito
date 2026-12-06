@@ -531,7 +531,7 @@ _MISSING_BINARY_BLOCKER_RES = (
     re.compile(
         r"\bis not recognized as an internal or external command\b",
         re.IGNORECASE),
-    re.compile(r"\bExecutable doesn['’t] exist\b", re.IGNORECASE),
+    re.compile(r"\bExecutable doesn['’]t exist\b", re.IGNORECASE),
 )
 _FILE_NOT_FOUND_RE = re.compile(r"\bFileNotFoundError\b", re.IGNORECASE)
 _LAUNCH_CONTEXT_RE = re.compile(
@@ -589,7 +589,7 @@ def _environment_blocker_reason(task: str, tr, cfg=None) -> str:
     if any(pattern.search(text) for pattern in _DISABLED_TOOL_BLOCKER_RES):
         return safety.redact("a required live tool is disabled")
     if any(pattern.search(text) for pattern in _MISSING_BINARY_BLOCKER_RES):
-        if re.search(r"\bExecutable doesn['’t] exist\b", text, re.IGNORECASE):
+        if re.search(r"\bExecutable doesn['’]t exist\b", text, re.IGNORECASE):
             return safety.redact("the Playwright browser executable is missing")
         return safety.redact("a required runtime or tool executable is missing")
 
