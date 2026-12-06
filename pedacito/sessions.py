@@ -27,11 +27,15 @@ time-travel checkpoint DAG keeps its own quota accounting in `checkpoint_gc`.
 from __future__ import annotations
 
 import os
+import logging
 import re
+import sqlite3
 from pathlib import Path
 
 from . import config as config_mod
 from .index import SESSION_DIR, state_dir
+
+logger = logging.getLogger(__name__)
 
 # Project-less session logs: <user state>/sessions/global/*.md.
 GLOBAL_SESSIONS_SUBDIR = Path("sessions") / "global"
@@ -130,7 +134,9 @@ def store_sessions(root, *, limit: int = MAX_LIST, mode: str = "",
                 limit=max(1, int(limit or MAX_LIST)),
                 mode=str(mode or ""),
                 include_archived=bool(include_archived))
-    except Exception:
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError,
+            sqlite3.Error) as exc:
+        logger.debug("Could not list stored sessions: %s", exc)
         return []
     rows: list[dict] = []
     for r in records:

@@ -39,9 +39,11 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
 import queue
 import secrets
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -54,6 +56,12 @@ from urllib.parse import parse_qs, urlparse
 
 from . import fileio, workspace
 from .session_ctx import SessionContext, spawn_thread_with_context, use_session
+
+logger = logging.getLogger(__name__)
+_DAEMON_BEST_EFFORT_ERRORS = (
+    OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+    ImportError, sqlite3.Error,
+)
 
 DAEMON_PROTOCOL_VERSION = "0.5.2"
 DISCOVERY_FILENAME = "daemon.json"
@@ -105,7 +113,8 @@ def _exhausted_budget(ctx: Any) -> str:
     """The ledger's reason when a budget is spent, else '' (never raises)."""
     try:
         ok, reason = ctx.budget_ledger.check()
-    except Exception:
+    except _DAEMON_BEST_EFFORT_ERRORS as exc:
+        logger.debug("Could not check session budget: %s", exc)
         return ""
     return "" if ok else str(reason or "budget exceeded")
 
@@ -264,7 +273,8 @@ class WorkspaceSession:
             return []
         try:
             return sorted({ch.name for ch in relay._channels})
-        except Exception:
+        except (AttributeError, TypeError, RuntimeError) as exc:
+            logger.debug("Could not enumerate relay channels: %s", exc)
             return []
 
     def queue_steering(self, message: str) -> None:
@@ -467,7 +477,8 @@ class DaemonServer:
             if callable(deny):
                 try:
                     deny("daemon shutdown")
-                except Exception:
+                except (OSError, RuntimeError, ValueError) as exc:
+                    logger.debug("Could not deny pending permission: %s", exc)
                     pass
         while time.monotonic() < deadline:
             if not any(ws.state in (*_ACTIVE_STATES, "draining") and ws.workers
@@ -488,11 +499,13 @@ class DaemonServer:
         if httpd is not None:
             try:
                 httpd.shutdown()
-            except Exception:
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.debug("HTTP server shutdown failed: %s", exc)
                 pass
             try:
                 httpd.server_close()
-            except Exception:
+            except (OSError, RuntimeError) as exc:
+                logger.debug("HTTP server close failed: %s", exc)
                 pass
         if thread is not None and thread is not threading.current_thread():
             try:
@@ -567,7 +580,8 @@ class DaemonServer:
                         review_id=review.review_id,
                         files=[d.rel for d in review.diffs
                                if not d.removed_source]))
-            except Exception:
+            except _DAEMON_BEST_EFFORT_ERRORS as exc:
+                logger.debug("Could not queue review request: %s", exc)
                 pass
 
         ws = WorkspaceSession(ctx=ctx, state="idle",
@@ -607,29 +621,34 @@ class DaemonServer:
             ws.state = "closed"
         try:
             ws.ctx.close(reason=reason)
-        except Exception:
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.debug("Session context close failed: %s", exc)
             pass
         bus = getattr(ws.ctx, "event_bus", None)
         emit = getattr(bus, "emit", None)
         if callable(emit):
             try:
                 emit("session_closed", reason=str(reason))
-            except Exception:
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.debug("Could not emit session-closed event: %s", exc)
                 pass
         try:
             self._leases.release_session(ws.ctx.session_id)
-        except Exception:
+        except (OSError, RuntimeError, ValueError, KeyError, AttributeError) as exc:
+            logger.debug("Could not release session leases: %s", exc)
             pass
         # WP-5104: release every advisory file lock this session held and drop
         # any pending relay callback slots, so a late signed callback is refused.
         try:
             self._blackboard.release_all_for_session(ws.ctx.session_id)
-        except Exception:
+        except (OSError, RuntimeError, ValueError, KeyError, AttributeError) as exc:
+            logger.debug("Could not release blackboard locks: %s", exc)
             pass
         if getattr(ws, "relay", None) is not None:
             try:
                 ws.relay.release_session(ws.ctx.session_id)
-            except Exception:
+            except (OSError, RuntimeError, ValueError, KeyError, AttributeError) as exc:
+                logger.debug("Could not release relay session: %s", exc)
                 pass
         return True
 
@@ -704,7 +723,8 @@ class DaemonServer:
         from .channels import PermissionRelay
         try:
             return PermissionRelay(entries, cfg)
-        except Exception:
+        except (OSError, ValueError, TypeError, RuntimeError, KeyError) as exc:
+            logger.debug("Could not create permission relay: %s", exc)
             return None
 
     def _load_cfg(self, root: Path, profile: str) -> Any:
@@ -718,7 +738,8 @@ class DaemonServer:
                 cfg = config_mod.load(
                     root=root, profile=profile or None,
                     require_hardware=False, warn_budgets=False)
-            except Exception:
+            except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
+                logger.debug("Could not load session config: %s", exc)
                 cfg = config_mod.Config()
         if profile:
             profiles = getattr(cfg, "profiles", {}) or {}
@@ -728,11 +749,13 @@ class DaemonServer:
                     if hasattr(cfg, key):
                         try:
                             setattr(cfg, key, value)
-                        except Exception:
+                        except (AttributeError, TypeError, ValueError) as exc:
+                            logger.debug("Could not set session config %s: %s", key, exc)
                             pass
             try:
                 cfg.active_profile = profile
-            except Exception:
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug("Could not set active config profile: %s", exc)
                 pass
         return cfg
 
@@ -746,7 +769,8 @@ class DaemonServer:
         try:
             from .index import Index
             idx = Index.load(root) or Index(root, [])
-        except Exception:
+        except _DAEMON_BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not load daemon index for %s: %s", root, exc)
             idx = None
         with self._lock:
             self._indexes.setdefault(key, idx)
@@ -776,7 +800,8 @@ class DaemonServer:
             if hasattr(log, "_emit_direct"):
                 return log
             return getattr(log, "_log", None)
-        except Exception:
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.debug("Could not access log adapter: %s", exc)
             return None
 
     def _hook_active_sessions(self, root: Path, _action: str) -> list[str]:
@@ -873,7 +898,8 @@ class DaemonServer:
             try:
                 self._json(handler, 500,
                            {"error": f"{type(exc).__name__}: {exc}"})
-            except Exception:
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                logger.debug("Could not send daemon error response: %s", exc)
                 pass
 
     def _authorized(self, handler: BaseHTTPRequestHandler) -> bool:
@@ -1133,7 +1159,8 @@ class DaemonServer:
             if callable(emit):
                 try:
                     emit("blackboard_message", **msg.to_dict())
-                except Exception:
+                except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                    logger.debug("Could not emit blackboard message: %s", exc)
                     pass
 
     def _permission_relay(self, ws: WorkspaceSession,
@@ -1194,7 +1221,8 @@ class DaemonServer:
         def _send() -> None:
             try:
                 relay.send_prompt(prompt, callback_url=callback_url)
-            except Exception:
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                logger.debug("Could not send relay prompt: %s", exc)
                 pass
 
         spawn_thread_with_context(
@@ -1280,7 +1308,8 @@ class DaemonServer:
             ]
         try:
             emit("queue_updated", queue_len=len(redacted), queue=redacted)
-        except Exception:
+        except _DAEMON_BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not emit queue update: %s", exc)
             pass
 
     def _diff(self, ws: WorkspaceSession) -> tuple[int, Any]:
@@ -1293,7 +1322,8 @@ class DaemonServer:
                 from . import worktree as worktree_mod
                 diff = worktree_mod._git_raw(
                     root, ["diff", "HEAD", "--"])
-        except Exception:
+        except _DAEMON_BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not read worktree diff: %s", exc)
             diff = ""
         return 200, {
             "ok": True,
@@ -1403,7 +1433,8 @@ class DaemonServer:
             ws.auto_resume_rate_limits = enabled
             try:
                 ws.ctx.cfg.auto_resume_rate_limits = enabled
-            except Exception:
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug("Could not update auto-resume config: %s", exc)
                 pass
         return 200, {"ok": True, "session_id": ws.session_id,
                      "auto_resume_rate_limits": enabled}
@@ -1429,7 +1460,8 @@ class DaemonServer:
                     journal.append("rate_limit_resume",
                                    provider=ws.rate_limit_provider)
                     journal.close(status="paused_resumed")
-                except Exception:
+                except _DAEMON_BEST_EFFORT_ERRORS as exc:
+                    logger.debug("Could not record rate-limit resume: %s", exc)
                     pass
                 with self._lock:
                     if ws.state == "idle" and not self._cooldown_stop.is_set():
@@ -1500,7 +1532,8 @@ class DaemonServer:
                 project=Path(str(ws.project_root or ws.ctx.root or "")).name,
                 cost_usd=ws.cost_usd)
             notify_mod.dispatch_async(ws.ctx.cfg, note)
-        except Exception:
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.debug("Could not dispatch daemon notification: %s", exc)
             pass
 
     def _prompt_worker(self, session_id: str, task: str,
@@ -1516,7 +1549,8 @@ class DaemonServer:
         if getattr(cfg, "allow_steering", True):
             try:
                 cfg._steer = ws.steering_inbox
-            except Exception:
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug("Could not attach steering inbox to config: %s", exc)
                 pass
         # WP-5403b: only a clean, non-cancelled settle may auto-drain the queue.
         drained_cleanly = False
@@ -1585,7 +1619,8 @@ class DaemonServer:
                         resume_payload={"task": task, "apply": bool(apply_)})
                     ws.journal_wal_id = journal.wal_id
                     # A pause is intentionally non-terminal and remains discoverable.
-                except Exception:
+                except _DAEMON_BEST_EFFORT_ERRORS as exc:
+                    logger.debug("Could not record rate-limit pause: %s", exc)
                     pass
             else:
                 ws.state = "failed" if ws.background else "idle"
@@ -1598,7 +1633,8 @@ class DaemonServer:
             ws.last_activity = time.time()
             try:
                 cfg.__dict__.pop("_steer", None)
-            except Exception:
+            except (AttributeError, TypeError, KeyError) as exc:
+                logger.debug("Could not clear steering config: %s", exc)
                 pass
         # WP-5403b: auto-drain AFTER `_steer` is released so the next worker
         # owns it. Synchronize with `self._lock` and re-check cancel_event +
@@ -1615,7 +1651,8 @@ class DaemonServer:
     def _cancel(self, ws: WorkspaceSession) -> tuple[int, Any]:
         try:
             ws.ctx.cancel("cancelled")
-        except Exception:
+        except (AttributeError, OSError, RuntimeError, ValueError) as exc:
+            logger.debug("Could not cancel session context: %s", exc)
             pass
         ws.state = "idle"
         ws.last_activity = time.time()
@@ -1838,7 +1875,8 @@ def run_task_in_session(ctx, task: str, apply_: bool = True) -> dict:
     if idx is None:
         try:
             idx = index_mod.Index.load(root)
-        except Exception:
+        except _DAEMON_BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not load index for daemon session: %s", exc)
             idx = None
         if idx is None:
             idx = index_mod.Index(root, [])
@@ -1848,7 +1886,8 @@ def run_task_in_session(ctx, task: str, apply_: bool = True) -> dict:
     try:
         from . import events as events_mod
         events_mod.attach(client, events_mod.get(root, cfg))
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
+        logger.debug("Could not attach daemon event stream: %s", exc)
         pass
     agent = Agent(idx, client, cfg)
     tr = loop_mod.run_task(root, cfg, client, agent, idx, str(task),
