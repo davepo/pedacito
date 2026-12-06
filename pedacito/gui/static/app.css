@@ -1698,8 +1698,13 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 .img-gen-status { min-height: 1.2em; }
 .img-gen-status.ok { color: var(--success); }
 .img-gen-status.err { color: var(--danger, #e05d5d); }
+.img-gen-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
 .img-gen-preview { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius, 8px); background: var(--bg2, var(--panel)); align-items: center; }
 .img-gen-preview img { max-width: 100%; max-height: 50vh; border-radius: 6px; object-fit: contain; display: block; }
+.img-gen-preview img[hidden] { display: none; }
+.img-gen-preview .img-gen-tile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px; width: 100%; max-width: min(65vh, 560px); }
+.img-gen-preview .img-gen-tile-grid img { width: 100%; height: auto; max-height: none; border-radius: 0; object-fit: cover; }
+.img-gen-tile-grid[hidden] { display: none; }
 .img-gen-meta { display: flex; align-items: center; gap: 8px; width: 100%; }
 #imageGenBtn { padding: 4px 8px; font-size: 14px; line-height: 1; }
 /* Settings -> Profiles: the calibration line under each profile row. */

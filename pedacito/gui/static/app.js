@@ -3018,6 +3018,22 @@ function imageGenDialog() {
     type: 'text',
     placeholder: PDC.t('gui.image.negative_ph', null, 'Optional negative prompt (what to avoid)'),
   });
+  const seamlessGuidance = PDC.t(
+    'gui.image.seamless_guidance', null,
+    'seamless tileable texture, edge-to-edge, no visible borders or seams, repeating pattern, seamlessly wrapping edges');
+  const presetSel = h('select', { id: 'imgGenPreset' });
+  [
+    ['', PDC.t('gui.image.preset_none', null, 'None')],
+    ['seamless', PDC.t('gui.image.preset_seamless', null, 'Seamless tileable texture')],
+  ].forEach(([value, text]) => presetSel.appendChild(h('option', { value, text })));
+  presetSel.addEventListener('change', () => {
+    if (presetSel.value !== 'seamless') return;
+    const current = (promptEl.value || '').trim();
+    if (current.toLowerCase().indexOf('seamless tileable') >= 0
+        || current.toLowerCase().indexOf(seamlessGuidance.toLowerCase()) >= 0) return;
+    promptEl.value = (current ? current.replace(/[.,\s]+$/, '') + '. ' : '')
+      + seamlessGuidance;
+  });
   const profSel = h('select', { id: 'imgGenProfile' });
   if (imgProfiles.length) {
     imgProfiles.forEach((n) => {
@@ -3047,6 +3063,23 @@ function imageGenDialog() {
     spellcheck: false,
     placeholder: PDC.t('gui.image.out_ph', null, 'Optional save path (e.g. assets/hero.png)'),
   });
+  const tileChk = h('input', { id: 'imgGenTilePreview', type: 'checkbox' });
+  const tileGrid = h('div', { class: 'img-gen-tile-grid', id: 'imgGenTileGrid', hidden: true });
+  const tileImgs = [];
+  for (let i = 0; i < 4; i += 1) {
+    const tile = h('img', {
+      alt: PDC.t('gui.image.tile_preview_alt', null, '2x2 tiled texture preview'),
+    });
+    tileImgs.push(tile);
+    tileGrid.appendChild(tile);
+  }
+  const tileToggle = h('label', {
+    class: 'img-gen-toggle',
+    title: PDC.t('gui.image.tile_preview_title', null,
+      'Repeat the image 2x2 to check whether opposite edges meet without a seam'),
+  }, tileChk, h('span', {
+    text: PDC.t('gui.image.tile_preview', null, '2x2 tile preview'),
+  }));
 
   const statusEl = h('div', { class: 'img-gen-status muted small-text' });
   const previewWrap = h('div', { class: 'img-gen-preview', hidden: true });
@@ -3054,6 +3087,14 @@ function imageGenDialog() {
   const metaRow = h('div', { class: 'img-gen-meta' });
   const metaText = h('span', { class: 'mono small-text grow' });
   let lastRelPath = '';
+  let lastImageSrc = '';
+  const paintPreview = () => {
+    const tiled = !!tileChk.checked && !!lastImageSrc;
+    previewImg.hidden = tiled;
+    tileGrid.hidden = !tiled;
+    if (tiled) tileImgs.forEach((im) => { im.src = lastImageSrc; });
+  };
+  tileChk.addEventListener('change', paintPreview);
   const copyBtn = h('button', {
     type: 'button',
     class: 'small',
@@ -3073,6 +3114,7 @@ function imageGenDialog() {
   metaRow.appendChild(metaText);
   metaRow.appendChild(copyBtn);
   previewWrap.appendChild(previewImg);
+  previewWrap.appendChild(tileGrid);
   previewWrap.appendChild(metaRow);
 
   const field = (label, el) => h('label', { class: 'img-gen-field' },
@@ -3085,10 +3127,12 @@ function imageGenDialog() {
     h('div', { class: 'img-gen-grid' },
       field(PDC.t('gui.image.profile_label', null, 'Image profile'), profSel),
       field(PDC.t('gui.image.size_label', null, 'Size'), sizeSel),
+      field(PDC.t('gui.image.preset_label', null, 'Preset'), presetSel),
       field(PDC.t('gui.image.steps_label', null, 'Steps (optional)'), stepsEl),
       field(PDC.t('gui.image.seed_label', null, 'Seed (optional)'), seedEl),
     ),
     field(PDC.t('gui.image.out_label', null, 'Save path (optional)'), outEl),
+    tileToggle,
     statusEl,
     previewWrap,
   );
@@ -3115,6 +3159,7 @@ function imageGenDialog() {
     if (!isNaN(seedVal)) payload.seed = seedVal;
     const outVal = (outEl.value || '').trim();
     if (outVal) payload.output_path = outVal;
+    if (presetSel.value) payload.preset = presetSel.value;
 
     busy = true;
     statusEl.textContent = PDC.t('gui.image.generating', null, 'Generating image\u2026');
@@ -3135,9 +3180,14 @@ function imageGenDialog() {
       const lat = j.elapsed_s != null ? (Number(j.elapsed_s).toFixed(2) + 's') : '';
       const bits = [lastRelPath, dims, lat, j.model || ''].filter(Boolean);
       metaText.textContent = bits.join(' \u00B7 ');
-      previewImg.src = j.url + (j.url.indexOf('?') >= 0 ? '&' : '?') + '_t=' + Date.now();
+      const bust = (j.url.indexOf('?') >= 0 ? '&' : '?') + '_t=' + Date.now();
+      lastImageSrc = j.url + bust;
+      previewImg.src = lastImageSrc;
+      paintPreview();
       previewWrap.hidden = false;
-      statusEl.textContent = PDC.t('gui.image.done', { path: lastRelPath }, 'Saved to ' + lastRelPath);
+      let doneText = PDC.t('gui.image.done', { path: lastRelPath }, 'Saved to ' + lastRelPath);
+      if (j.vram_handoff) doneText += ' \u00B7 ' + j.vram_handoff;
+      statusEl.textContent = doneText;
       statusEl.className = 'img-gen-status ok small-text';
       refreshState();
     }).catch(() => {

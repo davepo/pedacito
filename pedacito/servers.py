@@ -285,6 +285,59 @@ def memory_badge(mem: dict | None = None) -> str:
             f"{ram.get('total_gb', 0):.1f} GB")
 
 
+def _host_is_loopback(host: str) -> bool:
+    """True for a loopback host name/address (localhost, 127.0.0.0/8, ::1)."""
+    text = str(host or "").strip().lower().strip("[]")
+    if not text:
+        return False
+    if text in ("localhost", "::1", "0.0.0.0"):
+        return True
+    if text.startswith("127."):
+        return True
+    return False
+
+
+def is_remote_server_url(base_url: str) -> bool:
+    """True when `base_url` is a network server on another machine.
+
+    A private-LAN endpoint is still "local" for lifecycle purposes
+    (`is_local_url`), but its GPU counters are not readable from this host.
+    Loopback addresses report hardware normally; any other host is remote."""
+    host = _host(base_url)
+    return bool(host) and not _host_is_loopback(host)
+
+
+def is_remote_server_state(state) -> bool:
+    """True when a probed server row points at a non-loopback host."""
+    if not isinstance(state, dict):
+        return False
+    return is_remote_server_url(str(state.get("base_url") or ""))
+
+
+def _hardware_unknown_label() -> str:
+    """The localized "remote server: hardware unknown" label, English-safe."""
+    try:
+        from . import i18n
+        return i18n.t("tui.servers.hardware_unknown")
+    except Exception:
+        return "remote server: hardware unknown"
+
+
+def hardware_label(mem: dict | None = None,
+                   states: list[dict] | None = None) -> str:
+    """The hardware summary, distinguishing unknown remote VRAM from zero.
+
+    A machine with no DRM/sysfs GPU counters reports `0.0 / 0.0 GB`; when at
+    least one configured server is remote (its VRAM cannot be read from this
+    host), that zero is not a real measurement. Report the localized
+    "remote server: hardware unknown" label instead."""
+    mem = mem or get_hardware_memory()
+    vram_total = float((mem.get("vram") or {}).get("total_gb", 0) or 0)
+    if vram_total <= 0 and any(is_remote_server_state(s) for s in states or ()):
+        return _hardware_unknown_label()
+    return memory_badge(mem)
+
+
 # --- configured servers -------------------------------------------------------
 
 def _provider_of(name: str, body) -> str:
@@ -459,7 +512,8 @@ def _models_from_payload(payload, kind: str = "") -> tuple[
     if isinstance(payload, list):
         entries = [m for m in payload if isinstance(m, dict)]
     elif isinstance(payload, dict):
-        for key in ("loaded_models", "resident_models", "models_loaded"):
+        for key in ("loaded_models", "resident_models", "models_loaded",
+                    "all_models_loaded"):
             value = payload.get(key)
             if isinstance(value, list):
                 for item in value:
@@ -540,17 +594,19 @@ def _models_from_payload(payload, kind: str = "") -> tuple[
     return ids, loaded, loading
 
 
-def _lemonade_pinned_models(root: str, headers: dict, left) -> list[str]:
-    """Loaded pinned model ids from Lemonade's `/v1/health`.
+def _lemonade_health_residents(root: str, headers: dict, left
+                               ) -> tuple[list[str], list[str]] | None:
+    """(resident ids, pinned ids) from Lemonade's health endpoint.
 
-    `/v1/models` lists every downloaded recipe and carries no pin flag; the
-    health endpoint's `all_models_loaded` entries do. One extra GET, inside
-    the probe's existing deadline, is the only way to know which residents
-    Pedacito's own evict handshake must leave alone. Best-effort: an older
-    build without the endpoint or a malformed body means "no pins known"."""
+    `/v1/models` lists every downloaded recipe and often carries no resident
+    flag; `/api/v1/health` (also spelled `/v1/health`) reports the authoritative
+    `all_models_loaded` array. Parsing it means the GUI/TUI rows show the real
+    resident set and Eject/Unload act on models that are actually in VRAM.
+    Returns None when the endpoint is absent/malformed, so a caller never
+    replaces a good `/v1/models` listing with an empty guess."""
     for path in ("/v1/health", "/api/v1/health"):
         if left() <= 0:
-            return []
+            return None
         try:
             resp = requests.get(root + path, headers=headers, timeout=left())
         except Exception:
@@ -561,17 +617,44 @@ def _lemonade_pinned_models(root: str, headers: dict, left) -> list[str]:
             payload = resp.json()
         except Exception:
             continue
+        if not isinstance(payload, dict) \
+                or "all_models_loaded" not in payload:
+            continue
+        raw = payload.get("all_models_loaded")
+        if isinstance(raw, dict):
+            raw = [raw]
+        if not isinstance(raw, list):
+            continue
+        loaded: list[str] = []
         pinned: list[str] = []
-        for entry in (payload.get("all_models_loaded") or []) \
-                if isinstance(payload, dict) else []:
-            if not isinstance(entry, dict) or not entry.get("pinned"):
+        for entry in raw:
+            if isinstance(entry, str):
+                name = entry
+                pin = False
+            elif isinstance(entry, dict):
+                name = (entry.get("model_name") or entry.get("id")
+                        or entry.get("model"))
+                pin = bool(entry.get("pinned"))
+            else:
                 continue
-            name = (entry.get("model_name") or entry.get("id")
-                    or entry.get("model"))
-            if name and str(name) not in pinned:
-                pinned.append(str(name))
-        return pinned
-    return []
+            if not name:
+                continue
+            text = str(name)
+            if text not in loaded:
+                loaded.append(text)
+            if pin and text not in pinned:
+                pinned.append(text)
+        return loaded, pinned
+    return None
+
+
+def _lemonade_pinned_models(root: str, headers: dict, left) -> list[str]:
+    """Loaded pinned model ids from Lemonade's health endpoint.
+
+    Kept as a small compatibility wrapper: the evict handshake only needs the
+    pins, while `_probe_server` also uses the resident set."""
+    parsed = _lemonade_health_residents(root, headers, left)
+    return parsed[1] if parsed is not None else []
 
 
 def _probe_server(server: dict, timeout: float = PROBE_TIMEOUT) -> dict:
@@ -689,8 +772,24 @@ def _probe_server(server: dict, timeout: float = PROBE_TIMEOUT) -> dict:
                     service = ""
                 if service.lower() in ("strata", "avalon"):
                     kind = service.lower()
-    pinned = (_lemonade_pinned_models(root, headers, left)
-              if online and kind in ("lemonade", "lemond") else [])
+    pinned: list[str] = []
+    if online and kind in ("lemonade", "lemond"):
+        parsed = _lemonade_health_residents(root, headers, left)
+        if parsed is not None:
+            health_loaded, pinned = parsed
+            # `all_models_loaded` is authoritative for residency. A model in
+            # the middle of loading is not resident yet, so keep it out of the
+            # loaded set even if the health body lists it optimistically.
+            loaded = [m for m in health_loaded if m not in loading]
+    elif online and kind in ("custom", "local"):
+        # A generic profile can point at Lemonade without a provider label.
+        # The health body's `all_models_loaded` identifies it (and supplies
+        # the residents `/v1/models` may have listed without markers).
+        parsed = _lemonade_health_residents(root, headers, left)
+        if parsed is not None:
+            kind = "lemonade"
+            health_loaded, pinned = parsed
+            loaded = [m for m in health_loaded if m not in loading]
     out = dict(server)
     out.update({
         "kind": kind,
@@ -701,9 +800,11 @@ def _probe_server(server: dict, timeout: float = PROBE_TIMEOUT) -> dict:
         "loaded_models": loaded,
         "loaded_model": loaded[0] if len(loaded) == 1 else "",
         "resident_models": loaded,
+        "all_models_loaded": loaded,
         "pinned_models": pinned,
         "loading_models": loading,
         "loaded": bool(loaded),
+        "remote": is_remote_server_url(base),
         "auth_required": bool(auth_required),
     })
     if not online:
@@ -1212,6 +1313,94 @@ def _evicted_servers_idle(states: list[dict], config) -> bool:
     return True
 
 
+def evict_resident_llms_for_image(server, image_model: str = "",
+                                  config=None, *, kind: str = "") -> dict:
+    """Evict resident non-image LLMs from the SAME server before image gen.
+
+    Lemonade serves chat recipes and image recipes from one process and one
+    GPU. A resident text LLM can hold enough VRAM that the next
+    ``/v1/images/generations`` request fails with an out-of-memory error. This
+    helper probes the target (or accepts an already-probed state row), keeps
+    the image model itself, pinned models and leased models, and unloads the
+    remaining residents through Lemonade's native ``/v1/unload`` (also spelled
+    ``/api/v1/unload``).
+
+    Returns ``{"ok", "applicable", "server", "kind", "evicted", "skipped",
+    "message"}``. A non-Lemonade server is an ok no-op: only Lemonade mixes
+    resident chat and image recipes on one endpoint. Never raises."""
+    state = server
+    if not (isinstance(state, dict) and state.get("base_url")):
+        try:
+            state = _resolve_server(server, config)
+        except Exception:
+            state = None
+    if not state:
+        return {"ok": True, "applicable": False, "server": str(server or ""),
+                "kind": "", "evicted": [], "skipped": [],
+                "message": "no local server to inspect"}
+    if kind:
+        state = {**state, "kind": kind}
+    if "loaded_models" not in state or "online" not in state:
+        try:
+            state = _probe_server(state)
+        except Exception as exc:
+            return {"ok": True, "applicable": False,
+                    "server": state.get("name") or state.get("base_url", ""),
+                    "kind": state.get("kind", ""), "evicted": [], "skipped": [],
+                    "message": f"could not probe the server: {exc}"}
+    kind_name = _kind_for("", str(state.get("kind") or state.get("provider")
+                                  or ""), str(state.get("base_url") or ""))
+    server_name = state.get("name") or _host(state.get("base_url", ""))
+    if kind_name not in ("lemonade", "lemond"):
+        return {"ok": True, "applicable": False, "server": server_name,
+                "kind": kind_name, "evicted": [], "skipped": [],
+                "message": "same-server LLM handoff is Lemonade-only"}
+    if not state.get("online"):
+        return {"ok": True, "applicable": False, "server": server_name,
+                "kind": kind_name, "evicted": [], "skipped": [],
+                "message": "server is offline"}
+    try:
+        from . import imagegen
+        is_image_id = imagegen.is_image_model
+    except Exception:                                  # pragma: no cover
+        is_image_id = lambda _mid: False               # noqa: E731
+    loaded = [str(m) for m in (state.get("loaded_models") or []) if m]
+    pinned = {str(m) for m in (state.get("pinned_models") or []) if m}
+    keep: list[str] = []
+    targets: list[str] = []
+    exact = str(image_model or "").strip()
+    for model_id in loaded:
+        if model_id == exact or is_image_id(model_id):
+            keep.append(model_id)
+        elif model_id in pinned:
+            keep.append(model_id)
+        elif _lease_protected(state, model_id, config):
+            keep.append(model_id)
+        else:
+            targets.append(model_id)
+    evicted: list[dict] = []
+    for model_id in targets:
+        evicted.append(unload_server_model(state, model_id, config))
+    unloaded = [str(r.get("model") or "") for r in evicted
+                if r.get("ok") and r.get("model")]
+    ok = all(bool(r.get("ok")) for r in evicted) if evicted else True
+    if unloaded:
+        message = (f"VRAM handoff: unloaded {', '.join(unloaded)} from "
+                   f"{server_name or 'Lemonade'} before generating")
+    elif keep:
+        message = ("VRAM handoff: no non-image LLM resident on the image "
+                   "server")
+    else:
+        message = "VRAM handoff: no resident LLM on the image server"
+    return {"ok": ok, "applicable": True, "server": server_name,
+            "kind": kind_name, "evicted": evicted, "skipped": keep,
+            "message": message}
+
+
+# A descriptive alias for callers that think in terms of "same server".
+evict_same_server_llms_for_image = evict_resident_llms_for_image
+
+
 def evict_other_local_servers(target_provider, config,
                               wait_seconds: float = DEFAULT_EVICT_WAIT,
                               poll: bool = True) -> dict:
@@ -1325,9 +1514,11 @@ def server_summary(config, timeout: float = PROBE_TIMEOUT,
     same shape as get_hardware_memory); omitted, the existing reader is used."""
     memory = memory or get_hardware_memory()
     states = list_server_states(config, timeout=timeout)
+    label = hardware_label(memory, states)
     return {"ok": True, "memory": memory, "hardware": memory,
             "vram": memory["vram"], "ram": memory["ram"],
-            "badge": memory_badge(memory),
+            "badge": label,
+            "hardware_label": label,
             "servers": states,
             "auto_evict_servers": bool(
                 _mapping_get(config, "auto_evict_servers", True))}
@@ -1336,10 +1527,11 @@ def server_summary(config, timeout: float = PROBE_TIMEOUT,
 def format_server_states(states: list[dict], mem: dict | None = None) -> str:
     """Plain-text server/hardware report for the TUI's /servers."""
     mem = mem or get_hardware_memory()
-    lines = ["Local servers", f"  hardware: {memory_badge(mem)}"]
+    lines = ["Local servers", f"  hardware: {hardware_label(mem, states)}"]
     if not states:
         lines.append("  (no local servers configured)")
         return "\n".join(lines)
+    vram_total = float((mem.get("vram") or {}).get("total_gb", 0) or 0)
     for state in states:
         status = "online" if state.get("online") else "offline"
         models = state.get("loaded_models") or []
@@ -1348,9 +1540,14 @@ def format_server_states(states: list[dict], mem: dict | None = None) -> str:
         lines.append(
             f"  {state.get('name') or '?'} [{state.get('kind') or 'custom'}] "
             f"{status}  {state.get('base_url', '')}")
+        if is_remote_server_state(state) and vram_total <= 0:
+            lines.append(f"    hardware: {_hardware_unknown_label()}")
         lines.append(f"    {loaded}")
         if loading:
             lines.append(f"    loading: {', '.join(loading)}")
+        pinned = state.get("pinned_models") or []
+        if pinned:
+            lines.append(f"    pinned: {', '.join(str(m) for m in pinned)}")
     return "\n".join(lines)
 
 
@@ -1732,10 +1929,13 @@ def select_prefix_affinity_server(servers: list[dict], *, prefix_sha: str,
 
 
 __all__ = [
-    "GIB", "PROBE_TIMEOUT", "configured_local_servers", "evict_other_local_servers",
-    "format_server_states", "get_hardware_memory", "is_local_url",
-    "list_server_states", "load_server_model", "memory_badge",
-    "normalize_url", "pin_server_model", "pull_model", "serve_model",
+    "GIB", "PROBE_TIMEOUT", "configured_local_servers",
+    "evict_other_local_servers", "evict_resident_llms_for_image",
+    "evict_same_server_llms_for_image", "format_server_states",
+    "get_hardware_memory", "hardware_label", "is_local_url",
+    "is_remote_server_state", "is_remote_server_url", "list_server_states",
+    "load_server_model", "memory_badge", "normalize_url",
+    "pin_server_model", "pull_model", "serve_model",
     "select_prefix_affinity_server", "server_summary",
     "unload_all_local_servers", "unload_server_model",
 ]

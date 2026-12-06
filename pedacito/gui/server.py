@@ -1946,6 +1946,9 @@ def _image_generate(q, body):
     prompt = str(body.get("prompt") or "").strip()
     if not prompt:
         return 400, {"ok": False, "detail": "Prompt is required."}
+    preset = str(body.get("preset") or "").strip()
+    if preset:
+        prompt = imagegen.apply_image_preset(prompt, preset)
     negative = str(body.get("negative_prompt") or "").strip()
     output_path = str(body.get("output_path") or "").strip() or None
     size = str(body.get("size") or "").strip()
@@ -1998,6 +2001,8 @@ def _image_generate(q, body):
         "elapsed_s": float(res.get("elapsed_s") or 0.0),
         "model": str(res.get("model") or ""),
         "profile": str(res.get("profile") or ""),
+        "vram_handoff": str(res.get("vram_handoff") or ""),
+        "retried": bool(res.get("retried")),
     }
 
 
@@ -3063,7 +3068,11 @@ def _server_payload(config, memory=None, fresh_memory=False) -> dict:
     out["hardware"] = snap
     out["vram"] = snap["vram"]
     out["ram"] = snap["ram"]
-    out["badge"] = servers.memory_badge(snap)
+    out["badge"] = out.get("hardware_label") or servers.memory_badge(snap)
+    out["hardware_label"] = servers.hardware_label(
+        snap, out.get("servers") or [])
+    out["remote_hardware_unknown"] = (
+        out["hardware_label"] != servers.memory_badge(snap))
     out["snapshot"] = snap
     # Availability rides this existing poll: no extra interval, no extra
     # network call, and hosted endpoints are classified before any matching.
