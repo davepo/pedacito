@@ -1266,6 +1266,51 @@ class SessionStore:
             self._conn.commit()
         return self.get_session(new_sid)  # type: ignore[return-value]
 
+    # -- legacy checkpoint import (read-only migration adapter) -------------
+    def import_legacy_checkpoint(self, *, task: str = "", reply: str = "",
+                                 messages: list[dict] | None = None,
+                                 mode: str = "ask", model: str = "",
+                                 profile: str = "", metadata: dict | None = None
+                                 ) -> SessionRecord:
+        """Re-record one legacy conversation checkpoint as a store session.
+
+        The migration path from `checkpoint.py`: a legacy
+        ``.pedacito/checkpoints/*.json`` record is read (never modified) and
+        re-recorded here, so `sessions`, `/tree` and resume treat it as
+        first-class history. The checkpoint's task becomes the session title
+        and first user turn, its stored messages become user/assistant turns,
+        and the final reply a trailing assistant turn. Returns the new session.
+        """
+        mode = str(mode or "ask").strip().lower() or "ask"
+        if mode not in SESSION_MODES:
+            mode = "ask"
+        title = (str(task or "").splitlines()[:1] or [""])[0][:200]
+        sess = self.create_session(title=title, mode=mode, metadata=metadata)
+        if str(task or "").strip():
+            self.append_turn(sess.session_id, "user", str(task or ""),
+                             model=str(model or ""),
+                             profile=str(profile or ""))
+        for m in list(messages or []):
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "").strip().lower()
+            content = m.get("content")
+            if isinstance(content, list):
+                content = "\n".join(
+                    str(p.get("text") or "") for p in content
+                    if isinstance(p, dict))
+            content = str(content or "")
+            if not content or role not in _TURN_ROLES:
+                continue
+            self.append_turn(sess.session_id, role, content,
+                             model=str(model or ""),
+                             profile=str(profile or ""))
+        if str(reply or "").strip():
+            self.append_turn(sess.session_id, "assistant", str(reply or ""),
+                             model=str(model or ""),
+                             profile=str(profile or ""))
+        return self.get_session(sess.session_id)  # type: ignore[return-value]
+
     # -- lockstep rewind ---------------------------------------------------
     def rewind(self, session_id: str, target_turn_id: str, *,
                restore_files: bool = True, force: bool = False) -> RewindResult:

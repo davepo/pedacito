@@ -1,4 +1,4 @@
-"""Read and search prior task session logs.
+"""Read and search prior task session history.
 
 Usage
 -----
@@ -7,13 +7,21 @@ Usage
     sessions.recent(root)                 # what has happened lately
     sessions.search(root, "retry")        # find a topic across runs
     sessions.read(root, "20260101-120000.md")
+    sessions.store_sessions(root)         # live view over SessionStore
 
-Logs live in `<root>/.pedacito/sessions/*.md` (written by
-`workspace.write_session`) and are not in the code index, so this module is the
-agent's read-only view of what previous runs asked, read, and changed. A run
-with no project root (the GUI's project-less mode, and anything else that
-passes `root=None`) keeps its logs in the per-user state folder instead:
+`SessionStore` (``session_store``) is the single source of truth for
+conversation/session history; this module is a read-only *view* over it
+(`store_sessions`) plus the legacy markdown-log reader that predates the
+store. Logs live in `<root>/.pedacito/sessions/*.md` (written by
+`workspace.write_session`) and are not in the code index. A run with no
+project root (the GUI's project-less mode, and anything else that passes
+`root=None`) keeps its logs in the per-user state folder instead:
 `sessions/global/` under `config.USER_STATE_DIR`.
+
+One retention model (see `RETENTION_MODEL`): `SessionStore.gc()` is the only
+authority over conversation history, while the legacy markdown logs and
+legacy conversation checkpoints are read here but never deleted, and the
+time-travel checkpoint DAG keeps its own quota accounting in `checkpoint_gc`.
 """
 
 from __future__ import annotations
@@ -30,6 +38,23 @@ GLOBAL_SESSIONS_SUBDIR = Path("sessions") / "global"
 MAX_LIST = 10
 MAX_HITS = 20
 MAX_READ_LINES = 200
+
+# The one retention model this module documents. SessionStore.gc() is the only
+# authority over conversation history; the legacy markdown logs and legacy
+# conversation checkpoints are historical records read here but never deleted;
+# the time-travel checkpoint DAG keeps its own quota accounting in
+# `checkpoint_gc`, independent of session retention.
+RETENTION_MODEL = (
+    "Retention is governed by a single model. SessionStore.gc() is the only "
+    "authority over conversation history: unpinned sessions older than "
+    "auto_archive_days are archived (pinned sessions are never touched), tool "
+    "output older than tool_output_gc_days is compacted to a short receipt, "
+    "and scratch logs older than scratch_max_age_days are removed. The legacy "
+    "markdown logs (.pedacito/sessions/*.md) and legacy conversation "
+    "checkpoints (.pedacito/checkpoints/*.json) are historical records this "
+    "module reads but never deletes; the time-travel checkpoint DAG has its "
+    "own quota accounting in checkpoint_gc, independent of session retention."
+)
 
 # Directories that never count toward "the workspace still has source":
 # vendored dependencies and build output. Hidden directories (.git,
@@ -86,6 +111,42 @@ def paths(root) -> list[Path]:
     if not d.exists():
         return []
     return sorted((p for p in d.glob("*.md") if p.is_file()), reverse=True)
+
+
+def store_sessions(root, *, limit: int = MAX_LIST, mode: str = "",
+                   include_archived: bool = False) -> list[dict]:
+    """A read-only view of the `SessionStore` sessions -- the single source of
+    truth for conversation history -- newest first. Each row is a plain,
+    redacted dict. Empty when the store cannot be opened or has no sessions.
+
+    This is the SessionStore-backed counterpart to `recent()` / `timeline()`'s
+    legacy markdown view: prefer it for live history, and fall back to the
+    markdown logs only for pre-SessionStore records.
+    """
+    from . import session_store
+    try:
+        with session_store.SessionStore(root) as store:
+            records = store.list_sessions(
+                limit=max(1, int(limit or MAX_LIST)),
+                mode=str(mode or ""),
+                include_archived=bool(include_archived))
+    except Exception:
+        return []
+    rows: list[dict] = []
+    for r in records:
+        rows.append({
+            "session_id": r.session_id,
+            "title": session_store.SessionStore._redact_always(r.title),
+            "mode": r.mode,
+            "active_branch": r.active_branch,
+            "pinned": r.pinned,
+            "archived": r.archived,
+            "git_branch": r.git_branch,
+            "pr_url": session_store.SessionStore._redact_always(r.pr_url),
+            "updated_at": r.updated_at,
+            "created_at": r.created_at,
+        })
+    return rows
 
 
 def _resolve(root, name: str) -> Path | None:
