@@ -327,14 +327,20 @@ STEP_SCHEMA = {
                                       "Empty for a normal foreground run.",
                        "maxLength": 16},
         "content": {"type": "string",
-                    "description": "For write/append: at most ~120 lines of file "
-                                   "text (large files are built chunk by chunk over "
-                                   "several steps). For todo: the full checklist, "
-                                   "one '- [ ]'/'- [x]' line per step. For "
-                                   "remember: the fact. For task: the question. "
-                                   "For mcp: a JSON object of tool arguments. "
-                                   "Empty otherwise.",
-                    "maxLength": 6000},
+                    "description": "For write/append: file text. The harness "
+                                   "splits an oversized payload into chunked "
+                                   "write/append calls itself; never minify or "
+                                   "compress code to fit. For todo: the full "
+                                   "checklist, one '- [ ]'/'- [x]' line per "
+                                   "step. For remember: the fact. For task: "
+                                   "the question. For mcp: a JSON object of "
+                                   "tool arguments. Empty otherwise.",
+                    # 8000 is the largest value that keeps STEP_SCHEMA a
+                    # "step-style" schema in LLMClient._schema_has_big_fields
+                    # (it used to force-close at 6000, turning a long write
+                    # into a silent partial payload). A longer payload is now
+                    # chunked by dispatch() or continued as a suffix.
+                    "maxLength": 8000},
         "prompt": {"type": "string",
                    "description": "For generate_image: what to draw. Empty "
                                   "otherwise.",
@@ -803,8 +809,8 @@ _FIELD_ACTION_FRAGMENTS = {
     ],
     "content": [
         (("write", "append"),
-         "For write/append: at most ~120 lines of file text (large files are "
-         "built chunk by chunk over several steps)."),
+         "For write/append: file text. A payload over the step budget is "
+         "chunked by the harness; never minify code to fit."),
         (("todo",), "For todo: the full checklist, one '- [ ]'/'- [x]' line "
                     "per step."),
         (("remember",), "For remember: the fact."),
@@ -4382,8 +4388,78 @@ def _policy_denied(cfg, capability: str, target: str, root=None) -> str:
     return ""
 
 
+def chunk_write_content(content: str, max_lines: int,
+                        max_chars: int = 0) -> list[str]:
+    """Split file text into deterministic write/append chunks.
+
+    Line boundaries are preferred so every chunk stays syntactically useful;
+    a chunk also breaks before the char budget would be exceeded. Empty
+    trailing lines are preserved once, so concatenating the chunks reproduces
+    the payload byte-for-byte (aside from the final newline tool_write adds)."""
+    text = str(content or "")
+    budget = max(1, int(max_lines or 1))
+    char_budget = max(0, int(max_chars or 0))
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return []
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_lines = 0
+    cur_chars = 0
+    for line in lines:
+        if cur and (cur_lines >= budget
+                    or (char_budget and cur_chars + len(line) > char_budget
+                        and cur_lines > 0)):
+            chunks.append("".join(cur))
+            cur, cur_lines, cur_chars = [], 0, 0
+        cur.append(line)
+        cur_lines += 1
+        cur_chars += len(line)
+    if cur:
+        chunks.append("".join(cur))
+    return chunks
+
+
+def tool_write_chunked(index, cfg, file: str, content: str,
+                       append: bool = False) -> str:
+    """Apply an oversized write/append payload as deterministic chunks.
+
+    This replaces the old hard refusal: a model that composed a complete file
+    should not lose the work (or be told to minify it) because one step's
+    budget is smaller than the file. The first chunk uses the requested verb
+    (replace for ``write``, append for ``append``) and every later chunk is an
+    append. Chunk failures are reported with the lines already written."""
+    budget = max(1, _as_int(getattr(cfg, "max_write_lines", 0), 0))
+    max_chars = max(1, _as_int(getattr(cfg, "max_write_chars", 200_000),
+                               200_000))
+    if len(content) > max_chars:
+        return (f"ERROR: this payload is {len(content):,} chars, over the "
+                f"{max_chars:,}-char file limit (max_write_chars). Split the "
+                "file into smaller files or raise max_write_chars; do not "
+                "minify the code.")
+    # Reserve a little room for the existing file when appending.
+    chunks = chunk_write_content(content, budget, max_chars)
+    if len(chunks) <= 1:
+        return tool_write(index, cfg, file, content, append=append)
+    verb = "append" if append else "write"
+    done = 0
+    note = ""
+    for i, chunk in enumerate(chunks):
+        use_append = append or i > 0
+        note = tool_write(index, cfg, file, chunk, append=use_append,
+                          chunked=True)
+        if note.startswith("ERROR"):
+            return (f"{note}\n[Chunked {verb}: {done}/{len(chunks)} chunk(s) "
+                    f"landed before the failure. Fix the error, then continue "
+                    f"with `append` -- do not re-write the whole file.]")
+        done += 1
+    return (note + f"\n[Chunked {verb}: applied {len(chunks)} chunks of at "
+                   f"most {budget} line(s)/{max_chars:,} chars each. Never "
+                   "minify code to fit a budget.]")
+
+
 def tool_write(index, cfg, file: str, content: str,
-               append: bool = False) -> str:
+               append: bool = False, chunked: bool = False) -> str:
     """Replace a whole file with `content` (or append it when `append` is
     true), backing the original up first. Gated by `allow_write` in dispatch.
 
@@ -4467,7 +4543,7 @@ def tool_write(index, cfg, file: str, content: str,
         return (f"ERROR: the resulting file is {len(text):,} chars, over the "
                 f"{max_chars:,} limit. Write a smaller file, or use edit "
                 "blocks.")
-    if existed and not append and original is not None:
+    if existed and not append and original is not None and not chunked:
         # Partial-rewrite guard, shared with the edit path's empty-SEARCH
         # whole-file replacement (edits.fragment_refusal): a `write` step can
         # only carry what the model actually composed; overwriting an existing
@@ -4533,11 +4609,10 @@ def tool_write(index, cfg, file: str, content: str,
             f"previous line(s)." if existed else f"CREATED {rel} ({n} lines).")
     budget = max(1, _as_int(getattr(cfg, "max_write_lines", 0), 0))
     if budget and n > budget:
-        return (note + f"\n[Chunking is ON: one write step may emit at most "
-                f"{budget} lines. This file needs more. Do NOT re-write the "
-                f"whole file. Instead choose `append` with the next "
-                f"<={budget} lines of {rel}; repeat `append` until complete, "
-                f"then choose `done`.]"
+        return (note + f"\n[This file has {n} lines; the per-step write budget "
+                f"is {budget} lines ({max_chars:,} chars). The payload landed "
+                "as harness-side chunks -- do NOT re-write or minify it. If "
+                "the file is still incomplete, `append` the next chunk.]"
                 + "\n[This overwrite was applied directly, without a review "
                 "page. Undo with `pedacito restore` if it was wrong.]"
                 + syntax)
@@ -7268,27 +7343,21 @@ def _dispatch_impl(index, cfg, step: dict, client=None, agent=None,
                              step.get("to", ""))
         if action == DELETE_ACTION:
             return tool_delete(index, cfg, step.get("file", ""))
-        # Refuse a write/append over one step's line budget: it can only have
-        # arrived as a truncated reply, and executing it would store half a
-        # file. Teach the chunked protocol instead.
+        # An oversized payload is not a refusal: split it deterministically
+        # into the same `write` + `append` calls the prompt teaches, so a
+        # complete file the model composed is never thrown away. The actual
+        # line/byte limits are reported instead of the misleading "token
+        # limit", and model-side minification is forbidden.
         budget = max(1, _as_int(getattr(cfg, "max_write_lines", 0), 0))
+        max_chars = max(1, _as_int(getattr(cfg, "max_write_chars", 200_000),
+                                   200_000))
         raw_content = step.get("content", "")
         content = raw_content if isinstance(raw_content, str) else ""
         nlines = len(content.splitlines())
-        if budget and nlines > budget:
-            if action == WRITE_ACTION:
-                advice = (f"first `write` the first <={budget} lines, then "
-                          f"`append` the next <={budget} lines, repeating "
-                          f"`append` until the file is complete.")
-            else:
-                advice = (f"`append` at most <={budget} lines now, then "
-                          f"`append` the next <={budget} lines, repeating until "
-                          f"the file is complete.")
-            return (f"ERROR: that `{action}` is {nlines} lines -- over the "
-                    f"{budget}-line budget for ONE step (max_write_lines). "
-                    f"Writing it in one message gets cut off at the token "
-                    f"limit. Do it in chunks instead: {advice} Choose `done` "
-                    f"only after every part of the task is written.")
+        if budget and (nlines > budget or len(content) > max_chars):
+            return tool_write_chunked(index, cfg, step.get("file", ""),
+                                      content,
+                                      append=action == APPEND_ACTION)
         return tool_write(index, cfg, step.get("file", ""), content,
                           append=action == APPEND_ACTION)
     return f"ERROR: unknown action '{action}'."

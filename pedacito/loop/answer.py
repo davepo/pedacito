@@ -30,6 +30,7 @@ from ..llm import (
     IMAGE_TOKENS_ESTIMATE,
     CancelledError,
     LLMError,
+    _always_thinks,
     _is_local_server,
     estimate_messages,
     estimate_tokens,
@@ -354,7 +355,8 @@ def answer_structured(agent, task: str, gathered: str,
         try:
             raw = agent.client.chat(
                 msgs, max_tokens=reply_room,
-                json_schema=STRUCTURED_SCHEMA, stream=False)
+                json_schema=STRUCTURED_SCHEMA, stream=False,
+                **edit_generation_thinking_off(agent))
         except CancelledError:
             raise
         except LLMError as e:
@@ -407,6 +409,54 @@ def emit_creative_mode(agent) -> None:
     except Exception:
         pass
 
+def edit_generation_thinking_off(agent) -> dict:
+    """Kwargs for an edit-generation call on an always-thinking model."""
+    try:
+        if _always_thinks(str(getattr(agent.cfg, "model", "") or "")):
+            return {"disable_thinking": True}
+    except Exception:
+        pass
+    return {}
+
+
+def recover_empty_answer(agent, task: str, gathered: str, stream: bool,
+                         brief: str, max_tokens: int | None,
+                         images: list[dict] | None, reply: str) -> str:
+    """Retry ONE empty visible answer that stopped at the output budget.
+
+    An always-thinking model can spend the whole reply on hidden reasoning
+    and return no visible text with `finish_reason=length`. Give it a larger
+    budget and an explicit "emit the edit block only" instruction, and record
+    `reasoning_only` telemetry so the run report names the cause.
+    """
+    if str(reply or "").strip():
+        return reply
+    if str(getattr(agent.client, "last_finish_reason", "") or "") != "length":
+        return reply
+    reasoning_chars = int(getattr(agent.client, "last_reasoning_chars", 0) or 0)
+    try:
+        agent._emit("reasoning_only", phase="answer",
+                    reasoning_chars=reasoning_chars,
+                    finish="length")
+    except Exception:
+        pass
+    base = int(max_tokens or getattr(agent.cfg, "max_tokens_answer", 0) or 0)
+    retry_tokens = max(base * 2, 2048)
+    ctx = int(getattr(agent.cfg, "context_tokens", 0) or 0)
+    if ctx > 0:
+        retry_tokens = min(retry_tokens,
+                           max(2048, ctx - int(getattr(
+                               agent.cfg, "reserve_tokens", 0) or 0)))
+    retry_brief = (brief.rstrip()
+                   + "\n\nCRITICAL: emit the edit block now, nothing else. "
+                     "Do not plan or explain; the block is the entire reply.")
+    print(f"[empty answer (finish 'length', {reasoning_chars:,} chars of "
+          f"hidden reasoning); retrying with max_tokens={retry_tokens} and "
+          "an edit-block-only instruction]", file=sys.stderr)
+    return agent._answer_rebuild(task, gathered, stream, retry_brief,
+                                 retry_tokens, images=images)
+
+
 def answer_inner(agent, task: str, gathered: str, stream: bool,
             system: str | None, max_tokens: int | None,
             include_edit_format: bool,
@@ -428,16 +478,22 @@ def answer_inner(agent, task: str, gathered: str, stream: bool,
         reply = agent._answer_continue(task, brief, stream, max_tokens)
         if reply is not None and (mode == "continue"
                                   or not _unusable_continuation(reply)):
-            agent.answer_mode_used = "continue"
-            agent._emit("answer", mode="continue",
-                       reply_chars=len(reply or ""))
-            return reply
+            reply = recover_empty_answer(
+                agent, task, gathered, stream, brief, max_tokens,
+                active_images, reply)
+            if str(reply or "").strip():
+                agent.answer_mode_used = "continue"
+                agent._emit("answer", mode="continue",
+                           reply_chars=len(reply or ""))
+                return reply
         if reply is not None:
             print("  [the continued answer was unusable; rebuilding the "
                   "answer prompt]", file=sys.stderr)
     agent.answer_mode_used = "rebuild"
     reply = agent._answer_rebuild(task, gathered, stream, brief, max_tokens,
                                  images=active_images)
+    reply = recover_empty_answer(agent, task, gathered, stream, brief,
+                                 max_tokens, active_images, reply)
     agent._emit("answer", mode="rebuild", reply_chars=len(reply or ""))
     return reply
 
@@ -1621,7 +1677,7 @@ def answer_continue(agent, task: str, brief: str, stream: bool,
         return agent._chat_needs(
             lambda m: agent.client.chat(
                 m, max_tokens=agent._answer_max_tokens(max_tokens),
-                stream=stream),
+                stream=stream, **edit_generation_thinking_off(agent)),
             msgs)
     except CancelledError:
         raise
@@ -1845,7 +1901,7 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
     return agent._chat_needs(
         lambda m: agent.client.chat(
             m, max_tokens=effective_reply,
-            stream=stream),
+            stream=stream, **edit_generation_thinking_off(agent)),
         [{"role": "system", "content": brief},
          {"role": "user", "content": user_content}])
 
@@ -1898,6 +1954,60 @@ def apply_structured(agent, reply: str, dry_run: bool, task: str = "",
             allowlist=allowlist)
     return results, reply
 
+def block_already_applied(agent, block) -> bool:
+    """True when the target file already holds this block's intended result.
+
+    A repair round that re-emits an edit whose effect is already on disk (a
+    gather-phase shell mutation, an earlier partial apply, or a retry after a
+    successful write) must be treated as success, not looped forever."""
+    rel = fileio.normalise_rel(getattr(block, "file", "") or "")
+    if not rel:
+        return False
+    path = Path(agent.index.root) / rel
+    if getattr(block, "delete", False):
+        return not path.exists()
+    try:
+        current = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    replace = str(getattr(block, "replace", "") or "")
+    search = str(getattr(block, "search", "") or "")
+    if not search.strip():
+        return bool(replace.strip()) and \
+            current.rstrip() == replace.rstrip()
+    # Anchored blocks cannot be compared without re-running the locator; an
+    # exact SEARCH miss + present REPLACE is still strong evidence.
+    if search and search not in current:
+        return bool(replace.strip()) and replace.rstrip() in current
+    return False
+
+
+def failure_already_applied(agent, reply: str, failure) -> bool:
+    if getattr(failure, "ok", False):
+        return False
+    for block in parse_edits(reply):
+        if _same_rel(block.file, failure.file) \
+                and block_already_applied(agent, block):
+            return True
+    return False
+
+
+def reply_was_cut(client) -> bool:
+    """True when the last reply stopped at the output budget (stream or
+    non-stream finish_reason=length)."""
+    return bool(getattr(client, "stream_truncated", False)) or \
+        str(getattr(client, "last_finish_reason", "") or "") == "length"
+
+
+def task_names_file(task: str, rel: str) -> bool:
+    """Whether the user's task names `rel` (so its failure is not optional)."""
+    name = fileio.normalise_rel(rel)
+    if not name:
+        return False
+    low = str(task or "").lower()
+    return name.lower() in low or Path(name).name.lower() in low
+
+
 def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None,
           task: str = "", gathered: str = "",
           backup_dir=None) -> tuple[list, str]:
@@ -1927,6 +2037,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
         max(1, int(getattr(agent.cfg, "max_tokens_answer", 40000))) * 4
     cont_rounds = 0
     empty_rounds = 0
+    last_cut_key: tuple = ()
     cont_cap = max(0, int(getattr(agent.cfg, "max_continuation_rounds", 0)
                           or 0))
     # Each continuation is a fresh conversation, so the source already seen
@@ -1940,7 +2051,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             cont_source = ("[earlier gathered source trimmed]\n"
                            + cont_source[-limit:])
         cont_source = f"SOURCE YOU REQUESTED\n\n{cont_source}\n\n"
-    while getattr(agent.client, "stream_truncated", False) \
+    while reply_was_cut(agent.client) \
             and cont_budget > 0 \
             and not agent._task_budget_exceeded("continuation"):
         cont_rounds += 1
@@ -1952,7 +2063,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
         done_files = {_norm_key(b.file) for b in parsed}
         # Drop the unfinished block at the cut-off point; the model is
         # about to re-emit it, and it would poison later repair rounds.
-        if getattr(agent.client, "stream_truncated", False):
+        if reply_was_cut(agent.client):
             trimmed = agent._trim_dangling_block(reply)
             if trimmed != reply:
                 print("[dropped the unfinished block at the cut-off "
@@ -2009,7 +2120,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
         if "NOTHING MORE" in more and not more_has_edits:
             break
         if not more_has_edits:
-            if getattr(agent.client, "stream_truncated", False):
+            if reply_was_cut(agent.client):
                 # The re-ask was also cut off: one escalated attempt, then stop.
                 empty_rounds += 1
                 if empty_rounds >= 2:
@@ -2024,10 +2135,19 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             break
         empty_rounds = 0
         reply = (reply.rstrip() + "\n\n" + more) if reply.strip() else more
+        # Stop after the SAME cut twice: re-asking an identical truncated
+        # suffix cannot produce a different result.
+        cut_key = (len(reply), reply[-160:]) if reply_was_cut(agent.client) \
+            else ()
+        if cut_key and cut_key == last_cut_key:
+            print("\n[the same continuation suffix was cut twice; stopping "
+                  "the continuation loop]", file=sys.stderr)
+            break
+        last_cut_key = cut_key
     # Trim a dangling tail the loop above did not (a truncated first
     # reply, or the last round when the budget ran out), so repair prompts
     # never echo half a block.
-    if getattr(agent.client, "stream_truncated", False):
+    if reply_was_cut(agent.client):
         reply = agent._trim_dangling_block(reply)
     # Post-edit check baseline: the findings these files ALREADY had
     # before this call touches them, so only new problems get fed back.
@@ -2060,6 +2180,42 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
         failures = [r for r in results if not r.ok]
         if not failures:
             break
+        # A repair whose intended final state is ALREADY on disk is a
+        # success. This stops the "already applied" loop after an earlier
+        # partial apply or a gather-phase write.
+        if not dry_run:
+            fixed = []
+            for r in results:
+                if not r.ok and failure_already_applied(agent, reply, r):
+                    fixed.append(Result(
+                        True, r.file,
+                        "already applied: the file already matches the "
+                        "intended final state", fuzzy=getattr(r, "fuzzy",
+                                                             False)))
+                else:
+                    fixed.append(r)
+            if any(not r.ok for r in results) and all(r.ok for r in fixed):
+                results = fixed
+                print("[repair skipped: the target already matches the "
+                      "intended final state]", file=sys.stderr)
+                break
+            results = fixed
+            failures = [r for r in results if not r.ok]
+            if not failures:
+                break
+        # After ONE failure, a file the user did not ask about is optional:
+        # do not keep spending repair rounds on it. Only narrow when at least
+        # one requested file still needs work (a generic "implement the
+        # project" task names none, so it keeps the normal path).
+        if _round >= 1:
+            named = [r for r in failures if task_names_file(task, r.file)]
+            if named and len(named) < len(failures):
+                skipped = sorted({r.file for r in failures
+                                  if not task_names_file(task, r.file)})
+                print(f"[repair skipping optional non-requested file(s) "
+                      f"after one failure: {', '.join(skipped)}]",
+                      file=sys.stderr)
+                failures = named
         if all("denied by policy" in str(r.message or "").lower()
                for r in failures):
             ev_log = getattr(agent, "events", None)

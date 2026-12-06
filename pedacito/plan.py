@@ -117,15 +117,15 @@ def requirement_titles(task: str, limit: int = 16) -> list[str]:
             reqs = reqs[1:]
     if len(reqs) < 2:
         return []
-    # A compact, unbulleted sentence can contain several connective verbs
-    # ("improve X, add Y, fix Z, and update tests") which the requirement
-    # ledger mistakes for independent tasks. Keep this short single-sentence
-    # shape together; explicit bullets and longer briefs still split.
+    # ONE unbulleted sentence is one requirement sentence, even when it
+    # contains commas ("improve X, add Y, fix Z, and update tests"). The
+    # requirement ledger sees those connective verbs as separate tasks, but
+    # splitting there fragments one coherent change. Explicit bullets,
+    # numbered lists, newlines and multiple sentences still split.
     compact = " ".join((task or "").split())
+    bulleted = bool(re.match(r"^\s*(?:[-*]|\d+[.)])\s+", task or ""))
     sentence_breaks = re.findall(r"[.!?](?:\s|$)", compact)
-    if (len(reqs) >= 4 and len(compact) <= 220
-            and "\n" not in (task or "")
-            and not re.match(r"^\s*(?:[-*]|\d+[.)])\s+", task or "")
+    if (not bulleted and "\n" not in (task or "").rstrip("\n")
             and len(sentence_breaks) <= 1):
         return []
     return [text for text, _terms in reqs][:limit]
@@ -242,7 +242,7 @@ def run_planned(root: Path, cfg, client, idx, task: str, *, apply: bool,
     titles, how = make_plan(task, idx, client, cfg, root)
     stamp = workspace.stamp()
     plan_path = Path(root) / ".pedacito" / "plans" / f"{stamp}.md"
-    loop.write_plan(plan_path, task, titles)
+    loop.write_plan(plan_path, task, titles, generated=(how == "planner"))
     loop.emit_plan_updated(plan_path, root=root, cfg=cfg, reason="created")
     if on_plan is not None:
         try:

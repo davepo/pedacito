@@ -428,7 +428,9 @@ def test_append_creates_then_grows_a_file(tmp_path):
     assert (tmp_path / "new.py").read_text(encoding="utf-8") == "a = 1\nb = 2\nc = 3\nd = 4\n"
 
 
-def test_oversized_append_is_told_to_split_the_append(tmp_path):
+def test_oversized_append_is_chunked_instead_of_refused(tmp_path):
+    """WP-8105: an over-budget payload is applied as deterministic
+    write/append chunks, never thrown away with a minification demand."""
     idx = _index(tmp_path)
     cfg = Config()
     cfg.allow_write = True
@@ -436,9 +438,9 @@ def test_oversized_append_is_told_to_split_the_append(tmp_path):
 
     obs = tools.dispatch(idx, cfg, {"action": "append", "file": "x.py",
                                     "content": "a\nb\nc"})
-    assert obs.startswith("ERROR") and "`append` at most" in obs
-    assert "first `write`" not in obs
-    assert not (tmp_path / "x.py").exists()
+    assert "Chunked append" in obs and "APPENDED" in obs
+    assert "minify" in obs
+    assert (tmp_path / "x.py").read_text(encoding="utf-8") == "a\nb\nc\n"
 
 
 def test_append_is_gated_by_allow_write(tmp_path):

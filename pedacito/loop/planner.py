@@ -60,7 +60,16 @@ def _is_investigation_task(task: str) -> bool:
 def _lint_plan_titles(root: Path, plan_path: Path) -> None:
     """Advisory check at loop start: a title bundling 2+ distinct edit verbs
     usually means several changes in one task, which blurs verification and
-    rollback. Warns on stderr and in the run log; never edits the plan."""
+    rollback. Warns on stderr and in the run log; never edits the plan.
+
+    Planner-generated plans are exempt: the planner's titles are already the
+    split, and warning that its own wording "bundles changes" is noise."""
+    try:
+        raw = plan_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        raw = ""
+    if PLANNER_GENERATED_MARKER in raw:
+        return
     for ln in _loop_attr("read_plan", read_plan)(plan_path):
         m = _loop_attr("_is_unchecked", _is_unchecked)(ln)
         if not m:
@@ -461,7 +470,11 @@ def archive_plan(path: Path, root: Path, reason: str = "superseded") -> Path | N
     return dest
 
 
-def write_plan(path: Path, goal: str, titles: list[str]) -> None:
+PLANNER_GENERATED_MARKER = "> planner-generated: one title = one intended change"
+
+
+def write_plan(path: Path, goal: str, titles: list[str],
+               generated: bool = False) -> None:
     """Write a fresh plan file: the goal text plus one unchecked task per
     title.
 
@@ -469,8 +482,14 @@ def write_plan(path: Path, goal: str, titles: list[str]) -> None:
     line, continuation lines get a `> ` quote prefix so they can never parse
     as task lines. The resume path reads it back with ``read_plan_goal`` --
     workers on a resumed run otherwise see no goal at all.
+
+    ``generated=True`` marks a model-planned list; the bundle lint is skipped
+    for those titles because the planner already splits on its own rules and
+    a compound-sounding title can still be one cohesive change.
     """
     body = [PLAN_HEADER.rstrip()]
+    if generated:
+        body.append(PLANNER_GENERATED_MARKER)
     gl = (goal or "").strip()
     if gl:
         first, *rest = gl.splitlines()

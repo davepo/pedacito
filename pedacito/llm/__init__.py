@@ -25,6 +25,7 @@ from . import caching as _caching
 from . import routing as _routing
 
 BudgetExceeded = _errors.BudgetExceeded
+BudgetExhausted = _errors.BudgetExhausted
 CHARS_PER_TOKEN = _tokens.CHARS_PER_TOKEN
 CONNECT_HELP = _client.CONNECT_HELP
 CallTiming = _streaming.CallTiming
