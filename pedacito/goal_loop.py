@@ -16,12 +16,14 @@ OS-sandbox gate is enforced before the first iteration.
 from __future__ import annotations
 
 import hashlib
+import re
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from . import fileio
 from . import session_ctx
 
 __all__ = [
@@ -101,13 +103,67 @@ def _gate_report_text(report: str, limit: int = 1200) -> str:
 
 def _goal_met(green: bool, task_ok: bool, verifier_met: bool | None, tr) -> bool:
     """The goal holds when every deterministic gate is green and nothing
-    objected: an already-satisfied condition needs no edits to land."""
+    objected: an already-satisfied condition needs no edits to land. A task
+    that left edit clauses unaccepted is never a met goal (WP-8103): the work
+    is provably incomplete even when the gates are green."""
     if not green:
+        return False
+    if tr is not None and getattr(tr, "unaccepted", None):
         return False
     if task_ok or verifier_met is True:
         return True
     return (verifier_met is not False and tr is not None
             and getattr(tr, "ok", None) is not False)
+
+
+# ---------------------------------------------------------------------------
+# Exact-path verification (WP-8103)
+# ---------------------------------------------------------------------------
+# A token that names a real file: leading path chars plus a known extension.
+_GOAL_PATH_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_./\\-])([A-Za-z0-9_][A-Za-z0-9_./\\-]*\.\w{1,8})(?!\w)")
+
+# Harness/plan files that must never satisfy (or fail) a path condition: a
+# `grep` hit in PLAN.md is the task's own prose, not the product.
+_GOAL_HARNESS_BASENAMES = {"plan.md", "todo.md"}
+
+
+def _is_goal_harness_path(rel: str) -> bool:
+    key = fileio.path_key(rel)
+    return key.startswith(".pedacito/") or key in _GOAL_HARNESS_BASENAMES
+
+
+def verify_goal_paths(root, condition: str) -> tuple[bool, str]:
+    """Deterministic exact-path verification for file-existence/content goals.
+
+    A `/goal` condition that names a file path is checked against THAT exact
+    path with a ``stat``/``read`` -- never by a broad ``grep`` that could
+    match PLAN.md or an unrelated file. A named path that is missing, or that
+    cannot be read, fails the check (honest, fail-closed). PLAN.md, todo.md
+    and ``.pedacito/`` files are harness state and are never treated as the
+    target of a path condition.
+
+    Returns ``(met, reason)``; ``met`` is True when every named path exists
+    and is readable, or when the condition names no path."""
+    reasons: list[str] = []
+    seen: set[str] = set()
+    for m in _GOAL_PATH_TOKEN_RE.finditer(condition or ""):
+        rel = fileio.normalise_rel(m.group(1))
+        key = fileio.path_key(rel)
+        if not rel or key in seen:
+            continue
+        seen.add(key)
+        if _is_goal_harness_path(rel):
+            continue
+        p = Path(root) / rel
+        if not p.is_file():
+            reasons.append(f"{rel}: does not exist")
+            continue
+        try:
+            p.read_bytes()
+        except OSError as exc:
+            reasons.append(f"{rel}: could not be read ({exc})")
+    return (not reasons, "; ".join(reasons))
 
 
 def _iteration_cost(tr, client) -> float:
@@ -156,6 +212,11 @@ def _run_deterministic_gates(root, cfg, idx, spec: GoalSpec,
             if desc and desc != "no test command detected":
                 reasons.append(f"tests: {desc[:800]}")
             reasons.append(f"tests:\n{out[:800]}")
+
+    # WP-8103: exact-path verification for file-existence/content goals.
+    path_ok, path_reason = verify_goal_paths(root, spec.condition)
+    if not path_ok:
+        reasons.append(f"path: {path_reason}")
 
     green = not reasons
     digest = _fingerprint("\n".join(reasons))

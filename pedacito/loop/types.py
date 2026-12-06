@@ -363,6 +363,19 @@ class TaskResult:
     # SessionStore turns so `/rewind` restores files in lockstep.
     checkpoint_id: str = ""
     pre_checkpoint_id: str = ""
+    # WP-8103: `applied` is strictly "at least one edit Result.ok"; `settled`
+    # means ANY work landed (edit results OR gather-phase write/move/delete
+    # mutations); `no_change_needed` means the task correctly concluded that
+    # no change was required (an honest no-op, not a silent skip). `settled`
+    # is None by default and falls back to `applied` in `__post_init__`, so a
+    # caller that constructs a TaskResult with only the legacy `applied` flag
+    # (mocks, out-of-tree consumers) keeps the old "work landed" reading.
+    settled: bool | None = None
+    no_change_needed: bool = False
+
+    def __post_init__(self):
+        if self.settled is None:
+            self.settled = bool(self.applied)
 
 
 def _snapshot_stats(client) -> dict:

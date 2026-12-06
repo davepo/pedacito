@@ -386,6 +386,16 @@ CODEMOD_ACTION = "codemod"
 WRITE_ACTIONS = (WRITE_ACTION, APPEND_ACTION)
 MUTATING_ACTIONS = WRITE_ACTIONS + (MOVE_ACTION, DELETE_ACTION, UNDO_ACTION)
 
+# Binary asset extensions a text `write`/`append` can never legitimately
+# produce (WP-8103): a model writing "placeholder text" into a .png/.wasm/.pdf
+# corrupts a binary asset the task asked for. Text writes to these are refused;
+# use the binary-producing tool (e.g. `generate_image`) instead.
+BINARY_ASSET_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".ico", ".gif", ".bmp",
+    ".wav", ".mp3", ".ogg", ".flac", ".pdf", ".zip", ".wasm",
+    ".ttf", ".otf", ".woff", ".woff2",
+})
+
 # Always-on navigation actions. Dynamic tool pruning never removes these:
 # a small model must always be able to read, locate, outline and check usages.
 CORE_ACTIONS = frozenset({
@@ -4306,6 +4316,14 @@ def _task_allowlist_error(index, cfg, rel: str, verb: str) -> str:
     reads = getattr(cfg, "_task_reads", None)
     if reads is None:
         return ""                  # no gather ever armed the ledger
+    # WP-8103: a hard-deny path ("do not modify <path>") outranks the
+    # allowlist: even a read/title-named file may not be written.
+    deny = {fileio.path_key(p)
+            for p in (getattr(cfg, "_task_deny", None) or ())}
+    if fileio.path_key(rel) in deny:
+        return (f"ERROR: {verb} of {rel} blocked: the task forbids modifying "
+                "this file (\"do not modify\"). It may not be written even "
+                "though it was read or named.")
     allowed = {fileio.path_key(p)
                for p in (getattr(cfg, "_task_allowlist", None) or ())}
     allowed |= {fileio.path_key(p) for p in reads}
@@ -4390,6 +4408,16 @@ def tool_write(index, cfg, file: str, content: str,
         return ("ERROR: write needs non-empty `content` (the complete new file "
                 "text). To change part of a file, use search/replace edit blocks "
                 "in your answer instead.")
+    # WP-8103: a text write/append can never produce a binary asset; refusing
+    # here stops a 130-byte placeholder text file from masquerading as a PNG
+    # (or a truncated script as a .wasm/.woff2) and later passing an
+    # existence/content check.
+    suffix = Path(rel).suffix.lower()
+    if suffix in BINARY_ASSET_EXTS:
+        return (f"ERROR: {verb} refuses {rel}: it is a binary {suffix} asset, "
+                "which text `write`/`append` cannot produce. Use the "
+                "binary-producing tool for this format (e.g. `generate_image` "
+                "for images) instead of writing text into a binary path.")
     root = Path(index.root).resolve()
     path = (root / rel).resolve()
     try:

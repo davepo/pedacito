@@ -749,6 +749,16 @@ def coverage_intents(agent, reqs) -> list[dict]:
     coverage warning stays advisory)."""
     intents: list[dict] = []
     seen: set[tuple[str, str]] = set()
+    # WP-8103: a coverage follow-up may only target a file the task is allowed
+    # to modify (its title, its reads, its own creations) minus hard-deny
+    # paths. An out-of-scope follow-up (a clause that resolved to a foreign
+    # file) is dropped, not chased.
+    try:
+        allowlist = agent._write_allowlist()
+    except Exception:
+        allowlist = None
+    allowed_keys = ({fileio.path_key(p) for p in allowlist}
+                    if allowlist is not None else None)
 
     def add(rel: str, symbol: str, change: str, clause: str) -> None:
         # A code clause must not be "fixed" by editing a prose document.
@@ -762,6 +772,12 @@ def coverage_intents(agent, reqs) -> list[dict]:
         if _is_prose_doc(rel) and not _clause_names_file(rel, clause):
             return
         if not rel:
+            return
+        # Out-of-scope: a file outside the task write allowlist must not be
+        # edited by a coverage follow-up (a new file is still allowed: the
+        # allowlist only gates existing files).
+        if allowed_keys is not None and fileio.path_key(rel) not in allowed_keys \
+                and (agent.index.root / rel).is_file():
             return
         key = (fileio.path_key(rel), fileio.path_key(symbol))
         if key in seen:
@@ -2548,7 +2564,9 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
 
 def write_allowlist(agent):
     """Normalised paths this task may modify when cfg.auto_allowlist is
-    on: the files its title names plus the files gather actually read.
+    on: the files its title names, the files gather actually read, and the
+    files gather already created (write/append/move/delete), MINUS the
+    hard-deny paths the task forbids ("do not modify <path>", WP-8103).
     New creations stay allowed (apply_edits only gates existing files).
     None disables the gate."""
     if not getattr(agent.cfg, "auto_allowlist", False):
@@ -2558,6 +2576,17 @@ def write_allowlist(agent):
         return None          # no gather ever armed the ledger
     allowed = set(getattr(agent.cfg, "_task_allowlist", None) or ())
     allowed |= set(reads)
+    # Task-created paths: a file this task itself wrote during gather is by
+    # definition in scope, even if no later read re-armed the ledger.
+    allowed |= {fileio.normalise_rel(m)
+                for m in (getattr(agent.cfg, "_task_mutations", None) or ())
+                if m}
+    # Hard-deny paths outrank everything: a task that says "do not modify X"
+    # must never write X, even if it read X.
+    deny = {fileio.path_key(p)
+            for p in (getattr(agent.cfg, "_task_deny", None) or ())}
+    if deny:
+        allowed = {p for p in allowed if fileio.path_key(p) not in deny}
     return allowed
 
 def resolve_symbol_anchors(agent, edits: list) -> tuple[list, list]:

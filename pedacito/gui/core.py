@@ -2269,6 +2269,11 @@ class State:
         # preview or the write step.
         rv_args["diffs"] = review_mod.filter_sensitive_diffs(
             rv_args.get("diffs") or [])
+        # WP-8103: collapse canonical-path duplicates (./a.py vs a.py) with
+        # their hunks merged in order, so the page shows one entry per file
+        # and the sign-off writes the union of every hunk exactly once.
+        rv_args["diffs"], dup_errors = review_mod.dedupe_review_diffs(
+            rv_args["diffs"])
         with self.lock:
             self._rid += 1
             rv = Review(self._rid, **rv_args)

@@ -107,6 +107,25 @@ def _is_noop(reply: str) -> bool:
     return any(p in low for p in _NOOP_PHRASES)
 
 
+def _settled_for_plan(tr, plan_rel: str = "") -> tuple[bool, str]:
+    """Whether a plan task's work justifies ticking it done (WP-8103).
+
+    Refused when nothing landed -- ``edits_ok == 0``: no successful edit
+    Result AND no gather-phase file mutation -- or when the ONLY modified file
+    is the plan file itself (harness state, never product work). Returns
+    ``(ok, reason)`` so a caller can report exactly why a task is not done."""
+    ok_edits = [r for r in (getattr(tr, "results", None) or [])
+                if getattr(r, "ok", False)]
+    changed = list(getattr(tr, "changed", None) or [])
+    plan_key = fileio.path_key(plan_rel) if plan_rel else ""
+    non_plan = [f for f in changed if fileio.path_key(f) != plan_key]
+    if changed and not non_plan:
+        return False, f"the only modified file was the plan file ({plan_rel})"
+    if not ok_edits and not non_plan:
+        return False, "no successful edits or file changes landed (edits_ok == 0)"
+    return True, ""
+
+
 def _structured_files(reply: str) -> list[str]:
     """The normalised file paths a structured-mode reply touches (from its
     intents and edits); [] when it is not a strict structured object. Used for
@@ -2035,7 +2054,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
         if not landed2:
             _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr2)
             return tr
-        landed1 = tr.applied and (any(r.ok for r in tr.results) or bool(getattr(tr, "changed", None)))
+        landed1 = getattr(tr, "settled", tr.applied) and (any(r.ok for r in tr.results) or bool(getattr(tr, "changed", None)))
         # Keep the first attempt only when it landed a GREEN result and the
         # escalated one came back red; otherwise the stronger model's work
         # wins (it was asked precisely because the first verdict was broken).
@@ -2050,7 +2069,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
         # the SAME client and budgets with the edit style flipped: a model
         # stuck on exact-quote SEARCH blocks often lands SYMBOL splices, and
         # vice versa. Green runs never reach this branch.
-        landed1 = tr.applied and (any(r.ok for r in tr.results) or bool(getattr(tr, "changed", None)))
+        landed1 = getattr(tr, "settled", tr.applied) and (any(r.ok for r in tr.results) or bool(getattr(tr, "changed", None)))
         if getattr(tr, "tests_ok", None) is True:
             return tr                     # green: nothing to recover
         if landed1 and getattr(tr, "tests_ok", None) is not False:
@@ -2078,7 +2097,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
                                  base_idx, task, **kw)
         finally:
             cfg.edit_style = style
-        landed2 = tr2.applied and (any(r.ok for r in tr2.results) or bool(getattr(tr2, "changed", None)))
+        landed2 = getattr(tr2, "settled", tr2.applied) and (any(r.ok for r in tr2.results) or bool(getattr(tr2, "changed", None)))
         if not landed2:
             _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr2)
             return tr                     # the retry landed nothing: keep first
@@ -2087,8 +2106,10 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
             _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr2)
             return tr                     # both proven red: keep the first
         return tr2
-    if esc is client or (tr.applied
-                         and (any(r.ok for r in tr.results) or bool(getattr(tr, "changed", None)))):
+    if esc is client or bool(getattr(tr, "settled", False)
+                             or (getattr(tr, "applied", False)
+                                 and (any(r.ok for r in tr.results)
+                                      or bool(getattr(tr, "changed", None))))):
         return tr
     if any(r.ok for r in tr.results) and not apply:
         return tr                      # a dry run that produced a valid diff
@@ -2534,19 +2555,30 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                 print("  [atomic_edits: backups are off, so the partial "
                       "changes could not be rolled back]", file=sys.stderr)
     applied = False
+    settled = False
+    no_change_needed = False
     if review:
         if not parse_edits(reply):
             print("\n  The model proposed no edits.", file=sys.stderr)
         results = _loop_attr("_review", _review)(root, results, task, cfg, backup_dir, when,
                           clauses=clauses, clause_texts=clause_texts)
         applied = any(r.ok and "applied" in r.message for r in results)
+        settled = applied
     else:
         _loop_attr("_report", _report)(results, dry_run=not apply)
-        # `applied` means "at least one edit landed", not "apply mode was
-        # on": a run whose every block failed wrote nothing (BUG-212).
-        # Gather-phase mutations count as landed work too.
-        applied = bool(apply and (any(r.ok for r in results) or gather_mut))
-        if apply and results and not applied:
+        # WP-8103: `applied` is strictly "at least one edit Result.ok" --
+        # NOT "apply mode was on" and NOT "a gather-phase write landed". A
+        # run whose every block failed wrote nothing (BUG-212); a run whose
+        # work all landed through gather write/append/move/delete tools is
+        # `settled` but not `applied`. Gather-phase mutations are counted
+        # into `settled` (and `changed`, below) so they are not lost from
+        # task accounting.
+        applied = bool(apply and any(r.ok for r in results))
+        settled = bool(apply and (any(r.ok for r in results) or gather_mut))
+        no_change_needed = bool(
+            apply and not settled
+            and _loop_attr("_is_noop", _is_noop)(reply))
+        if apply and results and not settled:
             print(f"\n[NOTHING APPLIED: all {len(results)} edit target(s) "
                   "failed; zero files were changed]", file=sys.stderr)
             workspace.log_event(
@@ -2554,7 +2586,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                       "failed", "ERROR")
 
     changed: list[str] = []
-    if applied:
+    if settled:
         reindex: list[str] = []
         for r in results:
             if not r.ok:
@@ -2582,7 +2614,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                 changed.append(rel)
         agent.index = idx
 
-    if applied and changed and int(getattr(cfg, "refresh_summaries", 0) or 0):
+    if settled and changed and int(getattr(cfg, "refresh_summaries", 0) or 0):
         try:
             from .. import roles as roles_mod
             index_mod.refresh_summaries(
@@ -2650,6 +2682,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                                         or ""),
                       clauses=clauses, clause_texts=clause_texts,
                       unaccepted=unaccepted, ok=task_ok,
+                      settled=settled, no_change_needed=no_change_needed,
                       schema_rejections=list(
                           getattr(agent, "schema_rejections", None) or []))
 
@@ -2942,6 +2975,7 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
     ratchet_skip: list[str] = []      # loop state the green ratchet must undo
     # The plan file is harness state: only the loop ticks its boxes, so the
     # model may not write it through any tool or edit block.
+    plan_rel = ""
     try:
         plan_rel = plan_path.resolve().relative_to(Path(root).resolve()).as_posix()
         if plan_rel not in cfg.protected_paths:
@@ -3515,10 +3549,13 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
             continue
 
         ok_edits = [r for r in tr.results if r.ok]
-        if (hasattr(cfg, "_plan_landed_edits") and tr.applied
+        if (hasattr(cfg, "_plan_landed_edits") and getattr(tr, "settled", tr.applied)
                 and (ok_edits or tr.changed)):
             cfg._plan_landed_edits = True
-        if not tr.applied or not (ok_edits or tr.changed):
+        # WP-8103: a task is settled when any work landed (an edit Result.ok
+        # OR a gather-phase mutation); `applied` alone (any edit Result.ok)
+        # would drop gather-only runs from the done path.
+        if not getattr(tr, "settled", tr.applied) or not (ok_edits or tr.changed):
             if task != _REMEDIATION_TITLE and _loop_attr("_declares_incomplete", _declares_incomplete)(tr.reply):
                 # A reply describing work still required is never a no-op,
                 # even if it incidentally contains "already". The deferred
@@ -3956,7 +3993,7 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
             _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
             continue
 
-        if tr.applied and tr.changed:
+        if getattr(tr, "settled", tr.applied) and tr.changed:
             # Mark earlier notes stale so later tasks do not trust pre-edit
             # reports. Structured list, no reply prose: the model can re-read
             # a file, but tokens spent re-summarising the change are wasted.
@@ -4051,6 +4088,21 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
             workspace.log_event(
                 root, f"verification red on task '{task[:60]}': ticked done "
                       f"with the last gate round red", "WARN")
+
+        # WP-8103: even a settled task is refused the done tick when its only
+        # product was a plan-file change, or when nothing actually landed.
+        settle_ok, settle_why = _loop_attr("_settled_for_plan", _settled_for_plan)(
+            tr, plan_rel)
+        if not settle_ok:
+            print(f"  [task not ticked done: {settle_why}]", file=sys.stderr)
+            workspace.log_event(
+                root, f"task '{task[:60]}' not ticked done: {settle_why}",
+                "ERROR")
+            failed += 1
+            if stop_on_fail:
+                break
+            _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+            continue
 
         mark_green(attempted, task)
         _loop_attr("mark_done", mark_done)(plan_path, task, notify=plan_changed)

@@ -185,8 +185,8 @@ def _run_contestant(root, sandbox: Path, cfg, provider: str, model: str,
         seconds = float(stats.get("seconds", 0.0) or 0.0)
         out_tok = int(stats.get("completion_tokens", 0) or 0)
         rec.update({
-            "ok": bool(tr.applied and (any(r.ok for r in tr.results)
-                                       or tr.changed)),
+            "ok": bool(getattr(tr, "settled", tr.applied)
+                       and (any(r.ok for r in tr.results) or tr.changed)),
             "files_changed": changed,
             "diff": "\n".join(d["diff"] for d in diffs if d.get("diff")),
             "elapsed_sec": round(time.time() - started, 2),

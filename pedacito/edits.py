@@ -91,10 +91,12 @@ BLOCK_RE = re.compile(
 )
 
 # Optional anchor suffix on the FILE header: "path LINES 40-60" replaces that
-# 1-based inclusive line range with the REPLACE body (SEARCH ignored);
+# 1-based inclusive line range with the REPLACE body (SEARCH ignored); a bare
+# "path LINES 40" is accepted as the single-line range LINES 40-40 (WP-8103);
 # "path SYMBOL name" replaces that definition (resolved to lines by the agent).
 _ANCHOR_RE = re.compile(
-    r"^(?P<path>.*?)[ \t]+(?:LINES[ \t]+(?P<start>\d+)[ \t]*-[ \t]*(?P<end>\d+)"
+    r"^(?P<path>.*?)[ \t]+(?:LINES[ \t]+(?P<start>\d+)"
+    r"(?:[ \t]*-[ \t]*(?P<end>\d+))?"
     r"|SYMBOL[ \t]+(?P<symbol>\S+))[ \t]*$",
     re.IGNORECASE,
 )
@@ -438,7 +440,8 @@ def parse_edits(text: str, discards: list | None = None) -> list[Edit]:
         if am:
             raw_file = am.group("path").strip()
             if am.group("start"):
-                a, b = int(am.group("start")), int(am.group("end"))
+                # A bare `LINES N` (no `-M`) is a single-line range N-N.
+                a, b = int(am.group("start")), int(am.group("end") or am.group("start"))
                 lines_anchor = (min(a, b), max(a, b))
             else:
                 symbol_anchor = am.group("symbol").strip()
@@ -604,6 +607,29 @@ def _line_span(text: str, start: int, end: int) -> tuple[int, int] | None:
         return None
     off = sum(len(x) for x in lines[:start - 1])
     return off, off + sum(len(x) for x in lines[start - 1:end])
+
+
+def _clamp_line_range(a: int, b: int, total: int) -> tuple[int, int] | None:
+    """Clamp an anchored ``LINES a-b`` range to a file's real line count,
+    fixing the two off-by-one shapes small models produce (WP-8103):
+
+    * ``LINES N`` (parsed as N-N) already collapses to a single line;
+    * ``LINES 1-(N+1)`` on an N-line file counts the trailing newline as an
+      extra line and is clamped to ``1-N``.
+
+    Returns ``(a, b)`` clamped into ``[1, total]``, or None when the range is
+    still out of bounds (a real stale anchor, not a trailing-newline slip)."""
+    a = int(a)
+    b = int(b)
+    if total <= 0:
+        return None
+    if a < 1:
+        a = 1
+    if b == total + 1:
+        b = total
+    if a < 1 or b < 1 or a > total or b > total or a > b:
+        return None
+    return a, b
 
 
 # A SEARCH body that is nothing but a line number: the model quoted the
@@ -1030,6 +1056,40 @@ def _wipe_refusal(rel: str) -> str:
             "search/replace edits.")
 
 
+# A targeted (non-whole-file) edit that shrinks the file this hard is not a
+# surgical change: its SEARCH text must have matched most of the file to drop
+# that many lines, which is a whole-file rewrite wearing a targeted-edit
+# costume -- the exact shape a lost-head/tail fragment takes. Below these
+# floors ordinary large deletions stay allowed.
+_SHRINK_MIN_LINES = 40          # the file must be big enough to matter
+_SHRINK_DROP_RATIO = 2          # refuse when 2 * kept < original (drop > half)
+
+
+def unexpected_shrink_refusal(rel: str, before: str, after: str) -> str | None:
+    """Why a targeted edit that drops more than a safe fraction of a file
+    should be refused, or None when the shrink is acceptable (WP-8103).
+
+    A whole-file rewrite is guarded separately by ``fragment_refusal``; this
+    catches the non-whole-file twin: a SEARCH that matched a huge span and was
+    replaced by a fragment. A file that shrank to empty is the wipe guard's
+    job, and a deliberate large deletion is still possible with a LINES anchor
+    (the caller only invokes this for non-anchored SEARCH edits)."""
+    if not before.strip() or not after.strip():
+        return None
+    b_lines = [l for l in before.splitlines() if l.strip()]
+    a_lines = [l for l in after.splitlines() if l.strip()]
+    if len(b_lines) < _SHRINK_MIN_LINES:
+        return None
+    if _SHRINK_DROP_RATIO * len(a_lines) >= len(b_lines):
+        return None
+    return (f"ERROR: refusing to shrink {rel}: this edit deletes "
+            f"{len(b_lines) - len(a_lines)} of {len(b_lines)} non-blank "
+            "lines, which is a whole-file rewrite, not a targeted edit. "
+            "Keep the surrounding code and make a smaller search/replace "
+            "edit, or anchor a deliberate large deletion with "
+            "`--- FILE: <path> LINES <start>-<end>`.")
+
+
 def fragment_refusal(rel: str, original: str, new_text: str,
                      task: str = "") -> str | None:
     """Why replacing `original` with `new_text` looks like a fragment of a
@@ -1211,6 +1271,31 @@ def _replace_already_present(text: str, repl: str, start: int = -1,
                 return False
             return True
     return False
+
+
+def duplicate_tail_refusal(rel: str, text: str, content: str) -> str | None:
+    """Whether `content` already sits verbatim at the END of `text` -- a
+    gather-phase `write`/`append` already landed it this task, so applying it
+    again would duplicate the tail (WP-8103). Returns a refusal message, or
+    None when the content is not a duplicate tail.
+
+    Leading/trailing blank lines are trimmed from `content` first (an artifact
+    of the edit-block framing, not the text it inserts), and the comparison
+    preserves blank lines and only ignores trailing horizontal whitespace, so
+    a tail that differs by a blank line is never mistaken for a duplicate."""
+    want = _content_lines(content)
+    while want and not want[0].strip():
+        want = want[1:]
+    while want and not want[-1].strip():
+        want = want[:-1]
+    if not want:
+        return None
+    hay = _content_lines(text)
+    if len(hay) >= len(want) and hay[-len(want):] == want:
+        return (f"ERROR: refusing to append {rel}: this content already sits "
+                "at the end of the file (a gather-phase write/append landed "
+                "it this task); applying it again would duplicate the tail.")
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -1978,6 +2063,21 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                             failed = True
                             break
                         a, b = e.lines
+                        # WP-8103: clamp a stale/off-by-one range before
+                        # refusing it. `LINES 1-(N+1)` on an N-line file (the
+                        # model counted the trailing newline) is clamped to
+                        # 1-N rather than failing the whole block.
+                        clamped = _clamp_line_range(a, b, len(original.splitlines()))
+                        if clamped is None:
+                            results.append(Result(
+                                False, rel,
+                                f"block {k}: line range {a}-{b} is out of bounds "
+                                f"-- this file has {len(original.splitlines())} "
+                                "line(s); `read` it again and emit current line "
+                                "numbers"))
+                            failed = True
+                            break
+                        a, b = clamped
                         lspan = _line_span(original, a, b)
                         if lspan is None:
                             results.append(Result(
@@ -2186,6 +2286,19 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                     + " already applied -- their REPLACE content is present in "
                       "the file"))
                 continue
+
+            # WP-8103 shrink guard: a non-anchored SEARCH edit that drops more
+            # than a safe fraction of the file is a whole-file rewrite in
+            # disguise (its SEARCH matched most of the file). Whole-file
+            # rewrites and LINES/SYMBOL anchors are guarded elsewhere, and an
+            # engine-computed `exact` edit is deliberate.
+            if (not whole_file and not anchored and original.strip()
+                    and text.strip()
+                    and not any(getattr(e, "exact", False) for e in group)):
+                shrink = unexpected_shrink_refusal(rel, original, text)
+                if shrink:
+                    results.append(Result(False, rel, shrink))
+                    continue
 
             note = f"applied {len(group)} block(s)"
             if already:
