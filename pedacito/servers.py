@@ -76,7 +76,8 @@ _STRATA_ENV_KEYS = ("STRATA_API_KEY", "AVALON_API_KEY")
 # Lifecycle runtimes with their own native endpoint. A shared URL that starts
 # as "custom"/"local" is upgraded to one of these when a later profile names it
 # explicitly, so load/unload route to the right daemon.
-_CONCRETE_KINDS = ("strata", "avalon", "lemonade", "llama-server")
+_CONCRETE_KINDS = ("strata", "avalon", "lemonade", "llama-server", "ollama",
+                   "lmstudio", "vllm", "mlx-lm")
 
 
 # --- small helpers ------------------------------------------------------------
@@ -361,6 +362,14 @@ def _kind_for(name: str, provider: str, base_url: str) -> str:
     if "llama-server" in text or "llama-cpp" in text or "llamacpp" in text \
             or "llama.cpp" in text:
         return "llama-server"
+    if "ollama" in text:
+        return "ollama"
+    if "lm-studio" in text or "lmstudio" in text:
+        return "lmstudio"
+    if "vllm" in text:
+        return "vllm"
+    if "mlx" in text:
+        return "mlx-lm"
     if "local-moe" in text or "localmoe" in text:
         return "local-moe"
     if "local" in text:
@@ -657,6 +666,167 @@ def _lemonade_pinned_models(root: str, headers: dict, left) -> list[str]:
     return parsed[1] if parsed is not None else []
 
 
+# --- per-runtime adapters (WP-8110) ------------------------------------------
+#
+# Each self-hosted runtime exposes health/residency/load/unload (and, where
+# applicable, KV-slot) on its OWN endpoints. The adapters below isolate those
+# per-runtime surfaces so the shared probe/action code never has to know an
+# individual daemon's spelling, and so one runtime's peculiarity can never
+# break another. Every call is best-effort and returns empty/offline on any
+# failure, never raises.
+
+def _extend_unique(target: list[str], values) -> list[str]:
+    """Append `values` to `target`, preserving order and uniqueness."""
+    for value in values:
+        if value and value not in target:
+            target.append(value)
+    return target
+
+
+def _probe_ollama(root: str, headers: dict, left) -> tuple[bool, list[str], list[str]]:
+    """(online, all model ids, resident model ids) from Ollama.
+
+    ``/api/tags`` lists every downloaded model; ``/api/ps`` lists the models
+    currently held in memory (resident). A model listed by tags but not ps is
+    downloaded, not loaded."""
+    online = False
+    ids: list[str] = []
+    loaded: list[str] = []
+    if left() <= 0:
+        return False, [], []
+    try:
+        resp = requests.get(root + "/api/tags", headers=headers, timeout=left())
+    except Exception:
+        return False, [], []
+    if getattr(resp, "status_code", 0) == 200:
+        online = True
+        try:
+            payload = resp.json()
+        except Exception:
+            payload = None
+        if isinstance(payload, dict):
+            for model in payload.get("models") or []:
+                if isinstance(model, dict) and model.get("name"):
+                    name = str(model["name"])
+                    if name not in ids:
+                        ids.append(name)
+    if left() > 0:
+        try:
+            resp = requests.get(root + "/api/ps", headers=headers, timeout=left())
+        except Exception:
+            resp = None
+        if getattr(resp, "status_code", 0) == 200:
+            online = True
+            try:
+                payload = resp.json()
+            except Exception:
+                payload = None
+            if isinstance(payload, dict):
+                for model in payload.get("models") or []:
+                    if isinstance(model, dict) and model.get("name"):
+                        name = str(model["name"])
+                        if name not in loaded:
+                            loaded.append(name)
+    return online, ids, loaded
+
+
+def _probe_lmstudio(root: str, headers: dict, left) -> tuple[bool, list[str], list[str]]:
+    """(online, model ids, resident model ids) from LM Studio's ``/api/v0/models``."""
+    if left() <= 0:
+        return False, [], []
+    try:
+        resp = requests.get(root + "/api/v0/models", headers=headers,
+                            timeout=left())
+    except Exception:
+        return False, [], []
+    if getattr(resp, "status_code", 0) != 200:
+        return False, [], []
+    try:
+        payload = resp.json()
+    except Exception:
+        return False, [], []
+    ids: list[str] = []
+    loaded: list[str] = []
+    if isinstance(payload, dict):
+        for model in payload.get("data") or []:
+            if not isinstance(model, dict):
+                continue
+            mid = str(model.get("id") or model.get("identifier")
+                      or model.get("model") or model.get("path") or "")
+            if not mid:
+                continue
+            if mid not in ids:
+                ids.append(mid)
+            state = str(model.get("state") or model.get("status") or "").lower()
+            if model.get("loaded") or state in ("loaded", "running"):
+                if mid not in loaded:
+                    loaded.append(mid)
+    return True, ids, loaded
+
+
+def _probe_llama_slots(root: str, headers: dict, left) -> tuple[
+        bool, list[str], list[dict]]:
+    """(online, [resident model id], kv_slots) from llama.cpp.
+
+    ``/props`` names the single served model; ``/slots`` reports the KV-cache
+    slots (each with an id and state). The slots are surfaced as ``kv_slots``
+    on the probe row so the TUI/GUI can show KV pressure, but never as model
+    ids."""
+    online = False
+    model_ids: list[str] = []
+    slots: list[dict] = []
+    if left() <= 0:
+        return False, [], []
+    try:
+        resp = requests.get(root + "/props", headers=headers, timeout=left())
+    except Exception:
+        return False, [], []
+    if getattr(resp, "status_code", 0) == 200:
+        online = True
+        try:
+            payload = resp.json()
+        except Exception:
+            payload = None
+        if isinstance(payload, dict):
+            mid = (payload.get("model") or payload.get("model_path")
+                   or payload.get("model_alias") or "")
+            if mid:
+                model_ids.append(str(mid))
+            settings = payload.get("default_generation_settings") or {}
+            if isinstance(settings, dict):
+                mid = settings.get("model") or ""
+                if mid and str(mid) not in model_ids:
+                    model_ids.append(str(mid))
+    if left() > 0:
+        try:
+            resp = requests.get(root + "/slots", headers=headers, timeout=left())
+        except Exception:
+            resp = None
+        if getattr(resp, "status_code", 0) == 200:
+            online = True
+            try:
+                payload = resp.json()
+            except Exception:
+                payload = None
+            if isinstance(payload, list):
+                for slot in payload:
+                    if not isinstance(slot, dict):
+                        continue
+                    entry = {k: slot.get(k) for k in
+                             ("id", "state", "n_ctx", "n_past", "cache_tokens",
+                              "model")}
+                    slots.append({k: v for k, v in entry.items()
+                                  if v is not None})
+    return online, model_ids, slots
+
+
+def _single_daemon_kinds() -> tuple[str, ...]:
+    """Runtimes that serve exactly one model per process and expose no
+    load/unload or multi-model residency API. Their resident model is the one
+    ``/v1/models`` advertises."""
+    return ("vllm", "mlx-lm")
+
+
 def _probe_server(server: dict, timeout: float = PROBE_TIMEOUT) -> dict:
     """Probe one server for reachability and resident models. Never raises."""
     base = str(server.get("base_url") or "")
@@ -790,6 +960,50 @@ def _probe_server(server: dict, timeout: float = PROBE_TIMEOUT) -> dict:
             kind = "lemonade"
             health_loaded, pinned = parsed
             loaded = [m for m in health_loaded if m not in loading]
+    # --- per-runtime adapter probes (WP-8110) ---------------------------------
+    # Ollama and LM Studio expose residency on native endpoints the generic
+    # /v1/models listing cannot see; llama.cpp reports its KV slots. vLLM and
+    # MLX-LM are single-model daemons whose one served model is resident.
+    kv_slots: list[dict] = []
+    if kind == "ollama":
+        o_online, oids, oloaded = _probe_ollama(root, headers, left)
+        online = online or o_online
+        _extend_unique(ids, oids)
+        if oloaded:
+            loaded = [m for m in oloaded if m not in loading]
+    elif kind == "lmstudio":
+        lm_online, lids, lloaded = _probe_lmstudio(root, headers, left)
+        online = online or lm_online
+        _extend_unique(ids, lids)
+        if lloaded:
+            loaded = [m for m in lloaded if m not in loading]
+    elif kind == "llama-server":
+        s_online, prop_ids, kv_slots = _probe_llama_slots(root, headers, left)
+        online = online or s_online
+        _extend_unique(ids, prop_ids)
+        if prop_ids and not loaded:
+            loaded = [m for m in prop_ids if m not in loading]
+    elif kind in _single_daemon_kinds():
+        # vLLM / MLX-LM serve one model per process; the /v1/models id IS the
+        # resident model.
+        if ids and not loaded:
+            loaded = [m for m in ids if m not in loading]
+    if online and kind in ("custom", "local"):
+        # An unlabelled endpoint may still be Ollama or LM Studio: detect from
+        # their native listing endpoints and upgrade the kind for the UI.
+        ollama_online, oids, oloaded = _probe_ollama(root, headers, left)
+        if ollama_online:
+            kind = "ollama"
+            _extend_unique(ids, oids)
+            if oloaded:
+                loaded = [m for m in oloaded if m not in loading]
+        elif left() > 0:
+            lm_online, lids, lloaded = _probe_lmstudio(root, headers, left)
+            if lm_online:
+                kind = "lmstudio"
+                _extend_unique(ids, lids)
+                if lloaded:
+                    loaded = [m for m in lloaded if m not in loading]
     out = dict(server)
     out.update({
         "kind": kind,
@@ -803,6 +1017,7 @@ def _probe_server(server: dict, timeout: float = PROBE_TIMEOUT) -> dict:
         "all_models_loaded": loaded,
         "pinned_models": pinned,
         "loading_models": loading,
+        "kv_slots": kv_slots,
         "loaded": bool(loaded),
         "remote": is_remote_server_url(base),
         "auth_required": bool(auth_required),
@@ -1050,6 +1265,54 @@ def _generic_action(server: dict, action: str,
     return False, method, detail
 
 
+def _ollama_action(server: dict, action: str,
+                   model: str) -> tuple[bool, str, str]:
+    """Ollama load/unload via the native ``/api/generate`` keep_alive control.
+
+    ``keep_alive: 0`` asks Ollama to evict the model from memory after the
+    (empty) generation; a positive keep_alive warms it resident. There is no
+    ``/load`` route: the generate call itself is the lifecycle action."""
+    root = _root(str(server.get("base_url") or ""))
+    headers = _headers_for(server)
+    payload = {"model": model, "keep_alive": 0} if action == "unload" \
+        else {"model": model, "keep_alive": "30m"}
+    timeout = _clamp_timeout_to_deadline(
+        ACTION_TIMEOUT if action == "unload" else LOAD_TIMEOUT)
+    ok, detail, _resp = _post_json(root + "/api/generate", headers, payload,
+                                   timeout=timeout)
+    method = "POST /api/generate (keep_alive: 0)" if action == "unload" \
+        else "POST /api/generate (keep_alive)"
+    return ok, method, detail
+
+
+def _lmstudio_action(server: dict, action: str,
+                     model: str) -> tuple[bool, str, str]:
+    """LM Studio load/unload via ``/api/v0/models/load`` / ``/api/v0/models/unload``."""
+    root = _root(str(server.get("base_url") or ""))
+    headers = _headers_for(server)
+    payload = {"model": model} if model else {}
+    timeout = _clamp_timeout_to_deadline(
+        ACTION_TIMEOUT if action == "unload" else LOAD_TIMEOUT)
+    ok, detail, _resp = _post_json(
+        root + f"/api/v0/models/{action}", headers, payload, timeout=timeout)
+    return ok, f"POST /api/v0/models/{action}", detail
+
+
+def _single_daemon_action(server: dict, action: str,
+                          model: str) -> tuple[bool, str, str]:
+    """vLLM / MLX-LM: one model per process, no native load/unload API.
+
+    A clean no-op with a reason, so cross-server eviction and the GUI/TUI
+    never invent an endpoint for these runtimes. A configured ``unload_cmd``
+    still runs through the normal hook fallback when one is set."""
+    kind = _kind_for("", str(server.get("kind") or server.get("provider")
+                             or ""), str(server.get("base_url") or ""))
+    label = {"vllm": "vLLM", "mlx-lm": "MLX-LM"}.get(kind, kind or "daemon")
+    return (True, "none",
+            f"{label} serves a single model per process and has no "
+            f"{action} API; stop the process to release it")
+
+
 def _server_action(server, action: str, model: str, config) -> dict:
     if not isinstance(server, dict) or not server.get("base_url"):
         server = _resolve_server(server, config)
@@ -1093,6 +1356,12 @@ def _server_action(server, action: str, model: str, config) -> dict:
         ok, method, detail = _lemonade_action(server, action, model)
     elif kind == "llama-server":
         ok, method, detail = _llama_action(server, action, model)
+    elif kind == "ollama":
+        ok, method, detail = _ollama_action(server, action, model)
+    elif kind == "lmstudio":
+        ok, method, detail = _lmstudio_action(server, action, model)
+    elif kind in _single_daemon_kinds():
+        ok, method, detail = _single_daemon_action(server, action, model)
     else:
         ok, method, detail = _generic_action(server, action, model)
     hook = str(server.get(f"{action}_cmd") or "")
@@ -1551,6 +1820,44 @@ def format_server_states(states: list[dict], mem: dict | None = None) -> str:
     return "\n".join(lines)
 
 
+def server_flag_advice(state) -> list[str]:
+    """Per-runtime flag/access advice shown next to a server row.
+
+    A self-hosted daemon bound to loopback is only reachable from this machine;
+    when the configured URL points at a remote host, the advice tells the user
+    which flag opens that runtime to the network. Never raises and never
+    guesses: an unknown runtime returns no advice."""
+    if not isinstance(state, dict):
+        return []
+    base_url = str(state.get("base_url") or "")
+    kind = _kind_for("", str(state.get("kind") or state.get("provider")
+                            or state.get("type") or ""), base_url)
+    if not is_remote_server_url(base_url):
+        return []
+    advice: list[str] = []
+    if kind == "ollama":
+        advice.append(
+            "Ollama binds to 127.0.0.1 by default; set OLLAMA_HOST=0.0.0.0 "
+            "(or the machine's address) and restart it to serve this host.")
+    elif kind == "lmstudio":
+        advice.append(
+            'LM Studio: enable "Serve on Local Network" in the Developer tab '
+            "or it only listens on 127.0.0.1.")
+    elif kind == "llama-server":
+        advice.append(
+            "llama-server: start with --host 0.0.0.0 (or the machine's "
+            "address) to serve this host.")
+    elif kind == "vllm":
+        advice.append("vLLM: start with --host 0.0.0.0 to serve this host.")
+    elif kind == "mlx-lm":
+        advice.append("MLX-LM: start with --host 0.0.0.0 to serve this host.")
+    elif kind == "lemonade":
+        advice.append(
+            "Lemonade: start with --host 0.0.0.0 (and set LEMONADE_API_KEY) "
+            "to serve this host.")
+    return advice
+
+
 # --- consent-gated model pull / serve (WP-4203B) -----------------------------
 
 _PULL_SERVE_RUNTIMES = ("ollama", "lemonade", "llama.cpp")
@@ -1936,6 +2243,6 @@ __all__ = [
     "is_remote_server_state", "is_remote_server_url", "list_server_states",
     "load_server_model", "memory_badge", "normalize_url",
     "pin_server_model", "pull_model", "serve_model",
-    "select_prefix_affinity_server", "server_summary",
+    "select_prefix_affinity_server", "server_flag_advice", "server_summary",
     "unload_all_local_servers", "unload_server_model",
 ]
