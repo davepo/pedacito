@@ -352,6 +352,12 @@ class TaskResult:
     # treats the run as clean -- a recorded pre-existing failure is not a task
     # failure (BUG-220). False whenever a gate or a new test failure is red.
     tests_preexisting_only: bool = False
+    # WP-8104: the infrastructure kind ('timeout', 'missing_dependency',
+    # 'collection_error', 'infra') when the test run stopped BEFORE any test
+    # verdict -- a not_run outcome, not a failed test. '' when real test
+    # evidence exists (or no run happened). The CLI reports 'not_run' and
+    # the plan marks the task unverified instead of ticking it done.
+    tests_infra: str = ""
     # Green-ratchet bookkeeping (`auto` only): True when this task's step
     # failed its check after all repair rounds and was UNDONE -- files
     # restored from the step's snapshot, step-created files removed -- and

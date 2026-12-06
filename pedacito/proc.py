@@ -114,7 +114,105 @@ def with_venv_path(env: dict | None, root, *,
         prepend = [d for d in dirs if d not in parts]
         if prepend:
             base[path_key] = os.pathsep.join(prepend + parts)
+    if os.name == "nt" and not any(str(k).upper() == "PATHEXT" for k in base):
+        # WP-8104: a scrubbed child env without PATHEXT cannot resolve the
+        # .cmd/.bat shims (npm.cmd, npx.cmd) even for its OWN children.
+        # Restore the ambient value, or the Windows factory default.
+        base["PATHEXT"] = os.environ.get("PATHEXT") or _DEFAULT_PATHEXT
     return base
+
+
+# WP-8104: Windows resolves a bare command name through PATHEXT (`npm` ->
+# `npm.cmd`, `npx` -> `npx.cmd`). A scrubbed child environment may drop
+# PATHEXT entirely, and `shutil.which` / CreateProcess then fail to find the
+# .cmd/.bat shims even though they sit on PATH. The default below is the
+# Windows factory order, used only when neither env carries PATHEXT.
+_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
+
+
+def pathext_entries(env: dict | None = None) -> list[str]:
+    """The PATHEXT extensions (lowercase, dot-prefixed) to try for a bare
+    command name: from `env` (the child environment), then the ambient
+    environment, then the Windows default. Never empty."""
+    raw = ""
+    for src in (env, os.environ):
+        if not src:
+            continue
+        for k, v in src.items():
+            if str(k).upper() == "PATHEXT" and str(v or "").strip():
+                raw = str(v)
+                break
+        if raw:
+            break
+    out: list[str] = []
+    for part in (raw or _DEFAULT_PATHEXT).split(";"):
+        part = part.strip().lower()
+        if part.startswith(".") and part not in out:
+            out.append(part)
+    return out or [".com", ".exe", ".bat", ".cmd"]
+
+
+def _path_dirs(env: dict | None) -> list[str]:
+    """The PATH directories of `env` (case-insensitive key lookup)."""
+    src = env if env is not None else os.environ
+    for k, v in (src or {}).items():
+        if str(k).upper() == "PATH":
+            return [p for p in str(v or "").split(os.pathsep) if p]
+    return []
+
+
+def resolve_executable(argv, env: dict | None = None, cwd=None) -> list:
+    """WP-8104: PATHEXT-aware executable resolution for a Windows argv.
+
+    `subprocess.Popen` (and `shutil.which`) cannot find a bare `npm`/`npx`
+    when only the `npm.cmd`/`npx.cmd` shim exists and the child environment
+    was scrubbed of PATHEXT. This resolves argv[0] against the PATH of the
+    environment the child will actually get (`env`, already merged by
+    `with_venv_path`), trying the name as-is and then each PATHEXT extension
+    (`npm` -> `npm.cmd`, `tool` -> `tool.exe`/`tool.bat`/...).
+
+    A name that already points at an existing file (absolute or relative to
+    `cwd`) is left untouched, as is everything on POSIX, a string command
+    (shell path), or a name nothing resolves -- the original argv then
+    reaches Popen and fails with the usual, honest error. Only argv[0] is
+    ever rewritten; the arguments pass through verbatim.
+    """
+    if os.name != "nt" or not isinstance(argv, (list, tuple)) or not argv:
+        return list(argv) if isinstance(argv, (list, tuple)) else argv
+    name = str(argv[0])
+    if not name or not name.strip():
+        return list(argv)
+    exts = pathext_entries(env)
+    has_ext = any(name.lower().endswith(e) for e in exts)
+    # An explicit path (or a bare name that already exists in cwd) wins.
+    direct = Path(name)
+    if not direct.is_absolute():
+        direct = Path(cwd or ".") / name
+    try:
+        if direct.is_file():
+            return list(argv)
+    except OSError:
+        pass
+    if "\\" in name or "/" in name:
+        # A relative/absolute path that did not exist as-is: try its
+        # directory with the PATHEXT extensions before giving up.
+        bases = [Path(name) if Path(name).is_absolute()
+                 else Path(cwd or ".") / name]
+        search = [(b.parent, b.name) for b in bases]
+    else:
+        # CreateProcess searches the current directory before PATH; mirror
+        # that order so resolution picks the same file the launcher would.
+        dirs = ([str(cwd)] if cwd else []) + _path_dirs(env)
+        search = [(Path(d), name) for d in dirs if d]
+    for base, stem in search:
+        for cand in ([stem] if has_ext else []) + [stem + e for e in exts]:
+            try:
+                p = base / cand
+                if p.is_file():
+                    return [str(p)] + [str(a) for a in argv[1:]]
+            except OSError:
+                continue
+    return list(argv)
 
 
 def _run_deadline() -> float | None:
@@ -217,10 +315,13 @@ def spawn(command, *, cwd, env: dict | None = None,
         kwargs["start_new_session"] = True
     elif suspended:
         kwargs["creationflags"] = _CREATE_SUSPENDED
+    child_env = with_venv_path(env, cwd, bin_dirs=bin_dirs)
+    if os.name == "nt" and isinstance(command, (list, tuple)):
+        command = resolve_executable(command, child_env, cwd)
     return subprocess.Popen(
         command, cwd=str(cwd), stdin=subprocess.DEVNULL,
         stdout=stdout, stderr=stderr,
-        env=with_venv_path(env, cwd, bin_dirs=bin_dirs), **kwargs)
+        env=child_env, **kwargs)
 
 
 def terminate(proc: subprocess.Popen) -> None:
@@ -322,6 +423,7 @@ def _run_windows_sandboxed(command, *, cwd, timeout, idle_timeout, max_output,
     from . import sandbox_win
     started = time.monotonic()
     full_env = with_venv_path(env, cwd, bin_dirs=bin_dirs)
+    command = resolve_executable(list(command), full_env, cwd)
     try:
         rc, out, err, _elapsed, stopped = sandbox_win._run_nt(
             list(command), cwd=Path(cwd), env=full_env,
@@ -398,11 +500,16 @@ def run(command, *, cwd, timeout: float | None = None,
         # Its own session lets us signal the whole group on timeout.
         kwargs["start_new_session"] = True
     try:
+        child_env = with_venv_path(env, cwd, bin_dirs=bin_dirs)
+        if os.name == "nt" and not shell and isinstance(command, (list, tuple)):
+            # WP-8104: resolve .cmd/.exe/.bat shims via PATHEXT against the
+            # child's own PATH (a scrubbed env may have dropped PATHEXT).
+            command = resolve_executable(command, child_env, cwd)
         p = subprocess.Popen(
             command, cwd=str(cwd),
             stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            shell=shell, env=with_venv_path(env, cwd, bin_dirs=bin_dirs),
+            shell=shell, env=child_env,
             **kwargs)
     except (OSError, ValueError) as e:
         return None, str(e), "error", time.monotonic() - started

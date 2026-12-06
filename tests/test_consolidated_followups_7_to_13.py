@@ -154,6 +154,10 @@ def test_bug222_deleted_test_file_is_not_selected(tmp_path):
 
 def _patch_runner(monkeypatch, *, cmd="pytest -q", picked=None,
                   was_failing=True, ok=False, out="1 failed"):
+    # WP-8104: these tests pin baseline labelling / the zero-tests note, not
+    # the no-test-files-on-disk guard; the fake runner stands in for disk.
+    monkeypatch.setattr(testsel, "_runner_lacks_test_files",
+                        lambda root, base: False)
     monkeypatch.setattr(testsel, "detect_test_command",
                         lambda root, cfg=None: cmd)
     monkeypatch.setattr(testsel, "impacted_tests",

@@ -312,6 +312,13 @@ def test_node_test_narrowing_drops_python_entries():
 def test_impacted_verdict_never_names_a_command_the_project_cannot_run(
         tmp_path, monkeypatch):
     idx = types.SimpleNamespace(root=tmp_path)
+    # WP-8104: run_impacted skips a runner with no test files on disk; the
+    # narrowing contract below presupposes the impacted files exist.
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "ui.test.js").write_text(
+        "test('ui', () => {});\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_server.py").write_text(
+        "def test_server():\n    assert True\n", encoding="utf-8")
     monkeypatch.setattr(testsel, "detect_test_command",
                         lambda root, cfg=None: "npm test")
     monkeypatch.setattr(testsel, "impacted_tests",
@@ -569,11 +576,12 @@ def test_run_loop_finish_line_names_gate_red_tasks(tmp_path, monkeypatch,
     # "skipped until they are fixed" rounds -- the skipped checks were
     # never fixed and the finish line said nothing. Exit 0 is the
     # documented non-strict contract and stays; SILENCE was the bug.
+    # WP-8104: the red task is now marked UNVERIFIED ([?]), not ticked done.
     code = _gate_red_loop_run(tmp_path, monkeypatch, tests_ok=False)
     err = capsys.readouterr().err
     assert code == 0
     assert "verification red" in err                       # per task
-    assert "ticked done while the last verification gate " \
+    assert "marked UNVERIFIED ([?]) while the last verification gate " \
            "was RED" in err                                # finish line
     assert "1 task(s)" in err
 

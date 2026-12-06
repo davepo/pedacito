@@ -37,6 +37,75 @@ _NODE_ZERO_TESTS_RE = re.compile(r"(?m)^\s*(?:#|ℹ)\s*tests\s+0\s*$")
 # repair loop reads this marker to avoid chasing pre-existing breakage.
 PRE_EXISTING_LABEL = "pre-existing failure (recorded before this run)"
 
+# WP-8104: descriptions for runs that were deliberately NOT started. They are
+# not test verdicts; `_run_tests` maps them to None (tests did not run).
+DOC_ONLY_DESC = "doc-only change -- automated tests skipped"
+NO_TEST_FILES_DESC = "no test files exist on disk yet -- test run skipped"
+
+# Documentation-only paths: prose extensions, the conventional root legal /
+# changelog files, and anything under docs/. An edit confined to these cannot
+# change program behavior, so the test subprocess is skipped (WP-8104).
+_DOC_ONLY_EXTS = frozenset({".md", ".markdown", ".txt", ".rst", ".adoc",
+                            ".org"})
+_DOC_ONLY_NAME_RE = re.compile(
+    r"^(?:licen[cs]e|copying|notice|authors|contributors|changelog|changes"
+    r"|news|readme)$", re.IGNORECASE)
+
+
+def is_doc_only_change(changed: list[str] | None) -> bool:
+    """True when EVERY changed path is documentation: a prose extension
+    (.md/.txt/.rst/...), an extensionless LICENSE/CHANGELOG/README-style
+    root file, or a file under docs/. An empty change list is not doc-only
+    (nothing to skip for); one non-doc path makes the whole change
+    code-bearing (`license_manager.py` is code, not a LICENSE)."""
+    if not changed:
+        return False
+    for f in changed:
+        p = str(f or "").replace("\\", "/")
+        while p.startswith("./"):
+            p = p[2:]
+        p = p.lstrip("/")
+        if not p:
+            return False
+        parts = p.split("/")
+        if parts[0].lower() == "docs":
+            continue
+        name = parts[-1]
+        ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+        if ext in _DOC_ONLY_EXTS:
+            continue
+        if not ext and _DOC_ONLY_NAME_RE.match(name):
+            continue
+        return False
+    return True
+
+
+def has_test_files_on_disk(root) -> bool:
+    """True when at least one actual test file exists (Python or JS/TS
+    naming conventions). WP-8104: a scaffold goal that merely MENTIONS a
+    test script in prose is not evidence a suite exists; test execution
+    waits until a real test file is on disk."""
+    root = Path(root)
+    try:
+        return bool(_py_test_files(root)) or _has_js_tests(root)
+    except OSError:
+        return False
+
+
+def _runner_lacks_test_files(root: Path, base: str) -> bool:
+    """True when the detected runner is a Python/JS one and the tree holds
+    no test file it could collect. Other ecosystems (cargo, go, make, ...)
+    are never second-guessed here. An explicit user `test_command` is the
+    user's decision and is never skipped by this guard."""
+    low = (base or "").lower()
+    if "pytest" in low or "unittest" in low:
+        return not _has_py_tests(root)
+    if low.startswith(("node --test", "node -t")):
+        return not _has_js_tests(root)
+    if low.startswith(("npm test", "pnpm test", "yarn test")):
+        return not (_has_js_tests(root) or _has_py_tests(root))
+    return False
+
 
 def _has(root: Path, *names: str) -> bool:
     return any((root / n).exists() for n in names)
@@ -520,6 +589,22 @@ def run_command(root, cfg, command: str, timeout: int | None = None, *,
     return rc == 0, out
 
 
+def verdict_kind(ok: bool, output: str) -> str:
+    """WP-8104: type a test-run outcome as 'passed', 'failed' or 'not_run'.
+
+    A red run whose output names an infrastructure stop (missing binary,
+    timeout, runner setup error, sandbox/policy refusal) never produced a
+    test verdict: it is 'not_run' (the change stays UNVERIFIED), not a
+    'failed' test the repair loop should chase. Only a red run with real
+    test evidence is 'failed'."""
+    if ok:
+        return "passed"
+    from . import test_classify
+    if test_classify.classify_output_kind(output or ""):
+        return "not_run"
+    return "failed"
+
+
 def impacted_base(root, cfg, changed: list[str]) -> str:
     """The unnarrowed runner `run_impacted` would use for `changed`, '' when no
     test command exists. A node rerun uses this same runner (WP-4105D)."""
@@ -535,12 +620,22 @@ def run_impacted(index, cfg, changed: list[str], *,
     pass and the command could be narrowed) nothing more -- the full suite is
     the user's `--verify`. Returns (passed, output, description). `env`
     replaces the child environment (shadow runs, §3.7)."""
+    # WP-8104: a doc/README-only edit cannot break a test; skip the run.
+    if is_doc_only_change(changed):
+        return True, "", DOC_ONLY_DESC
     base = detect_test_command(index.root, cfg)
     if not base:
         return True, "", "no test command detected"
     picked = impacted_tests(index, changed)
     files = [t for t, _why in picked]
     base = _language_base(Path(index.root), changed, cfg, base)
+    # WP-8104: a detected runner with zero test files on disk (a scaffold
+    # whose package.json names `node --test` before any test was written)
+    # would report a false green. Skip until a real test file exists; an
+    # explicit user test_command is never overridden.
+    if (not (getattr(cfg, "test_command", "") or "").strip()
+            and _runner_lacks_test_files(Path(index.root), base)):
+        return True, "", NO_TEST_FILES_DESC
     kept = files
     if "pytest" in base.lower():
         kept = [f for f in files if f.lower().endswith(".py")]

@@ -37,6 +37,7 @@ from .planner import (
     insert_task_before,
     mark_done,
     mark_failed,
+    mark_unverified,
     next_task,
     read_plan,
 )
@@ -2199,6 +2200,10 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                    if gather_mut else None)
     tests_ok = None
     tests_preexisting_only = False
+    try:
+        cfg._tests_infra_kind = ""   # WP-8104: infra not_run vs failed
+    except Exception:
+        pass
     print("--- answering ---\n", file=sys.stderr)
     from .. import verify as verify_mod
     findings: list = []
@@ -2677,6 +2682,8 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                       live_kinds=_live_kinds_of(agent),
                       findings=findings, stats=stats, tests_ok=tests_ok,
                       tests_preexisting_only=tests_preexisting_only,
+                      tests_infra=str(getattr(cfg, "_tests_infra_kind", "")
+                                      or ""),
                       budget_hit=bool(getattr(agent, "_task_budget_hit", False)),
                       budget_reason=str(getattr(agent, "_task_budget_hit", "")
                                         or ""),
@@ -2807,17 +2814,18 @@ def ensure_run_budget(cfg, max_minutes: int = 0, *, now: float | None = None):
 
 def _auto_finish_tally(done: int, unverified: int, failed: int,
                        rolled_back: int, strict_bad: bool) -> str:
-    """The Complex/Auto finish tally (BUG-008). A run whose tasks ticked done
-    while the verification gate was RED is NOT clean: the unverified count is
-    surfaced explicitly (``N done, M unverified (gate RED), 0 failed``) so a CI
-    wrapper can distinguish a clean run from an unverified one at a glance."""
+    """The Complex/Auto finish tally (BUG-008). A run whose verification gate
+    ended RED is NOT clean: WP-8104 marks those tasks UNVERIFIED ([?]) instead
+    of ticking them done, and the unverified count is surfaced explicitly
+    (``N done, M unverified (gate RED), 0 failed``) so a CI wrapper can
+    distinguish a clean run from an unverified one at a glance."""
     return (f"[{done} task(s) done"
             + (f", {unverified} unverified (gate RED)" if unverified else "")
             + f", {failed} failed"
             + (f", {rolled_back} step(s) rolled back to the last green "
                f"checkpoint" if rolled_back else "")
-            + (", --strict: task(s) ticked done with failed blocks or "
-               "failing tests -- NOT a clean finish" if strict_bad else "")
+            + (", --strict: task(s) left failed blocks or failing tests "
+               "-- NOT a clean finish" if strict_bad else "")
             + "]")
 
 
@@ -2951,7 +2959,7 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
     # reported at the moment it happens and in the finish line -- a partial
     # edit is by design, silence about it was the defect.
     partial_tasks: list[tuple[str, int, int]] = []
-    red_tasks: list[str] = []   # BUG-808: ticked done while the gate was red
+    red_tasks: list[str] = []   # WP-8104: marked [?] unverified (gate RED / tests not run)
     started_at = time.monotonic()
     # Establish the run's deadline + strict cost budget from the same anchor
     # the loop already uses, before any model load or lease, so gates, tests,
@@ -3028,6 +3036,20 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
         k = step_of.pop(attempt_key, None)
         if not (ratchet_on and k):
             return
+        # WP-8104: preserve the failed step's candidate edits OUTSIDE the
+        # ratchet before rolling back, so the rejected content stays
+        # inspectable under .pedacito/failed_candidates/.
+        try:
+            from .. import verify as verify_mod
+            saved = verify_mod.save_failed_candidates(
+                root, getattr(result, "results", None),
+                label="failed-step", reason=why)
+            if saved is not None:
+                print(f"  [failed candidate edits saved to "
+                      f"{saved.relative_to(Path(root)).as_posix()} "
+                      "(outside the ratchet)]", file=sys.stderr)
+        except Exception:
+            pass
         try:
             info = ratchet_mod.rollback(root, k)
         except Exception as e:
@@ -3266,15 +3288,24 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
                     root, f"plan exhausted with {failed} failed task(s); "
                           f"not a clean finish", "ERROR")
             elif strict_bad:
-                # BUG-313: every box is ticked, but --strict rejected at
+                # BUG-313: every box is terminal, but --strict rejected at
                 # least one task's edits/tests. "All tasks complete." read
                 # as a clean finish while the exit code said 1.
-                print("\nAll tasks are ticked, but the run is NOT clean "
+                print("\nAll tasks are attempted, but the run is NOT clean "
                       "under --strict: at least one task left failed edit "
                       "blocks or failing tests (exit 1).", file=sys.stderr)
                 workspace.log_event(
                     root, "all tasks ticked but --strict flagged unclean "
                           "task(s); not a clean finish", "ERROR")
+            elif red_tasks:
+                # WP-8104: every box is terminal, but [?] tasks still owe
+                # verification -- "All tasks complete" would be false.
+                print(f"\nAll tasks attempted, but {len(red_tasks)} are "
+                      f"marked UNVERIFIED ([?]) in {plan_path.name} -- this "
+                      "is not a clean finish.", file=sys.stderr)
+                workspace.log_event(
+                    root, f"plan exhausted with {len(red_tasks)} unverified "
+                          "task(s); not a clean finish", "WARN")
             else:
                 print("\nAll tasks complete.", file=sys.stderr)
                 workspace.log_event(root, "all tasks complete")
@@ -3289,6 +3320,16 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
                 "WARN")
             break
         _, task = nxt
+        # WP-8104: files the remaining plan tasks (and the goal) still queue
+        # are PENDING siblings for the frontend contract gate: an import of
+        # a file a later task creates is not a hard contract error.
+        try:
+            from .. import verify as _verify_mod
+            cfg._plan_pending_files = _verify_mod.queued_plan_files(
+                [ln for ln in _loop_attr("read_plan", read_plan)(plan_path)
+                 if _loop_attr("_is_unchecked", _is_unchecked)(ln)] + [goal])
+        except Exception:
+            cfg._plan_pending_files = []
         if _loop_attr("_is_noop_verify_item", _is_noop_verify_item)(task) and \
                 _loop_attr("_noop_verify_already_green", _noop_verify_already_green)(root, task, verify, cfg):
             # A "Run tests / Verify the page" re-check the planner should
@@ -3718,6 +3759,7 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
         passed = True
         dep_blocked: list[str] = []
         verify_failures: list[str] = []   # failure blobs this task's check saw
+        check_unverified = False          # WP-8104: check retired unlaunchable
         if (verify or use_diag or spec_mod is not None
                 or _loop_attr("_frontend_enabled", _frontend_enabled)(cfg)):
             from .. import verify as verify_mod
@@ -3752,6 +3794,18 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
                     fe = _loop_attr("_new_frontend_errors", _new_frontend_errors)(
                         root, cfg, getattr(result, "changed", None) or [])
                     if fe:
+                        # WP-8104: creation-order awareness -- evaluate the
+                        # final applied state against the VERIFIED pre-edit
+                        # parse baseline, and treat imports of siblings the
+                        # same plan still queues as pending, not errors.
+                        fe, fe_pending = verify_mod.creation_aware_frontend_errors(
+                            root, fe,
+                            results=getattr(result, "results", None),
+                            pending_files=getattr(cfg, "_plan_pending_files", ()))
+                        for note in fe_pending[:5]:
+                            workspace.log_event(
+                                root, f"frontend gate: {note[:200]}", "INFO")
+                    if fe:
                         # BUG-218: the step's edits are already on disk; the
                         # gate fails the step, it does not unwrite the files.
                         workspace.log_event(
@@ -3759,9 +3813,13 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
                                   "in the applied edits; verify subprocess "
                                   "skipped (the files stay written pending "
                                   "repair)", "ERROR")
+                        # WP-8104: concrete file:line details, never an
+                        # opaque count alone.
+                        detail = "; ".join(
+                            verify_mod.format_frontend_violations(fe, 3))
                         print(f"  [frontend gate: {len(fe)} new DOM contract "
-                              f"violation(s); {check_label} subprocess "
-                              f"skipped]", file=sys.stderr)
+                              f"violation(s): {detail}; {check_label} "
+                              f"subprocess skipped]", file=sys.stderr)
                         return False, (
                             "FRONTEND DOM CONTRACT GATE -- the changed "
                             "HTML/JS breaks a contract the browser enforces "
@@ -3833,6 +3891,7 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
                               "in this environment", "WARN")
                     verify = ""      # run_check takes the gates-only path
                     passed = True    # the step is not blamed on the code
+                    check_unverified = True   # WP-8104: ...but not verified
                     break
                 # A missing third-party package is NOT a code bug: editing
                 # source cannot add a dependency. Install it if the user opted
@@ -4063,8 +4122,14 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
             _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
             continue
 
-        if strict and ((tr.tests_ok is False and not tr.tests_preexisting_only)
-                       or any(not r.ok for r in tr.results)):
+        # WP-8104: a task whose last gate round was RED, whose tests never
+        # ran on an infrastructure stop, or whose check was retired
+        # unlaunchable is UNVERIFIED -- never ticked done.
+        tests_red = tr.tests_ok is False and not tr.tests_preexisting_only
+        infra_not_run = str(getattr(tr, "tests_infra", "") or "")
+        gate_unverified = bool(tests_red or infra_not_run or check_unverified)
+
+        if strict and (tests_red or any(not r.ok for r in tr.results)):
             # The work landed but is not clean: a failed edit block (a
             # partial application) or impacted tests still red after the
             # repair rounds. A purely pre-existing red suite (R2, BUG-220) is
@@ -4074,20 +4139,29 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
             workspace.log_event(root, "strict: a task applied edits but left "
                                 "failed blocks or failing tests", "ERROR")
 
-        if not strict and (tr.tests_ok is False
-                           and not tr.tests_preexisting_only):
-            # BUG-808: without --strict this task still ticks done and the
-            # run still exits 0 -- but "All tasks complete. [8 done, 0
-            # failed]" after "tests/lint subprocess skipped until they are
-            # fixed" read as if the fix had happened. Name it, like the
-            # partial-edit precedent above: never silently.
+        if gate_unverified:
+            # BUG-808 named the silence; WP-8104 removes the false done tick:
+            # the plan box becomes [?] (unverified), not [x].
             red_tasks.append(task)
-            print("  [verification red: this task ticked done while the "
-                  "last gate round was RED -- the files stay written, the "
-                  "checks did not pass]", file=sys.stderr)
+            if infra_not_run:
+                print(f"  [verification unverified: tests NOT RUN "
+                      f"(infrastructure: {infra_not_run}) -- marking the task "
+                      "unverified, not done; the files stay written]",
+                      file=sys.stderr)
+            elif tests_red:
+                print("  [verification red: the last gate round was RED -- "
+                      "marking the task unverified, not done; the files stay "
+                      "written, the checks did not pass]", file=sys.stderr)
+            else:
+                print("  [verification unverified: the check could not "
+                      "launch in this environment -- marking the task "
+                      "unverified, not done]", file=sys.stderr)
             workspace.log_event(
-                root, f"verification red on task '{task[:60]}': ticked done "
-                      f"with the last gate round red", "WARN")
+                root, f"verification unverified on task '{task[:60]}': "
+                      + (f"tests NOT RUN (infrastructure: {infra_not_run})"
+                         if infra_not_run else
+                         "last gate round red" if tests_red else
+                         "check retired unlaunchable"), "WARN")
 
         # WP-8103: even a settled task is refused the done tick when its only
         # product was a plan-file change, or when nothing actually landed.
@@ -4102,6 +4176,18 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
             if stop_on_fail:
                 break
             _loop_attr("mark_failed", mark_failed)(plan_path, task, notify=plan_changed)
+            continue
+
+        if gate_unverified:
+            # WP-8104: [?] in the plan -- terminal like [!], but explicitly
+            # NOT done. No green checkpoint either: the ratchet target stays
+            # at the last VERIFIED-green step.
+            _loop_attr("mark_unverified", mark_unverified)(
+                plan_path, task, notify=plan_changed)
+            workspace.log_event(
+                root, f"task unverified ({len(red_tasks)}): edits stand, "
+                      "verification did not pass", "WARN")
+            notify(task)
             continue
 
         mark_green(attempted, task)
@@ -4174,12 +4260,12 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
                                   f"task(s)", "WARN")
     if red_tasks:
         # BUG-808: the finish line must be as loud about a red gate as it
-        # is about a partial application -- a run that exits 0 after the
-        # last verification round said "skipped until they are fixed" has
-        # to say whether anything ever fixed them.
-        print(f"  [{len(red_tasks)} task(s) ticked done while the last "
-              f"verification gate was RED -- the checks did not pass; rerun "
-              f"the same command to keep repairing]", file=sys.stderr)
+        # is about a partial application. WP-8104: those tasks are marked
+        # UNVERIFIED ([?]) now -- never ticked done over a red/unrun gate.
+        print(f"  [{len(red_tasks)} task(s) marked UNVERIFIED ([?]) while "
+              f"the last verification gate was RED or tests did not run -- "
+              f"the checks did not pass; rerun the same command to keep "
+              f"repairing]", file=sys.stderr)
         workspace.log_event(root, f"auto loop finished with "
                                   f"{len(red_tasks)} verification-red "
                                   f"task(s)", "WARN")

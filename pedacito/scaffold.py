@@ -2664,6 +2664,21 @@ def _web_contract_gate(root: Path, cfg, client, idx, plan: Plan,
     its tasks ran in a fresh context and never saw the whole page."""
     web_errors = web_contract_errors(root)
     if web_errors:
+        # WP-8104: creation-order awareness -- an import of a sibling this
+        # scaffold still queues (a planned file not yet on disk) is pending,
+        # not a hard contract error.
+        try:
+            from . import verify as verify_mod
+            pending = [f.path for f in plan.files
+                       if not (Path(root) / f.path).exists()]
+            web_errors, pending_notes = verify_mod.creation_aware_frontend_errors(
+                root, web_errors, pending_files=pending)
+            for note in pending_notes[:5]:
+                workspace.log_event(root, f"web contract: {note[:200]}",
+                                    "INFO")
+        except Exception:
+            pass
+    if web_errors:
         if verbose:
             print(f"\n--- {len(web_errors)} frontend contract violation(s): "
                   "asking for a repair pass ---", file=sys.stderr)
@@ -3028,6 +3043,18 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
         if not check_cmd:
             from . import testsel
             check_cmd = testsel.detect_test_command(root, cfg)
+            # WP-8104: a scaffold goal that merely names a test script is
+            # not a suite. Skip the run until a real test file exists on
+            # disk (a `node --test` over zero files is a false green).
+            if check_cmd and testsel._runner_lacks_test_files(
+                    Path(root), check_cmd):
+                if verbose:
+                    print("  [tests: skipped -- no test files exist on "
+                          "disk yet]", file=sys.stderr)
+                workspace.log_event(
+                    root, "new: test run skipped (no test files on disk)",
+                    "INFO")
+                check_cmd = ""
         if check_cmd:
             if verbose:
                 print(f"\n--- verifying the build: {check_cmd} ---",

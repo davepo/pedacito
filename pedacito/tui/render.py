@@ -342,18 +342,20 @@ class RenderMixin:
         path = Path(raw)
         return path if path.is_absolute() else self.root / path
 
-    def plan_items(self) -> list[tuple[bool, str]]:
-        """`[(checked, text)]` from the active PLAN.md, in file order."""
+    def plan_items(self) -> list[tuple[str, str]]:
+        """`[(box, text)]` from the active PLAN.md, in file order. `box` is
+        the literal checkbox character: ' ' unchecked, 'x' done, '!' failed,
+        '?' unverified (WP-8104)."""
         path = self._plan_path()
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:
             return []
-        out: list[tuple[bool, str]] = []
+        out: list[tuple[str, str]] = []
         for line in lines:
             match = _PLAN_RE.match(line)
             if match:
-                out.append((match.group(1).lower() == "x",
+                out.append((match.group(1).lower(),
                             match.group(2).strip()))
         return out
 
@@ -369,9 +371,8 @@ class RenderMixin:
         if show_plan:
             rows.append(f"PLAN: {self._plan_path().name}")
             if items:
-                for checked, text in items:
-                    mark = "x" if checked else " "
-                    rows.append(f"[{mark}] {text}")
+                for box, text in items:
+                    rows.append(f"[{box}] {text}")
             else:
                 rows.append(i18n.t("tui.sidebar.no_plan", lang=self.lang))
         if show_activity:

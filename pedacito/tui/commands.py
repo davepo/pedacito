@@ -1342,8 +1342,8 @@ class CommandsMixin:
                     root=self.root)
                 loop.write_plan(plan_path, goal, titles)
             self._append(f"plan: {plan_path}", "system")
-            for checked, text in self.plan_items():
-                self._append(f"[{'x' if checked else ' '}] {text}", "system")
+            for box, text in self.plan_items():
+                self._append(f"[{box}] {text}", "system")
             return loop.run_loop(
                 self.root, cfg, client, idx, plan_path, apply=self.apply,
                 verify=cfg.auto_verify, repair_rounds=cfg.auto_repair_rounds,
@@ -1588,8 +1588,8 @@ class CommandsMixin:
             self._append(i18n.t("tui.plan.none", lang=self.lang,
                                 path=self._plan_path()), "system")
             return
-        for checked, text in items:
-            self._append(f"[{'x' if checked else ' '}] {text}", "system")
+        for box, text in items:
+            self._append(f"[{box}] {text}", "system")
 
     def _set_plan_mode(self, enabled: bool) -> None:
         current = str(getattr(self.cfg, "permission_mode", "ask") or "ask")

@@ -3027,10 +3027,13 @@ def test_run_loop_strict_flags_unclean_tasks(tmp_path, monkeypatch):
                           tests_ok=False)
     code, text, _calls = run_once(red, strict=True)
     assert code == 1
-    assert "- [x] Fix the discount" in text   # red is exit-code-only under strict
+    # WP-8104: a red gate marks the task UNVERIFIED ([?]), never done.
+    assert "- [?] Fix the discount" in text
+    assert "- [x] Fix the discount" not in text
     code, text, _calls = run_once(red, strict=False)
     assert code == 0
-    assert "- [x] Fix the discount" in text
+    assert "- [?] Fix the discount" in text
+    assert "- [x] Fix the discount" not in text
 
     clean = loop.TaskResult([ok_block], "done", True, ["a.py"], idx,
                             tests_ok=True)

@@ -36,6 +36,13 @@ def run_verify(root: Path, command: str, timeout: int = 600, cfg=None
     check gives up."""
     if getattr(cfg, "safe_mode", False):
         return False, "(safe mode: command execution is disabled)"
+    # WP-8104: a verify binary that cannot resolve is an infrastructure fact,
+    # reported in canonical English regardless of the shell's locale.
+    missing_exe = _loop_attr("_verify_command_missing", _verify_command_missing)(
+        root, command, cfg)
+    if missing_exe:
+        return False, ("(could not run verification: command not found: "
+                       f"{missing_exe})")
     rc, out, stopped, _ = proc_mod.run(
         command, cwd=root, timeout=timeout, shell=True, max_output=200_000,
         env=safety.child_env(cfg))
@@ -171,7 +178,60 @@ _UNLAUNCHABLE_HINTS = (
     "command not found",
     "is not recognized as an internal or external command",
     "is not recognized as the name of a cmdlet",
+    # WP-8104: cmd.exe speaks the user's locale -- the English-only hints
+    # never retired a missing binary on a Spanish (or French/German/...)
+    # Windows, and the repair loop chased a PATH problem as a code bug.
+    "no se reconoce como un comando interno o externo",
+    "n'est pas reconnu en tant que commande interne ou externe",
+    "ist nicht als interner oder externer befehl",
+    "não é reconhecido como um comando interno ou externo",
+    "non è riconosciuto come comando interno o esterno",
 )
+
+# Shell builtins / cmd.exe internals: a verify command starting with one of
+# these is a shell construct, not a resolvable binary (WP-8104 pre-check).
+_SHELL_BUILTINS = frozenset({
+    "cd", "chdir", "echo", "set", "export", "source", ".", ":", "exec",
+    "eval", "shift", "unset", "alias", "type", "command", "printf", "read",
+    "test", "true", "false", "pwd", "exit", "return", "break", "continue",
+    "if", "for", "while", "case", "do", "done", "then", "fi", "esac", "{",
+    "}", "!", "time", "coproc", "select", "until", "declare", "local",
+    "readonly", "typeset", "ulimit", "umask", "wait", "trap", "jobs", "fg",
+    "bg", "kill", "hash", "getopts", "bind", "builtin", "caller", "dirs",
+    "enable", "help", "history", "let", "logout", "mapfile", "popd",
+    "pushd", "shopt", "suspend", "disown", "complete", "compgen", "compopt",
+    "fc", "times", "dir", "copy", "del", "erase", "move", "ren", "rename",
+    "md", "mkdir", "rd", "rmdir", "cls", "ver", "vol", "start", "call",
+    "rem", "pause", "title", "color", "prompt", "path", "assoc", "ftype",
+    "subst", "goto", "setlocal", "endlocal", "more", "label",
+})
+
+
+def _verify_command_missing(root, command: str, cfg) -> str:
+    """WP-8104: the first token of a SIMPLE verify command when it cannot
+    resolve to an executable, '' otherwise. Locale-independent: a missing
+    binary is detected before the shell prints its localized error, so the
+    unlaunchable retirement works on every Windows language. Shell
+    constructs (metacharacters, builtins) are never second-guessed."""
+    try:
+        argv = proc_mod.split_command(command)
+    except ValueError:
+        return ""
+    if not argv or re.search(r"[&|;<>\n]", str(command or "")):
+        return ""
+    exe = str(argv[0])
+    if exe.lower() in _SHELL_BUILTINS:
+        return ""
+    try:
+        env = proc_mod.with_venv_path(safety.child_env(cfg), root)
+        if os.name == "nt":
+            resolved = proc_mod.resolve_executable([exe], env, root)[0]
+            return "" if Path(resolved).is_file() else exe
+        path = next((str(v) for k, v in env.items()
+                     if str(k).upper() == "PATH"), "")
+        return "" if shutil.which(exe, path=path) else exe
+    except Exception:
+        return ""
 
 
 def _verify_unlaunchable(output: str) -> bool:
@@ -221,7 +281,10 @@ def _run_tests(idx, cfg, files: list[str]):
         print(f"  [tests: could not run ({type(e).__name__}: {e})]",
               file=sys.stderr)
         return None
-    if desc == "no test command detected":
+    if desc in ("no test command detected", testsel.DOC_ONLY_DESC,
+                testsel.NO_TEST_FILES_DESC):
+        # WP-8104: a deliberate skip (doc-only edit, no test files on disk)
+        # is NOT a test verdict -- report 'tests did not run', never green.
         return None
     return ok, out, desc
 
@@ -246,7 +309,8 @@ def _run_shadow_tests(root, idx, cfg, files: list[str]):
         shutil.rmtree(shadow, ignore_errors=True)
         if home is not None:
             shutil.rmtree(home.parent, ignore_errors=True)
-    if desc == "no test command detected":
+    if desc in ("no test command detected", testsel.DOC_ONLY_DESC,
+                testsel.NO_TEST_FILES_DESC):
         return None
     events_mod.get(root, cfg).emit(
         "shadow_tests", status="ran", ok=bool(ok), files=len(files))
@@ -367,6 +431,18 @@ _TASK_DOM_RE = re.compile(
     re.IGNORECASE)
 
 
+def _test_files_on_disk(root) -> bool:
+    """WP-8104: at least one ACTUAL test file exists (Python or JS/TS naming
+    conventions, or a `def test_`/`class Test` definition). A scaffold goal
+    that merely mentions a test script in prose is not a suite."""
+    try:
+        if testsel.has_test_files_on_disk(Path(root)):
+            return True
+        return _loop_attr("_project_has_tests", _project_has_tests)(Path(root))
+    except Exception:
+        return False
+
+
 def _infer_task_checks(root, cfg, task: str) -> dict[str, bool]:
     """Turn on verify_tests/verify_dom when the task text names them.
 
@@ -375,27 +451,43 @@ def _infer_task_checks(root, cfg, task: str) -> dict[str, bool]:
     printed "enabling verify_tests for this run" and minutes later retracted
     it with "verify_tests/allow_shell is off". Enable honestly: announce a
     real enablement as one, and announce the boundary block as the boundary
-    block it is."""
+    block it is.
+
+    WP-8104: a prose mention of a test script ("scaffold a game with an
+    `npm test` script") is not a suite. verify_tests is only auto-enabled
+    once at least one actual test file exists on disk; until then the run
+    reports tests_not_run instead of executing a runner that collects zero
+    tests and exits green."""
     scoped = _loop_attr("_strip_carried_context", _strip_carried_context)(task)
     saved: dict[str, bool] = {}
     shell = bool(getattr(cfg, "allow_shell", False))
     named = _loop_attr("_task_named_tests", _task_named_tests)(scoped)
     if named and not getattr(cfg, "verify_tests", False):
-        saved["verify_tests"] = False
-        cfg.verify_tests = True
-        if shell or _loop_attr("_test_run_consent", _test_run_consent)(cfg):
-            print(f"  [task names '{named}'; enabling verify_tests for this "
-                  "run]", file=sys.stderr)
-            workspace.log_event(root, f"verify_tests enabled: the task names "
-                                      f"'{named}'", "INFO")
+        if not _loop_attr("_test_files_on_disk", _test_files_on_disk)(root):
+            print(f"  [task names '{named}' but no test file exists on disk "
+                  "yet; verify_tests stays off -- tests will run once real "
+                  "test files are written]", file=sys.stderr)
+            workspace.log_event(root, f"verify_tests not enabled: '{named}' "
+                                      "named in prose, no test files on disk",
+                                "INFO")
+            events_mod.get(root, cfg).emit("tests_not_run", named=named,
+                                           reason="no_test_files")
         else:
-            print(f"  [task names '{named}'; verify_tests is on but the test "
-                  "subprocess also needs allow_shell or a granted test "
-                  "command (--verify/test_command) -- this run will report "
-                  "no test evidence]", file=sys.stderr)
-            workspace.log_event(root, f"verify_tests enabled but blocked: "
-                                      f"'{named}' named, allow_shell off",
-                                "WARN")
+            saved["verify_tests"] = False
+            cfg.verify_tests = True
+            if shell or _loop_attr("_test_run_consent", _test_run_consent)(cfg):
+                print(f"  [task names '{named}'; enabling verify_tests for this "
+                      "run]", file=sys.stderr)
+                workspace.log_event(root, f"verify_tests enabled: the task names "
+                                          f"'{named}'", "INFO")
+            else:
+                print(f"  [task names '{named}'; verify_tests is on but the test "
+                      "subprocess also needs allow_shell or a granted test "
+                      "command (--verify/test_command) -- this run will report "
+                      "no test evidence]", file=sys.stderr)
+                workspace.log_event(root, f"verify_tests enabled but blocked: "
+                                          f"'{named}' named, allow_shell off",
+                                    "WARN")
     m = _TASK_DOM_RE.search(scoped or "")
     if m and not getattr(cfg, "verify_dom", False):
         saved["verify_dom"] = False

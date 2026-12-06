@@ -468,6 +468,357 @@ def check_empty_js_tests(results) -> list[Finding]:
     return out
 
 
+# --------------------------------------- WP-8104: test assertion-count gate
+# `node --test` and pytest both report a comment-only / empty test stub as
+# passing (0 tests, exit 0). A test-named file with ZERO real assertions
+# verifies nothing, so the deterministic gate rejects it before any runner
+# is paid. Counting is mechanical: Python `assert` statements and assert*/
+# fail/pytest.raises calls; JS assert(...)/expect(...)/t.equal(...)/.should.
+
+
+def _is_py_test_file(rel: str) -> bool:
+    """A Python file named like a test (`test_*.py` / `*_test.py`)."""
+    low = str(rel or "").replace("\\", "/").lower()
+    if not low.endswith(".py"):
+        return False
+    stem = low.rsplit("/", 1)[-1][:-3]
+    return stem.startswith("test_") or stem.endswith("_test")
+
+
+_PY_ASSERT_FALLBACK_RE = re.compile(r"(?m)^\s*assert\b")
+_PY_ASSERT_ATTR_RE = re.compile(r"\.\s*(?:assert\w*|fail)\s*\(")
+_PY_PYTEST_CALL_RE = re.compile(
+    r"\bpytest\s*\.\s*(?:raises|warns|fail|deprecated_call)\s*\(")
+
+
+def _py_assertion_count(text: str) -> int:
+    """Real assertions in Python test source: `assert` statements plus
+    unittest/mock `self.assert*`/`fail` calls and `pytest.raises`-style
+    context managers. Comments and docstrings never count. Unparseable
+    text falls back to the same shapes by regex (the syntax gate owns the
+    parse error itself)."""
+    body = text if isinstance(text, str) else ""
+    try:
+        tree = ast.parse(body)
+    except (SyntaxError, ValueError, TypeError):
+        return (len(_PY_ASSERT_FALLBACK_RE.findall(body))
+                + len(_PY_ASSERT_ATTR_RE.findall(body))
+                + len(_PY_PYTEST_CALL_RE.findall(body)))
+    n = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            n += 1
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Attribute):
+                if fn.attr.startswith("assert") or fn.attr == "fail":
+                    n += 1
+                elif (isinstance(fn.value, ast.Name)
+                        and fn.value.id == "pytest"
+                        and fn.attr in ("raises", "warns", "fail",
+                                        "deprecated_call")):
+                    n += 1
+    return n
+
+
+_JS_ASSERT_CALL_RE = re.compile(
+    r"(?<![\w$])(?:assert|expect)\s*(?:\.\s*[\w$]+\s*)?\(")
+_JS_ASSERT_METHOD_RE = re.compile(
+    r"\.\s*(?:ok|is|not|equal|notEqual|deepEqual|notDeepEqual|strictEqual"
+    r"|notStrictEqual|deepStrictEqual|notDeepStrictEqual|throws|doesNotThrow"
+    r"|rejects|doesNotReject|match|doesNotMatch|fail)\s*\(")
+_JS_SHOULD_RE = re.compile(r"\.\s*should\s*[.(]")
+
+
+def _js_assertion_count(text: str) -> int:
+    """Real assertions in JS/TS test source (node:test, jest/vitest, chai,
+    mocha): `assert(...)`/`assert.x(...)`, `expect(...)`, the node:test
+    `t.equal(...)` family and chai `.should`. Comments are stripped first."""
+    body = re.sub(r"/\*.*?\*/", " ", str(text or ""), flags=re.S)
+    body = re.sub(r"//[^\n]*", " ", body)
+    return (len(_JS_ASSERT_CALL_RE.findall(body))
+            + len(_JS_ASSERT_METHOD_RE.findall(body))
+            + len(_JS_SHOULD_RE.findall(body)))
+
+
+def check_test_assertions(results) -> list[Finding]:
+    """WP-8104: reject an edited test file whose new content carries zero
+    real assertions -- the comment-only / empty stub `node --test` or pytest
+    would report as passing. An error, not a warning: a test that asserts
+    nothing is not a test. Files whose content did not change are skipped."""
+    out: list[Finding] = []
+    for r in results or ():
+        if not getattr(r, "ok", False) or not getattr(r, "file", ""):
+            continue
+        after = getattr(r, "after", None)
+        before = getattr(r, "before", None)
+        if after is None or before == after:
+            continue
+        if _is_py_test_file(r.file):
+            count = _py_assertion_count(after)
+            runner = "pytest"
+        elif _is_js_test_file(r.file):
+            count = _js_assertion_count(after)
+            runner = "node --test"
+        else:
+            continue
+        if count:
+            continue
+        out.append(Finding(
+            "empty_tests", "error", r.file,
+            "this test file contains zero real assertions (comment-only or "
+            "empty stub): the runner would report it as passing while it "
+            f"verifies nothing. Add concrete assertions ({runner} counts "
+            "`assert`/`self.assert*`/`pytest.raises` in Python and "
+            "`assert(...)`/`expect(...)`/`t.equal(...)` in JS/TS)."))
+    return out
+
+
+# ------------------------- WP-8104: creation-order-aware frontend gate
+# The frontend contract gate evaluates the FINAL applied state, but a plan
+# creates files in order: `main.js` may import `./engine.js` that a later
+# task (or the same scaffold) has not written yet. Such an import is PENDING,
+# not a hard contract error. Likewise a "does not parse" violation is only
+# this edit's breakage when the verified pre-edit buffer parsed cleanly (or
+# the file is newly created) -- never the false "it did not parse before
+# this edit either" reading.
+
+_FE_LOC_RE = re.compile(
+    r"(?:FrontendContractError|ContractError) in ([^:\n]+):(\d+):")
+_FE_MISSING_IMPORT_RE = re.compile(
+    r"(?:imports|re-exports) '([^']+)', but no such file exists")
+_FE_MISSING_ASSET_RE = re.compile(
+    r"references missing (?:script|stylesheet) asset '([^']+)'")
+_FE_MISSING_PYMODULE_RE = re.compile(
+    r"imports '([.\w]+)' from package '([\w.]+)', "
+    r"but that module does not exist")
+_JS_RESOLVE_EXTS = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts",
+                    ".cts")
+
+
+def frontend_error_location(error: str) -> tuple[str, int]:
+    """(file, 1-based line) a contract error names, or ("", 0)."""
+    m = _FE_LOC_RE.search(str(error or ""))
+    return (m.group(1).replace("\\", "/"), int(m.group(2))) if m else ("", 0)
+
+
+def format_frontend_violations(errors, limit: int = 5) -> list[str]:
+    """Concrete `file:line: message` lines for CLI/GUI output -- never the
+    opaque 'N violation(s)' count alone."""
+    out: list[str] = []
+    for e in list(errors or ())[:max(0, int(limit))]:
+        text = str(e)
+        rel, line = frontend_error_location(text)
+        msg = _FE_LOC_RE.sub("", text, count=1).strip()
+        out.append(f"{rel}:{line}: {msg[:160]}" if rel else text[:160])
+    return out
+
+
+def pre_edit_parse_baseline(results, rels=None) -> dict[str, bool]:
+    """rel -> whether the VERIFIED pre-edit buffer parses cleanly. Uses the
+    same validator family the frontend gate uses (node --check / tree-sitter
+    for JS, ast.parse for Python). A creation (empty `before`) parses trivially:
+    there was no file to be broken. Only ok results with a recorded `before`
+    are entered; an absent entry means 'unknown' and never excuses an error.
+    `rels`, when given, restricts the scan to those files (the parse check
+    can spawn `node --check`, so only the files a parse error names pay)."""
+    want = ({_norm_rel(r) for r in rels} if rels is not None else None)
+    out: dict[str, bool] = {}
+    for r in results or ():
+        if not getattr(r, "ok", False) or not getattr(r, "file", ""):
+            continue
+        before = getattr(r, "before", None)
+        if before is None:
+            continue
+        rel = str(r.file).replace("\\", "/")
+        if want is not None and _norm_rel(rel) not in want:
+            continue
+        if before == "":
+            out[rel] = True      # a creation: nothing existed to be broken
+            continue
+        try:
+            if _file_suffix(rel) in _JS_TEST_EXTS:
+                from . import spec as spec_mod
+                problem = spec_mod._fe_js_syntax_problem(rel, before)
+                out[rel] = problem is None
+            else:
+                bad, _, _ = _syntax_problem(rel, before)
+                out[rel] = not bad
+        except Exception:
+            bad, _, _ = _syntax_problem(rel, before)
+            out[rel] = not bad
+    return out
+
+
+def _norm_rel(p: str) -> str:
+    p = str(p or "").replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
+
+
+def _pending_target(root, error: str, pending: set[str]) -> str:
+    """The queued sibling a missing-import/asset error points at, or ''.
+    `pending` holds normalized root-relative paths queued in the same
+    plan/scaffold (creations that have not landed yet)."""
+    text = str(error or "")
+    rel, _line = frontend_error_location(text)
+    if not rel:
+        return ""
+    import posixpath
+
+    def hit(cand: str) -> str:
+        cand = _norm_rel(posixpath.normpath(cand))
+        return cand if cand.casefold() in pending else ""
+
+    m = _FE_MISSING_IMPORT_RE.search(text)
+    if m:
+        spec = m.group(1)
+        if not spec.startswith("."):
+            return ""
+        base = posixpath.dirname(rel)
+        cand = posixpath.normpath(posixpath.join(base, spec))
+        stems = [cand]
+        if cand.lower().endswith(_JS_RESOLVE_EXTS):
+            stems.append(cand.rsplit(".", 1)[0])
+        for stem in stems:
+            for target in [stem] + [stem + e for e in _JS_RESOLVE_EXTS] + [
+                    stem + "/index" + e for e in _JS_RESOLVE_EXTS]:
+                got = hit(target)
+                if got:
+                    return got
+        return ""
+    m = _FE_MISSING_ASSET_RE.search(text)
+    if m:
+        ref = m.group(1).split("?")[0].split("#")[0]
+        if not ref or ref.startswith(("http://", "https://", "//")):
+            return ""
+        for cand in (posixpath.join(posixpath.dirname(rel), ref),
+                     ref.lstrip("/")):
+            got = hit(cand)
+            if got:
+                return got
+        return ""
+    m = _FE_MISSING_PYMODULE_RE.search(text)
+    if m:
+        dotted, pkg = m.group(1), m.group(2)
+        module = (pkg + dotted).strip(".")
+        path = module.replace(".", "/")
+        for target in (path + ".py", path + "/__init__.py"):
+            got = hit(target)
+            if got:
+                return got
+    return ""
+
+
+def creation_aware_frontend_errors(root, errors, results=None,
+                                   pending_files=()) -> tuple[list[str],
+                                                              list[str]]:
+    """(blocking, pending_notes) for frontend contract errors against the
+    final applied state (WP-8104).
+
+    - A 'does not parse' error whose VERIFIED pre-edit buffer also fails the
+      same parse is pre-existing breakage, not this edit's: it moves to the
+      notes. A file that parsed cleanly before (or is newly created) keeps
+      the error as blocking -- the gate never claims 'it did not parse
+      before this edit either' without verifying that claim.
+    - A missing import/asset whose target is queued in the same plan or
+      scaffold (`pending_files`) is pending, not a hard contract error.
+    - Everything else stays blocking, unchanged.
+    Never raises: a gate helper must not sink the task it cannot check."""
+    blocking: list[str] = []
+    notes: list[str] = []
+    try:
+        parse_rels = {frontend_error_location(str(e))[0]
+                      for e in (errors or ()) if "does not parse" in str(e)}
+        parse_rels.discard("")
+        baseline = pre_edit_parse_baseline(results, rels=parse_rels)
+        pending = {_norm_rel(f).casefold() for f in (pending_files or ())
+                   if str(f or "").strip()}
+        for e in errors or ():
+            text = str(e)
+            rel, _line = frontend_error_location(text)
+            if "does not parse" in text and rel and rel in baseline \
+                    and not baseline[rel]:
+                notes.append(text + " [pre-existing: the verified pre-edit "
+                             "buffer does not parse either]")
+                continue
+            if pending:
+                target = _pending_target(root, text, pending)
+                if target:
+                    notes.append(text + f" [pending: '{target}' is queued "
+                                 "in this plan/scaffold]")
+                    continue
+            blocking.append(text)
+    except Exception:
+        return list(errors or ()), []
+    return blocking, notes
+
+
+_PLAN_FILE_TOKEN_RE = re.compile(
+    r"[\w.@/\\-]+\.(?:py|js|mjs|cjs|jsx|ts|tsx|mts|cts|html|htm|css|json)\b")
+
+
+def queued_plan_files(texts) -> list[str]:
+    """Path-like tokens mentioned in plan task lines / a scaffold goal: the
+    files the same plan still queues. Used as `pending_files` so an import
+    of a sibling a later task creates is pending, not a contract error."""
+    out: list[str] = []
+    for t in texts or ():
+        for m in _PLAN_FILE_TOKEN_RE.finditer(str(t or "")):
+            p = _norm_rel(m.group(0))
+            if p and p not in out:
+                out.append(p)
+    return out[:200]
+
+
+def save_failed_candidates(root, results, label: str = "gate",
+                           reason: str = "") -> Path | None:
+    """WP-8104: preserve failed candidate edits OUTSIDE the ratchet before a
+    rollback, under `.pedacito/failed_candidates/<stamp>-<label>/<rel>`, so
+    the rejected content stays inspectable without polluting the workspace.
+    Writes each ok result's final `after` buffer plus a manifest.json.
+    Bounded (40 files, 2 MB each) and never raises; returns the directory
+    written, or None when there was nothing to save."""
+    try:
+        items = [r for r in (results or ())
+                 if getattr(r, "ok", False) and getattr(r, "file", "")
+                 and getattr(r, "after", None) is not None]
+        if not items:
+            return None
+        import time
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(label or "gate"))[:40]
+        base = Path(root) / ".pedacito" / "failed_candidates" / f"{stamp}-{safe}"
+        n = 1
+        while base.exists() and n < 100:
+            base = base.with_name(f"{stamp}-{safe}-{n}")
+            n += 1
+        saved: list[str] = []
+        for r in items[:40]:
+            rel = _norm_rel(r.file)
+            if not rel or ".." in rel.split("/"):
+                continue
+            text = str(r.after)
+            if len(text) > 2_000_000:
+                text = text[:2_000_000] + "\n... (truncated)\n"
+            dest = base / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(text, encoding="utf-8")
+            saved.append(rel)
+        if not saved:
+            return None
+        (base / "manifest.json").write_text(json.dumps({
+            "label": str(label or "gate"),
+            "reason": str(reason or "")[:500],
+            "saved_at_utc": stamp,
+            "files": saved,
+        }, indent=2), encoding="utf-8")
+        return base
+    except Exception:
+        return None
+
+
 # --------------------------------------- desktop GUI / game hazards
 # A tkinter calculator or a pygame arcade ships import-time traps that hang
 # or crash headless verification: a top-level mainloop() (pytest never
@@ -3586,6 +3937,7 @@ def check(agent, task: str, reply: str, results, gathered: str = ""
             findings += check_coverage(clean_task, reply, edits, tracker=tracker)
         findings += check_fuzzy(results)
         findings += check_empty_js_tests(results)
+        findings += check_test_assertions(results)
     except Exception as e:                  # a checker bug must not block a task
         findings.append(Finding("model", "warn", "",
                                 f"verification skipped ({type(e).__name__})"))
