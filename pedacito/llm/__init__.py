@@ -1,4 +1,13 @@
-"""Backwards-compatible facade for the modular LLM client."""
+"""Backwards-compatible facade for the modular LLM client.
+
+WP-8204b: the documented public contract of this facade is ``__all__`` below;
+``tests/test_shim_contracts_v082.py`` enforces it. Private ``_`` re-exports,
+stdlib seams (``time``, ``random``) and the submodule attributes (``client``,
+``errors``, ``tokens``, ``streaming``, ``caching``, ``routing``) remain
+importable for backwards compatibility but are not part of the flat public
+contract. ``requests`` is public and resolved lazily through the module
+``__getattr__`` so a plain ``import pedacito.llm`` never loads it.
+"""
 import base64 as base64
 import json as json
 import os as os
@@ -182,6 +191,58 @@ thinking_off_fields = _client.thinking_off_fields
 thinking_suffix_for = _client.thinking_suffix_for
 timing_record = _streaming.timing_record
 unload_model = _client.unload_model
+
+# WP-8204b: documented public contract (see module docstring). Private
+# compatibility re-exports above stay importable but are excluded from __all__.
+__all__ = [
+    # errors
+    "BudgetExceeded",
+    "BudgetExhausted",
+    "CancelledError",
+    "CircuitOpenError",
+    "ContextOverflowError",
+    "LLMError",
+    "ModelLoadError",
+    "RunCancelledError",
+    "SecretConfirmationRequired",
+    "TemplateError",
+    # client
+    "CONNECT_HELP",
+    "LLMClient",
+    "LOAD_HELP",
+    "one_shot_completion",
+    "unload_model",
+    # token estimation and content helpers
+    "CHARS_PER_TOKEN",
+    "IMAGE_TOKENS_ESTIMATE",
+    "MESSAGE_OVERHEAD_TOKENS",
+    "estimate_messages",
+    "estimate_tokens",
+    "extract_content",
+    "fold_system",
+    "merge_consecutive",
+    "repair_truncated_json",
+    "schema_example_with",
+    "strip_reasoning",
+    # streaming
+    "CallTiming",
+    "RetryPolicy",
+    "dedupe_stream_chunks",
+    "parse_retry_after",
+    "timing_record",
+    # routing, capabilities and reasoning effort
+    "EFFORT_LEVELS",
+    "EFFORT_ORDER",
+    "effort_transport_fields",
+    "is_external_provider",
+    "parse_model_effort",
+    "resolve_effective_effort",
+    "runtime_capability_evidence",
+    "thinking_off_fields",
+    "thinking_suffix_for",
+    # public lazy seam, resolved by the module __getattr__ below (PEP 562)
+    "requests",  # noqa: F822 -- lazy attribute, not a module-level binding
+]
 
 
 def __getattr__(name: str):
