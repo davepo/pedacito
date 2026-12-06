@@ -134,7 +134,8 @@ def test_general_worker_reroots_index_onto_worktree(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 def test_index_concurrent_reads_and_mutations(tmp_path):
     root = tmp_path
-    (root / "stable.py").write_text("def stable_fn():\n    return 1\n")
+    (root / "stable.py").write_text("def stable_fn():\n    return 1\n",
+                                    encoding="utf-8")
     idx = index_mod.build([str(root)], Config(), client=None, root=root,
                           summarise=False, verbose=False)
     errors: list[BaseException] = []
@@ -332,9 +333,12 @@ def test_watcher_skips_stat_upsert_on_failed_reindex(tmp_path):
 # 7. index.build() skips OSError / UnicodeError
 # --------------------------------------------------------------------------- #
 def test_build_skips_oserror_and_unicodeerror(tmp_path, monkeypatch):
-    (tmp_path / "good.py").write_text("def good():\n    return 1\n")
-    (tmp_path / "locked.py").write_text("def locked():\n    return 2\n")
-    (tmp_path / "badenc.py").write_text("def badenc():\n    return 3\n")
+    (tmp_path / "good.py").write_text("def good():\n    return 1\n",
+                                      encoding="utf-8")
+    (tmp_path / "locked.py").write_text("def locked():\n    return 2\n",
+                                        encoding="utf-8")
+    (tmp_path / "badenc.py").write_text("def badenc():\n    return 3\n",
+                                        encoding="utf-8")
     orig = index_mod._chunk_with_imports
 
     def fake(rel, path, cfg, raw=None):
@@ -377,8 +381,8 @@ def test_fts5_backfill_and_user_version_on_reopen(tmp_path):
 # 9. batched reindex_files saves once
 # --------------------------------------------------------------------------- #
 def test_reindex_files_saves_once(tmp_path, monkeypatch):
-    (tmp_path / "a.py").write_text("def f():\n    return 1\n")
-    (tmp_path / "b.py").write_text("def g():\n    return 2\n")
+    (tmp_path / "a.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("def g():\n    return 2\n", encoding="utf-8")
     cfg = Config()
     idx = index_mod.build([str(tmp_path)], cfg, client=None, root=tmp_path,
                           summarise=False, verbose=False)
@@ -386,8 +390,8 @@ def test_reindex_files_saves_once(tmp_path, monkeypatch):
     orig_save = idx.save
     monkeypatch.setattr(idx, "save", lambda: saves.append(1) or orig_save())
 
-    (tmp_path / "a.py").write_text("def f2():\n    return 1\n")
-    (tmp_path / "b.py").write_text("def g2():\n    return 2\n")
+    (tmp_path / "a.py").write_text("def f2():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("def g2():\n    return 2\n", encoding="utf-8")
     idx = index_mod.reindex_files(idx, ["a.py", "b.py"], cfg)
 
     assert len(saves) == 1

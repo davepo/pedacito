@@ -178,6 +178,47 @@ def shadow_network_isolation(cfg=None, root=None) -> bool:
     return backend_name() in ("bwrap", "seatbelt")
 
 
+def network_off_status(cfg=None, root=None) -> tuple[str, str]:
+    """``(state, detail)`` for outbound-network isolation under the active
+    sandbox -- the honest capability report WP-8109 requires.
+
+    ``state`` is ``"off"`` when the kernel really blocks outbound network,
+    ``"on"`` when the user opted into network access (``sandbox_network =
+    true``) or the sandbox is disabled, and ``"unavailable"`` when network
+    should be off (the default) but the active backend cannot enforce it.
+    Nothing here ever pretends the network is isolated: ``win_restricted``
+    (Job Object + restricted token) and Landlock ABI < 4 are reported as
+    unable to filter outbound traffic, with the exact reason.
+    """
+    mode = effective_sandbox_mode(cfg, root=root) if cfg is not None \
+        else "workspace-write"
+    if cfg is not None:
+        if mode not in ("read-only", "workspace-write"):
+            return "on", ("sandbox is off or danger-full-access "
+                          "(network unrestricted)")
+        if getattr(cfg, "sandbox_network", False):
+            return "on", "sandbox_network = true (network access enabled)"
+    backend = backend_name()
+    if backend in ("bwrap", "seatbelt"):
+        return "off", f"{backend} blocks outbound network"
+    if backend == "landlock":
+        try:
+            from . import sandbox_linux
+            abi = sandbox_linux.landlock_abi_version()
+        except Exception:
+            abi = 0
+        if abi >= 4:
+            return "off", ("Landlock ABI v4+ blocks TCP "
+                           "(UDP/non-TCP not blocked)")
+        return "unavailable", "Landlock ABI < 4 cannot block network"
+    if backend == "win_restricted":
+        return "unavailable", (
+            "win_restricted (Job Object + restricted token) does not block "
+            "outbound network without an AppContainer")
+    return "unavailable", ("no sandbox backend is active, so the network "
+                           "is not isolated")
+
+
 def _home() -> Path:
     # Resolve symlinks (macOS homes, /tmp -> /private/tmp) so the canonical
     # path matches what Seatbelt/bwrap rules compare against.
