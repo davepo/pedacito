@@ -30,7 +30,8 @@ LLM_DIR = ROOT / "pedacito" / "llm"
 
 def _fresh(script: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True
+        [sys.executable, "-c", script], capture_output=True, text=True,
+        encoding="utf-8",
     )
 
 

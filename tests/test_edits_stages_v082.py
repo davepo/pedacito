@@ -143,7 +143,7 @@ def test_creation_text():
 
 def test_classify_renames_pairs_same_dir(tmp_path):
     root = tmp_path.resolve()
-    (root / "old.py").write_text("def foo():\n    return 1\n")
+    (root / "old.py").write_text("def foo():\n    return 1\n", encoding="utf-8")
     groups = {
         "new.py": [Edit("new.py", "", "/* moved from old.py */")],
         "old.py": [Edit("old.py", "def foo():\n    return 1\n", "")],
@@ -224,11 +224,11 @@ def test_apply_group_missing_search(tmp_path):
 # --------------------------------------------------------------------------
 
 def test_apply_edits_basic(tmp_path):
-    (tmp_path / "a.py").write_text("x = 1\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     res = apply_edits(tmp_path, parse_edits(_block("a.py", "x = 1", "x = 2")),
                       backup=False)
     assert res[0].ok
-    assert (tmp_path / "a.py").read_text() == "x = 2\n"
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 2\n"
 
 
 def test_apply_edits_locked_to_root(tmp_path):
@@ -238,7 +238,7 @@ def test_apply_edits_locked_to_root(tmp_path):
 
 
 def test_apply_edits_delete(tmp_path):
-    (tmp_path / "a.py").write_text("x = 1\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     res = apply_edits(tmp_path, [Edit("a.py", "", "", delete=True)],
                       backup=False)
     assert res[0].ok and res[0].deleted
@@ -246,7 +246,8 @@ def test_apply_edits_delete(tmp_path):
 
 
 def test_apply_edits_rename(tmp_path):
-    (tmp_path / "old.py").write_text("def foo():\n    return 1\n")
+    (tmp_path / "old.py").write_text("def foo():\n    return 1\n",
+                                     encoding="utf-8")
     reply = ("--- FILE: new.py\n<<<<<<< SEARCH\n=======\n"
              "/* moved from old.py */\n>>>>>>> REPLACE\n"
              "--- FILE: old.py\n<<<<<<< SEARCH\n"
@@ -255,19 +256,19 @@ def test_apply_edits_rename(tmp_path):
     assert any(r.ok for r in res)
     assert (tmp_path / "new.py").exists()
     assert not (tmp_path / "old.py").exists()
-    assert "def foo()" in (tmp_path / "new.py").read_text()
+    assert "def foo()" in (tmp_path / "new.py").read_text(encoding="utf-8")
 
 
 def test_apply_edits_atomic_basic(tmp_path):
-    (tmp_path / "b.py").write_text("a = 1\n")
+    (tmp_path / "b.py").write_text("a = 1\n", encoding="utf-8")
     res = apply_edits_atomic(
         tmp_path, parse_edits(_block("b.py", "a = 1", "a = 2")), backup=False)
     assert res[0].ok
-    assert (tmp_path / "b.py").read_text() == "a = 2\n"
+    assert (tmp_path / "b.py").read_text(encoding="utf-8") == "a = 2\n"
 
 
 def test_structured_materialization_roundtrip(tmp_path):
-    (tmp_path / "c.py").write_text("def f():\n    return 1\n")
+    (tmp_path / "c.py").write_text("def f():\n    return 1\n", encoding="utf-8")
     intents, edits_list = edits.parse_structured_reply(json.dumps({
         "version": 1,
         "intents": [{"file": "c.py", "symbol": "f", "why": "fix it"}],

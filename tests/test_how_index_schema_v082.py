@@ -267,7 +267,7 @@ def test_cold_import_loads_no_data_until_first_access():
         "print('ok')"
     )
     out = subprocess.run([sys.executable, "-c", code],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, encoding="utf-8")
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "ok"
 
@@ -289,7 +289,7 @@ def test_from_import_and_unknown_attribute():
         "print('ok')\n"
     )
     out = subprocess.run([sys.executable, "-c", code],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, encoding="utf-8")
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "ok"
 
