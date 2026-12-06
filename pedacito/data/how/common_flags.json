@@ -1,0 +1,126 @@
+[
+  {
+    "flag": "PATH...",
+    "help": "files or directories to index"
+  },
+  {
+    "flag": "--exclude PATTERN",
+    "help": "gitignore-style pattern to skip; repeatable"
+  },
+  {
+    "flag": "--include PATTERN",
+    "help": "re-include something an ignore rule excluded; repeatable"
+  },
+  {
+    "flag": "--ext .EXT",
+    "help": "extra extension to index as a reference file"
+  },
+  {
+    "flag": "--no-refs",
+    "help": "Python only; skip .md/.csv/.json/.toml and friends"
+  },
+  {
+    "flag": "--no-gitignore",
+    "help": "do not read .gitignore (.pedacitoignore is still read)"
+  },
+  {
+    "flag": "--url URL",
+    "help": "server base URL, e.g. http://localhost:1234/v1"
+  },
+  {
+    "flag": "--model ID",
+    "help": "model id/name as the server reports it"
+  },
+  {
+    "flag": "--root DIR",
+    "help": "project root (default: inferred)"
+  },
+  {
+    "flag": "--image PATH",
+    "help": "attach a PNG/JPEG/WebP/GIF image to the task; repeatable (max 4, 10 MB each)"
+  },
+  {
+    "flag": "--config FILE",
+    "help": "use this config file as well"
+  },
+  {
+    "flag": "--lang {en,es}",
+    "help": "interface language for this run (also PEDACITO_LANG)"
+  },
+  {
+    "flag": "--profile NAME",
+    "help": "apply a [profiles.NAME] block"
+  },
+  {
+    "flag": "--steps N",
+    "help": "hard lookup limit for gather; 0 = no limit (the default)"
+  },
+  {
+    "flag": "--max-tokens-budget N",
+    "help": "stop before the next call at N prompt+completion tokens"
+  },
+  {
+    "flag": "--role ROLE=PROFILE",
+    "help": "route one job to another profile; repeatable"
+  },
+  {
+    "flag": "--auto-delegate",
+    "help": "delegate each task to the specialist profile whose specialties tags match it best (task boundaries only)"
+  },
+  {
+    "flag": "--no-auto-delegate",
+    "help": "keep every task on the active profile, even when auto_route_specialties is on in the config"
+  },
+  {
+    "flag": "--auto-route",
+    "help": "compatibility alias for --auto-delegate (specialist delegation)"
+  },
+  {
+    "flag": "--no-auto-route",
+    "help": "compatibility alias for --no-auto-delegate"
+  },
+  {
+    "flag": "--persona NAME",
+    "help": "apply a declarative agent persona (planner, builder, reviewer, tester, documenter, or .pedacito/agents/NAME.md); ask/chat only, and it can only narrow permissions, tools and budgets"
+  },
+  {
+    "flag": "--creative",
+    "help": "creative/design (Builder) mode for every task: the designer persona, warmer answer sampling, an >=8192 token reply budget and whole-file HTML/CSS rewrites (design tasks are auto-detected even without it)"
+  },
+  {
+    "flag": "--record",
+    "help": "save model responses to .pedacito/replay/<stamp>.jsonl"
+  },
+  {
+    "flag": "--replay FILE",
+    "help": "run against a recording instead of a model server"
+  },
+  {
+    "flag": "--strict-replay",
+    "help": "with --replay: exit 1 when prompts differ from the recording"
+  },
+  {
+    "flag": "--strict",
+    "help": "exit 1 when a failed edit block or impacted test remains"
+  },
+  {
+    "flag": "--jsonl",
+    "help": "one JSON event per line on stdout; human text on stderr"
+  },
+  {
+    "flag": "--max-cost USD",
+    "help": "stop before the next call at this estimated spend"
+  },
+  {
+    "flag": "--safe-mode",
+    "help": "read-only run: plan permissions; no shell, writes, MCP, web, hooks, skills or project instructions (config and environment cannot weaken it)"
+  },
+  {
+    "flag": "--effort LEVEL",
+    "help": "reasoning effort: default, off, minimal, low, medium, high or max; capped by max_effort_level. Inline model:effort works too"
+  },
+  {
+    "flag": "--sandbox-mode MODE",
+    "help": "OS sandbox strength for this run: read-only, workspace-write, danger-full-access or off (independent of approval_policy)"
+  }
+]

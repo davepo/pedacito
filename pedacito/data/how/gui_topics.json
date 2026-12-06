@@ -1,0 +1,3498 @@
+[
+  {
+    "id": "image-input",
+    "title": "Send an image with your task (multimodal input)",
+    "summary": "Attach PNG/JPEG/WebP/GIF images (max 4, 10 MB each) to a task for a vision-capable model: paste, drag and drop or use 📎 Attach in the GUI, /attach in the TUI, --image PATH on the CLI.",
+    "steps": [
+      "GUI: paste with Ctrl+V / Cmd+V, drag and drop onto the composer, or click 📎 Attach",
+      "TUI: /attach [PATH | list | clear] or @image.png in the prompt",
+      "CLI: --image PATH (repeatable) on ask, auto, chat or new",
+      "Use a vision-capable model; images over 10 MB or beyond four are refused"
+    ],
+    "keywords": [
+      "image",
+      "attach",
+      "attachment",
+      "screenshot",
+      "paste image",
+      "drag and drop",
+      "multimodal",
+      "vision",
+      "image input",
+      "send image",
+      "upload",
+      "picture",
+      "/attach",
+      "--image"
+    ],
+    "settings": [],
+    "cli": [
+      "ask",
+      "new",
+      "tui"
+    ]
+  },
+  {
+    "id": "session-branches",
+    "title": "Resume or branch a coding session",
+    "summary": "Use SessionStore to inspect and continue durable conversation history, branch from a turn, clone a lineage or rewind the transcript with its linked filesystem checkpoint.",
+    "steps": [
+      "CLI: run pdc tree . (or --session ID) to inspect branches, turns and checkpoint links",
+      "TUI: /tree, then /fork NAME [TURN_ID], /branch [NAME] to list or switch branches, /clone [TURN_ID] or /rewind TURN_ID",
+      "Resume with pdc chat . --resume [ID] or pdc ask . -t TASK --continue; GUI Ask/Scratchpad offers Send to Task and Send to Auto"
+    ],
+    "keywords": [
+      "SessionStore",
+      "session tree",
+      "branch session",
+      "resume session",
+      "clone session",
+      "rewind session",
+      "/tree",
+      "/fork",
+      "/branch",
+      "/switch",
+      "/clone",
+      "/rewind",
+      "--resume",
+      "--continue",
+      "handoff"
+    ],
+    "settings": [
+      "fork_subagents",
+      "session_worktree_per_branch"
+    ],
+    "cli": [
+      "tree",
+      "chat",
+      "ask",
+      "tui"
+    ]
+  },
+  {
+    "id": "session-search",
+    "title": "Find, pin, archive and reuse past sessions",
+    "summary": "Search every saved session by content or title, filter by branch or pull request, pin the ones you keep, and reuse a closed session's summary in a new one with /context import or @session:<id>.",
+    "steps": [
+      "CLI: pdc sessions search \"query\" (or -q) with --scope, --branch or --from-pr; add --archived or --pinned to narrow the list",
+      "CLI: pdc sessions pin|unpin|archive|unarchive|rename SESSION_ID",
+      "TUI: Ctrl+K opens the fuzzy session switcher; type to filter, Enter to switch",
+      "TUI: /context import SESSION_ID loads a redacted summary of a closed session; in a prompt, @session:SESSION_ID does the same",
+      "GUI: the Sessions sidebar lists saved sessions with a search box; click one to open it in a tab"
+    ],
+    "keywords": [
+      "search sessions",
+      "find session",
+      "session search",
+      "fuzzy switcher",
+      "ctrl+k",
+      "switch session",
+      "pin session",
+      "archive session",
+      "rename session",
+      "/context import",
+      "@session",
+      "reuse session",
+      "import session",
+      "from pr",
+      "session branch"
+    ],
+    "settings": [
+      "session_auto_archive_days"
+    ],
+    "cli": [
+      "sessions",
+      "tui",
+      "chat"
+    ]
+  },
+  {
+    "id": "session-retention",
+    "title": "Keep the session store and scratch folder small",
+    "summary": "Pedacito can archive stale sessions, compact old bulky tool output and prune old scratch logs. Pinned sessions and the summary, user and assistant turns are never touched.",
+    "steps": [
+      "Preview first: pdc sessions gc --dry-run",
+      "Apply: pdc sessions gc; override one run with --archive-days, --tool-days or --scratch-days",
+      "Set a retention key to 0 to disable that rule (session_auto_archive_days, session_tool_output_gc_days, scratch_max_age_days)",
+      "Pin a session with pdc sessions pin SESSION_ID to keep it"
+    ],
+    "keywords": [
+      "retention",
+      "session gc",
+      "garbage collect",
+      "clean up sessions",
+      "archive old sessions",
+      "tool output",
+      "scratch logs",
+      "prune",
+      "disk space",
+      "old sessions"
+    ],
+    "settings": [
+      "session_auto_archive_days",
+      "session_tool_output_gc_days",
+      "scratch_max_age_days"
+    ],
+    "cli": [
+      "sessions"
+    ]
+  },
+  {
+    "id": "worktree-merge-back",
+    "title": "Review and merge a session's worktree back",
+    "summary": "A background or --worktree session works in its own git worktree. Diff it, merge or cherry-pick it back into the main checkout, delete it, or prune orphaned worktrees. The same safety checks apply in every surface.",
+    "steps": [
+      "CLI: pdc sessions worktree diff NAME, then merge NAME or cherry-pick NAME (--target-branch BRANCH, --delete-after)",
+      "TUI: /worktree list, /worktree diff NAME, /worktree merge NAME, /worktree prune",
+      "GUI: the Agents view's Worktrees section lists each worktree; use Diff, Merge / Cherry-Pick, Delete or Prune orphaned",
+      "Merge and cherry-pick refuse a dirty main checkout and a diff that contains secrets; use --allow-secrets only after review"
+    ],
+    "keywords": [
+      "worktree",
+      "merge worktree",
+      "cherry-pick",
+      "merge back",
+      "diff worktree",
+      "delete worktree",
+      "prune worktrees",
+      "orphaned worktree",
+      "background session",
+      "/worktree",
+      "git worktree"
+    ],
+    "settings": [],
+    "cli": [
+      "sessions",
+      "tui",
+      "gui"
+    ]
+  },
+  {
+    "id": "prompt-queue",
+    "title": "Queue follow-up prompts for a busy session",
+    "summary": "Send a follow-up while a session is still busy. It waits in the prompt queue and runs in order when the current job finishes. Edit or cancel queued prompts before they run.",
+    "steps": [
+      "GUI: type a follow-up and press Enter, or click Queue; open the Prompt queue drawer to edit or cancel",
+      "TUI: /queue add TEXT, /queue list, /queue edit N TEXT, /queue cancel N, /queue clear",
+      "Queued prompts are redacted in queue events and drain in order when the session settles"
+    ],
+    "keywords": [
+      "prompt queue",
+      "queue prompt",
+      "follow-up",
+      "busy session",
+      "/queue",
+      "queue message",
+      "send while busy",
+      "edit queued",
+      "cancel queued"
+    ],
+    "settings": [],
+    "cli": [
+      "tui",
+      "gui"
+    ]
+  },
+  {
+    "id": "interactive-plan-mode",
+    "title": "Use interactive Plan Mode and concurrent reads",
+    "summary": "Review a plan in a read-only permission mode, then explicitly switch to code mode to execute it. Contiguous read-only interleaved calls can batch concurrently.",
+    "steps": [
+      "GUI: use Plan Mode / Code Mode in the Plan panel",
+      "TUI: Shift+Tab toggles Plan Mode; /plan reviews and /plan execute returns to code mode for the approved work",
+      "Adjacent read-only calls batch up to max_read_batch_workers; mutations and execution calls remain serial barriers"
+    ],
+    "keywords": [
+      "interactive plan",
+      "plan mode",
+      "Shift+Tab",
+      "/plan execute",
+      "read-only plan",
+      "read batch",
+      "concurrent reads",
+      "context compaction"
+    ],
+    "settings": [
+      "max_read_batch_workers",
+      "context_compaction_ratio"
+    ],
+    "cli": [
+      "tui",
+      "plan"
+    ]
+  },
+  {
+    "id": "prompt-inspector",
+    "title": "Inspect the prompt budget and provenance",
+    "summary": "See what the last run actually sent: every prompt section in assembly order with its token count, counting method, content hash and kept/pruned/truncated state. Reports store hashes and counts, never prompt or source text.",
+    "steps": [
+      "GUI: open the Workspace panel and choose the 🧪 Prompt tab",
+      "Run a Task or Auto job; the tab refresh shows the newest session-scoped report (Refresh reloads it)",
+      "Pick a report and an optional comparison to diff ids, hashes and counts; no prompt text is displayed or stored",
+      "CLI: pedacito prompt --explain --last . (add --compare RUN_ID to diff an earlier run, --json for machine output)"
+    ],
+    "keywords": [
+      "prompt",
+      "prompt budget",
+      "prompt report",
+      "prompt inspector",
+      "token counts",
+      "context budget",
+      "provenance",
+      "pruned",
+      "truncated",
+      "compare runs",
+      "hashes",
+      "estimate"
+    ],
+    "settings": [],
+    "cli": [
+      "prompt"
+    ]
+  },
+  {
+    "id": "switch-model",
+    "title": "Switch the active model or profile",
+    "summary": "Pick another profile in the topbar and click Switch; the open project reloads against that model.",
+    "steps": [
+      "Topbar Row 2 → Profile dropdown → choose a profile → click Switch",
+      "Or ⚙ Settings → Profiles → click a profile → Make default",
+      "⚙ Settings → Model discovery imports new models; Profiles edits the existing ones"
+    ],
+    "keywords": [
+      "switch model",
+      "change model",
+      "choose model",
+      "profile",
+      "active profile",
+      "default profile",
+      "provider"
+    ],
+    "settings": [
+      "default_profile",
+      "model",
+      "base_url",
+      "tier"
+    ],
+    "cli": [
+      "profiles",
+      "models scan",
+      "chat"
+    ]
+  },
+  {
+    "id": "import-models",
+    "title": "Import models from a local server",
+    "summary": "Scan the local servers, tick the models you want, and import them as profiles.",
+    "steps": [
+      "Topbar → ⚙ Settings → Model discovery",
+      "Click Scan local servers (or type another server URL and its VRAM GB); the scan is capped at 20 s and returns what it found when the budget is spent",
+      "Tick the models to import, optionally choose a default radio, then Import Selected (N)",
+      "Edit the new entries under ⚙ Settings → Profiles"
+    ],
+    "keywords": [
+      "import models",
+      "scan models",
+      "discover models",
+      "lm studio",
+      "ollama",
+      "add model",
+      "model discovery"
+    ],
+    "settings": [
+      "base_url",
+      "model",
+      "vram_gb",
+      "default_profile"
+    ],
+    "cli": [
+      "models scan",
+      "calibrate",
+      "profiles"
+    ]
+  },
+  {
+    "id": "disable-thinking",
+    "title": "Disable model thinking / reasoning",
+    "summary": "Turn thinking off per profile in Settings; the topbar model chip then shows no-think.",
+    "steps": [
+      "Topbar → ⚙ Settings → Profiles",
+      "Select the profile in the left list (the active one is tagged active)",
+      "Reasoning & Execution Overrides → disable_thinking → choose on",
+      "Optional: set thinking_suffix to /no_think for models that use the soft switch",
+      "Click Save changes; the topbar chip changes from thinking to no-think"
+    ],
+    "keywords": [
+      "disable thinking",
+      "turn off thinking",
+      "reasoning",
+      "no think",
+      "no_think",
+      "disable_thinking",
+      "toggle reasoning"
+    ],
+    "settings": [
+      "disable_thinking",
+      "thinking_suffix"
+    ],
+    "cli": [
+      "config",
+      "calibrate"
+    ]
+  },
+  {
+    "id": "install-pedacito",
+    "title": "Install Pedacito",
+    "summary": "Install from PyPI with `pip install pedacito` (or `pipx install pedacito` for an isolated CLI install); Python 3.11+ is required. Both put `pedacito` and the short alias `pdc` on your PATH.",
+    "steps": [
+      "pip install pedacito   (Windows: py -m pip install pedacito)",
+      "pipx install pedacito   isolated install, recommended for a tool",
+      "Optional extras: pip install \"pedacito[browser,vision]\" adds browser verification (Playwright) and screenshot analysis (Pillow); with pipx use pipx install \"pedacito[browser,vision]\"",
+      "After the browser extra: python -m playwright install chromium (pipx: pipx run --spec playwright playwright install chromium)",
+      "From source: git clone https://github.com/davepo/pedacito.git, then pip install -e \".[dev]\" inside a virtualenv",
+      "Command not found? `python -m pedacito` is identical. Next step after installing: pedacito config --init"
+    ],
+    "keywords": [
+      "install",
+      "install pedacito",
+      "installation",
+      "pip",
+      "pip install",
+      "pipx",
+      "pypi",
+      "setup pedacito",
+      "getting started",
+      "python 3.11",
+      "playwright",
+      "browser extra",
+      "vision extra",
+      "from source"
+    ],
+    "settings": [
+      "base_url",
+      "model",
+      "vram_gb"
+    ],
+    "cli": [
+      "config",
+      "update"
+    ]
+  },
+  {
+    "id": "update-pedacito",
+    "title": "Update Pedacito to a newer release",
+    "summary": "A slim banner appears when a newer release is on PyPI; Update runs the command for your install method and streams its output, then offers Restart. Fully opt-out.",
+    "steps": [
+      "When a newer release exists, a banner appears under the topbar: Pedacito vX.Y.Z is available (you have A.B.C)",
+      "Click Update: the detected upgrade command (pipx upgrade / pip install --upgrade) runs in the background and its output streams into a small drawer",
+      "Exit 0 → click Restart Pedacito; the GUI reopens on the same port with the new version",
+      "A failed upgrade (or an editable/source install) shows the output plus the manual command instead",
+      "Dismiss hides the banner until an even newer release appears",
+      "Opt out entirely: ⚙ Settings → Updates → check_for_updates → off (zero network calls; the banner never appears); show_update_reminder = false hides the active-development update reminder on interactive exit and in the GUI"
+    ],
+    "keywords": [
+      "update",
+      "upgrade",
+      "new version",
+      "new release",
+      "update pedacito",
+      "upgrade pedacito",
+      "check for updates",
+      "check_for_updates",
+      "show_update_reminder",
+      "update banner",
+      "pipx upgrade",
+      "restart"
+    ],
+    "settings": [
+      "check_for_updates",
+      "show_update_reminder"
+    ],
+    "cli": [
+      "update"
+    ]
+  },
+  {
+    "id": "optional-extras",
+    "title": "Install optional extras (vision, browser, keyring)",
+    "summary": "Vision (Pillow), Browser (Playwright) and Keyring are optional packages behind extras. The CLI and the Settings dialog show each extra's installed state and install it with pipx inject (or pip install), always after your confirmation and never through a shell.",
+    "steps": [
+      "CLI: `pedacito deps` lists every extra and its install command; `pedacito deps install browser --yes` installs one.",
+      "GUI: ⚙ Settings → Updates → Optional extras lists each extra with an Install button and a Preview that shows the exact command first.",
+      "Nothing installs until you confirm: the CLI needs --yes and the GUI asks you to confirm the command it will run.",
+      "After installing the browser extra, run `python -m playwright install chromium` (or pipx run --spec playwright playwright install chromium) for the headless browser."
+    ],
+    "keywords": [
+      "extras",
+      "optional",
+      "vision",
+      "browser",
+      "playwright",
+      "keyring",
+      "pillow",
+      "install extra",
+      "pipx inject",
+      "optional extras"
+    ],
+    "settings": [
+      "default_projects_dir"
+    ],
+    "cli": [
+      "deps"
+    ]
+  },
+  {
+    "id": "offline-bundle",
+    "title": "Provision an air-gapped machine from an offline bundle",
+    "summary": "Build a deterministic bundle on a connected machine, carry it over, verify every SHA-256 digest, then run setup with zero network calls. Docs, EN/ES locales, parser metadata and optional wheels travel with it; model weights stay in your runtime.",
+    "steps": [
+      "On the connected machine: `pedacito bundle create ./pedacito-offline --include-wheels` (add --json for the manifest)",
+      "The bundle carries README/docs, locales/en.json and es.json, parsers/grammars.json, packs/prompt-packs.json and any local wheels, plus bundle-manifest.json",
+      "Carry the folder over and run `pedacito bundle verify ./pedacito-offline`; exit 0 means every path, link and digest is intact",
+      "On the air-gapped machine: `pedacito setup --offline ./pedacito-offline --json`. It verifies the bundle again before writing anything",
+      "The written profile sets check_for_updates = false and auto_refresh_model_catalog = false, and setup uses discover=False with no pull, serve, calibration or smoke call",
+      "A tampered, incomplete or symlinked bundle exits 1 and leaves the config untouched"
+    ],
+    "keywords": [
+      "offline",
+      "air-gapped",
+      "airgapped",
+      "bundle",
+      "manifest",
+      "sha256",
+      "verify",
+      "wheels",
+      "parser metadata",
+      "locales",
+      "no network",
+      "zero network",
+      "check_for_updates",
+      "auto_refresh_model_catalog"
+    ],
+    "settings": [
+      "check_for_updates",
+      "auto_refresh_model_catalog"
+    ],
+    "cli": [
+      "bundle",
+      "setup"
+    ]
+  },
+  {
+    "id": "profiling-auto-tune",
+    "title": "Profile the hardware and auto-tune model budgets",
+    "summary": "`pedacito profile --show` combines a vendor-neutral hardware snapshot (free VRAM/RAM with a source per number), a cached prefill/generation probe and the active profile's tuning. Set auto_tune = true to apply it; the default is off.",
+    "steps": [
+      "Run `pedacito profile` (or `pedacito models`) to see RAM/VRAM, the reader that answered (drm-sysfs, nvidia-smi, vm_stat, winapi), the footprint confidence and the last probe",
+      "Run `pedacito profile --run` to force one tiny completion plus a 2k-token prefill (512 when the window is smaller); the result is cached for a week per server+model",
+      "Set auto_tune = true in the profile (Settings → Profiles → Profiling and auto-tuning) to adjust context_tokens, retrieval budgets and timeout from free memory",
+      "A tight pool shrinks to the 4096-token safety floor; spare headroom is only proposed as growth, never forced",
+      "Tiered local-moe servers keep max_concurrency = 1 and the 600 s timeout; hosted APIs get only their 30 s timeout default",
+      "Missing telemetry (for example AMD/Intel on Windows) makes auto-tune abstain and leaves every value untouched",
+      "`pedacito profile --reset` drops the cached measurements and the optimistic opt-in; the TUI uses /profile show|run|reset"
+    ],
+    "keywords": [
+      "profile",
+      "profiling",
+      "auto tune",
+      "auto_tune",
+      "hardware",
+      "vram",
+      "ram",
+      "nvidia",
+      "amd",
+      "intel",
+      "apple silicon",
+      "windows",
+      "macos",
+      "prefill",
+      "tokens per second",
+      "confidence",
+      "kv cache",
+      "footprint",
+      "context_tokens"
+    ],
+    "settings": [
+      "auto_tune",
+      "context_tokens",
+      "timeout",
+      "max_concurrency",
+      "model_params_b",
+      "model_active_params_b",
+      "model_layers",
+      "model_kv_heads",
+      "model_head_dim",
+      "model_quant",
+      "model_arch"
+    ],
+    "cli": [
+      "profile",
+      "models scan",
+      "profiles"
+    ]
+  },
+  {
+    "id": "reset-config",
+    "title": "Reset settings / config to the baseline",
+    "summary": "Reset the user config to pedacito's recommended defaults; the old file is backed up first.",
+    "steps": [
+      "Topbar → ⚙ Settings → Raw file / reset",
+      "Make sure Editing: User config is selected",
+      "Click Reset to baseline defaults (Reset to Baseline) and confirm",
+      "The old file is saved as config.toml.reset.<timestamp>.bak; project settings are not touched"
+    ],
+    "keywords": [
+      "reset settings",
+      "reset config",
+      "reset my config",
+      "restore defaults",
+      "baseline",
+      "reset to baseline",
+      "wipe config",
+      "start over"
+    ],
+    "settings": [
+      "default_profile",
+      "base_url",
+      "model",
+      "vram_gb"
+    ],
+    "cli": [
+      "config",
+      "reset"
+    ]
+  },
+  {
+    "id": "undo-run",
+    "title": "Undo an Auto or Edit run / restore a backup",
+    "summary": "Every write is snapshotted first; restore the newest or a chosen snapshot from the Workspace panel.",
+    "steps": [
+      "Bottom-right Workspace panel → Backups tab",
+      "Click Restore on the snapshot you want (or Restore last backup)",
+      "Confirm; files changed since then are overwritten, files created since stay on disk",
+      "Use the CLI (restore --delete-created) if you also want the run's new files removed"
+    ],
+    "keywords": [
+      "undo",
+      "restore",
+      "backup",
+      "revert",
+      "rollback",
+      "undo auto",
+      "undo edit",
+      "snapshot"
+    ],
+    "settings": [
+      "backup",
+      "keep_backups"
+    ],
+    "cli": [
+      "restore",
+      "prune"
+    ]
+  },
+  {
+    "id": "rename-symbol",
+    "title": "Rename a symbol across the project",
+    "summary": "Project ▾ → Rename symbol… renames every exact identifier deterministically (no model tokens): strings and comments that merely contain the old name are left alone.",
+    "steps": [
+      "Project ▾ → Rename symbol… (needs a project open and no run in progress)",
+      "Type the current name, the new name, and optionally one scope file",
+      "Preview shows the per-file unified diffs; nothing is written yet",
+      "Rename writes the change and snapshots the originals to .pedacito/backups/",
+      "Undo it with Project ▾ → Restore from a backup… (or the CLI restore)",
+      "Without a scope file every indexed source file is considered; with one, only that file and the files importing it"
+    ],
+    "keywords": [
+      "rename",
+      "refactor",
+      "symbol",
+      "identifier",
+      "rename symbol",
+      "variable",
+      "function name",
+      "rename across files"
+    ],
+    "settings": [
+      "allow_write",
+      "backup"
+    ],
+    "cli": [
+      "rename",
+      "restore"
+    ]
+  },
+  {
+    "id": "reference-file",
+    "title": "Reference a file in chat",
+    "summary": "Insert an @path mention from the Files tab, or type it directly in the composer.",
+    "steps": [
+      "Bottom-right Workspace panel → Files tab",
+      "Click @ next to any file to insert @path/to/file into the chat input",
+      "Or type @path/to/file directly in the message",
+      "Click a file name to preview it; the preview has Use in chat too"
+    ],
+    "keywords": [
+      "reference file",
+      "mention file",
+      "at file",
+      "@",
+      "attach",
+      "include file",
+      "file in chat"
+    ],
+    "settings": [],
+    "cli": [
+      "ask",
+      "explain"
+    ]
+  },
+  {
+    "id": "index-project",
+    "title": "Build or refresh the index",
+    "summary": "The topbar Index button builds the map; Shift-click builds a quick index with no model summaries.",
+    "steps": [
+      "Topbar → Index (Shift-click for Quick, no summaries)",
+      "Watch the index chip for files/units and the index timestamp",
+      "Ask, Task/Edit and Auto need an index; New does not"
+    ],
+    "keywords": [
+      "index",
+      "build index",
+      "refresh index",
+      "index a project",
+      "map",
+      "indexed",
+      "no index"
+    ],
+    "settings": [
+      "include_references",
+      "summarise_references",
+      "summary_batch"
+    ],
+    "cli": [
+      "index",
+      "map",
+      "files"
+    ]
+  },
+  {
+    "id": "review-changes",
+    "title": "Review changes before they are written",
+    "summary": "Task/Edit in Review mode stages a diff in the middle pane; accept or reject it there.",
+    "steps": [
+      "Composer → Task/Edit → Options → Writing: Review before writing",
+      "Run the task; the Chat header shows Review staged: expand (or the middle Changes pane opens)",
+      "Untick files to accept only some; use ✎ Edit proposed or Side by side / Unified",
+      "Hunk-level sign-off: each change block inside a file is a Hunk N row with an accept-this-hunk-only checkbox; accepting a subset writes only the accepted hunks, and the file's SHA-256 is still re-checked before anything is written",
+      "Each file shows clause badges (R1, R2, ...) for the parts of the task it serves; accepting only some files flags any clause left unaccepted",
+      "Click Accept (or Accept N of M) / Reject"
+    ],
+    "keywords": [
+      "review",
+      "diff",
+      "accept",
+      "reject",
+      "staged changes",
+      "before writing",
+      "hunk",
+      "hunks",
+      "partial accept",
+      "sign off",
+      "sign-off"
+    ],
+    "settings": [
+      "review",
+      "backup",
+      "atomic_edits"
+    ],
+    "cli": [
+      "ask"
+    ]
+  },
+  {
+    "id": "write-direct",
+    "title": "Write directly without the review page",
+    "summary": "Choose direct writes in Task/Edit options, or pass --apply on the CLI; backups are still taken first.",
+    "steps": [
+      "Composer → Task/Edit → Options → Writing: Write directly (backup first)",
+      "Run the task; edits are applied and listed in the chat",
+      "Bottom-right Workspace → Backups if you need to undo them"
+    ],
+    "keywords": [
+      "write directly",
+      "no review",
+      "apply",
+      "skip review",
+      "auto apply"
+    ],
+    "settings": [
+      "review",
+      "backup",
+      "atomic_edits"
+    ],
+    "cli": [
+      "ask"
+    ]
+  },
+  {
+    "id": "run-auto",
+    "title": "Run an autonomous Auto task",
+    "summary": "Give Auto a goal; it writes a checklist and works through it, optionally verifying every task.",
+    "steps": [
+      "Composer → Auto → describe the goal",
+      "Options: Plan only, existing plan file, verify command, repair rounds, max tasks/minutes, git worktree, keep going, pip-install, diagnostics, force new plan",
+      "Click Apply & run; the Plan panel shows progress and lets you Edit or Run the checklist"
+    ],
+    "keywords": [
+      "auto",
+      "autonomous",
+      "plan",
+      "checklist",
+      "goal",
+      "verify",
+      "worktree",
+      "keep going"
+    ],
+    "settings": [
+      "auto_verify",
+      "auto_repair_rounds",
+      "auto_max_tasks",
+      "auto_max_minutes",
+      "auto_install_deps",
+      "auto_diagnostics",
+      "auto_smoke",
+      "auto_green_ratchet"
+    ],
+    "cli": [
+      "auto",
+      "worktree"
+    ]
+  },
+  {
+    "id": "plan-only",
+    "title": "Only generate or edit the plan",
+    "summary": "Tick Plan only in Auto options, or omit --apply on the CLI; edit the checklist in the Plan panel.",
+    "steps": [
+      "Composer → Auto → Options → Plan only (write the checklist, change no files)",
+      "Click Plan only to generate PLAN.md",
+      "Plan panel → Edit → Save, or Run to implement it"
+    ],
+    "keywords": [
+      "plan only",
+      "generate plan",
+      "edit plan",
+      "checklist",
+      "PLAN.md"
+    ],
+    "settings": [
+      "auto_plan_file"
+    ],
+    "cli": [
+      "auto"
+    ]
+  },
+  {
+    "id": "new-project",
+    "title": "Start a new project from scratch",
+    "summary": "Use New mode to plan, scaffold and optionally build a brand-new project folder.",
+    "steps": [
+      "Composer → New → New project folder (Browse… for a parent)",
+      "What to do: Preview the plan, Build it, Build then review, or Header skeleton only",
+      "Optional: Complex hands implementation to the autonomous loop; set verify, repair, task/minute caps",
+      "Click Create"
+    ],
+    "keywords": [
+      "new project",
+      "scaffold",
+      "create project",
+      "start",
+      "generate app"
+    ],
+    "settings": [
+      "max_new_files",
+      "max_spec_chars",
+      "auto_split_lines"
+    ],
+    "cli": [
+      "new"
+    ]
+  },
+  {
+    "id": "calibrate-model",
+    "title": "Calibrate a model / save its model card",
+    "summary": "Calibrate from the topbar or Settings; progress streams to the Logs tab. Every profile carries a calibration badge (✓ Calibrated, ⚠ stale, ○ Not calibrated, ☁ Hosted API). Calibration is only for local models: hosted buttons are disabled because hosted models use provider-table defaults automatically. Calibrate All Local Models… measures the whole local pool as one job.",
+    "steps": [
+      "Topbar Row 2 → Calibrate (uses the active profile); the badge beside the picker shows its calibration state, and clicking ○ Not calibrated opens Settings → Model discovery, where the Calibrate buttons live",
+      "Or ⚙ Settings → Model discovery / Profiles → Calibrate; the profile row says Calibrated on DATE (score, specialties) or Not calibrated yet",
+      "Project ▾ → Calibrate All Local Models… (or the button in Model discovery): confirm the listed local profiles, optionally tick Re-calibrate models that already have a fresh card, and watch the rows tick off as each card is saved; hosted profiles are excluded",
+      "Watch Bottom-right Workspace → Logs; the model card tunes the remaining defaults, including the architecture library's recommended temperature, sampler and context window for local models, runs specialty probes (coding_logic, frontend_ui, 3d_graphics_svg, general_use, plus SQL, math, translation, testing and planning) and surfaces small-context warnings when a tight window is detected",
+      "A calibrated temperature replaces only default-level values: a temperature you set on a profile, a PEDACITO_* environment variable or a CLI flag always wins over the card"
+    ],
+    "keywords": [
+      "calibrate",
+      "model card",
+      "measure model",
+      "tune model",
+      "benchmark",
+      "calibrate all",
+      "calibration badge",
+      "stale card",
+      "hosted calibration",
+      "architecture defaults",
+      "coding_logic",
+      "frontend_ui",
+      "3d_graphics_svg",
+      "general_use",
+      "small context warning"
+    ],
+    "settings": [
+      "use_model_card"
+    ],
+    "cli": [
+      "calibrate",
+      "models scan",
+      "profiles"
+    ]
+  },
+  {
+    "id": "live-telemetry",
+    "title": "Read the live telemetry footer / CLI ribbon",
+    "summary": "A footer under the GUI workspace tracks the context window, turn and session tokens, generation speed, KV cache hits and folds while a task runs; the CLI prints the same numbers as a one-line ribbon on stderr after each task.",
+    "steps": [
+      "GUI: the telemetry footer shows Context: used / window (percent) with a green (<70%), amber (70-85%) or red (>85%) bar, turn and session tokens, tok/s (last call and session average), KV cache hit %, fold count, and the active model with its specialty plus the orchestrator profile",
+      "Click the footer to expand the drawer with the full per-call numbers; while a specialist holds the card the last-call numbers are the specialist's",
+      "CLI: after each task a ribbon prints on stderr, e.g. [telemetry | ctx: ████░░░░░░ 38% (6,210/16,384) | turn: 6,210 in / 185 out | 43.5 tok/s | cache: 82%]; show_telemetry = false hides it, and --jsonl / rpc modes never print it",
+      "In chat, /status and /cost show the same context bar and speeds; the rpc status reply carries context_utilization_pct, last_tok_per_s and avg_tok_per_s",
+      "GUI hardware badge: RAM and VRAM totals refresh every 3 s from /api/hardware and are also pushed live over SSE; server probes run in parallel, so one slow server does not stall the badge. It shows totals only, with no per-process GPU attribution"
+    ],
+    "keywords": [
+      "telemetry",
+      "context bar",
+      "context usage",
+      "tokens per second",
+      "tok/s",
+      "speed",
+      "cache hit",
+      "footer",
+      "ribbon",
+      "folds",
+      "show_telemetry",
+      "hardware",
+      "ram",
+      "vram",
+      "memory badge",
+      "gpu usage",
+      "api/hardware"
+    ],
+    "settings": [
+      "show_telemetry",
+      "context_tokens"
+    ],
+    "cli": [
+      "ask",
+      "chat",
+      "rpc"
+    ]
+  },
+  {
+    "id": "tune-small-models",
+    "title": "Tune settings for small or weak models",
+    "summary": "Auto-Tune sets the universal budgets; per-model guard rails live in the profile's Reasoning & Execution Overrides.",
+    "steps": [
+      "⚙ Settings → Auto-Tune → answer hardware, model class, codebase size, priority and the dual-GPU question → Preview recommendation → Apply; a dual-GPU answer also offers Create starter Scout & pair… to split lookups onto a second card",
+      "⚙ Settings → Profiles → select the small model → Reasoning & Execution Overrides: incremental_edit_loop, edit_plan_brief, step_reasoning_first, dynamic_tool_pruning, repair_rounds",
+      "Reduce max_read_tokens / max_gathered_chars if the window is small; keep best_of at 1 to save tokens"
+    ],
+    "keywords": [
+      "small model",
+      "small models",
+      "weak model",
+      "tiny",
+      "budget",
+      "tune settings",
+      "autotune",
+      "auto-tune",
+      "reasoning overrides"
+    ],
+    "settings": [
+      "max_read_tokens",
+      "max_gathered_chars",
+      "max_total_model_calls",
+      "incremental_edit_loop",
+      "edit_plan_brief",
+      "step_reasoning_first",
+      "dynamic_tool_pruning",
+      "repair_rounds",
+      "post_edit_check",
+      "static_gate",
+      "best_of"
+    ],
+    "cli": [
+      "calibrate",
+      "profiles"
+    ]
+  },
+  {
+    "id": "change-theme",
+    "title": "Change the GUI color scheme",
+    "summary": "Open the Theme Manager from the top bar. The choice is saved in themes.json beside your config.",
+    "steps": [
+      "Top bar → palette button (theme manager and custom color editor)",
+      "Pick one of the nine built-in schemes: slate, light, daylight, nord, midnight, jazz_solo, trapper_keeper, memphis_arcade or windbreaker (the TUI's /theme offers the same set)",
+      "Or save a custom theme with ten color tokens; a project can pin its own theme in .pedacito/config.json"
+    ],
+    "keywords": [
+      "theme",
+      "color scheme",
+      "colour scheme",
+      "dark mode",
+      "light mode",
+      "theme manager",
+      "palette"
+    ],
+    "settings": [],
+    "cli": [
+      "config"
+    ]
+  },
+  {
+    "id": "api-key-hosted",
+    "title": "Configure a hosted API key / server",
+    "summary": "Put the server URL, model and API key in the profile; for hosted APIs prefer api_key_env so the secret stays out of the file.",
+    "steps": [
+      "⚙ Settings → Profiles → select or create a profile",
+      "Connection & Capabilities → base_url, model, api_key; click Test connection to list models",
+      "For env-var secrets: ⚙ Settings → All settings → Apply to: Profile: NAME → api_key_env → Save",
+      "The Raw file / reset tab never shows a stored key: it is masked as ***REDACTED***, and saving the mask unchanged keeps the stored value (a mask for a key the file does not have is refused)",
+      "Set json_mode = object for hosted APIs that reject json_schema",
+      "api.anthropic.com uses the native /v1/messages transport by default (anthropic_native = true): explicit cache_control breakpoints with a 5m/1h prompt_cache_ttl, cache_read_input_tokens / cache_creation_input_tokens usage, native extended thinking, tools and images; set anthropic_native = false for the OpenAI-compatible layer",
+      "Google Gemini (generativelanguage.googleapis.com) uses the native generateContent transport by default (gemini_native = true; false uses the OpenAI-compatible shim). OpenAI o3/o4/GPT-5 reasoning models can opt into the Responses API with openai_responses = true, or provider = \"openai-responses\"",
+      "Keep the key out of the file: api_key = \"keyring:<service>/<account>\" or api_key_keyring = \"<service>/<account>\" reads the OS keychain once the optional extra is installed: pip install \"pedacito[keyring]\""
+    ],
+    "keywords": [
+      "api key",
+      "hosted",
+      "openai",
+      "deepseek",
+      "anthropic",
+      "server url",
+      "base_url",
+      "api_key_env",
+      "authentication",
+      "anthropic_native",
+      "claude",
+      "cache_control",
+      "messages api",
+      "cache_read_input_tokens",
+      "gemini",
+      "google",
+      "generatecontent",
+      "responses api",
+      "o3",
+      "gpt-5",
+      "keyring",
+      "keychain"
+    ],
+    "settings": [
+      "base_url",
+      "api_key",
+      "api_key_env",
+      "api_key_keyring",
+      "model",
+      "json_mode",
+      "tier",
+      "anthropic_native",
+      "gemini_native",
+      "openai_responses",
+      "prompt_cache",
+      "prompt_cache_ttl"
+    ],
+    "cli": [
+      "config",
+      "models scan",
+      "calibrate"
+    ]
+  },
+  {
+    "id": "provider-registry",
+    "title": "Provider catalog, capabilities and opt-in probes",
+    "summary": "One registry in pedacito/providers.py lists the hosted providers and local runtimes, matches hosts exactly, and reports only evidenced capabilities: unknown stays unverified, never green.",
+    "steps": [
+      "⚙ Settings → Model discovery → Add Hosted Provider keeps the seven-entry quick-add catalog; the full registry also covers Groq, Cerebras, Fireworks, Together, xAI, Mistral, Moonshot/Kimi, MiniMax, Z.ai/GLM, NVIDIA NIM, Hugging Face, LiteLLM and more",
+      "Local presets include LM Studio, Ollama, llama.cpp, vLLM, Lemonade, Strata/Avalon, MLX-LM, SGLang, TabbyAPI, KoboldCpp and LocalAI; an exact local runtime label counts as local, a look-alike provider name does not",
+      "Host matching is equality or a dot-boundary suffix: api.openai.com.attacker.test and notapi.openai.com stay custom",
+      "Capabilities are tri-state (None = unknown). A probe runs only with explicit consent, sends one minimal bounded request, refuses redirects and caches for 24 h beside config.toml; import and ordinary calls never probe",
+      "Azure OpenAI, AWS Bedrock and Google Vertex are gateway-only: they need a configured OpenAI-compatible gateway and report unverified rather than claiming native auth",
+      "Reasoning state survives tool turns: reasoning_content, signed Anthropic thinking blocks and Gemini thoughtSignature are replayed as protocol metadata, never as visible content"
+    ],
+    "keywords": [
+      "provider catalog",
+      "provider registry",
+      "capabilities",
+      "capability matrix",
+      "probe",
+      "unverified",
+      "azure",
+      "bedrock",
+      "vertex",
+      "gateway",
+      "litellm",
+      "groq",
+      "cerebras",
+      "fireworks",
+      "together",
+      "xai",
+      "mistral",
+      "moonshot",
+      "kimi",
+      "minimax",
+      "z.ai",
+      "glm",
+      "nvidia",
+      "hugging face",
+      "lm studio",
+      "ollama",
+      "llama.cpp",
+      "vllm",
+      "mlx",
+      "sglang",
+      "tabbyapi",
+      "koboldcpp",
+      "localai",
+      "reasoning_content",
+      "thoughtsignature",
+      "host matching"
+    ],
+    "settings": [
+      "base_url",
+      "prompt_cache",
+      "json_mode",
+      "tier",
+      "anthropic_native",
+      "gemini_native",
+      "openai_responses"
+    ],
+    "cli": [
+      "models scan",
+      "config"
+    ]
+  },
+  {
+    "id": "find-logs",
+    "title": "Find logs and terminal output",
+    "summary": "The Workspace Logs tab carries everything Pedacito prints; session transcripts live under .pedacito/sessions/.",
+    "steps": [
+      "Bottom-right Workspace panel → Logs tab",
+      "Use follow to auto-scroll; Clear empties the visible terminal",
+      "Project ▾ → Clear terminal does the same from the topbar; Project ▾ → Background servers… tails a dev server's own log",
+      "CLI: session records are .pedacito/sessions/*.md; log.txt has the event trace"
+    ],
+    "keywords": [
+      "logs",
+      "terminal",
+      "output",
+      "session record",
+      "log.txt",
+      "debug"
+    ],
+    "settings": [
+      "log_events",
+      "log_sessions",
+      "log_max_bytes",
+      "keep_events",
+      "keep_sessions"
+    ],
+    "cli": [
+      "prune",
+      "procs"
+    ]
+  },
+  {
+    "id": "backups-location",
+    "title": "Find or manage backups",
+    "summary": "Snapshots appear in Workspace → Backups and live under .pedacito/backups/<stamp>/.",
+    "steps": [
+      "Bottom-right Workspace panel → Backups tab",
+      "The list shows snapshot name, file count and time; Restore copies one back",
+      "CLI: pedacito restore . --list shows the same snapshots"
+    ],
+    "keywords": [
+      "backups",
+      "snapshots",
+      "where are backups",
+      "restore",
+      "undo"
+    ],
+    "settings": [
+      "backup",
+      "keep_backups"
+    ],
+    "cli": [
+      "restore",
+      "prune"
+    ]
+  },
+  {
+    "id": "project-upkeep",
+    "title": "Project ▾ upkeep: memory, skills, background servers, checks, prune, reset state",
+    "summary": "The Project ▾ menu holds the upkeep dialogs: remembered facts and repo lessons, the skills library & creator, background dev servers, on-demand project checks, pruning old sessions/backups, and a previewed reset of the project's runtime state.",
+    "steps": [
+      "Project ▾ → Memory & repo lessons…: list, add or forget remembered facts (this project or all projects) and read the repair lessons; the same store as pedacito memory",
+      "Project ▾ → Skills library & creator…: browse the nineteen built-in starters plus user/project skills, preview a task's trigger matches, and write or auto-draft custom skills (pedacito skills)",
+      "Project ▾ → Background servers…: start a named dev server (e.g. npm run dev), tail its logs, stop it; the same engine as pedacito serve / pedacito procs",
+      "Project ▾ → Run project checks…: run diagnose (the project's linter/typecheck), webcheck (static web contracts) or domcheck (headless DOM smoke, needs Playwright) on demand",
+      "Project ▾ → Prune old sessions/backups…: Preview then Prune the oldest sessions/backups beyond the keep limits (pedacito prune)",
+      "Project ▾ → Reset project state…: preview, then wipe .pedacito/ runtime state with Keep remembered facts / Keep authored rules, skills & prompts checkboxes and an optional reindex; source code and .pedacito.toml are never touched (pedacito reset)"
+    ],
+    "keywords": [
+      "project menu",
+      "upkeep",
+      "memory dialog",
+      "skills library",
+      "background servers",
+      "dev server",
+      "project checks",
+      "run checks",
+      "prune sessions",
+      "prune backups",
+      "reset project",
+      "reset project state",
+      "wipe state",
+      "repo lessons"
+    ],
+    "settings": [
+      "keep_sessions",
+      "keep_backups",
+      "micro_facts"
+    ],
+    "cli": [
+      "memory",
+      "skills",
+      "serve",
+      "procs",
+      "diagnose",
+      "webcheck",
+      "domcheck",
+      "prune",
+      "reset"
+    ]
+  },
+  {
+    "id": "skills-library",
+    "title": "Skills library & creator: browse, match, write skills",
+    "summary": "Project ▾ → Skills library & creator… (also ⚙ Settings → Quick links) browses the nineteen built-in starters plus your user and project skills, previews which checklists a task injects, and creates custom skills by hand or with a model draft.",
+    "steps": [
+      "Project ▾ → Skills library & creator… opens the library; each row carries a scope badge (bundled / user / project)",
+      "Type a task in the preview box and press Enter: the matching skills light up (top-2 trigger matches, ≤1,200 chars injected)",
+      "Click a skill to read its triggers and checklist body",
+      "+ New Custom Skill opens the editor: name (slug), description, comma-separated triggers and the checklist body",
+      "✦ Auto-Draft from Description asks the active model to write the whole skill from your one-line description; review the draft before saving",
+      "Save to Project writes .pedacito/skills/<name>.md; Save to Global writes ~/.config/pedacito/skills/<name>.md; Edit and Delete manage custom skills (built-ins are immutable)"
+    ],
+    "keywords": [
+      "skill",
+      "skills",
+      "custom skill",
+      "create skill",
+      "skill library",
+      "skill creator",
+      "draft skill",
+      "auto-draft",
+      "triggers",
+      "checklist",
+      "delete skill"
+    ],
+    "settings": [
+      "use_skills",
+      "max_skill_catalog_chars"
+    ],
+    "cli": [
+      "skills"
+    ]
+  },
+  {
+    "id": "consolidate-session",
+    "title": "Consolidate a long session into a handoff",
+    "summary": "The Consolidate Session button in the telemetry footer (or Project ▾ → Consolidate session…) distils the chat transcript into a structured handoff under 400 tokens, saves .pedacito/consolidated_session.md, and restarts the chat from that handoff so the next turn starts small. The Context Meter updates immediately.",
+    "steps": [
+      "Click Consolidate Session in the telemetry bar (footer) and confirm; a running job must be stopped first",
+      "The handoff keeps four sections: Goal & Context, Files Modified & Key Decisions, Verified Test Status, Open Next Steps",
+      "The transcript resets to the single handoff card; durable decisions are pinned to memory.md",
+      "CLI twins: /consolidate (alias /compact) in pedacito chat, pedacito memory --consolidate, and the RPC consolidate method"
+    ],
+    "keywords": [
+      "consolidate",
+      "compact",
+      "handoff",
+      "session summary",
+      "context full",
+      "long session",
+      "compress session",
+      "checkpoint",
+      "context meter"
+    ],
+    "settings": [
+      "use_memory",
+      "context_tokens"
+    ],
+    "cli": [
+      "memory",
+      "chat",
+      "rpc"
+    ]
+  },
+  {
+    "id": "conversation-threads",
+    "title": "Switch, start or delete chat conversations",
+    "summary": "The Chat header holds saved threads for this project.",
+    "steps": [
+      "Chat header → thread dropdown to switch conversations",
+      "+ New starts another thread without losing the current one",
+      "Delete removes the open thread; Clear empties the transcript",
+      "Threads are saved under .pedacito/gui/threads/"
+    ],
+    "keywords": [
+      "thread",
+      "conversation",
+      "chat history",
+      "new chat",
+      "delete chat",
+      "switch chat"
+    ],
+    "settings": [
+      "log_sessions"
+    ],
+    "cli": [
+      "chat"
+    ]
+  },
+  {
+    "id": "steer-task",
+    "title": "Steer a running task or stop it",
+    "summary": "While a Task/Edit runs, type a note and press Enter to deliver it at the next step; Stop cancels.",
+    "steps": [
+      "While Task/Edit is running, type into the composer and press Enter (the send hint says delivered at the next lookup step)",
+      "Use Stop in the chat header or Activity panel to cancel",
+      "Steering needs allow_steering (on by default)"
+    ],
+    "keywords": [
+      "steer",
+      "stop",
+      "cancel",
+      "running task",
+      "interrupt"
+    ],
+    "settings": [
+      "allow_steering"
+    ],
+    "cli": [
+      "chat"
+    ]
+  },
+  {
+    "id": "attach-file",
+    "title": "Attach a file as the task, question or spec",
+    "summary": "Attach a text file in the composer or drag one in; it travels with the run.",
+    "steps": [
+      "Composer → 📎 Attach (or drag a text file into the composer)",
+      "The attachment chip appears above the input; remove it with ✕",
+      "CLI: pass a larger spec with --spec FILE to new/auto"
+    ],
+    "keywords": [
+      "attach",
+      "upload",
+      "drop file",
+      "spec file",
+      "text file"
+    ],
+    "settings": [
+      "max_spec_chars"
+    ],
+    "cli": [
+      "new",
+      "auto",
+      "ask"
+    ]
+  },
+  {
+    "id": "allow-tools",
+    "title": "Allow shell, write, browser or screenshot tools",
+    "summary": "These are opt-in trust settings in All settings; they let the model run commands or write during gather.",
+    "steps": [
+      "⚙ Settings → All settings → search for allow_shell / allow_write / allow_browser / allow_screenshots",
+      "Apply to: Global (every profile), choose on, then Save",
+      "Review the safety companions too: shell_allowlist, shell_deny, sandbox, sandbox_network",
+      "In a project's own .pedacito.toml these toggles stay ignored until you read that file and run pedacito trust PROJ; your user config and --config FILE need no approval"
+    ],
+    "keywords": [
+      "allow shell",
+      "run commands",
+      "allow write",
+      "browser",
+      "screenshots",
+      "permissions",
+      "tools",
+      "sandbox",
+      "mcp",
+      "model context protocol",
+      "lsp",
+      "language server"
+    ],
+    "settings": [
+      "allow_shell",
+      "allow_write",
+      "allow_browser",
+      "allow_screenshots",
+      "shell_allowlist",
+      "shell_deny",
+      "sandbox",
+      "sandbox_network",
+      "scrub_env",
+      "allow_mcp",
+      "mcp_servers",
+      "mcp_timeout",
+      "allow_lsp",
+      "lsp_servers",
+      "lsp_diagnostics_gate"
+    ],
+    "cli": [
+      "config"
+    ]
+  },
+  {
+    "id": "verify-tests",
+    "title": "Run tests or verification after edits",
+    "summary": "Auto mode can run a verify command after every task; Task/Edit can run the project's tests after applied edits.",
+    "steps": [
+      "Composer → Auto → Options → Verify command after each task (e.g. pytest -q)",
+      "Composer row → Post-edit verify checkbox (or TUI /verify on) detects the project runner and stores it in auto_verify; /verify status shows the gates, rounds and ratchet",
+      "⚙ Settings → All settings → search verify_tests → on; set test_command if detection guesses wrong",
+      "CLI: pedacito auto ... --apply --verify \"pytest -q\"; pedacito tests . --files src/app.py shows impacted tests",
+      "A failure the command ledger already recorded before this run is labelled pre-existing and does not trigger repair"
+    ],
+    "keywords": [
+      "run tests",
+      "verify",
+      "pytest",
+      "verification",
+      "test command",
+      "impacted tests",
+      "after edits"
+    ],
+    "settings": [
+      "verify_tests",
+      "test_command",
+      "test_timeout",
+      "auto_verify",
+      "auto_repair_rounds",
+      "auto_diagnostics",
+      "static_gate"
+    ],
+    "cli": [
+      "auto",
+      "tests",
+      "ask"
+    ]
+  },
+  {
+    "id": "set-up-config",
+    "title": "Set up config.toml for the first time",
+    "summary": "Use the first-run Settings wizard, or create and test a minimal config from the CLI.",
+    "steps": [
+      "First run: ⚙ Settings opens the setup wizard",
+      "Enter Server URL, click Find servers or Test, pick the model, set VRAM (blank for hosted), then Create config",
+      "Later edits: ⚙ Settings → Profiles / All settings / Raw file"
+    ],
+    "keywords": [
+      "set up config",
+      "first run",
+      "create config",
+      "config.toml",
+      "setup",
+      "install",
+      "server"
+    ],
+    "settings": [
+      "base_url",
+      "model",
+      "vram_gb",
+      "default_profile"
+    ],
+    "cli": [
+      "config"
+    ]
+  },
+  {
+    "id": "check-model",
+    "title": "Check that the model server works",
+    "summary": "Click the topbar model chip or use Test connection / pedacito config --check.",
+    "steps": [
+      "Topbar Row 2 → click the model chip (or Project ▾ → Check model (loads it))",
+      "⚙ Settings → Profiles → Test connection lists the server's models",
+      "CLI: pedacito config --check; --doctor also probes structured output and context"
+    ],
+    "keywords": [
+      "check model",
+      "test connection",
+      "server down",
+      "model not found",
+      "connection",
+      "warmup"
+    ],
+    "settings": [
+      "base_url",
+      "model",
+      "timeout",
+      "load_wait_seconds",
+      "max_consecutive_failures"
+    ],
+    "cli": [
+      "config",
+      "calibrate"
+    ]
+  },
+  {
+    "id": "find-settings",
+    "title": "Find or change any setting",
+    "summary": "All settings is a searchable form for every config key, applied globally or to one profile.",
+    "steps": [
+      "⚙ Settings → All settings",
+      "Type in search settings… (the key or words from its help)",
+      "Apply to: Global (every profile) or Profile: NAME",
+      "Change the control, then Save N changes; the Raw file tab edits TOML directly"
+    ],
+    "keywords": [
+      "find setting",
+      "change setting",
+      "all settings",
+      "search settings",
+      "config option",
+      "preference"
+    ],
+    "settings": [],
+    "cli": [
+      "config"
+    ]
+  },
+  {
+    "id": "cli-gui-cheatsheet",
+    "title": "CLI vs GUI cheat sheet",
+    "summary": "The GUI and CLI drive the same engine; use whichever is closer to the task.",
+    "steps": [
+      "Open/index: Topbar Open + Index ↔ pedacito gui / pedacito index .",
+      "Ask: Ask mode ↔ pedacito explain . -q \"...\"",
+      "Edit: Task/Edit ↔ pedacito ask . -t \"...\" --apply (or --review)",
+      "Automate: Auto mode ↔ pedacito auto . -t \"...\" --apply",
+      "Models: Profile dropdown / Settings ↔ pedacito profiles / pedacito models scan",
+      "Undo: Workspace → Backups ↔ pedacito restore .",
+      "Settings: ⚙ Settings ↔ edit config.toml / pedacito config"
+    ],
+    "keywords": [
+      "cheat sheet",
+      "cheatsheet",
+      "cli vs gui",
+      "gui vs cli",
+      "comparison",
+      "which command",
+      "same"
+    ],
+    "settings": [],
+    "cli": [
+      "gui",
+      "ask",
+      "explain",
+      "auto",
+      "index",
+      "profiles",
+      "models scan",
+      "restore",
+      "config"
+    ]
+  },
+  {
+    "id": "refine-prompt",
+    "title": "Turn a one-sentence idea into a full spec (✦ Refine Prompt)",
+    "summary": "Refine Prompt rewrites a brief request into a repo-aware spec with locked file targets and interface signatures. Undo Refine restores your original text.",
+    "steps": [
+      "Type your idea in the composer (Task/Edit, Auto or New)",
+      "Click ✦ Refine Prompt. The composer now holds a spec: Objective, Files to Create or Modify, Interface Contracts, Requirements and Edge Cases, Verification",
+      "Drag the top edge of the composer to resize it, then review the spec before you press Run",
+      "Click ↶ Undo Refine to put back the text you wrote",
+      "CLI: add --refine to pedacito ask, new or auto"
+    ],
+    "keywords": [
+      "refine",
+      "refine prompt",
+      "spec",
+      "architect",
+      "expand idea",
+      "one sentence",
+      "undo refine",
+      "brief",
+      "idea",
+      "prompt"
+    ],
+    "settings": [],
+    "cli": [
+      "ask",
+      "new",
+      "auto"
+    ]
+  },
+  {
+    "id": "permission-dialog",
+    "title": "Approve or deny a Permission requested dialog",
+    "summary": "When the model asks for something gated (web access, a package install, an unapproved shell command or a sensitive file), the run pauses until you answer.",
+    "steps": [
+      "Read the badge, the action, the reason and the exact target shown in the dialog",
+      "Allow Once: this single request only",
+      "Allow for This Run: no more prompts for this kind of request until the run ends",
+      "Always Allow: never asks again for that request. It is saved to your config when one exists. Web access flips enable_web, shell commands flip allow_shell",
+      "Allow '<pattern>' in this project (GUI) or p in the TUI: a shell command matching a narrow rule skips the prompt in that project only. The rule is saved to shell_allowlist_by_project; package installs, shells and chained commands are never covered",
+      "Deny & Redirect: refuses the request. The model is told to continue with local project files only. Stop, or letting the dialog time out, also denies",
+      "The CLI has no dialog: a gated tool returns its 'disabled in config' error unless the matching setting is on"
+    ],
+    "keywords": [
+      "permission",
+      "permissions",
+      "allow",
+      "deny",
+      "approve",
+      "approval",
+      "always allow",
+      "allow once",
+      "popup",
+      "dialog",
+      "blocked",
+      "waiting",
+      "redirect",
+      "allow in this project",
+      "project allow rule",
+      "shell allowlist",
+      "allow rule"
+    ],
+    "settings": [
+      "enable_web",
+      "allow_shell",
+      "allow_fetch",
+      "shell_allowlist_by_project"
+    ],
+    "cli": [
+      "config"
+    ]
+  },
+  {
+    "id": "web-access",
+    "title": "Let the model read web pages and search (enable_web)",
+    "summary": "Web access is off by default. fetch_url and web_search run when enable_web is on, or when you approve each call in the permission dialog.",
+    "steps": [
+      "⚙ Settings → All settings → search enable_web → Apply to: Global → on → Save",
+      "Or leave it off and approve calls one at a time in the Permission requested dialog",
+      "Loopback, link-local and private-network addresses are refused unless you list them in fetch_allowed_hosts",
+      "A public name that resolves to a private address is refused too (DNS rebinding); the connection is pinned to the checked IP",
+      "Config form: enable_web = true in config.toml"
+    ],
+    "keywords": [
+      "web",
+      "internet",
+      "online",
+      "fetch",
+      "fetch url",
+      "web search",
+      "enable web",
+      "url",
+      "documentation",
+      "browse",
+      "download"
+    ],
+    "settings": [
+      "enable_web",
+      "fetch_allowed_hosts",
+      "allow_fetch"
+    ],
+    "cli": [
+      "config"
+    ]
+  },
+  {
+    "id": "agent-view",
+    "title": "Watch and steer background sessions (Agents)",
+    "summary": "The Agents panel lists the live daemon and background sessions: status, task, progress, tokens, cost and changed files. Attach, steer, cancel or open a redacted diff from each card.",
+    "steps": [
+      "Start a background session from the CLI with --background (the daemon starts with it, or run pedacito daemon start)",
+      "Top bar → Agents: the list refreshes every few seconds while it is open",
+      "Steer queues a note the session reads between its steps; Cancel stops its current run and keeps what it already wrote",
+      "Diff shows the session's changes, redacted; nothing is applied from here",
+      "max_parallel_sessions caps how many background sessions run at once"
+    ],
+    "keywords": [
+      "agents",
+      "agent view",
+      "background",
+      "daemon",
+      "sessions",
+      "steer",
+      "attach",
+      "cancel background",
+      "watch agent",
+      "live"
+    ],
+    "settings": [
+      "max_parallel_sessions",
+      "daemon_auto_start"
+    ],
+    "cli": [
+      "daemon"
+    ]
+  },
+  {
+    "id": "notifications",
+    "title": "Get notified when a run finishes, fails or needs permission",
+    "summary": "Desktop popups, the terminal bell, GUI toasts and an optional webhook report done, failed, permission and budget events. Each channel is opt-in except the GUI toast.",
+    "steps": [
+      "⚙ Settings → All settings → search notify_ → turn on the channels you want → Save",
+      "Or in config.toml: notify_desktop = true, notify_bell = true, notify_gui = true",
+      "Webhook: set notify_webhook_url and notify_webhook_events; a project file cannot set the URL (it is a trusted setting)",
+      "Private or loopback webhook hosts are refused unless listed in fetch_allowed_hosts",
+      "Payloads are redacted for secrets before any channel sends them; a headless machine skips the desktop popup silently"
+    ],
+    "keywords": [
+      "notify",
+      "notification",
+      "notifications",
+      "alert",
+      "toast",
+      "webhook",
+      "bell",
+      "desktop notification",
+      "popup",
+      "tell me when",
+      "done notification"
+    ],
+    "settings": [
+      "notify_desktop",
+      "notify_bell",
+      "notify_gui",
+      "notify_webhook_url",
+      "notify_webhook_events",
+      "fetch_allowed_hosts"
+    ],
+    "cli": [
+      "config"
+    ]
+  },
+  {
+    "id": "green-ratchet",
+    "title": "See an Auto step rolled back (green ratchet)",
+    "summary": "Auto saves a snapshot before each step. A step that still fails after its repair rounds is undone, so the next step builds on the last passing state.",
+    "steps": [
+      "Nothing to click: it runs in every Auto run while auto_green_ratchet is on",
+      "A rollback shows as ROLLED BACK in the Activity log and as a chat note listing the restored and deleted files",
+      "Old snapshots are pruned when the run ends (auto_keep_checkpoints)",
+      "Turn it off in All settings (auto_green_ratchet) if you want failed steps left on disk"
+    ],
+    "keywords": [
+      "rollback",
+      "roll back",
+      "green ratchet",
+      "checkpoint",
+      "undo step",
+      "failed step",
+      "restore step",
+      "auto rollback",
+      "step failed",
+      "revert step"
+    ],
+    "settings": [
+      "auto_green_ratchet",
+      "auto_keep_checkpoints",
+      "auto_checkpoint_max_files",
+      "auto_checkpoint_max_file_bytes"
+    ],
+    "cli": [
+      "auto"
+    ]
+  },
+  {
+    "id": "run-benchmarks",
+    "title": "Compare models with the eight diagnostic benchmarks",
+    "summary": "▦ Benchmarks builds one small project with the chosen profile and grades it with a hidden rubric, including sqlite_ledger_cli and canvas_3d_viewer. The pelican SVG benchmark also shows the drawing the model produced.",
+    "steps": [
+      "Top bar → ▦ Benchmarks",
+      "Pick a profile and one of the eight benchmarks (including sqlite_ledger_cli and canvas_3d_viewer), then Run Benchmark",
+      "Read the holdout score, the shortcomings and the report. The pelican benchmark shows its SVG inline",
+      "Open Generated Project keeps the folder on disk to inspect or run"
+    ],
+    "keywords": [
+      "benchmark",
+      "benchmarks",
+      "score",
+      "rubric",
+      "compare models",
+      "pelican",
+      "svg",
+      "bicycle",
+      "holdout",
+      "test model",
+      "grade",
+      "sqlite_ledger_cli",
+      "canvas_3d_viewer"
+    ],
+    "settings": [],
+    "cli": [
+      "calibrate",
+      "eval",
+      "bench"
+    ]
+  },
+  {
+    "id": "run-test-gather",
+    "title": "Let the model run one scoped test while it investigates",
+    "summary": "During gather the model can run a single scoped test (one test file or node id) and read the live traceback before it writes a fix. Python runs under pytest; *.test.* / *.spec.* files under Vitest or Node's runner, *_test.go under go test, tests/*.rs under cargo test. It is on by default and never runs a shell command line.",
+    "steps": [
+      "Nothing to click: the run_test action is offered when the project has tests or the task names a failure",
+      "The runner follows the target: pytest for Python, Vitest (else node --test) for *.test.* / *.spec.*, go test for *_test.go, cargo test --test NAME for tests/*.rs; every branch is argv-only, workspace-contained and capped at 15 seconds",
+      "⚙ Settings → All settings → search enable_run_test_in_gather (on by default)",
+      "When it is off, each run_test request appears in the Permission requested dialog under Test Execution",
+      "Allow Once or Allow for This Run lets that request through; Always Allow turns the setting on"
+    ],
+    "keywords": [
+      "run test",
+      "run_test",
+      "pytest",
+      "traceback",
+      "live test",
+      "test in gather",
+      "investigate",
+      "failing test",
+      "scoped test",
+      "run tests during investigation",
+      "vitest",
+      "node test",
+      "go test",
+      "cargo test"
+    ],
+    "settings": [
+      "enable_run_test_in_gather"
+    ],
+    "cli": [
+      "tests",
+      "ask"
+    ]
+  },
+  {
+    "id": "api-oracle",
+    "title": "Look up exact library signatures before writing code",
+    "summary": "When a task names a library that the project's manifests declare exactly, the read-only api gather action returns the package version and exact public signatures from static Python .pyi/.py files plus distribution metadata, and from contained node_modules *.d.ts declarations. It never imports package code or uses the network by default. A miss is unknown, not proof the API is missing.",
+    "steps": [
+      "Nothing to click: the api action appears only when the task names a declared dependency such as requests or react",
+      "The model calls action=api with symbol=<library> and an optional pattern such as Session or useState; the answer lists exact signatures and the declaration source label",
+      "⚙ Settings → All settings → search api_oracle_exec (off by default) to permit optional go doc, cargo metadata --offline --no-deps or Python inspect enrichment; it also needs allow_shell and an allowing policy",
+      "Static results are cached under .pedacito/cache/api by package, environment, version and declaration hashes; a version or declaration change invalidates the old entry",
+      "When the answer says unknown, confirm with read/grep or the library's own docs; do not assume the API does not exist"
+    ],
+    "keywords": [
+      "api",
+      "api oracle",
+      "library",
+      "signature",
+      "signatures",
+      "stub",
+      "pyi",
+      "d.ts",
+      "typescript declarations",
+      "go doc",
+      "cargo metadata",
+      "inspect",
+      "api_oracle_exec",
+      "offline",
+      "hallucination",
+      "exact api"
+    ],
+    "settings": [
+      "api_oracle_exec",
+      "allow_shell"
+    ],
+    "cli": [
+      "ask",
+      "chat"
+    ]
+  },
+  {
+    "id": "frontend-contracts",
+    "title": "Catch broken page assets and DOM id mismatches",
+    "summary": "For HTML and JavaScript projects Pedacito checks, before the tests run, that every local script and stylesheet exists, that literal getElementById and querySelector('#id') lookups match an id in the HTML, and that changed JavaScript parses.",
+    "steps": [
+      "Nothing to click: it runs after each applied edit in Task/Edit and Auto",
+      "A finding is reported as a FrontendContractError that names the file, the line and the missing id or asset; the repair round receives it",
+      "⚙ Settings → All settings → search frontend_contracts to turn it off (on by default)",
+      "For an on-demand check of the whole project, run pedacito webcheck PROJECT",
+      "webcheck is static (regex, notice-level). To prove the page actually MOUNTS, run pedacito domcheck PROJECT (headless Chromium; needs Playwright), or set verify_dom = true with allow_shell to gate edits on it"
+    ],
+    "keywords": [
+      "dom",
+      "html",
+      "javascript",
+      "js",
+      "getelementbyid",
+      "queryselector",
+      "script src",
+      "stylesheet",
+      "asset",
+      "broken link",
+      "missing id",
+      "frontend",
+      "page does not load",
+      "contract",
+      "webcheck",
+      "domcheck",
+      "mount",
+      "headless"
+    ],
+    "settings": [
+      "frontend_contracts",
+      "post_edit_check",
+      "verify_dom",
+      "dom_entry",
+      "dom_timeout"
+    ],
+    "cli": [
+      "webcheck",
+      "domcheck",
+      "auto"
+    ]
+  },
+  {
+    "id": "repair-lessons",
+    "title": "Repo gotchas and repair lessons (micro_facts.json)",
+    "summary": "When a repair round fixes a failed check (syntax, static, frontend or test), Pedacito writes one short lesson to .pedacito/micro_facts.json under anti_patterns. Later runs in that repository see the lessons as hints.",
+    "steps": [
+      "Nothing to click: a lesson is written only after the failing check passes again in the same task",
+      "The file keeps at most eight lessons, de-duplicated; a lesson about a file that was deleted is dropped",
+      "Lessons carry runs/recurred/avoided counters from observed checks; one that never avoids its failure kind across five runs moves to retired_lessons",
+      "A lesson confirmed twice whose files share one directory is promoted into an auto-managed path-scoped rule (.pedacito/rules/auto_<dir>.md) shown only when the model reads a file in that directory",
+      "To read or forget them: Project ▾ → Memory & repo lessons…, or open .pedacito/micro_facts.json in your editor; deleting the file forgets everything it recorded",
+      "⚙ Settings → All settings → search micro_facts to turn recording and injection off, or max_micro_fact_tokens to change the budget"
+    ],
+    "keywords": [
+      "lessons",
+      "gotchas",
+      "anti patterns",
+      "anti-patterns",
+      "repair lesson",
+      "micro facts",
+      "micro_facts",
+      "repo facts",
+      "remember fix",
+      "learned",
+      "what it learned"
+    ],
+    "settings": [
+      "micro_facts",
+      "max_micro_fact_tokens"
+    ],
+    "cli": [
+      "memory",
+      "auto"
+    ]
+  },
+  {
+    "id": "scout-model",
+    "title": "Use a fast scout model for lookups (scout_profile)",
+    "summary": "The scout profile runs the gather lookups (grep, read, outline, find and similar) on a small, fast model while the active profile keeps planning, answering and editing. Built for two GPUs. A scout that is missing or unreachable falls back to the active profile.",
+    "steps": [
+      "Quick path: ⚙ Settings → Profiles → Dual-GPU / Scout + Architect Pairing → pick the Architect (planner/editor) and a Scout, or ➕ Create a starter Scout profile… (second server URL, model id, VRAM, tier) → Save pairing; it writes default_profile + scout_profile in one comment-preserving edit",
+      "The Dual-GPU / Scout + Architect Pairing panel is collapsed by default; its header shows Paired or Not configured, and the Configure button opens the form",
+      "⚙ Settings → Auto-Tune → answer the dual-GPU question; when a second card fits, the preview offers Create starter Scout & pair…",
+      "Manual path: ⚙ Settings → Profiles: create or select a second profile for the small model, with its own base_url and model",
+      "⚙ Settings → All settings → search scout_profile → choose that profile in the dropdown, or None (use active profile) to turn it off",
+      "While it is active, the topbar shows a Scout: <profile> badge beside the model chip",
+      "Keep the large model as the active profile so answers and edits stay on it"
+    ],
+    "keywords": [
+      "scout",
+      "scout profile",
+      "scout model",
+      "architect",
+      "two gpus",
+      "dual gpu",
+      "second gpu",
+      "fast model",
+      "lookup model",
+      "gather model",
+      "split models",
+      "small model for search",
+      "pairing",
+      "scout pairing",
+      "architect pairing"
+    ],
+    "settings": [
+      "scout_profile",
+      "default_profile"
+    ],
+    "cli": [
+      "profiles",
+      "config",
+      "ask"
+    ]
+  },
+  {
+    "id": "image-generation",
+    "title": "Generate an image with a local image model",
+    "summary": "Draw an image with an image-model profile (Lemonade sd-cpp, Stable Diffusion, Flux or a hosted image endpoint). The dialog, the CLI and the TUI all use the image profile and save into the project under .pedacito/images/ unless you choose a path.",
+    "steps": [
+      "Project ▾ → 🎨 Generate image…",
+      "Type the prompt; optionally set Size, Steps, Seed, Negative prompt and a Save path, then click Generate",
+      "No image profile yet? ⚙ Settings → Model discovery → Scan local servers; image generators get a 🎨 Image badge. Click Probe image to verify the endpoint with one fast 512x512 call",
+      "Set image_profile to pick the profile and allow_image_gen = true to let the agent call generate_image on its own",
+      "CLI: pedacito image \"PROMPT\"; TUI: /image PROMPT"
+    ],
+    "keywords": [
+      "generate image",
+      "image generation",
+      "draw image",
+      "picture",
+      "stable diffusion",
+      "flux",
+      "sd-cpp",
+      "lemonade",
+      "image model",
+      "image profile",
+      "text to image",
+      "generate_image",
+      "probe image"
+    ],
+    "settings": [
+      "image_profile",
+      "allow_image_gen",
+      "image_default_size",
+      "image_default_steps",
+      "modality"
+    ],
+    "cli": [
+      "image",
+      "models scan",
+      "calibrate"
+    ]
+  },
+  {
+    "id": "specialist-routing",
+    "title": "✦ Auto-delegate tasks to specialist profiles (auto_route_specialties)",
+    "summary": "With ✦ Auto-delegate on, each task runs on the profile whose specialty tags fit it best: a coder model for code tasks, a vision model for UI/SVG work, a reasoner for math. Tags come from the model card (calibrate probes) or an explicit specialties list, which always wins. Switches happen at task boundaries only -- never mid-gather -- and on one local server the outgoing model is unloaded first so the specialist fits in VRAM. Profiles on different servers stay warm together. Hosted (remote API) profiles are excluded by default (auto_route_allow_hosted = false), so a local pool never jumps to a paid cloud model; set it true to include them. This is specialist model delegation, separate from chat-mode Auto-route; the auto_route_specialties config key and --auto-route / --no-auto-route flags remain compatibility aliases.",
+    "steps": [
+      "Tag your profiles: ⚙ Settings → Profiles → [Select Profile] → Connection & Capabilities → specialties → toggle the tag pills (or type a custom lowercase slug and press Enter)",
+      "Or let pedacito calibrate detect the tags: expanded specialty probes (coding_logic, frontend_ui, 3d_graphics_svg, general_use, math, translation, SQL, testing, planning) plus the model name and small-context warnings; the card shows them under specialties",
+      "Turn delegation on: the ✦ Auto-delegate checkbox in the composer row, or auto_route_specialties = true in config.toml, or --auto-delegate per run (--no-auto-delegate overrides the config; --auto-route / --no-auto-route remain compatibility aliases)",
+      "Plans can prefix a task with [specialty: TAG] to force a specialist; the planner groups same-specialty tasks to avoid extra VRAM swaps",
+      "The Activity panel and the topbar show which specialist is running; an unreachable specialist falls back to the worker with one warning"
+    ],
+    "flags": [
+      {
+        "flag": "--auto-delegate",
+        "help": "delegate each task for this run"
+      },
+      {
+        "flag": "--no-auto-delegate",
+        "help": "keep every task on the active profile"
+      },
+      {
+        "flag": "--auto-route",
+        "help": "compatibility alias for --auto-delegate"
+      },
+      {
+        "flag": "--no-auto-route",
+        "help": "compatibility alias for --no-auto-delegate"
+      }
+    ],
+    "keywords": [
+      "specialist",
+      "specialties",
+      "auto delegate",
+      "auto-delegate",
+      "delegation",
+      "delegate tasks",
+      "specialty routing",
+      "route tasks",
+      "coder model",
+      "model per task",
+      "vram handoff",
+      "model swap",
+      "unload model",
+      "task routing",
+      "coding_logic",
+      "frontend_ui",
+      "3d_graphics_svg",
+      "general_use",
+      "small context warning"
+    ],
+    "settings": [
+      "auto_route_specialties",
+      "auto_route_allow_hosted",
+      "specialties",
+      "use_model_card"
+    ],
+    "cli": [
+      "profiles",
+      "calibrate",
+      "ask",
+      "auto"
+    ]
+  },
+  {
+    "id": "json-schema-enforcement",
+    "title": "Engine-enforced JSON for lookup steps (enforce_json_schema)",
+    "summary": "Pedacito asks the model server to constrain every lookup step to the action JSON, so a malformed step cannot be produced. A server that refuses the request is downgraded automatically, per model.",
+    "steps": [
+      "Nothing to click: it is on by default, and it is best left on",
+      "⚙ Settings → All settings → search enforce_json_schema to change it; false sends plain prompts only",
+      "If a server reports errors on structured output, run pedacito config --doctor to see which modes it supports",
+      "Native tool calls (tool_mode = native) bypass this and use the model's tool-call channel instead"
+    ],
+    "keywords": [
+      "json",
+      "json schema",
+      "grammar",
+      "structured output",
+      "response_format",
+      "malformed json",
+      "json error",
+      "json mode",
+      "syntax retries",
+      "constrained decoding",
+      "llama.cpp",
+      "lm studio",
+      "ollama",
+      "vllm",
+      "lemonade"
+    ],
+    "settings": [
+      "enforce_json_schema",
+      "json_mode",
+      "tool_mode"
+    ],
+    "cli": [
+      "config"
+    ]
+  },
+  {
+    "id": "execution-mode",
+    "title": "Choose the task engine: two_phase, interleaved or auto (execution_mode)",
+    "summary": "two_phase gathers context then answers with edit blocks; interleaved runs one agentic conversation where the model reads, edits, runs tests and fixes until the task is done. auto picks interleaved for hosted APIs, local-MoE servers and calibrated large local models whose card chose native tool calls; tiny/small/medium local models stay two_phase.",
+    "steps": [
+      "⚙ Settings → Profiles → [Select Profile] → Reasoning & Execution Overrides → execution_mode",
+      "Or per run: pedacito ask . -t \"...\" --execution-mode interleaved",
+      "In the TUI: /mode interleaved (alias /exec-mode); /status shows the active and the resolved mode",
+      "The GUI Activity pane shows live tool-call cards while an interleaved run works; review and dry-run use the same sign-off page as two_phase"
+    ],
+    "keywords": [
+      "execution mode",
+      "interleaved",
+      "two phase",
+      "agentic",
+      "agent loop",
+      "engine",
+      "tool loop",
+      "auto mode"
+    ],
+    "settings": [
+      "execution_mode",
+      "tool_mode"
+    ],
+    "cli": [
+      "ask",
+      "auto"
+    ]
+  },
+  {
+    "id": "local-acceleration",
+    "title": "Speed up local servers: KV prompt cache and n-gram speculation (cache_prompt, prompt_lookup_num_tokens)",
+    "summary": "For self-hosted llama.cpp-style servers Pedacito adds cache_prompt to every request so the KV prefix of the replayed gather context stays warm between steps, and can switch on n-gram speculative decoding. A server that answers 400/422 with one of these keys is downgraded on the spot and remembered per model.",
+    "steps": [
+      "Nothing to click: cache_prompt is on by default for local endpoints (loopback or a private network address)",
+      "⚙ Settings → All settings → Enable N-Gram Prompt Lookup Speculation to also try prompt_lookup_num_tokens",
+      "⚙ Settings → All settings → Prompt Lookup Draft Tokens sets the draft size (default 10)",
+      "Hosted APIs never receive these keys; no fallback config is needed for them"
+    ],
+    "keywords": [
+      "cache_prompt",
+      "prompt lookup",
+      "n-gram",
+      "speculative decoding",
+      "speculation",
+      "kv cache",
+      "local server speed",
+      "llama.cpp",
+      "lm studio",
+      "ollama",
+      "vllm",
+      "faster gather",
+      "prompt caching local"
+    ],
+    "settings": [
+      "enable_prompt_cache",
+      "enable_prompt_lookup",
+      "prompt_lookup_num_tokens"
+    ],
+    "cli": [
+      "config",
+      "calibrate"
+    ]
+  },
+  {
+    "id": "named-mcp-servers",
+    "title": "Connect an MCP server and use its tools safely (mcp_call)",
+    "summary": "Named [mcp_servers.<name>] tables describe a stdio server (command + args) or a Streamable HTTP one (url). Gather shows the model only the tools matching the current task, and a server not marked trusted asks the permission broker before anything runs.",
+    "steps": [
+      "In the GUI: ⚙ Settings → MCP Servers → add a server (stdio command + args, or an http(s) url), Test it, then enable or trust it; servers are written to the user config, and edit or delete them from the same tab",
+      "Or add a table to the config: [mcp_servers.docs] with command = \"python\" and args = [\"server.py\"] (or url = \"http://localhost:8000/mcp\")",
+      "Set trusted = true only for a server you fully approve; otherwise every call shows a permission dialog first",
+      "pedacito mcp list shows what each server exposes",
+      "During a run the permission dialog arrives in the chat; GET /api/mcp/tools serves the same listing to the interface",
+      "The legacy allow_mcp + mcp_servers command list still works for the old `mcp` catalog action"
+    ],
+    "keywords": [
+      "mcp",
+      "model context protocol",
+      "external tool",
+      "mcp server",
+      "mcp_call",
+      "mcp tools",
+      "plugin",
+      "connector",
+      "stdio server",
+      "http mcp",
+      "mcp servers tab",
+      "add mcp server"
+    ],
+    "settings": [
+      "enable_mcp",
+      "mcp_servers",
+      "mcp_timeout",
+      "allow_mcp"
+    ],
+    "cli": [
+      "mcp",
+      "trust",
+      "config"
+    ]
+  },
+  {
+    "id": "btw-side-question",
+    "title": "Ask a side question without touching the chat (/btw)",
+    "summary": "/btw asks one tool-free side question. The answer appears in an overlay and is never written to the transcript, the session store or the coding prompt, so the main conversation's KV cache stays intact.",
+    "steps": [
+      "In the GUI: press the /btw button in the composer, or type /btw QUESTION; a dot on the button marks an answer that arrived while the overlay was closed",
+      "In the TUI: /btw QUESTION; /btw reopens the last answer and /btw clear discards it",
+      "Esc closes the overlay in the TUI"
+    ],
+    "keywords": [
+      "btw",
+      "/btw",
+      "side question",
+      "side-question",
+      "quick question",
+      "ephemeral question",
+      "ask aside",
+      "aside question"
+    ],
+    "settings": [],
+    "cli": [
+      "tui"
+    ]
+  },
+  {
+    "id": "live-diff-pane",
+    "title": "See the live working-tree diff beside the transcript (/diff pane)",
+    "summary": "/diff pane (alias /diff live) opens a live fullscreen diff of the working tree beside the transcript. It needs a terminal at least 100 columns wide.",
+    "steps": [
+      "In the TUI: /diff pane (or /diff live) opens the live pane beside the transcript",
+      "/diff off closes it; /diff prints the diff as plain text in the transcript instead",
+      "Esc on an empty prompt restores your last sent message for correction"
+    ],
+    "keywords": [
+      "diff pane",
+      "live diff",
+      "/diff pane",
+      "/diff live",
+      "working tree diff",
+      "fullscreen diff",
+      "message undo",
+      "esc undo"
+    ],
+    "settings": [],
+    "cli": [
+      "tui"
+    ]
+  },
+  {
+    "id": "mcp-codemode",
+    "title": "Chain MCP tool calls in a sandboxed Python snippet (mcp_code)",
+    "summary": "MCP Codemode is opt-in. The model sends one short Python snippet that calls MCP tools and filters their results. The snippet runs in an AST-whitelisted interpreter that never reaches exec, eval or compile, and it has no imports, filesystem, network or subprocess access.",
+    "steps": [
+      "Set up named servers first ([mcp_servers.<name>] with enable_mcp); a project's own config needs pedacito trust before mcp_codemode takes effect",
+      "Set mcp_codemode = true in the config; the gather phase then offers the mcp_code action",
+      "Inside the snippet, mcp.call and mcp.search reach the same permission broker, taint check and redaction as mcp_call",
+      "mcp_codemode_max_calls (default 8) caps tool calls per snippet and mcp_codemode_timeout (default 20 seconds) caps its runtime",
+      "With mcp_codemode = false (the default) the codemode module is never loaded and the prompt is unchanged"
+    ],
+    "keywords": [
+      "codemode",
+      "code mode",
+      "mcp_code",
+      "mcp_codemode",
+      "python snippet",
+      "chain mcp tools",
+      "mcp script",
+      "ast sandbox",
+      "script mcp tools"
+    ],
+    "settings": [
+      "mcp_codemode",
+      "mcp_codemode_max_calls",
+      "mcp_codemode_timeout",
+      "enable_mcp",
+      "mcp_servers"
+    ],
+    "cli": [
+      "mcp"
+    ]
+  },
+  {
+    "id": "reasoning-effort",
+    "title": "Set reasoning effort and its ceiling (--effort, /effort)",
+    "summary": "Reasoning effort is one scale across the CLI, the TUI and the GUI: default, off, minimal, low, medium, high and max. max_effort_level (default high) is the ceiling for every request, so a higher request is clamped down to it.",
+    "steps": [
+      "GUI: the Effort selector in the composer options bar",
+      "TUI: /effort LEVEL",
+      "CLI: --effort LEVEL on run commands such as ask; an inline model:effort suffix on the model name works as well",
+      "default sends no reasoning_effort field at all; the other levels are forwarded where the model exposes them"
+    ],
+    "keywords": [
+      "effort",
+      "reasoning effort",
+      "reasoning level",
+      "thinking effort",
+      "--effort",
+      "/effort",
+      "effort cap",
+      "max effort",
+      "model:effort",
+      "effort ceiling"
+    ],
+    "settings": [
+      "reasoning_effort",
+      "max_effort_level"
+    ],
+    "cli": [
+      "ask",
+      "tui"
+    ]
+  },
+  {
+    "id": "sandbox-mode",
+    "title": "Choose how strongly commands are sandboxed (sandbox_mode)",
+    "summary": "sandbox_mode sets how far the OS sandbox confines commands: read-only, workspace-write (the default), danger-full-access or off. It is independent of approval_policy, which decides how each capability request is approved.",
+    "steps": [
+      "--sandbox-mode MODE on ask, auto, goal and tui sets it for one run",
+      "sandbox_mode in the config sets the default; sandbox = false is the legacy opt-out and matches sandbox_mode = \"off\"",
+      "Linux uses bubblewrap (bwrap). When bwrap is missing or cannot start, a pure-Python Landlock fallback confines writes, but it cannot hide .git or .pedacito, and TCP limits need Landlock ABI v4 or newer",
+      "macOS uses sandbox-exec (seatbelt)",
+      "sandbox_strict = true refuses to run when no sandbox can be applied"
+    ],
+    "keywords": [
+      "sandbox mode",
+      "sandbox strength",
+      "read-only sandbox",
+      "workspace-write",
+      "danger-full-access",
+      "landlock",
+      "bwrap",
+      "seatbelt",
+      "sandbox-exec",
+      "sandbox off",
+      "filesystem sandbox"
+    ],
+    "settings": [
+      "sandbox_mode",
+      "sandbox",
+      "sandbox_strict",
+      "approval_policy"
+    ],
+    "cli": [
+      "ask",
+      "auto",
+      "tui"
+    ]
+  },
+  {
+    "id": "skill-doctor",
+    "title": "Audit skill token cost and triggers (/skill-doctor)",
+    "summary": "The skill doctor reports what each skill costs in prompt tokens, how often it has triggered, and whether it is bloated, so you can trim skills that waste context.",
+    "steps": [
+      "In the TUI: /skill-doctor",
+      "In the CLI: pedacito skills doctor (add --json for machine output)",
+      "Each row shows the scope, tokens, trigger count, last trigger time and warnings such as high_token_cost (>600)"
+    ],
+    "keywords": [
+      "skill doctor",
+      "skill-doctor",
+      "/skill-doctor",
+      "token cost",
+      "skill bloat",
+      "skill usage",
+      "skill triggers"
+    ],
+    "settings": [],
+    "cli": [
+      "skills"
+    ]
+  },
+  {
+    "id": "package-eval",
+    "title": "Benchmark a package's prompt cost and triggers (pkg eval)",
+    "summary": "pdc pkg eval measures a package's prompt cost and trigger behaviour. The default is a deterministic offline audit; --live runs selected tasks against the model.",
+    "steps": [
+      "pdc pkg eval NAME_OR_PATH runs the offline audit; add --json for machine-readable output",
+      "pdc pkg eval NAME_OR_PATH --live --tasks ID ... runs the selected task ids against the configured model",
+      "pdc package eval is the same command under its long name"
+    ],
+    "keywords": [
+      "package eval",
+      "pkg eval",
+      "package benchmark",
+      "prompt cost",
+      "package trigger",
+      "eval package"
+    ],
+    "settings": [],
+    "cli": [
+      "pkg"
+    ]
+  },
+  {
+    "id": "symbol-edits",
+    "title": "Replace or add a whole function or class without retyping it",
+    "summary": "An edit can name a definition, such as Order.total, and supply only the new body. Pedacito finds the exact lines with the file's own parser, so the old text is never copied and cannot drift.",
+    "steps": [
+      "Nothing to click: the model uses this edit shape by itself in Task/Edit and Auto",
+      "Review the proposed code in the Changes pane (or with --review on the CLI) before it is written",
+      "⚙ Settings → All settings → search edit_style to prefer symbol edits (anchor) or search/replace edits (quote)"
+    ],
+    "keywords": [
+      "symbol",
+      "function edit",
+      "replace function",
+      "replace method",
+      "splice",
+      "surgical edit",
+      "edit function",
+      "edit method",
+      "whole function",
+      "ast edit",
+      "after_symbol",
+      "insert method"
+    ],
+    "settings": [
+      "edit_style",
+      "post_edit_check"
+    ],
+    "cli": [
+      "ask"
+    ]
+  },
+  {
+    "id": "creative-mode",
+    "title": "Creative / design mode: the Builder persona (creative_mode, creative_auto)",
+    "summary": "Design tasks -- websites, landing pages, dashboards, restyles, .html/.css/.svg/.jsx/.tsx/.vue/.svelte work -- run as a Senior Product Engineer & Visual Designer: warmer answer sampling (>= 0.6 on local servers), an >= 8192-token reply budget, and whole-file HTML/CSS rewrites instead of the smallest-diff discipline. creative_auto detects them by default; creative_mode forces it for every task. Hosted APIs keep their own sampling and receive no temperature key.",
+    "steps": [
+      "In the GUI: the ✨ Creative button above the composer forces the Builder persona for the next Task/Auto/New run; with it off, design tasks are still auto-detected",
+      "In the TUI: /creative on (every task), /creative auto (detect design tasks, the default), /creative off (surgical edits everywhere); /status shows the current state",
+      "On the CLI: --creative forces it for the run (ask, auto, new, chat, tui)",
+      "Creative sway: creative_temperature_delta adds a relative extra temperature on top of the answer baseline (unset = +0.20 for tiny/small, +0.30 otherwise; explicit values 0.0-0.8). It never drops below the baseline, so a calibrated 0.6 model reaches 0.9",
+      "Or set creative_mode = true / creative_auto = false in config.toml (⚙ Settings → All settings → search creative_mode)",
+      "The fragment veto and the small-window oversized-rewrite brake stand down for whole .html/.htm/.css/.md rewrites and creative tasks; the wipe refusal and the JS export guard still apply"
+    ],
+    "keywords": [
+      "creative",
+      "creative mode",
+      "design",
+      "design mode",
+      "builder",
+      "builder mode",
+      "ui polish",
+      "designer persona",
+      "website",
+      "landing page",
+      "portfolio",
+      "dashboard",
+      "restyle",
+      "redesign",
+      "whole file rewrite",
+      "html rewrite",
+      "css rewrite",
+      "visual design"
+    ],
+    "settings": [
+      "creative_mode",
+      "creative_auto",
+      "temperature_answer"
+    ],
+    "cli": [
+      "ask",
+      "auto",
+      "new",
+      "chat",
+      "tui"
+    ]
+  },
+  {
+    "id": "strata-onboarding",
+    "title": "Connect Strata / Avalon (local MoE) on port 8080",
+    "summary": "Strata and Avalon serve an OpenAI-compatible API, by default at http://127.0.0.1:8080/v1. Scan finds them, asks for an API key only when the server requires one, and reads STRATA_API_KEY (or AVALON_API_KEY) when the field is empty. A key-protected server shows an API key required badge.",
+    "steps": [
+      "⚙ Settings → Model discovery → Scan local servers: the list includes the Strata / Avalon (Local MoE) preset at http://127.0.0.1:8080/v1",
+      "If the server answers API key required, paste the key into the API key field next to the scan, or leave it empty and export STRATA_API_KEY before starting Pedacito",
+      "Tick the models and import them: they become local-moe profiles, and the Servers list keeps the API key required badge until a key is available",
+      "Loading and unloading models use the profile's api_key, so set it once in ⚙ Settings → Profiles, or rely on STRATA_API_KEY",
+      "Lemonade and Strata can share one machine: with auto_evict_servers = true (the default), a run first unloads the other local server's model, so the target server has the memory it needs; set it to false to keep every model loaded",
+      "CLI equivalent: pedacito models scan --url http://127.0.0.1:8080/v1 --api-key-env STRATA_API_KEY"
+    ],
+    "keywords": [
+      "strata",
+      "avalon",
+      "local moe",
+      "local-moe",
+      "8080",
+      "port 8080",
+      "lemonade",
+      "auto evict",
+      "auto_evict_servers",
+      "api key required",
+      "auth required",
+      "STRATA_API_KEY",
+      "onboarding",
+      "scan strata",
+      "tiered moe"
+    ],
+    "settings": [
+      "auto_evict_servers",
+      "api_key",
+      "api_key_env",
+      "base_url"
+    ],
+    "cli": [
+      "models scan",
+      "config"
+    ]
+  },
+  {
+    "id": "model-catalog-refresh",
+    "title": "Keep hosted context windows and prices current (models.dev)",
+    "summary": "Hosted providers get their context window and $/Mtok prices from three tiers: the provider's own /models metadata (tier 1), a 24-hour models.dev cache (tier 2) and a built-in static price table (tier 3). Explicit price settings always win.",
+    "steps": [
+      "Automatic: with auto_refresh_model_catalog = true (the default), probing or refreshing a hosted provider quietly refreshes the models.dev cache once it is older than 24 hours",
+      "GUI: ⚙ Settings → Model discovery → Add Hosted Provider → Refresh catalog updates the cache now; the price column shows the input / output $/Mtok and the context window per model",
+      "CLI: pedacito models refresh (add --json for the result)",
+      "Strictly offline: auto_refresh_model_catalog = false. Tier 2 cache data and the built-in table still apply"
+    ],
+    "keywords": [
+      "models refresh",
+      "model catalog",
+      "models.dev",
+      "pricing",
+      "prices",
+      "cost",
+      "context window",
+      "catalog sync",
+      "refresh catalog",
+      "24 hours",
+      "3-tier",
+      "provider models",
+      "price table"
+    ],
+    "settings": [
+      "auto_refresh_model_catalog"
+    ],
+    "cli": [
+      "models refresh",
+      "models scan"
+    ]
+  },
+  {
+    "id": "language-switch",
+    "title": "Switch the interface language: English / Spanish (language, llm_reply_language)",
+    "summary": "Pedacito's GUI, TUI and CLI speak English and Spanish. Switch live in the GUI or TUI, per run on the CLI, or permanently with the language setting; llm_reply_language separately controls the language of the model's prose explanations.",
+    "steps": [
+      "In the GUI: click the EN | ES switcher in the top bar; the choice is saved to the language setting",
+      "In the TUI: press F3 to toggle EN/ES, or type /lang es (/lang en)",
+      "On the CLI: pass --lang es (for example pedacito --lang es gui) or set PEDACITO_LANG=es (alias PEDACITO_LANGUAGE)",
+      "Or set language = \"es\" in config.toml (⚙ Settings → All settings → search language)",
+      "To choose the language of the model's explanations, set llm_reply_language to match_ui (follow the UI), auto (follow your prompt), en or es"
+    ],
+    "keywords": [
+      "language",
+      "idioma",
+      "spanish",
+      "español",
+      "english",
+      "translate",
+      "locale",
+      "switch language",
+      "lang",
+      "en es",
+      "interface language",
+      "localization",
+      "i18n",
+      "reply language"
+    ],
+    "settings": [
+      "language",
+      "llm_reply_language"
+    ],
+    "cli": [
+      "gui",
+      "tui",
+      "config"
+    ]
+  },
+  {
+    "id": "live-preview",
+    "title": "Live Preview: see the project's HTML as you build it (🌐 Preview tab)",
+    "summary": "When the project has .html pages, the workspace panel grows a 🌐 Preview tab: a read-only iframe served from /preview/ inside the project root. It reloads when a run finishes -- and while a run writes -- so a website task shows its result immediately.",
+    "steps": [
+      "Open a project with at least one .html file: the 🌐 Preview tab appears beside Files / Backups / Logs",
+      "Pick the page in the dropdown (index.html is the default); relative CSS/JS/image links resolve through the same read-only route",
+      "⟳ Refresh reloads the page; ↗ New tab opens it in a full browser tab",
+      "After Ask/Auto/New/Apply finishes -- and while a run changes files -- the preview reloads automatically",
+      "Safety: the route never leaves the project root (.. and symlinks are refused), never serves sensitive files, and only the app's own origin may frame it"
+    ],
+    "keywords": [
+      "preview",
+      "live preview",
+      "iframe",
+      "html preview",
+      "web preview",
+      "see the page",
+      "preview tab",
+      "refresh page",
+      "website preview",
+      "live view"
+    ],
+    "settings": [],
+    "cli": [
+      "gui"
+    ]
+  },
+  {
+    "id": "hosted-sampling",
+    "title": "Hosted APIs keep their own sampling (send_temperature_to_hosted, hosted_temperature)",
+    "summary": "A hosted provider (any non-local base_url) tunes sampling per model itself, so pedacito sends it NO temperature, top_p, top_k, min_p or repeat_penalty by default -- including keys from the sampler table. Local servers (loopback or LAN) keep every configured value, and a repetition retry gets one gentle presence_penalty = 0.15 nudge instead of a cold temperature.",
+    "steps": [
+      "Nothing to click: hosted requests omit the five sampling keys by default, so the provider's tuned defaults apply",
+      "To send the configured temperature anyway: send_temperature_to_hosted = true (⚙ Settings → All settings → search send_temperature_to_hosted); the other four keys stay omitted",
+      "To pin one temperature for hosted endpoints (e.g. 1.0 for Claude): hosted_temperature = 1.0, globally or in a profile; it wins over phase overrides",
+      "Local servers keep temperature/top_p/top_k/min_p/repeat_penalty; temperature_answer defaults to 0.3 (cool, not greedy) and creative tasks run at >= 0.6"
+    ],
+    "keywords": [
+      "hosted temperature",
+      "sampling",
+      "temperature",
+      "top_p",
+      "top_k",
+      "min_p",
+      "repeat_penalty",
+      "provider defaults",
+      "api sampling",
+      "send temperature",
+      "pinned temperature",
+      "presence penalty",
+      "repetition"
+    ],
+    "settings": [
+      "send_temperature_to_hosted",
+      "hosted_temperature",
+      "temperature",
+      "temperature_answer",
+      "sampler"
+    ],
+    "cli": [
+      "config",
+      "profiles"
+    ]
+  },
+  {
+    "id": "git-commit-pr",
+    "title": "Commit and open a pull request with guided git (commit, pr)",
+    "summary": "pedacito commit reviews the staged diff, drafts the message and commits locally; pedacito pr drafts the title and body and opens the pull request with gh. A secret pre-flight scan runs before every commit, and nothing here pushes or force-pushes.",
+    "steps": [
+      "CLI: pedacito commit . --all (add -m MSG to write the message yourself, --no-model for a deterministic draft)",
+      "The scan refuses a staged diff that matches a secret pattern; remove the secret, or pass --allow-secrets only if you have checked it is safe",
+      "Push the branch yourself, then pedacito pr . --base main --draft (--dry-run prints the title and body without calling gh)",
+      "TUI: /git offers commit (never pushes) or creating a branch",
+      "GUI: the Git drawer offers the same staged diff, secret scan and draft; it never pushes"
+    ],
+    "keywords": [
+      "git",
+      "commit",
+      "commit message",
+      "pull request",
+      "pr",
+      "gh",
+      "github",
+      "stage",
+      "secret scan",
+      "guided git",
+      "gitops",
+      "draft pr",
+      "git drawer"
+    ],
+    "settings": [
+      "allow_git",
+      "git_context"
+    ],
+    "cli": [
+      "commit",
+      "pr"
+    ]
+  },
+  {
+    "id": "acp-bridge",
+    "title": "Use Pedacito from an editor over ACP (pedacito acp)",
+    "summary": "pedacito acp speaks the Agent Client Protocol (JSON-RPC 2.0) on stdin and stdout. It wraps the same warm engine as pedacito rpc, so an editor or agent host can bind a project, send prompts with @file and image blocks, and answer permission prompts.",
+    "steps": [
+      "Point the agent host at the command: pedacito acp /path/to/project",
+      "Optional: --profile NAME and --execution-mode interleaved for the session",
+      "The host sends initialize, then session/new (binds the project), then session/prompt; updates stream back as session/update notifications",
+      "session/request_permission carries gated tool calls; session/cancel stops the running task without killing the process",
+      "Need a simpler protocol? pedacito rpc --describe prints the JSONL method list"
+    ],
+    "keywords": [
+      "acp",
+      "agent client protocol",
+      "json-rpc",
+      "jsonrpc",
+      "editor",
+      "zed",
+      "agent host",
+      "stdio",
+      "session",
+      "protocol",
+      "bridge"
+    ],
+    "settings": [
+      "execution_mode",
+      "allow_shell",
+      "allow_write"
+    ],
+    "cli": [
+      "acp",
+      "rpc"
+    ]
+  },
+  {
+    "id": "parsers-prefetch",
+    "title": "Prepare tree-sitter grammars for offline use (parsers prefetch)",
+    "summary": "Tree-sitter grammars are fetched on first use. Run pedacito parsers prefetch while online to warm them for air-gapped work; when a grammar is missing the fetch is retried and the run falls back to the built-in parser instead of failing.",
+    "steps": [
+      "Online: pedacito parsers prefetch (or --languages python javascript go)",
+      "The output lists ok or failed for each language",
+      "Offline: the same commands keep working; a missing grammar falls back quietly and is reported once"
+    ],
+    "keywords": [
+      "parsers",
+      "parser prefetch",
+      "tree-sitter",
+      "tree sitter",
+      "grammar",
+      "offline",
+      "air-gapped",
+      "no internet",
+      "retry"
+    ],
+    "settings": [],
+    "cli": [
+      "parsers",
+      "index"
+    ]
+  },
+  {
+    "id": "tool-mode-plain",
+    "title": "Plain-word gather format for small models (tool_mode = \"plain\")",
+    "summary": "tool_mode = \"plain\" asks for each gather step as short plain words (for example: read app.py 1 40) instead of JSON or native tool calls. It suits small models that stumble on JSON. calibrate A/B-tests it against the grammar format before a card recommends it.",
+    "steps": [
+      "⚙ Settings → Profiles → [Select Profile] → Reasoning & Execution Overrides → tool_mode → plain",
+      "Or in config.toml, per profile: tool_mode = \"plain\"",
+      "Run pedacito calibrate on that profile to A/B the plain format; the card keeps the choice that scores better",
+      "Valid values are grammar (default), native and plain"
+    ],
+    "keywords": [
+      "tool mode",
+      "plain",
+      "plain words",
+      "gather format",
+      "small model",
+      "json",
+      "tool_mode",
+      "gather dsl",
+      "format",
+      "calibrate"
+    ],
+    "settings": [
+      "tool_mode",
+      "enforce_json_schema",
+      "execution_mode"
+    ],
+    "cli": [
+      "calibrate",
+      "config"
+    ]
+  },
+  {
+    "id": "proactive-escalation",
+    "title": "Escalate hard tasks before they fail (proactive_escalation)",
+    "summary": "proactive_escalation = true adds a two-path router that runs once per task. A zero-token structural gate (import fan-out, files touched, module boundaries, open-ended architecture words) sends a hard task straight to the escalate role; a Scout classifier keeps well-defined single-file tasks local. It is off by default and needs roles.escalate.",
+    "steps": [
+      "Configure a stronger model for the escalate role in [roles]",
+      "Set proactive_escalation = true (⚙ Settings → All settings → search proactive_escalation)",
+      "Leave it false and the reactive auto_escalate behaviour stays unchanged",
+      "A task that escalates shows the escalate role in the Activity panel"
+    ],
+    "keywords": [
+      "escalate",
+      "escalation",
+      "proactive",
+      "router",
+      "complexity",
+      "hard task",
+      "stronger model",
+      "roles",
+      "architect",
+      "scout classifier"
+    ],
+    "settings": [
+      "proactive_escalation",
+      "auto_escalate",
+      "roles"
+    ],
+    "cli": [
+      "ask",
+      "auto",
+      "config"
+    ]
+  },
+  {
+    "id": "scratch-offload",
+    "title": "Oversized tool output is offloaded to .pedacito/scratch/",
+    "summary": "A tool observation that is too large for the context window is written to .pedacito/scratch/ and replaced by a short pointer. The model reads it back with the normal read and grep actions, and the scratch area stays inside the project.",
+    "steps": [
+      "Nothing to click: offloading happens when an observation exceeds max_observation_tokens",
+      "Find a file the model offloaded: look under .pedacito/scratch/",
+      "The model can read and grep these logs but never writes to them; only direct *.log files under .pedacito/scratch/ are readable this way",
+      "Delete .pedacito/scratch/ at any time; it is rebuilt when needed"
+    ],
+    "keywords": [
+      "scratch",
+      "scratchpad",
+      "offload",
+      "observation",
+      "large output",
+      "truncated output",
+      "context",
+      "tool output",
+      "scratch files"
+    ],
+    "settings": [
+      "max_observation_tokens",
+      "wrap_observations"
+    ],
+    "cli": [
+      "ask",
+      "chat"
+    ]
+  },
+  {
+    "id": "tui-rich-view",
+    "title": "Rich terminal view: diffs, tool cards and the @ picker (tui)",
+    "summary": "The TUI renders edits as inline syntax-highlighted unified diffs, shows each tool call as a one-line card you can expand, and opens a fuzzy file picker on @. It needs no extra dependency.",
+    "steps": [
+      "Tool calls appear as collapsible one-line cards: Ctrl+O toggles the latest one; /expand [N|all] and /collapse [N|all] work on any card",
+      "Type @ in the prompt to open the six-row fuzzy picker over files, symbols and images; Up/Down move, Tab or Enter inserts, Esc dismisses",
+      "Mouse: click [EN|es] to switch language, a sidebar tab, a tool card or the scrollbar; /mouse on enables SGR capture and /mouse off restores selection",
+      "/status is localized under /lang es, and a skipped test run reads tests: skipped (needs allow_shell)"
+    ],
+    "keywords": [
+      "tui",
+      "diff",
+      "highlight",
+      "tool card",
+      "collapse",
+      "expand",
+      "ctrl+o",
+      "/expand",
+      "/collapse",
+      "picker",
+      "fuzzy",
+      "@",
+      "mouse",
+      "click",
+      "sgr",
+      "scrollbar",
+      "terminal"
+    ],
+    "settings": [
+      "show_telemetry",
+      "allow_shell"
+    ],
+    "cli": [
+      "tui"
+    ]
+  },
+  {
+    "id": "local-network-endpoints",
+    "title": "Local, LAN and Tailscale endpoints (CGNAT 100.64.0.0/10)",
+    "summary": "Pedacito treats loopback, .local names, RFC 1918 LAN, Tailscale (RFC 6598 CGNAT 100.64.0.0/10), link-local, IPv6 ULA and explicit local provider labels as local. Local models get the local sampling, cache and calibration rules, and a local card that lacks calibrated temperatures is marked stale.",
+    "steps": [
+      "Point base_url at a Tailscale address, for example http://100.101.102.103:1234/v1 or http://box.tail1234.ts.net:11434/v1",
+      "The endpoint counts as local, so cache_prompt and the local sampler apply",
+      "A local model card without a calibrated temperature is marked stale: run pedacito calibrate --recalibrate once to refresh it"
+    ],
+    "keywords": [
+      "tailscale",
+      "cgnat",
+      "100.64",
+      "lan",
+      "local network",
+      "private network",
+      "rfc 6598",
+      "ipv6",
+      "ula",
+      "link local",
+      "stale card",
+      "recalibrate",
+      "base_url",
+      "remote server",
+      "connect",
+      "connect tailscale",
+      "over tailscale"
+    ],
+    "settings": [
+      "base_url",
+      "use_model_card",
+      "prompt_cache"
+    ],
+    "cli": [
+      "calibrate",
+      "config",
+      "models scan"
+    ]
+  },
+  {
+    "id": "windows-stderr",
+    "title": "Capture stderr on Windows PowerShell 5.1 (2>&1)",
+    "summary": "Pedacito writes human text to stderr, and under --jsonl, rpc and acp stdout must stay pure JSON. On Windows PowerShell 5.1, 2>&1 wraps each stderr line as an error record, which looks like a failure and can corrupt piped JSON.",
+    "steps": [
+      "Windows PowerShell 5.1: pedacito ask . -t \"...\" 2>&1 shows stderr as red ErrorRecord lines, even when the run succeeds",
+      "For clean JSON on stdout, discard stderr: pedacito ask . -t \"...\" --json 2>$null",
+      "PowerShell 7+ and cmd.exe merge stderr as plain text"
+    ],
+    "keywords": [
+      "powershell",
+      "powershell 5.1",
+      "windows",
+      "2>&1",
+      "stderr",
+      "redirect",
+      "error record",
+      "nativecommanderror",
+      "stdout json",
+      "pipe",
+      "windows terminal"
+    ],
+    "settings": [],
+    "cli": [
+      "ask",
+      "rpc"
+    ]
+  },
+  {
+    "id": "starter-packs",
+    "title": "Install a bundled starter pack by name",
+    "summary": "Four starter packs ship inside Pedacito and install offline by name: pedacito-small-model-pack (short loops and edits), pedacito-python (test-first and typing), pedacito-web (accessibility and responsive layout), and pedacito-git (safe commits and pull requests). Each is a normal pedacito-package.toml bundle with prompt-only skills and commands.",
+    "steps": [
+      "List them in Python with packages.list_starter_packs(), or install one: pdc pkg install pedacito-python --scope project",
+      "The name resolves to the bundled copy; no network or Git call runs",
+      "Review it with pdc pkg audit pedacito-python and pin it with pdc trust --package pedacito-python",
+      "Its skills join the catalog and its command files become /command-name in the TUI",
+      "Uninstall with pdc pkg uninstall pedacito-python --scope project"
+    ],
+    "keywords": [
+      "starter pack",
+      "bundled package",
+      "small model pack",
+      "pedacito-python",
+      "pedacito-web",
+      "pedacito-git",
+      "pedacito-small-model-pack",
+      "install package offline",
+      "package bundle",
+      "skills pack",
+      "commands pack"
+    ],
+    "settings": [
+      "packages_enabled"
+    ],
+    "cli": [
+      "pkg",
+      "trust",
+      "skills"
+    ]
+  },
+  {
+    "id": "plugin-registry",
+    "title": "Install packages from a static registry",
+    "summary": "A registry is one registry.json index (schema_version 1) that lists packages with their source and sha256. It can be a local path, a git+ repository or an https URL; remote indexes are cached and refreshed with sync, so installs work offline. Registry installs verify the staged tree against sha256 and run the capability audit before anything is written.",
+    "steps": [
+      "pdc pkg registry add ./registry/registry.json (or git+https://... / https://...)",
+      "pdc pkg search python --tag python searches names, tags and capabilities",
+      "pdc pkg install NAME checks starter packs, then registries, then a path or Git source",
+      "A checksum mismatch refuses the install; high-risk capabilities need --allow-untrusted"
+    ],
+    "keywords": [
+      "registry",
+      "package registry",
+      "registry.json",
+      "search packages",
+      "plugin marketplace",
+      "install from registry",
+      "sha256 pin"
+    ],
+    "settings": [
+      "package_registries",
+      "packages_enabled"
+    ],
+    "cli": [
+      "pkg"
+    ]
+  },
+  {
+    "id": "review-artifacts",
+    "title": "Review artifacts: diff heatmap and coverage visuals",
+    "summary": "Self-contained SVG panels built without a model call: a diff heatmap of added and removed lines per file and hunk, and coverage bars per module. Artifacts are redacted, capped at 512 KB, kept per project (newest 30) and shown in an isolated frame with no access to the GUI.",
+    "steps": [
+      "Open the review pane and switch from Diff to Artifacts",
+      "Pick an artifact in the list; it renders in a sandboxed frame",
+      "pdc export last . --format html --include-artifacts embeds them in an export"
+    ],
+    "keywords": [
+      "artifact",
+      "heatmap",
+      "diff heatmap",
+      "coverage visual",
+      "review artifact",
+      "svg panel",
+      "artifacts tab"
+    ],
+    "settings": [],
+    "cli": [
+      "export"
+    ]
+  },
+  {
+    "id": "nested-instructions",
+    "title": "Scope instructions to part of the repository",
+    "summary": "A nested AGENTS.md, CLAUDE.md or GEMINI.md applies to the files under its directory. When a task names a file, Pedacito walks that file's ancestor directories root-to-leaf and adds the matching instructions just before the task, without rewriting the cached system prompt. A run whose task names no scoped path adds no instruction token.",
+    "steps": [
+      "Place web/AGENTS.md beside the code it governs; the root AGENTS.md stays global",
+      "Name the target in the task (edit web/app.js ...) and the nested file is resolved for it",
+      "AGENTS.md, CLAUDE.md and GEMINI.md are all recognised; the first one found in a directory wins",
+      "Sensitive files, .. traversal and symlinks that escape the project are refused",
+      "Disable all project instructions with use_project_instructions = false; max_instruction_chars caps the injected text"
+    ],
+    "keywords": [
+      "nested instructions",
+      "agents.md",
+      "claude.md",
+      "gemini.md",
+      "path scoped",
+      "project rules",
+      "instruction file",
+      "scoped conventions",
+      "repository instructions"
+    ],
+    "settings": [
+      "use_project_instructions",
+      "max_instruction_chars"
+    ],
+    "cli": [
+      "ask",
+      "auto",
+      "chat"
+    ]
+  },
+  {
+    "id": "ci-pr-automation",
+    "title": "Automate issues, PR reviews and failing CI without auto-push",
+    "summary": "The CI helpers run from your terminal or a recipe: pdc issue turns an issue into a bounded task, pdc review scans a PR diff and optionally posts a redacted comment, pdc fix-ci diagnoses a failing log, and pdc pr --watch polls checks and review comments. Fixes are staged in an isolated git worktree and written as a redacted proposal; Pedacito never runs git push or force-push.",
+    "steps": [
+      "Issue: pdc issue 42 . --branch fix-42 --apply (add --dry-run to preview the task)",
+      "Review: pdc review . --pr 17 --post (the comment is redacted; it never approves or merges)",
+      "Failing CI: pdc fix-ci . --pr 17 --worktree",
+      "Watch: pdc pr --watch --pr 17 --once; proposals land under .pedacito/pr_watch/<pr>/proposal_<id>.json",
+      "Recipes: copy docs/ci/github-actions/*.yml or docs/ci/gitlab-ci/pedacito-ci.yml; they never push"
+    ],
+    "keywords": [
+      "ci",
+      "github actions",
+      "gitlab ci",
+      "issue to pr",
+      "review pr",
+      "fix ci",
+      "pr watch",
+      "automation",
+      "no push",
+      "worktree",
+      "proposal"
+    ],
+    "settings": [],
+    "cli": [
+      "issue",
+      "review",
+      "fix-ci",
+      "pr"
+    ]
+  },
+  {
+    "id": "multi-repo-workspace",
+    "title": "Work across several repositories",
+    "summary": "pedacito workspace discovers the members of a monorepo (pyproject.toml, package.json workspaces, Cargo.toml [workspace] and go.work) and indexes each root separately. External sibling repositories come from .pedacito/workspace.toml, which is honoured only after pedacito trust. Cross-repo symbols resolve through repo-qualified alias::path keys.",
+    "steps": [
+      "pedacito workspace list shows the discovered roots",
+      "pedacito workspace init writes a starter .pedacito/workspace.toml (--force overwrites)",
+      "pedacito workspace index builds or loads every root's index",
+      "pedacito workspace status shows each root's index state"
+    ],
+    "keywords": [
+      "workspace",
+      "monorepo",
+      "multi-repo",
+      "several repositories",
+      "cross-repo",
+      "sibling repo",
+      "workspace.toml"
+    ],
+    "cli": [
+      "workspace"
+    ]
+  },
+  {
+    "id": "agent-personas",
+    "title": "Apply a declarative agent persona",
+    "summary": "A persona is a Markdown file that describes a role: planner, builder, reviewer, tester, documenter, or one you write. Apply it with --persona NAME on ask or chat. A persona can only narrow permission_mode, approval_policy, tools and budgets; it never grants more than the project allows.",
+    "steps": [
+      "Bundled personas: planner, builder, reviewer, tester, documenter",
+      "Your own persona goes in .pedacito/agents/NAME.md",
+      "pedacito workflow list --personas lists the personas that are available",
+      "pedacito ask --persona reviewer \"check this diff for races\""
+    ],
+    "keywords": [
+      "persona",
+      "agent persona",
+      "agents",
+      "role",
+      "reviewer",
+      "planner",
+      "narrow permissions"
+    ],
+    "cli": [
+      "ask",
+      "chat",
+      "workflow"
+    ]
+  },
+  {
+    "id": "workflow-dags",
+    "title": "Run a resumable agent workflow",
+    "summary": "A workflow is a DAG of steps in .pedacito/workflows/. Specs are inert TOML or a stdlib YAML subset, never evaluated or imported. Each node's result is checkpointed atomically, so an interrupted run resumes and skips the nodes that finished. One cost and time budget covers the whole run.",
+    "steps": [
+      "pedacito workflow validate NAME checks duplicate ids, unknown deps and cycles",
+      "pedacito workflow run NAME starts a persisted run",
+      "pedacito workflow status shows the newest run's nodes",
+      "pedacito workflow resume RUN_ID continues after an interruption"
+    ],
+    "keywords": [
+      "workflow",
+      "dag",
+      "agent team",
+      "resume",
+      "checkpoint",
+      "multi-agent",
+      "orchestration"
+    ],
+    "cli": [
+      "workflow"
+    ]
+  },
+  {
+    "id": "scrubbed-telemetry",
+    "title": "Export scrubbed OpenTelemetry traces (opt-in)",
+    "summary": "Off by default. When enabled, Pedacito sends asynchronous OTLP/HTTP JSON traces to your collector. The endpoint must be HTTP(S) with no credentials in the URL. Headers come from an environment variable whose name you set, never from a stored token. Prompt and response text is excluded unless you opt in, and everything is scrubbed for secrets. Export is best effort and never blocks the agent loop.",
+    "steps": [
+      "Settings → All settings: find otel_enabled and turn it on",
+      "Set otel_endpoint to your collector's HTTP(S) URL",
+      "Name the header variable in otel_headers_env and export it in your shell",
+      "Leave otel_include_prompts off unless you need prompt text in traces"
+    ],
+    "keywords": [
+      "otel",
+      "opentelemetry",
+      "otlp",
+      "traces",
+      "telemetry export",
+      "collector",
+      "observability"
+    ],
+    "settings": [
+      "otel_enabled",
+      "otel_endpoint",
+      "otel_headers_env",
+      "otel_include_prompts"
+    ]
+  },
+  {
+    "id": "team-policy",
+    "title": "Apply a managed team policy ceiling",
+    "summary": "An administrator can place a managed policy file on each machine. Pedacito reads it as an immutable upper bound: project, workspace and persona settings can only narrow it, never widen it. Pedacito never writes this file. The default location is %PROGRAMDATA%\\pedacito\\managed_policy.toml on Windows and /etc/pedacito/managed_policy.toml elsewhere.",
+    "steps": [
+      "Create the managed_policy.toml file in the system location (administrators only)",
+      "PEDACITO_MANAGED_POLICY can point at another file instead",
+      "The file is capped at 1 MB",
+      "Project and persona policy cannot exceed what the managed file allows"
+    ],
+    "keywords": [
+      "team policy",
+      "managed policy",
+      "admin policy",
+      "enterprise",
+      "upper bound",
+      "ceiling",
+      "managed_policy"
+    ]
+  },
+  {
+    "id": "screen-reader-mode",
+    "title": "Use the screen-reader friendly terminal UI",
+    "summary": "Screen-reader mode prints linear, frame-free text: no box art, no ANSI colour, and bracketed tags such as [STATUS], [TOOL], [DIFF], [PERMISSION], [ERROR] and [ANSWER]. Output stays cp1252-safe, so Windows consoles read it cleanly.",
+    "steps": [
+      "pedacito tui --screen-reader starts the linear view",
+      "ACCESSIBLE=1 or PEDACITO_SCREEN_READER=1 also turns it on",
+      "Inside the TUI, /a11y on, /a11y off or /a11y status toggles or reports it",
+      "The screen_reader_mode setting makes it the default"
+    ],
+    "keywords": [
+      "screen reader",
+      "accessibility",
+      "a11y",
+      "linear output",
+      "no frame",
+      "nvda",
+      "jaws",
+      "voiceover"
+    ],
+    "settings": [
+      "screen_reader_mode"
+    ],
+    "cli": [
+      "tui"
+    ]
+  },
+  {
+    "id": "high-contrast-theme",
+    "title": "Use a high-contrast theme",
+    "summary": "Two built-in themes, high_contrast_dark and high_contrast_light, meet WCAG AAA contrast for text on every surface (at least 7:1) and keep borders visible.",
+    "steps": [
+      "Set gui_theme to high_contrast_dark or high_contrast_light",
+      "Pick the same theme in the GUI theme list"
+    ],
+    "keywords": [
+      "high contrast",
+      "contrast",
+      "wcag",
+      "aaa",
+      "low vision",
+      "dark theme",
+      "light theme",
+      "theme"
+    ],
+    "settings": [
+      "gui_theme"
+    ]
+  },
+  {
+    "id": "trace-inspector",
+    "title": "Inspect a run in the Execution Trace Inspector",
+    "summary": "The Trace view draws one run as a live, searchable span tree: turns, prompts, LLM calls, tools, gates, compactions and the autopsy verdict. It reads local logs only, makes no model call, and redacts every payload before display.",
+    "steps": [
+      "Open the Trace panel in the GUI workspace",
+      "Pick a run in the Run selector; Last run is the default",
+      "Filter by kind (LLM, Tools, Gates, Compaction, Errors) or search spans, payloads and hashes",
+      "Select a span to read its timing, token counts and redacted payload; the KV prefix badge marks the cache boundary",
+      "Use Debug Report to save a redacted report yourself; nothing is sent"
+    ],
+    "keywords": [
+      "trace",
+      "trace inspector",
+      "execution trace",
+      "spans",
+      "timeline",
+      "kv cache",
+      "prompt sections",
+      "autopsy trace"
+    ],
+    "settings": [
+      "log_sessions"
+    ],
+    "cli": [
+      "autopsy",
+      "debug-report"
+    ]
+  },
+  {
+    "id": "rate-limit-auto-resume",
+    "title": "Auto-continue after a hosted rate limit",
+    "summary": "When a hosted provider rate-limits a run, the task pauses with a Rate limited notice and a reset countdown. Short cooldowns are waited out inline; longer ones park the task. Auto-continue resumes it when the cooldown expires. It is off by default.",
+    "steps": [
+      "Tick Auto-continue when limits reset in the chat composer to resume this task automatically",
+      "Or set auto_resume_rate_limits = true under Settings → All settings",
+      "Leave it off to keep the task paused until you run it again",
+      "A paused task keeps its journal entry, so a restart can still resume it"
+    ],
+    "keywords": [
+      "rate limit",
+      "rate-limited",
+      "cooldown",
+      "auto resume",
+      "auto continue",
+      "429",
+      "limits reset",
+      "retry after"
+    ],
+    "settings": [
+      "auto_resume_rate_limits"
+    ],
+    "cli": [
+      "gui"
+    ]
+  },
+  {
+    "id": "creator-mode",
+    "title": "Create a skill, command, hook or codemod with Creator Mode",
+    "summary": "Creator Mode turns a description into a validated, inert package. It writes only inside a validated package path, runs the package audit and an offline evaluation, and never imports or runs the generated code.",
+    "steps": [
+      "pdc create-skill NAME --prompt TEXT writes a skill under .pedacito/packages/NAME",
+      "--kind command, hook or codemod chooses the artifact; --scope user writes to the user store",
+      "--dry-run validates and previews without writing anything",
+      "Hooks and codemods stay untrusted until you run pedacito trust",
+      "In the TUI, /create-skill NAME does the same and reloads only when the audit is clean"
+    ],
+    "keywords": [
+      "create skill",
+      "creator mode",
+      "new skill",
+      "custom command",
+      "codemod",
+      "hook",
+      "generate skill",
+      "skill creator"
+    ],
+    "settings": [
+      "allow_package_hooks",
+      "allow_package_codemods"
+    ],
+    "cli": [
+      "create-skill",
+      "package"
+    ]
+  },
+  {
+    "id": "security-audit",
+    "title": "Run a security audit with pdc audit",
+    "summary": "pdc audit scans a repository with a deterministic pre-scan, then optionally runs the multi-agent security-review DAG. Fixes are applied only to findings you select, inside an isolated git worktree, and never to your branch.",
+    "steps": [
+      "pdc audit . --offline runs the deterministic pre-scan with zero model calls",
+      "pdc audit . runs the DAG from the pedacito-security-audit starter pack, bounded by --max-cost and --max-minutes",
+      "--severity high shows only the findings at or above that level",
+      "--fix ID applies one selected fix inside a worktree; review that worktree diff, then merge it yourself"
+    ],
+    "keywords": [
+      "security audit",
+      "audit",
+      "security review",
+      "vulnerability",
+      "findings",
+      "scan",
+      "remediation",
+      "worktree patch"
+    ],
+    "settings": [
+      "max_cost"
+    ],
+    "cli": [
+      "audit"
+    ]
+  },
+  {
+    "id": "eocc-compaction",
+    "title": "End-of-Conversation Compaction (EoCC)",
+    "summary": "When a conversation nears its ceiling, EoCC folds the older turns into one handoff brief. The first two messages (system prompt and task map) stay byte-identical, so the KV prefix cache survives. Security state is never written into the brief.",
+    "steps": [
+      "EoCC is on by default (short_context_compaction = true)",
+      "The brief carries your goal, plan progress, changed files, diff stat and recent failures",
+      "eocc_ceiling_tokens and eocc_trigger_tokens override the automatic thresholds; 0 means automatic",
+      "compaction_regime = \"sac\" opts into the experimental semantic state; \"legacy\" restores overflow-only folding"
+    ],
+    "keywords": [
+      "eocc",
+      "compaction",
+      "compact",
+      "handoff",
+      "context window",
+      "prefix cache",
+      "sac",
+      "long session"
+    ],
+    "settings": [
+      "short_context_compaction",
+      "compaction_regime",
+      "eocc_ceiling_tokens",
+      "eocc_trigger_tokens"
+    ],
+    "cli": [
+      "chat"
+    ]
+  },
+  {
+    "id": "size-agnostic-tiers",
+    "title": "Size-agnostic model bands",
+    "summary": "Pedacito sorts every model into one of four bands: <=14b, 15b-39b, 40b+ and hosted. The bands come from one module, not from fixed size cutoffs. Effective context and model-card calibration can override a parameter-count guess.",
+    "steps": [
+      "A 27B or 35B model is never treated like a 4B model, and a 70B is never treated like a 14B",
+      "MoE models report total parameters for VRAM and offload math and active parameters for loop behaviour",
+      "The band sets EoCC thresholds and how far the unified intent router may escalate",
+      "context_tokens and calibration results take precedence over the parameter count"
+    ],
+    "keywords": [
+      "tiers",
+      "bands",
+      "model size",
+      "moe",
+      "active parameters",
+      "total parameters",
+      "14b",
+      "27b",
+      "35b",
+      "70b"
+    ],
+    "settings": [
+      "context_tokens"
+    ],
+    "cli": [
+      "calibrate"
+    ]
+  },
+  {
+    "id": "hosted-cost-minimization",
+    "title": "Minimise hosted API cost",
+    "summary": "Hosted routing keeps the warm prompt cache, prefers flex or batch for work that can wait, and spills large tool output to disk instead of billing it as input. Local servers are never throttled.",
+    "steps": [
+      "cost_optimization = \"auto\" (default) keeps the cache-first ladder; \"aggressive\" also steps reasoning effort down under budget pressure; \"off\" disables it",
+      "service_tier = \"auto\" lets the router pick flex or batch for latency-tolerant work",
+      "Set provider_plan = \"glm-coding-plan\" (or \"flat-rate\") on a flat-rate plan: that plan is never throttled or downgraded",
+      "Verbose tool output spills to .pedacito/scratch/ above hosted_scratch_threshold_chars",
+      "role_max_tokens caps the reply length per role, e.g. scout, summarizer or subagent"
+    ],
+    "keywords": [
+      "cost",
+      "hosted cost",
+      "cheaper",
+      "budget",
+      "flat rate",
+      "glm coding plan",
+      "service tier",
+      "flex",
+      "batch",
+      "scratch"
+    ],
+    "settings": [
+      "cost_optimization",
+      "service_tier",
+      "provider_plan",
+      "hosted_scratch_threshold_chars",
+      "role_max_tokens"
+    ],
+    "cli": [
+      "cost"
+    ]
+  },
+  {
+    "id": "unified-chat-composer",
+    "title": "Use the unified chat composer and mode pills",
+    "summary": "One composer handles every message. In auto-route it chooses Ask, Task, Auto or Plan from the wording and the model band. A pinned pill always wins. A read-only question never edits files; moving to edits or shell execution goes through the permission policy.",
+    "steps": [
+      "Type in the chat composer; auto-route picks the mode for each message",
+      "Click a mode pill (Ask, Task, Auto or Plan) to pin the mode",
+      "In the TUI, /chat-mode [MODE] shows or changes the pill",
+      "Press ? Help (or type /how QUESTION) for an answer that stays out of the chat thread"
+    ],
+    "keywords": [
+      "unified chat",
+      "chat mode",
+      "mode pill",
+      "intent router",
+      "auto-route",
+      "ask task auto plan",
+      "help drawer",
+      "? help",
+      "composer"
+    ],
+    "settings": [
+      "unified_chat_default_mode",
+      "permission_mode"
+    ],
+    "cli": [
+      "tui",
+      "how"
+    ]
+  },
+  {
+    "id": "local-voice",
+    "title": "Dictate with local voice (pedacito[voice])",
+    "summary": "Dictation runs on this computer. Install the optional voice extra or point at a whisper.cpp binary. Audio is transcribed locally and is never sent off the machine. The transcript goes into the draft and is never sent on its own.",
+    "steps": [
+      "Install the optional extra: pip install \"pedacito[voice]\"",
+      "Or set whisper_cpp_bin to a whisper.cpp executable you built or downloaded (trust-gated)",
+      "Set voice_backend (auto, faster-whisper, whisper-cpp or off) and voice_model (tiny, base, small or medium)",
+      "Press Dictate in the chat composer to start, press again to stop",
+      "In the TUI, /voice WAV transcribes a local WAV file"
+    ],
+    "keywords": [
+      "voice",
+      "dictate",
+      "dictation",
+      "speech",
+      "whisper",
+      "faster-whisper",
+      "whisper.cpp",
+      "microphone",
+      "transcribe"
+    ],
+    "settings": [
+      "voice_backend",
+      "voice_model",
+      "whisper_cpp_bin"
+    ],
+    "cli": [
+      "tui"
+    ]
+  }
+]

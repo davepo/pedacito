@@ -1,0 +1,38 @@
+[
+  [
+    "Install Pedacito",
+    "How do I install pedacito?"
+  ],
+  [
+    "Switch or import models",
+    "How do I switch models or import a new model?"
+  ],
+  [
+    "Tune settings for small models",
+    "How do I tune settings for small models?"
+  ],
+  [
+    "Toggle reasoning / thinking",
+    "How do I disable model thinking or reasoning?"
+  ],
+  [
+    "CLI vs GUI cheat sheet",
+    "Show me a CLI vs GUI cheat sheet"
+  ],
+  [
+    "Undo / restore backups",
+    "How do I undo an Auto or Edit run and restore a backup?"
+  ],
+  [
+    "Reset config to baseline",
+    "How do I reset my settings or config to the baseline?"
+  ],
+  [
+    "Reference a file in chat",
+    "How do I reference a file in chat?"
+  ],
+  [
+    "Creative / design mode",
+    "How do I turn on creative mode for design tasks?"
+  ]
+]
