@@ -1041,9 +1041,20 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 and triage.category == "collection_error"):
             msg = ("the test run ended with a collection error before any "
                    "test verdict was collected")
+        elif (triage is not None
+                and triage.category in test_classify.INFRA_KINDS):
+            # WP-8104: infrastructure stop = tests NOT RUN, not a failed
+            # test verdict; the change is UNVERIFIED, not blamed on code.
+            msg = (f"the test run stopped on infrastructure "
+                   f"({triage.category}) before any test verdict: tests "
+                   "NOT RUN, the change is UNVERIFIED -- "
+                   + (test_classify.format_reason(
+                       triage.category, triage.summary)
+                      or "no attributable failure"))
         elif triage is not None and triage.unverified:
             msg = (f"the test run is red and NOT verified "
-                   f"({triage.category}): {triage.summary or 'no attributable failure'}")
+                   f"({triage.category}): "
+                   f"{test_classify.format_reason(triage.category, triage.summary) or 'no attributable failure'}")
         elif diff.new:
             msg = (f"{len(diff.new)} new test failure(s) introduced by this "
                    f"task; {len(diff.still_failing)} still failing")
@@ -1087,6 +1098,19 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         rels = [fileio_norm(r) for r in rels if fileio_norm(r)]
         if not rels:
             return
+        # WP-8104: preserve the rejected candidate content OUTSIDE the
+        # ratchet before the rollback, so the failed edit stays inspectable
+        # under .pedacito/failed_candidates/ without polluting the tree.
+        try:
+            saved = verify_mod.save_failed_candidates(
+                root, results, label="frontend-contract",
+                reason="; ".join(str(e) for e in errors[:5]))
+            if saved is not None:
+                print(f"  [frontend gate: failed candidate edits saved to "
+                      f"{saved.relative_to(Path(root)).as_posix()}]",
+                      file=sys.stderr)
+        except Exception:
+            pass
         restored, deleted, idx = _loop_attr("_restore_rejected_files", _restore_rejected_files)(
             root, backup_dir, rels, idx, cfg)
         rolled_back = {fileio_norm(r) for r in (*restored, *deleted)}
@@ -1126,6 +1150,14 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         workspace.log_event(root, f"flakes: {warning}", "WARN")
     max_rounds = max(0, int(getattr(cfg, "repair_rounds", 2) or 0))
     tests_ok = None
+    # WP-8104: the infrastructure kind when a test run stopped before any
+    # verdict (missing binary, timeout, runner setup error). '' = real test
+    # evidence. Surfaced on TaskResult.tests_infra so 'not_run' is never
+    # reported as a 'failed' test verdict.
+    try:
+        cfg._tests_infra_kind = ""
+    except Exception:
+        pass
     preexisting_only = False       # the red suite is entirely pre-existing (R2)
     last_out = ""                  # the final test subprocess output, if any
     last_worse = False             # ...and whether THIS task made it worse
@@ -1223,14 +1255,27 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # round now instead of an invisible runtime `null` later.
         fe = _loop_attr("_new_frontend_errors", _new_frontend_errors)(root, cfg, changed)
         if fe:
+            # WP-8104: creation-order awareness -- a missing import of a
+            # sibling queued in the same plan is pending, and a parse error
+            # the verified pre-edit buffer already had is pre-existing.
+            fe, fe_pending = verify_mod.creation_aware_frontend_errors(
+                root, fe, results=results,
+                pending_files=getattr(cfg, "_plan_pending_files", ()))
+            for note in fe_pending[:5]:
+                workspace.log_event(root, f"frontend gate: {note[:200]}",
+                                    "INFO")
+        if fe:
             tests_ok = False
             # a lesson only when a repair can follow; the kind still counts
             _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "frontend contract",
                                  "\n".join(fe), seen=lesson_kinds,
                                  recordable=round_ < max_rounds)
+            # WP-8104: name the concrete file:line violations, not just a
+            # count, in the CLI/GUI-visible line.
+            detail = "; ".join(verify_mod.format_frontend_violations(fe, 3))
             print(f"  [frontend gate: {len(fe)} new DOM contract violation(s)"
-                  f" -- tests/lint subprocess skipped until they are fixed]",
-                  file=sys.stderr)
+                  f" -- {detail} -- tests/lint subprocess skipped until they "
+                  "are fixed]", file=sys.stderr)
             # BUG-218: this gate runs AFTER the write (post-write gate +
             # repair, BUG-323): "rejected the patch" read as if nothing had
             # landed while the violating file sat on disk. Say what is true.
@@ -1498,6 +1543,27 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             return results, reply, tests_ok, False
         ok, out, desc = got
         last_out = out
+        # WP-8104: an infrastructure stop (missing binary, timeout, runner
+        # setup error) produced NO test verdict: it is not_run, never a
+        # 'failed' test. The run stays red/unverified (tests_ok False), but
+        # the status, events and findings say NOT RUN, and no repair round
+        # is spent on it (triage routes infra away from model repair).
+        infra_kind = ""
+        if not ok:
+            infra_kind = test_classify.classify_output_kind(
+                out, has_node_failures=test_classify.has_test_node(
+                    _loop_attr("failure_identities", failure_identities)(out)))
+            if infra_kind:
+                try:
+                    cfg._tests_infra_kind = infra_kind
+                except Exception:
+                    pass
+                workspace.log_event(
+                    root, f"tests NOT RUN (infrastructure: {infra_kind}); "
+                          "the runner stopped before any test verdict -- "
+                          "the change stays unverified", "WARN")
+                events_mod.get(root, cfg).emit(
+                    "tests_not_run", named=desc[:120], reason=infra_kind)
         if not ok:
             _loop_attr("_note_repair_failure", _note_repair_failure)(pending_lesson, "tests", out,
                                  seen=lesson_kinds,
@@ -1517,7 +1583,10 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 diff.new or diff.fixed or diff.still_failing):
             detail = (f"; {len(diff.new)} new, {len(diff.fixed)} fixed, "
                       f"{len(diff.still_failing)} still failing")
-        print(f"  [tests: {'passed' if ok else 'FAILED'} -- {desc}{detail}]",
+        verdict_word = ("passed" if ok else
+                        f"NOT RUN (infrastructure: {infra_kind})"
+                        if infra_kind else "FAILED")
+        print(f"  [tests: {verdict_word} -- {desc}{detail}]",
               file=sys.stderr)
         workspace.log_event(root, f"tests {'passed' if ok else 'failed'}: "
                                   f"{desc}", "INFO" if ok else "ERROR")
@@ -1556,7 +1625,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             preexisting_only = not ok and not triage.unverified
             if triage.unverified:
                 print(f"  [tests: not repaired -- {triage.category}: "
-                      f"{triage.summary or 'no attributable failure'}; the run "
+                      f"{test_classify.format_reason(triage.category, triage.summary) or 'no attributable failure'}; the run "
                       "stays red and unverified]", file=sys.stderr)
             elif not ok and score > 0:
                 # Honest exit: the suite is still red, but every remaining

@@ -441,6 +441,10 @@ def _tests_status(tr, verify_passed=None, verify_ran: bool = False) -> str:
         return "passed" if verify_passed is True else "failed"
     if tr is None:
         return "not_run"
+    # WP-8104: an infrastructure stop (missing binary, timeout, runner setup
+    # error) produced no test verdict: not_run, never a failed test.
+    if getattr(tr, "tests_infra", ""):
+        return "not_run"
     ok = getattr(tr, "tests_ok", None)
     if ok is None:
         return "not_run"

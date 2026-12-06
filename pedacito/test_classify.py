@@ -125,6 +125,22 @@ def classify_output_kind(output: str, *, has_node_failures: bool = False) -> str
     return ""
 
 
+def format_reason(kind: str, reason: str) -> str:
+    """WP-8104: a classification's `reason` for display next to its `kind`.
+
+    Several reasons already open with their own kind ("infra: the run
+    stopped before a test verdict"); formatting them as `{kind}: {reason}`
+    produced the "infra: infra:" double prefix. Strip one leading duplicate
+    of `kind` (case-insensitive) so the pair reads exactly once."""
+    text = str(reason or "")
+    k = str(kind or "").strip()
+    if k:
+        prefix = k.lower() + ":"
+        if text.lower().startswith(prefix):
+            return text[len(prefix):].lstrip()
+    return text
+
+
 def valid_node_id(node_id: str) -> bool:
     """A pytest node id safe to pass as one argv element: a relative `.py`
     path with `::` parts, no traversal and no whitespace or shell syntax."""

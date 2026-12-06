@@ -334,7 +334,8 @@ def _set_box(path: Path, task: str, box: str, notify=None) -> bool:
         return False
     if notify is not None:
         try:
-            notify(path, "done" if box == "x" else "failed")
+            notify(path, "done" if box == "x"
+                   else "unverified" if box == "?" else "failed")
         except Exception:
             pass
     return True
@@ -351,6 +352,15 @@ def mark_failed(path: Path, task: str, notify=None) -> bool:
     A failed box is neither unchecked (so the loop never re-picks it and
     spins) nor done (so a human can see what to revisit)."""
     return _loop_attr("_set_box", _set_box)(path, task, "!", notify=notify)
+
+
+def mark_unverified(path: Path, task: str, notify=None) -> bool:
+    """WP-8104: flag the first unchecked task matching `task` as UNVERIFIED
+    (`[?]`) -- its edits landed, but the last gate round was red or the
+    tests never ran (infrastructure stop). Like `[!]`, the box is terminal
+    (never re-picked) and is NOT a done tick: a human (or a rerun) can see
+    exactly which tasks still owe verification."""
+    return _loop_attr("_set_box", _set_box)(path, task, "?", notify=notify)
 
 
 def insert_task_before(path: Path, task: str, new_title: str,

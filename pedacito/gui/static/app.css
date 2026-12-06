@@ -985,6 +985,7 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
   border-radius: 5px; color: var(--text); font-weight: 600; }
 .ptask.current .st { color: var(--accent); }
 .ptask.skipped { opacity: .55; }
+.ptask.unverified .st { color: var(--warning, #d29922); }
 
 /* ------------------------------------------------------------------ ACTIVITY
    & PLAN: Engine V2 telemetry -- live phase bar, requirement ledger badges

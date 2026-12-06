@@ -441,7 +441,7 @@ function PlanPane() {
   const openN = tasks.filter((t) => t.status === 'todo').length;
   const pct = tasks.length ? Math.round(100 * done / tasks.length) : 0;
   const running = !!job();
-  const icons = { todo: '\u25CB', done: '\u2713', failed: '\u2717', skipped: '\u2013' };
+  const icons = { todo: '\u25CB', done: '\u2713', failed: '\u2717', skipped: '\u2013', unverified: '?' };
   useEffect(() => {
     if (S.ui.planEditing && planEdit.current) planEdit.current.value = p.text || '';
   }, [S.ui.planEditing]);

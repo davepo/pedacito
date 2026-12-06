@@ -616,7 +616,14 @@ _AUDIO_INIT_SCRIPT = """
 _AUDIO_MARK_JS = """
 () => {
   const out = { stepMarked: false, stepsActive: 0, stepCandidates: 0,
-                playMarked: false, playLabel: '' };
+                playMarked: false, playLabel: '', audioMode: '' };
+  // WP-8104: an explicit data-audio-mode="effects" attribute opts the page
+  // out of the sequencer transport check (effects-driven games create an
+  // AudioContext and trigger sounds on game events, not on a Play click).
+  const modeEl = document.querySelector('[data-audio-mode]');
+  if (modeEl)
+    out.audioMode = (modeEl.getAttribute('data-audio-mode') || '')
+      .trim().toLowerCase();
   const isActive = (el) =>
     /(?:^|\\s)(?:[\\w-]*(?:active|lit|pressed|selected)[\\w-]*|on)(?:\\s|$)/i
       .test(el.className || '') ||
@@ -842,7 +849,8 @@ def _run_audio_probe(page) -> dict:
     raises: a probe that cannot click records what it managed to do."""
     probe = {"playClicked": False, "playLabel": "", "stepToggled": False,
              "stepsActiveBefore": 0, "stepCandidates": 0,
-             "startedBefore": 0, "startedAfter": 0, "mediaPlaying": 0}
+             "startedBefore": 0, "startedAfter": 0, "mediaPlaying": 0,
+             "audioMode": ""}
     try:
         probe["startedBefore"] = page.evaluate(
             "window.__pdcAudioReport ? "
@@ -852,6 +860,7 @@ def _run_audio_probe(page) -> dict:
         return probe
     probe["stepsActiveBefore"] = marks.get("stepsActive", 0)
     probe["stepCandidates"] = marks.get("stepCandidates", 0)
+    probe["audioMode"] = marks.get("audioMode", "")
     try:
         if marks.get("stepMarked"):
             page.click('[data-pdc-probe="step"]', timeout=2000)
@@ -1008,13 +1017,24 @@ def _audio_findings(report: dict | None, probe: dict) -> list[DomFinding]:
     # 4. Dead transport: Play was clicked (with a step enabled if the grid
     #    was empty) yet zero sources started. Media-element playback and
     #    routed AudioWorklet synthesis do not call start() and are exempt.
+    #    WP-8104: scoped to SEQUENCER-style UIs. An effects-driven game
+    #    creates its AudioContext/webkitAudioContext and triggers sounds on
+    #    game events, not on the probe's Play click -- context creation with
+    #    no step grid and no pre-built source nodes is sufficient evidence
+    #    of a live audio design, and `data-audio-mode="effects"` is an
+    #    explicit opt-out.
     started_delta = probe.get("startedAfter", 0) - probe.get("startedBefore", 0)
     audio_wired = (source_nodes or report.get("connectCalls", 0)
                    or probe.get("stepCandidates", 0))
     worklet_routed = any(n["type"] == "AudioWorkletNode" and adj.get(n["id"])
                          for n in source_nodes)
+    sequencer_ui = bool(probe.get("stepCandidates", 0)) or bool(source_nodes)
+    effects_driven = (
+        str(probe.get("audioMode", "") or "").lower() == "effects"
+        or (bool(contexts) and not sequencer_ui))
     if (play_clicked and audio_wired and started_delta <= 0
-            and not probe.get("mediaPlaying") and not worklet_routed):
+            and not probe.get("mediaPlaying") and not worklet_routed
+            and not effects_driven):
         out.append(DomFinding(
             "audio_dead_transport", "error",
             "clicking Play started zero audio sources (OscillatorNode / "

@@ -61,7 +61,7 @@ _TERM_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 _SGR_MOUSE_RE = re.compile(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])")
 
-_PLAN_RE = re.compile(r"^\s*[-*]\s*\[([ xX])\]\s*(.*)$")
+_PLAN_RE = re.compile(r"^\s*[-*]\s*\[([ xX!?])\]\s*(.*)$")
 
 _SWAP_ARROW = "\u2192"
 

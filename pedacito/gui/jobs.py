@@ -2190,7 +2190,7 @@ def run_new(job: Job, opts: dict) -> None:
 
 _PLAN_LINE = re.compile(r"^\s*[-*]\s*\[(.)\]\s*(.*\S)?\s*$")
 _STATUS = {" ": "todo", "x": "done", "X": "done", "!": "failed", "-": "skipped",
-           "~": "skipped"}
+           "~": "skipped", "?": "unverified"}
 
 
 def parse_plan(text: str) -> list[dict]:
