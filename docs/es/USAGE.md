@@ -1333,7 +1333,7 @@ Comandos slash: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`
 `/profiles`, `/model ID`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [on|off]`,
 `/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
-`/skill NAME`, `/skill-doctor`, `/btw PREGUNTA` (`/btw` reabre, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme`, `/pin`, `/rules`,
+`/skill NAME`, `/skill-doctor`, `/btw PREGUNTA` (`/btw` reabre, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme` (`/theme high-contrast [on|off]`), `/pin`, `/rules`,
 `/hybrid`, `/arena`, `/diff [pane|live|off]`, `/expand [N|all]`, `/collapse [N|all]`, `/checkpoints`, `/undo`, `/checkout ID`, `/run`,
 `/fix`, `/image PROMPT`, `/update`, `/reset`, `/sidebar`, `/scroll up|down|top|bottom|N`,
 `/mouse [on|off]`, `/a11y [on|off|status]`, `/lang CODE`, `/clear`, `/quit` (`/exit`). Una línea simple es una

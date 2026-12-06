@@ -107,6 +107,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self.stdout = stdout if stdout is not None else sys.stdout
         self.initial_task = str(initial_task or "")
         self.width = int(width) if width else None
+        self._pinned_width = self.width
         self.height = int(height) if height else None
         self.screen_reader = (screen_reader_requested(self.cfg)
                               if screen_reader is None else bool(screen_reader))
@@ -208,6 +209,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._last_telemetry_key: tuple = ()
         self._headless_sent = 0
         self._headless_activity_sent = 0
+        self._headless_telemetry = ""
         # Security notices already printed in this session (fingerprints and
         # unignored-file keys), so a run does not repeat the same warning.
         self._security_notified: set[str] = set()

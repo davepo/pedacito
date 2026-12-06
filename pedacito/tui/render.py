@@ -9,8 +9,13 @@ from .. import gitinfo
 from .. import i18n
 from .. import modelcard
 from .. import roles as roles_mod
-from .common import MAX_PROMPT_ROWS, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _compact_tokens, _fit, _headless_rows, _meter, _truncate_visible, _untrusted_text, sr_rows, sr_tag
+from .common import MAX_PROMPT_ROWS, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _compact_tokens, _fit, _headless_rows, _meter, _truncate_visible, _untrusted_text, sr_encode, sr_rows, sr_tag
 from .diff import style_unified_diff_line
+
+# Scripted (--headless) rows wrap at --width when one is given, else at this
+# fixed width, so a piped run prints the same lines wherever it runs.
+_HEADLESS_WIDTH = 120
+
 
 class RenderMixin:
     """Header, sidebar, transcript, telemetry and scrollbar painting."""
@@ -976,12 +981,17 @@ class RenderMixin:
             self._emit_new_rows(width)
             self._dirty = False
             return
+        if self.headless and not self.interactive:
+            # Scripted runs print each new transcript and activity row once,
+            # plus the telemetry line when its numbers move. Repainting the
+            # whole frame after every command repeated the transcript many
+            # times over, so no frame is written here.
+            scripted_width = self._pinned_width or _HEADLESS_WIDTH
+            self._emit_new_rows(scripted_width)
+            self._emit_telemetry_delta(scripted_width)
+            self._dirty = False
+            return
         frame = self.render_frame(width, height)
-        if self.headless:
-            # A viewport only shows its tail; scripted consumers (tests, CI)
-            # still need every command output and activity line, so emit the
-            # newly appended rows as plain text before the frame.
-            self._emit_new_rows(width)
         with self._write_lock:
             if self.interactive:
                 row, col = self._cursor_screen_position(width, height)
@@ -991,6 +1001,18 @@ class RenderMixin:
             else:
                 self._write(frame + "\n")
         self._dirty = False
+
+    def _emit_telemetry_delta(self, width: int) -> None:
+        """One `telemetry:` line in scripted output, written only when the
+        context and token numbers have changed since the last write."""
+        text = " ".join(row.strip() for row in self.telemetry_lines(width)
+                        if row.strip())
+        if not text or text == self._headless_telemetry:
+            return
+        self._headless_telemetry = text
+        rows = _headless_rows("telemetry", text, width)
+        self._write("\n".join(sr_encode(row, self._output_encoding())
+                              for row in rows) + "\n")
 
     def _emit_new_rows(self, width: int) -> None:
         """Write the transcript and activity rows appended since the last call
