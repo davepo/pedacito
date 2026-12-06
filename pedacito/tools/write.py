@@ -1,0 +1,916 @@
+"""Mutating tools: write/append/chunking, move, delete, undo, codemod and
+image generation, plus the snapshot and policy helpers they share.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import shutil
+import sys
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from .. import (fileio, safety, security)
+from .. import edits as edits_mod
+
+from ._common import (
+    _as_int as _as_int,
+    _as_text as _as_text,
+    _pkg_call as _pkg_call,
+    _rel_or_abs as _rel_or_abs,
+    _root_rel as _root_rel,
+)
+from .schema import BINARY_ASSET_EXTS as BINARY_ASSET_EXTS
+
+
+def _snapshot(index, cfg, rel: str, path: Path) -> str | None:
+    """Byte-exact copy of `path` into the run's backup dir before a mutating
+    action. Returns an error string if the copy failed; None on success or
+    when backups are off. An existing copy is kept: the first one is the
+    original that `pedacito restore` brings back."""
+    if not getattr(cfg, "backup", False):
+        return None
+    bdir = getattr(cfg, "_backup_dir", None)
+    try:
+        if bdir is None:
+            from .. import workspace
+            bdir = workspace.new_backup_dir(index.root)
+        fileio.backup_copy(path, Path(bdir) / rel)
+        return None
+    except OSError as e:
+        return f"ERROR: could not back up {rel}: {e}"
+
+
+def _note_created(index, cfg, rel: str) -> None:
+    """Remember that this run creates `rel` (for `restore --delete-created`)."""
+    if not getattr(cfg, "backup", False):
+        return
+    try:
+        bdir = getattr(cfg, "_backup_dir", None)
+        if bdir is None:
+            from .. import workspace
+            bdir = workspace.new_backup_dir(index.root)
+        fileio.note_created(bdir, rel)
+    except OSError:
+        pass
+
+
+def _note_mutation(cfg, *rels: str) -> None:
+    """Record that a gather-phase action changed `rels` on disk. The task loop
+    reads the ledger (cfg._task_mutations, reset per task) and runs post-edit
+    verification (hooks, impacted tests, lint) even when the answer phase
+    produces no edit blocks at all -- a worker that finishes the job with
+    write/move/delete/rename actions used to land its changes with no
+    verification of any kind."""
+    if cfg is None or not rels:
+        return
+    seen = getattr(cfg, "_task_mutations", None)
+    if seen is None:
+        seen = []
+        try:
+            cfg._task_mutations = seen
+        except AttributeError:
+            return
+    for rel in rels:
+        if rel and rel not in seen:
+            seen.append(rel)
+
+
+def _note_refusal(cfg, *rels: str) -> None:
+    """Record that a gather-phase mutation of `rels` was refused by a
+    protected-path, sensitive-path or policy guard. The task loop reads the
+    ledger (cfg._task_refusals, reset per attempt): a refused write must not
+    leave the task reported as a clean success."""
+    if cfg is None or not rels:
+        return
+    seen = getattr(cfg, "_task_refusals", None)
+    if seen is None:
+        seen = []
+        try:
+            cfg._task_refusals = seen
+        except AttributeError:
+            return
+    for rel in rels:
+        if rel and rel not in seen:
+            seen.append(rel)
+
+
+def _parse_error(path: Path, text: str) -> str:
+    """'' when `text` parses as this file's language (or the language is
+    unknown), else a short description of the syntax error."""
+    suffix = path.suffix.lower()
+    if suffix == ".py":
+        try:
+            ast.parse(text)
+        except SyntaxError as e:
+            return f"a syntax error at line {e.lineno}: {e.msg}"
+        except ValueError:
+            return ""
+        return ""
+    try:
+        from ..chunker_ts import LANG_BY_EXT, TS_AVAILABLE, has_syntax_error
+        if suffix in LANG_BY_EXT and TS_AVAILABLE:
+            bad, lineno = has_syntax_error(text, LANG_BY_EXT[suffix])
+            if bad:
+                return f"a syntax error near line {lineno}"
+    except Exception:
+        return ""
+    return ""
+
+
+def _syntax_note(path: Path, text: str) -> str:
+    """Advisory parse check on freshly written content: '' when it parses (or
+    the language is unknown), else a WARNING. It cannot refuse like the edit
+    path: a chunked file is unparseable until its last `append`."""
+    err = _parse_error(path, text)
+    if not err:
+        return ""
+    return ("\n[WARNING: the file does not parse (" + err + "). Expected only "
+            "if more `append` chunks are coming; otherwise fix it before "
+            "`done` -- code that does not parse cannot run or be edited "
+            "reliably.]")
+
+
+def _protected_error(cfg, rel: str, verb: str) -> str:
+    """ERROR observation when `rel` is a path the model may never write
+    (.git/, .pedacito/, the plan file, protected_paths), else ''."""
+    why = safety.is_protected(rel, cfg)
+    if not why:
+        return ""
+    _note_refusal(cfg, rel)
+    return f"ERROR: {verb} refused: {why}."
+
+
+def _task_allowlist_error(index, cfg, rel: str, verb: str) -> str:
+    """ERROR observation when the opt-in task write allowlist (cfg.auto_
+    allowlist) refuses modifying an EXISTING file, else ''. A file is allowed
+    when the task title names it or the gather phase read it (cfg._task_reads
+    is the live read ledger); creating new files is always allowed."""
+    if not getattr(cfg, "auto_allowlist", False):
+        return ""
+    reads = getattr(cfg, "_task_reads", None)
+    if reads is None:
+        return ""                  # no gather ever armed the ledger
+    # WP-8103: a hard-deny path ("do not modify <path>") outranks the
+    # allowlist: even a read/title-named file may not be written.
+    deny = {fileio.path_key(p)
+            for p in (getattr(cfg, "_task_deny", None) or ())}
+    if fileio.path_key(rel) in deny:
+        return (f"ERROR: {verb} of {rel} blocked: the task forbids modifying "
+                "this file (\"do not modify\"). It may not be written even "
+                "though it was read or named.")
+    allowed = {fileio.path_key(p)
+               for p in (getattr(cfg, "_task_allowlist", None) or ())}
+    allowed |= {fileio.path_key(p) for p in reads}
+    if fileio.path_key(rel) in allowed:
+        return ""
+    if not (Path(index.root).resolve() / rel).is_file():
+        return ""                  # creation: always allowed
+    return (f"ERROR: {verb} of {rel} blocked by the task write allowlist "
+            "(auto_allowlist): this task never read the file and its title "
+            "does not name it. `read` it first if the task really needs to "
+            "change it; creating new files is always allowed.")
+
+
+# Broker category for a taint-quarantined mutating capability (the policy
+# capability taxonomy maps onto the broker's category labels for the prompt).
+_TAINT_CATEGORY = {
+    "run": security.CAT_SHELL,
+    "hook": security.CAT_SHELL,
+    "mcp": security.CAT_MCP_TOOL,
+    "network": security.CAT_WEB_ACCESS,
+    "sensitive_write": security.CAT_SENSITIVE_FILE,
+}
+
+
+def _policy_denied(cfg, capability: str, target: str, root=None) -> str:
+    """The refusal text when the unified policy engine hard-denies this
+    capability, or "" when it is allowed/asked (legacy flow) or inactive."""
+    try:
+        from .. import policy as policy_mod
+        d = policy_mod.enforce(cfg, capability, target, root=root)
+    except Exception as exc:
+        # FAIL CLOSED: a policy evaluation error is a denial, never "".
+        return (f"ERROR: denied by policy: policy evaluation error: {exc}")
+    if d is not None and d.decision == "deny":
+        if capability in ("write", "delete"):
+            _note_refusal(cfg, target)
+        return (f"ERROR: denied by policy ({d.matched_rule}): {d.reason}")
+    if d is not None and d.decision == "ask" \
+            and d.matched_rule == "taint:quarantined":
+        # A quarantined turn may not auto-approve a mutating capability. Route
+        # through the human broker when one is live; fail closed otherwise.
+        category = _TAINT_CATEGORY.get(capability, security.CAT_SHELL)
+        if security.permission_broker_active():
+            allowed, msg = security.request_permission(
+                category=category,
+                action_summary=f"Approve quarantined {capability}: {target}",
+                detail=d.reason,
+                risk_level="high",
+                reason=d.reason,
+                key=f"taint:{capability}:{target}")
+            if allowed:
+                return ""
+            return msg or security.DENIED_MESSAGE
+        return (f"ERROR: denied by policy ({d.matched_rule}): {d.reason} "
+                "(headless: a quarantined turn needs explicit human approval)")
+    return ""
+
+
+def chunk_write_content(content: str, max_lines: int,
+                        max_chars: int = 0) -> list[str]:
+    """Split file text into deterministic write/append chunks.
+
+    Line boundaries are preferred so every chunk stays syntactically useful;
+    a chunk also breaks before the char budget would be exceeded. Empty
+    trailing lines are preserved once, so concatenating the chunks reproduces
+    the payload byte-for-byte (aside from the final newline tool_write adds)."""
+    text = str(content or "")
+    budget = max(1, int(max_lines or 1))
+    char_budget = max(0, int(max_chars or 0))
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return []
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_lines = 0
+    cur_chars = 0
+    for line in lines:
+        if cur and (cur_lines >= budget
+                    or (char_budget and cur_chars + len(line) > char_budget
+                        and cur_lines > 0)):
+            chunks.append("".join(cur))
+            cur, cur_lines, cur_chars = [], 0, 0
+        cur.append(line)
+        cur_lines += 1
+        cur_chars += len(line)
+    if cur:
+        chunks.append("".join(cur))
+    return chunks
+
+
+def tool_write_chunked(index, cfg, file: str, content: str,
+                       append: bool = False) -> str:
+    """Apply an oversized write/append payload as deterministic chunks.
+
+    This replaces the old hard refusal: a model that composed a complete file
+    should not lose the work (or be told to minify it) because one step's
+    budget is smaller than the file. The first chunk uses the requested verb
+    (replace for ``write``, append for ``append``) and every later chunk is an
+    append. Chunk failures are reported with the lines already written."""
+    budget = max(1, _as_int(getattr(cfg, "max_write_lines", 0), 0))
+    max_chars = max(1, _as_int(getattr(cfg, "max_write_chars", 200_000),
+                               200_000))
+    if len(content) > max_chars:
+        return (f"ERROR: this payload is {len(content):,} chars, over the "
+                f"{max_chars:,}-char file limit (max_write_chars). Split the "
+                "file into smaller files or raise max_write_chars; do not "
+                "minify the code.")
+    # Reserve a little room for the existing file when appending.
+    chunks = chunk_write_content(content, budget, max_chars)
+    if len(chunks) <= 1:
+        return tool_write(index, cfg, file, content, append=append)
+    verb = "append" if append else "write"
+    done = 0
+    note = ""
+    for i, chunk in enumerate(chunks):
+        use_append = append or i > 0
+        note = tool_write(index, cfg, file, chunk, append=use_append,
+                          chunked=True)
+        if note.startswith("ERROR"):
+            return (f"{note}\n[Chunked {verb}: {done}/{len(chunks)} chunk(s) "
+                    f"landed before the failure. Fix the error, then continue "
+                    f"with `append` -- do not re-write the whole file.]")
+        done += 1
+    return (note + f"\n[Chunked {verb}: applied {len(chunks)} chunks of at "
+                   f"most {budget} line(s)/{max_chars:,} chars each. Never "
+                   "minify code to fit a budget.]")
+
+
+def tool_write(index, cfg, file: str, content: str,
+               append: bool = False, chunked: bool = False) -> str:
+    """Replace a whole file with `content` (or append it when `append` is
+    true), backing the original up first. Gated by `allow_write` in dispatch.
+
+    Refuses paths outside the project root, non-UTF-8 files and empty content;
+    preserves the file's line-ending/BOM style; creates missing files. There
+    is no review diff, so the observation points at `restore`. `append` makes
+    chunked creation explicit: write the first <=max_write_lines lines, then
+    append the next chunk, and so on."""
+    verb = "append" if append else "write"
+    if not _as_text(file).strip():
+        return f"ERROR: {verb} needs a `file` path."
+    rel = _root_rel(index, file)
+    if rel is None:
+        return f"ERROR: refusing to write outside the project root: {file}"
+    if not isinstance(content, str):
+        return (f"ERROR: {verb} needs `content` to be a string of file text, "
+                f"not {type(content).__name__}.")
+    if not content.strip():
+        if append:
+            return ("ERROR: append needs non-empty `content` (the next lines to "
+                    "add to the end of the file).")
+        return ("ERROR: write needs non-empty `content` (the complete new file "
+                "text). To change part of a file, use search/replace edit blocks "
+                "in your answer instead.")
+    # WP-8103: a text write/append can never produce a binary asset; refusing
+    # here stops a 130-byte placeholder text file from masquerading as a PNG
+    # (or a truncated script as a .wasm/.woff2) and later passing an
+    # existence/content check.
+    suffix = Path(rel).suffix.lower()
+    if suffix in BINARY_ASSET_EXTS:
+        return (f"ERROR: {verb} refuses {rel}: it is a binary {suffix} asset, "
+                "which text `write`/`append` cannot produce. Use the "
+                "binary-producing tool for this format (e.g. `generate_image` "
+                "for images) instead of writing text into a binary path.")
+    root = Path(index.root).resolve()
+    path = (root / rel).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return f"ERROR: refusing to write outside the project root: {file}"
+    if path.is_dir():
+        return f"ERROR: {rel} is a directory, not a file."
+    policy_err = _pkg_call("_policy_denied", cfg, "write", rel, root=index.root)
+    if policy_err:
+        return policy_err
+    allowed, sensitive_error = security.check_sensitive_write(
+        root, rel, action=verb, policy=getattr(cfg, "policy", None))
+    if not allowed:
+        _note_refusal(cfg, rel)
+        return f"ERROR: {sensitive_error}"
+    err = _protected_error(cfg, rel, verb) \
+        or _task_allowlist_error(index, cfg, rel, verb)
+    if err:
+        return err
+
+    existed = path.is_file()
+    original = None
+    style = None
+    if existed:
+        try:
+            original, style = fileio.read(path, errors="strict")
+        except UnicodeDecodeError:
+            return (f"ERROR: {rel} is not valid UTF-8. Refusing to rewrite it "
+                    "as UTF-8; edit it with another tool instead.")
+        except OSError as e:
+            return f"ERROR: could not read {rel} before writing: {e}"
+
+    new_text = content.replace("\r\n", "\n").replace("\r", "\n")
+    if not new_text.endswith("\n"):
+        new_text += "\n"
+    if append and existed:
+        base = original or ""
+        if base and not base.endswith("\n"):
+            base += "\n"
+        text = base + new_text
+    else:
+        text = new_text
+    max_chars = max(1, _as_int(getattr(cfg, "max_write_chars", 200_000),
+                               200_000))
+    if len(text) > max_chars:
+        return (f"ERROR: the resulting file is {len(text):,} chars, over the "
+                f"{max_chars:,} limit. Write a smaller file, or use edit "
+                "blocks.")
+    if existed and not append and original is not None and not chunked:
+        # Partial-rewrite guard, shared with the edit path's empty-SEARCH
+        # whole-file replacement (edits.fragment_refusal): a `write` step can
+        # only carry what the model actually composed; overwriting an existing
+        # file from a partial read (or from a fragment it stitched together)
+        # erases every line outside that fragment -- silently, since the
+        # result is still valid text. Refused shapes: tiny fragments, window
+        # re-quotes, and lost head/tail fragments; genuine rewrites and small
+        # shrinks stay allowed.
+        refusal = edits_mod.fragment_refusal(
+            rel, original, new_text,
+            task=str(getattr(cfg, "_task_text", "") or ""))
+        if refusal:
+            return refusal
+        # Syntax gate: refusing here is the write-action equivalent of the
+        # edit path's "edit produced a syntax error; not written". A file
+        # that parses now must not be replaced by text that does not; a
+        # recovery write over an already-broken file is still allowed (the
+        # warning below tells the model to finish it).
+        if not _parse_error(path, original):
+            syntax_err = _parse_error(path, text)
+            if syntax_err:
+                return (f"ERROR: refusing to overwrite {rel}: the new content "
+                        f"has {syntax_err} while the file parses now. Fix the "
+                        "syntax, or use targeted search/replace edit blocks; "
+                        "the file was left untouched.")
+
+    if existed:
+        err = _pkg_call("_snapshot", index, cfg, rel, path)
+        if err:
+            return err
+    else:
+        _note_created(index, cfg, rel)
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fileio.write(path, text, style or fileio.TextStyle())
+    except OSError as e:
+        return f"ERROR: could not write {rel}: {e}"
+
+    # Refresh the index so line ranges describe the bytes now on disk.
+    try:
+        from .. import index as index_mod
+        fresh = index_mod.reindex_file(index, rel, cfg, save=False)
+        index.__dict__.update(fresh.__dict__)
+    except Exception as e:
+        print(f"  [write] index refresh failed for {rel}: {e}", file=sys.stderr)
+
+    _note_mutation(cfg, rel)
+
+    n = len(text.splitlines())
+    syntax = _syntax_note(path, text)
+    if append:
+        added = len(new_text.splitlines())
+        note = (f"APPENDED {added} line(s) to {rel} (now {n} lines total)."
+                if existed else f"CREATED {rel} ({n} lines).")
+        return (note + "\n[This change was applied directly, without a review "
+                "page. Undo with `pedacito restore` if it was wrong. If the "
+                "file is not complete yet, `append` the next chunk now; choose "
+                "`done` only once every part of the task is written.]"
+                + syntax)
+
+    note = (f"WROTE {rel} ({n} lines), replacing {len(original.splitlines())} "
+            f"previous line(s)." if existed else f"CREATED {rel} ({n} lines).")
+    budget = max(1, _as_int(getattr(cfg, "max_write_lines", 0), 0))
+    if budget and n > budget:
+        return (note + f"\n[This file has {n} lines; the per-step write budget "
+                f"is {budget} lines ({max_chars:,} chars). The payload landed "
+                "as harness-side chunks -- do NOT re-write or minify it. If "
+                "the file is still incomplete, `append` the next chunk.]"
+                + "\n[This overwrite was applied directly, without a review "
+                "page. Undo with `pedacito restore` if it was wrong.]"
+                + syntax)
+    return (note + "\n[This overwrite was applied directly, without a review "
+            "page. Undo with `pedacito restore` if it was wrong. Now choose "
+            "`done` and summarise what you wrote.]"
+            + syntax)
+
+
+def tool_move(index, cfg, file: str, to: str) -> str:
+    """Rename/move one file, refusing to overwrite an existing destination.
+    Gated by `allow_write`."""
+    src_name = _as_text(file).strip()
+    dst_name = _as_text(to).strip()
+    if not src_name:
+        return "ERROR: move needs `file` (the old path)."
+    if not dst_name:
+        return "ERROR: move needs `to` (the new path)."
+    src_rel = index.resolve_file(src_name) or _root_rel(index, src_name)
+    dst_rel = _root_rel(index, dst_name)
+    if src_rel is None or dst_rel is None:
+        return f"ERROR: refusing to move outside the project root: {file} -> {to}"
+    root = Path(index.root).resolve()
+    src = (root / src_rel).resolve()
+    dst = (root / dst_rel).resolve()
+    try:
+        src.relative_to(root)
+        dst.relative_to(root)
+    except ValueError:
+        return f"ERROR: refusing to move outside the project root: {file} -> {to}"
+    if not src.is_file():
+        return f"ERROR: {src_rel} is not an existing file."
+    policy_err = _pkg_call("_policy_denied", cfg, "write", src_rel, root=index.root) \
+        or _pkg_call("_policy_denied", cfg, "write", dst_rel, root=index.root)
+    if policy_err:
+        return policy_err
+    policy = getattr(cfg, "policy", None)
+    for label in (src_rel, dst_rel):
+        allowed, sensitive_error = security.check_sensitive_write(
+            root, label, action="move", policy=policy)
+        if not allowed:
+            return f"ERROR: {sensitive_error}"
+    err = _protected_error(cfg, src_rel, "move") \
+        or _protected_error(cfg, dst_rel, "move") \
+        or _task_allowlist_error(index, cfg, src_rel, "move")
+    if err:
+        return err
+    case_only = False
+    if dst.exists():
+        try:
+            same_file = os.path.samefile(src, dst)
+        except OSError:
+            same_file = False
+        if not same_file or fileio.path_key(src_rel) != fileio.path_key(dst_rel):
+            return (f"ERROR: destination already exists: {dst_rel}. Choose "
+                    f"another path or read it first.")
+        # A case-only rename (notes.md -> NOTES.md) looks like an existing
+        # destination on case-insensitive filesystems. Resolving the path
+        # folds it back onto the source name (Windows always, macOS often),
+        # so rebuild it from the requested spelling before touching disk.
+        requested = Path(fileio.normalise_rel(dst_name))
+        if not requested.is_absolute():
+            requested = root / requested
+        try:
+            requested = Path(os.path.normpath(str(requested)))
+            dst_rel = requested.relative_to(root).as_posix()
+        except ValueError:                    # pragma: no cover
+            requested = dst
+        dst = requested
+        case_only = src_rel != dst_rel
+        if not case_only:
+            return (f"ERROR: destination already exists: {dst_rel}. Choose "
+                    f"another path or read it first.")
+    try:
+        original = fileio.read_text(src)      # only for the line count
+    except OSError as e:
+        return f"ERROR: could not read {src_rel}: {e}"
+    err = _pkg_call("_snapshot", index, cfg, src_rel, src)
+    if err:
+        return err
+    if not dst.exists():
+        _note_created(index, cfg, _rel_or_abs(Path(index.root).resolve(), dst))
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if case_only:
+            # Renaming directly between names that differ only in case is a
+            # no-op (or a failure) on a case-insensitive filesystem; go via a
+            # temporary name so the spelling actually changes.
+            tmp = dst.with_name(dst.name + ".pedacito-move-tmp")
+            n = 0
+            while tmp.exists():
+                n += 1
+                tmp = dst.with_name(f"{dst.name}.pedacito-move-tmp{n}")
+            os.rename(src, tmp)
+            try:
+                os.rename(tmp, dst)
+            except OSError:
+                try:
+                    os.rename(tmp, src)
+                except OSError:
+                    pass
+                raise
+        else:
+            shutil.move(str(src), str(dst))
+    except OSError as e:
+        return f"ERROR: could not move {src_rel} -> {dst_rel}: {e}"
+
+    summary = index.file_summaries.get(src_rel)
+    index.forget(src_rel)
+    if summary:
+        index.file_summaries[dst_rel] = summary
+    try:
+        from .. import index as index_mod
+        fresh = index_mod.reindex_file(index, dst_rel, cfg, save=False)
+        index.__dict__.update(fresh.__dict__)
+    except Exception as e:
+        print(f"  [move] index refresh failed for {dst_rel}: {e}", file=sys.stderr)
+
+    _note_mutation(cfg, src_rel, dst_rel)
+    n = len(original.splitlines())
+    return (f"MOVED {src_rel} -> {dst_rel} ({n} lines). "
+            "[This change was applied directly, without a review page. Undo "
+            "with `pedacito restore` if it was wrong.]")
+
+
+def tool_delete(index, cfg, file: str) -> str:
+    """Delete one file, after snapshotting it when backups are on. Refuses
+    directories and paths outside the root. Gated by `allow_write`."""
+    name = _as_text(file).strip()
+    if not name:
+        return "ERROR: delete needs a `file` path."
+    rel = index.resolve_file(name) or _root_rel(index, name)
+    if rel is None:
+        return f"ERROR: refusing to delete outside the project root: {file}"
+    root = Path(index.root).resolve()
+    path = (root / rel).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return f"ERROR: refusing to delete outside the project root: {file}"
+    if not path.is_file():
+        return f"ERROR: {rel} is not an existing file."
+    policy_err = _pkg_call("_policy_denied", cfg, "delete", rel, root=index.root)
+    if policy_err:
+        return policy_err
+    allowed, sensitive_error = security.check_sensitive_write(
+        root, rel, action="delete", policy=getattr(cfg, "policy", None))
+    if not allowed:
+        return f"ERROR: {sensitive_error}"
+    err = _protected_error(cfg, rel, "delete") \
+        or _task_allowlist_error(index, cfg, rel, "delete")
+    if err:
+        return err
+    try:
+        original = fileio.read_text(path)     # only for the line count
+    except OSError as e:
+        return f"ERROR: could not read {rel}: {e}"
+    err = _pkg_call("_snapshot", index, cfg, rel, path)
+    if err:
+        return err
+    try:
+        path.unlink()
+    except OSError as e:
+        return f"ERROR: could not delete {rel}: {e}"
+    index.forget(rel)
+    _note_mutation(cfg, rel)
+    n = len(original.splitlines())
+    undo = ("backed up; use `pedacito restore` to undo."
+            if getattr(cfg, "backup", False) else
+            "backups are OFF, so this cannot be undone.")
+    return f"DELETED {rel} ({n} lines) -- {undo}"
+
+
+def tool_undo(index, cfg, file: str = "") -> str:
+    """Revert this task's own mutations from its backup snapshot.
+
+    A gather-phase worker that notices its write/append/move/delete was a
+    mistake has, until now, had exactly one recovery path: rewriting the
+    file from memory -- which is how botched renames ended in half-remembered
+    files. The task's backup dir already holds the pre-task bytes of every
+    file it touched (the first copy `_snapshot` keeps), and the created
+    manifest lists the files that did not exist before; together they are
+    exactly the information an undo needs. Without `file` it reverts every
+    mutation this task made (newest first); with `file` only that one.
+    Gated by `allow_write` and `backup`."""
+    if not getattr(cfg, "allow_write", False):
+        return "ERROR: `undo` is disabled (config allow_write = false)."
+    if not getattr(cfg, "backup", False):
+        return ("ERROR: `undo` needs backups (config backup = false): there "
+                "is no pre-task snapshot of this task's changes.")
+    policy_err = _pkg_call("_policy_denied", cfg, "write", "", root=index.root)
+    if policy_err:
+        return policy_err
+    muts = list(getattr(cfg, "_task_mutations", None) or ())
+    if not muts:
+        return "Nothing to undo: this task has not mutated any file yet."
+    want = _as_text(file).strip()
+    if want:
+        key = fileio.path_key(_root_rel(index, want) or want)
+        targets = [rel for rel in muts if fileio.path_key(rel) == key]
+        if not targets:
+            # The index may no longer resolve a name the task moved/deleted
+            # away, so fall back to a basename match inside the ledger.
+            base = PurePosixPath(want.replace("\\", "/")).name
+            targets = [rel for rel in muts
+                       if PurePosixPath(rel).name == base]
+        if not targets:
+            return (f"Nothing to undo for '{want}': not a file this task "
+                    f"mutated. It mutated: {', '.join(muts)}.")
+    else:
+        targets = muts
+    bdir = getattr(cfg, "_backup_dir", None)
+    if bdir is None:
+        from .. import workspace
+        bdir = workspace.new_backup_dir(index.root)
+    bdir = Path(bdir)
+    try:
+        created = set(fileio.created_manifest(bdir)
+                      .read_text(encoding="utf-8").splitlines())
+    except OSError:
+        created = set()
+    root = Path(index.root).resolve()
+    restored: list[str] = []
+    removed: list[str] = []
+    notes: list[str] = []
+    for rel in reversed(targets):
+        err = _protected_error(cfg, rel, "undo")
+        if err:
+            notes.append(err)
+            continue
+        snap = bdir / rel
+        dest = root / rel
+        if snap.is_file():
+            # Snapshot-first, not created-first: a file the task deleted and
+            # then recreated has BOTH marks, and the honest undo restores the
+            # original bytes rather than leaving the world without the file.
+            try:
+                fileio.backup_copy(snap, dest, keep_existing=False)
+            except OSError as e:
+                notes.append(f"ERROR: could not restore {rel}: {e}")
+                continue
+            # Refresh the index so line ranges describe the restored bytes.
+            try:
+                from .. import index as index_mod
+                fresh = index_mod.reindex_file(index, rel, cfg, save=False)
+                index.__dict__.update(fresh.__dict__)
+            except Exception as e:
+                print(f"  [undo] index refresh failed for {rel}: {e}",
+                      file=sys.stderr)
+            restored.append(rel)
+        elif rel in created and dest.exists():
+            try:
+                dest.unlink()
+            except OSError as e:
+                notes.append(f"ERROR: could not remove {rel}: {e}")
+                continue
+            index.forget(rel)
+            removed.append(rel)
+        else:
+            notes.append(f"{rel}: no snapshot and not a file this task "
+                         "created -- left as-is.")
+    out: list[str] = []
+    if restored:
+        out.append("UNDONE (pre-task contents restored): "
+                   + ", ".join(restored))
+    if removed:
+        out.append("REMOVED (created by this task, did not exist before): "
+                   + ", ".join(removed))
+    out.extend(notes)
+    return "\n".join(out) if out else "Nothing to undo."
+
+
+def _codemod_catalog_text() -> str:
+    """The bounded, deterministic recipe catalog shown by operation=list."""
+    from .. import codemod as codemod_mod
+    lines = [
+        "CODEMOD RECIPES (deterministic; list/preview never write; apply "
+        "needs allow_write and the write policy):",
+    ]
+    for recipe in codemod_mod.list_recipes():
+        options = ", ".join(
+            (o["name"] + "*") if o.get("required") else o["name"]
+            for o in recipe.get("options") or ()) or "(none)"
+        lines.append(
+            f"- {recipe['id']} [{recipe['status']}]: {recipe['title']} -- "
+            f"symbol: {recipe.get('symbol', 'ignored')}; options: {options}; "
+            f"languages: {', '.join(recipe.get('languages') or ())}")
+    lines.append(
+        "Call codemod with operation=preview|apply, recipe=<id>, "
+        "file=<project-relative path>, symbol=<recipe target>, and options="
+        "<JSON object of string values>. * = required option.")
+    text = "\n".join(lines)
+    return text[:6000] + ("\n[catalog clipped]" if len(text) > 6000 else "")
+
+
+def _codemod_observation(result, recipe: str, *, applied: bool) -> str:
+    """One bounded observation for an agent codemod preview or apply."""
+    if not result.ok:
+        error = result.error or "codemod refused"
+        if not error.lower().startswith("error:"):
+            error = "ERROR: " + error
+        return error
+    if not result.changed:
+        detail = "; ".join(result.warnings) or "the transformation produced no change"
+        return (f"CODEMOD {'APPLIED' if applied else 'PREVIEW'} "
+                f"`{recipe}`: NOTHING TO DO -- {detail}"
+                + ("" if applied else " (nothing was written)"))
+    head = (f"CODEMOD APPLIED `{recipe}`" if applied
+            else f"CODEMOD PREVIEW `{recipe}` (nothing was written)")
+    lines = [head + ": changed " + ", ".join(result.changed)]
+    for rel in result.changed:
+        diff = result.diffs.get(rel, "")
+        if diff:
+            lines.append(diff.rstrip("\n"))
+    if result.warnings:
+        lines.append("WARNINGS: " + "; ".join(result.warnings))
+    if not applied:
+        lines.append("(preview only: nothing was written)")
+    text = "\n".join(lines)
+    if len(text) > 6000:
+        text = text[:6000] + "\n[...diff clipped]"
+    return text
+
+
+def tool_codemod(index, cfg, operation: str = "", recipe: str = "",
+                 file: str = "", symbol: str = "", options: Any = "") -> str:
+    """`codemod` action: list, preview or apply one deterministic recipe.
+
+    `list` and `preview` are read-only; they never create a backup, index or
+    checkpoint and never write a source file. `apply` requires allow_write and
+    runs the same write gate as any other mutation -- policy, protected and
+    sensitive paths, the task write allowlist, one atomic transaction and the
+    task's mutation ledger -- so a denied call leaves every file untouched.
+    Recipe ids and files are resolved by `pedacito.codemod` through
+    `security.resolve_safe_path`, and the options object is parsed as data
+    (JSON only); no subprocess or shell is involved.
+    """
+    from .. import codemod as codemod_mod
+
+    op = str(operation or "").strip().lower() or "preview"
+    if op not in ("list", "preview", "apply"):
+        return ("ERROR: codemod operation must be list, preview or apply "
+                f"(got {operation!r}); preview is the default.")
+    if op == "list":
+        return _codemod_catalog_text()
+
+    recipe = str(recipe or "").strip()
+    if not recipe:
+        return ("ERROR: codemod needs a recipe id; call codemod with "
+                "operation=list to see the catalog.")
+    if not str(file or "").strip():
+        return ("ERROR: codemod needs a project-relative `file` path for "
+                "preview or apply.")
+    try:
+        parsed_options = codemod_mod.parse_options_json(options)
+    except ValueError as exc:
+        return f"ERROR: codemod options: {exc}"
+    request = codemod_mod.CodemodRequest(
+        recipe=recipe, file=str(file), symbol=str(symbol or ""),
+        options=parsed_options)
+    root = Path(getattr(index, "root", None)
+                or getattr(cfg, "_root", None) or ".").resolve()
+
+    if op == "preview":
+        return _codemod_observation(
+            codemod_mod.preview(root, request, index=index, cfg=cfg),
+            recipe, applied=False)
+
+    if not getattr(cfg, "allow_write", False):
+        return ("ERROR: codemod apply needs allow_write = true. Preview the "
+                "recipe first (operation=preview) and ask the user to enable "
+                "writes; list and preview remain available.")
+
+    # A codemod can touch several files (callers, importers, a moved file).
+    # The callback below runs inside `codemod.apply` against the exact batch it
+    # is about to commit, so every path is gated before the one atomic write
+    # and a concurrent change cannot add an ungated file.
+    def _write_gate(rel: str, _path: Path) -> str | None:
+        denial = _pkg_call("_policy_denied", cfg, "write", rel, root=root)
+        if denial:
+            return denial.removeprefix("ERROR: ")
+        allowed, sensitive_error = security.check_sensitive_write(
+            root, rel, action="codemod apply",
+            policy=getattr(cfg, "policy", None))
+        if not allowed:
+            return "ERROR: " + sensitive_error
+        refusal = _protected_error(cfg, rel, "codemod apply")
+        if refusal:
+            return refusal.removeprefix("ERROR: ")
+        if index is not None:
+            refusal = _task_allowlist_error(
+                index, cfg, rel, "codemod apply")
+            return refusal.removeprefix("ERROR: ") or None
+        return None
+
+    result = codemod_mod.apply(
+        root, request, index=index, cfg=cfg, before_write=_write_gate)
+    if result.ok and result.changed:
+        _note_mutation(cfg, *result.changed)
+        try:
+            from .. import index as index_mod
+            for rel in result.changed:
+                if (root / rel).is_file():
+                    index_mod.reindex_file(index, rel, cfg, save=False)
+                else:
+                    index.forget(rel)
+        except Exception:
+            pass                    # a stale index is not a failed apply
+    return _codemod_observation(result, recipe, applied=True)
+
+
+def tool_generate_image(index, cfg, prompt: str, file: str = "",
+                        size: str = "") -> str:
+    """`generate_image` action: draw one image and save it into the project.
+
+    Gated by the human Permission Broker when `allow_image_gen` is off (an
+    image profile must still be configured -- `schema_for` only offers the
+    action then). The output path is validated inside the project root by
+    `generate_image` (`security.resolve_safe_path`); the observation names the
+    saved relative path, dimensions and byte size."""
+    from .. import imagegen
+    prompt = str(prompt or "").strip()
+    if not prompt:
+        return "ERROR: generate_image needs a prompt (what to draw)."
+    if not getattr(cfg, "allow_image_gen", False):
+        if not security.permission_broker_active():
+            return ("ERROR: `generate_image` is disabled (config "
+                    "allow_image_gen = false) and no permission broker is "
+                    "listening. Configure an image profile and set "
+                    "allow_image_gen = true, or run from the GUI to approve "
+                    "each call.")
+        allowed, msg = security.request_permission(
+            category=security.CAT_IMAGE_GENERATION,
+            action_summary=f"Generate an image: {prompt[:120]}",
+            detail=f"prompt: {prompt}"[:4000],
+            risk_level="medium",
+            reason="allow_image_gen is off in the config",
+            key=prompt[:120],
+            setting_key="allow_image_gen")
+        if not allowed:
+            return msg
+    root = Path(index.root).resolve()
+    target_rel = fileio.normalise_rel(str(file or "")) \
+        if str(file or "").strip() else ".pedacito/images/image"
+    policy_err = _pkg_call("_policy_denied", cfg, "write", target_rel, root=index.root)
+    if policy_err:
+        return policy_err
+    cancel_event = None
+    try:
+        from .. import session_ctx
+        sess = session_ctx.current_session()
+        if sess is not None:
+            cancel_event = getattr(sess, "cancel_event", None)
+    except Exception:
+        cancel_event = None
+    if cancel_event is None:
+        cancel_event = getattr(cfg, "_cancel_event", None)
+    try:
+        result = imagegen.generate_image(
+            cfg, prompt, output_path=(file or None), size=size, root=root,
+            cancel_event=cancel_event)
+    except imagegen.ImageGenError as exc:
+        return f"ERROR: generate_image failed: {exc}"
+    except security.SecurityError as exc:
+        return f"ERROR: generate_image refused the output path: {exc}"
+    summary = (f"Generated image saved to {result['rel_path']} "
+               f"({result.get('format', 'bin')}, {result.get('width', 0)}x"
+               f"{result.get('height', 0)}, {result.get('bytes', 0)} bytes).")
+    if result.get("vram_handoff"):
+        summary += f" {result['vram_handoff']}."
+    return summary

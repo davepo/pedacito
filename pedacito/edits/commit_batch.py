@@ -1,0 +1,711 @@
+"""Top-level edit coordinators: batch commit, WAL rollback, and apply.
+
+The legacy per-file ``apply_edits`` and the staged all-or-nothing
+``apply_edits_atomic`` transaction (WP-4105C) live here. Both orchestrate the
+pipeline stages (validate -> classify renames -> resolve anchors -> apply
+groups), handle backups, and drive the preimage WAL ledger / rollback.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+from .. import fileio, safety, security
+from ._common import Edit, Result, _is_anchored, _unified_diff
+from .apply_group import apply_group
+from .classify_renames import (
+    _ORPHAN_CREATE_MSG,
+    _creation_text,
+    _placeholder_comment,
+    classify_renames,
+)
+from .validate_targets import (
+    _plausible_new_path,
+    _validate,
+    fragment_refusal,
+    resolve_inside,
+)
+
+
+def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
+                dry_run: bool = False, backup_dir: Path | None = None,
+                cfg=None, allowlist: set[str] | None = None,
+                allow_whole_file: bool = False) -> list[Result]:
+    """Apply a list of Edits, grouped by file.
+
+    Each path's blocks are applied IN ORDER against the evolving text, the
+    result is validated (Python via ast, tree-sitter languages via
+    chunker_ts), and then written (with a byte-exact backup of the original)
+    or, in dry-run mode, only diffed. One cumulative Result is returned per
+    file. An empty SEARCH against a missing file creates it. Paths outside
+    `root` are refused. A `delete=True` Edit backs its file up, then unlinks
+    it (Result.deleted); secret/credential paths and directories are refused.
+
+    `cfg` enables approximate anchoring (`fuzzy_match`) and rename pairing
+    (`allow_rename`); without it matching is exact-only.
+
+    `allowlist`, when given, is a set of normalised (lowercased, no leading
+    ./) paths the task may modify. Creating a new file is always allowed;
+    editing, moving or deleting an EXISTING file outside the set is refused
+    before any pairing, so a blocked rename source cannot be moved away.
+
+    Backups go to `backup_dir` (a snapshot under .pedacito/backups/); an
+    existing copy there is never overwritten, so the snapshot holds each
+    file's state before the run's FIRST change. Without `backup_dir`, a
+    `<file>.bak` is written beside the source.
+    """
+    results: list[Result] = []
+    # Blocks stay unmerged: rename detection and sequential application both
+    # need the raw blocks, and gluing several SEARCH bodies together yields a
+    # needle that appears nowhere in the file.
+    groups: dict[str, list[Edit]] = {}
+    for e in edits:
+        groups.setdefault(e.file, []).append(e)
+
+    root_resolved = Path(root).resolve()
+    task_text = str(getattr(cfg, "_task_text", "") or "")
+    policy = getattr(cfg, "policy", None)
+
+    # ---- unified policy engine (WP-4005) -----------------------------------
+    try:
+        from .. import policy as policy_mod
+        for rel in list(groups):
+            d = policy_mod.enforce(cfg, "write", rel, root=root_resolved)
+            if d is not None and d.decision == "deny":
+                results.append(Result(
+                    False, rel,
+                    f"denied by policy ({d.matched_rule}): {d.reason}"))
+                del groups[rel]
+    except Exception as exc:
+        # FAIL CLOSED: a policy evaluation error must never read as "allowed";
+        # every remaining edit is refused rather than applied un-gated.
+        for rel in list(groups):
+            results.append(Result(
+                False, rel,
+                f"denied by policy: policy evaluation error: {exc}"))
+        groups.clear()
+
+    # ---- protected paths (.git/, .pedacito/, the plan file, config) --------
+    for rel in list(groups):
+        why = safety.is_protected(rel, cfg)
+        if why:
+            results.append(Result(False, rel, f"refused: {why}"))
+            del groups[rel]
+
+    # ---- opt-in write allowlist --------------------------------------------
+    # With `allowlist`, an EXISTING file may only be edited, moved or deleted
+    # when its normalised path is in the set (the task title named it or the
+    # lookup phase read it); creating new files is always allowed. Blocked
+    # paths are refused here, before rename pairing, so a blocked source can
+    # never be moved away by its pair.
+    if allowlist is not None:
+        allowed = {fileio.path_key(p) for p in allowlist}
+        for rel in list(groups):
+            key = fileio.path_key(rel)
+            if key in allowed:
+                continue
+            path = resolve_inside(root_resolved, rel)
+            if path is not None and path.is_file():
+                results.append(Result(
+                    False, rel,
+                    "blocked by the write allowlist (auto_allowlist): this "
+                    "task never read this file and its title does not name "
+                    "it, so it may not be modified; creating new files is "
+                    "still allowed"))
+                del groups[rel]
+
+    # ---- whole-file deletions ----------------------------------------------
+    # DELETE blocks split out AFTER the protected/allowlist gates (a refused
+    # path stays refused) but BEFORE rename pairing: a deletion is never a
+    # rename half and never creation text. They apply inside the batch's try
+    # below, so a mid-batch OSError rolls them back like every other mutation.
+    delete_groups: dict[str, list[Edit]] = {}
+    for rel in list(groups):
+        deletes = [e for e in groups[rel] if e.delete]
+        if not deletes:
+            continue
+        delete_groups[rel] = deletes
+        rest = [e for e in groups[rel] if not e.delete]
+        if rest:
+            groups[rel] = rest
+        else:
+            del groups[rel]
+
+    # ---- rename detection --------------------------------------------------
+    renames, by_file, orphan_placeholders = classify_renames(
+        groups, root_resolved, cfg)
+
+    results_before = len(results)   # rollback truncates Results back to here
+    undo: list = []                 # (rel, restore-fn) for EVERY mutation below
+
+    def _reverter(p: Path, data: bytes | None):
+        """Undo closure: put `p` back exactly as it was before a mutation --
+        rewrite the captured bytes, or remove a file that did not exist."""
+        def _undo():
+            if data is None:
+                if p.is_file():
+                    p.unlink()
+            else:
+                # Atomic replace: the failed write already moved `p` onto a
+                # fresh inode, but a revert must still never mutate bytes in
+                # place (a user or the ratchet may link that inode).
+                fileio.write_bytes(p, data)
+        return _undo
+
+    def _finish(rel: str, path: Path, original: str | None, text: str, style,
+                note: str, fuzzy: bool = False,
+                renames_from: tuple[str, ...] = (),
+                whole_file: bool = False) -> Result:
+        """Validate, diff, back up, and write one finished file's content."""
+        # Rename sources move their REAL bytes into the new path; the model's
+        # creation REPLACE was only a placeholder. `moved_original` is what the
+        # review diffs against and pins by sha (for a pure creation, "").
+        moved_original = original or ""
+        if renames_from:
+            texts = []
+            movable = []
+            for old in renames_from:
+                try:
+                    otext, _ = fileio.read(root_resolved / old, errors="strict")
+                except (OSError, UnicodeDecodeError):
+                    continue     # unreadable or binary: left untouched
+                texts.append(otext)
+                movable.append(old)
+            renames_from = tuple(movable)
+            if texts:
+                moved_original = texts[0]
+                if len(texts) > 1:
+                    note += (" [multiple rename sources; the first's contents "
+                             "were moved -- the others are backed up and "
+                             "removed, merge them manually]")
+                if original is not None:      # existing target: append, never clobber
+                    base = original.rstrip("\n")
+                    add = "\n".join(t.rstrip("\n") for t in texts)
+                    text = base + "\n" + add + "\n"
+                else:                         # pure creation: placeholder + moved bytes
+                    ph = text.strip()
+                    body = texts[0].rstrip("\n")
+                    if ph:
+                        text = _placeholder_comment(ph, path.suffix.lower()) \
+                               + body + "\n"
+                    else:
+                        text = body + "\n"
+                    moved_original = ""       # nothing existed at the target
+                note += f" [{len(text.splitlines())} line(s) in the final file]"
+
+        # Validate the FINAL text, after the moved bytes are folded in.
+        err = _validate(path, text)
+        if err and original is not None and _validate(path, original):
+            # The file did not parse before this edit either; refusing would
+            # lock a broken file in that state forever. Apply with a warning.
+            err = None
+            note += (" [WARNING: this file does not parse -- it did not "
+                     "before this edit either, so the edit was applied "
+                     "anyway; finish fixing its syntax before relying on it]")
+        if err:
+            verb = "creation aborted" if original is None else "not written"
+            return Result(False, rel, f"edit produced {err}; {verb}",
+                          fuzzy=fuzzy)
+
+        diff = _unified_diff(
+            moved_original, text, f"a/{rel}", f"b/{rel}")
+        sha = hashlib.sha256(moved_original.encode("utf-8")).hexdigest()
+        if dry_run:
+            return Result(True, rel, note + " (dry run)", diff, moved_original,
+                          text, sha, fuzzy=fuzzy, renames_from=renames_from,
+                          whole_file=whole_file)
+
+        def _backup(src: Path, old_rel: str) -> None:
+            if backup_dir is not None:
+                fileio.backup_copy(src, backup_dir / old_rel)
+            else:
+                fileio.backup_copy(src, src.with_suffix(src.suffix + ".bak"),
+                                   keep_existing=False)
+
+        if backup and original is not None:
+            _backup(path, rel)
+        elif backup and original is None and backup_dir is not None:
+            fileio.note_created(backup_dir, rel)
+
+        # Sources are backed up under their OLD path so a snapshot restores a
+        # rename by moving files back.
+        for old in renames_from:
+            opath = root_resolved / old
+            try:
+                if backup:
+                    _backup(opath, old)
+                _pre = opath.read_bytes() if opath.is_file() else None
+                opath.unlink()
+                if _pre is not None:
+                    undo.append((old, _reverter(opath, _pre)))
+            except FileNotFoundError:
+                pass
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _pre = path.read_bytes() if path.is_file() else None
+        fileio.write(path, text, style)
+        undo.append((rel, _reverter(path, _pre)))
+        return Result(True, rel, note, diff, moved_original, text, sha,
+                      fuzzy=fuzzy, renames_from=renames_from,
+                      whole_file=whole_file)
+
+    try:
+        # Deletions run first: a later edit block for the same path then fails
+        # with "does not exist" instead of silently resurrecting the file.
+        for rel in delete_groups:
+            # WP-8101: a whole-file deletion is its own `delete` capability, not
+            # a `write` -- enforce it through the same unified policy engine the
+            # write/edit path uses, so a `delete` deny rule (or a read-only
+            # sandbox ceiling) refuses it before the file is unlinked.
+            try:
+                from .. import policy as policy_mod
+                d = policy_mod.enforce(cfg, "delete", rel, root=root_resolved)
+            except Exception as exc:
+                results.append(Result(
+                    False, rel,
+                    f"denied by policy: policy evaluation error: {exc}"))
+                continue
+            if d is not None and d.decision == "deny":
+                results.append(Result(
+                    False, rel,
+                    f"denied by policy ({d.matched_rule}): {d.reason}"))
+                continue
+            try:
+                path = security.resolve_safe_path(root_resolved, rel)
+            except security.SecurityError as e:
+                results.append(Result(False, rel, f"refused: {e}"))
+                continue
+            allowed, sensitive_error = security.check_sensitive_write(
+                root_resolved, rel, action="delete", policy=policy)
+            if not allowed:
+                results.append(Result(False, rel,
+                                      f"refused: {sensitive_error}"))
+                continue
+            if path.is_dir():
+                results.append(Result(False, rel,
+                                      "this path is a directory, not a file"))
+                continue
+            if not path.is_file():
+                results.append(Result(
+                    True, rel, "deleted: nothing to delete (already absent)"))
+                continue
+            pre = path.read_bytes()
+            try:
+                original, _sty = fileio.read(path, errors="replace")
+            except OSError:
+                original = ""
+            diff = _unified_diff(
+                original, "", f"a/{rel}", "/dev/null")
+            sha = hashlib.sha256(original.encode("utf-8")).hexdigest()
+            note = (f"deleted ({len(original.splitlines())} line(s)); backed "
+                    "up first -- undo / `pedacito restore` brings it back")
+            if dry_run:
+                results.append(Result(True, rel, note + " (dry run)", diff,
+                                      original, "", sha, deleted=True))
+                continue
+            if backup:
+                if backup_dir is not None:
+                    fileio.backup_copy(path, backup_dir / rel)
+                else:
+                    fileio.backup_copy(
+                        path, path.with_suffix(path.suffix + ".bak"),
+                        keep_existing=False)
+            path.unlink()
+            undo.append((rel, _reverter(path, pre)))
+            results.append(Result(True, rel, note, diff, original, "", sha,
+                                  deleted=True))
+
+        for rel, group in by_file.items():
+            path = resolve_inside(root_resolved, rel)
+            if path is None:
+                results.append(Result(False, rel, "refusing to edit outside project root"))
+                continue
+            allowed, sensitive_error = security.check_sensitive_write(
+                root_resolved, rel, action="edit", policy=policy)
+            if not allowed:
+                results.append(Result(False, rel,
+                                      f"refused: {sensitive_error}"))
+                continue
+            # D10: a rename's SOURCE is as sensitive as its destination; the
+            # target group carries the source paths that `_finish` unlinks.
+            blocked_source = ""
+            for old in (o for o, new in renames.items()
+                        if new == rel and o != rel):
+                src_allowed, src_error = security.check_sensitive_write(
+                    root_resolved, old, action="rename", policy=policy)
+                if not src_allowed:
+                    blocked_source = src_error
+                    break
+            if blocked_source:
+                results.append(Result(False, rel,
+                                      f"refused: {blocked_source}"))
+                continue
+            if path.is_dir():
+                results.append(Result(False, rel, "this path is a directory, not a file"))
+                continue
+
+            if rel in orphan_placeholders:
+                results.append(Result(False, rel, _ORPHAN_CREATE_MSG))
+                continue
+            if orphan_placeholders and all(not e.replace.strip() for e in group) \
+                    and any(e.search.strip() for e in group):
+                # The other half of a refused placeholder pair: applying it would
+                # delete lines from the live source with no destination written.
+                results.append(Result(
+                    False, rel,
+                    "not applying this clearing block: it looks like the other "
+                    "half of a rename whose new path was refused (placeholder "
+                    "creation with no matching source). Emit the rename pair "
+                    "again with both blocks -- the old path's SEARCH quoting a "
+                    "few real lines, the new path's SEARCH empty."))
+                continue
+
+            # A rename source equal to the target itself would read the placeholder
+            # back as "moved content" and delete it.
+            srcs = tuple(o for o, n in renames.items() if n == rel and o != rel)
+
+            # A group of only empty-SEARCH blocks is a creation or an overwrite
+            # (a path can be both a rename source and a creation target). Anchored
+            # blocks are line replacements and never part of this path.
+            creating = [e for e in group
+                        if not e.search.strip() and not _is_anchored(e)]
+            if creating and len(creating) == len(group):
+                original = None
+                style = None
+                if path.is_file():
+                    original, style = fileio.read(path, errors="replace")
+                if original is None and not _plausible_new_path(rel):
+                    results.append(Result(
+                        False, rel,
+                        "refusing to create this file: its name looks like a "
+                        "copied source line, not a project path"))
+                    continue
+                text = _creation_text(group)
+                # BUG-008: an empty/whitespace-only SEARCH against an EXISTING
+                # non-empty file is not a safe whole-file rewrite. A small model
+                # emits this shape to "add" a new suite and the harness used to
+                # apply it as a whole-file replacement (or, in the append-shaped
+                # case, re-write the file with its own content again), silently
+                # duplicating the file. A brand-new or empty file still creates
+                # cleanly; an existing file must anchor on real lines. Blocks the
+                # caller computed itself (exact/whole_file) still pass: those are
+                # validated whole-file replacements, not a model's empty-SEARCH.
+                # A whitespace-only REPLACE (a wipe) is left to the wipe veto,
+                # whose message says exactly what to do.
+                if (original is not None and original.strip() and text.strip()
+                        and not srcs
+                        and not allow_whole_file
+                        and not any(e.exact or e.whole_file for e in creating)):
+                    results.append(Result(
+                        False, rel,
+                        "refusing an empty-SEARCH block against an existing "
+                        "non-empty file: there is nothing to match, so this "
+                        "would overwrite (or duplicate) the whole file. Quote "
+                        "the lines to replace in SEARCH, or anchor the block "
+                        "with `--- FILE: <path> LINES <start>-<end>` (or "
+                        "`SYMBOL <name>`) and put the full replacement text "
+                        "in REPLACE."))
+                    continue
+                if original is not None and original == text and not srcs:
+                    results.append(Result(
+                        False, rel,
+                        "no-op edit block: file already exists with identical "
+                        "contents"))
+                    continue
+                note = f"created with {len(text.splitlines())} line(s)"
+                if original is not None:
+                    note = f"replaced contents ({len(original.splitlines())} -> {len(text.splitlines())} line(s))"
+                # Claim only sources that still exist at apply time.
+                srcs_now = tuple(o for o in srcs if (root_resolved / o).is_file())
+                gone = [o for o in srcs if o not in srcs_now]
+                if original is not None and not srcs_now:
+                    # Overwriting an existing file with model-composed whole-file
+                    # content is the edit-path twin of the `write` action, so it
+                    # gets the same fragment guard (a window re-quote from a
+                    # partial read would silently erase the rest of the file).
+                    # A rename target is exempt: its real content arrives from
+                    # the moved source, not from the REPLACE text.
+                    refusal = fragment_refusal(rel, original, text, task=task_text)
+                    if refusal:
+                        results.append(Result(False, rel, refusal))
+                        continue
+                if srcs_now:
+                    note += (" -- renamed from " + ", ".join(srcs_now) +
+                             " (the moved contents are appended after the new "
+                             "text; the old paths are removed)")
+                if gone:
+                    note += (" [already absent, nothing to move: " +
+                             ", ".join(gone) + "]")
+                results.append(_finish(rel, path, original, text, style, note,
+                                       renames_from=srcs_now,
+                                       whole_file=original is not None
+                                       and not srcs_now))
+                continue
+
+            if not path.exists():
+                # A missing file can only be created by empty-SEARCH blocks; a
+                # mix with real searches is a failed edit against a file that is
+                # not in the tree. The message must say so: "file not found"
+                # alone invites the model to answer by renaming files.
+                hint = ""
+                if path.parent.is_dir():
+                    try:
+                        near = sorted(p.name for p in path.parent.iterdir()
+                                      if p.is_file())[:8]
+                    except OSError:
+                        near = []
+                    if near:
+                        hint = f" Files here: {', '.join(near)}."
+                results.append(Result(
+                    False, rel,
+                    "no edit matched: this path does not exist yet. To CREATE "
+                    "the file, emit exactly one block for it with an EMPTY "
+                    "SEARCH section (between <<<<<<< SEARCH and =======). "
+                    "To RENAME a file into this path, also emit a block for "
+                    "the old path whose SEARCH is its entire content and "
+                    "whose REPLACE is empty -- Pedacito will move the real "
+                    "contents and remove the old file." + hint))
+                continue
+
+            # The path's blocks apply IN ORDER, each anchored against the text the
+            # previous one produced; the file is written (or refused) once at the end.
+            try:
+                original, style = fileio.read(path, errors="strict")
+            except UnicodeDecodeError:
+                results.append(Result(False, rel, "file is not valid UTF-8; "
+                                      "refusing to edit it as text"))
+                continue
+            except OSError as e:
+                results.append(Result(False, rel, f"could not read file: {e}"))
+                continue
+
+            outcome = apply_group(rel, path, group, original, style, cfg,
+                                  task_text)
+            if outcome.result is not None:
+                results.append(outcome.result)
+                continue
+            results.append(_finish(rel, path, original, outcome.final, style,
+                                   outcome.note, fuzzy=outcome.fuzzy,
+                                   whole_file=outcome.whole_file))
+
+    except OSError as exc:
+        # all-or-nothing batch: without this, a disk or permission failure
+        # mid-write left the files already written changed while the rest of
+        # the batch never ran -- a half-applied working tree. Undo every
+        # mutation this call made (newest first), then report ONE failed
+        # Result: the per-file outcomes above no longer describe the tree.
+        del results[results_before:]
+        total, undone = len(undo), 0
+        for _desc, fn in reversed(undo):
+            try:
+                fn()
+                undone += 1
+            except OSError:
+                pass
+        undo.clear()
+        msg = (f"write batch failed: {exc}; rolled back {undone} of {total} "
+               "file mutation(s) to their pre-batch state")
+        if undone != total:
+            msg += (f"; {total - undone} could not be restored -- run "
+                    "`pedacito restore`")
+        results.append(Result(False, "*", msg))
+
+    return results
+
+
+# --------------------------------------------------------------------------
+# Staged atomic batch (WP-4105C)
+# --------------------------------------------------------------------------
+def _backup_one(src: Path, rel: str, backup_dir: Path | None) -> None:
+    """Back up `src`'s exact bytes before an atomic write/delete, matching the
+    ordinary `apply_edits` snapshot behaviour (first copy per run wins)."""
+    if backup_dir is not None:
+        fileio.backup_copy(src, backup_dir / rel)
+    else:
+        fileio.backup_copy(src, src.with_suffix(src.suffix + ".bak"),
+                           keep_existing=False)
+
+
+def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
+                       backup_dir: Path | None = None, cfg=None,
+                       allowlist: set[str] | None = None,
+                       expected_sha256: dict[str, str] | None = None,
+                       allow_whole_file: bool = False
+                       ) -> list[Result]:
+    """Staged all-or-nothing multi-file edit transaction (WP-4105C).
+
+    The atomic contract, distinct from the per-file legacy apply:
+
+    * every candidate is validated (policy, protected/sensitive paths,
+      allowlist, rename pairing, fragment/wipe guards, syntax) against the
+      current tree BEFORE anything is written;
+    * the preimages of every affected file are snapshotted to a durable WAL
+      (``journal.begin_atomic``) before the first write;
+    * preimage hashes are re-verified just before commit, so a file changed
+      underneath the batch aborts it;
+    * an in-process write failure rolls back every file already written;
+    * a crash mid-commit is recovered on the next run by
+      ``journal.recover_atomic`` (restore preimages / remove creations), not
+      by instantaneous filesystem-wide atomic visibility.
+
+    Returns results shaped like :func:`apply_edits`: on any preflight failure,
+    the failed results plus one "held" result per clean file (nothing was
+    written). ``cfg.atomic_edits`` semantics (explicit value vs tier default)
+    are resolved by :func:`config.atomic_edits_enabled`, not here.
+
+    ``expected_sha256`` optionally pins the raw bytes each project-relative
+    path must still have before commit, so an engine that previewed a file can
+    refuse a stale apply even when a later search/replace would still match.
+    """
+    from .. import journal as journal_mod
+
+    root = Path(root)
+    root_resolved = root.resolve()
+
+    # A crashed previous run may have left a "prepared" transaction mid-commit:
+    # roll it back before staging anything new.
+    try:
+        journal_mod.recover_atomic(root_resolved)
+    except OSError:
+        pass
+
+    # Preflight: validate every candidate, writing nothing.
+    dry = apply_edits(root, edits, backup=False, dry_run=True, cfg=cfg,
+                      allowlist=allowlist, allow_whole_file=allow_whole_file)
+    bad = [r for r in dry if not r.ok]
+    if bad:
+        held = [Result(False, r.file,
+                       "not written: atomic_edits is on and another file's "
+                       "edit failed; fix that one and resend ALL the blocks")
+                for r in dry if r.ok]
+        return bad + held
+
+    # Build the commit plan from the clean dry run. A no-op result (empty sha)
+    # changes nothing; a rename folds its sources into the target's deletion
+    # set.
+    write_rels: dict[str, str] = {}
+    delete_rels: set[str] = set()
+    for r in dry:
+        if not r.sha:
+            continue
+        if r.deleted:
+            delete_rels.add(r.file)
+            continue
+        write_rels[r.file] = r.after
+        delete_rels.update(r.renames_from)
+
+    # Read the preimage bytes of every existing affected file; new files are
+    # recorded as creations so recovery can remove them.
+    preimages: dict[str, bytes] = {}
+    created: list[str] = []
+    for rel in sorted(set(write_rels) | delete_rels):
+        try:
+            path = security.resolve_safe_path(root_resolved, rel)
+        except security.SecurityError as exc:
+            return [Result(False, rel, f"refused: {exc}")]
+        if path.is_file():
+            preimages[rel] = path.read_bytes()
+        elif rel in write_rels:
+            created.append(rel)
+
+    # A caller that previewed bytes can pin them: refuse a stale apply before
+    # the durable transaction record is even created.
+    if expected_sha256:
+        for rel, wanted in expected_sha256.items():
+            data = preimages.get(rel)
+            got = hashlib.sha256(data).hexdigest() if data is not None else ""
+            if data is None or got != str(wanted):
+                return [Result(False, rel,
+                               "atomic batch aborted: this file changed after "
+                               "the preview; nothing was written")]
+
+    # Snapshot + WAL durable before writes; a snapshot failure stops the batch.
+    try:
+        txn = journal_mod.begin_atomic(root_resolved, preimages, created)
+    except OSError as exc:
+        return [Result(False, "*",
+                       f"atomic batch failed: could not snapshot preimages "
+                       f"before writing ({exc}); nothing was written")]
+
+    def _abort(rel: str, why: str) -> list[Result]:
+        journal_mod.finish_atomic(root_resolved, txn.tx_id, "rolled_back")
+        journal_mod.remove_atomic(root_resolved, txn.tx_id)
+        return [Result(False, rel, why)]
+
+    # Re-verify preimage hashes just before commit.
+    for rel, data in preimages.items():
+        try:
+            path = security.resolve_safe_path(root_resolved, rel)
+        except security.SecurityError as exc:
+            return _abort(rel, f"atomic batch aborted: {exc}")
+        if not path.is_file() or path.read_bytes() != data:
+            return _abort(rel, "atomic batch aborted: this file changed on "
+                               "disk after it was validated; resend the edit "
+                               "blocks")
+
+    # Commit, with an in-process rollback ledger.
+    undo: list[tuple[str, bytes | None]] = []
+    try:
+        for rel in write_rels:
+            after = write_rels[rel]
+            data = preimages.get(rel)
+            style = fileio.detect(data) if data is not None else fileio.TextStyle()
+            path = security.resolve_safe_path(root_resolved, rel)
+            existed = path.is_file()
+            if backup and existed:
+                _backup_one(path, rel, backup_dir)
+            elif backup and not existed and backup_dir is not None:
+                fileio.note_created(backup_dir, rel)
+            pre = path.read_bytes() if existed else None
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fileio.write(path, after, style)
+            undo.append((rel, pre))
+        for rel in sorted(delete_rels):
+            if rel in write_rels:
+                continue               # a target is never also a source
+            path = security.resolve_safe_path(root_resolved, rel)
+            if not path.is_file():
+                continue
+            if backup:
+                _backup_one(path, rel, backup_dir)
+            pre = path.read_bytes()
+            path.unlink()
+            undo.append((rel, pre))
+    except (OSError, security.SecurityError) as exc:
+        undone = 0
+        for rel, pre in reversed(undo):
+            try:
+                path = security.resolve_safe_path(root_resolved, rel)
+                if pre is None:
+                    if path.is_file() or path.is_symlink():
+                        path.unlink()
+                else:
+                    fileio.write_bytes(path, pre)
+                undone += 1
+            except (OSError, security.SecurityError):
+                pass
+        journal_mod.finish_atomic(root_resolved, txn.tx_id, "rolled_back")
+        journal_mod.remove_atomic(root_resolved, txn.tx_id)
+        msg = (f"write batch failed: {exc}; rolled back {undone} of "
+               f"{len(undo)} file mutation(s) to their pre-batch state")
+        if undone != len(undo):
+            msg += (f"; {len(undo) - undone} could not be restored -- run "
+                    "`pedacito restore`")
+        return [Result(False, "*", msg)]
+
+    journal_mod.finish_atomic(root_resolved, txn.tx_id, "committed")
+    journal_mod.remove_atomic(root_resolved, txn.tx_id)
+
+    # The dry-run already computed each diff/before/after/sha; strip the
+    # dry-run marker and return it as the applied result set.
+    out: list[Result] = []
+    for r in dry:
+        if not r.sha:
+            out.append(r)
+            continue
+        out.append(Result(r.ok, r.file, r.message.replace(" (dry run)", ""),
+                          r.diff, r.before, r.after, r.sha, fuzzy=r.fuzzy,
+                          renames_from=r.renames_from,
+                          whole_file=r.whole_file, deleted=r.deleted))
+    return out

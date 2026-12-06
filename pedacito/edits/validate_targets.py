@@ -1,0 +1,285 @@
+"""Target-path validation, syntax checks, and the whole-file/shrink guards.
+
+Pure validation shared by the legacy edit path, the structured-edit
+materialization, and the review sign-off: source syntax validation
+(``_validate``/``syntax_error``), new-path plausibility, containment
+(``resolve_inside``), and the fragment/wipe/shrink/duplicate refusals that
+protect file integrity (WP-8103 and friends).
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from pathlib import Path
+
+from ..chunker_ts import LANG_BY_EXT, TS_AVAILABLE, has_syntax_error
+
+
+def _validate(path: Path, text: str) -> str | None:
+    """Return an error message if `text` does not parse as source of `path`'s
+    language, else None."""
+    if path.suffix == ".py":
+        try:
+            ast.parse(text)
+        except SyntaxError as e:
+            return f"a syntax error at line {e.lineno}: {e.msg}"
+        except ValueError as e:               # null bytes (Python < 3.12)
+            return f"a parse error: {e}"
+    elif path.suffix.lower() in LANG_BY_EXT and TS_AVAILABLE:
+        bad, lineno = has_syntax_error(text, LANG_BY_EXT[path.suffix.lower()])
+        if bad:
+            return f"a syntax error near line {lineno}"
+    return None
+
+
+def syntax_error(path, text: str) -> str | None:
+    """Public syntax check: an actionable error message when `text` does not
+    parse as source of `path`'s language, else None. The review's hunk-level
+    sign-off uses it to refuse a partial acceptance that would leave a file
+    syntactically broken (e.g. half of a bracket pair)."""
+    return _validate(Path(path), text)
+
+
+def resolve_inside(root_resolved: Path, rel: str) -> Path | None:
+    """Resolved path of `rel` when it stays inside the root (following
+    symlinks), else None."""
+    try:
+        p = (root_resolved / rel).resolve()
+        p.relative_to(root_resolved)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return p
+
+
+_DEF_NAME_RE = re.compile(
+    r"^[ \t]*(?:export\s+)?(?:async\s+)?"
+    r"(?:def|function|class|func|type)\s+"
+    r"([A-Za-z_$][\w$]*)", re.M)
+
+
+def _defined_names(text: str) -> set[str]:
+    """Top-level declaration names in a source file, language-agnostic
+    enough for the fragment guard (function/def/class/func/type/const...)."""
+    return set(_DEF_NAME_RE.findall(text))
+
+
+# The public surface of a JS/TS module in its three idioms: ESM `export`,
+# CommonJS `module.exports` / `exports.x`, and classic-script `window.x` /
+# `globalThis.x` globals. A whole-file rewrite that drops ALL of them breaks
+# every importer and every page script that reads the global.
+_EXPORT_FORM_RE = re.compile(
+    r"\bexport\s+(?:default|const|let|var|function|class|async|type|"
+    r"interface|enum|\{|\*)"
+    r"|\bmodule\.exports\s*[.=]"
+    r"|\bexports\.[A-Za-z_$][\w$]*\s*=(?!=)"
+    r"|\b(?:window|globalThis)\.[A-Za-z_$][\w$]*\s*=(?!=)"
+    r"|\b(?:window|globalThis)\[\s*['\"][A-Za-z_$][\w$]*['\"]\s*\]\s*=(?!=)")
+_JS_FAMILY_EXT = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts",
+                  ".cts")
+
+
+_IMPLAUSIBLE_PATH_CHARS = set('`${};=<>|"*?\x00\n\r\t\'()[]:,#@')
+
+
+def _plausible_new_path(rel: str) -> bool:
+    """Whether `rel` looks like a file path rather than a copied code line.
+
+    A model can emit the line it meant to edit as the `--- FILE:` header. The
+    path is normalised and confined to the project, so that used to create a
+    real file named after the code line (for example
+    `tile.className = `tile tile-${value}`;`) while the target file stayed
+    untouched. New paths must not carry code/prose punctuation or padded
+    segments. The punctuation set covers the common code-line shapes --
+    single-quoted calls (`console.log('hi')`), signatures (`def greet(name):`),
+    indexing (`arr[0]`), comments (`# ...`) and decorators (`@app.route`) --
+    while leaving ordinary names alone (`Q&A.md`, `a+b.txt`, `my file.txt`,
+    unicode names). A multi-word basename with no extension (`import os`,
+    `return x`) is a code line too: real extensionless files (Makefile,
+    LICENSE) are single tokens.
+    """
+    if not rel or len(rel) > 240:
+        return False
+    if any(ch in _IMPLAUSIBLE_PATH_CHARS for ch in rel):
+        return False
+    parts = Path(rel).parts
+    if not parts or not all(part and part == part.strip()
+                            and part not in (".", "..") for part in parts):
+        return False
+    name = parts[-1]
+    if " " in name and "." not in name:
+        return False
+    return True
+
+
+def _wipe_refusal(rel: str) -> str:
+    """The shared refusal for a whole-file replacement to nothing."""
+    return (f"ERROR: refusing to overwrite {rel}: the replacement is empty, "
+            "which would erase the whole file -- every definition, export "
+            "and comment in it. An empty REPLACE is not how a file is "
+            f"emptied: to remove the file emit `DELETE_FILE: {rel}` (or a "
+            f"`--- FILE: {rel}` header with `<<<<<<< DELETE` / "
+            "`>>>>>>> DELETE` lines), or keep the file and make targeted "
+            "search/replace edits.")
+
+
+# A targeted (non-whole-file) edit that shrinks the file this hard is not a
+# surgical change: its SEARCH text must have matched most of the file to drop
+# that many lines, which is a whole-file rewrite wearing a targeted-edit
+# costume -- the exact shape a lost-head/tail fragment takes. Below these
+# floors ordinary large deletions stay allowed.
+_SHRINK_MIN_LINES = 40          # the file must be big enough to matter
+_SHRINK_DROP_RATIO = 2          # refuse when 2 * kept < original (drop > half)
+
+
+def unexpected_shrink_refusal(rel: str, before: str, after: str) -> str | None:
+    """Why a targeted edit that drops more than a safe fraction of a file
+    should be refused, or None when the shrink is acceptable (WP-8103).
+
+    A whole-file rewrite is guarded separately by ``fragment_refusal``; this
+    catches the non-whole-file twin: a SEARCH that matched a huge span and was
+    replaced by a fragment. A file that shrank to empty is the wipe guard's
+    job, and a deliberate large deletion is still possible with a LINES anchor
+    (the caller only invokes this for non-anchored SEARCH edits)."""
+    if not before.strip() or not after.strip():
+        return None
+    b_lines = [l for l in before.splitlines() if l.strip()]
+    a_lines = [l for l in after.splitlines() if l.strip()]
+    if len(b_lines) < _SHRINK_MIN_LINES:
+        return None
+    if _SHRINK_DROP_RATIO * len(a_lines) >= len(b_lines):
+        return None
+    return (f"ERROR: refusing to shrink {rel}: this edit deletes "
+            f"{len(b_lines) - len(a_lines)} of {len(b_lines)} non-blank "
+            "lines, which is a whole-file rewrite, not a targeted edit. "
+            "Keep the surrounding code and make a smaller search/replace "
+            "edit, or anchor a deliberate large deletion with "
+            "`--- FILE: <path> LINES <start>-<end>`.")
+
+
+def fragment_refusal(rel: str, original: str, new_text: str,
+                     task: str = "") -> str | None:
+    """Why replacing `original` with `new_text` looks like a fragment of a
+    partial read rather than a whole-file rewrite, or None when it is safe.
+    Shared by the `write` tool and the edit path's empty-SEARCH whole-file
+    replacement, so a model cannot dodge the guard by picking the other
+    shape. Two shrinking forms are refused when the file is big enough to
+    matter:
+
+      (1) a tiny fragment: the file has >= 20 non-blank lines and the new
+          content has < 10 (deepclitest: a 42-line module replaced by the
+          2-line helper the task asked to append);
+      (2) a window re-quote: the content shrinks the file by more than half
+          and every new line is a verbatim, in-order copy of the original
+          (the game-session PED-4 write), or it reuses original lines but
+          drops the file's first or last one (a lost head/tail fragment).
+
+    A genuine rewrite (no copied lines) still goes through, as does a full
+    re-quote that only deletes a line or two. Below the floor a shrink is
+    ordinary small-file editing and stays allowed. Two wipe forms are
+    refused at any size: a replacement with no content at all, and a JS/TS
+    rewrite that drops the file's entire export surface."""
+    old_ls = [l.strip() for l in original.splitlines() if l.strip()]
+    new_ls = [l.strip() for l in new_text.splitlines() if l.strip()]
+    # Every shrinking rule below is gated on `new_ls`, so an empty (or
+    # whitespace-only) replacement used to pass them all and wipe the file.
+    # A whole-file replacement to nothing is never an edit.
+    if old_ls and not new_ls:
+        return _wipe_refusal(rel)
+    # A JS/TS module whose replacement keeps content but drops EVERY export
+    # form breaks each importer (`does not provide an export named ...`)
+    # and each classic script reading the global. Targeted edits can still
+    # remove exports one at a time when the task really asks for it. This
+    # guard runs BEFORE the creative bypass so a .jsx/.tsx design rewrite
+    # keeps its export-surface protection.
+    if (new_ls and rel.lower().endswith(_JS_FAMILY_EXT)
+            and _EXPORT_FORM_RE.search(original)
+            and not _EXPORT_FORM_RE.search(new_text)):
+        return (f"ERROR: refusing to overwrite {rel}: the file exports "
+                "symbols (export / module.exports / window.*) but the "
+                "replacement has no exports at all -- every importer and "
+                "page script using them would break. Keep the export "
+                "surface in the rewrite, or remove individual exports "
+                "with targeted search/replace edits.")
+    # Creative/design bypass: a whole-file rewrite of a hand-authored page /
+    # stylesheet / doc, a creative task, or a restructure/replace brief is the
+    # requested outcome, not the signature of a partial read. The wipe refusal
+    # and the export guard above still apply; only the fragment heuristics
+    # below stand down.
+    from ..prompts import whole_rewrite_allowed
+    if whole_rewrite_allowed(task, rel):
+        return None
+    # A chunked write that stops early keeps most of the file's text but
+    # drops the definitions that lived in the tail (test_1a: a 182-line
+    # module written back as its first 120 lines passed the >half-shrink
+    # rule and deleted checkLanding, calculateScore, isGameOver and
+    # restart). If the new content is largely an in-order copy of the old
+    # and loses a top-level name, it is a fragment even when it is not a
+    # tiny one and the file did not shrink by half.
+    if new_ls and len(old_ls) >= 8:
+        lost = _defined_names(original) - _defined_names(new_text)
+        if lost:
+            probe = iter(old_ls)
+            copied = sum(1 for l in new_ls if l in probe)
+            if copied >= max(5, int(0.8 * len(new_ls))):
+                names = ", ".join(sorted(lost)[:4])
+                more = "" if len(lost) <= 4 else f" (+{len(lost) - 4} more)"
+                return (f"ERROR: refusing to overwrite {rel}: the new "
+                        f"content is an in-order copy of the file but drops "
+                        f"top-level definition(s) {names}{more} -- the "
+                        "signature of writing back only the first chunk you "
+                        "read (lost fragment). Keep the file and use "
+                        "targeted search/replace edits, or `append` the "
+                        "remaining lines.")
+    # A handful of lines is never a full-file rewrite of a real module:
+    # it is the fragment the model composed for its addition, not the
+    # file. (deepclitest: a 42-line module was replaced by the 2-line
+    # helper the task asked to append.)
+    if new_ls and len(old_ls) >= 20 and len(new_ls) < 10:
+        return (f"ERROR: refusing to overwrite {rel}: your content has only "
+                f"{len(new_ls)} non-blank lines but the file has "
+                f"{len(old_ls)} -- that is a fragment, not a whole file. "
+                "Keep the existing file and add your lines with a "
+                "search/replace edit block (or `append` for the end of "
+                "the file).")
+    # The floor for a head/tail loss is lower than the window re-quote
+    # floor: test_1a's 7-line README was written back as its 2-line
+    # Changelog tail, which is data loss even though the file is small.
+    if new_ls and len(old_ls) >= 5 and 2 * len(new_ls) < len(old_ls):
+        shared_small = set(old_ls) & set(new_ls)
+        keeps_ends_small = old_ls[0] in new_ls and old_ls[-1] in new_ls
+        if shared_small and not keeps_ends_small:
+            return (f"ERROR: refusing to overwrite {rel}: your content has "
+                    f"{len(new_ls)} non-blank lines but the file has "
+                    f"{len(old_ls)}, reuses text from the file, and drops "
+                    "its beginning or end -- the signature of a lost "
+                    "fragment, which would erase the lines you never "
+                    "included. Make a targeted search/replace edit "
+                    "instead. If you truly mean to shrink the whole file, "
+                    "read it completely and rewrite it without copying "
+                    "pieces of the old text.")
+    if new_ls and len(old_ls) >= 8 and 2 * len(new_ls) < len(old_ls):
+        probe = iter(old_ls)
+        if all(l in probe for l in new_ls):
+            return (f"ERROR: refusing to overwrite {rel}: your content has "
+                    f"{len(new_ls)} non-blank lines but the file has "
+                    f"{len(old_ls)}, and every one of your lines is a "
+                    "verbatim copy from the file in order -- the signature "
+                    "of rewriting a file from a PARTIAL read, which would "
+                    "erase the lines you never saw. Make a targeted "
+                    "search/replace edit instead. If you truly mean to "
+                    "shrink this file, `read` it completely first so your "
+                    "new content can differ from what you keep.")
+        shared = set(old_ls) & set(new_ls)
+        keeps_ends = old_ls[0] in new_ls and old_ls[-1] in new_ls
+        if shared and not keeps_ends:
+            return (f"ERROR: refusing to overwrite {rel}: your content has "
+                    f"{len(new_ls)} non-blank lines but the file has "
+                    f"{len(old_ls)}, reuses text from the file, and drops "
+                    "its beginning or end -- the signature of a lost "
+                    "fragment, which would erase the lines you never "
+                    "included. Make a targeted search/replace edit "
+                    "instead. If you truly mean to shrink the whole file, "
+                    "read it completely and rewrite it without copying "
+                    "pieces of the old text.")
+    return None
