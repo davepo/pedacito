@@ -399,8 +399,11 @@ def test_gui_image_dialog_has_preset_and_2x2_tile_preview():
     static = ROOT / "pedacito" / "gui" / "static"
     app_js = (static / "app.js").read_text(encoding="utf-8")
     app_css = (static / "app.css").read_text(encoding="utf-8")
-    gui_py = (ROOT / "pedacito" / "gui" / "server.py").read_text(
-        encoding="utf-8")
+    gui_dir = ROOT / "pedacito" / "gui"
+    gui_sources = [gui_dir / "server.py",
+                   *sorted((gui_dir / "routes").glob("*.py"))]
+    gui_py = "\n".join(path.read_text(encoding="utf-8")
+                       for path in gui_sources)
 
     assert "imgGenPreset" in app_js
     assert "gui.image.preset_seamless" in app_js
