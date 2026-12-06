@@ -1,4 +1,13 @@
-"""Backwards-compatible re-export shim for the two-phase Agent and its helpers."""
+"""Backwards-compatible re-export shim for the two-phase Agent and its helpers.
+
+WP-8204b: the documented public contract of this facade is ``__all__`` (at the
+bottom of this module). Every name in ``__all__`` is an intentional public
+re-export and resolves at import time; ``tests/test_shim_contracts_v082.py``
+enforces the contract. Private ``_`` re-exports, stdlib seams (``time`` etc.)
+and the sibling-module aliases remain importable for backwards compatibility
+(tests and monkeypatching rely on them) but are not part of the public
+contract and are intentionally excluded from ``__all__``.
+"""
 
 from __future__ import annotations
 
@@ -159,3 +168,51 @@ from .loop.repair import (
 from .loop.agent_core import (
     Agent as Agent,
 )
+
+# WP-8204b: documented public contract. Private compatibility re-exports above
+# stay importable but are intentionally excluded from __all__.
+__all__ = [
+    # agent core
+    "Agent",
+    # config helpers
+    "atomic_edits_enabled",
+    "is_hosted",
+    # edits API
+    "Result",
+    "apply_edits",
+    "apply_edits_atomic",
+    "locate",
+    "malformed_blocks",
+    "parse_edits",
+    # llm compatibility
+    "CancelledError",
+    "IMAGE_TOKENS_ESTIMATE",
+    "LLMError",
+    "estimate_messages",
+    "estimate_tokens",
+    # tool dispatch
+    "TOOL_HELP",
+    "dispatch",
+    "mcp_injection",
+    "schema_for",
+    # loop evidence helpers
+    "EvidenceSpan",
+    "EvidenceStore",
+    "sha256_text",
+    # gather prompt constants and few-shot helpers
+    "CARDS_HINT",
+    "DIRS_HINT",
+    "FEWSHOT_HEADER",
+    "FEWSHOT_USER0_READ_LINES",
+    "FLAT_HINT",
+    "GATHER_BASE",
+    "RANKED_HINT",
+    "fewshot_actions",
+    "fewshot_block",
+    "fewshot_enabled",
+    # answer prompt constants and edit-intent parsing
+    "ANSWER_SYSTEM",
+    "EDIT_FORMAT",
+    "INCREMENTAL_INTENT_SYSTEM",
+    "parse_edit_intents",
+]

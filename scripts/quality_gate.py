@@ -49,6 +49,12 @@ _VULTURE_LINE_RE = re.compile(
     r"'(?P<name>[A-Za-z_]\w*)'"
 )
 
+# WP-8204b: categorized allowlist schema (v2). The union of all sections is
+# flattened back into the legacy 'modules'/'symbols' views for the sweep.
+_ALLOWLIST_CATEGORIES = ("public_api", "dynamic_cli_entrypoint", "test_helper")
+_ALLOWLIST_MODULE_KEY_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+_ALLOWLIST_SYMBOL_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_/]*\.py::[A-Za-z_]\w*")
+
 
 def load_perf_budget(path: Path = DEFAULT_BUDGET_PATH) -> dict[str, Any]:
     """Load and validate perf_budget.json."""
@@ -83,18 +89,102 @@ def load_perf_budget(path: Path = DEFAULT_BUDGET_PATH) -> dict[str, Any]:
     return data
 
 
+def _allowlist_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """json object_pairs_hook that rejects duplicate keys within one object
+    (plain json.loads would silently keep only the last occurrence)."""
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"dead_code_allowlist.json has duplicate key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _validate_allowlist_entries(
+    modules: Any, symbols: Any, where: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate one allowlist section's 'modules'/'symbols' entry dicts."""
+    if not isinstance(modules, dict) or not isinstance(symbols, dict):
+        raise ValueError(f"{where} must define 'modules' and 'symbols' dicts")
+    for key, reason in modules.items():
+        if not isinstance(key, str) or not _ALLOWLIST_MODULE_KEY_RE.fullmatch(key):
+            raise ValueError(f"{where} has invalid module key: {key!r}")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(f"{where} module {key!r} needs a non-empty reason string")
+    for key, reason in symbols.items():
+        if not isinstance(key, str) or not _ALLOWLIST_SYMBOL_KEY_RE.fullmatch(key):
+            raise ValueError(
+                f"{where} has invalid symbol key: {key!r} (expected 'path/to/file.py::name')"
+            )
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(f"{where} symbol {key!r} needs a non-empty reason string")
+    return modules, symbols
+
+
 def load_dead_code_allowlist(
     path: Path = DEFAULT_ALLOWLIST_PATH,
 ) -> dict[str, Any]:
-    """Load and validate scripts/dead_code_allowlist.json."""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("schema_version") != 1:
-        raise ValueError("dead_code_allowlist.json must have schema_version == 1")
-    modules = data.get("modules")
-    symbols = data.get("symbols")
-    if not isinstance(modules, dict) or not isinstance(symbols, dict):
-        raise ValueError("dead_code_allowlist.json must define 'modules' and 'symbols' dicts")
-    return data
+    """Load and validate scripts/dead_code_allowlist.json.
+
+    Schema v1 (legacy): flat top-level 'modules' and 'symbols' dicts, accepted
+    unchanged for backwards compatibility. Schema v2 (WP-8204b): a 'categories'
+    object with the required sections 'public_api', 'dynamic_cli_entrypoint'
+    and 'test_helper', each holding optional 'modules'/'symbols' dicts with
+    documented reasons and no entries duplicated across sections. For v2 the
+    returned dict also exposes merged flat 'modules'/'symbols' views so
+    existing consumers (check_dead_code, vulture bypass) keep working.
+    """
+    data = json.loads(
+        Path(path).read_text(encoding="utf-8"),
+        object_pairs_hook=_allowlist_object_pairs,
+    )
+    if not isinstance(data, dict):
+        raise ValueError("dead_code_allowlist.json must be a JSON object")
+    version = data.get("schema_version")
+    if version == 1:
+        modules = data.get("modules")
+        symbols = data.get("symbols")
+        if not isinstance(modules, dict) or not isinstance(symbols, dict):
+            raise ValueError("dead_code_allowlist.json must define 'modules' and 'symbols' dicts")
+        return data
+    if version != 2:
+        raise ValueError("dead_code_allowlist.json must have schema_version == 1 or 2")
+    categories = data.get("categories")
+    if not isinstance(categories, dict):
+        raise ValueError("dead_code_allowlist.json schema v2 requires a 'categories' object")
+    missing = [c for c in _ALLOWLIST_CATEGORIES if c not in categories]
+    if missing:
+        raise ValueError(
+            f"dead_code_allowlist.json missing required categories: {', '.join(missing)}"
+        )
+    unknown = sorted(set(categories) - set(_ALLOWLIST_CATEGORIES))
+    if unknown:
+        raise ValueError(
+            f"dead_code_allowlist.json has unknown categories: {', '.join(unknown)}"
+        )
+    flat_modules: dict[str, Any] = {}
+    flat_symbols: dict[str, Any] = {}
+    for cat in _ALLOWLIST_CATEGORIES:
+        section = categories[cat]
+        if not isinstance(section, dict):
+            raise ValueError(f"dead_code_allowlist.json category {cat!r} must be an object")
+        extra = sorted(set(section) - {"modules", "symbols"})
+        if extra:
+            raise ValueError(
+                f"dead_code_allowlist.json category {cat!r} has unknown keys: {', '.join(extra)}"
+            )
+        modules, symbols = _validate_allowlist_entries(
+            section.get("modules", {}), section.get("symbols", {}), f"category {cat!r}"
+        )
+        for key, reason in modules.items():
+            if key in flat_modules:
+                raise ValueError(f"module {key!r} is allowlisted in multiple categories")
+            flat_modules[key] = reason
+        for key, reason in symbols.items():
+            if key in flat_symbols:
+                raise ValueError(f"symbol {key!r} is allowlisted in multiple categories")
+            flat_symbols[key] = reason
+    return {**data, "modules": flat_modules, "symbols": flat_symbols}
 
 
 def _resolve_import_module(
@@ -228,6 +318,18 @@ def check_dead_code(
     allowlist = load_dead_code_allowlist(allow_path)
     allow_modules = set(allowlist.get("modules", {}).keys())
     allow_symbols = set(allowlist.get("symbols", {}).keys())
+    categories = allowlist.get("categories")
+    category_counts = (
+        {
+            cat: {
+                "modules": len(sec.get("modules", {})),
+                "symbols": len(sec.get("symbols", {})),
+            }
+            for cat, sec in categories.items()
+        }
+        if isinstance(categories, dict)
+        else None
+    )
 
     pkg_dir = root / pkg_name
     if not pkg_dir.is_dir():
@@ -466,6 +568,7 @@ def check_dead_code(
         "scanned_files": len(py_files),
         "allowlisted_modules": len(allow_modules),
         "allowlisted_symbols": len(allow_symbols),
+        "allowlist_categories": category_counts,
         "unreachable_modules": unreachable_modules,
         "unreachable_symbols": unreachable_symbols,
         "vulture": vulture_res,
@@ -1137,6 +1240,12 @@ def _print_human(results: dict[str, Any]) -> None:
             f"allowlisted_modules={dc['allowlisted_modules']}, "
             f"allowlisted_symbols={dc['allowlisted_symbols']})"
         )
+        if dc.get("allowlist_categories"):
+            breakdown = ", ".join(
+                f"{cat}={counts['modules']}m/{counts['symbols']}s"
+                for cat, counts in dc["allowlist_categories"].items()
+            )
+            print(f"  allowlist categories: {breakdown}")
         for mod in dc["unreachable_modules"]:
             print(f"  unreachable module: {mod['module']} ({mod['file']})")
         for sym in dc["unreachable_symbols"]:
