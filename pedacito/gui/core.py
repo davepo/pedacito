@@ -925,10 +925,13 @@ class State:
         except (OSError, ValueError):
             data = {}
         if isinstance(data, dict):
-            for key in ("gui_theme", "language"):
+            for key in ("gui_theme", "language", "gui_high_contrast"):
                 for container in (data.get("universal"), data):
                     if isinstance(container, dict):
                         val = container.get(key)
+                        if isinstance(val, bool) and key == "gui_high_contrast":
+                            prefs[key] = "true" if val else "false"
+                            break
                         if isinstance(val, str) and val.strip():
                             prefs[key] = val.strip().lower()
                             break
@@ -1008,6 +1011,21 @@ class State:
         if raw in valid_schemes:
             return raw
         return self._themes_json_css_scheme() or "slate"
+
+    def user_high_contrast(self) -> bool:
+        """The saved `gui_high_contrast`, read like `user_theme()`: the loaded
+        config when there is one, else USER_CONFIG through the same
+        (mtime, size) cache, so a polling /api/state never re-parses disk."""
+        with self.lock:
+            cfg = self.cfg
+        if cfg is not None:
+            return bool(getattr(cfg, "gui_high_contrast", False))
+        try:
+            st = USER_CONFIG.stat()
+        except OSError:
+            return False
+        return self._raw_user_prefs((st.st_mtime_ns, st.st_size)).get(
+            "gui_high_contrast", "") == "true"
 
     def user_language(self) -> str:
         """The saved `language`, even with no project open or when full
@@ -2574,6 +2592,7 @@ class State:
         live job buffers to their newest `MAX_LITE_LIVE_CHARS` tail."""
         theme = self.user_theme()       # disk read/cache outside the lock
         lang = self.user_language()     # disk read/cache outside the lock
+        high_contrast = self.user_high_contrast()
         # Live GPU-lease wait state: read OUTSIDE `self.lock` (it takes the
         # lease manager's own condition lock), then ship a JSON-safe copy.
         lease_info = self.lease_wait_state()
@@ -2783,6 +2802,7 @@ class State:
                                 "max_concurrency")},
                 "json_mode": cfg.json_mode if cfg else "",
                 "gui_theme": theme,
+                "gui_high_contrast": high_contrast,
                 "language": lang,
                 "llm_reply_language": (
                     str(getattr(cfg, "llm_reply_language", "match_ui")

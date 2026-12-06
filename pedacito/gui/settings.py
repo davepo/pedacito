@@ -189,6 +189,13 @@ FIELD_META: dict[str, FieldMeta] = {
         label="Captain Picard Mode (\"Make it so.\")",
         description="Cosmetic Captain Picard Mode: relabels GUI/TUI submit, "
                     "OK, Save, Apply, Run, and Commit buttons to 'Make it so.'"),
+    "gui_high_contrast": FieldMeta(
+        label="High Contrast (WCAG AAA)",
+        description="Universal high contrast for every theme, in the GUI and the "
+                    "TUI: surfaces move to black or white and each text color "
+                    "reaches 7:1 against them, borders reach 3:1, and focus "
+                    "outlines get a 2px ring. Cosmetic; the Theme Manager toggle "
+                    "writes the same setting."),
     "show_update_reminder": FieldMeta(
         label="Show Active-Development Update Reminder",
         description="Show a concise active-development update reminder on "

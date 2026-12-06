@@ -392,11 +392,23 @@
         save({ file: 'user', profile: null, changes: { picard_mode: on }, removes: [] }, '/api/settings/set',
           on ? t('settings.picard_on', null, 'Captain Picard Mode: Make it so.') : t('settings.picard_off', null, 'Captain Picard Mode: OFF'));
       } });
+    var hcVal = !!((d.resolved && d.resolved.gui_high_contrast && d.resolved.gui_high_contrast.value) || (PDC.S && PDC.S.status && PDC.S.status.gui_high_contrast));
+    var hcChk = h('input', { type: 'checkbox', checked: hcVal,
+      onchange: function (e) {
+        var on = !!e.target.checked;
+        if (!PDC.setHighContrast) return;
+        PDC.setHighContrast(on).then(function (j) {
+          if (!j || !j.ok) { hcChk.checked = !on; if (PDC.toast) PDC.toast(t('settings.high_contrast_failed', null, 'Could not change high contrast.'), true); return; }
+          if (PDC.toast) PDC.toast(on ? t('settings.high_contrast_on', null, 'High contrast on: WCAG AAA for every theme.') : t('settings.high_contrast_off', null, 'High contrast off.'));
+        });
+      } });
     body.appendChild(h('div', { class: 'row small-text', style: 'margin:0 0 10px;gap:8px;flex-wrap:wrap' },
       h('span', { class: 'muted', text: t('settings.language', null, 'Interface language') + ':' }), langSel,
       h('span', { class: 'muted', text: t('settings.llm_reply_language', null, 'Model reply language') + ':' }), replySel,
       h('label', { class: 'chk', title: t('settings.picard_mode_hint', null, "Cosmetic Captain Picard Mode: relabels GUI/TUI submit, OK, Save, Apply, Run, and Commit buttons to 'Make it so.'") },
         picardChk, ' ', t('settings.picard_mode', null, 'Captain Picard Mode')),
+      h('label', { class: 'chk', title: t('settings.high_contrast_hint', null, 'WCAG AAA contrast for any theme: text 7:1, borders 3:1, crisp focus rings. Also applies in the TUI.') },
+        hcChk, ' ', t('settings.high_contrast', null, 'High contrast (WCAG AAA)')),
       h('span', { class: 'muted', style: 'margin-left:auto', text: t('settings.quick_links', null, 'Quick links:') }),
       h('button', { class: 'ghost small', text: t('gui.menu.skills', null, 'Skills library & creator\u2026'),
         title: t('gui.menu.skills_title', null, 'browse built-in, user and project skills; write or auto-draft custom ones'),

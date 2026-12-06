@@ -20,6 +20,7 @@ from .. import fileio
 from .. import i18n
 from .. import imagegen
 from .. import providers
+from .. import themes as themes_mod
 from .._lazy import LazyModule
 from ..config import USER_CONFIG, ConfigError
 from . import settings
@@ -232,12 +233,14 @@ def apply_changes(which: str, profile: str | None, changes: dict,
     new = settings.set_values(text, _changes_clean(changes), removes,
                               profile=profile or None)
     write_config(path, new)
+    if which == "user" and not profile and "gui_high_contrast" in changes:
+        themes_mod.set_high_contrast(bool(changes["gui_high_contrast"]))
     with STATE.lock:
         STATE._user_cfg_stamp = None
         STATE._user_raw_prefs = None
         STATE._global_cfg_stamp = None
         if STATE.cfg is not None and not profile:
-            for k in ("picard_mode", "show_update_reminder"):
+            for k in ("picard_mode", "show_update_reminder", "gui_high_contrast"):
                 if k in changes:
                     setattr(STATE.cfg, k, bool(changes[k]))
                 elif k in removes:
@@ -702,8 +705,33 @@ def save_theme(name: str) -> dict:
         STATE._user_cfg_stamp = None
         STATE._user_raw_prefs = None
         STATE._global_cfg_stamp = None
+    # gui_theme is the single source for a built-in scheme; themes.json mirrors
+    # it so the TUI's `/theme` and the GUI agree on the same palette name.
+    try:
+        themes_mod.set_active_theme(name)
+    except (ValueError, OSError):
+        pass
     return {"gui_theme": name, "themes": themes, "persisted": True,
             "created": created}
+
+
+def save_high_contrast(on: bool) -> dict:
+    """Persist `gui_high_contrast` in the user config and the shared
+    `themes.json` flag, so the TUI follows the same toggle. Cosmetic: nothing
+    is reloaded or restarted."""
+    value = bool(on)
+    created = not USER_CONFIG.exists()
+    text = _read_text(USER_CONFIG) if not created else config_mod.TEMPLATE
+    write_config(USER_CONFIG, settings.set_values(text, {"gui_high_contrast": value}))
+    with STATE.lock:
+        for cfg in (STATE.cfg, STATE._user_cfg, STATE._global_cfg):
+            if cfg is not None:
+                cfg.gui_high_contrast = value
+        STATE._user_cfg_stamp = None
+        STATE._user_raw_prefs = None
+        STATE._global_cfg_stamp = None
+    themes_mod.set_high_contrast(value)
+    return {"gui_high_contrast": value, "persisted": True, "created": created}
 
 
 def save_language(lang: str) -> dict:

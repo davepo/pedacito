@@ -671,7 +671,11 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 #securityNotice { display: flex; flex-direction: column; gap: 6px;
   padding: 8px 12px; border-bottom: 1px solid var(--warning);
   background: color-mix(in srgb, var(--warning) 14%, var(--surface));
-  color: var(--text); font-size: 12px; flex: none; }
+  color: var(--text); font-size: 12px; flex: none;
+  /* Capped so a long finding list scrolls inside the notice instead of
+     pushing the composer (#sendBtn) and the telemetry footer off screen. */
+  max-height: 30vh; overflow: auto; overscroll-behavior: contain;
+  position: relative; z-index: 3; }
 #securityNotice .security-head { display: flex; align-items: center;
   gap: 8px; flex-wrap: wrap; font-weight: 700; color: var(--warning); }
 #securityNotice .security-head .grow { flex: 1; color: var(--text);
@@ -792,7 +796,7 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
   background: var(--border); transition: background .12s; }
 .composer-resizer:hover::after, .composer-resizer.dragging::after { background: var(--accent); }
 #composerBtns { display: flex; flex-wrap: wrap; row-gap: 6px; column-gap: 8px; align-items: center;
-  flex: none; position: sticky; bottom: 0; z-index: 5;
+  flex: none; position: sticky; bottom: 0; z-index: 7;
   background: var(--surface-alt); padding-top: 4px; }
 #composerBtns .composer-toggle { flex: none; padding: 3px 9px; font-size: 11.5px; }
 #composerBtns #sendBtn { margin-left: auto; min-width: 92px; }
@@ -1725,7 +1729,7 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 /* The live telemetry footer: one dense row under the workspace, click to
    unfold the drawer. The context bar fills green -> amber -> red. */
 #telemetryBar { flex: none; border-top: 1px solid var(--border);
-  background: var(--surface); font-size: 11.5px; }
+  background: var(--surface); font-size: 11.5px; position: relative; z-index: 4; }
 .tele-row { display: flex; align-items: center; gap: 12px; flex-wrap: nowrap; overflow-x: auto;
   padding: 4px 12px; cursor: pointer; user-select: none; }
 .tele-row > * { flex: none; }
@@ -1935,3 +1939,26 @@ body[data-popout="1"] #popout { display: flex; flex: 1 1 0; min-height: 0;
   letter-spacing: .8px; color: var(--muted); flex: none; }
 #popout .popout-body { flex: 1 1 0; min-height: 0; overflow-y: auto; padding: 10px 12px; }
 #popout .review-pane { flex: 1 1 0; min-height: 0; }
+
+/* ------------------------------------- universal high contrast (WCAG AAA) --
+ * html[data-high-contrast="true"] is set for ANY theme (app.js
+ * applyHighContrast). The inline ten-token overlay carries the 7:1 text and
+ * 3:1 border colors; these rules strip decoration (gradients, translucent
+ * mixes, shadows) and draw crisp 2px focus rings. */
+html[data-high-contrast="true"] { --accent-soft: var(--surface-alt) !important; }
+html[data-high-contrast="true"] *,
+html[data-high-contrast="true"] *::before,
+html[data-high-contrast="true"] *::after {
+  background-image: none !important; box-shadow: none !important;
+  text-shadow: none !important; }
+html[data-high-contrast="true"] button,
+html[data-high-contrast="true"] input,
+html[data-high-contrast="true"] select,
+html[data-high-contrast="true"] textarea {
+  border-color: var(--border) !important; }
+html[data-high-contrast="true"] #securityNotice,
+html[data-high-contrast="true"] #rateLimitCard,
+html[data-high-contrast="true"] #updateNotice {
+  background: var(--surface) !important; }
+html[data-high-contrast="true"] :focus-visible {
+  outline: 2px solid var(--accent) !important; outline-offset: 2px !important; }

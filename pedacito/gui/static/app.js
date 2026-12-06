@@ -531,6 +531,7 @@ function persistSessionDrafts() {
 
 const S = {
   status: {},
+  statusLoaded: false,                    // false until the first /api/state lands
   activeSessionId: GUI_DEFAULT_SESSION,   // the tab this page shows
   guiSessions: [],                        // open tabs: /api/state gui_sessions rows
   sessionDrafts: readSessionDrafts(),     // session id -> unsent composer text
@@ -875,6 +876,7 @@ function adoptNewProject(root) {
 function applyStatus(s) {
   const prev = S.status;
   S.status = s;
+  S.statusLoaded = true;
   if (PDC.syncSettingsFromState) PDC.syncSettingsFromState(s);
   if (Array.isArray(s.gui_sessions)) S.guiSessions = s.gui_sessions;
   if (prev && prev.root !== s.root && S.pinned.length) S.pinned = [];
@@ -957,6 +959,11 @@ function applyStatus(s) {
     const follow = lastServerTheme === null ? local === 'slate' : true;
     if (follow) applyTheme(s.gui_theme, false);
     lastServerTheme = s.gui_theme;
+    if (s.gui_high_contrast === true) loadActiveTheme();   // applyTheme cleared the overlay
+  }
+  if (s.gui_high_contrast !== lastServerHighContrast) {
+    lastServerHighContrast = s.gui_high_contrast;
+    loadActiveTheme();
   }
   if (s.needs_setup && !sessionStorage.getItem('pedacito_setup_shown')) {
     sessionStorage.setItem('pedacito_setup_shown', '1');
@@ -2504,6 +2511,7 @@ function isCssScheme(name) { return CSS_SCHEMES.indexOf(name) >= 0; }
 // cosmetic, so the project is never reloaded for it. If the write fails (no
 // user config file yet, server gone), the choice stays browser-local.
 let lastServerTheme = null;
+let lastServerHighContrast = null;
 function applyTheme(t, userPick) {
   if (!t) return;
   // A CSS-native scheme is taking over: drop any engine inline tokens and
@@ -2608,6 +2616,27 @@ function clearThemeTokens() {
 // Theme Manager pick/save/delete, which always switches to the engine palette.
 function applyThemePayload(payload, explicitEngine) {
   if (!payload || !payload.themes) return;
+  paintThemePayload(payload, explicitEngine);
+  applyHighContrast(payload);
+}
+
+// The universal high-contrast mode (WCAG AAA). The server computes the
+// transformed ten tokens for the active palette; they are laid over whatever
+// paint the palette chose, so CSS-native schemes get the same treatment.
+// Off means the attribute and the overlay are both removed.
+function applyHighContrast(payload) {
+  const root = document.documentElement;
+  if (!payload.high_contrast) {
+    root.removeAttribute('data-high-contrast');
+    return;
+  }
+  root.setAttribute('data-high-contrast', 'true');
+  const painted = root.dataset.themeName || '';
+  const tokens = (payload.high_contrast_tokens || {})[painted];
+  if (tokens) applyThemeTokens(tokens, painted);
+}
+
+function paintThemePayload(payload, explicitEngine) {
   const active = payload.active_theme;
   const tokens = payload.themes[active];
   if (!tokens) return;
@@ -2634,15 +2663,20 @@ function applyThemePayload(payload, explicitEngine) {
   // so let their app.css blocks paint the full palette instead of the
   // flattened token derivation; only custom palettes use inline tokens.
   if (isCssScheme(active)) {
+    // A CSS-native selection paints the saved gui_theme, the same scheme the
+    // Theme Manager labels Active, unless an explicit engine pick says otherwise.
+    const css = (!explicitEngine && isCssScheme(payload.gui_theme)) ? payload.gui_theme : active;
     clearThemeTokens();
-    if (active === 'slate') document.documentElement.removeAttribute('data-theme');
-    else document.documentElement.setAttribute('data-theme', active);
+    if (css === 'slate') document.documentElement.removeAttribute('data-theme');
+    else document.documentElement.setAttribute('data-theme', css);
+    document.documentElement.dataset.themeName = css;
+    try { localStorage.setItem('pedacito_theme', css); } catch (err) {}
   } else {
     applyThemeTokens(tokens, active);
     document.documentElement.removeAttribute('data-theme');
+    document.documentElement.dataset.themeName = active;
+    try { localStorage.setItem('pedacito_theme', active); } catch (err) {}
   }
-  document.documentElement.dataset.themeName = active;
-  try { localStorage.setItem('pedacito_theme', active); } catch (err) {}
 }
 
 function loadActiveTheme() {
@@ -2651,6 +2685,19 @@ function loadActiveTheme() {
     return j;
   }).catch(() => null);
 }
+
+// Turn the universal high-contrast mode on or off (config + shared themes.json
+// flag, via the server), repaint, and resync the state poll.
+function setHighContrast(on) {
+  return PDC.api('/api/themes/high-contrast', { on: !!on }).then((j) => {
+    if (j && j.ok) {
+      applyThemePayload(j);
+      if (PDC.refreshState) PDC.refreshState();
+    }
+    return j;
+  }).catch(() => null);
+}
+PDC.setHighContrast = setHighContrast;
 
 function expandThemeHex(value) {
   let text = String(value || '').trim();
@@ -2690,8 +2737,10 @@ function showThemeManager(initial) {
           : (isCssScheme(initial.active_theme) ? 'css' : 'engine'))),
     cssActive: '',
   };
+  // gui_theme (the server's saved scheme) labels the CSS-native Active pill.
   st.cssActive = st.mode === 'css'
-    ? (marker0 || attr0 || initial.active_theme || 'slate') : '';
+    ? (isCssScheme(initial.gui_theme) ? initial.gui_theme
+      : (marker0 || attr0 || initial.active_theme || 'slate')) : '';
   const grid = h('div', { class: 'theme-grid', id: 'themeGrid' });
   const editor = h('div', { class: 'theme-editor' });
   const status = h('div', { class: 'theme-status', id: 'themeStatus' });
@@ -2899,11 +2948,31 @@ function showThemeManager(initial) {
       }
     } });
 
+  const hcChk = h('input', { type: 'checkbox', id: 'themeHighContrast',
+    checked: !!initial.high_contrast });
+  hcChk.addEventListener('change', () => {
+    const on = !!hcChk.checked;
+    say(on ? 'Turning on high contrast\u2026' : 'Turning off high contrast\u2026');
+    setHighContrast(on).then((j) => {
+      if (!j || !j.ok) {
+        hcChk.checked = !on;
+        say((j && j.detail) || 'Could not change high contrast.', 'err');
+        return;
+      }
+      st.themes = j.themes || st.themes;
+      applyThemePayload(j, st.mode === 'engine');
+      say('High contrast ' + (on ? 'on' : 'off') + ' \u2014 WCAG AAA for every theme.', 'ok');
+    });
+  });
+  const hcRow = h('label', { class: 'chk theme-hc', title: 'WCAG AAA contrast for any theme (GUI and TUI)' },
+    hcChk, ' ', PDC.t('gui.theme.high_contrast', null, 'High contrast (WCAG AAA)'));
+
   const content = h('div', {},
     h('div', { class: 'theme-hint',
       text: 'GUI schemes paint their full crafted palette and save as gui_theme. '
         + 'Presets and custom palettes are shared with the terminal TUI. '
         + 'Edit any of the ten colors for a live preview.' }),
+    hcRow,
     grid,
     h('div', { class: 'theme-hint', text: 'Active palette \u2014 ten shared tokens' }),
     editor,
@@ -2918,8 +2987,9 @@ function showThemeManager(initial) {
   renderGrid();
   if (!st.builtin.has(selected)) nameInp.value = selected;
   delBtn.disabled = st.builtin.has(selected);
-  if (st.project) say('Active: ' + st.active + ' (project override)', 'ok');
-  else say('Active: ' + st.active, 'ok');
+  const activeName = st.mode === 'css' && st.cssActive ? st.cssActive : st.active;
+  if (st.project) say('Active: ' + activeName + ' (project override)', 'ok');
+  else say('Active: ' + activeName, 'ok');
 }
 PDC.openThemes = openThemeManager;
 
@@ -4091,7 +4161,9 @@ function TopBar() {
                                        : PDC.t('gui.thinking_on_title', null, 'thinking is allowed (disable_thinking = false) \u2014 turn it off in Settings \u2192 Profiles')}>${s.disable_thinking ? PDC.t('gui.no_think', null, 'no-think') : PDC.t('gui.thinking', null, 'thinking')}</span>` : null}
         </span>
         <${HardwareBadge} />
-        ${!s.root ? html`<span class="chip" id="workspaceChip"
+        ${!S.statusLoaded ? html`<span class="chip" id="workspaceChip" aria-live="polite">
+          <b>${PDC.t('gui.opening_workspace', null, 'Opening workspace\u2026')}</b>
+        </span>` : !s.root ? html`<span class="chip" id="workspaceChip"
               title=${PDC.t('gui.scratchpad_title', null, 'Questions run on the selected profile in a scratchpad until you open or create a project')}>
           <b>${PDC.t('gui.scratchpad_label', null, s.workspace_label || 'Workspace: Scratchpad (no project open)')}</b>
         </span>` : null}
@@ -4476,7 +4548,10 @@ function WorkspacePane() {
                     onClick=${() => setWsTab(k)}>${lbl}</button>`)}
         </div>
         <span class="muted small-text grow ws-sub">
-          ${tab === 'files' ? (s.root ? PDC.fmtInt(S.ws.indexed.length) + ' of ' + PDC.fmtInt(all.length) + ' files indexed' : 'no project open')
+          ${tab === 'files' ? (!S.statusLoaded ? PDC.t('gui.opening_workspace', null, 'Opening workspace\u2026')
+            : !s.root ? 'no project open'
+            : S.ws.loading ? PDC.t('gui.indexing_files', { n: PDC.fmtInt(all.length) }, 'indexing {n} files\u2026')
+            : PDC.fmtInt(S.ws.indexed.length) + ' of ' + PDC.fmtInt(all.length) + ' files indexed')
           : tab === 'backups' ? 'undo a Task/Edit or Auto write'
           : tab === 'runner' ? 'preview + one-click commands'
           : tab === 'prompt' ? PDC.t('gui.prompt.subtitle', null, 'read-only \\u00b7 hashes and counts, no prompt text')
@@ -4499,7 +4574,8 @@ function WorkspacePane() {
           <button class="small" disabled=${S.ws.loading || !s.root} title="rescan the project folder"
                   onClick=${() => loadFiles(true)}>\u27F3</button>
         </div>
-        ${!s.root ? html`<div class="tip">Open a project to browse its files.</div>`
+        ${!S.statusLoaded ? html`<div class="tip">${PDC.t('gui.opening_workspace', null, 'Opening workspace\u2026')}</div>`
+        : !s.root ? html`<div class="tip">Open a project to browse its files.</div>`
         : S.ws.loading && !all.length ? html`<div class="tip">Scanning the workspace\u2026</div>`
         : !shown.length ? html`<div class="tip">${all.length ? 'No file matches the filter.' : 'No files found.'}</div>`
         : html`<div class="ws-list">${shown.map(fileRow)}</div>`}

@@ -149,6 +149,10 @@ and the Theme Manager's scheme pills both write it. A browser with no `gui_theme
 follows the theme selected in the Theme Manager or the TUI (`themes.json`); custom palettes are
 stored there too. A saved preference naming a removed legacy preset falls back to `slate`.
 
+The Active label in the Theme Manager follows `gui_theme` whenever a CSS-native scheme is painted; a `/theme` pick in the TUI cannot relabel it.
+
+**High contrast (any theme).** `gui_high_contrast = true` (or the High Contrast toggle in Settings or the Theme Manager, or `/theme high-contrast on` in the TUI) applies a WCAG AAA transform to the active palette: the surfaces move toward black or white, every text color (`text`, `muted`, `accent`, `success`, `warning`, `danger`) reaches 7:1 against all three surfaces, the border reaches 3:1, and focus rings become a crisp 2px outline. The TUI reads the same toggle from `themes.json`, so both interfaces agree.
+
 ### Create a custom scheme
 
 Custom schemes live in `themes.json`, beside your user config. You can create one from the GUI's
@@ -1508,6 +1512,7 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `reasoning_effort` | `"default"` | `default` sends no field. `off`, `minimal`, `low`, `medium`, `high` and `max` are forwarded as `reasoning_effort` on models that expose it; the effective level never exceeds `max_effort_level`. |
 | `max_effort_level` | `"high"` | Strict ceiling (`off`, `minimal`, `low`, `medium`, `high`, `max`) applied to CLI `--effort`, inline `model:effort` and UI effort requests. A higher request is clamped down to it. |
 | `gui_theme` | `"slate"` | Colour scheme of `pedacito gui`. Unknown names fall back to the built-in default. See [Color schemes](#color-schemes). |
+| `gui_high_contrast` | `false` | WCAG AAA high contrast (text 7:1, borders 3:1) for the active theme in the GUI and the TUI. See [Color schemes](#color-schemes). |
 
 </details>
 

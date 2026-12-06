@@ -1304,6 +1304,10 @@ class Config:
     # Colorscheme of `pedacito gui`. Purely cosmetic: applying it never
     # reloads the project. Unknown names fall back to the built-in default.
     gui_theme: str = "slate"
+    # Universal high contrast: the WCAG AAA transform (themes.to_high_contrast)
+    # over the active palette, for every theme. The GUI reads it from the user
+    # config on each state poll; the TUI reads the same toggle from themes.json.
+    gui_high_contrast: bool = False
     # Interface language: en, es, fr, de, pt-br, ja or zh. Menus, messages and
     # the GUI/TUI chrome are localised from pedacito/locales/<code>.json; the
     # CLI flag, PEDACITO_LANG (alias PEDACITO_LANGUAGE) and this key all feed

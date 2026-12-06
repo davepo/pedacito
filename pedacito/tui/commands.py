@@ -39,6 +39,7 @@ from .. import update as update_mod
 from .. import workspace
 from .. import agent as agent_mod
 from . import common as _tui_common
+from .common import sr_rows
 from .common import _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBOL_LIMIT, _SWAP_ARROW, _active_label, _as_int, _meter, _safe_glyph
 
 if "/create-skill" not in _tui_common._SLASH_COMMANDS:
@@ -101,6 +102,7 @@ Pedacito TUI commands
   /creative [on|off|auto]   design mode: on=every task, auto=detect design tasks,
                             off=surgical edits (warmer sampling + whole-file CSS/HTML)
   /theme [NAME]             list color themes, or switch to NAME and save it
+  /theme high-contrast [on|off]  WCAG AAA contrast for any theme (GUI + TUI)
                             (shared with the GUI Theme Manager)
   /lang [en|es]             switch interface language (F3 toggles EN/ES)
   /picard [on|off]          toggle Captain Picard Mode ('Make it so.')
@@ -137,7 +139,7 @@ Pedacito TUI commands
   /git [status|stage PATH|unstage PATH|commit [MSG]|branch NAME]
                             guided local git: stage, scan for secrets and
                             commit (never pushes), or create a branch
-  /checkpoints [N]          show the time-travel checkpoint tree
+  /checkpoints [N|--all]    last 10 checkpoints (N for more, --all for every one)
   /export [html|md|json] [FILE]
                             export the last session log, secrets masked
                             (default file: session-<name>.<ext> in the project)
@@ -279,6 +281,7 @@ Comandos de Pedacito TUI
   /unload [SERVIDOR]        descargar modelos del servidor local
   /creative [on|off|auto]   modo diseño/creativo para cambios de interfaz
   /theme [NOMBRE]           listar temas de color o cambiar a NOMBRE
+  /theme high-contrast [on|off]  contraste WCAG AAA para cualquier tema (GUI + TUI)
   /lang [en|es]             cambiar idioma de la interfaz (F3 alterna EN/ES)
   /picard [on|off]          activar o desactivar el Modo Capitán Picard ('Hágalo así.')
   /image PROMPT [--out ARCHIVO] [--size WxH]
@@ -300,7 +303,7 @@ Comandos de Pedacito TUI
   /git [status|stage RUTA|unstage RUTA|commit [MSG]|branch NOMBRE]
                             git local guiado: preparar, escanear secretos y
                             confirmar (nunca hace push) o crear una rama
-  /checkpoints [N]          mostrar el árbol de checkpoints
+  /checkpoints [N|--all]    últimos 10 checkpoints (N para más, --all para todos)
   /export [html|md|json] [FILE]
                             exporta el último registro de sesión, con secretos
                             enmascarados (archivo por defecto: session-<nombre>.<ext>)
@@ -376,6 +379,21 @@ def _diff_file_lines(path: Path) -> list[str]:
     return data.decode("utf-8", "replace").splitlines()
 
 
+_CHECKPOINTS_PAGE = 10
+_TREE_MARKDOWN_LIMIT = 10
+_COMPLETED_PLAN_ITEM = re.compile(r"^\s*-\s*\[[xX]\]\s*(.+?)\s*$", re.MULTILINE)
+
+
+def _plan_title_key(title) -> str:
+    return " ".join(str(title or "").split()).casefold()
+
+
+def _completed_plan_titles(markdown: str) -> set[str]:
+    """Titles of the `- [x]` items in a plan file, normalized for matching."""
+    return {_plan_title_key(m.group(1))
+            for m in _COMPLETED_PLAN_ITEM.finditer(markdown or "")}
+
+
 class CommandsMixin:
     """Slash-command handlers and task runners."""
 
@@ -413,8 +431,13 @@ class CommandsMixin:
                     self._append(f"    \u2502 {ln}", "system")
 
     def _theme(self, arg: str) -> None:
-        """`/theme` lists palettes; `/theme NAME` switches and saves."""
+        """`/theme` lists palettes; `/theme NAME` switches and saves;
+        `/theme high-contrast [on|off]` toggles the WCAG AAA variant."""
         name = (arg or "").strip()
+        head, _, rest = name.partition(" ")
+        if head.lower() in ("high-contrast", "high_contrast", "hc"):
+            self._theme_high_contrast(rest)
+            return
         if not name:
             data = themes_mod.list_themes(self.root)
             builtin = list(data.get("builtin_names") or [])
@@ -434,6 +457,9 @@ class CommandsMixin:
             if override:
                 lines.append(i18n.t("tui.theme.override", lang=self.lang,
                                     name=override))
+            lines.append(i18n.t(
+                "tui.theme.hc_on" if data.get("high_contrast")
+                else "tui.theme.hc_off", lang=self.lang))
             lines.append(i18n.t("tui.theme.hint", lang=self.lang))
             self._append("\n".join(lines), "system")
             return
@@ -446,6 +472,31 @@ class CommandsMixin:
         self._reload_theme()
         self._append(i18n.t("tui.theme.saved", lang=self.lang,
                             name=self.theme_name), "receipt")
+        self._dirty = True
+
+    def _theme_high_contrast(self, arg: str) -> None:
+        """`/theme high-contrast [on|off]`: the WCAG AAA toggle shared with the
+        GUI (themes.json plus gui_high_contrast in the user config)."""
+        raw = str(arg or "").strip().lower()
+        if not raw:
+            key = ("tui.theme.hc_on" if themes_mod.high_contrast_enabled()
+                   else "tui.theme.hc_off")
+            self._append(i18n.t(key, lang=self.lang), "system")
+            return
+        if raw not in ("on", "off", "true", "false", "yes", "no", "1", "0"):
+            self._append(i18n.t("tui.theme.hc_usage", lang=self.lang), "error")
+            return
+        on = raw in ("on", "true", "yes", "1")
+        try:
+            themes_mod.set_user_high_contrast(on)
+        except (OSError, ValueError) as exc:
+            self._append(i18n.t("tui.theme.hc_save_failed", lang=self.lang,
+                                error=exc), "error")
+            return
+        self.cfg.gui_high_contrast = on
+        self._reload_theme()
+        self._append(i18n.t("tui.theme.hc_on" if on else "tui.theme.hc_off",
+                            lang=self.lang), "receipt")
         self._dirty = True
 
     def _picard_command(self, arg: str) -> None:
@@ -485,6 +536,7 @@ class CommandsMixin:
             key = "tui.a11y.current_on" if self.screen_reader \
                 else "tui.a11y.current_off"
             self._append(i18n.t(key, lang=self.lang), "system")
+            self._append(i18n.t("tui.a11y.hc_link", lang=self.lang), "system")
             return
         if raw in ("", "toggle"):
             enable = not self.screen_reader
@@ -503,6 +555,8 @@ class CommandsMixin:
             self._headless_activity_sent = len(self.activity)
         key = "tui.a11y.on" if enable else "tui.a11y.off"
         self._append(i18n.t(key, lang=self.lang), "system")
+        if enable:
+            self._append(i18n.t("tui.a11y.hc_link", lang=self.lang), "system")
         self._dirty = True
 
     def _set_lang(self, new_lang: str, *, persist: bool = True) -> str:
@@ -1552,37 +1606,15 @@ class CommandsMixin:
     def show_plan(self, goal: str = "") -> None:
         goal = " ".join(str(goal or "").split())
         if goal:
-            client, _agent, _idx = self._ensure_backend()
-            self._refresh_warmup(client)
-            old_path = self._plan_path()
-            try:
-                old_md = old_path.read_text(encoding="utf-8")
-            except OSError:
-                old_md = ""
             self._append(f"\u00bb /plan {goal}", "user")
-            try:
-                titles = loop.generate_tasks(
-                    goal, roles_mod.client_for(self.cfg, "planner", client),
-                    self.cfg, root=self.root)
-            except Exception as exc:
-                self._append(i18n.t("tui.plan.failed", lang=self.lang,
-                                    error=exc), "error")
-                return
-            stamp = workspace.stamp()
-            path = self.root / ".pedacito" / "plans" / f"{stamp}.md"
-            suffix = 1
-            while path.exists():
-                path = self.root / ".pedacito" / "plans" / f"{stamp}-{suffix}.md"
-                suffix += 1
-            loop.write_plan(path, goal, titles, generated=True)
-            self._active_plan_path = path
-            new_md = path.read_text(encoding="utf-8")
+            previous_mode = str(getattr(self.cfg, "permission_mode", "ask")
+                                or "ask")
             self._set_plan_mode(True)
-            self._append(i18n.t("tui.plan.wrote", lang=self.lang,
-                                path=path), "system")
-            diff = plan_mod.diff_plan_text(old_md, new_md)
-            self._append(diff or i18n.t("tui.plan.diff_empty",
-                                        lang=self.lang), "receipt")
+            try:
+                if not self._write_goal_plan(goal):
+                    return
+            finally:
+                self._restore_mode_after_plan(previous_mode)
         items = self.plan_items()
         if not items:
             self._append(i18n.t("tui.plan.none", lang=self.lang,
@@ -1590,6 +1622,57 @@ class CommandsMixin:
             return
         for box, text in items:
             self._append(f"[{box}] {text}", "system")
+
+    def _write_goal_plan(self, goal: str) -> bool:
+        """Generate a fresh plan file for `goal`. Items the previous plan
+        already completed are dropped, so a new goal never replays finished
+        scaffold work. False when the planner failed (already reported)."""
+        client, _agent, _idx = self._ensure_backend()
+        self._refresh_warmup(client)
+        try:
+            old_md = self._plan_path().read_text(encoding="utf-8")
+        except OSError:
+            old_md = ""
+        try:
+            titles = loop.generate_tasks(
+                goal, roles_mod.client_for(self.cfg, "planner", client),
+                self.cfg, root=self.root)
+        except Exception as exc:
+            self._append(i18n.t("tui.plan.failed", lang=self.lang,
+                                error=exc), "error")
+            return False
+        done = _completed_plan_titles(old_md)
+        kept = [t for t in titles if _plan_title_key(t) not in done]
+        stamp = workspace.stamp()
+        path = self.root / ".pedacito" / "plans" / f"{stamp}.md"
+        suffix = 1
+        while path.exists():
+            path = self.root / ".pedacito" / "plans" / f"{stamp}-{suffix}.md"
+            suffix += 1
+        loop.write_plan(path, goal, kept, generated=True)
+        self._active_plan_path = path
+        new_md = path.read_text(encoding="utf-8")
+        self._append(i18n.t("tui.plan.wrote", lang=self.lang,
+                            path=path), "system")
+        if len(kept) < len(titles):
+            self._append(i18n.t("tui.plan.scaffold_dropped", lang=self.lang,
+                                count=len(titles) - len(kept)), "system")
+        diff = plan_mod.diff_plan_text(old_md, new_md)
+        self._append(diff or i18n.t("tui.plan.diff_empty",
+                                    lang=self.lang), "receipt")
+        return True
+
+    def _restore_mode_after_plan(self, previous: str) -> None:
+        """`/plan GOAL` is a planning step: once it finishes, the permission
+        mode from before it comes back. `/plan execute` never reaches here."""
+        if str(getattr(self.cfg, "permission_mode", "ask") or "ask") != "plan":
+            return
+        restored = previous or "ask"
+        self.cfg.permission_mode = restored
+        self._append(i18n.t("tui.plan.restored", lang=self.lang,
+                            mode=restored), "system")
+        self._dirty = True
+        self._redraw(force=True)
 
     def _set_plan_mode(self, enabled: bool) -> None:
         current = str(getattr(self.cfg, "permission_mode", "ask") or "ask")
@@ -3532,6 +3615,18 @@ class CommandsMixin:
             if not self.btw_open:
                 self.btw_unread = True
             self._dirty = True
+        if self.headless or self.screen_reader:
+            self._emit_btw_block(question, text)
+
+    def _emit_btw_block(self, question: str, answer: str) -> None:
+        """A scripted or screen-reader session reads the side answer as its own
+        `[BTW]` stdout block. It is never written to the coding transcript."""
+        encoding = self._output_encoding()
+        rows = sr_rows("BTW", i18n.t("tui.btw.question", lang=self.lang,
+                                     text=question), encoding)
+        rows += sr_rows("BTW", i18n.t("tui.btw.answer", lang=self.lang,
+                                      text=answer), encoding)
+        self._write("\n".join(rows) + "\n")
 
     def _btw_snapshot(self, limit: int = 200) -> list[dict]:
         """A read-only copy of recent transcript turns for a side question."""
@@ -3614,18 +3709,36 @@ class CommandsMixin:
             self._append(f"git: {exc}", "error")
 
     def _checkpoints(self, arg: str = "") -> None:
-        limit = 0
-        text = str(arg or "").strip()
-        if text:
+        """`/checkpoints` shows the last 10 entries; `/checkpoints N` shows the
+        last N; `/checkpoints --all` shows the whole tree."""
+        words = str(arg or "").split()
+        show_all = any(w.lower() in ("--all", "-a", "all") for w in words)
+        limit = _CHECKPOINTS_PAGE
+        for word in words:
+            if word.lower() in ("--all", "-a", "all"):
+                continue
             try:
-                limit = max(1, int(text))
+                limit = max(1, int(word))
             except ValueError:
-                limit = 0
+                pass
+        if show_all:
+            limit = 0
         try:
-            self._append(checkpoints_mod.render_list(self.root, limit=limit),
-                         "system")
+            total = len(checkpoints_mod.list_checkpoints(self.root))
+            body = checkpoints_mod.render_list(self.root, limit=limit)
         except OSError as exc:
             self._append(f"checkpoints: {exc}", "error")
+            return
+        if total:
+            shown = min(total, limit) if limit else total
+            if shown < total:
+                header = i18n.t("tui.checkpoints.summary", lang=self.lang,
+                                shown=shown, total=total)
+            else:
+                header = i18n.t("tui.checkpoints.summary_all", lang=self.lang,
+                                total=total)
+            body = header + "\n" + body
+        self._append(body, "system")
 
     def _export(self, arg: str = "") -> None:
         from .. import export as export_mod, sessions as sessions_mod
@@ -3725,25 +3838,47 @@ class CommandsMixin:
 
     # -- SessionStore branching (/tree, /fork, /clone, /rewind) ----------------
     def _tree(self, arg: str = "") -> None:
-        from .. import session_store
+        """The branching SessionStore tree, synchronized with the markdown
+        session records under `.pedacito/sessions/` (listed beneath it)."""
+        from .. import session_store, sessions as sessions_mod
         sid = str(arg or "").strip()
+        markdown = [p.stem for p in sessions_mod.paths(self.root)]
+        lines: list[str] = []
         try:
             with session_store.SessionStore(self.root) as store:
                 if sid:
                     record = store.get_session(sid)
                     if record is None:
-                        self._append(f"tree: no session matches {sid!r}", "error")
-                        return
-                    target = record.session_id
+                        md_path = (sessions_mod.resolve_ref(self.root, sid)
+                                   if sid else None)
+                        if md_path is None:
+                            self._append(f"tree: no session matches {sid!r}",
+                                         "error")
+                            return
+                        lines.append(i18n.t("tui.tree.markdown_only",
+                                            lang=self.lang, name=md_path.stem))
+                    else:
+                        lines.append(store.render_tree(record.session_id,
+                                                       ascii_only=True))
                 else:
                     latest = store.latest_session()
-                    if latest is None:
-                        self._append("tree: no sessions recorded yet.", "system")
-                        return
-                    target = latest.session_id
-                self._append(store.render_tree(target, ascii_only=True), "system")
+                    if latest is not None:
+                        lines.append(store.render_tree(latest.session_id,
+                                                       ascii_only=True))
         except Exception as exc:
             self._append(f"tree: {exc}", "error")
+            return
+        if markdown:
+            lines.append(i18n.t("tui.tree.markdown_header", lang=self.lang,
+                                count=len(markdown)))
+            lines += [f"  {name}" for name in markdown[:_TREE_MARKDOWN_LIMIT]]
+            if len(markdown) > _TREE_MARKDOWN_LIMIT:
+                lines.append(i18n.t("tui.tree.markdown_more", lang=self.lang,
+                                    count=len(markdown) - _TREE_MARKDOWN_LIMIT))
+        if not lines:
+            self._append("tree: no sessions recorded yet.", "system")
+            return
+        self._append("\n".join(lines), "system")
 
     def _fork(self, arg: str) -> None:
         from .. import session_store

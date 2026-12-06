@@ -149,6 +149,10 @@ y las etiquetas de esquema del Theme Manager la escriben ambos. Un navegador sin
 sigue el tema seleccionado en el Theme Manager o en la TUI (`themes.json`); las paletas personalizadas se
 guardan allí también. Una preferencia guardada que nombra un preajuste heredado eliminado recurre a `slate`.
 
+La etiqueta Active del Theme Manager sigue a `gui_theme` siempre que se pinta un esquema nativo de CSS; un `/theme` elegido en la TUI no puede cambiarla.
+
+**Alto contraste (cualquier tema).** `gui_high_contrast = true` (o el interruptor Alto contraste en Settings o en el Theme Manager, o `/theme high-contrast on` en la TUI) aplica una transformación WCAG AAA a la paleta activa: las superficies se acercan al negro o al blanco, cada color de texto (`text`, `muted`, `accent`, `success`, `warning`, `danger`) alcanza 7:1 frente a las tres superficies, el borde alcanza 3:1 y los anillos de foco pasan a un contorno nítido de 2px. La TUI lee el mismo interruptor desde `themes.json`, así que ambas interfaces coinciden.
+
 ### Crea un esquema personalizado
 
 Los esquemas personalizados viven en `themes.json`, junto a tu configuración de usuario. Puedes crear uno desde el
@@ -1494,6 +1498,7 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `reasoning_effort` | `"default"` | `default` no envía ningún campo. `off`, `minimal`, `low`, `medium`, `high` y `max` se reenvían como `reasoning_effort` en los modelos que lo exponen; el nivel efectivo nunca supera `max_effort_level`. |
 | `max_effort_level` | `"high"` | Techo estricto (`off`, `minimal`, `low`, `medium`, `high`, `max`) aplicado al `--effort` de la CLI, al `model:effort` en línea y a las peticiones de esfuerzo de la interfaz. Una petición superior se reduce a él. |
 | `gui_theme` | `"slate"` | Esquema de color de `pedacito gui`. Los nombres desconocidos vuelven al valor integrado por defecto. Consulta [Esquemas de color](#esquemas-de-color). |
+| `gui_high_contrast` | `false` | Alto contraste WCAG AAA (texto 7:1, bordes 3:1) para el tema activo en la GUI y la TUI. Consulta [Esquemas de color](#esquemas-de-color). |
 
 </details>
 

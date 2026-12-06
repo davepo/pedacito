@@ -464,6 +464,10 @@ create_ignore_file = true
 # AAA). The GUI's topbar picker writes this key; cosmetic only, never reloads
 # the project.
 gui_theme = "slate"
+# gui_high_contrast: WCAG AAA high-contrast variant of the active theme (any
+# palette, GUI and TUI). The GUI's Settings and Theme Manager toggles write
+# this key and the shared themes.json flag together; cosmetic only.
+# gui_high_contrast = false
 # check_for_updates: quiet PyPI release check at startup (one anonymous GET,
 # cached 24 h; GUI banner, `pdc update`, TUI `/update`). false = fully offline.
 check_for_updates = true

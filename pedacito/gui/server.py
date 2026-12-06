@@ -89,6 +89,27 @@ PREVIEW_CSP = ("sandbox allow-scripts allow-forms allow-modals; "
                "connect-src 'self' data: blob:; "
                "frame-ancestors 'self'")
 
+# Reading window.localStorage in an opaque-origin (sandboxed) frame throws a
+# SecurityError, and apps that keep settings there crash on load. This shim
+# runs first in every previewed HTML document: when the native store is refused
+# it installs an in-memory Storage for that frame only. The origin stays opaque
+# and nothing is written to disk or shared with the GUI.
+PREVIEW_STORAGE_SHIM = (
+    "<script>(function(){function mem(){var items=Object.create(null);"
+    "return{get length(){return Object.keys(items).length},"
+    "key:function(i){var k=Object.keys(items);return i<k.length?k[i]:null},"
+    "getItem:function(k){k=String(k);return k in items?items[k]:null},"
+    "setItem:function(k,v){items[String(k)]=String(v)},"
+    "removeItem:function(k){delete items[String(k)]},"
+    "clear:function(){items=Object.create(null)}}}"
+    "['localStorage','sessionStorage'].forEach(function(name){"
+    "try{void window[name];return}catch(e){}"
+    "var store=mem();try{Object.defineProperty(window,name,{configurable:true,"
+    "get:function(){return store}})}catch(e){}});})();</script>"
+)
+_HTML_HEAD_RE = re.compile(rb"<head\b[^>]*>", re.IGNORECASE)
+_HTML_DOCTYPE_RE = re.compile(rb"<!doctype[^>]*>", re.IGNORECASE)
+
 # The cake emoji as an SVG favicon. The page declares it as a data: URI, but
 # browsers still probe /favicon.ico on their own; answering with the same SVG
 # keeps the console free of 404s.
@@ -117,6 +138,17 @@ def _within(root: Path, rel: str) -> Path | None:
         return None
 
 
+def _with_storage_shim(data: bytes) -> bytes:
+    """`data` with PREVIEW_STORAGE_SHIM placed in <head> (or right after the
+    doctype, so the page stays in standards mode)."""
+    shim = PREVIEW_STORAGE_SHIM.encode("utf-8")
+    for pattern in (_HTML_HEAD_RE, _HTML_DOCTYPE_RE):
+        found = pattern.search(data)
+        if found:
+            return data[:found.end()] + shim + data[found.end():]
+    return shim + data
+
+
 def index_html(data: bytes) -> bytes:
     """The page HTML with the saved language and theme already on <html>,
     so a reload with no project open paints in the user's language and
@@ -124,9 +156,10 @@ def index_html(data: bytes) -> bytes:
     theme.js still lets a browser-local pick override them."""
     theme = STATE.user_theme()
     lang = i18n.normalize_lang(STATE.user_language())
+    high_contrast = STATE.user_high_contrast()
     need_theme = bool(theme and theme != "slate")
     need_lang = bool(lang and lang != "en")
-    if not need_theme and not need_lang:
+    if not need_theme and not need_lang and not high_contrast:
         return data
     text = data.decode("utf-8", errors="replace")
     marker = '<html lang="en">'
@@ -138,6 +171,8 @@ def index_html(data: bytes) -> bytes:
         safe = (str(theme).replace("&", "&amp;").replace('"', "&quot;")
                 .replace("<", "&lt;").replace(">", "&gt;"))
         attrs += f' data-theme="{safe}"'
+    if high_contrast:
+        attrs += ' data-high-contrast="true"'
     text = text.replace(marker, f'<html {attrs}>', 1)
     return text.encode("utf-8")
 
@@ -4137,7 +4172,20 @@ def _themes_payload() -> dict:
     data = themes_mod.list_themes(STATE.root)
     # The nine CSS-native gui_theme schemes: the Theme Manager offers them
     # alongside the engine presets, painted by their crafted app.css blocks.
-    data["css_schemes"] = list(config_mod._ENUM_FIELDS["gui_theme"])
+    schemes = list(config_mod._ENUM_FIELDS["gui_theme"])
+    data["css_schemes"] = schemes
+    # The Theme Manager labels a CSS-native scheme with gui_theme (the saved
+    # GUI choice); `active_theme` stays the shared themes.json selection.
+    data["gui_theme"] = STATE.user_theme()
+    data["high_contrast"] = STATE.user_high_contrast()
+    # The WCAG AAA tokens for every palette the GUI may paint (each CSS-native
+    # scheme, plus the active theme), keyed by name.
+    data["high_contrast_tokens"] = None
+    if data["high_contrast"]:
+        data["high_contrast_tokens"] = {
+            name: themes_mod.to_high_contrast(data["themes"][name])
+            for name in dict.fromkeys(schemes + [data["active_theme"]])
+            if name in data["themes"]}
     return {"ok": True, **data}
 
 
@@ -4155,6 +4203,16 @@ def _themes_select(q, body):
         themes_mod.set_active_theme(name, STATE.root)
     except ValueError as e:
         raise ConfigError(str(e)) from e
+    return 200, _themes_payload()
+
+
+@post("/api/themes/high-contrast")
+def _themes_high_contrast(q, body):
+    """Turn the universal high-contrast mode on or off for the GUI and TUI."""
+    raw = (body or {}).get("on")
+    if not isinstance(raw, bool):
+        raise ConfigError("on must be true or false")
+    settings_api.save_high_contrast(raw)
     return 200, _themes_payload()
 
 
@@ -4585,8 +4643,10 @@ class _Handler(BaseHTTPRequestHandler):
     def _runner_preview(self, rel: str) -> None:
         """The Run tab's preview endpoint, with the same path-traversal gate
         as /preview/ but no HTML-page restriction: stylesheets, scripts,
-        images, fonts, JSON, wasm and media all load from the project root."""
-        self._serve_project_asset(rel)
+        images, fonts, JSON, wasm and media all load from the project root.
+        The sandboxed frame is an opaque origin, so ES-module imports need the
+        same `Origin: null` CORS answer as /preview/ to load cleanly."""
+        self._serve_project_asset(rel, opaque_cors=True)
 
     def _serve_project_asset(self, rel: str, opaque_cors: bool = False) -> None:
         root = STATE.root
@@ -4626,6 +4686,8 @@ class _Handler(BaseHTTPRequestHandler):
         if len(data) > MAX_PREVIEW_ASSET_BYTES:
             self._send(413, b"file too large", "text/plain")
             return
+        if opaque_cors and ctype.startswith("text/html"):
+            data = _with_storage_shim(data)
         try:
             self.send_response(200)
             self.send_header("Content-Type", ctype)
