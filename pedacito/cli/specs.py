@@ -1,0 +1,1753 @@
+"""Declarative CLI subcommand specifications (WP-8203b).
+
+Pure data: every subcommand, its arguments, shared flag groups, nested
+subparsers and ``set_defaults`` are described here and materialised by the
+shared builder in :mod:`pedacito.cli.parser`. Importing this module stays
+dependency-light (only :mod:`argparse` from the stdlib); localized help and
+parser-time values are carried as :class:`_Marker` placeholders resolved by
+the builder at ``build_parser`` time, so no heavy optional import happens here.
+
+The order of ``COMMAND_SPECS`` is the order argparse lists subcommands in
+``--help`` and must not change.
+"""
+
+from __future__ import annotations
+
+from argparse import REMAINDER, SUPPRESS
+
+__all__ = ["COMMAND_SPECS", "SUPPRESS", "REMAINDER", "arg", "grp", "mutex",
+           "sub", "t_", "i_", "ot_", "cih_", "ref_", "LANGS", "TIERS"]
+
+
+class _Marker:
+    """A build-time placeholder resolved by the parser builder."""
+
+    __slots__ = ("tag", "args")
+
+    def __init__(self, tag: str, *args):
+        self.tag = tag
+        self.args = args
+
+
+def t_(key: str) -> _Marker:
+    """Localized help via ``t(key)`` (the build_parser active language)."""
+    return _Marker("t", key)
+
+
+def i_(key: str) -> _Marker:
+    """Localized help via ``i18n.t(key)`` (current language at build time)."""
+    return _Marker("i18n", key)
+
+
+def ot_(key: str, fallback: str) -> _Marker:
+    """Localized help with an English fallback (``_opt_text``)."""
+    return _Marker("opt_text", key, fallback)
+
+
+def cih_(text: str) -> _Marker:
+    """The lazy ``config --init`` help string (``_ConfigInitHelp``)."""
+    return _Marker("cih", text)
+
+
+def ref_(name: str) -> _Marker:
+    """A reference to a parser-module global (action class / type function)."""
+    return _Marker("ref", name)
+
+
+LANGS = _Marker("langs")
+TIERS = _Marker("tiers")
+
+
+def arg(flags, **kw):
+    """One ``add_argument`` call: ``flags`` tuple plus keyword arguments."""
+    return ("arg", tuple(flags), kw)
+
+
+def grp(name, **kw):
+    """A shared flag group implemented by ``_add_<name>`` in the parser."""
+    return (name, kw) if kw else (name,)
+
+
+def mutex(*items):
+    """A mutually exclusive group of ``arg`` items."""
+    return ("mutex", list(items))
+
+
+def sub(children, **kw):
+    """Nested subparsers: ``kw`` for add_subparsers, ``children`` command specs."""
+    return ("sub", kw, list(children))
+
+
+# The defaults shared by the daemon/session/protocol commands (set_defaults).
+_BASE_DEFAULTS = {
+    "apply": False, "review": False, "no_review": True, "refine": False,
+    "plan": False, "no_plan": True, "resume": False, "jsonl": False,
+    "rpc": False,
+}
+
+
+def _defaults(**over):
+    d = dict(_BASE_DEFAULTS)
+    d.update(over)
+    return d
+
+
+COMMAND_SPECS = [
+    {"name": "index", "help": t_("cli.cmd.index"), "args": [
+        grp("common"),
+        arg(("--no-summaries",), action="store_true",
+            help="static index only; instant, no LLM calls"),
+        arg(("--resummarise", "--resummarize"), action="store_true",
+            dest="resummarise",
+            help="discard cached summaries and regenerate with the "
+                 "current model"),
+    ]},
+    {"name": "map", "help": t_("cli.cmd.map"), "args": [
+        grp("common"),
+        arg(("--tier",), choices=["auto", "cards", "dirs", "flat", "ranked"],
+            default="auto"),
+        arg(("-t", "--task"), default="",
+            help="rank the map for this task (as `ask` would see it)"),
+    ]},
+    {"name": "config", "help": t_("cli.cmd.config"), "args": [
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+        arg(("--init",), action="store_true", help=cih_("write a starter config")),
+        arg(("--path",), metavar="FILE", help="write --init here instead"),
+        arg(("--force",), action="store_true", help="overwrite an existing file"),
+        arg(("--check",), action="store_true",
+            help="connect to the model server and verify the model is loaded"),
+        arg(("--doctor",), action="store_true",
+            help="like --check, plus probe which structured-output "
+                 "mode (json_schema / json_object / plain prompting) "
+                 "this server+model actually supports, and report "
+                 "its context length, tokenizer ratio, the "
+                 "tree-sitter syntax-check status and the resolved "
+                 "project environment"),
+        arg(("--setup",), action="store_true",
+            help="interactive first-run setup: finds a local server, "
+                 "writes and validates a minimal config"),
+        arg(("--reference",), action="store_true",
+            help="print (or with --path, write) the full annotated "
+                 "config template"),
+        arg(("--upgrade",), action="store_true",
+            help="add any new config options from the current "
+                 "version to your config file (commented out) "
+                 "without overwriting existing settings"),
+        arg(("--dry-run",), action="store_true",
+            help="with --upgrade: show which new options would be "
+                 "added without writing"),
+        arg(("--resolved",), action="store_true",
+            help="show the post-auto-fit token budgets and which "
+                 "were set by an explicit config value vs the "
+                 "model card (use with --profile NAME)"),
+        arg(("--root",), default=None),
+        arg(("--profile",), metavar="NAME"),
+        arg(("paths",), nargs="*", default=["."], help=SUPPRESS),
+        arg(("--config",), metavar="FILE"),
+    ]},
+    {"name": "doctor", "help": t_("cli.cmd.doctor"), "args": [
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+        arg(("paths",), nargs="*", default=["."],
+            help="the project (default: current directory)"),
+        arg(("--root",), default=None, help="project root"),
+        arg(("--profile",), metavar="NAME",
+            help="apply a [profiles.NAME] block from your config"),
+        arg(("--config",), metavar="FILE", help="use this config file as well"),
+        arg(("--bundle",), nargs="?", const="", default=None, metavar="OUT_ZIP",
+            help=t_("cli.doctor.bundle.help")),
+        arg(("--json",), action="store_true",
+            help="print the doctor-bundle metadata as JSON"),
+    ]},
+    {"name": "how", "help": t_("cli.cmd.how"), "args": [
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+        arg(("question",), nargs="*",
+            help="your question; omit for an interactive prompt"),
+        arg(("-q", "--question"), dest="question_opt", metavar="TEXT",
+            help="your question (alternative to the positional form)"),
+        arg(("--offline", "--no-model", "--fast"), dest="offline",
+            action="store_true",
+            help="print the deterministic built-in reference only; "
+                 "no model server is needed or contacted"),
+        arg(("--json",), action="store_true",
+            help="print structured matches (GUI paths, CLI commands, "
+                 "settings) plus the formatted answer as JSON"),
+        arg(("--url", "--server"), dest="url",
+            help="server base url override for this help session"),
+        arg(("--api-key",), dest="api_key",
+            help="API key override for this help session"),
+        arg(("--model",), help="model id/name override"),
+        arg(("--vram", "--vram-gb"), dest="vram_gb", type=int, metavar="GB",
+            help="GPU VRAM in whole gigabytes"),
+        arg(("--config",), metavar="FILE", help="use this config file as well"),
+        arg(("--profile",), metavar="NAME",
+            help="apply a [profiles.NAME] block from your config"),
+    ]},
+    {"name": "restore", "help": t_("cli.cmd.restore"), "args": [
+        arg(("paths",), nargs="*", default=["."],
+            help="the project (default: current directory)"),
+        arg(("--snapshot",), metavar="NAME",
+            help="which snapshot; default is the newest"),
+        arg(("--checkpoint",), metavar="CP_ID",
+            help="restore from a time-travel checkpoint id (cp_...) "
+                 "instead of a backup timestamp"),
+        arg(("--root",), default=None),
+        arg(("--list",), action="store_true", help="list snapshots and exit"),
+        arg(("--dry-run",), action="store_true"),
+        arg(("--delete-created",), action="store_true", dest="delete_created",
+            help="also delete the files that run created (they "
+                 "have no original to restore)"),
+        arg(("--config",), metavar="FILE"),
+    ]},
+    {"name": "undo", "help": t_("cli.cmd.undo"), "args": [
+        arg(("paths",), nargs="*", default=["."],
+            help="the project (default: current directory)"),
+        arg(("--root",), default=None),
+        arg(("--list",), action="store_true",
+            help="show the checkpoint tree instead"),
+        arg(("--force",), action="store_true",
+            help="revert anyway even when the working tree changed "
+                 "outside the run's own edits"),
+    ]},
+    {"name": "checkpoints", "help": t_("cli.cmd.checkpoints"), "args": [
+        arg(("paths",), nargs="*", default=["."],
+            help="the project (default: current directory)"),
+        arg(("--root",), default=None),
+        arg(("--limit",), type=int, default=0,
+            help="show only the newest N checkpoints"),
+        arg(("--json",), action="store_true", help="print structured metadata"),
+    ]},
+    {"name": "tree", "help": t_("cli.cmd.tree"), "args": [
+        arg(("paths",), nargs="*", default=["."], help=t_("cli.tree.opt.project")),
+        arg(("--root",), default=None, help=t_("cli.tree.opt.root")),
+        arg(("--session",), dest="session_id", default="",
+            help=t_("cli.tree.opt.session")),
+        arg(("--ascii",), action="store_true", help=t_("cli.tree.opt.ascii")),
+        arg(("--json",), action="store_true", help=t_("cli.tree.opt.json")),
+    ]},
+    {"name": "checkout", "help": t_("cli.cmd.checkout"), "args": [
+        arg(("id",), help="checkpoint id (a unique prefix works)"),
+        arg(("paths",), nargs="*", default=["."],
+            help="the project (default: current directory)"),
+        arg(("--root",), default=None),
+        arg(("--file",), action="append", dest="files", metavar="PATH",
+            help="restore only this file; repeatable"),
+    ]},
+    {"name": "recover", "help": t_("cli.cmd.recover"), "args": [
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+        sub([
+            {"name": "list", "help": t_("cli.recover.help.list"), "args": [
+                arg(("project",), nargs="?", default=".",
+                    help=t_("cli.recover.opt.project")),
+                arg(("--root",), default=None, help=t_("cli.recover.opt.root")),
+                arg(("--lang",), choices=LANGS, default=SUPPRESS,
+                    help=t_("cli.opt.lang")),
+            ]},
+            *[{"name": rec_action, "help": t_(f"cli.recover.help.{rec_action}"),
+               "args": [
+                   arg(("task_id",), help=t_("cli.recover.opt.task_id")),
+                   arg(("project",), nargs="?", default=".",
+                       help=t_("cli.recover.opt.project")),
+                   arg(("--apply",), action="store_true",
+                       help=t_("cli.recover.opt.apply")),
+                   arg(("--root",), default=None, help=t_("cli.recover.opt.root")),
+                   arg(("--lang",), choices=LANGS, default=SUPPRESS,
+                       help=t_("cli.opt.lang")),
+               ]} for rec_action in ("resume", "rollback", "cleanup")],
+        ], dest="recover_action", required=True,
+            metavar="{list,resume,rollback,cleanup}"),
+    ]},
+    {"name": "export", "help": t_("cli.cmd.export"), "args": [
+        arg(("session",), nargs="?", default="last",
+            help=t_("cli.export.help.session")),
+        arg(("paths",), nargs="?", default=".", help=t_("cli.help.project")),
+        arg(("--format", "--fmt"), dest="format",
+            choices=("html", "md", "json"), default="md",
+            help=t_("cli.export.help.format")),
+        arg(("--out",), metavar="FILE", help=t_("cli.export.help.out")),
+        arg(("--include-artifacts",), action="store_true",
+            dest="include_artifacts", help=t_("cli.export.help.include_artifacts")),
+        arg(("--root",), default=None),
+    ]},
+    {"name": "recipe", "help": t_("cli.cmd.recipe"), "args": [
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+        arg(("--safe-mode",), action="store_true", default=SUPPRESS,
+            help=t_("cli.opt.safe_mode")),
+        sub([
+            {"name": "list", "help": t_("cli.recipe.help.list"), "args": [
+                arg(("paths",), nargs="?", default=".", help=t_("cli.help.project")),
+                arg(("--root",), default=None),
+                arg(("--json",), action="store_true", help=t_("cli.help.json")),
+            ]},
+            {"name": "show", "help": t_("cli.recipe.help.show"), "args": [
+                arg(("name",), help=t_("cli.recipe.help.name")),
+                arg(("paths",), nargs="?", default=".", help=t_("cli.help.project")),
+                arg(("--root",), default=None),
+                arg(("--json",), action="store_true", help=t_("cli.help.json")),
+            ]},
+            {"name": "run", "help": t_("cli.recipe.help.run"), "args": [
+                arg(("name",), help=t_("cli.recipe.help.name")),
+                grp("common", paths_nargs="?"),
+                arg(("--var",), action="append", default=[], metavar="K=V",
+                    help=t_("cli.recipe.help.var")),
+                arg(("--dry-run",), dest="dry_run", action="store_true",
+                    help=t_("cli.recipe.help.dry_run")),
+                arg(("--json",), action="store_true", help=t_("cli.help.json")),
+                arg(("--apply",), action="store_true", help=t_("cli.opt.apply")),
+                arg(("--plan",), action="store_true", help=t_("cli.recipe.help.plan")),
+                arg(("--no-plan",), dest="no_plan", action="store_true",
+                    help=t_("cli.recipe.help.no_plan")),
+            ]},
+        ], dest="recipe_action", required=True, metavar="{list,show,run}"),
+    ]},
+    {"name": "context", "help": t_("cli.cmd.context"), "args": [
+        arg(("paths",), nargs="*", default=["."], help=t_("cli.help.project")),
+        arg(("--task",), default="", help=t_("cli.context.help.task")),
+        arg(("--json",), action="store_true", help=t_("cli.help.json")),
+        arg(("--root",), default=None),
+        arg(("--config",), metavar="FILE"),
+    ]},
+    {"name": "history", "help": t_("cli.cmd.history"), "args": [
+        arg(("paths",), nargs="*", default=["."], help=t_("cli.help.project")),
+        arg(("--limit",), type=int, default=20, help=t_("cli.history.help.limit")),
+        arg(("--search",), metavar="QUERY", help=t_("cli.history.help.search")),
+        arg(("--json",), action="store_true", help=t_("cli.help.json")),
+        arg(("--root",), default=None),
+    ]},
+    {"name": "worktree", "help": t_("cli.cmd.worktree"), "args": [
+        arg(("action",), choices=["create", "list", "remove"]),
+        arg(("name",), nargs="?", default=""),
+        arg(("--root",), default=None,
+            help="the repository (default: current directory)"),
+        arg(("--base",), default="HEAD",
+            help="commit/branch for a new worktree (default: HEAD)"),
+        arg(("--dirty",), choices=["refuse", "carry_over", "stash"],
+            default="refuse",
+            help="with create: what to do with uncommitted changes "
+                 "(default: refuse; carry_over copies them in, "
+                 "stash stashes them first)"),
+        arg(("--force",), action="store_true",
+            help="with remove: discard modified/untracked files"),
+        arg(("--keep-branch",), dest="keep_branch", action="store_true",
+            help="with remove: keep the pedacito/<name> branch"),
+    ]},
+    {"name": "commit", "help": t_("cli.cmd.commit"), "args": [
+        arg(("paths",), nargs="*", default=["."],
+            help="the project (default: current directory)"),
+        arg(("--root",), default=None),
+        arg(("--all",), action="store_true",
+            help="stage every change first (git add -A)"),
+        arg(("-m", "--message"), default=None,
+            help="use this commit message instead of drafting one"),
+        arg(("--no-model",), dest="no_model", action="store_true",
+            help="draft the message deterministically, with no "
+                 "model server call"),
+        arg(("-y", "--yes"), action="store_true",
+            help="commit without asking for confirmation"),
+        arg(("--allow-secrets",), dest="allow_secrets", action="store_true",
+            help="commit even when the staged diff matches a "
+                 "secret pattern (explicit override)"),
+        arg(("--config",), metavar="FILE", help="use this config file as well"),
+        arg(("--profile",), metavar="NAME",
+            help="apply a [profiles.NAME] block from your config"),
+    ]},
+    {"name": "pr", "help": t_("cli.cmd.pr"), "args": [
+        arg(("paths",), nargs="*", default=["."],
+            help="the project (default: current directory)"),
+        arg(("--root",), default=None),
+        arg(("--base",), default="main",
+            help="base branch for the pull request (default: main)"),
+        arg(("--draft",), action="store_true",
+            help="open the pull request as a draft"),
+        arg(("--title",), default=None,
+            help="use this title instead of drafting one"),
+        arg(("--body",), default=None,
+            help="use this body instead of drafting one"),
+        arg(("--dry-run",), dest="dry_run", action="store_true",
+            help="print the drafted title/body; never call gh"),
+        arg(("-y", "--yes"), action="store_true",
+            help="open the pull request without confirming"),
+        arg(("--no-model",), dest="no_model", action="store_true",
+            help="draft the title/body deterministically, with no "
+                 "model server call"),
+        arg(("--config",), metavar="FILE", help="use this config file as well"),
+        arg(("--profile",), metavar="NAME",
+            help="apply a [profiles.NAME] block from your config"),
+        arg(("--watch",), action="store_true", help=t_("cli.pr.opt.watch")),
+        arg(("--pr",), dest="pr", default=None, metavar="NUM",
+            help=t_("cli.pr.opt.pr")),
+        arg(("--interval",), type=float, default=30.0, metavar="SECONDS",
+            help=t_("cli.pr.opt.interval")),
+        arg(("--max-cycles",), dest="max_cycles", type=int, default=20,
+            metavar="N", help=t_("cli.pr.opt.max_cycles")),
+        arg(("--max-cost",), dest="max_cost", type=float, default=0.0,
+            metavar="USD", help=t_("cli.pr.opt.max_cost")),
+        arg(("--once",), action="store_true", help=t_("cli.pr.opt.once")),
+        arg(("--json",), action="store_true", help=t_("cli.help.json")),
+    ]},
+    {"name": "issue", "help": t_("cli.cmd.issue"), "args": [
+        arg(("ref",), help=t_("cli.issue.help.ref")),
+        arg(("project",), nargs="?", default=".", help=t_("cli.issue.help.project")),
+        arg(("--apply",), action="store_true", help=t_("cli.issue.opt.apply")),
+        arg(("--branch",), default=None, metavar="NAME",
+            help=t_("cli.issue.opt.branch")),
+        arg(("--draft",), action="store_true", help=t_("cli.issue.opt.draft")),
+        arg(("--dry-run",), dest="dry_run", action="store_true",
+            help=t_("cli.issue.opt.dry_run")),
+        arg(("--no-model",), dest="no_model", action="store_true",
+            help=t_("cli.issue.opt.no_model")),
+        arg(("--json",), action="store_true", help=t_("cli.help.json")),
+    ]},
+    {"name": "review", "help": t_("cli.cmd.review"), "args": [
+        arg(("project",), nargs="?", default=".", help=t_("cli.review.help.project")),
+        arg(("--base",), default="main", metavar="BRANCH",
+            help=t_("cli.review.opt.base")),
+        arg(("--pr",), dest="pr", default=None, metavar="NUM",
+            help=t_("cli.review.opt.pr")),
+        arg(("--post",), action="store_true", help=t_("cli.review.opt.post")),
+        arg(("--dry-run",), dest="dry_run", action="store_true",
+            help=t_("cli.review.opt.dry_run")),
+        arg(("--no-model",), dest="no_model", action="store_true",
+            help=t_("cli.review.opt.no_model")),
+        arg(("--json",), action="store_true", help=t_("cli.help.json")),
+    ]},
+    {"name": "fix-ci", "help": t_("cli.cmd.fix_ci"), "args": [
+        arg(("project",), nargs="?", default=".", help=t_("cli.fix_ci.help.project")),
+        arg(("--pr",), dest="pr", default=None, metavar="NUM",
+            help=t_("cli.fix_ci.opt.pr")),
+        arg(("--run-id",), dest="run_id", default=None, metavar="ID",
+            help=t_("cli.fix_ci.opt.run_id")),
+        arg(("--log",), dest="log", default=None, metavar="FILE",
+            help=t_("cli.fix_ci.opt.log")),
+        arg(("--worktree",), action="store_true", help=t_("cli.fix_ci.opt.worktree")),
+        arg(("--dry-run",), dest="dry_run", action="store_true",
+            help=t_("cli.fix_ci.opt.dry_run")),
+        arg(("--json",), action="store_true", help=t_("cli.help.json")),
+    ]},
+    {"name": "diagnose", "aliases": ["diag"], "help": t_("cli.cmd.diagnose"),
+     "args": [
+        arg(("path",), nargs="?", default=None,
+            help="the project (default: current directory)"),
+        arg(("--root",), default=None,
+            help="the project (default: current directory)"),
+        arg(("--file",), default="",
+            help="restrict to one project-relative file"),
+    ]},
+    {"name": "files", "help": t_("cli.cmd.files"), "args": [grp("common")]},
+    {"name": "cost", "help": t_("cli.cmd.cost"), "args": [
+        grp("common"),
+        arg(("--tps",), type=float, default=25.0, help="your tokens/sec"),
+    ]},
+    {"name": "parsers", "help": t_("cli.cmd.parsers"), "args": [
+        sub([
+            {"name": "prefetch", "help": t_("cli.parsers.prefetch"), "args": [
+                arg(("--languages",), nargs="*", default=None, metavar="LANG",
+                    help="grammar names to fetch (default: the common set)"),
+            ]},
+        ], dest="parsers_action", required=True),
+    ]},
+    {"name": "ask", "help": t_("cli.cmd.ask"), "description": t_("cli.cmd.ask_desc"),
+     "args": [
+        grp("common"),
+        arg(("-t", "--task"), default=None, help=t_("cli.opt.task")),
+        arg(("--task-file",), dest="task_file", metavar="PATH", default=None,
+            help="read the task text from this file instead of "
+                 "-t (a UTF-8 .md/.txt); '-' reads stdin. Avoids "
+                 "PowerShell quoting failures on long tasks"),
+        arg(("--quiet",), action="store_true",
+            help="suppress the post-task telemetry ribbon (same as "
+                 "PEDACITO_TELEMETRY=off); routine hints stay off "
+                 "stderr so pipelines do not raise NativeCommandError"),
+        arg(("--apply",), action="store_true", help=t_("cli.opt.apply")),
+        arg(("--review",), action="store_true", help=t_("cli.opt.review")),
+        arg(("--no-review",), dest="no_review", action="store_true",
+            help=t_("cli.opt.no_review")),
+        arg(("--reindex",), action="store_true", help=t_("cli.opt.reindex")),
+        arg(("--continue",), dest="continue_", action="store_true",
+            help="resume the newest ask checkpoint as context"),
+        arg(("--plan",), action="store_true",
+            help="split the task into single-focus steps, each run "
+                 "in a fresh context (with one re-plan after a "
+                 "failure); automatic for multi-part tasks when "
+                 "plan_threshold is set, and for tasks that name "
+                 "5+ files"),
+        arg(("--no-plan",), dest="no_plan", action="store_true",
+            help="never auto-plan this task"),
+        arg(("--review-plan",), dest="review_plan", action="store_true",
+            help="show the plan and ask before running it"),
+        arg(("--refine",), action="store_true",
+            help="expand the task into a repo-aware specification "
+                 "(objective, files, interface contracts, edge "
+                 "cases, verification) with the spec architect "
+                 "before running it"),
+        arg(("--max-minutes",), type=int, default=None,
+            help="per-task wall-clock cap: stop the task once this "
+                 "many minutes have elapsed (0 = no limit; default "
+                 "comes from max_task_seconds)"),
+        arg(("--verify-dom",), dest="verify_dom", action="store_true",
+            help="after applied web edits, run the headless DOM "
+                 "smoke check (needs allow_shell and Playwright); "
+                 "flips verify_dom for this run"),
+        arg(("--json",), action="store_true",
+            help="emit exactly one machine-readable summary object "
+                 "on stdout at run end (all human output moves to "
+                 "stderr); implies --no-review and never prompts. "
+                 "turns = model calls from the run's telemetry"),
+        arg(("--verify-cmd", "--verify"), dest="verify_cmd", metavar="COMMAND",
+            default=None,
+            help="run this verification command once after an "
+                 "applied task; overrides auto_verify for this run "
+                 "only (in memory, never written to a config file)"),
+        arg(("--save-trajectory",), dest="save_trajectory", action="store_true",
+            help="save this run's full ChatML transcript to "
+                 ".pedacito/trajectories/ (redacted, local only) "
+                 "for SFT/GRPO dataset filtering; same as "
+                 "record_trajectories = true for this run only"),
+        grp("execution_mode"),
+        grp("allow_tool"),
+        grp("persona"),
+        grp("background"),
+        grp("channels"),
+        grp("sandbox_mode"),
+    ]},
+    {"name": "explain", "help": t_("cli.cmd.explain"), "args": [
+        grp("common"),
+        arg(("-q", "--question"), dest="question_opt", metavar="TEXT",
+            help="your question; omit for an interactive prompt"),
+    ]},
+    {"name": "new", "help": t_("cli.cmd.new"), "args": [
+        arg(("project",), help="directory for the new project "
+                               "(created if missing; must be empty)"),
+        arg(("-t", "--task"), default=None, help="one-line project description"),
+        arg(("--spec",), metavar="FILE", default=None,
+            help="a larger spec document (.md/.txt); may be combined "
+                 "with -t, or piped in via stdin"),
+        arg(("--image",), action="append", default=[], metavar="FILE",
+            help=t_("cli.opt.image")),
+        arg(("--plan-only",), dest="plan_only", action="store_true",
+            help="stop after the plan + header skeleton; implement "
+                 "later with ordinary `ask --apply` runs"),
+        arg(("--design",), action="store_true",
+            help="design interfaces, data shapes and tests first; "
+                 "save .pedacito/design.md and build tests before "
+                 "sources"),
+        arg(("--apply",), action="store_true",
+            help="write the generated files to disk (default: dry run)"),
+        arg(("--review",), action="store_true",
+            help="build, then sign off on everything in the "
+                 "side-by-side reviewer"),
+        arg(("--force",), action="store_true",
+            help="allow scaffolding into a non-empty directory"),
+        arg(("--complex",), action="store_true",
+            help="with --apply: after planning and scaffolding, hand "
+                 "implementation to the autonomous loop (one task per "
+                 "file, fresh context each, resumable PLAN.md)"),
+        arg(("--no-complex", "--single"), dest="no_complex", action="store_true",
+            help="disable the silent auto-escalation to Complex "
+                 "scaffolding for multi-module prompts"),
+        arg(("--verify",), default=None,
+            help="(with --complex) shell command run after each task, "
+                 "e.g. 'pytest -q'; failures feed back for repair"),
+        arg(("--repair",), type=int, default=None,
+            help="(with --complex) fix rounds per failing verification"),
+        arg(("--max-tasks",), type=int, default=None,
+            help="(with --complex) stop after attempting this many tasks"),
+        arg(("--max-minutes",), type=int, default=None,
+            help="wall-clock minute cap for the whole run: stops "
+                 "between calls/files once this many minutes have "
+                 "elapsed (0 = no limit; default: auto_max_minutes)"),
+        arg(("--keep-going",), action="store_true",
+            help="(with --complex) continue past failed tasks "
+                 "instead of stopping"),
+        arg(("--auto-install",), dest="auto_install", action="store_true",
+            help="(with --complex --verify) pip-install a missing "
+                 "Python package and retry instead of reporting it"),
+        arg(("--url",), help="server base url override"),
+        arg(("--model",), help="model id/name override"),
+        arg(("--config",), metavar="FILE", help="use this config file as well"),
+        arg(("--profile",), metavar="NAME",
+            help="apply a [profiles.NAME] block from your config"),
+        arg(("--no-review",), dest="no_review", action="store_true"),
+        arg(("--auto-delegate", "--auto-route"), dest="auto_route",
+            action=ref_("_StoreFlagSource"),
+            help="(with --complex) delegate each task to the "
+                 "best-matching specialist profile "
+                 "(--auto-route is a compatibility alias)"),
+        arg(("--no-auto-delegate", "--no-auto-route"), dest="no_auto_route",
+            action=ref_("_StoreFlagSource"),
+            help="(with --complex) keep every task on the active "
+                 "profile (--no-auto-route is a compatibility "
+                 "alias)"),
+        arg(("--creative",), action="store_true",
+            help="creative/design (Builder) mode: the designer "
+                 "persona, warmer answer sampling and whole-file "
+                 "HTML/CSS rewrites (design tasks are auto-detected "
+                 "even without it)"),
+        arg(("--refine",), action="store_true",
+            help="expand the project description into a concrete, "
+                 "sectioned spec (with interface contracts) before "
+                 "planning"),
+        grp("execution_mode"),
+        grp("background"),
+    ]},
+    {"name": "auto", "help": t_("cli.cmd.auto"), "args": [
+        grp("common"),
+        arg(("-t", "--task"), default=None,
+            help="one-line goal to break into tasks"),
+        arg(("--spec",), metavar="FILE", default=None,
+            help="a larger spec document (.md/.txt); may be combined "
+                 "with -t, or piped in via stdin"),
+        arg(("--plan",), metavar="FILE", default=None,
+            help="use this task-list file (default: PLAN.md in the "
+                 "project root)"),
+        arg(("--apply",), action="store_true",
+            help="implement the tasks and write edits (default: "
+                 "generate/print the plan only)"),
+        arg(("--verify",), default=None,
+            help="shell command to run after each task, e.g. "
+                 "'pytest -q'; a failure feeds back for repair"),
+        arg(("--verify-final",), action="store_true",
+            help="with --verify, run the command once after the "
+                 "LAST unchecked task instead of after every "
+                 "task: a whole-goal check cannot pass mid-plan, "
+                 "so per-task runs roll back valid partial fixes "
+                 "(cheap gates still run every step)"),
+        arg(("--repair",), type=int, default=None,
+            help="how many fix rounds a failing verification gets"),
+        arg(("--diagnostics",), action="store_true",
+            help="after each task, run the project's detected "
+                 "linter/typechecker and feed findings into the "
+                 "repair rounds (only when --verify is not set)"),
+        arg(("--refine",), action="store_true",
+            help="expand the goal into a concrete, sectioned spec "
+                 "(objective, files, interface contracts, edge "
+                 "cases, verification) before planning tasks"),
+        arg(("--worktree",), default="",
+            help="run the plan in an isolated git worktree "
+                 ".pedacito/worktrees/NAME (created from --base, "
+                 "default HEAD)"),
+        arg(("--max-tasks",), type=int, default=None,
+            help="stop after attempting this many tasks"),
+        arg(("--max-minutes",), type=int, default=None,
+            help="stop before starting a task once this many "
+                 "minutes have elapsed (0 = no limit, the default)"),
+        arg(("--keep-going",), action="store_true",
+            help="continue past failed tasks instead of stopping"),
+        arg(("--auto-install",), dest="auto_install", action="store_true",
+            help="when --verify fails on a missing Python package, "
+                 "pip-install it and retry (off by default)"),
+        arg(("--force",), action="store_true",
+            help="regenerate the plan file, discarding the existing one"),
+        arg(("--force-auto",), dest="force_auto", action="store_true",
+            help="skip the Task-vs-Auto suitability nudge and run "
+                 "the multi-step loop even for single-pass edits"),
+        arg(("-y", "--yes"), action="store_true",
+            help="assume yes: skip interactive confirmations, "
+                 "including the Task-vs-Auto nudge"),
+        grp("execution_mode"),
+        grp("allow_tool"),
+        grp("background"),
+        grp("sandbox_mode"),
+    ]},
+    {"name": "goal", "help": t_("cli.cmd.goal"), "description": t_("cli.cmd.goal_desc"),
+     "args": [
+        grp("common", paths_nargs="?"),
+        arg(("-c", "--condition"), required=True, help=t_("cli.opt.condition")),
+        arg(("--verify",), metavar="CMD", default=None,
+            help=t_("cli.opt.goal_verify")),
+        arg(("--max-iterations",), type=int, default=None, metavar="N",
+            help=t_("cli.opt.goal_max_iterations")),
+        arg(("--max-minutes",), type=float, default=None, metavar="M",
+            help=t_("cli.opt.goal_max_minutes")),
+        arg(("--no-verifier",), dest="no_verifier", action="store_true",
+            help=t_("cli.opt.goal_no_verifier")),
+        arg(("--json",), action="store_true", help=t_("cli.opt.goal_json")),
+        grp("sandbox_mode"),
+    ]},
+    {"name": "plan", "help": t_("cli.cmd.plan"), "args": [
+        grp("common", paths_nargs="*"),
+        arg(("--check",), action="store_true", help=t_("cli.plan.opt.check")),
+        arg(("--impact",), action="store_true", help=t_("cli.plan.opt.impact")),
+        arg(("--init",), action="store_true", help=t_("cli.plan.opt.init")),
+        arg(("--force",), action="store_true", help=t_("cli.plan.opt.force")),
+        arg(("--plan",), dest="plan_file", metavar="FILE", default=None,
+            help=t_("cli.plan.opt.plan")),
+        arg(("--json",), action="store_true", help=t_("cli.plan.opt.json")),
+    ]},
+    {"name": "autopsy", "help": t_("cli.cmd.autopsy"), "args": [
+        grp("common", paths_nargs="?"),
+        arg(("--last",), action="store_true", help=t_("cli.autopsy.opt.last")),
+        arg(("--run",), dest="run", metavar="ID", default=None,
+            help=t_("cli.autopsy.opt.run")),
+        arg(("--json",), action="store_true", help=t_("cli.autopsy.opt.json")),
+    ]},
+    {"name": "debug-report",
+     "help": ot_("cli.cmd.debug_report", "write a redacted, shareable debug report"),
+     "args": [
+        grp("common", paths_nargs="?"),
+        arg(("--run",), dest="run", metavar="ID", default="last",
+            help=ot_("cli.debug_report.opt.run",
+                     "classify this run or session id (default: last)")),
+        arg(("--out", "-o"), dest="out", metavar="FILE", default=None,
+            help=ot_("cli.debug_report.opt.out",
+                     "write the report here (.md, or .json with --json)")),
+        arg(("--no-model",), dest="no_model", action="store_true",
+            help=ot_("cli.debug_report.opt.no_model",
+                     "offline: collect and render deterministically, with "
+                     "no model server call")),
+        arg(("--json",), action="store_true",
+            help=ot_("cli.debug_report.opt.json",
+                     "print the packet and report as JSON")),
+    ]},
+    {"name": "redteam", "help": t_("cli.cmd.redteam"), "args": [
+        arg(("--mode",), choices=("deterministic", "live"),
+            default="deterministic", help=t_("cli.redteam.opt.mode")),
+        arg(("--out",), metavar="FILE", default=None,
+            help=t_("cli.redteam.opt.out")),
+        arg(("--json",), action="store_true", help=t_("cli.redteam.opt.json")),
+    ]},
+    {"name": "artifacts", "help": t_("cli.cmd.artifacts"), "args": [
+        sub([
+            {"name": "audit", "help": t_("cli.cmd.artifacts.audit"), "args": [
+                arg(("project",), nargs="?", default=None,
+                    help=t_("cli.artifacts.opt.project")),
+                arg(("--root",), default=None, help=t_("cli.artifacts.opt.root")),
+                arg(("--json",), action="store_true",
+                    help=t_("cli.artifacts.opt.json")),
+            ]},
+        ], dest="action", required=True),
+    ]},
+    {"name": "tools", "help": t_("cli.cmd.tools"), "args": [
+        grp("common", paths_nargs="?"),
+        arg(("--task",), default="", metavar="TEXT", help=t_("cli.tools.opt.task")),
+        grp("allow_tool"),
+        arg(("--json",), action="store_true", help=t_("cli.tools.opt.json")),
+    ]},
+    {"name": "prompt", "help": t_("cli.cmd.prompt"), "args": [
+        grp("common", paths_nargs="*"),
+        arg(("--explain",), action="store_true", help=t_("cli.prompt.opt.explain")),
+        arg(("--last",), action="store_true", help=t_("cli.prompt.opt.last")),
+        arg(("--compare",), metavar="RUN_ID", default=None,
+            help=t_("cli.prompt.opt.compare")),
+        arg(("--json",), action="store_true", help=t_("cli.prompt.opt.json")),
+    ]},
+    {"name": "chat", "help": t_("cli.cmd.chat"), "args": [
+        grp("common"),
+        arg(("--apply",), action="store_true"),
+        arg(("--review",), action="store_true"),
+        arg(("--no-review",), dest="no_review", action="store_true"),
+        arg(("--resume",), nargs="?", const="latest", default=None, metavar="ID",
+            help="seed the first task with a prior session: the "
+                 "newest (no argument), or the session with this "
+                 "id/prefix"),
+        arg(("--rpc",), action="store_true",
+            help="drive the session over stdin/stdout as "
+                 "newline-delimited JSON (see `pedacito rpc`)"),
+        grp("persona"),
+    ]},
+    {"name": "tui", "help": t_("cli.cmd.tui"), "args": [
+        grp("common", paths_nargs="?", dest="project"),
+        arg(("-t", "--task"), default="",
+            help="run this task immediately after the screen opens"),
+        arg(("--no-apply",), dest="apply", action="store_false", default=True,
+            help="start in dry-run mode (edits are previewed only; "
+                 "the default in the TUI is apply-on with undo "
+                 "backup)"),
+        arg(("--no-think",), dest="no_think", action="store_true",
+            help="start with disable_thinking on"),
+        arg(("--headless",), action="store_true",
+            help="scriptable mode: read commands from stdin and "
+                 "write plain-text frames to stdout (also selected "
+                 "automatically when stdin is not a TTY)"),
+        arg(("--width",), type=int, default=None, metavar="COLS",
+            help="frame width for scripted/headless runs "
+                 "(default: the real terminal size)"),
+        arg(("--height",), type=int, default=None, metavar="ROWS",
+            help="frame height for scripted/headless runs "
+                 "(default: the real terminal size)"),
+        arg(("--screen-reader",), dest="screen_reader", action="store_true",
+            default=False, help=t_("cli.opt.screen_reader")),
+        grp("sandbox_mode"),
+    ]},
+    {"name": "rpc", "help": t_("cli.cmd.rpc"), "args": [
+        grp("common", paths_nargs="?"),
+        arg(("--permission-timeout",), type=float, default=None,
+            metavar="SECONDS",
+            help="how long a gated tool waits for a "
+                 "permission_reply before being denied "
+                 "(default 120.0)"),
+        arg(("--events",), choices=("on", "off"), default="on",
+            help="stream the engine's incremental events (default "
+                 "on); 'off' keeps only the terminal frames"),
+        arg(("--describe",), action="store_true",
+            help="print the JSON protocol description (methods and "
+                 "envelope) and exit 0"),
+    ], "defaults": _defaults(no_plan=False, rpc=True)},
+    {"name": "acp", "help": t_("cli.cmd.acp"), "args": [
+        grp("common", paths_nargs="?"),
+        arg(("--permission-timeout",), type=float, default=None,
+            metavar="SECONDS",
+            help="how long a gated tool waits for a "
+                 "session/request_permission answer before being "
+                 "denied (default 120.0)"),
+        grp("execution_mode"),
+    ], "defaults": _defaults()},
+    {"name": "daemon", "help": t_("cli.cmd.daemon"), "args": [
+        arg(("action",), nargs="?", default="status",
+            choices=("start", "stop", "status", "sessions"),
+            help="start, stop, status (default) or sessions"),
+        arg(("--port",), type=int, default=0,
+            help="loopback port (0 = let the OS choose)"),
+        arg(("--foreground",), action="store_true",
+            help="run in this process instead of detaching"),
+        arg(("--state-dir",), default=None,
+            help="directory for daemon.json (default: the "
+                 "per-user state folder)"),
+        arg(("--json",), action="store_true", help="print one JSON object"),
+        grp("channels"),
+    ], "defaults": _defaults()},
+    {"name": "agents", "help": t_("cli.cmd.agents"), "args": [
+        arg(("action",), nargs="?", default="list",
+            choices=("list", "attach", "steer", "cancel", "diff"),
+            help="list (default), attach, steer, cancel or diff"),
+        arg(("session_id",), nargs="?", default="",
+            help="the daemon session id (attach/steer/cancel/diff)"),
+        arg(("--message",), metavar="TEXT", default="",
+            help="steering message (with steer)"),
+        arg(("--json",), action="store_true", help="print one JSON object"),
+        arg(("--state-dir",), default=None,
+            help="daemon state directory to read (default: the "
+                 "per-user state folder)"),
+        grp("channels"),
+    ], "defaults": _defaults()},
+    {"name": "sessions", "help": t_("cli.cmd.sessions"), "args": [
+        arg(("action",), nargs="?", default="list",
+            choices=("list", "search", "rename", "pin", "unpin",
+                     "archive", "unarchive", "gc",
+                     "prune-worktrees", "worktree"),
+            help="list (default), search, rename, pin, unpin, "
+                 "archive, unarchive, gc, prune-worktrees or "
+                 "worktree"),
+        arg(("target",), nargs="?", default="",
+            help="search query (search), session id "
+                 "(rename/pin/unpin/archive/unarchive) or "
+                 "worktree subcommand "
+                 "(diff/merge/cherry-pick/delete)"),
+        arg(("value",), nargs="?", default="",
+            help="new title (rename) or worktree name "
+                 "(worktree)"),
+        arg(("-q", "--search"), dest="search_query", metavar="QUERY", default="",
+            help="search session content and titles (implies "
+                 "the search action)"),
+        arg(("--scope",), choices=("repo", "worktrees", "all"), default="repo",
+            help="which stores to query (default: repo)"),
+        arg(("--branch",), metavar="NAME", default="",
+            help="only sessions on this git branch"),
+        arg(("--from-pr",), dest="from_pr", metavar="URL_OR_NUM", default="",
+            help="only sessions for this pull request (url or "
+                 "number)"),
+        arg(("--archived",), action="store_true",
+            help="include archived sessions"),
+        arg(("--pinned",), action="store_true", help="only pinned sessions"),
+        arg(("--limit",), type=int, default=20,
+            help="max sessions to show (default 20)"),
+        arg(("--dry-run",), action="store_true",
+            help="gc: report what would change, mutate nothing"),
+        arg(("--archive-days",), dest="archive_days", type=int, default=None,
+            metavar="N",
+            help="gc: auto-archive unpinned sessions older "
+                 "than N days (0 disables)"),
+        arg(("--tool-days",), dest="tool_days", type=int, default=None,
+            metavar="N",
+            help="gc: compact bulky tool turns older than N "
+                 "days (0 disables)"),
+        arg(("--scratch-days",), dest="scratch_days", type=int, default=None,
+            metavar="N",
+            help="gc: prune .pedacito/scratch/*.log older "
+                 "than N days (0 disables)"),
+        arg(("--json",), action="store_true", help="print one JSON object"),
+        arg(("--state-dir",), default=None,
+            help="daemon state directory to read (default: "
+                 "the per-user state folder)"),
+        arg(("--project",), default=None,
+            help="project root (default: current directory)"),
+        arg(("--force",), action="store_true",
+            help="force removal of dirty worktrees"),
+        arg(("--delete-after",), action="store_true",
+            help="delete worktree and branch after successful "
+                 "merge/cherry-pick"),
+        arg(("--keep-branch",), dest="keep_branch", action="store_true",
+            help="keep git branch when deleting a worktree"),
+        arg(("--allow-secrets",), dest="allow_secrets", action="store_true",
+            help="override secret pre-flight refusal during "
+                 "worktree merge/cherry-pick"),
+        arg(("--target-branch",), dest="target_branch", default="",
+            metavar="BRANCH",
+            help="target branch for worktree "
+                 "merge/cherry-pick"),
+    ], "defaults": _defaults()},
+    {"name": "workflow", "help": t_("cli.cmd.workflow"), "args": [
+        sub([
+            {"name": "list", "help": t_("cli.workflow.help.list"), "args": [
+                arg(("--root",), default=None, help=t_("cli.workflow.opt.root")),
+                arg(("--json",), action="store_true",
+                    help=t_("cli.workflow.opt.json")),
+                arg(("--personas",), action="store_true",
+                    help=t_("cli.workflow.opt.personas")),
+            ]},
+            {"name": "validate", "help": t_("cli.workflow.help.validate"), "args": [
+                arg(("target",), nargs="+", help=t_("cli.workflow.opt.target")),
+                arg(("--root",), default=None, help=t_("cli.workflow.opt.root")),
+                arg(("--json",), action="store_true",
+                    help=t_("cli.workflow.opt.json")),
+            ]},
+            {"name": "run", "help": t_("cli.workflow.help.run"), "args": [
+                arg(("target",), help=t_("cli.workflow.opt.target")),
+                arg(("--root",), default=None, help=t_("cli.workflow.opt.root")),
+                arg(("--config",), metavar="FILE", default=None,
+                    help=t_("cli.workflow.opt.config")),
+                arg(("--profile",), metavar="NAME", default=None,
+                    help=t_("cli.workflow.opt.profile")),
+                arg(("--max-cost",), dest="max_cost", type=float, default=None,
+                    metavar="USD", help=t_("cli.workflow.opt.max_cost")),
+                arg(("--max-minutes",), dest="max_minutes", type=float,
+                    default=None, metavar="N",
+                    help=t_("cli.workflow.opt.max_minutes")),
+                arg(("--json",), action="store_true",
+                    help=t_("cli.workflow.opt.json")),
+            ]},
+            {"name": "resume", "help": t_("cli.workflow.help.resume"), "args": [
+                arg(("run_id",), help=t_("cli.workflow.opt.run_id")),
+                arg(("--root",), default=None, help=t_("cli.workflow.opt.root")),
+                arg(("--config",), metavar="FILE", default=None,
+                    help=t_("cli.workflow.opt.config")),
+                arg(("--profile",), metavar="NAME", default=None,
+                    help=t_("cli.workflow.opt.profile")),
+                arg(("--json",), action="store_true",
+                    help=t_("cli.workflow.opt.json")),
+            ]},
+            {"name": "status", "help": t_("cli.workflow.help.status"), "args": [
+                arg(("run_id",), nargs="?", default="",
+                    help=t_("cli.workflow.opt.run_id")),
+                arg(("--root",), default=None, help=t_("cli.workflow.opt.root")),
+                arg(("--json",), action="store_true",
+                    help=t_("cli.workflow.opt.json")),
+            ]},
+        ], dest="workflow_action", required=True),
+    ], "defaults": _defaults(paths=None)},
+    {"name": "workspace", "help": t_("cli.cmd.workspace"), "args": [
+        sub([
+            {"name": "init", "help": t_("cli.workspace.help.init"), "args": [
+                arg(("--root",), default=None, help=t_("cli.workspace.opt.root")),
+                arg(("--force",), action="store_true",
+                    help=t_("cli.workspace.opt.force")),
+            ]},
+            {"name": "list", "help": t_("cli.workspace.help.list"), "args": [
+                arg(("--root",), default=None, help=t_("cli.workspace.opt.root")),
+                arg(("--json",), action="store_true",
+                    help=t_("cli.workspace.opt.json")),
+            ]},
+            {"name": "status", "help": t_("cli.workspace.help.status"), "args": [
+                arg(("--root",), default=None, help=t_("cli.workspace.opt.root")),
+                arg(("--json",), action="store_true",
+                    help=t_("cli.workspace.opt.json")),
+            ]},
+            {"name": "index", "help": t_("cli.workspace.help.index"), "args": [
+                arg(("--root",), default=None, help=t_("cli.workspace.opt.root")),
+                arg(("--json",), action="store_true",
+                    help=t_("cli.workspace.opt.json")),
+            ]},
+        ], dest="workspace_action", required=True),
+    ], "defaults": _defaults(paths=None)},
+    {"name": "schedule", "help": t_("cli.cmd.schedule"), "args": [
+        arg(("action",), nargs="?", default="list",
+            choices=("list", "add", "remove", "run-once", "start"),
+            help="list, add, remove, run-once or start "
+                 "(default: list)"),
+        arg(("spec_id",), nargs="?", default="",
+            help="schedule id (remove / run-once)"),
+        arg(("--id",), default="", metavar="ID", help="schedule id (add)"),
+        arg(("--cron",), default="", metavar="EXPR",
+            help="5-field cron expression, e.g. '0 9 * * 1-5' "
+                 "(add)"),
+        arg(("--project",), default=None, metavar="DIR",
+            help="project root (add; default: current dir)"),
+        arg(("-t", "--task"), default="", metavar="TEXT", help="task text (add)"),
+        arg(("--mode",), default="auto", choices=("auto", "two_phase", "interleaved"),
+            help="task engine for the run (add; default auto)"),
+        arg(("--max-cost",), type=float, default=0.50, metavar="USD",
+            help="cost cap per run (add)"),
+        arg(("--max-minutes",), type=float, default=10.0, metavar="N",
+            help="time cap per run, minutes (add)"),
+        arg(("--poll-seconds",), type=float, default=15.0, metavar="N",
+            help="poll interval (start)"),
+        arg(("--json",), action="store_true", help="print one JSON object"),
+    ], "defaults": _defaults()},
+    {"name": "watch", "help": t_("cli.cmd.watch"), "args": [
+        arg(("project",), nargs="?", default=".",
+            help="project root (default: current directory)"),
+        arg(("--glob",), action="append", default=[], metavar="PATTERN",
+            help="fnmatch glob to watch; repeatable (default: *)"),
+        arg(("-t", "--task"), default="", metavar="TEXT",
+            help="task to run when a watched file changes "
+                 "(required)"),
+        arg(("--debounce-ms",), type=int, default=1500, metavar="N",
+            help="quiet period before a burst of saves fires "
+                 "once (default: 1500)"),
+        arg(("--max-cost",), type=float, default=0.50, metavar="USD",
+            help="cost cap per triggered run"),
+        arg(("--max-minutes",), type=float, default=5.0, metavar="N",
+            help="time cap per triggered run; with --once --wait, "
+                 "the wait deadline (minutes)"),
+        arg(("--once",), action="store_true", help=t_("cli.watch.opt.once")),
+        arg(("--wait",), action="store_true", help=t_("cli.watch.opt.wait")),
+        arg(("--json",), action="store_true", help="print one JSON object"),
+    ], "defaults": _defaults()},
+    {"name": "calibrate", "help": t_("cli.cmd.calibrate"), "args": [
+        arg(("--recalibrate",), action="store_true",
+            help="measure again even if a fresh card exists"),
+        arg(("--all",), action="store_true",
+            help="calibrate every LOCAL profile in turn (hosted "
+                 "profiles are skipped; fresh cards are skipped "
+                 "unless --recalibrate)"),
+        arg(("-y", "--yes"), action="store_true",
+            help="skip the confirmation prompt (with --all)"),
+        arg(("--quick",), action="store_true",
+            help="skip the long-context and capability probes"),
+        arg(("--repeats",), type=int, default=None,
+            help="run each probe this many times (default: 3, or 1 "
+                 "with --quick) and record the mean and spread"),
+        *[arg((flag,)) for flag in ("--url", "--model", "--config", "--profile")],
+        arg(("--root",), default=None),
+        arg(("paths",), nargs="*", default=["."], help=SUPPRESS),
+    ]},
+    {"name": "models", "help": t_("cli.cmd.models"), "args": [
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+        arg(("action",), nargs="?", default="show",
+            choices=["scan", "show", "list", "refresh", "pull", "serve", "pack"],
+            help=t_("cli.models.help.action")),
+        arg(("target",), nargs="?", default="", metavar="MODEL",
+            help=t_("cli.models.pack.target")),
+        arg(("pack_target",), nargs="?", default="", metavar="NAME_OR_FILE",
+            help=t_("cli.models.pack.target_name")),
+        arg(("--runtime",), choices=["ollama", "lemonade", "llama.cpp"],
+            default="",
+            help="runtime for pull/serve (ollama, lemonade, llama.cpp)"),
+        arg(("--port",), type=int, default=None, metavar="PORT",
+            help="TCP port for models serve"),
+        arg(("--dry-run",), dest="dry_run", action="store_true",
+            help="with pull/serve: print the exact argv/endpoint without executing"),
+        arg(("--root",), default=None, help="project root (with models serve)"),
+        arg(("--json",), action="store_true", help=t_("cli.models.help.json")),
+        arg(("--url",), action="append", default=[], metavar="URL",
+            help="server base url to probe; repeatable"),
+        arg(("--api-key-env",), metavar="VAR",
+            help="environment variable holding the API key "
+                 "(hosted servers only)"),
+        arg(("--match",), metavar="PATTERN",
+            help="only consider models whose id matches (fnmatch)"),
+        mutex(
+            arg(("--all",), action="store_true",
+                help="include models the server has not loaded"),
+            arg(("--loaded",), action="store_true",
+                help="only models the server reports as loaded"),
+        ),
+        arg(("--calibrate",), choices=["none", "quick", "full"], default=None,
+            help="calibrate selected models (local default: quick; "
+                 "hosted: only when given)"),
+        arg(("-y", "--yes"), action="store_true",
+            help="confirm model pull/serve or select all matching models"),
+        arg(("--vram-gb",), type=int, default=None, metavar="GB",
+            help="GPU VRAM of the server machine (asked if omitted)"),
+        arg(("--config",), metavar="FILE",
+            help="write profiles to this config file "
+                 "(default: the user config)"),
+        arg(("--profile",), metavar="NAME",
+            help="show this profile's snapshot (with show)"),
+        arg(("--model",), metavar="ID",
+            help="model id override (with show/pull/serve)"),
+        arg(("--pack-profile",), action="append", default=[], metavar="NAME",
+            help=t_("cli.models.pack.profile")),
+        arg(("--out",), metavar="FILE", help=t_("cli.models.pack.out")),
+        arg(("--apply",), action="store_true", help=t_("cli.models.pack.apply")),
+    ]},
+    {"name": "setup", "help": t_("cli.cmd.setup"), "args": [
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+        arg(("--non-interactive",), dest="non_interactive", action="store_true",
+            help="run without interactive prompts"),
+        arg(("--runtime",), default="", metavar="NAME",
+            help="preferred local runtime (ollama, lemonade, llama.cpp, lmstudio)"),
+        arg(("--model",), default="", metavar="ID", help="model id to configure"),
+        arg(("--skip-smoke",), dest="skip_smoke", action="store_true",
+            help="skip the optional post-setup smoke task"),
+        arg(("-y", "--yes"), action="store_true",
+            help="confirm model pull/serve and config write"),
+        arg(("--dry-run",), dest="dry_run", action="store_true",
+            help="probe hardware and print exact actions without executing"),
+        arg(("--json",), action="store_true", help="print structured JSON result"),
+        arg(("--config",), metavar="FILE", default=None,
+            help="target config file (default: user config)"),
+        arg(("--root",), default=None,
+            help="project root for background serve logs"),
+        arg(("--offline",), metavar="BUNDLE_DIR", default=None,
+            help=t_("cli.setup.offline")),
+    ]},
+    {"name": "bundle", "help": t_("cli.cmd.bundle"), "args": [
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+        sub([
+            {"name": "create", "help": t_("cli.bundle.create"), "args": [
+                arg(("out_dir",), metavar="OUT_DIR",
+                    help="directory to create the bundle in"),
+                arg(("--include-wheels",), dest="include_wheels",
+                    action="store_true",
+                    help="also copy local .whl files from "
+                         "dist/ or wheelhouse/"),
+                arg(("--json",), action="store_true",
+                    help="print the manifest as JSON"),
+            ]},
+            {"name": "verify", "help": t_("cli.bundle.verify"), "args": [
+                arg(("bundle_dir",), metavar="BUNDLE_DIR",
+                    help="bundle directory to verify"),
+                arg(("--json",), action="store_true",
+                    help="print the result as JSON"),
+            ]},
+        ], dest="bundle_action", required=True),
+    ]},
+    {"name": "profiles", "help": t_("cli.cmd.profiles"), "args": [
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+        arg(("--recommend",), action="store_true",
+            help="suggest a profile per role, with reasons"),
+        arg(("--apply-roles",), dest="apply_roles", action="store_true",
+            help="write the recommended roles = {...} (asks first)"),
+        arg(("--json",), action="store_true", help="print the profiles as JSON"),
+        arg(("-y", "--yes"), action="store_true",
+            help="with --apply-roles: do not ask for confirmation"),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+    ]},
+    {"name": "profile", "help": t_("cli.cmd.profile"), "args": [
+        mutex(
+            arg(("--show",), action="store_true",
+                help="print the snapshot, last probe and tuning "
+                     "(the default)"),
+            arg(("--run",), action="store_true",
+                help="force one speed/prefill probe of the active "
+                     "model"),
+            arg(("--reset",), action="store_true",
+                help="drop cached measurements and set an "
+                     "explicit auto_tune = true to false"),
+            arg(("--advise",), action="store_true",
+                help="recommend hardware-aware server flags "
+                     "(-ngl, -fa, KV quant, MoE) for the active "
+                     "model; offline, no model call"),
+        ),
+        arg(("--json",), action="store_true",
+            help="print structured JSON (show/run/advise)"),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+    ]},
+    {"name": "reset", "help": t_("cli.cmd.reset"), "args": [
+        arg(("paths",), nargs="*", default=["."], help=SUPPRESS),
+        arg(("--root",), default=None),
+        arg(("--dry-run",), action="store_true",
+            help="show what would be removed, then exit"),
+        arg(("-y", "--yes"), action="store_true",
+            help="do not ask for confirmation"),
+        arg(("--keep-memory",), action="store_true",
+            help="keep .pedacito/memory.md (remembered facts)"),
+        arg(("--keep-config", "--keep-authored"), dest="keep_config",
+            action="store_true",
+            help="keep authored .pedacito/rules, skills, prompts "
+                 "and instruction files"),
+        arg(("--force",), action="store_true",
+            help="also remove git worktrees under "
+                 ".pedacito/worktrees (discards uncommitted work)"),
+        arg(("--reindex",), action="store_true",
+            help="rebuild the index after the wipe"),
+        arg(("--no-summaries",), action="store_true",
+            help="with --reindex: build the static index only "
+                 "(no model calls)"),
+        arg(("--url",), help="server base url (with --reindex)"),
+        arg(("--model",), help="model id/name (with --reindex)"),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+    ]},
+    {"name": "prune", "help": t_("cli.cmd.prune"), "args": [
+        arg(("paths",), nargs="*", default=["."]),
+        arg(("--keep-sessions",), type=int, default=None, metavar="N"),
+        arg(("--keep-backups",), type=int, default=None, metavar="N"),
+        arg(("--dry-run",), action="store_true"),
+        arg(("--root",), default=None),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+    ]},
+    {"name": "serve", "help": t_("cli.cmd.serve"), "args": [
+        arg(("command",), nargs=REMAINDER,
+            help="the command to run; use `-- COMMAND...`"),
+        arg(("--name",), default="",
+            help="registry name (default: derived from the command)"),
+        arg(("--wait",), type=float, default=None,
+            help="seconds to wait for a printed URL"),
+        arg(("--root",), default=None),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+        arg(("--host",), default=None, metavar="ADDR",
+            help="bind address for the remote workspace "
+                 "(default 127.0.0.1)"),
+        arg(("--port",), type=int, default=None, metavar="N",
+            help="port for the remote workspace (default: "
+                 "OS-chosen)"),
+        arg(("--allow-remote",), action="store_true",
+            help="permit a non-loopback bind (requires TLS)"),
+        arg(("--tls-cert",), metavar="FILE", default=None,
+            help="TLS certificate chain for the remote workspace"),
+        arg(("--tls-key",), metavar="FILE", default=None,
+            help="TLS private key for the remote workspace"),
+        arg(("--tls-self-signed",), action="store_true",
+            help="mint an ephemeral self-signed certificate "
+                 "(needs openssl on PATH)"),
+        arg(("--insecure-lan-http",), action="store_true",
+            help="allow plain-HTTP on a non-loopback bind "
+                 "(trusted VPN/SSH tunnel only)"),
+        arg(("--remote-write",), action="store_true",
+            help="let remote/PWA sessions write files and run "
+                 "commands (default is read-only review)"),
+    ]},
+    {"name": "procs", "help": t_("cli.cmd.procs"), "args": [
+        arg(("action",), nargs="?", default="list", choices=["list", "logs", "stop"]),
+        arg(("name",), nargs="?", default=""),
+        arg(("--tail",), type=int, default=4000,
+            help="with logs: last N characters (default 4000)"),
+        arg(("--all",), action="store_true",
+            help="with list: also show superseded stopped entries"),
+        arg(("--root",), default=None),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+    ]},
+    {"name": "connect", "help": t_("cli.cmd.connect"), "args": [
+        arg(("target",), help="user@host:/project to tunnel to"),
+        arg(("--port",), type=int, default=None, metavar="N",
+            help="remote workspace port (default 8756)"),
+        arg(("--local-port",), type=int, default=None, metavar="N",
+            help="local tunnel port (default: OS-chosen)"),
+        arg(("--browser",), action="store_true",
+            help="open the tunneled URL in the browser "
+                 "(the default)"),
+        arg(("--no-browser",), action="store_true",
+            help="do not open a browser; print the URL only"),
+        arg(("--dry-run",), action="store_true",
+            help="print the ssh command without running it"),
+    ]},
+    {"name": "lsp", "help": t_("cli.cmd.lsp"), "args": [
+        arg(("--file",), required=True, help="project-relative file"),
+        arg(("--op",), default="definition",
+            choices=["definition", "references", "hover", "diagnostics"]),
+        arg(("--line",), type=int, default=1),
+        arg(("--column",), type=int, default=1),
+        arg(("--root",), default=None),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+    ]},
+    {"name": "mcp", "help": t_("cli.cmd.mcp"), "args": [
+        arg(("action",), nargs="?", default="list",
+            choices=["list", "status", "login", "logout", "restart", "serve"]),
+        arg(("name",), nargs="?", default="",
+            help="server name for login/logout/restart"),
+        arg(("--root",), default=None),
+        arg(("--read-only",), action="store_true",
+            help="with serve: expose read-only tools only "
+                 "(the default)"),
+        arg(("--json",), action="store_true",
+            help="print machine-readable output"),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+    ]},
+    {"name": "memory", "help": t_("cli.cmd.memory"), "args": [
+        arg(("paths",), nargs="*", default=["."]),
+        arg(("--add",), metavar="TEXT"),
+        arg(("--forget",), metavar="TEXT"),
+        arg(("--global",), dest="use_global", action="store_true",
+            help="use the user-level memory instead of the project's"),
+        arg(("--consolidate",), action="store_true",
+            help="compact recent session history into a "
+                 "consolidated handoff checkpoint "
+                 "(.pedacito/consolidated_session.md)"),
+        arg(("--root",), default=None),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+    ]},
+    {"name": "trust", "help": t_("cli.cmd.trust"), "args": [
+        arg(("paths",), nargs="*", default=["."]),
+        arg(("--yes",), action="store_true"),
+        arg(("--root",), default=None),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+        arg(("--package",), metavar="NAME_OR_PATH", help=t_("cli.trust.package")),
+    ]},
+    {"name": "create-skill",
+     "help": "create a validated skill, command, hook or codemod package", "args": [
+        arg(("name",), nargs="?", default=None, metavar="NAME"),
+        arg(("--kind",), choices=("skill", "command", "hook", "codemod"),
+            default="skill"),
+        arg(("--scope",), choices=("project", "user"), default="project"),
+        arg(("--prompt",), default="",
+            help="description/body source for the artifact"),
+        arg(("--from-chat",), action="store_true", dest="from_chat",
+            help="read --prompt, or piped stdin when not a TTY"),
+        arg(("--dry-run",), action="store_true"),
+        arg(("--json",), action="store_true"),
+    ]},
+    {"name": "pkg", "aliases": ["package"], "help": t_("cli.cmd.pkg"), "args": [
+        sub([
+            {"name": "install", "help": t_("cli.pkg.install"), "args": [
+                arg(("source",)),
+                arg(("--scope",), choices=("user", "project"), default="user",
+                    help=t_("cli.pkg.opt.scope")),
+                arg(("--root",), default=None,
+                    help="explicit package container (project root for --scope project)"),
+                arg(("--trust",), action="store_true"),
+                arg(("--registry",), dest="registry_url", metavar="URL",
+                    default=None, help=t_("cli.pkg.opt.registry")),
+                arg(("--allow-untrusted",), action="store_true",
+                    dest="allow_untrusted", help=t_("cli.pkg.opt.allow_untrusted")),
+                arg(("--dry-run",), action="store_true",
+                    help=t_("cli.pkg.opt.dry_run")),
+                arg(("--json",), action="store_true", help=t_("cli.pkg.opt.json")),
+            ]},
+            {"name": "search", "help": t_("cli.pkg.search"), "args": [
+                arg(("query",), nargs="?", default=""),
+                arg(("--tag",), default="", help=t_("cli.pkg.opt.tag")),
+                arg(("--capability",), default="",
+                    help=t_("cli.pkg.opt.capability")),
+                arg(("--registry",), dest="registry_url", metavar="URL",
+                    default=None, help=t_("cli.pkg.opt.registry")),
+                arg(("--json",), action="store_true", help=t_("cli.pkg.opt.json")),
+            ]},
+            {"name": "registry", "help": t_("cli.pkg.registry"), "args": [
+                sub([
+                    *[{"name": reg_action,
+                       "help": t_(f"cli.pkg.registry.{reg_action}"), "args": [
+                           arg(("--json",), action="store_true",
+                               help=t_("cli.pkg.opt.json")),
+                       ]} for reg_action in ("list", "sync")],
+                    {"name": "add", "help": t_("cli.pkg.registry.add"), "args": [
+                        arg(("source",), help=t_("cli.pkg.registry.source")),
+                        arg(("--json",), action="store_true",
+                            help=t_("cli.pkg.opt.json")),
+                    ]},
+                    {"name": "remove", "help": t_("cli.pkg.registry.remove"), "args": [
+                        arg(("source",), help=t_("cli.pkg.registry.source")),
+                        arg(("--json",), action="store_true",
+                            help=t_("cli.pkg.opt.json")),
+                    ]},
+                ], dest="registry_action", required=True,
+                    metavar="{list,add,remove,sync}"),
+            ]},
+            {"name": "uninstall", "help": t_("cli.pkg.uninstall"), "args": [
+                arg(("name",)),
+                arg(("--scope",), choices=("user", "project"), default="user",
+                    help=t_("cli.pkg.opt.scope")),
+                arg(("--root",), default=None),
+                arg(("--dry-run",), action="store_true",
+                    help=t_("cli.pkg.opt.dry_run")),
+                arg(("--json",), action="store_true", help=t_("cli.pkg.opt.json")),
+            ]},
+            *[{"name": action, "help": t_(f"cli.pkg.{action}"), "args": [
+                arg(("--scope",), choices=("user", "project"), default=None,
+                    help=t_("cli.pkg.opt.scope_both")),
+                arg(("--root",), default=None),
+                arg(("--dry-run",), action="store_true",
+                    help=t_("cli.pkg.opt.dry_run")),
+                arg(("--json",), action="store_true", help=t_("cli.pkg.opt.json")),
+            ]} for action in ("list", "reload")],
+            {"name": "audit", "help": t_("cli.pkg.audit"), "args": [
+                arg(("target",)),
+                arg(("--scope",), choices=("user", "project"), default="user",
+                    help=t_("cli.pkg.opt.scope")),
+                arg(("--root",), default=None),
+                arg(("--dry-run",), action="store_true",
+                    help=t_("cli.pkg.opt.dry_run")),
+                arg(("--json",), action="store_true", help=t_("cli.pkg.opt.json")),
+            ]},
+            {"name": "eval",
+             "help": "benchmark package prompt cost and triggers", "args": [
+                arg(("target",), metavar="NAME_OR_PATH"),
+                mutex(
+                    arg(("--offline",), dest="offline", action="store_true",
+                        default=True, help="deterministic local audit (default)"),
+                    arg(("--live",), dest="offline", action="store_false",
+                        help="run selected eval tasks against the model"),
+                ),
+                arg(("--tasks",), nargs="*", default=[], metavar="ID"),
+                arg(("--root",), default=None),
+                arg(("--json",), action="store_true"),
+            ]},
+        ], dest="action", required=True),
+    ]},
+    {"name": "audit",
+     "help": "security-review DAG: scan a repository and fix selected findings",
+     "args": [
+        arg(("project",), nargs="?", default=None,
+            help="project to audit (default: current directory)"),
+        arg(("--offline",), action="store_true",
+            help="deterministic pre-scan only; zero model calls"),
+        arg(("--fix",), nargs="+", default=[], metavar="ID",
+            help="apply fixes for these finding ids inside an "
+                 "isolated git worktree (never the user's branch)"),
+        arg(("--severity",), choices=("critical", "high", "medium", "low"),
+            default=None,
+            help="only report findings at or above this severity"),
+        arg(("--max-cost",), type=float, default=1.0, metavar="FLOAT",
+            help="cost ceiling for the agent DAG (USD)"),
+        arg(("--max-minutes",), type=float, default=15.0, metavar="FLOAT",
+            help="wall-clock ceiling for the DAG"),
+        arg(("--json",), action="store_true",
+            help="print the report (or patch result) as JSON"),
+        arg(("--root",), default=None),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+    ]},
+    {"name": "import", "help": t_("cli.cmd.import"), "args": [
+        arg(("source",), choices=("claude", "opencode", "pi", "cursor")),
+        arg(("project",), nargs="?", default="."),
+        arg(("--apply",), action="store_true",
+            help="write the previewed files (default: dry run)"),
+        arg(("--overwrite",), action="store_true",
+            help="replace existing target files (requires --apply)"),
+        arg(("--json",), action="store_true",
+            help="print the plan and result as JSON"),
+    ]},
+    {"name": "tests", "help": t_("cli.cmd.tests"), "args": [
+        arg(("paths",), nargs="*", default=["."]),
+        arg(("--files",), nargs="*", default=[], metavar="FILE"),
+        arg(("--root",), default=None),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+    ]},
+    {"name": "webcheck", "help": t_("cli.cmd.webcheck"), "args": [
+        arg(("paths",), nargs="*", default=["."]),
+        arg(("--files",), nargs="*", default=[], metavar="FILE"),
+        arg(("--root",), default=None),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+    ]},
+    {"name": "domcheck", "help": t_("cli.cmd.domcheck"), "args": [
+        arg(("paths",), nargs="*", default=["."]),
+        arg(("--entry",), default="", metavar="FILE",
+            help="entry HTML to load (default: detected index "
+                 "page, or dom_entry from config)"),
+        arg(("--timeout",), type=int, default=0, metavar="SECONDS",
+            help="cap one page load (default: dom_timeout, 45)"),
+        arg(("--snapshot",), metavar="FILE",
+            help="save the mounted-DOM snapshot here"),
+        arg(("--baseline",), metavar="FILE",
+            help="diff the mounted surface against this earlier "
+                 "snapshot (regression check)"),
+        arg(("--root",), default=None),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+    ]},
+    {"name": "skills", "help": t_("cli.cmd.skills"), "args": [
+        arg(("words",), nargs="*", default=[],
+            help="[list | show NAME | add NAME | draft "
+                 "\"PROMPT\" | rm NAME] [PROJECT]"),
+        arg(("--description",), default="", metavar="TEXT",
+            help="one-line description (skills add)"),
+        arg(("--triggers",), default="", metavar="K1,K2,...",
+            help="comma-separated trigger keywords (skills add)"),
+        arg(("--body",), default="", metavar="TEXT",
+            help="the checklist body (skills add)"),
+        arg(("--global",), dest="use_global", action="store_true",
+            help="use the user-level skill library instead of "
+                 "the project's"),
+        arg(("--url",), default=None),
+        arg(("--model",), default=None),
+        arg(("--root",), default=None),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+        arg(("--json",), action="store_true",
+            help="emit machine-readable output (skills doctor)"),
+    ]},
+    {"name": "rename", "help": t_("cli.cmd.rename"), "args": [
+        arg(("old",), help="the existing identifier"),
+        arg(("new",), help="the new identifier"),
+        arg(("--file",), default="", metavar="PATH",
+            help="scope: one file and the files that import it "
+                 "(default: all indexed project source)"),
+        arg(("--strings",), action="store_true",
+            help="also rename whole-word occurrences inside "
+                 "string literals (test labels, docs that name "
+                 "the API); comments stay untouched"),
+        arg(("--include-labels",), action="store_true",
+            help="also rename test-label strings only (the "
+                 "first argument of test/it/describe/suite); "
+                 "every other string literal stays untouched"),
+        arg(("--apply",), action="store_true",
+            help="write the rename (default: dry-run preview "
+                 "with unified diffs)"),
+        arg(("--root",), default=None),
+    ]},
+    {"name": "codemod", "help": t_("cli.cmd.codemod"), "args": [
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+        sub([
+            {"name": "list", "help": t_("cli.codemod.help.list"), "args": [
+                arg(("project",), nargs="?", default=".",
+                    help=t_("cli.codemod.opt.project")),
+                arg(("--root",), default=None, help=t_("cli.codemod.opt.root")),
+                arg(("--lang",), choices=LANGS, default=SUPPRESS,
+                    help=t_("cli.opt.lang")),
+            ]},
+            *[{"name": codemod_action,
+               "help": t_(f"cli.codemod.help.{codemod_action}"), "args": [
+                   arg(("recipe",), help=t_("cli.codemod.opt.recipe")),
+                   arg(("project",), nargs="?", default=".",
+                       help=t_("cli.codemod.opt.project")),
+                   arg(("--file",), required=True, metavar="FILE",
+                       help=t_("cli.codemod.opt.file")),
+                   arg(("--symbol",), default="", metavar="SYMBOL",
+                       help=t_("cli.codemod.opt.symbol")),
+                   arg(("--option",), action="append", default=[],
+                       metavar="KEY=VALUE", help=t_("cli.codemod.opt.option")),
+                   arg(("--root",), default=None, help=t_("cli.codemod.opt.root")),
+                   arg(("--config",), metavar="FILE",
+                       help=t_("cli.codemod.opt.config")),
+                   arg(("--profile",), metavar="NAME",
+                       help=t_("cli.codemod.opt.profile")),
+                   *([arg(("--allow-write",), dest="allow_write",
+                          action="store_true",
+                          help=t_("cli.codemod.opt.allow_write"))]
+                     if codemod_action == "apply" else []),
+                   arg(("--lang",), choices=LANGS, default=SUPPRESS,
+                       help=t_("cli.opt.lang")),
+               ]} for codemod_action in ("preview", "apply")],
+        ], dest="codemod_action", required=True, metavar="{list,preview,apply}"),
+    ]},
+    {"name": "eval", "help": t_("cli.cmd.eval"), "args": [
+        arg(("--task",), action="append", default=[], metavar="ID",
+            help="run only this task id; repeatable"),
+        arg(("--effort",), choices=("default", "off", "minimal", "low", "medium",
+                                    "high", "max"), default=None),
+        arg(("--out",), metavar="FILE", help="write the JSON report here"),
+        arg(("--baseline",), metavar="FILE",
+            help="A/B gate: compare this run's metrics with an "
+                 "earlier eval --out report; exit nonzero on a "
+                 "regression"),
+        arg(("--compaction-ab",), action="store_true",
+            help="A/B gate: compare EoCC vs legacy compaction "
+                 "metrics against --baseline across tier bands"),
+        arg(("--tier-band",), choices=TIERS, default="all",
+            help="tier band for --compaction-ab (default: all)"),
+        arg(("--max-token-growth",), type=ref_("_finite_fraction"), default=0.20,
+            metavar="FRAC",
+            help="allow this much token growth vs baseline "
+                 "(default 0.20)"),
+        arg(("--max-time-growth",), type=ref_("_finite_fraction"), default=0.50,
+            metavar="FRAC",
+            help="allow this much wall-time growth vs baseline "
+                 "(default 0.50)"),
+        arg(("--repeats",), type=int, default=1, metavar="N",
+            help="run the whole task set N times, each repeat with "
+                 "its own sampler.seed, and report per-task pass "
+                 "counts and mean ± spread (default 1)"),
+        arg(("--seed",), type=int, default=None, metavar="S",
+            help="base sampler.seed: repeat i uses S+i (default: "
+                 "your sampler seed, else 0, when --repeats > 1; "
+                 "unset for a single run)"),
+        arg(("--scorecard",), metavar="FILE",
+            help="also write a schema-v2 scorecard for `bench "
+                 "compare`; needs --seed or --repeats > 1 and the "
+                 "full task set (no --task)"),
+        arg(("--list",), action="store_true", help="list tasks and exit"),
+        *[arg((flag,)) for flag in ("--url", "--model", "--config", "--profile")],
+        arg(("--root",), default=None),
+        grp("execution_mode"),
+        arg(("paths",), nargs="*", default=["."], help=SUPPRESS),
+    ]},
+    {"name": "bench", "help": t_("cli.cmd.bench"), "args": [
+        arg(("benchmark",), nargs="?", default="",
+            help="benchmark id to run, or 'all' to run all six sequentially "
+                 "(default: all)"),
+        arg(("bench_args",), nargs="*", default=[], help=SUPPRESS),
+        arg(("--max-prompt-growth",), type=ref_("_finite_fraction"), default=0.0,
+            metavar="FRAC",
+            help="bench compare: allowed mean prompt-token growth "
+                 "(default 0: none)"),
+        arg(("--max-time-growth",), type=ref_("_finite_fraction"), default=0.50,
+            metavar="FRAC",
+            help="bench compare: allowed mean seconds growth "
+                 "(default 0.50)"),
+        arg(("--tolerance",), type=ref_("_finite_fraction"), default=1.0,
+            metavar="FLOAT",
+            help="bench compare: allowed pass/locate/first-apply "
+                 "drop in task-equivalents (default 1.0); 0 "
+                 "fails any drop"),
+        arg(("--list",), action="store_true",
+            help="list the six benchmarks and exit"),
+        arg(("--recent",), action="store_true",
+            help="list recent runs under the benchmarks root and "
+                 "exit (no model server needed)"),
+        arg(("--dir", "--out-dir"), dest="out_dir", default=None, metavar="DIR",
+            help="base directory for benchmark project folders "
+                 "(default: config benchmarks_dir, else a "
+                 "benchmarks/ folder beside the project)"),
+        arg(("--json",), action="store_true",
+            help="print structured JSON on stdout for CI "
+                 "(progress stays on stderr)"),
+        arg(("--strict",), action="store_true",
+            help="exit 1 unless every run's overall result is "
+                 "PASS (model tests and holdout rubric both); "
+                 "with bench compare: same as --tolerance 0"),
+        arg(("--model-timeout",), type=int, default=180, metavar="SEC",
+            help="timeout for the generated project's own tests "
+                 "(default 180)"),
+        arg(("--holdout-timeout",), type=int, default=180, metavar="SEC",
+            help="timeout for the hidden holdout rubric "
+                 "(default 180)"),
+        *[arg((flag,)) for flag in ("--url", "--model", "--config", "--profile")],
+        arg(("--root",), default=None),
+        arg(("--scorecard",), action="store_true",
+            help=i_("cli.bench.opt.scorecard")),
+        arg(("--out",), metavar="FILE", default=None,
+            help=i_("cli.bench.opt.out")),
+        arg(("--tiers",), metavar="LIST", default="",
+            help=i_("cli.bench.opt.tiers")),
+        arg(("--languages",), metavar="LIST", default="",
+            help=i_("cli.bench.opt.languages")),
+        arg(("--dry-run",), dest="dry_run", action="store_true",
+            help=i_("cli.bench.opt.dry_run")),
+        arg(("--from-run",), dest="from_run", metavar="FILE", default=None,
+            help=i_("cli.bench.opt.from_run")),
+        arg(("--import-harness",), dest="import_harness", nargs=2,
+            metavar=("NAME", "FILE"), default=None,
+            help=i_("cli.bench.opt.import_harness")),
+        arg(("--table",), action="store_true", help=i_("cli.bench.opt.table")),
+        arg(("--model-id",), dest="model_id", metavar="ID", default="",
+            help=i_("cli.bench.opt.model_id")),
+        arg(("--quantization",), metavar="NAME", default="",
+            help=i_("cli.bench.opt.quantization")),
+        arg(("--gpu-name",), dest="gpu_name", metavar="NAME", default="",
+            help=i_("cli.bench.opt.gpu_name")),
+        arg(("--vram-gb",), dest="vram_gb", type=ref_("_finite_fraction"),
+            default=0.0, metavar="GB", help=i_("cli.bench.opt.vram_gb")),
+        arg(("--harness-version",), dest="harness_version", metavar="VERSION",
+            default="", help=i_("cli.bench.opt.harness_version")),
+        arg(("--benchmark-suite",), dest="benchmark_suite", metavar="NAME",
+            default="", help=i_("cli.bench.opt.benchmark_suite")),
+    ]},
+    {"name": "tune", "help": t_("cli.cmd.tune"), "args": [
+        arg(("project",), nargs="?", default=None, help=t_("cli.tune.opt.project")),
+        arg(("--from-traces",), dest="from_traces", action="store_true",
+            help=t_("cli.tune.opt.from_traces")),
+        arg(("--optimize",), action="store_true", help=t_("cli.tune.opt.optimize")),
+        arg(("--apply",), action="store_true", help=t_("cli.tune.opt.apply")),
+        arg(("--tier",), metavar="TIER", default="", help=t_("cli.tune.opt.tier")),
+        arg(("--min-delta",), dest="min_delta", type=ref_("_finite_fraction"),
+            default=0.05, metavar="FLOAT", help=t_("cli.tune.opt.min_delta")),
+        arg(("--json",), action="store_true", help=t_("cli.tune.opt.json")),
+        *[arg((flag,)) for flag in ("--url", "--model", "--config", "--profile")],
+        arg(("--root",), default=None),
+    ]},
+    {"name": "scorecard", "help": t_("cli.cmd.scorecard"), "args": [
+        sub([
+            {"name": "render", "help": t_("cli.scorecard.render"), "args": [
+                arg(("file",), metavar="FILE", help=t_("cli.scorecard.opt.file")),
+            ]},
+        ], dest="action", required=True),
+    ]},
+    {"name": "gui", "help": t_("cli.cmd.gui"), "args": [
+        arg(("project",), nargs="?", default=None,
+            help="project folder to open at startup"),
+        arg(("--profile",), metavar="NAME", help="model profile for that project"),
+        arg(("--port",), type=int, default=0),
+        arg(("--no-open",), dest="open_browser", action="store_false"),
+        arg(("--browser",), dest="browser_only", action="store_true",
+            help="open the legacy browser GUI even when the "
+                 "pywebview desktop shell is installed"),
+        arg(("--desktop",), dest="desktop", action="store_true",
+            help="request the native pywebview desktop shell "
+                 "(falls back to the browser GUI if unavailable)"),
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+    ]},
+    {"name": "image", "help": t_("cli.cmd.image"), "args": [
+        arg(("prompt",), help=t_("cli.image.opt.prompt")),
+        arg(("--out",), metavar="FILE", default=None, help=t_("cli.image.opt.out")),
+        arg(("--size",), metavar="WxH", default="", help=t_("cli.image.opt.size")),
+        arg(("--steps",), type=int, default=0, metavar="N",
+            help=t_("cli.image.opt.steps")),
+        arg(("--cfg-scale",), dest="cfg_scale", type=float, default=None,
+            metavar="F", help=t_("cli.image.opt.cfg_scale")),
+        arg(("--seed",), type=int, default=None, metavar="N",
+            help=t_("cli.image.opt.seed")),
+        arg(("--negative",), metavar="TEXT", default="",
+            help=t_("cli.image.opt.negative")),
+        arg(("--profile",), metavar="NAME", default=None),
+        arg(("--root",), metavar="DIR", default=None),
+        arg(("--config",), metavar="FILE", default=None),
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+        arg(("--json",), action="store_true", help=t_("cli.image.opt.json")),
+    ]},
+    {"name": "update", "help": t_("cli.cmd.update"), "args": [
+        arg(("--run",), action="store_true",
+            help="run the detected upgrade command (pipx/pip); "
+                 "editable installs get git instructions"),
+        arg(("--config",), help="config file to read check_for_updates from"),
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+    ]},
+    {"name": "deps", "help": t_("cli.cmd.deps"), "args": [
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+        arg(("action",), nargs="?", default="status", choices=("status", "install"),
+            help="status (default) or install"),
+        arg(("extra",), nargs="?", default=None,
+            help="extra to install: vision, browser, keyring or "
+                 "full"),
+        arg(("--json",), action="store_true", help="print status as JSON"),
+        arg(("--yes",), dest="yes", action="store_true",
+            help="confirm the install without an interactive prompt"),
+        arg(("--dry-run",), action="store_true",
+            help="print the install command without running it"),
+        arg(("--timeout",), type=int, default=300, metavar="SECONDS",
+            help="wall-clock cap on the install (default 300)"),
+    ], "defaults": _defaults()},
+    {"name": "dataset", "help": t_("cli.cmd.dataset"), "args": [
+        arg(("sources",), nargs="*", default=["."],
+            help="trajectory JSON files, trajectory directories, or project roots"),
+        arg(("--out",), required=True, metavar="DIR",
+            help="output directory for train.jsonl and val.jsonl"),
+        arg(("--format",), choices=("chatml", "sharegpt", "tool_calls"),
+            default="chatml", dest="dataset_format"),
+        arg(("--include-unverified",), action="store_true"),
+        arg(("--edit-format",), action="append", default=[]),
+        arg(("--min-turns",), type=int, default=2),
+        arg(("--max-tokens",), type=int, default=0),
+        arg(("--val-ratio",), type=float, default=0.1),
+        arg(("--seed",), type=int, default=42),
+        arg(("--no-dedupe",), action="store_true"),
+        arg(("--json",), action="store_true"),
+    ]},
+    {"name": "train", "help": t_("cli.cmd.train"), "args": [
+        arg(("base_model",), help="base model identifier"),
+        arg(("--backend",), choices=("unsloth", "mlx", "llama_factory", "axolotl"),
+            default=None),
+        arg(("--dataset-dir",), required=True, metavar="DIR"),
+        arg(("--output",), required=True, metavar="DIR"),
+        arg(("--qlora-r",), type=int, default=16),
+        arg(("--max-seq-len",), type=int, default=8192),
+        arg(("--license",), dest="license_id", default=""),
+        arg(("--yes",), action="store_true"),
+        arg(("--dry-run",), action="store_true"),
+        arg(("--timeout",), type=int, default=14400),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+        arg(("--root",), default=None),
+        arg(("--json",), action="store_true"),
+    ]},
+    {"name": "distill", "help": t_("cli.cmd.distill"), "args": [
+        arg(("--teacher-profile",), required=True),
+        arg(("--task",), action="append", required=True, metavar="TEXT"),
+        arg(("--max-cost",), type=float, default=None, metavar="USD"),
+        arg(("--dry-run",), action="store_true"),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+        arg(("--root",), default=None),
+        arg(("--json",), action="store_true"),
+    ]},
+]  # COMMAND_SPECS_END
