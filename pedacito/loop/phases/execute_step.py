@@ -1,0 +1,1870 @@
+"""Gather / answer / tool execution phase (WP-8202a).
+
+Owns the per-task inner loop: ``run_task``, ``_run_ladder``, ``_run_task_once``,
+``_run_interleaved_task`` and ``run_investigation_task``, plus the specialist
+routing, read-recovery and review helpers they share. The outer ``run_loop``
+(coordinator) drives this phase through the monkeypatch-aware ``_loop_attr``
+resolver.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
+
+from ... import checkpoints as checkpoints_mod
+from ... import diagnostics
+from ... import events as events_mod
+from ... import index as index_mod
+from ... import review as review_mod
+from ... import security as security_mod
+from ... import todo as todo_mod
+from ... import fileio, trajectories, workspace
+from ...edits import Result, parse_edits
+from ...llm import CancelledError, LLMError
+
+from ..planner import (
+    _REMEDIATION_TITLE,
+    _hybrid_evict,
+    _hybrid_finish,
+    _hybrid_stage1,
+    hybrid_active,
+)
+from ..repair import (
+    _note_baseline_lesson_run,
+    _post_edit_tests,
+)
+from ..types import (
+    TaskResult,
+    _cancel_requested,
+    _checkpoint_task,
+    _emit_run_cancelled,
+    _fire,
+    _journal_append,
+    _journal_close,
+    _journal_open,
+    _loop_attr,
+    _recover_atomic,
+    _snapshot_stats,
+    _suggest_escalation,
+    _task_stats,
+    _task_title,
+    fileio_norm,
+    safe_text,
+)
+from ..verify import (
+    _capture_contract_baseline,
+    _capture_dom_baseline,
+    _capture_frontend_baseline,
+    _capture_lang_baseline,
+    _capture_static_baseline,
+    _frontend_enabled,
+    _infer_task_checks,
+    _lang_gates_enabled,
+    _lsp_gate_begin,
+    _lsp_gate_settle,
+    _post_edit_lint_incremental,
+    _restore_task_checks,
+    _run_tests,
+    _static_enabled,
+    _test_run_consent,
+)
+from .prepare import (
+    _bind_task_checkpoints,
+    _restore_backups,
+    _rollback_attempt,
+)
+from .verify import (
+    _edit_refusal_head,
+    _is_noop,
+    _is_verification_task,
+    _live_kinds_of,
+    _prose_collapse,
+    _structured_files,
+    _unusable_report,
+    INVESTIGATE_SYSTEM,
+    _VERDICT_BRIEF,
+)
+
+
+def _report(results, dry_run: bool):
+    """Print one reconciled edit-result line per file to stderr, with the
+    unified diff(s) in dry-run mode.
+
+    BUG-006: a batch can carry several Results for the SAME path -- two blocks
+    on one file, or a failed draft followed by its repair -- and printing each
+    verbatim showed contradictory ``[FAIL] foo.py`` and ``[ok ] foo.py`` lines
+    for one file. Group by path and report the final reconciled status (with
+    block counts when a file's blocks mixed). A single-result file keeps its
+    exact original line."""
+    if not results:
+        print("\n[no edit blocks in the reply]", file=sys.stderr)
+        return
+    print("", file=sys.stderr)
+    groups: dict[str, list] = {}
+    order: list[str] = []
+    for r in results:
+        key = fileio.normalise_rel(r.file or "") or str(r.file or "")
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(r)
+    for key in order:
+        rs = groups[key]
+        if len(rs) == 1:
+            r = rs[0]
+            mark = "ok " if r.ok else "FAIL"
+            print(f"[{mark}] {r.file}: {r.message}", file=sys.stderr)
+            if r.ok and dry_run and r.diff:
+                print(r.diff)
+            continue
+        ok_rs = [r for r in rs if r.ok]
+        bad_rs = [r for r in rs if not r.ok]
+        mark = "ok " if ok_rs else "FAIL"
+        if ok_rs and bad_rs:
+            msg = (f"applied {len(ok_rs)} block(s), {len(bad_rs)} failed "
+                   "(reconciled)")
+        elif ok_rs:
+            msg = f"applied {len(ok_rs)} block(s)"
+        else:
+            msg = bad_rs[-1].message
+        print(f"[{mark}] {rs[-1].file}: {msg}", file=sys.stderr)
+        if dry_run:
+            for r in ok_rs:
+                if r.diff:
+                    print(r.diff)
+
+
+# Answer-phase recovery. Small models sometimes emit another agent framework's
+# tool-call syntax (Anthropic `<invoke name="read">`, `<tool_call>` /
+# `<function=read>`) instead of search/replace blocks, usually because the
+# task needs source the gather phase never read. The recovery parses those
+# read requests, honours them from disk, and re-asks for the edit blocks.
+_READ_INVOKE_RE = re.compile(
+    r"<invoke\b[^>]*name\s*=\s*['\"]?read['\"]?[^>]*>(.*?)</invoke>",
+    re.DOTALL | re.IGNORECASE)
+# A reply can be cut off before the closing tag, so match up to the next
+# opening tag or end-of-reply rather than requiring closure.
+_READ_TOOLCALL_RE = re.compile(
+    r"<tool_call>(.*?)(?=</tool_call>|<tool_call>|\Z)",
+    re.DOTALL | re.IGNORECASE)
+_TOOLCALL_IS_READ_RE = re.compile(
+    r"function\s*=\s*read\b|<read\b|['\"]name['\"]\s*:\s*['\"]read['\"]",
+    re.IGNORECASE)
+# Qwen-style native tool calls often use a bare <read> wrapper and a
+# <file_path> tag rather than Anthropic's <invoke>/<parameter> pair.
+_READ_BLOCK_RE = re.compile(
+    r"<read\b[^>]*>(.*?)(?=</read>|<read\b|\Z)",
+    re.DOTALL | re.IGNORECASE)
+_FILEPATH_PARAM_RE = re.compile(
+    r"<parameter\b[^>]*name\s*=\s*['\"]file_path['\"][^>]*>\s*(.*?)\s*</parameter>",
+    re.DOTALL | re.IGNORECASE)
+_FILEPATH_EQ_PARAM_RE = re.compile(
+    r"<parameter\s*=\s*file_path>\s*(.*?)\s*</parameter>",
+    re.DOTALL | re.IGNORECASE)
+_FILEPATH_TAG_RE = re.compile(
+    r"<file_path\b[^>]*>\s*(.*?)\s*(?:</file_path>|(?=<)|\Z)",
+    re.DOTALL | re.IGNORECASE)
+
+
+def _file_param(body: str) -> str:
+    """First file path in a tool-call body, across the common dialects."""
+    for rx in (_FILEPATH_PARAM_RE, _FILEPATH_EQ_PARAM_RE, _FILEPATH_TAG_RE):
+        m = rx.search(body or "")
+        if m:
+            path = m.group(1).strip().strip("`'\" \t\r\n")
+            # A degenerate reply can repeat one path for thousands of
+            # characters; that is not a real request.
+            return path if len(path) <= 1000 else ""
+    return ""
+
+
+_MAX_RECOVERY_ROUNDS = 2
+_MAX_RECOVERY_FILES = 4
+_MAX_FILE_CHARS = 20000
+_MAX_EXTRA_CHARS = 30000
+
+
+def _read_requests(reply: str) -> list[str]:
+    """Extract the file paths a reply asked to `read` via tool-call syntax,
+    in reply order and de-duplicated. Empty when the reply has none."""
+    found: list[tuple[int, str]] = []
+    for m in _READ_INVOKE_RE.finditer(reply):
+        path = _file_param(m.group(1))
+        if path:
+            found.append((m.start(), path))
+    for m in _READ_TOOLCALL_RE.finditer(reply):
+        body = m.group(1)
+        # A body that names another tool is skipped so a requested write is
+        # not mistaken for a read.
+        if not _TOOLCALL_IS_READ_RE.search(body):
+            continue
+        path = _file_param(body)
+        if path:
+            found.append((m.start(), path))
+    # A bare <read> block without a <tool_call> wrapper (Qwen's native shape).
+    for m in _READ_BLOCK_RE.finditer(reply):
+        path = _file_param(m.group(1))
+        if path:
+            found.append((m.start(), path))
+    seen: set[str] = set()
+    uniq = []
+    for _, path in sorted(found):
+        if path not in seen:
+            seen.add(path)
+            uniq.append(path)
+    return uniq
+
+
+def _honour_reads(root: Path, requests: list[str]) -> str:
+    """Read the requested files from disk and return them as one SOURCE block.
+
+    Paths are constrained to the project root: anything outside it (or
+    unreadable) is reported as unavailable instead. Per-file and total
+    character caps keep the re-ask inside the model's window."""
+    try:
+        base = root.resolve()
+    except OSError:
+        base = root.absolute()
+    blocks: list[str] = []
+    total = 0
+    for rel in requests[:_MAX_RECOVERY_FILES]:
+        name = str(rel).strip().strip("`'\"")
+        if not name:
+            continue
+        try:
+            p = (root / name).resolve()
+            inside = p.is_relative_to(base)
+        except (OSError, ValueError):
+            inside = False
+        if not inside or not p.is_file():
+            blocks.append(f"### {name}\n[not readable]\n")
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            blocks.append(f"### {name}\n[not readable]\n")
+            continue
+        if len(text) > _MAX_FILE_CHARS:
+            text = text[:_MAX_FILE_CHARS] + "\n[file truncated]\n"
+        room = _MAX_EXTRA_CHARS - total
+        if room <= 0:
+            break
+        text = text[:room]
+        total += len(text)
+        blocks.append(f"### {name}\n{text}\n")
+    return "\n\n".join(blocks)
+
+
+_NO_EDIT_TASK_RE = re.compile(
+    r"(?im)\bdo not\s+(?:write|edit|modify|change)"
+    r"(?:\s+or\s+(?:write|edit|modify|change))?\s+any\s+(?:file|files|"
+    r"anything)(?=\s*(?:$|[.,;:!?\n]))"
+    r"|\bwithout\s+(?:editing|writing|changing)\s+(?:any\s+)?"
+    r"(?:files?|anything)\b"
+    r"|\bno\s+edits?\s+to\s+(?:any\s+)?(?:files?|anything)\b"
+    r"|(?:^|[.,;:\n])\s*(?:no\s+edits?|read[- ]only|report\s+only)"
+    r"(?=\s*(?:$|[.,;:!?\n]))"
+    r"|\band\s+report\s+only(?=\s*(?:$|[.,;:!?\n]))")
+
+_INFORMATIONAL_TASK_RE = re.compile(
+    r"(?i)^\s*(?:what|why|how|when|where|who|which|explain|describe|"
+    r"summarize|summarise|tell\s+me|show\s+me|can\s+you\s+explain|"
+    r"could\s+you\s+explain)\b")
+_EDIT_INTENT_RE = re.compile(
+    r"(?i)\b(?:add|change|edit|fix|implement|modify|remove|refactor|"
+    r"rewrite|update|create|delete|rename|write|replace|move|convert|"
+    r"migrate|optimize|optimise|build)\b")
+
+
+def _recover_no_edit_reply(root: Path, agent, task: str, gathered: str,
+                           reply: str, *, dry_run: bool, backup_dir,
+                           answer_system: str | None = None):
+    """Recover an answer reply that parsed to zero edit blocks (at most two
+    rounds): if the model asked to READ files via tool-call syntax, honour
+    the reads from disk and re-ask with that source; otherwise re-ask with an
+    explicit 'no tools here, emit edit blocks' instruction. Returns
+    (results, reply) from the first re-ask that produces blocks or declares
+    "No changes", or None when every round came back empty.
+
+    A task that asks for no edits at all ("report only", "do not edit") is
+    already answered: one more model call cannot produce blocks it forbade,
+    so the recovery is skipped and the prose answer stands."""
+    if (_NO_EDIT_TASK_RE.search(task or "")
+            or (dry_run and _INFORMATIONAL_TASK_RE.search(task or "")
+                and not _EDIT_INTENT_RE.search(task or ""))):
+        return None
+    asked = _read_requests(reply)
+    for _round in range(_MAX_RECOVERY_ROUNDS):
+        extra = _honour_reads(root, asked) if asked else ""
+        asked = []
+        if extra:
+            print("\n[reply asked to read more files; read them and "
+                  "re-asking]", file=sys.stderr)
+        else:
+            print("\n[reply had no edit blocks; re-asking with the edit "
+                  "protocol]", file=sys.stderr)
+        base = answer_system or "You are a Python code assistant."
+        system = (base.rstrip()
+                  + ("\n\n" if answer_system else " ")
+                  + "In this FINAL answer phase no tools are available: you "
+                  + "cannot read or write files directly. Complete the task "
+                  + "with search/replace edit blocks for the source provided "
+                  + "below.")
+        task2 = (task + "\n\n"
+                 "Your previous reply contained no edit blocks"
+                 + (" (it only asked to read more files, which cannot be "
+                    "fetched in this phase)" if extra else "")
+                 + ". Produce the edit blocks now. If -- and only if -- no "
+                   "edit is the correct outcome (the work is already done, "
+                   "or editing would violate the goal), reply with ONE line "
+                   "starting 'No changes:' and the reason; never emit a "
+                   "block whose SEARCH and REPLACE are identical.")
+        src = (gathered or "").strip()
+        if extra:
+            src = src + ("\n\n" if src else "") + \
+                "EXTRA SOURCE READ FOR YOU\n\n" + extra
+        raw = agent.answer(task2, src, system=system)
+        results2, reply2 = agent.apply(raw, dry_run=dry_run, task=task,
+                                       gathered=src, backup_dir=backup_dir)
+        if results2:
+            return results2, reply2
+        if _loop_attr("_is_noop", _is_noop)(reply2):
+            # The re-ask took the "No changes: <reason>" escape hatch; hand
+            # the declaration back so run_task/run_loop treat it as a
+            # decision rather than pressing the model again.
+            return [], reply2
+        asked = _read_requests(raw)
+    return None
+
+
+def _review(root: Path, results, task: str, cfg, backup_dir, stamp: str,
+            clauses=None, clause_texts=None) -> list:
+    """Serve the side-by-side review page and return the results as they
+    finally stand (the page writes on Apply, so this re-stamps each result).
+    `clauses` (file -> clause ids) and `clause_texts` come from the requirement
+    tracker so each file shows the task clause it serves (R8)."""
+    diffs = review_mod.diffs_from_results(results, root, clauses=clauses,
+                                          clause_texts=clause_texts)
+    if not diffs:
+        print("\n  No review page: no edit block applied cleanly.", file=sys.stderr)
+        _loop_attr("_report", _report)(results, dry_run=True)
+        return results
+    nonce = review_mod.new_nonce()
+    page = review_mod.build_page(diffs, task, cfg.model, cfg.active_profile,
+                                 nonce, interactive=True, stamp=stamp,
+                                 clause_texts=clause_texts)
+    saved = review_mod.save(root, page, stamp)
+
+    def writer():
+        return review_mod.write_files(root, diffs, backup_dir)
+
+    print(f"  review page: {saved}", file=sys.stderr)
+    outcome, detail = review_mod.run(
+        page, nonce, writer, port=cfg.review_port,
+        open_browser=cfg.open_browser, timeout=cfg.review_timeout,
+        on_url=lambda u: print(f"  waiting for sign-off at {u}", file=sys.stderr),
+        diffs=diffs, task=task, clause_texts=clause_texts)
+
+    if outcome == "applied":
+        print(f"  {detail}", file=sys.stderr)
+        # The sign-off is the Task's write: record its checkpoint now, so the
+        # next run branches from exactly what the user accepted.
+        try:
+            checkpoints_mod.create_checkpoint(
+                root, f"review: {task[:180]}", mode="task")
+        except Exception as e:
+            workspace.log_event(root, f"review checkpoint skipped: {e}", "WARN")
+        # A reviewer may sign off on only some files (the GUI can), dropping
+        # the rest from `diffs`; only those were written.
+        written = {d.rel for d in diffs}
+        return [replace(r, message="applied via review")
+                if r.ok and r.file in written
+                else replace(r, message="not written (left out of the review)")
+                if r.ok else r
+                for r in results]
+    print(f"  {detail}", file=sys.stderr)
+    return [replace(r, message=f"not written ({outcome})") if r.ok else r
+            for r in results]
+
+
+def _enforce_unified_escalation(root: Path, cfg, task: str, *, idx=None,
+                                pinned_mode: str = "task",
+                                previous_route: str = "") -> TaskResult | None:
+    """Block a silent ask -> task/auto escalation before any mutating turn.
+
+    Unified chat records the last resolved route on the config. When the new
+    turn would move from read-only Q&A into edits/shell execution, ask
+    :meth:`PolicyEngine.evaluate_escalation` for the verdict: `plan` denies
+    hard, `ask` goes through the existing permission broker, and the looser
+    modes allow it subject to managed policy/taint/sandbox ceilings.
+    """
+    previous = str(previous_route or "").strip().lower()
+    if previous != "ask":
+        return None
+    try:
+        from ... import intent_router
+        decision = intent_router.route_intent(
+            task, root, cfg, pinned_mode=pinned_mode,
+            previous_route=previous)
+    except Exception:
+        return TaskResult(
+            [], "Unified-chat intent router unavailable; refusing the "
+            "mutating turn after read-only Q&A.", False, [], idx)
+    if not decision.escalation_required:
+        try:
+            cfg._last_intent_route = decision.resolved_route
+            cfg._last_intent_badge = decision.badge_label
+        except Exception:
+            pass
+        return None
+    try:
+        from ... import policy as policy_mod
+        verdict = policy_mod.PolicyEngine(
+            cfg, root=root).evaluate_escalation(
+                from_route=previous, to_route=decision.resolved_route,
+                prompt_preview=task[:240])
+    except Exception:
+        return TaskResult(
+            [], "Unified-chat escalation guard unavailable; refusing the "
+            "mutating turn after read-only Q&A.", False, [], idx)
+    if verdict.decision == "deny":
+        return TaskResult(
+            [], "Permission mode blocked the switch from read-only Q&A to "
+            f"edits: {verdict.reason}", False, [], idx)
+    if verdict.decision == "ask":
+        allowed, message = security_mod.request_permission(
+            security_mod.CAT_MODE_ESCALATION,
+            "Unified chat: switch from read-only Q&A to edits",
+            detail=task[:240], risk_level="medium",
+            reason=verdict.reason, key="unified_chat_escalation",
+            project_root=str(root or ""))
+        if not allowed:
+            return TaskResult(
+                [], message or "Permission denied for the switch from "
+                "read-only Q&A to edits.", False, [], idx)
+    try:
+        cfg._last_intent_route = decision.resolved_route
+        cfg._last_intent_badge = decision.badge_label
+    except Exception:
+        pass
+    return None
+
+
+def run_investigation_task(root: Path, cfg, agent, idx, task: str, *,
+                           answer_system: str | None = None) -> TaskResult:
+    """Run a reproduction/diagnosis task whose deliverable is a report.
+
+    No edits are expected or applied: the gather phase uses the normal tools
+    (including `run`), then the answer phase reports findings in prose. If the
+    model answers with tool-call syntax or nothing, the answer is retried once
+    and then replaced by a stand-in built from the steps log and gathered
+    evidence."""
+    when = workspace.stamp()
+    workspace.log_event(root, f"investigate: {_loop_attr('safe_text', safe_text)(task, cfg)}")
+    todo_mod.clear(root)
+    print("\n--- looking things up ---", file=sys.stderr)
+    gathered = agent.gather(task)
+    print("--- reporting ---\n", file=sys.stderr)
+    system = answer_system or INVESTIGATE_SYSTEM
+    if answer_system is None and _loop_attr("_is_verification_task", _is_verification_task)(_loop_attr("_task_title", _task_title)(task)):
+        # Keyed off the clean title: the goal block quotes the spec, whose
+        # verify words would otherwise put the brief on every investigation.
+        system += _VERDICT_BRIEF
+    reply = agent.answer(task, gathered,
+                         system=system,
+                         include_edit_format=False, stream=True)
+    collapsed = _prose_collapse(reply)
+    if collapsed:
+        print("  [the answer collapsed into repeating phrases; "
+              "regenerating it once]", file=sys.stderr)
+        workspace.log_event(root, "answer collapsed into phrase repetition; "
+                            "regenerating once", "WARN")
+    if _unusable_report(reply) or collapsed:
+        # One retry absorbs transient empty completions and regenerates a
+        # phrase-loop collapse before it reaches the context notes every
+        # later task reads.
+        if not collapsed:
+            print("  [the answer phase returned no usable prose; "
+                  "retrying once]", file=sys.stderr)
+            workspace.log_event(root, "answer phase produced no prose "
+                                "(empty, tool-calls-only, or a promise to "
+                                "run the check later); retrying once", "WARN")
+        retry = agent.answer(task, gathered,
+                             system=system,
+                             include_edit_format=False, stream=True)
+        if (retry or "").strip() and not _unusable_report(retry):
+            reply = retry
+    steps_log = list(getattr(agent, "steps_log", []) or [])
+    if _unusable_report(reply):
+        steps = "\n".join(steps_log or ["(no steps)"])
+        reply = ("No prose report was produced; the lookup phase recorded:\n\n"
+                 + steps)
+        evidence = (gathered or "").strip()
+        if evidence:
+            reply += "\n\nEVIDENCE\n" + evidence[:8000]
+        workspace.log_event(root, "answer phase produced no prose even "
+                            "after the retry; synthesized a steps-log "
+                            "stand-in", "ERROR")
+    session = None
+    if cfg.log_sessions:
+        session = workspace.write_session(root, _loop_attr("safe_text", safe_text)(task, cfg),
+                                          steps_log, _loop_attr("safe_text", safe_text)(reply, cfg),
+                                          [], None, when)
+        print(f"[session: {session.relative_to(root)}]", file=sys.stderr)
+    return TaskResult([], reply, True, [], idx, session, steps_log,
+                      live_ok=getattr(agent, "live_evidence_ok", None),
+                      live_kinds=_live_kinds_of(agent))
+
+def _emit_model_swap(root, cfg, swap: dict) -> None:
+    try:
+        events_mod.get(root, cfg).emit("model_swap", **swap)
+    except Exception:
+        pass
+
+
+def _specialist_route(root, cfg, client, agent, idx, task, is_repair=False):
+    """Task-boundary specialist routing (TECHNIQUES.md #50): pick the
+    profile whose specialty tags fit the task, hand the VRAM over cleanly,
+    and return the (possibly new) client and agent. Never raises: routing
+    is an optimization, and any failure keeps the worker. `agent` may be
+    None (run_loop builds it after routing); a replaced agent keeps its
+    forced-read targets."""
+    from ... import roles as roles_mod
+    try:
+        if is_repair or not getattr(cfg, "auto_route_specialties", False):
+            return client, agent
+        resident = set()
+        try:
+            state = client.loaded_models() or {}
+            resident = {m for m, st in state.items() if st == "loaded"}
+        except Exception:
+            pass
+        resident.add(str(getattr(cfg, "model", "") or ""))
+        name, tag = roles_mod.select_specialist_profile(
+            task, idx, cfg, resident=resident)
+        if not name:
+            # No specialist for this task: give the card back to the worker
+            # when a previous specialist still holds it.
+            swap = roles_mod.restore_worker_client(cfg, client)
+            if swap:
+                _loop_attr("_emit_model_swap", _emit_model_swap)(root, cfg, swap)
+            return client, agent
+        new_client = roles_mod.switch_specialist_client(cfg, client, name)
+        if new_client is client:
+            return client, agent
+        model = str(getattr(new_client.cfg, "model", "") or "")
+        role = getattr(new_client, "active_model_role", None)
+        if isinstance(role, dict):
+            role["specialty"] = str(tag or "")
+        print(f"\n[specialist router: switching worker to profile '{name}' "
+              f"({model}) for specialty '{tag}']", file=sys.stderr)
+        workspace.log_event(root, f"specialist router: profile '{name}' "
+                                  f"({model}) for specialty '{tag}'")
+        try:
+            events_mod.get(root, cfg).emit(
+                "specialist_routed", profile=name, model=model, specialty=tag)
+        except Exception:
+            pass
+        swap = getattr(new_client, "_swap_info", None)
+        if swap:
+            new_client._swap_info = None
+            _loop_attr("_emit_model_swap", _emit_model_swap)(root, cfg, swap)
+        if agent is not None:
+            import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
+            fresh = Agent(idx, new_client, cfg)
+            fresh.task_targets = getattr(agent, "task_targets", None)
+            agent = fresh
+        return new_client, agent
+    except Exception as e:
+        print(f"  [specialist routing skipped: {str(e)[:100]}]",
+              file=sys.stderr)
+        return client, agent
+
+
+def _specialist_zero_edit_fallback(root, cfg, client, idx, task, tr, kw):
+    """Retry a routed specialist's zero-edit task on the top coding specialist.
+
+    BUG_HUNT #14 Finding #5: a specialist card (LFM2.5-24B-A2B for
+    ``math_algorithms``) streamed unbounded hidden reasoning on a local server
+    and finished Task 2 with 0 applied edits / 0 files written. The task then
+    failed even though a strong coding specialist (Devstral-Small-2-24B,
+    Qwen3-Coder-30B) was configured and idle. When the run was routed to a
+    specialist profile and produced no edit at all, hand the task ONCE to the
+    top-scoring local coding specialist that clears the ``edit_format``
+    competence gate, then let the caller's normal failure path decide.
+
+    Returns the original ``tr`` when routing did not happen, the task is not
+    an edit task, the specialist did land edits, no coding fallback exists, or
+    the fallback also produced nothing. Never raises."""
+    from ... import roles as roles_mod
+    try:
+        role = getattr(client, "active_model_role", None)
+        if not isinstance(role, dict) or role.get("role") != "specialist":
+            return tr
+        if not (kw.get("apply") and not kw.get("review")
+                and not kw.get("is_repair")
+                and kw.get("answer_system") is None):
+            return tr
+        if _loop_attr("_policy_denied", _policy_denied)(tr):
+            return tr
+        if any(r.ok for r in tr.results) or tr.changed:
+            return tr
+        if _loop_attr("_is_noop", _is_noop)(tr.reply) or task.strip() == _REMEDIATION_TITLE:
+            # A coherent "nothing to change" and a repair's sanctioned
+            # conflict report are not stalls: the loop's own no-op paths judge
+            # their evidence, and overriding a deliberate refusal would be
+            # worse than the fallback.
+            return tr
+        failed = str(role.get("profile") or "")
+        fallback = roles_mod.select_coding_fallback(
+            cfg, exclude=(failed,) if failed else ())
+        if not fallback or fallback == failed:
+            return tr
+        fb = roles_mod.switch_specialist_client(cfg, client, fallback)
+        if fb is client:
+            return tr
+        model = str(getattr(fb.cfg, "model", "") or "")
+        print(f"\n[specialist router: profile '{failed}' finished with 0 "
+              f"applied edits / 0 files written; retrying the task once on "
+              f"the top-scoring coding specialist '{fallback}' ({model})]",
+              file=sys.stderr)
+        workspace.log_event(
+            root, f"specialist zero-edit fallback: '{failed}' -> "
+                  f"'{fallback}' ({model})", "WARN")
+        try:
+            events_mod.get(root, cfg).emit(
+                "specialist_fallback", failed_profile=failed,
+                profile=fallback, model=model)
+        except Exception:
+            pass
+        swap = getattr(fb, "_swap_info", None)
+        if swap:
+            fb._swap_info = None
+            _loop_attr("_emit_model_swap", _emit_model_swap)(root, cfg, swap)
+        import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
+        tr2 = _loop_attr("_run_ladder", _run_ladder)(root, cfg, fb, Agent(idx, fb, cfg), idx, task, **kw)
+        if any(r.ok for r in tr2.results) or tr2.changed:
+            return tr2
+        print(f"  [coding-specialist fallback '{fallback}' produced no "
+              f"applied edits either]", file=sys.stderr)
+    except Exception as e:
+        print(f"  [specialist zero-edit fallback skipped: {str(e)[:100]}]",
+              file=sys.stderr)
+    return tr
+
+_INTERLEAVED_CALL_FLOOR = 120
+
+_INTERLEAVED_LIVE_TOOLS = ("run", "run_test", "browser", "screenshot")
+
+
+def _interleaved_steps(res) -> list[str]:
+    """A lookup-style action log synthesized from the interleaved transcript,
+    so session files, the failure-memory tail and the GUI keep their familiar
+    numbered step lines ("1. read pedacito/loop.py"). Handles both the native
+    tool-call channel and the JSON text protocol."""
+    steps: list[str] = []
+    for m in getattr(res, "transcript", None) or []:
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        calls: list[tuple[str, dict]] = []
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            fn = fn if isinstance(fn, dict) else {}
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except Exception:
+                args = {}
+            calls.append((str(fn.get("name") or ""),
+                          args if isinstance(args, dict) else {}))
+        if not calls and isinstance(m.get("content"), str):
+            try:
+                body = json.loads(m["content"])
+            except Exception:
+                body = None
+            if isinstance(body, dict):
+                if isinstance(body.get("tool"), str):
+                    args = body.get("arguments")
+                    calls.append((body["tool"],
+                                  args if isinstance(args, dict) else {}))
+                for tc in body.get("tool_calls") or []:
+                    if isinstance(tc, dict) and isinstance(tc.get("tool"), str):
+                        args = tc.get("arguments")
+                        calls.append((tc["tool"],
+                                      args if isinstance(args, dict) else {}))
+        for name, args in calls:
+            if not name:
+                continue
+            target = str(args.get("file") or args.get("path")
+                         or args.get("pattern") or args.get("command")
+                         or args.get("query") or "")
+            steps.append(f"{len(steps) + 1}. {name}"
+                         + (f" {target[:120]}" if target else ""))
+    return steps
+
+
+def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
+                          apply: bool = True, review: bool = False,
+                          capture=None) -> TaskResult:
+    """Run ONE task through the interleaved engine and adapt its result to
+    the TaskResult contract run_loop, the CLI and the GUI already consume.
+
+    run_task took the pre-run checkpoint already (checkpoint=None here);
+    review/dry-run hand the staged edits to the SAME `_review` page the
+    two_phase ladder uses, so sign-off, the GUI Review pane and the undo
+    baseline behave identically. Events flow through `agent.events` (the
+    JSONL log and the GUI feed both listen there); `on_event` stays None so
+    nothing is emitted twice."""
+    from ... import config as config_mod
+    from ... import interleaved as interleaved_mod
+    when = workspace.stamp()
+    wants_write = apply or review
+    backup_dir = (workspace.new_backup_dir(root, when, unique=True)
+                  if wants_write and cfg.backup else None)
+    t_started = time.time()
+    usage0 = _snapshot_stats(client)
+    workspace.log_event(root, f"task (interleaved): {_loop_attr('safe_text', safe_text)(task, cfg)}")
+    todo_mod.clear(root)          # a fresh checklist per task, like two_phase
+    _loop_attr("_fire", _fire)(cfg, root, "pre_task", task=task[:500])
+    try:
+        if getattr(agent, "events", None) is None:
+            agent.events = events_mod.get(root, cfg)
+    except Exception:
+        pass
+    # Live evidence (run/run_test/browser/screenshot observations) comes from
+    # the tool_result events; a temporary listener keeps the verdict without
+    # parsing result text.
+    live_kinds: list[str] = []
+
+    def _live_note(kind, fields):
+        if (kind == "tool_result" and fields.get("ok")
+                and fields.get("name") in _INTERLEAVED_LIVE_TOOLS
+                and fields["name"] not in live_kinds):
+            live_kinds.append(fields["name"])
+
+    elog = getattr(agent, "events", None)
+    if elog is not None:
+        elog.listeners.append(_live_note)
+    # A generous call floor for fallback-valued caps; explicit caps stand.
+    saved_calls = int(getattr(cfg, "max_total_model_calls", 0) or 0)
+    sources = getattr(cfg, "sources", None)
+    source = str(sources.get("max_total_model_calls", "default")) \
+        if isinstance(sources, dict) else "default"
+    raised = (not config_mod._is_explicit_limit(source)
+              and saved_calls < _INTERLEAVED_CALL_FLOOR)
+    if raised:
+        cfg.max_total_model_calls = _INTERLEAVED_CALL_FLOOR
+        if isinstance(sources, dict):
+            sources["max_total_model_calls"] = "interleaved default"
+    cancel_event = (getattr(cfg, "_cancel_event", None)
+                    or getattr(client, "cancel_event", None))
+    print("\n--- interleaved run ---", file=sys.stderr)
+    try:
+        res = interleaved_mod.run_interleaved(
+            agent, task, apply=apply, review=review, checkpoint=None,
+            cancel_event=cancel_event, on_event=None, backup_dir=backup_dir)
+    finally:
+        if elog is not None:
+            try:
+                elog.listeners.remove(_live_note)
+            except ValueError:
+                pass
+        if raised:
+            cfg.max_total_model_calls = saved_calls
+            if isinstance(sources, dict):
+                sources["max_total_model_calls"] = source
+    if capture is not None:
+        # _ClientProxy intercepts chat/chat_stream, not chat_tools: record the
+        # whole conversation as one trajectory entry instead.
+        try:
+            capture.note("interleaved", res.transcript, res.summary)
+        except Exception:
+            pass
+    results = list(res.edit_results or [])
+    reply = (res.summary or "").strip()
+    if res.error:
+        reply = (reply + "\n\n" if reply else "") + f"[{res.error}]"
+    applied = False
+    if review:
+        results = _loop_attr("_review", _review)(root, results, task, cfg, backup_dir, when)
+        applied = any(r.ok and "applied" in r.message for r in results)
+    else:
+        _loop_attr("_report", _report)(results, dry_run=not apply)
+        applied = bool(apply and any(r.ok for r in results))
+        if apply and results and not applied:
+            print(f"\n[NOTHING APPLIED: all {len(results)} edit target(s) "
+                  "failed; zero files were changed]", file=sys.stderr)
+            workspace.log_event(
+                root, f"NOTHING APPLIED: all {len(results)} edit target(s) "
+                      "failed", "ERROR")
+    changed: list[str] = []
+    if applied:
+        reindex: list[str] = []
+        for r in results:
+            if not r.ok or str(r.message).startswith("not written"):
+                continue
+            if getattr(r, "deleted", False):
+                try:
+                    idx.forget(r.file)
+                except Exception:
+                    pass
+                continue
+            reindex.append(r.file)
+            changed.append(r.file)
+        # WP-8102: batch the reindex and save once (O(total files), not O(N)
+        # full-index rewrites per edited file).
+        try:
+            idx = index_mod.reindex_files(idx, reindex, cfg)
+        except Exception:
+            pass               # a moved file re-indexes on next refresh
+        agent.index = idx
+    steps_log = _interleaved_steps(res)
+    session = None
+    if cfg.log_sessions:
+        session = workspace.write_session(root, _loop_attr("safe_text", safe_text)(task, cfg),
+                                          steps_log, _loop_attr("safe_text", safe_text)(reply, cfg),
+                                          results, backup_dir, when)
+        print(f"[session: {session.relative_to(root)}]", file=sys.stderr)
+    stats = _task_stats(client, usage0, t_started)
+    ok_n = sum(1 for r in results if r.ok)
+    events_mod.get(root, cfg).emit(
+        "task", task=task[:200], steps=len(steps_log), applied=applied,
+        edits_ok=ok_n, edits_failed=len(results) - ok_n, changed=changed,
+        findings=[], answer_mode="interleaved", folds=res.folds, **stats)
+    events_mod.get(root, cfg).emit(
+        "result", _full=True, task=task[:200], reply=reply, applied=applied,
+        edits=[{"file": r.file, "ok": r.ok, "message": r.message,
+                "diff": r.diff, "clauses": []} for r in results],
+        clause_texts={}, unaccepted=[])
+    try:
+        security_mod.emit_post_run_notice(root, cfg, files=changed)
+    except Exception:
+        pass
+    if stats.get("calls"):
+        print(f"[task: {stats['calls']} calls, {stats['prompt_tokens']:,} "
+              f"in / {stats['completion_tokens']:,} out tokens, cache hit "
+              f"{stats['cache_hit']:.0%}"
+              + (f", {stats['cache_write_tokens']:,} written to cache"
+                 if stats.get("cache_write_tokens") else "")
+              + (f", ${stats['cost']:.4f}" if stats.get("cost") else "")
+              + f", {stats['seconds']:.0f}s]", file=sys.stderr)
+    _loop_attr("_fire", _fire)(cfg, root, "post_task", task=task[:300], applied=applied,
+          files=changed, ok=ok_n, failed=len(results) - ok_n)
+    return TaskResult(results, reply, applied, changed, idx, session,
+                      steps_log, backup_dir=backup_dir,
+                      live_ok=bool(live_kinds) if live_kinds else None,
+                      live_kinds=tuple(live_kinds) if live_kinds else None,
+                      stats=stats, tests_ok=res.tests_green,
+                      budget_hit=bool(getattr(res, "stop_reason", "") in (
+                          "max_task_seconds", "max_task_completion_tokens",
+                          "max_total_model_calls")),
+                      budget_reason=str(getattr(res, "stop_reason", "") or ""),
+                      schema_rejections=list(
+                          getattr(agent, "schema_rejections", None) or []))
+
+
+def run_task(root: Path, cfg, client, agent, idx, task: str, *,
+             apply: bool = True, review: bool = False,
+             answer_system: str | None = None,
+             is_repair: bool = False,
+             pinned: list | None = None,
+             images: list[dict] | None = None) -> TaskResult:
+    """`_run_ladder`, plus failure memory: a task that ends without a usable
+    edit is remembered (files looked at, why) so a similar later task is warned
+    off the same dead end; a success clears the warning. Zero-edit runs are
+    also counted per profile: once `escalation_zero_edit_runs` accumulate, the
+    next task carries an escalation suggestion into its ladder.
+
+    `pinned` is an optional explicit context list (`@file`, `Class.method`);
+    the prompt's own @mentions are always parsed by Agent.gather.
+    `images` is an optional list of normalized image attachment dicts.
+    """
+    if getattr(cfg, "safe_mode", False):
+        # Re-apply at the task boundary: a caller that flipped a capability
+        # on after config load still cannot escape --safe-mode.
+        from ... import config as config_mod
+        config_mod.apply_safe_mode(cfg)
+        apply = False
+        review = False
+    blocked = _enforce_unified_escalation(
+        root, cfg, task, idx=idx, pinned_mode="task",
+        previous_route=str(getattr(cfg, "_last_intent_route", "") or ""))
+    if blocked is not None:
+        return blocked
+    from ... import memory as memory_mod
+    has_saved_pinned = hasattr(cfg, "_pinned_refs")
+    saved_pinned = getattr(cfg, "_pinned_refs", None)
+    if pinned is not None:
+        cfg._pinned_refs = [str(p).lstrip("@").strip()
+                            for p in pinned if str(p).strip()]
+    has_saved_images = hasattr(cfg, "_task_images")
+    saved_images = getattr(cfg, "_task_images", None)
+    if images is not None:
+        cfg._task_images = list(images)
+    try:
+        journal = None
+        if bool(apply) and not review:
+            # A dry run / review leaves the tree byte-identical, so it must not
+            # create `.pedacito/journal/...` either.
+            journal = _loop_attr("_journal_open", _journal_open)(root, cfg, task)
+            if journal is not None:
+                try:
+                    cfg._task_journal = journal
+                except Exception:
+                    pass
+        if _loop_attr("_cancel_requested", _cancel_requested)(cfg, client):
+            _loop_attr("_emit_run_cancelled", _emit_run_cancelled)(root, cfg, "task", task=(task or "")[:200])
+            raise CancelledError("Stopped by user; no further work was done.")
+        writes = bool(apply) and not review
+        pre_entry = None
+        if apply or review:
+            # A review task writes only after a human sign-off, but the state
+            # before the proposal is exactly what an undo must restore, so the
+            # baseline is recorded here and the accepted review adds its child.
+            if writes:
+                _loop_attr("_recover_atomic", _recover_atomic)(root, cfg)
+            pre_entry = _loop_attr("_checkpoint_task", _checkpoint_task)(
+                root, cfg, task, "pre")
+        if not getattr(cfg, "_auto_step", 0):
+            # Standalone task (ask/chat/eval): no outer loop owns the static or
+            # contract baseline, so drop any leftover one and let _run_task_once
+            # record a fresh snapshot for this task.
+            cfg._static_baseline = None
+            cfg._contract_baseline = None
+            cfg._dom_baseline = None
+            cfg._frontend_baseline = None
+            # Standalone tasks route here; run_loop routes before it builds the
+            # agent (its _auto_step marker is set), so there is no double switch.
+            client, agent = _loop_attr("_specialist_route", _specialist_route)(root, cfg, client, agent, idx,
+                                              task, is_repair)
+        # Opt-in trajectory export: wrap the client the task will actually use
+        # (and the agent that owns it) so every gather/answer/repair call is the
+        # real transcript. Capture is diagnostics: any failure here is ignored.
+        capture = None
+        try:
+            capture = trajectories.begin(root, cfg, task, client)
+            if capture is not None:
+                client, agent = capture.install(client, agent)
+        except Exception:
+            capture = None
+
+        def _finish_capture(result):
+            """Write the trajectory; every failure is the capture's, not the
+            task's. Kept here so a broken hook can never skip the task's return."""
+            try:
+                trajectories.finish(capture, root, cfg, result)
+            except Exception:
+                pass
+        # Split-stage hybrid: the architect plans before the editor runs. Repair
+        # rounds and scaffold/answer_system tasks keep their single-model path.
+        # The interleaved engine plans and edits in one conversation, so it
+        # skips the hybrid handoff entirely.
+        from ... import config as config_mod
+        interleaved = (answer_system is None
+                       and config_mod.resolve_execution_mode(cfg) == "interleaved")
+        hybrid = None
+        if ((apply or review) and not is_repair and answer_system is None
+                and not interleaved and _loop_attr("hybrid_active", hybrid_active)(cfg)):
+            hybrid = _loop_attr("_hybrid_stage1", _hybrid_stage1)(root, cfg, client, agent, idx, task)
+        saved_mode = getattr(cfg, "answer_mode", "")
+        if hybrid is not None:
+            # Stage 1 -> 2 handoff: give the editor's server the VRAM, then
+            # inject the blueprint. Continue mode reuses only the gather
+            # conversation, so Stage 2 must rebuild its context to see the plan.
+            _loop_attr("_hybrid_evict", _hybrid_evict)(cfg, str(getattr(hybrid["client"].cfg, "base_url", "") or ""),
+                          str(getattr(cfg, "base_url", "") or ""))
+            label = f"Hybrid Stage 2 (Editor): {cfg.model}"
+            print(f"\n[{label}]", file=sys.stderr)
+            workspace.log_event(root, label)
+            try:
+                events_mod.get(root, cfg).emit(
+                    "hybrid_stage", stage=2, role="editor",
+                    model=str(getattr(cfg, "model", "") or ""),
+                    provider=str(getattr(cfg, "active_profile", "") or ""),
+                    label=label)
+            except Exception:
+                pass
+            cfg._hybrid_blueprint = hybrid["blueprint"]
+            cfg.answer_mode = "rebuild"
+        try:
+            if interleaved:
+                tr = _loop_attr("_run_interleaved_task", _run_interleaved_task)(root, cfg, client, agent, idx, task,
+                                           apply=apply, review=review,
+                                           capture=capture)
+            else:
+                tr = _loop_attr("_run_ladder", _run_ladder)(root, cfg, client, agent, idx, task, apply=apply,
+                                 review=review, answer_system=answer_system,
+                                 is_repair=is_repair)
+        except BaseException:
+            # A cancelled or failed run still leaves the exchanged messages that
+            # did happen; write them before propagating the original exception.
+            _finish_capture(None)
+            raise
+        finally:
+            if hybrid is not None:
+                cfg.answer_mode = saved_mode
+                cfg._hybrid_blueprint = ""
+        if hybrid is not None:
+            _loop_attr("_hybrid_finish", _hybrid_finish)(root, cfg, client, hybrid, tr)
+        if not interleaved:
+            # The zero-edit fallback re-runs _run_ladder on another model; the
+            # interleaved engine already owns its own retries and escalation.
+            tr = _loop_attr("_specialist_zero_edit_fallback", _specialist_zero_edit_fallback)(
+                root, cfg, client, idx, task, tr,
+                dict(apply=apply, review=review, answer_system=answer_system,
+                     is_repair=is_repair))
+        if answer_system is not None or review or not getattr(cfg, "use_memory", True):
+            if writes:
+                post_entry = _loop_attr("_checkpoint_task", _checkpoint_task)(
+                    root, cfg, task, "post")
+                _bind_task_checkpoints(tr, pre_entry, post_entry)
+            _finish_capture(tr)
+            return tr
+        try:
+            if any(r.ok for r in tr.results) or tr.changed or _loop_attr("_is_noop", _is_noop)(tr.reply):
+                memory_mod.clear_attempts(root, task)
+                memory_mod.clear_zero_edit(root, cfg)
+                # The profile un-stuck itself: drop this task's lease strikes and
+                # any escalation suggestion its earlier failures queued up.
+                strikes = getattr(cfg, "_lease_strikes", None)
+                if strikes:
+                    strikes.pop(" ".join((task or "").split())[:200], None)
+                if getattr(cfg, "_pending_escalation_reason", ""):
+                    cfg._pending_escalation_reason = ""
+            else:
+                looked = [ln.split(None, 2)[-1][:60] for ln in tr.steps
+                          if " read " in f" {ln} "][:4]
+                why = ("fabricated edits" if tr.fabricated
+                       else "no valid edit was produced")
+                memory_mod.note_attempt(root, task, why, looked)
+                threshold = int(getattr(cfg, "escalation_zero_edit_runs", 3) or 0)
+                if threshold > 0:
+                    n = memory_mod.note_zero_edit(root, cfg)
+                    if n >= threshold:
+                        profile = getattr(cfg, "active_profile", "") or "(default)"
+                        _loop_attr("_suggest_escalation", _suggest_escalation)(
+                            root, cfg,
+                            f"{n} consecutive zero-edit runs on profile "
+                            f"'{profile}'; a stronger model may succeed where "
+                            "this one keeps producing no usable edit",
+                            pending=True)
+        except Exception:
+            pass
+        if writes:
+            post_entry = _loop_attr("_checkpoint_task", _checkpoint_task)(
+                root, cfg, task, "post")
+            _bind_task_checkpoints(tr, pre_entry, post_entry)
+        _finish_capture(tr)
+        return tr
+    finally:
+        # Record the terminal journal entry before the deadline is cleared, so
+        # a task that ends (or crashes into this finally) is never left as an
+        # incomplete task for crash recovery. The outcome reflects HOW the task
+        # ended: a propagating cancellation is "cancelled", any other exception
+        # "failed", and a clean return "completed".
+        exc_type = sys.exc_info()[0]
+        if exc_type is None:
+            status = "completed"
+        elif issubclass(exc_type, CancelledError):
+            status = "cancelled"
+        else:
+            status = "failed"
+        _loop_attr("_journal_close", _journal_close)(cfg, status=status)
+        # The task's wall-clock budget is over: clear the deadline so the next
+        # task's (or a post-task summary refresh's) requests are not clamped
+        # by a stale deadline.
+        try:
+            cfg._task_deadline = 0.0
+        except Exception:
+            pass
+        if pinned is not None:
+            if has_saved_pinned:
+                cfg._pinned_refs = saved_pinned
+            elif hasattr(cfg, "_pinned_refs"):
+                delattr(cfg, "_pinned_refs")
+        if images is not None:
+            if has_saved_images:
+                cfg._task_images = saved_images
+            elif hasattr(cfg, "_task_images"):
+                delattr(cfg, "_task_images")
+
+
+def _policy_denied(tr) -> bool:
+    """True when a result explicitly says the requested action was policy-blocked."""
+    return any("denied by policy" in str(getattr(result, "message", "")).lower()
+               for result in (getattr(tr, "results", None) or ()))
+
+
+def _run_ladder(root: Path, cfg, client, agent, idx, task: str, *,
+                apply: bool = True, review: bool = False,
+                answer_system: str | None = None,
+                is_repair: bool = False) -> TaskResult:
+    """Run a task ladder while keeping inferred verification flags task-local."""
+    saved_checks: dict[str, bool] | None = None
+    try:
+        if apply and not review and not is_repair:
+            saved_checks = _loop_attr(
+                "_infer_task_checks", _infer_task_checks)(root, cfg, task)
+        return _run_ladder_inner(
+            root, cfg, client, agent, idx, task, apply=apply, review=review,
+            answer_system=answer_system, is_repair=is_repair)
+    finally:
+        _loop_attr(
+            "_restore_task_checks", _restore_task_checks)(cfg, saved_checks)
+
+
+def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
+                apply: bool = True, review: bool = False,
+                answer_system: str | None = None,
+                is_repair: bool = False) -> TaskResult:
+    """`_run_task_once`, plus the bounded recovery ladder: an unreachable or
+    failing worker falls over to the `fallback` role's model, and a task that
+    ends with NO edit applied gets one more attempt on the `escalate` role's
+    (stronger) model. A recorded escalation reason (two no-progress leases, a
+    semantic test failure that outlived the repair rounds, or the per-profile
+    zero-edit statistic) earns the same retry even when edits DID land -- a
+    patch that applies but does not work is still a failed task. Each rung is
+    used at most once per task, and only when that role is configured, so a
+    local model's bad day cannot silently burn a hosted budget. When no
+    distinct `escalate` role exists, a fired reason earns ONE same-model
+    retry with the edit style flipped (#49) instead of nothing."""
+    from ... import roles as roles_mod
+    from ...llm import BudgetExceeded, CancelledError
+    cfg._task_mutations = []      # a fresh gather-mutation ledger per task
+    # Files that exist BEFORE this task's gather: the repair test-lock (#46)
+    # protects exactly these test files, never ones the task itself creates.
+    _files = getattr(idx, "files", None)
+    cfg._task_preexisting = ({fileio.path_key(f) for f in _files}
+                             if _files is not None else None)
+    # A reason queued by the previous task's failure memory (the zero-edit
+    # statistic) carries into this task; reasons recorded DURING this task
+    # (lease strikes, semantic failures) join it, first reason wins.
+    cfg._task_escalation_reason = getattr(cfg, "_pending_escalation_reason", "")
+    cfg._pending_escalation_reason = ""
+    kw = dict(apply=apply, review=review, answer_system=answer_system,
+              is_repair=is_repair)
+    # Proactive two-path escalation (arXiv:2611.16414): a structurally complex
+    # task goes straight to the `escalate` role, skipping the worker attempt.
+    # Off by default (cfg.proactive_escalation), so reactive-only escalation
+    # is byte-for-byte unchanged.
+    if getattr(cfg, "proactive_escalation", False):
+        esc = roles_mod.client_for(cfg, "escalate", client)
+        reason = roles_mod.proactive_escalation_reason(cfg, task, idx)
+        if reason and esc is not client and apply and not review:
+            print(f"\n[proactive escalation: {reason}; running on the "
+                  "`escalate` role's model]", file=sys.stderr)
+            workspace.log_event(root, f"proactive escalation to the escalate "
+                                      f"role: {reason}", "WARN")
+            import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
+            cfg._task_mutations = []
+            try:
+                return _loop_attr("_run_task_once", _run_task_once)(root, cfg, esc, Agent(idx, esc, cfg), idx,
+                                      task, **kw)
+            except LLMError as e:
+                # The escalate model is unreachable mid-run: fall back to the
+                # ordinary worker ladder rather than dropping the task.
+                print(f"[proactive escalation failed ({str(e).splitlines()[0][:100]})"
+                      f"; running on the worker]", file=sys.stderr)
+        if reason and esc is not client:
+            # A dry run / review still records the suggestion for telemetry.
+            cfg._task_escalation_reason = reason
+    try:
+        tr = _loop_attr("_run_task_once", _run_task_once)(root, cfg, client, agent, idx, task, **kw)
+    except (BudgetExceeded, CancelledError):
+        raise
+    except LLMError as e:
+        fb = roles_mod.client_for(cfg, "fallback", client)
+        if fb is client:
+            raise
+        print(f"\n[worker failed ({str(e).splitlines()[0][:100]}); falling "
+              f"back to the `fallback` role's model]", file=sys.stderr)
+        workspace.log_event(root, f"fallback to role model after: {e}", "WARN")
+        import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
+        return _loop_attr("_run_task_once", _run_task_once)(root, cfg, fb, Agent(idx, fb, cfg), idx, task,
+                              **kw)
+    if _loop_attr("_policy_denied", _policy_denied)(tr):
+        # Policy refusals are terminal; another model or edit style cannot
+        # legitimately turn a denied operation into an allowed one.
+        return tr
+    if answer_system is not None or review:
+        return tr
+    if not getattr(cfg, "auto_escalate", True):
+        return tr
+    esc = roles_mod.client_for(cfg, "escalate", client)
+    reason = getattr(cfg, "_task_escalation_reason", "")
+    if reason and apply and esc is not client:
+        print(f"\n[escalation suggested ({reason}); one more attempt on the "
+              "`escalate` role's model]", file=sys.stderr)
+        workspace.log_event(root, f"escalating task to the escalate role: "
+                                  f"{reason}", "WARN")
+        import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
+        wrote1 = (tr.applied or bool(getattr(tr, "changed", None))
+                  or any(r.ok for r in tr.results)
+                  or bool(getattr(cfg, "_task_mutations", None)))
+        base_idx = tr.idx
+        if apply and wrote1 and getattr(tr, "tests_ok", None) is not True:
+            base_idx = _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr, base_idx)
+        cfg._task_mutations = []
+        tr2 = _loop_attr("_run_task_once", _run_task_once)(root, cfg, esc, Agent(base_idx, esc, cfg),
+                             base_idx, task, **kw)
+        landed2 = any(r.ok for r in tr2.results) or bool(getattr(tr2, "changed", None))
+        if not landed2:
+            _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr2)
+            return tr
+        landed1 = getattr(tr, "settled", tr.applied) and (any(r.ok for r in tr.results) or bool(getattr(tr, "changed", None)))
+        # Keep the first attempt only when it landed a GREEN result and the
+        # escalated one came back red; otherwise the stronger model's work
+        # wins (it was asked precisely because the first verdict was broken).
+        if landed1 and getattr(tr, "tests_ok", None) is True \
+                and getattr(tr2, "tests_ok", None) is False:
+            _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr2)
+            return tr
+        return tr2
+    if reason and apply and esc is client:
+        # #49: a reason fired but there is no distinct escalate profile.
+        # Instead of dropping the reason, give the task ONE more attempt on
+        # the SAME client and budgets with the edit style flipped: a model
+        # stuck on exact-quote SEARCH blocks often lands SYMBOL splices, and
+        # vice versa. Green runs never reach this branch.
+        landed1 = getattr(tr, "settled", tr.applied) and (any(r.ok for r in tr.results) or bool(getattr(tr, "changed", None)))
+        if getattr(tr, "tests_ok", None) is True:
+            return tr                     # green: nothing to recover
+        if landed1 and getattr(tr, "tests_ok", None) is not False:
+            return tr                     # landed, no red verdict: leave it
+        if not landed1 and _loop_attr("_is_noop", _is_noop)(tr.reply):
+            return tr                     # a coherent "nothing to change"
+        style = getattr(cfg, "edit_style", None)
+        flipped = "quote" if style == "anchor" else "anchor"
+        print(f"\n[escalation suggested ({reason}); no `escalate` role -- one "
+              f"retry with the {flipped} edit style on the same model]",
+              file=sys.stderr)
+        workspace.log_event(root, f"strategy_shift: edit_style {style} -> "
+                                  f"{flipped}: {reason}", "WARN")
+        import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
+        wrote1 = (tr.applied or bool(getattr(tr, "changed", None))
+                  or any(r.ok for r in tr.results)
+                  or bool(getattr(cfg, "_task_mutations", None)))
+        base_idx = tr.idx
+        if apply and wrote1:
+            base_idx = _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr, base_idx)
+        cfg._task_mutations = []
+        cfg.edit_style = flipped
+        try:
+            tr2 = _loop_attr("_run_task_once", _run_task_once)(root, cfg, client, Agent(base_idx, client, cfg),
+                                 base_idx, task, **kw)
+        finally:
+            cfg.edit_style = style
+        landed2 = getattr(tr2, "settled", tr2.applied) and (any(r.ok for r in tr2.results) or bool(getattr(tr2, "changed", None)))
+        if not landed2:
+            _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr2)
+            return tr                     # the retry landed nothing: keep first
+        if getattr(tr, "tests_ok", None) is False \
+                and getattr(tr2, "tests_ok", None) is False:
+            _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr2)
+            return tr                     # both proven red: keep the first
+        return tr2
+    if esc is client or bool(getattr(tr, "settled", False)
+                             or (getattr(tr, "applied", False)
+                                 and (any(r.ok for r in tr.results)
+                                      or bool(getattr(tr, "changed", None))))):
+        return tr
+    if any(r.ok for r in tr.results) and not apply:
+        return tr                      # a dry run that produced a valid diff
+    if _loop_attr("_is_noop", _is_noop)(tr.reply):
+        return tr                      # a coherent "nothing to change"
+    print("\n[no edit landed; one more attempt on the `escalate` role's "
+          "model]", file=sys.stderr)
+    workspace.log_event(root, "escalating a failed task to the escalate role",
+                        "WARN")
+    import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
+    wrote1 = (tr.applied or bool(getattr(tr, "changed", None))
+              or any(r.ok for r in tr.results)
+              or bool(getattr(cfg, "_task_mutations", None)))
+    base_idx = tr.idx
+    if apply and wrote1:
+        base_idx = _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr, base_idx)
+    cfg._task_mutations = []
+    tr2 = _loop_attr("_run_task_once", _run_task_once)(root, cfg, esc, Agent(base_idx, esc, cfg), base_idx,
+                         task, **kw)
+    landed2 = any(r.ok for r in tr2.results) or (
+        not tr2.results and bool(getattr(tr2, "changed", None)))
+    if not landed2:
+        _loop_attr("_rollback_attempt", _rollback_attempt)(root, cfg, tr2)
+        return tr
+    return tr2
+
+
+def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
+                   apply: bool = True, review: bool = False,
+                   answer_system: str | None = None,
+                   is_repair: bool = False) -> TaskResult:
+    """Run ONE task through the inner loop: gather source, answer (or edit),
+    apply or review, re-index the touched files, and write a session log.
+
+    `agent` and `idx` are passed in so the caller controls freshness (`auto`
+    hands each task a brand-new Agent; `ask`/`chat` reuse one). `answer_system`,
+    when given, replaces the default edit brief (used to implement scaffold
+    stubs rather than edit existing code)."""
+    when = workspace.stamp()
+    # Keep the hidden-reasoning fallback through retries/rebuilds within this
+    # task, but don't carry it into the user's next independent task.
+    if hasattr(client, "_disable_thinking_after_empty"):
+        client._disable_thinking_after_empty = False
+    wants_write = apply or review
+    if (_loop_attr("_static_enabled", _static_enabled)(cfg) and not getattr(cfg, "_auto_step", 0)
+            and getattr(cfg, "_static_baseline", None) is None):
+        # Standalone ask/chat/eval run: diff the gate against the project as
+        # it stands, so pre-existing undefined names are not blamed on this
+        # task (the `auto` loop records this per step instead).
+        _loop_attr("_capture_static_baseline", _capture_static_baseline)(root, cfg)
+    if (_loop_attr("_frontend_enabled", _frontend_enabled)(cfg) and not getattr(cfg, "_auto_step", 0)
+            and getattr(cfg, "_frontend_baseline", None) is None):
+        _loop_attr("_capture_frontend_baseline", _capture_frontend_baseline)(root, cfg)
+    if (getattr(cfg, "interface_lock", True)
+            and not getattr(cfg, "_auto_step", 0)
+            and getattr(cfg, "_contract_baseline", None) is None):
+        _loop_attr("_capture_contract_baseline", _capture_contract_baseline)(root, cfg)
+    if (_loop_attr("_lang_gates_enabled", _lang_gates_enabled)(cfg)
+            and not getattr(cfg, "_auto_step", 0)
+            and getattr(cfg, "_lang_baseline", None) is None):
+        _loop_attr("_capture_lang_baseline", _capture_lang_baseline)(root, cfg)
+    backup_dir = (workspace.new_backup_dir(root, when, unique=True)
+                  if wants_write and cfg.backup else None)
+    t_started = time.time()
+    usage0 = _snapshot_stats(client)
+    workspace.log_event(root, f"task: {_loop_attr('safe_text', safe_text)(task, cfg)}")
+    todo_mod.clear(root)          # a fresh checklist per task; auto has PLAN.md
+    _loop_attr("_fire", _fire)(cfg, root, "pre_task", task=task[:500])
+    print("\n--- looking things up ---", file=sys.stderr)
+    cfg._task_refusals = []       # guard refusals of THIS attempt (BUG-03)
+    gathered = agent.gather(task, backup_dir=backup_dir, is_repair=is_repair)
+    blueprint = str(getattr(cfg, "_hybrid_blueprint", "") or "")
+    if blueprint:
+        # Hybrid Stage 2: the architect's plan rides ahead of everything the
+        # editor gathered, so the cheap model implements instead of guessing.
+        gathered = ("HYBRID_BLUEPRINT (from the architect model -- implement "
+                    "this plan; it already names the root cause, target "
+                    "files, exact signatures and edge cases):\n"
+                    + blueprint + "\n\n" + (gathered or ""))
+    # Files a gather-phase action wrote/moved/deleted (write/append/move/
+    # delete/rename). A worker that finishes the job with gather actions --
+    # the deepclitest pattern -- produces no answer-phase edit blocks, and
+    # its mutations used to bypass post-edit verification entirely.
+    gather_mut = list(getattr(cfg, "_task_mutations", None) or ())
+    gather_refused = list(getattr(cfg, "_task_refusals", None) or ())
+    gather_gate = (_loop_attr("_lsp_gate_begin", _lsp_gate_begin)(root, cfg, gather_mut, written=True)
+                   if gather_mut else None)
+    tests_ok = None
+    tests_preexisting_only = False
+    try:
+        cfg._tests_infra_kind = ""   # WP-8104: infra not_run vs failed
+    except Exception:
+        pass
+    print("--- answering ---\n", file=sys.stderr)
+    from ... import verify as verify_mod
+    findings: list = []
+    truncated = False
+    refusal = ""
+    contradicted = False
+    fabricated = False       # reply's only blocks were no-ops
+    fabricated_only = False  # ...and the reply did not declare "no changes"
+    intents: list = []
+    structured = (answer_system is None
+                  and getattr(cfg, "edit_mode", "legacy") == "structured")
+    if (answer_system is None and apply and not review
+            and not structured
+            and hasattr(agent, "incremental_eligible")
+            and agent.incremental_eligible(task)):
+        intents = agent.plan_edit_intents(task, gathered)
+        if len(intents) < 2:
+            intents = []          # single target: the ordinary reply is cheaper
+    incremental = bool(intents) and not structured
+
+    def _mark_fabricated(text: str) -> str:
+        """Record null-only blocks; add the "No changes" marker only when the
+        reply itself was not already an honest "no changes" declaration."""
+        nonlocal fabricated, fabricated_only
+        fabricated = True
+        if _loop_attr("_is_noop", _is_noop)(text):
+            return text
+        fabricated_only = True
+        return (text.rstrip() + "\n\n[No changes: every edit block in the "
+                "reply was a no-op (SEARCH == REPLACE) and was discarded; "
+                "nothing was written.]")
+
+    if structured:
+        # Structured mode (WP-4101B): one strict JSON reply, generated and
+        # re-asked (bounded) inside agent.answer, then parsed, locally guarded
+        # and applied atomically inside agent.apply. No legacy block parsing
+        # and no salvage; a rejected reply lands as failed results, never a
+        # half-written batch.
+        raw_reply = agent.answer(task, gathered, system=answer_system)
+        edit_files = _structured_files(raw_reply)
+        pre = _loop_attr("_fire", _fire)(cfg, root, "pre_edit", files=edit_files, task=task[:300])
+        baseline_tests = None
+        if apply and not review and edit_files and getattr(
+                cfg, "verify_tests", False) \
+                and (getattr(cfg, "allow_shell", False)
+                     or _loop_attr("_test_run_consent", _test_run_consent)(cfg)):
+            baseline_tests = _loop_attr("_run_tests", _run_tests)(idx, cfg, edit_files)
+            _loop_attr("_note_baseline_lesson_run", _note_baseline_lesson_run)(root, cfg, baseline_tests)
+        if apply and not review:
+            _loop_attr("_capture_dom_baseline", _capture_dom_baseline)(root, cfg, edit_files)
+        if pre.denied:
+            print(f"  [edits blocked by a pre_edit hook: {pre.message}]",
+                  file=sys.stderr)
+            results = [Result(False, f, f"blocked by a pre_edit hook: "
+                                        f"{pre.message}") for f in edit_files]
+            reply = raw_reply
+        else:
+            lsp_gate = (_loop_attr("_lsp_gate_begin", _lsp_gate_begin)(root, cfg, edit_files)
+                        if apply and not review and edit_files else None)
+            results, reply = agent.apply(
+                raw_reply, dry_run=review or not apply, task=task,
+                gathered=gathered, backup_dir=None if review else backup_dir)
+            if apply and not review and (
+                    any(r.ok for r in results) or gather_mut):
+                _loop_attr("_fire", _fire)(cfg, root, "post_edit",
+                      files=sorted({r.file for r in results if r.ok}
+                                   | set(gather_mut)))
+                results, reply, tests_ok, tests_preexisting_only = \
+                    _loop_attr("_post_edit_tests", _post_edit_tests)(
+                        root, cfg, agent, idx, task, results, reply,
+                        backup_dir, baseline_tests,
+                        sorted(set(edit_files) | set(gather_mut)),
+                        collect=findings,
+                        lsp=_loop_attr("_lsp_gate_settle", _lsp_gate_settle)(
+                            root, cfg,
+                            lsp_gate if any(r.ok for r in results) else None,
+                            gather_gate))
+    elif incremental:
+        # One symbol hunk at a time, each dry-applied and verified
+        # before it is written. The full impacted-test/lint pass runs once,
+        # after the last hunk, exactly like the ordinary apply path.
+        edit_files = sorted({
+            fileio_norm(i.get("file", "")) for i in intents if i.get("file")})
+        pre = _loop_attr("_fire", _fire)(cfg, root, "pre_edit", files=edit_files, task=task[:300])
+        baseline_tests = None
+        if edit_files and getattr(cfg, "verify_tests", False) \
+                and (getattr(cfg, "allow_shell", False)
+                     or _loop_attr("_test_run_consent", _test_run_consent)(cfg)):
+            baseline_tests = _loop_attr("_run_tests", _run_tests)(idx, cfg, edit_files)
+            _loop_attr("_note_baseline_lesson_run", _note_baseline_lesson_run)(root, cfg, baseline_tests)
+        _loop_attr("_capture_dom_baseline", _capture_dom_baseline)(root, cfg, edit_files)
+        lint_baseline: dict = {}
+        if getattr(cfg, "post_edit_check", True):
+            try:
+                lint_baseline = diagnostics.quick_findings(root, edit_files)
+            except Exception:
+                lint_baseline = {}
+        lsp_gate = None
+        if pre.denied:
+            print(f"  [edits blocked by a pre_edit hook: {pre.message}]",
+                  file=sys.stderr)
+            results = [Result(False, f, f"blocked by a pre_edit hook: "
+                                        f"{pre.message}") for f in edit_files]
+            reply = raw_reply = ""
+        else:
+            lsp_gate = _loop_attr("_lsp_gate_begin", _lsp_gate_begin)(root, cfg, edit_files)
+            results, reply, findings = agent.apply_edit_intents(
+                task, gathered, intents, backup_dir=backup_dir,
+                verbose=True)
+            raw_reply = reply
+            landed = sum(1 for r in results if r.ok)
+            if results and landed and landed < len(results):
+                # The same mixed state the model was told about, in the
+                # session log: a later reader of this run must not take
+                # "11 of 12 applied" for a finished feature.
+                missing = ", ".join(sorted({r.file for r in results
+                                            if not r.ok})[:8])
+                workspace.log_event(
+                    root, f"incremental batch PARTIALLY applied: {landed} of "
+                          f"{len(results)} block(s) landed; not applied: "
+                          f"{missing}", "WARN")
+            lsp_items = _loop_attr("_lsp_gate_settle", _lsp_gate_settle)(
+                root, cfg, lsp_gate if any(r.ok for r in results) else None,
+                gather_gate)
+            findings = verify_mod.dedupe_findings(list(findings))
+            for f in findings:
+                workspace.log_event(root, f"verify: {f.render()}",
+                                    "WARN" if f.severity == "warn" else "ERROR")
+            if any(r.ok for r in results) or gather_mut:
+                _loop_attr("_fire", _fire)(cfg, root, "post_edit",
+                      files=sorted({r.file for r in results if r.ok}
+                                   | set(gather_mut)))
+                results, reply, tests_ok, tests_preexisting_only = _loop_attr("_post_edit_tests", _post_edit_tests)(
+                    root, cfg, agent, idx, task, results, reply,
+                    backup_dir, baseline_tests,
+                    sorted(set(edit_files) | set(gather_mut)),
+                    collect=findings, lsp=lsp_items)
+                results, reply = _loop_attr("_post_edit_lint_incremental", _post_edit_lint_incremental)(
+                    root, cfg, agent, task, results, reply, backup_dir,
+                    lint_baseline)
+    else:
+        raw_reply = agent.answer(task, gathered, system=answer_system)
+        if answer_system is None and parse_edits(raw_reply) \
+                and not _edit_refusal_head(raw_reply):
+            # Several candidates, scored by the free deterministic checks (opt-in).
+            if int(getattr(cfg, "best_of", 1) or 1) > 1 \
+                    and hasattr(agent, "best_of"):
+                raw_reply = agent.best_of(task, raw_reply, gathered)
+            # Check the proposed edits BEFORE anything is written: unread code,
+            # placeholders, stale references, unaddressed requirements.
+            if hasattr(agent, "preflight"):
+                raw_reply, findings = agent.preflight(task, raw_reply, gathered)
+                findings = verify_mod.dedupe_findings(findings)
+                for f in findings:
+                    workspace.log_event(root, f"verify: {f.render()}",
+                                        "WARN" if f.severity == "warn"
+                                        else "ERROR")
+        elif answer_system is None and not parse_edits(raw_reply):
+            # P1a shadow mode: a no-edit reply gets the grounded-prose checks
+            # logged (citations, ungrounded identifiers, unaddressed
+            # requirements), never acted on. A repair prompt is harness
+            # diagnostic text, not user requirements: mining it produced
+            # coverage clauses like 'Fix these first:' (BUG-314).
+            if not is_repair:
+                try:
+                    from ... import verify as verify_mod
+                    for f in verify_mod.prose_shadow(agent, task, raw_reply):
+                        workspace.log_event(root, f"prose: {f.render()}", "WARN")
+                except Exception:
+                    pass
+        truncated = bool(getattr(client, "stream_truncated", False))
+        if truncated:
+            workspace.log_event(root, "answer reply truncated at the output "
+                                      "limit", "WARN")
+        refusal = _edit_refusal_head(raw_reply)
+        contradicted = bool(refusal) and bool(parse_edits(raw_reply))
+
+        if contradicted:
+            # A reply that OPENS by refusing yet contains blocks is a small-
+            # model coherence failure, not intent: honor the refusal, discard
+            # the blocks.
+            print(f"  [reply opens by refusing edits (\"{refusal}\") but "
+                  f"contains edit blocks; honoring the refusal and discarding "
+                  f"them]", file=sys.stderr)
+            workspace.log_event(root, f"reply refused edits ('{refusal}') but "
+                                      f"contained edit blocks; blocks "
+                                      f"discarded", "WARN")
+            results, reply = [], raw_reply
+        else:
+            edit_files = sorted({e.file for e in parse_edits(raw_reply)})
+            pre = _loop_attr("_fire", _fire)(cfg, root, "pre_edit", files=edit_files, task=task[:300])
+            baseline_tests = None
+            if apply and not review and edit_files and getattr(
+                    cfg, "verify_tests", False) \
+                    and (getattr(cfg, "allow_shell", False)
+                         or _loop_attr("_test_run_consent", _test_run_consent)(cfg)):
+                baseline_tests = _loop_attr("_run_tests", _run_tests)(idx, cfg, edit_files)
+                _loop_attr("_note_baseline_lesson_run", _note_baseline_lesson_run)(root, cfg, baseline_tests)
+            if apply and not review:
+                _loop_attr("_capture_dom_baseline", _capture_dom_baseline)(root, cfg, edit_files)
+            if pre.denied:
+                print(f"  [edits blocked by a pre_edit hook: {pre.message}]",
+                      file=sys.stderr)
+                results = [Result(False, f, f"blocked by a pre_edit hook: "
+                                            f"{pre.message}")
+                           for f in edit_files]
+                reply = raw_reply
+            else:
+                lsp_gate = (_loop_attr("_lsp_gate_begin", _lsp_gate_begin)(root, cfg, edit_files)
+                            if apply and not review and edit_files else None)
+                results, reply = agent.apply(
+                    raw_reply, dry_run=review or not apply, task=task,
+                    gathered=gathered,
+                    backup_dir=None if review else backup_dir)
+                if apply and not review and answer_system is None \
+                        and not is_repair and hasattr(agent, "_coverage_pass"):
+                    # BUG-213: the ordinary answer path owes the same
+                    # batch-level coverage verdict and ONE bounded follow-up
+                    # the incremental microloop runs; a zero-intent answer
+                    # run used to skip both because it never entered
+                    # apply_edit_intents. The guard must NOT require results:
+                    # a zero-edit answer is exactly the case that owes the
+                    # coverage verdict. Preflight findings were already
+                    # logged above: only the new ones reach the log here.
+                    logged = {(f.kind, f.file, f.message) for f in findings}
+                    results, reply, findings = agent._coverage_pass(
+                        task, gathered, results, reply, findings,
+                        backup_dir=backup_dir, verbose=True)
+                    findings = verify_mod.dedupe_findings(findings)
+                    for f in findings:
+                        key = (f.kind, f.file, f.message)
+                        if key in logged:
+                            continue
+                        logged.add(key)
+                        workspace.log_event(
+                            root, f"verify: {f.render()}",
+                            "WARN" if f.severity == "warn" else "ERROR")
+                    edit_files = sorted(
+                        set(edit_files) | {r.file for r in results if r.file})
+                if apply and not review and (
+                        any(r.ok for r in results) or gather_mut):
+                    _loop_attr("_fire", _fire)(cfg, root, "post_edit",
+                          files=sorted({r.file for r in results if r.ok}
+                                       | set(gather_mut)))
+                    results, reply, tests_ok, tests_preexisting_only = _loop_attr("_post_edit_tests", _post_edit_tests)(
+                        root, cfg, agent, idx, task, results, reply,
+                        backup_dir, baseline_tests,
+                        sorted(set(edit_files) | set(gather_mut)),
+                        collect=findings,
+                        lsp=_loop_attr("_lsp_gate_settle", _lsp_gate_settle)(
+                            root, cfg,
+                            lsp_gate if any(r.ok for r in results) else None,
+                            gather_gate))
+            if not results and getattr(agent, "noop_discards", None):
+                # The reply's only blocks were null edits (SEARCH == REPLACE)
+                # dropped by parse_edits: the model had concluded no edit was
+                # needed. Honor that instead of re-asking for "real" blocks
+                # (the marker matches _is_noop, so the re-ask below is skipped).
+                files = ", ".join(dict.fromkeys(agent.noop_discards))
+                workspace.log_event(root, f"reply emitted only no-op edit "
+                                          f"block(s) ({files}); treated as a "
+                                          f"refusal to edit", "WARN")
+                reply = _mark_fabricated(reply)
+    if not incremental and not structured and not results \
+            and not _loop_attr("_is_noop", _is_noop)(reply) \
+            and not contradicted and not gather_mut:
+        # Zero edit blocks: one bounded recovery (honour read tool-calls or
+        # re-ask with the edit protocol). Skipped for no-op replies ("already
+        # complete") and refusals, which are coherent about doing nothing,
+        # and for gather-only runs: the mutation ledger proves the work
+        # landed during the lookup phase, so pressing the reply for "real"
+        # blocks would only invite fabricated no-ops.
+        rec = _loop_attr("_recover_no_edit_reply", _recover_no_edit_reply)(
+            root, agent, task, gathered, reply,
+            dry_run=review or not apply,
+            backup_dir=None if review else backup_dir,
+            answer_system=answer_system)
+        if rec is not None:
+            results, reply = rec
+            if results:
+                workspace.log_event(
+                    root, "answer re-asked; recovered edit blocks", "INFO")
+                if apply and not review:
+                    # The recovered reply applied edits on its own path; run
+                    # the same post-edit test evidence the main apply gets.
+                    _loop_attr("_fire", _fire)(cfg, root, "post_edit",
+                          files=sorted({r.file for r in results if r.ok}))
+                    results, reply, tests_ok, tests_preexisting_only = _loop_attr("_post_edit_tests", _post_edit_tests)(
+                        root, cfg, agent, idx, task, results, reply,
+                        backup_dir, None,
+                        sorted({e.file for e in parse_edits(reply)}),
+                        collect=findings)
+            else:
+                # The "No changes:" declaration is now the reply (run_loop
+                # keys its refusal path off _is_noop(tr.reply)).
+                workspace.log_event(root, "re-ask declared no changes; "
+                                          "honored as a refusal to edit",
+                                    "WARN")
+        elif not contradicted and getattr(agent, "noop_discards", None):
+            # The re-ask itself produced only null edits: same treatment.
+            files = ", ".join(dict.fromkeys(agent.noop_discards))
+            workspace.log_event(root, f"re-ask produced only no-op edit "
+                                      f"block(s) ({files}); treated as a "
+                                      f"refusal to edit", "WARN")
+            reply = _mark_fabricated(reply)
+    if (not incremental and not structured and not results
+            and not contradicted and not fabricated
+            and not _loop_attr("_is_noop", _is_noop)(reply) and not gather_mut):
+        # A "no changes" declaration is a decision, not a parse failure, and
+        # a gather-only run wrote its changes with tool actions instead of
+        # blocks -- neither belongs in the log as an ERROR.
+        workspace.log_event(root, "no edit blocks parsed from the reply", "ERROR")
+    elif results:
+        for r in results:
+            workspace.log_event(
+                root, f"{'applied' if r.ok else 'FAILED'} {r.file}: {r.message}",
+                "ERROR" if not r.ok else "INFO")
+    # R8 provenance for the result frame (BUG-215): the tracker's clause map
+    # used to reach only the review page; JSONL/RPC clients got bare edits.
+    tracker = getattr(agent, "requirements", None)
+    clauses: dict = {}
+    clause_texts: dict = {}
+    unaccepted: list = []
+    if tracker is not None and getattr(tracker, "task", "") == task:
+        clauses = tracker.clause_map()
+        clause_texts = tracker.clause_texts()
+        unaccepted = [req.req_id or req.text for req in tracker
+                      if req.is_edit and req.state in (
+                          verify_mod.REQ_UNLOCATED, verify_mod.REQ_LOCATED,
+                          verify_mod.REQ_READ)]
+    # One finding per clause, not per gate that re-checked it (BUG-207).
+    findings = verify_mod.dedupe_findings(findings)
+    task_ok = False if gather_refused else None
+    if gather_refused and apply and not review:
+        from ...config import atomic_edits_enabled
+        print(f"  [refused by a protected/sensitive/policy guard: "
+              f"{', '.join(gather_refused[:8])}]", file=sys.stderr)
+        workspace.log_event(
+            root, "gather-phase write refused by a protected/sensitive/policy "
+                  f"guard: {', '.join(gather_refused[:8])}", "ERROR")
+        if atomic_edits_enabled(cfg):
+            if backup_dir is not None:
+                idx = _loop_attr("_restore_backups", _restore_backups)(root, cfg, backup_dir, idx)
+                results = [Result(False, r.file, "rolled back: a write in this "
+                                  "task was refused (atomic_edits)")
+                           for r in results]
+                gather_mut = []
+                print("  [atomic_edits: a refused write rolled back every "
+                      "change this task made]", file=sys.stderr)
+                workspace.log_event(root, "atomic_edits: rolled back the "
+                                          "task's changes after a refused write",
+                                    "ERROR")
+            else:
+                print("  [atomic_edits: backups are off, so the partial "
+                      "changes could not be rolled back]", file=sys.stderr)
+    applied = False
+    settled = False
+    no_change_needed = False
+    if review:
+        if not parse_edits(reply):
+            print("\n  The model proposed no edits.", file=sys.stderr)
+        results = _loop_attr("_review", _review)(root, results, task, cfg, backup_dir, when,
+                          clauses=clauses, clause_texts=clause_texts)
+        applied = any(r.ok and "applied" in r.message for r in results)
+        settled = applied
+    else:
+        _loop_attr("_report", _report)(results, dry_run=not apply)
+        # WP-8103: `applied` is strictly "at least one edit Result.ok" --
+        # NOT "apply mode was on" and NOT "a gather-phase write landed". A
+        # run whose every block failed wrote nothing (BUG-212); a run whose
+        # work all landed through gather write/append/move/delete tools is
+        # `settled` but not `applied`. Gather-phase mutations are counted
+        # into `settled` (and `changed`, below) so they are not lost from
+        # task accounting.
+        applied = bool(apply and any(r.ok for r in results))
+        settled = bool(apply and (any(r.ok for r in results) or gather_mut))
+        no_change_needed = bool(
+            apply and not settled
+            and _loop_attr("_is_noop", _is_noop)(reply))
+        if apply and results and not settled:
+            print(f"\n[NOTHING APPLIED: all {len(results)} edit target(s) "
+                  "failed; zero files were changed]", file=sys.stderr)
+            workspace.log_event(
+                root, f"NOTHING APPLIED: all {len(results)} edit target(s) "
+                      "failed", "ERROR")
+
+    changed: list[str] = []
+    if settled:
+        reindex: list[str] = []
+        for r in results:
+            if not r.ok:
+                continue
+            if getattr(r, "deleted", False):
+                # A deleted file leaves the index for good; it must not join
+                # `changed` either, or lint/diagnostics receive a dead path.
+                try:
+                    idx.forget(r.file)
+                except Exception:
+                    pass
+                continue
+            reindex.append(r.file)
+            changed.append(r.file)
+        # WP-8102: batched reindex, single save.
+        try:
+            idx = index_mod.reindex_files(idx, reindex, cfg)
+        except Exception:
+            pass               # a moved file re-indexes on next refresh
+        for rel in gather_mut:
+            # Gather-phase writes are re-indexed by the tools themselves;
+            # only files that still exist join `changed` so lint and the
+            # diagnostics check never receive a deleted path.
+            if rel not in changed and (root / rel).exists():
+                changed.append(rel)
+        agent.index = idx
+
+    if settled and changed and int(getattr(cfg, "refresh_summaries", 0) or 0):
+        try:
+            from ... import roles as roles_mod
+            index_mod.refresh_summaries(
+                idx, roles_mod.client_for(cfg, "summarizer", client), cfg,
+                limit=int(cfg.refresh_summaries), verbose=True)
+        except Exception as e:                 # never fail a task over a summary
+            print(f"  [summary refresh skipped: {e}]", file=sys.stderr)
+
+    steps_log = list(getattr(agent, "steps_log", []) or [])
+    session = None
+    if cfg.log_sessions:
+        session = workspace.write_session(root, _loop_attr("safe_text", safe_text)(task, cfg),
+                                          steps_log,
+                                          _loop_attr("safe_text", safe_text)(reply, cfg), results,
+                                          backup_dir, when,
+                                          raw_reply=_loop_attr("safe_text", safe_text)(raw_reply, cfg)
+                                          if truncated else None)
+        print(f"[session: {session.relative_to(root)}]", file=sys.stderr)
+    stats = _task_stats(client, usage0, t_started)
+    ok_n = sum(1 for r in results if r.ok)
+    events_mod.get(root, cfg).emit(
+        "task", task=task[:200], steps=len(steps_log), applied=applied,
+        edits_ok=ok_n, edits_failed=len(results) - ok_n, changed=changed,
+        findings=[f.kind for f in findings],
+        answer_mode=getattr(agent, "answer_mode_used", ""),
+        folds=getattr(agent, "fold_count", 0), **stats)
+    events_mod.get(root, cfg).emit(
+        "result", _full=True, task=task[:200], reply=reply, applied=applied,
+        edits=[{"file": r.file, "ok": r.ok, "message": r.message,
+                "diff": r.diff,
+                "clauses": list(clauses.get(fileio_norm(r.file), ()))}
+               for r in results],
+        clause_texts=clause_texts, unaccepted=unaccepted)
+    # Post-run hygiene, non-blocking: scan the files this task touched plus
+    # the workspace's sensitive-file ignore state, then emit a masked notice
+    # for the GUI banner / TUI transcript. A scan failure never fails a run.
+    try:
+        security_mod.emit_post_run_notice(root, cfg, files=changed)
+    except Exception:
+        pass
+    if stats.get("calls"):
+        print(f"[task: {stats['calls']} calls, {stats['prompt_tokens']:,} "
+              f"in / {stats['completion_tokens']:,} out tokens, cache hit "
+              f"{stats['cache_hit']:.0%}"
+              + (f", {stats['cache_write_tokens']:,} written to cache"
+                 if stats.get("cache_write_tokens") else "")
+              + (f", ${stats['cost']:.4f}" if stats.get("cost") else "")
+              + f", {stats['seconds']:.0f}s]", file=sys.stderr)
+    _loop_attr("_fire", _fire)(cfg, root, "post_task", task=task[:300], applied=applied,
+          files=changed, ok=ok_n, failed=len(results) - ok_n)
+    _loop_attr("_journal_append", _journal_append)(cfg, "step", steps=len(steps_log),
+                    title=_loop_attr("_task_title", _task_title)(task)[:200])
+    if changed:
+        _loop_attr("_journal_append", _journal_append)(cfg, "edit", files=changed[:200])
+    _loop_attr("_journal_append", _journal_append)(cfg, "model_call", calls=int(stats.get("calls") or 0))
+    return TaskResult(results, reply, applied, changed, idx, session,
+                      steps_log, fabricated=fabricated_only,
+                      backup_dir=backup_dir,
+                      live_ok=getattr(agent, "live_evidence_ok", None),
+                      live_kinds=_live_kinds_of(agent),
+                      findings=findings, stats=stats, tests_ok=tests_ok,
+                      tests_preexisting_only=tests_preexisting_only,
+                      tests_infra=str(getattr(cfg, "_tests_infra_kind", "")
+                                      or ""),
+                      budget_hit=bool(getattr(agent, "_task_budget_hit", False)),
+                      budget_reason=str(getattr(agent, "_task_budget_hit", "")
+                                        or ""),
+                      clauses=clauses, clause_texts=clause_texts,
+                      unaccepted=unaccepted, ok=task_ok,
+                      settled=settled, no_change_needed=no_change_needed,
+                      schema_rejections=list(
+                          getattr(agent, "schema_rejections", None) or []))
+
+
+__all__ = [
+    "_report", "_structured_files", "_file_param", "_read_requests",
+    "_honour_reads", "_recover_no_edit_reply", "_review",
+    "_enforce_unified_escalation", "run_investigation_task", "_emit_model_swap",
+    "_specialist_route", "_specialist_zero_edit_fallback", "_interleaved_steps",
+    "_run_interleaved_task", "run_task", "_policy_denied", "_run_ladder",
+    "_run_ladder_inner", "_run_task_once",
+    "_READ_INVOKE_RE", "_READ_TOOLCALL_RE", "_TOOLCALL_IS_READ_RE",
+    "_READ_BLOCK_RE", "_FILEPATH_PARAM_RE", "_FILEPATH_EQ_PARAM_RE",
+    "_FILEPATH_TAG_RE", "_MAX_RECOVERY_ROUNDS", "_MAX_RECOVERY_FILES",
+    "_MAX_FILE_CHARS", "_MAX_EXTRA_CHARS", "_NO_EDIT_TASK_RE",
+    "_INFORMATIONAL_TASK_RE", "_EDIT_INTENT_RE", "_INTERLEAVED_CALL_FLOOR",
+    "_INTERLEAVED_LIVE_TOOLS",
+]
