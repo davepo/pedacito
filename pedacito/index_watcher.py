@@ -92,9 +92,15 @@ class IndexWatcher:
         for rel in removed:
             if rel in self.index.files:
                 self.index.forget(rel)
+        # WP-8102: track per-file reindex success so a file that failed to
+        # re-chunk (locked, unreadable, undecodable) is never upserted into the
+        # SQLite store with fresh stat bytes -- its stale chunks would then look
+        # current until the next full build.
+        reindexed: set[str] = set()
         for rel in added + modified:
             try:
-                index_mod.reindex_file(self.index, rel, self.cfg, save=False)
+                if index_mod._reindex_file_into(self.index, rel, self.cfg):
+                    reindexed.add(rel)
             except Exception:
                 # A transient read/parse failure leaves the index stale but
                 # must never take down the host process.
@@ -106,7 +112,7 @@ class IndexWatcher:
                 with _store_factory(root) as store:
                     for rel in removed:
                         store.remove_file(rel)
-                    for rel in added + modified:
+                    for rel in reindexed:
                         if rel not in self.index.files:
                             continue
                         st = index_mod.file_stat(root / rel) or [0, 0]

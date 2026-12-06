@@ -1585,6 +1585,7 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
                       "failed", "ERROR")
     changed: list[str] = []
     if applied:
+        reindex: list[str] = []
         for r in results:
             if not r.ok or str(r.message).startswith("not written"):
                 continue
@@ -1594,11 +1595,14 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
                 except Exception:
                     pass
                 continue
-            try:
-                idx = index_mod.reindex_file(idx, r.file, cfg)
-                changed.append(r.file)
-            except Exception:
-                pass               # a moved file re-indexes on next refresh
+            reindex.append(r.file)
+            changed.append(r.file)
+        # WP-8102: batch the reindex and save once (O(total files), not O(N)
+        # full-index rewrites per edited file).
+        try:
+            idx = index_mod.reindex_files(idx, reindex, cfg)
+        except Exception:
+            pass               # a moved file re-indexes on next refresh
         agent.index = idx
     steps_log = _interleaved_steps(res)
     session = None
@@ -1893,11 +1897,10 @@ def _restore_backups(root: Path, cfg, bdir, cur_idx=None):
     restored = workspace.restore(root, bpath)
     workspace.delete_created(root, bpath)
     if cur_idx is not None:
-        for rel in restored:
-            try:
-                cur_idx = index_mod.reindex_file(cur_idx, rel, cfg)
-            except Exception:
-                pass
+        try:
+            cur_idx = index_mod.reindex_files(cur_idx, list(restored), cfg)
+        except Exception:
+            pass
     return cur_idx
 
 
@@ -2552,6 +2555,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
 
     changed: list[str] = []
     if applied:
+        reindex: list[str] = []
         for r in results:
             if not r.ok:
                 continue
@@ -2563,11 +2567,13 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                 except Exception:
                     pass
                 continue
-            try:
-                idx = index_mod.reindex_file(idx, r.file, cfg)
-                changed.append(r.file)
-            except Exception:
-                pass               # a moved file re-indexes on next refresh
+            reindex.append(r.file)
+            changed.append(r.file)
+        # WP-8102: batched reindex, single save.
+        try:
+            idx = index_mod.reindex_files(idx, reindex, cfg)
+        except Exception:
+            pass               # a moved file re-indexes on next refresh
         for rel in gather_mut:
             # Gather-phase writes are re-indexed by the tools themselves;
             # only files that still exist join `changed` so lint and the
@@ -3005,13 +3011,13 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
         touched = list(info["restored"]) + list(info["deleted"])
         if not touched and not info["skipped"]:
             return                    # the step never touched a file
-        for rel in touched:
-            if rel in info["deleted"] and not (root / rel).exists():
-                continue    # a deleted file's stale entry dies on next refresh
-            try:
-                idx = index_mod.reindex_file(idx, rel, cfg)
-            except Exception:
-                pass
+        # WP-8102: batched reindex, single save.
+        rels = [rel for rel in touched
+                if not (rel in info["deleted"] and not (root / rel).exists())]
+        try:
+            idx = index_mod.reindex_files(idx, rels, cfg)
+        except Exception:
+            pass
         rolled_back += 1
         if result is not None:
             try:
@@ -3860,11 +3866,11 @@ def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,
                     if score > prev_score and tr2.backup_dir \
                             and tr2.backup_dir.is_dir():
                         restored = workspace.restore(root, tr2.backup_dir)
-                        for f in restored:
-                            try:
-                                idx = index_mod.reindex_file(idx, f, cfg)
-                            except Exception:
-                                pass
+                        try:
+                            idx = index_mod.reindex_files(
+                                idx, list(restored), cfg)
+                        except Exception:
+                            pass
                         print(f"  [repair made the check worse "
                               f"({prev_score} -> {score} problem(s)); "
                               f"rolled back {len(restored)} file(s) from "

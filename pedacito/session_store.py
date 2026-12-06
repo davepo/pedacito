@@ -38,6 +38,10 @@ from .index import state_dir
 DB_NAME = "sessions.db"
 GLOBAL_SESSIONS_SUBDIR = Path("sessions") / "global"
 SCHEMA_VERSION = 3
+# WP-8102: `PRAGMA user_version` marker, stamped on open so a reopened DB can
+# be told apart from a pre-FTS5 one independently of the table layout
+# (`schema_meta.schema_version`).
+USER_VERSION = 2
 
 # `distill_summary()` never returns more than this many characters, whatever
 # a caller asks for (the moat: a pinned summary must stay small).
@@ -305,6 +309,7 @@ class SessionStore:
                     "INSERT OR REPLACE INTO schema_meta(key, value) "
                     "VALUES (?, ?)",
                     ("schema_version", str(SCHEMA_VERSION)))
+            self._conn.execute(f"PRAGMA user_version = {USER_VERSION}")
             self._conn.commit()
 
     # -- lifecycle ---------------------------------------------------------
@@ -355,15 +360,39 @@ class SessionStore:
             " ON sessions(archived)")
         try:
             self._create_fts()
-            if prev_version < 2:
-                self._conn.execute(
-                    "INSERT INTO turns_fts(rowid, session_id, turn_id, role,"
-                    " content)"
-                    " SELECT rowid, session_id, turn_id, role, content"
-                    " FROM turns")
+            # WP-8102: backfill by row count, not just `prev_version < 2`, so a
+            # DB already at `schema_version >= 2` that was opened without FTS5
+            # (dropping `turns_fts`) and later reopened with FTS5 enabled gets
+            # its pre-existing turns indexed immediately.
+            self._backfill_fts()
         except sqlite3.OperationalError:
             self._fts5_enabled = False
             self._drop_fts()
+
+    def _backfill_fts(self) -> int:
+        """Populate ``turns_fts`` from any ``turns`` rows that predate the FTS
+        index. Idempotent and cheap: returns 0 once the FTS table already
+        covers every turn. Degrades cleanly (0) on a schema-drifted FTS table
+        or a SQLite build without FTS5."""
+        if not self._fts5_enabled:
+            return 0
+        try:
+            total = int(self._conn.execute(
+                "SELECT COUNT(*) FROM turns").fetchone()[0])
+            if not total:
+                return 0
+            fts = int(self._conn.execute(
+                "SELECT COUNT(*) FROM turns_fts").fetchone()[0])
+            if fts >= total:
+                return 0
+            self._conn.execute("DELETE FROM turns_fts")
+            cur = self._conn.execute(
+                "INSERT INTO turns_fts(rowid, session_id, turn_id, role,"
+                " content)"
+                " SELECT rowid, session_id, turn_id, role, content FROM turns")
+            return int(cur.rowcount)
+        except (sqlite3.OperationalError, sqlite3.DatabaseError):
+            return 0
 
     def _create_compaction_archives(self) -> None:
         """Idempotent v3 table + index (also covered by ``_SCHEMA_SQL``)."""

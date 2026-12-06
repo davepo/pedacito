@@ -33,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -90,6 +91,67 @@ MAX_LABEL = 200
 MODES = ("task", "auto", "new", "manual", "restore")
 
 _LOCK = threading.RLock()
+_ckpt_lock_tls = threading.local()
+
+
+@contextmanager
+def _ckpt_index_lock(root):
+    """WP-8102 (F2): a dedicated cross-process advisory file lock guarding the
+    checkpoint ``index.json`` read-modify-write.
+
+    The project ``run.lock`` is held *exclusively* for the whole of an active
+    GUI job, so contending on it made `POST /api/checkpoints/create` raise
+    ``ProjectBusy`` mid-job. This lock lives on its own file inside
+    ``.pedacito/checkpoints/`` (``flock`` on POSIX, ``msvcrt.locking`` on
+    Windows) and only serialises checkpoint-metadata writers. Combined with
+    ``_LOCK`` (the in-process RLock), two processes -- and two threads -- can
+    never both read the old ``next_seq`` and mint the same checkpoint id, while
+    an unrelated live run proceeds unaffected.
+
+    Reentrant per thread: ``restore_checkpoint`` nests ``create_checkpoint``
+    and ``_set_head`` on the same root, and a second ``msvcrt.locking`` on the
+    already-held region would raise ``EDEADLK``; a thread-local counter makes
+    the nested acquisitions no-ops.
+    """
+    key = str(Path(root).resolve())
+    if getattr(_ckpt_lock_tls, "key", None) == key \
+            and getattr(_ckpt_lock_tls, "count", 0) > 0:
+        _ckpt_lock_tls.count += 1
+        try:
+            yield
+        finally:
+            _ckpt_lock_tls.count -= 1
+        return
+    d = checkpoint_root(root)
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / "index.lock"
+    fh = path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        _ckpt_lock_tls.key = key
+        _ckpt_lock_tls.count = 1
+        try:
+            yield
+        finally:
+            _ckpt_lock_tls.count = 0
+            _ckpt_lock_tls.key = None
+            if os.name == "nt":
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        fh.close()
 
 
 class CheckpointError(ValueError):
@@ -203,7 +265,7 @@ def head_id(root) -> str:
 
 
 def _set_head(root, checkpoint_id: str) -> None:
-    with _LOCK:
+    with _LOCK, _ckpt_index_lock(root):
         data = _load_index(root)
         data["head_id"] = checkpoint_id
         _save_index(root, data)
@@ -651,7 +713,7 @@ def create_checkpoint(root, label: str, mode: str = "task",
             f"Unknown checkpoint mode {mode!r}; choose from {', '.join(MODES)}.")
     label = _clean_label(label)
 
-    with _LOCK:
+    with _LOCK, _ckpt_index_lock(root):
         data = _load_index(root)
         parent = str(parent_id) if parent_id else None
         if parent is not None and _find_entry(data, parent) is None:
@@ -1050,7 +1112,7 @@ def restore_checkpoint(root, checkpoint_id: str, files=None) -> dict:
     # checkpoint create/restore cannot interleave a snapshot write with this
     # restore's read-modify-write of the index. `_LOCK` is reentrant, so the
     # nested `create_checkpoint`/`_set_head` acquisitions are safe.
-    with _LOCK:
+    with _LOCK, _ckpt_index_lock(root):
         data, entry = _checkpoint_entry(root, checkpoint_id)
         cp_id = str(entry["id"])
         snap = _snapshot_map(snapshot_dir(root, cp_id))

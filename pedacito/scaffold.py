@@ -1602,8 +1602,8 @@ def build_project(client, cfg, idx, plan: Plan, verbose: bool = True,
                         noop.append(t.path)
                     else:
                         done.append(t.path)
-                for r in ok:
-                    idx = index_mod.reindex_file(idx, r.file, cfg)
+                # WP-8102: batched reindex, single save.
+                idx = index_mod.reindex_files(idx, [r.file for r in ok], cfg)
                 if on_file is not None:
                     on_file(t.path, idx)
             if not bad or attempt or _past_deadline(deadline):
@@ -1950,8 +1950,8 @@ def fix_import_errors(client, cfg, idx: Index, plan: Plan, backup_dir,
         if not ok:
             break
         fixed += len(ok)
-        for r in ok:
-            idx = index_mod.reindex_file(idx, r.file, cfg)
+        # WP-8102: batched reindex, single save.
+        idx = index_mod.reindex_files(idx, [r.file for r in ok], cfg)
     return fixed
 
 
@@ -2041,8 +2041,8 @@ def fix_web_contracts(client, cfg, idx: Index, plan: Plan, backup_dir,
         ok = [r for r in results if r.ok]
         if not ok:
             break
-        for r in ok:
-            idx = index_mod.reindex_file(idx, r.file, cfg)
+        # WP-8102: batched reindex, single save.
+        idx = index_mod.reindex_files(idx, [r.file for r in ok], cfg)
         errors = web_contract_errors(idx.root)
         # BUG-202: a "fix" block can DELETE a required export (an empty
         # REPLACE over the real functions). The contract is now worse for
@@ -2141,8 +2141,8 @@ def fix_api_mismatches(client, cfg, idx: Index, plan: Plan, backup_dir,
         if not ok:
             break
         fixed += len(ok)
-        for r in ok:
-            idx = index_mod.reindex_file(idx, r.file, cfg)
+        # WP-8102: batched reindex, single save.
+        idx = index_mod.reindex_files(idx, [r.file for r in ok], cfg)
     return fixed
 
 
@@ -2248,8 +2248,8 @@ def _fix_from_output(client, cfg, idx: Index, py_rels, project_name: str,
     ok = [r for r in results if r.ok]
     if not ok:
         return 0
-    for r in ok:
-        idx = index_mod.reindex_file(idx, r.file, cfg)
+    # WP-8102: batched reindex, single save.
+    idx = index_mod.reindex_files(idx, [r.file for r in ok], cfg)
     return len(ok)
 
 

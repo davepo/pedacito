@@ -1481,6 +1481,22 @@ class LLMClient:
         except Exception:
             pass
 
+    def close(self) -> None:
+        """Release the transport session and any in-flight SSE response
+        (WP-8102). Idempotent and safe from any thread; a per-job client calls
+        this when its job ends so a long-lived GUI never leaks socket pools."""
+        with self._session_lock:
+            sess = self._session
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
+        with self._active_response_lock:
+            response = self._active_response
+        if response is not None:
+            _close(response)
+
     def cancel(self) -> None:
         """Ask the in-flight (or next) streamed call to stop at the next
         chunk. Safe from any thread; cleared when the next call starts.
