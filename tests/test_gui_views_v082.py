@@ -205,8 +205,8 @@ def test_moved_views_render_without_page_errors_in_a_real_browser(gui):  # noqa:
             page.wait_for_selector("#howPane", state="attached", timeout=10000)
             # The drawer's Escape listener is registered in its mount effect,
             # which also focuses #helpInput; wait for that before pressing Escape.
-            page.wait_for_function("document.activeElement && "
-                                   "document.activeElement.id === 'helpInput'")
+            page.wait_for_selector("#helpInput:focus", state="attached",
+                                   timeout=10000)
             page.keyboard.press("Escape")
             page.wait_for_selector("#helpDrawer", state="detached", timeout=10000)
 

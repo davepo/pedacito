@@ -1830,8 +1830,8 @@ def _dispatch_impl(index, cfg, step: dict, client=None, agent=None,
                          step.get("start", 1), step.get("end", 0),
                          step.get("symbol", ""))
     if action == "grep":
-        return tool_grep(index, step.get("pattern", ""), step.get("file", ""),
-                         cfg=cfg, client=client)
+        return _pkg_call("tool_grep", index, step.get("pattern", ""),
+                         step.get("file", ""), cfg=cfg, client=client)
     if action == "find":
         return _pkg_call("tool_find", index, step.get("pattern", ""),
                          cfg=cfg)
