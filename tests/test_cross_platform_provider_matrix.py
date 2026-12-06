@@ -22,10 +22,6 @@ import sys
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
-
-import pytest
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import (  # noqa: E402
@@ -36,7 +32,6 @@ from pedacito import (  # noqa: E402
     sandbox,
     servers,
 )
-from pedacito import config as config_mod  # noqa: E402
 from pedacito import llm as llm_mod  # noqa: E402
 from pedacito import transport_anthropic, transport_gemini, transport_openai  # noqa: E402
 from pedacito.config import Config  # noqa: E402

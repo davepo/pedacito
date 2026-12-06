@@ -2,6 +2,10 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.8.1 — 2026-12-06
+
+Release hygiene and verification: isolate test writes from real user configuration and theme files, verify config readers and optional-dependency import budgets, and complete the EN/ES locale and cross-platform/provider release gates.
+
 ## v0.8.0 — 2026-12-05
 
 Release delivering **v0.8.0** an Execution Trace Inspector, Creator Mode and a security-audit DAG, optional local voice and rate-limit auto-continue, End-of-Conversation Compaction (EoCC) with size-agnostic model bands, hosted cost minimization, a unified chat composer with intent routing, context-aware model calibration with Tailscale/LAN parity, native cross-platform desktop icons and right-click restoration, and documentation, locale and version hygiene across all seven UI languages. Core installs remain pure Python 3.11+, and `faster_whisper`, `pedacito.voice` and `pedacito.trace_store` load only on use.

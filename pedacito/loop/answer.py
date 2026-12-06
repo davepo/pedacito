@@ -109,7 +109,7 @@ Rules for edits:
   per reply, never a whole large file in one REPLACE/SEARCH section. If the
   task needs changes to several files, edit ONE file (or a few small blocks)
   this turn and say what remains; the next turn continues where you left off.
-  Long replies get cut off mid-block at the token limit and are discarded.
+  Long replies get cut off mid-block by the output budget and are discarded.
 - Do not output the whole file. Do not output a diff or patch format.
 - Do not wrap the blocks in triple-backtick fences; emit them as plain text.
 - When SEVERAL changes land in ONE HTML section or ONE function, combine them

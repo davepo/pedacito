@@ -20,7 +20,14 @@ from pedacito.gui import server as gui_server  # noqa: E402
 
 # ------------------------------------------------------------ lazy-import guards
 
-def test_constants_and_no_eager_gui_imports():
+def test_constants_and_no_eager_gui_imports(monkeypatch):
+    # A prior test in this worker may already have imported `webview` (the
+    # desktop taskbar/context-menu tests exercise it against the installed
+    # pywebview). Clear the optional GUI modules and re-execute the module so
+    # the lazy-import contract is what we actually assert, not leftover state.
+    for mod in ("webview", "PyQt6", "PySide6", "PyQt5", "gi"):
+        monkeypatch.delitem(sys.modules, mod, raising=False)
+    importlib.reload(desktop_mod)
     assert desktop_mod.LINUX_QT_BACKENDS == (
         "PyQt6.QtWebEngineWidgets",
         "PySide6.QtWebEngineWidgets",
@@ -33,6 +40,10 @@ def test_constants_and_no_eager_gui_imports():
 
 def test_probe_linux_backend_uses_find_spec_without_importing(monkeypatch):
     seen: list[str] = []
+    # Same worker-pollution guard as above: only the modules THIS call must not
+    # import matter, so drop any pre-existing `webview` first.
+    for mod in ("webview", "PyQt6", "PySide6", "PyQt5", "gi"):
+        monkeypatch.delitem(sys.modules, mod, raising=False)
 
     def fake_find_spec(name: str):
         seen.append(name)

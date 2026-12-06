@@ -44,7 +44,32 @@ def _isolate_environment(tmp_path, tmp_path_factory, monkeypatch):
     # the test's own project/workspace, and assertions like "a dry run wrote
     # nothing" or a folder listing count every entry there.
     iso = tmp_path_factory.mktemp("isolation")
-    monkeypatch.setattr(config_mod, "USER_CONFIG", iso / "config.toml")
+    user_config = iso / "config.toml"
+    monkeypatch.setattr(config_mod, "USER_CONFIG", user_config)
+    # These modules retain import-time aliases rather than looking up the
+    # config package's USER_CONFIG on each call. Redirect every writer so
+    # tests never touch the developer's real config, even outside GUI tests'
+    # own `gui` fixture.
+    config_editor = sys.modules.get("pedacito.config_editor")
+    if config_editor is not None:
+        assert config_editor.config_mod is config_mod
+    settings_api = sys.modules.get("pedacito.gui.settings_api")
+    if settings_api is not None:
+        monkeypatch.setattr(settings_api, "USER_CONFIG", user_config)
+    gui_core = sys.modules.get("pedacito.gui.core")
+    if gui_core is not None:
+        monkeypatch.setattr(gui_core, "USER_CONFIG", user_config)
+        monkeypatch.setattr(gui_core, "RECENT_FILE",
+                            iso / "state" / "gui_recent.json")
+    cli_common = sys.modules.get("pedacito.cli.common")
+    if cli_common is not None:
+        monkeypatch.setattr(cli_common, "USER_CONFIG", user_config)
+    # themes.py calls this THEMES_FILE (not THEMES_PATH); themes_path() is the
+    # accessor used by runtime code. Pin both the stored file and its accessor
+    # to the isolated per-test config directory.
+    themes = sys.modules.get("pedacito.themes")
+    if themes is not None:
+        monkeypatch.setattr(themes, "THEMES_FILE", iso / "themes.json")
     # Project-less chat threads and session logs go to the per-user state
     # folder: keep every test away from the developer's real conversations.
     monkeypatch.setattr(config_mod, "USER_STATE_DIR", iso / "state" / "pedacito")
