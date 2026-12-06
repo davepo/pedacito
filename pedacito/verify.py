@@ -1533,6 +1533,96 @@ def check_lost_exports(agent, results, task: str = "") -> list[Finding]:
     return out
 
 
+# --- duplicate CSS/JS lint (WP-8103) -----------------------------------------
+# A lightweight deterministic pre-gate: duplicate CSS selectors, JS `export`
+# identifiers, `switch` `case` labels and object-literal keys in an edited
+# .css/.js/.mjs/.ts file. The regex is deliberately conservative -- it only
+# flags exact, top-level repeats, never nested or computed keys.
+_CSS_SELECTOR_RE = re.compile(r"(?m)^([^/{}\n][^{}\n]*?)\s*\{")
+_JS_EXPORT_NAME_RE = re.compile(
+    r"\bexport\s+(?:const|let|var|function|class|async\s+function)\s+"
+    r"([A-Za-z_$][\w$]*)")
+_JS_CASE_RE = re.compile(r"\bcase\s+([^:\n]+?)\s*:")
+_JS_OBJECT_KEY_RE = re.compile(
+    r"([A-Za-z_$][\w$]*)\s*:")
+
+_JS_FAMILY = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts")
+
+
+def _dup_counts(items: list[str]) -> list[str]:
+    """Items that occur more than once, in first-duplicate order."""
+    dups: list[str] = []
+    seen: set[str] = set()
+    for it in items:
+        if it in seen and it not in dups:
+            dups.append(it)
+        seen.add(it)
+    return dups
+
+
+def _duplicate_object_keys(text: str) -> list[str]:
+    """Object-literal keys that repeat within the same `{...}` block."""
+    dups: list[str] = []
+    depth = 0
+    # Per-brace-depth key ledger: keys seen at the CURRENT object depth.
+    keys_at: dict[int, list[str]] = {}
+    for m in _JS_OBJECT_KEY_RE.finditer(text):
+        key = m.group(1)
+        # Skip reserved/structural words that are not object keys.
+        if key in ("return", "if", "for", "while", "switch", "catch", "else",
+                   "function", "case", "default", "new", "typeof", "import",
+                   "export", "let", "var", "const", "in", "of", "do"):
+            continue
+        ctx = keys_at.setdefault(depth, [])
+        if key in ctx and key not in dups:
+            dups.append(key)
+        else:
+            ctx.append(key)
+    return dups
+
+
+def check_duplicate_css_js(results, root=None) -> list[Finding]:
+    """Duplicate CSS selectors / JS `export` names / `case` labels / object
+    keys in the edited text of `.css`/`.js`/`.mjs`/`.ts` files. A duplicate
+    selector or export silently overrides the first declaration; a duplicate
+    `case` label or object key is a bug. Returns warnings, never errors (the
+    model gets one chance to de-duplicate before the frontend gate)."""
+    out: list[Finding] = []
+    for r in results or []:
+        if not getattr(r, "ok", False):
+            continue
+        rel = str(getattr(r, "file", "") or "")
+        ext = rel.lower().rpartition(".")[2]
+        text = getattr(r, "after", "") or ""
+        if not text:
+            continue
+        if ext == "css":
+            sels = [m.group(1).strip() for m in _CSS_SELECTOR_RE.finditer(text)]
+            for sel in _dup_counts(sels):
+                out.append(Finding(
+                    "duplicate", "warn", rel,
+                    f"duplicate CSS selector '{sel}' in {rel}: the later rule "
+                    "silently overrides the first"))
+        elif f".{ext}" in _JS_FAMILY:
+            for name in _dup_counts(_JS_EXPORT_NAME_RE.findall(text)):
+                out.append(Finding(
+                    "duplicate", "warn", rel,
+                    f"duplicate JS export '{name}' in {rel}: a later `export "
+                    "{name}` shadows the first and breaks importers"))
+            for label in _dup_counts(
+                    [m.group(1).strip() for m in _JS_CASE_RE.finditer(text)]):
+                out.append(Finding(
+                    "duplicate", "warn", rel,
+                    f"duplicate switch case '{label}' in {rel}: only the first "
+                    "branch is ever reached"))
+            for key in _duplicate_object_keys(text):
+                out.append(Finding(
+                    "duplicate", "warn", rel,
+                    f"duplicate object key '{key}' in {rel}: the earlier value "
+                    "is overwritten"))
+    return out
+
+
 def check_oversized_rewrite(agent, results, task: str = "") -> list[Finding]:
     """Context-pressure guard: on a small-window profile, a whole-file draft
     of a large file is how a context-pressed model deletes working wiring
@@ -2344,6 +2434,66 @@ def _is_constraint_clause(clause: str) -> bool:
     return False
 
 
+# Imperative meta-instructions a model brief or harness prepends are
+# instructions TO the model, not user requirements. They must never become
+# coverage clauses (WP-8103): "use the write action" / "keep all other lines
+# identical" / "ASCII only" used to surface as phantom edit requirements and
+# seed follow-up edits that did nothing but churn the diff.
+_META_INSTRUCTION_RE = re.compile(
+    r"\b(?:"
+    r"use the (?:write|append|move|delete|rename|edit) action"
+    r"|keep all other lines identical"
+    r"|keep (?:everything|all) else (?:unchanged|the same|as-?is)"
+    r"|ascii[ -]?only"
+    r"|plain[ -]?text[ -]?only"
+    r"|no (?:unicode|emoji|emojis|smart[ -]?quotes|non[ -]?ascii)"
+    r")\b", re.IGNORECASE)
+
+
+def strip_meta_instructions(text: str) -> str:
+    """Remove imperative meta-instructions from a task/clause before coverage
+    mining. Returns the text with the instruction phrases gone and any
+    leftover connective punctuation collapsed. A real sentence-final period
+    is PRESERVED, so a task whose clauses carry no meta-instruction comes
+    back byte-identical (the requirement tracker's task identity must not
+    drift from the raw task)."""
+    t = _META_INSTRUCTION_RE.sub("", text or "")
+    t = re.sub(r"\s{2,}", " ", t)
+    t = re.sub(r"\s*([,;])\s*(?:[,;]\s*)+", r"\1 ", t)
+    t = re.sub(r"\s+([,.;:!?])", r"\1", t)
+    t = re.sub(r"\s*\(\s*\)", " ", t)
+    # A trailing ",." / ";." left by removing a trailing meta-phrase
+    # collapses to just the connector; a real sentence period (not preceded
+    # by a comma/semicolon) is left untouched.
+    t = re.sub(r"([,;])\s*\.\s*$", r"\1", t)
+    return t.strip(" \t,;")
+
+
+# "do not modify game.js" / "never touch styles.css" / "don't change x.md"
+# name files the task forbids changing. These are HARD DENY rules, not
+# allowlist entries: a write to any of them is refused outright (WP-8103).
+_DENY_PATH_RE = re.compile(
+    r"\b(?:do not|don'?t|never|avoid)\s+"
+    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
+    r"overwrite|update|write to)\s+"
+    r"(?P<path>[A-Za-z0-9_][A-Za-z0-9_./\\-]*\.\w{1,8})",
+    re.IGNORECASE)
+
+
+def deny_paths_from_task(task: str) -> list[str]:
+    """Hard-deny file paths a task forbids modifying. Returns normalised
+    project-relative paths, in first-mention order, deduplicated."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _DENY_PATH_RE.finditer(task or ""):
+        rel = fileio.normalise_rel(m.group("path"))
+        key = fileio.path_key(rel)
+        if rel and key not in seen:
+            seen.add(key)
+            out.append(rel)
+    return out
+
+
 def _clip_clause(p: str, limit: int = 140) -> str:
     """A requirement line a step can actually read: clipped on a word
     boundary, never mid-token.
@@ -2907,6 +3057,7 @@ def clean_task_for_coverage(task: str) -> str:
     if cut != len(text):
         text = text[:cut]
     text = _CONTRACT_BLOCK_RE.sub("", text)
+    text = strip_meta_instructions(text)
     return text.strip()
 
 
@@ -3419,6 +3570,7 @@ def check(agent, task: str, reply: str, results, gathered: str = ""
         findings += check_moved_imports(agent, results)
         findings += check_lost_wiring(agent, results, task)
         findings += check_lost_exports(agent, results, task)
+        findings += check_duplicate_css_js(results, root=root)
         findings += check_oversized_rewrite(agent, results, task)
         findings += check_citations(agent, reply)
         findings += check_doc_grounding(agent, results)

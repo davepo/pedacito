@@ -251,6 +251,27 @@ def sniff_image_format(data: bytes) -> tuple[str, int, int]:
     return "bin", 0, 0
 
 
+def verify_png_asset(path: Path | str) -> str | None:
+    """Validate that ``path`` is a real PNG: magic bytes plus plausible IHDR
+    dimensions. Returns an error string, or None when it is a valid PNG.
+
+    A 130-byte placeholder text file (or any non-PNG bytes, or a truncated
+    header) fails this check instead of passing an existence/content
+    verification that only looked at the path or a substring (WP-8103)."""
+    p = Path(path)
+    try:
+        data = p.read_bytes()
+    except OSError as exc:
+        return f"cannot read {p}: {exc}"
+    fmt, width, height = sniff_image_format(data)
+    if fmt != "png":
+        return (f"{p.name} is not a valid PNG: {len(data)} byte(s) that do "
+                "not start with the PNG magic signature")
+    if width <= 0 or height <= 0:
+        return f"{p.name} has invalid PNG dimensions ({width}x{height})"
+    return None
+
+
 # ------------------------------------------------------ multimodal attachments
 MAX_IMAGE_ATTACH_BYTES = 10 * 1024 * 1024
 MAX_IMAGE_ATTACHMENTS = 4
