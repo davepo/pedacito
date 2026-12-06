@@ -93,7 +93,7 @@ def log_event(root: Path, message: str, kind: str = "INFO") -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     p = run_log_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
-    text = security.redact_secrets_in_text(safety.redact(str(message or "")))
+    text = safety.scrub(str(message or ""))
     with p.open("a", encoding="utf-8") as fh:
         fh.write(f"{ts}  {kind:<6} {text}\n")
 
@@ -277,17 +277,22 @@ def write_session(root: Path | None, task: str, steps: list[str], reply: str,
     d = session_dir(root)
     d.mkdir(parents=True, exist_ok=True)
     when = when or stamp()
+    # Every persisted field passes the canonical union scrubber (WP-8101), so a
+    # secret in the task text, a lookup line or the reply never lands in a
+    # session file unredacted.
+    _scrub = safety.scrub
     lines = [
-        f"# {when}", "", f"**Task:** {task}", "", "## Lookups", "",
-        *(f"- {s}" for s in (steps or ["(none)"])),
-        "", "## Response", "", reply.strip() or "(empty)", "", "## Edits", "",
+        f"# {when}", "", f"**Task:** {_scrub(task)}", "", "## Lookups", "",
+        *(f"- {_scrub(s)}" for s in (steps or ["(none)"])),
+        "", "## Response", "", _scrub(reply).strip() or "(empty)", "", "## Edits", "",
     ]
     if raw_reply is not None and raw_reply != reply:
         lines += ["", "## Raw reply (as emitted, before parsing/trimming)", "",
-                  raw_reply.strip() or "(empty)"]
+                  _scrub(raw_reply).strip() or "(empty)"]
     if results:
         for r in results:
-            lines.append(f"- {'applied' if r.ok else 'FAILED'} `{r.file}`: {r.message}")
+            lines.append(f"- {'applied' if r.ok else 'FAILED'} "
+                         f"`{_scrub(str(r.file))}`: {_scrub(str(r.message))}")
     else:
         lines.append("- none")
     if backup is not None and root is not None and backup.exists() \
@@ -373,15 +378,57 @@ MEMORY_FILE = "memory.md"
 
 
 def _walk_files(path: Path):
-    """Every regular file under `path`, without following symlinks."""
-    if path.is_symlink():
+    """Every regular file under `path`, without following symlinks or Windows
+    junctions/reparse points, and never resolving outside `path`."""
+    if path.is_symlink() or security.is_junction_or_reparse(path):
         return
     if path.is_file():
         yield path
         return
-    for f in path.rglob("*"):
-        if f.is_file() and not f.is_symlink():
-            yield f
+    stack = [path]
+    while stack:
+        directory = stack.pop()
+        try:
+            entries = sorted(directory.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if not security.safe_tree_path(path, entry):
+                    continue
+                if entry.is_dir():
+                    stack.append(entry)
+                elif entry.is_file():
+                    yield entry
+            except OSError:
+                continue
+
+
+def _find_junction(path: Path):
+    """The first Windows junction/reparse point under `path` (including `path`
+    itself), else None. Walks with `os.scandir` without following symlinks or
+    junctions, so a planted link that points outside the project is detected
+    and never traversed (WP-8101 F2)."""
+    stack = [path]
+    while stack:
+        directory = stack.pop()
+        if security.is_junction_or_reparse(directory):
+            return directory
+        try:
+            with os.scandir(directory) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                p = Path(entry.path)
+                if security.is_junction_or_reparse(p):
+                    return p
+                if entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
+                    stack.append(p)
+            except OSError:
+                continue
+    return None
 
 
 def reset(root: Path, keep_memory: bool = False,
@@ -405,6 +452,8 @@ def reset(root: Path, keep_memory: bool = False,
     result = {"path": d, "removed": [], "kept": [], "files": 0, "bytes": 0}
     if d.is_symlink():
         raise OSError(f"refusing to reset {d}: it is a symlink")
+    if security.is_junction_or_reparse(d):
+        raise OSError(f"refusing to reset {d}: it is a Windows junction/reparse point")
     if not d.is_dir():
         return result
     for p in sorted(d.iterdir()):
@@ -421,6 +470,19 @@ def reset(root: Path, keep_memory: bool = False,
     if dry_run:
         return result
     import shutil
+    # WP-8101 F2: `shutil.rmtree` follows Windows junctions/reparse points
+    # (they report is_dir()==True and is_symlink()==False), so a junction
+    # planted inside `.pedacito/` would pull the deletion outside the project.
+    # Refuse the WHOLE reset before deleting anything, matching `d`'s refusal.
+    for name in result["removed"]:
+        p = d / name
+        if p.is_symlink() or not p.is_dir():
+            continue              # a symlink is unlinked, a file is unlinked
+        unsafe = _find_junction(p)
+        if unsafe is not None:
+            raise OSError(
+                f"refusing to reset {d}: {unsafe} is a Windows junction/"
+                "reparse point inside a directory scheduled for removal")
     for name in result["removed"]:
         p = d / name
         try:

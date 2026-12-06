@@ -1239,8 +1239,8 @@ def _rows_html(fd: FileDiff, fid: int, interactive: bool = False) -> str:
         b_no = "" if row.b_no is None else row.b_no
         # Displayed text is redacted; the FileDiff's before_text/after_text
         # stay intact so partial hunk selection still writes real code.
-        a_plain = safety.redact(row.a)
-        b_plain = safety.redact(row.b)
+        a_plain = safety.scrub(row.a)
+        b_plain = safety.scrub(row.b)
         a_spans = row.a_spans if a_plain == row.a else []
         b_spans = row.b_spans if b_plain == row.b else []
         a_txt = _mark(a_plain, a_spans) if row.kind == "replace" else (
@@ -1270,7 +1270,7 @@ def build_page(diffs: list[FileDiff], task: str, model: str, profile: str,
     files_html = []
     for i, fd in enumerate(diffs):
         badges = "".join(
-            f'<span class="clause" title="{html.escape(safety.redact(clause_texts.get(c, c)))}">'
+            f'<span class="clause" title="{html.escape(safety.scrub(clause_texts.get(c, c)))}">'
             f'{html.escape(c)}</span>' for c in fd.clauses)
         file_box = ""
         if interactive and not fd.removed_source:
@@ -1337,13 +1337,13 @@ def build_page(diffs: list[FileDiff], task: str, model: str, profile: str,
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🍰</text></svg>">
-<title>Review &mdash; {html.escape(safety.redact(task[:60]))}</title>
+<title>Review &mdash; {html.escape(safety.scrub(task[:60]))}</title>
 <style>{CSS}</style>
 </head>
 <body>
 <header>
   <h1>Proposed changes <span class="sub">awaiting sign-off</span></h1>
-  <p class="task">{html.escape(safety.redact(task))}</p>
+  <p class="task">{html.escape(safety.scrub(task))}</p>
   <div class="meta">
     <span class="lbl">{total_files} {noun} &middot; +{total_add} &minus;{total_rem} lines</span>
     {f'<span class="who">{html.escape(profile)}</span>' if profile else ""}

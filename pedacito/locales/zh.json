@@ -853,6 +853,8 @@
   "gui.perm.allow_project": "在本项目中允许 '{pattern}'",
   "gui.perm.external_read": "外部文件夹读取",
   "gui.perm.external_read_hint": "只读：模型可以读取和列出此文件夹，但所有写入、编辑和移动都保留在项目内。",
+  "gui.perm.mode_escalation": "模式升级",
+  "gui.perm.mode_escalation_hint": "模型想要从只读问答切换到编辑或运行命令；批准后本次运行即可进行更改。",
   "gui.activity.engine_title": "引擎 V2 状态（运行期间及结束后）",
   "gui.activity.calls_title": "本会话的模型调用",
   "gui.activity.step": "步骤",

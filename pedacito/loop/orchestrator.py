@@ -1220,7 +1220,7 @@ def _enforce_unified_escalation(root: Path, cfg, task: str, *, idx=None,
             f"edits: {verdict.reason}", False, [], idx)
     if verdict.decision == "ask":
         allowed, message = security_mod.request_permission(
-            security_mod.CAT_SHELL,
+            security_mod.CAT_MODE_ESCALATION,
             "Unified chat: switch from read-only Q&A to edits",
             detail=task[:240], risk_level="medium",
             reason=verdict.reason, key="unified_chat_escalation",

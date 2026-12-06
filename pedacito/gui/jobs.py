@@ -379,7 +379,7 @@ def _escalation_blocked(cfg, root, opts: dict, to_route: str) -> str:
     if decision.decision == "ask":
         detail = str(opts.get("text") or "")[:240]
         allowed, message = security_mod.request_permission(
-            security_mod.CAT_SHELL,
+            security_mod.CAT_MODE_ESCALATION,
             "Unified chat: switch from read-only Q&A to edits",
             detail=detail, risk_level="medium",
             reason=decision.reason, key="unified_chat_escalation",

@@ -18,6 +18,7 @@ game prints a banner and then nothing, while a test runner keeps printing.
 from __future__ import annotations
 
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -30,6 +31,43 @@ from pathlib import Path
 # console/process-group flags), so spell the flag out: the child is created
 # frozen and the caller resumes it after wrapping it in a job object.
 _CREATE_SUSPENDED = 0x00000004
+
+
+def _strip_outer_quotes(token: str) -> str:
+    """Drop one matched pair of surrounding quotes (single or double) that
+    `shlex.split(..., posix=False)` keeps around a quoted Windows token."""
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
+        return token[1:-1]
+    return token
+
+
+def split_command(command) -> list[str]:
+    """Split a command string into argv without invoking a shell.
+
+    The single canonical command tokenizer (WP-8101): every command-splitting
+    site in the codebase routes through here. POSIX uses `shlex.split` (POSIX
+    quoting). Windows uses `shlex.split` in non-POSIX mode so path backslashes
+    survive (`C:\\tools\\x.exe`), then strips the surrounding quote characters
+    shlex keeps, so `python "my app.py"` becomes two argv tokens.
+
+    An unterminated quote raises `ValueError` (let the caller decide how to
+    answer); an empty command returns `[]`.
+    """
+    text = str(command or "")
+    if not text.strip():
+        return []
+    if os.name != "nt":
+        return shlex.split(text)
+    return [_strip_outer_quotes(p) for p in shlex.split(text, posix=False)]
+
+
+def join_command(argv) -> str:
+    """Join argv into one command string: POSIX `shlex.join` quoting on POSIX,
+    the Windows command-line quoting (`subprocess.list2cmdline`) on Windows."""
+    args = [str(a) for a in (argv or [])]
+    if os.name == "nt":
+        return subprocess.list2cmdline(args)
+    return shlex.join(args)
 
 
 def venv_bin_dirs(root) -> list[str]:

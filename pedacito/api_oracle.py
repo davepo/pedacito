@@ -217,7 +217,7 @@ def _clip(text, limit: int) -> str:
 def _clean(text, limit: int) -> str:
     """Redact secrets, collapse whitespace and cap one stored string."""
     try:
-        scrubbed = security.redact_secrets_in_text(str(text or ""))
+        scrubbed = security.scrub(str(text or ""))
     except Exception:
         scrubbed = str(text or "")
     return _bounded(scrubbed, limit)

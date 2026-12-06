@@ -49,7 +49,7 @@ TEST_CATEGORY_KIND = "test_category"
 
 def _clean_value(v: Any, *, redact: bool, cap: int) -> Any:
     if isinstance(v, str):
-        return safety.redact(v)[:cap] if redact else v[:cap]
+        return safety.scrub(v)[:cap] if redact else v[:cap]
     if isinstance(v, dict):
         return {str(k): _clean_value(x, redact=redact, cap=cap) for k, x in v.items()}
     if isinstance(v, (list, tuple)):

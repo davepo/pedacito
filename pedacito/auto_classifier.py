@@ -309,12 +309,12 @@ def _argv0_exe(name: str) -> str:
 
 
 def _command_tokens(command: str) -> list[str]:
-    import shlex
+    from . import proc
     cmd = str(command or "").strip()
     if not cmd:
         return []
     try:
-        argv = shlex.split(cmd, posix=(__import__("os").name != "nt"))
+        argv = proc.split_command(cmd)
     except ValueError:
         argv = cmd.split()
     return [str(a) for a in argv if str(a) != ""]

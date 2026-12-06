@@ -42,7 +42,6 @@ from __future__ import annotations
 
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -50,7 +49,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import safety
+from . import proc, safety
 from ._lazy import LazyModule
 from .session_ctx import ContextThreadPoolExecutor
 
@@ -789,15 +788,9 @@ def _run_hook(command: str, server: dict, model: str, cfg=None
         argv = [str(part) for part in command]
     else:
         try:
-            if os.name != "nt":
-                argv = shlex.split(text)
-            else:
-                # POSIX shlex eats Windows path backslashes; non-POSIX keeps
-                # them and leaves surrounding quotes to strip (the same
-                # split tools._split_command uses).
-                argv = [p[1:-1] if len(p) >= 2 and p[0] == p[-1]
-                        and p[0] in "\"'" else p
-                        for p in shlex.split(text, posix=False)]
+            # The canonical splitter: POSIX shlex quoting on POSIX, non-POSIX
+            # + quote stripping on Windows so path backslashes survive.
+            argv = proc.split_command(text)
         except ValueError as exc:
             return False, f"cannot parse command: {exc}"
     # Substitute per-token AFTER splitting, so spaces or quotes inside `model`
@@ -813,15 +806,15 @@ def _run_hook(command: str, server: dict, model: str, cfg=None
         "PEDACITO_MODEL_PATH": model or "",
     })
     try:
-        proc = subprocess.run(
+        sp = subprocess.run(
             argv, shell=False, capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=COMMAND_TIMEOUT,
             env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"{type(exc).__name__}: {str(exc)[:200]}"
-    detail = (proc.stdout or proc.stderr or "").strip()[:300]
-    return proc.returncode == 0, detail or f"exit {proc.returncode}"
+    detail = (sp.stdout or sp.stderr or "").strip()[:300]
+    return sp.returncode == 0, detail or f"exit {sp.returncode}"
 
 
 def _known_model(server: dict, model: str) -> str:
@@ -1515,7 +1508,7 @@ def pull_model(model: str, *, runtime: str = "", yes: bool = False,
         }
 
     ok_consent, consent_err = _confirm_consent(
-        f"Pull model '{clean_model}' via {rt} ({shlex.join(argv)})? [y/N] ",
+        f"Pull model '{clean_model}' via {rt} ({proc.join_command(argv)})? [y/N] ",
         yes=yes, interactive=interactive, confirm_fn=confirm_fn,
     )
     if not ok_consent:
@@ -1546,7 +1539,7 @@ def pull_model(model: str, *, runtime: str = "", yes: bool = False,
         }
 
     try:
-        proc = subprocess.run(
+        sp = subprocess.run(
             argv, shell=False, capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=max(1.0, float(timeout or 1800.0)),
@@ -1564,13 +1557,13 @@ def pull_model(model: str, *, runtime: str = "", yes: bool = False,
             "error": f"{type(exc).__name__}: {str(exc)[:200]}",
         }
 
-    stdout = (proc.stdout or "")[-2000:]
-    stderr = (proc.stderr or "")[-2000:]
+    stdout = (sp.stdout or "")[-2000:]
+    stderr = (sp.stderr or "")[-2000:]
     err = ""
-    if proc.returncode != 0:
-        err = (stderr or stdout).strip()[:300] or f"exit {proc.returncode}"
+    if sp.returncode != 0:
+        err = (stderr or stdout).strip()[:300] or f"exit {sp.returncode}"
     return {
-        "ok": proc.returncode == 0,
+        "ok": sp.returncode == 0,
         "dry_run": False,
         "action": "pull",
         "runtime": rt,
@@ -1578,7 +1571,7 @@ def pull_model(model: str, *, runtime: str = "", yes: bool = False,
         "argv": argv,
         "endpoint": endpoint,
         "confirmed": True,
-        "returncode": proc.returncode,
+        "returncode": sp.returncode,
         "stdout": stdout,
         "stderr": stderr,
         "error": err,
@@ -1622,7 +1615,7 @@ def serve_model(model: str, *, runtime: str = "", port: int | None = None,
         }
 
     ok_consent, consent_err = _confirm_consent(
-        f"Start {rt} serving '{clean_model}' at {endpoint} ({shlex.join(argv)})? [y/N] ",
+        f"Start {rt} serving '{clean_model}' at {endpoint} ({proc.join_command(argv)})? [y/N] ",
         yes=yes, interactive=interactive, confirm_fn=confirm_fn,
     )
     if not ok_consent:

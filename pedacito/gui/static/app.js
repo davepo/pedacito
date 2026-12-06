@@ -314,7 +314,7 @@ PDC.browse = (opts) => {
 const PERM_LABELS = {
   web: 'Web Access', package_install: 'Package Install',
   shell: 'Shell Command', sensitive_file: 'Sensitive File Read',
-  external_read: 'External Folder Read',
+  external_read: 'External Folder Read', mode_escalation: 'Mode Escalation',
 };
 let permModal = null, permShownId = '';
 
@@ -338,20 +338,21 @@ function syncPermissionModal(s) {
 }
 
 function showPermissionModal(pp) {
-  const label = (pp.category === 'external_read'
-    ? PDC.t('gui.perm.external_read', null, PERM_LABELS.external_read)
-    : (PERM_LABELS[pp.category] || pp.category));
+  const special = pp.category === 'external_read' ? 'external_read'
+    : pp.category === 'mode_escalation' ? 'mode_escalation' : null;
+  const label = special
+    ? PDC.t('gui.perm.' + special, null, PERM_LABELS[special])
+    : (PERM_LABELS[pp.category] || pp.category);
   const body = h('div', { class: 'perm' },
     h('div', { class: 'perm-badge pb-' + pp.category, text: label }),
     h('p', { class: 'perm-sum', text: pp.action_summary || 'The model requests this action.' }),
     pp.reason ? h('p', { class: 'perm-why' }, h('b', { text: 'Why: ' }), pp.reason) : null,
     h('pre', { class: 'perm-detail', text: pp.detail || '(no target shown)' }),
-    (pp.category === 'external_read'
-      ? h('p', { class: 'perm-risk', text: PDC.t('gui.perm.external_read_hint', null,
-        'Read-only: the model can read and list this folder, but all writes, edits and moves stay inside the project.') })
+    special
+      ? h('p', { class: 'perm-risk', text: PDC.t('gui.perm.' + special + '_hint', null, '') })
       : h('p', { class: 'perm-risk', text: 'Risk: ' + (pp.risk_level || 'medium') +
         ' \u00B7 the run is paused until you decide. Deny & Redirect tells the ' +
-        'model to proceed with local project files only.' })));
+        'model to proceed with local project files only.' }));
   const btn = (label, decision, extra) => Object.assign(
     { label: label, stay: true,
       onclick: () => { PDC.decidePermission(pp.id, decision); return false; } },

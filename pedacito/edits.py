@@ -1661,6 +1661,23 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
         # Deletions run first: a later edit block for the same path then fails
         # with "does not exist" instead of silently resurrecting the file.
         for rel in delete_groups:
+            # WP-8101: a whole-file deletion is its own `delete` capability, not
+            # a `write` -- enforce it through the same unified policy engine the
+            # write/edit path uses, so a `delete` deny rule (or a read-only
+            # sandbox ceiling) refuses it before the file is unlinked.
+            try:
+                from . import policy as policy_mod
+                d = policy_mod.enforce(cfg, "delete", rel, root=root_resolved)
+            except Exception as exc:
+                results.append(Result(
+                    False, rel,
+                    f"denied by policy: policy evaluation error: {exc}"))
+                continue
+            if d is not None and d.decision == "deny":
+                results.append(Result(
+                    False, rel,
+                    f"denied by policy ({d.matched_rule}): {d.reason}"))
+                continue
             try:
                 path = security.resolve_safe_path(root_resolved, rel)
             except security.SecurityError as e:

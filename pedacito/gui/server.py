@@ -251,7 +251,8 @@ def project_files() -> dict:
         base = "" if d == root else d.relative_to(root).as_posix()
         dirnames[:] = [x for x in dirnames
                        if not is_venv_dir(d / x)
-                       and not matcher.prunable_dir(f"{base}/{x}" if base else x)]
+                       and not matcher.prunable_dir(f"{base}/{x}" if base else x)
+                       and security.safe_tree_path(root, d / x)]
         for name in sorted(filenames):
             rel = f"{base}/{name}" if base else name
             if rel in found or matcher.excluded(rel):

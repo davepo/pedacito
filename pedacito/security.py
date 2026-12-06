@@ -53,7 +53,6 @@ import ipaddress
 import json
 import os
 import re
-import shlex
 import socket
 import threading
 import time
@@ -62,12 +61,13 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from . import fileio, session_ctx
+from . import fileio, proc, safety, session_ctx
 
 __all__ = [
     "CATEGORY_LABELS",
     "CAT_EXTERNAL_READ",
     "CAT_MCP_TOOL",
+    "CAT_MODE_ESCALATION",
     "CAT_PACKAGE_INSTALL",
     "CAT_SENSITIVE_FILE",
     "CAT_SHELL",
@@ -112,16 +112,24 @@ __all__ = [
     "resolve_checked",
     "resolve_external_read_path",
     "resolve_safe_path",
+    "safe_tree_path",
     "save_trusted_external_root",
     "scan_messages_for_secrets",
     "scan_text_for_secrets",
     "scan_workspace_secrets",
+    "scrub",
     "security_status",
     "set_permission_handler",
     "ssrf_error",
     "suggest_shell_pattern",
     "unacknowledged_findings",
 ]
+
+
+# The canonical union secret scrubber (WP-8101): `safety.scrub` runs
+# `safety.redact` then `redact_secrets_in_text` (see safety.py). Re-exported
+# here so `security.scrub` is the one import a caller needs.
+scrub = safety.scrub
 
 
 class SecurityError(Exception):
@@ -271,6 +279,22 @@ def is_junction_or_reparse(path) -> bool:
     except OSError:
         return False
     return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def safe_tree_path(root, path) -> bool:
+    """True when `path` is safe to include in a workspace walk: not a symlink,
+    not a Windows junction/reparse point, and resolving it stays inside `root`
+    (so a link planted in the tree cannot pull a snapshot, scan, file list or
+    reset elsewhere)."""
+    try:
+        p = Path(str(path))
+        if p.is_symlink() or is_junction_or_reparse(p):
+            return False
+        resolved = p.resolve()
+        root_resolved = Path(str(root)).resolve()
+        return resolved == root_resolved or resolved.is_relative_to(root_resolved)
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def _display_rel(root: Path, rel: Any) -> str:
@@ -586,6 +610,10 @@ CAT_TEST_EXECUTION = "test_execution"
 CAT_MCP_TOOL = "mcp_tool"
 CAT_IMAGE_GENERATION = "image_generation"
 CAT_EXTERNAL_READ = "external_read"
+# A read-only -> mutating mode transition (ask -> task/auto) is its own broker
+# category, not a shell command: labelling it "shell" misleads the human into
+# thinking a command is about to run (WP-8101).
+CAT_MODE_ESCALATION = "mode_escalation"
 
 CATEGORY_LABELS = {
     CAT_WEB: "Web Access",
@@ -597,6 +625,7 @@ CATEGORY_LABELS = {
     CAT_MCP_TOOL: "MCP Tool",
     CAT_IMAGE_GENERATION: "Image Generation",
     CAT_EXTERNAL_READ: "External Folder Read",
+    CAT_MODE_ESCALATION: "Mode Escalation",
 }
 
 # Broker category -> policy capability, so the taint quarantine gate can judge
@@ -612,6 +641,7 @@ _CATEGORY_CAPABILITY = {
     CAT_WEB_ACCESS: "network",
     CAT_IMAGE_GENERATION: "write",
     CAT_EXTERNAL_READ: "external_read",
+    CAT_MODE_ESCALATION: "write",
 }
 
 # Categories that must ALWAYS go through a human decision: they are never
@@ -1137,55 +1167,66 @@ def _exe_name(name: str) -> str:
     return stem or base
 
 
+def _installer_installs(installer: str, rest) -> bool:
+    """True when the installer `installer` (a bare `_INSTALL_EXES` name) with
+    args `rest` installs a package from an index. Flags are skipped, so
+    `pip --quiet install X` and `uv -v pip install X` are both caught."""
+    words = [w for w in rest if not w.startswith("-")]
+    first = words[0].lower() if words else ""
+    if installer in ("npm", "npx", "pnpm", "bun", "deno"):
+        return first in ("i", "ci", "install", "add", "get")
+    if installer == "yarn":
+        return first in ("add", "install") or (
+            first == "global" and len(words) > 1
+            and words[1].lower() in ("add", "install"))
+    if installer == "cargo":
+        return first in _INSTALL_SUBCOMMANDS
+    if installer == "go":
+        return first in ("get", "install")
+    if installer == "uv":
+        # `uv pip install`, `uv add`, `uv tool install`, `uv venv` (not a pkg)
+        if first == "pip":
+            return len(words) > 1 and words[1].lower() in ("install",)
+        return first in ("add", "install", "tool") or first == "sync"
+    if installer == "poetry":
+        return first in ("add", "install", "sync")
+    if installer in ("conda", "mamba"):
+        return first in ("install", "create")     # envs also download packages
+    if installer == "pipx":
+        return first in ("install", "ensurepip", "inject")
+    # pip / pip3
+    return first in _INSTALL_SUBCOMMANDS or first == "install"
+
+
 def is_install_command(argv) -> bool:
     """True when argv installs a package from an index: `pip install X`,
-    `python -m pip install X`, `uv pip install`, `npm i X`, `yarn add X`,
-    `cargo add`, `go get`... These fetch and execute third-party code, so
-    they need their own approval even with `allow_shell` on."""
+    `python -m pip install X`, `python -m pip --quiet install X`,
+    `python -m uv -v pip install X`, `uv pip install`, `npm i X`,
+    `yarn add X`, `cargo add`, `go get`... These fetch and execute third-party
+    code, so they need their own approval even with `allow_shell` on."""
     argv = [str(a) for a in (argv or [])]
     if not argv:
         return False
     exe = _exe_name(argv[0])
     rest = argv[1:]
     # Interpreters running an installer module: `python -m pip install`,
+    # `python -m pip --quiet install`, `python -m uv -v pip install`,
     # `node /usr/local/bin/npm install`...
     if exe in ("python", "python3", "py", "python2"):
-        if len(rest) >= 3 and rest[0] == "-m" and _exe_name(rest[1]) in _INSTALL_EXES:
-            return rest[2].lower() in _INSTALL_SUBCOMMANDS or (
-                _exe_name(rest[1]) in ("npm", "npx") and rest[2].lower() in ("i", "ci", "install", "add"))
+        if len(rest) >= 2 and rest[0] == "-m":
+            installer = _exe_name(rest[1])
+            if installer in _INSTALL_EXES:
+                # Scan past flags to the first subcommand token.
+                return _installer_installs(installer, rest[2:])
+            return False
         # `python /path/to/npm install x` style: an installer path as script.
-        if len(rest) >= 2 and _exe_name(rest[0]) in _INSTALL_EXES:
-            return rest[1].lower() in _INSTALL_SUBCOMMANDS | {"i", "ci"}
+        words = [w for w in rest if not w.startswith("-")]
+        if len(words) >= 2 and _exe_name(words[0]) in _INSTALL_EXES:
+            return words[1].lower() in _INSTALL_SUBCOMMANDS | {"i", "ci"}
         return False
     if exe not in _INSTALL_EXES:
         return False
-    # Skip flags (`pip --quiet install x`).
-    words = [w for w in rest if not w.startswith("-")]
-    first = words[0].lower() if words else ""
-    if exe in ("npm", "npx", "pnpm", "bun", "deno"):
-        return first in ("i", "ci", "install", "add", "get")
-    if exe in ("yarn",):
-        return first in ("add", "install") or (
-            first in ("global",) and len(words) > 1
-            and words[1].lower() in ("add", "install"))
-    if exe == "cargo":
-        return first in _INSTALL_SUBCOMMANDS
-    if exe == "go":
-        return first in ("get", "install")
-    if exe == "uv":
-        # `uv pip install`, `uv add`, `uv tool install`, `uv venv` (not a pkg)
-        if first == "pip":
-            return len(words) > 1 and words[1].lower() in ("install",)
-        return first in ("add", "install", "tool") or (
-            first == "sync")          # uv sync pulls the declared environment
-    if exe == "poetry":
-        return first in ("add", "install", "sync")
-    if exe in ("conda", "mamba"):
-        return first in ("install", "create")     # envs also download packages
-    if exe == "pipx":
-        return first in ("install", "ensurepip", "inject")
-    # pip / pip3
-    return first in _INSTALL_SUBCOMMANDS or first == "install"
+    return _installer_installs(exe, rest)
 
 
 # --- scoped shell allow-rules (shell_allowlist_by_project) -------------------
@@ -1428,7 +1469,7 @@ def _shell_argv(cmd_or_argv):
     unsplittable (an unterminated quote is not a command we can judge)."""
     if isinstance(cmd_or_argv, str):
         try:
-            argv = shlex.split(cmd_or_argv)
+            argv = proc.split_command(cmd_or_argv)
         except ValueError:
             return None
     else:
@@ -1460,11 +1501,11 @@ def suggest_shell_pattern(cmd_or_argv) -> str:
         return f"cargo {words[0]} *"
     if exe == "go" and words and words[0] in ("test", "build", "vet", "fmt"):
         return f"go {words[0]} *"
-    if exe == "python" and len(rest) >= 2 and rest[0] == "-m":
+    if exe in ("python", "py") and len(rest) >= 2 and rest[0] == "-m":
         mod = _exe_name(rest[1])
         if mod in _INSTALL_EXES or mod == "venv":
             return ""
-        return f"python -m {rest[1]} *"
+        return f"{exe} -m {rest[1]} *"
     if exe == "git" and words and words[0] in (
             "status", "diff", "log", "show", "branch", "blame"):
         return f"git {words[0]} *"
@@ -1862,7 +1903,8 @@ def scan_text_for_secrets(text: str, source_label: str = "<prompt>") -> list[Sec
 
 def _iter_workspace_files(root: Path):
     """Bounded text-ish file walk; ignores VCS/venv/build trees and the
-    guard's own state directory."""
+    guard's own state directory. Symlinks and Windows junctions/reparse points
+    are never followed, and every entry must resolve back inside `root`."""
     stack = [Path(root)]
     seen = 0
     while stack and seen < _MAX_SCAN_FILES:
@@ -1875,7 +1917,7 @@ def _iter_workspace_files(root: Path):
             if seen >= _MAX_SCAN_FILES:
                 return
             try:
-                if entry.is_symlink():
+                if not safe_tree_path(root, entry):
                     continue
                 if entry.is_dir():
                     if entry.name.lower() not in _SKIP_SCAN_DIRS:

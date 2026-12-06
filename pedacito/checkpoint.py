@@ -53,7 +53,7 @@ def save(root, cmd: str, task: str, messages, reply: str,
 
     def clean(text) -> str:
         text = str(text or "")
-        return safety.redact(text) if redact else text
+        return safety.scrub(text) if redact else text
 
     msgs = []
     for m in list(messages or [])[-60:]:

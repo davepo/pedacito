@@ -34,7 +34,6 @@ import ctypes
 import json
 import os
 import re
-import shlex
 import signal
 import subprocess
 import sys
@@ -223,10 +222,7 @@ def _alive(pid: int) -> bool:
 
 
 def _argv(command: str) -> list[str]:
-    if os.name != "nt":
-        return shlex.split(command)
-    return [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in "\"'"
-            else p for p in shlex.split(command, posix=False)]
+    return proc.split_command(command)
 
 
 def _default_name(command: str) -> str:
@@ -256,7 +252,7 @@ def start(root, command, *, name: str = "", cfg=None,
     root = Path(root).resolve()
     if isinstance(command, (list, tuple)):
         argv = [str(x) for x in command]
-        command_text = shlex.join(argv) if argv else ""
+        command_text = proc.join_command(argv) if argv else ""
     else:
         command_text = str(command or "").strip()
         argv = _argv(command_text) if command_text else []
@@ -1318,19 +1314,36 @@ def _child_exit_code(pid: int) -> int | None:
         return None
 
 
-def start_async_job(root, command, *, cfg, timeout_s: int = 300) -> AsyncJobInfo:
+def start_async_job(root, command, *, cfg, timeout_s: int = 300,
+                    _approved: bool = False) -> AsyncJobInfo:
     """Start `command` as a task-scoped background job and return its snapshot.
 
     Runs argv-only (`shell=False`), sandboxed via `sandbox.py`, with a scrubbed
     environment (`safety.child_env`), and registered on the bound session's
     `resource_registry` so D13 cancellation reaps it. `timeout_s` is a ceiling
     the caller (or a future reaper) may use; the child is not killed here.
+
+    The command routes through the canonical execution-approval gate
+    (`tools._approve_command`, WP-8101) before anything is spawned, so a direct
+    caller cannot bypass policy/allowlist/install/broker checks. `tool_run`'s
+    async branch has already gated the command and passes the cleared argv with
+    `_approved=True`; every other caller is gated here.
     """
     root = Path(root).resolve()
     job_id = f"job_{uuid.uuid4().hex[:12]}"
-    if isinstance(command, (list, tuple)):
+    if not _approved:
+        from . import tools
+        if isinstance(command, (list, tuple)):
+            command_str = proc.join_command([str(x) for x in command])
+        else:
+            command_str = str(command or "")
+        argv, err = tools._approve_command(cfg, command_str, root)
+        if err:
+            raise ValueError(err)
+        command_text = proc.join_command(argv) if argv else ""
+    elif isinstance(command, (list, tuple)):
         argv = [str(x) for x in command]
-        command_text = shlex.join(argv) if argv else ""
+        command_text = proc.join_command(argv) if argv else ""
     else:
         command_text = str(command or "").strip()
         argv = _argv(command_text) if command_text else []

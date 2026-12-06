@@ -19,9 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import shutil
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -199,7 +197,7 @@ def _custom_commands(root: Path) -> list[dict]:
             command = item.get("command") or item.get("cmd") \
                 or item.get("run") or ""
             if not command and isinstance(argv, list) and argv:
-                command = shlex.join([str(a) for a in argv])
+                command = proc.join_command(argv)
         else:
             command = str(item or "")
         if not str(command).strip():
@@ -288,9 +286,7 @@ def detect_runnable_targets(root) -> dict:
 
 def _display_argv(argv: list[str]) -> str:
     try:
-        if sys.platform == "win32":
-            return subprocess.list2cmdline(argv)
-        return shlex.join(argv)
+        return proc.join_command(argv)
     except (TypeError, ValueError):
         return " ".join(argv)
 
@@ -302,11 +298,7 @@ def _split_command(cmd) -> list[str]:
     if not text:
         return []
     try:
-        if sys.platform != "win32":
-            return shlex.split(text)
-        # shlex keeps the quote characters in non-POSIX mode; strip them so
-        # `python "my app.py"` becomes an argv the child can open.
-        return [p.strip("\"'") for p in shlex.split(text, posix=False)]
+        return proc.split_command(text)
     except ValueError:
         return text.split()
 
