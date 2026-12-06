@@ -1,15 +1,19 @@
-"""Conversation checkpoints for `ask` / `chat`.
+"""Read-only migration adapter over legacy conversation checkpoints.
 
     from . import checkpoint
-    checkpoint.save(root, "chat", task, agent._messages, reply, cfg)
     cp = checkpoint.latest(root, "chat")
     print(checkpoint.render(cp))
+    checkpoint.import_legacy(root)          # read legacy files -> SessionStore
 
-A checkpoint is a small JSON record under `.pedacito/checkpoints/`: the task,
-the visible conversation messages, the final reply, model/profile, and a few
-task-result flags. It is enough to resume with `ask --continue` or
-`chat --resume` without replaying the whole transcript. Files stay local and
-are redacted by the caller when session logging/redaction is enabled.
+The legacy conversation checkpoints (`.pedacito/checkpoints/*.json`) written by
+older releases are now a historical record. `SessionStore` (``session_store``)
+is the single source of truth for conversation history; this module only reads
+the legacy files and re-records them there via `import_legacy` /
+`import_into_store`. `load` / `latest` / `paths` / `render` / `render_list`
+remain as read-only views over the legacy files for the few callers and tests
+that still consume them, and `save` is retained for backwards compatibility
+(the CLI already mirrors every run into `SessionStore` independently, so a
+legacy checkpoint is never the authoritative write).
 """
 
 from __future__ import annotations
@@ -188,3 +192,71 @@ def render_list(root, limit: int = 10) -> str:
         task = str(rec.get("task") or "").splitlines()[0][:80]
         lines.append(f"{p.name:<34} {rec.get('cmd', '?'):<5} {task}")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------- read-only migration
+# The legacy checkpoint files are only ever read here; the durable re-record
+# goes through `SessionStore.import_legacy_checkpoint` (the single source of
+# truth). Nothing under `.pedacito/checkpoints/` is modified by these helpers.
+
+# Keys carried from a legacy checkpoint record into the imported session's
+# metadata, so task-result flags (`steps`, `applied`, ...) survive the move.
+_LEGACY_META_SKIP = frozenset({"version", "task", "messages", "reply", "_path"})
+
+
+def _legacy_metadata(cp: dict) -> dict:
+    """The non-conversation fields of a legacy checkpoint, for the store."""
+    meta: dict = {}
+    for key, value in (cp or {}).items():
+        if key in _LEGACY_META_SKIP:
+            continue
+        if isinstance(value, (str, int, float, bool, list, dict)) or value is None:
+            meta[key] = value
+    return meta
+
+
+def import_into_store(store, cp: dict | None, *, mode: str = "") -> str:
+    """Re-record one loaded legacy checkpoint (`load`/`latest` shape) into a
+    `SessionStore`. Read-only over the legacy file: only the store is written.
+
+    Returns the created session id (``""`` when nothing was recorded)."""
+    from .session_store import SessionStore
+    if not isinstance(store, SessionStore) or not isinstance(cp, dict):
+        return ""
+    return store.import_legacy_checkpoint(
+        task=str(cp.get("task") or ""),
+        reply=str(cp.get("reply") or ""),
+        messages=[m for m in (cp.get("messages") or []) if isinstance(m, dict)],
+        mode=str(mode or cp.get("cmd") or "ask"),
+        model=str(cp.get("model") or ""),
+        profile=str(cp.get("profile") or ""),
+        metadata=_legacy_metadata(cp),
+    ).session_id
+
+
+def import_legacy(root, store=None, cmd: str = "") -> dict:
+    """Import legacy conversation checkpoints into a `SessionStore`.
+
+    Reads the legacy ``.pedacito/checkpoints/*.json`` files (optionally
+    filtered by ``cmd``) and re-records each as a `SessionStore` session +
+    turns, oldest first so the newest checkpoint ends up the store's latest
+    session. Read-only over the legacy files. Returns
+    ``{"imported": <n>, "session_ids": [...]}``.
+    """
+    from .session_store import SessionStore
+    owns = store is None
+    if owns:
+        store = SessionStore(root)
+    try:
+        imported: list[str] = []
+        for p in reversed(paths(root, cmd)):
+            cp = load(root, p.name)
+            if not cp:
+                continue
+            sid = import_into_store(store, cp, mode=cmd)
+            if sid:
+                imported.append(sid)
+        return {"imported": len(imported), "session_ids": imported}
+    finally:
+        if owns:
+            store.close()
