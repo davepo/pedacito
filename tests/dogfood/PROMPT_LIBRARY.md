@@ -1,14 +1,14 @@
 ﻿# Pedacito Canonical Dogfooding Prompt Library
 
 <!--
-last_audited_version: 0.8.1
+last_audited_version: 0.8.2
 last_updated: 2026-12-06
-total_scenarios: 79
+total_scenarios: 84
 -->
 
-- **last_audited_version:** `0.8.1`
+- **last_audited_version:** `0.8.2`
 - **last_updated:** `2026-12-06`
-- **total_scenarios:** `79`
+- **total_scenarios:** `84`
 
 ## Coverage Matrix Mapping (10 Dimensions)
 
@@ -18,23 +18,33 @@ retired, or materially repurposed.
 
 | # | Dimension | Primary scenarios |
 |---|---|---|
-| 1 | Onboarding/Config | DF-057, DF-003, DF-044, DF-074 |
-| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061, DF-067, DF-071, DF-072, DF-073 |
+| 1 | Onboarding/Config | DF-057, DF-003, DF-044, DF-074, DF-083 |
+| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061, DF-067, DF-071, DF-072, DF-073, DF-080, DF-081 |
 | 3 | Polyglot/Frontend Gates | DF-026, DF-060, DF-072 |
-| 4 | Daily-Driver CLI | DF-059, DF-058, DF-066, DF-067, DF-074 |
+| 4 | Daily-Driver CLI | DF-059, DF-058, DF-066, DF-067, DF-074, DF-083 |
 | 5 | Headless TUI Journey | DF-062, DF-040, DF-041, DF-076 |
-| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053, DF-068, DF-075, DF-076 |
+| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053, DF-068, DF-075, DF-076, DF-082 |
 | 7 | Security/Sandbox/CSRF/Secrets | DF-003, DF-020, DF-044, DF-065, DF-069, DF-077 |
-| 8 | Sessions/Worktrees/Fault Resilience | DF-013, DF-022, DF-024, DF-050, DF-051, DF-064, DF-070 |
+| 8 | Sessions/Worktrees/Fault Resilience | DF-013, DF-022, DF-024, DF-050, DF-051, DF-064, DF-070, DF-084 |
 | 9 | Packages/Creator/Audit DAG/Voice/Hosted Cost | DF-011, DF-047, DF-048, DF-049, DF-052, DF-077 |
 | 10 | Wheel Packaging & Windows Edge Cases | DF-012, DF-061, DF-063, DF-069, DF-077 |
+
+> **v0.8.2 audit note:** v0.8.2 is a behavior-preserving decomposition of the
+> v0.8 monoliths plus the reliability work prepared for v0.8.1 (published only
+> inside v0.8.2). DF-080–DF-084 pin the split's invariants: import identity
+> through compatibility shims, zero import cycles, unchanged HTTP/CLI/help
+> surfaces, schema-validated `how` data, one `SessionStore`, and the
+> categorized dead-code allowlist. Existing user-facing scenarios remain valid
+> because routes, flags and help output are unchanged; only DF-012, DF-057,
+> DF-063 and DF-079 carried stale version/module-layout assertions or missing
+> consolidated coverage and were updated.
 
 > **Runner Instructions (for fast worker subagents such as `DeepSeek-V4.1-Flash`):**
 > Execute each scenario independently inside an isolated `/tmp/pdc_df_XXX` directory. Never modify the main repository checkout. Always isolate `XDG_CONFIG_HOME` and `XDG_STATE_HOME` inside `/tmp/pdc_df_XXX` when running commands that read or write user config/state. **On Windows also isolate `APPDATA` and `LOCALAPPDATA`** (e.g. `$env:APPDATA = "/tmp/pdc_df_XXX/AppData/Roaming"; $env:LOCALAPPDATA = "/tmp/pdc_df_XXX/AppData/Local"`): `pedacito/config/paths.py` resolves the user config, trust store and `how` corpus from those variables, not from the XDG ones, so an unisolated host `%APPDATA%\pedacito\config.toml` leaks `allow_shell`/`allow_write` into the sandbox. (If `pdc` or its dependencies are installed in Python user-site under `%APPDATA%\Python`, run from a virtualenv or add that site-packages dir to `PYTHONPATH`; otherwise changing `APPDATA` hides the installed modules.) Where a scenario needs a model server, the Sandbox Setup starts a tiny loopback mock OpenAI-compatible server (no external network or API key required). Record any failed assertion using the **Bug Report Entry Template** at the bottom of this file.
 
 ---
 
-## Scenarios (`v0.4.0` â€“ `v0.7.0`)
+## Scenarios (`v0.4.0` – `v0.8.2`)
 
 ### DF-001: Structured Edit Mode, Lean Prompt Profile & Atomic Syntax-Gate Rollback [Updated in v0.8.1]
 - **Category:** Core Loop
@@ -612,9 +622,9 @@ retired, or materially repurposed.
   - `/tmp/pdc_df_011/diag.zip` is created, exits `0`, and inspecting its entries confirms zero `.env`, zero `app.py` source, and zero `sk-ant-secret-` strings inside the ZIP.
 - **Cleanup:** `rm -rf /tmp/pdc_df_011`
 
-### DF-012: Zero-Node / Zero-CDN Offline Guarantees & Cold-Import Lazy-Loading Gate [Updated in v0.8.0]
+### DF-012: Zero-Node / Zero-CDN Offline Guarantees & Cold-Import Lazy-Loading Gate [Updated in v0.8.2]
 - **Category:** Core Loop
-- **Introduced / Updated:** v0.5.0 / v0.8.0
+- **Introduced / Updated:** v0.5.0 / v0.8.0 / v0.8.2
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_012 && mkdir -p /tmp/pdc_df_012
@@ -655,12 +665,47 @@ retired, or materially repurposed.
       if _re.match(r'^(?:https?:)?//', src, flags=_re.IGNORECASE)
   ]
   assert not external_scripts, f"External script references: {external_scripts}"
+
+  # 3. v0.8.2: the decomposed CLI modules stay dependency-light, and the
+  #    schema-validated `how` JSON data is lazy (no file read at cold import).
+  repo = Path(pedacito.__file__).resolve().parents[1]
+  light = [
+      "import pedacito.cli.specs",
+      "import pedacito.cli.registry",
+      "from pedacito.cli.parser import build_parser; build_parser()",
+  ]
+  for stmt in light:
+      code = (
+          "import sys\n"
+          f"{stmt}\n"
+          "forbidden = ['pedacito.config', 'pedacito.loop', 'pedacito.agent', "
+          "'pedacito.llm', 'requests', 'tree_sitter', "
+          "'tree_sitter_language_pack', 'playwright', 'PIL', 'keyring']\n"
+          "loaded = [m for m in forbidden if m in sys.modules]\n"
+          "assert not loaded, loaded\n"
+      )
+      subprocess.run([sys.executable, "-c", code], cwd=str(repo), check=True)
+
+  lazy = (
+      "from pedacito import how_index as hi\n"
+      "names = ['CLI_COMMANDS', 'GUI_TOPICS', 'COMMON_FLAGS', 'TOPICS', "
+      "'_SETTING_GUI', '_SETTING_KEYWORDS', '_ES_SUMMARIES', "
+      "'_ES_CARD_TEXT', '_ES_UI_TERMS']\n"
+      "assert not [n for n in names if n in vars(hi)], 'how data loaded early'\n"
+      "assert hi.CLI_COMMANDS and hi.CLI_COMMANDS is hi.CLI_COMMANDS\n"
+      "print('HOW_LAZY_OK')\n"
+  )
+  out = subprocess.run([sys.executable, "-c", lazy], cwd=str(repo),
+                       capture_output=True, text=True, encoding="utf-8",
+                       check=True)
+  assert out.stdout.strip() == "HOW_LAZY_OK"
   print("ZERO_BLOAT_OFFLINE_OK")
   PY
   ```
 - **Pass Assertions:**
   - Outputs `ZERO_BLOAT_OFFLINE_OK` and exits `0`.
   - Cold-importing `pedacito` and `pedacito.cli` never loads `webview`, optional ML frameworks, the v0.8 `faster_whisper` speech engine, `pedacito.voice`, or `pedacito.trace_store`, and `gui/static/index.html` contains zero remote CDN references.
+  - **v0.8.2:** importing `pedacito.cli.specs`, `pedacito.cli.registry`, or building the parser loads none of `pedacito.config`, `pedacito.loop`, `pedacito.agent`, `pedacito.llm`, `requests`, `tree_sitter*`, `playwright`, `PIL` or `keyring`; importing `pedacito.how_index` leaves all nine data attributes unset until first access, then loads them once (self-identical) and prints `HOW_LAZY_OK`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_012`
 
 ### DF-013: SQLite `SessionStore` Branching, `pdc tree`, TUI `/fork`, `/branch`, `/clone` & `/rewind` [Updated in v0.8.1]
@@ -4149,9 +4194,9 @@ retired, or materially repurposed.
   - `pdc new --apply --no-review` builds `calc.py` cleanly (`return a + b`) and records checkpoints.
 - **Cleanup:** `rm -rf /tmp/pdc_df_056`
 
-### DF-057: First-Run Onboarding (`pdc setup --dry-run`, `pdc config --init`, `--check`, `pdc doctor`) & Malformed TOML Recovery [Introduced in v0.8.0]
+### DF-057: First-Run Onboarding (`pdc setup --dry-run`, `pdc config --init`, `--check`, `pdc doctor`) & Malformed/BOM TOML Recovery [Updated in v0.8.2]
 - **Category:** Fault Injection
-- **Introduced / Updated:** v0.8.0
+- **Introduced / Updated:** v0.8.0 / v0.8.2
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_057
@@ -4195,6 +4240,24 @@ retired, or materially repurposed.
       assert res.returncode == 2, (sub, res.returncode, res.stderr)
       assert "Traceback (most recent call last):" not in res.stderr
       assert "compaction_regime" in res.stderr and "bogus" in res.stderr
+
+  # v0.8.2 (consolidated WP-8111): a UTF-8 BOM is tolerated, while a UTF-16
+  # file is refused with a clear message and zero raw tracebacks.
+  from pedacito.config import validate_utf8_toml
+  bom_user = base / "bom_user.toml"
+  bom_user.write_bytes(b"\xef\xbb\xbf[universal]\nmodel = \"qwen2.5-coder:7b\"\n")
+  assert validate_utf8_toml(bom_user) is None, "a UTF-8 BOM must be tolerated"
+  utf16_user = base / "utf16_user.toml"
+  utf16_user.write_bytes(b"\xff\xfe[\x00u\x00n\x00")
+  msg = validate_utf8_toml(utf16_user)
+  assert msg and "UTF-16" in msg
+  res = subprocess.run(
+      [sys.executable, "-m", "pedacito", "config",
+       "--config", str(utf16_user), "--check"],
+      capture_output=True, text=True, env=os.environ.copy())
+  assert res.returncode == 2, res.returncode
+  assert "Traceback (most recent call last):" not in res.stderr
+  assert "UTF-16" in res.stderr
   print("ONBOARDING_TOML_RECOVERY_OK")
   PY
   ```
@@ -4202,6 +4265,7 @@ retired, or materially repurposed.
   - `ONBOARDING_TOML_RECOVERY_OK` prints and exits `0`.
   - `pdc setup --dry-run` returns `ok: true`, `dry_run: true`, and leaves user `config.toml` unwritten; `pdc config --init` writes a valid starter config.
   - Malformed TOML and invalid enums (`compaction_regime = "bogus"`) exit `2` across `pdc config --check` and `pdc doctor` with actionable messages and zero Python tracebacks.
+  - **v0.8.2:** `validate_utf8_toml` accepts a UTF-8 BOM-prefixed config (`None`) and rejects a UTF-16 file with a message naming `UTF-16`; `pdc config --check` on that UTF-16 file exits `2` with no traceback.
 - **Cleanup:** `rm -rf /tmp/pdc_df_057`
 
 ### DF-058: `Auto-route` (Chat Intent) vs. `âœ¦ Auto-delegate` (Specialist Profile) Disambiguation & Backwards Compatibility [Introduced in v0.8.0]
@@ -4553,9 +4617,9 @@ retired, or materially repurposed.
   - **v0.8.1:** with 12 checkpoints, `/checkpoints` prints `Use /checkpoints --all`; `/theme high-contrast on` and `off` print both receipts; no traceback appears.
 - **Cleanup:** `rm -rf /tmp/pdc_df_062`
 
-### DF-063: Installed Wheel Packaging & Data-Files Verification [Updated in v0.8.1]
+### DF-063: Installed Wheel Packaging & Data-Files Verification [Updated in v0.8.2]
 - **Category:** CLI
-- **Introduced / Updated:** v0.8.0 / v0.8.1
+- **Introduced / Updated:** v0.8.0 / v0.8.1 / v0.8.2
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_063
@@ -4575,15 +4639,25 @@ retired, or materially repurposed.
 
   wheels = list(Path("/tmp/pdc_df_063/dist").glob("pedacito-*.whl"))
   assert len(wheels) == 1, wheels
-  assert "0.8.1" in wheels[0].name, wheels[0].name
+  assert "0.8.2" in wheels[0].name, wheels[0].name
   with zipfile.ZipFile(wheels[0]) as zf:
       names = set(zf.namelist())
       metadata = zf.read(next(n for n in names
                               if n.endswith(".dist-info/METADATA"))).decode("utf-8")
-  assert "Version: 0.8.1" in metadata
+  assert "Version: 0.8.2" in metadata
 
   assert any(n.startswith("pedacito/starter_packs/pedacito-security-audit/") for n in names)
   assert "pedacito/gui/static/views/trace.js" in names
+  # v0.8.2: every decomposed subpackage ships as a real package.
+  for module in ("pedacito/tools/__init__.py", "pedacito/edits/__init__.py",
+                 "pedacito/loop/phases/__init__.py",
+                 "pedacito/llm/transports/__init__.py",
+                 "pedacito/gui/routes/__init__.py"):
+      assert module in names, module
+  # v0.8.2: the schema-validated `how` corpus ships next to the package.
+  assert "pedacito/data/how/schema.json" in names
+  assert "pedacito/data/how/cli_commands.json" in names
+  assert "pedacito/data/how/topics.json" in names
   for loc in ("en", "es", "fr", "de", "pt-br", "ja", "zh"):
       assert f"pedacito/locales/{loc}.json" in names, loc
   assert any(n.endswith("share/pedacito/docs/CONFIG.md") for n in names)
@@ -4597,6 +4671,7 @@ retired, or materially repurposed.
   - `python -m pip wheel` exits `0` and `WHEEL_MANIFEST_OK` prints.
   - Built `.whl` contains `pedacito/starter_packs/pedacito-security-audit/`, `pedacito/gui/static/views/trace.js`, all 7 `pedacito/locales/*.json` catalogs, `share/pedacito/docs/CONFIG.md`, and `share/pedacito/docs/es/CONFIG.md`, with zero `__pycache__` or `.env` entries.
   - **v0.8.1:** the wheel filename and `METADATA` both record version `0.8.1`.
+  - **v0.8.2:** the wheel filename and `METADATA` record `0.8.2`; `pedacito/tools`, `pedacito/edits`, `pedacito/loop/phases`, `pedacito/llm/transports` and `pedacito/gui/routes` each ship an `__init__.py`; and `pedacito/data/how/` ships `schema.json`, `cli_commands.json` and `topics.json` with the decomposed packages.
 - **Cleanup:** `rm -rf /tmp/pdc_df_063`
 
 ### DF-064: TUI & GUI Session Recovery, `/compact` / `/consolidate` / Idle Compaction & Corrupt State File Resilience [Introduced in v0.8.0]
@@ -6488,9 +6563,9 @@ retired, or materially repurposed.
   - Remote Ollama advice names `OLLAMA_HOST=0.0.0.0`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_078`
 
-### DF-079: v0.8.1 Release Metadata, Read-Only Store Open Hygiene & JS Test-File Detection [Introduced in v0.8.1]
+### DF-079: v0.8.2 Release Metadata, Read-Only Store Open Hygiene & JS Test-File Detection [Updated in v0.8.2]
 - **Category:** CLI
-- **Introduced / Updated:** v0.8.1
+- **Introduced / Updated:** v0.8.1 / v0.8.2
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_079
@@ -6517,16 +6592,20 @@ retired, or materially repurposed.
   root = Path("/tmp/pdc_df_079")
 
   # 1. Release metadata agrees everywhere.
-  assert pedacito.__version__ == "0.8.1"
+  assert pedacito.__version__ == "0.8.2"
   pyproject = (repo / "pyproject.toml").read_text(encoding="utf-8")
-  assert re.search(r'^version = "0\.8\.1"$', pyproject, re.M)
+  assert re.search(r'^version = "0\.8\.2"$', pyproject, re.M)
   changelog = (repo / "CHANGELOG.md").read_text(encoding="utf-8")
-  assert re.search(r"^## v0\.8\.1\b", changelog, re.M)
+  assert re.search(r"^## v0\.8\.2\b", changelog, re.M)
+  # v0.8.1 was never published separately: its notes live in the v0.8.2 entry.
+  assert not re.search(r"^## v0\.8\.1\b", changelog, re.M)
+  entry = changelog.split("## v0.8.2", 1)[1].split("\n## ", 1)[0]
+  assert "v0.8.1" in entry and "consolidated" in entry
   version_cmd = subprocess.run(
       [sys.executable, "-m", "pedacito", "--version"],
       capture_output=True, text=True, encoding="utf-8", errors="replace")
   assert version_cmd.returncode == 0
-  assert version_cmd.stdout.strip() == "pedacito 0.8.1"
+  assert version_cmd.stdout.strip() == "pedacito 0.8.2"
 
   # 1b. The shared test fixture redirects every import-time USER_CONFIG /
   #     THEMES_FILE alias, so a test run never edits the developer's files.
@@ -6563,11 +6642,558 @@ retired, or materially repurposed.
   ```
 - **Pass Assertions:**
   - `RELEASE_HYGIENE_OK` prints and exits `0`.
-  - `pedacito.__version__`, `pyproject.toml`, `CHANGELOG.md` and `pdc --version` all report `0.8.1`.
+  - `pedacito.__version__`, `pyproject.toml`, `CHANGELOG.md` and `pdc --version` all report `0.8.2`; there is no separate `## v0.8.1` heading because v0.8.1's notes are consolidated into the `## v0.8.2` entry.
   - `tests/conftest.py` redirects the `settings_api`, `gui.core`, `cli.common` and `THEMES_FILE` writer aliases into the per-test isolation directory.
   - Opening an existing `SessionStore` read-only leaves the DB file's SHA-256 unchanged and reports `PRAGMA user_version = 2`.
   - `testsel._has_js_tests` finds a nested `src/**/*.spec.tsx`, then returns `False` after removal even though `node_modules/pkg/ignored.spec.ts` still exists.
 - **Cleanup:** `rm -rf /tmp/pdc_df_079`
+
+---
+
+## Scenarios (`v0.8.2`)
+
+### DF-080: `pedacito.tools` & `pedacito.edits` Package Split with Compatibility Shims [Introduced in v0.8.2]
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.2
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_080 /tmp/pdc_df_080_logs
+  mkdir -p /tmp/pdc_df_080/.xdg_config /tmp/pdc_df_080/.xdg_state /tmp/pdc_df_080_logs
+  mkdir -p /tmp/pdc_df_080/AppData/Roaming /tmp/pdc_df_080/AppData/Local
+  mkdir -p /tmp/pdc_df_080/project
+  export XDG_CONFIG_HOME=/tmp/pdc_df_080/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_080/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_080/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_080/AppData/Local
+  echo "x = 1" > /tmp/pdc_df_080/project/a.py
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import importlib, os, subprocess, sys
+  from pathlib import Path
+
+  import pedacito
+  import pedacito.browser, pedacito.proc, pedacito.sandbox, pedacito.vision
+  from pedacito import edits, fileio, tools
+  from pedacito.tools import _common
+
+  repo = Path(pedacito.__file__).resolve().parents[1]
+  root = Path("/tmp/pdc_df_080/project")
+
+  # 1. The monoliths are gone; the packages carry the split by concern.
+  assert not (repo / "pedacito" / "tools.py").exists()
+  assert not (repo / "pedacito" / "edits.py").exists()
+  for name in ("__init__", "_common", "schema", "navigation", "write",
+               "execution", "web", "mcp"):
+      assert (repo / "pedacito" / "tools" / f"{name}.py").is_file(), name
+  for name in ("__init__", "_common", "validate_targets", "classify_renames",
+               "resolve_anchor", "apply_group", "commit_batch", "structured"):
+      assert (repo / "pedacito" / "edits" / f"{name}.py").is_file(), name
+
+  # 2. Every submodule imports in a fresh interpreter (no cycles).
+  code = "import importlib, sys; importlib.import_module(sys.argv[1])"
+  env = dict(os.environ)
+  env["PYTHONPATH"] = str(repo) + os.pathsep + env.get("PYTHONPATH", "")
+  modules = [f"pedacito.tools.{n}" for n in
+             ("schema", "navigation", "write", "execution", "web", "mcp")]
+  modules += [f"pedacito.edits.{n}" for n in
+              ("validate_targets", "classify_renames", "resolve_anchor",
+               "apply_group", "commit_batch", "structured")]
+  for module in modules:
+      proc = subprocess.run([sys.executable, "-c", code, module],
+                            cwd=str(repo), env=env, capture_output=True,
+                            text=True, encoding="utf-8")
+      assert proc.returncode == 0, f"{module}:\n{proc.stderr}"
+
+  # 3. The facade re-exports the exact same objects, and legacy seams survive.
+  checks = {
+      "schema": ("STEP_SCHEMA", "TOOL_HELP", "ACTION_PERMISSION",
+                 "build_gather_json_schema", "parse_plain_step"),
+      "navigation": ("tool_read", "tool_grep", "tool_find", "tool_sessions",
+                     "spill_observation", "GREP_MAX_HITS"),
+      "write": ("tool_write", "tool_write_chunked", "tool_move",
+                "tool_delete", "chunk_write_content", "_snapshot"),
+      "execution": ("tool_run", "tool_run_test", "dispatch",
+                    "_approve_command", "_run_gate"),
+      "web": ("fetch_url", "web_search", "_web_open", "_pin_host_header"),
+      "mcp": ("tool_mcp", "tool_mcp_call", "tool_mcp_code"),
+  }
+  for module_name, names in checks.items():
+      module = importlib.import_module(f"pedacito.tools.{module_name}")
+      for name in names:
+          assert hasattr(tools, name), f"facade missing {name}"
+          assert getattr(tools, name) is getattr(module, name), name
+  assert tools.os is os
+  assert tools.proc is pedacito.proc
+  assert tools.browser is pedacito.browser
+  assert tools.sandbox is pedacito.sandbox
+  assert tools.vision is pedacito.vision
+
+  original = tools._policy_denied
+  tools._policy_denied = lambda *a, **k: ""
+  try:
+      assert _common._pkg_call("_policy_denied", None, "write", "x") == ""
+  finally:
+      tools._policy_denied = original
+
+  # 4. The edits facade keeps its objects and each pipeline stage is usable.
+  assert edits.EditResult is edits.Result
+  assert edits.fileio is fileio
+  assert callable(edits.apply_group) and callable(edits.classify_renames)
+  for name in ("validate_targets", "resolve_anchor", "commit_batch"):
+      assert hasattr(edits, name), name
+  block = ("--- FILE: a.py\n<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n"
+           ">>>>>>> REPLACE\n")
+  result = edits.apply_edits(root, edits.parse_edits(block), backup=False)
+  assert result[0].ok and (root / "a.py").read_text(encoding="utf-8") == "x = 2\n"
+  escaped = edits.apply_edits(
+      root, [edits.Edit("../victim.py", "x = 1", "x = 2")], backup=False)
+  assert not escaped[0].ok, "an edit outside the root must be refused"
+  print("TOOLS_EDITS_DECOMPOSITION_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `TOOLS_EDITS_DECOMPOSITION_OK` prints and exits `0`.
+  - `pedacito/tools.py` and `pedacito/edits.py` no longer exist; the `tools/` (`schema`, `navigation`, `write`, `execution`, `web`, `mcp`) and `edits/` (`validate_targets`, `classify_renames`, `resolve_anchor`, `apply_group`, `commit_batch`, `structured`) submodules import cleanly in fresh interpreters with zero cycles.
+  - Representative symbols from every submodule resolve through `pedacito.tools` to the same object, legacy attributes (`os`, `proc`, `browser`, `sandbox`, `vision`) survive, and a monkeypatched `pedacito.tools._policy_denied` is honoured through `_common._pkg_call`.
+  - `edits.EditResult is edits.Result`, `edits.fileio` is the shared module, a search/replace block applies, and `../victim.py` is refused.
+- **Cleanup:** `rm -rf /tmp/pdc_df_080 /tmp/pdc_df_080_logs`
+
+### DF-081: Loop Phase Extraction & LLM Transport Mixins with Zero Import Cycles [Introduced in v0.8.2]
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.2
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_081 /tmp/pdc_df_081_logs
+  mkdir -p /tmp/pdc_df_081/.xdg_config /tmp/pdc_df_081/.xdg_state /tmp/pdc_df_081_logs
+  mkdir -p /tmp/pdc_df_081/AppData/Roaming /tmp/pdc_df_081/AppData/Local
+  mkdir -p /tmp/pdc_df_081/project
+  export XDG_CONFIG_HOME=/tmp/pdc_df_081/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_081/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_081/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_081/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import importlib, os, subprocess, sys
+  from dataclasses import fields
+  from pathlib import Path
+
+  import pedacito
+  import pedacito.llm as llm_mod
+  from pedacito import loop as loop_mod
+  from pedacito.config import Config
+  from pedacito.llm import LLMClient
+  from pedacito.loop.coordinator import PhaseState, RunCoordinator
+
+  repo = Path(pedacito.__file__).resolve().parents[1]
+  work = Path("/tmp/pdc_df_081/project")
+
+  # 1. Fresh-process imports: no cycle between the coordinator and phases.
+  modules = ("pedacito.loop", "pedacito.loop.orchestrator",
+             "pedacito.loop.coordinator", "pedacito.loop.phases.prepare",
+             "pedacito.loop.phases.execute_step", "pedacito.loop.phases.verify",
+             "pedacito.loop.phases.repair", "pedacito.loop.phases.finalize",
+             "pedacito.llm.diagnostics", "pedacito.llm.transports",
+             "pedacito.llm.transports.http", "pedacito.llm.transports.base",
+             "pedacito.llm.transports.openai_compat",
+             "pedacito.llm.transports.anthropic",
+             "pedacito.llm.transports.gemini",
+             "pedacito.llm.transports.responses",
+             "pedacito.llm.transports.local", "pedacito.llm.client")
+  for module in modules:
+      proc = subprocess.run([sys.executable, "-c", f"import {module}"],
+                            cwd=str(repo), capture_output=True, text=True,
+                            encoding="utf-8")
+      assert proc.returncode == 0, f"{module}:\n{proc.stderr}"
+
+  # 2. client.py is the only assembler: no transport imports it back.
+  llm_dir = repo / "pedacito" / "llm"
+  sources = [llm_dir / "diagnostics.py", *sorted((llm_dir / "transports").glob("*.py"))]
+  for source in sources:
+      for line in source.read_text(encoding="utf-8").splitlines():
+          stripped = line.strip()
+          for bad in ("from .client import", "from ..client import",
+                      "from ...client import", "import pedacito.llm.client"):
+              assert not stripped.startswith(bad), (source.name, line)
+
+  # 3. The coordinator owns the five phases and the state container.
+  for method in ("prepare", "execute_step", "verify", "repair", "finalize", "run"):
+      assert callable(getattr(RunCoordinator, method)), method
+  names = {field.name for field in fields(PhaseState)}
+  assert {"phase", "done", "failed", "rolled_back"} <= names
+  assert PhaseState().phase == "prepare"
+
+  # 4. LLMClient composes every transport mixin and keeps its public API.
+  from pedacito.llm.transports import (
+      _AnthropicTransportMixin, _BaseTransportMixin, _GeminiTransportMixin,
+      _HttpTransportMixin, _LocalTransportMixin, _OpenAICompatMixin,
+      _OpenAIResponsesTransportMixin)
+  mro = [cls.__name__ for cls in LLMClient.__mro__]
+  for mixin in (_HttpTransportMixin, _BaseTransportMixin, _OpenAICompatMixin,
+                _AnthropicTransportMixin, _GeminiTransportMixin,
+                _OpenAIResponsesTransportMixin, _LocalTransportMixin):
+      assert mixin.__name__ in mro, mixin.__name__
+  for method in ("chat", "chat_json", "complete_once", "check", "warmup",
+                 "close", "timing_record", "probe_json_modes", "estimate_tokens"):
+      assert hasattr(LLMClient, method), method
+  import pedacito.llm.client as client
+  for name in ("parse_model_effort", "resolve_effective_effort",
+               "effort_transport_fields", "thinking_off_fields",
+               "one_shot_completion", "unload_model"):
+      assert getattr(client, name) is getattr(llm_mod, name), name
+
+  # 5. A monkeypatched `pedacito.loop.run_task` still reaches the coordinator.
+  plan = work / "PLAN.md"
+  loop_mod.write_plan(plan, "goal", ["only task"])
+  idx = type("Idx", (), {"root": work})()
+  calls = []
+
+  def fake_run_task(root, cfg, client_, agent, idx_, task, apply=True,
+                    review=False, answer_system=None, is_repair=False):
+      calls.append(task)
+      return loop_mod.TaskResult([], "No changes needed.", True, [], idx_)
+
+  original = loop_mod.run_task
+  loop_mod.run_task = fake_run_task
+  import contextlib, io
+  try:
+      with contextlib.redirect_stdout(io.StringIO()), \
+              contextlib.redirect_stderr(io.StringIO()):
+          code = loop_mod.run_loop(work, Config(), None, idx, plan, apply=True)
+  finally:
+      loop_mod.run_task = original
+  assert code == 0
+  assert calls == ["only task"]
+  assert "- [x] only task" in plan.read_text(encoding="utf-8")
+  print("LOOP_LLM_DECOMPOSITION_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `LOOP_LLM_DECOMPOSITION_OK` prints and exits `0`.
+  - `pedacito.loop.coordinator`, all five `pedacito.loop.phases.*` modules, `pedacito.llm.diagnostics`, every `pedacito.llm.transports.*` module and `pedacito.llm.client` import in fresh interpreters with zero cycles, and no transport module imports `pedacito.llm.client`.
+  - `RunCoordinator` exposes `prepare`/`execute_step`/`verify`/`repair`/`finalize`/`run`; `PhaseState` starts at `phase == "prepare"` with `done`, `failed` and `rolled_back` fields.
+  - `LLMClient`'s MRO composes all seven transport mixins, keeps its public methods, and `pedacito.llm.client` re-exports the same diagnostics objects as `pedacito.llm`.
+  - Monkeypatching `pedacito.loop.run_task` is honoured: `run_loop` calls it once, exits `0`, and marks `- [x] only task` in `PLAN.md`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_081 /tmp/pdc_df_081_logs`
+
+### DF-082: GUI Route Package & Native ES-View Extraction Without Node/CDN [Introduced in v0.8.2]
+- **Category:** GUI & pywebview
+- **Introduced / Updated:** v0.8.2
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_082 /tmp/pdc_df_082_logs
+  mkdir -p /tmp/pdc_df_082/.xdg_config /tmp/pdc_df_082/.xdg_state /tmp/pdc_df_082_logs
+  mkdir -p /tmp/pdc_df_082/AppData/Roaming /tmp/pdc_df_082/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_082/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_082/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_082/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_082/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import importlib, re
+  from pathlib import Path
+
+  import pedacito
+  from pedacito.gui import server
+
+  repo = Path(pedacito.__file__).resolve().parents[1]
+  static = repo / "pedacito" / "gui" / "static"
+  views = static / "views"
+
+  # 1. The domain route modules import cleanly and the registry is unchanged.
+  for name in ("files", "git", "jobs", "misc", "preview", "projects",
+               "review", "servers", "sessions", "settings"):
+      assert importlib.import_module(f"pedacito.gui.routes.{name}")
+  for name in ("GET_ROUTES", "POST_ROUTES", "get", "post", "create_server",
+               "run", "PREVIEW_CSP", "PREVIEW_STORAGE_SHIM", "bind_routes"):
+      assert hasattr(server, name), name
+  assert len(server.GET_ROUTES) == 46, len(server.GET_ROUTES)
+  assert len(server.POST_ROUTES) == 108, len(server.POST_ROUTES)
+  assert server.GET_ROUTES["/api/files"] is server._files
+  assert server.GET_ROUTES["/api/servers"] is server._servers_get
+  assert "/api/runner/exec" not in server.GET_ROUTES
+  assert "/api/state" not in server.POST_ROUTES
+  for registry in (server.GET_ROUTES, server.POST_ROUTES):
+      for handler in registry.values():
+          assert handler.__globals__ is vars(server), handler.__name__
+
+  # 2. The extracted views are native ESM files, with no build artifacts.
+  assert {"help.js", "benchmarks.js", "security.js", "agents.js",
+          "trace.js"} <= {p.name for p in views.glob("*.js")}
+  assert not list(static.rglob("*.ts"))
+  assert not list(static.rglob("*.jsx"))
+  assert not list(static.rglob("*.map"))
+  for path in [static / "app.js", static / "settings.js",
+               static / "theme.js", *views.glob("*.js")]:
+      source = path.read_text(encoding="utf-8")
+      for spec in re.findall(r"from\s+'(\.{1,2}/[^']+)'", source):
+          target = (path.parent / spec).resolve()
+          assert target.is_file() and target.stat().st_size > 0, (path.name, spec)
+
+  # 3. Zero CDN / zero external script references.
+  for path in [static / "index.html", static / "app.js", *views.glob("*.js")]:
+      source = path.read_text(encoding="utf-8")
+      assert not re.search(r'(?:src|href)\s*=\s*["\'](?:https?:)?//', source), path.name
+      assert "cdn." not in source.lower(), path.name
+
+  # 4. app.js is slimmed and lazily imports the trace view; the shell worker
+  #    precaches every extracted module under the bumped cache name.
+  app = (static / "app.js").read_text(encoding="utf-8")
+  assert len(app.splitlines()) < 5173 - 350, len(app.splitlines())
+  assert "import('./views/trace.js')" in app
+  for module, symbols in (
+          ("./views/help.js", ("HelpDrawer", "HowPane")),
+          ("./views/benchmarks.js", ("openBenchmarks",)),
+          ("./views/security.js", ("SecurityBanner",)),
+          ("./views/agents.js", ("PopoutAgents",))):
+      line = next(ln for ln in app.splitlines() if f"from '{module}'" in ln)
+      for symbol in symbols:
+          assert symbol in line, (module, symbol)
+  sw = (static / "sw.js").read_text(encoding="utf-8")
+  assert "const CACHE = 'pedacito-shell-v2';" in sw
+  assert "'pedacito-shell-v1'" not in sw
+  for entry in ("'/app.js'", "'/settings.js'", "'/views/help.js'",
+                "'/views/benchmarks.js'", "'/views/security.js'",
+                "'/views/agents.js'", "'/views/trace.js'"):
+      assert entry in sw, entry
+  print("GUI_ROUTES_VIEWS_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `GUI_ROUTES_VIEWS_OK` prints and exits `0`.
+  - Every `pedacito.gui.routes.*` domain module imports, `GET_ROUTES` and `POST_ROUTES` still hold exactly 46 and 108 paths with the same methods, and every handler's globals remain the `pedacito.gui.server` namespace so monkeypatch seams keep working.
+  - `pedacito/gui/static/views/` exposes `help.js`, `benchmarks.js`, `security.js`, `agents.js` and `trace.js`; every relative ESM import resolves to a non-empty file, and no `.ts`, `.jsx` or `.map` build artifact exists.
+  - `index.html`, `app.js` and all view modules contain zero CDN/external `src`/`href` references; `app.js` is at least 350 lines smaller than the pre-split 5173, imports the moved symbols from their view modules, and lazily imports `./views/trace.js`.
+  - `sw.js` uses `pedacito-shell-v2` (not v1) and precaches `/app.js`, `/settings.js` and every `/views/*.js` module for offline use.
+- **Cleanup:** `rm -rf /tmp/pdc_df_082 /tmp/pdc_df_082_logs`
+
+### DF-083: Declarative CLI Specs/Handler Registry & Schema-Validated `how` JSON Data [Introduced in v0.8.2]
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.2
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_083 /tmp/pdc_df_083_logs
+  mkdir -p /tmp/pdc_df_083/.xdg_config /tmp/pdc_df_083/.xdg_state /tmp/pdc_df_083_logs
+  mkdir -p /tmp/pdc_df_083/AppData/Roaming /tmp/pdc_df_083/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_083/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_083/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_083/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_083/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import argparse, importlib, json, subprocess, sys
+  from pathlib import Path
+
+  import pedacito
+  from pedacito import how_index
+  from pedacito.cli import dispatch, registry
+  from pedacito.cli.parser import build_parser
+  from pedacito.cli.specs import COMMAND_SPECS
+
+  repo = Path(pedacito.__file__).resolve().parents[1]
+
+  def walk_parsers(parser, prefix=""):
+      yield prefix, parser
+      for action in parser._actions:
+          if isinstance(action, argparse._SubParsersAction):
+              for name, child in action.choices.items():
+                  yield from walk_parsers(child, f"{prefix} {name}".strip())
+
+  def spec_paths():
+      paths = set()
+      def walk(specs, prefix):
+          for spec in specs:
+              for name in [spec["name"], *spec.get("aliases", [])]:
+                  path = f"{prefix} {name}".strip()
+                  paths.add(path)
+                  for item in spec.get("args", []):
+                      if item[0] == "sub":
+                          walk(item[2], path)
+      walk(COMMAND_SPECS, "")
+      return paths
+
+  # 1. The declarative specs describe exactly the parser's command tree.
+  parser_paths = {p for p, _ in walk_parsers(build_parser()) if p}
+  assert parser_paths == spec_paths()
+  top_level = set(build_parser()._actions[-1].choices)
+  assert top_level <= set(registry.COMMAND_HANDLERS)
+  assert registry.COMMAND_HANDLERS["models"][1] == "_cmd_models_show"
+  assert set(registry.MODELS_ACTION_HANDLERS) == {
+      "scan", "refresh", "pull", "serve", "pack", "show"}
+
+  # 2. Every command has an explicit, callable handler.
+  dispatch._load_runtime()
+  external_modules = {"how", "evalrun", "gui"}
+  for command, (module, name) in registry.COMMAND_HANDLERS.items():
+      if name is registry.INLINE:
+          continue
+      if module in external_modules:
+          handler_mod = importlib.import_module(f"pedacito.{module}")
+          assert callable(getattr(handler_mod, name)), (command, module, name)
+          continue
+      assert callable(dispatch._resolve_handler(command)), command
+
+  # 3. The help surface is unchanged.
+  parsers = dict(walk_parsers(build_parser()))
+  help_text = build_parser().format_help()
+  assert "diag" in help_text
+  assert "(default 120.0)" in parsers["rpc"].format_help()
+  assert "(default 120.0)" in parsers["acp"].format_help()
+
+  # 4. `how` data files conform to the shipped schema with zero drift.
+  data_dir = repo / "pedacito" / "data" / "how"
+  schema = json.loads((data_dir / "schema.json").read_text(encoding="utf-8"))
+  shipped = {p.name for p in data_dir.glob("*.json")} - {"schema.json"}
+  assert set(schema["files"]) == shipped == set(how_index._DATA_FILES.values())
+  payloads = how_index.validate_data_files()
+  assert set(payloads) == shipped
+  for filename, payload in payloads.items():
+      raw = json.loads((data_dir / filename).read_text(encoding="utf-8"))
+      assert payload == raw, filename
+
+  # 5. `pdc how --offline` still answers from the packaged built-in corpus.
+  how_cmd = subprocess.run(
+      [sys.executable, "-m", "pedacito", "how", "--offline", "high contrast"],
+      cwd=str(repo), capture_output=True, text=True, encoding="utf-8")
+  assert how_cmd.returncode == 0, how_cmd.stderr
+  assert "high_contrast" in how_cmd.stdout
+  assert "Traceback (most recent call last):" not in how_cmd.stdout + how_cmd.stderr
+  print("CLI_SPECS_HOW_DATA_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `CLI_SPECS_HOW_DATA_OK` prints and exits `0`.
+  - `pedacito.cli.specs.COMMAND_SPECS` describes exactly the parser's command tree (nested commands and aliases included), the registry covers every top-level command, `models list` still resolves to `_cmd_models_show`, and every non-inline command resolves to a callable handler.
+  - Root help still lists aliases like `diag`, and `rpc`/`acp` help still embeds `(default 120.0)`.
+  - `pedacito/data/how/` holds exactly the nine files named by `schema.json` and `how_index._DATA_FILES`; `validate_data_files()` returns every payload value-identical to its raw JSON (zero drift).
+  - `python -m pedacito how --offline "high contrast"` exits `0`, names `high_contrast`, and prints no traceback.
+- **Cleanup:** `rm -rf /tmp/pdc_df_083 /tmp/pdc_df_083_logs`
+
+### DF-084: Single `SessionStore`, Legacy Checkpoint Migration, `best_effort` Hygiene & Categorized Dead-Code Gate [Introduced in v0.8.2]
+- **Category:** SessionStore & Trees
+- **Introduced / Updated:** v0.8.2
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_084 /tmp/pdc_df_084_logs
+  mkdir -p /tmp/pdc_df_084/.xdg_config /tmp/pdc_df_084/.xdg_state /tmp/pdc_df_084_logs
+  mkdir -p /tmp/pdc_df_084/AppData/Roaming /tmp/pdc_df_084/AppData/Local
+  mkdir -p /tmp/pdc_df_084/project
+  export XDG_CONFIG_HOME=/tmp/pdc_df_084/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_084/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_084/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_084/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import importlib, json, logging, subprocess, sys
+  from pathlib import Path
+
+  import pedacito
+  from pedacito import best_effort, checkpoint, session_store, sessions
+  from pedacito.best_effort import best_effort as run_best_effort
+  from pedacito.config import Config
+
+  repo = Path(pedacito.__file__).resolve().parents[1]
+  work = Path("/tmp/pdc_df_084/project")
+
+  # 1. SessionStore is the single durable source of truth.
+  with session_store.SessionStore(work) as store:
+      sess = store.create_session(title="Fix login", mode="ask")
+      store.append_turn(sess.session_id, "user", "please fix the login bug")
+      store.append_turn(sess.session_id, "assistant", "done")
+      sid = sess.session_id
+  with session_store.SessionStore(work) as store:
+      assert store.get_session(sid).title == "Fix login"
+      assert [t.role for t in store.lineage(sid)] == ["user", "assistant"]
+      imported = store.import_legacy_checkpoint(
+          task="find the retry bug", reply="fixed it in sync.py", mode="chat",
+          messages=[{"role": "user", "content": "find it"},
+                    {"role": "assistant", "content": "read src/sync.py"}],
+          metadata={"steps": ["read src/sync.py"]})
+      assert imported.mode == "chat"
+      chain = store.lineage(imported.session_id)
+      assert chain[0].content == "find the retry bug"
+      assert chain[-1].content == "fixed it in sync.py"
+      assert imported.metadata.get("steps") == ["read src/sync.py"]
+
+  # 2. checkpoint.py is a read-only migration adapter: files are never rewritten.
+  cfg = Config()
+  cfg.log_sessions = True
+  legacy = checkpoint.save(work, "ask", "imported task", [], "reply", cfg)
+  assert legacy is not None and legacy.is_file()
+  before = legacy.read_bytes()
+  result = checkpoint.import_legacy(work)
+  assert result["imported"] == 1 and len(result["session_ids"]) == 1
+  assert legacy.read_bytes() == before and legacy.is_file()
+  with session_store.SessionStore(work) as store:
+      latest = checkpoint.latest(work, "ask")
+      assert checkpoint.import_into_store(store, latest)
+      assert checkpoint.import_into_store(None, latest) == ""
+      assert checkpoint.import_into_store(object(), latest) == ""
+
+  # 3. sessions.py is a view over the store with one documented retention model.
+  rows = sessions.store_sessions(work)
+  assert any(row["title"] == "imported task" for row in rows)
+  assert all(row["session_id"] for row in rows)
+  assert rows[0]["updated_at"] >= rows[-1]["updated_at"]
+  for marker in ("SessionStore.gc", "auto_archive_days", "checkpoint_gc",
+                 "single model"):
+      assert marker in sessions.RETENTION_MODEL, marker
+
+  # 4. best_effort logs an expected failure and never swallows control flow.
+  logger = logging.getLogger("df084")
+  assert run_best_effort(lambda: "ok", logger, "") == "ok"
+  assert run_best_effort(
+      lambda: (_ for _ in ()).throw(OSError("unavailable")), logger,
+      "fallback", context="optional read") == "fallback"
+  try:
+      run_best_effort(lambda: (_ for _ in ()).throw(KeyboardInterrupt()),
+                      logger, None)
+  except KeyboardInterrupt:
+      pass
+  else:
+      raise AssertionError("best_effort swallowed KeyboardInterrupt")
+  try:
+      run_best_effort(lambda: (_ for _ in ()).throw(ValueError("bug")),
+                      logger, None, exc_types=(OSError,))
+  except ValueError:
+      pass
+  else:
+      raise AssertionError("best_effort swallowed an unexpected ValueError")
+
+  # 5. Facade __all__ contracts and the categorized dead-code allowlist.
+  for module_name in ("pedacito.agent", "pedacito.llm", "pedacito.config"):
+      module = importlib.import_module(module_name)
+      assert isinstance(module.__all__, list) and module.__all__, module_name
+  allowlist = json.loads(
+      (repo / "scripts" / "dead_code_allowlist.json").read_text(encoding="utf-8"))
+  assert allowlist["schema_version"] == 2
+  assert set(allowlist["categories"]) == {
+      "public_api", "dynamic_cli_entrypoint", "test_helper"}
+  seen = set()
+  for section in allowlist["categories"].values():
+      for key in {**section.get("modules", {}), **section.get("symbols", {})}:
+          assert key not in seen, f"duplicate allowlist key: {key}"
+          seen.add(key)
+  gate = subprocess.run(
+      [sys.executable, str(repo / "scripts" / "quality_gate.py"), "--dead-code"],
+      cwd=str(repo), capture_output=True, text=True, encoding="utf-8")
+  assert gate.returncode == 0, gate.stdout + gate.stderr
+  assert "[dead-code] PASS" in gate.stdout
+  print("STORE_HYGIENE_GATE_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `STORE_HYGIENE_GATE_OK` prints and exits `0`.
+  - A fresh `SessionStore` reopen returns the same session, title and turn lineage; `import_legacy_checkpoint` records a `chat` session whose first/last turns and `metadata["steps"]` match the input.
+  - `checkpoint.save` + `checkpoint.import_legacy` imports exactly one legacy checkpoint into the store while leaving the checkpoint file byte-identical; `checkpoint.import_into_store` returns a session id for a real store and `""` for `None`/non-store objects.
+  - `sessions.store_sessions` sees imported legacy checkpoints, is newest-first, and `sessions.RETENTION_MODEL` names `SessionStore.gc`, `auto_archive_days`, `checkpoint_gc` and `single model`.
+  - `best_effort` returns the normal result, logs and falls back for an expected `OSError`, propagates an unexpected `ValueError` when not in `exc_types`, and always propagates `KeyboardInterrupt`.
+  - `pedacito.agent`, `pedacito.llm` and `pedacito.config` each declare a non-empty `__all__`; `scripts/dead_code_allowlist.json` is schema v2 with exactly `public_api`, `dynamic_cli_entrypoint` and `test_helper`, no key in two categories; and `python scripts/quality_gate.py --dead-code` exits `0` with `[dead-code] PASS`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_084 /tmp/pdc_df_084_logs`
 
 ---
 
@@ -6585,5 +7211,5 @@ Copy and fill one block per failed assertion during a dogfooding run:
   1. <exact command run inside `/tmp/pdc_df_XXX`>
 - **Expected Assertion:** <what `Pass Assertions` required>
 - **Actual Result:** <exit code, redacted stdout/stderr excerpt, or file state>
-- **Suspected Module:** <e.g., `pedacito/cli/cmd_tools.py`>
+- **Suspected Module:** <e.g., `pedacito/tools/write.py` or `pedacito/gui/routes/sessions.py`>
 ```
