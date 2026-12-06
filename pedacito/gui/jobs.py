@@ -458,6 +458,36 @@ def stop_job() -> bool:
 
 # --- wiring a model client to the page ------------------------------------------
 
+_CANCELLED_KINDS = frozenset({"cancelled", "stopped", "partial",
+                              "stream", "activity"})
+
+
+def model_transcript_snapshot(messages) -> list[dict]:
+    """The transcript rows safe to feed into the NEXT model turn.
+
+    A Stop leaves the streamed partial assistant row and a cancelled system
+    card behind. They are UI evidence, not conversation: including them made
+    the next Ask/Task believe a half-finished answer was part of the task.
+    """
+    out: list[dict] = []
+    for m in messages or ():
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        kind = str(m.get("kind") or "").lower()
+        if role in ("stream", "activity", "diff"):
+            continue
+        if kind in _CANCELLED_KINDS:
+            continue
+        if m.get("cancelled") or m.get("partial") or m.get("job_cancelled"):
+            continue
+        text = str(m.get("content") or m.get("text") or "").strip()
+        if role in ("user", "assistant") and not text:
+            continue
+        out.append(dict(m))
+    return out
+
+
 class _Feed:
     """Routes one job's streamed tokens and lookup steps into the chat."""
 

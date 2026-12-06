@@ -170,6 +170,10 @@ class RunBudget:
     max_cost_usd: float = 0.0
     reserved_usd: float = 0.0
     spent_usd: float = 0.0
+    # Short grace after the deadline so an in-flight apply/verify (or a
+    # request already on the wire) can finish and record its result. New
+    # billable calls still fail in check(); only timeout clamping uses this.
+    grace_seconds: float = 0.0
     _lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False)
     _reservations: dict[str, float] = field(
@@ -186,6 +190,14 @@ class RunBudget:
         if self.deadline_monotonic is None:
             return None
         return max(0.0, float(self.deadline_monotonic) - time.monotonic())
+
+    def remaining_with_grace(self) -> float | None:
+        """Seconds until deadline + grace (floor 0), or None when uncapped."""
+        if self.deadline_monotonic is None:
+            return None
+        return max(0.0, float(self.deadline_monotonic)
+                   + max(0.0, float(self.grace_seconds or 0.0))
+                   - time.monotonic())
 
     def _check_locked(self) -> None:
         if self._poisoned:

@@ -617,6 +617,12 @@ def resolve_execution_mode(cfg) -> str:
         return mode
     if mode != "auto":
         return "two_phase"
+    # A model card that measured its native tool channel as unusable must
+    # never be dropped into the interleaved engine (where there is no grammar
+    # fallback): stay on the two_phase ladder that speaks the JSON step
+    # grammar.
+    if _grammar_only_card(cfg):
+        return "two_phase"
     try:
         from .. import tiers
         card = getattr(cfg, "_card", None)
@@ -647,6 +653,36 @@ def resolve_execution_mode(cfg) -> str:
     if tier != "large":
         return "two_phase"
     return "interleaved" if _calibrated_native(cfg) else "two_phase"
+
+
+def _grammar_only_card(cfg) -> bool:
+    """True when the model card says this model only works in grammar mode.
+
+    A card whose chosen ``tool_mode`` is ``"grammar"`` and whose measured
+    native tool-choice score is below the interleaved cut (or missing) is a
+    grammar-only model. The interleaved engine has no grammar fallback, so
+    ``auto`` must prefer two_phase for it even on a hosted/local-MoE band.
+    """
+    card = getattr(cfg, "_card", None)
+    if not isinstance(card, dict):
+        try:
+            from .. import modelcard
+            card = modelcard.load(cfg)
+        except Exception:
+            return False
+    if not isinstance(card, dict):
+        return False
+    choices = card.get("choices") or {}
+    if str(choices.get("tool_mode") or "").strip().lower() != "grammar":
+        return False
+    measured = card.get("measured") or {}
+    native = measured.get("tool_choice_native")
+    if native is None:
+        return True
+    try:
+        return float(native) < 0.85
+    except (TypeError, ValueError):
+        return True
 
 
 def _calibrated_native(cfg) -> bool:

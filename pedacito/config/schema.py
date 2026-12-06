@@ -1885,6 +1885,10 @@ PRESETS: dict[str, dict] = {
         "flat_map_token_budget": 8000,
         "max_gathered_chars": 60000,
         "max_read_lines": 300,
+        # Big local rigs can compose a real file in one turn; a 120-line cap
+        # forced unnecessary chunk loops. Oversized payloads are still split
+        # deterministically by dispatch().
+        "max_write_lines": 400,
         "max_spec_chars": 120000,
         "max_new_files": 40,
         "repair_rounds": 2,

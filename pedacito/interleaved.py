@@ -107,6 +107,28 @@ _NOTHING_TO_DO_RE = re.compile(
     r"no work (?:was )?required|does not (?:need|require) (?:a|any) change)\b",
     re.I)
 
+# A prose turn that is really a refused/failed edit: fenced code, an edit
+# block, or a dense run of code lines. Nudging it a second time just burns a
+# turn, so the first one fails fast with the schema/tool instruction.
+_CODE_LINE_RE = re.compile(
+    r"^\s*(?:def|class|function|async\s+def|const|let|var|import\s|from\s+\S+\s+import|"
+    r"export\s|public\s|private\s|#include|package\s|func\s|fn\s|use\s+\S+;|"
+    r"if\s*\(|for\s*\(|while\s*\(|return\s|await\s|print\()", re.M)
+
+
+def _code_shaped_prose(text: str) -> bool:
+    """True when a no-tool reply is clearly code, a fence or an edit block."""
+    body = str(text or "")
+    low = body.lower()
+    if "```" in body or "<<<<<<< search" in low or "--- file:" in low:
+        return True
+    lines = [ln for ln in body.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    code = sum(1 for ln in lines if _CODE_LINE_RE.match(ln))
+    return code >= 2 and code / max(1, len(lines)) >= 0.35
+
+
 # Names a model sometimes uses for a tool we do offer under another name.
 _ALIASES = {
     "edit": "edit_file", "edit_files": "edit_file", "str_replace": "edit_file",
@@ -455,8 +477,75 @@ _CALL_META = frozenset({"tool", "name", "action", "function", "id", "type",
                         "reasoning", "thought", "thinking", "arguments",
                         "args", "parameters", "input"})
 
+# A grammar-constrained step model sometimes wraps its real step in an extra
+# object: {"arguments": {"action": "read", "file": "a.py"}}. Normalise that
+# shape instead of silently dropping the turn; an unnamed wrapper gets an
+# actionable schema error.
+_WRAPPER_META = frozenset({"arguments", "args", "parameters", "input",
+                           "reasoning", "thought", "thinking"})
+
+
+def normalize_arguments_wrapper(obj):
+    """(normalised object, error) for a grammar-model arguments wrapper.
+
+    Returns the inner step when the wrapper carries a recognisable
+    ``action``/``tool``/``name``, leaves ordinary objects untouched, and
+    returns an actionable error for an unnamed wrapper that cannot be routed.
+    """
+    if not isinstance(obj, dict):
+        return obj, ""
+    if not any(k in obj for k in ("arguments", "args", "parameters", "input")):
+        return obj, ""
+    # An outer name/action already routes this call; _call_from_obj handles it.
+    if any(obj.get(k) for k in ("tool", "name", "action", "function")):
+        return obj, ""
+    inner = None
+    for key in ("arguments", "args", "parameters", "input"):
+        if isinstance(obj.get(key), dict):
+            inner = obj[key]
+            break
+    if inner is None or set(obj) - _WRAPPER_META - {"id", "type"}:
+        return obj, ""
+    step = dict(inner)
+    for alias in ("tool", "name"):
+        if not step.get("action") and step.get(alias):
+            step["action"] = step.pop(alias)
+            break
+    if not str(step.get("action") or "").strip():
+        return None, (
+            "the reply wrapped the arguments in {\"arguments\": {...}} "
+            "without a tool name. Put the tool in a top-level `action` "
+            "field, e.g. {\"action\": \"read\", \"file\": \"a.py\"}.")
+    return step, ""
+
+
+def arguments_wrapper_error(text: str) -> str:
+    """The actionable schema error for an unnamed `{arguments: ...}` reply.
+
+    Empty when the text is not such a wrapper (so the caller can keep treating
+    it as prose)."""
+    body = str(text or "")
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        i = body.find("{", pos)
+        if i < 0:
+            return ""
+        try:
+            obj, end = decoder.raw_decode(body, i)
+        except ValueError:
+            pos = i + 1
+            continue
+        _step, err = normalize_arguments_wrapper(obj)
+        if err:
+            return err
+        pos = end
+
 
 def _call_from_obj(obj, valid, n: int) -> ToolCall | None:
+    if not isinstance(obj, dict):
+        return None
+    obj, _err = normalize_arguments_wrapper(obj)
     if not isinstance(obj, dict):
         return None
     fn = obj.get("function")
@@ -1992,8 +2081,28 @@ class _Loop:
         """A reply with no tool call. Nudge once (it may be a plan); a second
         consecutive one is taken as the final answer, unless the pre-stop
         gate intercepts it (0 edits on an edit task, or edits after the last
-        test run)."""
+        test run).
+
+        An unnamed ``{"arguments": ...}`` wrapper or a clearly code-shaped
+        reply fails on the FIRST turn: re-asking it would only burn budget.
+        """
         text = turn.content.strip()
+        wrapper_err = arguments_wrapper_error(text)
+        if wrapper_err:
+            self.result.error = wrapper_err
+            self.result.summary = "ERROR: " + wrapper_err
+            self.emit("schema_error", protocol="arguments_wrapper",
+                      message=wrapper_err)
+            return STOP_ERROR
+        if _code_shaped_prose(text):
+            msg = ("the reply contained code or an edit block but no tool "
+                   "call. Call the tool directly (edit_file/write_file) with "
+                   "its arguments as one JSON object -- do not paste the code "
+                   "as prose.")
+            self.result.error = msg
+            self.result.summary = "ERROR: " + msg
+            self.emit("schema_error", protocol="code_prose", message=msg)
+            return STOP_ERROR
         self.text_nudges += 1
         if self.text_nudges >= 2:
             reason = self._pre_stop_reason(text)

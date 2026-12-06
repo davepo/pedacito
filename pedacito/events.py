@@ -705,15 +705,50 @@ def run_line(summary: dict) -> str:
     return "[run: " + ", ".join(bits) + "]"
 
 
+def _is_current_day(path: Path, today: str) -> bool:
+    """True when an event file belongs to today's session/audit trail.
+
+    Event files are named ``YYYYMMDD-HHMMSS-<pid>.jsonl``. Names are the
+    primary signal (a file written just before midnight keeps its date
+    stamp); mtime covers a file whose clock stamp differs from local time.
+    """
+    if path.name.startswith(today):
+        return True
+    # A dated name is authoritative: an old audit file copied/restored today
+    # must not become immortal just because its mtime moved.
+    if len(path.name) >= 9 and path.name[:8].isdigit() \
+            and path.name[8] == "-":
+        return False
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime).strftime(
+            "%Y%m%d") == today
+    except OSError:
+        return True
+
+
 def prune(root, keep: int, current: Path | None = None) -> int:
-    """Delete all but the newest `keep` event files; returns how many."""
+    """Delete all but the newest `keep` event files; returns how many.
+
+    The current file and every file from today are exempt: a long session
+    can open a new EventLog (a resumed/parallel job) and must never rotate
+    away its own still-growing audit trail.
+    """
     d = Path(root) / ".pedacito" / EVENT_DIR
     if keep <= 0 or not d.is_dir():
         return 0
-    files = sorted((p for p in d.glob("*.jsonl") if p != current),
-                   key=lambda p: p.name, reverse=True)
+    today = datetime.now().strftime("%Y%m%d")
+    protected_count = 1 if current is not None else 0
+    files = []
+    for p in d.glob("*.jsonl"):
+        if p == current:
+            continue
+        if _is_current_day(p, today):
+            protected_count += 1
+            continue
+        files.append(p)
+    files.sort(key=lambda p: p.name, reverse=True)
     removed = 0
-    for p in files[max(0, keep - (1 if current else 0)):]:
+    for p in files[max(0, keep - protected_count):]:
         try:
             p.unlink()
             removed += 1

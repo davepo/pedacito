@@ -560,7 +560,7 @@ def _cmd_auto(args, cfg, client, idx, root: Path, *,
             # Persist the FULL spec, not just the title: a later `auto` resume
             # without -t/--spec reads the goal back from the plan file
             # (read_plan_goal) so workers still see every constraint.
-            loop.write_plan(plan_path, spec.text, titles)
+            loop.write_plan(plan_path, spec.text, titles, generated=True)
             # The checklist exists NOW: tell the GUI so its Plan panel fills
             # before the first task's lookup starts.
             loop.emit_plan_updated(plan_path, root=root, cfg=cfg,

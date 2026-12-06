@@ -318,6 +318,7 @@ from .orchestrator import (
     _verdict_of as _verdict_of,
     ensure_run_budget as ensure_run_budget,
     install_modules as install_modules,
+    resolve_wall_clock_deadline as resolve_wall_clock_deadline,
     run_investigation_task as run_investigation_task,
     run_loop as run_loop,
     run_task as run_task,

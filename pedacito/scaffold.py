@@ -440,7 +440,35 @@ def build_plan(spec: Spec, client, cfg, root: Path, verbose: bool = True,
         return _extract_plan_json(raw)
 
     raw = _attempt()
+    explicit = _explicit_spec_files(spec.text) if spec is not None else []
     files, dropped = _plan_files(raw or {}, root, limit)
+    # Honour an explicit file list even when the planner omitted an entry.
+    # Explicit files are reserved: if the planner filled the cap with
+    # inferred modules, the last non-explicit entry makes room.
+    planned = {f.path for f in files}
+    explicit_set = set(explicit)
+    for rel in explicit:
+        safe = _safe_rel(rel, root)
+        if safe is None or "." not in Path(safe).name or safe in planned:
+            continue
+        if len(files) >= limit:
+            for j in range(len(files) - 1, -1, -1):
+                if files[j].path not in explicit_set:
+                    dropped += 1
+                    files.pop(j)
+                    break
+            else:
+                break
+        files.append(PlannedFile(safe, "explicitly named in the spec"))
+        planned.add(safe)
+    # Cap inferred modules, not the user's explicit deliverables.
+    cap = MAX_INFERRED_WITH_EXPLICIT if explicit else MAX_INFERRED_MODULES
+    inferred = [f for f in files
+                if f.path not in set(explicit) and _is_source_path(f.path)]
+    if len(inferred) > cap:
+        drop = {f.path for f in inferred[cap:]}
+        dropped += len(drop)
+        files = [f for f in files if f.path not in drop]
     if not files:
         # ONE bounded repair retry: name what was wrong, ask for the object.
         messages = messages + [
@@ -471,7 +499,7 @@ def build_plan(spec: Spec, client, cfg, root: Path, verbose: bool = True,
             "  Try a more concrete spec, or a stronger profile: planning a file\n"
             "  tree is the easiest task in this tool and a model that fails it\n"
             "  will not implement one either.")
-    files.sort(key=lambda f: f.path)
+    files = _vertical_order(files, explicit)
 
     plan = Plan(project_name=str(raw.get("project_name") or spec.title)[:80],
                 summary=str(raw.get("summary") or "").strip(),
@@ -530,6 +558,87 @@ def _redact_snippet(raw, n: int = 200) -> str:
     s = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]+", r"\1[redacted]", s)
     s = " ".join(s.split())
     return s[:n]
+
+
+# Vertical-slice planning: a spec that names files gets exactly those first,
+# followed by the smallest runnable core. Inferred modules are capped so a
+# planner cannot turn "a tiny calculator" into twenty optional files.
+MAX_INFERRED_MODULES = 12
+MAX_INFERRED_WITH_EXPLICIT = 4
+_ENTRY_STEMS = frozenset({
+    "main", "app", "cli", "server", "__main__", "index", "manage", "run",
+})
+_CORE_STEMS = frozenset({
+    "core", "model", "models", "store", "storage", "config", "settings",
+    "api", "routes", "router", "service", "engine", "game", "logic", "utils",
+})
+
+
+def _is_source_path(rel: str) -> bool:
+    from .select import CODE_EXTS
+    return Path(rel).suffix.lower() in CODE_EXTS
+
+
+def _explicit_spec_files(text: str) -> list[str]:
+    """File paths the spec explicitly names, in first-mention order.
+
+    Backticked paths are strongest; a bare filename-shaped token is accepted
+    when it carries a real extension. Directory-ish tokens and URLs are
+    ignored."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for token in _SPEC_TEST_TOKEN_RE.findall(text or ""):
+        rel = fileio.normalise_rel(token.strip().replace("\\", "/")).lstrip("./")
+        if not rel or rel in seen or "/" in rel and rel.startswith(".."):
+            continue
+        if "." not in Path(rel).name or "://" in token:
+            continue
+        seen.add(rel)
+        found.append(rel)
+    # A bare `main.py`/`src/app.ts` mention (no backticks) still counts.
+    for m in re.finditer(r"(?<![\w/.-])([A-Za-z0-9_./-]+\."
+                         r"[A-Za-z0-9]{1,8})(?![\w/.-])", text or ""):
+        token = m.group(1)
+        if "://" in token:
+            continue
+        rel = fileio.normalise_rel(token.replace("\\", "/")).lstrip("./")
+        if not rel or rel in seen or ".." in Path(rel).parts:
+            continue
+        if Path(rel).suffix.lower() not in (
+                ".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".html",
+                ".htm", ".css", ".json", ".toml", ".md", ".go", ".rs", ".rb",
+                ".java", ".c", ".cpp", ".h", ".txt", ".yml", ".yaml", ".sql"):
+            continue
+        seen.add(rel)
+        found.append(rel)
+    return found
+
+
+def _vertical_rank(rel: str) -> tuple[int, str]:
+    """Order entry/core files before optional modules; tests and docs last."""
+    from .testlinks import classify
+    path = Path(rel)
+    stem = path.stem.lower()
+    if classify(rel)[0]:
+        return (30, rel)
+    if stem in _ENTRY_STEMS:
+        return (0, rel)
+    if stem in _CORE_STEMS or len(path.parts) <= 1:
+        return (5, rel)
+    if path.suffix.lower() in (".md", ".txt", ".json", ".toml", ".yml",
+                               ".yaml", ".cfg", ".ini"):
+        return (20, rel)
+    return (10, rel)
+
+
+def _vertical_order(files: list[PlannedFile], explicit: list[str]
+                    ) -> list[PlannedFile]:
+    """Explicit files first (their order), then entry/core before optional."""
+    order = {rel: i for i, rel in enumerate(explicit)}
+    return sorted(files, key=lambda f: (
+        order.get(f.path, len(order)),
+        _vertical_rank(f.path),
+    ))
 
 
 def _plan_files(raw: dict, root: Path, limit: int) -> tuple[list[PlannedFile], int]:
@@ -713,13 +822,30 @@ def plan_tasks(plan: Plan, idx=None, max_lines: int = 0,
     but the planner omitted is still added (as a creation task) when
     `include_tests` is set."""
     sources = list(plan.sources or plan.files)
+    explicit = _explicit_spec_files(plan.spec.text) if plan.spec else []
+    # A runnable entry/core milestone comes before optional modules, while
+    # explicit spec files keep their first-mention order.
+    sources = _vertical_order(sources, explicit)
     tests = [t for t in plan.tests if t not in sources]
     files = (tests + sources) if (include_tests and tests_first) else (
         sources + tests if include_tests else sources)
+    root = Path(getattr(idx, "root", "")) if idx is not None and \
+        getattr(idx, "root", None) is not None else None
     tasks = []
     for f in files:
         if Path(f.path).name == "__init__.py":
             continue
+        # A file the skeleton/interface pass already finished is not a task:
+        # re-running it only invites a no-op or a destructive rewrite.
+        if root is not None:
+            try:
+                path = root / f.path
+                if path.is_file() and _stub_is_implemented(
+                        f.path, f.purpose,
+                        path.read_text(encoding="utf-8", errors="replace")):
+                    continue
+            except OSError:
+                pass
         purpose = f" -- {f.purpose}" if f.purpose else ""
         units = _top_units(idx, f.path) if idx is not None else []
         total = max((end for _, _s, end in units), default=0)
@@ -831,10 +957,28 @@ pythonpath = ["."]
 # ---------------------------------------------------------------------------
 
 def _manifest_name(name: str) -> str:
-    """A safe lowercase package/crate/module name from a project title."""
+    """A safe lowercase package/crate/module name from a project title.
+
+    npm caps a package name at 214 characters; longer titles are truncated at
+    a word/hyphen boundary instead of leaving a dangling partial word.
+    """
     slug = "".join(c for c in str(name or "").lower().replace(" ", "-")
                    if c.isalnum() or c in "-_").strip("-_")
-    return slug or "project"
+    slug = slug or "project"
+    if len(slug) > 214:
+        cut = slug[:214]
+        slug = cut.rsplit("-", 1)[0] or cut
+    return slug
+
+
+def _manifest_description(text: str, limit: int = 200) -> str:
+    """One-line package description, whitespace-collapsed and cut on a word."""
+    body = " ".join(str(text or "").split())
+    if len(body) <= limit:
+        return body
+    cut = body[:limit]
+    head = cut.rsplit(" ", 1)[0]
+    return (head or cut).rstrip(" ,;:-")
 
 
 def starter_package_json(name: str, summary: str = "", *,
@@ -849,7 +993,7 @@ def starter_package_json(name: str, summary: str = "", *,
     data: dict = {
         "name": _manifest_name(name),
         "version": "0.1.0",
-        "description": (summary or name)[:200],
+        "description": _manifest_description(summary or name),
         "private": True,
         "type": "module",
         "scripts": scripts,
@@ -1081,9 +1225,9 @@ def apply_skeleton(root: Path, plan: Plan, dry_run: bool = False,
     stubs = stubs or {}
     created: list[str] = []
     wanted: dict[str, str] = {}
-    name = "".join(c for c in plan.project_name.lower().replace(" ", "-")
-                   if c.isalnum() or c == "-").strip("-") or "project"
+    name = _manifest_name(plan.project_name)
     summary = (plan.summary or name)[:120]
+    manifest_summary = plan.summary or plan.project_name
     paths = [f.path.lower() for f in plan.files]
     has_ts = any(p.endswith((".ts", ".tsx", ".mts", ".cts")) for p in paths)
     has_js = any(p.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
@@ -1101,7 +1245,7 @@ def apply_skeleton(root: Path, plan: Plan, dry_run: bool = False,
             wanted[f.path] = STARTER_PYPROJECT.format(name=name, summary=summary)
         elif low == "package.json":
             wanted[f.path] = starter_package_json(
-                name, summary, typescript=has_ts)
+                name, manifest_summary, typescript=has_ts)
         elif low == "tsconfig.json":
             wanted[f.path] = starter_tsconfig_json()
         elif low == "cargo.toml":
@@ -1130,7 +1274,7 @@ def apply_skeleton(root: Path, plan: Plan, dry_run: bool = False,
         # added when the plan actually contains that language's files.
         if has_js:
             wanted.setdefault("package.json",
-                              starter_package_json(name, summary,
+                              starter_package_json(name, manifest_summary,
                                                    typescript=has_ts))
         if has_ts:
             wanted.setdefault("tsconfig.json", starter_tsconfig_json())
@@ -1199,7 +1343,17 @@ def _existing_map(idx, plan: Plan, cfg, max_files: int = 12,
     """Compact `path: signature` listing of indexed files so a build pass can
     import siblings correctly; falls back to the plan's file list."""
     lines: list[str] = []
+    from . import spec as _spec
     for rel in idx.files[:max_files]:
+        # A `throw new Error("not implemented")`/NotImplementedError stub has
+        # no locked contract yet: the build is about to replace those names.
+        try:
+            text = (Path(idx.root) / rel).read_text(
+                encoding="utf-8", errors="replace")
+            if _spec._placeholder_source(rel, text):
+                continue
+        except OSError:
+            pass
         names = [c.signature or c.qualname for c in idx.top_level(rel)][:12]
         lines.append(f"{rel}: " + ", ".join(n for n in names if n))
     if not lines:
@@ -2945,7 +3099,8 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
                                     verbose=verbose, issues=issues):
             code = 1
         if _ensure_git_repo(root) and verbose:
-            print("  initialized git repository (.git)", file=sys.stderr)
+            print("  initialized git repository (git init only; no commit "
+                  "was made)", file=sys.stderr)
         _new_checkpoint(f"new: {plan.project_name}")
         return code
 
@@ -3107,7 +3262,8 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
         # BUG-17: a freshly applied scaffold is a real project; give it a git
         # repository so `git status`/checkpoints/worktrees work immediately.
         if _ensure_git_repo(root) and verbose:
-            print("  initialized git repository (.git)", file=sys.stderr)
+            print("  initialized git repository (git init only; no commit "
+                  "was made)", file=sys.stderr)
 
     if review and summary["done"]:
         results = _review_build(root, plan, summary, cfg, backup_dir, when)
@@ -3190,7 +3346,7 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
     titles = plan_tasks(plan, idx=idx, max_lines=split_lines,
                         include_tests=True, tests_first=design)
     goal = _complex_goal(spec)
-    loop.write_plan(plan_file, goal, titles)
+    loop.write_plan(plan_file, goal, titles, generated=True)
     loop.emit_plan_updated(plan_file, root=root, cfg=cfg, reason="created")
 
     # WP-4104C: validate the generated checklist against the skeleton index

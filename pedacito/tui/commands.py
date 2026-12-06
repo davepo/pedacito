@@ -1340,7 +1340,7 @@ class CommandsMixin:
                 titles = loop.generate_tasks(
                     goal, roles_mod.client_for(cfg, "planner", client), cfg,
                     root=self.root)
-                loop.write_plan(plan_path, goal, titles)
+                loop.write_plan(plan_path, goal, titles, generated=True)
             self._append(f"plan: {plan_path}", "system")
             for box, text in self.plan_items():
                 self._append(f"[{box}] {text}", "system")
@@ -1574,7 +1574,7 @@ class CommandsMixin:
             while path.exists():
                 path = self.root / ".pedacito" / "plans" / f"{stamp}-{suffix}.md"
                 suffix += 1
-            loop.write_plan(path, goal, titles)
+            loop.write_plan(path, goal, titles, generated=True)
             self._active_plan_path = path
             new_md = path.read_text(encoding="utf-8")
             self._set_plan_mode(True)

@@ -2799,17 +2799,39 @@ def ensure_run_budget(cfg, max_minutes: int = 0, *, now: float | None = None):
     existing = session_ctx.current_run_budget(cfg)
     if existing is not None:
         return existing
-    minutes = int(max_minutes or 0)
-    anchor = time.monotonic() if now is None else float(now)
-    deadline = (anchor + minutes * 60.0) if minutes > 0 else None
+    deadline, _seconds = resolve_wall_clock_deadline(
+        cfg, max_minutes, now=now)
     strict = bool(getattr(cfg, "strict_cost_budget", False))
     max_cost = float(getattr(cfg, "max_cost", 0) or 0)
     if not strict:
         max_cost = 0.0
     budget = session_ctx.RunBudget(
-        deadline_monotonic=deadline, max_cost_usd=max_cost)
+        deadline_monotonic=deadline, max_cost_usd=max_cost,
+        grace_seconds=max(0.0, float(getattr(
+            cfg, "budget_grace_seconds", 8.0) or 0.0)))
+    # The grace value is intentionally not a declared Config field (no docs/
+    # settings parity churn); profiles may still provide it.
     session_ctx.set_run_budget(budget, cfg)
     return budget
+
+
+def resolve_wall_clock_deadline(cfg, max_minutes: int = 0, *,
+                                now: float | None = None
+                                ) -> tuple[float | None, float]:
+    """The ONE resolved wall-clock budget for this run.
+
+    ``--max-minutes`` (whole run) wins when given; otherwise the task's
+    ``max_task_seconds`` is the budget, so a caller can never end up with a
+    deadline of None while a task deadline exists. Returns
+    ``(monotonic_deadline_or_None, seconds)``.
+    """
+    anchor = time.monotonic() if now is None else float(now)
+    seconds = float(max_minutes or 0) * 60.0
+    if seconds <= 0:
+        seconds = max(0.0, float(getattr(cfg, "max_task_seconds", 0) or 0))
+    if seconds <= 0:
+        return None, 0.0
+    return anchor + seconds, seconds
 
 
 def _auto_finish_tally(done: int, unverified: int, failed: int,

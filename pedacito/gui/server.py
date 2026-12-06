@@ -2522,7 +2522,7 @@ def _btw_post(q, body):
         cfg = STATE.cfg
         snapshot = [{"role": str(m.get("role") or ""),
                      "content": str(m.get("text") or "")}
-                    for m in STATE.messages]
+                    for m in jobs.model_transcript_snapshot(STATE.messages)]
     if cfg is None:
         cfg = STATE.global_config()
     ans = btw_mod.ask_btw(root, cfg, question, transcript_snapshot=snapshot)
@@ -2912,7 +2912,8 @@ def _session_consolidate(q, body):
         return 409, {"ok": False,
                      "detail": "A job is running. Stop it before "
                                "consolidating the session."}
-    msgs = [m for m in STATE.messages_snapshot()
+    msgs = [m for m in jobs.model_transcript_snapshot(
+        STATE.messages_snapshot())
             if m.get("role") in ("user", "assistant", "receipt",
                                  "system", "diff", "activity", "error")
             and (m.get("text") or m.get("results") or m.get("files"))]

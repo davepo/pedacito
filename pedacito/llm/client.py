@@ -42,6 +42,7 @@ from urllib.parse import quote, urlparse
 
 from .errors import (
     BudgetExceeded,
+    BudgetExhausted,
     CircuitOpenError,
     ContextOverflowError,
     LLMError,
@@ -1354,10 +1355,11 @@ class LLMClient:
         `timeout` when the run's deadline refused it, else a `budget_stop`."""
         if "deadline" in message.lower():
             self._emit_event("timeout", reason_code="run_deadline")
-        else:
-            self._emit_event("budget_stop", reason_code=reason_code)
-            if reason_code == "max_cost":
-                self._record_cost_pause()
+            return BudgetExhausted(
+                "budget_exhausted: " + message)
+        self._emit_event("budget_stop", reason_code=reason_code)
+        if reason_code == "max_cost":
+            self._record_cost_pause()
         return BudgetExceeded(message)
 
     def _timeout_error(self, req_timeout: float) -> LLMError:
@@ -1369,11 +1371,16 @@ class LLMClient:
                          reason_code="run_deadline" if clamped
                          else "request_timeout")
         if clamped:
-            return LLMError(
-                f"The server at {self.cfg.base_url} did not answer within "
-                f"{req_timeout:g}s, the time left in this run's budget "
-                f"(--max-minutes). `timeout` in your config is "
-                f"{self.cfg.timeout:g}s; raise --max-minutes to allow more.")
+            # The request never got a fair read timeout: only a few seconds
+            # remained in the resolved wall-clock budget. Reporting this as a
+            # server timeout blamed the model and hid the real cause.
+            return BudgetExhausted(
+                f"budget_exhausted: the resolved run/task wall-clock budget "
+                f"clamped this request to within {req_timeout:g}s "
+                "(it was stopped before a fair reply timeout). This "
+                "is a time-budget stop, not a server failure. `timeout` is "
+                f"{self.cfg.timeout:g}s; raise --max-minutes (or "
+                "max_task_seconds) to allow more.")
         return LLMError(
             f"The server at {self.cfg.base_url} did not answer within "
             f"{self.cfg.timeout:g}s (`timeout` in your config). A slow "
@@ -1387,8 +1394,9 @@ class LLMClient:
         deadlines = [d for d in (task, self._run_deadline() or 0.0) if d]
         if deadlines and time.monotonic() >= min(deadlines):
             self._emit_event("timeout", reason_code="run_deadline")
-            raise LLMError(
-                "The run's time budget (--max-minutes) expired before this "
+            raise BudgetExhausted(
+                "budget_exhausted: the resolved time budget "
+                "(--max-minutes / max_task_seconds) expired before this "
                 "model call could be retried; stopping instead of spending "
                 "more minutes on re-asks.")
 
@@ -1777,11 +1785,20 @@ class LLMClient:
         task = float(getattr(self.cfg, "_task_deadline", 0.0) or 0.0)
         if task:
             deadlines.append(task)
+        budget = self._run_budget()
         run = self._run_deadline()
         if run is not None:
             deadlines.append(run)
         if deadlines:
             remaining = min(deadlines) - time.monotonic()
+            if remaining <= 0:
+                # Short grace for an in-flight apply/verify (or a request
+                # already on the wire); a fresh call still fails in
+                # RunBudget.check(). Never mislabel this as a 5s server
+                # timeout -- the clamped branch raises BudgetExhausted.
+                grace = max(0.0, float(getattr(budget, "grace_seconds", 0.0)
+                                       or 0.0))
+                remaining = grace
             if remaining <= 0:
                 return 5.0
             return min(timeout, max(5.0, remaining))
@@ -4823,10 +4840,11 @@ class LLMClient:
         cap = max(cap, max_tokens)
         for attempt in range(retries + 1):
             if deadline is not None and time.monotonic() >= deadline:
-                raise LLMError(
-                    "The run's time budget expired before this JSON call "
-                    "could be retried (--max-minutes); stopping instead of "
-                    "spending more minutes on re-asks.")
+                raise BudgetExhausted(
+                    "budget_exhausted: the resolved time budget "
+                    "(--max-minutes / max_task_seconds) expired before this "
+                    "JSON call could be retried; stopping instead of spending "
+                    "more minutes on re-asks.")
             raw = self.chat(messages, max_tokens=budget, schema=schema,
                             stream=False, disable_thinking=disable_thinking)
             truncated = self.last_finish_reason == "length"
@@ -5374,11 +5392,15 @@ class LLMClient:
         # starves reasoning and triggers a false model-fit failure during
         # warmup even though the model works fine. Non-thinking models still
         # stop immediately on EOS after "ok".
-        warmup_tokens = (512 if (_always_thinks(_model_name(self.cfg))
-                                 or self.local_moe) else 32)
+        # Reserve a guaranteed visible answer for always-thinking families:
+        # 512 tokens could be entirely hidden reasoning, so give their warmup
+        # a larger budget and ask for non-thinking mode (servers that honour
+        # the switch answer immediately; the rest still have room to finish).
+        always = _always_thinks(_model_name(self.cfg))
+        warmup_tokens = (2048 if always else 512 if self.local_moe else 32)
         self.chat([{"role": "system", "content": "You are a terse assistant."},
                    {"role": "user", "content": "Reply with the single word: ok"}],
-                  max_tokens=warmup_tokens)
+                  max_tokens=warmup_tokens, disable_thinking=True)
         took = time.time() - t0
         if took > 5:
             print(f"[model ready after {took:.0f}s]", file=sys.stderr)

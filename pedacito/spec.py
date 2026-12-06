@@ -236,9 +236,55 @@ def _ts_outline(src: str) -> list[str]:
     return out
 
 
+def _placeholder_source(rel: str, src: str) -> bool:
+    """True when a file is only an interface/`not implemented` stub.
+
+    Locking a contract to bodies that merely throw would freeze names the
+    build is about to replace; those files contribute no contract yet."""
+    if not src.strip():
+        return True
+    ext = ("." + rel.rsplit(".", 1)[-1].lower()) if "." in rel else ""
+    if ext in PY_EXTS:
+        try:
+            tree = ast.parse(src)
+        except (SyntaxError, ValueError):
+            return True
+        defs = [s for s in tree.body if isinstance(
+            s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+        if not defs:
+            return False
+        def _ph(stmt) -> bool:
+            if isinstance(stmt, ast.Pass):
+                return True
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value,
+                                                        ast.Constant):
+                return isinstance(stmt.value.value, str) \
+                    or stmt.value.value is Ellipsis
+            if isinstance(stmt, ast.Raise):
+                exc = getattr(stmt.exc, "func", stmt.exc)
+                return getattr(exc, "id", getattr(exc, "attr", "")) in (
+                    "NotImplementedError", "Error")
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef)):
+                return all(_ph(s) for s in stmt.body)
+            return False
+        return all(_ph(s) for s in defs)
+    low = src.lower()
+    if "not implemented" not in low:
+        return False
+    # JS/TS interface stubs: function/class bodies all throw the marker.
+    code = [ln.strip() for ln in src.splitlines()
+            if ln.strip() and not ln.strip().startswith(("//", "/\\*", "*",
+                                                         "<!--"))]
+    structural = sum(1 for ln in code if any(tok in ln for tok in (
+        "throw new Error", "function ", "class ", "constructor(", "{", "}",
+        "=>")))
+    return structural >= max(1, len(code) - 2)
+
+
 def _outline(rel: str, root: Path) -> list[str]:
     src = _read(rel, root)
-    if not src.strip():
+    if not src.strip() or _placeholder_source(rel, src):
         return []
     ext = "." + rel.rsplit(".", 1)[-1].lower() if "." in rel else ""
     if ext in PY_EXTS:
