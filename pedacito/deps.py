@@ -8,6 +8,7 @@ Pedacito's optional features ship behind extras in ``pyproject.toml``:
     desktop     -> pywebview >= 5.0     (native OS WebView shell; Qt on Linux)
     desktop-qt  -> pywebview[qt] >= 5.0 (native desktop shell with Qt WebEngine)
     desktop-gtk -> pywebview[gtk] >= 5.0 (native desktop shell with GTK/WebKit2)
+    router      -> model2vec >= 0.3 + numpy >= 1.24 (CPU semantic routing)
     full        -> vision + browser + keyring in one step
 
 This module reports, for each extra, whether its packages are importable in
@@ -32,6 +33,7 @@ import importlib.util
 import shutil
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import update as update_mod
 
@@ -56,6 +58,7 @@ _EXTRA_SPECS: dict[str, tuple[str, ...]] = {
     "desktop": _DESKTOP_SPEC,
     "desktop-qt": ("pywebview[qt]>=5.0",),
     "desktop-gtk": ("pywebview[gtk]>=5.0",),
+    "router": ("model2vec>=0.3", "numpy>=1.24"),
     "full": ("Pillow>=10", "playwright>=1.40", "keyring>=25"),
 }
 _EXTRA_MODULES: dict[str, tuple[str, ...]] = {
@@ -66,6 +69,7 @@ _EXTRA_MODULES: dict[str, tuple[str, ...]] = {
     "desktop": ("webview",),
     "desktop-qt": ("webview", "PyQt6.QtWebEngineWidgets"),
     "desktop-gtk": ("webview", "gi"),
+    "router": ("model2vec", "numpy"),
     "full": ("PIL", "playwright", "keyring"),
 }
 _EXTRA_VERSION_DIST: dict[str, str] = {
@@ -76,6 +80,7 @@ _EXTRA_VERSION_DIST: dict[str, str] = {
     "desktop": "pywebview",
     "desktop-qt": "pywebview",
     "desktop-gtk": "pywebview",
+    "router": "model2vec",
     "full": "",            # an aggregate: no single primary version
 }
 
@@ -87,6 +92,7 @@ EXTRAS: tuple[str, ...] = (
     "desktop",
     "desktop-qt",
     "desktop-gtk",
+    "router",
     "full",
 )
 
@@ -233,4 +239,64 @@ def install_extra(name: str, *, confirm: bool = False, dry_run: bool = False,
     return {"ok": code == 0, "refused": False, "dry_run": False, "name": name,
             "argv": argv, "install_method": method,
             "packages": list(status.packages), "returncode": code,
+            "output": "\n".join(lines)}
+
+
+# The default CPU router model mirrors pedacito.semantic_router's own default;
+# it is duplicated here only so `cache_router_model` stays decoupled from the
+# (still stdlib-only, but heavier) routing module at import time.
+ROUTER_DEFAULT_MODEL = "minishlab/potion-multilingual-128M"
+
+# A tiny download-only program: import model2vec and fetch the weights into
+# the Hugging Face cache. `cache_dir`, when given, is passed as an extra argv
+# token and exported as HF_HOME inside the child so the snapshot lands there.
+_CACHE_ROUTER_SCRIPT = (
+    "import os, sys\n"
+    "from model2vec import StaticModel\n"
+    "if len(sys.argv) > 2 and sys.argv[2]:\n"
+    "    os.environ['HF_HOME'] = sys.argv[2]\n"
+    "StaticModel.from_pretrained(sys.argv[1])\n"
+)
+
+
+def _router_importable() -> bool:
+    return _module_present("model2vec") and _module_present("numpy")
+
+
+def cache_router_model(model_name: str = ROUTER_DEFAULT_MODEL,
+                       cache_dir: Path | None = None, *,
+                       confirm: bool = False, dry_run: bool = False,
+                       timeout_s: int = 900) -> dict:
+    """Pre-cache a CPU router model's weights for 100% offline routing.
+
+    Never auto-downloads: without ``confirm=True`` this refuses (unless
+    ``dry_run``) exactly like ``install_extra``. The download runs a child
+    ``<python> -c "from model2vec import StaticModel; ..."`` (``shell=False``)
+    so the weights land in the Hugging Face cache; ``cache_dir`` redirects the
+    snapshot by exporting ``HF_HOME``. Returns a plain dict and never raises.
+    """
+    model = str(model_name or ROUTER_DEFAULT_MODEL)
+    argv = [sys.executable, "-c", _CACHE_ROUTER_SCRIPT, model]
+    if cache_dir is not None:
+        argv.append(str(Path(cache_dir).expanduser()))
+
+    if not _router_importable():
+        return {"ok": False, "refused": False, "dry_run": bool(dry_run),
+                "model": model, "argv": argv, "installed": False,
+                "detail": "pedacito[router] (model2vec + numpy) is not "
+                          "installed; install it first: "
+                          "pip install 'pedacito[router]'"}
+    if not confirm and not dry_run:
+        return {"ok": False, "refused": True, "model": model, "argv": argv,
+                "installed": True,
+                "detail": "Pre-caching needs confirmation: pass confirm=True "
+                          "(or --yes) to download, or dry_run=True to preview."}
+    if dry_run:
+        return {"ok": True, "refused": False, "dry_run": True, "model": model,
+                "argv": argv, "installed": True}
+    lines: list[str] = []
+    code = update_mod.run_upgrade(argv, on_line=lines.append,
+                                  timeout=float(timeout_s))
+    return {"ok": code == 0, "refused": False, "dry_run": False, "model": model,
+            "argv": argv, "installed": True, "returncode": code,
             "output": "\n".join(lines)}

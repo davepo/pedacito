@@ -6,7 +6,8 @@
       "modules": {
         "pedacito.best_effort": "public_api / stdlib-only best-effort resilience helper (WP-8204c), kept import-light for lazy callers (tests/test_best_effort_v082.py)",
         "pedacito.sdk": "public_api / standalone Python JSONL-RPC SDK (intentionally lazy / not imported by CLI)",
-        "pedacito.sdk.conformance": "public_api / versioned RPC conformance suite (tests/test_sdk_conformance.py)"
+        "pedacito.sdk.conformance": "public_api / versioned RPC conformance suite (tests/test_sdk_conformance.py)",
+        "pedacito.semantic_router": "public_api / optional CPU semantic router backend (WP-8301; deliberately lazy so import pedacito never pulls model2vec/numpy; tests/test_semantic_router.py)"
       },
       "symbols": {
         "pedacito/best_effort.py::best_effort": "public_api / documented non-fatal-operation helper (WP-8204c; tests/test_best_effort_v082.py)",
@@ -55,7 +56,16 @@
         "pedacito/testsel.py::verdict_kind": "public_api / typed test-run verdict contract (tests/test_wp8104_gates_runner.py)",
         "pedacito/tui/diff.py::format_unified_diff": "public_api / compatibility re-export (pedacito.tui, tests/test_tui.py)",
         "pedacito/worktree.py::prune_stale": "public_api (tests/test_worktree_isolation.py)",
-        "pedacito/worktree.py::remove_recorded_worktree": "public_api (tests/test_recovery_v041.py)"
+        "pedacito/worktree.py::remove_recorded_worktree": "public_api (tests/test_recovery_v041.py)",
+        "pedacito/semantic_router.py::SemanticRouteResult": "public_api / CPU semantic router result dataclass (WP-8301; tests/test_semantic_router.py)",
+        "pedacito/semantic_router.py::SpecialtyRouteResult": "public_api / CPU semantic router result dataclass (WP-8301; tests/test_semantic_router.py)",
+        "pedacito/semantic_router.py::SemanticRouter": "public_api / CPU semantic router adapter ABC (WP-8301; tests/test_semantic_router.py)",
+        "pedacito/semantic_router.py::RouterUnavailableError": "public_api / CPU semantic router backend error (WP-8301; tests/test_semantic_router.py)",
+        "pedacito/semantic_router.py::Model2VecSemanticRouter": "public_api / model2vec static-embedding router backend (WP-8301; tests/test_semantic_router.py)",
+        "pedacito/semantic_router.py::router_available": "public_api / find_spec-only availability probe (WP-8301; tests/test_semantic_router.py)",
+        "pedacito/semantic_router.py::register_router_backend": "public_api / pluggable backend factory registration (WP-8301; tests/test_semantic_router.py)",
+        "pedacito/semantic_router.py::reset_router_cache": "public_api / process-level router cache reset (WP-8301; tests/test_semantic_router.py)",
+        "pedacito/semantic_router.py::get_semantic_router": "public_api / cached router factory entrypoint (WP-8301; tests/test_semantic_router.py)"
       }
     },
     "dynamic_cli_entrypoint": {

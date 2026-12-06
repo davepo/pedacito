@@ -1,0 +1,513 @@
+"""Optional CPU semantic routing backend (WP-8301).
+
+``pedacito[router]`` pulls in ``model2vec`` + ``numpy`` so Pedacito can route
+an incoming prompt to a chat-type route, a specialist delegation tag and a
+complexity label entirely on CPU, with zero GPU VRAM and no cloud round-trip.
+
+Design goals, enforced here:
+
+* **Strict lazy-loading** -- ``model2vec`` and ``numpy`` are never imported at
+  module top level. ``import pedacito`` and even
+  ``import pedacito.semantic_router`` leave ``sys.modules`` untouched; the
+  heavy packages are imported only inside the loader on the first routed turn
+  (or when the caller asks to pre-cache weights via ``pedacito.deps``).
+* **Backend pluggability** -- :class:`SemanticRouter` is a tiny ABC so future
+  backends (e.g. an ONNX INT8 build with 256--512 token truncation) can plug
+  in through ``register_router_backend`` / ``get_semantic_router`` without
+  touching the core routing logic.
+* **Graceful degradation** -- a missing package, an unknown backend, or a
+  model-load failure never surfaces as an unhandled exception in a normal
+  routing call; callers get a structured fallback result (``fallback_reason``
+  set, confidence ``0.0``), or a :class:`RouterUnavailableError` from the
+  factory when a backend cannot be constructed at all.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+import time
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Callable
+
+# Canonical model ids. The default is bilingual (English/Spanish); the 8M
+# options are ultra-light English-only models for CPU hosts.
+DEFAULT_ROUTER_MODEL = "minishlab/potion-multilingual-128M"
+SUPPORTED_ROUTER_MODELS: tuple[str, ...] = (
+    "minishlab/potion-multilingual-128M",
+    "minishlab/potion-base-8M",
+    "minishlab/blink-8M",
+)
+ROUTER_MODEL_ALIASES: dict[str, str] = {
+    "blink-8M": "minishlab/blink-8M",
+    "potion-base-8M": "minishlab/potion-base-8M",
+    "potion-multilingual-128M": "minishlab/potion-multilingual-128M",
+}
+
+
+@dataclass(frozen=True)
+class SemanticRouteResult:
+    """One chat-type route decision (``ask``/``task``/``auto``/``plan``/``how``)."""
+
+    route: str
+    confidence: float
+    latency_ms: float
+    backend: str
+    model: str
+    scores: dict[str, float]
+    fallback_reason: str = ""
+
+
+@dataclass(frozen=True)
+class SpecialtyRouteResult:
+    """One specialist delegation decision plus its complexity label."""
+
+    specialty: str
+    complexity: str
+    confidence: float
+    latency_ms: float
+    backend: str
+    model: str
+    scores: dict[str, float]
+    fallback_reason: str = ""
+
+
+class RouterUnavailableError(RuntimeError):
+    """A router backend cannot be constructed (missing deps, unknown backend,
+    or an unloadable model)."""
+
+
+class SemanticRouter(ABC):
+    """Adapter interface every CPU semantic-routing backend implements.
+
+    A backend must expose ``backend`` and ``model`` and answer the two routing
+    questions below. Scoring details (embeddings, similarity, calibration) are
+    entirely the backend's own; core routing logic depends only on this shape.
+    """
+
+    backend: str
+    model: str
+
+    @abstractmethod
+    def route_chat(self, prompt: str) -> SemanticRouteResult:
+        """Classify ``prompt`` into ``ask``/``task``/``auto``/``plan``/``how``."""
+
+    @abstractmethod
+    def route_specialty(self, prompt: str) -> SpecialtyRouteResult:
+        """Classify ``prompt`` into a specialty tag and a complexity label."""
+
+
+# --------------------------------------------------------------------------- #
+# Prototype phrases (English + Spanish) used to build normalized centroids.
+# --------------------------------------------------------------------------- #
+
+_CHAT_PROTOTYPES: dict[str, tuple[str, ...]] = {
+    "ask": (
+        "answer this question",
+        "what does this mean",
+        "explain this concept",
+        "why does this happen",
+        "tell me about this",
+        "can you clarify this",
+        "responde esta pregunta",
+        "qué significa esto",
+        "explica este concepto",
+        "por qué sucede esto",
+        "cuéntame sobre esto",
+        "puedes aclarar esto",
+    ),
+    "task": (
+        "implement this feature",
+        "fix this bug",
+        "add a test for this",
+        "write the code now",
+        "refactor this function",
+        "update the documentation",
+        "implementa esta función",
+        "arregla este error",
+        "agrega una prueba",
+        "escribe el código ahora",
+        "refactoriza esta función",
+        "actualiza la documentación",
+    ),
+    "auto": (
+        "you decide what to do",
+        "do whatever is best",
+        "take the next step",
+        "figure out the best action",
+        "just handle it for me",
+        "tú decides qué hacer",
+        "haz lo que sea mejor",
+        "da el siguiente paso",
+        "determina la mejor acción",
+        "solo encárgate tú",
+    ),
+    "plan": (
+        "plan how to do this",
+        "design a solution",
+        "outline the steps",
+        "create a roadmap",
+        "break this into tasks",
+        "draft a proposal",
+        "planea cómo hacerlo",
+        "diseña una solución",
+        "describe los pasos",
+        "crea un plan de trabajo",
+        "divide esto en tareas",
+        "elabora una propuesta",
+    ),
+    "how": (
+        "how do I do this",
+        "step by step tutorial",
+        "show me how to do it",
+        "walk me through it",
+        "guide me through this",
+        "give me instructions",
+        "cómo hago esto",
+        "tutorial paso a paso",
+        "muéstrame cómo hacerlo",
+        "guíame por esto",
+        "instrúyeme sobre esto",
+        "dame instrucciones",
+    ),
+}
+
+_SPECIALTY_PROTOTYPES: dict[str, tuple[str, ...]] = {
+    "coding": (
+        "write some code",
+        "fix the bug in the code",
+        "refactor this module",
+        "implement the class",
+        "debug this function",
+        "review the code",
+        "escribe código",
+        "arregla el error del código",
+        "refactoriza el módulo",
+        "implementa la clase",
+        "depura esta función",
+        "revisa el código",
+    ),
+    "frontend_ui": (
+        "build the user interface",
+        "style this component",
+        "write the CSS layout",
+        "create the HTML page",
+        "build a React component",
+        "make it responsive",
+        "construye la interfaz de usuario",
+        "estilos de este componente",
+        "escribe el diseño CSS",
+        "crea la página HTML",
+        "componente de React",
+        "hazlo responsive",
+    ),
+    "3d_graphics_svg": (
+        "draw an SVG graphic",
+        "build a 3D model",
+        "render a vector graphic",
+        "animate this shape",
+        "draw the path and shape",
+        "create a 3D scene",
+        "dibuja un gráfico SVG",
+        "construye un modelo 3D",
+        "renderiza un gráfico vectorial",
+        "anima esta figura",
+        "dibuja la ruta y la forma",
+        "crea una escena 3D",
+    ),
+    "math_algorithms": (
+        "solve this equation",
+        "analyze the algorithm complexity",
+        "what is the big O",
+        "sort this list",
+        "compute this formula",
+        "solve the math problem",
+        "resuelve esta ecuación",
+        "analiza la complejidad del algoritmo",
+        "cuál es el orden de complejidad",
+        "ordena esta lista",
+        "calcula esta fórmula",
+        "resuelve el problema de matemáticas",
+    ),
+    "testing_qa": (
+        "write a unit test",
+        "add test coverage",
+        "verify this behavior",
+        "run the quality checks",
+        "write a pytest case",
+        "escribe una prueba unitaria",
+        "agrega cobertura de pruebas",
+        "verifica este comportamiento",
+        "ejecuta los controles de calidad",
+        "escribe un caso de pytest",
+    ),
+    "sql_data": (
+        "write a SQL query",
+        "design the database schema",
+        "join these tables",
+        "migrate the data",
+        "query the database",
+        "build a data pipeline",
+        "escribe una consulta SQL",
+        "diseña el esquema de la base de datos",
+        "une estas tablas",
+        "migra los datos",
+        "consulta la base de datos",
+        "construye un pipeline de datos",
+    ),
+    "translation_i18n": (
+        "translate this text",
+        "localize the strings",
+        "Spanish translation",
+        "internationalize the app",
+        "edit the language file",
+        "traduce este texto",
+        "localiza los textos",
+        "traducción al español",
+        "internacionaliza la aplicación",
+        "edita el archivo de idioma",
+    ),
+    "quick_qa": (
+        "quick question",
+        "short answer please",
+        "one line response",
+        "yes or no answer",
+        "explain briefly",
+        "pregunta rápida",
+        "respuesta corta por favor",
+        "respuesta de una línea",
+        "respuesta de sí o no",
+        "explica brevemente",
+    ),
+}
+
+_COMPLEXITY_PROTOTYPES: dict[str, tuple[str, ...]] = {
+    "simple": (
+        "small change",
+        "one file edit",
+        "simple fix",
+        "single function",
+        "quick tweak",
+        "minor update",
+        "cambio pequeño",
+        "edición de un solo archivo",
+        "arreglo simple",
+        "una sola función",
+        "ajuste rápido",
+        "actualización menor",
+    ),
+    "multi_file": (
+        "refactor across multiple files",
+        "change many modules",
+        "full project change",
+        "touch several files",
+        "large refactor",
+        "system wide update",
+        "refactoriza varios archivos",
+        "cambia muchos módulos",
+        "cambio en todo el proyecto",
+        "modifica varios archivos",
+        "refactorización grande",
+        "actualización de todo el sistema",
+    ),
+}
+
+
+def _normalize(vector: list[float]) -> list[float]:
+    norm = math.sqrt(sum(x * x for x in vector))
+    if norm == 0.0:
+        return list(vector)
+    return [x / norm for x in vector]
+
+
+def _mean(vectors: list[list[float]]) -> list[float]:
+    dim = len(vectors[0])
+    out = [0.0] * dim
+    for vec in vectors:
+        for i in range(dim):
+            out[i] += vec[i]
+    n = len(vectors)
+    return [x / n for x in out]
+
+
+def _dot(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _softmax(sims: dict[str, float], temperature: float = 0.5) -> dict[str, float]:
+    """Temperature-scaled softmax over ``label -> cosine`` into ``[0, 1]``."""
+    labels = list(sims)
+    values = [sims[label] for label in labels]
+    peak = max(values)
+    exps = [math.exp((v - peak) / temperature) for v in values]
+    total = sum(exps)
+    return {label: exps[i] / total for i, label in enumerate(labels)}
+
+
+class Model2VecSemanticRouter(SemanticRouter):
+    """CPU-only static-embedding router backed by ``model2vec``.
+
+    The ``model2vec.StaticModel`` is loaded lazily on the first routed turn and
+    its normalized prototype centroids are precomputed once and cached in
+    memory. All scoring is pure-Python (cosine similarity + softmax) over the
+    model's float vectors, so this class can be unit-tested with a mock model
+    that returns plain lists and no ``numpy`` in the interpreter.
+    """
+
+    def __init__(self, model_name: str = DEFAULT_ROUTER_MODEL, *,
+                 local_files_only: bool = True):
+        self.model_name = model_name
+        self.backend = "model2vec"
+        self.model = model_name
+        self.local_files_only = bool(local_files_only)
+        self._model = None
+        self._centroids: dict[str, dict[str, list[float]]] = {}
+        self._load_error: str | None = None
+
+    # -- loading ------------------------------------------------------------ #
+
+    def _encode(self, model, texts: list[str]) -> list[list[float]]:
+        encoded = model.encode(texts)
+        return [[float(value) for value in row] for row in encoded]
+
+    def _build_centroids(self, model) -> dict[str, dict[str, list[float]]]:
+        centroids: dict[str, dict[str, list[float]]] = {}
+        for domain, prototypes in (
+            ("chat", _CHAT_PROTOTYPES),
+            ("specialty", _SPECIALTY_PROTOTYPES),
+            ("complexity", _COMPLEXITY_PROTOTYPES),
+        ):
+            labels = list(prototypes)
+            phrases = [phrase for label in labels for phrase in prototypes[label]]
+            vectors = self._encode(model, phrases)
+            domain_centroids: dict[str, list[float]] = {}
+            offset = 0
+            for label in labels:
+                count = len(prototypes[label])
+                domain_centroids[label] = _normalize(
+                    _mean(vectors[offset:offset + count]))
+                offset += count
+            centroids[domain] = domain_centroids
+        return centroids
+
+    def _ensure_loaded(self) -> bool:
+        if self._model is not None:
+            return True
+        if self._load_error is not None:
+            return False
+        if not router_available():
+            self._load_error = ("model2vec and/or numpy are not installed; "
+                                "install with: pip install 'pedacito[router]'")
+            return False
+        try:
+            from model2vec import StaticModel  # noqa: PLC0415 - lazy import
+
+            model = StaticModel.from_pretrained(
+                self.model_name, local_files_only=self.local_files_only)
+            self._model = model
+            self._centroids = self._build_centroids(model)
+            return True
+        except Exception as exc:  # noqa: BLE001 - graceful fallback
+            self._load_error = f"{type(exc).__name__}: {exc}"
+            self._model = None
+            return False
+
+    # -- scoring ------------------------------------------------------------ #
+
+    def _score(self, domain: str, vector: list[float]) -> tuple[str, float, dict[str, float]]:
+        sims = {
+            label: _dot(vector, centroid)
+            for label, centroid in self._centroids[domain].items()
+        }
+        probs = _softmax(sims)
+        best = max(sims, key=sims.get)
+        return best, probs[best], probs
+
+    # -- public routing ----------------------------------------------------- #
+
+    def route_chat(self, prompt: str) -> SemanticRouteResult:
+        if not self._ensure_loaded():
+            return SemanticRouteResult(
+                "auto", 0.0, 0.0, self.backend, self.model, {},
+                self._load_error or "router unavailable")
+        started = time.perf_counter()
+        vector = _normalize(self._encode(self._model, [prompt])[0])
+        route, confidence, scores = self._score("chat", vector)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        return SemanticRouteResult(route, confidence, latency_ms, self.backend,
+                                   self.model, scores)
+
+    def route_specialty(self, prompt: str) -> SpecialtyRouteResult:
+        if not self._ensure_loaded():
+            return SpecialtyRouteResult(
+                "", "", 0.0, 0.0, self.backend, self.model, {},
+                self._load_error or "router unavailable")
+        started = time.perf_counter()
+        vector = _normalize(self._encode(self._model, [prompt])[0])
+        specialty, confidence, scores = self._score("specialty", vector)
+        complexity, _, _ = self._score("complexity", vector)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        return SpecialtyRouteResult(specialty, complexity, confidence,
+                                    latency_ms, self.backend, self.model, scores)
+
+
+_RouterFactory = Callable[..., SemanticRouter]
+
+_router_backends: dict[str, _RouterFactory] = {"model2vec": Model2VecSemanticRouter}
+_router_cache: dict[tuple[str, str], SemanticRouter] = {}
+
+
+def router_available() -> bool:
+    """True when ``model2vec`` and ``numpy`` are importable (never imports them)."""
+    return (
+        importlib.util.find_spec("model2vec") is not None
+        and importlib.util.find_spec("numpy") is not None
+    )
+
+
+def register_router_backend(name: str, factory: _RouterFactory) -> None:
+    """Register a backend factory (e.g. an ONNX INT8 build) under ``name``."""
+    _router_backends[name] = factory
+
+
+def reset_router_cache() -> None:
+    """Clear the process-level router cache (for tests and long-lived hosts)."""
+    _router_cache.clear()
+
+
+def get_semantic_router(
+    model_name: str = DEFAULT_ROUTER_MODEL,
+    backend: str = "model2vec",
+    **kwargs,
+) -> SemanticRouter:
+    """Return a cached :class:`SemanticRouter`, keyed by ``(backend, model_name)``.
+
+    Raises :class:`RouterUnavailableError` for an unknown backend; a backend's
+    own constructor may raise the same error when its model cannot be built.
+    """
+    key = (backend, model_name)
+    if key in _router_cache:
+        return _router_cache[key]
+    factory = _router_backends.get(backend)
+    if factory is None:
+        raise RouterUnavailableError(f"unknown router backend {backend!r}")
+    router = factory(model_name=model_name, **kwargs)
+    _router_cache[key] = router
+    return router
+
+
+__all__ = [
+    "DEFAULT_ROUTER_MODEL",
+    "SUPPORTED_ROUTER_MODELS",
+    "ROUTER_MODEL_ALIASES",
+    "SemanticRouteResult",
+    "SpecialtyRouteResult",
+    "SemanticRouter",
+    "RouterUnavailableError",
+    "Model2VecSemanticRouter",
+    "router_available",
+    "register_router_backend",
+    "reset_router_cache",
+    "get_semantic_router",
+]
