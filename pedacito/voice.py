@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import shutil
 import subprocess
+import sys
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,10 @@ from . import safety
 
 VOICE_BACKENDS = ("auto", "faster-whisper", "whisper-cpp", "off")
 MAX_WAV_BYTES = 25 * 1024 * 1024
+
+# Audio-capture libraries checked by `audio_capture_status`, in preference
+# order. None are imported here; only `importlib.util.find_spec` probes them.
+_AUDIO_CAPTURE_LIBS = ("sounddevice", "pyaudio", "soundcard")
 
 
 @dataclass(frozen=True)
@@ -45,6 +50,41 @@ def _whisper_cpp_bin(cfg=None) -> str:
             return str(candidate.resolve())
         return ""
     return shutil.which("whisper-cli") or ""
+
+
+def _audio_capture_backend() -> str:
+    """The first importable audio-capture library, or '' when none is present."""
+    for lib in _AUDIO_CAPTURE_LIBS:
+        if importlib.util.find_spec(lib) is not None:
+            return lib
+    return ""
+
+
+def audio_capture_status() -> tuple[bool, str]:
+    """``(available, detail)`` for OS microphone capture (WP-8109).
+
+    Voice dictation needs a capture wheel on top of the transcription backend:
+    WASAPI on Windows, CoreAudio on macOS (where macOS TCC may block the mic
+    until the terminal is granted Microphone access), and PipeWire/PulseAudio
+    on Linux. The detail names the exact per-OS requirement so a missing mic
+    is never a silent failure.
+    """
+    backend = _audio_capture_backend()
+    if sys.platform == "win32":
+        transport = "WASAPI"
+        hint = ("WASAPI capture needs a PortAudio wheel; "
+                "`pip install sounddevice` (or pyaudio)")
+    elif sys.platform == "darwin":
+        transport = "CoreAudio"
+        hint = ("CoreAudio capture; grant Microphone access to your terminal "
+                "in System Settings > Privacy & Security > Microphone (TCC)")
+    else:
+        transport = "PipeWire/PulseAudio"
+        hint = ("PipeWire/PulseAudio capture via sounddevice (PortAudio); "
+                "ensure pipewire-pulse or pulseaudio is running")
+    if backend:
+        return True, f"capture via {backend} on {transport}; {hint}"
+    return False, f"no audio-capture library installed ({transport}); {hint}"
 
 
 def voice_status(cfg=None) -> VoiceStatus:
@@ -116,4 +156,4 @@ def transcribe_wav(wav_path: Path, cfg=None, *, language: str | None = None,
 
 
 __all__ = ["VOICE_BACKENDS", "VoiceStatus", "TranscriptionResult",
-           "voice_status", "transcribe_wav"]
+           "voice_status", "transcribe_wav", "audio_capture_status"]

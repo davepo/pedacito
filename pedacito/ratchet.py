@@ -29,10 +29,12 @@ costs the bytes of a real copy per step; `auto_keep_checkpoints` /
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import shutil
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
@@ -173,6 +175,11 @@ def _reflink(src: Path, dst: Path) -> bool:
     snapshot, but the filesystem may share extents until a write. Unsupported
     filesystems (or any non-Linux platform) fall back to ``copy2``. Windows has
     no stdlib reflink and is never attempted here.
+
+    ``PermissionError``, ``EXDEV`` (cross-device), ``ENOTSUP``/``EOPNOTSUPP``
+    (filesystem without reflink) and any other ``OSError`` are treated as "no
+    reflink available" and the partial destination is removed so the caller's
+    ``copy2`` fallback starts from a clean slate.
     """
     if os.name == "nt":
         return False
@@ -181,20 +188,72 @@ def _reflink(src: Path, dst: Path) -> bool:
     except ImportError:                      # pragma: no cover - non-POSIX
         return False
     _FICLONE = 0x40049409
+    ok = False
     try:
         with open(src, "rb") as sf:
             with open(dst, "wb") as df:
                 try:
                     fcntl.ioctl(df.fileno(), _FICLONE, sf.fileno())
+                    ok = True
                 except OSError:
-                    return False
-        return dst.stat().st_size == src.stat().st_size
+                    ok = False
+        if ok:
+            ok = dst.stat().st_size == src.stat().st_size
     except OSError:
+        ok = False
+    if not ok:
         try:
             dst.unlink()
         except OSError:
             pass
+    return ok
+
+
+def _transient_copy_error(exc: BaseException) -> bool:
+    """True when a snapshot copy failure is transient and worth one retry.
+
+    Windows `ERROR_SHARING_VIOLATION` (`WinError 32`) means another process
+    (a formatter, a hook, a test) holds the source open for a moment; a stale
+    inode (`ESTALE`), a busy device (`EBUSY`) or a briefly-locked file
+    (`EACCES`/`EPERM` on some network filesystems) are the POSIX analogues.
+    Permanent failures (`EXDEV`, `ENOTSUP`/`EOPNOTSUPP`, `ENOENT`, a real
+    permission denial) are NOT retried here -- they fall straight through to
+    the honest "unreadable" report instead of stalling the checkpoint.
+    """
+    if not isinstance(exc, OSError):
         return False
+    winerror = getattr(exc, "winerror", None)
+    if winerror == 32:                       # ERROR_SHARING_VIOLATION
+        return True
+    err = getattr(exc, "errno", None)
+    return err in (errno.EBUSY, errno.ESTALE, errno.EAGAIN)
+
+
+_COPY_RETRIES = 3
+_COPY_RETRY_DELAY = 0.01
+
+
+def _copy2_robust(src: Path, dst: Path) -> None:
+    """`shutil.copy2` with a bounded retry on transient sharing violations.
+
+    NTFS/APFS/ext4 lock and permission differences surface as `WinError 32`
+    (Windows) or `EBUSY`/`ESTALE`/`EAGAIN` (POSIX). A single in-flight writer
+    must not turn the green ratchet's snapshot into a failure, so a transient
+    error is retried a few times with a short backoff; a permanent error still
+    raises and is reported honestly by the caller.
+    """
+    last: OSError | None = None
+    for attempt in range(_COPY_RETRIES + 1):
+        try:
+            shutil.copy2(str(src), str(dst))
+            return
+        except OSError as exc:
+            last = exc
+            if not _transient_copy_error(exc) or attempt >= _COPY_RETRIES:
+                raise
+            time.sleep(_COPY_RETRY_DELAY * (attempt + 1))
+    assert last is not None  # pragma: no cover - unreachable
+    raise last
 
 
 def _verify_independent_inode(src: Path, dst: Path) -> None:
@@ -236,7 +295,7 @@ def _snapshot_file(src: Path, dst: Path) -> str:
     except OSError:
         mode = "copy"
     if mode != "reflink":
-        shutil.copy2(str(src), str(dst))
+        _copy2_robust(src, dst)
     _verify_independent_inode(src, dst)
     return mode
 

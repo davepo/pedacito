@@ -28,6 +28,7 @@ __all__ = [
     "LINUX_QT_BACKENDS",
     "LINUX_GTK_BACKENDS",
     "probe_linux_backend",
+    "preflight_desktop",
     "desktop_available",
     "last_launch_error",
     "DesktopBridge",
@@ -109,6 +110,69 @@ def desktop_available() -> tuple[bool, str]:
     except Exception as exc:  # a broken install: treat as unavailable
         return False, f"pywebview failed to import: {exc}"
     return True, ""
+
+
+_WEBVIEW2_RUNTIME_CLSID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+
+
+def _webview2_runtime_available() -> bool:
+    """True when the Microsoft Edge WebView2 Evergreen Runtime is installed.
+
+    Only meaningful on Windows (WebView2 is pywebview's Windows backend);
+    other platforms return True so the preflight is never wrongly refused.
+    The check reads the WebView2 Runtime CLSID from HKLM (both registry views)
+    and HKCU, exactly where the Evergreen installer registers itself.
+    """
+    if sys.platform != "win32":
+        return True
+    try:
+        import winreg
+    except ImportError:                      # pragma: no cover - non-Windows
+        return True
+    for hive, view in ((winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_64KEY),
+                       (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY),
+                       (winreg.HKEY_CURRENT_USER, 0)):
+        for base in (r"SOFTWARE\Microsoft\EdgeUpdate\Clients",
+                     r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients"):
+            try:
+                key = winreg.OpenKey(
+                    hive, f"{base}\\{_WEBVIEW2_RUNTIME_CLSID}", 0,
+                    winreg.KEY_READ | view)
+                winreg.CloseKey(key)
+                return True
+            except OSError:
+                continue
+    return False
+
+
+def preflight_desktop() -> tuple[bool, str]:
+    """Honest per-OS preflight for the native desktop shell (WP-8109).
+
+    Linux reuses ``desktop_available`` (Qt/GTK backend probe); Windows
+    additionally checks the WebView2 Evergreen Runtime; macOS relies on the
+    bundled WKWebView. Returns ``(available, reason)`` with an actionable
+    reason on failure.
+    """
+    if not _find_spec("webview"):
+        return False, (
+            "pywebview is not installed; install it with "
+            "`pip install \"pedacito[desktop]\"`")
+    if sys.platform.startswith("linux"):
+        backend, detail = probe_linux_backend()
+        if backend is None:
+            return False, detail or _linux_missing_backend_reason()
+        return True, f"Linux {backend} backend detected"
+    if sys.platform == "win32":
+        if not _webview2_runtime_available():
+            return False, (
+                "the Microsoft Edge WebView2 Evergreen Runtime is not "
+                "installed; download it from "
+                "https://developer.microsoft.com/microsoft-edge/webview2/ "
+                "(or `winget install Microsoft.EdgeWebView2Runtime`)")
+        return True, "Windows WebView2 runtime detected"
+    if sys.platform == "darwin":
+        return True, "macOS WKWebView ships with the OS"
+    return False, f"no desktop shell is supported on {sys.platform!r}"
 
 
 def _active_window(webview: Any):
@@ -920,6 +984,23 @@ def _enable_linux_context_menu(window: Any) -> bool:
         return configured
     except Exception:
         return False
+
+
+def _enable_macos_context_menu(window: Any) -> bool:
+    """Record macOS WKWebView context-menu parity.
+
+    WKWebView ships a native Cut/Copy/Paste/Select All context menu and
+    pywebview does not suppress it on macOS, so there is nothing to re-enable;
+    DevTools is likewise unreachable through WKWebView's default menu. Returns
+    True to record that the parity step was applied.
+    """
+    if window is None:
+        return False
+    try:
+        window._pedacito_macos_ctx_enabled = True
+    except Exception:
+        pass
+    return True
 
 
 def _find_windows_webview2(window: Any) -> Any:
@@ -1734,6 +1815,8 @@ def launch(server, url: str, *, project: str | None = None,
         _enable_windows_context_menu(window)
     elif sys.platform.startswith("linux") and not debug:
         _enable_linux_context_menu(window)
+    elif sys.platform == "darwin" and not debug:
+        _enable_macos_context_menu(window)
 
     def _on_started(win: Any = None) -> None:
         target = window if win is None else win
@@ -1743,6 +1826,8 @@ def launch(server, url: str, *, project: str | None = None,
             _enable_linux_context_menu(target)
         elif sys.platform == "win32" and not debug:
             _enable_windows_context_menu(target)
+        elif sys.platform == "darwin" and not debug:
+            _enable_macos_context_menu(target)
 
     # Serve HTTP on a daemon thread so the main thread is free for WebView.
     serve_thread = threading.Thread(
