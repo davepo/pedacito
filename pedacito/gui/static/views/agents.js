@@ -160,7 +160,7 @@ function serversDialog() {
       // keep the registry visible instead of blanking the dialog.
       if (!(j.servers || []).length) return;
     } else if (!j.detail) {
-      status.textContent = _memText(j.memory || {});
+      status.textContent = j.hardware_label || _memText(j.memory || {});
     }
     const rows = j.servers || [];
     if (!rows.length) {
@@ -169,7 +169,8 @@ function serversDialog() {
       return;
     }
     rows.forEach((s) => {
-      const loaded = s.loaded_models || [];
+      const loaded = (Array.isArray(s.all_models_loaded)
+        ? s.all_models_loaded : s.loaded_models) || [];
       const loading = s.loading_models || [];
       const available = (s.models || []).filter(
         (m) => loaded.indexOf(m) < 0 && loading.indexOf(m) < 0);
@@ -193,6 +194,12 @@ function serversDialog() {
           h('b', { text: serverTitle(s) }),
           h('span', { class: 'tag' + (s.online ? ' act' : ''), text: s.online ? 'online' : 'offline' }),
           h('span', { class: 'tag', text: s.kind || 'custom' }),
+          (j.remote_hardware_unknown && s.remote === true) ? h('span', {
+            class: 'tag',
+            title: PDC.t('gui.servers.hardware_unknown', null,
+              'remote server: hardware unknown'),
+            text: PDC.t('gui.servers.hardware_unknown', null,
+              'remote server: hardware unknown') }) : null,
           s.auth_required === true ? h('span', {
             class: 'tag warn',
             text: PDC.t('gui.servers.auth_required', null, 'API key required') }) : null,

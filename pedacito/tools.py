@@ -7149,16 +7149,30 @@ def tool_generate_image(index, cfg, prompt: str, file: str = "",
     policy_err = _policy_denied(cfg, "write", target_rel, root=index.root)
     if policy_err:
         return policy_err
+    cancel_event = None
+    try:
+        from . import session_ctx
+        sess = session_ctx.current_session()
+        if sess is not None:
+            cancel_event = getattr(sess, "cancel_event", None)
+    except Exception:
+        cancel_event = None
+    if cancel_event is None:
+        cancel_event = getattr(cfg, "_cancel_event", None)
     try:
         result = imagegen.generate_image(
-            cfg, prompt, output_path=(file or None), size=size, root=root)
+            cfg, prompt, output_path=(file or None), size=size, root=root,
+            cancel_event=cancel_event)
     except imagegen.ImageGenError as exc:
         return f"ERROR: generate_image failed: {exc}"
     except security.SecurityError as exc:
         return f"ERROR: generate_image refused the output path: {exc}"
-    return (f"Generated image saved to {result['rel_path']} "
-            f"({result.get('format', 'bin')}, {result.get('width', 0)}x"
-            f"{result.get('height', 0)}, {result.get('bytes', 0)} bytes).")
+    summary = (f"Generated image saved to {result['rel_path']} "
+               f"({result.get('format', 'bin')}, {result.get('width', 0)}x"
+               f"{result.get('height', 0)}, {result.get('bytes', 0)} bytes).")
+    if result.get("vram_handoff"):
+        summary += f" {result['vram_handoff']}."
+    return summary
 
 
 def _spill_hosted_observation(cfg, action: str, text: str) -> str:
