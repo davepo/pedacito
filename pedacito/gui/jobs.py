@@ -11,6 +11,7 @@ answered in the chat, and reviews are signed off in the page.
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import re
 import threading
@@ -433,7 +434,9 @@ def stop_job() -> bool:
                 event.set()
             except Exception:
                 pass
-        client = getattr(job, "client", None) or STATE.client
+        # WP-8102 (F10): only the job's own client is signalled -- never fall
+        # back to STATE.client, which a concurrent tab's job may be using.
+        client = getattr(job, "client", None)
         if client is not None and hasattr(client, "cancel_event"):
             try:
                 client.cancel_event = event
@@ -599,6 +602,10 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
     if cfg is not None and cfg is STATE.cfg:
         cfg = session_ctx.clone_config(cfg)
         p.cfg = cfg
+    # WP-8102: isolate the shared client per job so concurrent tabs never
+    # clobber each other's cancel_event / cfg / stream_callback.
+    client = _isolated_client(client, cfg)
+    p.client = client
     sess = session_ctx.current_session()
     if sess is not None:
         with sess._lock:
@@ -612,6 +619,8 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
     saved_client_cfg = getattr(client, "cfg", _MISSING)
     agent = getattr(p, "agent", None)
     saved_agent_cfg = getattr(agent, "cfg", _MISSING) if agent is not None else _MISSING
+    saved_agent_client = (getattr(agent, "client", _MISSING)
+                          if agent is not None else _MISSING)
     try:
         client.cancel_event = job.cancel_event
     except Exception:
@@ -627,6 +636,14 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
                 agent.cfg = cfg
             except Exception:
                 pass
+    # WP-8102: the agent's answer step reads `agent.client` (not the passed
+    # client), so re-point it at the per-job client for this run or the shared
+    # agent would stream/cancel through the shared STATE.client.
+    if agent is not None and saved_agent_client is not _MISSING:
+        try:
+            agent.client = client
+        except Exception:
+            pass
     client.stream_callback = feed.token
     elog = events_mod.get(root, cfg)
     bus = sess.event_bus if sess is not None else None
@@ -685,6 +702,11 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
                     agent.cfg = saved_agent_cfg
                 except Exception:
                     pass
+            if agent is not None and saved_agent_client is not _MISSING:
+                try:
+                    agent.client = saved_agent_client
+                except Exception:
+                    pass
             if bus is not None and bus_listener is not None:
                 bus.remove_listener(bus_listener)
             else:
@@ -699,11 +721,60 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
                     cfg.__dict__[k] = v
 
         _uninterruptible(_restore_session)
+        # WP-8102 (F11): release the per-job client's transport session so a
+        # long-lived GUI never leaks socket pools. Never touches STATE.client.
+        _uninterruptible(_close_client, client)
         if held:
             _uninterruptible(workspace.release_lock, root)
 
 
 _MISSING = object()
+
+
+def _close_client(client) -> None:
+    """Best-effort close of a per-job client (release its transport session and
+    any in-flight response). Works for the real ``LLMClient`` (which has a
+    ``close()``) and for test doubles that only expose a ``_session``."""
+    if client is None:
+        return
+    close = getattr(client, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+        return
+    sess = getattr(client, "_session", None)
+    if sess is not None:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+
+def _isolated_client(client, cfg=None):
+    """WP-8102: a per-job client instance.
+
+    Concurrent tabs share one ``STATE.client``; mutating its ``cancel_event``,
+    ``cfg`` and ``stream_callback`` for one job clobbered a sibling tab's job.
+    Constructing a fresh instance of the same class (passing the run's config)
+    isolates every run-scoped slot, and keeps a test double that tracks
+    instances in ``__init__`` working. Falls back to a shallow copy (with its
+    own ``_cancel`` token and run-scoped slots) when the class cannot be
+    constructed from a bare config."""
+    if client is None:
+        return None
+    cfg = cfg if cfg is not None else getattr(client, "cfg", None)
+    try:
+        return type(client)(cfg)
+    except Exception:
+        c = copy.copy(client)
+        c._cancel = threading.Event()
+        c._active_response = None
+        c._active_reservation = None
+        c.cancel_event = None
+        c.stream_callback = None
+        return c
 
 
 def _project(need_index: bool = True) -> SimpleNamespace:
@@ -1630,6 +1701,10 @@ def run_task(job: Job, opts: dict) -> None:
         cfg.creative_mode = bool(opts.get("creative"))
     try:
         with session(p, job, interactive=True, lock=apply) as feed:
+            # WP-8102: session() installed a per-job client on `p`; use it (not
+            # the shared client captured above) so streaming/cancel/stats are
+            # this job's alone.
+            client = p.client
             if opts.get("reindex"):
                 _refresh_index(p)
                 p.agent.index = STATE.idx
@@ -1931,6 +2006,7 @@ def run_auto(job: Job, opts: dict) -> None:
         cfg._task_images = list(images)
     try:
         with session(p, job, interactive=False, lock=apply) as feed:
+            client = p.client      # per-job client installed by session()
             client.warmup()
             code = cli_mod._cmd_auto(ns, cfg, client, STATE.idx, root)
             feed.end_stream()
@@ -2060,6 +2136,7 @@ def run_new(job: Job, opts: dict) -> None:
     spec = scaffold.load_spec(prompt=spec_text, max_chars=cfg.max_spec_chars)
     p = SimpleNamespace(cfg=cfg, client=client, root=target)
     with session(p, job, interactive=False, lock=False) as feed:
+        client = p.client          # per-job client installed by session()
         client.warmup()
         if images:
             cfg._task_images = list(images)

@@ -539,6 +539,11 @@ def run_parallel_subagents(
                 # Re-point the child's policy at the worktree root.
                 child.policy = _narrow_policy_for_root(parent_ctx, spec,
                                                        handle.path)
+                # WP-8102: re-root the child's index onto the isolated worktree
+                # (following daemon's `_re_root_index`) so parallel `general`
+                # workers never read/write the parent project's Index.
+                child.idx = _re_root_index(getattr(child, "idx", None),
+                                           handle.path)
             with session_ctx.use_session(child):
                 outcome = run(child, spec)
             if outcome is None:
@@ -580,6 +585,24 @@ def run_parallel_subagents(
     with ContextThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(_run_one, ordered))
     return results
+
+
+def _re_root_index(idx: Any, root: Path) -> Any:
+    """A fresh `Index` rooted at `root` cloning the parent index's chunks and
+    metadata (mirrors `daemon.Daemon._re_root_index`) so a parallel `general`
+    worktree subagent reads/writes the isolated checkout's `.pedacito/index.db`,
+    never the parent project's."""
+    from .index import Index
+    if idx is None:
+        return Index(root, [])
+    return Index(
+        root,
+        list(getattr(idx, "chunks", []) or []),
+        dict(getattr(idx, "file_summaries", None) or {}),
+        dict(getattr(idx, "file_hashes", None) or {}),
+        dict(getattr(idx, "file_stats", None) or {}),
+        dict(getattr(idx, "file_imports", None) or {}),
+    )
 
 
 def _narrow_policy_for_root(
