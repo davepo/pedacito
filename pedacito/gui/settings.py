@@ -235,7 +235,7 @@ def _choices(name: str) -> list[str] | None:
     if name == "json_mode":
         return ["schema", "object"]
     if name == "tool_mode":
-        return ["grammar", "native"]
+        return ["grammar", "native", "plain"]
     if name == "edit_style":
         return ["quote", "anchor"]
     if name == "tier":

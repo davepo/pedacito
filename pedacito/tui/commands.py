@@ -2042,7 +2042,14 @@ class CommandsMixin:
             "ON" if getattr(self.cfg, "creative_mode", False)
             else ("auto" if getattr(self.cfg, "creative_auto", True) else "off")
         )
-        route_val = "ON" if getattr(self.cfg, "auto_route_specialties", False) else "OFF"
+        # WP-8106: show "ON (local only)" when delegation stays on local
+        # profiles (auto_route_allow_hosted off), so the status is honest about
+        # whether a cloud profile can be delegated to.
+        if getattr(self.cfg, "auto_route_specialties", False):
+            route_val = ("ON" if getattr(self.cfg, "auto_route_allow_hosted",
+                                         False) else "ON (local only)")
+        else:
+            route_val = "OFF"
         think_val = "off" if getattr(self.cfg, "disable_thinking", False) else "on"
         effort_val = getattr(self.cfg, "reasoning_effort", "default") or "default"
         streams_val = getattr(self.cfg, "max_concurrency", 0) or "auto"

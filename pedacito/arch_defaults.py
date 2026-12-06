@@ -643,7 +643,10 @@ def recommended_temperatures(entry: dict, *, thinking_enabled: bool = False,
 
 def arch_context_tokens(entry: dict, info: dict, vram_gb: int = 0,
                         size_bytes: int = 0, *,
-                        is_local_moe: bool = False) -> int:
+                        is_local_moe: bool = False,
+                        k_cache_quant: str = "",
+                        v_cache_quant: str = "",
+                        kv_cache_bytes_per_token: int = 0) -> int:
     """The recommended window capped by what the machine can actually hold:
     the server's reported context length and the VRAM KV-cache estimate
     (the same `auto_fit` window). A missing signal simply does not cap.
@@ -651,7 +654,12 @@ def arch_context_tokens(entry: dict, info: dict, vram_gb: int = 0,
     For tiered `local-moe` servers (Strata/Avalon), weights spill across DDR5
     and the server explicitly advertises its configured `max_context` (often
     64k–131k): trust the server's reported window instead of shrinking it down
-    to a dense-GPU 32k architecture preset or GPU-only VRAM cap."""
+    to a dense-GPU 32k architecture preset or GPU-only VRAM cap.
+
+    WP-8106: the K/V cache hints (`k_cache_quant`, `v_cache_quant`,
+    `kv_cache_bytes_per_token`) are forwarded to `hardware_context_tokens` so
+    the calibrated window matches `auto_fit` and `profiler.py` instead of
+    assuming an f16 cache."""
     from .config import hardware_context_tokens
     ctx = int(entry.get("context_tokens") or 8192)
     server = int((info or {}).get("context_length")
@@ -663,7 +671,10 @@ def arch_context_tokens(entry: dict, info: dict, vram_gb: int = 0,
     if server > 0:
         ctx = min(ctx, server)
     if vram_gb and size_bytes:
-        fits = hardware_context_tokens(int(vram_gb), int(size_bytes))
+        fits = hardware_context_tokens(
+            int(vram_gb), int(size_bytes),
+            str(k_cache_quant or ""), str(v_cache_quant or ""),
+            int(kv_cache_bytes_per_token or 0))
         if fits > 0:
             ctx = min(ctx, fits)
     return max(1024, ctx)

@@ -452,7 +452,7 @@ def test_reasoning_override_group_keys_exist_in_schema():
     assert by["disable_thinking"]["type"] == "bool"
     assert by["step_reasoning_first"]["type"] == "bool"   # None = card decides
     assert by["prompt_pack"]["choices"] == ["", "tiny", "small", "full"]
-    assert by["tool_mode"]["choices"] == ["grammar", "native"]
+    assert by["tool_mode"]["choices"] == ["grammar", "native", "plain"]
     assert by["edit_style"]["choices"] == ["quote", "anchor"]
 
 

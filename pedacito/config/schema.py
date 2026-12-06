@@ -889,18 +889,10 @@ class Config:
     # local-only; a server without the slot API is silently skipped. Off by
     # default, so default behavior and cold-import latency are unchanged.
     kv_cache_persist: bool = False
-    # Draft model for speculative decoding (--model-draft on llama.cpp,
-    # --draft-model on MLX-LM, --speculative-model on vLLM). Empty = off. The
-    # draft is only used when it fits VRAM beside the target (see
-    # pedacito/inference_opt.check_speculative_fit).
-    draft_model: str = ""
-    # Profile (or server label) whose endpoint serves `draft_model`; empty =
-    # the active endpoint.
-    draft_profile: str = ""
-    # Prefix-affinity routing (opt-in): prefer the warm local server already
-    # holding the best-matching prompt prefix (inference_opt
-    # select_prefix_affinity_server). Off by default.
-    prefix_affinity_routing: bool = False
+    # WP-8106: `draft_model`, `draft_profile` and `prefix_affinity_routing`
+    # were removed -- no runtime path ever read them (the inference_opt
+    # helpers take explicit arguments). Old files keep loading: the loader
+    # accepts and ignores the retired keys (RETIRED_FIELDS).
     # Circuit breaker for repeated transport/server failures. After
     # `circuit_failures` consecutive failures (timeouts, dropped streams, 5xx;
     # not rate limits, context overflows, or 4xx requests) calls fail fast for
@@ -1168,19 +1160,11 @@ class Config:
     notify_webhook_events: list[str] = field(
         default_factory=lambda: ["done", "failed", "permission", "budget"])
 
-    # --- Local scheduler and file watcher (WP-4202C) -------------------------
-    # `pdc schedule` local cron tasks. Each entry is a table with id/cron/
-    # project/task/mode/max_cost_usd/max_minutes/enabled. Runs `pedacito ask`
-    # on your behalf (worktree-isolated, D14 sandbox-gated and budget-capped),
-    # so this is an execution setting: a project's own `.pedacito.toml` cannot
-    # set it until `pedacito trust`.
-    schedules: list[dict] = field(default_factory=list)
-    # `pdc watch` debounced file-triggered tasks. Each entry is a table with
-    # id/project/patterns/ignore/task/debounce_ms/max_cost_usd/max_minutes.
-    # Runs `pedacito ask` when matched files change, under the same worktree
-    # isolation, D14 sandbox gate and budget cap, so this is an execution
-    # setting: a project's own `.pedacito.toml` cannot set it until trust.
-    watch_rules: list[dict] = field(default_factory=list)
+    # WP-8106: the `schedules` and `watch_rules` config fields were removed.
+    # The scheduler and watcher persist their own stores (`schedules.json`,
+    # CLI-built watch rules) and never read these fields; configure them with
+    # `pdc schedule add` / `pdc watch`. Old files keep loading: the loader
+    # accepts and ignores the retired keys (RETIRED_FIELDS).
 
     # --- Verification and tests ----------------------------------------------
     # Check an edit reply before/while applying it: "off", "deterministic"
@@ -1502,6 +1486,15 @@ _RUNTIME_ONLY_FIELDS = ("safe_mode",)
 # Public spelling of the runtime-only list (WP-5001A schema module).
 RUNTIME_ONLY_FIELDS = _RUNTIME_ONLY_FIELDS
 
+# WP-8106: settings removed because no runtime path ever read them. The
+# loader accepts and ignores them so an existing config file keeps loading;
+# they are not Config fields and never reach a runtime reader.
+#   schedules / watch_rules  -> `pdc schedule` / `pdc watch` own their stores
+#   draft_model / draft_profile / prefix_affinity_routing -> the
+#       inference_opt helpers take explicit arguments, never these fields
+RETIRED_FIELDS = ("schedules", "watch_rules", "draft_model", "draft_profile",
+                  "prefix_affinity_routing")
+
 
 _ALIASES = {
     "vram": "vram_gb",
@@ -1797,7 +1790,6 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                 "permission_relay_channels", "permission_relay_timeout_s",
                 "workspace_roots", "workspace_manifest",
                 "allowed_read_roots",
-               "schedules", "watch_rules",
                "remote_allow", "remote_token_ttl_s", "remote_read_only",
                "whisper_cpp_bin")
 

@@ -562,6 +562,7 @@ class RunTelemetry:
         self.seconds = 0.0
         self.model = ""
         self.provider = ""
+        self.hosted_calls = 0
 
     def note(self, rec: dict) -> None:
         with self._lock:
@@ -571,6 +572,8 @@ class RunTelemetry:
             self.total_tokens += int(rec.get("total_tokens") or 0)
             self.reasoning_tokens += int(rec.get("reasoning_tokens") or 0)
             self.seconds += float(rec.get("seconds") or 0.0)
+            if rec.get("hosted"):
+                self.hosted_calls += 1
             if rec.get("model"):
                 self.model = str(rec["model"])
             if rec.get("provider"):
@@ -588,7 +591,8 @@ class RunTelemetry:
                     "elapsed_s": round(self.seconds, 3),
                     "tok_per_sec": round(tok_s, 1),
                     "model": self.model,
-                    "provider": self.provider}
+                    "provider": self.provider,
+                    "hosted_calls": self.hosted_calls}
 
 
 _CURRENT_RUN: contextvars.ContextVar[RunTelemetry | None] = (
@@ -678,6 +682,9 @@ def run_line(summary: dict) -> str:
     pt = int(summary.get("prompt_tokens") or 0)
     ct = int(summary.get("completion_tokens") or 0)
     bits = [f"{int(summary['calls'])} calls", f"{pt:,} in / {ct:,} out"]
+    # WP-8106: always report hosted_calls (0 for a local-only run) so a run
+    # summary makes the local/hosted split explicit.
+    bits.append(f"hosted_calls={int(summary.get('hosted_calls') or 0)}")
     total = int(summary.get("total_tokens") or 0)
     reasoning = int(summary.get("reasoning_tokens") or 0)
     if total or reasoning:

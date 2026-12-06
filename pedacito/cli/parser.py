@@ -322,6 +322,10 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_conf.add_argument("--dry-run", action="store_true",
                         help="with --upgrade: show which new options would be "
                              "added without writing")
+    p_conf.add_argument("--resolved", action="store_true",
+                        help="show the post-auto-fit token budgets and which "
+                             "were set by an explicit config value vs the "
+                             "model card (use with --profile NAME)")
     p_conf.add_argument("--root", default=None)
     p_conf.add_argument("--profile", metavar="NAME")
     p_conf.add_argument("paths", nargs="*", default=["."], help=argparse.SUPPRESS)
@@ -686,7 +690,16 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     p_ask = sub.add_parser("ask", help=t("cli.cmd.ask"),
                            description=t("cli.cmd.ask_desc"))
     _add_common(p_ask)
-    p_ask.add_argument("-t", "--task", required=True, help=t("cli.opt.task"))
+    p_ask.add_argument("-t", "--task", default=None, help=t("cli.opt.task"))
+    p_ask.add_argument("--task-file", dest="task_file", metavar="PATH",
+                       default=None,
+                       help="read the task text from this file instead of "
+                            "-t (a UTF-8 .md/.txt); '-' reads stdin. Avoids "
+                            "PowerShell quoting failures on long tasks")
+    p_ask.add_argument("--quiet", action="store_true",
+                       help="suppress the post-task telemetry ribbon (same as "
+                            "PEDACITO_TELEMETRY=off); routine hints stay off "
+                            "stderr so pipelines do not raise NativeCommandError")
     p_ask.add_argument("--apply", action="store_true", help=t("cli.opt.apply"))
     p_ask.add_argument("--review", action="store_true",
                        help=t("cli.opt.review"))

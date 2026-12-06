@@ -2479,6 +2479,13 @@ class LLMClient:
             row["cached_tokens"] += cached
             row["cache_write_tokens"] += written
             row["cost"] = float(row.get("cost", 0.0) or 0.0) + cost
+        # WP-8106: mark whether this call went to a hosted (remote) endpoint so
+        # the run summary can report hosted_calls (0 for a local-only run).
+        try:
+            from ..config import is_hosted as _cfg_is_hosted
+            _hosted_call = bool(_cfg_is_hosted(self.cfg))
+        except Exception:
+            _hosted_call = False
         record = {"site": site, "prompt_tokens": pt, "completion_tokens": ct,
                   "total_tokens": total, "reasoning_tokens": reasoning,
                   "cached_tokens": cached, "cache_write_tokens": written,
@@ -2486,6 +2493,7 @@ class LLMClient:
                   "tok_per_sec": round(self.last_tok_per_s, 1),
                   "cost": round(cost, 6), "model": self.cfg.model,
                   "provider": self.provider_label(),
+                  "hosted": _hosted_call,
                   "finish": self.last_finish_reason}
         try:
             from .. import prompt_inspect

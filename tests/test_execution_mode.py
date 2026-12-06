@@ -80,7 +80,6 @@ def test_explicit_modes_pass_through_unchanged(mode):
 @pytest.mark.parametrize("kw", [
     dict(base_url="https://api.deepseek.com/v1"),      # hosted endpoint
     dict(active_tier="hosted"),                        # hosted tier
-    dict(json_mode="object"),                          # hosted-only mode
     dict(_hosted_server=True),                         # detected hosted
     dict(model="qwen35b-a3b"),                         # local-MoE pattern
     dict(provider="strata"),                           # local-MoE runtime
@@ -88,6 +87,14 @@ def test_explicit_modes_pass_through_unchanged(mode):
 ])
 def test_auto_picks_interleaved_for_hosted_and_local_moe(kw):
     assert config_mod.resolve_execution_mode(_ns(**kw)) == "interleaved"
+
+
+def test_auto_json_mode_object_on_local_stays_two_phase():
+    # WP-8106: json_mode="object" is no longer a hosted signal, so a local
+    # loopback server using JSON-object mode stays local (two_phase), not
+    # interleaved.
+    assert config_mod.resolve_execution_mode(
+        _ns(json_mode="object")) == "two_phase"
 
 
 @pytest.mark.parametrize("model", [

@@ -235,8 +235,12 @@ class RenderMixin:
         dirty = bool(state.get("dirty") or state.get("untracked")
                      or state.get("conflicts"))
         scout = str(getattr(self.cfg, "scout_profile", "") or "none")
-        routing = "ON" if getattr(self.cfg, "auto_route_specialties",
-                                  False) else "OFF"
+        # WP-8106: "ON (local only)" when delegation stays on local profiles.
+        if getattr(self.cfg, "auto_route_specialties", False):
+            routing = ("ON" if getattr(self.cfg, "auto_route_allow_hosted",
+                                       False) else "ON (local only)")
+        else:
+            routing = "OFF"
         sidebar = "on" if (self.sidebar and width >= 100) else "off"
         project = self.root.name or str(self.root)
         sep = self._style("\u2502", "muted")
@@ -284,7 +288,7 @@ class RenderMixin:
             btw_tag = "[btw \u2022]"
             btw_badge = f" {sep} {self._style(btw_tag, 'accent', bold=True)}"
         line2 = (f" {self._style(line2_auto_route + ':', 'muted')} "
-                 f"{self._style(routing, 'success' if routing == 'ON' else 'muted')} "
+                 f"{self._style(routing, 'success' if routing.startswith('ON') else 'muted')} "
                  f"{sep} {self._style(line2_scout + ':', 'muted')} "
                  f"{self._style(scout, 'text')} "
                  f"{sep} {self._style('git:', 'muted')} "

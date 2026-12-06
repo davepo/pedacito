@@ -346,10 +346,9 @@ nuestra, y se deja en paz.
 
 ## Caché KV de prefijo persistente y decodificación especulativa
 
-Tres aceleraciones optativas se apoyan en las claves de inferencia local anteriores, y todas
-quedan desactivadas hasta que las actives (`kv_cache_persist = false`, `draft_model = ""`
-y `prefix_affinity_routing = false` por defecto), de modo que una instalación predeterminada se
-comporta exactamente igual que antes:
+La aceleración optativa que se apoya en las claves de inferencia local anteriores
+queda desactivada hasta que la actives (`kv_cache_persist = false` por defecto), de modo que
+una instalación predeterminada se comporta exactamente igual que antes:
 
 - `kv_cache_persist = true` pide a un servidor llama.cpp que guarde su caché KV del slot
   (`POST /slots/{id}?action=save`) bajo un nombre de archivo derivado del SHA-256 del prefijo
@@ -358,13 +357,13 @@ comporta exactamente igual que antes:
   arranca en caliente reproduciendo el prefijo de mapa/tarea en caché en lugar de
   re-prefillarlo. Cada llamada está limitada en el tiempo y es de mejor esfuerzo: un servidor
   sin la API de slots se omite en silencio.
-- `draft_model` (con un `draft_profile` opcional que nombra el perfil o servidor que lo
-  sirve) activa la decodificación especulativa: un modelo borrador pequeño propone tokens que
-  el objetivo verifica. Pedacito comprueba que el borrador cabe en VRAM junto al objetivo antes
-  de usarlo, y registra un evento de telemetría de tasa de aceptación a partir de los timings
-  `draft_n` / `draft_n_accepted` de llama.cpp.
-- `prefix_affinity_routing = true` prefiere el servidor local cálido que ya conserva el prefijo
-  de prompt que mejor coincide cuando más de un servidor sirve un modelo.
+
+> **Retiradas en v0.8.1 (WP-8106):** las claves de configuración `draft_model`,
+> `draft_profile` y `prefix_affinity_routing` se eliminaron porque ninguna ruta de
+> ejecución las leía. Los ayudantes de decodificación especulativa y afinidad de
+> prefijo en `pedacito/inference_opt.py` siguen disponibles como funciones de
+> biblioteca que reciben argumentos explícitos. Los archivos de configuración
+> antiguos siguen cargando: las claves retiradas se aceptan y se ignoran.
 
 `pedacito profile --advise` imprime las banderas de servidor conscientes del hardware con las
 que debería ejecutarse el modelo activo — la descarga de capas `-ngl`, la cuantización KV
@@ -552,28 +551,21 @@ notify_webhook_events = ["failed", "permission"]
 ## Programador local y vigilante de archivos (`schedules`, `watch_rules`)
 
 `pedacito schedule` ejecuta tareas cron locales y `pedacito watch` ejecuta una
-tarea cuando cambian archivos. Ambos guardan sus reglas como una lista de tablas
-en la configuración (`schedules` y `watch_rules`), pero la CLI es la forma
-prevista de gestionarlas (`pdc schedule add`, `pdc watch`).
+tarea cuando cambian archivos. Gestiónalas con la CLI (`pdc schedule add`,
+`pdc watch`): el programador persiste su propio almacén (`schedules.json`) y el
+vigilante construye su regla desde la línea de comandos.
 
-| Ajuste | Predeterminado | Qué hace |
-|---|---|---|
-| `schedules` | `[]` | Una lista de tareas cron locales, cada una una tabla con `id`, `cron` (5 campos), `project`, `task`, `mode` (auto/two_phase/interleaved), `max_cost_usd`, `max_minutes` y `enabled`. |
-| `watch_rules` | `[]` | Una lista de tareas activadas por cambios de archivo (con debounce), cada una una tabla con `id`, `project`, `patterns`, `ignore`, `task`, `debounce_ms`, `max_cost_usd` y `max_minutes`. |
+> **Retiradas en v0.8.1 (WP-8106):** los campos de configuración `schedules` y
+> `watch_rules` se eliminaron porque ninguna ruta de ejecución los leía (la CLI
+> es dueña de los almacenes). Los archivos de configuración antiguos siguen
+> cargando: las claves retiradas se aceptan y se ignoran.
 
 Cada ejecución activada — una tarea vencida o un cambio en un archivo vigilado —
 ejecuta `pedacito ask` bajo la protección compartida: un bloqueo de proyecto entre
 procesos, la compuerta D14 de sandbox de SO (rechazada cuando no hay backend
 activo), aislamiento en worktree para repositorios git, un tope de coste/tiempo
 `RunBudget`, `redact` en registros y notificaciones, y un `notify.dispatch` en
-done/failed/budget. Como estos ajustes hacen que Pedacito ejecute tareas por ti,
-son ajustes de ejecución: el `.pedacito.toml` de un proyecto no puede definirlos
-hasta `pedacito trust`.
-
-```toml
-# schedules = []
-# watch_rules = []
-```
+done/failed/budget.
 
 ## Hooks
 
@@ -1430,7 +1422,7 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `strict_cost_budget` | false | Aplica `max_cost` de forma estricta: reserva un máximo conservador a partir de precios/límite de salida conocidos antes de cada llamada facturable y rechaza precios desconocidos, uso desconocido tras una llamada, o salida no acotada. Por defecto false mantiene el `max_cost` estimativo heredado. Las correcciones de facturación del proveedor más allá del uso reportado quedan fuera de la garantía local. |
 | `prompt_cache` / `prompt_cache_ttl` / `prompt_cache_key` | `auto` / `5m` / `""` | Caché de prompts alojada (consulta [Caché de prompts alojada](#caché-de-prompts-alojada)): `auto` deja que decida la tabla de proveedores, `implicit`/`explicit`/`off` la anulan, `prompt_cache_key = "auto"` deriva una clave de afinidad de caché estable. |
 | `enable_prompt_cache` / `enable_prompt_lookup` / `prompt_lookup_num_tokens` | true / false / 10 | Aceleración del servidor local (consulta [Aceleración de inferencia local](#aceleración-de-inferencia-local)): envía `cache_prompt` y/o `prompt_lookup_num_tokens` solo a endpoints autoalojados; un rechazo 400/422 elimina la clave y se recuerda por servidor+modelo. |
-| `kv_cache_persist` / `draft_model` / `draft_profile` / `prefix_affinity_routing` | false / `""` / `""` / false | Caché KV de prefijo persistente y decodificación especulativa optativas (consulta [Caché KV de prefijo persistente y decodificación especulativa](#caché-kv-de-prefijo-persistente-y-decodificación-especulativa)): guarda/restaura una caché de slot de llama.cpp entre reinicios, nombra un modelo borrador y prefiere el servidor cálido que conserva el mejor prefijo. |
+| `kv_cache_persist` | false | Caché KV de prefijo persistente optativa (consulta [Caché KV de prefijo persistente y decodificación especulativa](#caché-kv-de-prefijo-persistente-y-decodificación-especulativa)): guarda/restaura una caché de slot de llama.cpp entre reinicios. (`draft_model` / `draft_profile` / `prefix_affinity_routing` se retiraron en v0.8.1.) |
 | `enable_mcp` / `mcp_servers` | true / `{}` | El puente MCP de servidores con nombre (consulta [Servidores MCP con nombre](#servidores-mcp-con-nombre)): tablas `[mcp_servers.<name>]` con `command`/`args`/`url`/`env`/`enabled`/`trusted`; la lista heredada `mcp_servers = ["cmd", ...]` sigue alimentando la acción `mcp`. Los servidores definidos por el `.pedacito.toml` de un proyecto no confiable se ignoran. |
 | `stuck_recovery` | true | Un prompt de recuperación dirigido antes de que la recolección se rinda. |
 | `use_model_card` | true | Deja que la tarjeta de `pedacito calibrate` complete los ajustes sin definir. |

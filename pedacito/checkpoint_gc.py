@@ -1,9 +1,11 @@
 """Checkpoint garbage collection under a project quota (§3.7 / WP-4105F).
 
-`Config.checkpoint_quota_mb` caps the bytes held by the three checkpoint
-stores: the tree snapshots under ``.pedacito/checkpoints/snapshots/``, the
-green-ratchet step snapshots (``.pedacito/checkpoints/step_<k>/``) and the
-pre-edit backups (``.pedacito/backups/``).
+`Config.checkpoint_quota_mb` caps the bytes held by the checkpoint stores:
+the tree snapshots under ``.pedacito/checkpoints/snapshots/``, their integrity
+manifests (``.pedacito/checkpoints/manifests/``), the conversation-checkpoint
+JSONs (``.pedacito/checkpoints/*.json``), the green-ratchet step snapshots
+(``.pedacito/checkpoints/step_<k>/``) and the pre-edit backups
+(``.pedacito/backups/``).
 
 `plan_checkpoint_gc` measures those bytes WITHOUT following links, marks every
 protected item (the active head and its ancestors, an in-flight WAL/recovery
@@ -32,6 +34,10 @@ GC_JOURNAL = "gc_journal.json"
 KIND_SNAPSHOT = "snapshot"
 KIND_RATCHET = "ratchet"
 KIND_BACKUP = "backup"
+# WP-8106: the quota also accounts for the integrity manifests beside the
+# snapshots and the conversation-checkpoint JSONs (ask/chat resume records).
+KIND_MANIFEST = "manifest"
+KIND_CONVERSATION = "conversation"
 
 
 def quota_bytes_from_cfg(cfg) -> int:
@@ -167,6 +173,70 @@ def _backup_targets(root: Path) -> tuple[list[dict], list[dict]]:
     return eligible, []
 
 
+def _manifest_targets(root: Path, protected: dict[str, str]
+                      ) -> tuple[list[dict], list[dict]]:
+    """(eligible, protected) snapshot integrity manifests, oldest id first.
+
+    A manifest lives beside (not inside) its snapshot tree, so it was invisible
+    to the quota before WP-8106. It mirrors its checkpoint's protection: a
+    protected head/ancestor/in-flight/safety snapshot keeps its manifest too.
+    An orphan manifest (its snapshot already gone) is eligible.
+    """
+    base = checkpoints.checkpoint_root(root) / checkpoints.MANIFEST_DIR
+    eligible: list[dict] = []
+    kept: list[dict] = []
+    try:
+        entries = sorted(base.glob("*.json")) if base.is_dir() else []
+    except OSError:
+        return eligible, kept
+    for p in entries:
+        try:
+            if not p.is_file() or p.is_symlink() \
+                    or security.is_junction_or_reparse(p):
+                continue
+        except OSError:
+            continue
+        cid = p.stem
+        rec = {"kind": KIND_MANIFEST, "id": cid,
+               "rel": p.relative_to(root).as_posix(),
+               "bytes": _count_regular_bytes(p)}
+        if cid in protected:
+            rec["reason"] = protected[cid]
+            kept.append(rec)
+        else:
+            eligible.append(rec)
+    return eligible, kept
+
+
+def _conversation_targets(root: Path) -> tuple[list[dict], list[dict]]:
+    """(eligible, protected) conversation-checkpoint JSONs, oldest first.
+
+    These are the small ``ask``/``chat`` resume records written directly under
+    ``.pedacito/checkpoints/`` (``index.json`` belongs to the time-travel tree
+    and is never a conversation checkpoint). They are independent conveniences,
+    not protected history, so they are eligible oldest-first like backups.
+    """
+    base = checkpoints.checkpoint_root(root)
+    eligible: list[dict] = []
+    try:
+        entries = sorted(base.glob("*.json")) if base.is_dir() else []
+    except OSError:
+        return eligible, []
+    for p in entries:
+        if p.name == checkpoints.INDEX_FILE:
+            continue
+        try:
+            if not p.is_file() or p.is_symlink() \
+                    or security.is_junction_or_reparse(p):
+                continue
+        except OSError:
+            continue
+        eligible.append({"kind": KIND_CONVERSATION,
+                         "rel": p.relative_to(root).as_posix(),
+                         "bytes": _count_regular_bytes(p)})
+    return eligible, []
+
+
 def plan_checkpoint_gc(root: Path, quota_bytes: int) -> dict[str, Any]:
     """Measure every snapshot/ratchet/backup byte and propose deletions.
 
@@ -182,8 +252,11 @@ def plan_checkpoint_gc(root: Path, quota_bytes: int) -> dict[str, Any]:
     snap_eligible, snap_kept = _snapshot_targets(root, protected_ids)
     rat_eligible, rat_kept = _ratchet_targets(root)
     bak_eligible, _ = _backup_targets(root)
-    eligible = snap_eligible + rat_eligible + bak_eligible
-    kept = snap_kept + rat_kept
+    man_eligible, man_kept = _manifest_targets(root, protected_ids)
+    conv_eligible, _ = _conversation_targets(root)
+    eligible = (snap_eligible + rat_eligible + bak_eligible
+                + man_eligible + conv_eligible)
+    kept = snap_kept + rat_kept + man_kept
     total = sum(int(t["bytes"]) for t in eligible) + \
         sum(int(k["bytes"]) for k in kept)
 
@@ -230,6 +303,14 @@ def _rel_kind(rel: str) -> str | None:
         return KIND_RATCHET
     if sub == "checkpoints" and len(parts) >= 4 and parts[2] == "snapshots":
         return KIND_SNAPSHOT
+    if sub == "checkpoints" and len(parts) == 4 \
+            and parts[2] == checkpoints.MANIFEST_DIR \
+            and parts[3].endswith(".json"):
+        return KIND_MANIFEST
+    if sub == "checkpoints" and len(parts) == 3 \
+            and parts[2].endswith(".json") \
+            and parts[2] != checkpoints.INDEX_FILE:
+        return KIND_CONVERSATION
     if sub == BACKUP_DIR and len(parts) == 3:
         return KIND_BACKUP
     return None
@@ -267,6 +348,13 @@ def _validate_target(root: Path, t: dict, protected_ids: dict[str, str],
         if frontier and int(step) >= int(frontier):
             return False, "became frontier-or-later"
         return (True, "") if path.is_dir() else (False, "already-absent")
+    if kind == KIND_MANIFEST:
+        cid = str(t.get("id") or "")
+        if cid and cid in protected_ids:
+            return False, "became protected"
+        return (True, "") if path.is_file() else (False, "already-absent")
+    if kind == KIND_CONVERSATION:
+        return (True, "") if path.is_file() else (False, "already-absent")
     # backup
     return (True, "") if path.is_dir() else (False, "already-absent")
 
@@ -307,6 +395,19 @@ def apply_checkpoint_gc(root: Path, plan: dict) -> dict[str, Any]:
                 except OSError as exc:
                     result["skipped"].append(
                         dict(t, reason=f"could not remove: {exc}"))
+                    continue
+                # A deleted snapshot's integrity manifest goes with it (the
+                # pair is one logical checkpoint); best-effort, and the
+                # manifest's own target re-validates as already-absent.
+                if t.get("kind") == KIND_SNAPSHOT and t.get("id"):
+                    try:
+                        mpath = checkpoints.snapshot_manifest_path(
+                            root, str(t["id"]))
+                        if mpath.is_file() and not mpath.is_symlink() \
+                                and not security.is_junction_or_reparse(mpath):
+                            mpath.unlink()
+                    except (OSError, ValueError):
+                        pass
     except workspace.ProjectBusy as exc:
         # Another live run/thread holds the project: refuse, never force.
         result["error"] = f"project busy: {exc}"
