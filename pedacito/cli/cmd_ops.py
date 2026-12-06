@@ -267,6 +267,23 @@ def _print_audit_findings(findings) -> None:
             print(f"    evidence: {finding.evidence}")
 
 
+def _audit_client(args, cfg):
+    """The ``LLMClient`` for a live ``pdc audit``, or ``None`` for `--offline`
+    / no configured model.
+
+    Construction is local and makes no network call; the live runner inside
+    `security_audit` falls back to the deterministic scan (with a warning) when
+    the server is unreachable or a node's model call fails."""
+    if getattr(args, "offline", False):
+        return None
+    if not str(getattr(cfg, "model", "") or ""):
+        return None
+    try:
+        return LLMClient(cfg)
+    except Exception:
+        return None
+
+
 def _cmd_audit(args) -> int:
     """`pedacito audit [PROJECT] [--offline] [--fix ID ...]`: run the security
     review DAG (deterministic pre-scan by default, zero model calls with
@@ -284,7 +301,11 @@ def _cmd_audit(args) -> int:
     report = security_audit.run_security_audit(
         root, cfg, offline=offline,
         max_cost_usd=float(getattr(args, "max_cost", 1.0) or 1.0),
-        max_minutes=float(getattr(args, "max_minutes", 15.0) or 15.0))
+        max_minutes=float(getattr(args, "max_minutes", 15.0) or 15.0),
+        client=_audit_client(args, cfg) if not offline else None)
+
+    for warning in getattr(report, "warnings", ()) or ():
+        print(f"audit: warning: {warning}", file=sys.stderr)
 
     min_severity = str(getattr(args, "severity", None) or "").strip().lower()
     findings = report.findings

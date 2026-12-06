@@ -109,6 +109,14 @@ class SecurityAuditReport:
     cost_usd: float
     elapsed_s: float
     summary: str
+    # Live-mode telemetry (all zero in offline/deterministic runs).
+    model_calls: int = 0
+    model: str = ""
+    provider: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    warnings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -120,6 +128,13 @@ class SecurityAuditReport:
             "cost_usd": self.cost_usd,
             "elapsed_s": self.elapsed_s,
             "summary": self.summary,
+            "model_calls": self.model_calls,
+            "model": self.model,
+            "provider": self.provider,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
+            "warnings": list(self.warnings),
         }
 
 
@@ -612,6 +627,219 @@ def _merge_findings(deterministic, dag) -> tuple[AuditFinding, ...]:
     return _assign_finding_ids(merged)
 
 
+# --------------------------------------------------------------------------- #
+# live (LLM-backed) runner                                                     #
+# --------------------------------------------------------------------------- #
+
+_LIVE_SNIPPET_MAX = 6000       # redacted chars of source sent per review node
+_LIVE_MAX_TOKENS = 1500        # compact reply budget (small/local 9B-35B safe)
+_LIVE_FINDINGS_MAX = 200       # deterministic findings serialized for triage
+
+_LIVE_SYSTEM = (
+    "You are a read-only application-security reviewer. Review the code "
+    "snippets provided and report only concrete, cited findings. Respond "
+    "with a single JSON array of objects and nothing else. Each object must "
+    "have exactly these keys: severity (critical|high|medium|low|info), "
+    "category (injection|secret_exposure|path_traversal|unsafe_exec|"
+    "dependency), file (a repo-relative path shown to you), line (integer), "
+    "title, evidence, recommendation. If you found nothing, respond with []."
+)
+
+
+def _client_stats(client) -> dict[str, Any]:
+    stats = getattr(client, "stats", None)
+    return stats if isinstance(stats, dict) else {}
+
+
+def _client_meta(client) -> tuple[str, str]:
+    model = str(getattr(getattr(client, "cfg", None), "model", "") or "")
+    provider = ""
+    label = getattr(client, "provider_label", None)
+    if callable(label):
+        try:
+            provider = str(label() or "")
+        except Exception:                                      # noqa: BLE001
+            provider = ""
+    if not provider:
+        provider = str(getattr(getattr(client, "cfg", None), "provider", "") or "")
+    return model, provider
+
+
+def _build_audit_client(cfg):
+    """Build an ``LLMClient`` for live review; ``None`` when no model is
+    configured or construction fails (live mode then degrades to the
+    deterministic scan). Construction is local and makes no network call."""
+    if not str(getattr(cfg, "model", "") or ""):
+        return None
+    try:
+        from .llm import LLMClient
+        return LLMClient(cfg)
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
+def _gather_snippets(root: Path) -> str:
+    """Bounded, redacted source snippets for one live review node.
+
+    Every snippet is passed through the canonical union secret redactor
+    (`safety.scrub`) before it can reach the model."""
+    chunks: list[str] = []
+    total = 0
+    for path, base in _iter_source_files(root):
+        try:
+            rel = path.relative_to(base).as_posix()
+        except ValueError:
+            continue
+        safe_rel = _safe_finding_path(base, rel)
+        if not safe_rel:
+            continue
+        try:
+            resolved = security.resolve_safe_path(base, safe_rel)
+        except (security.SecurityError, OSError, ValueError):
+            continue
+        text = security._read_scan_text(resolved)              # noqa: SLF001
+        if not text:
+            continue
+        block = safety.scrub(text)
+        block = " ".join(block.split())
+        if len(block) > _LIVE_SNIPPET_MAX:
+            block = block[:_LIVE_SNIPPET_MAX] + " [truncated]"
+        entry = f"### {safe_rel}\n{block}\n"
+        if total + len(entry) > _LIVE_SNIPPET_MAX:
+            chunks.append("[more files omitted: prompt budget reached]")
+            break
+        chunks.append(entry)
+        total += len(entry)
+    return "\n".join(chunks) or "(no readable source files)"
+
+
+def _review_messages(node, snippets: str) -> list[dict]:
+    instruction = str(getattr(node, "prompt", "") or "").strip()
+    if not instruction:
+        instruction = "Review the repository for security findings."
+    return [
+        {"role": "system", "content": _LIVE_SYSTEM},
+        {"role": "user", "content": (
+            f"Task: {instruction}\n\n"
+            f"Repository source (redacted, bounded):\n{snippets}\n\n"
+            "Respond now with your JSON findings array.")},
+    ]
+
+
+def _serialize_pre_scan(findings) -> str:
+    if not findings:
+        return "(none)"
+    rows = []
+    for finding in findings[:_LIVE_FINDINGS_MAX]:
+        loc = f"{finding.file}:{finding.line}" if finding.line else finding.file
+        rows.append(
+            f"- {finding.finding_id} [{finding.severity}] {finding.category} "
+            f"{loc} - {finding.title}")
+    return "\n".join(rows)
+
+
+def _triage_messages(node, brief: str) -> list[dict]:
+    instruction = str(getattr(node, "prompt", "") or "").strip()
+    if not instruction:
+        instruction = "Consolidate and deduplicate the findings."
+    return [
+        {"role": "system", "content": _LIVE_SYSTEM},
+        {"role": "user", "content": (
+            f"Task: {instruction}\n\n"
+            f"Deterministic pre-scan findings:\n{brief}\n\n"
+            "Respond now with your consolidated JSON findings array.")},
+    ]
+
+
+class _LiveSecurityRunner:
+    """LLMClient-backed runner for the live ``pdc audit`` DAG.
+
+    One model call per review/triage node with redacted prompts, per-node cost
+    deltas for budget enforcement, and a clean fallback to the deterministic
+    findings (with a warning) when a call fails or returns nothing."""
+
+    __slots__ = ("client", "deterministic", "warnings", "model_calls")
+
+    def __init__(self, client, deterministic=()):
+        self.client = client
+        self.deterministic = tuple(deterministic)
+        self.warnings: list[str] = []
+        self.model_calls = 0
+
+    def __call__(self, node, ctx):
+        if node.kind == "blackboard_sync":
+            return self._run_triage(node, ctx)
+        return self._run_review(node, ctx)
+
+    def _snapshot(self) -> float:
+        stats = _client_stats(self.client)
+        try:
+            return max(0.0, float(stats.get("cost", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _warn(self, message: str) -> None:
+        text = _clean_evidence(message)
+        if text and text not in self.warnings:
+            self.warnings.append(text)
+
+    def _call(self, messages) -> str:
+        self.model_calls += 1
+        raw = self.client.chat(messages, max_tokens=_LIVE_MAX_TOKENS)
+        if isinstance(raw, dict):
+            raw = (raw.get("summary") or raw.get("message")
+                   or raw.get("text") or raw.get("content") or "")
+        return safety.scrub(str(raw or ""))
+
+    def _run_review(self, node, ctx) -> dict:
+        snippets = _gather_snippets(ctx.root)
+        messages = _review_messages(node, snippets)
+        before = self._snapshot()
+        try:
+            text = self._call(messages)
+        except Exception as exc:                               # noqa: BLE001
+            self._warn(
+                f"{node.id}: model unavailable ({type(exc).__name__}); "
+                "falling back to deterministic findings")
+            return {"status": "failed", "summary": "", "findings": [],
+                    "cost_usd": 0.0}
+        if not str(text or "").strip():
+            return {"status": "done", "summary": "", "findings": [],
+                    "cost_usd": max(0.0, self._snapshot() - before)}
+        return {"status": "done", "summary": text,
+                "cost_usd": max(0.0, self._snapshot() - before)}
+
+    def _run_triage(self, node, ctx) -> dict:
+        brief = _serialize_pre_scan(self.deterministic)
+        messages = _triage_messages(node, brief)
+        before = self._snapshot()
+        try:
+            text = self._call(messages)
+        except Exception as exc:                               # noqa: BLE001
+            self._warn(
+                f"{node.id}: model unavailable ({type(exc).__name__}); "
+                "falling back to deterministic findings")
+            return {"status": "failed", "summary": "", "findings": [],
+                    "cost_usd": 0.0}
+        if not str(text or "").strip():
+            return {"status": "done", "summary": "", "findings": [],
+                    "cost_usd": max(0.0, self._snapshot() - before)}
+        return {"status": "done", "summary": text,
+                "cost_usd": max(0.0, self._snapshot() - before)}
+
+
+def _resolve_live_runner(cfg, client, deterministic):
+    """Return ``(runner, note)`` for live mode: a ``_LiveSecurityRunner`` when a
+    client is available, else ``(None, note)`` so the DAG falls back to the
+    deterministic runner."""
+    if client is None:
+        client = _build_audit_client(cfg)
+    if client is None:
+        return None, ("live mode: no model configured (set a model in your "
+                      "config); using the deterministic scan only")
+    return _LiveSecurityRunner(client, deterministic), ""
+
+
 def run_security_audit(
     root: Path,
     cfg,
@@ -620,10 +848,16 @@ def run_security_audit(
     max_cost_usd: float = 1.0,
     max_minutes: float = 15.0,
     runner=None,
+    client=None,
 ) -> SecurityAuditReport:
     """Run the security audit: deterministic pre-scan plus (unless ``offline``)
     the bundled multi-agent DAG. Findings are merged, deduplicated, sorted and
-    assigned deterministic ``SEC-001`` ids. No write ever happens here."""
+    assigned deterministic ``SEC-001`` ids. No write ever happens here.
+
+    In live mode (``offline=False``, no ``runner``) a ``client`` is injected
+    (or built from ``cfg``) and the DAG's review/triage nodes make real model
+    calls; when no model is configured, or a call fails, the run degrades to
+    the deterministic scan with a warning instead of pretending."""
     root = Path(root).expanduser().resolve()
     started = time.monotonic()
 
@@ -633,15 +867,37 @@ def run_security_audit(
     node_statuses: dict[str, str] = {}
     cost_usd = 0.0
     workflow_name = ""
+    model_calls = 0
+    model = ""
+    provider = ""
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_tokens = 0
+    warnings: list[str] = []
     if not offline:
         spec, persona_map, error = _load_dag(root)
         if spec is None:
             node_statuses["error"] = error
         else:
             workflow_name = spec.name
+            effective_runner = runner
+            if effective_runner is None:
+                effective_runner, note = _resolve_live_runner(
+                    cfg, client, deterministic)
+                if note:
+                    node_statuses["_live"] = note
             dag_findings, node_statuses, cost_usd = _execute_security_dag(
-                spec, persona_map, root, cfg, runner,
+                spec, persona_map, root, cfg, effective_runner,
                 max_cost_usd=max_cost_usd, max_minutes=max_minutes)
+            if isinstance(effective_runner, _LiveSecurityRunner):
+                model_calls = effective_runner.model_calls
+                warnings.extend(effective_runner.warnings)
+                model, provider = _client_meta(effective_runner.client)
+                stats = _client_stats(effective_runner.client)
+                prompt_tokens = int(stats.get("prompt_tokens", 0) or 0)
+                completion_tokens = int(stats.get("completion_tokens", 0) or 0)
+                total_tokens = int(stats.get("total_tokens", 0) or 0)
+                cost_usd = float(stats.get("cost", cost_usd) or 0.0)
 
     findings = _merge_findings(deterministic, dag_findings)
     elapsed = time.monotonic() - started
@@ -655,6 +911,13 @@ def run_security_audit(
         cost_usd=round(cost_usd, 6),
         elapsed_s=round(elapsed, 3),
         summary=summary,
+        model_calls=model_calls,
+        model=model,
+        provider=provider,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        warnings=tuple(warnings),
     )
 
 
