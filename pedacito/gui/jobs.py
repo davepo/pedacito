@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import logging
 import re
 import threading
 import time
@@ -36,6 +37,12 @@ from ..config import ConfigError
 from ..llm import CancelledError, LLMClient, LLMError
 from ..llm.errors import RateLimitPausedError
 from .core import REGISTRY, RUN_KINDS, STATE, Job, args_for, remember_recent
+
+logger = logging.getLogger(__name__)
+_GUI_JOB_ERRORS = (
+    OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+    ImportError,
+)
 
 MAX_TEXT_CHARS = 60000
 _EDIT_BLOCK_RE = re.compile(
@@ -152,7 +159,8 @@ def spawn(kind: str, title: str, fn, *, echo=None,
     if echo is not None:
         try:
             echo()
-        except Exception:
+        except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+            logger.debug("Could not echo job output: %s", exc)
             pass                    # a chat echo must never block the job
 
     outer = session_ctx.current_session()
@@ -238,7 +246,8 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                     kind="rate_limit_pause")
                 try:
                     target_state.bus.publish("rate_limit_pause", **fields)
-                except Exception:
+                except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+                    logger.debug("Could not publish rate-limit pause event: %s", exc)
                     pass
             except (ConfigError, LLMError) as e:
                 err = str(e)
@@ -348,7 +357,8 @@ def _record_resolved_route(cfg, route: str) -> None:
         STATE.last_resolved_route = route
     try:
         cfg._last_intent_route = route
-    except Exception:
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("Could not remember intent route: %s", exc)
         pass
 
 
@@ -371,7 +381,8 @@ def _escalation_blocked(cfg, root, opts: dict, to_route: str) -> str:
         decision = engine.evaluate_escalation(
             from_route=previous, to_route=to_route,
             prompt_preview=str(opts.get("text") or "")[:240])
-    except Exception:
+    except _GUI_JOB_ERRORS as exc:
+        logger.warning("Route escalation guard failed: %s", exc)
         return ("Route escalation guard unavailable; refusing the mutating "
                 "turn.")
     if decision.decision == "deny":
@@ -390,7 +401,8 @@ def _escalation_blocked(cfg, root, opts: dict, to_route: str) -> str:
                     f"edits: {message or decision.reason}")
     try:
         cfg._last_intent_route = to_route
-    except Exception:
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("Could not remember escalated intent route: %s", exc)
         pass
     return ""
 
@@ -408,7 +420,8 @@ def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
         note = notify_mod.make_notification(
             event, detail, session_id=sid, project=project)
         notify_mod.dispatch_async(cfg, note, gui_sink=STATE.notify_gui)
-    except Exception:
+    except _GUI_JOB_ERRORS as exc:
+        logger.debug("Could not dispatch job notification: %s", exc)
         pass
 
 
@@ -432,7 +445,8 @@ def stop_job() -> bool:
         if event is not None:
             try:
                 event.set()
-            except Exception:
+            except (RuntimeError, ValueError, AttributeError) as exc:
+                logger.debug("Could not signal job cancellation event: %s", exc)
                 pass
         # WP-8102 (F10): only the job's own client is signalled -- never fall
         # back to STATE.client, which a concurrent tab's job may be using.
@@ -440,7 +454,8 @@ def stop_job() -> bool:
         if client is not None and hasattr(client, "cancel_event"):
             try:
                 client.cancel_event = event
-            except Exception:
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug("Could not attach cancellation event to client: %s", exc)
                 pass
         thread = job.thread
         if thread is not None and thread.is_alive() and thread.ident:
@@ -449,7 +464,8 @@ def stop_job() -> bool:
     try:
         if client is not None:
             client.cancel()
-    except Exception:
+    except (OSError, RuntimeError, ValueError, AttributeError) as exc:
+        logger.debug("Client cancellation failed: %s", exc)
         pass
     STATE.bus.publish("job", job=job.id, state="stopping", kind=job.kind,
                       reason=job.stop_reason)
@@ -653,18 +669,21 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
                           if agent is not None else _MISSING)
     try:
         client.cancel_event = job.cancel_event
-    except Exception:
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("Could not attach job cancellation event: %s", exc)
         pass
     if cfg is not None:
         if saved_client_cfg is not _MISSING:
             try:
                 client.cfg = cfg
-            except Exception:
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug("Could not attach job config to client: %s", exc)
                 pass
         if agent is not None and saved_agent_cfg is not _MISSING:
             try:
                 agent.cfg = cfg
-            except Exception:
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug("Could not attach config to agent: %s", exc)
                 pass
     # WP-8102: the agent's answer step reads `agent.client` (not the passed
     # client), so re-point it at the per-job client for this run or the shared
@@ -672,7 +691,8 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
     if agent is not None and saved_agent_client is not _MISSING:
         try:
             agent.client = client
-        except Exception:
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.debug("Could not attach job client to agent: %s", exc)
             pass
     client.stream_callback = feed.token
     elog = events_mod.get(root, cfg)
@@ -720,22 +740,26 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool):
                         delattr(client, "cancel_event")
                 else:
                     client.cancel_event = saved_cancel
-            except Exception:
+            except _GUI_JOB_ERRORS as exc:
+                logger.debug("Could not restore client cancellation state: %s", exc)
                 pass
             if saved_client_cfg is not _MISSING:
                 try:
                     client.cfg = saved_client_cfg
-                except Exception:
+                except (AttributeError, TypeError, ValueError) as exc:
+                    logger.debug("Could not restore client config: %s", exc)
                     pass
             if agent is not None and saved_agent_cfg is not _MISSING:
                 try:
                     agent.cfg = saved_agent_cfg
-                except Exception:
+                except (AttributeError, TypeError, ValueError) as exc:
+                    logger.debug("Could not restore agent config: %s", exc)
                     pass
             if agent is not None and saved_agent_client is not _MISSING:
                 try:
                     agent.client = saved_agent_client
-                except Exception:
+                except (AttributeError, TypeError, ValueError) as exc:
+                    logger.debug("Could not restore agent client: %s", exc)
                     pass
             if bus is not None and bus_listener is not None:
                 bus.remove_listener(bus_listener)
@@ -771,14 +795,16 @@ def _close_client(client) -> None:
     if callable(close):
         try:
             close()
-        except Exception:
+        except _GUI_JOB_ERRORS as exc:
+            logger.debug("Could not close streaming event source: %s", exc)
             pass
         return
     sess = getattr(client, "_session", None)
     if sess is not None:
         try:
             sess.close()
-        except Exception:
+        except _GUI_JOB_ERRORS as exc:
+            logger.debug("Could not close session store: %s", exc)
             pass
 
 
@@ -797,7 +823,8 @@ def _isolated_client(client, cfg=None):
     cfg = cfg if cfg is not None else getattr(client, "cfg", None)
     try:
         return type(client)(cfg)
-    except Exception:
+    except (TypeError, RuntimeError, AttributeError) as exc:
+        logger.debug("Could not construct isolated LLM client: %s", exc)
         c = copy.copy(client)
         c._cancel = threading.Event()
         c._active_response = None
@@ -847,7 +874,8 @@ def _push_hardware() -> None:
         from .. import profiler
         STATE.bus.publish("hardware",
                           memory=profiler.snapshot(use_cache=False))
-    except Exception:
+    except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+        logger.debug("Could not publish hardware profile: %s", exc)
         pass
 
 
@@ -863,7 +891,8 @@ def _evict_other_servers(cfg) -> None:
             getattr(cfg, "active_profile", "") or cfg.base_url, cfg)
         # The freed VRAM/RAM must reach the topbar chip right away.
         _push_hardware()
-    except Exception:
+    except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+        logger.debug("Could not publish resource-release result: %s", exc)
         return
     evicted = [r for r in result.get("evicted", []) if r]
     if evicted:
@@ -1010,7 +1039,8 @@ def _sync_index_watcher(idx, cfg) -> None:
     if prev is not None:
         try:
             prev.stop(timeout=0.5)
-        except Exception:
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.debug("Could not stop previous index watcher: %s", exc)
             pass
         STATE.index_watcher = None
     if idx is not None and bool(getattr(cfg, "index_watch", False)):
@@ -1020,7 +1050,8 @@ def _sync_index_watcher(idx, cfg) -> None:
             STATE.index_watcher = index_watcher.IndexWatcher(
                 idx, cfg, debounce_ms=debounce)
             STATE.index_watcher.start()
-        except Exception:
+        except (OSError, RuntimeError, ValueError, AttributeError) as exc:
+            logger.debug("Could not start index watcher: %s", exc)
             STATE.index_watcher = None
 
 
@@ -1144,7 +1175,8 @@ def switch_session_profile(target_state, profile_name: str, *, model: str = "") 
     if name:
         try:
             cfg.active_profile = name
-        except Exception:
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.debug("Could not set active GUI profile: %s", exc)
             pass
     model = str(model or "").strip()
     if model:
@@ -1591,7 +1623,8 @@ def _apply_security_choices(cfg, opts: dict) -> None:
         cfg._outbound_acknowledge_secrets = bool(
             opts.get("acknowledge_secrets"))
         cfg._outbound_redact_secrets = bool(opts.get("redact_secrets"))
-    except Exception:
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("Could not set GUI secret-redaction options: %s", exc)
         pass
 
 
@@ -1615,7 +1648,8 @@ def _set_pinned_refs(cfg, opts: dict) -> None:
             refs.append(text)
     try:
         cfg._pinned_refs = refs
-    except Exception:
+    except (AttributeError, TypeError, ValueError) as exc:
+        logger.debug("Could not pin GUI references: %s", exc)
         pass
 
 
@@ -1681,7 +1715,8 @@ def _security_post_run(root, cfg, files=None) -> None:
         security_mod.clear_security_cache(root)
         if status.get("secrets_found") or status.get("env_unignored"):
             STATE.bus.publish("security", security=status)
-    except Exception:
+    except _GUI_JOB_ERRORS as exc:
+        logger.debug("Could not publish GUI security status: %s", exc)
         pass
 
 

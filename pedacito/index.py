@@ -22,8 +22,10 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import logging
 import os
 import re
+import sqlite3
 import sys
 import threading
 import unicodedata
@@ -36,6 +38,12 @@ from .imports import raw_imports
 from .llm import LLMError, ModelLoadError, estimate_tokens
 from .references import chunk_reference
 from .select import CODE_EXTS, PY_EXTS, REFERENCE_EXTS, Matcher, select
+
+logger = logging.getLogger(__name__)
+_BEST_EFFORT_ERRORS = (
+    OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+    ImportError, SyntaxError, sqlite3.Error,
+)
 
 INDEX_DIR = ".pedacito"
 CACHE_FILE = "summaries.json"
@@ -537,7 +545,8 @@ class Index:
                 return callers, []
             try:
                 near = set(self.graph.importers_of(def_file)) | {def_file}
-            except Exception:
+            except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+                logger.debug("Could not read importers for %s: %s", def_file, exc)
                 return callers, []
             sure = [c for c in callers if c.file in near]
             return sure, [c for c in callers if c.file not in near]
@@ -975,7 +984,8 @@ class Index:
             with index_store.IndexStore(root) as store:
                 meta = store.get_all_file_meta()
                 chunks = store.get_all_chunks()
-        except Exception:
+        except _BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not load index from %s: %s", root, exc)
             return None
         return cls(
             root,
@@ -1303,10 +1313,11 @@ def _chunk_with_imports(rel: str, path: Path, cfg, raw: bytes | None = None
                 cfg.max_unit_lines, cfg.max_unit_chars,
                 cfg.max_unit_tokens, cfg.unit_overlap_lines)),
                 raw_imports(rel, src))
-        except Exception:
+        except _BEST_EFFORT_ERRORS as exc:
             # A missing grammar / failed download / unsafe tree-sitter version
             # must not crash `pedacito index` or `pedacito new`: degrade to
             # whole-file reference chunking (one concise warning per language).
+            logger.debug("Structural chunking failed for %s: %s", suffix, exc)
             _ts_fallback_warn(suffix)
     return _unique_qualnames(chunk_reference(rel, path,
                                              cfg.max_reference_bytes)), []
@@ -1326,7 +1337,8 @@ def _ts_fallback_warn(suffix: str) -> None:
               f"chunking them as whole-file references (install "
               f"tree-sitter-language-pack to restore structural chunking)",
               file=sys.stderr)
-    except Exception:
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.debug("Could not emit tree-sitter fallback warning: %s", exc)
         pass
 
 
@@ -1697,9 +1709,10 @@ def reindex_files(index: Index, rels, cfg, *, save: bool = True) -> Index:
     for rel in rels:
         try:
             _reindex_file_into(index, rel, cfg)
-        except Exception:
+        except _BEST_EFFORT_ERRORS as exc:
             # A transient read/parse failure leaves one file stale but must
             # never abort the batch.
+            logger.debug("Could not reindex %s: %s", rel, exc)
             continue
     if save and rels:
         index.save()

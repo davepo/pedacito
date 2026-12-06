@@ -24,6 +24,7 @@ the ``checkpoint_id`` foreign reference on each turn.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -34,6 +35,12 @@ from typing import Any
 
 from . import config as config_mod
 from .index import state_dir
+
+logger = logging.getLogger(__name__)
+_SESSION_STORE_ERRORS = (
+    OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+    ImportError, sqlite3.Error,
+)
 
 DB_NAME = "sessions.db"
 GLOBAL_SESSIONS_SUBDIR = Path("sessions") / "global"
@@ -478,10 +485,12 @@ class SessionStore:
         from . import safety, security
         try:
             return security.redact_secrets_in_text(safety.redact(text))
-        except Exception:
+        except (ImportError, OSError, ValueError, TypeError, RuntimeError) as exc:
+            logger.debug("Full session-store redaction failed: %s", exc)
             try:
                 return safety.redact(text)
-            except Exception:
+            except (OSError, ValueError, TypeError, RuntimeError) as fallback_exc:
+                logger.debug("Fallback session-store redaction failed: %s", fallback_exc)
                 return text
 
     def _redact_data(self, value: Any) -> Any:
@@ -628,7 +637,8 @@ class SessionStore:
             from . import gitinfo
             if gitinfo.is_repo(self.root):
                 return str(gitinfo.status(self.root).get("branch") or "")
-        except Exception:
+        except (OSError, ValueError, TypeError, RuntimeError, AttributeError) as exc:
+            logger.debug("Could not read current session branch: %s", exc)
             pass
         return ""
 
@@ -1176,8 +1186,9 @@ class SessionStore:
                     wt_path = worktree.create(self.root, name)
                     worktree_path = str(wt_path.resolve())
                     worktree_branch = f"pedacito/{name}"
-                except Exception:
+                except (OSError, ValueError, RuntimeError) as exc:
                     # A worktree is best-effort: the branch is still recorded.
+                    logger.debug("Could not create session worktree: %s", exc)
                     worktree_path = ""
                     worktree_branch = ""
             with self._conn:
@@ -1335,7 +1346,9 @@ class SessionStore:
                 try:
                     res = checkpoints.restore_checkpoint(
                         self.root, checkpoint_id, files=None)
-                except Exception as exc:
+                except _SESSION_STORE_ERRORS as exc:
+                    logger.debug("Could not restore rewind checkpoint %s: %s",
+                                 checkpoint_id, exc)
                     return RewindResult(
                         ok=False, session_id=sid, branch_name=turn.branch_name,
                         target_turn_id=target, checkpoint_id=checkpoint_id,
@@ -1356,7 +1369,9 @@ class SessionStore:
                         "UPDATE sessions SET head_turn_id = ?, active_branch = ?,"
                         " updated_at = ? WHERE session_id = ?",
                         (target, turn.branch_name, _now(), sid))
-            except Exception as exc:
+            except _SESSION_STORE_ERRORS as exc:
+                logger.debug("Could not complete rewind for session %s: %s",
+                             sid, exc)
                 return RewindResult(
                     ok=False, session_id=sid, branch_name=turn.branch_name,
                     target_turn_id=target, checkpoint_id=checkpoint_id,

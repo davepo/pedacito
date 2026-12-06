@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import queue
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -36,6 +38,12 @@ from .. import safety, security, session_ctx, themes as themes_mod, workspace
 from .. import update as update_mod
 from ..config import USER_CONFIG
 from ..events import cache_hit_ratio
+
+logger = logging.getLogger(__name__)
+_GUI_CORE_ERRORS = (
+    OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+    ImportError, sqlite3.Error,
+)
 
 RECENT_FILE = USER_CONFIG.parent / "gui_recent.json"
 MAX_RECENT = 8
@@ -64,7 +72,8 @@ def cost_state_fields(client) -> dict:
                 "subagent_cost_usd": 0.0}
     try:
         tel = client.telemetry()
-    except Exception:
+    except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+        logger.debug("Could not read client telemetry: %s", exc)
         tel = {}
     ttl = tel.get("cache_ttl")
     return {
@@ -103,7 +112,8 @@ def _redact_queue_text(text) -> str:
     """
     try:
         return security.redact_secrets_in_text(safety.redact(str(text or "")))
-    except Exception:
+    except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
+        logger.debug("Could not redact GUI text: %s", exc)
         return str(text or "")
 
 
@@ -302,7 +312,8 @@ class Tee:
         if isinstance(s, str) and s:
             try:
                 self._sink(s)
-            except Exception:
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                logger.debug("GUI event sink failed: %s", exc)
                 pass
         return n
 
@@ -343,7 +354,8 @@ def detect_index_meta(root) -> dict:
     try:
         with index_store.IndexStore(root) as store:
             stats = store.stats()
-    except Exception:
+    except _GUI_CORE_ERRORS as exc:
+        logger.debug("Could not read index-store stats for %s: %s", root, exc)
         return meta
     if not (stats.file_count or stats.chunk_count):
         return meta
@@ -614,7 +626,8 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
         if not tier:
             try:
                 tier = str(config_mod._guess_tier(name, body) or "")
-            except Exception:
+            except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+                logger.debug("Could not guess model tier for %s: %s", name, exc)
                 tier = ""
         specialties = body.get("specialties") or ()
         if not specialties:
@@ -946,7 +959,8 @@ class State:
             active = str(
                 themes_mod.get_active_theme_name(self.root) or ""
             ).strip().lower()
-        except Exception:
+        except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
+            logger.debug("Could not load GUI theme preference: %s", exc)
             return ""
         if active in config_mod._ENUM_FIELDS["gui_theme"]:
             return active
@@ -1137,7 +1151,8 @@ class State:
         try:
             from .. import testsel
             cmd = str(testsel.detect_test_command(root, cfg) or "")
-        except Exception:
+        except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
+            logger.debug("Could not detect test command: %s", exc)
             cmd = ""
         with self.lock:
             self._detect_test = (key[0], key[1], cmd, now)
@@ -1540,7 +1555,8 @@ class State:
             try:
                 agent.idle_compact_if_due()
                 agent.mark_activity()
-            except Exception:
+            except (AttributeError, TypeError, RuntimeError) as exc:
+                logger.debug("Could not mark agent activity: %s", exc)
                 pass
         self.bus.publish("job", job=job.id, state="start", kind=kind,
                          title=title)
@@ -2029,7 +2045,8 @@ class State:
                 session_id=self.session_id,
                 project=Path(root).name if root else "")
             notify_mod.dispatch_async(self.cfg, note, gui_sink=self.notify_gui)
-        except Exception:
+        except _GUI_CORE_ERRORS as exc:
+            logger.debug("Could not dispatch completed-job notification: %s", exc)
             pass
 
     def request_permission(self, info: dict) -> tuple[bool, str]:
@@ -2153,7 +2170,8 @@ class State:
             try:                                    # best effort: in-memory wins
                 from . import settings_api
                 settings_api.apply_changes("user", None, changes, [])
-            except Exception:
+            except _GUI_CORE_ERRORS as exc:
+                logger.debug("Could not persist GUI settings: %s", exc)
                 pass
         with self.lock:
             self.session_allow.add((category, key))
@@ -2190,7 +2208,8 @@ class State:
                                     str(req.get("key") or "")))
         try:                                    # best effort: in-memory wins
             config_mod.add_project_shell_pattern(root, pattern)
-        except Exception:
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            logger.debug("Could not save project shell pattern: %s", exc)
             pass
 
     def decide_permission(
@@ -2508,7 +2527,8 @@ class State:
         for rel in rels:
             try:
                 index_mod.reindex_file(idx, rel, cfg)
-            except Exception:
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.debug("Could not reindex moved file %s: %s", rel, exc)
                 pass        # a moved/deleted file re-indexes on the next run
         with self.lock:
             self.index_gen += 1
@@ -2612,7 +2632,8 @@ class State:
         try:
             security_payload = security.security_status(
                 root, cfg, use_cache=True)
-        except Exception:
+        except _GUI_CORE_ERRORS as exc:
+            logger.debug("Could not evaluate fallback security status: %s", exc)
             security_payload = security.security_status(None, cfg)
         # Runner detection walks test files, so it runs here, outside the
         # state lock; the value only feeds the topbar tooltip/assist.
@@ -2629,7 +2650,8 @@ class State:
                     if active not in cal:
                         cal[active] = modelcard.profile_calibration(cfg)
                     return cal
-                except Exception:
+                except _GUI_CORE_ERRORS as exc:
+                    logger.debug("Could not load model calibration: %s", exc)
                     return {}
             calibration = (dict(_cached_status_extra(
                 ("calibration",) + extras_key, _build_calibration))
@@ -2646,7 +2668,8 @@ class State:
         try:
             resolved_mode = (config_mod.resolve_execution_mode(cfg)
                              if cfg is not None else "two_phase")
-        except Exception:
+        except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+            logger.debug("Could not resolve execution mode: %s", exc)
             resolved_mode = "two_phase"
         with self.lock:
             meta = self.index_meta
@@ -2667,7 +2690,8 @@ class State:
             if client is not None and hasattr(client, "telemetry"):
                 try:
                     telemetry = client.telemetry()
-                except Exception:
+                except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+                    logger.debug("Could not read client telemetry: %s", exc)
                     telemetry = {}
                 spec_name = str((self.specialist or {}).get("profile") or "")
                 spec = None
@@ -2683,7 +2707,8 @@ class State:
                                   "context_utilization_pct",
                                   "active_model_role"):
                             telemetry[k] = st[k]
-                    except Exception:
+                    except (AttributeError, TypeError, ValueError) as exc:
+                        logger.debug("Could not merge telemetry status: %s", exc)
                         pass
             cost_fields = cost_state_fields(client)
             profile_models = {}
@@ -3004,7 +3029,8 @@ class SessionRegistry:
             if profile:
                 try:
                     st.cfg.active_profile = str(profile)
-                except Exception:
+                except (AttributeError, TypeError, ValueError) as exc:
+                    logger.debug("Could not set active profile: %s", exc)
                     pass
         st.profile_request = str(profile or "")
         with self._lock:
@@ -3106,7 +3132,8 @@ def install_runner() -> None:
                 partial_ok=rv.partial_ok,
                 clause_texts=clause_texts, ttl_s=timeout)
             rv.queue_review = staged
-        except Exception:
+        except _GUI_CORE_ERRORS as exc:
+            logger.debug("Could not queue legacy GUI review: %s", exc)
             pass                    # the legacy review path still works
         job = STATE.job
         deadline = time.time() + float(timeout or 1800)

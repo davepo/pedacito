@@ -27,6 +27,7 @@ lazily by ``Index.hydrate`` when a unit is actually read.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -35,6 +36,8 @@ from pathlib import Path
 from typing import Any
 
 from .chunker import Chunk
+
+logger = logging.getLogger(__name__)
 
 INDEX_DIR = ".pedacito"
 INDEX_DB_FILE = "index.db"
@@ -282,11 +285,13 @@ class IndexStore:
         try:
             from . import safety, security
             return security.redact_secrets_in_text(safety.redact(text))
-        except Exception:
+        except (ImportError, OSError, ValueError, TypeError, RuntimeError) as exc:
+            logger.debug("Full index-store redaction failed: %s", exc)
             try:
                 from . import safety
                 return safety.redact(text)
-            except Exception:
+            except (ImportError, OSError, ValueError, TypeError, RuntimeError) as fallback_exc:
+                logger.debug("Fallback index-store redaction failed: %s", fallback_exc)
                 return text
 
     # -- read helpers -----------------------------------------------------
