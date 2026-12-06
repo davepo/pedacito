@@ -30,6 +30,7 @@ from pedacito import (  # noqa: E402
     imagegen,
     providers,
     sandbox,
+    sandbox_linux,
     servers,
 )
 from pedacito import llm as llm_mod  # noqa: E402
@@ -575,15 +576,26 @@ def test_tokenizer_estimate_is_deterministic():
 def test_sandbox_backend_fallback_per_os(monkeypatch):
     # The sandbox backend is chosen per-platform and degrades to "" when no
     # backend binary exists; the network-off status then reports honestly.
-    for platform, which in (("win32", lambda n: n == "sandbox-exec"),
-                            ("darwin", lambda n: n == "sandbox-exec"),
-                            ("linux", lambda n: n == "bwrap")):
+    # Stub every availability probe so the host's own tools (bwrap on Ubuntu,
+    # the Job Object on Windows, Landlock, sandbox-exec) cannot leak in.
+    monkeypatch.setattr(sandbox, "_probe", lambda backend, network: (True, ""))
+    monkeypatch.setattr(sandbox_linux, "probe",
+                        lambda: (False, "landlock unavailable"))
+    cases = (
+        ("win32", lambda n: False, True, "win_restricted"),
+        ("win32", lambda n: False, False, ""),
+        ("darwin", lambda n: n == "sandbox-exec", False, "seatbelt"),
+        ("linux", lambda n: n == "bwrap", False, "bwrap"),
+    )
+    for platform, which, win_ready, expected in cases:
+        sandbox.reset_linux_probe()
         monkeypatch.setattr(sandbox.sys, "platform", platform)
         monkeypatch.setattr(sandbox.shutil, "which", which)
-        backend = sandbox.backend_name()
-        assert backend in ("", "bwrap", "seatbelt", "win_restricted",
-                           "landlock"), backend
-    # No backend -> honest "unavailable", never a crash.
+        monkeypatch.setattr(sandbox, "_win_ready", lambda ready=win_ready: ready)
+        assert sandbox.backend_name() == expected, platform
+    # No backend -> honest "", never a crash.
+    sandbox.reset_linux_probe()
+    monkeypatch.setattr(sandbox, "_win_ready", lambda: False)
     monkeypatch.setattr(sandbox.shutil, "which", lambda n: None)
     monkeypatch.setattr(sandbox.sys, "platform", "linux")
     assert sandbox.backend_name() == ""
