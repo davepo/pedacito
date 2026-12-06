@@ -57,7 +57,7 @@ _CACHE: dict[tuple, str] = {}
 
 def _read_toml(p: Path) -> dict:
     try:
-        return tomllib.loads(p.read_text(encoding="utf-8"))
+        return tomllib.loads(p.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {}
 

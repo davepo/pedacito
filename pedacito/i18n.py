@@ -208,7 +208,8 @@ def save_user_language(lang: str) -> dict:
 
     path = config_mod.USER_CONFIG
     created = not path.exists()
-    text = config_mod.TEMPLATE if created else path.read_text(encoding="utf-8")
+    text = (config_mod.TEMPLATE if created
+            else path.read_text(encoding="utf-8-sig"))
     new_text = gui_settings.set_values(text, {"language": code})
 
     path.parent.mkdir(parents=True, exist_ok=True)

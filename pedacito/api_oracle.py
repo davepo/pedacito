@@ -1466,8 +1466,7 @@ def lookup_api(index: ApiIndex, query: str, *,
 def _read_toml(path: Path) -> dict:
     try:
         import tomllib
-        with path.open("rb") as handle:
-            data = tomllib.load(handle)
+        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError, ImportError, TypeError):
         return {}
