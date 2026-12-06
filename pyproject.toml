@@ -55,6 +55,10 @@ browser = ["playwright>=1.40"]
 keyring = ["keyring>=25"]
 # Optional local speech recognition. Imported only by pedacito.voice at use time.
 voice = ["faster-whisper>=1.0"]
+# Optional CPU semantic routing (pedacito.semantic_router): static embeddings
+# via model2vec + numpy, zero GPU VRAM. Imported only inside the router loader,
+# never by the offline core; weights are pre-cached on demand for offline use.
+router = ["model2vec>=0.3", "numpy>=1.24"]
 # Optional native desktop shell (pywebview) for `pedacito gui`: wraps the same
 # local web GUI in an OS WebView window with native file pickers and pop-outs.
 # Lazy-imported; `pedacito gui` falls back to the browser GUI when unavailable.
