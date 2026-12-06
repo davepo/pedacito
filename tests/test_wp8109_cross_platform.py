@@ -75,6 +75,9 @@ def _iso_sandbox(monkeypatch, mode="workspace-write"):
 def test_network_off_status_is_honest_per_backend(monkeypatch):
     _iso_sandbox(monkeypatch)
     cfg = Config()
+    # Pin Landlock ABI < 4: a CI host with ABI v4+ can really block TCP, so
+    # unpatched this is not a deterministic "unavailable" assertion.
+    monkeypatch.setattr(sandbox_linux, "landlock_abi_version", lambda: 3)
     for backend, expected_state in (("bwrap", "off"), ("seatbelt", "off"),
                                     ("win_restricted", "unavailable"),
                                     ("landlock", "unavailable"), ("", "unavailable")):
@@ -82,6 +85,12 @@ def test_network_off_status_is_honest_per_backend(monkeypatch):
         state, detail = sandbox.network_off_status(cfg)
         assert state == expected_state, (backend, state, detail)
         assert detail, backend
+
+    # ABI >= 4 does enforce TCP rules and is reported as "off", honestly.
+    monkeypatch.setattr(sandbox_linux, "landlock_abi_version", lambda: 4)
+    monkeypatch.setattr(sandbox, "backend_name", lambda: "landlock")
+    state, detail = sandbox.network_off_status(cfg)
+    assert state == "off" and "TCP" in detail
 
     # win_restricted is explicit about the missing AppContainer.
     monkeypatch.setattr(sandbox, "backend_name", lambda: "win_restricted")

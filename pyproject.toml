@@ -21,7 +21,8 @@ dependencies = [
     "tree-sitter>=0.23,<0.26",
     # Grammars for JS/TS, Go, Rust, Java, C/C++, C#, Ruby, and more, loaded
     # through get_parser() in pedacito/chunker_ts.py.
-    "tree-sitter-language-pack>=1.0",
+    # 2.0.0 removed get_parser(), which the pinned tree-sitter<0.26 still needs; keep the ceiling.
+    "tree-sitter-language-pack>=1.0,<2.0",
     # Runs the holdout rubric and the generated projects' tests (`pytest -q`
     # in pedacito/benchmarks.py and the verify/repair loop).
     "pytest>=8",
