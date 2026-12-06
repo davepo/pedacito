@@ -4209,7 +4209,10 @@ def _themes_select(q, body):
 @post("/api/themes/high-contrast")
 def _themes_high_contrast(q, body):
     """Turn the universal high-contrast mode on or off for the GUI and TUI."""
-    raw = (body or {}).get("on")
+    body = body or {}
+    # `on` is the JS contract; `enabled` is accepted for API clients that
+    # name the flag that way.
+    raw = body.get("on", body.get("enabled"))
     if not isinstance(raw, bool):
         raise ConfigError("on must be true or false")
     settings_api.save_high_contrast(raw)

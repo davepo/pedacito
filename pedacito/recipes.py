@@ -157,7 +157,7 @@ def _params(raw: object) -> tuple[str, ...]:
 
 def _load_recipe_file(path: Path, source: str) -> Recipe:
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except OSError as exc:
         raise RecipeError(f"could not read {path.name}: {exc}") from exc
     try:

@@ -507,7 +507,7 @@ def _profile_base_urls() -> list[str]:
     """base_urls already recorded in the user config, so a re-scan re-finds a
     server on a custom port without the user repeating `--url`."""
     try:
-        text = USER_CONFIG.read_text(encoding="utf-8")
+        text = USER_CONFIG.read_text(encoding="utf-8-sig")
     except OSError:
         return []
     try:
@@ -531,7 +531,7 @@ def _scan_auth() -> dict:
     from urllib.parse import urlparse
 
     try:
-        text = USER_CONFIG.read_text(encoding="utf-8")
+        text = USER_CONFIG.read_text(encoding="utf-8-sig")
     except OSError:
         return {}
     try:
@@ -663,7 +663,7 @@ def _read_config_text(target: Path) -> str:
     """The text to add profiles to: the target file if it has content, else
     the starter template (so a first scan produces a valid config)."""
     try:
-        text = target.read_text(encoding="utf-8")
+        text = target.read_text(encoding="utf-8-sig")
         if text.strip():
             return text
     except OSError:

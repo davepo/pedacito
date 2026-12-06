@@ -400,7 +400,8 @@ def set_user_high_contrast(on: bool) -> bool:
     from .gui import settings as gui_settings
     path = Path(config_mod.USER_CONFIG).expanduser()
     created = not path.exists()
-    text = config_mod.TEMPLATE if created else path.read_text(encoding="utf-8")
+    text = (config_mod.TEMPLATE if created
+            else path.read_text(encoding="utf-8-sig"))
     new_text = gui_settings.set_values(text, {"gui_high_contrast": value})
     path.parent.mkdir(parents=True, exist_ok=True)
     fileio.write_bytes(path, new_text.encode("utf-8"))

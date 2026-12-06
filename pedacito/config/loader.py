@@ -412,7 +412,7 @@ def add_project_shell_pattern(project_root, pattern: str) -> bool:
         return False
     path = Path(_live_config().USER_CONFIG)
     try:
-        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        text = path.read_text(encoding="utf-8-sig") if path.exists() else ""
     except OSError:
         return False
     try:

@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pedacito import btw as btw_mod  # noqa: E402
 from pedacito import checkpoints as checkpoints_mod  # noqa: E402
 from pedacito import config as config_mod  # noqa: E402
+from pedacito import config_editor  # noqa: E402
 from pedacito import i18n, themes  # noqa: E402
 from pedacito import sessions as sessions_mod  # noqa: E402
 from pedacito.config import Config  # noqa: E402
@@ -299,6 +301,56 @@ def test_api_toggle_rejects_a_non_boolean(gui):
     status, body = gui.post("/api/themes/high-contrast", {"on": "yes"})
     assert status == 400
     assert "true or false" in body.get("detail", "")
+    assert themes.high_contrast_enabled() is False
+
+
+# ------------------------------------------- UTF-8 BOM configs (Windows) ----
+
+_BOM_CONFIG = (
+    "[universal]\n"
+    'gui_theme = "jazz_solo"\n'
+    "# gui_high_contrast = false\n"
+)
+
+
+def test_validate_text_and_set_values_accept_a_utf8_bom():
+    text = "\ufeff" + _BOM_CONFIG
+    flat, _profiles = config_editor.validate_text(text)
+    assert flat["gui_theme"] == "jazz_solo"
+    new = config_editor.set_values(text, {"gui_high_contrast": True})
+    assert not new.startswith("\ufeff")
+    data = tomllib.loads(new)
+    assert data["universal"]["gui_theme"] == "jazz_solo"
+    assert data["universal"]["gui_high_contrast"] is True
+
+
+def test_api_high_contrast_toggle_survives_a_bom_prefixed_config(gui):
+    path = config_mod.USER_CONFIG
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\xef\xbb\xbf" + _BOM_CONFIG.encode("utf-8"))
+
+    status, body = gui.post("/api/themes/high-contrast", {"enabled": True})
+    assert status == 200, body
+    assert body["high_contrast"] is True
+    raw = path.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8")
+    data = tomllib.loads(text)
+    assert data["universal"]["gui_theme"] == "jazz_solo"
+    assert data["universal"]["gui_high_contrast"] is True
+    assert re.search(r"^gui_high_contrast\s*=\s*true", text, re.M)
+    assert themes.high_contrast_enabled() is True
+
+    status, body = gui.post("/api/themes/high-contrast", {"enabled": False})
+    assert status == 200, body
+    assert body["high_contrast"] is False
+    raw = path.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8")
+    data = tomllib.loads(text)
+    assert data["universal"]["gui_theme"] == "jazz_solo"
+    assert data["universal"]["gui_high_contrast"] is False
+    assert re.search(r"^gui_high_contrast\s*=\s*false", text, re.M)
     assert themes.high_contrast_enabled() is False
 
 

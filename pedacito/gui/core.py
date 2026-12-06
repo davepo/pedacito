@@ -921,7 +921,7 @@ class State:
                 return dict(cached[1])
         prefs: dict[str, str] = {}
         try:
-            data = tomllib.loads(USER_CONFIG.read_text(encoding="utf-8"))
+            data = tomllib.loads(USER_CONFIG.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             data = {}
         if isinstance(data, dict):

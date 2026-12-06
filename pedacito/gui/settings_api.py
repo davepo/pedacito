@@ -47,13 +47,17 @@ def config_path(which: str) -> Path:
 
 def _read_text(path: Path) -> str:
     try:
-        return path.read_text(encoding="utf-8")
+        # utf-8-sig drops a leading UTF-8 BOM (Notepad / PowerShell 5.1
+        # `Set-Content -Encoding UTF8`), which tomllib rejects at 1:1.
+        return path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return ""
 
 
 def write_config(path: Path, text: str) -> None:
     """Validate, back up the old file as `<name>.bak`, and write atomically."""
+    if text.startswith(fileio.BOM):
+        text = text[1:]
     settings.validate_text(text, str(path))
     with _CONFIG_WRITE_LOCK:
         path.parent.mkdir(parents=True, exist_ok=True)

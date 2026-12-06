@@ -458,7 +458,8 @@ def _write_setup_config(
     never makes an outbound call on its own.
     """
     try:
-        existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+        existing = (target.read_text(encoding="utf-8-sig")
+                    if target.is_file() else "")
     except OSError as exc:
         return False, "", f"Cannot read {target.as_posix()}: {exc}"
 

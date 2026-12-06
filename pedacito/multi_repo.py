@@ -140,7 +140,7 @@ def _package_name(root: Path) -> str:
         if not path.is_file():
             continue
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             continue
         if key == "py":
@@ -176,7 +176,8 @@ def _package_name(root: Path) -> str:
 
 def _pyproject_members(path: Path) -> list[str]:
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8", errors="replace"))
+        data = tomllib.loads(
+            path.read_text(encoding="utf-8-sig", errors="replace"))
     except (OSError, ValueError):
         return []
     tool = data.get("tool")
@@ -231,7 +232,8 @@ def _package_json_members(path: Path) -> list[Path]:
 
 def _cargo_members(path: Path) -> list[Path]:
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8", errors="replace"))
+        data = tomllib.loads(
+            path.read_text(encoding="utf-8-sig", errors="replace"))
     except (OSError, ValueError):
         return []
     ws = data.get("workspace")
@@ -353,7 +355,7 @@ def _make_external_root(alias: str, path_str: str, primary_root: Path,
 
 def _parse_manifest(manifest_path: Path, primary_root: Path) -> list[WorkspaceRoot]:
     try:
-        data = tomllib.loads(manifest_path.read_text(encoding="utf-8",
+        data = tomllib.loads(manifest_path.read_text(encoding="utf-8-sig",
                                                      errors="replace"))
     except (OSError, ValueError):
         return []
