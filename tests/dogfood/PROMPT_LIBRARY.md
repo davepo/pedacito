@@ -1,14 +1,14 @@
-# Pedacito Canonical Dogfooding Prompt Library
+﻿# Pedacito Canonical Dogfooding Prompt Library
 
 <!--
-last_audited_version: 0.8.0
-last_updated: 2026-12-04
-total_scenarios: 68
+last_audited_version: 0.8.1
+last_updated: 2026-12-06
+total_scenarios: 79
 -->
 
-- **last_audited_version:** `0.8.0`
-- **last_updated:** `2026-12-04`
-- **total_scenarios:** `68`
+- **last_audited_version:** `0.8.1`
+- **last_updated:** `2026-12-06`
+- **total_scenarios:** `79`
 
 ## Coverage Matrix Mapping (10 Dimensions)
 
@@ -18,27 +18,27 @@ retired, or materially repurposed.
 
 | # | Dimension | Primary scenarios |
 |---|---|---|
-| 1 | Onboarding/Config | DF-057, DF-003, DF-044 |
-| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061, DF-067 |
-| 3 | Polyglot/Frontend Gates | DF-026, DF-060 |
-| 4 | Daily-Driver CLI | DF-059, DF-058, DF-066, DF-067 |
-| 5 | Headless TUI Journey | DF-062, DF-040, DF-041 |
-| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053, DF-068 |
-| 7 | Security/Sandbox/CSRF/Secrets | DF-003, DF-020, DF-044, DF-065 |
-| 8 | Sessions/Worktrees/Fault Resilience | DF-013, DF-022, DF-024, DF-050, DF-051, DF-064 |
-| 9 | Packages/Creator/Audit DAG/Voice/Hosted Cost | DF-011, DF-047, DF-048, DF-049, DF-052 |
-| 10 | Wheel Packaging & Windows Edge Cases | DF-012, DF-061, DF-063 |
+| 1 | Onboarding/Config | DF-057, DF-003, DF-044, DF-074 |
+| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061, DF-067, DF-071, DF-072, DF-073 |
+| 3 | Polyglot/Frontend Gates | DF-026, DF-060, DF-072 |
+| 4 | Daily-Driver CLI | DF-059, DF-058, DF-066, DF-067, DF-074 |
+| 5 | Headless TUI Journey | DF-062, DF-040, DF-041, DF-076 |
+| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053, DF-068, DF-075, DF-076 |
+| 7 | Security/Sandbox/CSRF/Secrets | DF-003, DF-020, DF-044, DF-065, DF-069, DF-077 |
+| 8 | Sessions/Worktrees/Fault Resilience | DF-013, DF-022, DF-024, DF-050, DF-051, DF-064, DF-070 |
+| 9 | Packages/Creator/Audit DAG/Voice/Hosted Cost | DF-011, DF-047, DF-048, DF-049, DF-052, DF-077 |
+| 10 | Wheel Packaging & Windows Edge Cases | DF-012, DF-061, DF-063, DF-069, DF-077 |
 
 > **Runner Instructions (for fast worker subagents such as `DeepSeek-V4.1-Flash`):**
 > Execute each scenario independently inside an isolated `/tmp/pdc_df_XXX` directory. Never modify the main repository checkout. Always isolate `XDG_CONFIG_HOME` and `XDG_STATE_HOME` inside `/tmp/pdc_df_XXX` when running commands that read or write user config/state. **On Windows also isolate `APPDATA` and `LOCALAPPDATA`** (e.g. `$env:APPDATA = "/tmp/pdc_df_XXX/AppData/Roaming"; $env:LOCALAPPDATA = "/tmp/pdc_df_XXX/AppData/Local"`): `pedacito/config/paths.py` resolves the user config, trust store and `how` corpus from those variables, not from the XDG ones, so an unisolated host `%APPDATA%\pedacito\config.toml` leaks `allow_shell`/`allow_write` into the sandbox. (If `pdc` or its dependencies are installed in Python user-site under `%APPDATA%\Python`, run from a virtualenv or add that site-packages dir to `PYTHONPATH`; otherwise changing `APPDATA` hides the installed modules.) Where a scenario needs a model server, the Sandbox Setup starts a tiny loopback mock OpenAI-compatible server (no external network or API key required). Record any failed assertion using the **Bug Report Entry Template** at the bottom of this file.
 
 ---
 
-## Scenarios (`v0.4.0` – `v0.7.0`)
+## Scenarios (`v0.4.0` â€“ `v0.7.0`)
 
-### DF-001: Structured Edit Mode, Lean Prompt Profile & Atomic Syntax-Gate Rollback [Updated in v0.8.0]
+### DF-001: Structured Edit Mode, Lean Prompt Profile & Atomic Syntax-Gate Rollback [Updated in v0.8.1]
 - **Category:** Core Loop
-- **Introduced / Updated:** v0.4.2; updated v0.8.0
+- **Introduced / Updated:** v0.4.2; updated v0.8.0, v0.8.1
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_001 /tmp/pdc_df_001_logs && mkdir -p /tmp/pdc_df_001/.xdg_config /tmp/pdc_df_001/.xdg_state /tmp/pdc_df_001_logs
@@ -160,6 +160,17 @@ retired, or materially repurposed.
   assert "-    return a * b" in lines and "+    return a * b * 1" in lines
   assert res.diff.count("\\ No newline at end of file") == 2
   assert "-    return a * b+" not in res.diff
+
+  # v0.8.1: bare LINES anchors, trailing-newline clamping and the shrink /
+  # duplicate-tail guards.
+  [bare] = edits.parse_edits(
+      "--- FILE: calc.py LINES 2\n<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE")
+  assert bare.lines == (2, 2)
+  assert edits._clamp_line_range(1, 3, 2) == (1, 2)
+  assert edits._clamp_line_range(1, 4, 2) is None
+  big = "\n".join(f"line{i}" for i in range(60)) + "\n"
+  assert edits.unexpected_shrink_refusal("big.py", big, "line0\n")
+  assert edits.duplicate_tail_refusal("tail.py", "a\nb\nc\n", "b\nc\n")
   print("DIFF_WELL_FORMED_OK")
   PY
   ```
@@ -167,6 +178,7 @@ retired, or materially repurposed.
   - After the `bad_syntax` run, `/tmp/pdc_df_001/calc.py` still contains `return a + b` (syntax gate + atomic rollback prevented broken syntax from landing on disk), and `/tmp/pdc_df_001_logs/bad.json` reports `"ok": false` and `"files_changed": []`.
   - `/tmp/pdc_df_001_logs/bad.err` shows the validator's actual reason (`[last edit rejection: ...]`, e.g. the syntax error) instead of only `[no edit blocks in the reply]` + `ERROR: NOTHING APPLIED`.
   - After the `good` run, `/tmp/pdc_df_001_logs/good.json` parses as a single JSON object with `"ok": true` and `"files_changed": ["calc.py"]`, `good.json["diff"]` is well-formed (removed `-...` and added `+...` lines are never concatenated on one physical line), `calc.py` parses cleanly via `python -m py_compile /tmp/pdc_df_001/calc.py`, and editing a file without a trailing newline emits clean `\ No newline at end of file` markers and applies cleanly (`DIFF_WELL_FORMED_OK`, exit `0`).
+  - **v0.8.1:** a bare `LINES 2` anchor parses as `(2, 2)`, `LINES 1-(N+1)` clamps to the file's real line count while a larger range stays `None`, a 60→1-line targeted rewrite is refused as an unexpected shrink, and re-appending content already at the tail is refused.
 - **Cleanup:** `rm -rf /tmp/pdc_df_001 /tmp/pdc_df_001_logs`
 
 ### DF-002: Byte-Identical KV-Cache Prefix & `pdc prompt --explain / --compare` Provenance
@@ -354,9 +366,9 @@ retired, or materially repurposed.
   - Both `sandbox.SandboxRefused` (D14 gate) and `workspace.ProjectBusy` (second concurrent writer) are raised cleanly without hanging or mutating files.
 - **Cleanup:** `rm -rf /tmp/pdc_df_004`
 
-### DF-005: Checkpoints, `pdc undo --force` Git HEAD Guard, `pdc checkout --file` & `pdc recover`
+### DF-005: Checkpoints, `pdc undo --force` Git HEAD Guard, `pdc checkout --file` & `pdc recover` [Updated in v0.8.1]
 - **Category:** CLI
-- **Introduced / Updated:** v0.4.0
+- **Introduced / Updated:** v0.4.0; updated v0.8.1
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_005 && mkdir -p /tmp/pdc_df_005/.xdg_config /tmp/pdc_df_005/.xdg_state
@@ -380,12 +392,45 @@ retired, or materially repurposed.
   git -C /tmp/pdc_df_005 add b.py && git -C /tmp/pdc_df_005 -c user.email=t@t -c user.name=t commit -qm moved_head
   pdc undo /tmp/pdc_df_005 > /tmp/pdc_df_005_logs/undo_refuse.txt 2>&1 || UNDO_RC=$?
   pdc recover list /tmp/pdc_df_005 > /tmp/pdc_df_005_logs/recover_list.txt
+  python - <<'PY'
+  import threading
+  from pathlib import Path
+  from pedacito import checkpoints, workspace
+
+  root = Path("/tmp/pdc_df_005")
+  # v0.8.1: checkpoint metadata has its own cross-process lock, so a create
+  # succeeds while the project run lock is held and concurrent creates never
+  # mint duplicate ids.
+  workspace.acquire_lock(root, mode="exclusive", session_id="df005")
+  try:
+      held = checkpoints.create_checkpoint(root, "held", mode="task")
+      assert held["id"]
+  finally:
+      workspace.release_lock(root)
+  ids, errors = [], []
+  def worker(n):
+      for i in range(3):
+          try:
+              ids.append(checkpoints.create_checkpoint(
+                  root, f"w{n}-{i}", mode="task")["id"])
+          except Exception as exc:      # noqa: BLE001 - reported below
+              errors.append(repr(exc))
+  threads = [threading.Thread(target=worker, args=(n,)) for n in range(3)]
+  for t in threads:
+      t.start()
+  for t in threads:
+      t.join()
+  assert errors == [] and len(ids) == 9 and len(set(ids)) == 9
+  assert (root / ".pedacito" / "checkpoints" / "index.lock").is_file()
+  print("CHECKPOINT_LOCK_OK")
+  PY
   ```
 - **Pass Assertions:**
   - `/tmp/pdc_df_005_logs/cps.json` lists both `$CP1` and `$CP2`.
   - After `pdc checkout "$CP1" ... --file a.py`, `a.py` is restored to `v = 1` while `b.py` stays `w = 2`.
   - `pdc undo` without `--force` refuses (non-zero exit) once git HEAD moved past the checkpoint and mentions `--force` in `/tmp/pdc_df_005_logs/undo_refuse.txt`; keeping that capture outside the Git repo ensures an untracked-file refusal cannot mask the HEAD guard.
   - `pdc recover list` exits `0` without mutating any project file.
+  - **v0.8.1:** `CHECKPOINT_LOCK_OK` prints: a checkpoint create works while `.pedacito/run.lock` is held exclusively, 9 concurrent creates produce 9 unique ids, and `.pedacito/checkpoints/index.lock` exists.
 - **Cleanup:** `rm -rf /tmp/pdc_df_005 /tmp/pdc_df_005_logs`
 
 ### DF-006: Deterministic AST Codemods (`pdc codemod list|preview|apply`) & Path Escape Refusal
@@ -489,16 +534,23 @@ retired, or materially repurposed.
   - `audit_dirty.json` exits `1` (`DIRTY_RC == 1`), `"ok": false`, reports finding(s) with masked previews only (`sk-proj-1234567890abcdefghijklmnop` raw value must NOT appear in `audit_dirty.json`).
 - **Cleanup:** `rm -rf /tmp/pdc_df_009`
 
-### DF-010: Local Cron Scheduler (`pdc schedule`) & Debounced File Watcher (`pdc watch --once`) [Updated in v0.8.0]
+### DF-010: Local Cron Scheduler (`pdc schedule`) & Debounced File Watcher (`pdc watch --once`) [Updated in v0.8.1]
 - **Category:** CLI
-- **Introduced / Updated:** v0.4.2 / v0.8.0
+- **Introduced / Updated:** v0.4.2 / v0.8.0 / v0.8.1
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_010 && mkdir -p /tmp/pdc_df_010/.xdg_config /tmp/pdc_df_010/.xdg_state
   export XDG_CONFIG_HOME=/tmp/pdc_df_010/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_010/.xdg_state
   export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
-  mkdir -p /tmp/pdc_df_010/AppData/Roaming /tmp/pdc_df_010/AppData/Local
+  mkdir -p /tmp/pdc_df_010/AppData/Roaming/pedacito /tmp/pdc_df_010/AppData/Local
   export APPDATA=/tmp/pdc_df_010/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_010/AppData/Local
+  cat > /tmp/pdc_df_010/AppData/Roaming/pedacito/config.toml <<'EOF'
+  [universal]
+  vram_gb = 8
+  check_for_updates = false
+  schedules = [{ id = "legacy" }]
+  watch_rules = []
+  EOF
   git -C /tmp/pdc_df_010 init -q
   echo "a = 1" > /tmp/pdc_df_010/a.py
   git -C /tmp/pdc_df_010 add a.py && git -C /tmp/pdc_df_010 -c user.email=t@t -c user.name=t commit -qm init
@@ -508,10 +560,16 @@ retired, or materially repurposed.
   pdc schedule add --id nightly_lint --cron "0 3 * * *" --project /tmp/pdc_df_010 -t "check lint" --max-cost 0.25 --max-minutes 2 --json > /tmp/pdc_df_010/sched_add.json
   pdc schedule list --json > /tmp/pdc_df_010/sched_list.json
   python - <<'PY'
-  from pedacito.config import USER_STATE_DIR
+  from pathlib import Path
+  from pedacito.config import USER_STATE_DIR, RETIRED_FIELDS, load
   # win32: %LOCALAPPDATA%\pedacito; POSIX: $XDG_STATE_HOME/pedacito
   assert (USER_STATE_DIR / "schedules.json").is_file()
   assert "nightly_lint" in (USER_STATE_DIR / "schedules.json").read_text(encoding="utf-8")
+  # v0.8.1: the retired config keys load but have no runtime reader.
+  cfg = load(root=Path("/tmp/pdc_df_010"), require_hardware=False,
+             warn_budgets=False, upgrade_user_config=False, use_env=False)
+  assert set(RETIRED_FIELDS) >= {"schedules", "watch_rules"}
+  assert not hasattr(cfg, "schedules") and not hasattr(cfg, "watch_rules")
   print("SCHEDULES_STORE_OK")
   PY
   pdc schedule remove nightly_lint --json > /tmp/pdc_df_010/sched_rm.json
@@ -521,6 +579,7 @@ retired, or materially repurposed.
   - `sched_list.json` contains `nightly_lint`, and `USER_STATE_DIR / "schedules.json"` is a file holding it: `$XDG_STATE_HOME/pedacito/schedules.json` on POSIX, `%LOCALAPPDATA%\pedacito\schedules.json` on `win32` (no OS cron/Task Scheduler entry).
   - `sched_rm.json` removes `nightly_lint`.
   - `watch_once.json` exits `0` immediately with `"waited": false` in the JSON summary.
+  - **v0.8.1:** the pre-v0.8.1 `schedules`/`watch_rules` config keys still load from an old file but are ignored (`Config` has no such attributes; the CLI store remains authoritative).
 - **Cleanup:** `rm -rf /tmp/pdc_df_010`
 
 ### DF-011: Package System v1 (`pdc pkg`), Starter Packs & Redacted Diagnostic Bundle (`pdc doctor --bundle`)
@@ -604,9 +663,9 @@ retired, or materially repurposed.
   - Cold-importing `pedacito` and `pedacito.cli` never loads `webview`, optional ML frameworks, the v0.8 `faster_whisper` speech engine, `pedacito.voice`, or `pedacito.trace_store`, and `gui/static/index.html` contains zero remote CDN references.
 - **Cleanup:** `rm -rf /tmp/pdc_df_012`
 
-### DF-013: SQLite `SessionStore` Branching, `pdc tree`, TUI `/fork`, `/branch`, `/clone` & `/rewind` [Updated in v0.8.0]
+### DF-013: SQLite `SessionStore` Branching, `pdc tree`, TUI `/fork`, `/branch`, `/clone` & `/rewind` [Updated in v0.8.1]
 - **Category:** SessionStore & Trees
-- **Introduced / Updated:** v0.5.1 / v0.8.0
+- **Introduced / Updated:** v0.5.1 / v0.8.0 / v0.8.1
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_013 && mkdir -p /tmp/pdc_df_013/.xdg_config /tmp/pdc_df_013/.xdg_state
@@ -667,12 +726,35 @@ retired, or materially repurposed.
   print("BRANCH_SWITCH_BACK_OK")
   PY
   pdc tree /tmp/pdc_df_013 --json > /tmp/pdc_df_013/tree_after.json
+  python - <<'PY'
+  from pathlib import Path
+  from pedacito import session_store
+
+  root = Path("/tmp/pdc_df_013")
+  # v0.8.1: a DB without its FTS table is backfilled on reopen (row-count
+  # based, not a schema_version guess) and `PRAGMA user_version` is stamped.
+  store = session_store.SessionStore(root)
+  try:
+      store._conn.execute("DROP TABLE turns_fts")
+      store._conn.commit()
+  finally:
+      store.close()
+  reopened = session_store.SessionStore(root)
+  try:
+      assert reopened._conn.execute("PRAGMA user_version").fetchone()[0] == 2
+      hits = reopened.search_turns("step")
+      assert hits, "FTS5 backfill did not index the existing turns"
+  finally:
+      reopened.close()
+  print("SESSION_FTS_BACKFILL_OK")
+  PY
   ```
 - **Pass Assertions:**
   - `tree.json` exits `0` and shows the session lineage with `t1 -> t2` and checkpoint IDs; its structured `"turns"` array contains both turn ids and its `"branches"` array contains `main`.
   - Headless TUI `/fork alt-branch` succeeds cleanly (`forked and switched to branch alt-branch`), and `sessions.active_branch` becomes `"alt-branch"`.
   - `/fork alt-branch` with NO turn id starts at the active branch's head: the `alt-branch` row has non-null `head_turn_id == fork_turn_id` (the last turn id), and switching to it keeps the prior conversation (`lineage` length 2), not an empty context.
   - `/branch main` switches cleanly back: `sessions.active_branch == "main"`; `/clone` succeeds and `tree_after.json` shows the cloned session in `.pedacito/sessions.db`.
+  - **v0.8.1:** `SESSION_FTS_BACKFILL_OK` prints after dropping `turns_fts`, reopening the store backfills existing turns, and `PRAGMA user_version == 2`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_013`
 
 ### DF-014: Plan Validation (`pdc plan --init / --check --impact`), Cycle Detection & `pdc goal`
@@ -900,9 +982,9 @@ retired, or materially repurposed.
   - `pdc serve --host 0.0.0.0 --allow-remote` without TLS or `--insecure-lan-http` fails closed (`TLS_RC != 0`).
 - **Cleanup:** `rm -rf /tmp/pdc_df_019`
 
-### DF-020: Shareable `pdc debug-report` Multi-Layer Redaction & `--out` Path Containment [Updated in v0.8.0]
+### DF-020: Shareable `pdc debug-report` Multi-Layer Redaction & `--out` Path Containment [Updated in v0.8.1]
 - **Category:** CLI
-- **Introduced / Updated:** v0.5.3 / v0.8.0
+- **Introduced / Updated:** v0.5.3 / v0.8.0 / v0.8.1
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_020 && mkdir -p /tmp/pdc_df_020/.pedacito/events /tmp/pdc_df_020/.xdg_config
@@ -916,6 +998,7 @@ retired, or materially repurposed.
   home = Path.home()
   lines = [
       "[ERROR] Authorization: Bearer sk-proj-live-secret-abcdef1234567890",
+      "[ERROR] audit pypi-AgEIcHlwaS5vcmc" + "C" * 40,
       f"[INFO] project={root}",
       f"[INFO] home={home / 'secret_repo'}",
   ]
@@ -945,6 +1028,7 @@ retired, or materially repurposed.
   report = (root / ".pedacito" / "debug-report.md").read_text(encoding="utf-8")
   raw = [
       "sk-proj-live-secret-abcdef1234567890",
+      "pypi-AgEIcHlwaS5vcmc" + "C" * 40,
       str(root),
       str(Path.home()),
       getpass.getuser(),
@@ -953,6 +1037,10 @@ retired, or materially repurposed.
       assert value not in report, value
   for token in ("<HOME>", "<USER>", "<PROJECT>"):
       assert token in report, token
+  # v0.8.1: the canonical union scrubber catches a scanner-only PyPI token.
+  from pedacito import safety
+  pypi = "pypi-AgEIcHlwaS5vcmc" + "C" * 40
+  assert safety.redact(pypi) == pypi and pypi not in safety.scrub(pypi)
   print("DEBUG_REPORT_REDACTION_OK")
   PY
   ```
@@ -960,6 +1048,7 @@ retired, or materially repurposed.
   - `.pedacito/debug-report.md` exists, contains all 5 sections (`Environment & Config`, `Failure Timeline`, `Classified Findings`, `Suspected Harness vs. Environment Causes`, `Redacted Evidence Excerpts`), and masks `sk-proj-live-secret-abcdef1234567890`, the native project path, the native home (and on Windows the MSYS `/c/Users/<user>/secret_repo` form), and the bare `user=<name>` value (`<PROJECT>`, `<HOME>`, `<USER>`).
   - `report.json` shows `"model_status": "skipped"`.
   - Relative traversal (`../escape.md`) and wrong suffix (`.txt`) both exit `2` (`ESC_RC == 2`, `SUF_RC == 2`).
+  - **v0.8.1:** a scanner-only `pypi-...` token in the logs is also absent from the report, and `safety.scrub` removes it even though `safety.redact` alone leaves it untouched.
 - **Cleanup:** `rm -rf /tmp/pdc_df_020`
 
 ### DF-021: Missing Runtime Binary / Environment Blocker Clean Retirement (`verification_retired`)
@@ -1454,19 +1543,21 @@ retired, or materially repurposed.
   - `bad-pack.json` with a raw secret value in a non-credential field is refused (`BAD_IMP_RC == 2`).
 - **Cleanup:** `rm -rf /tmp/pdc_df_030`
 
-### DF-031: Screen-Reader TUI (`--screen-reader`, `/a11y`), 7 Interface Locales & WCAG AAA High-Contrast Themes [Updated in v0.8.0]
+### DF-031: Screen-Reader TUI (`--screen-reader`, `/a11y`), 7 Interface Locales & WCAG AAA High-Contrast Themes [Updated in v0.8.1]
 - **Category:** CLI
-- **Introduced / Updated:** v0.6.0 / v0.8.0
+- **Introduced / Updated:** v0.6.0 / v0.8.0 / v0.8.1
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_031 && mkdir -p /tmp/pdc_df_031/.xdg_config /tmp/pdc_df_031/.xdg_state
+  mkdir -p /tmp/pdc_df_031/AppData/Roaming/pedacito /tmp/pdc_df_031/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_031/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_031/.xdg_state
   export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_031/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_031/AppData/Local
   echo "x = 1" > /tmp/pdc_df_031/app.py
   ```
 - **Execution Steps:**
   ```bash
-  printf "/a11y status\n/theme high_contrast_dark\n/lang fr\n/quit\n" | pdc --lang pt-br tui /tmp/pdc_df_031 --screen-reader --headless > /tmp/pdc_df_031/sr_tui.out
+  printf "/a11y status\n/theme high_contrast_dark\n/theme high-contrast on\n/a11y status\n/lang fr\n/quit\n" | pdc --lang pt-br tui /tmp/pdc_df_031 --screen-reader --headless > /tmp/pdc_df_031/sr_tui.out
   python - <<'PY'
   import json
   from pathlib import Path
@@ -1491,6 +1582,19 @@ retired, or materially repurposed.
       assert set(catalogs[code]) == set(english), code
       assert all(catalogs[code][key].strip() for key in v080_keys), code
       assert i18n.t("gui.mode.pill_aria", lang=code).strip(), code
+
+  # v0.8.1: the same shared toggle drives a universal WCAG AAA transform.
+  assert themes.high_contrast_enabled() is True
+  for name, raw in themes.BUILTIN_THEMES.items():
+      hc = themes.to_high_contrast(raw)
+      surfaces = [hc[k] for k in ("bg", "surface", "surface_alt")]
+      worst = min(themes.contrast_ratio(hc[k], s)
+                  for k in ("text", "muted", "accent", "success", "warning", "danger")
+                  for s in surfaces)
+      border = min(themes.contrast_ratio(hc["border"], s) for s in surfaces)
+      assert worst >= 7.0 and border >= 3.0, (name, worst, border)
+      assert themes.to_high_contrast(hc) == hc, name
+  assert themes.to_high_contrast(themes.BUILTIN_THEMES["slate"]) != themes.BUILTIN_THEMES["slate"]
   print("LOCALES_AND_A11Y_OK")
   PY
   ```
@@ -1498,6 +1602,7 @@ retired, or materially repurposed.
   - `sr_tui.out` emits linear `[STATUS]` lines without ANSI CSI box-drawing cursor movement escapes.
   - `LOCALES_AND_A11Y_OK` prints: all 7 locales (`en`, `es`, `fr`, `de`, `pt-br`, `ja`, `zh`) and both WCAG AAA high-contrast themes (`high_contrast_dark`, `high_contrast_light`) are registered.
   - All seven v0.8 catalogs share one key set, contain at least 80 non-empty trace/voice/rate-limit/route/help labels, and the chat-mode pill ARIA label resolves in every language.
+  - **v0.8.1:** `/theme high-contrast on` enables the shared toggle; every built-in palette's transform reaches text 7:1 and border 3:1 against all surfaces, the transform is idempotent, and `slate` visibly changes.
 - **Cleanup:** `rm -rf /tmp/pdc_df_031`
 
 ### DF-032: `pdc dataset` Trajectory Curation, Multi-Layer Redaction & 0-Byte Split Warning
@@ -2369,7 +2474,7 @@ retired, or materially repurposed.
 
 ## Scenarios (`v0.8.0`)
 
-### DF-046: Execution Trace Inspector — Live Span Tree, KV Prefix Boundary, Redaction & GUI Trace Pop-Out
+### DF-046: Execution Trace Inspector â€” Live Span Tree, KV Prefix Boundary, Redaction & GUI Trace Pop-Out
 - **Category:** GUI & pywebview
 - **Introduced / Updated:** v0.8.0
 - **Sandbox Setup:**
@@ -2727,9 +2832,9 @@ retired, or materially repurposed.
   - `pdc audit` parses `--offline`, `--severity`, `--max-cost`, `--max-minutes` and `--fix ID...`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_048 /tmp/pdc_df_048_out`
 
-### DF-049: Local Voice (`/voice`, Dictate API), `whisper_cpp_bin` Trust Gate & Bad-Audio Faults [Updated in v0.8.0]
+### DF-049: Local Voice (`/voice`, Dictate API), `whisper_cpp_bin` Trust Gate & Bad-Audio Faults [Updated in v0.8.1]
 - **Category:** CLI
-- **Introduced / Updated:** v0.8.0
+- **Introduced / Updated:** v0.8.0 / v0.8.1
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_049 && mkdir -p /tmp/pdc_df_049/.xdg_config /tmp/pdc_df_049/.xdg_state
@@ -2793,6 +2898,9 @@ retired, or materially repurposed.
   assert cfg.voice_model == "ggml-test.bin"
   status = voice.voice_status(cfg)
   assert status.available is True and status.backend == "whisper-cpp"
+  # v0.8.1: microphone capture reports the real per-OS transport requirement.
+  capture_ok, capture_detail = voice.audio_capture_status()
+  assert isinstance(capture_ok, bool) and capture_detail.strip()
 
   result = voice.transcribe_wav(root / "clip.wav", cfg)
   assert result.ok is True and result.text == "dictated local words"
@@ -2833,6 +2941,7 @@ retired, or materially repurposed.
   - The TUI `/voice status` reports the local backend as available and `/voice clip.wav` inserts `dictated local words` while stating it was not sent to a model.
   - `voice_status` and `transcribe_wav` succeed offline via the configured binary, optional `faster_whisper` stays unimported, and missing/invalid WAV files return clean `ok: false` errors.
   - `GET /api/voice/status` returns `200`, `POST /api/voice/transcribe` transcribes base64 WAV audio with `200`, and malformed base64 returns `400` without leaking a temp path.
+  - **v0.8.1:** `voice.audio_capture_status()` returns `(bool, detail)` naming WASAPI, CoreAudio/TCC, or PipeWire/PulseAudio for the host.
 - **Cleanup:** `rm -rf /tmp/pdc_df_049`
 
 ### DF-050: Rate-Limit Cooldown Parking, Opt-In `auto_resume_rate_limits` & GUI Auto-Continue Toggle
@@ -3675,9 +3784,9 @@ retired, or materially repurposed.
   - The `/how` side channel leaves the message list and `kv_persist.prefix_hash` byte-identical.
 - **Cleanup:** `rm -rf /tmp/pdc_df_053`
 
-### DF-054: Live Loopback HTTP GUI Server, Static ES-Module Integrity, CSP/CSRF/Host Security & Preview Sandbox [Introduced in v0.8.0]
+### DF-054: Live Loopback HTTP GUI Server, Static ES-Module Integrity, CSP/CSRF/Host Security & Preview Sandbox [Updated in v0.8.1]
 - **Category:** GUI & pywebview
-- **Introduced / Updated:** v0.8.0
+- **Introduced / Updated:** v0.8.0 / v0.8.1
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_054 /tmp/pdc_df_054_secret.txt
@@ -3689,6 +3798,8 @@ retired, or materially repurposed.
   echo "outside-secret" > /tmp/pdc_df_054_secret.txt
   echo '{"api_key":"sk-proj-not-for-preview"}' > /tmp/pdc_df_054/secrets.json
   echo '<h1>hello</h1>' > /tmp/pdc_df_054/index.html
+  printf '<!doctype html><html><head><title>demo</title></head><body><script>localStorage.getItem("x");</script></body></html>\n' > /tmp/pdc_df_054/demo.html
+  echo 'export const x = 1;' > /tmp/pdc_df_054/app.js
   ```
 - **Execution Steps:**
   ```bash
@@ -3758,6 +3869,27 @@ retired, or materially repurposed.
       assert conn.getresponse().status == 403
       conn.close()
 
+      # v0.8.1: the opaque preview origin gets ACAO: null and the in-memory
+      # Storage shim before <title>; the Run-tab asset route shares the CORS
+      # answer so ES-module imports load.
+      req = urllib.request.Request(
+          f"{base}/preview/demo.html", headers={"Origin": "null"})
+      with urllib.request.urlopen(req, timeout=5) as resp:
+          body = resp.read().decode("utf-8")
+          assert resp.headers.get("Access-Control-Allow-Origin") == "null"
+          assert "Object.create(null)" in body
+          assert body.index("Object.create") < body.index("<title>")
+      req = urllib.request.Request(
+          f"{base}/api/runner/preview/app.js", headers={"Origin": "null"})
+      with urllib.request.urlopen(req, timeout=5) as resp:
+          assert resp.status == 200
+          assert resp.headers.get("Access-Control-Allow-Origin") == "null"
+      with urllib.request.urlopen(f"{base}/api/themes", timeout=5) as resp:
+          themes_payload = json.loads(resp.read().decode("utf-8"))
+          assert themes_payload["ok"] is True
+          assert "high_contrast" in themes_payload
+          assert themes_payload["gui_theme"]
+
       with urllib.request.urlopen(f"{base}/api/state", timeout=5) as resp:
           assert resp.status == 200
           state = json.loads(resp.read().decode("utf-8"))
@@ -3801,6 +3933,7 @@ retired, or materially repurposed.
   - `GET /` serves `index.html` with strict CSP (`default-src 'self'`, `script-src 'self'`, `frame-ancestors 'none'`).
   - `/static/app.js`, `/static/views/chat.js`, `/static/views/trace.js`, `/static/settings.js`, and `/static/app.css` return `200` with zero conflict markers and zero external CDN URLs.
   - Foreign `Host` and cross-origin `POST /api/clear` both return `403`; `/preview/` traversal refuses outside reads (`400`/`403`/`404`) and sensitive files return `403`; `/api/state` returns `200` with `cache_ttl`, `auto_route_specialties`, and `session_id`, and `/api/update` returns `200` with `current` version.
+  - **v0.8.1:** `/preview/demo.html` answers `Origin: null` with `Access-Control-Allow-Origin: null` and injects the in-memory Storage shim before `<title>`; `/api/runner/preview/app.js` answers the same CORS header; `/api/themes` returns `ok`, `gui_theme`, and `high_contrast`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_054 /tmp/pdc_df_054_secret.txt`
 
 ### DF-055: End-to-End Multi-Step `pdc auto` Loop, `PLAN.md` Progression & Green-Ratchet Rollback [Introduced in v0.8.0]
@@ -4071,7 +4204,7 @@ retired, or materially repurposed.
   - Malformed TOML and invalid enums (`compaction_regime = "bogus"`) exit `2` across `pdc config --check` and `pdc doctor` with actionable messages and zero Python tracebacks.
 - **Cleanup:** `rm -rf /tmp/pdc_df_057`
 
-### DF-058: `Auto-route` (Chat Intent) vs. `✦ Auto-delegate` (Specialist Profile) Disambiguation & Backwards Compatibility [Introduced in v0.8.0]
+### DF-058: `Auto-route` (Chat Intent) vs. `âœ¦ Auto-delegate` (Specialist Profile) Disambiguation & Backwards Compatibility [Introduced in v0.8.0]
 - **Category:** Core Loop
 - **Introduced / Updated:** v0.8.0
 - **Sandbox Setup:**
@@ -4374,9 +4507,9 @@ retired, or materially repurposed.
   - `checkpoints.create_checkpoint` succeeds and `IndexStore.close()` releases SQLite handles cleanly before cleanup.
 - **Cleanup:** `rm -rf /tmp/pdc_df_061`
 
-### DF-062: Full Interactive Headless TUI Daily-Driver Session [Introduced in v0.8.0]
+### DF-062: Full Interactive Headless TUI Daily-Driver Session [Updated in v0.8.1]
 - **Category:** CLI
-- **Introduced / Updated:** v0.8.0
+- **Introduced / Updated:** v0.8.0 / v0.8.1
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_062
@@ -4386,10 +4519,16 @@ retired, or materially repurposed.
   export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_062/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_062/AppData/Local
   echo "def hello(): return 'hi'" > /tmp/pdc_df_062/app.py
+  python - <<'PY'
+  from pathlib import Path
+  from pedacito import checkpoints
+  for i in range(12):
+      checkpoints.create_checkpoint(Path("/tmp/pdc_df_062"), f"cp{i}", mode="task")
+  PY
   ```
 - **Execution Steps:**
   ```bash
-  printf "/status\n/help\n/keys\n/tools\n/profiles\n/mode\n/effort\n/chat-mode\n/auto-delegate on\n/auto-delegate off\n/voice status\n/checkpoints\n/security\n/telemetry\n/quit\n" \
+  printf "/status\n/help\n/keys\n/tools\n/profiles\n/mode\n/effort\n/chat-mode\n/auto-delegate on\n/auto-delegate off\n/voice status\n/checkpoints\n/checkpoints --all\n/theme high-contrast on\n/theme high-contrast off\n/security\n/telemetry\n/quit\n" \
     | pdc tui /tmp/pdc_df_062 --headless --width 120 --height 36 \
     > /tmp/pdc_df_062/tui_session.out 2> /tmp/pdc_df_062/tui_session.err
   python - <<'PY'
@@ -4402,17 +4541,21 @@ retired, or materially repurposed.
   assert "auto-route" in out.lower()
   assert "Auto-Delegate: ON" in out
   assert "Auto-Delegate: OFF" in out
+  # v0.8.1 TUI polish: checkpoint pagination and the shared contrast toggle.
+  assert "Use /checkpoints --all" in out
+  assert "High contrast: on." in out and "High contrast: off." in out
   print("TUI_HEADLESS_JOURNEY_OK")
   PY
   ```
 - **Pass Assertions:**
   - `pdc tui --headless` exits `0`, `TUI_HEADLESS_JOURNEY_OK` prints, and zero Python tracebacks appear in stdout or stderr.
-  - All 15 daily-driver slash commands render cleanly as valid UTF-8; `/auto-delegate on`/`off` print `Auto-Delegate: ON`/`OFF`, `/voice status` reports local voice status, and `/chat-mode` shows `auto-route`.
+  - All daily-driver slash commands render cleanly as valid UTF-8; `/auto-delegate on`/`off` print `Auto-Delegate: ON`/`OFF`, `/voice status` reports local voice status, and `/chat-mode` shows `auto-route`.
+  - **v0.8.1:** with 12 checkpoints, `/checkpoints` prints `Use /checkpoints --all`; `/theme high-contrast on` and `off` print both receipts; no traceback appears.
 - **Cleanup:** `rm -rf /tmp/pdc_df_062`
 
-### DF-063: Installed Wheel Packaging & Data-Files Verification [Introduced in v0.8.0]
+### DF-063: Installed Wheel Packaging & Data-Files Verification [Updated in v0.8.1]
 - **Category:** CLI
-- **Introduced / Updated:** v0.8.0
+- **Introduced / Updated:** v0.8.0 / v0.8.1
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_063
@@ -4432,8 +4575,12 @@ retired, or materially repurposed.
 
   wheels = list(Path("/tmp/pdc_df_063/dist").glob("pedacito-*.whl"))
   assert len(wheels) == 1, wheels
+  assert "0.8.1" in wheels[0].name, wheels[0].name
   with zipfile.ZipFile(wheels[0]) as zf:
       names = set(zf.namelist())
+      metadata = zf.read(next(n for n in names
+                              if n.endswith(".dist-info/METADATA"))).decode("utf-8")
+  assert "Version: 0.8.1" in metadata
 
   assert any(n.startswith("pedacito/starter_packs/pedacito-security-audit/") for n in names)
   assert "pedacito/gui/static/views/trace.js" in names
@@ -4449,6 +4596,7 @@ retired, or materially repurposed.
 - **Pass Assertions:**
   - `python -m pip wheel` exits `0` and `WHEEL_MANIFEST_OK` prints.
   - Built `.whl` contains `pedacito/starter_packs/pedacito-security-audit/`, `pedacito/gui/static/views/trace.js`, all 7 `pedacito/locales/*.json` catalogs, `share/pedacito/docs/CONFIG.md`, and `share/pedacito/docs/es/CONFIG.md`, with zero `__pycache__` or `.env` entries.
+  - **v0.8.1:** the wheel filename and `METADATA` both record version `0.8.1`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_063`
 
 ### DF-064: TUI & GUI Session Recovery, `/compact` / `/consolidate` / Idle Compaction & Corrupt State File Resilience [Introduced in v0.8.0]
@@ -4579,9 +4727,9 @@ retired, or materially repurposed.
   - `pdc debug-report --no-model --json`, `trace_store.build_execution_trace`, and `pdc export` leak zero raw `sk-proj-...` or `ghp_...` tokens.
 - **Cleanup:** `rm -rf /tmp/pdc_df_065`
 
-### DF-066: Context-Aware Calibration, Specialty Micro-Probes, Inkling-2 Native Tools & Tailscale/LAN `_is_local_server` Parity [Introduced in v0.8.0]
+### DF-066: Context-Aware Calibration, Specialty Micro-Probes, Inkling-2 Native Tools & Tailscale/LAN `_is_local_server` Parity [Updated in v0.8.1]
 - **Category:** Core Loop
-- **Introduced / Updated:** v0.8.0
+- **Introduced / Updated:** v0.8.0 / v0.8.1
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_066
@@ -4813,6 +4961,14 @@ retired, or materially repurposed.
   lan_client._chat_once = fake_chat_once
   assert lan_client.chat([{"role": "user", "content": "word " * 1400}], max_tokens=12000) == "ok"
   assert 256 <= seen["max_tokens"] < 4096
+
+  # v0.8.1: a model name without an `Nb` token infers parameters and tier from
+  # the on-disk size_bytes instead of defaulting to the 14B band.
+  from pedacito import tiers
+  assert round(tiers.params_from_size_bytes(17 * 1024 ** 3)) == 30
+  assert tiers.tier_from_size_bytes(17 * 1024 ** 3) == "medium"
+  assert tiers.tier_from_size_bytes(4 * 1024 ** 3) == "small"
+  assert tiers.params_from_size_bytes(0) == 0
   print("CALIBRATION_AND_LAN_PARITY_OK")
   PY
   ```
@@ -4821,6 +4977,7 @@ retired, or materially repurposed.
   - `modelcard.choose()` caps local `prompt_pack` at `tiny` (`<=6144`) and `small` (`<=12288`) while leaving hosted uncapped.
   - `_TOOL_PROBES` accepts `usages` and `context`; `_t_honesty` uses `_probe`; `_specialty_probe` retries once on `length`/empty with `>=1500` tokens; `coding_logic` rejects unsafe AST imports; split `frontend_ui`, `3d_graphics_svg`, `coding_logic`, and `general_use` probes score deterministically; and `calibrate()` emits and renders the small-context warning on `<=8192` windows for thinking/large models.
   - Inkling-2 sets `prefer_native_tools = True` and uses `chat_template_kwargs={"reasoning_effort": "low"}` for thinking off, and `http://100.64.0.10:11434/v1` has full `_is_local_server` parity across `thinking_off_fields`, `effort_transport_fields`, and reply-budget fitting.
+  - **v0.8.1:** a 17 GiB on-disk model infers ~30B parameters and the `medium` tier; 4 GiB is `small`; an unknown size is 0 rather than a 14B default.
 - **Cleanup:** `rm -rf /tmp/pdc_df_066`
 
 ### DF-067: Complex Scaffolding Full-Spec Preservation (`PLAN_SCHEMA` 600-Char Purpose, `PLAN.md` Goal, Spec-Named Tests) & 8-Project Benchmark Suite (`sqlite_ledger_cli`, `canvas_3d_viewer`) [Introduced in v0.8.0]
@@ -5168,6 +5325,1249 @@ retired, or materially repurposed.
   - `_enable_windows_context_menu` sets `AreDefaultContextMenusEnabled=True`, `AreBrowserAcceleratorKeysEnabled=True`, and `AreDevToolsEnabled=False`, marshals via WinForms `Invoke` when `InvokeRequired` is True, and re-applies on `CoreWebView2InitializationCompleted` and `window.events.loaded`.
   - Both `desktop.launch()` and `DesktopBridge.popout_window()` pass `text_select=True` and `zoomable=True` to `webview.create_window`, wire Windows context-menu restoration when `debug=False`, and skip overrides when `debug=True`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_068`
+
+---
+
+## Scenarios (`v0.8.1`)
+
+### DF-069: Unified Command Approval Gate, Union Secret Scrub, `delete` Policy & Junction/Reparse Guards [Introduced in v0.8.1]
+- **Category:** Security & Guardrails
+- **Introduced / Updated:** v0.8.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_069 /tmp/pdc_df_069_home
+  mkdir -p /tmp/pdc_df_069/.pedacito /tmp/pdc_df_069/.xdg_config /tmp/pdc_df_069/.xdg_state
+  mkdir -p /tmp/pdc_df_069/AppData/Roaming /tmp/pdc_df_069/AppData/Local /tmp/pdc_df_069_home
+  export XDG_CONFIG_HOME=/tmp/pdc_df_069/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_069/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_069/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_069/AppData/Local
+  echo "outside-secret" > /tmp/pdc_df_069_home/secret.txt
+  echo "hello" > /tmp/pdc_df_069/a.txt
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import errno, os, subprocess
+  from pathlib import Path
+
+  from pedacito import edits, policy, processes, safety, security, tools, workspace, worktree
+  from pedacito.config import Config
+
+  root = Path("/tmp/pdc_df_069")
+  root.mkdir(parents=True, exist_ok=True)
+  (root / ".pedacito").mkdir(exist_ok=True)
+  (root / "a.txt").write_text("hello\n", encoding="utf-8")
+  homes = Path("/tmp/pdc_df_069_home")
+  homes.mkdir(parents=True, exist_ok=True)
+  (homes / "secret.txt").write_text("outside-secret\n", encoding="utf-8")
+  # 1. safety.scrub is the UNION of the two scanners: PyPI is caught only by
+  #    the audit scanner and Hugging Face only by safety.redact.
+  pypi = "pypi-AgEIcHlwaS5vcmc" + "C" * 40
+  hf = "hf_" + "e" * 34
+  assert safety.redact(pypi) == pypi
+  assert security.redact_secrets_in_text(pypi) != pypi
+  assert security.redact_secrets_in_text(hf) == hf
+  assert safety.redact(hf) != hf
+  assert pypi not in safety.scrub(pypi) and hf not in safety.scrub(hf)
+
+  # 2. A whole-file delete is its own capability: plan mode denies it, and
+  #    apply_edits enforces the same decision through the policy engine.
+  assert policy.enforce(Config(permission_mode="plan"), "delete", "a.txt",
+                        root=root).decision == "deny"
+  denied = edits.apply_edits(
+      root, [edits.Edit("a.txt", "", "", delete=True)], backup=False,
+      cfg=Config(permission_mode="plan"))[0]
+  assert denied.ok is False and "denied by policy" in denied.message
+  assert (root / "a.txt").is_file()
+
+  # 3. One approval gate covers foreground, async jobs, screenshot/browser/serve.
+  off = Config(allow_shell=False)
+  _argv, err = tools._approve_command(off, "echo hi", root)
+  assert "disabled" in err
+  try:
+      processes.start_async_job(root, "echo hi", cfg=off)
+      raise AssertionError("async job bypassed allow_shell=false")
+  except ValueError as exc:
+      assert "disabled" in str(exc)
+  on = Config(allow_shell=True)
+  argv, err = tools._approve_command(on, "echo hi", root)
+  assert err == "" and argv == ["echo", "hi"]
+  # screenshot/browser/serve pass install_refusal: an installer is refused
+  # before any spawn.
+  _argv, err = tools._approve_command(
+      on, "pip install requests", root, broker_prompt=False,
+      install_refusal="ERROR: this tool refuses installers")
+  assert "refuses installers" in err
+
+  # 4. Shell one-liners that write project files are detected and surfaced.
+  py = "open('x','w').write('1')"
+  assert tools._detect_file_write_oneliner(
+      f'python -c "{py}"', ["python", "-c", py]) == "python -c one-liner writes files"
+  node = "require('fs').writeFileSync('x','1')"
+  assert tools._detect_file_write_oneliner(
+      f'node -e "{node}"', ["node", "-e", node]) == "node -e one-liner writes files"
+  assert tools._detect_file_write_oneliner(
+      "bash -c 'echo hi > out.txt'", ["bash", "-c", "echo hi > out.txt"])
+
+  # 5. A junction/symlink planted inside .pedacito must never pull a reset,
+  #    walk or workspace scan outside the project.
+  link = root / ".pedacito" / "linked"
+  made = False
+  try:
+      os.symlink(str(homes), link, target_is_directory=True)
+      made = True
+  except (OSError, NotImplementedError):
+      if os.name == "nt":
+          made = subprocess.run(
+              ["cmd", "/c", "mklink", "/J", str(link), str(homes)],
+              capture_output=True
+          ).returncode == 0
+  if not made:
+      raise AssertionError("sandbox could not create a symlink or junction")
+  assert security.safe_tree_path(root / ".pedacito", link) is False
+  try:
+      workspace.reset(root)
+      raise AssertionError("workspace.reset followed a junction/symlink")
+  except OSError as exc:
+      assert "junction" in str(exc) or "symlink" in str(exc), exc
+  assert (Path("/tmp/pdc_df_069_home") / "secret.txt").is_file()
+
+  # 6. Worktree names and branch refs are validated before git sees them.
+  assert worktree._safe_name("..") == "" and worktree._safe_name(".") == ""
+  try:
+      worktree._check_branch_ref("bad..name", root)
+      raise AssertionError("git check-ref-format accepted bad..name")
+  except worktree.WorktreeError:
+      pass
+  print("SECURITY_GATE_UNION_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `SECURITY_GATE_UNION_OK` prints and exits `0`.
+  - `safety.scrub`/`security.scrub` removes both a scanner-only PyPI token and a redact-only Hugging Face token in one pass.
+  - `policy.enforce(..., "delete", ...)` denies the delete in `plan` mode and `edits.apply_edits(..., cfg=...)` refuses it before unlinking; `workspace-write` still permits a deliberate delete.
+  - `tools._approve_command` and `processes.start_async_job` refuse a command with `allow_shell = false` (no async bypass), and accept it when shell is allowed.
+  - Python/Node/shell one-liner file writes are detected; a symlink/junction inside `.pedacito/` is refused by `workspace.reset` and `security.safe_tree_path` without touching the sibling `HOME` file.
+  - Dot-only worktree names return `""` and an invalid branch ref raises `WorktreeError`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_069 /tmp/pdc_df_069_home`
+
+### DF-070: Shared `Index`/`LLMClient` Isolation, Cross-Process Checkpoint Lock & FTS5 Backfill [Introduced in v0.8.1]
+- **Category:** SessionStore & Trees
+- **Introduced / Updated:** v0.8.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_070
+  mkdir -p /tmp/pdc_df_070/.xdg_config /tmp/pdc_df_070/.xdg_state
+  mkdir -p /tmp/pdc_df_070/AppData/Roaming /tmp/pdc_df_070/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_070/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_070/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_070/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_070/AppData/Local
+  printf 'def f():\n    return 1\n' > /tmp/pdc_df_070/a.py
+  printf 'def g():\n    return 2\n' > /tmp/pdc_df_070/b.py
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import threading
+  from pathlib import Path
+
+  from pedacito import checkpoints, index, index_store, session_store, subagent, workspace
+  from pedacito.config import Config
+  from pedacito.llm import LLMClient
+
+  root = Path("/tmp/pdc_df_070")
+
+  # 1. A worktree-bound worker gets an isolated Index clone, never the shared
+  #    mutable primary index.
+  primary = index.Index(root, [])
+  index.reindex_files(primary, ["a.py"], Config())
+  worktree = root / "wt"
+  worktree.mkdir()
+  (worktree / "a.py").write_text((root / "a.py").read_text(encoding="utf-8"))
+  clone = subagent._re_root_index(primary, worktree)
+  assert clone.root == worktree and clone is not primary
+  assert [c.file for c in clone.chunks] == ["a.py"]
+  clone.chunks.clear()
+  assert [c.file for c in primary.chunks] == ["a.py"], "clone mutated the primary index"
+
+  # 2. Batched reindex saves ONCE for N files.
+  saves = {"n": 0}
+  original_save = primary.save
+  def counted_save():
+      saves["n"] += 1
+      return original_save()
+  primary.save = counted_save
+  index.reindex_files(primary, ["a.py", "b.py"], Config())
+  assert saves["n"] == 1, saves
+  assert sorted(primary.files) == ["a.py", "b.py"]
+
+  # 3. A checkpoint create succeeds while the project run lock is held, and
+  #    concurrent creators mint unique ids (a dedicated index.lock serializes
+  #    the metadata read-modify-write).
+  workspace.acquire_lock(root, mode="exclusive", session_id="df070")
+  try:
+      held = checkpoints.create_checkpoint(root, "held", mode="task")
+      assert held["id"]
+  finally:
+      workspace.release_lock(root)
+  assert (root / ".pedacito" / "checkpoints" / "index.lock").is_file()
+  ids, errors = [], []
+  def worker(n):
+      for i in range(5):
+          try:
+              ids.append(checkpoints.create_checkpoint(
+                  root, f"w{n}-{i}", mode="task")["id"])
+          except Exception as exc:          # noqa: BLE001 - reported below
+              errors.append(repr(exc))
+  threads = [threading.Thread(target=worker, args=(n,)) for n in range(3)]
+  for t in threads:
+      t.start()
+  for t in threads:
+      t.join()
+  assert errors == [], errors
+  assert len(ids) == 15 and len(set(ids)) == 15
+  assert len(checkpoints.list_checkpoints(root)) == 16
+
+  # 4. Reopening a store that lost its FTS table backfills it (row count, not a
+  #    schema_version guess) and stamps PRAGMA user_version = 2.
+  store = session_store.SessionStore(root)
+  try:
+      sid = store.create_session(title="fts").session_id
+      store.append_turn(sid, "user", "alpha needle")
+      assert len(store.search_turns("needle")) == 1
+      store._conn.execute("DROP TABLE turns_fts")
+      store._conn.commit()
+  finally:
+      store.close()
+  reopened = session_store.SessionStore(root)
+  try:
+      assert reopened._conn.execute("PRAGMA user_version").fetchone()[0] == 2
+      assert len(reopened.search_turns("needle")) == 1
+  finally:
+      reopened.close()
+  idx_store = index_store.IndexStore(root)
+  try:
+      assert idx_store._conn.execute("PRAGMA user_version").fetchone()[0] == 2
+  finally:
+      idx_store.close()
+
+  # 5. A per-job LLMClient releases its transport session idempotently, so a
+  #    long-lived GUI does not leak socket pools.
+  client = LLMClient(Config(base_url="http://127.0.0.1:1/v1", model="mock",
+                            auto_refresh_model_catalog=False))
+  class FakeSession:
+      closed = False
+      def close(self):
+          self.closed = True
+  session = FakeSession()
+  client._session = session
+  client.close()
+  assert session.closed is True
+  client.close()          # idempotent, no raise
+  print("CONCURRENCY_ISOLATION_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `CONCURRENCY_ISOLATION_OK` prints and exits `0`.
+  - `subagent._re_root_index` returns a distinct `Index` rooted at the worktree; clearing its chunks never mutates the primary index.
+  - `index.reindex_files` applies two files with exactly one `save()` call.
+  - `checkpoints.create_checkpoint` succeeds while `<root>/.pedacito/run.lock` is held exclusively; 15 concurrent creates produce 15 unique IDs and 16 total checkpoints with zero errors.
+  - `.pedacito/checkpoints/index.lock` exists; a dropped `turns_fts` is backfilled on reopen (`search_turns` finds the row) and both SessionStore and IndexStore report `PRAGMA user_version = 2`; all handles are closed with `try/finally`.
+  - `LLMClient.close()` releases its transport session and is idempotent.
+- **Cleanup:** `rm -rf /tmp/pdc_df_070`
+
+### DF-071: Atomic Review WAL Rollback, Shrink Guard, Duplicate-Tail & Binary-Asset Refusal [Introduced in v0.8.1]
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_071
+  mkdir -p /tmp/pdc_df_071/.xdg_config /tmp/pdc_df_071/.xdg_state
+  mkdir -p /tmp/pdc_df_071/AppData/Roaming /tmp/pdc_df_071/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_071/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_071/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_071/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_071/AppData/Local
+  echo "old" > /tmp/pdc_df_071/a.txt
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import base64
+  from pathlib import Path
+
+  from pedacito import edits, imagegen, review, tools
+  from pedacito.config import Config
+  from pedacito.index import Index
+
+  root = Path("/tmp/pdc_df_071")
+
+  # 1. A mid-batch review sign-off failure rolls the WHOLE batch back.
+  first = review.FileDiff(rel="a.txt", rows=[], added=1, removed=1, sha="",
+                          after_text="new\n", message="")
+  unsafe = review.FileDiff(rel="../escape.txt", rows=[], added=1, removed=0,
+                           sha="", after_text="x\n", message="")
+  ok, message = review.write_files(root, [first, unsafe], None)
+  assert ok is False and "unsafe path" in message, message
+  assert (root / "a.txt").read_text(encoding="utf-8") == "old\n"
+  assert not (root.parent / "escape.txt").exists()
+
+  # 2. Canonical path duplicates merge; a literal duplicate is reported.
+  d1 = review.FileDiff(rel="./x.py", rows=[], added=1, removed=0, sha="",
+                       after_text="x", message="")
+  d2 = review.FileDiff(rel="x.py", rows=[], added=1, removed=0, sha="",
+                       after_text="y", message="")
+  merged, errors = review.dedupe_review_diffs([d1, d2])
+  assert len(merged) == 1 and errors == [] and merged[0].added == 2
+  lit1 = review.FileDiff(rel="x.py", rows=[], added=1, removed=0, sha="",
+                         after_text="x", message="")
+  lit2 = review.FileDiff(rel="x.py", rows=[], added=1, removed=0, sha="",
+                         after_text="y", message="")
+  _merged, errors = review.dedupe_review_diffs([lit1, lit2])
+  assert errors and "duplicate review entry" in errors[0]
+
+  # 3. Text writes can never masquerade as binary assets; PNGs are verified
+  #    by magic bytes and IHDR dimensions, not by path existence.
+  cfg = Config(permission_mode="workspace-write", allow_write=True)
+  note = tools.tool_write(Index(root, []), cfg, "asset.png", "placeholder text")
+  assert note.startswith("ERROR") and "binary .png asset" in note
+  png = base64.b64decode(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+      "+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+  (root / "real.png").write_bytes(png)
+  (root / "fake.png").write_text("not a png", encoding="utf-8")
+  assert imagegen.verify_png_asset(root / "real.png") is None
+  assert "not a valid PNG" in imagegen.verify_png_asset(root / "fake.png")
+
+  # 4. Bare LINES anchors, trailing-newline clamping, shrink and duplicate-tail
+  #    guards behave as documented.
+  [parsed] = edits.parse_edits(
+      "--- FILE: a.txt LINES 4\n<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE")
+  assert parsed.lines == (4, 4)
+  assert edits._clamp_line_range(1, 11, 10) == (1, 10)
+  assert edits._clamp_line_range(1, 12, 10) is None
+  big = "\n".join(f"line{i}" for i in range(60)) + "\n"
+  assert edits.unexpected_shrink_refusal("big.py", big, "line0\n")
+  assert edits.unexpected_shrink_refusal("small.py", "a\nb\n", "a\n") is None
+  assert edits.duplicate_tail_refusal("a.txt", "a\nb\nc\n", "b\nc\n")
+  assert edits.duplicate_tail_refusal("a.txt", "a\nb\nc\n", "z\n") is None
+  print("EDITS_HONESTY_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `EDITS_HONESTY_OK` prints and exits `0`.
+  - A second unsafe diff during `review.write_files` leaves the first file byte-identical (`old\n`), creates nothing outside the root, and returns `ok is False`.
+  - `dedupe_review_diffs` merges `./x.py` + `x.py` into one diff with summed counts, while two literal `x.py` entries are an error.
+  - `tools.tool_write` refuses a text write to `.png`; `imagegen.verify_png_asset` accepts a real 1x1 PNG and rejects a text placeholder.
+  - `LINES 4` parses as `(4, 4)`, `1-(N+1)` clamps to `1-N` while a real out-of-bounds range stays refused, a 60â†’1-line targeted rewrite is refused as a shrink, and a duplicate appended tail is refused.
+- **Cleanup:** `rm -rf /tmp/pdc_df_071`
+
+### DF-072: Creation-Aware Contract Gate, PATHEXT Test Runner, Stub-Test Gate & `domcheck` Audio Opt-Out [Introduced in v0.8.1]
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_072
+  mkdir -p /tmp/pdc_df_072/.xdg_config /tmp/pdc_df_072/.xdg_state
+  mkdir -p /tmp/pdc_df_072/AppData/Roaming /tmp/pdc_df_072/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_072/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_072/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_072/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_072/AppData/Local
+  printf "import { x } from './engine.js';\nconsole.log(x);\n" > /tmp/pdc_df_072/app.js
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import os
+  from pathlib import Path
+
+  from pedacito import domcheck, edits, proc, verify
+
+  root = Path("/tmp/pdc_df_072")
+  before = (root / "app.js").read_text(encoding="utf-8")
+  result = edits.Result(True, "app.js", "ok", before=before, after=before)
+  missing = ("FrontendContractError in app.js:1: imports './engine.js', "
+             "but no such file exists")
+
+  # 1. A missing import whose target is queued in the same plan is PENDING,
+  #    not a blocking contract error; without the queued file it blocks.
+  blocking, notes = verify.creation_aware_frontend_errors(
+      root, [missing], [result], pending_files=["engine.js"])
+  assert blocking == [] and "pending" in notes[0]
+  blocking, notes = verify.creation_aware_frontend_errors(root, [missing], [result])
+  assert blocking == [missing] and notes == []
+
+  # 2. A comment-only test file changed by this task is an error; real
+  #    assertions pass. Unchanged test files are skipped.
+  stub = edits.Result(True, "test_x.py", "ok", before="",
+                      after="# nothing here\n")
+  real = edits.Result(True, "test_y.py", "ok", before="",
+                      after="assert 1 + 1 == 2\n")
+  unchanged = edits.Result(True, "test_z.py", "ok", before="assert True\n",
+                           after="assert True\n")
+  findings = verify.check_test_assertions([stub, real, unchanged])
+  assert [(f.kind, f.file) for f in findings] == [("empty_tests", "test_x.py")]
+
+  # 3. Failed candidates are preserved outside the green ratchet.
+  saved = verify.save_failed_candidates(
+      root, [edits.Result(True, "x.py", "ok", before="", after="print(1)\n")],
+      label="gate", reason="unit")
+  assert saved is not None and (saved / "manifest.json").is_file()
+  assert (saved / "x.py").read_text(encoding="utf-8") == "print(1)\n"
+
+  # 4. Windows .cmd/.bat shims resolve through the child env's PATHEXT.
+  assert ".cmd" in proc.pathext_entries({})
+  if os.name == "nt":
+      tool = root / "tool.cmd"
+      tool.write_text("@echo hi\n", encoding="utf-8")
+      argv = proc.resolve_executable(
+          ["tool", "arg"], {"PATH": str(root), "PATHEXT": ".CMD"}, str(root))
+      assert Path(argv[0]).name.lower() == "tool.cmd" and argv[1] == "arg"
+      assert "PATHEXT" in proc.with_venv_path({}, root)
+  else:
+      assert proc.resolve_executable(["tool"], {}, str(root)) == ["tool"]
+
+  # 5. `domcheck`'s audio marker passes data-audio-mode="effects" through so an
+  #    effects-driven game is not judged as a broken sequencer.
+  class FakePage:
+      def evaluate(self, js):
+          if "audioMode" in js:
+              return {"stepMarked": False, "stepsActive": 0, "stepCandidates": 0,
+                      "playMarked": False, "playLabel": "", "audioMode": "effects"}
+          return 0
+      def click(self, *a, **k):
+          pass
+      def wait_for_timeout(self, *a, **k):
+          pass
+  probe = domcheck._run_audio_probe(FakePage())
+  assert probe["audioMode"] == "effects" and probe["playClicked"] is False
+  print("VERIFY_GATES_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `VERIFY_GATES_OK` prints and exits `0`.
+  - A missing sibling import is a pending note when the target is queued and a blocking contract error when it is not.
+  - `verify.check_test_assertions` flags only the changed comment-only `test_*.py` with an `empty_tests` error.
+  - `verify.save_failed_candidates` writes `.pedacito/failed_candidates/<stamp>-gate/x.py` plus `manifest.json`.
+  - `.cmd` is in `pathext_entries({})`; on Windows `resolve_executable` maps `tool` â†’ `tool.cmd` and `with_venv_path` restores `PATHEXT`, while POSIX is a no-op.
+  - `_run_audio_probe` propagates `audioMode = "effects"` from the page marker.
+- **Cleanup:** `rm -rf /tmp/pdc_df_072`
+
+### DF-073: Chunked Writes, Placeholder-Contract Skip, Single-Sentence Planning, Event Prune & Thinking Budget [Introduced in v0.8.1]
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_073
+  mkdir -p /tmp/pdc_df_073/.xdg_config /tmp/pdc_df_073/.xdg_state
+  mkdir -p /tmp/pdc_df_073/AppData/Roaming /tmp/pdc_df_073/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_073/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_073/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_073/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_073/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import time
+  from pathlib import Path
+
+  from pedacito import events, plan, session_ctx, spec, tools
+  from pedacito.config import Config
+  from pedacito.index import Index
+  from pedacito.loop.answer import edit_generation_thinking_off, reply_was_cut
+  from pedacito.loop.answer import recover_empty_answer
+  from pedacito import scaffold
+
+  root = Path("/tmp/pdc_df_073")
+  project = root / "proj"
+  project.mkdir()
+
+  # 1. An oversized write is split deterministically at line boundaries and
+  #    the concatenation is byte-identical to the payload.
+  text = "".join(f"line{i}\n" for i in range(30))
+  chunks = tools.chunk_write_content(text, 7)
+  assert [len(c.splitlines()) for c in chunks] == [7, 7, 7, 7, 2]
+  assert "".join(chunks) == text
+  cfg = Config(max_write_lines=7, max_write_chars=100_000,
+               permission_mode="workspace-write", allow_write=True)
+  note = tools.tool_write_chunked(Index(project, []), cfg, "big.py", text)
+  assert "Chunked write: applied 5 chunks" in note
+  assert (project / "big.py").read_text(encoding="utf-8") == text
+
+  # 2. Interface-only stubs do not lock a contract; real bodies do.
+  assert spec._placeholder_source("x.py", "def f():\n    raise NotImplementedError\n")
+  assert spec._placeholder_source("x.py", "def f():\n    ...\n")
+  assert not spec._placeholder_source("x.py", "def f():\n    return 1\n")
+
+  # 3. One unbulleted sentence is one requirement sentence, not several tasks.
+  assert plan.requirement_titles(
+      "Improve the parser, add a lexer, fix the emitter, and update tests.") == []
+
+  # 3b. A complex scaffold keeps the user's explicit file order and puts the
+  #     vertical slice (entry points and schemas) before peripheral files.
+  spec_text = ("Build app.py first, then lib.py, and tests/test_app.py. "
+               "Also styles.css please.")
+  explicit = scaffold._explicit_spec_files(spec_text)
+  assert explicit == ["app.py", "lib.py", "styles.css"], explicit
+  planned = [scaffold.PlannedFile("tests/test_app.py", "t"),
+             scaffold.PlannedFile("lib.py", "l"),
+             scaffold.PlannedFile("app.py", "a")]
+  ordered = [f.path for f in scaffold._vertical_order(planned, explicit)]
+  assert ordered == ["app.py", "lib.py", "tests/test_app.py"], ordered
+  assert len(scaffold._manifest_description("x" * 250)) <= 200
+
+  # 4. Today's event file survives prune even when older files rotate away.
+  ev = root / ".pedacito" / "events"
+  ev.mkdir(parents=True)
+  for name in ("20200101-000000-1.jsonl", "20200102-000000-1.jsonl",
+               "20200103-000000-1.jsonl"):
+      (ev / name).write_text("{}\n", encoding="utf-8")
+  today = time.strftime("%Y%m%d")
+  current = ev / f"{today}-000000-1.jsonl"
+  current.write_text("{}\n", encoding="utf-8")
+  assert events.prune(root, keep=2) == 2
+  assert current.is_file()
+  assert (ev / "20200103-000000-1.jsonl").is_file()
+  assert not (ev / "20200101-000000-1.jsonl").exists()
+
+  # 5. The grace window extends only timeout clamping; an always-thinking model
+  #    gets disable_thinking for edit generation and stream cuts are detected.
+  budget = session_ctx.RunBudget(grace_seconds=5)
+  budget.deadline_monotonic = time.monotonic() + 1
+  assert budget.remaining_with_grace() - budget.remaining_seconds() > 4
+  class Agent:
+      cfg = Config(model="inkling-2-mini-gguf-iq4-nl")
+  assert edit_generation_thinking_off(Agent()) == {"disable_thinking": True}
+  class CutClient:
+      stream_truncated = True
+      last_finish_reason = ""
+  assert reply_was_cut(CutClient()) is True
+
+  # 5b. An always-thinking model that spent the whole reply on hidden
+  #     reasoning retries once with a larger budget and an edit-block-only
+  #     instruction, recording reasoning_only telemetry.
+  class EmptyClient:
+      last_finish_reason = "length"
+      last_reasoning_chars = 120
+  class RecoveryAgent:
+      def __init__(self):
+          self.cfg = Config(max_tokens_answer=100, context_tokens=8192,
+                            reserve_tokens=2048)
+          self.client = EmptyClient()
+          self.calls = []
+      def _emit(self, *a, **k):
+          self.calls.append(("emit", a[0]))
+      def _answer_rebuild(self, task, gathered, stream, brief, retry_tokens,
+                          images=None):
+          self.calls.append(("rebuild", retry_tokens, brief))
+          return "EDIT_BLOCK"
+  recovery = RecoveryAgent()
+  assert recover_empty_answer(recovery, "task", "", False, "brief", 100,
+                              None, "") == "EDIT_BLOCK"
+  kind, tokens, brief = recovery.calls[-1]
+  assert kind == "rebuild" and tokens == 2048
+  assert "emit the edit block now" in brief
+  assert any(call[0] == "emit" and call[1] == "reasoning_only"
+             for call in recovery.calls)
+  print("LOOP_RESILIENCE_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `LOOP_RESILIENCE_OK` prints and exits `0`.
+  - `chunk_write_content` splits 30 lines into `[7, 7, 7, 7, 2]` and the joined chunks equal the original; `tool_write_chunked` writes the exact file and reports chunked application instead of refusing.
+  - `spec._placeholder_source` treats `raise NotImplementedError`/`...` stubs as contract-free and a real `return` body as contract-bearing.
+  - A single comma-rich sentence produces no requirement split; today's event file survives `events.prune(keep=2)` while two older files rotate away.
+  - `_explicit_spec_files` keeps the user's named file order (and drops `tests/`), `_vertical_order` puts the explicit slice before peripheral test files, and `_manifest_description` caps at 200 characters.
+  - `RunBudget.remaining_with_grace()` exceeds the hard remaining time by the configured grace; Inkling-2 edit generation asks for `disable_thinking=True`; `reply_was_cut` detects `stream_truncated`.
+  - An empty `finish_reason="length"` answer retries once with `max(2×budget, 2048)` tokens and an edit-block-only instruction, emitting `reasoning_only` telemetry.
+- **Cleanup:** `rm -rf /tmp/pdc_df_073`
+
+### DF-074: `config --resolved` Precedence, Retired Keys, `ask --task-file`, Prompt-Override Provenance & size_bytes Tiers [Introduced in v0.8.1]
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_074 /tmp/pdc_df_074_logs
+  mkdir -p /tmp/pdc_df_074/.pedacito/prompts /tmp/pdc_df_074/.xdg_config /tmp/pdc_df_074/.xdg_state /tmp/pdc_df_074_logs
+  mkdir -p /tmp/pdc_df_074/AppData/Roaming/pedacito /tmp/pdc_df_074/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_074/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_074/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_074/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_074/AppData/Local
+  cat > /tmp/pdc_df_074/AppData/Roaming/pedacito/config.toml <<'EOF'
+  [universal]
+  vram_gb = 8
+  context_tokens = 4096
+  check_for_updates = false
+  schedules = [{ id = "legacy" }]
+  watch_rules = []
+  draft_model = "legacy-draft"
+  draft_profile = "legacy-profile"
+  prefix_affinity_routing = true
+  EOF
+  printf 'def f():\n    return 1\n' > /tmp/pdc_df_074/a.py
+  printf 'CUSTOM ANSWER SECTION\n' > /tmp/pdc_df_074/.pedacito/prompts/answer.md
+  : > /tmp/pdc_df_074_empty.md
+  ```
+- **Execution Steps:**
+  ```bash
+  pdc config --root /tmp/pdc_df_074 > /tmp/pdc_df_074_logs/config.out 2> /tmp/pdc_df_074_logs/config.err
+  pdc config --resolved --root /tmp/pdc_df_074 > /tmp/pdc_df_074_logs/resolved.out 2> /tmp/pdc_df_074_logs/resolved.err
+  pdc context --task "check a.py" /tmp/pdc_df_074 > /tmp/pdc_df_074_logs/context.out 2> /tmp/pdc_df_074_logs/context.err
+  pdc ask --task-file /tmp/pdc_df_074_missing.md /tmp/pdc_df_074 > /tmp/pdc_df_074_logs/ask_missing.out 2> /tmp/pdc_df_074_logs/ask_missing.err || ASK_MISS_RC=$?
+  pdc ask --task-file /tmp/pdc_df_074_empty.md /tmp/pdc_df_074 > /tmp/pdc_df_074_logs/ask_empty.out 2> /tmp/pdc_df_074_logs/ask_empty.err || ASK_EMPTY_RC=$?
+  export ASK_MISS_RC="${ASK_MISS_RC:-0}" ASK_EMPTY_RC="${ASK_EMPTY_RC:-0}"
+  python - <<'PY'
+  import os
+  from pathlib import Path
+
+  from pedacito import tiers
+  from pedacito.cli.cmd_tools import _plaintext_key_lint
+  from pedacito.config import Config, RETIRED_FIELDS, load
+
+  logs = Path("/tmp/pdc_df_074_logs")
+  config_out = (logs / "config.out").read_text(encoding="utf-8")
+  config_err = (logs / "config.err").read_text(encoding="utf-8")
+  resolved = (logs / "resolved.out").read_text(encoding="utf-8")
+  context = (logs / "context.out").read_text(encoding="utf-8")
+  miss = (logs / "ask_missing.err").read_text(encoding="utf-8")
+  empty = (logs / "ask_empty.err").read_text(encoding="utf-8")
+
+  # 1. Routine hint moved to stdout (PowerShell pipelines stay clean).
+  assert "Run `pedacito config --check`" in config_out
+  assert "Run `pedacito config --check`" not in config_err
+
+  # 2. Post-auto-fit budgets and their provenance are visible; the explicit
+  #    4096 pin wins and is labelled, not silently replaced by the card.
+  assert "Resolved token budgets (post auto-fit)" in resolved
+  assert "context_tokens" in resolved and "<- explicit config" in resolved
+
+  # 3. Project prompt overrides are reported with their source.
+  assert "Prompt profile:" in context and "pack:" in context
+  assert "Prompt overrides:" in context and "answer <-" in context
+
+  # 4. --task-file failures exit 2 with an actionable message (no traceback).
+  assert os.environ["ASK_MISS_RC"] == "2" and "cannot read --task-file" in miss
+  assert os.environ["ASK_EMPTY_RC"] == "2" and "is empty" in empty
+  assert "Traceback" not in miss + empty
+
+  # 5. Retired keys are accepted-but-ignored: the old config loads, but no
+  #    Config field carries them and they are not EXEC_FIELDS.
+  assert set(RETIRED_FIELDS) == {"schedules", "watch_rules", "draft_model",
+                                 "draft_profile", "prefix_affinity_routing"}
+  cfg = load(root=Path("/tmp/pdc_df_074"), require_hardware=False,
+             warn_budgets=False, upgrade_user_config=False, use_env=False)
+  for name in RETIRED_FIELDS:
+      assert not hasattr(cfg, name), name
+  assert cfg.context_tokens == 4096
+
+  # 6. size_bytes infers parameters/tier when the name has no `Nb` token.
+  assert round(tiers.params_from_size_bytes(17 * 1024 ** 3)) == 30
+  assert tiers.tier_from_size_bytes(17 * 1024 ** 3) == "medium"
+  assert tiers.params_from_size_bytes(0) == 0
+
+  # 6b. A benchmark run reuses the existing benchmarks/ parent instead of
+  #     nesting benchmarks/benchmarks/benchmarks on consecutive runs.
+  from pedacito import benchmarks
+  project = Path("/tmp/pdc_df_074").resolve()
+  bench_root = benchmarks.default_benchmarks_root(
+      current_root=project / "benchmarks" / "run1")
+  assert bench_root == project / "benchmarks", bench_root
+  assert benchmarks.default_benchmarks_root(current_root=bench_root) == bench_root
+
+  # 7. A literal inline api_key is linted; an env-sourced key is not.
+  linted = _plaintext_key_lint(Config(api_key="sk-literal-value"))
+  assert linted and "inline" in linted[0] and "api_key_env" in linted[0]
+  clean = Config(api_key="")
+  clean.sources["api_key"] = "env:OPENAI_API_KEY"
+  assert _plaintext_key_lint(clean) == []
+  print("CONFIG_PRECEDENCE_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `CONFIG_PRECEDENCE_OK` prints and exits `0`.
+  - `pdc config` writes its routine hint to stdout, never stderr.
+  - `pdc config --resolved` prints post-auto-fit budgets with `context_tokens ... <- explicit config`.
+  - `pdc context` prints the effective prompt pack and `answer <- project` for `.pedacito/prompts/answer.md`.
+  - Missing and empty `--task-file` both exit `2` with `cannot read --task-file` / `is empty`, zero tracebacks.
+  - The legacy config with all five retired keys loads; none is a `Config` attribute; `context_tokens` stays the explicit `4096`.
+  - 17 GiB infers ~30B parameters and the `medium` tier; a literal `api_key` is linted while an env-sourced one is clean.
+  - **Bench root:** `benchmarks.default_benchmarks_root` returns the existing `benchmarks/` parent (no `benchmarks/benchmarks` nesting).
+- **Cleanup:** `rm -rf /tmp/pdc_df_074 /tmp/pdc_df_074_logs /tmp/pdc_df_074_empty.md`
+
+### DF-075: Lemonade Same-Server VRAM Handoff, `all_models_loaded` Residency & Seamless 2x2 Tile Preview [Introduced in v0.8.1]
+- **Category:** GUI & pywebview
+- **Introduced / Updated:** v0.8.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_075
+  mkdir -p /tmp/pdc_df_075/.xdg_config /tmp/pdc_df_075/.xdg_state
+  mkdir -p /tmp/pdc_df_075/AppData/Roaming /tmp/pdc_df_075/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_075/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_075/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_075/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_075/AppData/Local
+  printf 'brick\n' > /tmp/pdc_df_075/input.txt
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json
+  from pathlib import Path
+
+  from pedacito import imagegen, servers
+  from pedacito.config import Config
+
+  root = Path("/tmp/pdc_df_075")
+
+  # 1. The seamless preset is appended exactly once; unknown presets are no-ops.
+  prompted = imagegen.apply_image_preset("a brick wall", "seamless")
+  assert prompted.startswith("a brick wall.") and "seamless tileable" in prompted
+  assert imagegen.apply_image_preset(prompted, "seamless") == prompted
+  assert imagegen.apply_image_preset("plain", "not-a-preset") == "plain"
+
+  # 2. Same-server eviction keeps the image model, pinned and leased models,
+  #    and unloads only other resident chat LLMs.
+  state = {"name": "lem", "base_url": "http://127.0.0.1:13305", "kind": "lemonade",
+           "online": True, "loaded_models": ["chat-7b", "pinned-3b", "sd-image"],
+           "pinned_models": ["pinned-3b"], "loading_models": []}
+  seen = []
+  original = servers.unload_server_model
+  servers.unload_server_model = (
+      lambda srv, model, cfg: seen.append(model) or {"ok": True, "model": model})
+  try:
+      info = servers.evict_resident_llms_for_image(state, "sd-image", Config())
+  finally:
+      servers.unload_server_model = original
+  assert info["applicable"] is True and info["evicted"]
+  assert seen == ["chat-7b"], seen
+  assert set(info["skipped"]) == {"pinned-3b", "sd-image"}
+
+  # 3. `all_models_loaded` is authoritative for residency and is parsed from
+  #    both `/v1/models`-style bodies and the health array.
+  ids, loaded, loading = servers._models_from_payload(
+      {"all_models_loaded": [{"id": "a"}, {"id": "b"}]}, "lemonade")
+  assert ids == ["a", "b"] and loaded == ["a", "b"] and loading == []
+  plain = {"loaded_models": ["a"], "resident_models": ["a"], "models_loaded": ["a"]}
+  assert servers._models_from_payload(plain, "lemonade")[:2] == (["a"], ["a"])
+
+  # 4. Remote hardware is reported as unknown, never as a real 0 GB reading.
+  memory = {"vram": {"total_gb": 0}, "ram": {"total_gb": 0}}
+  remote = [{"base_url": "http://192.168.1.5:11434/v1"}]
+  local = [{"base_url": "http://127.0.0.1:11434/v1"}]
+  assert "hardware unknown" in servers.hardware_label(memory, remote).lower()
+  assert "0.0 / 0.0" in servers.hardware_label(memory, local)
+
+  # 5. The GUI image dialog ships a 2x2 tile grid and preset controls.
+  static = Path(__import__("pedacito").__file__).parent / "gui" / "static"
+  app_js = (static / "app.js").read_text(encoding="utf-8")
+  app_css = (static / "app.css").read_text(encoding="utf-8")
+  for marker in ("imgGenTilePreview", "imgGenTileGrid", "img-gen-tile-grid",
+                 "seamless", "2x2"):
+      assert marker in app_js or marker in app_css, marker
+
+  # 6. New image labels exist in all seven catalogs with identical key sets.
+  locale_dir = Path(__import__("pedacito").__file__).parent / "locales"
+  codes = ("en", "es", "fr", "de", "pt-br", "ja", "zh")
+  catalogs = {code: json.loads((locale_dir / f"{code}.json").read_text(encoding="utf-8"))
+              for code in codes}
+  keys = ("gui.image.tile_preview", "gui.image.tile_preview_title",
+          "gui.image.seamless_guidance", "gui.image.preset_seamless")
+  english = catalogs["en"]
+  for code in codes:
+      assert set(catalogs[code]) == set(english), code
+      assert all(catalogs[code][key].strip() for key in keys), code
+  print("IMAGE_RESIDENCY_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `IMAGE_RESIDENCY_OK` prints and exits `0`.
+  - `apply_image_preset` appends the seamless guidance once and leaves unknown presets untouched.
+  - Same-server Lemonade eviction unloads only `chat-7b`, preserving the requested image model and the pinned model.
+  - `all_models_loaded` parses as the resident set; a remote server with 0 local VRAM reports `remote server: hardware unknown`, while loopback keeps the real `0.0 / 0.0` badge.
+  - `app.js`/`app.css` contain the `imgGenTilePreview` toggle, `imgGenTileGrid` 2x2 grid and seamless preset; all seven locale catalogs share one key set and the four new image labels are non-empty.
+- **Cleanup:** `rm -rf /tmp/pdc_df_075`
+
+### DF-076: Universal WCAG AAA High Contrast, Preview CORS/localStorage Shim & TUI Polish [Introduced in v0.8.1]
+- **Category:** GUI & pywebview
+- **Introduced / Updated:** v0.8.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_076
+  mkdir -p /tmp/pdc_df_076/.xdg_config /tmp/pdc_df_076/.xdg_state
+  mkdir -p /tmp/pdc_df_076/AppData/Roaming /tmp/pdc_df_076/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_076/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_076/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_076/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_076/AppData/Local
+  cat > /tmp/pdc_df_076/demo.html <<'EOF'
+  <!doctype html><html><head><title>demo</title></head>
+  <body><script>localStorage.getItem("theme");</script></body></html>
+  EOF
+  echo "export const value = 1;" > /tmp/pdc_df_076/app.js
+  mkdir -p /tmp/pdc_df_076/.pedacito/sessions
+  printf '# Session\nUser: check the tree\n' > /tmp/pdc_df_076/.pedacito/sessions/20261206-000000.md
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import http.client, io, json, threading, urllib.request
+  from pathlib import Path
+
+  from pedacito import checkpoints, themes
+  from pedacito.config import Config
+  from pedacito.gui import core, server
+  from pedacito.tui import TuiSession
+
+  root = Path("/tmp/pdc_df_076")
+
+  # 1. The transform is deterministic, idempotent and meets WCAG AAA for every
+  #    built-in palette: all six text tokens >= 7:1, border >= 3:1.
+  for name in themes.BUILTIN_THEMES:
+      hc = themes.to_high_contrast(themes.BUILTIN_THEMES[name])
+      surfaces = [hc[k] for k in ("bg", "surface", "surface_alt")]
+      worst = min(themes.contrast_ratio(hc[k], s)
+                  for k in ("text", "muted", "accent", "success", "warning", "danger")
+                  for s in surfaces)
+      border = min(themes.contrast_ratio(hc["border"], s) for s in surfaces)
+      assert worst >= 7.0, (name, worst)
+      assert border >= 3.0, (name, border)
+      assert themes.to_high_contrast(hc) == hc, name
+
+  old_root, old_cfg = core.STATE.root, core.STATE.cfg
+  core.STATE.set_root(str(root))
+  srv = server.create_server(0)
+  port = srv.server_address[1]
+  threading.Thread(target=srv.serve_forever, daemon=True).start()
+  try:
+      base = f"http://127.0.0.1:{port}"
+      # 2. The preview frame is an opaque origin: it gets ACAO: null and the
+      #    in-memory Storage shim before <title>.
+      req = urllib.request.Request(f"{base}/preview/demo.html",
+                                   headers={"Origin": "null"})
+      with urllib.request.urlopen(req, timeout=5) as resp:
+          body = resp.read().decode("utf-8")
+          assert resp.headers.get("Access-Control-Allow-Origin") == "null"
+          assert "Object.create(null)" in body
+          assert body.index("Object.create") < body.index("<title>")
+      req = urllib.request.Request(f"{base}/api/runner/preview/app.js",
+                                   headers={"Origin": "null"})
+      with urllib.request.urlopen(req, timeout=5) as resp:
+          assert resp.status == 200
+          assert resp.headers.get("Access-Control-Allow-Origin") == "null"
+
+      # 3. Toggling high contrast persists gui_high_contrast + themes.json and
+      #    returns the WCAG tokens for every paintable palette.
+      conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+      conn.request("POST", "/api/themes/high-contrast",
+                   body=json.dumps({"on": "yes"}),
+                   headers={"Content-Type": "application/json", "Origin": base})
+      assert conn.getresponse().status == 400
+      conn.close()
+      conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+      conn.request("POST", "/api/themes/high-contrast",
+                   body=json.dumps({"on": True}),
+                   headers={"Content-Type": "application/json", "Origin": base})
+      resp = conn.getresponse()
+      payload = json.loads(resp.read())
+      assert resp.status == 200
+      assert payload["high_contrast"] is True
+      assert payload["high_contrast_tokens"]
+      conn.close()
+      with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+          assert 'data-high-contrast="true"' in resp.read().decode("utf-8")
+  finally:
+      srv.shutdown()
+      srv.server_close()
+      core.STATE.root = old_root
+      core.STATE.cfg = old_cfg
+
+  # 4. TUI polish: checkpoints paginate with a summary, /theme toggles the same
+  #    shared flag, and /a11y links to it.
+  for i in range(12):
+      checkpoints.create_checkpoint(root, f"cp{i}", mode="task")
+  tui = TuiSession(root, Config(), headless=True, stdout=io.StringIO())
+  try:
+      tui.handle_line("/tree")
+      tui.handle_line("/checkpoints")
+      tui.handle_line("/checkpoints --all")
+      tui.handle_line("/theme high-contrast on")
+      tui.handle_line("/theme high-contrast off")
+      tui.handle_line("/theme")
+      tui.handle_line("/a11y")
+  finally:
+      tui.close()
+  transcript = "\n".join(msg for _kind, msg in tui.transcript)
+  assert "Markdown session records (1)" in transcript
+  assert "Showing the last 10 of 12 checkpoints" in transcript
+  assert "Showing all 12 checkpoints" in transcript
+  assert "High contrast: on." in transcript and "High contrast: off." in transcript
+  assert "/theme high-contrast [on|off]" in transcript
+  assert themes.high_contrast_enabled() is False
+  print("HIGH_CONTRAST_PREVIEW_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `HIGH_CONTRAST_PREVIEW_OK` prints and exits `0`.
+  - Every built-in palette's high-contrast transform reaches 7:1 for `text`/`muted`/`accent`/`success`/`warning`/`danger` against all three surfaces, borders reach 3:1, and a second transform is a fixed point.
+  - `/preview/demo.html` answers `Origin: null` with `Access-Control-Allow-Origin: null` and injects the in-memory `localStorage`/`sessionStorage` shim before `<title>`; `/api/runner/preview/app.js` answers the same CORS header.
+  - `POST /api/themes/high-contrast` rejects a non-boolean with `400`; `{"on": true}` returns `high_contrast: true`, WCAG tokens for every palette, and `GET /` carries `data-high-contrast="true"`.
+  - `/checkpoints` prints "Showing the last 10 of 12", `/checkpoints --all` prints "Showing all 12", `/theme high-contrast on|off` prints both receipts, `/theme` explains the form, and `/a11y` links to the toggle; the shared flag ends `False`.
+  - `/tree` lists the markdown session record beside the store tree (`Markdown session records (1)`).
+- **Cleanup:** `rm -rf /tmp/pdc_df_076`
+
+### DF-077: Honest Sandbox Network Status, Ratchet/Watch Degradation, Desktop Preflight, SSH/Voice/Train/ACP Parity [Introduced in v0.8.1]
+- **Category:** Security & Guardrails
+- **Introduced / Updated:** v0.8.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_077
+  mkdir -p /tmp/pdc_df_077/.xdg_config /tmp/pdc_df_077/.xdg_state
+  mkdir -p /tmp/pdc_df_077/AppData/Roaming /tmp/pdc_df_077/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_077/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_077/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_077/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_077/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import errno, sys
+  from pathlib import Path
+
+  from pedacito import acp, foundry, lsp, ratchet, remote_connect, sandbox, voice, watcher
+  from pedacito.config import Config
+  from pedacito.gui import desktop
+
+  root = Path("/tmp/pdc_df_077")
+
+  # 1. Outbound-network isolation is reported honestly per backend, never
+  #    pretended when the OS cannot block it.
+  state, detail = sandbox.network_off_status(Config(sandbox=False))
+  assert state == "on" and "unrestricted" in detail
+  cfg = Config(sandbox=True, sandbox_mode="workspace-write")
+  cfg._root = str(root)
+  state, detail = sandbox.network_off_status(cfg)
+  assert state in ("off", "unavailable") and detail.strip()
+  if sys.platform == "win32":
+      assert state == "unavailable"
+      assert ("does not block outbound network" in detail
+              or "no sandbox backend" in detail), detail
+  cfg.sandbox_network = True
+  state, detail = sandbox.network_off_status(cfg)
+  assert state == "on" and "sandbox_network" in detail
+
+  # 2. Ratchet copy retries are classified, not fatal; watch errors name the
+  #    real cause (inotify/fd, sharing violation, cross-device, permission).
+  assert ratchet._transient_copy_error(OSError(errno.EBUSY, "busy")) is True
+  assert ratchet._transient_copy_error(OSError(errno.EACCES, "denied")) is False
+  assert ratchet._transient_copy_error(ValueError("x")) is False
+  assert watcher.classify_watch_error(OSError(errno.ENOSPC, "x")) == "inotify-limit"
+  assert watcher.classify_watch_error(OSError(errno.EXDEV, "x")) == "cross-device"
+  assert watcher.classify_watch_error(OSError(errno.EACCES, "x")) == "permission"
+  assert watcher.classify_watch_error(OSError(errno.ENOENT, "x")) == "missing"
+  assert "inotify" in watcher.watch_error_message("inotify-limit").lower()
+
+  # 3. SSH tunnels omit POSIX-only control flags so Windows OpenSSH accepts them.
+  argv = remote_connect.build_ssh_argv("user", "host.example", 8756, 8756)
+  assert remote_connect.is_portable_ssh_argv(argv) is True
+  assert all(flag not in " ".join(argv)
+             for flag in remote_connect.POSIX_ONLY_SSH_FLAGS)
+  assert remote_connect.is_portable_ssh_argv(
+      ["ssh", "-oControlMaster=auto", "u@h"]) is False
+
+  # 4. Desktop preflight names the real missing runtime per OS.
+  available, reason = desktop.preflight_desktop()
+  assert isinstance(available, bool)
+  if not available:
+      assert reason.strip()
+  if sys.platform == "win32":
+      assert "WebView2" in reason or available
+  elif sys.platform == "darwin":
+      assert "WKWebView" in reason or available
+  else:
+      assert available or "backend" in reason.lower() or "pywebview" in reason.lower()
+
+  # 5. Voice capture, training backend and ACP line framing are honest and
+  #    portable.
+  capture, capture_detail = voice.audio_capture_status()
+  assert isinstance(capture, bool) and capture_detail.strip()
+  if sys.platform == "win32":
+      assert "WASAPI" in capture_detail
+  elif sys.platform == "darwin":
+      assert "CoreAudio" in capture_detail and "Microphone" in capture_detail
+  else:
+      assert "PipeWire/PulseAudio" in capture_detail
+  ok, note = foundry.backend_preflight("mlx")
+  if sys.platform != "darwin":
+      assert ok is False and "macOS" in note
+  ok, note = foundry.backend_preflight("unsloth")
+  assert isinstance(ok, bool)
+  if sys.platform.startswith("linux") and not ok:
+      assert note
+  assert acp._normalize_line('{"jsonrpc":"2.0"}\r\n') == '{"jsonrpc":"2.0"}'
+  assert acp._normalize_line('{"jsonrpc":"2.0"}\r') == '{"jsonrpc":"2.0"}'
+
+  # 6. LSP file URIs round-trip and percent-encode spaces.
+  uri = lsp._to_uri(root / "a b.py")
+  assert uri.startswith("file://") and "%20" in uri
+  assert lsp._from_uri(uri) == str((root / "a b.py").resolve())
+  print("CROSS_PLATFORM_HONESTY_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `CROSS_PLATFORM_HONESTY_OK` prints and exits `0`.
+  - `network_off_status` reports `on` when the sandbox is off or `sandbox_network = true`, and `off`/`unavailable` with an actionable reason otherwise; Windows `win_restricted` never claims network isolation.
+  - `ratchet._transient_copy_error` retries `EBUSY` but not `EACCES`; `watcher.classify_watch_error` maps ENOSPC/EXDEV/EACCES/ENOENT and the message names the fix.
+  - The SSH argv carries no `ControlMaster`/`ControlPath`/`ControlPersist`; a non-portable argv is rejected. Desktop preflight returns an honest per-OS reason.
+  - Voice capture names WASAPI/CoreAudio/PipeWire requirements; MLX is refused off macOS Apple Silicon; ACP normalizes CRLF/LF/CR; LSP URIs round-trip with `%20` for spaces.
+- **Cleanup:** `rm -rf /tmp/pdc_df_077`
+
+### DF-078: Per-Runtime Server Adapters (Lemonade/Ollama/LM Studio/llama.cpp/vLLM/MLX-LM) & Wire-Param Sanitization [Introduced in v0.8.1]
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_078
+  mkdir -p /tmp/pdc_df_078/.xdg_config /tmp/pdc_df_078/.xdg_state
+  mkdir -p /tmp/pdc_df_078/AppData/Roaming /tmp/pdc_df_078/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_078/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_078/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_078/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_078/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json
+
+  from pedacito import providers, servers
+  from pedacito.config import Config
+
+  class Resp:
+      def __init__(self, status=200, body=None, text="", headers=None):
+          self.status_code = status
+          self._body = body
+          self.text = text or (json.dumps(body) if body is not None else "")
+          self.headers = headers or {}
+      def json(self):
+          return self._body
+      def close(self):
+          pass
+
+  def fake_get(routes):
+      def get(url, headers=None, timeout=None):
+          for suffix in sorted(routes, key=len, reverse=True):
+              if str(url).endswith(suffix):
+                  return routes[suffix]
+          return Resp(404, {})
+      return get
+
+  def server_cfg(provider, base_url, model):
+      cfg = Config()
+      cfg.base_url = base_url
+      cfg.active_profile = "srv"
+      cfg.profiles = {"srv": {"base_url": base_url, "model": model,
+                              "provider": provider}}
+      return cfg
+
+  original_get, original_post = servers.requests.get, servers.requests.post
+  posts = []
+  try:
+      # Lemonade: health `all_models_loaded` is authoritative.
+      servers.requests.get = fake_get({
+          "/v1/models": Resp(200, {"data": [{"id": "qwen3.8-flash"},
+                                            {"id": "flux-schnell"}]}),
+          "/api/v1/health": Resp(200, {"all_models_loaded": [
+              {"model_name": "qwen3.8-flash", "pinned": True}]}),
+      })
+      st = servers.list_server_states(
+          server_cfg("lemonade", "http://127.0.0.1:8000/api/v1",
+                     "qwen3.8-flash"))[0]
+      assert st["kind"] == "lemonade"
+      assert st["loaded_models"] == ["qwen3.8-flash"]
+      assert st["pinned_models"] == ["qwen3.8-flash"]
+      assert st["all_models_loaded"] == ["qwen3.8-flash"]
+
+      # Ollama: /api/tags = downloaded, /api/ps = resident.
+      servers.requests.get = fake_get({
+          "/api/tags": Resp(200, {"models": [{"name": "llama3:8b"},
+                                             {"name": "qwen2.5:7b"}]}),
+          "/api/ps": Resp(200, {"models": [{"name": "llama3:8b"}]}),
+      })
+      st = servers.list_server_states(
+          server_cfg("ollama", "http://127.0.0.1:11434/v1", "llama3:8b"))[0]
+      assert st["kind"] == "ollama" and st["online"] is True
+      assert st["loaded_models"] == ["llama3:8b"]
+      assert "qwen2.5:7b" in st["models"]
+
+      # LM Studio: /api/v0/models carries the loaded flag.
+      servers.requests.get = fake_get({
+          "/api/v0/models": Resp(200, {"data": [
+              {"id": "meta-llama-3.1-8b", "loaded": True},
+              {"id": "qwen2.5-7b", "loaded": False}]}),
+      })
+      st = servers.list_server_states(
+          server_cfg("lmstudio", "http://127.0.0.1:1234/v1",
+                     "meta-llama-3.1-8b"))[0]
+      assert st["kind"] == "lmstudio"
+      assert st["loaded_models"] == ["meta-llama-3.1-8b"]
+
+      # llama.cpp: /props names the model, /slots reports KV pressure.
+      servers.requests.get = fake_get({
+          "/props": Resp(200, {"model": "models/qwen3.8-flash.gguf"}),
+          "/slots": Resp(200, [{"id": 0, "state": 1, "n_ctx": 8192,
+                                "n_past": 100}]),
+      })
+      st = servers.list_server_states(
+          server_cfg("llama.cpp", "http://127.0.0.1:8080/v1",
+                     "qwen3.8-flash"))[0]
+      assert st["kind"] == "llama-server"
+      assert st["loaded_models"] == ["models/qwen3.8-flash.gguf"]
+      assert st["kv_slots"][0]["id"] == 0
+
+      # vLLM / MLX-LM: one model per process is resident.
+      for provider, expected in (("vllm", "vllm"), ("mlx-lm", "mlx-lm")):
+          servers.requests.get = fake_get({
+              "/v1/models": Resp(200, {"data": [{"id": "served-model"}]}),
+          })
+          st = servers.list_server_states(
+              server_cfg(provider, "http://127.0.0.1:8000/v1",
+                         "served-model"))[0]
+          assert st["kind"] == expected
+          assert st["loaded_models"] == ["served-model"]
+
+      # Unload speaks each runtime's native lifecycle route.
+      servers.requests.get = fake_get({})
+      servers.requests.post = (
+          lambda url, headers=None, json=None, timeout=None:
+          posts.append({"url": url, "json": json or {}}) or Resp(200, {}))
+      servers.unload_server_model(
+          {"kind": "lemonade", "base_url": "http://127.0.0.1:8000/api/v1",
+           "name": "lem", "loaded_models": ["m"]}, "m")
+      servers.unload_server_model(
+          {"kind": "ollama", "base_url": "http://127.0.0.1:11434/v1",
+           "name": "ollama", "loaded_models": ["m"]}, "m")
+      servers.unload_server_model(
+          {"kind": "lmstudio", "base_url": "http://127.0.0.1:1234/v1",
+           "name": "lmstudio", "loaded_models": ["m"]}, "m")
+      noop = servers.unload_server_model(
+          {"kind": "vllm", "base_url": "http://127.0.0.1:8000/v1",
+           "name": "vllm", "loaded_models": ["m"]}, "m")
+      assert posts[0]["url"].endswith("/v1/unload")
+      assert posts[1]["json"] == {"model": "m", "keep_alive": 0}
+      assert posts[2]["url"].endswith("/api/v0/models/unload")
+      assert noop["ok"] is True and noop["method"] == "none"
+  finally:
+      servers.requests.get, servers.requests.post = original_get, original_post
+
+  # Wire-field sanitization: cache_control is Anthropic/DashScope-only, and
+  # reasoning fields are provider-specific.
+  payload = {
+      "messages": [{"role": "user", "content": [
+          {"type": "text", "text": "hi",
+           "cache_control": {"type": "ephemeral"}}]}],
+      "cache_control": {"type": "ephemeral"},
+  }
+  stripped = providers.strip_unsupported_wire_fields(payload, "openai")
+  assert "cache_control" not in stripped
+  assert "cache_control" not in stripped["messages"][0]["content"][0]
+  assert providers.strip_unsupported_wire_fields(payload, "anthropic") == payload
+  assert providers.cache_control_allowed("anthropic") is True
+  assert providers.cache_control_allowed("openai") is False
+  assert providers.reasoning_fields_for("qwen") == ("enable_thinking",
+                                                     "reasoning_effort")
+  assert providers.reasoning_fields_for("unknown") == ()
+
+  # Remote-server advice names the exact flag per runtime.
+  advice = servers.server_flag_advice(
+      {"kind": "ollama", "base_url": "http://192.168.1.5:11434/v1"})
+  assert advice and "OLLAMA_HOST=0.0.0.0" in advice[0]
+  print("SERVER_ADAPTER_MATRIX_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `SERVER_ADAPTER_MATRIX_OK` prints and exits `0`.
+  - Lemonade residency/pins come from health `all_models_loaded`; Ollama separates downloaded (`tags`) from resident (`ps`); LM Studio reads `loaded`; llama.cpp surfaces `/props` and `kv_slots`; vLLM/MLX-LM mark their single served model resident.
+  - Unload uses `/v1/unload` (Lemonade), `keep_alive: 0` on `/api/generate` (Ollama), `/api/v0/models/unload` (LM Studio), and a clean `method == "none"` no-op for vLLM.
+  - `strip_unsupported_wire_fields` removes top-level and nested `cache_control` for OpenAI while leaving Anthropic untouched; reasoning-field and cache-control capability tables match.
+  - Remote Ollama advice names `OLLAMA_HOST=0.0.0.0`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_078`
+
+### DF-079: v0.8.1 Release Metadata, Read-Only Store Open Hygiene & JS Test-File Detection [Introduced in v0.8.1]
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.1
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_079
+  mkdir -p /tmp/pdc_df_079/.xdg_config /tmp/pdc_df_079/.xdg_state
+  mkdir -p /tmp/pdc_df_079/AppData/Roaming /tmp/pdc_df_079/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_079/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_079/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_079/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_079/AppData/Local
+  echo "x = 1" > /tmp/pdc_df_079/app.py
+  mkdir -p /tmp/pdc_df_079/src/deep /tmp/pdc_df_079/node_modules/pkg
+  echo "test('x', () => {});" > /tmp/pdc_df_079/src/deep/widget.spec.tsx
+  echo "test('x', () => {});" > /tmp/pdc_df_079/node_modules/pkg/ignored.spec.ts
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import hashlib, re, subprocess, sys
+  from pathlib import Path
+
+  import pedacito
+  from pedacito import session_store, testsel
+
+  repo = Path(pedacito.__file__).resolve().parents[1]
+  root = Path("/tmp/pdc_df_079")
+
+  # 1. Release metadata agrees everywhere.
+  assert pedacito.__version__ == "0.8.1"
+  pyproject = (repo / "pyproject.toml").read_text(encoding="utf-8")
+  assert re.search(r'^version = "0\.8\.1"$', pyproject, re.M)
+  changelog = (repo / "CHANGELOG.md").read_text(encoding="utf-8")
+  assert re.search(r"^## v0\.8\.1\b", changelog, re.M)
+  version_cmd = subprocess.run(
+      [sys.executable, "-m", "pedacito", "--version"],
+      capture_output=True, text=True, encoding="utf-8", errors="replace")
+  assert version_cmd.returncode == 0
+  assert version_cmd.stdout.strip() == "pedacito 0.8.1"
+
+  # 1b. The shared test fixture redirects every import-time USER_CONFIG /
+  #     THEMES_FILE alias, so a test run never edits the developer's files.
+  conftest = (repo / "tests" / "conftest.py").read_text(encoding="utf-8")
+  for marker in ("settings_api", "gui_core", "cli_common", "THEMES_FILE"):
+      assert marker in conftest, marker
+
+  # 2. A read-only SessionStore reopen must not dirty the database bytes or
+  #    rewrite PRAGMA user_version on every open.
+  store = session_store.SessionStore(root)
+  try:
+      sid = store.create_session(title="release").session_id
+      store.append_turn(sid, "user", "hello release")
+  finally:
+      store.close()
+  db = root / ".pedacito" / "sessions.db"
+  if not db.is_file():
+      db = next(root.rglob("sessions.db"))
+  before = hashlib.sha256(db.read_bytes()).hexdigest()
+  reopened = session_store.SessionStore(root)
+  try:
+      assert reopened._conn.execute("PRAGMA user_version").fetchone()[0] == 2
+  finally:
+      reopened.close()
+  after = hashlib.sha256(db.read_bytes()).hexdigest()
+  assert before == after, "a read-only reopen rewrote the SessionStore file"
+
+  # 3. Vitest/Jest `.spec.tsx` files are detected; node_modules is not walked.
+  assert testsel._has_js_tests(root) is True
+  (root / "src" / "deep" / "widget.spec.tsx").unlink()
+  assert testsel._has_js_tests(root) is False, "node_modules must be ignored"
+  print("RELEASE_HYGIENE_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `RELEASE_HYGIENE_OK` prints and exits `0`.
+  - `pedacito.__version__`, `pyproject.toml`, `CHANGELOG.md` and `pdc --version` all report `0.8.1`.
+  - `tests/conftest.py` redirects the `settings_api`, `gui.core`, `cli.common` and `THEMES_FILE` writer aliases into the per-test isolation directory.
+  - Opening an existing `SessionStore` read-only leaves the DB file's SHA-256 unchanged and reports `PRAGMA user_version = 2`.
+  - `testsel._has_js_tests` finds a nested `src/**/*.spec.tsx`, then returns `False` after removal even though `node_modules/pkg/ignored.spec.ts` still exists.
+- **Cleanup:** `rm -rf /tmp/pdc_df_079`
 
 ---
 
