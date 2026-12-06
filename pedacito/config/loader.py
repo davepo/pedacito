@@ -34,6 +34,7 @@ from .schema import (
     PRESETS,
     PRESET_TIERS,
     PROFILE_SECTION,
+    RETIRED_FIELDS,
     _canonical,
     _normalise_kv_quant,
     normalize_specialty,
@@ -60,7 +61,8 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
         if not isinstance(body, dict):
             raise ConfigError(f"{path}: [profiles.{name}] must be a table")
         body = {k: v for k, v in body.items()
-                if _canonical(k) not in _RUNTIME_ONLY_FIELDS}
+                if _canonical(k) not in _RUNTIME_ONLY_FIELDS
+                and _canonical(k) not in RETIRED_FIELDS}
         # `tier` is a preset selector consumed by _apply_preset, not a setting.
         bad = [k for k in body
                if _canonical(k) not in _FIELDS and k != "tier"]
@@ -72,13 +74,17 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
         if _canonical(key) in _RUNTIME_ONLY_FIELDS:
             # Accepted but never applied: `safe_mode` is CLI/runtime only.
             continue
+        if _canonical(key) in RETIRED_FIELDS:
+            # WP-8106: removed settings (no runtime reader). Accepted so an
+            # existing file keeps loading, but never applied.
+            continue
         if isinstance(value, dict) and _canonical(key) not in _TABLE_FIELDS:
             if key not in _SECTIONS:
                 unknown.append(f"[{key}]")
                 continue
             for k, v in value.items():
                 field = _canonical(k)
-                if field in _RUNTIME_ONLY_FIELDS:
+                if field in _RUNTIME_ONLY_FIELDS or field in RETIRED_FIELDS:
                     continue
                 if field in _FIELDS:
                     flat[field] = v

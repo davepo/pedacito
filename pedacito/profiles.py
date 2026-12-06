@@ -117,8 +117,18 @@ def list_profiles(cfg) -> list[dict]:
         vram = body.get("vram_gb", getattr(cfg, "vram_gb", 0))
         local = rec["tier"] != "hosted"
         if rec["size_bytes"] and vram and local:
+            # WP-8106: pass the K/V cache hints into the estimate so the
+            # profile listing matches auto_fit and profiler.py (a quantized
+            # cache fits more context than the f16 default assumes).
+            kq = body.get("k_cache_quant",
+                          getattr(cfg, "k_cache_quant", "")) or ""
+            vq = body.get("v_cache_quant",
+                          getattr(cfg, "v_cache_quant", "")) or ""
+            kvbt = body.get("kv_cache_bytes_per_token",
+                            getattr(cfg, "kv_cache_bytes_per_token", 0)) or 0
             rec["context_fits"] = hardware_context_tokens(
-                int(vram), int(rec["size_bytes"]))
+                int(vram), int(rec["size_bytes"]),
+                str(kq), str(vq), int(kvbt))
         elif local:
             # VRAM is 0 / unset: fall back to the profile's declared context
             # (or the card's measured/choice window) so a local/LAN profile

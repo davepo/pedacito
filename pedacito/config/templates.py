@@ -411,12 +411,11 @@ thinking_suffix = ""
 enable_prompt_cache = true
 enable_prompt_lookup = false
 prompt_lookup_num_tokens = 10
-# Persistent prefix KV cache, speculative decoding and prefix-affinity routing
-# (all opt-in; see pedacito/kv_persist.py and pedacito/inference_opt.py):
+# Persistent prefix KV cache (opt-in; see pedacito/kv_persist.py):
 # kv_cache_persist = false          # save/restore llama.cpp slot KV caches
-# draft_model = ""                  # draft model id for speculative decoding
-# draft_profile = ""                # profile serving draft_model (empty = active)
-# prefix_affinity_routing = false   # prefer the warm server holding the prefix
+# (draft_model / draft_profile / prefix_affinity_routing were removed in
+#  v0.8.1: no runtime path read them; the inference_opt helpers take explicit
+#  arguments. Old files keep loading -- the keys are accepted and ignored.)
 circuit_breaker = true
 circuit_failures = 4
 circuit_cooldown = 60.0
@@ -681,11 +680,10 @@ interface_lock = true
 
 # Local scheduler (`pedacito schedule`) and file watcher (`pedacito watch`).
 # Both RUN `pedacito ask` for you (worktree-isolated, D14 sandbox-gated and
-# budget-capped), so they are execution settings: a project config cannot set
-# them until `pedacito trust`. Configure them with the CLI (`pdc schedule add`,
-# `pdc watch`) rather than by hand.
-# schedules = []
-# watch_rules = []
+# budget-capped). Configure them with the CLI (`pdc schedule add`, `pdc watch`):
+# they persist their own stores. The `schedules` / `watch_rules` config fields
+# were removed in v0.8.1 (no runtime reader); old files keep loading -- the
+# keys are accepted and ignored.
 
 # Project scaffolding (`pedacito new`).
 max_new_files = 24

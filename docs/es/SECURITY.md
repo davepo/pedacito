@@ -421,9 +421,11 @@ rama de sesión nueva, nunca sobre tu árbol de trabajo), un tope de coste/tiemp
 (`--max-cost`, `--max-minutes`), redacción de secretos en registros y notificaciones, y un
 `notify.dispatch` en done/failed/budget. El snapshot de `os.scandir` del vigilante nunca
 sigue enlaces simbólicos/junctions y omite `.git/`, `.pedacito/`, `node_modules/`, `.venv/`
-y archivos sensibles. Los ajustes `schedules` y `watch_rules` ejecutan `pedacito ask` por
-ti, así que son ajustes de ejecución: el `.pedacito.toml` de un proyecto no puede definirlos
-hasta `pedacito trust`.
+y archivos sensibles. El programador y el vigilante (`pdc schedule`, `pdc watch`)
+ejecutan `pedacito ask` por ti bajo la misma protección. (Los antiguos campos de
+configuración `schedules` / `watch_rules` se retiraron en v0.8.1; la CLI es dueña
+de los almacenes, y las claves retiradas se aceptan y se ignoran en archivos
+antiguos.)
 
 Los argumentos de `bwrap` en Linux ofrecen las siguientes garantías:
 

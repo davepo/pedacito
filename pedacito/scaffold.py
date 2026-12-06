@@ -154,9 +154,13 @@ Rules:
   value with the code under test -- a mirrored test passes even when the code
   is wrong.
 - Import only from files listed as existing. Never invent a sibling module.
-- A command-line entry point must print its help when run with no arguments
-  (`parser.print_help()`), never crash with a traceback; `--help` works too.
-  Define every subcommand with real flags and sensible example defaults.
+- An argument-parsing command-line entry point must print its help when run
+  with no arguments (`parser.print_help()`), never crash with a traceback;
+  `--help` works too. Define every subcommand with real flags and sensible
+  example defaults. EXCEPTION: when the task/spec defines a direct
+  no-argument run (e.g. "running `python script.py` writes output.svg"), the
+  script must perform that behavior with no arguments instead of printing
+  help -- the explicit task contract wins over the help default.
 - Do not write any other file, and do not explain yourself."""
 
 AUTO_IMPLEMENT_SYSTEM = """\
@@ -188,8 +192,12 @@ Rules:
   is wrong.
 - Import only from files that exist in the map. Check a sibling's outline if
   you need to know what it exposes.
-- A command-line entry point must print its help when run with no arguments
-  (`parser.print_help()`), never crash with a traceback; `--help` works too.
+- An argument-parsing command-line entry point must print its help when run
+  with no arguments (`parser.print_help()`), never crash with a traceback;
+  `--help` works too. EXCEPTION: when the task/spec defines a direct
+  no-argument run (e.g. "running `python script.py` writes output.svg"), the
+  script must perform that behavior with no arguments instead of printing
+  help -- the explicit task contract wins over the help default.
 - Finish the named work completely; do not wander into other functions or files."""
 
 DOCS_SYSTEM = """\

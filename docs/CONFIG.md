@@ -345,10 +345,9 @@ ours, and is left alone.
 
 ## Persistent prefix KV cache and speculative decoding
 
-Three opt-in accelerations build on the local-inference keys above, and all
-stay off until you turn them on (`kv_cache_persist = false`, `draft_model = ""`
-and `prefix_affinity_routing = false` by default), so a default install behaves
-exactly as before:
+The opt-in acceleration that builds on the local-inference keys above stays
+off until you turn it on (`kv_cache_persist = false` by default), so a default
+install behaves exactly as before:
 
 - `kv_cache_persist = true` asks a llama.cpp server to save its slot KV cache
   (`POST /slots/{id}?action=save`) under a filename derived from the SHA-256 of
@@ -357,13 +356,13 @@ exactly as before:
   warm-starts by replaying the cached map/task prefix instead of re-prefilling
   it. Every call is time-boxed and best-effort: a server without the slot API is
   silently skipped.
-- `draft_model` (with an optional `draft_profile` naming the profile or server
-  that serves it) turns on speculative decoding: a small draft model proposes
-  tokens that the target verifies. Pedacito checks the draft fits in VRAM beside
-  the target before using it, and records an acceptance-rate telemetry event from
-  llama.cpp's `draft_n` / `draft_n_accepted` timings.
-- `prefix_affinity_routing = true` prefers the warm local server already holding
-  the best-matching prompt prefix when more than one server serves a model.
+
+> **Retired in v0.8.1 (WP-8106):** the `draft_model`, `draft_profile` and
+> `prefix_affinity_routing` config keys were removed because no runtime path
+> ever read them. The speculative-decoding and prefix-affinity helpers in
+> `pedacito/inference_opt.py` remain available as library functions that take
+> explicit arguments. Old config files keep loading: the retired keys are
+> accepted and ignored.
 
 `pedacito profile --advise` prints the hardware-aware server flags the active
 model should run with — the `-ngl` layer offload, `-ctk`/`-ctv` KV quantization,
@@ -571,28 +570,21 @@ notify_webhook_events = ["failed", "permission"]
 ## Local scheduler and file watcher (`schedules`, `watch_rules`)
 
 `pedacito schedule` runs local, cron-style tasks and `pedacito watch` runs a
-task when files change. Both store their rules as a list of tables in the
-config (`schedules` and `watch_rules`), but the CLI is the intended way to
-manage them (`pdc schedule add`, `pdc watch`).
+task when files change. Manage them with the CLI (`pdc schedule add`,
+`pdc watch`): the scheduler persists its own store (`schedules.json`) and the
+watcher builds its rule from the command line.
 
-| Setting | Default | What it does |
-|---|---|---|
-| `schedules` | `[]` | A list of local cron tasks, each a table with `id`, `cron` (5 fields), `project`, `task`, `mode` (auto/two_phase/interleaved), `max_cost_usd`, `max_minutes` and `enabled`. |
-| `watch_rules` | `[]` | A list of debounced file-triggered tasks, each a table with `id`, `project`, `patterns`, `ignore`, `task`, `debounce_ms`, `max_cost_usd` and `max_minutes`. |
+> **Retired in v0.8.1 (WP-8106):** the `schedules` and `watch_rules` config
+> fields were removed because no runtime path read them (the CLI owns the
+> stores). Old config files keep loading: the retired keys are accepted and
+> ignored.
 
 Every triggered run — a due schedule or a watched-file change — runs
 `pedacito ask` under the shared execution guard: a cross-process project lock,
 the D14 unattended OS-sandbox gate (refused when no sandbox backend is
 active), worktree isolation for git repositories, a `RunBudget` cost/time cap,
 `redact` on logs and notifications, and a `notify.dispatch` on done/failed/
-budget. Because these settings cause Pedacito to execute tasks on your behalf,
-they are execution settings: a project's own `.pedacito.toml` cannot set them
-until `pedacito trust`.
-
-```toml
-# schedules = []
-# watch_rules = []
-```
+budget.
 
 ## Hooks
 
@@ -1444,7 +1436,7 @@ config --reference` prints the annotated template. Key settings:
 | `strict_cost_budget` | false | Enforce `max_cost` strictly: reserve a conservative maximum from known pricing/output bound before each billable call and refuse unknown pricing, unknown usage after a call, or unbounded output. Default false keeps the legacy estimate-only `max_cost`. Billed-provider corrections beyond reported usage are outside the local guarantee. |
 | `prompt_cache` / `prompt_cache_ttl` / `prompt_cache_key` | `auto` / `5m` / `""` | Hosted prompt caching (see [Hosted prompt caching](#hosted-prompt-caching)): `auto` lets the provider table decide, `implicit`/`explicit`/`off` override it, `prompt_cache_key = "auto"` derives a stable cache-affinity key. |
 | `enable_prompt_cache` / `enable_prompt_lookup` / `prompt_lookup_num_tokens` | true / false / 10 | Local server acceleration (see [Local inference acceleration](#local-inference-acceleration)): send `cache_prompt` and/or `prompt_lookup_num_tokens` to self-hosted endpoints only; a 400/422 refusal strips the key and is remembered per server+model. |
-| `kv_cache_persist` / `draft_model` / `draft_profile` / `prefix_affinity_routing` | false / `""` / `""` / false | Opt-in persistent prefix KV cache and speculative decoding (see [Persistent prefix KV cache and speculative decoding](#persistent-prefix-kv-cache-and-speculative-decoding)): save/restore a llama.cpp slot cache across restarts, name a draft model, and prefer the warm server holding the best prefix. |
+| `kv_cache_persist` | false | Opt-in persistent prefix KV cache (see [Persistent prefix KV cache and speculative decoding](#persistent-prefix-kv-cache-and-speculative-decoding)): save/restore a llama.cpp slot cache across restarts. (`draft_model` / `draft_profile` / `prefix_affinity_routing` were retired in v0.8.1.) |
 | `enable_mcp` / `mcp_servers` | true / `{}` | The named-server MCP bridge (see [Named MCP servers](#named-mcp-servers)): `[mcp_servers.<name>]` tables with `command`/`args`/`url`/`env`/`enabled`/`trusted`; the legacy `mcp_servers = ["cmd", ...]` list keeps feeding the `mcp` action. Servers defined by an untrusted project's `.pedacito.toml` are ignored. |
 | `stuck_recovery` | true | One targeted recovery prompt before gather gives up. |
 | `use_model_card` | true | Let `pedacito calibrate`'s card fill unset settings. |

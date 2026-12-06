@@ -62,7 +62,17 @@ def _print_telemetry_ribbon(args, locals_ref: dict) -> None:
             return
         if not hasattr(client, "telemetry"):
             return
-        print(_telemetry_ribbon(client), file=sys.stderr)
+        # WP-8106: --quiet silences the ribbon; PEDACITO_TELEMETRY picks the
+        # stream (stderr default, stdout, or off) so a PowerShell pipeline can
+        # keep stderr clean and avoid a false NativeCommandError.
+        if getattr(args, "quiet", False):
+            return
+        mode = str(os.environ.get("PEDACITO_TELEMETRY", "stderr")
+                   or "stderr").strip().lower()
+        if mode == "off":
+            return
+        stream = sys.stdout if mode == "stdout" else sys.stderr
+        print(_telemetry_ribbon(client), file=stream)
     except Exception:
         pass
 

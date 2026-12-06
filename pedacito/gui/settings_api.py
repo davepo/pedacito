@@ -1507,8 +1507,17 @@ def import_models(models) -> dict:
             tier = config_mod._guess_tier(name, values) or ""
         if tier:
             values["tier"] = tier
+        # WP-8106: do not pin a local server's probed context window into the
+        # profile. A scan/import reads the server's CURRENT n_ctx (e.g. 4096),
+        # which is stale the moment the user raises it; as an explicit pin it
+        # blocks auto-fit and the calibrated card. Let auto-fit/calibrate size
+        # the window for local endpoints. Hosted catalog windows are static
+        # facts and are handled by import_hosted_models.
+        is_local_endpoint = config_mod._endpoint_is_local(base, provider)
         for key, raw in (("vram_gb", sel.get("vram_gb")),
                          ("context_tokens", sel.get("context_length"))):
+            if key == "context_tokens" and is_local_endpoint:
+                continue
             try:
                 n = int(raw or 0)
             except (TypeError, ValueError):
@@ -2077,7 +2086,6 @@ def import_hosted_models(body: dict) -> dict:
     from .. import servers as servers_mod
     is_local = servers_mod.is_local_url(base_url)
     local_provider = ""
-    local_ctx = 0
     if is_local:
         root = servers_mod._root(base_url)
         try:
@@ -2088,11 +2096,6 @@ def import_hosted_models(body: dict) -> dict:
         if isinstance(data, dict) and \
                 str(data.get("service") or "").lower() in ("strata", "avalon"):
             local_provider = str(data["service"]).lower()
-            try:
-                local_ctx = int(data.get("max_context")
-                                or data.get("context_length") or 0)
-            except (TypeError, ValueError):
-                local_ctx = 0
     for sel in sels:
         if not isinstance(sel, dict):
             continue
@@ -2119,11 +2122,11 @@ def import_hosted_models(body: dict) -> dict:
             continue
         if local_provider:
             # A local Strata/Avalon reached through this dialog: a local-MoE
-            # runtime, not a cloud API. Its context window comes from /health.
+            # runtime, not a cloud API. WP-8106: do NOT pin the /health-probed
+            # window (local_ctx) -- it is the server's current setting, stale
+            # as an explicit pin; auto-fit/calibrate size the window instead.
             values: dict = {"base_url": base_url, "model": mid,
                             "provider": local_provider, "tier": "local-moe"}
-            if local_ctx > 0:
-                values["context_tokens"] = local_ctx
         elif is_local:
             # Any other local server (Lemonade/LM Studio/llama.cpp): classify
             # it like the scan would, not as a hosted tier.

@@ -34,6 +34,40 @@ def _ask_reply_for_stdout(reply: str, applied: bool) -> str:
     return text.split("--- FILE:", 1)[0].rstrip() if applied else text
 
 
+def _resolve_ask_task(args):
+    """Fill ``args.task`` from ``--task-file`` (or stdin for '-') when given.
+
+    Returns None on success, or an exit code (2) when neither a task nor a
+    readable task file is available. ``-t`` wins when both are given.
+    """
+    task = str(getattr(args, "task", "") or "").strip()
+    if task:
+        args.task = task
+        return None
+    path = getattr(args, "task_file", None)
+    if not path:
+        print("ERROR: `ask` needs a task: pass -t TEXT or --task-file PATH.",
+              file=sys.stderr)
+        return 2
+    try:
+        if str(path) == "-":
+            text = sys.stdin.read()
+        else:
+            text = Path(path).expanduser().read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"ERROR: cannot read --task-file {path}: {exc}", file=sys.stderr)
+        return 2
+    except UnicodeDecodeError as exc:
+        print(f"ERROR: --task-file {path} is not UTF-8: {exc}", file=sys.stderr)
+        return 2
+    text = text.strip()
+    if not text:
+        print(f"ERROR: --task-file {path} is empty.", file=sys.stderr)
+        return 2
+    args.task = text
+    return None
+
+
 def _sync_runtime_overrides():
     if _RUNTIME is None:
         return
@@ -628,6 +662,14 @@ def _main(argv=None) -> int:
         if hasattr(args, "review"):
             args.review = False
 
+    # WP-8106: `ask --task-file PATH` (or '-') reads the task from a file/stdin
+    # so long tasks never fight PowerShell quoting. Resolve it into args.task
+    # before the background submit or the foreground run reads it.
+    if args.cmd == "ask":
+        code = _resolve_ask_task(args)
+        if code is not None:
+            return code
+
     # `ask`/`auto`/`new --background` submit to the daemon and print the
     # session id immediately: no client, index build or model load here.
     if getattr(args, "background", False) and args.cmd in ("ask", "auto", "new"):
@@ -987,7 +1029,13 @@ def _main(argv=None) -> int:
         events_mod.attach(client, elog)
         elog.emit("session_start", cmd=args.cmd, model=cfg.model,
                   tier=cfg.active_tier, pack=prompts_pack(cfg),
-                  fingerprint=prompts_fingerprint(cfg))
+                  fingerprint=prompts_fingerprint(cfg),
+                  # WP-8106: record whether auto-fit sized this run's budgets
+                  # and the effective context window + its provenance.
+                  auto_fit=bool(getattr(cfg, "auto_fit", True)),
+                  context_tokens=int(getattr(cfg, "context_tokens", 0) or 0),
+                  context_origin=(getattr(cfg, "sources", None) or {}).get(
+                      "context_tokens", "default"))
         hooks_mod.fire(cfg, _root(args), "session_start", cmd=args.cmd) \
             if hooks_mod.has_hooks(cfg, "session_start", _root(args)) else None
 

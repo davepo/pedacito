@@ -416,9 +416,11 @@ never on your working tree), a `RunBudget` cost/time cap (`--max-cost`,
 `--max-minutes`), secret redaction on logs and notifications, and a
 `notify.dispatch` on done/failed/budget. The watcher's `os.scandir` snapshotter
 never follows symlinks/junctions, and skips `.git/`, `.pedacito/`,
-`node_modules/`, `.venv/` and sensitive files. The `schedules` and `watch_rules`
-config settings execute `pedacito ask` on your behalf, so they are execution
-settings: a project's own `.pedacito.toml` cannot set them until `pedacito trust`.
+`node_modules/`, `.venv/` and sensitive files. The scheduler and watcher
+(`pdc schedule`, `pdc watch`) execute `pedacito ask` on your behalf under the
+same guard. (The former `schedules` / `watch_rules` config fields were retired
+in v0.8.1; the CLI owns the stores, and the retired keys are accepted and
+ignored in old files.)
 
 The Linux `bwrap` arguments give the following guarantees:
 

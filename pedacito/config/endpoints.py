@@ -84,14 +84,14 @@ def cost_blind_warning(cfg: Config) -> str:
 def is_hosted(cfg: Config) -> bool:
     """True when the config targets a remote API rather than a local server.
 
-    Signals: `tier = "hosted"`, a detected hosted server, `json_mode =
-    "object"` (set only for hosted APIs), or a non-localhost base_url. auto_fit
-    and llm.py leave hosted budgets unclamped because there is no hardware
-    window to fit them to.
+    Signals: `tier = "hosted"`, a detected hosted server, or a non-local
+    base_url. `json_mode = "object"` is NOT a hosted signal (WP-8106): local
+    loopback/LAN servers may legitimately need JSON-object mode, and treating
+    it as hosted skipped every local budget fit. auto_fit and llm.py leave
+    hosted budgets unclamped because there is no hardware window to fit them
+    to.
     """
     if cfg.active_tier == "hosted" or cfg._hosted_server:
-        return True
-    if cfg.json_mode == "object":
         return True
     return not _endpoint_is_local(cfg.base_url, getattr(cfg, "provider", ""))
 
@@ -133,6 +133,24 @@ def _guess_tier(name: str, body: dict) -> str | None:
         if size <= 20:
             return "medium"
         return "large"
+    # WP-8106: no ``*B`` parameter token in the id (e.g. Inkling-2-Mini) --
+    # infer the tier from the model file size (server metadata, a scan record
+    # or a calibrated card) instead of returning None and letting the profile
+    # fall into the bare universal budgets.
+    size_bytes = 0
+    for key in ("model_size_bytes", "size_bytes"):
+        try:
+            size_bytes = int(body.get(key) or 0)
+        except (TypeError, ValueError):
+            size_bytes = 0
+        if size_bytes > 0:
+            break
+    if size_bytes > 0:
+        from .. import tiers
+        quant = str(body.get("model_quant") or body.get("quant") or "")
+        tier = tiers.tier_from_size_bytes(size_bytes, quant)
+        if tier:
+            return tier
     return None
 
 

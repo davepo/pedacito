@@ -334,7 +334,10 @@ def test_import_writes_only_what_was_selected(gui, fake_local):
     text = gui.cfg_path.read_text(encoding="utf-8")
     assert '[profiles.qwen3-8b]' in text and '[profiles.gemma-4b]' in text
     assert 'default_profile = "qwen3-8b"' in text
-    assert "vram_gb = 16" in text and "context_tokens = 8192" in text
+    assert "vram_gb = 16" in text
+    # WP-8106: a local server's probed window is not pinned into the profile.
+    from pedacito import config_editor
+    assert "context_tokens" not in config_editor.profile_body(text, "gemma-4b")
     assert not gui.cfg_path.with_name("model_cards.json").exists()
 
     status, st = gui.get("/api/state")
@@ -516,7 +519,10 @@ def test_import_hosted_models_detects_a_local_strata(gui):
             gui.cfg_path.read_text(encoding="utf-8"), j["imported"][0])
         assert body["provider"] == "strata"
         assert body["tier"] == "local-moe"
-        assert body["context_tokens"] == 131072
+        # WP-8106: the /health-probed window is NOT pinned into a local profile
+        # (it is the server's current setting, stale as an explicit pin);
+        # auto-fit/calibrate size the window instead.
+        assert "context_tokens" not in body
         assert body.get("json_mode") is None
     finally:
         srv.shutdown()

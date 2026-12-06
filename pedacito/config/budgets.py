@@ -32,12 +32,47 @@ def budget_warnings(cfg: Config) -> list[str]:
     # the "cannot fit" warnings would only be noise.
     if _live("is_hosted")(cfg):
         return w
+    # WP-8106: an image-generator profile has no text window to fit -- the
+    # text-context budget warnings would only be noise there too.
+    if str(getattr(cfg, "modality", "") or "").strip().lower() == "image":
+        return w
+    try:
+        from .. import imagegen
+        if imagegen.profile_is_image_model(cfg):
+            return w
+    except Exception:
+        pass
     usable = cfg.context_tokens - cfg.reserve_tokens
     if usable <= 0:
         w.append(f"reserve_tokens ({cfg.reserve_tokens}) leaves nothing of "
                  f"context_tokens ({cfg.context_tokens}) for prompts; lower "
                  f"reserve_tokens or raise context_tokens")
         return w
+    # WP-8106: a stale explicit context pin (e.g. a server-probed 4096 written
+    # into a profile at import time) is called out loudly instead of silently
+    # starving every prompt.
+    if _is_explicit_limit(cfg.sources.get("context_tokens", "default")):
+        if cfg.context_tokens <= cfg.reserve_tokens + 1024:
+            w.append(
+                f"context_tokens ({cfg.context_tokens}) is an explicit pin "
+                f"that leaves at most 1024 tokens beyond reserve_tokens "
+                f"({cfg.reserve_tokens}); prompts will barely fit. Raise "
+                f"context_tokens to the server's real window, or remove the "
+                f"pin and let auto-fit / `pedacito calibrate` size it")
+        card = getattr(cfg, "_card", None)
+        card_ctx = 0
+        if isinstance(card, dict):
+            try:
+                card_ctx = int((card.get("choices") or {}).get(
+                    "context_tokens") or 0)
+            except (TypeError, ValueError):
+                card_ctx = 0
+        if card_ctx > 0 and cfg.context_tokens < card_ctx:
+            w.append(
+                f"context_tokens ({cfg.context_tokens}) is below the "
+                f"calibrated model-card window ({card_ctx}); the explicit "
+                f"pin is stale. Remove it, or run `pedacito calibrate "
+                f"--recalibrate` to refresh it")
     if cfg.max_tokens_answer > cfg.context_tokens:
         w.append(f"max_tokens_answer ({cfg.max_tokens_answer}) exceeds "
                  f"context_tokens ({cfg.context_tokens}); the answer will be "
@@ -544,6 +579,22 @@ def auto_fit(cfg: Config, verbose: bool = True) -> list[str]:
             v = getattr(cfg, key)
             if v > hard_cap:
                 setv(key, hard_cap)
+        # WP-8106: clean final clamp against the USABLE window
+        # (context_tokens - reserve_tokens). A reply budget above it can
+        # never complete with the prompt headroom reserve_tokens holds back,
+        # so even an explicit value is clamped (with a note saying why).
+        usable_cap = max(128, ctx - cfg.reserve_tokens)
+        for key in ("max_tokens_step", "max_tokens_summary", "max_tokens_answer",
+                    "max_tokens_build", "max_tokens_plan"):
+            v = getattr(cfg, key)
+            if v > usable_cap:
+                setattr(cfg, key, usable_cap)
+                cfg.sources[key] = (
+                    f"auto-fit (clamped to context_tokens - reserve_tokens "
+                    f"= {usable_cap:,})")
+                notes.append(
+                    f"{key}: {v:,} -> {usable_cap:,} (clamped to "
+                    f"context_tokens - reserve_tokens)")
 
     if notes and verbose:
         print("[auto-fit] " + "; ".join(notes), file=sys.stderr)
