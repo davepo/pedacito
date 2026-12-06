@@ -5,7 +5,7 @@
  * or the /events stream: those are sensitive and volatile, and must always
  * come from the network.
  */
-const CACHE = 'pedacito-shell-v1';
+const CACHE = 'pedacito-shell-v2';
 const SHELL = [
   '/',
   '/index.html',
@@ -15,6 +15,15 @@ const SHELL = [
   '/theme.js',
   '/vendor.js',
   '/manifest.webmanifest',
+  '/views/agents.js',
+  '/views/artifacts.js',
+  '/views/benchmarks.js',
+  '/views/chat.js',
+  '/views/help.js',
+  '/views/plan.js',
+  '/views/review.js',
+  '/views/security.js',
+  '/views/trace.js',
 ];
 
 self.addEventListener('install', (event) => {
