@@ -2862,6 +2862,12 @@ class LLMClient:
         # replay digest (which hashes the original `messages`, not `msgs`), so
         # neither the budget math nor --replay matching sees them.
         self._apply_cache_markers(msgs)
+        # WP-8110: never leak a provider-only field to a strict OpenAI-compatible
+        # endpoint or generic proxy. Strips cache_control (Anthropic/DashScope
+        # only) defensively.
+        from ..providers import strip_unsupported_wire_fields
+        payload = strip_unsupported_wire_fields(
+            payload, self._provider().id)
         # Heartbeat: tell observers (GUI pulse, TUI wait line, event log) that
         # a request is about to leave, with who is serving it and for what.
         start_cb = self.on_start

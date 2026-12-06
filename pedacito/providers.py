@@ -1506,3 +1506,110 @@ def profile_overrides(base_url: str, model: str = "") -> dict:
     if not p.native_tool_choice:
         out["tool_mode"] = "grammar"
     return out
+
+
+# --- wire-field contract (WP-8110) -------------------------------------------
+#
+# A provider-specific request field sent to a strict OpenAI-compatible endpoint
+# (or proxy) is a guaranteed HTTP 400. This contract names the fields that are
+# safe to emit per provider, and ``strip_unsupported_wire_fields`` removes the
+# ones that must never leak. The request builders in ``llm/`` already gate
+# every field; this is the single declarative safety net the tests assert.
+
+# `cache_control` is Anthropic's prompt-cache marker. DashScope's
+# OpenAI-compatible shim also accepts it; no other hosted/local surface does.
+_CACHE_CONTROL_PROVIDER_IDS = frozenset({"anthropic", "qwen"})
+
+# Hosted providers whose OpenAI-compatible surface accepts the local
+# `chat_template_kwargs` spellings (DeepSeek/Qwen/GLM/Kimi families honour
+# `thinking` / `enable_thinking` as template kwargs on their compatible shim).
+_TEMPLATE_KWARG_PROVIDER_IDS = frozenset({"deepseek", "qwen", "moonshot", "zai"})
+
+# Reasoning/effort wire fields each provider's OpenAI-compatible surface knows.
+# "reasoning_effort" is the OpenAI/DeepSeek/Cerebras top-level key;
+# "enable_thinking" is DashScope's spelling; "thinking" is DeepSeek/Kimi's
+# object/kwarg. An entry absent from this table means "send no field".
+_REASONING_FIELD_BY_PROVIDER: dict[str, tuple[str, ...]] = {
+    "openai": ("reasoning_effort",),
+    "deepseek": ("thinking", "enable_thinking"),
+    "qwen": ("enable_thinking", "reasoning_effort"),
+    "moonshot": ("thinking",),
+    "zai": ("enable_thinking",),
+    "cerebras": ("reasoning_effort",),
+    "groq": ("reasoning_effort",),
+    "mistral": ("reasoning_effort",),
+    "openrouter": ("reasoning_effort",),
+}
+
+
+def cache_control_allowed(provider_id: str) -> bool:
+    """True when ``cache_control`` markers may be sent to `provider_id`."""
+    return str(provider_id or "").strip().lower() in _CACHE_CONTROL_PROVIDER_IDS
+
+
+def reasoning_fields_for(provider_id: str) -> tuple[str, ...]:
+    """The reasoning/effort wire fields a hosted provider's compatible surface
+    accepts, else the empty tuple (send none)."""
+    return _REASONING_FIELD_BY_PROVIDER.get(
+        str(provider_id or "").strip().lower(), ())
+
+
+def _strip_cache_control(payload: dict) -> dict:
+    """Return `payload` with ``cache_control`` markers removed.
+
+    The caller's message objects are never mutated: a message (or a content
+    part) that carries a marker is replaced with a copy, and the messages list
+    is rebuilt only when something was actually removed."""
+    out = dict(payload)
+    out.pop("cache_control", None)
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return out
+    rebuilt = False
+    new_messages: list = []
+    for message in messages:
+        if not isinstance(message, dict):
+            new_messages.append(message)
+            continue
+        stripped_message = None
+        if "cache_control" in message:
+            stripped_message = dict(message)
+            stripped_message.pop("cache_control", None)
+        content = (stripped_message or message).get("content")
+        if isinstance(content, list):
+            new_content: list = []
+            changed = False
+            for part in content:
+                if isinstance(part, dict) and "cache_control" in part:
+                    changed = True
+                    part = dict(part)
+                    part.pop("cache_control", None)
+                new_content.append(part)
+            if changed:
+                if stripped_message is None:
+                    stripped_message = dict(message)
+                stripped_message["content"] = new_content
+        if stripped_message is not None:
+            rebuilt = True
+            new_messages.append(stripped_message)
+        else:
+            new_messages.append(message)
+    if rebuilt:
+        out["messages"] = new_messages
+    return out
+
+
+def strip_unsupported_wire_fields(payload: dict, provider_id: str = "") -> dict:
+    """Return an OpenAI-compatible ``payload`` with provider-only fields removed.
+
+    ``cache_control`` markers are stripped unless the provider is Anthropic (or
+    DashScope's compatible shim). Everything else -- the thinking kwargs, the
+    reasoning-effort key -- is already gated per provider/family by the request
+    builders, and is left untouched here.
+
+    This is a defensive net so a strict endpoint or generic proxy never 400s on
+    a leaked ``cache_control`` marker (the one field that is Anthropic's alone).
+    """
+    if str(provider_id or "").strip().lower() not in _CACHE_CONTROL_PROVIDER_IDS:
+        return _strip_cache_control(payload)
+    return dict(payload)
