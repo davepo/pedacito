@@ -2,9 +2,82 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
-## v0.8.1 — 2026-12-06
+## v0.8.2 — 2026-12-06
 
-Release hygiene and verification: isolate test writes from real user configuration and theme files, verify config readers and optional-dependency import budgets, and complete the EN/ES locale and cross-platform/provider release gates.
+Release delivering **v0.8.2**: a behavior-preserving decomposition of the v0.8 monoliths into focused packages, plus the reliability, security and cross-platform work that was prepared for v0.8.1. **v0.8.1 was not published separately**; its changes and release notes are consolidated into this entry. Core installs remain pure Python 3.11+, with the same lazy-loading contract for optional voice, trace and WebView modules.
+
+### Behavior-Preserving Monolith Decomposition (WP-8201–WP-8203)
+
+- **`pedacito/tools` and `pedacito/edits` (WP-8201)**: the former single modules are split by concern (navigation, execution, write, MCP, web; anchor resolution, target validation, structured edits, batch commit). Importing the old module paths still works through compatibility shims.
+- **Loop and LLM (WP-8202)**: `RunCoordinator` delegates to the `pedacito/loop/phases/` package (prepare, execute-step, verify, repair, finalize), and `pedacito/llm/client.py` keeps a small public surface over `pedacito/llm/transports/` and `pedacito/llm/diagnostics.py`.
+- **GUI, CLI and `how` (WP-8203)**: `pedacito/gui/server.py` is split into `pedacito/gui/routes/`, the browser app's scripts into `pedacito/gui/static/views/`, the CLI parser into declarative specs with an explicit handler registry, and the `how` index entries into schema-validated JSON data. Routes, flags and help output are unchanged.
+
+### Store Consolidation, Facades & Exception Hygiene (WP-8204)
+
+- **`SessionStore` (WP-8204a)**: `checkpoint.py` and `sessions.py` consolidate under `SessionStore`, so checkpoints, turns and branch queries share one store and one cross-process lock.
+- **Facade contracts (WP-8204b)**: every compatibility shim declares an explicit `__all__`, and the dead-code allowlist is categorized (public API, dynamic CLI entry point, test helper) instead of accepting unnamed exceptions.
+- **`pedacito/best_effort.py` (WP-8204c)**: a narrow helper replaces 96 silent `except Exception: pass` sites, so an expected non-critical failure is explicit and still never breaks the turn.
+
+### Command Security & Redaction (WP-8101)
+
+- **One command gate** in `pedacito/security.py` covers the runner, hooks, processes, MCP, LSP, review and shell tools, so a new caller cannot bypass the allow/deny policy. Delete handling gains the same policy checks, and Windows junction/reparse-point traversal is refused.
+- **Union scrubber**: the canonical scrubber also removes scanner-only token shapes (for example a `pypi-...` token that only the history scanner saw), so debug reports cannot leak them.
+
+### Concurrency, Index & Sessions (WP-8102)
+
+- **Isolated `Index` and `LLMClient` instances**: per-instance locking replaces process-wide state, and a cross-process lock protects checkpoint metadata, so concurrent runs and GUI jobs no longer corrupt each other.
+- **Session FTS5 backfill**: a database without its `turns_fts` table is backfilled on reopen, and reindexing batches writes instead of holding the SQLite writer per file.
+
+### Edit Honesty & Atomic Review (WP-8103)
+
+- **Review write-ahead log**: a batch review is journaled atomically, so an interrupted batch leaves no half-applied edit set.
+- **Shrink guard and applied honesty**: a targeted rewrite that would drop most of a file is refused, `/goal` and the loop report an edit as applied only when it really reached disk, and a coverage allowlist keeps generated tests from masking missing coverage.
+
+### Verification Gates & Test Runner (WP-8104)
+
+- **Creation-aware contract gate**: a task that asks for new files is verified against the files it was asked to create instead of failing on a missing pre-existing target.
+- **Test runner and stub gate**: the runner resolves executables through `PATHEXT` on Windows, stub tests are rejected as proof of work, and `domcheck` covers audio elements.
+
+### Loop Resilience (WP-8105)
+
+- **Write chunking and truncation continuation**: oversized writes are chunked, a truncated model reply continues instead of losing the tail, and the thinking budget is capped per turn.
+- **Vertical-slice scaffold and events**: complex tasks scaffold an end-to-end vertical slice first, and new loop events expose the decisions to the trace inspector.
+
+### Config, Calibration & Size Tiers (WP-8106)
+
+- **Calibration precedence**: model-card calibration, size bands and explicit settings resolve in a documented order, and `size_bytes` tiers select the prompt pack for each window.
+- **Dead config cleanup**: `draft_model`, `draft_profile`, `prefix_affinity_routing`, `schedules` and `watch_rules` are retired; old files still load, but no runtime path reads them.
+- **Benchmark and CLI fixes**: `pdc bench`, checkpoint GC and state commands work without a running model server.
+
+### Image Generation & Server Residency (WP-8107)
+
+- **Lemonade VRAM handoff**: image generation asks Lemonade to evict or load the right model instead of racing the text model for VRAM, `all_models_loaded` reports residency honestly, and the 2x2 tile preview is seamless.
+
+### UI, High Contrast & TUI Polish (WP-8108)
+
+- **Preview shim**: the live-preview iframe gets a CORS/localStorage shim so a generated page runs without a console error.
+- **Universal High-Contrast WCAG AAA toggle**: the shared theme transform reaches 7:1 text and 3:1 border contrast against every surface, is idempotent, and applies to every built-in palette.
+- **TUI polish**: receipts, status lines and theme commands stay consistent across the seven UI locales.
+
+### Cross-Platform Parity (WP-8109)
+
+- **Sandbox honesty**: `sandbox.status()` names the backend actually in use (bwrap, Landlock, seatbelt, `win_restricted`) instead of claiming a stronger confinement than the host provides.
+- **Desktop and remote parity**: WebView2 and WKWebView context menus and icons, ratchet/inotify fallbacks, and SSH, voice, training and ACP paths behave the same on Windows, macOS and Linux.
+
+### Provider Compatibility (WP-8110)
+
+- **Cross-server and provider adapters** normalize OpenAI-compatible, Anthropic, Gemini and Responses endpoints, and wire-parameter sanitization drops fields a server rejects. A mocked contract matrix pins each provider's request shape.
+
+### Config Robustness & Release Hygiene (WP-8111)
+
+- **UTF-8 BOM tolerance**: configuration readers accept a BOM-prefixed TOML file and save without one.
+- **Test isolation**: tests no longer write to the real user config, theme or session files, and the full suite is green on Linux, Windows and macOS.
+
+### Release Gate (WP-8205)
+
+- **Version**: `pyproject.toml` and `pedacito/__init__.py` are both `0.8.2`, and `pdc --version` reports it.
+- **Packaging**: the decomposed subpackages (`pedacito.tools`, `pedacito.edits`, `pedacito.loop.phases`, `pedacito.llm.transports`, `pedacito.gui.routes`) and the `pedacito/data/how/*.json` index ship in the wheel.
+- **Quality gate**: the AST dead-code reachability sweep understands packages and shims, so every decomposed module stays checked, and the static-gate fallback understands `bind_routes` namespace injection and PEP 562 `__getattr__` lazy exports instead of reporting false positives on them.
 
 ## v0.8.0 — 2026-12-05
 
