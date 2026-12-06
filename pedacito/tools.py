@@ -46,7 +46,6 @@ import http.client
 import json
 import os
 import re
-import shlex
 import shutil
 import socket
 import subprocess
@@ -313,6 +312,20 @@ STEP_SCHEMA = {
                                    "For browser: URL or command that prints "
                                    "one. Empty otherwise.",
                     "maxLength": 300},
+        "background": {"type": "boolean",
+                       "description": "For run: start the command as a "
+                                      "task-scoped background job instead of "
+                                      "waiting for it. False otherwise."},
+        "job_id": {"type": "string",
+                   "description": "For run: the id of a previously started "
+                                  "background job (with job_action=status or "
+                                  "stop). Empty otherwise.",
+                   "maxLength": 64},
+        "job_action": {"type": "string",
+                       "description": "For run: 'start', 'status' or 'stop' "
+                                      "to drive a background command job. "
+                                      "Empty for a normal foreground run.",
+                       "maxLength": 16},
         "content": {"type": "string",
                     "description": "For write/append: at most ~120 lines of file "
                                    "text (large files are built chunk by chunk over "
@@ -3989,25 +4002,13 @@ def tool_serve(index, cfg, symbol: str = "", command: str = "",
     if op in ("start", "up", "serve"):
         if not cmd:
             return "ERROR: serve start needs a command."
-        try:
-            argv = _split_command(cmd)
-        except ValueError as e:
-            return f"ERROR: could not parse command ({e})."
-        if not argv:
-            return "ERROR: serve start needs a command."
-        policy_err = _policy_denied(cfg, "run", cmd, root=index.root)
-        if policy_err:
-            return policy_err
-        gate_err = _run_gate(cfg, cmd, index.root)
-        if gate_err:
-            return gate_err
-        denied = _allowlist_error(cfg, argv)
-        if denied:
-            return denied
-        if security.is_install_command(argv):
-            return ("ERROR: `serve` refuses to install packages "
-                    f"(`{cmd[:120]}`). Give it the command that runs the "
-                    "server, not a package installer.")
+        argv, err = _approve_command(
+            cfg, cmd, index.root, broker_prompt=False, require_allow_shell=False,
+            install_refusal=("ERROR: `serve` refuses to install packages "
+                             f"(`{cmd[:120]}`). Give it the command that runs "
+                             "the server, not a package installer."))
+        if err:
+            return err
         try:
             rec = processes.start(index.root, argv, name=name, cfg=cfg,
                                   wait=float(getattr(cfg, "serve_wait", 3.0)))
@@ -4782,12 +4783,10 @@ def tool_undo(index, cfg, file: str = "") -> str:
 
 
 def _split_command(cmd: str) -> list[str]:
-    """Split a command into argv without a shell. Windows uses non-POSIX
-    splitting (POSIX mode eats path backslashes) and strips the quotes it keeps."""
-    if os.name != "nt":
-        return shlex.split(cmd)
-    return [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in "\"'"
-            else p for p in shlex.split(cmd, posix=False)]
+    """Split a command into argv without a shell (the canonical
+    `proc.split_command`): POSIX shlex quoting on POSIX, non-POSIX + quote
+    stripping on Windows so path backslashes survive."""
+    return proc.split_command(cmd)
 
 
 def _deny_error(cfg, argv: list[str]) -> str:
@@ -4939,6 +4938,173 @@ def _run_gate(cfg, command: str, root, *, decision=None) -> str:
     return ""
 
 
+def _approve_command(cfg, command, root, *, install_refusal="",
+                     broker_prompt=True, require_allow_shell=True) -> tuple[list[str], str]:
+    """The single canonical execution-approval gate (WP-8101).
+
+    Every entrypoint that spawns a model-chosen command -- `tool_run` (both the
+    foreground path and the async `job_action="start"` / `background=True`
+    branch), `tool_screenshot`, `tool_browser`, `tool_serve`, and
+    `processes.start_async_job` -- routes through here BEFORE any process is
+    spawned. Returns ``(argv, error)``:
+
+    * ``argv`` is the allowlist-cleared argv to run when ``error`` is empty;
+    * ``error`` is a non-empty refusal string when the command may not run
+      (allow_shell off with no broker, policy denial, allowlist/deny block, an
+      installer without approval, an unattended-execution gate refusal, or a
+      human "Deny").
+
+    `install_refusal`, when set, is returned verbatim for a package-install
+    command instead of asking the human (serve/browser/screenshot refuse
+    installs outright). `broker_prompt=False` skips the human broker prompt and
+    returns an allowlist/deny block directly (serve/browser/screenshot have no
+    broker override). `require_allow_shell=False` skips the leading
+    allow_shell/broker gate (serve has its own `allow_serve` knob).
+    """
+    if require_allow_shell:
+        allow = bool(getattr(cfg, "allow_shell", False))
+        broker = security.permission_broker_active()
+        if not allow and not broker:
+            return [], ("ERROR: `run` is disabled (config allow_shell = false). "
+                        "Enable it to run tests or linters from the gather "
+                        "loop, or run the command yourself.")
+    cmd = _as_text(command).strip()
+    if not cmd:
+        return [], "ERROR: run needs a `command`, e.g. `pytest -q`."
+    try:
+        argv = _split_command(cmd)
+    except ValueError as e:
+        return [], f"ERROR: could not parse command ({e})."
+    if not argv:
+        return [], "ERROR: run needs a `command`."
+    policy_err = _policy_denied(cfg, "run", cmd, root=root)
+    if policy_err:
+        return [], policy_err
+    denied = _allowlist_error(cfg, argv)
+    proj_ok = security.matches_shell_allowlist(
+        argv, _project_shell_patterns(cfg, root))
+    if proj_ok and not _deny_error(cfg, argv):
+        denied = ""
+    install = security.is_install_command(argv)
+    if install and install_refusal:
+        return [], install_refusal
+    if broker_prompt:
+        allow = bool(getattr(cfg, "allow_shell", False))
+        broker = security.permission_broker_active()
+        overridable = bool(denied) and broker and not _deny_error(cfg, argv)
+        if denied and not overridable:
+            return [], denied
+        if broker and not proj_ok and (not allow or overridable or install):
+            summary = (f"Install packages: `{cmd[:120]}`" if install
+                       else f"Run command: `{cmd[:120]}`")
+            why = []
+            if install:
+                why.append("installs third-party code from a package index")
+            if not allow:
+                why.append("allow_shell is off in the config")
+            if overridable:
+                why.append("the executable is not in shell_allowlist")
+            allowed, msg = security.request_permission(
+                category=(security.CAT_PACKAGE_INSTALL if install
+                          else security.CAT_SHELL),
+                action_summary=summary, detail=cmd, risk_level="high",
+                reason="; ".join(why), key=cmd, project_root=str(root))
+            if not allowed:
+                return [], msg
+            denied = ""
+    if denied:
+        return [], denied
+    gate_err = _run_gate(cfg, cmd, root)
+    if gate_err:
+        return [], gate_err
+    return argv, ""
+
+
+_PY_WRITE_CODE_RE = re.compile(
+    r"(?i)(?:open\s*\(\s*[^)]*['\"][wa]x?['\"]|\.write_text\s*\(|"
+    r"\.write_bytes\s*\(|os\.remove\s*\(|os\.unlink\s*\(|"
+    r"shutil\.(?:move|copy|rmtree)\s*\()")
+_NODE_WRITE_CODE_RE = re.compile(
+    r"(?i)(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|"
+    r"rmSync)\s*\(")
+_SHELL_ONELINER_EXES = frozenset(
+    {"bash", "sh", "zsh", "fish", "cmd", "powershell", "pwsh"})
+_REDIRECT_RE = re.compile(r">>?|<<?")
+
+
+def _detect_file_write_oneliner(cmd: str, argv: list[str]) -> str | None:
+    """A short description when a `run` command looks like a shell one-liner
+    that writes project files directly, else None.
+
+    Covers the three shapes that bypass the edit path: `node -e
+    "fs.writeFileSync(...)"`, `python -c "open(...,'w')..."`, and a shell
+    interpreter one-liner (`bash -c`, `cmd /c`, `powershell -c`) carrying a
+    redirection. A hit is logged and surfaced so a silent file write cannot
+    masquerade as a read-only check (WP-8101).
+    """
+    if not argv:
+        return None
+    exe = Path(argv[0]).name.lower()
+    if exe in ("python", "python3", "py", "python.exe") \
+            and len(argv) >= 3 and argv[1] == "-c":
+        code = " ".join(str(a) for a in argv[2:])
+        if _PY_WRITE_CODE_RE.search(code):
+            return "python -c one-liner writes files"
+    if exe == "node" and len(argv) >= 3 and argv[1] in ("-e", "--eval"):
+        code = " ".join(str(a) for a in argv[2:])
+        if _NODE_WRITE_CODE_RE.search(code):
+            return "node -e one-liner writes files"
+    if exe in _SHELL_ONELINER_EXES and len(argv) >= 2 \
+            and argv[1].lower() in ("-c", "/c", "--command", "-command"):
+        code = " ".join(str(a) for a in argv[2:])
+        if _REDIRECT_RE.search(code):
+            return "shell one-liner redirects to a file"
+    return None
+
+
+def _windows_unsandboxed_notice(cfg, root) -> str:
+    """A prominent warning when a command runs on Windows without the Job
+    Object sandbox (the only thing that restricts writes there), else ''."""
+    if os.name != "nt" or sandbox.windows_sandbox_active(cfg, root=root):
+        return ""
+    return ("\n[WARNING: this command ran UNSANDBOXED on Windows. The Windows "
+            "Job Object sandbox is not active, so the command could write "
+            "outside the project. Prefer `sandbox = true` (a workspace-write "
+            "sandbox mode) for model-chosen commands.]")
+
+
+def _run_file_write_event(root, cfg, cmd: str, note: str) -> None:
+    """Log and emit a typed event for a detected shell one-liner file write."""
+    try:
+        from . import workspace
+        workspace.log_event(root, f"run one-liner file write ({note}): {cmd}",
+                            kind="WARN")
+    except Exception:
+        pass
+    try:
+        from . import events as events_mod
+        events_mod.get(root, cfg).emit("run_file_write_oneliner",
+                                       command=cmd[:300], note=note)
+    except Exception:
+        pass
+
+
+def _unsandboxed_run_event(root, cfg, cmd: str) -> None:
+    """Log and emit a typed event for an unsandboxed Windows run."""
+    try:
+        from . import workspace
+        workspace.log_event(root, f"unsandboxed Windows run: {cmd}",
+                            kind="WARN")
+    except Exception:
+        pass
+    try:
+        from . import events as events_mod
+        events_mod.get(root, cfg).emit("unsandboxed_windows_run",
+                                       command=cmd[:300])
+    except Exception:
+        pass
+
+
 def _render_async_job(info) -> str:
     """A short, redacted summary of one async job for the model."""
     exit_part = (f", exit {info.exit_code}"
@@ -4994,26 +5160,22 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
         info = processes.stop_async_job(index.root, str(job_id or "").strip())
         return _render_async_job(info)
     if action == "start" or (background and not str(job_id or "").strip()):
-        if not cmd:
-            return "ERROR: run needs a `command`, e.g. `pytest -q`."
+        # Route through the SAME approval gate as the foreground path before
+        # spawning anything: policy, allowlist, install + broker, unattended
+        # gate (WP-8101 closes the async approval bypass here).
+        argv, err = _approve_command(cfg, cmd, index.root)
+        if err:
+            return err
         from . import processes
         try:
-            info = processes.start_async_job(index.root, cmd, cfg=cfg)
+            info = processes.start_async_job(index.root, argv, cfg=cfg,
+                                             _approved=True)
         except ValueError as e:
             return f"ERROR: {e}"
         return _render_async_job(info)
-    if not cmd:
-        return "ERROR: run needs a `command`, e.g. `pytest -q`."
-    try:
-        argv = _split_command(cmd)
-    except ValueError as e:
-        return f"ERROR: could not parse command ({e})."
-    if not argv:
-        return "ERROR: run needs a `command`."
-
-    policy_err = _policy_denied(cfg, "run", cmd, root=index.root)
-    if policy_err:
-        return policy_err
+    argv, err = _approve_command(cfg, cmd, index.root)
+    if err:
+        return err
 
     # `run` executes argv WITHOUT a shell: `&` reaches the program as a
     # literal argument, and `nohup`-style wrappers do not detach -- a quiet
@@ -5029,53 +5191,9 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
                 "registers under .pedacito/procs, stays alive across steps, "
                 "and is listed/stopped via `pedacito procs`.")
 
-    denied = _allowlist_error(cfg, argv)
-    # A scoped project rule (shell_allowlist_by_project) clears a global
-    # shell_allowlist denial -- never a shell_deny hard block -- and skips
-    # the broker prompt: the human already persisted this exact trust.
-    # Installs and metacharacter commands never match a rule (the matcher
-    # refuses them), so they still ask.
-    proj_ok = security.matches_shell_allowlist(
-        argv, _project_shell_patterns(cfg, index.root))
-    if proj_ok and not _deny_error(cfg, argv):
-        denied = ""
-    overridable = bool(denied) and broker and not _deny_error(cfg, argv)
-    if denied and not overridable:
-        return denied
-
-    if broker and not proj_ok and (not allow or overridable
-                                   or security.is_install_command(argv)):
-        install = security.is_install_command(argv)
-        summary = (f"Install packages: `{cmd[:120]}`" if install
-                   else f"Run command: `{cmd[:120]}`")
-        why = []
-        if install:
-            why.append("installs third-party code from a package index")
-        if not allow:
-            why.append("allow_shell is off in the config")
-        if overridable:
-            why.append("the executable is not in shell_allowlist")
-        allowed, msg = security.request_permission(
-            category=(security.CAT_PACKAGE_INSTALL if install
-                      else security.CAT_SHELL),
-            action_summary=summary,
-            detail=cmd,
-            risk_level="high",
-            reason="; ".join(why),
-            key=cmd,
-            project_root=str(index.root))
-        if not allowed:
-            return msg
-        denied = ""               # the human approved this exact command
-    if denied:
-        return denied
-
     timeout = max(1, _as_int(getattr(cfg, "shell_timeout", 120), 120))
     idle = max(0, _as_int(getattr(cfg, "shell_idle_seconds", 10), 10))
     cap = max(200, _as_int(getattr(cfg, "max_shell_output_chars", 8000), 8000))
-    gate_err = _run_gate(cfg, cmd, index.root)
-    if gate_err:
-        return gate_err
     try:
         run_argv, box = sandbox.wrap(argv, cfg, index.root)
     except sandbox.SandboxRefused as e:
@@ -5193,6 +5311,16 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
                      "a desktop screenshot cannot see its page. Enable "
                      "allow_browser (and install the browser extra) to drive "
                      "it, or verify with a console/headless check.]")
+    write_note = _detect_file_write_oneliner(cmd, argv)
+    if write_note:
+        tail += (f"\n[WARNING: this command is a shell one-liner that writes "
+                 f"project files ({write_note}); its file changes are NOT "
+                 f"captured by the edit path.]")
+        _run_file_write_event(index.root, cfg, cmd, write_note)
+    win_notice = _windows_unsandboxed_notice(cfg, index.root)
+    if win_notice:
+        tail += win_notice
+        _unsandboxed_run_event(index.root, cfg, cmd)
     return f"{head}\nOUTPUT:\n{out}{tail}"
 
 
@@ -6031,10 +6159,6 @@ def tool_screenshot(index, cfg, client, command: str = "", file: str = "",
                                 root=index.root)
     if policy_err:
         return policy_err
-    if cmd:
-        policy_err = _policy_denied(cfg, "run", cmd, root=index.root)
-        if policy_err:
-            return policy_err
     prev = _resolve_screenshot(index, file) if file else None
     if file and prev is None:
         return f"ERROR: no screenshot named '{file}' under the project root."
@@ -6044,15 +6168,13 @@ def tool_screenshot(index, cfg, client, command: str = "", file: str = "",
         if not getattr(cfg, "allow_shell", False):
             return ("ERROR: launching a screenshot command needs allow_shell "
                     "= true as well as allow_screenshots.")
-        try:
-            argv = _split_command(cmd)
-        except ValueError as e:
-            return f"ERROR: could not parse command ({e})."
-        if not argv:
-            return "ERROR: screenshot command is empty."
-        denied = _allowlist_error(cfg, argv)
-        if denied:
-            return denied
+        argv, err = _approve_command(
+            cfg, cmd, index.root, broker_prompt=False,
+            install_refusal=("ERROR: `screenshot` cannot install packages "
+                             f"(`{cmd[:120]}`). Launch the app you want to "
+                             "capture instead."))
+        if err:
+            return err
 
     root = Path(index.root).resolve()
     out_dir = root / ".pedacito" / "screenshots"
@@ -6202,19 +6324,14 @@ def tool_browser(index, cfg, client, command: str = "", pattern: str = "",
             return ("ERROR: launching a browser server command needs "
                     "allow_shell = true as well as allow_browser. Pass the "
                     "URL directly if the server is already running.")
-        try:
-            argv = _split_command(cmd)
-        except ValueError as e:
-            return f"ERROR: could not parse command ({e})."
-        if not argv:
-            return "ERROR: browser command is empty."
-        denied = _allowlist_error(cfg, argv)
-        if denied:
-            return denied
-        if security.is_install_command(argv):
-            return ("ERROR: launching a browser server cannot install packages "
-                    f"(`{cmd[:120]}`). Start the server yourself and pass its "
-                    "URL, or give a run command instead of an installer.")
+        argv, err = _approve_command(
+            cfg, cmd, index.root, broker_prompt=False,
+            install_refusal=("ERROR: launching a browser server cannot install "
+                             f"packages (`{cmd[:120]}`). Start the server "
+                             "yourself and pass its URL, or give a run command "
+                             "instead of an installer."))
+        if err:
+            return err
         wait = max(1, _as_int(getattr(cfg, "browser_server_wait_seconds", 15),
                               15))
         try:

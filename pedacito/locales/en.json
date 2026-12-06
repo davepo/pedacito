@@ -853,6 +853,8 @@
   "gui.perm.allow_project": "Allow '{pattern}' in this project",
   "gui.perm.external_read": "External Folder Read",
   "gui.perm.external_read_hint": "Read-only: the model can read and list this folder, but all writes, edits and moves stay inside the project.",
+  "gui.perm.mode_escalation": "Mode Escalation",
+  "gui.perm.mode_escalation_hint": "The model wants to switch from read-only Q&A to editing or running commands; approve it to let this run make changes.",
   "gui.activity.engine_title": "Engine V2 state (during and after runs)",
   "gui.activity.calls_title": "model calls this session",
   "gui.activity.step": "step",

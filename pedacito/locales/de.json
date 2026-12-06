@@ -853,6 +853,8 @@
   "gui.perm.allow_project": "'{pattern}' in diesem Projekt erlauben",
   "gui.perm.external_read": "Externen Ordner lesen",
   "gui.perm.external_read_hint": "Nur Lesen: Das Modell kann diesen Ordner lesen und auflisten, aber alle Schreib-, Bearbeitungs- und Verschiebevorgänge bleiben im Projekt.",
+  "gui.perm.mode_escalation": "Modus-Eskalation",
+  "gui.perm.mode_escalation_hint": "Das Modell möchte von schreibgeschützten Fragen zu Bearbeitungen oder Befehlen wechseln; bestätigen Sie, damit dieser Lauf Änderungen vornehmen darf.",
   "gui.activity.engine_title": "Engine-V2-Status (während und nach Läufen)",
   "gui.activity.calls_title": "Modellaufrufe in dieser Sitzung",
   "gui.activity.step": "Schritt",

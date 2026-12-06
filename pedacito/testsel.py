@@ -402,8 +402,7 @@ def narrow_command(command: str, tests: list[str],
 
 def _argv(command: str) -> list[str]:
     try:
-        return shlex.split(command) if sys.platform != "win32" else \
-            [p.strip("\"'") for p in shlex.split(command, posix=False)]
+        return proc.split_command(command)
     except ValueError:
         return command.split()
 

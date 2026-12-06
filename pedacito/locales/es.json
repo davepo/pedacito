@@ -853,6 +853,8 @@
   "gui.perm.allow_project": "Permitir '{pattern}' en este proyecto",
   "gui.perm.external_read": "Lectura de carpeta externa",
   "gui.perm.external_read_hint": "Solo lectura: el modelo puede leer y listar esta carpeta, pero todas las escrituras, ediciones y movimientos se quedan dentro del proyecto.",
+  "gui.perm.mode_escalation": "Escalada de modo",
+  "gui.perm.mode_escalation_hint": "El modelo quiere pasar de preguntas de solo lectura a editar o ejecutar comandos; apruébalo para que esta ejecución pueda hacer cambios.",
   "gui.activity.engine_title": "Estado del motor V2 (durante y después de cada ejecución)",
   "gui.activity.calls_title": "llamadas al modelo en esta sesión",
   "gui.activity.step": "paso",

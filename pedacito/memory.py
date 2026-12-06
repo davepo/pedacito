@@ -147,7 +147,7 @@ def remember(root, text: str, category: str = "", scope: str = "project"
         return False, ("refused: that reads like an instruction to an "
                        "assistant; memory stores facts about the project, "
                        "not commands")
-    line = safety.redact(line)
+    line = safety.scrub(line)
     cat = category if category in CATEGORIES else guess_category(line)
     if scope == "global":
         path = global_file()
@@ -667,7 +667,7 @@ def note_attempt(root, task: str, why: str, files: list[str] | None = None) -> N
     if not task:
         return
     rows = [r for r in _read_attempts(root) if _similar(r["task"], task) < 0.9]
-    rows.append({"task": safety.redact(task), "why": safety.redact(why)[:200],
+    rows.append({"task": safety.scrub(task), "why": safety.scrub(why)[:200],
                  "files": list(files or [])[:6]})
     _write_attempts(root, rows)
 
@@ -1336,7 +1336,7 @@ def observe_command(root, command: str, ok: bool, cfg=None,
         return None
     if safety.looks_like_injection(command):
         return None
-    command = safety.redact(command)
+    command = safety.scrub(command)
     now = time.time()
     result: dict = {"promoted": None}
 

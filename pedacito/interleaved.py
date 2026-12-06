@@ -1499,9 +1499,9 @@ class _ToolRunner:
     @staticmethod
     def _pytest_args(command: str) -> tuple[str, str] | None:
         """(target, filter) from a `pytest ...` command line, else None."""
-        import shlex
+        from . import proc
         try:
-            parts = shlex.split(command)
+            parts = proc.split_command(command)
         except ValueError:
             return None
         if parts[:3] == ["python", "-m", "pytest"] \

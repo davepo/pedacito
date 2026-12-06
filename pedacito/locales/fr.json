@@ -853,6 +853,8 @@
   "gui.perm.allow_project": "Autoriser « {pattern} » dans ce projet",
   "gui.perm.external_read": "Lecture de dossier externe",
   "gui.perm.external_read_hint": "Lecture seule : le modèle peut lire et lister ce dossier, mais toutes les écritures, modifications et déplacements restent dans le projet.",
+  "gui.perm.mode_escalation": "Passage de mode",
+  "gui.perm.mode_escalation_hint": "Le modèle veut passer des questions en lecture seule à l'édition ou à l'exécution de commandes ; approuvez-le pour autoriser cette exécution à faire des modifications.",
   "gui.activity.engine_title": "État du moteur V2 (pendant et après les exécutions)",
   "gui.activity.calls_title": "appels de modèle de cette session",
   "gui.activity.step": "étape",

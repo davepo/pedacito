@@ -393,7 +393,7 @@ def safe_text(text: str, cfg=None) -> str:
     lines and session files must not become a secret store)."""
     if cfg is not None and not getattr(cfg, "redact_secrets", True):
         return text
-    return safety.redact(text)
+    return safety.scrub(text)
 
 
 def _fire(cfg, root, event: str, **fields):

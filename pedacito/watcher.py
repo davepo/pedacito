@@ -91,10 +91,14 @@ def snapshot(root, *, patterns: tuple[str, ...] = ("*",),
             name = entry.name
             # Never follow symlinks/junctions: a link pointing outside the
             # project root must not pull the scan elsewhere.
-            if entry.is_symlink():
+            if entry.is_symlink() or security.is_junction_or_reparse(entry.path):
                 continue
             try:
                 if entry.is_dir(follow_symlinks=False):
+                    # Resolved root-containment: refuse a directory that
+                    # resolves outside the project before recursing into it.
+                    if not security.safe_tree_path(root, entry.path):
+                        continue
                     if name in IGNORED_DIRS or _matches_any(name, ignore):
                         continue
                     stack.append(Path(entry.path))
