@@ -541,13 +541,20 @@ def _js_assertion_count(text: str) -> int:
             + len(_JS_SHOULD_RE.findall(body)))
 
 
-def check_test_assertions(results) -> list[Finding]:
+def check_test_assertions(results, gather_edits=()) -> list[Finding]:
     """WP-8104: reject an edited test file whose new content carries zero
     real assertions -- the comment-only / empty stub `node --test` or pytest
     would report as passing. An error, not a warning: a test that asserts
-    nothing is not a test. Files whose content did not change are skipped."""
+    nothing is not a test. Files whose content did not change are skipped.
+
+    `gather_edits` adds Result-shaped evidence for test files a gather-phase
+    `write`/`append` (or any recorded workspace/shell mutation) created or
+    modified: those land before the answer phase and produce no answer-phase
+    Result, so a comment-only stub written during lookup used to bypass this
+    gate entirely and `node --test` reported 1 pass / 0 assertions while the
+    task exited green (CLI-10)."""
     out: list[Finding] = []
-    for r in results or ():
+    for r in list(results or ()) + list(gather_edits or ()):
         if not getattr(r, "ok", False) or not getattr(r, "file", ""):
             continue
         after = getattr(r, "after", None)
@@ -2867,6 +2874,65 @@ def _clip_clause(p: str, limit: int = 140) -> str:
     return clipped + " ..."
 
 
+# Inline-code fragments a task quotes are NOT copy that must appear verbatim
+# in the edited file (CLI-05): a backticked file path (`src/input.js`), an
+# ellipsis snippet (`window.addEventListener("keydown",...)`,
+# `Math.atan2(..., ...)`), or a slash-abbreviated property expression
+# (`event.clientX/clientY`) is code, not a required/forbidden literal
+# substring. Treating it as one produced false coverage warnings and an extra
+# follow-up pass.
+_ELLIPSIS_CODE_RE = re.compile(r"[(),;{}\[\]]|=>")
+_SLASH_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
+
+
+def _literal_is_code_fragment(lit: str) -> bool:
+    """True when a quoted literal is inline CODE rather than copy to check
+    verbatim. Never used for prose copy: an ellipsis only marks a snippet
+    when code punctuation is present, and a slash only abbreviates a property
+    pair when at least one side is dotted or camelCase (so "and/or" stays)."""
+    lit = (lit or "").strip()
+    if not lit:
+        return True
+    if ("..." in lit or "\u2026" in lit) and _ELLIPSIS_CODE_RE.search(lit):
+        return True
+    if _FILE_TOKEN_RE.search(lit):
+        return True
+    if "/" in lit:
+        left, _, right = lit.partition("/")
+        left, right = left.strip(), right.strip()
+        if (_SLASH_IDENT_RE.fullmatch(left)
+                and _SLASH_IDENT_RE.fullmatch(right)
+                and any("." in p or re.search(r"[A-Z]", p)
+                        for p in (left, right))):
+            return True
+    return False
+
+
+_CREATE_VERB_RE = re.compile(
+    r"\b(?:create|write|scaffold|generate|add new|make new)\b", re.IGNORECASE)
+
+
+def create_targets(task: str) -> list[str]:
+    """File paths a task explicitly asks to CREATE, not merely edit (TUI-03).
+
+    A plain ``"Create src/levels.js ..."`` brief must frame the new file as a
+    creation (empty SEARCH / ``write`` tool); treating it as a SEARCH/REPLACE
+    against a path that does not exist yet fails with "no edit matched". The
+    helper mines a create-verb within a short window before a file token, so
+    the loop can inject empty-SEARCH guidance and a targeted repair nudge.
+    """
+    out: list[str] = []
+    text = task or ""
+    for m in _FILE_TOKEN_RE.finditer(text):
+        rel = fileio.normalise_rel(m.group(0))
+        if not rel:
+            continue
+        before = text[max(0, m.start() - 48):m.start()]
+        if _CREATE_VERB_RE.search(before):
+            out.append(rel)
+    return list(dict.fromkeys(out))
+
+
 def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
     # Only the CURRENT task is mined. An injected handoff/checkpoint carries
     # earlier session notes above a `NEW TASK` / `CURRENT TASK` / `TASK`
@@ -2917,7 +2983,8 @@ def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
             continue
         words = [w for w in _WORD_RE.findall(p) if w.lower() not in _VERBS]
         words += re.findall(r"\b\d+\b", p)
-        literals = _quoted_literals(p)
+        literals = [lit for lit in _quoted_literals(p)
+                    if not _literal_is_code_fragment(lit)]
         # Quoted copy leads the terms: it is the exact thing the user asked to
         # see (or stop seeing) on the page.
         words = literals + words
@@ -3937,7 +4004,19 @@ def check(agent, task: str, reply: str, results, gathered: str = ""
             findings += check_coverage(clean_task, reply, edits, tracker=tracker)
         findings += check_fuzzy(results)
         findings += check_empty_js_tests(results)
-        findings += check_test_assertions(results)
+        # CLI-10: the assertion-count gate must also see test files a
+        # gather-phase write/append (or any recorded workspace/shell mutation)
+        # created or modified -- those produce no answer-phase Result, so a
+        # comment-only stub written during lookup used to slip through and
+        # `node --test` reported 0 assertions while the task exited green.
+        gather_edits: list = []
+        if root is not None:
+            try:
+                gather_edits = gather_edit_evidence(
+                    root, getattr(cfg, "_task_mutations", None) or ())
+            except Exception:
+                gather_edits = []
+        findings += check_test_assertions(results, gather_edits=gather_edits)
     except Exception as e:                  # a checker bug must not block a task
         findings.append(Finding("model", "warn", "",
                                 f"verification skipped ({type(e).__name__})"))
