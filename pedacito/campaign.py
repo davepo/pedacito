@@ -1,0 +1,1352 @@
+"""Index-backed campaign planner and isolation runner (WP-8401).
+
+A *campaign* turns a multi-part goal into an ordered set of work packages
+(``WorkPackage``) that can run in parallel, each isolated from the others, with
+a plan-first approval gate, mutual-exclusion locks, dependency ordering and
+full rollback on failure. It is the execution substrate the follow-on
+work-packages build on: WP-8402 (``campaign_gates.py``), WP-8403
+(``campaign_journal.py``) and WP-8404 (GUI/TUI/CLI cockpit) import these data
+models and the ``CampaignRunner`` hooks cleanly.
+
+High-level use::
+
+    plan = plan_campaign("add retries everywhere", wps, project_root=root,
+                         index=idx, cfg=cfg)
+    approve_plan(plan)
+    runner = CampaignRunner(plan, cfg=cfg, index=idx, wp_executor=executor)
+    result = runner.run()
+
+Design notes
+------------
+
+* **Plan-first approval.** ``plan.approved`` is ``False`` until
+  :func:`approve_plan` runs. ``CampaignRunner.run`` and
+  ``CampaignRunner.execute_wp`` raise :class:`CampaignApprovalRequiredError`
+  *before* touching a single file otherwise.
+
+* **Dual isolation.** In a clean git repo with ``use_worktrees=True`` each
+  work package runs in its own ``worktree.create_session_worktree``, commits
+  on a branch, merges back and cleans up on success, and preserves the
+  worktree on failure. Everywhere else (non-git, dirty tree, or worktrees
+  off) packages run serially over a native ``checkpoints`` snapshot and a
+  ``VirtualWorkspace`` overlay, with full ``restore_checkpoint`` rollback.
+
+* **Safety net for every package.** Whether git or not, each package is
+  preceded by a ``checkpoints.create_checkpoint`` snapshot and a
+  ``ratchet.begin`` green-ratchet step, and tracked with
+  ``ratchet.green``/``ratchet.rollback``.
+
+Heavy modules (index, plan, checkpoints, ratchet, workspace_overlay,
+worktree, session_store, blackboard, gitinfo, gitops, edits) are imported
+lazily inside functions so ``import pedacito`` cold startup is unaffected.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import subprocess
+import threading
+import uuid
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+logger = logging.getLogger(__name__)
+
+# --------------------------------------------------------------------------- #
+# status vocabulary
+# --------------------------------------------------------------------------- #
+
+WPStatus = Literal[
+    "pending", "running", "gated", "applied", "failed", "blocked", "paused"
+]
+WP_STATUSES: tuple[str, ...] = (
+    "pending", "running", "gated", "applied", "failed", "blocked", "paused",
+)
+
+# Frontend surfaces always serialised through the shared ``gui`` mutex lock.
+_FRONTEND_EXTS = frozenset({
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte",
+    ".css", ".scss", ".sass", ".less", ".html", ".htm",
+})
+_GUI_DIR_NAMES = frozenset({"gui"})
+
+
+# --------------------------------------------------------------------------- #
+# errors
+# --------------------------------------------------------------------------- #
+
+class CampaignError(Exception):
+    """Base class for campaign planning/runtime failures."""
+
+
+class CampaignDAGError(CampaignError, ValueError):
+    """The work-package dependency graph is invalid (duplicate id, unknown
+    dependency, or a cycle)."""
+
+
+class CampaignApprovalRequiredError(CampaignError):
+    """A campaign plan was run before :func:`approve_plan` approved it."""
+
+
+def _coerce_status(value: Any) -> WPStatus:
+    text = str(value or "pending").strip().lower()
+    return text if text in WP_STATUSES else "pending"  # type: ignore[return-value]
+
+
+def _now_iso() -> str:
+    return (datetime.now(timezone.utc).isoformat(timespec="seconds")
+            .replace("+00:00", "Z"))
+
+
+# --------------------------------------------------------------------------- #
+# data models
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class WorkPackage:
+    """One unit of a campaign: its files, ordering constraints and runtime
+    state. The same model WP-8403 persists and WP-8404 renders."""
+
+    wp_id: str
+    title: str = ""
+    description: str = ""
+    target_files: list[str] = field(default_factory=list)
+    dependencies: list[str] = field(default_factory=list)
+    mutex_groups: list[str] = field(default_factory=list)
+    profile_tier: str = "worker_fast"
+    test_command: str = ""
+    status: WPStatus = "pending"
+    checkpoint_id: str | None = None
+    ratchet_id: str | None = None
+    session_branch_id: str | None = None
+    worktree_path: str | None = None
+    worktree_branch: str | None = None
+    handoff_brief: str = ""
+    micro_facts: dict[str, Any] = field(default_factory=dict)
+    repair_attempts: int = 0
+    escalated: bool = False
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "wp_id": self.wp_id,
+            "title": self.title,
+            "description": self.description,
+            "target_files": list(self.target_files),
+            "dependencies": list(self.dependencies),
+            "mutex_groups": list(self.mutex_groups),
+            "profile_tier": self.profile_tier,
+            "test_command": self.test_command,
+            "status": self.status,
+            "checkpoint_id": self.checkpoint_id,
+            "ratchet_id": self.ratchet_id,
+            "session_branch_id": self.session_branch_id,
+            "worktree_path": self.worktree_path,
+            "worktree_branch": self.worktree_branch,
+            "handoff_brief": self.handoff_brief,
+            "micro_facts": dict(self.micro_facts),
+            "repair_attempts": int(self.repair_attempts),
+            "escalated": bool(self.escalated),
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "WorkPackage":
+        if not isinstance(data, dict):
+            raise CampaignError("a work package must be a mapping")
+        wp_id = str(data.get("wp_id") or data.get("id") or "").strip()
+        if not wp_id:
+            raise CampaignError("a work package needs a wp_id")
+
+        def _list(key: str) -> list[str]:
+            raw = data.get(key) or []
+            if isinstance(raw, str):
+                raw = [p.strip() for p in raw.split(",") if p.strip()]
+            return [str(p) for p in raw if str(p)]
+
+        micro = data.get("micro_facts") or {}
+        return cls(
+            wp_id=wp_id,
+            title=str(data.get("title") or ""),
+            description=str(data.get("description") or ""),
+            target_files=_list("target_files"),
+            dependencies=_list("dependencies"),
+            mutex_groups=_list("mutex_groups"),
+            profile_tier=str(data.get("profile_tier") or "worker_fast"),
+            test_command=str(data.get("test_command") or ""),
+            status=_coerce_status(data.get("status")),
+            checkpoint_id=data.get("checkpoint_id") or None,
+            ratchet_id=data.get("ratchet_id") or None,
+            session_branch_id=data.get("session_branch_id") or None,
+            worktree_path=data.get("worktree_path") or None,
+            worktree_branch=data.get("worktree_branch") or None,
+            handoff_brief=str(data.get("handoff_brief") or ""),
+            micro_facts=dict(micro) if isinstance(micro, dict) else {},
+            repair_attempts=int(data.get("repair_attempts") or 0),
+            escalated=bool(data.get("escalated") or False),
+            error=data.get("error") or None,
+        )
+
+
+@dataclass
+class CampaignPlan:
+    """A validated campaign: goal, work packages, and serialisation locks.
+
+    ``to_dict``/``from_dict`` round-trip the whole plan for WP-8403's JSON
+    persistence; the round-trip is lossless for every field including the
+    per-package runtime state.
+    """
+
+    campaign_id: str
+    goal: str
+    project_root: str
+    is_git: bool = False
+    use_worktrees: bool = False
+    approved: bool = False
+    work_packages: list[WorkPackage] = field(default_factory=list)
+    mutex_locks: dict[str, list[str]] = field(default_factory=dict)
+    max_cost: float | None = None
+    max_minutes: float | None = None
+    created_at: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def approve(self) -> "CampaignPlan":
+        """Approve this plan (mirrors :func:`approve_plan`)."""
+        self.approved = True
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "campaign_id": self.campaign_id,
+            "goal": self.goal,
+            "project_root": self.project_root,
+            "is_git": bool(self.is_git),
+            "use_worktrees": bool(self.use_worktrees),
+            "approved": bool(self.approved),
+            "work_packages": [wp.to_dict() for wp in self.work_packages],
+            "mutex_locks": {k: list(v) for k, v in self.mutex_locks.items()},
+            "max_cost": self.max_cost,
+            "max_minutes": self.max_minutes,
+            "created_at": self.created_at,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CampaignPlan":
+        if not isinstance(data, dict):
+            raise CampaignError("a campaign plan must be a mapping")
+        campaign_id = str(data.get("campaign_id") or "").strip()
+        if not campaign_id:
+            raise CampaignError("a campaign plan needs a campaign_id")
+        wps = data.get("work_packages") or []
+        locks = data.get("mutex_locks") or {}
+        meta = data.get("metadata") or {}
+        return cls(
+            campaign_id=campaign_id,
+            goal=str(data.get("goal") or ""),
+            project_root=str(data.get("project_root") or ""),
+            is_git=bool(data.get("is_git") or False),
+            use_worktrees=bool(data.get("use_worktrees") or False),
+            approved=bool(data.get("approved") or False),
+            work_packages=[WorkPackage.from_dict(w) for w in wps],
+            mutex_locks={str(k): [str(x) for x in v]
+                         for k, v in locks.items()},
+            max_cost=data.get("max_cost"),
+            max_minutes=data.get("max_minutes"),
+            created_at=str(data.get("created_at") or ""),
+            metadata=dict(meta) if isinstance(meta, dict) else {},
+        )
+
+
+@dataclass
+class HandoffContext:
+    """A compact end-of-context handoff passed from a completed work package
+    to its dependents, keeping KV-cache prefixes warm via ``session_refs``."""
+
+    wp_id: str = ""
+    brief: str = ""
+    micro_facts: dict[str, Any] = field(default_factory=dict)
+    session_refs: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "wp_id": self.wp_id,
+            "brief": self.brief,
+            "micro_facts": dict(self.micro_facts),
+            "session_refs": list(self.session_refs),
+        }
+
+
+@dataclass
+class WPExecutionContext:
+    """Everything one work-package executor call receives."""
+
+    wp: WorkPackage
+    root: Path                       # worktree path, or the project root
+    ws: Any                          # VirtualWorkspace (apply=True)
+    index: Any = None
+    cfg: Any = None
+    handoffs: tuple[HandoffContext, ...] = ()
+    blackboard: Any = None
+    session_store: Any = None
+    session_branch_id: str = ""
+    campaign_session_id: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# path / inference helpers
+# --------------------------------------------------------------------------- #
+
+def _is_gui_surface(rel: str) -> bool:
+    """True for a GUI/frontend surface: ``pedacito/gui/``, a ``gui`` path
+    component, or a frontend extension (``*.js``/``*.css``/``*.html``...)."""
+    r = str(rel or "").replace("\\", "/").lower()
+    if not r:
+        return False
+    if r.startswith("pedacito/gui/"):
+        return True
+    if _GUI_DIR_NAMES & set(r.split("/")):
+        return True
+    return Path(r).suffix.lower() in _FRONTEND_EXTS
+
+
+def _resolve_target(index: Any, rel: str) -> str:
+    """Resolve one target file spelling against the index; the raw spelling
+    otherwise. Never raises."""
+    text = str(rel or "").replace("\\", "/").strip()
+    if not text:
+        return ""
+    if index is not None:
+        resolver = getattr(index, "resolve_file", None)
+        if callable(resolver):
+            try:
+                resolved = resolver(text)
+                if resolved:
+                    return resolved
+            except Exception:
+                pass
+    return text
+
+
+def _importers(index: Any, rel: str) -> set[str]:
+    if index is None or not rel:
+        return set()
+    try:
+        return set(index.importers_of(rel) or ())
+    except Exception:
+        return set()
+
+
+def _callers_files(index: Any, rel: str) -> set[str]:
+    """Files that call a symbol defined in `rel` (bounded, never raises)."""
+    out: set[str] = set()
+    if index is None or not rel:
+        return out
+    try:
+        for chunk in index.top_level(rel):
+            try:
+                sure, approx = index.callers_ranked(chunk.qualname, rel)
+            except Exception:
+                continue
+            for c in list(sure or ()) + list(approx or ()):
+                f = getattr(c, "file", "")
+                if f:
+                    out.add(f)
+    except Exception:
+        pass
+    return out
+
+
+def _components(adj: dict[str, set[str]], ids: list[str]) -> list[list[str]]:
+    """Connected components of an undirected adjacency dict (deterministic)."""
+    seen: set[str] = set()
+    components: list[list[str]] = []
+    for node in sorted(ids):
+        if node in seen:
+            continue
+        stack = [node]
+        comp: list[str] = []
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            comp.append(cur)
+            stack.extend(sorted(adj.get(cur, ())))
+        components.append(sorted(comp))
+    return components
+
+
+def topological_order(wps: list[WorkPackage]) -> list[str]:
+    """A deterministic dependency order of ``wp_id`` values, or
+    :class:`CampaignDAGError` for duplicate ids, unknown dependencies or a
+    cycle. Never loops infinitely."""
+    ids = [wp.wp_id for wp in wps]
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for wid in ids:
+        if wid in seen and wid not in duplicates:
+            duplicates.append(wid)
+        seen.add(wid)
+    if duplicates:
+        raise CampaignDAGError("duplicate work-package id(s): "
+                               + ", ".join(sorted(duplicates)))
+
+    by_id = {wp.wp_id: wp for wp in wps}
+    for wp in wps:
+        for dep in wp.dependencies:
+            if dep not in by_id:
+                raise CampaignDAGError(
+                    f"work package {wp.wp_id!r} depends on unknown {dep!r}")
+
+    indegree = {wp.wp_id: 0 for wp in wps}
+    children: dict[str, list[str]] = defaultdict(list)
+    for wp in wps:
+        for dep in wp.dependencies:
+            if dep == wp.wp_id:
+                continue
+            indegree[wp.wp_id] += 1
+            children[dep].append(wp.wp_id)
+    # A self-dependency is a cycle regardless of the DAG.
+    self_cycles = [wp.wp_id for wp in wps if wp.wp_id in wp.dependencies]
+    if self_cycles:
+        raise CampaignDAGError("work package depends on itself: "
+                               + ", ".join(sorted(self_cycles)))
+
+    ready = sorted(wid for wid, n in indegree.items() if n == 0)
+    order: list[str] = []
+    while ready:
+        cur = ready.pop(0)
+        order.append(cur)
+        for child in children[cur]:
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                ready.append(child)
+        ready.sort()
+    if len(order) != len(wps):
+        leftover = sorted(wid for wid, n in indegree.items() if n > 0)
+        raise CampaignDAGError(
+            "dependency cycle detected among work packages: "
+            + ", ".join(leftover))
+    return order
+
+
+# --------------------------------------------------------------------------- #
+# default tier / test command
+# --------------------------------------------------------------------------- #
+
+def default_profile_tier(wp: WorkPackage) -> str:
+    """A sensible ``profile_tier`` for a package whose tier is unset."""
+    if any(_is_gui_surface(f) for f in wp.target_files):
+        return "worker_ui"
+    coreish = any(
+        "pedacito/" in str(f).replace("\\", "/").lower()
+        for f in wp.target_files)
+    return "worker_systems" if coreish else "worker_fast"
+
+
+def default_test_command(wp: WorkPackage) -> str:
+    """A targeted pytest command for the package's modules, e.g.
+    ``python -m pytest tests/test_campaign.py -x -q``."""
+    from . import testlinks
+
+    test_files: list[str] = []
+    for f in wp.target_files:
+        rel = str(f).replace("\\", "/")
+        is_test, stem, fam = testlinks.classify(rel)
+        if fam != "py":
+            continue
+        if is_test and rel.endswith(".py"):
+            test_files.append(rel)
+        elif stem:
+            test_files.append(f"tests/test_{stem}.py")
+    # Deduplicate, preserving order.
+    seen: set[str] = set()
+    uniq = [t for t in test_files if not (t in seen or seen.add(t))]
+    if not uniq:
+        return "python -m pytest -x -q"
+    return "python -m pytest " + " ".join(uniq) + " -x -q"
+
+
+# --------------------------------------------------------------------------- #
+# dependency + mutex inference
+# --------------------------------------------------------------------------- #
+
+def infer_dependencies(wps: list[WorkPackage], index: Any) -> None:
+    """Add index-backed dependencies to ``wps`` in place.
+
+    A package *b* depends on a package *a* when one of *b*'s target files
+    imports one of *a*'s target files, or calls a symbol *a* defines. Only
+    adds edges; never removes the caller's explicit dependencies.
+    """
+    if index is None:
+        return
+    file_sets = {
+        wp.wp_id: {_resolve_target(index, f) for f in wp.target_files} - {""}
+        for wp in wps
+    }
+    for a in wps:
+        for fa in sorted(file_sets[a.wp_id]):
+            importers = _importers(index, fa)
+            callers = _callers_files(index, fa)
+            consumers = importers | callers
+            for b in wps:
+                if b.wp_id == a.wp_id:
+                    continue
+                if file_sets[b.wp_id] & consumers:
+                    if a.wp_id not in b.dependencies:
+                        b.dependencies.append(a.wp_id)
+
+
+def compute_mutex_locks(wps: list[WorkPackage], index: Any
+                        ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """(mutex_locks, wp_groups) for ``wps``.
+
+    Two packages are serialised together when they share a target file, when
+    one package's index impact (importers + callers) overlaps another's target
+    files, or when both touch a GUI/frontend surface. Returns the ``mutex_locks``
+    map (group name -> ordered wp ids) and the per-package group list.
+    """
+    ids = [wp.wp_id for wp in wps]
+    file_sets: dict[str, set[str]] = {}
+    gui_wps: set[str] = set()
+    for wp in wps:
+        files = {_resolve_target(index, f) for f in wp.target_files} - {""}
+        file_sets[wp.wp_id] = files
+        if any(_is_gui_surface(f) for f in wp.target_files):
+            gui_wps.add(wp.wp_id)
+
+    impact: dict[str, set[str]] = {}
+    for wp in wps:
+        imp = set(file_sets[wp.wp_id])
+        for f in sorted(file_sets[wp.wp_id]):
+            imp |= _importers(index, f) | _callers_files(index, f)
+        impact[wp.wp_id] = imp
+
+    adj: dict[str, set[str]] = {wid: set() for wid in ids}
+    for i in range(len(ids)):
+        for j in range(i + 1, len(ids)):
+            a, b = ids[i], ids[j]
+            conflict = bool(file_sets[a] & file_sets[b])
+            conflict = conflict or bool(impact[a] & file_sets[b])
+            conflict = conflict or bool(impact[b] & file_sets[a])
+            if a in gui_wps and b in gui_wps:
+                conflict = True
+            if conflict:
+                adj[a].add(b)
+                adj[b].add(a)
+
+    mutex_locks: dict[str, list[str]] = {}
+    wp_groups: dict[str, list[str]] = {wid: [] for wid in ids}
+    seq = 0
+    for comp in _components(adj, ids):
+        if len(comp) < 2:
+            continue
+        seq += 1
+        name = "gui" if any(wid in gui_wps for wid in comp) else f"mutex-{seq}"
+        mutex_locks[name] = sorted(comp)
+        for wid in comp:
+            wp_groups[wid].append(name)
+    return mutex_locks, wp_groups
+
+
+# --------------------------------------------------------------------------- #
+# planner
+# --------------------------------------------------------------------------- #
+
+def _coerce_wp(raw: Any) -> WorkPackage:
+    if isinstance(raw, WorkPackage):
+        return WorkPackage(**raw.to_dict())
+    if isinstance(raw, dict):
+        return WorkPackage.from_dict(raw)
+    raise CampaignError(f"cannot interpret work package: {raw!r}")
+
+
+def plan_campaign(
+    goal: str,
+    work_packages: list[WorkPackage | dict[str, Any]],
+    *,
+    project_root: Path | str | None = None,
+    index: Any = None,
+    cfg: Any = None,
+    campaign_id: str = "",
+    use_worktrees: bool = True,
+    max_cost: float | None = None,
+    max_minutes: float | None = None,
+    metadata: dict[str, Any] | None = None,
+    is_git: bool | None = None,
+) -> CampaignPlan:
+    """Plan a campaign: coerce packages, infer dependencies and mutex locks
+    from the index, validate the DAG, and assign default tiers/test commands.
+
+    The returned plan is **not approved**: ``approved`` is ``False`` and the
+    runner refuses to execute it until :func:`approve_plan` is called.
+    """
+    root = Path(project_root).expanduser().resolve() if project_root \
+        else Path.cwd().resolve()
+    wps = [_coerce_wp(w) for w in work_packages]
+
+    if is_git is None:
+        try:
+            from . import gitinfo
+            is_git = bool(gitinfo.is_repo(root))
+        except Exception:
+            is_git = False
+
+    infer_dependencies(wps, index)
+    mutex_locks, wp_groups = compute_mutex_locks(wps, index)
+
+    for wp in wps:
+        if not wp.profile_tier or wp.profile_tier == "worker_fast":
+            wp.profile_tier = default_profile_tier(wp)
+        if not wp.test_command:
+            wp.test_command = default_test_command(wp)
+        wp.mutex_groups = list(wp_groups.get(wp.wp_id, ()))
+
+    # Validate the DAG (duplicate ids, unknown deps, cycles) before returning.
+    topological_order(wps)
+
+    plan = CampaignPlan(
+        campaign_id=campaign_id or f"camp_{uuid.uuid4().hex[:16]}",
+        goal=str(goal or ""),
+        project_root=str(root),
+        is_git=bool(is_git),
+        use_worktrees=bool(use_worktrees),
+        approved=False,
+        work_packages=wps,
+        mutex_locks=mutex_locks,
+        max_cost=max_cost,
+        max_minutes=max_minutes,
+        created_at=_now_iso(),
+        metadata=dict(metadata or {}),
+    )
+    return plan
+
+
+class CampaignPlanner:
+    """Stateful wrapper around :func:`plan_campaign` (holds an index/cfg)."""
+
+    def __init__(self, index: Any = None, cfg: Any = None):
+        self.index = index
+        self.cfg = cfg
+
+    def plan(self, goal: str, work_packages, **kwargs) -> CampaignPlan:
+        kwargs.setdefault("index", self.index)
+        kwargs.setdefault("cfg", self.cfg)
+        return plan_campaign(goal, work_packages, **kwargs)
+
+
+def approve_plan(plan: CampaignPlan) -> CampaignPlan:
+    """Approve a campaign plan, unlocking ``CampaignRunner`` execution."""
+    plan.approved = True
+    return plan
+
+
+# --------------------------------------------------------------------------- #
+# runner
+# --------------------------------------------------------------------------- #
+
+def _run_git(root: Path, *args: str, timeout: int = 120) -> str:
+    """Run ``git <args>`` as an argv list in `root`; return trimmed stdout.
+
+    Never uses a shell, disables prompts, and raises :class:`CampaignError`
+    on any non-zero exit so callers can distinguish failures cleanly.
+    """
+    if not shutil.which("git"):
+        raise CampaignError("git is not installed or not on PATH")
+    env = dict(os.environ)
+    env.update({
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_PAGER": "cat",
+        "PAGER": "cat",
+        "LC_ALL": "C",
+        "GIT_AUTHOR_NAME": "pedacito",
+        "GIT_AUTHOR_EMAIL": "pedacito@localhost",
+        "GIT_COMMITTER_NAME": "pedacito",
+        "GIT_COMMITTER_EMAIL": "pedacito@localhost",
+    })
+    try:
+        proc = subprocess.run(
+            ["git", *args], cwd=str(root), shell=False,
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=timeout, env=env,
+            stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CampaignError(f"git failed: {exc}") from exc
+    out = (proc.stdout or "") + (proc.stderr or "")
+    if proc.returncode != 0:
+        raise CampaignError(out.strip() or f"git exited {proc.returncode}")
+    return (proc.stdout or "").strip()
+
+
+class CampaignRunner:
+    """Execute an approved :class:`CampaignPlan` with dual isolation.
+
+    Optional callables plug the follow-on work-packages in without circular
+    imports:
+
+    * ``wp_executor(wp, ctx)`` -- does the actual work of one package
+      (default: a no-op that reports "no executor provided"). It should edit
+      through ``ctx.ws`` (or return ``{"changed_files": [...]}``) and may
+      return ``None`` / a string / ``{"ok": bool, "summary": str,
+      "error": str, "changed_files": [...]}`` or raise on failure.
+    * ``gate_hook(wp, plan)`` -- post-apply gate (WP-8402); returning
+      ``False`` or raising marks the package ``gated``.
+    * ``journal_hook(plan, wp, event)`` -- persistence callback (WP-8403).
+    * ``event_callback(name, wp, data)`` -- lifecycle events (WP-8404).
+    """
+
+    def __init__(
+        self,
+        plan: CampaignPlan,
+        *,
+        cfg: Any = None,
+        index: Any = None,
+        wp_executor: Callable[..., Any] | None = None,
+        gate_hook: Callable[..., Any] | None = None,
+        journal_hook: Callable[..., Any] | None = None,
+        event_callback: Callable[..., Any] | None = None,
+        blackboard: Any = None,
+        session_store: Any = None,
+        max_parallel: int = 4,
+        max_repair_attempts: int = 2,
+        protected_branches: tuple[str, ...] | list[str] | set[str]
+        | frozenset[str] | None = None,
+    ) -> None:
+        self.plan = plan
+        self.cfg = cfg
+        self.index = index
+        self.wp_executor = wp_executor
+        self.gate_hook = gate_hook
+        self.journal_hook = journal_hook
+        self.event_callback = event_callback
+        self.blackboard = blackboard
+        self._session_store = session_store
+        self.max_parallel = max(1, int(max_parallel))
+        self.max_repair_attempts = max(0, int(max_repair_attempts))
+        # Branches a worktree merge must never land on. ``None`` means the
+        # default ``{"main", "master"}``; an explicit empty set disables the
+        # guard; any other iterable replaces the protected set.
+        if protected_branches is None:
+            protected_branches = ("main", "master")
+        self.protected_branches = {str(b).strip() for b in protected_branches
+                                   if str(b).strip()}
+
+        self.root = Path(plan.project_root).expanduser().resolve()
+        self.scope = str(self.root)
+
+        self._env_ready = False
+        self._is_git = plan.is_git
+        self._tree_clean = True
+        self._worktree_mode = False
+        self._branch = ""
+        self._campaign_session_id = ""
+        self._wp_by_id: dict[str, WorkPackage] = {}
+        self._step_counter = 0
+        self._step_lock = threading.Lock()
+        self._merge_lock = threading.RLock()
+        self._index_lock = threading.RLock()
+        self._init_lock = threading.RLock()
+
+    # ------------------------------------------------------------- helpers
+    def _require_approved(self) -> None:
+        if not self.plan.approved:
+            raise CampaignApprovalRequiredError(
+                "the campaign plan is not approved; call approve_plan(plan) "
+                "before running any work package")
+
+    def _default_cfg(self) -> Any:
+        try:
+            from .config import Config
+            return Config()
+        except Exception:
+            return None
+
+    def _ensure_environment(self) -> None:
+        with self._init_lock:
+            if self._env_ready:
+                return
+            try:
+                from . import gitinfo
+                self._is_git = bool(gitinfo.is_repo(self.root))
+            except Exception:
+                self._is_git = False
+            self._tree_clean = True
+            self._branch = ""
+            if self._is_git:
+                self._branch = self._current_branch()
+                try:
+                    from . import worktree
+                    self._tree_clean = not worktree.is_dirty(self.root)
+                except Exception:
+                    self._tree_clean = False
+            self._worktree_mode = bool(
+                self._is_git and self.plan.use_worktrees and self._tree_clean)
+            if self.index is None:
+                try:
+                    from .index import Index
+                    self.index = Index.load(self.root)
+                except Exception:
+                    self.index = None
+            if self.cfg is None:
+                self.cfg = self._default_cfg()
+            # Fail fast, before any file is touched, when worktree mode would
+            # merge into a protected branch (main/master).
+            self._ensure_mergeable()
+            self._env_ready = True
+
+    def _current_branch(self) -> str:
+        """The checked-out branch at ``self.root`` ('' when detached/failed)."""
+        try:
+            return _run_git(self.root, "symbolic-ref", "--short", "HEAD")
+        except CampaignError:
+            return ""
+
+    def _ensure_mergeable(self) -> None:
+        """Raise :class:`CampaignError` when worktree mode would auto-merge a
+        protected branch (``main``/``master``). A no-op outside worktree mode."""
+        if not self._worktree_mode:
+            return
+        branch = self._branch or self._current_branch()
+        if branch in self.protected_branches:
+            raise CampaignError(
+                f"refusing to merge into protected branch {branch!r}: "
+                "auto-merging to main/master is disabled; create or switch to "
+                "a feature branch, or pass protected_branches=() to override")
+
+    def _get_session_store(self) -> Any:
+        with self._init_lock:
+            if self._session_store is None:
+                try:
+                    from .session_store import SessionStore
+                    self._session_store = SessionStore(self.root)
+                except Exception:
+                    self._session_store = None
+            return self._session_store
+
+    def _bind_campaign_session(self) -> str:
+        with self._init_lock:
+            if self._campaign_session_id:
+                return self._campaign_session_id
+            store = self._get_session_store()
+            if store is None:
+                self._campaign_session_id = f"ses_{uuid.uuid4().hex[:16]}"
+            else:
+                try:
+                    rec = store.create_session(
+                        title=f"campaign: {self.plan.goal[:60]}",
+                        mode="auto",
+                        metadata={"campaign_id": self.plan.campaign_id})
+                    self._campaign_session_id = str(rec.session_id)
+                except Exception:
+                    self._campaign_session_id = f"ses_{uuid.uuid4().hex[:16]}"
+            return self._campaign_session_id
+
+    def _bind_session(self, wp: WorkPackage) -> str:
+        if wp.session_branch_id:
+            return wp.session_branch_id
+        store = self._get_session_store()
+        if store is None:
+            return ""
+        try:
+            branch = store.fork_branch(
+                self._campaign_session_id,
+                f"wp-{wp.wp_id}",
+                summary=wp.title)
+            wp.session_branch_id = str(branch.branch_name)
+            return wp.session_branch_id
+        except Exception:
+            return ""
+
+    def _session_ref(self, wp: WorkPackage) -> str:
+        return f"@session:{self._campaign_session_id}"
+
+    def _build_handoffs(self, wp: WorkPackage) -> tuple[HandoffContext, ...]:
+        out: list[HandoffContext] = []
+        for dep in wp.dependencies:
+            dep_wp = self._wp_by_id.get(dep)
+            if dep_wp is None or dep_wp.status != "applied":
+                continue
+            out.append(HandoffContext(
+                wp_id=dep_wp.wp_id,
+                brief=dep_wp.handoff_brief,
+                micro_facts=dict(dep_wp.micro_facts or {}),
+                session_refs=[self._session_ref(dep_wp)],
+            ))
+        return tuple(out)
+
+    def _next_step(self) -> int:
+        with self._step_lock:
+            self._step_counter += 1
+            return self._step_counter
+
+    def _emit(self, name: str, wp: WorkPackage | None, data: Any = None) -> None:
+        if self.event_callback is None:
+            return
+        try:
+            self.event_callback(name, wp, data)
+        except Exception:
+            pass
+
+    def _wp_holder(self, wp: WorkPackage) -> str:
+        return f"{self._campaign_session_id or 'campaign'}:{wp.wp_id}"
+
+    def _acquire_locks(self, wp: WorkPackage) -> bool:
+        """Advisory file locks for a WP's target files. Returns False (and sets
+        ``wp.error``) when another session already holds one of them, after
+        releasing the locks this call managed to acquire."""
+        if self.blackboard is None:
+            return True
+        holder = self._wp_holder(wp)
+        acquired: list[str] = []
+        for f in wp.target_files:
+            try:
+                result = self.blackboard.acquire_lock(
+                    self.scope, f, holder,
+                    reason=f"campaign work package {wp.wp_id}")
+            except Exception as exc:
+                wp.error = f"could not acquire file lock on {f!r}: {type(exc).__name__}: {exc}"
+                for rel in acquired:
+                    try:
+                        self.blackboard.release_lock(self.scope, rel, holder)
+                    except Exception:
+                        pass
+                return False
+            if isinstance(result, tuple) and len(result) >= 2:
+                ok, advisory = result[0], result[1]
+            else:
+                ok, advisory = bool(result), None
+            if ok:
+                acquired.append(f)
+                continue
+            held_by = (getattr(advisory, "holder_session_id", "") or ""
+                       if advisory is not None else "another work package")
+            wp.error = (f"file lock contention on {f!r} (held by {held_by}); "
+                        "another work package is touching this file")
+            for rel in acquired:
+                try:
+                    self.blackboard.release_lock(self.scope, rel, holder)
+                except Exception:
+                    pass
+            return False
+        return True
+
+    def _release_locks(self, wp: WorkPackage) -> None:
+        if self.blackboard is None:
+            return
+        holder = self._wp_holder(wp)
+        for f in wp.target_files:
+            try:
+                self.blackboard.release_lock(self.scope, f, holder)
+            except Exception:
+                pass
+
+    def _publish_findings(self, wp: WorkPackage, changed: list[str]) -> None:
+        if self.blackboard is None:
+            return
+        try:
+            self.blackboard.publish(
+                self.scope, "campaign_wp", self._campaign_session_id,
+                {
+                    "wp_id": wp.wp_id,
+                    "status": wp.status,
+                    "changed_files": list(changed or []),
+                    "summary": wp.handoff_brief,
+                    "micro_facts": dict(wp.micro_facts or {}),
+                })
+        except Exception:
+            pass
+
+    def _reindex_changed(self, index: Any, changed: list[str], cfg: Any) -> None:
+        if not changed or index is None:
+            return
+        with self._index_lock:
+            try:
+                from .index import reindex_files
+                reindex_files(index, list(changed), cfg)
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.debug("Could not reindex changed files: %s", exc)
+
+    def _gate_hook(self, wp: WorkPackage) -> None:
+        if self.gate_hook is None:
+            return
+        try:
+            verdict = self.gate_hook(wp, self.plan)
+            if verdict is False:
+                wp.status = "gated"
+                wp.error = wp.error or "blocked by campaign gate"
+        except Exception as exc:
+            wp.status = "gated"
+            wp.error = f"gate error: {type(exc).__name__}: {exc}"
+
+    def _journal_hook(self, wp: WorkPackage, ok: bool) -> None:
+        if self.journal_hook is None:
+            return
+        try:
+            self.journal_hook(self.plan, wp, "applied" if ok else "failed")
+        except Exception as exc:
+            logger.debug("journal hook failed: %s", exc)
+
+    def _default_executor(self, wp: WorkPackage, ctx: WPExecutionContext) -> Any:
+        return {"ok": True, "summary": "no executor provided; nothing changed"}
+
+    def _normalise_result(self, wp: WorkPackage, result: Any,
+                          ws: Any) -> tuple[bool, str, str, list[str]]:
+        changed = list(ws.changed_files())
+        if isinstance(result, dict):
+            ok = bool(result.get("ok", True))
+            summary = str(result.get("summary") or "")
+            error = str(result.get("error") or "")
+            if "changed_files" in result:
+                changed = list(result.get("changed_files") or [])
+            return ok, summary, error, changed
+        if isinstance(result, str):
+            return True, result, "", changed
+        if result is None:
+            return True, "", "", changed
+        ok = bool(getattr(result, "ok", True))
+        return (ok, str(getattr(result, "summary", "") or ""),
+                str(getattr(result, "error", "") or ""), changed)
+
+    def _execute(self, wp: WorkPackage, work_root: Path,
+                 ws: Any) -> Any:
+        ctx = WPExecutionContext(
+            wp=wp,
+            root=Path(work_root),
+            ws=ws,
+            index=self.index,
+            cfg=self.cfg,
+            handoffs=self._build_handoffs(wp),
+            blackboard=self.blackboard,
+            session_store=self._session_store,
+            session_branch_id=wp.session_branch_id or "",
+            campaign_session_id=self._campaign_session_id,
+        )
+        executor = self.wp_executor or self._default_executor
+        return executor(wp, ctx)
+
+    # ------------------------------------------------------------ execution
+    def execute_wp(self, wp: WorkPackage) -> dict[str, Any]:
+        """Run one work package (standalone or as part of ``run``).
+
+        Raises :class:`CampaignApprovalRequiredError` unless the plan is
+        approved, before any file is created or modified.
+        """
+        self._require_approved()
+        self._ensure_environment()
+        self._bind_campaign_session()
+        if not self._wp_by_id:
+            self._wp_by_id = {w.wp_id: w for w in self.plan.work_packages}
+        self._bind_session(wp)
+        if self._worktree_mode:
+            return self._execute_wp_worktree(wp)
+        return self._execute_wp_serial(wp)
+
+    def _execute_wp_serial(self, wp: WorkPackage) -> dict[str, Any]:
+        from . import checkpoints, ratchet
+        from .workspace_overlay import VirtualWorkspace
+
+        root = self.root
+        self._emit("wp_start", wp)
+        wp.status = "running"
+        wp.error = None
+        if not self._acquire_locks(wp):
+            wp.status = "blocked"
+            self._journal_hook(wp, False)
+            self._emit("wp_end", wp)
+            return {"ok": False, "wp_id": wp.wp_id, "status": "blocked",
+                    "changed": []}
+        checkpoint = checkpoints.create_checkpoint(
+            root, label=f"campaign:{wp.wp_id}", mode="task")
+        wp.checkpoint_id = str(checkpoint.get("id") or "")
+        step = self._next_step()
+        ratchet.begin(root, step, task=wp.title)
+        ws = VirtualWorkspace(root, apply=True, cfg=self.cfg)
+        ok = False
+        summary = ""
+        error = ""
+        changed: list[str] = []
+        try:
+            try:
+                result = self._execute(wp, root, ws)
+                ok, summary, error, changed = self._normalise_result(
+                    wp, result, ws)
+            except Exception as exc:
+                ok, summary, error, changed = False, "", \
+                    f"{type(exc).__name__}: {exc}", list(ws.changed_files())
+
+            if ok:
+                try:
+                    ratchet.green(root, step)
+                except Exception as exc:
+                    logger.debug("ratchet.green failed: %s", exc)
+                wp.ratchet_id = str(step)
+                wp.handoff_brief = summary
+                wp.status = "applied"
+                wp.error = None
+                self._reindex_changed(self.index, changed, self.cfg)
+                self._publish_findings(wp, changed)
+                self._gate_hook(wp)
+            else:
+                wp.status = "failed"
+                wp.error = error
+                wp.repair_attempts += 1
+                if wp.repair_attempts > self.max_repair_attempts:
+                    wp.escalated = True
+                try:
+                    ratchet.rollback(root, step)
+                except Exception:
+                    pass
+                try:
+                    checkpoints.restore_checkpoint(root, wp.checkpoint_id)
+                except Exception as exc:
+                    logger.debug("checkpoint restore failed: %s", exc)
+        finally:
+            self._release_locks(wp)
+        self._journal_hook(wp, ok)
+        self._emit("wp_end", wp)
+        return {"ok": ok, "wp_id": wp.wp_id, "status": wp.status,
+                "changed": changed}
+
+    def _commit_worktree(self, handle: Any, changed: list[str],
+                         wp: WorkPackage) -> None:
+        # Defense in depth: never merge into a protected branch even if the
+        # entry-time guard was bypassed or the branch changed mid-run.
+        self._ensure_mergeable()
+        wt = Path(handle.path)
+        book = wt / ".pedacito"
+        if book.exists():
+            shutil.rmtree(book, ignore_errors=True)
+        _run_git(wt, "add", "-A")
+        committed = False
+        try:
+            _run_git(wt, "commit", "-m",
+                     f"campaign: {wp.wp_id} {wp.title[:80]}")
+            committed = True
+        except CampaignError as exc:
+            text = str(exc)
+            if "nothing to commit" in text or "no changes added" in text:
+                committed = False
+            else:
+                raise
+        if committed:
+            with self._merge_lock:
+                self._ensure_mergeable()
+                try:
+                    _run_git(self.root, "merge", "--no-ff", handle.branch,
+                             "-m", f"campaign: merge {wp.wp_id}")
+                except CampaignError:
+                    try:
+                        _run_git(self.root, "merge", "--abort")
+                    except CampaignError:
+                        pass
+                    raise
+
+    def _execute_wp_worktree(self, wp: WorkPackage) -> dict[str, Any]:
+        from . import checkpoints, ratchet, worktree
+        from .workspace_overlay import VirtualWorkspace
+
+        root = self.root
+        self._emit("wp_start", wp)
+        wp.status = "running"
+        wp.error = None
+        if not self._acquire_locks(wp):
+            wp.status = "blocked"
+            self._journal_hook(wp, False)
+            self._emit("wp_end", wp)
+            return {"ok": False, "wp_id": wp.wp_id, "status": "blocked",
+                    "changed": []}
+        # Snapshot the root under the merge lock so a parallel WP's merge can
+        # never interleave with this WP's snapshot hashing.
+        with self._merge_lock:
+            checkpoint = checkpoints.create_checkpoint(
+                root, label=f"campaign:{wp.wp_id}", mode="task")
+        wp.checkpoint_id = str(checkpoint.get("id") or "")
+        step = self._next_step()
+        ratchet.begin(root, step, task=wp.title)
+        session_id = wp.session_branch_id or self._campaign_session_id
+        try:
+            handle = worktree.create_session_worktree(
+                root, f"campaign-{wp.wp_id}", session_id=session_id,
+                dirty_policy="refuse")
+        except Exception as exc:
+            wp.status = "failed"
+            wp.error = f"worktree: {type(exc).__name__}: {exc}"
+            wp.repair_attempts += 1
+            self._release_locks(wp)
+            self._journal_hook(wp, False)
+            self._emit("wp_end", wp)
+            return {"ok": False, "wp_id": wp.wp_id, "status": "failed",
+                    "changed": []}
+
+        wp.worktree_path = str(handle.path)
+        wp.worktree_branch = handle.branch
+        ws = VirtualWorkspace(handle.path, apply=True, cfg=self.cfg)
+        ok = False
+        summary = ""
+        error = ""
+        changed: list[str] = []
+        try:
+            try:
+                result = self._execute(wp, handle.path, ws)
+                ok, summary, error, changed = self._normalise_result(
+                    wp, result, ws)
+            except Exception as exc:
+                ok, summary, error, changed = False, "", \
+                    f"{type(exc).__name__}: {exc}", list(ws.changed_files())
+
+            if ok:
+                try:
+                    self._commit_worktree(handle, changed, wp)
+                except CampaignError as exc:
+                    if "protected branch" in str(exc):
+                        raise      # hard safety refusal: propagate to caller
+                    ok = False
+                    error = f"commit/merge: {exc}"
+                    changed = []
+
+            if ok:
+                try:
+                    ratchet.green(root, step)
+                except Exception as exc:
+                    logger.debug("ratchet.green failed: %s", exc)
+                wp.ratchet_id = str(step)
+                wp.handoff_brief = summary
+                wp.status = "applied"
+                wp.error = None
+                self._reindex_changed(self.index, changed, self.cfg)
+                self._publish_findings(wp, changed)
+                self._gate_hook(wp)
+                try:
+                    worktree.remove_session_worktree(handle, force=True,
+                                                     delete_branch=False)
+                except Exception:
+                    pass
+                wp.worktree_path = None
+            else:
+                wp.status = "failed"
+                wp.error = error
+                wp.repair_attempts += 1
+                if wp.repair_attempts > self.max_repair_attempts:
+                    wp.escalated = True
+                # Preserve the worktree + branch on failure for inspection.
+        finally:
+            self._release_locks(wp)
+        self._journal_hook(wp, ok)
+        self._emit("wp_end", wp)
+        return {"ok": ok, "wp_id": wp.wp_id, "status": wp.status,
+                "changed": changed}
+
+    # ------------------------------------------------------------ scheduling
+    def _select_wave(self, remaining: list[str], limit: int) -> list[WorkPackage]:
+        wave: list[WorkPackage] = []
+        used_groups: set[str] = set()
+        for wid in remaining:
+            if len(wave) >= limit:
+                break
+            wp = self._wp_by_id[wid]
+            if not all(self._wp_by_id[d].status == "applied"
+                       for d in wp.dependencies):
+                continue
+            groups = set(wp.mutex_groups)
+            if groups & used_groups:
+                continue
+            wave.append(wp)
+            used_groups |= groups
+        return wave
+
+    def run(self) -> dict[str, Any]:
+        """Execute the whole campaign, returning a summary dict.
+
+        Raises :class:`CampaignApprovalRequiredError` unless the plan is
+        approved, and :class:`CampaignDAGError` for an invalid dependency
+        graph -- both before any file is touched.
+        """
+        self._require_approved()
+        self._ensure_environment()
+        self._bind_campaign_session()
+        self._wp_by_id = {w.wp_id: w for w in self.plan.work_packages}
+        order = topological_order(self.plan.work_packages)
+
+        limit = self.max_parallel if self._worktree_mode else 1
+        summary: dict[str, Any] = {
+            "ok": True,
+            "campaign_id": self.plan.campaign_id,
+            "status": "done",
+            "statuses": {},
+            "applied": [],
+            "failed": [],
+            "blocked": [],
+            "gated": [],
+        }
+        remaining = list(order)
+        while remaining:
+            wave = self._select_wave(remaining, limit)
+            if not wave:
+                for wid in remaining:
+                    wp = self._wp_by_id[wid]
+                    wp.status = "blocked"
+                    wp.error = wp.error or \
+                        "a dependency failed or could not be scheduled"
+                    summary["statuses"][wid] = "blocked"
+                    summary["blocked"].append(wid)
+                break
+            if self._worktree_mode and len(wave) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(
+                        max_workers=min(len(wave), self.max_parallel)) as pool:
+                    list(pool.map(self.execute_wp, wave))
+            else:
+                for wp in wave:
+                    self.execute_wp(wp)
+            for wp in wave:
+                summary["statuses"][wp.wp_id] = wp.status
+                if wp.status == "applied":
+                    summary["applied"].append(wp.wp_id)
+                elif wp.status == "failed":
+                    summary["failed"].append(wp.wp_id)
+                elif wp.status == "blocked":
+                    summary["blocked"].append(wp.wp_id)
+                elif wp.status == "gated":
+                    summary["gated"].append(wp.wp_id)
+            done_ids = {wp.wp_id for wp in wave}
+            remaining = [wid for wid in remaining if wid not in done_ids]
+
+        if summary["blocked"]:
+            summary["ok"] = False
+            summary["status"] = "blocked"
+        elif summary["failed"]:
+            summary["ok"] = False
+            summary["status"] = "failed"
+        else:
+            summary["ok"] = True
+            summary["status"] = "done"
+        self._emit("campaign_end", None, summary)
+        return summary
+
+
+__all__ = [
+    "WP_STATUSES",
+    "WPStatus",
+    "CampaignApprovalRequiredError",
+    "CampaignDAGError",
+    "CampaignError",
+    "CampaignPlan",
+    "CampaignPlanner",
+    "CampaignRunner",
+    "HandoffContext",
+    "WorkPackage",
+    "WPExecutionContext",
+    "approve_plan",
+    "compute_mutex_locks",
+    "default_profile_tier",
+    "default_test_command",
+    "infer_dependencies",
+    "plan_campaign",
+    "topological_order",
+]
