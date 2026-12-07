@@ -1962,3 +1962,41 @@ html[data-high-contrast="true"] #updateNotice {
   background: var(--surface) !important; }
 html[data-high-contrast="true"] :focus-visible {
   outline: 2px solid var(--accent) !important; outline-offset: 2px !important; }
+
+/* Live Campaign Cockpit (views/campaign.js). Theme variables only, so the
+   High-Contrast palette applies with no extra rules. */
+.campaign-mount { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.campaign-cockpit { display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; }
+.campaign-cockpit .ws-tools { flex-wrap: wrap; }
+.campaign-cockpit input.campaign-num { width: 88px; }
+.campaign-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.campaign-section-title { font-weight: 700; margin-top: 6px; color: var(--text); }
+.campaign-badge { display: inline-block; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid var(--border); color: var(--text); font-size: 11px; }
+.campaign-badge.info { border-color: var(--accent); color: var(--accent); }
+.campaign-badge.success { border-color: var(--success); color: var(--success); }
+.campaign-badge.warning { border-color: var(--warning); color: var(--warning); }
+.campaign-badge.error { border-color: var(--danger); color: var(--danger); }
+.campaign-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.campaign-chip { display: inline-block; padding: 1px 6px; border-radius: 6px;
+  border: 1px solid var(--border); color: var(--muted); font-size: 11px; }
+.campaign-chip.info { border-color: var(--accent); color: var(--accent); }
+.campaign-chip.warn { border-color: var(--warning); color: var(--warning); }
+.campaign-chip.error { border-color: var(--danger); color: var(--danger); }
+.campaign-wp { border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px;
+  background: var(--surface); display: flex; flex-direction: column; gap: 4px; }
+.campaign-wp.on { border-color: var(--accent); }
+.campaign-wp-head { text-align: left; width: 100%; background: transparent; border: 0;
+  color: var(--text); padding: 0; cursor: pointer; }
+.campaign-panel { border: 1px solid var(--border); border-radius: 8px; padding: 8px;
+  display: flex; flex-direction: column; gap: 6px; background: var(--surface); }
+.campaign-panel.selected { border-color: var(--accent); }
+.campaign-actions { gap: 6px; }
+.campaign-burn { display: flex; flex-direction: column; gap: 6px; }
+.campaign-meter-head { display: flex; justify-content: space-between; gap: 8px; }
+.campaign-bar { height: 8px; border-radius: 4px; background: var(--accent-soft);
+  border: 1px solid var(--border); overflow: hidden; }
+.campaign-bar > span { display: block; height: 100%; background: var(--accent); }
+.campaign-banner { border-left: 3px solid var(--warning); }
+.campaign-plan { border-top: 1px solid var(--border); padding-top: 8px; display: flex;
+  flex-direction: column; gap: 6px; }

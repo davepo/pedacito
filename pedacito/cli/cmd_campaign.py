@@ -654,6 +654,13 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
             })
         print(f"campaign: paused; {budget.reason}", file=sys.stderr)
         return 1
+    if journal.status == "paused":
+        if not resume:
+            print(f"campaign: {journal.campaign_id} is paused; run "
+                  f"`pdc campaign resume {journal.campaign_id}` to continue",
+                  file=sys.stderr)
+            return 1
+        journal.status = "pending"
     if journal.in_cooldown():
         import time as _time
         wait = max(0.0, journal.ledger.cooldown_until - _time.time())

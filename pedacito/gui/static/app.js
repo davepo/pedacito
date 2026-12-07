@@ -2153,6 +2153,12 @@ function fixRunnerCrash() {
 // ---- time-travel checkpoints ----
 
 
+PDC.openWsTab = (t) => setWsTab(t);
+PDC.enterTaskMode = () => {
+  S.mode = 'task';
+  try { localStorage.setItem('pedacito_mode', 'task'); } catch (e) {}
+  emit();
+};
 function setWsTab(t) {
   if (S.ws.tab === t && !S.ui.wsCollapsed) {      // the tab already showing:
     if (t === 'files') loadFiles(true);           // click again = rescan
@@ -4179,6 +4185,7 @@ function WorkspacePane() {
     .concat(S.ws.pages.length ? [['preview', '\uD83C\uDF10 ' + PDC.t('gui.panel.preview', null, 'Preview')]] : [])
     .concat([['prompt', '\uD83E\uDDEA ' + PDC.t('gui.panel.prompt', null, 'Prompt')],
              ['trace', '\u2315 ' + PDC.t('gui.panel.trace', null, 'Trace')],
+              ['campaign', '\u2691 ' + PDC.t('gui.panel.campaign', null, 'Campaign')],
              ['backups', PDC.t('gui.panel.backups', null, 'Backups')],
              ['logs', PDC.t('gui.panel.logs', null, 'Logs')]]);
   let tab = S.ws.tab;
@@ -4223,6 +4230,7 @@ function WorkspacePane() {
           : tab === 'runner' ? 'preview + one-click commands'
           : tab === 'prompt' ? PDC.t('gui.prompt.subtitle', null, 'read-only \\u00b7 hashes and counts, no prompt text')
           : tab === 'trace' ? PDC.t('gui.trace.subtitle', null, 'live \u00b7 spans, timings, prompts, KV cache')
+          : tab === 'campaign' ? PDC.t('gui.campaign.subtitle', null, 'live \u00b7 DAG, leases, spend, operator actions')
           : tab === 'preview' ? 'read-only \\u00B7 reloads when a run finishes'
           : 'live output'}
         </span>
@@ -4326,6 +4334,9 @@ function WorkspacePane() {
       </div>
       <div class="ws-body" id="wsTrace" hidden=${tab !== 'trace'}>
         ${tab === 'trace' ? html`<${TraceTab} />` : null}
+      </div>
+      <div class="ws-body" id="wsCampaign" hidden=${tab !== 'campaign'}>
+        ${tab === 'campaign' ? html`<${CampaignTab} />` : null}
       </div>
       <div class="ws-body" id="wsPrompt" hidden=${tab !== 'prompt'}>
         <div class="ws-tools">
@@ -4526,6 +4537,34 @@ function TraceTab() {
   const View = PDC.TraceView;
   return View ? html`<${View} />`
     : html`<div class="tip">${PDC.t('gui.trace.loading_view', null, 'Loading the Trace inspector\u2026')}</div>`;
+}
+// Live Campaign Cockpit (views/campaign.js): a vanilla-DOM view mounted into
+// this tab. The cockpit polls its own /api/campaign routes while it is open.
+let campaignViewLoad = null;
+function loadCampaignView() {
+  if (!campaignViewLoad) {
+    campaignViewLoad = import('./views/campaign.js').catch(() => {
+      campaignViewLoad = null;
+      PDC.toast(PDC.t('gui.campaign.load_failed', null, 'Could not load the Campaign cockpit.'), true);
+    });
+  }
+  return campaignViewLoad;
+}
+function CampaignTab() {
+  const mountRef = useRef(null);
+  useEffect(() => {
+    let view = null;
+    let alive = true;
+    loadCampaignView().then(() => {
+      if (alive && mountRef.current && PDC.CampaignCockpit) view = PDC.CampaignCockpit(mountRef.current);
+    });
+    return () => {
+      alive = false;
+      if (view) view.destroy();
+      if (mountRef.current) PDC.clear(mountRef.current);
+    };
+  }, []);
+  return html`<div class="campaign-mount" ref=${mountRef}></div>`;
 }
 function TracePopout() {
   return html`

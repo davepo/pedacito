@@ -80,6 +80,7 @@ CAMPAIGN_ALERT_EVENTS = (
     "wp_failed",
     "budget_paused",
     "campaign_completed",
+    "gate_decided",
 )
 _ALERT_TITLE_MAX = 160
 _ALERT_MESSAGE_MAX = 1200
@@ -511,6 +512,11 @@ def format_campaign_alert(event_type: str,
                 "wp_failed": "failed"}[event]
         title = f"Campaign work package {word}: {target or wp_id or campaign_id}"
         message = f"Campaign {campaign_id}: {target or 'a work package'} {word}."
+    elif event == "gate_decided":
+        decision = _payload_text(p, "decision") or "decided"
+        title = f"Campaign gate {decision}: {target or campaign_id}"
+        message = (f"Campaign {campaign_id}: {target or 'a work package'} "
+                   f"gate was {decision} by the operator.")
     elif event == "budget_paused":
         title = "Campaign paused: budget reached"
         message = (f"Campaign {campaign_id} paused because a budget cap was "
