@@ -6917,7 +6917,7 @@ retired, or materially repurposed.
                "run", "PREVIEW_CSP", "PREVIEW_STORAGE_SHIM", "bind_routes"):
       assert hasattr(server, name), name
   assert len(server.GET_ROUTES) == 48, len(server.GET_ROUTES)
-  assert len(server.POST_ROUTES) == 117, len(server.POST_ROUTES)
+  assert len(server.POST_ROUTES) == 118, len(server.POST_ROUTES)
   assert server.GET_ROUTES["/api/files"] is server._files
   assert server.GET_ROUTES["/api/servers"] is server._servers_get
   assert "/api/runner/exec" not in server.GET_ROUTES
@@ -6970,7 +6970,7 @@ retired, or materially repurposed.
   ```
 - **Pass Assertions:**
   - `GUI_ROUTES_VIEWS_OK` prints and exits `0`.
-  - Every `pedacito.gui.routes.*` domain module imports, `GET_ROUTES` and `POST_ROUTES` still hold exactly 48 and 117 paths (46/108 after the v0.8.2 split plus the v0.8.4 Campaign Cockpit routes) with the same methods, and every handler's globals remain the `pedacito.gui.server` namespace so monkeypatch seams keep working.
+  - Every `pedacito.gui.routes.*` domain module imports, `GET_ROUTES` and `POST_ROUTES` still hold exactly 48 and 118 paths (46/108 after the v0.8.2 split plus the v0.8.4 Campaign Cockpit routes) with the same methods, and every handler's globals remain the `pedacito.gui.server` namespace so monkeypatch seams keep working.
   - `pedacito/gui/static/views/` exposes `help.js`, `benchmarks.js`, `security.js`, `agents.js` and `trace.js`; every relative ESM import resolves to a non-empty file, and no `.ts`, `.jsx` or `.map` build artifact exists.
   - `index.html`, `app.js` and all view modules contain zero CDN/external `src`/`href` references; `app.js` is at least 350 lines smaller than the pre-split 5173, imports the moved symbols from their view modules, and lazily imports `./views/trace.js`.
   - `sw.js` uses `pedacito-shell-v2` (not v1) and precaches `/app.js`, `/settings.js` and every `/views/*.js` module for offline use.

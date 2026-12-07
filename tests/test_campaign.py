@@ -823,3 +823,34 @@ def test_build_agent_wp_executor_returns_a_callable():
     assert out["ok"] is False
     assert "auto_route_allow_hosted" in out["error"]
     assert out["changed_files"] == []
+
+
+def test_build_agent_wp_executor_ok_none_with_changes_is_success(
+        tmp_path, monkeypatch):
+    """CAMPAIGN-03: a normal ``TaskResult`` leaves ``ok=None``; real changed
+    files must still count as success (no false rollback)."""
+    from pedacito.campaign import WPExecutionContext, build_agent_wp_executor
+    from pedacito.loop import types as loop_types
+
+    wp = WorkPackage("A", title="edit greeting", target_files=["greeting.js"])
+    ctx = WPExecutionContext(wp=wp, root=tmp_path, ws=None, index=object())
+    tr = loop_types.TaskResult(results=[], reply="edited greeting",
+                               applied=True, changed=["greeting.js"],
+                               idx=None,
+                               stats={"prompt_tokens": 11,
+                                      "completion_tokens": 7,
+                                      "cached_tokens": 3, "cost": 0.0})
+    assert tr.ok is None
+
+    monkeypatch.setattr("pedacito.loop.orchestrator.run_task",
+                        lambda *a, **k: tr)
+    monkeypatch.setattr("pedacito.llm.LLMClient", lambda cfg: object())
+    monkeypatch.setattr("pedacito.agent.Agent",
+                        lambda idx, client, cfg: object())
+
+    out = build_agent_wp_executor(Config())(wp, ctx)
+    assert out["ok"] is True
+    assert out["changed_files"] == ["greeting.js"]
+    assert out["tokens_in"] == 11
+    assert out["tokens_out"] == 7
+    assert out["cached_tokens"] == 3

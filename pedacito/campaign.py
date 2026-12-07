@@ -775,7 +775,7 @@ def _wp_task_text(wp: WorkPackage, ctx: WPExecutionContext) -> str:
     facts = dict(wp.micro_facts or {})
     fact_lines = [
         f"- {key}: {value}" for key, value in sorted(facts.items())
-        if str(value or "").strip()
+        if not str(key).startswith("_") and str(value or "").strip()
     ]
     if fact_lines:
         parts.append("Micro-facts:\n" + "\n".join(fact_lines))
@@ -853,26 +853,41 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
 
         changed = _task_changed_files(tr)
         no_change_needed = bool(getattr(tr, "no_change_needed", False))
-        ok = bool(getattr(tr, "ok", None))
-        if ok is None:
-            ok = bool(changed) or no_change_needed
+        # A normal successful TaskResult leaves ``ok`` unset (None): derive the
+        # verdict from the actual edits instead of treating None as failure
+        # (which rolled a real edit back).
+        raw_ok = getattr(tr, "ok", None)
+        ok = (bool(changed) or no_change_needed) if raw_ok is None \
+            else bool(raw_ok)
         stats = getattr(tr, "stats", {}) or {}
+
+        def _stat_int(*keys: str) -> int:
+            for key in keys:
+                try:
+                    value = int(stats.get(key) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if value:
+                    return value
+            return 0
+
+        tokens_in = _stat_int("prompt_tokens", "input_tokens",
+                              "tokens_in")
+        tokens_out = _stat_int("completion_tokens", "output_tokens",
+                               "tokens_out")
+        cached_tokens = _stat_int("cached_tokens")
         try:
-            tokens_in = int(stats.get("prompt_tokens")
-                            or stats.get("input_tokens") or 0)
+            cost_usd = float(stats.get("cost") or stats.get("cost_usd") or 0.0)
         except (TypeError, ValueError):
-            tokens_in = 0
-        try:
-            tokens_out = int(stats.get("completion_tokens")
-                             or stats.get("output_tokens") or 0)
-        except (TypeError, ValueError):
-            tokens_out = 0
+            cost_usd = 0.0
         return {
             "ok": bool(ok),
             "changed_files": list(changed),
             "summary": str(getattr(tr, "reply", "") or ""),
             "tokens_in": tokens_in,
             "tokens_out": tokens_out,
+            "cached_tokens": cached_tokens,
+            "cost_usd": max(0.0, cost_usd),
             "no_change_needed": bool(no_change_needed),
         }
 
@@ -1233,8 +1248,11 @@ class CampaignRunner:
                 "changed_files": []}
 
     def _normalise_result(self, wp: WorkPackage, result: Any,
-                          ws: Any) -> tuple[bool, str, str, list[str], bool]:
+                          ws: Any
+                          ) -> tuple[bool, str, str, list[str], bool,
+                                     dict[str, Any]]:
         changed = list(ws.changed_files())
+        usage = self._result_usage(result)
         no_change_needed = False
         if isinstance(result, dict):
             ok = bool(result.get("ok", True))
@@ -1243,16 +1261,47 @@ class CampaignRunner:
             no_change_needed = bool(result.get("no_change_needed") or False)
             if "changed_files" in result:
                 changed = list(result.get("changed_files") or [])
-            return ok, summary, error, changed, no_change_needed
+            return ok, summary, error, changed, no_change_needed, usage
         if isinstance(result, str):
-            return True, result, "", changed, False
+            return True, result, "", changed, False, usage
         if result is None:
-            return True, "", "", changed, False
+            return True, "", "", changed, False, usage
         ok = bool(getattr(result, "ok", True))
         no_change_needed = bool(getattr(result, "no_change_needed", False))
         return (ok, str(getattr(result, "summary", "") or ""),
                 str(getattr(result, "error", "") or ""), changed,
-                no_change_needed)
+                no_change_needed, usage)
+
+    @staticmethod
+    def _result_usage(result: Any) -> dict[str, Any]:
+        """Token/cost usage reported by a WP executor (zeros when absent).
+
+        Preserved so the journal hook can add the real totals to the campaign
+        ledger instead of recording a permanent ``0`` (CAMPAIGN-03)."""
+        usage: dict[str, Any] = {"tokens_in": 0, "tokens_out": 0,
+                                 "cached_tokens": 0, "cost_usd": 0.0}
+        if not isinstance(result, dict):
+            return usage
+        for key in ("tokens_in", "tokens_out", "cached_tokens"):
+            try:
+                usage[key] = max(0, int(result.get(key) or 0))
+            except (TypeError, ValueError):
+                usage[key] = 0
+        try:
+            usage["cost_usd"] = max(0.0, float(result.get("cost_usd") or 0.0))
+        except (TypeError, ValueError):
+            usage["cost_usd"] = 0.0
+        return usage
+
+    @staticmethod
+    def _record_usage(wp: WorkPackage, usage: dict[str, Any]) -> None:
+        """Stash a WP's token/cost usage on ``micro_facts['_usage']`` so the
+        ``journal_hook(plan, wp, event)`` callback can add it to the ledger."""
+        if not usage or not any(usage.values()):
+            return
+        if not isinstance(wp.micro_facts, dict):
+            wp.micro_facts = {}
+        wp.micro_facts["_usage"] = dict(usage)
 
     @staticmethod
     def _refuse_silent_noop(ok: bool, error: str, changed: list[str],
@@ -1328,8 +1377,9 @@ class CampaignRunner:
         try:
             try:
                 result = self._execute(wp, root, ws)
-                ok, summary, error, changed, no_change_needed = \
-                    self._normalise_result(wp, result, ws)
+                (ok, summary, error, changed, no_change_needed,
+                 usage) = self._normalise_result(wp, result, ws)
+                self._record_usage(wp, usage)
                 ok, error, changed = self._refuse_silent_noop(
                     ok, error, changed, no_change_needed)
             except Exception as exc:
@@ -1451,8 +1501,9 @@ class CampaignRunner:
         try:
             try:
                 result = self._execute(wp, handle.path, ws)
-                ok, summary, error, changed, no_change_needed = \
-                    self._normalise_result(wp, result, ws)
+                (ok, summary, error, changed, no_change_needed,
+                 usage) = self._normalise_result(wp, result, ws)
+                self._record_usage(wp, usage)
                 ok, error, changed = self._refuse_silent_noop(
                     ok, error, changed, no_change_needed)
             except Exception as exc:
