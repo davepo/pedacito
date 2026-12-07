@@ -130,4 +130,27 @@ def cache_status_for(cfg, last_hit_at: float, **kwargs):
     from .. import cost_router
     return cost_router.cache_status_for(cfg, last_hit_at, **kwargs)
 
-__all__ = ['_api_key', '_is_local_moe', '_is_local_server', '_is_remote', '_native_transport', '_server_root', 'cache_status_for', 'cheap_subagent_model', 'cost_route', 'is_external_provider', 'requests']
+
+def specialty_advice(prompt: str, cfg, **kwargs):
+    """Advisory semantic specialty + complexity recommendation (WP-8302).
+
+    The import-light seam callers and WP-8303 use to consult the optional CPU
+    semantic router without importing ``model2vec``/``numpy``. Returns
+    ``((specialty, complexity), telemetry)``, or ``(None, telemetry)`` on
+    fallback -- see :func:`pedacito.hybrid_routing.semantic_specialty_route`.
+    """
+    from .. import hybrid_routing
+    return hybrid_routing.semantic_specialty_route(prompt, cfg, **kwargs)
+
+
+def chat_advice(prompt: str, cfg, **kwargs):
+    """Advisory semantic chat-type route recommendation (WP-8302).
+
+    Returns ``(route, telemetry)`` or ``(None, telemetry)`` -- see
+    :func:`pedacito.hybrid_routing.semantic_chat_route`.
+    """
+    from .. import hybrid_routing
+    return hybrid_routing.semantic_chat_route(prompt, cfg, **kwargs)
+
+
+__all__ = ['_api_key', '_is_local_moe', '_is_local_server', '_is_remote', '_native_transport', '_server_root', 'cache_status_for', 'cheap_subagent_model', 'cost_route', 'is_external_provider', 'requests', 'specialty_advice', 'chat_advice']

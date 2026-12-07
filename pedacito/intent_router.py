@@ -119,6 +119,16 @@ class IntentRouteDecision:
     routing_strictness: str
     escalation_required: bool
     reason: str
+    # --- routing telemetry (WP-8302) --------------------------------------
+    # Backwards-compatible optional fields; every caller that omits them keeps
+    # the heuristic defaults, so all existing callers/tests stay unchanged.
+    # `router_backend` is "deterministic" (Tier 1 hard rule), a semantic backend
+    # id such as "model2vec" (Tier 2), or "heuristic" (Tier 3 fallback).
+    router_backend: str = "heuristic"
+    router_model: str = ""
+    router_confidence: float = 1.0
+    router_latency_ms: float = 0.0
+    router_fallback_reason: str = ""
 
     @property
     def route_badge(self) -> str:
@@ -137,6 +147,11 @@ class IntentRouteDecision:
             "routing_strictness": self.routing_strictness,
             "escalation_required": self.escalation_required,
             "reason": self.reason,
+            "router_backend": self.router_backend,
+            "router_model": self.router_model,
+            "router_confidence": self.router_confidence,
+            "router_latency_ms": self.router_latency_ms,
+            "router_fallback_reason": self.router_fallback_reason,
         }
 
 
@@ -154,6 +169,11 @@ def _decision(
     strictness: str,
     reason: str,
     previous_route: str,
+    router_backend: str = "heuristic",
+    router_model: str = "",
+    router_confidence: float = 1.0,
+    router_latency_ms: float = 0.0,
+    router_fallback_reason: str = "",
 ) -> IntentRouteDecision:
     route = resolved_route if resolved_route in RESOLVED_ROUTES else "ask"
     return IntentRouteDecision(
@@ -169,6 +189,11 @@ def _decision(
             and route in _MUTATING_ROUTES
         ),
         reason=reason,
+        router_backend=router_backend,
+        router_model=router_model,
+        router_confidence=router_confidence,
+        router_latency_ms=router_latency_ms,
+        router_fallback_reason=router_fallback_reason,
     )
 
 
@@ -234,6 +259,40 @@ def _complex_scaffold(prompt: str) -> bool:
         return False
 
 
+def _apply_semantic_route(semantic_route: str, *, has_mutation: bool,
+                          strictness: str, text: str, low: str) -> tuple[str, bool]:
+    """Map a confident semantic chat route onto a safe resolved route.
+
+    Returns ``(resolved_route, adjusted)``. ``adjusted`` is True when a safety
+    gate changed the semantic verdict. The gates mirror the heuristic's own
+    floors so the advisory router can only ever narrow toward read-only, never
+    silently widen autonomy:
+
+    * ``how`` is a read-only side channel (handled by the existing ``/how``
+      overlay), not a resolved route -- map it to ``ask``.
+    * A mutating route (``task``/``auto``) with no detected mutation intent is
+      demoted to ``ask``.
+    * The ``<=14b`` deterministic band never promotes an ambiguous prompt to
+      ``auto`` without explicit multi-file/architecture intent.
+    """
+    route = semantic_route
+    adjusted = False
+    if route == "how":
+        route, adjusted = "ask", True
+    if route in _MUTATING_ROUTES and not has_mutation:
+        route, adjusted = "ask", True
+    if route == "auto" and strictness == "deterministic":
+        strong_multi = _complex_scaffold(text) or bool(_MULTI_STEP_RE.search(low))
+        architecture = strong_multi or (
+            bool(_EDIT_CMD_RE.search(low))
+            and len(set(_ARCHITECTURE_RE.findall(low))) >= 2)
+        if not (strong_multi or architecture):
+            route, adjusted = ("task" if has_mutation else "ask"), True
+    if route not in RESOLVED_ROUTES:
+        route, adjusted = "ask", True
+    return route, adjusted
+
+
 def route_intent(
     prompt: str,
     root: Path | None,
@@ -241,6 +300,9 @@ def route_intent(
     *,
     pinned_mode: str = "auto-route",
     previous_route: str = "",
+    semantic_router_enabled: bool | None = None,
+    semantic_router_model: str | None = None,
+    semantic_router_threshold: float | None = None,
 ) -> IntentRouteDecision:
     """Resolve one unified-chat prompt into an :class:`IntentRouteDecision`.
 
@@ -249,6 +311,26 @@ def route_intent(
     and :func:`pedacito.loop.planner.evaluate_mode_suitability`, then applies
     the band's routing strictness. Hypothetical/interrogative prompts always
     resolve to read-only ``ask``.
+
+    The routing follows a three-tier hierarchy (WP-8302):
+
+    * **Tier 1 (0 ms)** -- deterministic rules (explicit pins, empty prompts,
+      hypothetical/interrogative read-only guards, explicit planning asks, and
+      explicitly read-only wording) always win and never consult the semantic
+      router.
+    * **Tier 2 (~2 ms)** -- when ``semantic_router_enabled`` is true (explicit
+      keyword arg, or ``cfg.semantic_router_enabled``), the optional CPU
+      semantic router is consulted lazily and its confident verdict selects the
+      route. The ``<=14b`` deterministic band never silently promotes an
+      ambiguous prompt to ``auto`` without explicit multi-file/architecture
+      intent, and the advisory mutation floor keeps read-only prompts read-only.
+    * **Tier 3** -- when the router is disabled, not installed, errors, or falls
+      below ``semantic_router_threshold`` (default 0.65), the existing heuristic
+      classifier decides (safe read-only ``ask`` on ambiguous intents).
+
+    The semantic router is strictly advisory: it never bypasses
+    ``permission_mode`` / :meth:`PolicyEngine.evaluate_escalation` (the
+    ``escalation_required`` flag and the callers' guardrails are untouched).
     """
     pinned = normalize_mode(pinned_mode)
     profile = _band_profile(cfg)
@@ -265,6 +347,7 @@ def route_intent(
             strictness=strictness,
             reason=f"explicit {pinned} mode",
             previous_route=previous_route,
+            router_backend="deterministic",
         )
 
     text = " ".join(str(prompt or "").split())
@@ -277,6 +360,7 @@ def route_intent(
             strictness=strictness,
             reason="empty prompt",
             previous_route=previous_route,
+            router_backend="deterministic",
         )
     low = text.lower()
 
@@ -296,6 +380,7 @@ def route_intent(
             strictness=strictness,
             reason=reason,
             previous_route=previous_route,
+            router_backend="deterministic",
         )
 
     # 2. Explicit planning asks (non-interrogative) win over edit/auto heuristics.
@@ -308,6 +393,7 @@ def route_intent(
             strictness=strictness,
             reason="explicit planning request",
             previous_route=previous_route,
+            router_backend="deterministic",
         )
 
     # 3. Explicitly read-only wording ("do not change anything, just ...").
@@ -320,21 +406,71 @@ def route_intent(
             strictness=strictness,
             reason="explicitly read-only request",
             previous_route=previous_route,
+            router_backend="deterministic",
         )
 
     files = _mentions_files(text)
     has_edit = bool(_EDIT_CMD_RE.search(low))
     has_run = bool(_RUN_CMD_RE.search(low))
     has_mutation = has_edit or has_run or bool(files)
-    if not has_mutation:
+
+    # Optional CPU semantic router (advisory, Tier 2). Consulted only after the
+    # Tier-1 deterministic guards above, so pins/questions/plan/negated requests
+    # never touch it. The verdict is gated by the same safety floors the
+    # heuristic applies, then the existing band strictness below.
+    from . import hybrid_routing
+
+    semantic_route, telemetry = hybrid_routing.semantic_chat_route(
+        text, cfg, enabled=semantic_router_enabled,
+        model=semantic_router_model, threshold=semantic_router_threshold)
+    if semantic_route is not None:
+        resolved, adjusted = _apply_semantic_route(
+            semantic_route, has_mutation=has_mutation, strictness=strictness,
+            text=text, low=low)
+        confidence = float(telemetry["router_confidence"] or 0.0)
+        reason = f"semantic router route '{semantic_route}'"
+        if adjusted:
+            reason += f" adjusted to '{resolved}'"
         return _decision(
             pinned_mode=pinned,
-            resolved_route="ask",
-            confidence=0.8,
+            resolved_route=resolved,
+            confidence=max(confidence, 0.65),
             band=band,
             strictness=strictness,
-            reason="no file/shell mutation intent detected",
+            reason=reason,
             previous_route=previous_route,
+            router_backend=telemetry["router_backend"],
+            router_model=telemetry["router_model"],
+            router_confidence=confidence,
+            router_latency_ms=telemetry["router_latency_ms"],
+            router_fallback_reason="",
+        )
+
+    # Heuristic fallback (Tier 3): no confident semantic verdict (disabled,
+    # missing, error, or below threshold). Keep the exact pre-WP-8302 behaviour,
+    # while carrying the fallback telemetry onto every decision.
+    def _fallback_decision(*, resolved_route: str, confidence: float,
+                           reason: str) -> IntentRouteDecision:
+        return _decision(
+            pinned_mode=pinned,
+            resolved_route=resolved_route,
+            confidence=confidence,
+            band=band,
+            strictness=strictness,
+            reason=reason,
+            previous_route=previous_route,
+            router_backend=telemetry["router_backend"],
+            router_model=telemetry["router_model"],
+            router_confidence=telemetry["router_confidence"],
+            router_latency_ms=telemetry["router_latency_ms"],
+            router_fallback_reason=telemetry["router_fallback_reason"],
+        )
+
+    if not has_mutation:
+        return _fallback_decision(
+            resolved_route="ask",
+            confidence=0.8,
+            reason="no file/shell mutation intent detected",
         )
 
     # 4. Deterministic Task-vs-Auto suitability (zero LLM calls).
@@ -346,78 +482,50 @@ def route_intent(
 
     if strictness == "deterministic":
         if strong_multi:
-            return _decision(
-                pinned_mode=pinned,
+            return _fallback_decision(
                 resolved_route="auto",
                 confidence=0.85,
-                band=band,
-                strictness=strictness,
                 reason="explicit multi-step/architecture request",
-                previous_route=previous_route,
             )
-        return _decision(
-            pinned_mode=pinned,
+        return _fallback_decision(
             resolved_route="task",
             confidence=0.88 if has_edit else 0.72,
-            band=band,
-            strictness=strictness,
             reason=("clear single-pass edit" if has_edit
                     else "single-step execution request"),
-            previous_route=previous_route,
         )
 
     if strictness == "hybrid":
         if architecture and not single_pass:
-            return _decision(
-                pinned_mode=pinned,
+            return _fallback_decision(
                 resolved_route="auto",
                 confidence=0.82,
-                band=band,
-                strictness=strictness,
                 reason="multi-step/architecture prompt with clear edit intent",
-                previous_route=previous_route,
             )
-        return _decision(
-            pinned_mode=pinned,
+        return _fallback_decision(
             resolved_route="task",
             confidence=0.8 if has_edit else 0.7,
-            band=band,
-            strictness=strictness,
             reason=("localized single-pass edit" if single_pass
                     else "single-step execution request"),
-            previous_route=previous_route,
         )
 
     # 5. Autonomous bands (40b+ / hosted): full routing while preserving the
     # planner's single-pass and read-only guards.
     if single_pass and not architecture:
-        return _decision(
-            pinned_mode=pinned,
+        return _fallback_decision(
             resolved_route="task",
             confidence=0.82,
-            band=band,
-            strictness=strictness,
             reason="planner identifies a localized single-pass edit",
-            previous_route=previous_route,
         )
     if architecture:
-        return _decision(
-            pinned_mode=pinned,
+        return _fallback_decision(
             resolved_route="auto",
             confidence=0.85,
-            band=band,
-            strictness=strictness,
             reason="autonomous multi-step/architecture routing",
-            previous_route=previous_route,
         )
-    return _decision(
-        pinned_mode=pinned,
+    return _fallback_decision(
         resolved_route="task",
         confidence=0.7,
-        band=band,
-        strictness=strictness,
         reason="single-step mutation request",
-        previous_route=previous_route,
     )
 
 
