@@ -118,6 +118,48 @@ _NEGATED_RE = re.compile(
     r"s[oó]lo\s+explica)(?![\w-])",
     re.IGNORECASE,
 )
+# A negation scoped to a named target -- EXISTING files ("do not modify any
+# existing file") or one named artifact ("don't edit the parser") -- is not a
+# blanket read-only request: the same prompt may still ask to create a new
+# file. Only a full read-only request (no create target at all) is `ask`.
+_NEGATED_EXISTING_RE = re.compile(
+    r"(?<!\w)(?:(?:do\s+not|don't|dont|never|without)\s+(?:change|edit|"
+    r"modify|touch|write|delete|remove|overwrite)\s+"
+    r"(?:"
+    r"(?:any\s+|the\s+|those\s+|these\s+)?"
+    r"(?:existing|other|current|old|pre-existing)\b"
+    r"|(?:the|this|that|my|our|your)\s+[\w./-]+"
+    r")"
+    # Spanish: "no modifiques los archivos existentes".
+    r"|no\s+(?:cambies|modifiques|edites|toques|escribas|borres|elimines)\s+"
+    r"(?:(?:los\s+|las\s+)?(?:archivos?\s+)?(?:existentes|actuales)\b"
+    r"|(?:el|la|los|las)\s+[\w./-]+)"
+    r")(?![\w-])",
+    re.IGNORECASE,
+)
+_CREATE_VERB_RE = re.compile(
+    r"(?<!\w)(?:create|write|add|make|generate|scaffold|draft|produce|"
+    # Spanish create verbs.
+    r"crea|crear|escribe|escribir|a[ñn]ade|a[ñn]adir|agrega|agregar|"
+    r"genera|generar)(?![\w-])",
+    re.IGNORECASE,
+)
+# A concrete creation target: a file path/extension or an explicit "new file".
+_CREATE_TARGET_RE = re.compile(
+    r"(?<!\w)(?:new\s+(?:file|module|test|tests|script|component|page|"
+    r"package|directory|folder)s?|"
+    r"(?:[\w.@+-]+/)+[\w.@+-]+|"
+    r"[\w.@+-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|json|md|markdown|txt|css|"
+    r"scss|html|htm|yaml|yml|toml|sh|bash|go|rs|java|kt|rb|php|c|h|cpp|"
+    r"hpp|cs|swift|sql|ini|cfg|env|lock))(?![\w-])",
+    re.IGNORECASE,
+)
+# "do not create ...", "no crees ...": a create verb the negation owns.
+_NEGATED_CREATE_PREFIX_RE = re.compile(
+    r"(?:\b(?:do\s+not|don't|dont|never|not)\s+(?:to\s+)?|"
+    r"\bwithout\s+(?:to\s+)?|\bno\s+)$",
+    re.IGNORECASE,
+)
 # Explicit multi-step / architecture phrasing.
 _MULTI_STEP_RE = re.compile(
     r"(?<!\w)(?:multi[-\s]?step|multi[-\s]?file|across\s+(?:several|multiple|"
@@ -245,6 +287,32 @@ def _could_we_with_imperative(low: str) -> bool:
         return False
     tail = low[match.end():].strip()
     return bool(_IMPERATIVE_EDIT_RE.match(tail))
+
+
+def _unnegated_create_target(low: str) -> bool:
+    """True when the prompt asks to create/write something concrete.
+
+    A create verb the negation itself owns ("do not create any new file") does
+    not count; at least one un-negated verb must be followed by a file
+    path/extension or an explicit "new file" phrase."""
+    if not _CREATE_TARGET_RE.search(low):
+        return False
+    for match in _CREATE_VERB_RE.finditer(low):
+        prefix = low[max(0, match.start() - 24):match.start()]
+        if _NEGATED_CREATE_PREFIX_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
+def _scoped_create_intent(low: str) -> bool:
+    """A negation scoped to existing files plus an explicit create target.
+
+    ``"Do not modify any existing file; create src/foo.js"`` is a create
+    request, not a read-only question: the guard only protects what already
+    exists. Pure read-only prompts keep no create target and stay ``ask``."""
+    return bool(_NEGATED_EXISTING_RE.search(low)
+                and _unnegated_create_target(low))
 
 
 def _question_only(low: str) -> bool:
@@ -474,7 +542,11 @@ def _resolve_intent(
         )
 
     # 3. Explicitly read-only wording ("do not change anything, just ...").
-    if _NEGATED_RE.search(low):
+    # A negation scoped to existing files ("do not modify any existing file;
+    # create src/foo.js") must not swallow the explicit create intent: fall
+    # through to the edit heuristics when the prompt names a creation target.
+    # A pure read-only prompt has no create target and still resolves to ask.
+    if _NEGATED_RE.search(low) and not _scoped_create_intent(low):
         return _decision(
             pinned_mode=pinned,
             resolved_route="ask",

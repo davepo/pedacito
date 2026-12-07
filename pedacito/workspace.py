@@ -532,12 +532,36 @@ def _pid_alive_windows(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
+def _pid_state(pid: int) -> str:
+    """Linux ``/proc/<pid>/stat`` state letter (``"Z"`` for a zombie).
+
+    Returns ``""`` when the platform has no procfs or the state is
+    unreadable, so callers never mistake "unknown" for "dead"."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(
+            encoding="ascii", errors="replace")
+    except OSError:
+        return ""
+    try:
+        # "pid (comm) state ...": the state follows the parenthesized comm.
+        return stat[stat.rfind(")") + 2:].split()[0]
+    except IndexError:
+        return ""
+
+
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     import os
     if os.name == "nt":
         return _pid_alive_windows(pid)
+    # A zombie still answers ``os.kill(pid, 0)`` and keeps its original start
+    # time, so a run killed by SIGTERM/SIGINT that its parent has not reaped
+    # (a container's PID 1, an IDE terminal, a shell job) would pin run.lock
+    # forever. It cannot write anything any more: treat it as dead so the
+    # next run self-heals the stale lock.
+    if _pid_state(pid) in ("Z", "X", "x"):
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

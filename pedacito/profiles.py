@@ -34,6 +34,49 @@ def _spread(measured: dict) -> float | None:
     return max(sds) if sds else None
 
 
+def _int_or_zero(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _profile_size_bytes(body: dict, card: dict | None = None) -> int:
+    """The model's weight size: calibrated card first, then the profile.
+
+    A calibrated card records ``measured.size_bytes`` (and older/imported
+    cards may carry it at the top level); an imported or scanned profile can
+    carry ``model_size_bytes`` / ``size_bytes`` itself. CFG-01: without this
+    the tier lookup only sees the profile body and a model id with no ``*B*``
+    token (``Inkling-2-Mini``) resolves to no tier at all.
+    """
+    if isinstance(card, dict):
+        measured = card.get("measured") or {}
+        info = card.get("info") or {}
+        for value in (measured.get("size_bytes"), card.get("size_bytes"),
+                      info.get("size_bytes")):
+            size = _int_or_zero(value)
+            if size > 0:
+                return size
+    for key in ("model_size_bytes", "size_bytes"):
+        size = _int_or_zero(body.get(key))
+        if size > 0:
+            return size
+    return 0
+
+
+def _tier_body(body: dict, size_bytes: int) -> dict:
+    """The profile body plus a card-derived size for `_guess_tier`."""
+    if size_bytes <= 0:
+        return body
+    if _int_or_zero(body.get("model_size_bytes")) > 0 \
+            or _int_or_zero(body.get("size_bytes")) > 0:
+        return body
+    sized = dict(body)
+    sized["size_bytes"] = size_bytes
+    return sized
+
+
 def list_profiles(cfg) -> list[dict]:
     """One record per profile, in config order: identity plus the card-derived
     score. The card is matched on (base_url, model), exactly as `calibrate`
@@ -48,11 +91,22 @@ def list_profiles(cfg) -> list[dict]:
     for name, body in cfg.profiles.items():
         model = body.get("model") or cfg.model
         base_url = body.get("base_url") or cfg.base_url
+        key = f"{(base_url or '').rstrip('/')}|{model}"
+        rep = reports.get(key) if model else None
+        card = cards.get(key) if model else None
+        size_bytes = _profile_size_bytes(body, card)
+        # CFG-01: prefer the tier `calibrate` inferred from the file size
+        # (persisted on the card), else let `_guess_tier` use that same size.
+        card_tier = ""
+        if isinstance(card, dict):
+            card_tier = str((card.get("measured") or {}).get(
+                "inferred_tier") or "")
         rec = {
             "name": name,
             "model": model,
             "server": base_url,
-            "tier": body.get("tier") or _guess_tier(name, body) or "",
+            "tier": (body.get("tier") or card_tier
+                     or _guess_tier(name, _tier_body(body, size_bytes)) or ""),
             "active": name == cfg.active_profile,
             "specialties": roles.specialties_for(cfg, name),
             # Badge metadata: endpoint-based hosted-ness (routing's rule,
@@ -60,18 +114,15 @@ def list_profiles(cfg) -> list[dict]:
             # stamp, so an expired card still reads as stale, not absent.
             "is_hosted": roles.profile_is_hosted(cfg, name),
         }
-        key = f"{(base_url or '').rstrip('/')}|{model}"
-        rep = reports.get(key) if model else None
         rec["eval"] = (rep.get("summary") or {}).get("pass_rate") \
             if isinstance(rep, dict) else None
-        card = cards.get(key) if model else None
         if isinstance(card, dict):
             measured = card.get("measured") or {}
             rec["fit"] = measured.get("overall")
             rec["spread"] = _spread(measured)
             rec["tok_per_s"] = measured.get("tok_per_s")
             rec["repeats"] = card.get("repeats", 1)
-            rec["size_bytes"] = measured.get("size_bytes")
+            rec["size_bytes"] = size_bytes or None
             age = (time.time() - float(card.get("ts", 0))) / 86400
             rec["age_days"] = age
             if card.get("version") != modelcard.CARD_VERSION:
@@ -85,7 +136,7 @@ def list_profiles(cfg) -> list[dict]:
             rec["spread"] = None
             rec["tok_per_s"] = None
             rec["repeats"] = None
-            rec["size_bytes"] = None
+            rec["size_bytes"] = size_bytes or None
             rec["age_days"] = None
             rec["status"] = "uncalibrated"
         rec.update(modelcard.card_meta(card if isinstance(card, dict) else None))
