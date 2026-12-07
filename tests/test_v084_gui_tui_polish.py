@@ -30,41 +30,64 @@ LOCALES = Path(__file__).resolve().parents[1] / "pedacito" / "locales"
 # ----------------------------------------------------------------- TUI-01 ---
 
 def test_headless_slash_command_piped_during_a_prompt_is_queued_not_dropped(tmp_path):
-    session = TuiSession(tmp_path, Config(), headless=True,
-                         stdin=io.StringIO("/checkpoints\n/tree\ny\n"),
-                         stdout=io.StringIO())
-    assert session._read_answer_line() == "y"
-    assert session._headless_pending == ["/checkpoints", "/tree"]
+    # `with` restores the process-global permission broker the session
+    # installs; leaking it would flip later tests in the same worker.
+    with TuiSession(tmp_path, Config(), headless=True,
+                    stdin=io.StringIO("/checkpoints\n/tree\ny\n"),
+                    stdout=io.StringIO()) as session:
+        assert session._read_answer_line() == "y"
+        assert session._headless_pending == ["/checkpoints", "/tree"]
 
 
 def test_headless_prompt_answer_at_eof_is_empty_and_commands_still_queue(tmp_path):
-    session = TuiSession(tmp_path, Config(), headless=True,
-                         stdin=io.StringIO("/a11y status\n"),
-                         stdout=io.StringIO())
-    assert session._read_answer_line() is None
-    assert session._headless_pending == ["/a11y status"]
+    with TuiSession(tmp_path, Config(), headless=True,
+                    stdin=io.StringIO("/a11y status\n"),
+                    stdout=io.StringIO()) as session:
+        assert session._read_answer_line() is None
+        assert session._headless_pending == ["/a11y status"]
 
 
 def test_queued_headless_commands_run_in_order_after_the_task(tmp_path):
     out = io.StringIO()
-    session = TuiSession(tmp_path, Config(), headless=True,
-                         stdin=io.StringIO("/quit\n"), stdout=out)
-    session._headless_pending.extend(["/keys", "/help"])
-    assert session._run_headless() == 0
-    text = out.getvalue()
-    assert "Pedacito TUI commands" in text       # /help ran
-    assert session._headless_pending == []
+    with TuiSession(tmp_path, Config(), headless=True,
+                    stdin=io.StringIO("/quit\n"), stdout=out) as session:
+        session._headless_pending.extend(["/keys", "/help"])
+        assert session._run_headless() == 0
+        text = out.getvalue()
+        assert "Pedacito TUI commands" in text       # /help ran
+        assert session._headless_pending == []
 
 
 def test_quit_in_the_queue_keeps_later_commands_visible_not_silent(tmp_path):
     out = io.StringIO()
-    session = TuiSession(tmp_path, Config(), headless=True,
-                         stdin=io.StringIO(""), stdout=out)
-    session._headless_pending.extend(["/quit", "/help"])
-    session._run_headless()
-    text = out.getvalue()
-    assert "Pedacito TUI commands" not in text
-    assert "not run (session ended before it could start): /help" in text
+    with TuiSession(tmp_path, Config(), headless=True,
+                    stdin=io.StringIO(""), stdout=out) as session:
+        session._headless_pending.extend(["/quit", "/help"])
+        session._run_headless()
+        text = out.getvalue()
+        assert "Pedacito TUI commands" not in text
+        assert "not run (session ended before it could start): /help" in text
+
+
+def test_headless_run_restores_previous_permission_broker_and_close_is_idempotent(
+        tmp_path):
+    from pedacito import security
+
+    previous = security.permission_handler()
+    sentinel = lambda info: (True, "allowed")  # noqa: E731
+    security.install_permission_hook(sentinel)
+    try:
+        session = TuiSession(tmp_path, Config(), headless=True,
+                             stdin=io.StringIO("/quit\n"),
+                             stdout=io.StringIO())
+        assert security.permission_handler() == session._permission_hook
+        assert session.run() == 0
+        assert security.permission_handler() is sentinel
+        # A second close must not clobber the restored broker.
+        session.close()
+        assert security.permission_handler() is sentinel
+    finally:
+        security.install_permission_hook(previous)
 
 
 # ----------------------------------------------------------------- GUI-01 ---

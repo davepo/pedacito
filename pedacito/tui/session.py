@@ -1012,24 +1012,44 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 pass
         self._old_signals.clear()
 
+    def _restore_permission_handler(self) -> None:
+        """Put back the process-global broker this session replaced.
+
+        The broker lives outside the session (a module global), so every exit
+        path -- interactive, headless `run()`, or an explicit `close()` -- must
+        undo the install. Never clobber a broker another session installed
+        after this one.
+        """
+        current = getattr(security, "permission_handler", None)
+        try:
+            installed = current() if callable(current) else None
+        except Exception:
+            installed = None
+        if installed is None or installed == self._permission_hook:
+            security.set_permission_handler(self._prev_permission_hook)
+
+    def __enter__(self) -> "TuiSession":
+        return self
+
+    def __exit__(self, *_exc_info) -> None:
+        self.close()
+
     def close(self) -> None:
         """Idempotent teardown: watcher, listeners, broker, terminal."""
         with self._write_lock:
+            already_closed = self._closed
             self._closed = True
+        if already_closed:
+            return
+        # Restore the process-global broker first: it must never leak even if
+        # a later terminal/listener teardown step raises.
+        self._restore_permission_handler()
         self._stop_watcher()
         try:
             if self._listener in self.elog.listeners:
                 self.elog.listeners.remove(self._listener)
         except Exception:
             pass
-        current = getattr(security, "permission_handler", None)
-        try:
-            installed = current() if callable(current) else None
-        except Exception:
-            installed = None
-        # Never clobber a broker another session installed after this one.
-        if installed is None or installed == self._permission_hook:
-            security.set_permission_handler(self._prev_permission_hook)
         self._set_banner("")
         self._restore_terminal()
         self._restore_raw_mode()
