@@ -3517,6 +3517,99 @@
     ]
   },
   {
+    "name": "campaign",
+    "usage": "pedacito campaign plan|approve|run|resume|status|list|report|self-check [GOAL|CAMPAIGN_ID] [--spec FILE] [--max-cost USD] [--max-minutes MIN] [--no-worktrees] [--channels NAME] [--allow-unsafe-self-edit] [--root DIR] [--json]",
+    "summary": "Plan and execute a multi-part goal as a work-package DAG. plan builds the dependency graph, mutex locks, profile tiers and test commands and saves an unapproved journal under .pedacito/campaigns/; approve unlocks it; run/ resume execute through CampaignRunner with per-WP checkpoints, repair caps, budgets and crash-safe journals; status, list and report show progress and the handoff report. --channels relays gate, WP-failure, budget and completion alerts.",
+    "keywords": [
+      "campaign",
+      "work package",
+      "wp dag",
+      "multi-part goal",
+      "approve plan",
+      "resume campaign",
+      "handoff report",
+      "self-hosting",
+      "campaign journal",
+      "parallel work packages"
+    ],
+    "examples": [
+      "pedacito campaign plan 'modernize the API layer' --max-cost 2.00 --max-minutes 60",
+      "pedacito campaign approve camp_abc123",
+      "pedacito campaign run camp_abc123 --channels desk",
+      "pedacito campaign resume camp_abc123",
+      "pedacito campaign status camp_abc123",
+      "pedacito campaign report camp_abc123 --json",
+      "pedacito campaign self-check"
+    ],
+    "flags": [
+      {
+        "flag": "plan GOAL [--spec FILE]",
+        "help": "plan the WP DAG and save it unapproved; --spec reads JSON or Markdown work packages"
+      },
+      {
+        "flag": "approve CAMPAIGN_ID",
+        "help": "approve the saved plan so run/resume may execute it"
+      },
+      {
+        "flag": "run CAMPAIGN_ID",
+        "help": "run an approved campaign; refuses an editable in-place self-target unless --allow-unsafe-self-edit"
+      },
+      {
+        "flag": "resume CAMPAIGN_ID",
+        "help": "recover interrupted WPs and continue without re-running applied ones"
+      },
+      {
+        "flag": "status [CAMPAIGN_ID]",
+        "help": "show per-WP states, checkpoints and the spend/elapsed ledger, or list campaigns"
+      },
+      {
+        "flag": "list",
+        "help": "list saved campaigns under .pedacito/campaigns/"
+      },
+      {
+        "flag": "report CAMPAIGN_ID",
+        "help": "print the HandoffReport as Markdown or JSON"
+      },
+      {
+        "flag": "self-check",
+        "help": "check whether this target is an editable in-place self-hosting risk"
+      },
+      {
+        "flag": "--max-cost USD",
+        "help": "cost cap for plan and the journal ledger"
+      },
+      {
+        "flag": "--max-minutes MIN",
+        "help": "wall-clock cap for plan and the journal ledger"
+      },
+      {
+        "flag": "--no-worktrees",
+        "help": "always run serially over checkpoint/overlay isolation"
+      },
+      {
+        "flag": "--channels NAME[,NAME...]",
+        "help": "relay gate, WP-failure, budget and completion alerts to configured channels"
+      },
+      {
+        "flag": "--allow-unsafe-self-edit",
+        "help": "allow an editable in-place self-hosting campaign"
+      },
+      {
+        "flag": "--root DIR",
+        "help": "project root (default: current dir)"
+      },
+      {
+        "flag": "--json",
+        "help": "print one JSON object"
+      }
+    ],
+    "notes": [
+      "A campaign never runs until its plan is explicitly approved",
+      "Pedacito never auto-merges a campaign to main/master",
+      "Alert payloads pass the canonical union secret scrubber before any channel dispatch"
+    ]
+  },
+  {
     "name": "diagnose",
     "usage": "pedacito diagnose [DIR] [--root DIR] [--file FILE]",
     "summary": "Run the project's detected linter/typechecker.",

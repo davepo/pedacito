@@ -89,6 +89,7 @@ COMMAND_HANDLERS = {
     "image": ("cmd_models", "_cmd_image"),
     "commit": ("cmd_ops", "_cmd_commit"),
     "schedule": ("cmd_ops", "_cmd_schedule"),
+    "campaign": ("cmd_campaign", "_cmd_campaign"),
     "watch": ("cmd_ops", "_cmd_watch"),
     "pr": ("cmd_ops", "_cmd_pr"),
     "issue": ("cmd_ops", "_cmd_issue"),
@@ -143,7 +144,7 @@ LIGHT_COMMANDS = frozenset({
     "rename", "undo", "checkpoints", "checkout", "tree", "export",
     "context", "history", "parsers", "serve", "procs", "lsp", "connect",
     "mcp", "image", "commit", "schedule", "watch", "pr", "issue", "review",
-    "fix-ci", "tune", "scorecard", "audit",
+    "fix-ci", "tune", "scorecard", "audit", "campaign",
 })
 
 # `models ACTION` sub-dispatch (list is normalized to show; unknown actions
