@@ -133,6 +133,10 @@ from .transports import (  # noqa: F401
     _OpenAIResponsesTransportMixin,
 )
 
+# Never re-send a failed/truncated assistant draft that would eat more than
+# this fraction of the remaining context window on a JSON retry (CLI-01).
+_RETRY_ECHO_MAX_FRACTION = 0.4
+
 
 class LLMClient(
     _HttpTransportMixin,
@@ -287,6 +291,9 @@ class LLMClient(
         # True when the degenerate-loop guard cut a repeating stream (see
         # _repeat_run); companion of stream_truncated for reports/telemetry.
         self.stream_repetition = False
+        # True when the hidden-reasoning ceiling aborted a streamed reply
+        # early (CLI-06); reset per attempt in _chat_once.
+        self.reasoning_aborted = False
         # One-shot nudge armed by those guards: the next LOCAL request adds a
         # gentle presence_penalty instead of freezing the temperature to 0.
         self._nudge_presence = False
@@ -506,8 +513,9 @@ class LLMClient(
     def estimate_tokens(self, text: str) -> int:
         """Token estimate for fit math: the server's calibrated chars-per-token
         when warmup got one, else the module heuristic (~3.6)."""
-        if self.chars_per_token:
-            return int(len(text) / self.chars_per_token) + 1
+        cpt = getattr(self, "chars_per_token", None)
+        if cpt:
+            return int(len(text) / cpt) + 1
         return estimate_tokens(text)
 
     def timing_record(self) -> CallTiming:
@@ -1524,6 +1532,23 @@ class LLMClient(
                 self._active_reservation = None
         return record
 
+    def _retry_echo_safe(self, messages: list[dict], raw: str) -> bool:
+        """Whether echoing a failed/truncated draft back as an assistant turn
+        leaves a healthy completion window for the retry.
+
+        A huge truncated draft (a whole file, an interface schema's `code`
+        payload) must not be re-sent: it starves the completion window and
+        forces the retry to cut at the same place again (CLI-01)."""
+        window = int(getattr(self.cfg, "context_tokens", 0) or 0)
+        if window <= 0:
+            return True          # no window configured: keep the old behaviour
+        prompt = estimate_messages(messages, self.estimate_tokens)
+        remaining = window - prompt
+        if remaining <= 0:
+            return False
+        return self.estimate_tokens(raw) <= max(
+            1, int(remaining * _RETRY_ECHO_MAX_FRACTION))
+
     def chat_json(self, messages: list[dict], schema: dict, max_tokens: int,
                   disable_thinking: bool | None = None,
                   deadline: float | None = None) -> dict:
@@ -1672,15 +1697,33 @@ class LLMClient(
                             print("[reply was cut off before any JSON was "
                                   "emitted; re-asking with a no-reasoning "
                                   "nudge]", file=sys.stderr)
-                            messages = messages + [
-                                {"role": "assistant", "content": raw},
-                                {"role": "user", "content":
-                                    "Your previous reply was cut off by the "
-                                    "output token limit before you emitted "
-                                    "the JSON object. Do not think or explain: "
-                                    "output the JSON object itself now, with "
-                                    "'reasoning' kept under 10 words."},
-                            ]
+                            if self._retry_echo_safe(messages, raw):
+                                messages = messages + [
+                                    {"role": "assistant", "content": raw},
+                                    {"role": "user", "content":
+                                        "Your previous reply was cut off by the "
+                                        "output token limit before you emitted "
+                                        "the JSON object. Do not think or explain: "
+                                        "output the JSON object itself now, with "
+                                        "'reasoning' kept under 10 words."},
+                                ]
+                            else:
+                                # The truncated draft is too large to re-send:
+                                # drop it and ask cleanly so the completion
+                                # window is not starved (CLI-01).
+                                print(f"[dropping the {self.estimate_tokens(raw):,}-"
+                                      "token truncated draft from the retry "
+                                      "prompt]", file=sys.stderr)
+                                messages = messages + [
+                                    {"role": "user", "content":
+                                        "Your previous reply was cut off by the "
+                                        "output token limit before you emitted "
+                                        "the JSON object (the truncated draft was "
+                                        "discarded to preserve the completion "
+                                        "window). Do not think or explain: output "
+                                        "the JSON object itself now, with "
+                                        "'reasoning' kept under 10 words."},
+                                ]
                             continue
                         break   # fall through to the informative error below
                     nxt = min(budget * 2, cap)
@@ -1695,12 +1738,23 @@ class LLMClient(
                               f"what survived]",
                               file=sys.stderr)
                     continue
-                messages = messages + [
-                    {"role": "assistant", "content": raw},
-                    {"role": "user", "content": "That was not valid JSON. Reply with "
-                                                "the JSON object only, and keep "
-                                                "'reasoning' under 15 words."},
-                ]
+                if self._retry_echo_safe(messages, raw):
+                    messages = messages + [
+                        {"role": "assistant", "content": raw},
+                        {"role": "user", "content": "That was not valid JSON. Reply with "
+                                                    "the JSON object only, and keep "
+                                                    "'reasoning' under 15 words."},
+                    ]
+                else:
+                    # The failed draft is too large to re-send (CLI-01): drop
+                    # it and re-ask cleanly so the completion window survives.
+                    messages = messages + [
+                        {"role": "user", "content":
+                            "Your previous reply was not valid JSON and was "
+                            "discarded (too large to re-send). Reply with the "
+                            "JSON object only, and keep 'reasoning' under 15 "
+                            "words."},
+                    ]
         # A cut-off last attempt, not a grammar failure, is what went wrong.
         if self.last_finish_reason == "length":
             raise LLMError(

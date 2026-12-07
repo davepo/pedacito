@@ -33,6 +33,7 @@ from ..llm import (
     estimate_tokens,
 )
 from ..tools import TOOL_HELP, dispatch, mcp_injection, schema_for
+from ..tools.write import trim_to_complete_lines
 from .context import (
     _OSCILLATION_WINDOW,
     _TAIL_PRIORITY_ACTIONS,
@@ -97,6 +98,61 @@ _MUTATING = {"write", "append", "move", "delete", "undo", "rename",
 
 # Steps discarded for a cut-off payload before gather gives up.
 _MAX_PAYLOAD_CUTS = 2
+
+# A write-capable gather turn must not be starved below this reply budget when
+# the model is emitting a whole-file write/append: the schema caps `content`
+# at 8000 chars (~2.2k tokens), and anything less turns every large file into
+# a cut-off payload that needs several continuation rounds (CLI-09 / TUI-04).
+_WRITE_STEP_TOKEN_FLOOR = 3072
+
+
+def _write_step_budget(agent, step_schema: dict) -> int:
+    """max_tokens_step for one gather turn, floored for write-capable steps.
+
+    The window-fit inside chat() may still lower it when headroom is truly
+    gone, but it must never be starved below a workable write chunk while the
+    context window allows it (CLI-09 / TUI-04)."""
+    budget = int(getattr(agent.cfg, "max_tokens_step", 0) or 0)
+    enum = ((step_schema or {}).get("properties", {}).get("action", {})
+            .get("enum", []) or [])
+    if "write" in enum or "append" in enum:
+        budget = max(budget, _WRITE_STEP_TOKEN_FLOOR)
+    return budget
+
+
+def salvage_write_prefix(stepjson: dict) -> dict | None:
+    """Salvage the complete-line prefix of a truncated write/append payload.
+
+    Returns {"action", "file", "content", "lines"} where ``content`` is the
+    partial body trimmed to its last whole line and ``lines`` is how many
+    lines it holds -- or None when the step is not a write/append or holds no
+    usable partial content (CLI-09 / TUI-04)."""
+    if not isinstance(stepjson, dict):
+        return None
+    action = str(stepjson.get("action") or "").strip()
+    if action not in ("write", "append"):
+        return None
+    file = str(stepjson.get("file") or "").strip()
+    content = stepjson.get("content")
+    if not isinstance(content, str):
+        return None
+    text, lines = trim_to_complete_lines(content)
+    if not lines:
+        return None
+    return {"action": action, "file": file, "content": text, "lines": lines}
+
+
+def write_continuation_prompt(prefix: dict) -> str:
+    """The instruction that asks the model to continue a cut write via
+    `append` from the next line, without repeating the head (CLI-09/TUI-04)."""
+    nxt = int(prefix.get("lines", 0)) + 1
+    return (
+        f"[Your `{prefix['action']}` payload was cut off mid-content and "
+        f"NOT applied. The harness kept the first {prefix['lines']} line(s) "
+        f"of {prefix['file']}. Continue writing {prefix['file']} from line "
+        f"{nxt}: emit ONLY the remaining lines via `append` -- do not repeat "
+        f"any line already kept and do not re-send the file header. They "
+        "will be joined to the preserved text and applied then.]")
 
 
 def _obs_code_fields(obs: str) -> dict:
@@ -1627,17 +1683,18 @@ def run_gather(agent, task: str, verbose: bool = True,
         model_calls += 1
         plain = getattr(agent.cfg, "tool_mode", "grammar") == "plain"
         raw = ""
+        step_budget = _write_step_budget(agent, step_schema)
         try:
             if plain:
                 raw = gclient.chat(messages,
-                                   max_tokens=agent.cfg.max_tokens_step,
+                                   max_tokens=step_budget,
                                    stream=False, disable_thinking=True)
                 stepjson = tools_mod.parse_plain_step(raw, step_schema)
                 if stepjson is None:
                     stepjson = {}
             else:
                 stepjson = gclient.chat_json(messages, step_schema,
-                                             agent.cfg.max_tokens_step,
+                                             step_budget,
                                              disable_thinking=True)
         except CancelledError:
             raise
@@ -1739,29 +1796,40 @@ def run_gather(agent, task: str, verbose: bool = True,
             payload_cut_signatures.add(signature)
             agent._emit("payload_cut", n=step, field=cut,
                         preserved_chars=len(partial), identical=identical)
-            # Preserve a partial file body so the next turn only has to send
-            # its suffix. A cut in any other field still asks for a shorter
-            # step, but never for minification (that corrupts the code).
-            text_field = cut == "content" and bool(partial.strip())
-            if text_field:
+            # A cut file body is salvaged as a complete-line prefix, not
+            # discarded (CLI-09 / TUI-04): the prefix is trimmed to its last
+            # whole line, held, and joined to the model's `append` suffix on
+            # the next turn -- so the existing file is never truncated.
+            salvaged = salvage_write_prefix(stepjson) if cut == "content" \
+                else None
+            if salvaged:
+                _file = salvaged["file"]
+                _partial = salvaged["content"]
+                _action = salvaged["action"]
                 prev = pending_write_suffix
-                if (prev and prev.get("file") == str(stepjson.get("file") or "")
-                        and partial and not partial.startswith(prev["partial"])):
-                    partial = prev["partial"] + partial
+                if prev and prev.get("file") == _file:
+                    if _partial.startswith(prev["partial"]):
+                        # The model re-sent the whole head; keep the longer
+                        # new prefix and its verb.
+                        _action = salvaged["action"]
+                    else:
+                        # A continuation suffix that was itself cut: accumulate
+                        # it onto the held prefix.
+                        _partial = prev["partial"] + _partial
+                        _action = prev.get("action") or salvaged["action"]
                 pending_write_suffix = {
-                    "action": str(stepjson.get("action") or "write"),
-                    "file": str(stepjson.get("file") or ""),
-                    "partial": partial,
+                    "action": _action, "file": _file, "partial": _partial,
                 }
+                _lines = _partial.count("\n")
                 agent.steps_log.append(
-                    f"{step}. (partial `content` preserved, {len(partial)} "
-                    f"chars; waiting for the suffix)")
-                obs = (f"[Step NOT executed yet: {note}. The harness kept the "
-                       f"{len(partial)} characters you already wrote. Reply "
-                       "with ONLY the remaining suffix (the rest of the file "
-                       "content, no repeated head, no explanation). It will "
-                       "be joined to the preserved text and applied then.]")
-            else:
+                    f"{step}. (partial `content` preserved, "
+                    f"{_lines} line(s); waiting for the suffix)")
+                obs = write_continuation_prompt(
+                    {"action": _action, "file": _file, "content": _partial,
+                     "lines": _lines})
+                agent._emit("write_chunk_salvaged", n=step, file=_file,
+                            lines=_lines)
+            if not salvaged:
                 agent.steps_log.append(
                     f"{step}. (discarded: `{cut}` payload cut off; NOT "
                     f"executed)")
@@ -1778,14 +1846,14 @@ def run_gather(agent, task: str, verbose: bool = True,
             if verbose:
                 print(f"  [step {step} cut: `{cut}` payload incomplete "
                       f"({payload_cuts}/{_MAX_PAYLOAD_CUTS}); "
-                      f"{'preserved' if text_field else 'not executed'}]",
+                      f"{'salvaged' if salvaged else 'not executed'}]",
                       file=sys.stderr)
             if identical or payload_cuts >= _MAX_PAYLOAD_CUTS or budget <= 0:
                 if verbose:
                     print("  [gather stopped: payloads keep arriving "
                           "cut off; moving to answer]", file=sys.stderr)
                 break
-            # A discarded payload made no retrieval progress.
+            # A cut payload made no retrieval progress either way.
             if note_progress(False):
                 break
             continue
@@ -1804,6 +1872,11 @@ def run_gather(agent, task: str, verbose: bool = True,
                     stepjson["content"] = (
                         suffix if suffix.startswith(partial)
                         else partial + suffix)
+                    # Dispatch with the ORIGINAL verb: a whole-file rewrite
+                    # (`write`) must replace the file, not append to it
+                    # (CLI-09 / TUI-04).
+                    stepjson["action"] = (pend.get("action")
+                                          or stepjson.get("action"))
                     agent._emit("payload_continuation",
                                 file=pend["file"],
                                 joined_chars=len(stepjson["content"]))
