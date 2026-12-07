@@ -95,6 +95,23 @@ def _campaign_resume(q, body):
     return _campaign_call(cockpit.resume_campaign, root, _campaign_id(q, body))
 
 
+@post("/api/campaign/run")
+def _campaign_run(q, body):
+    root = _campaign_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    with STATE.lock:
+        busy = STATE.job is not None and STATE.job.active
+        cfg = STATE.cfg
+    if busy:
+        return 409, {"ok": False,
+                     "detail": "A job is running. Wait for it or press Stop."}
+    return _campaign_call(
+        cockpit.run_campaign, root, _campaign_id(q, body), cfg=cfg,
+        channels=_campaign_channels(body),
+        allow_unsafe_self_edit=bool(body.get("allow_unsafe_self_edit") or False))
+
+
 @post("/api/campaign/steer")
 def _campaign_steer(q, body):
     root = _campaign_root()

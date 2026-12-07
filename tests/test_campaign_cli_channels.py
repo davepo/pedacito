@@ -152,6 +152,19 @@ def test_campaign_run_emits_completion_alert(tmp_path, monkeypatch, capsys):
         alerts.append((spec, event, payload))
         return {"desk": "sent"}
 
+    # CAMPAIGN-03: the CLI wires the real agent executor; substitute a
+    # deterministic fake so the run is offline and fast.
+    import pedacito.campaign as campaign_mod
+
+    def fake_executor_factory(cfg, *, index=None, enforcer=None):
+        def executor(wp, ctx):
+            ctx.ws.write("generated.txt", f"{wp.wp_id} applied\n")
+            return {"ok": True, "summary": f"{wp.wp_id} applied",
+                    "changed_files": ["generated.txt"]}
+        return executor
+
+    monkeypatch.setattr(campaign_mod, "build_agent_wp_executor",
+                        fake_executor_factory)
     monkeypatch.setattr(channels, "notify_campaign_event", fake_notify)
     code, out, err = _run(
         capsys, ["campaign", "run", campaign_id, "--channels", "desk",
@@ -316,3 +329,41 @@ def test_notify_campaign_event_without_channels_or_known_event(monkeypatch):
                                  cfg=_cfg_with_desk()) == {}
     assert notify_campaign_event(None, "not_a_campaign_event", {},
                                  cfg=_cfg_with_desk()) == {}
+
+
+# --------------------------------------------------------------------------- #
+# CAMPAIGN-01: the CLI planner builds/loads the index and infers JS edges
+# --------------------------------------------------------------------------- #
+
+def test_campaign_plan_infers_js_dependencies_via_index(
+        tmp_path, monkeypatch, capsys):
+    from pedacito import chunker_ts
+    if not chunker_ts.TS_AVAILABLE:
+        pytest.skip("tree-sitter unavailable (JS import extraction degrades)")
+
+    monkeypatch.chdir(tmp_path)
+    # A JS chain: c.js imports b.js imports a.js.
+    (tmp_path / "a.js").write_text("export const a = 1;\n", encoding="utf-8")
+    (tmp_path / "b.js").write_text(
+        'import { a } from "./a.js";\nexport const b = a;\n', encoding="utf-8")
+    (tmp_path / "c.js").write_text(
+        'import { b } from "./b.js";\nexport const c = b;\n', encoding="utf-8")
+    spec = tmp_path / "campaign.json"
+    spec.write_text(json.dumps({
+        "goal": "wire the js chain",
+        "work_packages": [
+            {"wp_id": "WP-1", "title": "a", "target_files": ["a.js"]},
+            {"wp_id": "WP-2", "title": "b", "target_files": ["b.js"]},
+            {"wp_id": "WP-3", "title": "c", "target_files": ["c.js"]},
+        ],
+    }), encoding="utf-8")
+
+    code, out, err = _run(
+        capsys, ["campaign", "plan", "--spec", str(spec), "--json"])
+    assert code == 0, err
+    planned = json.loads(out)
+    by_id = {wp["wp_id"]: wp for wp in planned["work_packages"]}
+    assert by_id["WP-2"]["dependencies"] == ["WP-1"]
+    assert by_id["WP-3"]["dependencies"] == ["WP-2"]
+    # JS project: each package defaults to a JS test command, not pytest.
+    assert by_id["WP-1"]["test_command"] in ("npm test", "node --test")

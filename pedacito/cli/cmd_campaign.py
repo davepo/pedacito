@@ -445,7 +445,7 @@ def _campaign_make_alert_callback(channels_spec, cfg, journal):
 # --------------------------------------------------------------------------- #
 
 def _campaign_cmd_plan(args) -> int:
-    from ..campaign import CampaignError, plan_campaign
+    from ..campaign import (CampaignError, load_or_build_index, plan_campaign)
     from ..campaign_journal import CampaignJournal, CampaignJournalError
 
     root = _campaign_root(args)
@@ -471,6 +471,7 @@ def _campaign_cmd_plan(args) -> int:
             goal,
             work_packages,
             project_root=root,
+            index=load_or_build_index(root),
             use_worktrees=not bool(getattr(args, "no_worktrees", False)),
             max_cost=getattr(args, "max_cost", None),
             max_minutes=getattr(args, "max_minutes", None),
@@ -631,7 +632,8 @@ def _campaign_resume_pending(runner, plan, event_cb) -> dict:
 
 def _campaign_execute(args, journal, *, resume: bool) -> int:
     from ..campaign import (CampaignApprovalRequiredError, CampaignDAGError,
-                            CampaignError, CampaignRunner)
+                            CampaignError, CampaignRunner,
+                            build_agent_wp_executor, load_or_build_index)
     from ..campaign_journal import (CampaignJournalError,
                                     make_journal_event_callback,
                                     make_journal_hook, prepare_resume)
@@ -713,9 +715,13 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
         if alert_cb is not None:
             alert_cb(name, wp, data)
 
+    index = load_or_build_index(root, cfg)
+    wp_executor = build_agent_wp_executor(cfg, index=index)
     runner = CampaignRunner(
         plan,
         cfg=cfg,
+        index=index,
+        wp_executor=wp_executor,
         gate_hook=gate_hook,
         journal_hook=make_journal_hook(journal),
         event_callback=event_cb,
@@ -848,6 +854,10 @@ def _campaign_review_packets(journal) -> dict:
     packets: dict = {}
     for wp in journal.plan.work_packages:
         if str(getattr(wp, "status", "") or "") not in ("applied", "gated"):
+            continue
+        # CAMPAIGN-03: a package that never actually changed any files has no
+        # diff to review -- skip its packet instead of fabricating evidence.
+        if not list(getattr(wp, "changed_files", None) or []):
             continue
         try:
             packet = build_review_packet(

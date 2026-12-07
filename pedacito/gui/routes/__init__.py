@@ -173,6 +173,7 @@ _ROUTE_ORDER = {
         '/api/campaign/approve',
         '/api/campaign/pause',
         '/api/campaign/resume',
+        '/api/campaign/run',
         '/api/campaign/steer',
         '/api/campaign/reassign',
         '/api/campaign/gate',
