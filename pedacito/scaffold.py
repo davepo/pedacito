@@ -108,6 +108,157 @@ exactly that spelling in the file that exports it. Prefer simple, obvious names
 (main, parse, render, run) and reuse the same name everywhere instead of
 inventing aliases."""
 
+INTERFACE_SYSTEM_JS = """\
+You are designing the public API of a new JavaScript/TypeScript project. Given
+a specification and a file plan, write, for EVERY planned source file, its
+complete public interface: every exported function, class and constant with its
+full signature and a one-line `//` comment. Use ES module syntax (`export
+function name(args)`, `export class Name`, `export const NAME`), and give each
+body an empty `{}` or `throw new Error("not implemented")` when it must return
+a value. Do NOT implement any body -- exported signatures only.
+
+A `.js`/`.mjs`/`.cjs` file must contain valid JavaScript and a `.ts`/`.tsx`
+file valid TypeScript with type annotations: NEVER Python `def`, `class X:`
+or triple-quoted docstrings in them. Every stub is syntax-checked against its
+extension; a wrong-language stub is discarded, leaving that file with no
+contract for the build passes.
+
+This single reply is the contract every later file is implemented against, so
+the names must be consistent: a name imported in one file must be defined with
+exactly that spelling in the file that exports it. Prefer simple, obvious names
+(main, parse, render, run) and reuse the same name everywhere instead of
+inventing aliases."""
+
+INTERFACE_SYSTEM_GO = """\
+You are designing the public API of a new Go project. Given a specification and
+a file plan, write, for EVERY planned source file, its complete public
+interface: the `package` clause, every function and type with its full
+signature and a one-line `//` comment. Bodies must be `panic("not
+implemented")` (or a zero-value `return` with a `// TODO` comment). Include the
+imports each file needs. Do NOT implement any body -- signatures only.
+
+NEVER write Python (`def`, `class X:`, triple-quoted strings) in a `.go` file.
+Every stub is syntax-checked against its extension; a wrong-language stub is
+discarded, leaving that file with no contract for the build passes.
+
+This single reply is the contract every later file is implemented against, so
+the names must be consistent: a name imported in one file must be defined with
+exactly that spelling in the file that exports it. Prefer simple, obvious names
+(main, parse, render, run) and reuse the same name everywhere instead of
+inventing aliases."""
+
+INTERFACE_SYSTEM_RUST = """\
+You are designing the public API of a new Rust project. Given a specification
+and a file plan, write, for EVERY planned source file, its complete public
+interface: every `pub fn`, `pub struct`, `pub enum` and `pub trait` with its
+full signature and a one-line `//` comment. Bodies must be `todo!()` or
+`unimplemented!()`. Include the `use` items each file needs. Do NOT implement
+any body -- signatures only.
+
+NEVER write Python (`def`, `class X:`, triple-quoted strings) in a `.rs` file.
+Every stub is syntax-checked against its extension; a wrong-language stub is
+discarded, leaving that file with no contract for the build passes.
+
+This single reply is the contract every later file is implemented against, so
+the names must be consistent: a name imported in one file must be defined with
+exactly that spelling in the file that exports it. Prefer simple, obvious names
+(main, parse, render, run) and reuse the same name everywhere instead of
+inventing aliases."""
+
+INTERFACE_SYSTEM_WEB = """\
+You are designing the skeleton of a new web project (HTML/CSS, no Python).
+Given a specification and a file plan, write, for EVERY planned file, its
+structural shell: HTML files get their document skeleton and the element ids
+and classes the scripts query; CSS files get their selectors, custom
+properties and empty rule blocks. Use HTML/CSS syntax only -- NEVER Python
+`def`, `class X:` or triple-quoted docstrings. Do NOT implement behaviour or
+fill in full styling.
+
+Every stub is syntax-checked against its extension; a wrong-language stub is
+discarded, leaving that file with no contract for the build passes. Keep the
+names consistent: an id or class referenced by one file must be spelled
+exactly that way in the file that defines it."""
+
+INTERFACE_SYSTEM_MIXED = """\
+You are designing the public API of a new multi-language project. Given a
+specification and a file plan, write, for EVERY planned source file, its
+complete public interface: every exported function/class/constant with its
+full signature and a one-line comment. Write each stub in the language its
+extension demands:
+
+- `.py` -- Python `def`/`class`, `pass` or `raise NotImplementedError` bodies;
+- `.js`/`.mjs`/`.ts`/`.tsx` -- valid JavaScript/TypeScript, `//` comments,
+  `throw new Error("not implemented")` bodies, `export` statements;
+- `.go` -- `panic("not implemented")` bodies; `.rs` -- `todo!()` bodies;
+- `.html`/`.css` -- valid markup/rule skeletons with the ids and classes used.
+
+NEVER write Python in a non-Python file. Do NOT implement any body --
+signatures only. Every stub is syntax-checked against its extension; a
+wrong-language stub is discarded, leaving that file with no contract.
+
+This single reply is the contract every later file is implemented against, so
+the names must be consistent: a name imported in one file must be defined with
+exactly that spelling in the file that exports it. Prefer simple, obvious names
+and reuse the same name everywhere instead of inventing aliases."""
+
+# Primary-language detection for the interface contract (CLI-02). A JS/TS plan
+# must not be handed the Python prompt: a 27B model then spends its budget on
+# Python stubs or full bodies that the extension check discards.
+_LANGUAGE_FAMILY = {
+    ".py": "python",
+    ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".jsx": "javascript", ".ts": "javascript", ".tsx": "javascript",
+    ".mts": "javascript", ".cts": "javascript",
+    ".go": "go", ".rs": "rust",
+}
+_WEB_EXTS = frozenset({".html", ".htm", ".xhtml", ".css"})
+_INTERFACE_PROMPTS = {
+    "python": INTERFACE_SYSTEM,
+    "javascript": INTERFACE_SYSTEM_JS,
+    "go": INTERFACE_SYSTEM_GO,
+    "rust": INTERFACE_SYSTEM_RUST,
+}
+
+
+def _plan_languages(plan: Plan | None) -> set[str]:
+    """Language families the plan's files are written in (`web` for HTML/CSS)."""
+    langs: set[str] = set()
+
+    def classify(rel: str) -> None:
+        ext = Path(rel).suffix.lower()
+        family = _LANGUAGE_FAMILY.get(ext)
+        if family:
+            langs.add(family)
+        elif ext in _WEB_EXTS:
+            langs.add("web")
+
+    for f in (getattr(plan, "files", None) or []):
+        classify(f.path)
+    if not langs and plan is not None and plan.spec is not None:
+        # An empty file list still knows its stack from the spec's named files.
+        for rel in _explicit_spec_files(plan.spec.text):
+            classify(rel)
+    return langs
+
+
+def _interface_system(plan: Plan | None) -> str:
+    """The interface-contract system prompt tailored to the plan's language(s).
+
+    Python keeps the historical `INTERFACE_SYSTEM` text; a pure JS/TS, Go,
+    Rust, web or mixed plan gets its own opening and stub-body rule, so the
+    model is never told "Bodies must be `pass`" for a JavaScript file.
+    `INTERFACE_SYSTEM` stays exported and is the fallback."""
+    langs = _plan_languages(plan)
+    code = langs & set(_INTERFACE_PROMPTS)
+    if len(code) == 1:
+        return _INTERFACE_PROMPTS[next(iter(code))]
+    if len(code) > 1:
+        return INTERFACE_SYSTEM_MIXED
+    if "web" in langs:
+        return INTERFACE_SYSTEM_WEB
+    return INTERFACE_SYSTEM
+
+
 INTERFACE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -440,8 +591,11 @@ def build_plan(spec: Spec, client, cfg, root: Path, verbose: bool = True,
         return _extract_plan_json(raw)
 
     raw = _attempt()
-    explicit = _explicit_spec_files(spec.text) if spec is not None else []
     files, dropped = _plan_files(raw or {}, root, limit)
+    # CLI-03: pass the planner's paths so a bare `main.js` mention does not add
+    # a root-level duplicate beside a planned `src/main.js`.
+    explicit = _explicit_spec_files(
+        spec.text, (f.path for f in files)) if spec is not None else []
     # Honour an explicit file list even when the planner omitted an entry.
     # Explicit files are reserved: if the planner filled the cap with
     # inferred modules, the last non-explicit entry makes room.
@@ -579,35 +733,114 @@ def _is_source_path(rel: str) -> bool:
     return Path(rel).suffix.lower() in CODE_EXTS
 
 
-def _explicit_spec_files(text: str) -> list[str]:
+# Extensions a spec can plausibly name as a deliverable. A token whose suffix
+# is not here is prose (`http.server`, `e.g.`) or an option, never a planned
+# file (CLI-03).
+_PLAN_FILE_EXTS = frozenset({
+    ".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts",
+    ".html", ".htm", ".xhtml", ".css", ".json", ".toml", ".md", ".markdown",
+    ".go", ".rs", ".rb", ".java", ".c", ".h", ".cpp", ".hpp", ".cs", ".php",
+    ".kt", ".swift", ".lua", ".sh", ".bash", ".sql", ".txt", ".yml", ".yaml",
+    ".ini", ".cfg", ".xml", ".svg", ".vue", ".svelte",
+})
+
+# A candidate carrying any of these is a code snippet or prose, not a path:
+# `"start": "python3 -m http.server 8080"`, `<script src="src/main.js">`,
+# `$(pwd)/main.py`, an option (`--out=main.js`), or a call (`ctx.save()`).
+_SPEC_BAD_CHARS_RE = re.compile(r"""[\s"'`:<>=;|$(){}]""")
+# One relative path segment: no leading/trailing dot, no `..`, no globs.
+_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+
+# Bare (unbackticked) filenames only count in an explicit file context: a
+# bullet/numbered item, a "Files:"-style list, or directly after a creation
+# verb ("create main.js"). Arbitrary prose ("the browser loads main.js") must
+# not add a planned deliverable.
+_BULLET_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+_FILE_LIST_LINE_RE = re.compile(
+    r"\b(?:files|deliverables|outputs|structure|layout|tree|contents)"
+    r"\s*(?::|are\b)|\bfile\s*:", re.IGNORECASE)
+_CREATE_INTRO_RE = re.compile(
+    r"\b(?:create|add|write|generate|implement|include|produce|ship|"
+    r"scaffold)\b(?:\s+(?:a|an|the|new|single|small|basic|main|root|"
+    r"separate|complete))?[\s:`'\"]+$", re.IGNORECASE)
+
+
+def _plannable_rel(token: str) -> str | None:
+    """Normalise a spec token to a plannable relative file path, or None when
+    it is prose, a snippet, a URL, an option or an unsafe path (CLI-03)."""
+    raw = str(token or "").strip()
+    if not raw or "://" in raw:
+        return None
+    # Sentence punctuation around a real filename is harmless; strip it. A
+    # leading/trailing dot stays and fails segment validation below.
+    cand = raw.strip("`\"'").strip().rstrip(",;!?")
+    if not cand or _SPEC_BAD_CHARS_RE.search(cand):
+        return None
+    if cand.startswith(("-", "/", "~")):
+        return None
+    rel = fileio.normalise_rel(cand)
+    if not rel or rel.endswith("/") or ".." in Path(rel).parts:
+        return None
+    parts = rel.split("/")
+    for part in parts:
+        if (not _PATH_SEGMENT_RE.match(part) or part.startswith(".")
+                or part.endswith(".") or ".." in part):
+            return None
+    if Path(rel).suffix.lower() not in _PLAN_FILE_EXTS:
+        return None
+    if not Path(rel).name or Path(rel).stem in ("", "."):
+        return None
+    return rel
+
+
+def _bare_file_context(line: str, start: int) -> bool:
+    """True when a bare filename at `start` is in an explicit file list."""
+    if _BULLET_LINE_RE.match(line):
+        return True
+    if _FILE_LIST_LINE_RE.search(line):
+        return True
+    return bool(_CREATE_INTRO_RE.search(line[:start]))
+
+
+def _explicit_spec_files(text: str, planned=()) -> list[str]:
     """File paths the spec explicitly names, in first-mention order.
 
-    Backticked paths are strongest; a bare filename-shaped token is accepted
-    when it carries a real extension. Directory-ish tokens and URLs are
-    ignored."""
+    Backticked paths are strongest; a bare filename is accepted only in a
+    file-list/bullet/creation context. Code snippets, URLs, options and
+    slash-separated prose are rejected (CLI-03), and a bare ``main.js`` does
+    not become a root-level duplicate when ``src/main.js`` is already named
+    by the spec or the planner."""
+    body = text or ""
+    planned_paths = {fileio.normalise_rel(str(p)) for p in planned or ()}
+    candidates: list[tuple[int, str]] = []
+    for match in _SPEC_TEST_TOKEN_RE.finditer(body):
+        rel = _plannable_rel(match.group(1))
+        if rel is not None:
+            candidates.append((match.start(), rel))
+    for match in re.finditer(r"(?<![\w/.-])([A-Za-z0-9_./-]+\."
+                             r"[A-Za-z0-9]{1,8})(?![\w/.-])", body):
+        line_start = body.rfind("\n", 0, match.start()) + 1
+        line_end = body.find("\n", match.start())
+        if line_end < 0:
+            line_end = len(body)
+        line = body[line_start:line_end]
+        if not _bare_file_context(line, match.start() - line_start):
+            continue
+        rel = _plannable_rel(match.group(1))
+        if rel is not None:
+            candidates.append((match.start(), rel))
+    # Every accepted spelling is known before filtering, so a bare basename is
+    # dropped whenever a prefixed sibling (`src/main.js`) exists in either
+    # source, regardless of which mention came first.
+    known = planned_paths | {rel for _pos, rel in candidates}
     found: list[str] = []
     seen: set[str] = set()
-    for token in _SPEC_TEST_TOKEN_RE.findall(text or ""):
-        rel = fileio.normalise_rel(token.strip().replace("\\", "/")).lstrip("./")
-        if not rel or rel in seen or "/" in rel and rel.startswith(".."):
+    for _pos, rel in sorted(candidates, key=lambda c: c[0]):
+        if rel in seen:
             continue
-        if "." not in Path(rel).name or "://" in token:
-            continue
-        seen.add(rel)
-        found.append(rel)
-    # A bare `main.py`/`src/app.ts` mention (no backticks) still counts.
-    for m in re.finditer(r"(?<![\w/.-])([A-Za-z0-9_./-]+\."
-                         r"[A-Za-z0-9]{1,8})(?![\w/.-])", text or ""):
-        token = m.group(1)
-        if "://" in token:
-            continue
-        rel = fileio.normalise_rel(token.replace("\\", "/")).lstrip("./")
-        if not rel or rel in seen or ".." in Path(rel).parts:
-            continue
-        if Path(rel).suffix.lower() not in (
-                ".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".html",
-                ".htm", ".css", ".json", ".toml", ".md", ".go", ".rs", ".rb",
-                ".java", ".c", ".cpp", ".h", ".txt", ".yml", ".yaml", ".sql"):
+        if "/" not in rel and any(
+                other != rel and (other == rel or other.endswith("/" + rel))
+                for other in known):
             continue
         seen.add(rel)
         found.append(rel)
@@ -706,7 +939,7 @@ def build_interface(plan: Plan, client, cfg, verbose: bool = True,
         from . import design as design_mod
         contract = "\n\n" + design_mod.planner_context(design)
     messages = [
-        {"role": "system", "content": INTERFACE_SYSTEM},
+        {"role": "system", "content": _interface_system(plan)},
         {"role": "user", "content":
             f"SPECIFICATION\n\n{body}{contract}\n\nFILE TREE\n\n{file_tree}\n\n"
             f"Write the signature stubs for each of these {len(sources)} "
@@ -740,7 +973,7 @@ def build_interface(plan: Plan, client, cfg, verbose: bool = True,
                   f"retrying: {', '.join(sorted(bad))}]", file=sys.stderr)
         try:
             raw2 = client.chat_json(
-                [{"role": "system", "content": INTERFACE_SYSTEM},
+                [{"role": "system", "content": _interface_system(plan)},
                  {"role": "user", "content":
                      "These stubs from your previous reply are written in "
                      "the WRONG LANGUAGE for their file extension:\n"
@@ -822,7 +1055,8 @@ def plan_tasks(plan: Plan, idx=None, max_lines: int = 0,
     but the planner omitted is still added (as a creation task) when
     `include_tests` is set."""
     sources = list(plan.sources or plan.files)
-    explicit = _explicit_spec_files(plan.spec.text) if plan.spec else []
+    explicit = _explicit_spec_files(
+        plan.spec.text, (f.path for f in plan.files)) if plan.spec else []
     # A runnable entry/core milestone comes before optional modules, while
     # explicit spec files keep their first-mention order.
     sources = _vertical_order(sources, explicit)
@@ -2332,6 +2566,89 @@ def _environment_issue(output: str) -> bool:
     return any(h in low for h in _ENV_ISSUE_HINTS)
 
 
+_CARGO_TEST_RE = re.compile(r"\bcargo\s+(?:test|nextest\s+run)\b",
+                            re.IGNORECASE)
+_GO_TEST_RE = re.compile(r"\bgo\s+test\b", re.IGNORECASE)
+_SKIP_DIRS = frozenset({".git", ".pedacito", ".venv", "venv", "node_modules",
+                        "target", "dist", "build", "__pycache__"})
+
+
+def _iter_project_files(root: Path, pattern: str):
+    """`rglob` without walking dependency/build directories."""
+    root = Path(root)
+    try:
+        for path in root.rglob(pattern):
+            try:
+                parts = path.relative_to(root).parts[:-1]
+            except ValueError:
+                continue
+            if any(part in _SKIP_DIRS for part in parts):
+                continue
+            if path.is_file():
+                yield path
+    except OSError:
+        return
+
+
+def _has_rust_tests(root: Path) -> bool:
+    """A Rust test suite exists: a file under `tests/`, or inline `#[test]`."""
+    root = Path(root)
+    tests_dir = root / "tests"
+    try:
+        if tests_dir.is_dir() and any(
+                p.is_file() for p in tests_dir.rglob("*.rs")):
+            return True
+    except OSError:
+        return False
+    for path in _iter_project_files(root, "*.rs"):
+        try:
+            text = fileio.read_text(path, errors="replace")[:200_000]
+        except OSError:
+            continue
+        if any(marker in text for marker in
+               ("#[test]", "#[tokio::test]", "#[cfg(test)]", "#[rstest]")):
+            return True
+    return False
+
+
+def _has_go_tests(root: Path) -> bool:
+    """A Go test suite exists: any `*_test.go` file in the tree."""
+    return any(True for _ in _iter_project_files(root, "*_test.go"))
+
+
+def _test_command_has_no_tests(root: Path, cmd: str) -> bool:
+    """True when `cmd` runs a test suite but the fresh scaffold has no test
+    file that runner could collect yet (CLI-04).
+
+    `pdc new` applies this to an explicit `--verify`/`auto_verify` command as
+    well as a detected one: running `npm test`, `pytest`, `node --test`,
+    `cargo test` or `go test` before the build has written any test file only
+    fails (or collects nothing) and burns a repair round. Unknown commands
+    (a smoke check, `make check`, a linter) are never skipped."""
+    low = " ".join(str(cmd or "").lower().split())
+    if not low:
+        return False
+    from . import testsel
+    if testsel._runner_lacks_test_files(Path(root), low):
+        return True
+    if _CARGO_TEST_RE.search(low):
+        return not _has_rust_tests(root)
+    if _GO_TEST_RE.search(low):
+        return not _has_go_tests(root)
+    return False
+
+
+def _skip_test_run_notice(root: Path, cmd: str, verbose: bool = True,
+                          where: str = "new") -> None:
+    """Log the deliberate no-test-files skip instead of failing the build."""
+    if verbose:
+        print(f"  [tests: skipped -- no test files exist on disk yet: "
+              f"{cmd}]", file=sys.stderr)
+    workspace.log_event(
+        Path(root), f"{where}: test run skipped (no test files on disk): "
+                    f"{cmd}", "INFO")
+
+
 def _smoke_run_detail(root: Path, entry: str = "main.py",
                       timeout: int = 20) -> tuple[bool, str, bool, int | None]:
     """Run the entry point once, returning ``(passed, output, timed_out, rc)``.
@@ -3198,18 +3515,15 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
         if not check_cmd:
             from . import testsel
             check_cmd = testsel.detect_test_command(root, cfg)
-            # WP-8104: a scaffold goal that merely names a test script is
-            # not a suite. Skip the run until a real test file exists on
-            # disk (a `node --test` over zero files is a false green).
-            if check_cmd and testsel._runner_lacks_test_files(
-                    Path(root), check_cmd):
-                if verbose:
-                    print("  [tests: skipped -- no test files exist on "
-                          "disk yet]", file=sys.stderr)
-                workspace.log_event(
-                    root, "new: test run skipped (no test files on disk)",
-                    "INFO")
-                check_cmd = ""
+        # WP-8104/CLI-04: a scaffold goal that merely names a test script is
+        # not a suite, and the same guard applies to an explicit `--verify` /
+        # `auto_verify` test command: during `pdc new` no test file exists yet,
+        # so `npm test` / `pytest` / `node --test` / `cargo test` / `go test`
+        # would fail (or collect nothing) and trigger a pointless repair loop.
+        # Skip the run until a real test file exists on disk.
+        if check_cmd and _test_command_has_no_tests(root, check_cmd):
+            _skip_test_run_notice(root, check_cmd, verbose=verbose)
+            check_cmd = ""
         if check_cmd:
             if verbose:
                 print(f"\n--- verifying the build: {check_cmd} ---",
@@ -3340,6 +3654,13 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
     mm = (getattr(cfg, "auto_max_minutes", 0) if max_minutes is None
           else max_minutes)
     vf = verify if verify else getattr(cfg, "auto_verify", "")
+    # CLI-04: an explicit/auto_verify test command must not run before the
+    # build has written any test file. The final pass below re-checks, so a
+    # loop that creates tests still verifies once they exist.
+    loop_vf = vf
+    if vf and _test_command_has_no_tests(root, vf):
+        _skip_test_run_notice(root, vf, verbose=verbose, where="complex")
+        loop_vf = ""
 
     plan_file = root / getattr(cfg, "auto_plan_file", "PLAN.md")
     split_lines = int(getattr(cfg, "auto_split_lines", 0) or 0)
@@ -3369,8 +3690,8 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
     code = loop.run_loop(
         root, cfg, client, idx, plan_file,
         apply=True,
-        verify=vf,
-        verify_final=bool(vf) and not design,
+        verify=loop_vf,
+        verify_final=bool(loop_vf) and not design,
         repair_rounds=rr,
         max_tasks=mt,
         max_minutes=mm,
@@ -3508,14 +3829,20 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
             rounds = int(getattr(cfg, "auto_verify_rounds", 2) or 0)
             do_smoke = bool(getattr(cfg, "auto_smoke", True))
             smoke_timeout = int(getattr(cfg, "auto_smoke_timeout", 20) or 20)
-            if vf or do_smoke:
+            final_vf = vf
+            if vf and _test_command_has_no_tests(root, vf):
+                _skip_test_run_notice(root, vf, verbose=verbose,
+                                      where="complex")
+                final_vf = ""
+            if final_vf or do_smoke:
                 v_ok, v_out = verify_and_fix(
                     client, cfg, idx, [f.path for f in plan.files],
-                    plan.project_name, fix_backup, explicit_cmd=vf,
+                    plan.project_name, fix_backup, explicit_cmd=final_vf,
                     rounds=rounds, smoke=do_smoke,
                     smoke_timeout=smoke_timeout, verbose=verbose)
                 if v_ok:
-                    vnote, ran = verify_receipt(root, vf, do_smoke, v_ok, v_out)
+                    vnote, ran = verify_receipt(root, final_vf, do_smoke, v_ok,
+                                                v_out)
                     print(f"  {vnote}", file=sys.stderr)
                     workspace.log_event(root, vnote,
                                         "INFO" if ran else "WARN")

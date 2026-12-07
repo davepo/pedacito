@@ -607,6 +607,20 @@ def _distinct_file_mentions(task: str) -> list[str]:
     return seen
 
 
+def _prose_glued_slash(title: str, start: int) -> bool:
+    """True when a `/token` is the tail of slash-separated prose, not a path.
+
+    `ctx.save()/restore()` and `foo()/bar()` match `_FILE_TOKEN_RE` from the
+    slash, so the tail looked like an absolute path and `check_plan` stopped
+    with "path escapes the project root" (CLI-08). A slash glued to an
+    identifier character or a closing bracket without whitespace is prose.
+    """
+    if start <= 0:
+        return False
+    prev = title[start - 1]
+    return prev.isalnum() or prev in "_)]}"
+
+
 def _mentions_in(root: Path, title: str
                  ) -> tuple[list[_Mention], list[PlanIssue]]:
     """Every contained file mention in one task title."""
@@ -618,6 +632,10 @@ def _mentions_in(root: Path, title: str
     title = _strip_urls(title)
     for match in _FILE_TOKEN_RE.finditer(title):
         raw, start, end = _trim_mention(title, match)
+        if _prose_glued_slash(title, start):
+            continue
+        if raw.replace("\\", "/") in ("/", "//"):
+            continue
         if not _looks_like_file_token(raw):
             continue
         clean = raw.replace("\\", "/")
