@@ -63,6 +63,17 @@ _LAST_LAUNCH_ERROR = ""
 # Open native QMainWindow instances (plain Python refs; closed by close_windows).
 _WINDOWS: list[Any] = []
 
+# A tiny QObject created on the Qt main thread inside `_run_native_shell`.
+# `close_windows()` marshals the close-and-quit onto it via
+# `QMetaObject.invokeMethod(..., QueuedConnection)` when called from a worker
+# thread, because touching QWidget/QWebEngineView from a non-GUI thread is
+# undefined behaviour (it freezes the window and SIGABRTs on close). The bridge
+# is ``None`` when no native shell is running, so unit tests with plain mock
+# windows fall back to a direct close. `_QT_MAIN_THREAD` is the Python thread
+# that created the QApplication and runs ``app.exec()``.
+_SHUTDOWN_BRIDGE: Any = None
+_QT_MAIN_THREAD: threading.Thread | None = None
+
 
 def _find_spec(module: str) -> bool:
     """True when `module` is importable, without importing it."""
@@ -421,6 +432,46 @@ def _ensure_linux_desktop_entry(icon_path: str | None) -> Path | None:
         return None
 
 
+def _desktop_file_installed(app_id: str) -> bool:
+    """True when an ``<app_id>.desktop`` file is visible to the host XDG portal.
+
+    On Linux, ``QApplication.setDesktopFileName`` makes Qt register the app
+    with ``org.freedesktop.portal.Desktop``; when no matching ``.desktop`` file
+    exists in the XDG application directories the portal logs a ``QDBusError``
+    ("App info not found for ..."). Check the user-local location (``~/.local/
+    share`` or ``$XDG_DATA_HOME``) and every ``$XDG_DATA_DIRS`` entry (default
+    ``/usr/local/share:/usr/share``); a file in any of them satisfies the
+    portal.
+    """
+    filename = f"{app_id}.desktop"
+    bases = [Path.home() / ".local" / "share"]
+    xdg_home = os.environ.get("XDG_DATA_HOME")
+    if xdg_home:
+        bases.append(Path(xdg_home))
+    raw = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    bases.extend(Path(entry) for entry in raw.split(":") if entry.strip())
+    return any((base / "applications" / filename).is_file() for base in bases)
+
+
+def _apply_desktop_file_name(app: Any) -> None:
+    """Call ``app.setDesktopFileName`` only when the host portal can resolve it.
+
+    On Linux this avoids the XDG portal ``QDBusError`` when no ``.desktop`` file
+    is installed. The window icon is applied separately (always), so the
+    taskbar/dock identity is unaffected. Never raises.
+    """
+    setter = getattr(app, "setDesktopFileName", None)
+    if not callable(setter):
+        return
+    if sys.platform.startswith("linux") and not _desktop_file_installed(
+            _DESKTOP_APP_ID):
+        return
+    try:
+        setter(_DESKTOP_APP_ID)
+    except Exception:
+        pass
+
+
 def _prepare_desktop_app_identity(icon_path: str | None,
                                   platform: str | None = None) -> bool:
     """Configure process-level OS desktop identity BEFORE any native window is
@@ -696,14 +747,65 @@ class DesktopBridge:
         return {"ok": False, "detail": "clipboard unavailable"}
 
 
-def close_windows() -> int:
-    """Close every open native desktop window without importing PySide6 eagerly.
+def _running_qapplication() -> Any:
+    """The running ``QApplication`` from an already-imported binding, or None."""
+    widgets = sys.modules.get("PySide6.QtWidgets")
+    if widgets is None:
+        return None
+    app_cls = getattr(widgets, "QApplication", None)
+    if app_cls is None or not callable(getattr(app_cls, "instance", None)):
+        return None
+    try:
+        return app_cls.instance()
+    except Exception:
+        return None
 
-    Called by ``pedacito.gui.server.shutdown_server`` when the user clicks Exit
-    inside the standalone desktop shell. Returns the number of windows closed.
+
+def _quit_running_app() -> None:
+    """Ask the running Qt event loop to exit (safe to post from any thread)."""
+    app = _running_qapplication()
+    if app is not None:
+        try:
+            app.quit()
+        except Exception:
+            pass
+
+
+def _stop_window_views(win: Any) -> None:
+    """Best-effort ``stop()`` of any QWebEngineView inside `win` (its central
+    widget, or a ``.view`` / ``._view`` attribute) so Chromium tears down
+    cleanly before the window closes."""
+    candidates: list[Any] = []
+    central = getattr(win, "centralWidget", None)
+    if callable(central):
+        try:
+            central = central()
+        except Exception:
+            central = None
+    if central is not None:
+        candidates.append(central)
+    for attr in ("view", "_view"):
+        value = getattr(win, attr, None)
+        if value is not None:
+            candidates.append(value)
+    for view in candidates:
+        stop = getattr(view, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:
+                pass
+
+
+def _close_all_windows_direct(windows: list[Any]) -> int:
+    """Close `windows` on the current (Qt main) thread and quit the app.
+
+    This is the only place ``QWidget.close()`` may run. It clears ``_WINDOWS``
+    and asks the running event loop to exit; it never raises.
     """
     closed = 0
-    for win in list(_WINDOWS):
+    for win in windows:
+        _stop_window_views(win)
         close_fn = getattr(win, "close", None)
         if callable(close_fn):
             try:
@@ -712,18 +814,62 @@ def close_windows() -> int:
             except Exception:
                 pass
     _WINDOWS.clear()
-    # Ask the running Qt event loop to exit (postable from any thread).
-    widgets = sys.modules.get("PySide6.QtWidgets")
-    if widgets is not None:
-        app_cls = getattr(widgets, "QApplication", None)
-        if app_cls is not None and callable(getattr(app_cls, "instance", None)):
-            try:
-                app = app_cls.instance()
-                if app is not None:
-                    app.quit()
-            except Exception:
-                pass
+    _quit_running_app()
     return closed
+
+
+def _current_is_qt_main_thread() -> bool:
+    """True when the caller is the thread that runs the Qt event loop."""
+    return (_QT_MAIN_THREAD is not None
+            and threading.current_thread() is _QT_MAIN_THREAD)
+
+
+def close_windows() -> int:
+    """Close every open native desktop window without importing PySide6 eagerly.
+
+    Called by ``pedacito.gui.server.shutdown_server`` (and the legacy
+    ``DesktopBridge.close_app``) when the user clicks Exit inside the desktop
+    shell. When a native shell is running and this is NOT the Qt main thread,
+    the close-and-quit is marshalled onto the main thread via a queued
+    ``QMetaObject.invokeMethod`` — never calling ``QWidget.close()`` directly
+    from a worker thread (which corrupts Qt/QWebEngine state and SIGABRTs).
+    When no native shell is running (plain Python mock windows in tests, or no
+    ``QApplication``), the windows are closed directly. Returns the number of
+    windows closed synchronously (0 when the close was deferred).
+    """
+    windows = list(_WINDOWS)
+    if not windows:
+        _WINDOWS.clear()
+        _quit_running_app()
+        return 0
+
+    bridge = _SHUTDOWN_BRIDGE
+    if (bridge is not None and _running_qapplication() is not None
+            and not _current_is_qt_main_thread()):
+        # A worker thread must not touch QWidget/QWebEngineView. Queue the
+        # close-and-quit onto the Qt main thread and return immediately.
+        try:
+            from PySide6.QtCore import QMetaObject, Qt
+            QMetaObject.invokeMethod(bridge, "close_all", Qt.QueuedConnection)
+            return 0
+        except Exception:
+            # A mock/missing Qt binding (no real QMetaObject) has no real Qt
+            # main thread running, so a direct close is the clean fallback.
+            pass
+
+    return _close_all_windows_direct(windows)
+
+
+def _make_shutdown_bridge() -> Any:
+    """A main-thread ``QObject`` whose ``close_all`` slot runs the teardown."""
+    from PySide6.QtCore import QObject, Slot
+
+    class _ShutdownBridge(QObject):
+        @Slot()
+        def close_all(self) -> None:
+            _close_all_windows_direct(list(_WINDOWS))
+
+    return _ShutdownBridge()
 
 
 # --- Tier 1: the native PySide6 shell ------------------------------------------
@@ -745,7 +891,9 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
     The HTTP server is served on a daemon thread while the Qt event loop runs on
     the caller's thread. Returns ``"started"`` or ``"failed"``; never raises.
     """
-    global _LAST_LAUNCH_ERROR
+    global _LAST_LAUNCH_ERROR, _SHUTDOWN_BRIDGE, _QT_MAIN_THREAD
+    _SHUTDOWN_BRIDGE = None
+    _QT_MAIN_THREAD = None
     try:
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QIcon
@@ -758,10 +906,18 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
     try:
         app = _ensure_qapplication()
         app.setApplicationName("Pedacito")
-        if callable(getattr(app, "setDesktopFileName", None)):
-            app.setDesktopFileName(_DESKTOP_APP_ID)
+        _apply_desktop_file_name(app)
+        if callable(getattr(app, "setQuitOnLastWindowClosed", None)):
+            # Clicking the window's X button must close the app cleanly: quit
+            # the event loop as soon as the last native window closes.
+            app.setQuitOnLastWindowClosed(True)
         if icon_path:
             app.setWindowIcon(QIcon(icon_path))
+
+        # The shutdown bridge lives on the Qt main thread (this thread), so a
+        # worker-thread `close_windows()` can queue its teardown here.
+        _SHUTDOWN_BRIDGE = _make_shutdown_bridge()
+        _QT_MAIN_THREAD = threading.current_thread()
 
         window = QMainWindow()
         window.setWindowTitle("Pedacito")

@@ -2614,6 +2614,14 @@ function showThemeManager(initial) {
     st.cssActive = name;
     renderGrid();
     say('Active: ' + ((CSS_SCHEME_META[name] || {}).label || name), 'ok');
+    // applyTheme() wiped the inline high-contrast tokens. When WCAG AAA mode
+    // is on (data-high-contrast="true", matching the checked checkbox), fetch
+    // the shared theme payload and re-apply the transformed tokens for the
+    // just-painted scheme, so re-clicking (or switching) a theme name never
+    // silently turns high contrast off.
+    if (document.documentElement.getAttribute('data-high-contrast') === 'true') {
+      loadActiveTheme();
+    }
   }
 
   function selectTheme(name) {

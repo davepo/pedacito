@@ -223,6 +223,113 @@ def test_shutdown_server_closes_desktop_windows_when_active(monkeypatch):
     assert calls == ["close"]
 
 
+def test_shutdown_server_closes_bus_before_server_shutdown(monkeypatch):
+    """The clean-exit path must close the SSE bus BEFORE ``server.shutdown()``,
+    so an in-flight keep-alive/SSE connection cannot wedge the accept loop."""
+    from pedacito.gui import server
+    from pedacito.gui.core import Bus
+
+    order: list[str] = []
+    bus = Bus()
+    real_close = bus.close
+
+    def tracked_close():
+        order.append("bus_close")
+        real_close()
+
+    bus.close = tracked_close  # type: ignore[method-assign]
+    monkeypatch.setattr(server.STATE, "bus", bus)
+    monkeypatch.setattr(server, "DESKTOP_ACTIVE", False)
+
+    class _FakeServer:
+        def shutdown(self):
+            order.append("shutdown")
+
+    monkeypatch.setattr(server, "_SERVER", _FakeServer())
+
+    server.shutdown_server()   # must return promptly, without hanging
+    assert order == ["bus_close", "shutdown"]
+
+
+def _install_fake_pyside6(monkeypatch, invoke_record):
+    """Register fake PySide6 modules so `close_windows` can reach its
+    `QMetaObject.invokeMethod` path without the real (optional) Qt binding."""
+    from types import SimpleNamespace
+
+    core = SimpleNamespace(
+        QMetaObject=SimpleNamespace(
+            invokeMethod=lambda *a, **k: (invoke_record.append(a), True)[1]),
+        Qt=SimpleNamespace(QueuedConnection=3),
+    )
+    widgets = SimpleNamespace(
+        QApplication=SimpleNamespace(
+            instance=lambda: SimpleNamespace(quit=lambda: None)),
+    )
+    monkeypatch.setitem(
+        sys.modules, "PySide6",
+        SimpleNamespace(__path__=[], __spec__=SimpleNamespace(name="PySide6")))
+    monkeypatch.setitem(sys.modules, "PySide6.QtCore", core)
+    monkeypatch.setitem(sys.modules, "PySide6.QtWidgets", widgets)
+
+
+def test_close_windows_marshals_onto_qt_main_thread_from_worker(monkeypatch):
+    """A worker-thread `close_windows()` must queue the teardown onto the Qt
+    main thread via `QMetaObject.invokeMethod(..., QueuedConnection)` and never
+    call `win.close()` directly from the wrong thread."""
+    import threading
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    invoke: list[tuple] = []
+    _install_fake_pyside6(monkeypatch, invoke)
+
+    closed: list[str] = []
+    win = SimpleNamespace(close=lambda: closed.append("main"))
+    desktop._WINDOWS[:] = [win]
+    desktop._SHUTDOWN_BRIDGE = SimpleNamespace()
+    desktop._QT_MAIN_THREAD = threading.Thread(name="qt-main")
+    try:
+        assert desktop.close_windows() == 0
+        assert closed == []                     # never closed off-thread
+        assert len(invoke) == 1
+        args = invoke[0]
+        assert args[0] is desktop._SHUTDOWN_BRIDGE
+        assert args[1] == "close_all"
+        assert args[2] == 3                     # Qt.QueuedConnection
+    finally:
+        desktop._WINDOWS[:] = []
+        desktop._SHUTDOWN_BRIDGE = None
+        desktop._QT_MAIN_THREAD = None
+
+
+def test_close_windows_falls_back_to_direct_close_without_bridge(monkeypatch):
+    """With no running Qt main thread (no shutdown bridge), plain mock windows
+    are closed directly — the unit-test / no-native-shell path."""
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    invoke: list[tuple] = []
+    _install_fake_pyside6(monkeypatch, invoke)
+
+    closed: list[str] = []
+    desktop._WINDOWS[:] = [
+        SimpleNamespace(close=lambda: closed.append("main")),
+        SimpleNamespace(close=lambda: closed.append("popout")),
+    ]
+    desktop._SHUTDOWN_BRIDGE = None
+    desktop._QT_MAIN_THREAD = None
+    try:
+        assert desktop.close_windows() == 2
+        assert closed == ["main", "popout"]
+        assert desktop._WINDOWS == []
+        assert invoke == []
+    finally:
+        desktop._WINDOWS[:] = []
+        desktop._SHUTDOWN_BRIDGE = None
+        desktop._QT_MAIN_THREAD = None
+
+
+
 # --- context menu: DevTools suppressed -----------------------------------------
 
 class _FakeSignal:
@@ -367,6 +474,91 @@ def test_prepare_desktop_identity_writes_linux_desktop_entry(tmp_path, monkeypat
     assert "Exec=pedacito gui" in text
     assert f"Icon={copied_icon}" in text
     assert f"StartupWMClass={desktop._DESKTOP_APP_ID}" in text
+
+
+# --- XDG desktop-file detection (portal warning) -------------------------------
+
+def test_desktop_file_installed_false_when_missing(tmp_path, monkeypatch):
+    from pathlib import Path
+    from pedacito.gui import desktop
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_home"))
+    monkeypatch.setenv("XDG_DATA_DIRS",
+                       str(tmp_path / "sys1") + ":" + str(tmp_path / "sys2"))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    assert desktop._desktop_file_installed(desktop._DESKTOP_APP_ID) is False
+
+
+def test_desktop_file_installed_true_in_user_data_home(tmp_path, monkeypatch):
+    from pathlib import Path
+    from pedacito.gui import desktop
+
+    xdg = tmp_path / "xdg_home"
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+    monkeypatch.setenv("XDG_DATA_DIRS", str(tmp_path / "sys1"))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    (xdg / "applications").mkdir(parents=True)
+    (xdg / "applications" / f"{desktop._DESKTOP_APP_ID}.desktop").write_text(
+        "x", encoding="utf-8")
+    assert desktop._desktop_file_installed(desktop._DESKTOP_APP_ID) is True
+
+
+def test_desktop_file_installed_true_in_xdg_data_dirs(tmp_path, monkeypatch):
+    from pathlib import Path
+    from pedacito.gui import desktop
+
+    sys1 = tmp_path / "sys1"
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_home"))
+    monkeypatch.setenv("XDG_DATA_DIRS", str(sys1))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    (sys1 / "applications").mkdir(parents=True)
+    (sys1 / "applications" / f"{desktop._DESKTOP_APP_ID}.desktop").write_text(
+        "x", encoding="utf-8")
+    assert desktop._desktop_file_installed(desktop._DESKTOP_APP_ID) is True
+
+
+def test_apply_desktop_file_name_skips_on_linux_without_desktop_file(monkeypatch):
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    monkeypatch.setattr(desktop.sys, "platform", "linux")
+    monkeypatch.setattr(desktop, "_desktop_file_installed", lambda app_id: False)
+    called: list[str] = []
+    app = SimpleNamespace(setDesktopFileName=lambda v: called.append(v))
+    desktop._apply_desktop_file_name(app)
+    assert called == []
+
+
+def test_apply_desktop_file_name_calls_on_linux_with_desktop_file(monkeypatch):
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    monkeypatch.setattr(desktop.sys, "platform", "linux")
+    monkeypatch.setattr(desktop, "_desktop_file_installed", lambda app_id: True)
+    called: list[str] = []
+    app = SimpleNamespace(setDesktopFileName=lambda v: called.append(v))
+    desktop._apply_desktop_file_name(app)
+    assert called == [desktop._DESKTOP_APP_ID]
+
+
+def test_apply_desktop_file_name_calls_on_non_linux(monkeypatch):
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    monkeypatch.setattr(desktop.sys, "platform", "darwin")
+    monkeypatch.setattr(desktop, "_desktop_file_installed", lambda app_id: False)
+    called: list[str] = []
+    app = SimpleNamespace(setDesktopFileName=lambda v: called.append(v))
+    desktop._apply_desktop_file_name(app)
+    assert called == [desktop._DESKTOP_APP_ID]
+
+
+def test_apply_desktop_file_name_noop_without_setter():
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    desktop._apply_desktop_file_name(SimpleNamespace())  # no setDesktopFileName
+
 
 
 # --- 3-tier launch ladder ------------------------------------------------------
