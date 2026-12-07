@@ -1325,6 +1325,60 @@ Local servers are never throttled by these settings.
 |---|---|---|---|
 | `unified_chat_default_mode` | `"auto-route"` | `"auto-route"`, `"ask"`, `"task"`, `"auto"`, `"plan"` | Starting mode of the unified chat composer. `auto-route` lets the intent router choose per message; any other value pins the mode until you change it. |
 
+## Optional CPU semantic router (`semantic_router_*`)
+
+Unified chat picks a route (`ask`, `task`, `auto` or `plan`) and delegation picks a
+specialist tag from deterministic keyword rules, with no model call. The optional
+semantic router can sharpen both choices with a small static-embedding model
+([model2vec](https://github.com/MinishLab/model2vec)) that runs on the CPU. It is
+**off by default**, it never calls a model server, and it needs the optional extra:
+
+```bash
+pip install 'pedacito[router]'      # model2vec + numpy, CPU only
+```
+
+| Key | Default | Allowed values | What it does |
+|---|---|---|---|
+| `semantic_router_enabled` | `false` | `true`, `false` | Turns the semantic router on. Off keeps the heuristic routing exactly as it was. |
+| `semantic_router_model` | `"minishlab/potion-multilingual-128M"` | `"minishlab/potion-multilingual-128M"` (bilingual EN/ES), `"minishlab/potion-base-8M"`, `"minishlab/blink-8M"` (English only). The short names `potion-base-8M` and `blink-8M` are also accepted. | The model2vec weights to load. The 8M models are smaller, for CPUs with little RAM. |
+| `semantic_router_threshold` | `0.65` | a number from `0.0` to `1.0`; out-of-range values are clamped | Minimum confidence for a semantic verdict to win over the heuristic. Lower values route more prompts semantically and make more mistakes. |
+
+```toml
+[universal]
+semantic_router_enabled = true
+semantic_router_model = "minishlab/potion-multilingual-128M"
+semantic_router_threshold = 0.65
+```
+
+How a prompt is routed:
+
+- **Tier 1, deterministic (0 ms).** Explicit mode pins, empty prompts, questions and
+  hypotheticals, explicit planning requests, and explicitly read-only wording always
+  win. The semantic router is not consulted for them.
+- **Tier 2, semantic (about 2 ms on CPU).** The model scores the prompt. A verdict
+  below `semantic_router_threshold` is ignored.
+- **Tier 3, heuristic fallback.** The existing heuristic decides when the feature is
+  off, the package is missing, the weights are not in the local cache, or the
+  answer is unsure.
+
+The router only narrows toward read-only: a semantic `auto` without multi-step or
+architecture intent is demoted, and the other safety floors still apply. Specialist
+tags are advisory. A semantic verdict can nudge the tag score but never forces a
+profile, and `auto_route_allow_hosted` still decides whether a hosted profile may be
+picked.
+
+The weights are read from the local Hugging Face cache only (`local_files_only`), so
+routing never touches the network. If the weights are not cached yet, the router
+falls back to the heuristic. The setup wizard offers to pre-cache them, with your
+confirmation.
+
+**Telemetry.** The TUI `/status` shows the router state, backend, model, threshold,
+package status, and the last decision: route, specialty, confidence, CPU latency in
+milliseconds and the fallback reason. Each prompt report records the same fields, and
+the GUI Execution Trace shows them for the run. In the GUI, **Settings → All settings**
+has the switch, the model picker and the threshold, and reports whether
+`pedacito[router]` is installed.
+
 ## Configuration reference
 
 `pedacito config` lists every setting with its value and origin; `pedacito

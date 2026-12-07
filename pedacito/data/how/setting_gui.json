@@ -46,5 +46,8 @@
   "temperature_answer": "⚙ Settings → Profiles → [Select Profile] → Reasoning & Execution Overrides → temperature_answer",
   "max_output_tokens": "⚙ Settings → Profiles → [Select Profile] → Reasoning & Execution Overrides → max_output_tokens",
   "context_tokens": "⚙ Settings → Profiles → [Select Profile] → Reasoning & Execution Overrides → context_tokens",
-  "default_projects_dir": "⚙ Settings → All settings → Workspace → default_projects_dir (or the GUI folder browser opens there, and `pedacito new NAME` creates projects there)"
+  "default_projects_dir": "⚙ Settings → All settings → Workspace → default_projects_dir (or the GUI folder browser opens there, and `pedacito new NAME` creates projects there)",
+  "semantic_router_enabled": "⚙ Settings → All settings → Semantic router (CPU, optional) → Use the semantic router (needs pip install 'pedacito[router]')",
+  "semantic_router_model": "⚙ Settings → All settings → Semantic router (CPU, optional) → Model (potion-multilingual-128M, potion-base-8M, blink-8M)",
+  "semantic_router_threshold": "⚙ Settings → All settings → Semantic router (CPU, optional) → Threshold (0.0 to 1.0; default 0.65)"
 }

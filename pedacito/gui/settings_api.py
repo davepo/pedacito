@@ -215,10 +215,34 @@ def payload() -> dict:
         "project_open": STATE.root is not None,
         "specialty_tags": [{"tag": t, "label": m["label"]}
                            for t, m in config_mod.SPECIALTIES.items()],
+        "semantic_router": _semantic_router_status(cfg),
     }
     out["specialty_hints"] = _specialty_hints(cfg, out)
     out["calibration"] = _calibration_map(cfg, out)
     return out
+
+
+def _semantic_router_status(cfg) -> dict:
+    """The optional CPU semantic router's settings and whether its package
+    (`pedacito[router]`: model2vec + numpy) is importable. Never imports it."""
+    from .. import semantic_router as semantic_router_mod
+    base = config_mod.Config()
+    src = cfg if cfg is not None else base
+    try:
+        threshold = float(getattr(src, "semantic_router_threshold",
+                                  base.semantic_router_threshold))
+    except (TypeError, ValueError):
+        threshold = base.semantic_router_threshold
+    return {
+        "enabled": bool(getattr(src, "semantic_router_enabled", False)),
+        "model": str(getattr(src, "semantic_router_model", "")
+                     or semantic_router_mod.DEFAULT_ROUTER_MODEL),
+        "threshold": min(1.0, max(0.0, threshold)),
+        "backend": "model2vec",
+        "router_available": bool(semantic_router_mod.router_available()),
+        "models": list(semantic_router_mod.SUPPORTED_ROUTER_MODELS),
+        "install_hint": "pip install 'pedacito[router]'",
+    }
 
 
 def _changes_clean(changes: dict) -> dict:

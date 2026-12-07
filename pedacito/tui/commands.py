@@ -2187,6 +2187,7 @@ class CommandsMixin:
         lines.append(
             f"  {tr('specialties')}: "
             + (", ".join(specs) if specs else tr("none")))
+        lines.extend(self._router_status_lines(tr))
         stats = t.get("stats") if isinstance(t.get("stats"), dict) else {}
         by_site = stats.get("by_site") if isinstance(stats, dict) else {}
         lines.append(f"  {tr('by_site')}")
@@ -2201,6 +2202,49 @@ class CommandsMixin:
         else:
             lines.append(f"    {tr('no_calls')}")
         return "\n".join(lines)
+
+    def _router_status_lines(self, tr) -> list[str]:
+        """The optional CPU semantic router: enabled state, backend, model,
+        threshold, package availability, and the last routing decision."""
+        cfg = self.cfg
+        enabled = bool(getattr(cfg, "semantic_router_enabled", False))
+        try:
+            from .. import semantic_router as semantic_router_mod
+            installed = bool(semantic_router_mod.router_available())
+            default_model = semantic_router_mod.DEFAULT_ROUTER_MODEL
+        except Exception:
+            installed = False
+            default_model = ""
+        try:
+            threshold = float(getattr(cfg, "semantic_router_threshold", 0.65))
+        except (TypeError, ValueError):
+            threshold = 0.65
+        model = str(getattr(cfg, "semantic_router_model", "") or default_model)
+        state = tr("router_on") if enabled else tr("router_off")
+        backend = "model2vec" if enabled else "heuristic"
+        package = tr("router_pkg_ok") if installed else tr("router_pkg_missing")
+        lines = [f"  {tr('router'):<8}: "
+                 + tr("router_value", state=state, backend=backend,
+                      model=model, threshold=f"{threshold:.2f}",
+                      package=package)]
+        try:
+            from .. import hybrid_routing
+            last = hybrid_routing.last_routing(cfg)
+        except Exception:
+            last = {}
+        if last:
+            latency = last.get("latency_ms")
+            lines.append(
+                f"  {tr('last_route'):<8}: "
+                + tr("last_route_value",
+                     route=last.get("route") or "-",
+                     specialty=last.get("specialty") or "-",
+                     confidence=f"{float(last.get('confidence') or 0.0):.2f}",
+                     latency="-" if latency is None else f"{float(latency):.1f}",
+                     fallback=last.get("fallback_reason") or "-"))
+        else:
+            lines.append(f"  {tr('last_route'):<8}: {tr('last_route_none')}")
+        return lines
 
     def _model_class(self) -> str:
         try:

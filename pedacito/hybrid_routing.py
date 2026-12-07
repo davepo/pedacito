@@ -114,6 +114,47 @@ def _result_fields(result, names):
     return {name: getattr(result, name, "") for name in names}
 
 
+def routing_snapshot(telemetry=None, *, route: str = "") -> dict:
+    """A bounded, plain routing record for the status line, prompt reports and
+    the execution trace. ``telemetry`` may carry the ``router_*`` keys (as an
+    :class:`IntentRouteDecision` ``to_dict()`` or a ``semantic_*`` result does)
+    and an optional ``specialty``. Never raises; missing fields read as empty."""
+    t = telemetry if isinstance(telemetry, dict) else {}
+    try:
+        confidence = round(float(t.get("router_confidence") or 0.0), 4)
+    except (TypeError, ValueError):
+        confidence = 0.0
+    try:
+        latency_ms = round(float(t.get("router_latency_ms") or 0.0), 3)
+    except (TypeError, ValueError):
+        latency_ms = 0.0
+    return {
+        "route": str(route or t.get("resolved_route") or "")[:40],
+        "specialty": str(t.get("specialty") or "")[:40],
+        "backend": str(t.get("router_backend") or "")[:40],
+        "model": str(t.get("router_model") or "")[:160],
+        "confidence": confidence,
+        "latency_ms": latency_ms,
+        "fallback_reason": str(t.get("router_fallback_reason") or "")[:80],
+    }
+
+
+def last_routing(cfg) -> dict:
+    """The most recent routing record on ``cfg`` ({} when none has run yet).
+
+    ``cfg._last_router_telemetry`` is the unified-chat route with its router
+    telemetry; ``cfg._semantic_specialty_telemetry`` adds the specialty tag the
+    specialty router recommended for the current task.
+    """
+    snap = dict(getattr(cfg, "_last_router_telemetry", None) or {})
+    spec = getattr(cfg, "_semantic_specialty_telemetry", None)
+    if isinstance(spec, dict) and spec.get("specialty"):
+        if not snap:
+            snap = routing_snapshot(spec)
+        snap["specialty"] = str(spec.get("specialty"))[:40]
+    return snap
+
+
 def semantic_chat_route(prompt, cfg, *, enabled=None, model=None, threshold=None):
     """Consult the semantic router for one chat-type route.
 
@@ -199,4 +240,6 @@ __all__ = [
     "resolve_semantic_config",
     "semantic_chat_route",
     "semantic_specialty_route",
+    "routing_snapshot",
+    "last_routing",
 ]

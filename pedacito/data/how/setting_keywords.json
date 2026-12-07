@@ -807,5 +807,25 @@
     "external file read",
     "allowed read roots",
     "read another folder"
+  ],
+  "semantic_router_enabled": [
+    "semantic router",
+    "cpu router",
+    "embedding router",
+    "model2vec",
+    "route with embeddings",
+    "enable semantic routing"
+  ],
+  "semantic_router_model": [
+    "router model",
+    "model2vec model",
+    "potion model",
+    "semantic router model"
+  ],
+  "semantic_router_threshold": [
+    "router threshold",
+    "router confidence",
+    "semantic threshold",
+    "routing confidence"
   ]
 }
