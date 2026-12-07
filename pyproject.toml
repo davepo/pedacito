@@ -1,6 +1,6 @@
 [project]
 name = "pedacito"
-version = "0.8.2"
+version = "0.8.3"
 description = "Local-first AI coding harness and multi-model specialist orchestrator"
 readme = "README.md"
 requires-python = ">=3.11"   # tomllib
@@ -127,7 +127,8 @@ include-package-data = false
 # The browser GUI's page, stylesheet and scripts are served from the package.
 [tool.setuptools.package-data]
 "pedacito.gui" = ["static/*", "static/views/*", "static/icons/*"]
-"pedacito" = ["locales/*.json", "starter_packs/**/*", "data/how/*.json"]
+"pedacito" = ["locales/*.json", "starter_packs/**/*", "data/how/*.json",
+              "data/routing_benchmark_en_es.json"]
 
 # `pedacito how` reads these files at runtime. Keep them in a normal
 # (non-editable) install as well as in a checkout. The modular guides keep

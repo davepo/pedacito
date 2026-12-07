@@ -56,7 +56,8 @@ def test_subprocess_cold_import_never_pulls_pyside6():
     )
     res = subprocess.run(
         [sys.executable, "-c", script], cwd=str(ROOT),
-        capture_output=True, text=True, timeout=120,
+        capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=120,
     )
     assert res.returncode == 0, res.stderr
     assert res.stdout.strip() == "LEAK:", res.stdout
@@ -465,6 +466,30 @@ def test_tier2_launch_app_mode_no_browser(monkeypatch):
 
     monkeypatch.setattr(desktop, "find_app_mode_browser", lambda: None)
     assert desktop.launch_app_mode("http://127.0.0.1:8756/") is False
+
+
+def test_tier2_launch_app_mode_refuses_non_loopback_url(monkeypatch):
+    from pedacito.gui import desktop
+
+    spawned: list[tuple] = []
+    monkeypatch.setattr(desktop.subprocess, "Popen",
+                        lambda *a, **k: spawned.append((a, k)))
+    for url in ("http://example.com/", "https://192.168.1.10:8756/",
+                "file:///etc/passwd", "javascript:alert(1)", "",
+                "http://127.0.0.1.evil.example/"):
+        assert desktop.launch_app_mode(url, browser="/usr/bin/chromium") is False
+    assert spawned == []
+
+
+def test_is_loopback_url_accepts_loopback_hosts():
+    from pedacito.gui import desktop
+
+    for url in ("http://127.0.0.1:8756/", "http://localhost:8756/",
+                "https://[::1]:8756/", "HTTP://127.0.0.1:8756/x"):
+        assert desktop._is_loopback_url(url) is True, url
+    for url in ("http://example.com/", "ftp://127.0.0.1/", "not a url",
+                "http://[::2]/"):
+        assert desktop._is_loopback_url(url) is False, url
 
 
 def test_launch_desktop_tier2_app_mode(monkeypatch):

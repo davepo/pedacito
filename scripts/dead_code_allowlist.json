@@ -23,6 +23,7 @@
         "pedacito/discovery.py::runtime_preset_id": "public_api (tests/test_provider_matrix_v041.py)",
         "pedacito/edits.py::duplicate_tail_refusal": "public_api / duplicate-tail safety validator (tests/test_wp8103_edits_honesty.py)",
         "pedacito/edits/apply_group.py::duplicate_tail_refusal": "public_api / duplicate-tail safety validator, moved from edits.py by the WP-8201 package split (tests/test_wp8103_edits_honesty.py)",
+        "pedacito/evalrun.py::run_routing_benchmark": "public_api / thin lazy `pedacito eval` routing benchmark entry point (WP-8305; delegates to pedacito.routing_benchmark)",
         "pedacito/events.py::close": "public_api / release a project's shared event log at lifecycle close",
         "pedacito/fold.py::idle_compact": "public_api / compatibility helper exercised by tests/test_lean_prompt_and_idle_compact.py",
         "pedacito/gitinfo.py::has_conflicts": "public_api (tests/test_features_misc.py)",

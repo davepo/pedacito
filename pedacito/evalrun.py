@@ -1990,3 +1990,17 @@ def _scorecard_metadata(cfg, seeds: list) -> dict:
         "taxonomy_version": TAXONOMY_VERSION,
         "metrics_version": METRICS_VERSION,
     }
+
+
+def run_routing_benchmark(**kwargs) -> dict:
+    """Run the EN/ES routing A/B benchmark (thin ``pedacito eval`` entry point).
+
+    Delegates to :func:`pedacito.routing_benchmark.run_routing_ab_benchmark`,
+    which is imported lazily so ``import pedacito.evalrun`` never loads the
+    benchmark corpus, ``model2vec`` or ``numpy``. Accepts the same keyword
+    arguments (``model_name``, ``threshold``, ``backend``, ``router``,
+    ``items``) and returns the same report dict.
+    """
+    from .routing_benchmark import run_routing_ab_benchmark
+
+    return run_routing_ab_benchmark(**kwargs)
