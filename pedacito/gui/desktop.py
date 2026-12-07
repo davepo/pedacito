@@ -448,8 +448,8 @@ def _desktop_file_installed(app_id: str) -> bool:
     xdg_home = os.environ.get("XDG_DATA_HOME")
     if xdg_home:
         bases.append(Path(xdg_home))
-    raw = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
-    bases.extend(Path(entry) for entry in raw.split(":") if entry.strip())
+    raw = os.environ.get("XDG_DATA_DIRS") or os.pathsep.join(("/usr/local/share", "/usr/share"))
+    bases.extend(Path(entry) for entry in raw.split(os.pathsep) if entry.strip())
     return any((base / "applications" / filename).is_file() for base in bases)
 
 
