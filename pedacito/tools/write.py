@@ -218,6 +218,26 @@ def _policy_denied(cfg, capability: str, target: str, root=None) -> str:
     return ""
 
 
+def trim_to_complete_lines(content: str) -> tuple[str, int]:
+    """The complete-line prefix of `content` and how many lines it holds.
+
+    A truncated write/append payload is salvaged at its last whole line so the
+    first chunk is syntactically useful and a continuation `append` resumes on
+    a line boundary (CLI-09 / TUI-04). Any text after the last newline is a
+    partial line and is dropped; a prefix with no newline at all is treated as
+    incomplete. Returns (prefix, nlines); an unusable prefix is ("", 0). The
+    prefix ends with its newline so it can be written as a file and joined to a
+    continuation suffix byte-for-byte."""
+    text = str(content or "")
+    if not text.strip():
+        return "", 0
+    nl = text.rfind("\n")
+    if nl < 0:
+        return "", 0
+    text = text[:nl + 1]
+    return text, text.count("\n")
+
+
 def chunk_write_content(content: str, max_lines: int,
                         max_chars: int = 0) -> list[str]:
     """Split file text into deterministic write/append chunks.

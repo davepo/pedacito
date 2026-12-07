@@ -31,7 +31,15 @@ from ..llm import (
     CancelledError,
     LLMError,
     _always_thinks,
+    _is_gemma_reasoning,
+    _is_glm_reasoning,
+    _is_granite_reasoning,
+    _is_liquid_reasoning,
     _is_local_server,
+    _is_magistral,
+    _is_nanbeige,
+    _is_qwen_soft,
+    _is_seed_oss,
     estimate_messages,
     estimate_tokens,
 )
@@ -410,13 +418,53 @@ def emit_creative_mode(agent) -> None:
         pass
 
 def edit_generation_thinking_off(agent) -> dict:
-    """Kwargs for an edit-generation call on an always-thinking model."""
+    """Kwargs for an edit-generation/answer call on a reasoning model.
+
+    Always-thinking models get the switch unconditionally. Local thinking
+    models (Qwen3/SmolLM3 soft switch, Gemma 4 reasoning, ...) also get it --
+    unless the user explicitly asked to keep thinking -- so the answer/edit
+    budget is not burned on hidden reasoning before the block (CLI-06)."""
     try:
-        if _always_thinks(str(getattr(agent.cfg, "model", "") or "")):
+        model = str(getattr(agent.cfg, "model", "") or "")
+        if _always_thinks(model):
+            return {"disable_thinking": True}
+        if (_is_local_server(agent.cfg)
+                and _local_reasoning_model(model)
+                and not _thinking_preserved(agent.cfg)):
             return {"disable_thinking": True}
     except Exception:
         pass
     return {}
+
+
+def _local_reasoning_model(model: str) -> bool:
+    """A local model family with a working thinking-off switch that still
+    reasons by default (burns the answer budget on hidden reasoning)."""
+    low = str(model or "").lower().replace("_", "-").replace(" ", "-")
+    return any(_detect(low) for _detect in (
+        _is_qwen_soft, _is_gemma_reasoning, _is_nanbeige,
+        _is_liquid_reasoning, _is_glm_reasoning, _is_granite_reasoning,
+        _is_magistral, _is_seed_oss))
+
+
+def _thinking_preserved(cfg) -> bool:
+    """True when the user explicitly asked to keep thinking on this local
+    model: ``disable_thinking = false`` set by hand, or ``preserve_thinking``
+    in the sampler's chat-template kwargs (CLI-06)."""
+    try:
+        if bool(getattr(cfg, "disable_thinking", False)):
+            return False          # already disabled elsewhere
+        sources = getattr(cfg, "sources", None) or {}
+        src = str(sources.get("disable_thinking", "default") or "default")
+        if src != "default":
+            return True           # explicitly set to false
+        sampler = getattr(cfg, "sampler", None) or {}
+        ctk = (sampler or {}).get("chat_template_kwargs") or {}
+        if isinstance(ctk, dict) and ctk.get("preserve_thinking"):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def recover_empty_answer(agent, task: str, gathered: str, stream: bool,
@@ -567,7 +615,7 @@ def plan_edit_intents(agent, task: str, gathered: str,
             "temperature_answer", messages,
             max_tokens=min(int(getattr(agent.cfg, "max_tokens_answer",
                                         3000) or 3000), 1200),
-            stream=False)
+            stream=False, **edit_generation_thinking_off(agent))
     except CancelledError:
         raise
     except LLMError as e:
@@ -1035,7 +1083,8 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
             try:
                 reply = agent._chat_at(
                     "temperature_answer", msgs,
-                    max_tokens=hunk_tokens, stream=False)
+                    max_tokens=hunk_tokens, stream=False,
+                    **edit_generation_thinking_off(agent))
             except CancelledError:
                 raise
             except LLMError as e:
@@ -2115,6 +2164,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
              {"role": "user", "content": prompt}],
             max_tokens=agent._answer_max_tokens(None),
             stream=True,
+            **edit_generation_thinking_off(agent),
         )
         more_has_edits = bool(_agent_attr("parse_edits", parse_edits)(more))
         if "NOTHING MORE" in more and not more_has_edits:
@@ -2335,6 +2385,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             ],
             max_tokens=repair_tokens,
             stream=True,
+            **edit_generation_thinking_off(agent),
         )
         if getattr(agent.client, "stream_truncated", False):
             reply = agent._trim_dangling_block(reply)
@@ -2364,6 +2415,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 ],
                 max_tokens=repair_tokens,
                 stream=True,
+                **edit_generation_thinking_off(agent),
             )
             if getattr(agent.client, "stream_truncated", False):
                 reply = agent._trim_dangling_block(reply)
@@ -2413,6 +2465,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 ],
                 max_tokens=agent.cfg.max_tokens_answer,
                 stream=True,
+                **edit_generation_thinking_off(agent),
             )
             more_edits = _agent_attr("parse_edits", parse_edits)(more)
             if not more_edits:
@@ -2481,6 +2534,7 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 ],
                 max_tokens=agent.cfg.max_tokens_answer,
                 stream=True,
+                **edit_generation_thinking_off(agent),
             )
             if getattr(agent.client, "stream_truncated", False):
                 fix = agent._trim_dangling_block(fix)

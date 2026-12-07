@@ -40,6 +40,11 @@ from ..tokens import (
     strip_reasoning,
 )
 
+# maxLength above which a string field is large enough to hold real file
+# content. STEP_SCHEMA's `content` (8000) must stay below this so it remains a
+# "step-style" schema whose salvaged action is accepted (see tools/schema.py).
+_BIG_FIELD_MIN = 8000
+
 
 class _OpenAICompatMixin:
     """The buffered/streamed ``/v1/chat/completions`` request path, the
@@ -379,6 +384,9 @@ class _OpenAICompatMixin:
         # Cleared per attempt with stream_truncated: True when the repetition
         # guard stopped a degenerate answer loop.
         self.stream_repetition = False
+        # True when a hidden-reasoning ceiling aborted this attempt early
+        # (CLI-06); chat() reads it to decide whether to re-ask cleanly.
+        self.reasoning_aborted = False
         self.stream_phase = ""
         self.last_stream_reasoning = ""
         self.last_stream_content = ""
@@ -458,6 +466,14 @@ class _OpenAICompatMixin:
         # Per-attempt diagnostics for chat()'s empty-completion retry.
         self.last_finish_reason = ""
         self.last_reasoning_chars = 0
+        # CLI-06: bound hidden reasoning on a streamed reply. A thinking model
+        # can spend far more than the visible budget on a chain-of-thought
+        # with no answer; abort once reasoning passes the cap with zero
+        # visible content so chat() re-asks cleanly instead of burning the
+        # whole timeout.
+        reasoning_cap_chars, reasoning_cap_tokens = \
+            self._reasoning_cap_chars(max_tokens)
+        visible_seen = False
         try:
             r = self._post(payload, stream=True, trip_circuit=trip_circuit)
         except LLMError as e:
@@ -662,6 +678,7 @@ class _OpenAICompatMixin:
                             # the first answer token lands.
                             flush_stream()
                         pending_content.append(visible)
+                        visible_seen = True
                         if sink is not None:
                             try:
                                 sink(visible)
@@ -672,6 +689,18 @@ class _OpenAICompatMixin:
                             sys.stdout.flush()
                     if guard.feed(self, delta):
                         break
+                if not visible_seen and reasoning_chars > reasoning_cap_chars:
+                    # A reasoning-only runaway: abort early and let chat()'s
+                    # empty-completion retry re-ask with thinking disabled
+                    # instead of burning the whole timeout (CLI-06).
+                    self.reasoning_aborted = True
+                    self.last_finish_reason = "length"
+                    self.stream_truncated = True
+                    print(f"[aborted a reasoning-only stream after "
+                          f"{reasoning_chars:,} hidden chars with no visible "
+                          f"content (cap ~{reasoning_cap_tokens:,} tokens)]",
+                          file=sys.stderr)
+                    break
                 if self._cancel_requested(external_cancel):
                     cancelled = True
                     break
@@ -1242,11 +1271,64 @@ class _OpenAICompatMixin:
     @staticmethod
     def _schema_has_big_fields(schema: dict | None) -> bool:
         """True when the schema has a string field large enough to hold real
-        file content. STEP_SCHEMA caps `content` at 6000 chars, so a bigger
-        budget cannot help a cut step reply (it died inside a short field);
-        such schemas skip budget escalation."""
-        BIG_FIELD_MIN = 8000   # maxLength above which a string field is "large"
-        props = (schema or {}).get("properties", {})
-        return any(
-            p.get("type") == "string" and int(p.get("maxLength") or 0) > BIG_FIELD_MIN
-            for p in props.values())
+        file content, anywhere in its nested structure.
+
+        A cut step reply died inside a short field (STEP_SCHEMA caps `content`
+        at 8000), so a bigger budget cannot help; such schemas skip budget
+        escalation. A schema with a nested big string -- INTERFACE_SCHEMA's
+        ``files[].code`` at 12000 -- is answer-style, so chat_json escalates
+        the budget instead of re-sending a truncated draft (CLI-01). Walks
+        ``properties``, ``items``, ``additionalProperties``,
+        ``anyOf``/``oneOf``/``allOf`` and ``$defs``/``definitions`` with a
+        cycle/depth guard."""
+        _big = _BIG_FIELD_MIN
+
+        def _walk(node, depth: int, seen: set) -> bool:
+            if not isinstance(node, dict) or depth <= 0:
+                return False
+            node_id = id(node)
+            if node_id in seen:
+                return False
+            seen.add(node_id)
+            if node.get("type") == "string":
+                try:
+                    if int(node.get("maxLength") or 0) > _big:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+            for key in ("properties", "$defs", "definitions"):
+                sub = node.get(key)
+                if isinstance(sub, dict):
+                    for child in sub.values():
+                        if _walk(child, depth - 1, seen):
+                            return True
+            for key in ("items", "additionalProperties"):
+                sub = node.get(key)
+                if isinstance(sub, list):
+                    if any(_walk(child, depth - 1, seen) for child in sub):
+                        return True
+                elif isinstance(sub, dict):
+                    if _walk(sub, depth - 1, seen):
+                        return True
+            for key in ("anyOf", "oneOf", "allOf"):
+                sub = node.get(key)
+                if isinstance(sub, list):
+                    if any(_walk(child, depth - 1, seen) for child in sub):
+                        return True
+            return False
+
+        return _walk(schema, 32, set())
+
+    def _reasoning_cap_chars(self, max_tokens: int) -> tuple[int, int]:
+        """(chars, tokens) ceiling on hidden reasoning for a streamed reply.
+
+        A thinking model can stream unbounded hidden reasoning with no visible
+        content (the visible ``max_tokens`` budget does not cap it). Bound it
+        so the stream can abort a runaway and let ``chat()`` re-ask cleanly
+        with thinking disabled (CLI-06). An explicit ``max_reasoning_tokens``
+        config wins; otherwise reasoning may use at most the visible reply
+        budget (floor 512 tokens)."""
+        explicit = int(getattr(self.cfg, "max_reasoning_tokens", 0) or 0)
+        tokens = explicit if explicit > 0 else max(512, int(max_tokens))
+        cpt = float(self.chars_per_token or CHARS_PER_TOKEN)
+        return int(tokens * cpt), tokens
