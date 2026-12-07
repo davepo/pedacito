@@ -35,6 +35,14 @@ def _route(prompt: str):
     "don't touch existing files, but add a new file at tests/bar.py",
     "Don't edit the parser; write a new file src/fast_parser.py",
     "No modifiques los archivos existentes; crea src/foo.js",
+    "No modifiques ningún archivo existente; crea src/foo.js",
+    "No modifiques ningun archivo existente; crea src/foo.js",
+    "No modifiques ningún archivo existente; escribe un archivo nuevo",
+    "No edites el parser; crea src/bar.py",
+    "No cambies los archivos actuales; genera src/gen.js",
+    "No toques los archivos existentes; agrega una prueba en tests/test_x.py",
+    "No modifiques los ficheros existentes; añade un nuevo módulo",
+    "No borres el código existente; escribe un fichero nuevo",
 ])
 def test_explicit_create_wins_over_scoped_negation(prompt):
     decision = _route(prompt)
@@ -48,8 +56,25 @@ def test_explicit_create_wins_over_scoped_negation(prompt):
     "do not change anything, just explain the config",
     "Do not modify any existing file; do not create any new files",
     "Do not create any new files; do not modify existing files",
+    "Explica cómo funciona X; no modifiques nada",
+    "no modifiques nada",
+    "No modifiques ningún archivo existente",
+    "No toques ningún archivo existente, solo explica el error",
 ])
 def test_pure_read_only_prompts_stay_ask(prompt):
     decision = _route(prompt)
     assert decision.resolved_route == "ask", prompt
     assert decision.requires_mutation is False, prompt
+
+
+@pytest.mark.parametrize("verb", [
+    "crea", "crear", "escribe", "escribir", "agrega", "añade", "genera",
+])
+def test_spanish_create_verbs_with_concrete_target_are_task(verb):
+    # A scoped read-only negation plus a Spanish create verb naming a concrete
+    # target (a file path or "un archivo nuevo") is a create request, not ask.
+    for target in ("src/foo.js", "un archivo nuevo"):
+        decision = _route(
+            f"No modifiques ningún archivo existente; {verb} {target}")
+        assert decision.resolved_route == "task", (verb, target)
+        assert decision.requires_mutation is True, (verb, target)
