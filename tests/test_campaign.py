@@ -1,0 +1,726 @@
+"""WP-8401: index-backed campaign planner + dual git/non-git isolation runner.
+
+Deterministic, no live LLM or network. Covers index-backed dependency and
+mutex inference, cycle detection, the plan-first approval gate, non-git
+serialized execution (checkpoint + overlay + reindex + rollback), git worktree
+execution (parallel / serialized / commit / preserve-on-failure), dirty-tree
+fallback, SessionStore branching, blackboard advisories, and handoff
+propagation.
+"""
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from pedacito.campaign import (
+    CampaignApprovalRequiredError,
+    CampaignDAGError,
+    CampaignError,
+    CampaignPlan,
+    CampaignPlanner,
+    CampaignRunner,
+    WorkPackage,
+    approve_plan,
+    compute_mutex_locks,
+    infer_dependencies,
+    plan_campaign,
+    topological_order,
+)
+from pedacito.chunker import chunk_source
+from pedacito.config import Config
+from pedacito.index import Index
+from pedacito.session_store import SessionStore
+
+_HAS_GIT = shutil.which("git") is not None
+gitmark = pytest.mark.skipif(not _HAS_GIT, reason="git is not installed")
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+
+def _proj(tmp_path: Path, name: str = "proj") -> Path:
+    root = tmp_path / name
+    root.mkdir()
+    (root / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    return root
+
+
+def _tree(root: Path) -> dict:
+    out: dict = {}
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root).as_posix()
+        out[rel] = p.read_bytes() if p.is_file() else None
+    return out
+
+
+def _git_repo(tmp_path: Path, name: str = "repo") -> Path:
+    root = tmp_path / name
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.email", "a@b.c"], cwd=root,
+                   check=True)
+    subprocess.run(["git", "config", "user.name", "test"], cwd=root,
+                   check=True)
+    # A non-protected branch so worktree campaigns may merge by default.
+    subprocess.run(["git", "branch", "-M", "feature"], cwd=root, check=True)
+    (root / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "mod.py"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=root, check=True)
+    return root
+
+
+def _git(root: Path, *args: str) -> str:
+    p = subprocess.run(["git", *args], cwd=str(root), check=False,
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace")
+    return (p.stdout or "") + (p.stderr or "")
+
+
+def _make_index(root: Path, sources: dict[str, str]) -> Index:
+    """An in-memory Index from source text; import specifiers are read from
+    each module's own imports so graph resolution works without disk I/O."""
+    chunks: list = []
+    imports: dict[str, list[str]] = {}
+    for rel, src in sources.items():
+        cs = chunk_source(rel, src)
+        chunks.extend(cs)
+        specifiers: list[str] = []
+        for c in cs:
+            for imp in c.imports:
+                if imp not in specifiers:
+                    specifiers.append(imp)
+        imports[rel] = specifiers
+    return Index(root, chunks, file_imports=imports)
+
+
+class RecordingBlackboard:
+    """A duck-typed blackboard recording advisory/action calls."""
+
+    def __init__(self):
+        self.acquired: list[str] = []
+        self.released: list[str] = []
+        self.holders: list[str] = []
+        self.published: list[tuple[str, dict]] = []
+        self._locks: dict[tuple, str] = {}
+
+    def acquire_lock(self, scope, rel, sid, **kw):
+        self.acquired.append(rel)
+        self.holders.append(sid)
+        self._locks[(scope, rel)] = sid
+        return True, None
+
+    def release_lock(self, scope, rel, sid):
+        self.released.append(rel)
+        self._locks.pop((scope, rel), None)
+        return True
+
+    def publish(self, scope, topic, sid, payload):
+        self.published.append((topic, dict(payload)))
+        return None
+
+
+class ContendingBlackboard:
+    """A blackboard whose ``mod.py`` lock is already held by another session."""
+
+    def __init__(self):
+        self.acquired: list[str] = []
+        self.released: list[str] = []
+
+    class _Advisory:
+        holder_session_id = "other-session"
+
+    def acquire_lock(self, scope, rel, sid, **kw):
+        if rel == "mod.py":
+            return False, ContendingBlackboard._Advisory()
+        self.acquired.append(rel)
+        return True, None
+
+    def release_lock(self, scope, rel, sid):
+        self.released.append(rel)
+        return True
+
+    def publish(self, scope, topic, sid, payload):
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# data models
+# --------------------------------------------------------------------------- #
+
+def test_work_package_dict_roundtrip():
+    wp = WorkPackage(
+        wp_id="wp-1", title="t", target_files=["a.py"],
+        dependencies=["wp-0"], mutex_groups=["gui"], status="applied",
+        checkpoint_id="cp_1", micro_facts={"k": "v"}, error=None)
+    back = WorkPackage.from_dict(wp.to_dict())
+    assert back == wp
+    assert back.status == "applied" and back.micro_facts == {"k": "v"}
+
+
+def test_campaign_plan_dict_roundtrip():
+    plan = CampaignPlan(
+        campaign_id="c1", goal="g", project_root="/x", is_git=True,
+        use_worktrees=True, approved=True,
+        work_packages=[WorkPackage("a"), WorkPackage("b", dependencies=["a"])],
+        mutex_locks={"gui": ["a", "b"]}, max_cost=1.5, max_minutes=10.0,
+        created_at="2026-01-01T00:00:00Z", metadata={"who": "me"})
+    back = CampaignPlan.from_dict(json_roundtrip(plan))
+    assert back.campaign_id == "c1"
+    assert back.approved is True
+    assert [w.wp_id for w in back.work_packages] == ["a", "b"]
+    assert back.work_packages[1].dependencies == ["a"]
+    assert back.mutex_locks == {"gui": ["a", "b"]}
+    assert back.max_cost == 1.5 and back.max_minutes == 10.0
+    assert back.metadata == {"who": "me"}
+
+
+def json_roundtrip(plan: CampaignPlan) -> dict:
+    import json
+    return json.loads(json.dumps(plan.to_dict()))
+
+
+# --------------------------------------------------------------------------- #
+# index-backed inference
+# --------------------------------------------------------------------------- #
+
+def test_infer_dependencies_from_imports(tmp_path):
+    root = _proj(tmp_path)
+    idx = _make_index(root, {
+        "pkg/a.py": "def helper():\n    return 1\n",
+        "pkg/b.py": "from pkg.a import helper\n\ndef run():\n    return helper()\n",
+    })
+    wps = [
+        WorkPackage("A", target_files=["pkg/a.py"]),
+        WorkPackage("B", target_files=["pkg/b.py"]),
+    ]
+    infer_dependencies(wps, idx)
+    assert "A" in wps[1].dependencies          # b.py imports a.py
+
+
+def test_mutex_overlapping_files(tmp_path):
+    root = _proj(tmp_path)
+    idx = Index(root, [])
+    wps = [
+        WorkPackage("A", target_files=["shared.py", "a.py"]),
+        WorkPackage("B", target_files=["shared.py", "b.py"]),
+        WorkPackage("C", target_files=["c.py"]),
+    ]
+    locks, groups = compute_mutex_locks(wps, idx)
+    # A and B share shared.py -> one group; C independent.
+    assert locks
+    assert set(groups["A"]) == set(groups["B"])
+    assert groups["C"] == []
+    for name, members in locks.items():
+        assert sorted(members) == sorted(["A", "B"])
+
+
+def test_mutex_gui_serialization(tmp_path):
+    root = _proj(tmp_path)
+    idx = Index(root, [])
+    wps = [
+        WorkPackage("G1", target_files=["pedacito/gui/app.js"]),
+        WorkPackage("G2", target_files=["src/style.css"]),
+        WorkPackage("B", target_files=["src/backend.py"]),
+    ]
+    locks, groups = compute_mutex_locks(wps, idx)
+    assert "gui" in locks
+    assert sorted(locks["gui"]) == ["G1", "G2"]
+    assert "gui" in groups["G1"] and "gui" in groups["G2"]
+    assert groups["B"] == []
+
+
+def test_mutex_symbol_impact_overlap(tmp_path):
+    root = _proj(tmp_path)
+    idx = _make_index(root, {
+        "lib.py": "def core():\n    return 1\n",
+        "app.py": "from lib import core\n\ndef main():\n    return core()\n",
+    })
+    wps = [
+        WorkPackage("A", target_files=["lib.py"]),
+        WorkPackage("B", target_files=["app.py"]),
+    ]
+    locks, groups = compute_mutex_locks(wps, idx)
+    # app.py imports lib.py: A's impact overlaps B's target file.
+    assert groups["A"] == groups["B"] == ["mutex-1"]
+    assert locks["mutex-1"] == ["A", "B"]
+
+
+def test_cycle_detection_raises():
+    wps = [
+        WorkPackage("A", dependencies=["B"]),
+        WorkPackage("B", dependencies=["A"]),
+    ]
+    with pytest.raises(CampaignDAGError) as err:
+        topological_order(wps)
+    assert "cycle" in str(err.value)
+
+
+def test_unknown_dependency_raises():
+    with pytest.raises(CampaignDAGError) as err:
+        topological_order([WorkPackage("A", dependencies=["nope"])])
+    assert "unknown" in str(err.value)
+
+
+def test_duplicate_id_raises():
+    with pytest.raises(CampaignDAGError):
+        topological_order([WorkPackage("A"), WorkPackage("A")])
+
+
+def test_planner_assigns_defaults_and_approved_false(tmp_path):
+    root = _proj(tmp_path)
+    idx = _make_index(root, {"mod.py": "VALUE = 1\n"})
+    plan = plan_campaign(
+        "do it", [WorkPackage("A", target_files=["mod.py"])],
+        project_root=root, index=idx, is_git=False)
+    assert plan.approved is False
+    assert plan.is_git is False
+    assert plan.work_packages[0].test_command == \
+        "python -m pytest tests/test_mod.py -x -q"
+    assert plan.work_packages[0].profile_tier == "worker_fast"
+
+
+def test_planner_raises_on_cycle(tmp_path):
+    root = _proj(tmp_path)
+    with pytest.raises(CampaignDAGError):
+        plan_campaign(
+            "x",
+            [WorkPackage("A", dependencies=["B"]),
+             WorkPackage("B", dependencies=["A"])],
+            project_root=root, is_git=False)
+
+
+def test_campaign_planner_class(tmp_path):
+    root = _proj(tmp_path)
+    planner = CampaignPlanner(index=Index(root, []))
+    plan = planner.plan("g", [WorkPackage("A")], project_root=root,
+                        is_git=False)
+    assert isinstance(plan, CampaignPlan) and plan.approved is False
+
+
+# --------------------------------------------------------------------------- #
+# plan-first approval gate
+# --------------------------------------------------------------------------- #
+
+def test_unapproved_plan_refuses_and_mutates_nothing(tmp_path):
+    root = _proj(tmp_path)
+    before = _tree(root)
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["mod.py"])],
+                         project_root=root, is_git=False)
+    runner = CampaignRunner(plan)
+    with pytest.raises(CampaignApprovalRequiredError):
+        runner.run()
+    with pytest.raises(CampaignApprovalRequiredError):
+        runner.execute_wp(plan.work_packages[0])
+    # Zero files touched: no .pedacito, no session db, no checkpoint.
+    assert _tree(root) == before
+    assert not (root / ".pedacito").exists()
+
+
+def test_approve_plan_unlocks(tmp_path):
+    plan = CampaignPlan(campaign_id="c", goal="g", project_root="/tmp")
+    assert plan.approved is False
+    out = approve_plan(plan)
+    assert out is plan and plan.approved is True
+
+
+# --------------------------------------------------------------------------- #
+# non-git serialized execution
+# --------------------------------------------------------------------------- #
+
+def test_non_git_success_creates_checkpoint_and_edits(tmp_path):
+    root = _proj(tmp_path)
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["mod.py"])],
+                         project_root=root, is_git=False)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        ctx.ws.edit("mod.py", "VALUE = 1", "VALUE = 2")
+        return {"ok": True, "summary": "bumped"}
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor)
+    result = runner.run()
+    assert result["ok"] is True and result["applied"] == ["A"]
+    wp = plan.work_packages[0]
+    assert wp.status == "applied"
+    assert wp.checkpoint_id
+    assert wp.ratchet_id == "1"
+    assert "VALUE = 2" in (root / "mod.py").read_text(encoding="utf-8")
+
+
+def test_non_git_failure_rolls_back_to_checkpoint(tmp_path):
+    root = _proj(tmp_path)
+    before = (root / "mod.py").read_text(encoding="utf-8")
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["mod.py"])],
+                         project_root=root, is_git=False)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        ctx.ws.edit("mod.py", "VALUE = 1", "VALUE = 999")
+        ctx.ws.write("created_by_failure.py", "X = 1\n")
+        raise RuntimeError("boom")
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor)
+    result = runner.run()
+    assert result["ok"] is False and result["failed"] == ["A"]
+    wp = plan.work_packages[0]
+    assert wp.status == "failed"
+    assert wp.repair_attempts == 1 and wp.escalated is False
+    assert wp.error and "boom" in wp.error
+    # Full rollback to the pre-WP checkpoint.
+    assert (root / "mod.py").read_text(encoding="utf-8") == before
+    assert not (root / "created_by_failure.py").exists()
+
+
+def test_repair_attempts_escalate(tmp_path):
+    root = _proj(tmp_path)
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["mod.py"])],
+                         project_root=root, is_git=False)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        raise RuntimeError("always fails")
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor,
+                            max_repair_attempts=0)
+    runner.run()
+    assert plan.work_packages[0].escalated is True
+
+
+def test_incremental_reindex_after_apply(tmp_path):
+    root = _proj(tmp_path)
+    idx = Index(root, [])
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["mod.py"])],
+                         project_root=root, index=idx, is_git=False)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        ctx.ws.write("new_mod.py", "def fresh():\n    return 42\n")
+        return {"ok": True}
+
+    runner = CampaignRunner(plan, cfg=Config(), index=idx,
+                            wp_executor=executor)
+    runner.run()
+    assert "new_mod.py" in idx.files
+
+
+def test_dependencies_run_in_order_and_block_on_failure(tmp_path):
+    root = _proj(tmp_path)
+    plan = plan_campaign(
+        "g",
+        [WorkPackage("A", target_files=["a.txt"]),
+         WorkPackage("B", target_files=["b.txt"], dependencies=["A"])],
+        project_root=root, is_git=False)
+    approve_plan(plan)
+    order: list[str] = []
+
+    def executor(wp, ctx):
+        order.append(wp.wp_id)
+        if wp.wp_id == "A":
+            raise RuntimeError("A fails")
+        ctx.ws.write(wp.target_files[0], "x\n")
+        return {"ok": True}
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor)
+    result = runner.run()
+    assert result["failed"] == ["A"]
+    assert result["blocked"] == ["B"]
+    assert order == ["A"]
+    assert plan.work_packages[1].status == "blocked"
+
+
+def test_lock_contention_blocks_wp(tmp_path):
+    root = _proj(tmp_path)
+    bb = ContendingBlackboard()
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["mod.py"])],
+                         project_root=root, is_git=False)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        ctx.ws.write("never.txt", "x\n")
+        return {"ok": True}
+
+    runner = CampaignRunner(plan, cfg=Config(), blackboard=bb,
+                            wp_executor=executor)
+    result = runner.run()
+    assert result["ok"] is False
+    wp = plan.work_packages[0]
+    assert wp.status == "blocked"
+    assert "contention" in (wp.error or "")
+    assert not (root / "never.txt").exists()      # executor never ran
+    assert not bb.acquired                         # nothing was taken
+
+
+# --------------------------------------------------------------------------- #
+# SessionStore, blackboard, handoffs
+# --------------------------------------------------------------------------- #
+
+def test_session_branch_blackboard_and_handoffs(tmp_path):
+    root = _proj(tmp_path)
+    store = SessionStore(root)
+    bb = RecordingBlackboard()
+    plan = plan_campaign(
+        "chain",
+        [WorkPackage("A", target_files=["mod.py"]),
+         WorkPackage("B", target_files=["other.py"], dependencies=["A"])],
+        project_root=root, is_git=False)
+    approve_plan(plan)
+    captured: dict = {}
+
+    def executor(wp, ctx):
+        if wp.wp_id == "A":
+            ctx.ws.write("a_out.txt", "from A\n")
+            wp.micro_facts["note"] = "hello"
+            return {"ok": True, "summary": "A brief"}
+        captured["handoffs"] = [h.to_dict() for h in ctx.handoffs]
+        captured["session_ref"] = ctx.session_branch_id
+        ctx.ws.write("b_out.txt", "from B\n")
+        return {"ok": True, "summary": "B brief"}
+
+    runner = CampaignRunner(plan, cfg=Config(), session_store=store,
+                            blackboard=bb, wp_executor=executor)
+    result = runner.run()
+    assert result["ok"] is True
+
+    # SessionStore branching.
+    a, b = plan.work_packages
+    assert a.session_branch_id == "wp-A" and b.session_branch_id == "wp-B"
+    branches = [br.branch_name for br in store.list_branches(
+        _campaign_session_id(store))]
+    assert "wp-A" in branches and "wp-B" in branches
+
+    # Blackboard advisories were posted then released, with per-WP holders.
+    assert set(bb.acquired) == {"mod.py", "other.py"}
+    assert set(bb.released) == {"mod.py", "other.py"}
+    assert any(h.endswith(":A") for h in bb.holders)
+    assert any(h.endswith(":B") for h in bb.holders)
+    assert not bb._locks
+    assert any(topic == "campaign_wp" for topic, _ in bb.published)
+
+    # Handoff propagation (EoCC brief + micro_facts + @session ref).
+    (handoff,) = captured["handoffs"]
+    assert handoff["wp_id"] == "A"
+    assert handoff["brief"] == "A brief"
+    assert handoff["micro_facts"] == {"note": "hello"}
+    assert handoff["session_refs"] and \
+        handoff["session_refs"][0].startswith("@session:")
+
+
+def _campaign_session_id(store: SessionStore) -> str:
+    for rec in store.list_sessions(limit=50):
+        if rec.title.startswith("campaign:"):
+            return rec.session_id
+    raise AssertionError("no campaign session found")
+
+
+# --------------------------------------------------------------------------- #
+# git worktree execution
+# --------------------------------------------------------------------------- #
+
+@gitmark
+def test_git_parallel_non_conflicting_worktrees(tmp_path):
+    root = _git_repo(tmp_path)
+    plan = plan_campaign(
+        "g",
+        [WorkPackage("A", target_files=["a.txt"]),
+         WorkPackage("B", target_files=["b.txt"])],
+        project_root=root, is_git=True, use_worktrees=True)
+    approve_plan(plan)
+    state = {"active": 0, "max": 0}
+    lock = threading.Lock()
+
+    def executor(wp, ctx):
+        with lock:
+            state["active"] += 1
+            state["max"] = max(state["max"], state["active"])
+        try:
+            time.sleep(0.15)
+            ctx.ws.write(wp.target_files[0], f"content {wp.wp_id}\n")
+            return {"ok": True, "summary": wp.wp_id}
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor,
+                            max_parallel=2)
+    result = runner.run()
+    assert result["ok"] is True and result["applied"] == ["A", "B"]
+    assert state["max"] == 2                       # genuinely parallel
+    a, b = plan.work_packages
+    assert a.worktree_branch and b.worktree_branch
+    assert a.worktree_branch != b.worktree_branch
+    assert a.worktree_path is None and b.worktree_path is None  # cleaned up
+    # Both changes landed in the main repo.
+    assert (root / "a.txt").read_text(encoding="utf-8") == "content A\n"
+    assert (root / "b.txt").read_text(encoding="utf-8") == "content B\n"
+
+
+@gitmark
+def test_git_conflicting_serialized(tmp_path):
+    root = _git_repo(tmp_path)
+    plan = plan_campaign(
+        "g",
+        [WorkPackage("A", target_files=["shared.txt"]),
+         WorkPackage("B", target_files=["shared.txt"])],
+        project_root=root, is_git=True, use_worktrees=True)
+    approve_plan(plan)
+    assert plan.mutex_locks                       # overlapping files -> a lock
+    state = {"active": 0, "max": 0}
+    lock = threading.Lock()
+
+    def executor(wp, ctx):
+        with lock:
+            state["active"] += 1
+            state["max"] = max(state["max"], state["active"])
+        try:
+            time.sleep(0.1)
+            ctx.ws.write("shared.txt", f"content {wp.wp_id}\n")
+            return {"ok": True, "summary": wp.wp_id}
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor,
+                            max_parallel=2)
+    result = runner.run()
+    assert result["ok"] is True
+    assert state["max"] == 1                       # serialized by mutex lock
+    assert (root / "shared.txt").exists()
+
+
+@gitmark
+def test_git_failure_preserves_worktree(tmp_path):
+    root = _git_repo(tmp_path)
+    before = _git(root, "rev-parse", "HEAD")
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["a.txt"])],
+                         project_root=root, is_git=True, use_worktrees=True)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        ctx.ws.write("a.txt", "partial\n")
+        raise RuntimeError("boom")
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor)
+    result = runner.run()
+    assert result["failed"] == ["A"]
+    wp = plan.work_packages[0]
+    assert wp.status == "failed"
+    assert wp.worktree_path and wp.worktree_branch
+    assert Path(wp.worktree_path).exists()          # preserved for inspection
+    assert (Path(wp.worktree_path) / "a.txt").read_text() == "partial\n"
+    # The main repo is untouched.
+    assert _git(root, "rev-parse", "HEAD") == before
+    assert not (root / "a.txt").exists()
+
+
+@gitmark
+def test_git_commit_on_apply(tmp_path):
+    root = _git_repo(tmp_path)
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["a.txt"])],
+                         project_root=root, is_git=True, use_worktrees=True)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        ctx.ws.write("a.txt", "committed\n")
+        return {"ok": True, "summary": "A"}
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor)
+    result = runner.run()
+    assert result["ok"] is True
+    assert "campaign" in _git(root, "log", "--oneline", "-n", "3")
+    assert (root / "a.txt").read_text(encoding="utf-8") == "committed\n"
+
+
+@gitmark
+def test_dirty_git_falls_back_to_serial(tmp_path):
+    root = _git_repo(tmp_path)
+    (root / "mod.py").write_text("VALUE = 9\n", encoding="utf-8")  # dirty
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["a.txt"])],
+                         project_root=root, is_git=True, use_worktrees=True)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        ctx.ws.write("a.txt", "serial\n")
+        return {"ok": True, "summary": "A"}
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor,
+                            max_parallel=2)
+    result = runner.run()
+    assert result["ok"] is True
+    wp = plan.work_packages[0]
+    # No worktree was used (dirty tree -> serialized native checkpoint/overlay).
+    assert wp.worktree_path is None and wp.worktree_branch is None
+    assert wp.checkpoint_id                       # native checkpoint still taken
+    assert (root / "a.txt").read_text(encoding="utf-8") == "serial\n"
+
+
+@gitmark
+def test_git_use_worktrees_false_serializes(tmp_path):
+    root = _git_repo(tmp_path)
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["a.txt"])],
+                         project_root=root, is_git=True, use_worktrees=False)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        ctx.ws.write("a.txt", "serial\n")
+        return {"ok": True}
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor)
+    runner.run()
+    wp = plan.work_packages[0]
+    assert wp.worktree_branch is None and wp.worktree_path is None
+    assert (root / "a.txt").read_text(encoding="utf-8") == "serial\n"
+
+
+@gitmark
+def test_refuses_merge_into_protected_main(tmp_path):
+    root = _git_repo(tmp_path)
+    _git(root, "branch", "-M", "main")            # now on a protected branch
+    assert _git(root, "symbolic-ref", "--short", "HEAD").strip() == "main"
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["a.txt"])],
+                         project_root=root, is_git=True, use_worktrees=True)
+    approve_plan(plan)
+    before = _git(root, "rev-parse", "HEAD").strip()
+
+    def executor(wp, ctx):
+        ctx.ws.write("a.txt", "content\n")
+        return {"ok": True}
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor)
+    with pytest.raises(CampaignError) as err:
+        runner.run()
+    assert "protected branch" in str(err.value)
+    # `main` is untouched: no merge commit, no new file, no stray worktree.
+    assert _git(root, "rev-parse", "HEAD").strip() == before
+    assert not (root / "a.txt").exists()
+    assert not (root / ".pedacito" / "worktrees").exists() or \
+        not any((root / ".pedacito" / "worktrees").iterdir())
+
+
+@gitmark
+def test_protected_branches_is_configurable(tmp_path):
+    root = _git_repo(tmp_path)
+    _git(root, "branch", "-M", "master")         # a default-protected name
+    assert _git(root, "symbolic-ref", "--short", "HEAD").strip() == "master"
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["a.txt"])],
+                         project_root=root, is_git=True, use_worktrees=True)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        ctx.ws.write("a.txt", "content\n")
+        return {"ok": True}
+
+    # Replacing the protected set (not containing "master") allows the merge.
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor,
+                            protected_branches=("release",))
+    result = runner.run()
+    assert result["ok"] is True
+    assert (root / "a.txt").read_text(encoding="utf-8") == "content\n"
