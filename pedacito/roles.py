@@ -501,6 +501,49 @@ def _specialist_skill(cfg, profiles: dict, name: str, tag: str) -> float:
             + _TIER_BONUS.get(tier, 0.0))
 
 
+# An advisory semantic router recommendation boosts a specialty's keyword score
+# by this much (WP-8302). Strong enough to win an otherwise-empty/tied score,
+# but the hosted guard, inertia margin and edit-competence gates below still
+# decide whether a specialist actually takes the task.
+_SEMANTIC_SPECIALTY_BOOST = 2.0
+
+
+def _semantic_specialty_boost(task: str, cfg,
+                              scores: dict[str, float]) -> dict[str, float]:
+    """Advisory semantic specialty score boost (Tier 2 of WP-8302).
+
+    Consult the optional CPU semantic router for a specialty recommendation and,
+    when it answers confidently with a canonical, specific tag, nudge that tag's
+    keyword score up so specialist routing prefers it. The router is strictly
+    advisory: it never forces a tag, never overrides ``auto_route_allow_hosted``
+    (the hosted guard in :func:`select_specialist_profile` still drops hosted
+    profiles), and ``quick_qa`` / ``general`` (no specialist) never boost. The
+    routing telemetry is stashed on the config (``cfg._semantic_specialty_telemetry``)
+    so WP-8303 can display it.
+    """
+    if not getattr(cfg, "semantic_router_enabled", False):
+        return scores
+    from . import hybrid_routing
+    from .config import SPECIALTIES, normalize_specialty
+    advice, telemetry = hybrid_routing.semantic_specialty_route(task, cfg)
+    try:
+        cfg.__dict__["_semantic_specialty_telemetry"] = telemetry
+    except Exception:
+        pass
+    if not advice:
+        return scores
+    specialty, _complexity = advice
+    try:
+        tag = normalize_specialty(specialty)
+    except Exception:
+        tag = ""
+    if not tag or tag in ("general", "quick_qa") or tag not in SPECIALTIES:
+        return scores
+    out = dict(scores)
+    out[tag] = out.get(tag, 0.0) + _SEMANTIC_SPECIALTY_BOOST
+    return out
+
+
 def select_specialist_profile(task: str, idx, cfg, explicit_tag: str = "",
                               resident=None) -> tuple[str, str]:
     """(profile_name, matched_tag) for the specialist that best fits `task`,
@@ -536,6 +579,7 @@ def select_specialist_profile(task: str, idx, cfg, explicit_tag: str = "",
         tag = ""
     if not tag:
         scores = _task_specialty_scores(task, idx)
+        scores = _semantic_specialty_boost(task, cfg, scores)
     else:
         scores = {t: (1.0 if t == tag else 0.0) for t in SPECIALTIES}
         scores.setdefault(tag, 1.0)      # custom slugs route too

@@ -57,6 +57,17 @@ class CostRoutingDecision:
     flat_rate_plan: bool
     context_cliff_warning: str
     reason: str
+    # --- advisory specialty/complexity telemetry (WP-8302) -----------------
+    # Optional and backwards-compatible: callers that do not pass them keep the
+    # heuristic defaults, so every existing caller/test is unchanged. These are
+    # populated from an optional semantic-router recommendation and displayed by
+    # WP-8303; they never change the cost decision itself.
+    specialty: str = ""
+    complexity: str = ""
+    router_backend: str = "heuristic"
+    router_confidence: float = 1.0
+    router_latency_ms: float = 0.0
+    router_fallback_reason: str = ""
 
 
 def _as_utc(now_utc: datetime | None) -> datetime:
@@ -185,6 +196,9 @@ def select_cost_route(
     is_reasoning_turn: bool = True,
     cache_status: CacheTTLStatus | None = None,
     now_utc: datetime | None = None,
+    semantic_specialty: str = "",
+    semantic_complexity: str = "",
+    semantic_telemetry: dict | None = None,
 ) -> CostRoutingDecision:
     """Choose the cheapest safe model/effort/tier for one hosted request.
 
@@ -197,7 +211,30 @@ def select_cost_route(
        cache-vs-batch comparison.
     4. DeepSeek non-reasoning turns disable thinking; off-peak is reported.
     5. A context-cliff warning fires at >= 85% of the provider's cliff.
+
+    ``semantic_specialty`` / ``semantic_complexity`` / ``semantic_telemetry``
+    are the advisory semantic-router recommendation (WP-8302); they are echoed
+    onto the returned decision for telemetry and NEVER change the cost routing.
     """
+    telemetry = dict(semantic_telemetry or {})
+
+    def _f(value, default: float) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    specialty = str(semantic_specialty
+                    or telemetry.get("specialty", "") or "")
+    complexity = str(semantic_complexity
+                     or telemetry.get("complexity", "") or "")
+    router_backend = str(telemetry.get("router_backend", "heuristic")
+                         or "heuristic")
+    router_confidence = _f(telemetry.get("router_confidence", 1.0), 1.0)
+    router_latency_ms = _f(telemetry.get("router_latency_ms", 0.0), 0.0)
+    router_fallback_reason = str(telemetry.get("router_fallback_reason", "")
+                                 or "")
+
     provider = _provider_for(cfg)
     econ = provider.economics
     provider_id = str(provider.id or "")
@@ -218,7 +255,11 @@ def select_cost_route(
             service_tier="standard", disable_thinking=None,
             use_explicit_cache=False, cache_ttl="5m", off_peak_active=False,
             flat_rate_plan=False, context_cliff_warning="",
-            reason="local endpoint: hosted cost routing is disabled")
+            reason="local endpoint: hosted cost routing is disabled",
+            specialty=specialty, complexity=complexity,
+            router_backend=router_backend, router_confidence=router_confidence,
+            router_latency_ms=router_latency_ms,
+            router_fallback_reason=router_fallback_reason)
 
     off_peak_active = bool(
         provider_id == "deepseek" and is_deepseek_off_peak(now_utc))
@@ -311,4 +352,10 @@ def select_cost_route(
         flat_rate_plan=flat_rate,
         context_cliff_warning=warning,
         reason="; ".join(reasons),
+        specialty=specialty,
+        complexity=complexity,
+        router_backend=router_backend,
+        router_confidence=router_confidence,
+        router_latency_ms=router_latency_ms,
+        router_fallback_reason=router_fallback_reason,
     )
