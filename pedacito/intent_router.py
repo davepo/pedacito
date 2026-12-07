@@ -44,7 +44,11 @@ _HYPOTHETICAL_RE = re.compile(
     r"(?<!\w)(?:what\s+if|what\s+would\s+happen\s+if|would\s+it|"
     r"would\s+changing|would\s+adding|would\s+removing|"
     r"how\s+does|how\s+do|how\s+would|why\s+does|why\s+do|why\s+is|"
-    r"explain|describe|tell\s+me\s+about|walk\s+me\s+through)(?![\w-])",
+    r"explain|describe|tell\s+me\s+about|walk\s+me\s+through|"
+    # Spanish hypothetical / interrogative guards (EN/ES routing parity).
+    r"qu[eé]\s+pasar[ií]a\s+si|c[oó]mo\s+funciona|por\s+qu[eé]|"
+    r"expl[ií]ca(?:me)?|cu[eé]ntame\s+sobre|"
+    r"mu[eé]strame\s+c[oó]mo)(?![\w-])",
     re.IGNORECASE,
 )
 # "could we" is weaker: an explicit imperative edit after it ("could we add a
@@ -53,20 +57,34 @@ _COULD_WE_RE = re.compile(r"(?<!\w)could\s+we(?![\w-])", re.IGNORECASE)
 _IMPERATIVE_EDIT_RE = re.compile(
     r"^\s*(?:please\s+)?(?:add|create|implement|fix|update|edit|change|"
     r"write|remove|delete|rename|move|refactor|build|apply|patch|modify|"
-    r"replace|wire|integrate|migrate|install)\b",
+    r"replace|wire|integrate|migrate|install|"
+    # Spanish imperative edit verbs.
+    r"arregla|corrige|agrega|a[ñn]ade|crea|implementa|actualiza|edita|"
+    r"cambia|escribe|elimina|borra|renombra|mueve|refactoriza|construye|"
+    r"aplica|modifica|reemplaza|integra|migra|instala)\b",
     re.IGNORECASE,
 )
 _IMPERATIVE_RUN_RE = re.compile(
-    r"^\s*(?:please\s+)?(?:run|execute|start|launch)\b",
+    r"^\s*(?:please\s+)?(?:run|execute|start|launch|"
+    # Spanish imperative run verbs.
+    r"ejecuta|corre|inicia|lanza)\b",
     re.IGNORECASE,
 )
+
+# Explicit leading slash commands. These are Tier 1 (0 ms) and never consult
+# the semantic router: the user already named the route.
+_SLASH_COMMAND_RE = re.compile(
+    r"^\s*/(ask|task|auto|plan|how)\b", re.IGNORECASE)
 
 # Explicit planning asks. Kept narrow so "explain the plan" stays a question.
 _PLAN_RE = re.compile(
     r"(?<!\w)(?:multi[-\s]?step\s+plan|(?:make|create|write|draft|produce|"
     r"generate|build)\s+(?:a|an|the)?\s*(?:detailed\s+|short\s+)?plan|"
     r"plan\s+(?:the|a|an|out|for|how)\b|break\s+.{0,40}?\binto\s+"
-    r"(?:small\s+)?(?:steps|tasks)\b)(?![\w-])",
+    r"(?:small\s+)?(?:steps|tasks)\b|"
+    # Spanish planning asks.
+    r"haz(?:me)?\s+un\s+plan|cr[eé]a\s+un\s+plan|planifica|"
+    r"dise[ñn]a\s+un\s+plan)(?![\w-])",
     re.IGNORECASE,
 )
 
@@ -76,18 +94,28 @@ _EDIT_CMD_RE = re.compile(
     r"delete|rename|move|refactor|build|apply|patch|modify|replace|wire|"
     r"integrate|migrate|install|scaffold|restyle|tweak|convert|organize|"
     r"improve|enhance|optimize|adjust|enable|disable|support|handle|"
-    r"set\s+up|clean\s+up|style)(?![\w-])",
+    r"set\s+up|clean\s+up|style|"
+    # Spanish edit verbs.
+    r"arregla|corrige|agrega|a[ñn]ade|crea|implementa|actualiza|edita|"
+    r"cambia|escribe|elimina|borra|renombra|mueve|refactoriza|construye|"
+    r"aplica|modifica|reemplaza|integra|migra|instala)(?![\w-])",
     re.IGNORECASE,
 )
 # Shell/execution asks mutate runtime state even without an edit verb.
 _RUN_CMD_RE = re.compile(
     r"(?<!\w)(?:run|execute|start|launch|pytest|npm\s+test|make\s+test|"
-    r"run\s+the\s+tests?)(?![\w-])",
+    r"run\s+the\s+tests?|"
+    # Spanish run verbs.
+    r"ejecuta|corre|inicia|lanza)(?![\w-])",
     re.IGNORECASE,
 )
 _NEGATED_RE = re.compile(
-    r"(?<!\w)(?:do\s+not|don't|dont|never|without)\s+(?:change|edit|modify|"
-    r"touch|write|delete|remove|run)(?![\w-])",
+    r"(?<!\w)(?:(?:do\s+not|don't|dont|never|without)\s+(?:change|edit|"
+    r"modify|touch|write|delete|remove|run)|"
+    # Spanish read-only / negation guards.
+    r"no\s+(?:cambies|modifiques|edites|toques|escribas|borres|elimines|"
+    r"ejecutes|corras)|sin\s+(?:modificar|editar|cambiar|tocar)|"
+    r"s[oó]lo\s+explica)(?![\w-])",
     re.IGNORECASE,
 )
 # Explicit multi-step / architecture phrasing.
@@ -270,16 +298,16 @@ def _apply_semantic_route(semantic_route: str, *, has_mutation: bool,
 
     * ``how`` is a read-only side channel (handled by the existing ``/how``
       overlay), not a resolved route -- map it to ``ask``.
-    * A mutating route (``task``/``auto``) with no detected mutation intent is
-      demoted to ``ask``.
     * The ``<=14b`` deterministic band never promotes an ambiguous prompt to
       ``auto`` without explicit multi-file/architecture intent.
+    * A confident ``task``/``auto`` is NOT demoted to ``ask`` merely because the
+      English mutation regexes missed a phrasing (e.g. a Spanish imperative):
+      the Tier-1 guards have already caught questions, hypotheticals and
+      explicitly read-only prompts, so the semantic verdict is trusted here.
     """
     route = semantic_route
     adjusted = False
     if route == "how":
-        route, adjusted = "ask", True
-    if route in _MUTATING_ROUTES and not has_mutation:
         route, adjusted = "ask", True
     if route == "auto" and strictness == "deterministic":
         strong_multi = _complex_scaffold(text) or bool(_MULTI_STEP_RE.search(low))
@@ -363,6 +391,23 @@ def route_intent(
             router_backend="deterministic",
         )
     low = text.lower()
+
+    # 0. Explicit leading slash commands (Tier 1, 0 ms). The user already named
+    # the route, so never consult the semantic router. ``/how`` is a read-only
+    # side channel, not a resolved route: it maps to ``ask``.
+    slash = _SLASH_COMMAND_RE.match(text)
+    if slash:
+        command = slash.group(1).lower()
+        return _decision(
+            pinned_mode=pinned,
+            resolved_route="ask" if command == "how" else command,
+            confidence=1.0,
+            band=band,
+            strictness=strictness,
+            reason=f"explicit /{command} command",
+            previous_route=previous_route,
+            router_backend="deterministic",
+        )
 
     # 1. Read-only hypothetical/interrogative guard: never mutate or write
     # PLAN.md on a question.
