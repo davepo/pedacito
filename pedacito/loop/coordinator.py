@@ -75,6 +75,7 @@ from .phases.repair import (
     _NOOP_EDIT_RETRY_NOTE,
     _NOOP_EDIT_RETRY_NOTE_MOVE,
     _NOOP_EVIDENCE_RETRY_NOTE,
+    _CREATE_FILE_RETRY_NOTE,
 )
 from .phases.verify import (
     _build_procedural_retry_note,
@@ -718,6 +719,27 @@ class RunCoordinator:
             except TypeError:
                 _hint = _eh(task)
             task_for_agent = task + _hint
+            if task != _REMEDIATION_TITLE:
+                # TUI-03: a plain "Create <file>" brief must be framed as a
+                # creation, or the model emits a SEARCH/REPLACE block against a
+                # path that does not exist yet and the task fails with
+                # "no edit matched". Name the new files and the empty-SEARCH /
+                # write-tool form once, up front.
+                try:
+                    from .. import verify as _verify_mod
+                    _creations = _verify_mod.create_targets(task)
+                except Exception:
+                    _creations = []
+                if _creations:
+                    task_for_agent += (
+                        "\n\nCREATE-NEW-FILE GUIDANCE\n"
+                        "This task creates new file(s): "
+                        + ", ".join(f"`{t}`" for t in _creations[:6])
+                        + ". A brand-new file is created with an EMPTY SEARCH "
+                        "section (nothing between `<<<<<<< SEARCH` and "
+                        "`=======`) and the full contents in REPLACE, or with "
+                        "the `write` tool. Never fabricate SEARCH text for a "
+                        "path that does not exist yet.")
             if goal:
                 task_for_agent = (
                     "ORIGINAL USER GOAL (background -- the CURRENT TASK below is "
@@ -915,6 +937,28 @@ class RunCoordinator:
             # OR a gather-phase mutation); `applied` alone (any edit Result.ok)
             # would drop gather-only runs from the done path.
             if not getattr(tr, "settled", tr.applied) or not (ok_edits or tr.changed):
+                if task != _REMEDIATION_TITLE:
+                    # TUI-03: a "Create <new file>" brief that emitted a normal
+                    # SEARCH/REPLACE block against a not-yet-existing path lands
+                    # here with zero applied edits. Retry once with the empty-
+                    # SEARCH creation form spelled out, instead of failing the
+                    # task over a guidance gap.
+                    creation_miss = [
+                        r.file for r in tr.results
+                        if not r.ok and "does not exist yet" in (r.message or "")]
+                    if creation_miss:
+                        tries = retried.get(task, 0)
+                        if tries < _MAX_TASK_RETRIES:
+                            retried[task] = tries + 1
+                            retry_note[:] = [_CREATE_FILE_RETRY_NOTE]
+                            print("  [task targeted a file that does not exist "
+                                  "yet -- retrying with empty-SEARCH creation "
+                                  "guidance]", file=sys.stderr)
+                            workspace.log_event(
+                                root, "task targeted non-existent file(s) "
+                                      f"{', '.join(sorted(set(creation_miss))[:6])};"
+                                      " retrying with creation guidance", "WARN")
+                            continue
                 if task != _REMEDIATION_TITLE and _loop_attr("_declares_incomplete", _declares_incomplete)(tr.reply):
                     # A reply describing work still required is never a no-op,
                     # even if it incidentally contains "already". The deferred

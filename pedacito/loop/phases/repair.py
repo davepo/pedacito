@@ -72,6 +72,16 @@ _NOOP_EVIDENCE_RETRY_NOTE = (
     "READ proves it -- write exactly `No changes: <reason>` as your first "
     "line, citing what you read.")
 
+_CREATE_FILE_RETRY_NOTE = (
+    "### RETRY -- THE FILE YOU TRIED TO EDIT DOES NOT EXIST YET\n"
+    "This task asks to CREATE a new file, but your previous attempt emitted "
+    "a normal SEARCH/REPLACE block against a path that does not exist yet, "
+    "so nothing was written. A brand-new file is created with an EMPTY "
+    "SEARCH section (nothing between `<<<<<<< SEARCH` and `=======`), with "
+    "the full file contents in REPLACE -- or with the `write` tool. Never "
+    "fabricate SEARCH text for a path that does not exist yet. Emit the "
+    "empty-SEARCH creation block (or `write`) now.")
+
 __all__ = [
     "_MAX_TASK_RETRIES",
     "_EMPTY_REPORT_RETRY_NOTE",
@@ -79,4 +89,5 @@ __all__ = [
     "_NOOP_EDIT_RETRY_NOTE",
     "_NOOP_EDIT_RETRY_NOTE_MOVE",
     "_NOOP_EVIDENCE_RETRY_NOTE",
+    "_CREATE_FILE_RETRY_NOTE",
 ]
