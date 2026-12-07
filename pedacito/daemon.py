@@ -1606,7 +1606,11 @@ class DaemonServer:
                 ws.rate_limit_apply = bool(apply_)
                 ws.auto_resume_rate_limits = bool(
                     getattr(cfg, "auto_resume_rate_limits", False))
-                ws.state = "paused_rate_limit"
+                # Publish the paused WAL and its id BEFORE flipping the state:
+                # observers (tests, `agents list`, the cooldown watcher) treat
+                # `paused_rate_limit` as the signal that both are already in
+                # place, so setting it first exposes a half-written pause.
+                ws.journal_wal_id = ""
                 try:
                     from .journal import TaskJournal
                     journal = TaskJournal(
@@ -1622,6 +1626,10 @@ class DaemonServer:
                 except _DAEMON_BEST_EFFORT_ERRORS as exc:
                     logger.debug("Could not record rate-limit pause: %s", exc)
                     pass
+                # The cooldown watcher claims sessions under `self._lock`, so
+                # publish the state the same way to keep the claim coherent.
+                with self._lock:
+                    ws.state = "paused_rate_limit"
             else:
                 ws.state = "failed" if ws.background else "idle"
             ws.progress = {"phase": "failed", "step": 0, "max_steps": 0}
