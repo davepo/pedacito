@@ -1341,7 +1341,8 @@ tarea y corre por el ciclo normal de recolección/edición/verificación. `/crea
 la persona Builder en cada tarea, `auto` (el valor por defecto) detecta las tareas de diseño,
 `off` mantiene ediciones quirúrgicas en todas partes; `/verify` controla el comando de verificación posterior a la edición
 (consulta [los tres niveles](#los-tres-niveles-de-verificación-tal-como-se-entregan));
-`/status` muestra el estado actual.
+`/status` muestra el estado actual, incluido el enrutador semántico (activo o no, backend,
+modelo, umbral, estado del paquete) y la última decisión de enrutamiento.
 
 ### SessionStore, ramas y reanudación
 
@@ -2016,7 +2017,10 @@ aplicado globalmente o a un perfil), **MCP Servers** (agrega, edita, prueba, hab
 confía y elimina servidores `[mcp_servers.<name>]` con nombre) y **Raw file /
 reset**. Sin ninguna configuración, un formulario de primer uso (con *Find servers* para LM
 Studio/Ollama) construye una. Los ajustes de ejecución de la configuración de un proyecto siguen ignorados
-hasta que confíes en ella (*Review & trust…*, lo mismo que `pedacito trust`).
+hasta que confíes en ella (*Review & trust…*, lo mismo que `pedacito trust`). La tarjeta
+**Enrutador semántico (CPU, opcional)** al inicio de **Todos los ajustes** activa el
+enrutador semántico en CPU, elige su modelo y ajusta su umbral, y muestra si
+`pedacito[router]` está instalado; consulta [el enrutador semántico en CPU](CONFIG.md#enrutador-semántico-opcional-en-cpu-semantic_router_).
 
 Cómo se mantiene seguro: rechaza las peticiones con `Host`/`Origin` ajenos, acepta
 solo `POST` en JSON, envía una Content-Security-Policy estricta y sirve los archivos de un proyecto

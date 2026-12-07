@@ -332,6 +332,38 @@ def route_intent(
     semantic_router_model: str | None = None,
     semantic_router_threshold: float | None = None,
 ) -> IntentRouteDecision:
+    """Resolve one unified-chat prompt and record its routing telemetry.
+
+    The decision is computed by :func:`_resolve_intent`; the bounded router
+    snapshot is then kept on ``cfg._last_router_telemetry`` so the status line,
+    the prompt report and the execution trace can show what routed the turn.
+    """
+    decision = _resolve_intent(
+        prompt, root, cfg, pinned_mode=pinned_mode,
+        previous_route=previous_route,
+        semantic_router_enabled=semantic_router_enabled,
+        semantic_router_model=semantic_router_model,
+        semantic_router_threshold=semantic_router_threshold)
+    try:
+        from . import hybrid_routing
+        cfg._last_router_telemetry = hybrid_routing.routing_snapshot(
+            decision.to_dict(), route=decision.resolved_route)
+    except Exception:
+        pass
+    return decision
+
+
+def _resolve_intent(
+    prompt: str,
+    root: Path | None,
+    cfg,
+    *,
+    pinned_mode: str = "auto-route",
+    previous_route: str = "",
+    semantic_router_enabled: bool | None = None,
+    semantic_router_model: str | None = None,
+    semantic_router_threshold: float | None = None,
+) -> IntentRouteDecision:
     """Resolve one unified-chat prompt into an :class:`IntentRouteDecision`.
 
     Explicit pins are respected directly. In ``auto-route`` a deterministic,

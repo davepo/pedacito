@@ -156,6 +156,21 @@ def _coerce(name: str, value, path: Path | None = None):
                 f"{where}{name} must be greater than 0 and at most 1, "
                 f"got {value!r}")
         return float(value)
+    if name == "semantic_router_threshold":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ConfigError(
+                f"{where}{name} must be a number from 0.0 to 1.0, "
+                f"got {value!r}")
+        return min(1.0, max(0.0, float(value)))
+    if name == "semantic_router_model":
+        if not isinstance(value, str):
+            raise ConfigError(f"{where}{name} must be a model id string, "
+                              f"got {value!r}")
+        from .. import semantic_router as semantic_router_mod
+        text = value.strip()
+        if not text:
+            return semantic_router_mod.DEFAULT_ROUTER_MODEL
+        return semantic_router_mod.ROUTER_MODEL_ALIASES.get(text, text)
     if name == "max_parallel_sessions":
         if isinstance(value, bool) or not isinstance(value, int) \
                 or not 1 <= value <= 16:

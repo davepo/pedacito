@@ -97,11 +97,37 @@ function toggle(set, id) {
   emit();
 }
 
+// Semantic-routing telemetry (WP-8303): which router backend ran, the route or
+// specialty it picked, its confidence, CPU latency and any fallback reason.
+// Read from the run's routing block or a span payload; null when there is none.
+function routingCard(r, compact) {
+  if (!r || typeof r !== 'object' || !Object.keys(r).length) return null;
+  const conf = r.confidence != null ? Number(r.confidence).toFixed(2) : '\u2014';
+  const lat = r.latency_ms != null ? Number(r.latency_ms).toFixed(1) + ' ms' : '\u2014';
+  const body = html`<div class="tr-meta mono">
+      <span>${tt('router', 'router')} ${r.backend || 'heuristic'}</span>
+      ${r.model ? html`<span>${r.model}</span>` : null}
+      ${r.route ? html`<span>${tt('route', 'route')} ${r.route}</span>` : null}
+      ${r.specialty ? html`<span>${tt('specialty', 'specialty')} ${r.specialty}</span>` : null}
+      <span>${tt('confidence', 'confidence')} ${conf}</span>
+      <span>${tt('latency', 'CPU latency')} ${lat}</span>
+      ${r.fallback_reason ? html`<span>${tt('fallback', 'fallback')} ${r.fallback_reason}</span>` : null}
+    </div>`;
+  if (compact) return html`<div class="tr-routing-line">${body}</div>`;
+  return html`
+    <section class="tr-card tr-routing" aria-label=${tt('routing', 'Semantic routing')}>
+      <h4>${tt('routing', 'Semantic routing')}</h4>
+      ${body}
+    </section>`;
+}
+
 function spanDetail(span) {
   const text = payloadText(span.payload);
+  const routed = span.payload && (span.payload.routing || span.payload.router);
   return html`
     <div class="tr-detail">
       ${span.summary ? html`<div class="tr-summary">${span.summary}</div>` : null}
+      ${routingCard(routed, true)}
       <div class="tr-meta mono">
         <span>${tt('span_id', 'span')} ${short(span.span_id, 16)}</span>
         ${span.turn_index != null ? html`<span>${tt('turn', 'turn')} ${span.turn_index}</span>` : null}
@@ -373,6 +399,7 @@ function TraceView() {
         ${!d && !t.loading ? html`<div class=${t.error ? 'note-box err' : 'tip'}>${t.error || tt('empty', 'No run recorded yet. Run a Task or Auto job and its trace appears here live.')}</div>` : null}
         ${d ? html`
           ${runSummary(d)}
+          ${routingCard(d.routing)}
           ${autopsyCard(d)}
           ${promptTable(promptRows)}
           ${schemaList(schema)}

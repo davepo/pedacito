@@ -96,6 +96,8 @@ _TIMELINE_FIELDS = (
     "prefix_hash", "prefix_message_count", "model", "provider", "site",
     "finish", "reason", "decision", "kinds", "run_id", "section_count",
     "schema_actions",
+    "router_backend", "router_model", "router_route", "router_specialty",
+    "router_confidence", "router_latency_ms", "router_fallback_reason",
 )
 
 _NEXT_STEPS = {

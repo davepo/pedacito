@@ -2237,6 +2237,47 @@
   }
 
   // ----- all settings ----------------------------------------------------------------
+  // Optional CPU semantic router (pedacito[router]): an enable switch, the
+  // model picker, the confidence threshold, and whether the package is
+  // installed. Each change goes through the same validated /api/settings/set
+  // path as every other user setting.
+  function routerCard(d) {
+    var sr = (d && d.semantic_router) || {};
+    var saveRouter = function (changes) {
+      save({ file: 'user', profile: null, changes: changes, removes: [] }, '/api/settings/set',
+        t('settings.router.saved', null, 'Semantic router settings saved.'));
+    };
+    var chk = h('input', { type: 'checkbox', checked: !!sr.enabled,
+      onchange: function (e) { saveRouter({ semantic_router_enabled: !!e.target.checked }); } });
+    var models = (sr.models || []).slice();
+    if (sr.model && models.indexOf(sr.model) < 0) models.unshift(sr.model);
+    var sel = h('select', { class: 'small', title: t('settings.router.model_hint', null, 'Model2vec weights used by the router.'),
+      onchange: function (e) { saveRouter({ semantic_router_model: e.target.value }); } },
+      models.map(function (m) { return h('option', { value: m, text: m }); }));
+    sel.value = sr.model || '';
+    var thr = h('input', { type: 'number', min: '0', max: '1', step: '0.05', class: 'small', style: 'width:5em',
+      value: String(sr.threshold != null ? sr.threshold : 0.65),
+      title: t('settings.router.threshold_hint', null, 'Minimum confidence (0.0 to 1.0) for a semantic verdict to win.'),
+      onchange: function (e) {
+        var v = Number(e.target.value);
+        if (!isFinite(v)) { e.target.value = String(sr.threshold != null ? sr.threshold : 0.65); return; }
+        saveRouter({ semantic_router_threshold: Math.min(1, Math.max(0, v)) });
+      } });
+    var pkg = sr.router_available
+      ? h('span', { class: 'badge', text: t('settings.router.installed', null, 'package installed') })
+      : h('span', { class: 'badge', text: t('settings.router.missing', null, 'package not installed') + ' \u2014 ' + (sr.install_hint || "pip install 'pedacito[router]'") });
+    return h('section', { class: 'note-box', style: 'margin:0 0 10px' },
+      h('div', { class: 'row small-text', style: 'gap:8px;flex-wrap:wrap;align-items:center' },
+        h('b', { text: t('settings.router.title', null, 'Semantic router (CPU, optional)') }),
+        pkg),
+      h('div', { class: 'muted small-text', style: 'margin:4px 0 8px',
+        text: t('settings.router.help', null, 'Off by default. When on, a small CPU embedding model helps choose the chat route and specialist tag after the built-in guards. Missing or unsure answers fall back to the heuristic; nothing is sent to a model server.') }),
+      h('div', { class: 'row small-text', style: 'gap:10px;flex-wrap:wrap;align-items:center' },
+        h('label', { class: 'chk' }, chk, ' ', t('settings.router.enabled', null, 'Use the semantic router')),
+        h('span', { class: 'muted', text: t('settings.router.model', null, 'Model') + ':' }), sel,
+        h('span', { class: 'muted', text: t('settings.router.threshold', null, 'Threshold') + ':' }), thr));
+  }
+
   function allTab() {
     var f = file();
     var targets = [['', 'Global (every profile)']].concat(Object.keys(f.profiles || {}).sort().map(function (n) { return [n, 'Profile: ' + n]; }));
@@ -2287,7 +2328,7 @@
       X.focusSearch = false;
       setTimeout(function () { search.focus(); search.select(); }, 30);
     }
-    return h('div', {}, h('div', { class: 'row', style: 'margin-bottom:8px' }, h('span', { class: 'muted', text: 'Apply to:' }), targetSel, search, saveBtn),
+    return h('div', {}, routerCard(X.data), h('div', { class: 'row', style: 'margin-bottom:8px' }, h('span', { class: 'muted', text: 'Apply to:' }), targetSel, search, saveBtn),
       h('div', { class: 'muted small-text', style: 'margin-bottom:6px', text: X.target
         ? 'A blank box means "not set here" \u2014 the profile inherits the universal value the control names (the badge on the right says where each value comes from). Clearing a box removes the override from the file.'
         : 'Universal settings always show the value that applies (the file\u0027s own value, else the effective one, else the built-in default \u2014 the badge on the right says which). Clearing a box removes the key from the file and restores the default.' }), holder);

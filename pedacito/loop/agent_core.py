@@ -295,12 +295,19 @@ class Agent:
             actions = tools_mod.schema_action_names(schema_for(self.cfg))
         except Exception:
             actions = ()
+        router: dict = {}
+        try:
+            from .. import hybrid_routing
+            router = hybrid_routing.last_routing(self.cfg)
+        except Exception:
+            router = {}
         self._prompt_prev = prompt_inspect_mod.current_capture()
         self._prompt_capture = prompt_inspect_mod.begin_capture(
             model=str(getattr(self.cfg, "model", "") or ""),
             root=root,
             session_id=session_id,
             schema_actions=actions,
+            router=router,
         )
 
     def _prompt_rest(self) -> None:

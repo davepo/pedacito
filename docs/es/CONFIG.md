@@ -1311,6 +1311,62 @@ Los servidores locales nunca se limitan con estos ajustes.
 |---|---|---|---|
 | `unified_chat_default_mode` | `"auto-route"` | `"auto-route"`, `"ask"`, `"task"`, `"auto"`, `"plan"` | Modo inicial del compositor de chat unificado. `auto-route` deja que el enrutador de intención elija por mensaje; cualquier otro valor fija el modo hasta que lo cambies. |
 
+## Enrutador semántico opcional en CPU (`semantic_router_*`)
+
+El chat unificado elige una ruta (`ask`, `task`, `auto` o `plan`) y la delegación elige
+una etiqueta de especialista con reglas deterministas por palabras clave, sin llamar a
+ningún modelo. El enrutador semántico opcional puede afinar ambas decisiones con un
+pequeño modelo de embeddings estático ([model2vec](https://github.com/MinishLab/model2vec))
+que corre en la CPU. Está **desactivado por defecto**, nunca llama a un servidor de
+modelos y necesita el extra opcional:
+
+```bash
+pip install 'pedacito[router]'      # model2vec + numpy, solo CPU
+```
+
+| Clave | Valor por defecto | Valores permitidos | Qué hace |
+|---|---|---|---|
+| `semantic_router_enabled` | `false` | `true`, `false` | Activa el enrutador semántico. Desactivado, el enrutamiento heurístico sigue exactamente igual. |
+| `semantic_router_model` | `"minishlab/potion-multilingual-128M"` | `"minishlab/potion-multilingual-128M"` (bilingüe EN/ES), `"minishlab/potion-base-8M"`, `"minishlab/blink-8M"` (solo inglés). También se aceptan los nombres cortos `potion-base-8M` y `blink-8M`. | Los pesos model2vec que se cargan. Los modelos de 8M son más pequeños, para CPU con poca RAM. |
+| `semantic_router_threshold` | `0.65` | un número de `0.0` a `1.0`; los valores fuera de rango se ajustan a ese intervalo | Confianza mínima para que un veredicto semántico gane al heurístico. Valores más bajos enrutan más avisos semánticamente y cometen más errores. |
+
+```toml
+[universal]
+semantic_router_enabled = true
+semantic_router_model = "minishlab/potion-multilingual-128M"
+semantic_router_threshold = 0.65
+```
+
+Cómo se enruta un aviso:
+
+- **Nivel 1, determinista (0 ms).** Los modos fijados explícitamente, los avisos vacíos,
+  las preguntas e hipótesis, las peticiones explícitas de planificación y la redacción
+  explícitamente de solo lectura siempre ganan. Para ellos no se consulta el enrutador
+  semántico.
+- **Nivel 2, semántico (unos 2 ms en CPU).** El modelo puntúa el aviso. Un veredicto por
+  debajo de `semantic_router_threshold` se ignora.
+- **Nivel 3, respaldo heurístico.** Decide el heurístico existente cuando la función está
+  desactivada, falta el paquete, los pesos no están en la caché local o la respuesta es
+  dudosa.
+
+El enrutador solo restringe hacia solo lectura: un `auto` semántico sin intención de
+varios pasos ni de arquitectura se degrada, y los demás mínimos de seguridad siguen
+vigentes. Las etiquetas de especialista son orientativas. Un veredicto semántico puede
+ajustar la puntuación de la etiqueta, pero nunca fuerza un perfil, y
+`auto_route_allow_hosted` sigue decidiendo si se puede elegir un perfil alojado.
+
+Los pesos se leen solo desde la caché local de Hugging Face (`local_files_only`), así que
+el enrutamiento nunca usa la red. Si los pesos todavía no están en caché, el enrutador
+vuelve al heurístico. El asistente de configuración ofrece precargarlos, con tu
+confirmación.
+
+**Telemetría.** El `/status` de la TUI muestra el estado del enrutador, el backend, el
+modelo, el umbral, el estado del paquete y la última decisión: ruta, especialidad,
+confianza, latencia de CPU en milisegundos y motivo del respaldo. Cada informe de prompt
+registra los mismos campos, y el Inspector de trazas de la GUI los muestra para la
+ejecución. En la GUI, **Configuración → Todos los ajustes** tiene el interruptor, el selector de
+modelo y el umbral, e indica si `pedacito[router]` está instalado.
+
 ## Referencia de configuración
 
 `pedacito config` lista cada ajuste con su valor y origen; `pedacito

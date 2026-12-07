@@ -850,6 +850,22 @@ class Config:
     # --auto-route run cannot silently start spending money. Set true to opt
     # into routing across every configured profile, local or hosted.
     auto_route_allow_hosted: bool = False
+    # Optional CPU semantic router (install `pedacito[router]`). Off by default.
+    # When on, unified-chat routing and specialty delegation consult a tiny
+    # static-embedding model after the deterministic Tier-1 guards (pins,
+    # questions, explicit plans, read-only wording). A missing package, a load
+    # failure, or a low-confidence answer falls back to the heuristic router,
+    # so routing never breaks. Routing runs on the CPU and never calls a server.
+    semantic_router_enabled: bool = False
+    # The model2vec weights the router loads. The default is bilingual (English
+    # and Spanish). "minishlab/potion-base-8M" and "minishlab/blink-8M" are
+    # smaller, English-only models for very low-RAM CPUs. Aliases such as
+    # "potion-base-8M" are accepted.
+    semantic_router_model: str = "minishlab/potion-multilingual-128M"
+    # Minimum confidence, from 0.0 to 1.0, for a semantic verdict to win over the
+    # heuristic. Out-of-range values are clamped. Lower values route more prompts
+    # semantically and make more mistakes.
+    semantic_router_threshold: float = 0.65
     # Preset tier ("tiny", "small", "medium", "large", "hosted") for a run
     # with no profile selected; profiles carry their own `tier` key.
     tier: str = ""

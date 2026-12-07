@@ -1318,7 +1318,8 @@ task and runs through the normal gather/edit/verify loop. `/creative on` forces
 the Builder persona for every task, `auto` (the default) detects design tasks,
 `off` keeps surgical edits everywhere; `/verify` controls the post-edit
 verification command (see [the three tiers](#the-three-verification-tiers-as-shipped));
-`/status` shows the current state.
+`/status` shows the current state, including the semantic router (on or off,
+backend, model, threshold, package status) and the last routing decision.
 
 ### SessionStore, branching and resume
 
@@ -1986,7 +1987,10 @@ applied globally or to one profile), **MCP Servers** (add, edit, test, enable,
 trust and delete named `[mcp_servers.<name>]` servers), and **Raw file /
 reset**. With no config at all, a first-run form (with *Find servers* for LM
 Studio/Ollama) builds one. A project config's execution settings stay ignored
-until you trust it (*Review & trust…*, the same as `pedacito trust`).
+until you trust it (*Review & trust…*, the same as `pedacito trust`). The
+**Semantic router (CPU, optional)** card at the top of **All settings** turns the
+CPU semantic router on, picks its model and sets its threshold, and shows whether
+`pedacito[router]` is installed; see [the CPU semantic router](CONFIG.md#optional-cpu-semantic-router-semantic_router_).
 
 How it stays safe: it refuses requests with a foreign `Host`/`Origin`, accepts
 only JSON `POST`s, sends a strict Content-Security-Policy, and serves a project's

@@ -138,6 +138,25 @@ FIELD_META: dict[str, FieldMeta] = {
         description="The model id the architect runs on. Selecting a model "
                     "different from the editor arms hybrid routing; an empty "
                     "value or the editor's own model keeps single-model runs."),
+    "semantic_router_enabled": FieldMeta(
+        label="Semantic Router (CPU, optional)",
+        description="Let a tiny static-embedding model (model2vec) on the CPU "
+                    "help pick the unified-chat route and the specialist tag "
+                    "after the deterministic guards. Needs the optional "
+                    "package: pip install 'pedacito[router]'. Missing or "
+                    "unsure answers fall back to the built-in heuristic, and "
+                    "nothing is sent to a model server."),
+    "semantic_router_model": FieldMeta(
+        label="Semantic Router Model",
+        description="The model2vec weights the router loads. The default "
+                    "multilingual 128M model handles English and Spanish; the "
+                    "8M models are smaller and English-only, for low-RAM CPUs. "
+                    "Changing it reloads the router on the next prompt."),
+    "semantic_router_threshold": FieldMeta(
+        label="Semantic Router Confidence Threshold",
+        description="Minimum confidence from 0.0 to 1.0 for a semantic verdict "
+                    "to win over the heuristic. Higher is more conservative; "
+                    "values outside the range are clamped."),
     "enable_prompt_cache": FieldMeta(
         label="Enable Local Server KV Prompt Caching (cache_prompt)",
         description="On self-hosted llama.cpp-style servers, add the "
@@ -247,6 +266,9 @@ def _choices(name: str) -> list[str] | None:
         return ["quote", "anchor"]
     if name == "tier":
         return ["", *config_mod.PRESET_TIERS]
+    if name == "semantic_router_model":
+        from .. import semantic_router as semantic_router_mod
+        return list(semantic_router_mod.SUPPORTED_ROUTER_MODELS)
     if name in ("k_cache_quant", "v_cache_quant"):
         return ["", *config_mod._KV_QUANT_BITS]
     return None

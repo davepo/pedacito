@@ -682,6 +682,15 @@ interface_lock = true
 # notify_webhook_url = ""               # execution setting: user config only
 # notify_webhook_events = ["done", "failed", "permission", "budget"]
 
+# Optional CPU semantic router. Off by default. It needs the extra package:
+#   pip install 'pedacito[router]'
+# When on, a small static-embedding model helps pick the chat route and the
+# specialist tag after the built-in guards. A missing package or an unsure
+# answer (below semantic_router_threshold) falls back to the heuristic router.
+# semantic_router_enabled = false
+# semantic_router_model = "minishlab/potion-multilingual-128M"   # or potion-base-8M, blink-8M (English only)
+# semantic_router_threshold = 0.65
+
 # Local scheduler (`pedacito schedule`) and file watcher (`pedacito watch`).
 # Both RUN `pedacito ask` for you (worktree-isolated, D14 sandbox-gated and
 # budget-capped). Configure them with the CLI (`pdc schedule add`, `pdc watch`):

@@ -34,6 +34,7 @@ from . import fileio
 from . import prompt_inspect
 from . import safety, security
 from . import autopsy as autopsy_mod
+from . import hybrid_routing
 
 TRACE_SCHEMA_VERSION = 1
 
@@ -85,6 +86,8 @@ class ExecutionTrace:
     prompt_sections: tuple[dict[str, Any], ...]
     schema_actions: tuple[str, ...]
     spans: tuple[TraceSpan, ...]
+    # Semantic-routing telemetry of the run ({} when no router ran).
+    routing: dict[str, Any] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +268,10 @@ def _span_summary(ev: dict, kind: str) -> str:
             return _bounded(ev["category"])
         return _bounded(str(ev.get("gate") or ev.get("kind") or "gate"))
     if kind == "prompt":
-        return _bounded(f"{_as_int(ev.get('section_count'))} sections")
+        text = f"{_as_int(ev.get('section_count'))} sections"
+        if ev.get("router_backend"):
+            text += f" \u00b7 router {ev['router_backend']}"
+        return _bounded(text)
     if kind == "compaction":
         return _bounded(str(ev.get("field") or ev.get("kind") or "compaction"))
     return ""
@@ -363,6 +369,37 @@ def _prompt_meta(report):
     }
 
 
+def _event_routing(ev: dict) -> dict:
+    """Routing telemetry carried as flat `router_*` scalars on a timeline event
+    (a `prompt_report` event, or any event that routed a turn); {} otherwise."""
+    if not (ev.get("router_backend") or ev.get("router_route")):
+        return {}
+    telemetry = {
+        "router_backend": ev.get("router_backend"),
+        "router_model": ev.get("router_model"),
+        "router_confidence": ev.get("router_confidence"),
+        "router_latency_ms": ev.get("router_latency_ms"),
+        "router_fallback_reason": ev.get("router_fallback_reason"),
+        "specialty": ev.get("router_specialty"),
+    }
+    return prompt_inspect.router_meta(hybrid_routing.routing_snapshot(
+        telemetry, route=str(ev.get("router_route") or "")))
+
+
+def _routing_meta(events, report) -> dict:
+    """The run's routing record: the latest routing-carrying event wins over
+    the saved prompt report's block. Bounded and redacted; {} when no router
+    ran."""
+    found: dict = {}
+    if report is not None and report.router:
+        found = prompt_inspect.router_meta(report.router)
+    for ev in events:
+        block = _event_routing(ev)
+        if block:
+            found = block
+    return found
+
+
 def _autopsy_span(result, run_key: str, root_id: str, index: int,
                   total_ms: float) -> TraceSpan:
     category = str(result.category or "unknown")
@@ -382,7 +419,8 @@ def _autopsy_span(result, run_key: str, root_id: str, index: int,
     )
 
 
-def _build_spans(events, result, run_key: str, meta: dict | None) -> list[TraceSpan]:
+def _build_spans(events, result, run_key: str, meta: dict | None,
+                 routing: dict | None = None) -> list[TraceSpan]:
     ordered = sorted(events, key=lambda e: (_as_float(e.get("t")),
                                             _as_int(e.get("seq"))))
     base_t = _as_float(ordered[0].get("t"))
@@ -401,7 +439,8 @@ def _build_spans(events, result, run_key: str, meta: dict | None) -> list[TraceS
         duration_ms=total_ms,
         status="error" if result.category != "unknown" else "ok",
         summary=_bounded(result.category),
-        payload={"event_count": len(ordered)},
+        payload={"event_count": len(ordered),
+                 **({"routing": routing} if routing else {})},
     )
 
     # Children in monotonic order, so each span's duration is the gap to the
@@ -495,6 +534,7 @@ def build_execution_trace(root: Path, *, session_id: str = "",
 
     meta = _prompt_meta(report)
     prefix_hash = meta["prefix_hash"] if meta else ""
+    routing = _routing_meta(events, report)
 
     # Every string field of the trace is redacted/bounded, including the
     # session/run-id fallbacks (which can carry a caller-supplied value when no
@@ -517,9 +557,10 @@ def build_execution_trace(root: Path, *, session_id: str = "",
             prompt_sections=meta["sections"] if meta else (),
             schema_actions=meta["schema_actions"] if meta else (),
             spans=(),
+            routing=routing,
         )
 
-    spans = _filter_spans(_build_spans(events, result, run_key, meta),
+    spans = _filter_spans(_build_spans(events, result, run_key, meta, routing),
                           search, kind_filter)
     model, provider = _model_provider(events, report)
     return ExecutionTrace(
@@ -537,6 +578,7 @@ def build_execution_trace(root: Path, *, session_id: str = "",
         prompt_sections=meta["sections"] if meta else (),
         schema_actions=meta["schema_actions"] if meta else (),
         spans=tuple(spans),
+        routing=routing,
     )
 
 
@@ -653,5 +695,6 @@ def trace_to_dict(trace: ExecutionTrace) -> dict[str, Any]:
         "autopsy_next_steps": list(trace.autopsy_next_steps),
         "prompt_sections": list(trace.prompt_sections),
         "schema_actions": list(trace.schema_actions),
+        "routing": dict(trace.routing),
         "spans": [_span_to_dict(s) for s in trace.spans],
     }

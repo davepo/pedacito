@@ -97,9 +97,11 @@ def test_dataclasses_are_frozen_and_keep_the_exact_fields():
     assert [f.name for f in dataclasses.fields(prompt_inspect.PromptSection)] == [
         "name", "ordinal", "token_count", "count_method", "content_hash",
         "disposition", "reason"]
+    # `router` (WP-8303) is the one optional, trailing addition: it defaults to
+    # an empty dict, so every positional constructor above keeps working.
     assert [f.name for f in dataclasses.fields(prompt_inspect.PromptReport)] == [
         "version", "run_id", "model", "sections", "prefix_message_count",
-        "prefix_hash", "schema_actions", "pruned"]
+        "prefix_hash", "schema_actions", "pruned", "router"]
     section = prompt_inspect.PromptSection(
         "s", 0, 1, "estimate:chars-div-3.6", "h", "kept", "")
     report = prompt_inspect.PromptReport(
