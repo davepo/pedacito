@@ -101,8 +101,16 @@ def _isolate_environment(tmp_path, tmp_path_factory, monkeypatch):
     # Clear thread-local auto-classifier taint between tests so xdist workers
     # never leak injection taint into subsequent unrelated tests.
     from pedacito import auto_classifier
+    from pedacito import security as security_mod
     auto_classifier.clear_session_taint()
+    # The permission broker is a process-wide global installed by the TUI, the
+    # GUI and RPC. Snapshot and restore it so one test's (possibly unclosed)
+    # session can never make later tests in the same xdist worker see a live
+    # human-in-the-loop broker: that silently flips the tool schema (adds
+    # `run`) and turns refusals into "[PERMISSION DENIED BY USER: ...]".
+    previous_permission_hook = security_mod.permission_handler()
     try:
         yield
     finally:
+        security_mod.install_permission_hook(previous_permission_hook)
         auto_classifier.clear_session_taint()
