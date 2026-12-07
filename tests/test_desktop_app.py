@@ -434,7 +434,6 @@ def test_tier2_find_app_mode_browser_macos(monkeypatch):
     from pedacito.gui import desktop
 
     monkeypatch.setattr(desktop.sys, "platform", "darwin")
-    real_isfile = desktop.os.path.isfile
 
     def fake_isfile(path):
         return path == "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
