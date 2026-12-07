@@ -2,9 +2,34 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
-## v0.8.2 — 2026-12-06
+## v0.8.3 — 2026-12-06
 
-Release delivering **v0.8.2**: a behavior-preserving decomposition of the v0.8 monoliths into focused packages, plus the reliability, security and cross-platform work that was prepared for v0.8.1. **v0.8.1 was not published separately**; its changes and release notes are consolidated into this entry. Core installs remain pure Python 3.11+, with the same lazy-loading contract for optional voice, trace and WebView modules.
+Release delivering **v0.8.3**, the first published release in this cycle. **v0.8.1 and v0.8.2 were not published separately**: their reliability, security, cross-platform and decomposition work is consolidated into this entry (retained in full below), together with the three-tier routing release. Core installs remain pure Python 3.11+, and every optional backend (semantic router, desktop shell, voice, trace) stays strictly lazy-loaded.
+
+### Optional CPU-Only Semantic Routing (WP-8301)
+
+- **`pedacito[router]`**: an opt-in CPU-only semantic routing backend (`pedacito/semantic_router.py`) built on `model2vec` static embeddings and `numpy`, with **zero GPU VRAM** and no server process. Ships `minishlab/potion-multilingual-128M` (EN/ES) plus `potion-base-8M` and `blink-8M` presets; weights are cached on demand for offline use.
+- **Strict lazy-loading**: importing `pedacito`, `pedacito.cli` or `pedacito.routing_benchmark` never imports `model2vec` or `numpy`; availability uses `find_spec` only, the backend loads on first scored turn, and a missing extra degrades cleanly to the deterministic heuristic router.
+
+### Three-Tier Hybrid Intent & Specialty Delegation Routing (WP-8302)
+
+- **Three-tier router**: Tier 1 deterministic safety/intent gates (`intent_router.py`), Tier 2 advisory semantic routing, and Tier 3 specialty/cost delegation (`hybrid_routing.py`, `roles.py`, `cost_router.py`, `llm/routing.py`). The semantic tier never overrides a safety gate.
+- **Strict advisory boundary**: semantic advice is ignored when `auto_route_allow_hosted = false` would select a hosted band, and read-only prompts and `mode_escalation` decisions keep their deterministic floor, so a model can never silently turn a question into edits or a hosted call.
+
+### Config, GUI Settings, Trace Inspector & TUI Routing Telemetry (WP-8303)
+
+- **Config and GUI Settings**: semantic router model, threshold and enablement are documented settings (EN/ES) in `docs/CONFIG.md`, the generated reference and the GUI Settings pane.
+- **Telemetry parity**: the same bounded routing record (`route`, `specialty`, `backend`, `model`, `confidence`, `latency_ms`, `fallback_reason`) reaches the Trace Inspector, `prompt_inspect` reports and the TUI `/status` line, with EN/ES labels at parity.
+
+### Native Desktop Shell Migration (WP-8304)
+
+- **Direct `PySide6` (`QWebEngineView`) shell**: `pedacito/gui/desktop.py` replaces `pywebview` with a thin, lazy-loaded Qt shell (native context menus, DevTools suppressed outside debug, native clipboard, file pickers, drag-and-drop paths and pop-outs), and `launch_app_mode` refuses any non-loopback or non-HTTP(S) URL.
+- **3-tier launch ladder**: native `PySide6` window → frameless `--app` Chromium-family browser → default browser tab (`--browser` forces the fallback). `pywebview` is fully retired from extras, `pedacito/deps.py` and the EN/ES docs.
+
+### EN/ES Routing A/B Benchmark & Release Gate (WP-8305)
+
+- **Curated 260-prompt EN/ES corpus** (`pedacito/data/routing_benchmark_en_es.json`) and `pedacito/routing_benchmark.py`: a deterministic A/B runner compares the heuristic baseline with the hybrid semantic arm on route, specialty and complexity, reporting overall/EN/ES accuracy, median/p95 CPU latency and the `read_only_violations` / `hosted_guard_violations` safety counters (both must be zero).
+- **Release gate**: `pedacito.evalrun.run_routing_benchmark(...)` exposes the runner lazily, the corpus ships in the wheel, and the version is `0.8.3` in `pyproject.toml`, `pedacito/__init__.py`, `pdc --version` and the changelog.
 
 ### Desktop Shell Migration (WP-8304)
 

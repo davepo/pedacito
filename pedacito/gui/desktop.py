@@ -29,9 +29,11 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import webbrowser
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 __all__ = [
     "find_app_mode_browser",
@@ -134,6 +136,24 @@ _WINDOWS_APP_BROWSERS = (
 
 _WINDOWS_APP_PATH_NAMES = ("msedge", "chrome", "chromium", "brave")
 
+# `--app=<url>` may only ever point at the local GUI: the HTTP server binds a
+# loopback interface, so a non-loopback or non-HTTP URL is refused before a
+# browser process is spawned with it.
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+
+
+def _is_loopback_url(url: str) -> bool:
+    """True when `url` is an http(s) URL on a loopback host."""
+    try:
+        parts = urlsplit(str(url))
+    except (TypeError, ValueError):
+        return False
+    if parts.scheme.lower() not in _ALLOWED_URL_SCHEMES:
+        return False
+    host = (parts.hostname or "").lower()
+    return host in _LOOPBACK_HOSTS
+
 
 def find_app_mode_browser() -> str | None:
     """The first detected Chromium-family browser binary for ``--app`` mode.
@@ -174,6 +194,8 @@ def launch_app_mode(url: str, *, browser: str | None = None) -> bool:
     Uses ``subprocess.Popen(argv, shell=False)``. Returns True when a browser
     was found and spawned, False otherwise. Never raises.
     """
+    if not _is_loopback_url(url):
+        return False
     binary = browser or find_app_mode_browser()
     if not binary:
         return False
@@ -520,6 +542,35 @@ def _write_clipboard_text(text: str) -> bool:
 
 # --- the bridge and window registry -------------------------------------------
 
+def _desktop_page_class(debug: bool):
+    """A ``QWebEnginePage`` subclass that suppresses DevTools when not debugging.
+
+    Imported lazily so this helper is only reached from an actual Qt launch.
+    """
+    from PySide6.QtWebEngineCore import QWebEnginePage
+
+    class _DesktopPage(QWebEnginePage):
+        def triggerAction(self, action, checked=False):  # noqa: N802
+            if not debug and _is_devtools_action(action):
+                return
+            try:
+                super().triggerAction(action, checked)
+            except Exception:
+                pass
+
+    return _DesktopPage
+
+
+def _install_desktop_page(view: Any, *, debug: bool = False) -> None:
+    """Give `view` the DevTools-suppressing page when not in debug mode."""
+    if debug:
+        return
+    try:
+        view.setPage(_desktop_page_class(debug)(view))
+    except Exception:
+        pass
+
+
 def _open_popout(url: str, title: str, *, debug: bool = False) -> bool:
     """Open `url` in a secondary native QWebEngineView window, or False."""
     if not _find_spec("PySide6.QtWebEngineWidgets"):
@@ -534,6 +585,7 @@ def _open_popout(url: str, title: str, *, debug: bool = False) -> bool:
         win.setWindowTitle(title)
         view = QWebEngineView(win)
         win.setCentralWidget(view)
+        _install_desktop_page(view, debug=debug)
         view.setUrl(QUrl(url))
         _enable_native_context_menu(view, debug=debug)
         _WINDOWS.append(win)
@@ -698,7 +750,6 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QIcon
         from PySide6.QtWidgets import QMainWindow
-        from PySide6.QtWebEngineCore import QWebEnginePage
         from PySide6.QtWebEngineWidgets import QWebEngineView
     except Exception as exc:
         _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
@@ -715,18 +766,15 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
         window = QMainWindow()
         window.setWindowTitle("Pedacito")
 
-        class _DesktopPage(QWebEnginePage):
-            def triggerAction(self, action, checked=False):  # noqa: N802
-                if not debug and _is_devtools_action(action):
-                    return
-                try:
-                    super().triggerAction(action, checked)
-                except Exception:
-                    pass
-
         view = QWebEngineView(window)
-        view.setPage(_DesktopPage(view))
+        _install_desktop_page(view, debug=debug)
         window.setCentralWidget(view)
+        # Start serving before the page navigates, so the first request cannot
+        # race a not-yet-running HTTP thread.
+        serve_thread = threading.Thread(target=server.serve_forever,
+                                        name="pedacito-desktop-server",
+                                        daemon=True)
+        serve_thread.start()
         view.setUrl(QUrl(url))
         _enable_native_context_menu(view, debug=debug)
         _WINDOWS.append(window)
@@ -739,11 +787,6 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
         _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
         return "failed"
 
-    import threading
-
-    serve_thread = threading.Thread(target=server.serve_forever,
-                                    name="pedacito-desktop-server", daemon=True)
-    serve_thread.start()
     try:
         app.exec()
     except Exception as exc:

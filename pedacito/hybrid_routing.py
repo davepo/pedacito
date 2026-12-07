@@ -109,11 +109,6 @@ def _map_backend_fallback(reason: str) -> str:
     return "error"
 
 
-def _result_fields(result, names):
-    """Read the dataclass-ish routing result's fields defensively."""
-    return {name: getattr(result, name, "") for name in names}
-
-
 def routing_snapshot(telemetry=None, *, route: str = "") -> dict:
     """A bounded, plain routing record for the status line, prompt reports and
     the execution trace. ``telemetry`` may carry the ``router_*`` keys (as an
