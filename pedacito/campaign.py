@@ -131,6 +131,7 @@ class WorkPackage:
     repair_attempts: int = 0
     escalated: bool = False
     error: str | None = None
+    changed_files: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -153,6 +154,7 @@ class WorkPackage:
             "repair_attempts": int(self.repair_attempts),
             "escalated": bool(self.escalated),
             "error": self.error,
+            "changed_files": list(self.changed_files),
         }
 
     @classmethod
@@ -190,6 +192,7 @@ class WorkPackage:
             repair_attempts=int(data.get("repair_attempts") or 0),
             escalated=bool(data.get("escalated") or False),
             error=data.get("error") or None,
+            changed_files=_list("changed_files"),
         )
 
 
@@ -450,13 +453,82 @@ def default_profile_tier(wp: WorkPackage) -> str:
     return "worker_systems" if coreish else "worker_fast"
 
 
-def default_test_command(wp: WorkPackage) -> str:
-    """A targeted pytest command for the package's modules, e.g.
-    ``python -m pytest tests/test_campaign.py -x -q``."""
+_JS_EXTS = frozenset({
+    ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".html", ".htm",
+})
+
+
+def _detect_language(target_files: list[str], project_root: Path | None
+                     ) -> str:
+    """Best-effort project language from target files and root markers.
+
+    Returns one of ``"js"``, ``"rust"``, ``"go"`` or ``"python"``. Rust/Go
+    markers are unambiguous and win outright; JS/TS is signalled by JS-only
+    targets; everything else is Python (a ``package.json`` *test script* is
+    handled separately in :func:`default_test_command`).
+    """
+    exts = {Path(f).suffix.lower() for f in target_files if Path(f).suffix}
+    if project_root is not None:
+        try:
+            if (project_root / "Cargo.toml").is_file():
+                return "rust"
+            if (project_root / "go.mod").is_file():
+                return "go"
+        except OSError:
+            pass
+    if exts & {".rs"}:
+        return "rust"
+    if exts & {".go"}:
+        return "go"
+    if exts & _JS_EXTS and not exts & {".py"}:
+        return "js"
+    return "python"
+
+
+def _package_test_script(project_root: Path | None) -> bool:
+    """True when ``project_root/package.json`` declares a ``test`` script."""
+    if project_root is None:
+        return False
+    try:
+        pkg_path = project_root / "package.json"
+        if not pkg_path.is_file():
+            return False
+        import json
+        data = json.loads(pkg_path.read_text(encoding="utf-8"))
+        return bool((data.get("scripts") or {}).get("test"))
+    except Exception:
+        return False
+
+
+def default_test_command(target_files, project_root=None) -> str:
+    """A sensible per-language test command for a package's files.
+
+    JS/TS projects get ``npm test`` (when ``package.json`` declares a ``test``
+    script) or ``node --test``; Rust/Go projects get ``cargo test`` /
+    ``go test ./...``; everything else gets a targeted pytest command like
+    ``python -m pytest tests/test_campaign.py -x -q``.
+    """
     from . import testlinks
 
+    targets = [str(f).replace("\\", "/") for f in (target_files or [])
+               if str(f).strip()]
+    root = (Path(project_root).expanduser().resolve()
+            if project_root is not None else None)
+    lang = _detect_language(targets, root)
+
+    if lang == "rust":
+        return "cargo test"
+    if lang == "go":
+        return "go test ./..."
+    if lang == "js":
+        return "npm test" if _package_test_script(root) else "node --test"
+    # No Rust/Go/JS signal from the targets themselves: a package.json test
+    # script still marks a JS/TS project (CAMPAIGN-02).
+    if _package_test_script(root):
+        return "npm test"
+
     test_files: list[str] = []
-    for f in wp.target_files:
+    for f in targets:
         rel = str(f).replace("\\", "/")
         is_test, stem, fam = testlinks.classify(rel)
         if fam != "py":
@@ -605,7 +677,8 @@ def plan_campaign(
         if not wp.profile_tier or wp.profile_tier == "worker_fast":
             wp.profile_tier = default_profile_tier(wp)
         if not wp.test_command:
-            wp.test_command = default_test_command(wp)
+            wp.test_command = default_test_command(wp.target_files,
+                                                   project_root=root)
         wp.mutex_groups = list(wp_groups.get(wp.wp_id, ()))
 
     # Validate the DAG (duplicate ids, unknown deps, cycles) before returning.
@@ -645,6 +718,165 @@ def approve_plan(plan: CampaignPlan) -> CampaignPlan:
     """Approve a campaign plan, unlocking ``CampaignRunner`` execution."""
     plan.approved = True
     return plan
+
+
+# --------------------------------------------------------------------------- #
+# index load/build + real agent executor (CAMPAIGN-01 / CAMPAIGN-03)
+# --------------------------------------------------------------------------- #
+
+def load_or_build_index(root: Path | str, cfg: Any = None) -> Any:
+    """Load the project's SQLite FTS5 ``Index``, or build a static (no-LLM)
+    one when none exists, so ``infer_dependencies`` and mutex inference have
+    real data in production.
+
+    Heavy index construction stays behind this call so ``import pedacito``
+    cold startup is untouched. Returns ``None`` when the index can neither be
+    loaded nor built (the planner then proceeds without index-backed edges).
+    """
+    from . import index as index_mod
+
+    r = Path(root).expanduser().resolve()
+    try:
+        idx = index_mod.Index.load(r)
+        if idx is not None:
+            return idx
+    except Exception:
+        idx = None
+    try:
+        if cfg is None:
+            from .config import Config
+            cfg = Config()
+        return index_mod.build([str(r)], cfg, client=None, summarise=False,
+                               root=r, verbose=False)
+    except Exception:
+        return None
+
+
+def _wp_task_text(wp: WorkPackage, ctx: WPExecutionContext) -> str:
+    """The prompt text one work package turns into a real task turn, folding
+    in its title/description/targets, the completed-dependency handoffs, its
+    micro-facts and its verification command."""
+    parts: list[str] = []
+    title = " ".join(str(wp.title or "").split())
+    description = " ".join(str(wp.description or "").split())
+    if title:
+        parts.append(title)
+    if description and description != title:
+        parts.append(description)
+    if wp.target_files:
+        parts.append("Target files: " + ", ".join(wp.target_files))
+    briefs = [
+        f"- {h.wp_id}: {' '.join(str(h.brief or '').split())}"
+        for h in (ctx.handoffs or ()) if str(h.brief or "").strip()
+    ]
+    if briefs:
+        parts.append("Context from completed dependencies:\n"
+                     + "\n".join(briefs))
+    facts = dict(wp.micro_facts or {})
+    fact_lines = [
+        f"- {key}: {value}" for key, value in sorted(facts.items())
+        if str(value or "").strip()
+    ]
+    if fact_lines:
+        parts.append("Micro-facts:\n" + "\n".join(fact_lines))
+    if wp.test_command:
+        parts.append(f"Verify with: {wp.test_command}")
+    text = "\n\n".join(parts).strip()
+    return text or title or f"work package {wp.wp_id}"
+
+
+def _task_changed_files(tr: Any) -> list[str]:
+    """The files a real task turn changed, from its edit results and the
+    task's own ``changed`` ledger (never empty for a silent no-op)."""
+    changed: list[str] = []
+    for r in (getattr(tr, "results", None) or []):
+        if not getattr(r, "ok", False):
+            continue
+        rel = str(getattr(r, "file", "") or "")
+        if rel:
+            changed.append(rel)
+    if not changed:
+        changed = [str(f) for f in (getattr(tr, "changed", []) or [])
+                   if str(f).strip()]
+    return changed
+
+
+def build_agent_wp_executor(cfg: Any, *, index: Any = None,
+                            enforcer: Any = None) -> Callable[..., Any]:
+    """Build a real ``wp_executor`` callable that runs one Pedacito task turn.
+
+    The executor edits through the workspace the runner handed it (``ctx.ws``
+    wraps ``ctx.root`` -- the worktree path in worktree mode, the project root
+    otherwise), using the package's title/description/targets/handoffs/micro-
+    facts/test command, and returns the ``CampaignRunner`` result dict. The
+    local-only boundary is enforced through :class:`ProfilePolicyEnforcer` so
+    ``auto_route_allow_hosted=False`` refuses a hosted worker, and a task that
+    changed nothing without declaring ``no_change_needed`` is reported as a
+    failure rather than a silent no-op.
+
+    All heavy imports are lazy (inside the executor) so cold startup is
+    unaffected, and the helper is injectable/monkeypatchable from the CLI.
+    """
+    def executor(wp: WorkPackage, ctx: WPExecutionContext) -> dict[str, Any]:
+        from .agent import Agent
+        from .campaign_gates import (HostedRoutingBlockedError,
+                                     ProfilePolicyEnforcer)
+        from .index import Index
+        from .llm import LLMClient
+        from .loop import orchestrator as loop_mod
+
+        enf = enforcer if enforcer is not None else ProfilePolicyEnforcer(cfg)
+        try:
+            enf.enforce_local_profile("worker")
+        except HostedRoutingBlockedError as exc:
+            return {"ok": False, "error": str(exc), "changed_files": []}
+
+        idx = ctx.index if ctx.index is not None else index
+        if idx is None:
+            try:
+                idx = Index.load(ctx.root)
+            except Exception:
+                idx = None
+            if idx is None:
+                idx = Index(ctx.root, [])
+
+        client = LLMClient(cfg)
+        agent = Agent(idx, client, cfg)
+        task = _wp_task_text(wp, ctx)
+        try:
+            tr = loop_mod.run_task(ctx.root, cfg, client, agent, idx, task,
+                                   apply=True)
+        except Exception as exc:
+            return {"ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "changed_files": []}
+
+        changed = _task_changed_files(tr)
+        no_change_needed = bool(getattr(tr, "no_change_needed", False))
+        ok = bool(getattr(tr, "ok", None))
+        if ok is None:
+            ok = bool(changed) or no_change_needed
+        stats = getattr(tr, "stats", {}) or {}
+        try:
+            tokens_in = int(stats.get("prompt_tokens")
+                            or stats.get("input_tokens") or 0)
+        except (TypeError, ValueError):
+            tokens_in = 0
+        try:
+            tokens_out = int(stats.get("completion_tokens")
+                             or stats.get("output_tokens") or 0)
+        except (TypeError, ValueError):
+            tokens_out = 0
+        return {
+            "ok": bool(ok),
+            "changed_files": list(changed),
+            "summary": str(getattr(tr, "reply", "") or ""),
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+            "no_change_needed": bool(no_change_needed),
+        }
+
+    return executor
 
 
 # --------------------------------------------------------------------------- #
@@ -993,25 +1225,47 @@ class CampaignRunner:
             logger.debug("journal hook failed: %s", exc)
 
     def _default_executor(self, wp: WorkPackage, ctx: WPExecutionContext) -> Any:
-        return {"ok": True, "summary": "no executor provided; nothing changed"}
+        # CAMPAIGN-03: never silently succeed with "nothing changed". A real
+        # executor must be wired in; a campaign that reaches the default is a
+        # misconfiguration, so fail the package loudly.
+        return {"ok": False,
+                "error": "no wp_executor configured; refusing silent no-op",
+                "changed_files": []}
 
     def _normalise_result(self, wp: WorkPackage, result: Any,
-                          ws: Any) -> tuple[bool, str, str, list[str]]:
+                          ws: Any) -> tuple[bool, str, str, list[str], bool]:
         changed = list(ws.changed_files())
+        no_change_needed = False
         if isinstance(result, dict):
             ok = bool(result.get("ok", True))
             summary = str(result.get("summary") or "")
             error = str(result.get("error") or "")
+            no_change_needed = bool(result.get("no_change_needed") or False)
             if "changed_files" in result:
                 changed = list(result.get("changed_files") or [])
-            return ok, summary, error, changed
+            return ok, summary, error, changed, no_change_needed
         if isinstance(result, str):
-            return True, result, "", changed
+            return True, result, "", changed, False
         if result is None:
-            return True, "", "", changed
+            return True, "", "", changed, False
         ok = bool(getattr(result, "ok", True))
+        no_change_needed = bool(getattr(result, "no_change_needed", False))
         return (ok, str(getattr(result, "summary", "") or ""),
-                str(getattr(result, "error", "") or ""), changed)
+                str(getattr(result, "error", "") or ""), changed,
+                no_change_needed)
+
+    @staticmethod
+    def _refuse_silent_noop(ok: bool, error: str, changed: list[str],
+                            no_change_needed: bool
+                            ) -> tuple[bool, str, list[str]]:
+        """CAMPAIGN-03: a successful WP that changed nothing and did not
+        declare ``no_change_needed`` (a genuinely settled/read-only package)
+        is a silent no-op -- refuse to mark it ``applied``."""
+        if not ok or changed or no_change_needed:
+            return ok, error, changed
+        return (False,
+                "work package applied with no file changes and did not set "
+                "no_change_needed; refusing to mark it applied", [])
 
     def _execute(self, wp: WorkPackage, work_root: Path,
                  ws: Any) -> Any:
@@ -1074,8 +1328,10 @@ class CampaignRunner:
         try:
             try:
                 result = self._execute(wp, root, ws)
-                ok, summary, error, changed = self._normalise_result(
-                    wp, result, ws)
+                ok, summary, error, changed, no_change_needed = \
+                    self._normalise_result(wp, result, ws)
+                ok, error, changed = self._refuse_silent_noop(
+                    ok, error, changed, no_change_needed)
             except Exception as exc:
                 ok, summary, error, changed = False, "", \
                     f"{type(exc).__name__}: {exc}", list(ws.changed_files())
@@ -1089,6 +1345,7 @@ class CampaignRunner:
                 wp.handoff_brief = summary
                 wp.status = "applied"
                 wp.error = None
+                wp.changed_files = list(changed or [])
                 self._reindex_changed(self.index, changed, self.cfg)
                 self._publish_findings(wp, changed)
                 self._gate_hook(wp)
@@ -1194,8 +1451,10 @@ class CampaignRunner:
         try:
             try:
                 result = self._execute(wp, handle.path, ws)
-                ok, summary, error, changed = self._normalise_result(
-                    wp, result, ws)
+                ok, summary, error, changed, no_change_needed = \
+                    self._normalise_result(wp, result, ws)
+                ok, error, changed = self._refuse_silent_noop(
+                    ok, error, changed, no_change_needed)
             except Exception as exc:
                 ok, summary, error, changed = False, "", \
                     f"{type(exc).__name__}: {exc}", list(ws.changed_files())
@@ -1219,6 +1478,7 @@ class CampaignRunner:
                 wp.handoff_brief = summary
                 wp.status = "applied"
                 wp.error = None
+                wp.changed_files = list(changed or [])
                 self._reindex_changed(self.index, changed, self.cfg)
                 self._publish_findings(wp, changed)
                 self._gate_hook(wp)
@@ -1343,10 +1603,12 @@ __all__ = [
     "WorkPackage",
     "WPExecutionContext",
     "approve_plan",
+    "build_agent_wp_executor",
     "compute_mutex_locks",
     "default_profile_tier",
     "default_test_command",
     "infer_dependencies",
+    "load_or_build_index",
     "plan_campaign",
     "topological_order",
 ]

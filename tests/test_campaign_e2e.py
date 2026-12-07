@@ -633,7 +633,8 @@ def test_manual_takeover_then_resume_e2e(tmp_path):
             # The manual fix is visible and must be preserved, not redone.
             assert (ctx.root / "manual.txt").read_text(
                 encoding="utf-8") == manual_fix
-            return {"ok": True, "summary": "manual fix verified"}
+            return {"ok": True, "summary": "manual fix verified",
+                    "no_change_needed": True}
         ctx.ws.write(wp.target_files[0], f"{wp.wp_id} applied\n")
         return {"ok": True, "summary": f"{wp.wp_id} applied"}
 

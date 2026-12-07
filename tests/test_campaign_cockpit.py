@@ -375,6 +375,76 @@ def test_a_paused_campaign_refuses_run_until_resumed(tmp_path, monkeypatch):
     assert journal.status == "paused"
 
 
+# ------------------------------------------------- CAMPAIGN-01 / CAMPAIGN-03 --
+
+def test_plan_campaign_action_infers_js_dependencies(tmp_path, monkeypatch):
+    from pedacito import chunker_ts
+    if not chunker_ts.TS_AVAILABLE:
+        pytest.skip("tree-sitter unavailable (JS import extraction degrades)")
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.js").write_text("export const a = 1;\n", encoding="utf-8")
+    (root / "b.js").write_text(
+        'import { a } from "./a.js";\nexport const b = a;\n', encoding="utf-8")
+    (root / "c.js").write_text(
+        'import { b } from "./b.js";\nexport const c = b;\n', encoding="utf-8")
+    out = cockpit.plan_campaign_action(root, "wire", [
+        {"wp_id": "WP-1", "target_files": ["a.js"]},
+        {"wp_id": "WP-2", "target_files": ["b.js"]},
+        {"wp_id": "WP-3", "target_files": ["c.js"]},
+    ])
+    journal = load_campaign_journal(root, out["campaign_id"])
+    by_id = {w.wp_id: w for w in journal.plan.work_packages}
+    assert by_id["WP-2"].dependencies == ["WP-1"]
+    assert by_id["WP-3"].dependencies == ["WP-2"]
+
+
+def _fake_executor_factory():
+    def factory(cfg, *, index=None, enforcer=None):
+        def executor(wp, ctx):
+            ctx.ws.write("generated.txt", f"{wp.wp_id}\n")
+            return {"ok": True, "summary": f"{wp.wp_id} applied",
+                    "changed_files": ["generated.txt"]}
+        return executor
+    return factory
+
+
+def test_api_campaign_run_wires_the_real_executor(gui, tmp_path, monkeypatch):
+    import pedacito.campaign as campaign_mod
+    root = _project(tmp_path, monkeypatch)
+    cid = _seed(root)
+    status, data = gui.post("/api/campaign/approve", {"campaign_id": cid})
+    assert status == 200
+
+    monkeypatch.setattr(campaign_mod, "build_agent_wp_executor",
+                        _fake_executor_factory())
+    status, data = gui.post("/api/campaign/run", {"campaign_id": cid})
+    assert status == 200 and data["ok"] is True
+    assert data["applied"] == ["WP-1", "WP-2"]
+    assert (root / "generated.txt").is_file()
+
+    # A run on an unapproved plan is refused by the cockpit action.
+    cid2 = _seed(root)
+    status, data = gui.post("/api/campaign/run", {"campaign_id": cid2})
+    assert status == 409 and "not approved" in data["detail"]
+
+
+def test_run_campaign_requires_approval_and_runs_pending(tmp_path, monkeypatch):
+    import pedacito.campaign as campaign_mod
+    root = tmp_path / "proj"
+    root.mkdir()
+    cid = cockpit.plan_campaign_action(root, "goal")["campaign_id"]
+    with pytest.raises(cockpit.CockpitError):
+        cockpit.run_campaign(root, cid)
+    cockpit.approve_campaign(root, cid)
+    monkeypatch.setattr(campaign_mod, "build_agent_wp_executor",
+                        _fake_executor_factory())
+    out = cockpit.run_campaign(root, cid)
+    assert out["ok"] is True
+    assert out["applied"] == ["WP-1"]
+    assert (root / "generated.txt").is_file()
+
+
 # ------------------------------------------------------------------- TUI ----
 
 def _tui(tmp_path):
@@ -450,6 +520,22 @@ def test_tui_campaign_restore_and_error_paths(tmp_path):
         assert "Usage: /campaign steer" in text
         assert "Usage: /campaign gate" in text
         assert "no campaign journal" in text
+    finally:
+        session.close()
+
+
+def test_tui_campaign_run_wires_the_real_executor(tmp_path, monkeypatch):
+    import pedacito.campaign as campaign_mod
+    cid = _seed(tmp_path)
+    cockpit.approve_campaign(tmp_path, cid)
+    monkeypatch.setattr(campaign_mod, "build_agent_wp_executor",
+                        _fake_executor_factory())
+    session = _tui(tmp_path)
+    try:
+        session.handle_line(f"/campaign run {cid}")
+        text = _lines(session)
+        assert "applied 2, failed 0" in text
+        assert (tmp_path / "generated.txt").is_file()
     finally:
         session.close()
 

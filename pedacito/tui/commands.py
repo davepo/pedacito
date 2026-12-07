@@ -128,6 +128,7 @@ Pedacito TUI commands
   /campaign [ID|list]       live campaign DAG: status, leases, spend and time burn
   /campaign plan GOAL       plan a campaign (unapproved); approve it before running
   /campaign approve|pause|resume ID
+  /campaign run ID           run the campaign's pending packages (real agent)
   /campaign steer ID WP NOTE
   /campaign reassign ID WP PROFILE
   /campaign gate ID WP approve|reject [REASON]
@@ -307,6 +308,7 @@ Comandos de Pedacito TUI
   /campaign [ID|list]       DAG de la campaña: estado, leases, gasto y tiempo
   /campaign plan OBJETIVO   planificar una campaña (sin aprobar); apruébala antes
   /campaign approve|pause|resume ID
+  /campaign run ID           ejecuta los paquetes pendientes (agente real)
   /campaign steer ID WP NOTA
   /campaign reassign ID WP PERFIL
   /campaign gate ID WP approve|reject [MOTIVO]
@@ -3465,8 +3467,8 @@ class CommandsMixin:
         words = arg.split(None, 1)
         action = words[0].lower() if words else ""
         rest = words[1].strip() if len(words) > 1 else ""
-        known = ("plan", "approve", "pause", "resume", "steer", "reassign",
-                 "gate", "restore", "takeover", "list", "status")
+        known = ("plan", "approve", "pause", "resume", "run", "steer",
+                 "reassign", "gate", "restore", "takeover", "list", "status")
         try:
             if action == "plan":
                 if not rest:
@@ -3499,6 +3501,18 @@ class CommandsMixin:
                 return
             parts = rest.split(None, 3)
             cid = parts[0] if parts else ""
+            if action == "run":
+                if not cid:
+                    self._append(tr("usage_id", action="run"), "error")
+                    return
+                out = cockpit.run_campaign(self.root, cid, cfg=self.cfg)
+                applied = len(out.get("applied") or [])
+                failed = len(out.get("failed") or [])
+                self._append(
+                    f"Campaign {out.get('campaign_id') or cid}: "
+                    f"{out.get('status') or 'done'} "
+                    f"(applied {applied}, failed {failed})", "system")
+                return
             if action in ("approve", "pause", "resume"):
                 fn = {"approve": cockpit.approve_campaign,
                       "pause": cockpit.pause_campaign,

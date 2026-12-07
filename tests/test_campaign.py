@@ -725,3 +725,101 @@ def test_protected_branches_is_configurable(tmp_path):
     result = runner.run()
     assert result["ok"] is True
     assert (root / "a.txt").read_text(encoding="utf-8") == "content\n"
+
+
+# --------------------------------------------------------------------------- #
+# CAMPAIGN-02: language-aware default_test_command
+# --------------------------------------------------------------------------- #
+
+def test_default_test_command_is_language_aware(tmp_path):
+    from pedacito.campaign import default_test_command
+
+    js = tmp_path / "js"
+    js.mkdir()
+    (js / "package.json").write_text(
+        '{"scripts": {"test": "vitest run"}}', encoding="utf-8")
+    # A JS/TS project with a package.json test script -> npm test.
+    assert default_test_command(["src/app.js"], project_root=js) == "npm test"
+    # JS targets with no package.json test script -> node --test.
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    assert default_test_command(["a.ts", "b.jsx"], project_root=bare) == \
+        "node --test"
+    # Rust / Go markers win outright.
+    assert default_test_command(["lib.rs"]) == "cargo test"
+    assert default_test_command(["main.go"]) == "go test ./..."
+    # A package.json test script marks a JS/TS project even with .py targets.
+    assert default_test_command(["mod.py"], project_root=js) == "npm test"
+    # Otherwise Python keeps the targeted pytest command.
+    assert default_test_command(["mod.py"], project_root=tmp_path) == \
+        "python -m pytest tests/test_mod.py -x -q"
+
+
+# --------------------------------------------------------------------------- #
+# CAMPAIGN-03: no silent no-op, real executor wiring
+# --------------------------------------------------------------------------- #
+
+def test_runner_refuses_silent_noop_executor(tmp_path):
+    root = _proj(tmp_path)
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["mod.py"])],
+                         project_root=root, is_git=False)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        return {"ok": True, "summary": "nothing to do"}
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor)
+    result = runner.run()
+    assert result["failed"] == ["A"]
+    wp = plan.work_packages[0]
+    assert wp.status == "failed"
+    assert "no file changes" in (wp.error or "")
+
+
+def test_runner_accepts_explicit_no_change_needed(tmp_path):
+    root = _proj(tmp_path)
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["mod.py"])],
+                         project_root=root, is_git=False)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        return {"ok": True, "summary": "already settled",
+                "no_change_needed": True}
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor)
+    result = runner.run()
+    assert result["ok"] is True and result["applied"] == ["A"]
+    assert plan.work_packages[0].status == "applied"
+
+
+def test_default_executor_refuses_silent_noop(tmp_path):
+    root = _proj(tmp_path)
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["mod.py"])],
+                         project_root=root, is_git=False)
+    approve_plan(plan)
+    runner = CampaignRunner(plan, cfg=Config())          # no wp_executor
+    result = runner.run()
+    assert result["failed"] == ["A"]
+    wp = plan.work_packages[0]
+    assert wp.status == "failed"
+    assert "no wp_executor" in (wp.error or "")
+
+
+def test_build_agent_wp_executor_returns_a_callable():
+    from pedacito.campaign import WPExecutionContext, build_agent_wp_executor
+    executor = build_agent_wp_executor(Config())
+    assert callable(executor)
+    wp = WorkPackage("A", title="t", target_files=["mod.py"])
+    ctx = WPExecutionContext(wp=wp, root=Path("."), ws=None)
+    # A hosted worker with auto_route_allow_hosted off must be refused before
+    # any index/agent/client is built.
+    cfg = Config()
+    cfg.auto_route_allow_hosted = False
+    cfg.profiles = {"worker_hosted": {"base_url": "https://api.openai.com/v1",
+                                      "model": "gpt-4o"}}
+    cfg.roles = {"worker": "worker_hosted"}
+    cfg.active_profile = "worker_hosted"
+    out = build_agent_wp_executor(cfg)(wp, ctx)
+    assert out["ok"] is False
+    assert "auto_route_allow_hosted" in out["error"]
+    assert out["changed_files"] == []
