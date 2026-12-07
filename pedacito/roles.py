@@ -577,9 +577,12 @@ def select_specialist_profile(task: str, idx, cfg, explicit_tag: str = "",
         # task's own words instead of forcing a tag no card carries, which
         # used to leave the orchestrator holding specialist work.
         tag = ""
+    base_scores: dict[str, float] = {}
+    boosted = False
     if not tag:
-        scores = _task_specialty_scores(task, idx)
-        scores = _semantic_specialty_boost(task, cfg, scores)
+        base_scores = _task_specialty_scores(task, idx)
+        scores = _semantic_specialty_boost(task, cfg, base_scores)
+        boosted = scores is not base_scores
     else:
         scores = {t: (1.0 if t == tag else 0.0) for t in SPECIALTIES}
         scores.setdefault(tag, 1.0)      # custom slugs route too
@@ -607,6 +610,11 @@ def select_specialist_profile(task: str, idx, cfg, explicit_tag: str = "",
         return winners, rows
 
     winning, candidates = _candidates(scores)
+    if boosted and not candidates and not allow_hosted:
+        # An advisory semantic boost can point at a hosted-only specialty that
+        # the local-only pool drops, which would otherwise suppress a valid
+        # local specialist. Fall back to the unboosted keyword scores.
+        winning, candidates = _candidates(base_scores)
     if tag and not candidates:
         # A forced tag no local card carries (a custom slug only the user
         # knows, or a mistyped one): fall back to the task's measured

@@ -160,6 +160,92 @@ def test_tier1_explicit_plan_and_negated_never_call_semantic_router(monkeypatch)
     assert calls == []
 
 
+@pytest.mark.parametrize("prompt,expected", [
+    ("/ask what is the entry point?", "ask"),
+    ("/task fix the failing login test", "task"),
+    ("/auto build the whole feature", "auto"),
+    ("/plan migrate the auth system", "plan"),
+    ("/how do I reset my config?", "ask"),
+])
+def test_tier1_leading_slash_commands_never_call_semantic_router(
+        monkeypatch, prompt, expected):
+    """Explicit leading slash commands are Tier 1 (0 ms): they resolve
+    deterministically and never invoke the semantic router. ``/how`` maps to the
+    read-only ``ask`` side channel."""
+    calls = _install_mock(monkeypatch, chat=("auto", 0.99))
+    cfg = _cfg(params=40)
+    decision = intent_router.route_intent(
+        prompt, None, cfg, semantic_router_enabled=True)
+    assert calls == [], prompt
+    assert decision.resolved_route == expected, prompt
+    assert decision.router_backend == "deterministic", prompt
+    assert decision.router_confidence == 1.0, prompt
+    assert decision.requires_mutation is (expected in ("task", "auto")), prompt
+    if prompt.startswith("/how"):
+        assert decision.reason == "explicit /how command"
+
+
+@pytest.mark.parametrize("prompt", [
+    "qué pasaría si refactorizamos esto",
+    "que pasaria si refactorizamos esto",
+    "cómo funciona el enrutador",
+    "por qué falla la validación",
+    "no cambies nada, solo explica el flujo",
+    "sin modificar el código, describe la arquitectura",
+])
+def test_tier1_spanish_hypothetical_and_readonly_never_call_semantic_router(
+        monkeypatch, prompt):
+    """Spanish hypothetical/read-only prompts must stay read-only ``ask`` at
+    Tier 1, exactly like the English guards, without touching the router."""
+    calls = _install_mock(monkeypatch, chat=("auto", 0.99))
+    cfg = _cfg(params=40)
+    decision = intent_router.route_intent(
+        prompt, None, cfg, semantic_router_enabled=True)
+    assert calls == [], prompt
+    assert decision.resolved_route == "ask", prompt
+    assert decision.requires_mutation is False, prompt
+    assert decision.router_backend == "deterministic", prompt
+
+
+def test_tier1_spanish_plan_never_calls_semantic_router(monkeypatch):
+    calls = _install_mock(monkeypatch, chat=("auto", 0.99))
+    cfg = _cfg(params=40)
+    decision = intent_router.route_intent(
+        "haz un plan para migrar la autenticación", None, cfg,
+        semantic_router_enabled=True)
+    assert calls == []
+    assert decision.resolved_route == "plan"
+    assert decision.router_backend == "deterministic"
+
+
+def test_spanish_edit_prompt_semantic_task_stays_task(monkeypatch):
+    """A Spanish imperative edit routed by the semantic router as ``task`` stays
+    ``task`` -- it is not demoted to ``ask`` because English regexes missed it."""
+    prompt = "arregla este error en la validación"
+    calls = _install_mock(monkeypatch, chat=("task", 0.9))
+    cfg = _cfg(params=27)
+    decision = intent_router.route_intent(
+        prompt, None, cfg, semantic_router_enabled=True)
+    assert calls == [("chat", prompt)]
+    assert decision.resolved_route == "task"
+    assert decision.requires_mutation is True
+    assert decision.router_backend == "mock"
+
+
+def test_confident_semantic_task_not_demoted_by_english_only_mutation_regex(
+        monkeypatch):
+    """Tier-1 already caught questions/read-only prompts, so a confident
+    semantic ``task`` on a phrasing the English mutation regexes miss is kept
+    instead of being blindly demoted to ``ask``."""
+    prompt = "deja listo el bug de validación"
+    _install_mock(monkeypatch, chat=("task", 0.9))
+    cfg = _cfg(params=27)
+    decision = intent_router.route_intent(
+        prompt, None, cfg, semantic_router_enabled=True)
+    assert decision.resolved_route == "task"
+    assert decision.router_backend == "mock"
+
+
 # --------------------------------------------------------------------------- #
 # Tier 2: confident semantic verdict selects the route and records telemetry.
 # --------------------------------------------------------------------------- #
@@ -363,6 +449,19 @@ def test_hosted_guard_is_never_bypassed_by_semantic_router(monkeypatch):
     name, tag = roles.select_specialist_profile(
         "summarize the quarterly figures", None, cfg)
     assert (name, tag) == ("", "")          # hosted profile dropped, no local fit
+    assert cfg.auto_route_allow_hosted is False
+
+
+def test_hosted_only_semantic_boost_does_not_suppress_local_specialist(
+        monkeypatch):
+    """An advisory boost for a hosted-only specialty must not suppress a valid
+    local specialist that already matches via keyword scores."""
+    _install_mock(monkeypatch, specialty=("sql_data", "multi_file", 0.99))
+    cfg = _specialty_cfg(hosted=True)
+    # "page" alone scores frontend_ui locally; the boosted sql_data tag exists
+    # only on the hosted profile, which the local-only pool drops.
+    name, tag = roles.select_specialist_profile("make the page nicer", None, cfg)
+    assert (name, tag) == ("ui", "frontend_ui")
     assert cfg.auto_route_allow_hosted is False
 
 
