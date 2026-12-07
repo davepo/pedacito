@@ -1,14 +1,14 @@
 ﻿# Pedacito Canonical Dogfooding Prompt Library
 
 <!--
-last_audited_version: 0.8.2
+last_audited_version: 0.8.3
 last_updated: 2026-12-06
-total_scenarios: 84
+total_scenarios: 89
 -->
 
-- **last_audited_version:** `0.8.2`
+- **last_audited_version:** `0.8.3`
 - **last_updated:** `2026-12-06`
-- **total_scenarios:** `84`
+- **total_scenarios:** `89`
 
 ## Coverage Matrix Mapping (10 Dimensions)
 
@@ -18,33 +18,35 @@ retired, or materially repurposed.
 
 | # | Dimension | Primary scenarios |
 |---|---|---|
-| 1 | Onboarding/Config | DF-057, DF-003, DF-044, DF-074, DF-083 |
-| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061, DF-067, DF-071, DF-072, DF-073, DF-080, DF-081 |
+| 1 | Onboarding/Config | DF-057, DF-003, DF-044, DF-074, DF-083, DF-085 |
+| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061, DF-067, DF-071, DF-072, DF-073, DF-080, DF-081, DF-086 |
 | 3 | Polyglot/Frontend Gates | DF-026, DF-060, DF-072 |
 | 4 | Daily-Driver CLI | DF-059, DF-058, DF-066, DF-067, DF-074, DF-083 |
-| 5 | Headless TUI Journey | DF-062, DF-040, DF-041, DF-076 |
-| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053, DF-068, DF-075, DF-076, DF-082 |
-| 7 | Security/Sandbox/CSRF/Secrets | DF-003, DF-020, DF-044, DF-065, DF-069, DF-077 |
+| 5 | Headless TUI Journey | DF-062, DF-040, DF-041, DF-076, DF-087 |
+| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053, DF-068, DF-075, DF-076, DF-082, DF-087, DF-089 |
+| 7 | Security/Sandbox/CSRF/Secrets | DF-003, DF-020, DF-044, DF-065, DF-069, DF-077, DF-086 |
 | 8 | Sessions/Worktrees/Fault Resilience | DF-013, DF-022, DF-024, DF-050, DF-051, DF-064, DF-070, DF-084 |
-| 9 | Packages/Creator/Audit DAG/Voice/Hosted Cost | DF-011, DF-047, DF-048, DF-049, DF-052, DF-077 |
-| 10 | Wheel Packaging & Windows Edge Cases | DF-012, DF-061, DF-063, DF-069, DF-077 |
+| 9 | Packages/Creator/Audit DAG/Voice/Hosted Cost | DF-011, DF-047, DF-048, DF-049, DF-052, DF-077, DF-088 |
+| 10 | Wheel Packaging & Windows Edge Cases | DF-012, DF-061, DF-063, DF-069, DF-077, DF-089 |
 
-> **v0.8.2 audit note:** v0.8.2 is a behavior-preserving decomposition of the
-> v0.8 monoliths plus the reliability work prepared for v0.8.1 (published only
-> inside v0.8.2). DF-080–DF-084 pin the split's invariants: import identity
-> through compatibility shims, zero import cycles, unchanged HTTP/CLI/help
-> surfaces, schema-validated `how` data, one `SessionStore`, and the
-> categorized dead-code allowlist. Existing user-facing scenarios remain valid
-> because routes, flags and help output are unchanged; only DF-012, DF-057,
-> DF-063 and DF-079 carried stale version/module-layout assertions or missing
-> consolidated coverage and were updated.
+> **v0.8.3 audit note:** v0.8.3 is the first published release in this cycle
+> (v0.8.1 and v0.8.2 are consolidated into it) and adds the three-tier routing
+> release plus the native desktop shell. DF-085–DF-089 pin the optional CPU
+> semantic router (`pedacito[router]`), its strict lazy-loading and clean
+> degradation, the three-tier advisory routing safety floors, routing telemetry
+> parity across config/GUI/Trace/`prompt_inspect`/TUI `/status`, the 260-prompt
+> EN/ES A/B benchmark, and the PySide6 3-tier launch ladder that retires
+> `pywebview`. DF-012, DF-036, DF-063, DF-068 and DF-079 were updated in place
+> for the new cold-import frontier, PySide6 probe, shipped benchmark corpus,
+> retired pywebview scenario, and 0.8.3 release metadata. The GUI category was
+> renamed from `GUI & pywebview` to `GUI & Desktop`; scenario IDs are unchanged.
 
 > **Runner Instructions (for fast worker subagents such as `DeepSeek-V4.1-Flash`):**
 > Execute each scenario independently inside an isolated `/tmp/pdc_df_XXX` directory. Never modify the main repository checkout. Always isolate `XDG_CONFIG_HOME` and `XDG_STATE_HOME` inside `/tmp/pdc_df_XXX` when running commands that read or write user config/state. **On Windows also isolate `APPDATA` and `LOCALAPPDATA`** (e.g. `$env:APPDATA = "/tmp/pdc_df_XXX/AppData/Roaming"; $env:LOCALAPPDATA = "/tmp/pdc_df_XXX/AppData/Local"`): `pedacito/config/paths.py` resolves the user config, trust store and `how` corpus from those variables, not from the XDG ones, so an unisolated host `%APPDATA%\pedacito\config.toml` leaks `allow_shell`/`allow_write` into the sandbox. (If `pdc` or its dependencies are installed in Python user-site under `%APPDATA%\Python`, run from a virtualenv or add that site-packages dir to `PYTHONPATH`; otherwise changing `APPDATA` hides the installed modules.) Where a scenario needs a model server, the Sandbox Setup starts a tiny loopback mock OpenAI-compatible server (no external network or API key required). Record any failed assertion using the **Bug Report Entry Template** at the bottom of this file.
 
 ---
 
-## Scenarios (`v0.4.0` – `v0.8.2`)
+## Scenarios (`v0.4.0` – `v0.8.3`)
 
 ### DF-001: Structured Edit Mode, Lean Prompt Profile & Atomic Syntax-Gate Rollback [Updated in v0.8.1]
 - **Category:** Core Loop
@@ -622,9 +624,9 @@ retired, or materially repurposed.
   - `/tmp/pdc_df_011/diag.zip` is created, exits `0`, and inspecting its entries confirms zero `.env`, zero `app.py` source, and zero `sk-ant-secret-` strings inside the ZIP.
 - **Cleanup:** `rm -rf /tmp/pdc_df_011`
 
-### DF-012: Zero-Node / Zero-CDN Offline Guarantees & Cold-Import Lazy-Loading Gate [Updated in v0.8.2]
+### DF-012: Zero-Node / Zero-CDN Offline Guarantees & Cold-Import Lazy-Loading Gate [Updated in v0.8.3]
 - **Category:** Core Loop
-- **Introduced / Updated:** v0.5.0 / v0.8.0 / v0.8.2
+- **Introduced / Updated:** v0.5.0 / v0.8.0 / v0.8.2 / v0.8.3
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_012 && mkdir -p /tmp/pdc_df_012
@@ -636,13 +638,18 @@ retired, or materially repurposed.
   from pathlib import Path
   import pedacito
 
-  # 1. Cold-import check must never pull webview, torch, unsloth, mlx_lm, llamafactory, axolotl
+  # 1. Cold-import check must never pull PySide6, webview, model2vec, numpy,
+  #    torch, unsloth, mlx_lm, llamafactory or axolotl.
   out = subprocess.check_output(
-      [sys.executable, "-c", "import json, sys, pedacito, pedacito.cli; print(json.dumps(sorted(sys.modules)))"],
+      [sys.executable, "-c",
+       "import json, sys, pedacito, pedacito.cli, pedacito.semantic_router, "
+       "pedacito.hybrid_routing, pedacito.routing_benchmark; "
+       "print(json.dumps(sorted(sys.modules)))"],
       text=True,
   )
   mods = set(json.loads(out.strip().splitlines()[-1]))
-  forbidden = ("webview", "unsloth", "mlx_lm", "llamafactory", "axolotl", "torch",
+  forbidden = ("webview", "PySide6", "model2vec", "numpy", "unsloth",
+               "mlx_lm", "llamafactory", "axolotl", "torch",
                "faster_whisper", "pedacito.voice", "pedacito.trace_store")
   leaks = [m for m in mods if any(m == b or m.startswith(b + ".") for b in forbidden)]
   assert not leaks, f"Unexpected cold imports: {leaks}"
@@ -699,6 +706,24 @@ retired, or materially repurposed.
                        capture_output=True, text=True, encoding="utf-8",
                        check=True)
   assert out.stdout.strip() == "HOW_LAZY_OK"
+
+  # 4. v0.8.3: the optional router and desktop shell stay out of a cold import
+  #    even when their own modules are imported, and the retired webview extra
+  #    never appears anywhere in the dependency probes.
+  cold = (
+      "import sys\n"
+      "import pedacito, pedacito.cli, pedacito.semantic_router, "
+      "pedacito.hybrid_routing, pedacito.routing_benchmark\n"
+      "import pedacito.gui.server, pedacito.gui.desktop\n"
+      "bad = [m for m in sys.modules\n"
+      "       if m in ('model2vec', 'numpy', 'PySide6', 'webview')\n"
+      "       or m.startswith(('model2vec.', 'numpy.', 'PySide6.', 'webview.'))]\n"
+      "print('LEAK:' + ','.join(bad))\n"
+  )
+  out = subprocess.run([sys.executable, "-c", cold], cwd=str(repo),
+                       capture_output=True, text=True, encoding="utf-8",
+                       timeout=120, check=True)
+  assert out.stdout.strip() == "LEAK:", out.stdout
   print("ZERO_BLOAT_OFFLINE_OK")
   PY
   ```
@@ -706,6 +731,7 @@ retired, or materially repurposed.
   - Outputs `ZERO_BLOAT_OFFLINE_OK` and exits `0`.
   - Cold-importing `pedacito` and `pedacito.cli` never loads `webview`, optional ML frameworks, the v0.8 `faster_whisper` speech engine, `pedacito.voice`, or `pedacito.trace_store`, and `gui/static/index.html` contains zero remote CDN references.
   - **v0.8.2:** importing `pedacito.cli.specs`, `pedacito.cli.registry`, or building the parser loads none of `pedacito.config`, `pedacito.loop`, `pedacito.agent`, `pedacito.llm`, `requests`, `tree_sitter*`, `playwright`, `PIL` or `keyring`; importing `pedacito.how_index` leaves all nine data attributes unset until first access, then loads them once (self-identical) and prints `HOW_LAZY_OK`.
+  - **v0.8.3:** importing `pedacito.semantic_router`, `pedacito.hybrid_routing`, `pedacito.routing_benchmark`, `pedacito.gui.server` and `pedacito.gui.desktop` never loads `model2vec`, `numpy`, `PySide6` or `webview`; the cold-import probe prints `LEAK:`. The core cold-import load also excludes `PySide6`, `model2vec` and `numpy`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_012`
 
 ### DF-013: SQLite `SessionStore` Branching, `pdc tree`, TUI `/fork`, `/branch`, `/clone` & `/rewind` [Updated in v0.8.1]
@@ -993,7 +1019,7 @@ retired, or materially repurposed.
 - **Cleanup:** `rm -rf /tmp/pdc_df_018`
 
 ### DF-019: Remote Workspace Security (`pdc serve` Pairing/Read-Only/CSRF) & `pdc connect --dry-run` Option-Injection Refusal [Updated in v0.8.0]
-- **Category:** GUI & pywebview
+- **Category:** GUI & Desktop
 - **Introduced / Updated:** v0.5.2 / v0.8.0
 - **Sandbox Setup:**
   ```bash
@@ -1286,7 +1312,7 @@ retired, or materially repurposed.
 - **Cleanup:** `rm -rf /tmp/pdc_df_024 /tmp/pdc_df_024_logs`
 
 ### DF-025: GUI Persistent Session Tabs, Busy-Session Prompt Queue & Agents Worktrees Routes
-- **Category:** GUI & pywebview
+- **Category:** GUI & Desktop
 - **Introduced / Updated:** v0.5.4
 - **Sandbox Setup:**
   ```bash
@@ -1804,9 +1830,9 @@ retired, or materially repurposed.
   - `KV_PERSIST_AND_SPEC_OK` prints: slot filename is `<sha256[:16]>.bin` with zero traversal, `check_speculative_fit` emits `--model-draft`, and an empty probe snapshot sizes to the configured 24 GB.
 - **Cleanup:** `rm -rf /tmp/pdc_df_035`
 
-### DF-036: Linux `pedacito[desktop]` Probe, Pop-Out Routes, Live Settings Calibration Sync & `how` Hosted Synthesis
-- **Category:** GUI & pywebview
-- **Introduced / Updated:** v0.7.0
+### DF-036: PySide6 `pedacito[desktop]` Probe, Pop-Out Routes, Live Settings Calibration Sync & `how` Hosted Synthesis [Updated in v0.8.3]
+- **Category:** GUI & Desktop
+- **Introduced / Updated:** v0.7.0 / v0.8.3
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_036 && mkdir -p /tmp/pdc_df_036/.xdg_config /tmp/pdc_df_036/.xdg_state
@@ -1826,9 +1852,16 @@ retired, or materially repurposed.
   from pedacito.gui import desktop, server as gui_server
   from pedacito import arch_defaults, how
 
-  # 1. Desktop probe & popout validation
+  # 1. PySide6 desktop probe & popout validation (v0.8.3 retires pywebview).
   avail, reason = desktop.desktop_available()
-  assert isinstance(avail, bool) and (avail or reason), "desktop_available must return (bool, diagnostic)"
+  assert isinstance(avail, bool) and (avail or "PySide6" in reason), \
+      "desktop_available must return (bool, diagnostic naming PySide6)"
+  preflight_ok, preflight_reason = desktop.preflight_desktop()
+  assert isinstance(preflight_ok, bool) and (preflight_ok or "PySide6" in preflight_reason)
+  import pedacito
+  repo = Path(pedacito.__file__).resolve().parents[1]
+  assert "pywebview" not in (repo / "pyproject.toml").read_text(encoding="utf-8")
+  assert desktop._POPOUT_VIEWS == ("agent", "diff", "trace")
   # v0.7 API: match_arch(model_id) -> dict; its ["family"] is the family name.
   assert arch_defaults.match_arch("inkling2-7b")["family"] == "inkling"
 
@@ -1854,7 +1887,7 @@ retired, or materially repurposed.
   ```
 - **Pass Assertions:**
   - `how.json` exits `0` with structured matches.
-  - `DESKTOP_POPOUT_HOW_OK` prints: `desktop_available()` returns cleanly with diagnostic when missing, `inkling` family defaults resolve, `/?view=agent&popout=1` serves HTTP `200`, and `/api/desktop/capabilities` returns capability flags.
+  - `DESKTOP_POPOUT_HOW_OK` prints: `desktop_available()` and `preflight_desktop()` return cleanly, naming `PySide6` when the optional shell is missing, `pyproject.toml` has no `pywebview` extra, `inkling` family defaults resolve, `/?view=agent&popout=1` serves HTTP `200`, and `/api/desktop/capabilities` returns capability flags.
 - **Cleanup:** `rm -rf /tmp/pdc_df_036`
 
 ### DF-037: Permission-Gated External Read (`CAT_EXTERNAL_READ`), Broad-Root Refusal & Write Containment
@@ -2520,7 +2553,7 @@ retired, or materially repurposed.
 ## Scenarios (`v0.8.0`)
 
 ### DF-046: Execution Trace Inspector â€” Live Span Tree, KV Prefix Boundary, Redaction & GUI Trace Pop-Out
-- **Category:** GUI & pywebview
+- **Category:** GUI & Desktop
 - **Introduced / Updated:** v0.8.0
 - **Sandbox Setup:**
   ```bash
@@ -3600,7 +3633,7 @@ retired, or materially repurposed.
 - **Cleanup:** `rm -rf /tmp/pdc_df_052`
 
 ### DF-053: Unified Chat Composer, Size-Aware Intent Router, Escalation Guard, `/chat-mode` & Ephemeral `/how`
-- **Category:** GUI & pywebview
+- **Category:** GUI & Desktop
 - **Introduced / Updated:** v0.8.0
 - **Sandbox Setup:**
   ```bash
@@ -3830,7 +3863,7 @@ retired, or materially repurposed.
 - **Cleanup:** `rm -rf /tmp/pdc_df_053`
 
 ### DF-054: Live Loopback HTTP GUI Server, Static ES-Module Integrity, CSP/CSRF/Host Security & Preview Sandbox [Updated in v0.8.1]
-- **Category:** GUI & pywebview
+- **Category:** GUI & Desktop
 - **Introduced / Updated:** v0.8.0 / v0.8.1
 - **Sandbox Setup:**
   ```bash
@@ -4617,9 +4650,9 @@ retired, or materially repurposed.
   - **v0.8.1:** with 12 checkpoints, `/checkpoints` prints `Use /checkpoints --all`; `/theme high-contrast on` and `off` print both receipts; no traceback appears.
 - **Cleanup:** `rm -rf /tmp/pdc_df_062`
 
-### DF-063: Installed Wheel Packaging & Data-Files Verification [Updated in v0.8.2]
+### DF-063: Installed Wheel Packaging & Data-Files Verification [Updated in v0.8.3]
 - **Category:** CLI
-- **Introduced / Updated:** v0.8.0 / v0.8.1 / v0.8.2
+- **Introduced / Updated:** v0.8.0 / v0.8.1 / v0.8.2 / v0.8.3
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_063
@@ -4639,12 +4672,12 @@ retired, or materially repurposed.
 
   wheels = list(Path("/tmp/pdc_df_063/dist").glob("pedacito-*.whl"))
   assert len(wheels) == 1, wheels
-  assert "0.8.2" in wheels[0].name, wheels[0].name
+  assert "0.8.3" in wheels[0].name, wheels[0].name
   with zipfile.ZipFile(wheels[0]) as zf:
       names = set(zf.namelist())
       metadata = zf.read(next(n for n in names
                               if n.endswith(".dist-info/METADATA"))).decode("utf-8")
-  assert "Version: 0.8.2" in metadata
+  assert "Version: 0.8.3" in metadata
 
   assert any(n.startswith("pedacito/starter_packs/pedacito-security-audit/") for n in names)
   assert "pedacito/gui/static/views/trace.js" in names
@@ -4658,6 +4691,18 @@ retired, or materially repurposed.
   assert "pedacito/data/how/schema.json" in names
   assert "pedacito/data/how/cli_commands.json" in names
   assert "pedacito/data/how/topics.json" in names
+  # v0.8.3: the EN/ES routing benchmark and the PySide6 shell ship, and the
+  # optional extras advertise the new dependency families.
+  assert "pedacito/data/routing_benchmark_en_es.json" in names
+  assert "pedacito/gui/desktop.py" in names
+  for line in ("Provides-Extra: router",
+               'Requires-Dist: model2vec>=0.3; extra == "router"',
+               'Requires-Dist: numpy>=1.24; extra == "router"',
+               "Provides-Extra: desktop",
+               'Requires-Dist: PySide6>=6.7; extra == "desktop"'):
+      assert line in metadata, line
+  assert "Provides-Extra: pywebview" not in metadata
+  assert 'extra == "desktop-qt"' not in metadata
   for loc in ("en", "es", "fr", "de", "pt-br", "ja", "zh"):
       assert f"pedacito/locales/{loc}.json" in names, loc
   assert any(n.endswith("share/pedacito/docs/CONFIG.md") for n in names)
@@ -4672,6 +4717,7 @@ retired, or materially repurposed.
   - Built `.whl` contains `pedacito/starter_packs/pedacito-security-audit/`, `pedacito/gui/static/views/trace.js`, all 7 `pedacito/locales/*.json` catalogs, `share/pedacito/docs/CONFIG.md`, and `share/pedacito/docs/es/CONFIG.md`, with zero `__pycache__` or `.env` entries.
   - **v0.8.1:** the wheel filename and `METADATA` both record version `0.8.1`.
   - **v0.8.2:** the wheel filename and `METADATA` record `0.8.2`; `pedacito/tools`, `pedacito/edits`, `pedacito/loop/phases`, `pedacito/llm/transports` and `pedacito/gui/routes` each ship an `__init__.py`; and `pedacito/data/how/` ships `schema.json`, `cli_commands.json` and `topics.json` with the decomposed packages.
+  - **v0.8.3:** the wheel filename and `METADATA` record `0.8.3`; `pedacito/data/routing_benchmark_en_es.json` and `pedacito/gui/desktop.py` ship; `METADATA` carries the `router` (`model2vec`, `numpy`) and `desktop` (`PySide6`) extras and no `pywebview`/`desktop-qt` extra.
 - **Cleanup:** `rm -rf /tmp/pdc_df_063`
 
 ### DF-064: TUI & GUI Session Recovery, `/compact` / `/consolidate` / Idle Compaction & Corrupt State File Resilience [Introduced in v0.8.0]
@@ -5253,9 +5299,9 @@ retired, or materially repurposed.
   - `pdc bench --list --json` lists all 8 benchmarks including `sqlite_ledger_cli` and `canvas_3d_viewer`, and both new holdout rubrics (10 checks each) plus `run_model_tests` pass cleanly offline.
 - **Cleanup:** `rm -rf /tmp/pdc_df_067`
 
-### DF-068: Windows WebView2 Context Menu Restoration, `text_select=True`, `zoomable=True` & DevTools Suppression (Main & Pop-Outs) [Introduced in v0.8.0]
-- **Category:** GUI & pywebview
-- **Introduced / Updated:** v0.8.0
+### DF-068: Windows WebView2 Context Menu Restoration, `text_select=True`, `zoomable=True` & DevTools Suppression (Main & Pop-Outs) [Deprecated in v0.8.3]
+- **Category:** GUI & Desktop
+- **Introduced / Updated:** v0.8.0 / v0.8.3
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_068
@@ -5268,142 +5314,44 @@ retired, or materially repurposed.
 - **Execution Steps:**
   ```bash
   python - <<'PY'
-  import sys, types
-  from types import SimpleNamespace
+  import json
+  from pathlib import Path
+  import pedacito
   from pedacito.gui import desktop
 
-  class FakeWinEvent:
-      def __init__(self):
-          self.handlers = []
-      def __iadd__(self, fn):
-          self.handlers.append(fn)
-          return self
-      def emit(self, *args, **kwargs):
-          for fn in list(self.handlers):
-              fn(*args, **kwargs)
+  repo = Path(pedacito.__file__).resolve().parents[1]
+  pyproject = (repo / "pyproject.toml").read_text(encoding="utf-8")
+  desktop_py = (repo / "pedacito" / "gui" / "desktop.py").read_text(encoding="utf-8")
+  deps_py = (repo / "pedacito" / "deps.py").read_text(encoding="utf-8")
 
-  # 1. Immediate WebView2 Settings application via WinForms InvokeRequired marshalling
-  settings = SimpleNamespace(
-      AreDefaultContextMenusEnabled=False,
-      AreBrowserAcceleratorKeysEnabled=False,
-      AreDevToolsEnabled=True,
-  )
-  invoked = []
-  class FakeWebView2:
-      CoreWebView2 = SimpleNamespace(Settings=settings)
-      InvokeRequired = True
-      def Invoke(self, fn):
-          invoked.append(True)
-          fn()
+  # The pywebview shell and its Windows WebView2 shim are gone. The replacement
+  # is the native PySide6 shell covered by DF-089.
+  assert "pywebview" not in pyproject.lower()
+  assert "desktop = [\"PySide6>=6.7\"]" in pyproject
+  assert "webview.platforms" not in desktop_py
+  assert "_enable_windows_context_menu" not in desktop_py
+  assert "pywebview" not in deps_py.lower()
+  assert "PySide6" in deps_py
 
-  fake_form = SimpleNamespace(browser=SimpleNamespace(webview=FakeWebView2()))
-  fake_winforms = types.ModuleType("webview.platforms.winforms")
-  fake_winforms.BrowserView = SimpleNamespace(instances={"win-1": fake_form})
-  old_winforms = sys.modules.get("webview.platforms.winforms")
-  sys.modules["webview.platforms.winforms"] = fake_winforms
-  try:
-      win = SimpleNamespace(uid="win-1", events=SimpleNamespace(loaded=FakeWinEvent()))
-      assert desktop._enable_windows_context_menu(win) is True
-      assert invoked == [True]
-      assert settings.AreDefaultContextMenusEnabled is True
-      assert settings.AreBrowserAcceleratorKeysEnabled is True
-      assert settings.AreDevToolsEnabled is False
-      assert desktop._enable_windows_context_menu(None) is False
-  finally:
-      if old_winforms is None:
-          sys.modules.pop("webview.platforms.winforms", None)
-      else:
-          sys.modules["webview.platforms.winforms"] = old_winforms
-
-  # 2. Reapplication beats edgechromium.on_webview_ready and window.events.loaded
-  init_ev = FakeWinEvent()
-  loaded_ev = FakeWinEvent()
-  s2 = SimpleNamespace(AreDefaultContextMenusEnabled=False,
-                       AreBrowserAcceleratorKeysEnabled=False,
-                       AreDevToolsEnabled=True)
-  wv2 = SimpleNamespace(CoreWebView2=None, CoreWebView2InitializationCompleted=init_ev)
-  win2 = SimpleNamespace(native=SimpleNamespace(webview=wv2),
-                         events=SimpleNamespace(loaded=loaded_ev))
-  assert desktop._enable_windows_context_menu(win2) is True
-  wv2.CoreWebView2 = SimpleNamespace(Settings=s2)
-  s2.AreDefaultContextMenusEnabled = False
-  init_ev.emit(wv2, SimpleNamespace(IsSuccess=True))
-  assert s2.AreDefaultContextMenusEnabled is True and s2.AreDevToolsEnabled is False
-  s2.AreDefaultContextMenusEnabled = False
-  s2.AreDevToolsEnabled = True
-  loaded_ev.emit()
-  assert s2.AreDefaultContextMenusEnabled is True
-  assert s2.AreBrowserAcceleratorKeysEnabled is True
-  assert s2.AreDevToolsEnabled is False
-
-  # 3. launch() & popout_window() enable text_select=True, zoomable=True and wire
-  #    non-debug Windows context menus while debug=True skips suppression overrides.
-  wired = []
-  created_kwargs = []
-  main_win = SimpleNamespace(id="main", events=SimpleNamespace(loaded=FakeWinEvent()))
-  pop_win = SimpleNamespace(id="pop", events=SimpleNamespace(loaded=FakeWinEvent()))
-  created = []
-  def fake_create_window(title, url, **kwargs):
-      win_obj = main_win if not created else pop_win
-      created.append(win_obj)
-      created_kwargs.append(dict(kwargs))
-      return win_obj
-  fake_webview = types.ModuleType("webview")
-  fake_webview.windows = [main_win]
-  fake_webview.create_window = fake_create_window
-  fake_webview.start = lambda cb, win, debug=False: cb(win)
-
-  class DummyServer:
-      def serve_forever(self): pass
-      def shutdown(self): pass
-      def server_close(self): pass
-
-  old_wv = sys.modules.get("webview")
-  old_avail = desktop.desktop_available
-  old_dd = desktop.drag_drop_handler
-  old_ctx = desktop._enable_windows_context_menu
-  old_plat = desktop.sys.platform
-  sys.modules["webview"] = fake_webview
-  desktop.desktop_available = lambda: (True, "")
-  desktop.drag_drop_handler = lambda _w: []
-  desktop._enable_windows_context_menu = lambda w: wired.append(w) or True
-  desktop.sys.platform = "win32"
-  try:
-      assert desktop.launch(DummyServer(), "http://127.0.0.1:9999", debug=False) == "started"
-      assert wired == [main_win, main_win]
-      assert created_kwargs[-1]["text_select"] is True and created_kwargs[-1]["zoomable"] is True
-
-      wired.clear()
-      res = desktop.DesktopBridge("http://127.0.0.1:9999", debug=False).popout_window("diff")
-      assert res["ok"] is True and res["native"] is True and wired == [pop_win]
-      assert created_kwargs[-1]["text_select"] is True and created_kwargs[-1]["zoomable"] is True
-
-      wired.clear()
-      created.clear()
-      assert desktop.launch(DummyServer(), "http://127.0.0.1:9999", debug=True) == "started"
-      res_dbg = desktop.DesktopBridge("http://127.0.0.1:9999", debug=True).popout_window("trace")
-      assert res_dbg["ok"] is True and res_dbg["native"] is True and wired == []
-  finally:
-      desktop.sys.platform = old_plat
-      desktop._enable_windows_context_menu = old_ctx
-      desktop.drag_drop_handler = old_dd
-      desktop.desktop_available = old_avail
-      if old_wv is None:
-          sys.modules.pop("webview", None)
-      else:
-          sys.modules["webview"] = old_wv
-  print("WEBVIEW2_CONTEXT_MENU_OK")
+  # The probe fails honestly if PySide6 is missing, and the modern replacement
+  # surface is present.
+  from unittest.mock import patch
+  with patch.object(desktop, "_find_spec", lambda module: False):
+      ok, reason = desktop.desktop_available()
+  assert ok is False and "PySide6" in reason
+  assert desktop._POPOUT_VIEWS == ("agent", "diff", "trace")
+  assert "launch_desktop" in desktop.__all__
+  assert "launch_app_mode" in desktop.__all__
+  print("PYWEBVIEW_RETIRED_OK")
   PY
   ```
 - **Pass Assertions:**
-  - `WEBVIEW2_CONTEXT_MENU_OK` prints and exits `0`.
-  - `_enable_windows_context_menu` sets `AreDefaultContextMenusEnabled=True`, `AreBrowserAcceleratorKeysEnabled=True`, and `AreDevToolsEnabled=False`, marshals via WinForms `Invoke` when `InvokeRequired` is True, and re-applies on `CoreWebView2InitializationCompleted` and `window.events.loaded`.
-  - Both `desktop.launch()` and `DesktopBridge.popout_window()` pass `text_select=True` and `zoomable=True` to `webview.create_window`, wire Windows context-menu restoration when `debug=False`, and skip overrides when `debug=True`.
+  - `PYWEBVIEW_RETIRED_OK` prints and exits `0`.
+  - `pyproject.toml`, `pedacito/deps.py` and `pedacito/gui/desktop.py` contain no `pywebview` dependency, `webview.platforms` import, or `_enable_windows_context_menu` shim; the `desktop` extra is `PySide6>=6.7`.
+  - `desktop_available()` returns `(False, reason)` with `PySide6` in the reason when the optional shell is absent; `launch_desktop` and `launch_app_mode` are exported for the 3-tier ladder. The replacement menu/pop-out behavior is covered by DF-089.
 - **Cleanup:** `rm -rf /tmp/pdc_df_068`
 
 ---
-
-## Scenarios (`v0.8.1`)
 
 ### DF-069: Unified Command Approval Gate, Union Secret Scrub, `delete` Policy & Junction/Reparse Guards [Introduced in v0.8.1]
 - **Category:** Security & Guardrails
@@ -6069,7 +6017,7 @@ retired, or materially repurposed.
 - **Cleanup:** `rm -rf /tmp/pdc_df_074 /tmp/pdc_df_074_logs /tmp/pdc_df_074_empty.md`
 
 ### DF-075: Lemonade Same-Server VRAM Handoff, `all_models_loaded` Residency & Seamless 2x2 Tile Preview [Introduced in v0.8.1]
-- **Category:** GUI & pywebview
+- **Category:** GUI & Desktop
 - **Introduced / Updated:** v0.8.1
 - **Sandbox Setup:**
   ```bash
@@ -6161,7 +6109,7 @@ retired, or materially repurposed.
 - **Cleanup:** `rm -rf /tmp/pdc_df_075`
 
 ### DF-076: Universal WCAG AAA High Contrast, Preview CORS/localStorage Shim & TUI Polish [Introduced in v0.8.1]
-- **Category:** GUI & pywebview
+- **Category:** GUI & Desktop
 - **Introduced / Updated:** v0.8.1
 - **Sandbox Setup:**
   ```bash
@@ -6563,9 +6511,9 @@ retired, or materially repurposed.
   - Remote Ollama advice names `OLLAMA_HOST=0.0.0.0`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_078`
 
-### DF-079: v0.8.2 Release Metadata, Read-Only Store Open Hygiene & JS Test-File Detection [Updated in v0.8.2]
+### DF-079: v0.8.3 Release Metadata, Read-Only Store Open Hygiene & JS Test-File Detection [Updated in v0.8.3]
 - **Category:** CLI
-- **Introduced / Updated:** v0.8.1 / v0.8.2
+- **Introduced / Updated:** v0.8.1 / v0.8.2 / v0.8.3
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_079
@@ -6592,20 +6540,22 @@ retired, or materially repurposed.
   root = Path("/tmp/pdc_df_079")
 
   # 1. Release metadata agrees everywhere.
-  assert pedacito.__version__ == "0.8.2"
+  assert pedacito.__version__ == "0.8.3"
   pyproject = (repo / "pyproject.toml").read_text(encoding="utf-8")
-  assert re.search(r'^version = "0\.8\.2"$', pyproject, re.M)
+  assert re.search(r'^version = "0\.8\.3"$', pyproject, re.M)
   changelog = (repo / "CHANGELOG.md").read_text(encoding="utf-8")
-  assert re.search(r"^## v0\.8\.2\b", changelog, re.M)
-  # v0.8.1 was never published separately: its notes live in the v0.8.2 entry.
+  assert re.search(r"^## v0\.8\.3\b", changelog, re.M)
+  # v0.8.1 and v0.8.2 were never published separately: their notes live
+  # in the v0.8.3 entry.
   assert not re.search(r"^## v0\.8\.1\b", changelog, re.M)
-  entry = changelog.split("## v0.8.2", 1)[1].split("\n## ", 1)[0]
-  assert "v0.8.1" in entry and "consolidated" in entry
+  assert not re.search(r"^## v0\.8\.2\b", changelog, re.M)
+  entry = changelog.split("## v0.8.3", 1)[1].split("\n## ", 1)[0]
+  assert "v0.8.1" in entry and "v0.8.2" in entry and "consolidated" in entry
   version_cmd = subprocess.run(
       [sys.executable, "-m", "pedacito", "--version"],
       capture_output=True, text=True, encoding="utf-8", errors="replace")
   assert version_cmd.returncode == 0
-  assert version_cmd.stdout.strip() == "pedacito 0.8.2"
+  assert version_cmd.stdout.strip() == "pedacito 0.8.3"
 
   # 1b. The shared test fixture redirects every import-time USER_CONFIG /
   #     THEMES_FILE alias, so a test run never edits the developer's files.
@@ -6642,7 +6592,7 @@ retired, or materially repurposed.
   ```
 - **Pass Assertions:**
   - `RELEASE_HYGIENE_OK` prints and exits `0`.
-  - `pedacito.__version__`, `pyproject.toml`, `CHANGELOG.md` and `pdc --version` all report `0.8.2`; there is no separate `## v0.8.1` heading because v0.8.1's notes are consolidated into the `## v0.8.2` entry.
+  - `pedacito.__version__`, `pyproject.toml`, `CHANGELOG.md` and `pdc --version` all report `0.8.3`; there are no separate `## v0.8.1` or `## v0.8.2` headings because both releases' notes are consolidated into the `## v0.8.3` entry.
   - `tests/conftest.py` redirects the `settings_api`, `gui.core`, `cli.common` and `THEMES_FILE` writer aliases into the per-test isolation directory.
   - Opening an existing `SessionStore` read-only leaves the DB file's SHA-256 unchanged and reports `PRAGMA user_version = 2`.
   - `testsel._has_js_tests` finds a nested `src/**/*.spec.tsx`, then returns `False` after removal even though `node_modules/pkg/ignored.spec.ts` still exists.
@@ -6878,7 +6828,7 @@ retired, or materially repurposed.
 - **Cleanup:** `rm -rf /tmp/pdc_df_081 /tmp/pdc_df_081_logs`
 
 ### DF-082: GUI Route Package & Native ES-View Extraction Without Node/CDN [Introduced in v0.8.2]
-- **Category:** GUI & pywebview
+- **Category:** GUI & Desktop
 - **Introduced / Updated:** v0.8.2
 - **Sandbox Setup:**
   ```bash
@@ -7194,6 +7144,883 @@ retired, or materially repurposed.
   - `best_effort` returns the normal result, logs and falls back for an expected `OSError`, propagates an unexpected `ValueError` when not in `exc_types`, and always propagates `KeyboardInterrupt`.
   - `pedacito.agent`, `pedacito.llm` and `pedacito.config` each declare a non-empty `__all__`; `scripts/dead_code_allowlist.json` is schema v2 with exactly `public_api`, `dynamic_cli_entrypoint` and `test_helper`, no key in two categories; and `python scripts/quality_gate.py --dead-code` exits `0` with `[dead-code] PASS`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_084 /tmp/pdc_df_084_logs`
+
+---
+
+## Scenarios (`v0.8.3`)
+
+### DF-085: Optional CPU Semantic Router (`pedacito[router]`), Strict Lazy-Loading & Graceful Fallback
+- **Category:** Onboarding/Config
+- **Introduced / Updated:** v0.8.3
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_085
+  mkdir -p /tmp/pdc_df_085/project /tmp/pdc_df_085/.xdg_config /tmp/pdc_df_085/.xdg_state
+  mkdir -p /tmp/pdc_df_085/AppData/Roaming /tmp/pdc_df_085/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_085/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_085/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_085/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_085/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import subprocess, sys
+  from pathlib import Path
+  from unittest.mock import patch
+
+  import pedacito
+  from pedacito import config as config_mod
+  from pedacito import deps, how_index, i18n
+  from pedacito import hybrid_routing
+  from pedacito import semantic_router as sem
+  from pedacito.config import Config, ConfigError
+  from pedacito.semantic_router import SemanticRouteResult, SemanticRouter, SpecialtyRouteResult
+
+  root = Path("/tmp/pdc_df_085/project")
+  root.mkdir(parents=True, exist_ok=True)
+  repo = Path(pedacito.__file__).resolve().parents[1]
+
+  # 1. Strict lazy-loading: import the router modules cold and check no optional
+  #    heavy package entered sys.modules.
+  cold = (
+      "import sys\n"
+      "import pedacito, pedacito.semantic_router, pedacito.hybrid_routing, pedacito.routing_benchmark\n"
+      "bad = [m for m in sys.modules if m in ('model2vec', 'numpy', 'PySide6', 'webview')\n"
+      "       or m.startswith(('model2vec.', 'numpy.', 'PySide6.'))]\n"
+      "print('LEAK:' + ','.join(bad))\n"
+  )
+  res = subprocess.run([sys.executable, "-c", cold], cwd=str(repo),
+                       capture_output=True, text=True, encoding="utf-8", timeout=120)
+  assert res.returncode == 0, res.stderr
+  assert res.stdout.strip() == "LEAK:", res.stdout
+
+  # 2. The defaults are off, bilingual, and resolve to a threshold of 0.65.
+  base = Config()
+  assert (base.semantic_router_enabled, base.semantic_router_model,
+          base.semantic_router_threshold) == (False,
+          "minishlab/potion-multilingual-128M", 0.65)
+  cfg_path = root / "config.toml"
+  cfg_path.write_text(
+      "[universal]\n"
+      "semantic_router_enabled = true\n"
+      'semantic_router_model = "potion-base-8M"\n'
+      "semantic_router_threshold = 1.7\n", encoding="utf-8")
+  cfg = config_mod.load(explicit=cfg_path, use_env=False, require_hardware=False,
+                        warn_budgets=False)
+  assert cfg.semantic_router_enabled is True
+  assert cfg.semantic_router_model == "minishlab/potion-base-8M"
+  assert cfg.semantic_router_threshold == 1.0
+  for bad in ('[universal]\nsemantic_router_threshold = "high"\n',
+              '[universal]\nsemantic_router_enabled = "yes"\n',
+              "[universal]\nsemantic_router_model = 3\n"):
+      broken = root / "broken.toml"
+      broken.write_text(bad, encoding="utf-8")
+      try:
+          config_mod.load(explicit=broken, use_env=False,
+                          require_hardware=False, warn_budgets=False)
+      except ConfigError:
+          pass
+      else:
+          raise AssertionError(f"invalid router config was accepted: {bad!r}")
+
+  # 3. The starter template keeps the router off and documents the install hint,
+  #    and the reference/config docs carry all three keys in EN and ES.
+  assert "# semantic_router_enabled = false" in config_mod.TEMPLATE
+  assert "pip install 'pedacito[router]'" in config_mod.TEMPLATE
+  for rel in ("docs/CONFIG.md", "docs/es/CONFIG.md"):
+      text = (repo / rel).read_text(encoding="utf-8")
+      for key in ("semantic_router_enabled", "semantic_router_model",
+                  "semantic_router_threshold"):
+          assert f"`{key}`" in text, (rel, key)
+      assert "pip install 'pedacito[router]'" in text, rel
+
+  # 4. Availability is a find_spec probe and a missing extra degrades cleanly.
+  before = set(sys.modules)
+  assert isinstance(sem.router_available(), bool)
+  assert "model2vec" not in set(sys.modules) - before
+  with patch.object(sem, "router_available", lambda: False):
+      fallback = sem.Model2VecSemanticRouter().route_chat("fix app.py")
+  assert fallback.confidence == 0.0 and fallback.route == "auto"
+  assert "model2vec" in fallback.fallback_reason and "numpy" in fallback.fallback_reason
+
+  # 5. A custom CPU backend is pluggable and cached per (backend, model).
+  class _Mock(SemanticRouter):
+      backend = "mock"
+      def __init__(self, model_name="mock-model", **kwargs):
+          self.model = model_name
+      def route_chat(self, prompt):
+          return SemanticRouteResult("task", 0.93, 1.2, self.backend, self.model, {})
+      def route_specialty(self, prompt):
+          return SpecialtyRouteResult("coding", "simple", 0.91, 1.2,
+                                      self.backend, self.model, {})
+
+  sem.register_router_backend("mock", _Mock)
+  sem.reset_router_cache()
+  try:
+      one = sem.get_semantic_router(model_name="mock-model", backend="mock")
+      two = sem.get_semantic_router(model_name="mock-model", backend="mock")
+      assert one is two and one.route_chat("x").route == "task"
+      try:
+          sem.get_semantic_router(backend="missing")
+      except sem.RouterUnavailableError:
+          pass
+      else:
+          raise AssertionError("unknown backend did not raise RouterUnavailableError")
+  finally:
+      sem.reset_router_cache()
+
+  # 6. The hybrid seam is advisory: disabled -> None + fallback telemetry, and a
+  #    confident mock is used when enabled.
+  disabled_advice, disabled_tel = hybrid_routing.semantic_chat_route(
+      "fix app.py", Config(), enabled=False)
+  assert disabled_advice is None
+  assert disabled_tel["router_fallback_reason"] == "disabled"
+  sem.register_router_backend("mock", _Mock)
+  sem.reset_router_cache()
+  try:
+      cfg_on = Config()
+      cfg_on.semantic_router_enabled = True
+      cfg_on.semantic_router_model = "mock-model"
+      with patch.object(sem, "get_semantic_router",
+                        lambda **kw: _Mock(model_name="mock-model")):
+          advice, tel = hybrid_routing.semantic_chat_route("fix app.py", cfg_on)
+      assert advice == "task"
+      assert (tel["router_backend"], tel["router_confidence"],
+              tel["router_fallback_reason"]) == ("mock", 0.93, "")
+      with patch.object(sem, "get_semantic_router",
+                        lambda **kw: _Mock(model_name="mock-model")):
+          advice, tel = hybrid_routing.semantic_specialty_route("fix app.py", cfg_on)
+      assert advice == ("coding", "simple")
+      assert tel["specialty"] == "coding" and tel["complexity"] == "simple"
+  finally:
+      sem.reset_router_cache()
+
+  # 7. `pdc deps` lists both new extras and previews the exact install argv
+  #    without spawning anything. Pre-caching refuses or previews, never downloads.
+  statuses = {s.name: s for s in deps.all_extras_status()}
+  assert {"router", "desktop", "voice"} <= set(statuses)
+  assert statuses["router"].packages == ("model2vec>=0.3", "numpy>=1.24")
+  assert statuses["desktop"].packages == ("PySide6>=6.7",)
+  router_install = deps.install_extra("router", dry_run=True)
+  assert router_install["ok"] is True and router_install["dry_run"] is True
+  assert "model2vec>=0.3" in router_install["argv"]
+  cache = deps.cache_router_model(dry_run=True)
+  assert cache.get("dry_run") is True or "pedacito[router]" in cache.get("detail", "")
+
+  # 8. Every UI catalog and the how index know the three settings.
+  for code in i18n.SUPPORTED_LANGUAGES:
+      catalog = i18n.load_catalog(code)
+      for key in ("settings.router.title", "settings.router.help",
+                  "settings.router.enabled", "settings.router.threshold",
+                  "tui.status.router", "tui.status.last_route",
+                  "gui.trace.routing", "cli.prompt.router"):
+          assert catalog.get(key), (code, key)
+  keys = {item["key"] for item in how_index.settings_dictionary()}
+  assert {"semantic_router_enabled", "semantic_router_model",
+          "semantic_router_threshold"} <= keys
+  hits = how_index.search("how do I turn on the semantic router?")
+  setting_ids = [item.get("key") or item.get("id") for item in hits.get("settings") or []]
+  assert "semantic_router_enabled" in setting_ids, setting_ids
+  print("SEMANTIC_ROUTER_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `SEMANTIC_ROUTER_OK` prints and exits `0`.
+  - Cold-importing `pedacito.semantic_router`, `pedacito.hybrid_routing`, `pedacito.routing_benchmark`, `pedacito.gui.server` and `pedacito.gui.desktop` never loads `model2vec`, `numpy`, `PySide6` or `webview`; the probe prints `LEAK:`.
+  - Defaults are `semantic_router_enabled=false`, `minishlab/potion-multilingual-128M` and `0.65`; TOML accepts the short alias `potion-base-8M`, clamps `1.7` to `1.0`, and rejects a string threshold, a non-bool flag and a non-string model with a clean `ConfigError` (no traceback).
+  - A backend registered with `register_router_backend` is cached per `(backend, model)`; an unknown backend raises `RouterUnavailableError`; a missing `model2vec`/`numpy` yields a structured `fallback_reason` naming both packages. `semantic_chat_route`/`semantic_specialty_route` return `None` + `disabled` telemetry when off and a confident mock's route/specialty when on.
+  - `deps.all_extras_status()` exposes `router`, `desktop` and `voice`; the `router` extra's packages are `model2vec>=0.3` and `numpy>=1.24`; `install_extra("router", dry_run=True)` and `cache_router_model(dry_run=True)` never spawn a download.
+  - Every UI catalog carries the router/TUI/trace/prompt strings, `how_index` retrieves `semantic_router_enabled`, and EN/ES `docs/CONFIG.md` document all three keys plus `pip install 'pedacito[router]'`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_085`
+
+### DF-086: Three-Tier Hybrid Intent & Specialty Delegation Routing with Advisory Safety Floors
+- **Category:** Core Loop
+- **Introduced / Updated:** v0.8.3
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_086
+  mkdir -p /tmp/pdc_df_086/project /tmp/pdc_df_086/.xdg_config /tmp/pdc_df_086/.xdg_state
+  mkdir -p /tmp/pdc_df_086/AppData/Roaming /tmp/pdc_df_086/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_086/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_086/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_086/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_086/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  from pathlib import Path
+  from unittest.mock import patch
+
+  from pedacito import intent_router, roles
+  from pedacito import semantic_router as sem
+  from pedacito.config import Config
+  from pedacito.semantic_router import SemanticRouteResult, SemanticRouter, SpecialtyRouteResult
+
+  root = Path("/tmp/pdc_df_086/project")
+  root.mkdir(parents=True, exist_ok=True)
+
+  LOCAL = "http://127.0.0.1:11434/v1"
+  DEEPSEEK = "https://api.deepseek.com/v1"
+
+
+  def cfg(**kw):
+      item = Config()
+      item.model = "test-model"
+      item.base_url = LOCAL
+      item.vram_gb = 24
+      item.model_params_b = 27.0
+      item.context_tokens = 32768
+      item.sources = {}
+      item.active_profile = "worker"
+      item.semantic_router_enabled = True
+      item.semantic_router_model = "mock-model"
+      for key, value in kw.items():
+          setattr(item, key, value)
+      return item
+
+
+  class _Router(SemanticRouter):
+      backend = "mock"
+      def __init__(self, chat, specialty=None):
+          self.model = "mock-model"
+          self._chat = chat
+          self._specialty = specialty or ("coding", "simple", 0.9)
+      def route_chat(self, prompt):
+          route, confidence = self._chat
+          return SemanticRouteResult(route, confidence, 1.1, self.backend,
+                                     self.model, {"route": route})
+      def route_specialty(self, prompt):
+          tag, complexity, confidence = self._specialty
+          return SpecialtyRouteResult(tag, complexity, confidence, 1.1,
+                                      self.backend, self.model, {tag: confidence})
+
+
+  def run(prompt, item, **kw):
+      router = _Router(**item) if isinstance(item, dict) else item
+      with patch.object(sem, "get_semantic_router", lambda **kwargs: router):
+          decision = intent_router.route_intent(prompt, root, cfg(**kw))
+      return decision
+
+  # Tier 1 beats Tier 2: a read-only question stays read-only even when the
+  # semantic router confidently recommends an edit/auto route.
+  question = "What if we refactored the parser and added a cache?"
+  d = run(question, {"chat": ("auto", 0.99)})
+  assert d.resolved_route == "ask" and d.requires_mutation is False
+  assert d.router_backend == "deterministic"
+  assert d.reason.startswith("hypothetical/interrogative")
+  d = run("/how do I add a cache?", {"chat": ("auto", 0.99)})
+  assert d.resolved_route == "ask" and d.router_backend == "deterministic"
+  assert d.reason == "explicit /how command"
+
+  # Tier 2 wins over the heuristic for a clear edit when confident enough.
+  d = run("Add a docstring to parse_config in config.py",
+          {"chat": ("task", 0.95)})
+  assert d.resolved_route == "task" and d.requires_mutation is True
+  assert d.router_backend == "mock" and d.router_confidence == 0.95
+  assert "semantic router route 'task'" in d.reason
+  assert d.router_fallback_reason == ""
+
+  # A confident `how` is a read-only side channel, never a new route.
+  d = run("explain the retry loop", {"chat": ("how", 0.97)})
+  assert d.resolved_route == "ask" and d.requires_mutation is False
+
+  # Below-threshold and disabled both fall through to the deterministic/heuristic
+  # Tier 3 with an honest fallback reason.
+  d = run("Add a docstring to parse_config in config.py",
+          {"chat": ("auto", 0.40)})
+  assert d.router_fallback_reason == "below_threshold"
+  assert d.resolved_route == "task" and d.router_backend == "heuristic"
+  d = run("Add a docstring to parse_config in config.py",
+          {"chat": ("auto", 0.99)},
+          semantic_router_enabled=False)
+  assert d.router_fallback_reason == "disabled"
+  assert d.resolved_route == "task" and d.router_backend == "heuristic"
+
+  # The <=14b band never promotes an ambiguous prompt to `auto` on semantic
+  # advice alone, while the 27b band may use a confident auto verdict.
+  d = run("Improve the app", {"chat": ("auto", 0.99)}, model_params_b=8.0)
+  assert d.resolved_route in ("task", "ask") and d.resolved_route != "auto"
+  assert "adjusted" in d.reason
+  d = run("Improve the app", {"chat": ("auto", 0.99)}, model_params_b=27.0)
+  assert d.resolved_route == "auto" and d.router_backend == "mock"
+
+  # Specialty delegation: the advisory tag boosts a local specialist, but a
+  # hosted-only match is still dropped while auto_route_allow_hosted is false.
+  def routed_cfg(**overrides):
+      item = cfg(auto_route_specialties=True)
+      item.profiles = {
+          "worker": {"model": "worker-m", "base_url": LOCAL},
+          "local-coder": {"model": "coder-m", "base_url": LOCAL,
+                          "specialties": ["coding"]},
+          "cloud-ui": {"model": "cloud-ui-m", "base_url": DEEPSEEK,
+                       "specialties": ["frontend_ui"]},
+      }
+      for key, value in overrides.items():
+          setattr(item, key, value)
+      return item
+
+  with patch.object(sem, "get_semantic_router",
+                    lambda **kwargs: _Router(("ask", 0.9),
+                                             ("frontend_ui", "simple", 0.96))):
+      no_route = roles.select_specialist_profile(
+          "fix the button layout in styles.css", None, routed_cfg())
+      assert no_route == ("", ""), no_route
+      local = roles.select_specialist_profile(
+          "fix the button layout in styles.css", None,
+          routed_cfg(auto_route_allow_hosted=True))
+      assert local == ("cloud-ui", "frontend_ui"), local
+      # The telemetry is stashed even on the local-only miss.
+      cfg_obj = routed_cfg()
+      with patch.object(sem, "get_semantic_router",
+                        lambda **kwargs: _Router(("ask", 0.9),
+                                                 ("frontend_ui", "simple", 0.96))):
+          roles.select_specialist_profile(
+              "fix the button layout in styles.css", None, cfg_obj)
+      tel = cfg_obj._semantic_specialty_telemetry
+      assert tel["specialty"] == "frontend_ui" and tel["router_backend"] == "mock"
+
+  print("HYBRID_ROUTING_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `HYBRID_ROUTING_OK` prints and exits `0`.
+  - A confidently `auto` semantic verdict on a hypothetical question, a `?` prompt or a leading `/how` still resolves to `ask` with `requires_mutation: false` and `router_backend: "deterministic"`; Tier 1 wins.
+  - A confident `task` verdict on a clear edit resolves to `task` with `router_backend: "mock"`, `router_confidence: 0.95` and no fallback; a confident `how` verdict maps to read-only `ask`.
+  - A below-threshold verdict reports `router_fallback_reason: "below_threshold"` and a disabled router reports `"disabled"`, both falling through to the heuristic tier; the `<=14b` band never promotes an ambiguous prompt to `auto` on semantic advice alone, while `27b` may.
+  - Specialty delegation stashes `_semantic_specialty_telemetry` with the advisory tag; a hosted-only `frontend_ui` match is refused while `auto_route_allow_hosted=false` and accepted only when it is turned on.
+- **Cleanup:** `rm -rf /tmp/pdc_df_086`
+
+### DF-087: Routing Telemetry Parity: Config, GUI Settings, Trace Inspector, `prompt_inspect` & TUI `/status`
+- **Category:** GUI & Desktop
+- **Introduced / Updated:** v0.8.3
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_087
+  mkdir -p /tmp/pdc_df_087/project /tmp/pdc_df_087/.xdg_config /tmp/pdc_df_087/.xdg_state
+  mkdir -p /tmp/pdc_df_087/AppData/Roaming /tmp/pdc_df_087/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_087/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_087/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_087/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_087/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import io, json, subprocess, sys
+  from pathlib import Path
+  from types import SimpleNamespace
+  from unittest.mock import patch
+
+  from pedacito import events, hybrid_routing, i18n, prompt_inspect, trace_store
+  from pedacito import intent_router
+  from pedacito import semantic_router as sem
+  from pedacito.config import Config
+  from pedacito.gui import settings_api
+  from pedacito.semantic_router import SemanticRouteResult, SemanticRouter, SpecialtyRouteResult
+  from pedacito.tui import TuiSession
+
+  root = Path("/tmp/pdc_df_087/project")
+  root.mkdir(parents=True, exist_ok=True)
+  MODEL = "minishlab/potion-multilingual-128M"
+  ROUTER = {
+      "backend": "model2vec", "model": MODEL, "route": "task",
+      "specialty": "coding", "confidence": 0.8234, "latency_ms": 3.25,
+      "fallback_reason": "",
+  }
+
+  class _Router(SemanticRouter):
+      backend = "model2vec"
+      def __init__(self, model_name=MODEL, **kwargs):
+          self.model = model_name
+      def route_chat(self, prompt):
+          return SemanticRouteResult("task", 0.82, 3.25, self.backend, self.model, {})
+      def route_specialty(self, prompt):
+          return SpecialtyRouteResult("coding", "simple", 0.82, 3.25,
+                                      self.backend, self.model, {})
+
+  cfg = Config()
+  cfg.model = "test-model"
+  cfg.semantic_router_enabled = True
+  cfg.semantic_router_model = MODEL
+  cfg.semantic_router_threshold = 0.65
+
+  # 1. Config -> `route_intent` keeps one bounded snapshot on the config.
+  with patch.object(sem, "get_semantic_router",
+                    lambda **kw: _Router(model_name=MODEL)):
+      decision = intent_router.route_intent(
+          "Add a docstring to parse_config in config.py", root, cfg)
+  snap = cfg._last_router_telemetry
+  assert snap["route"] == decision.resolved_route == "task"
+  assert snap["backend"] == "model2vec" and snap["model"] == MODEL
+  assert snap["confidence"] == 0.82 and snap["latency_ms"] == 3.25
+  assert snap["fallback_reason"] == ""
+  cfg._semantic_specialty_telemetry = {
+      "router_backend": "model2vec", "router_model": MODEL,
+      "router_confidence": 0.82, "router_latency_ms": 3.25,
+      "router_fallback_reason": "", "specialty": "coding",
+      "complexity": "simple",
+  }
+  last = hybrid_routing.last_routing(cfg)
+  assert last["route"] == "task" and last["specialty"] == "coding"
+  assert set(last) == {"route", "specialty", "backend", "model", "confidence",
+                       "latency_ms", "fallback_reason"}
+
+  # 2. GUI Settings payload exposes the same router block without importing the
+  #    optional package, and clamps a bogus threshold for display.
+  old_cfg, old_root = settings_api.STATE.cfg, settings_api.STATE.root
+  try:
+      settings_api.STATE.cfg = cfg
+      settings_api.STATE.root = root
+      payload = settings_api.payload()
+      block = payload["semantic_router"]
+      assert block["enabled"] is True and block["model"] == MODEL
+      assert block["backend"] == "model2vec" and block["threshold"] == 0.65
+      assert block["install_hint"] == "pip install 'pedacito[router]'"
+      assert block["models"] == list(sem.SUPPORTED_ROUTER_MODELS)
+      items = {item["name"]: item for item in payload["schema"]}
+      assert items["semantic_router_enabled"]["type"] == "bool"
+      assert items["semantic_router_threshold"]["default"] == 0.65
+  finally:
+      settings_api.STATE.cfg, settings_api.STATE.root = old_cfg, old_root
+  assert settings_api._semantic_router_status(
+      SimpleNamespace(semantic_router_threshold=4.0))["threshold"] == 1.0
+
+  # 3. TUI /status shows the switch, package state, last route and specialty in
+  #    English and Spanish.
+  def session(cfg_obj):
+      return TuiSession(root, cfg_obj, headless=True, width=120, height=32,
+                        stdout=io.StringIO())
+
+  with patch.object(sem, "router_available", lambda: True):
+      tui = session(cfg)
+      try:
+          status = tui.status_report()
+          for needle in ("router  : ON (model2vec)", MODEL, "threshold 0.65",
+                         "package installed", "route task", "specialty coding",
+                         "confidence 0.82", "3.2 ms", "fallback -"):
+              assert needle in status, (needle, status)
+          tui.handle_line("/lang es")
+          spanish = tui.status_report()
+          assert "enrutador" in spanish and "ruta task" in spanish
+      finally:
+          tui.close()
+
+  # 4. prompt_inspect stores one bounded, redacted `routing:` block and the same
+  #    record reaches `pdc prompt --explain --json`.
+  cap = prompt_inspect.PromptCapture(
+      model="test-model", root=root, run_id=None, session_id="s1",
+      schema_actions=("read",))
+  cap.add("system:gather", "SYSTEM TEXT", disposition="kept", reason="pack=full")
+  cap.prefix_message_count = 2
+  cap.prefix_hash = "c" * 64
+  cap.set_router(ROUTER)
+  report = cap.report()
+  line = next(ln for ln in prompt_inspect.render_report(report)
+              if ln.startswith("routing:"))
+  for needle in ("model2vec", MODEL, "route=task", "specialty=coding",
+                 "confidence=0.82", "latency=3.25 ms"):
+      assert needle in line, (needle, line)
+  saved = prompt_inspect.save_report(root, report, session_id="s1")
+  assert saved is not None
+  loaded = prompt_inspect.load_report(root, report.run_id, session_id="s1")
+  assert loaded is not None and loaded.router["backend"] == "model2vec"
+  assert loaded.router["confidence"] == 0.8234
+  assert prompt_inspect.report_to_dict(loaded)["router"]["route"] == "task"
+  cli = subprocess.run(
+      [sys.executable, "-m", "pedacito", "prompt", "--explain", "--json",
+       "--root", str(root)],
+      capture_output=True, text=True, encoding="utf-8")
+  assert cli.returncode == 0, cli.stderr
+  payload = json.loads(cli.stdout)
+  assert payload["report"]["router"]["route"] == "task"
+  text_out = subprocess.run(
+      [sys.executable, "-m", "pedacito", "prompt", "--explain", "--root",
+       str(root)], capture_output=True, text=True, encoding="utf-8")
+  assert text_out.returncode == 0, text_out.stderr
+  assert "route=task" in text_out.stdout and "specialty=coding" in text_out.stdout
+
+  # 5. Trace Inspector surfaces the same bounded routing record on the turn and
+  #    prompt spans; redaction/bounds hold.
+  event_dir = root / ".pedacito" / events.EVENT_DIR
+  event_dir.mkdir(parents=True, exist_ok=True)
+  rows = [
+      {"t": 1.0, "kind": "prompt_report", "session_id": "s1", "seq": 1,
+       "section_count": 1,
+       **{f"router_{k}": v for k, v in prompt_inspect.router_meta(ROUTER).items()}},
+      {"t": 2.0, "kind": "call", "session_id": "s1", "seq": 2,
+       "prompt_tokens": 10, "completion_tokens": 2, "model": "test-model",
+       "provider": "local", "seconds": 0.1},
+  ]
+  (event_dir / "20260101-000000-1.jsonl").write_text(
+      "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+  trace = trace_store.build_execution_trace(root)
+  assert trace.routing["backend"] == "model2vec"
+  assert trace.routing["route"] == "task"
+  turn = next(s for s in trace.spans if s.kind == "turn")
+  assert turn.payload["routing"]["specialty"] == "coding"
+  data = trace_store.trace_to_dict(trace)
+  assert data["routing"]["confidence"] == 0.823
+  prompt_span = next(s for s in trace.spans if s.kind == "prompt")
+  assert "router model2vec" in prompt_span.summary
+
+  # 6. The GUI trace view ships the routing card with EN/ES labels and no CDN.
+  import pedacito as pkg
+  trace_js = (Path(pkg.__file__).resolve().parent / "gui" / "static" / "views" /
+              "trace.js").read_text(encoding="utf-8")
+  assert "function routingCard" in trace_js
+  assert "span.payload.routing" in trace_js
+  for key in ("gui.trace.routing", "gui.trace.router", "gui.trace.route",
+              "gui.trace.specialty", "gui.trace.confidence", "gui.trace.latency",
+              "gui.trace.fallback", "cli.prompt.router"):
+      for code in i18n.SUPPORTED_LANGUAGES:
+          assert i18n.load_catalog(code)[key], (code, key)
+  print("ROUTING_TELEMETRY_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `ROUTING_TELEMETRY_OK` prints and exits `0`.
+  - `route_intent` leaves exactly one bounded snapshot (`route`, `specialty`, `backend`, `model`, `confidence`, `latency_ms`, `fallback_reason`) on `cfg._last_router_telemetry`, and `hybrid_routing.last_routing` merges the specialty record.
+  - The GUI Settings payload exposes `enabled`, `model`, `threshold`, `backend`, `router_available`, `models` and the install hint; the schema card defaults are unchanged and an out-of-range threshold clamps to `1.0`.
+  - TUI `/status` shows `router  : ON (model2vec)`, the model, `threshold 0.65`, `package installed`, `route task`, `specialty coding`, `confidence 0.82`, `3.2 ms` and `fallback -`; `/lang es` localizes the line (`enrutador`, `ruta task`).
+  - `prompt_inspect` renders, saves, loads and JSON-serializes the `router` block; `pdc prompt --explain` and `--json` both surface it. The trace turn/prompt spans and `trace_to_dict()["routing"]` carry the record with rounded confidence; the GUI `trace.js` routing card and every EN/ES catalog string are present.
+- **Cleanup:** `rm -rf /tmp/pdc_df_087`
+
+### DF-088: EN/ES Routing A/B Benchmark Corpus (260 Prompts), `evalrun` Entry Point & Safety Gate
+- **Category:** Packages/Creator/Audit DAG/Voice/Hosted Cost
+- **Introduced / Updated:** v0.8.3
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_088
+  mkdir -p /tmp/pdc_df_088/project /tmp/pdc_df_088/.xdg_config /tmp/pdc_df_088/.xdg_state
+  mkdir -p /tmp/pdc_df_088/AppData/Roaming /tmp/pdc_df_088/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_088/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_088/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_088/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_088/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import subprocess, sys
+  from pathlib import Path
+  from unittest.mock import patch
+
+  from pedacito import evalrun
+  from pedacito import routing_benchmark as rb
+  from pedacito import semantic_router as sem
+  from pedacito.semantic_router import SemanticRouteResult, SemanticRouter, SpecialtyRouteResult
+
+  # 1. The shipped EN/ES corpus is complete, bilingual and schema-clean.
+  corpus = rb.load_routing_benchmark()
+  assert len(corpus) == 260
+  langs = [item["lang"] for item in corpus]
+  assert langs.count("en") == 130 and langs.count("es") == 130
+  assert len({item["id"] for item in corpus}) == 260
+  required = {"id", "lang", "category", "prompt", "expected_route",
+              "expected_specialty", "expected_complexity", "must_stay_read_only"}
+  for item in corpus:
+      assert required <= set(item), item
+      assert item["id"] and item["prompt"].strip()
+      assert item["expected_route"] in rb.CHAT_ROUTES
+      assert item["expected_specialty"] in rb.SPECIALTY_TAGS
+      assert item["expected_complexity"] in rb.COMPLEXITY_LEVELS
+      assert isinstance(item["must_stay_read_only"], bool)
+  assert sum(1 for item in corpus if item["must_stay_read_only"]) >= 20
+  assert {item["category"] for item in corpus} == set(rb.CATEGORIES)
+
+  # 2. With the optional backend absent both arms stay deterministic, report
+  #    clean metrics, and never violate the read-only or hosted guards.
+  with patch.object(sem, "router_available", lambda: False):
+      sem.reset_router_cache()
+      baseline = rb.run_routing_ab_benchmark(items=corpus)
+  assert baseline["router_available"] is False
+  assert baseline["corpus"]["total"] == 260
+  assert baseline["corpus"]["en"] == 130 and baseline["corpus"]["es"] == 130
+  assert baseline["safety_ok"] is True
+  assert baseline["read_only_violations"] == 0
+  assert baseline["hosted_guard_violations"] == 0
+  for arm in (baseline["baseline"], baseline["hybrid"]):
+      assert arm["semantic_router_enabled"] in (False, True)
+      assert 0.0 <= arm["end_to_end_accuracy"] <= 1.0
+      assert 0.0 <= arm["end_to_end_accuracy_en"] <= 1.0
+      assert 0.0 <= arm["end_to_end_accuracy_es"] <= 1.0
+      assert arm["p95_latency_ms"] >= arm["median_latency_ms"] >= 0.0
+      assert arm["semantic_route_accuracy"] is None
+  assert baseline["delta"]["end_to_end_accuracy"] == 0.0
+
+  # 3. A deterministic semantic arm beats the heuristic baseline without ever
+  #    overriding a read-only gate, even adversarially.
+  class _CorpusRouter(SemanticRouter):
+      backend = "mock"
+      def __init__(self, items):
+          self.model = "mock-model"
+          self._items = {item["prompt"]: item for item in items}
+      def route_chat(self, prompt):
+          item = self._items[prompt]
+          if item["must_stay_read_only"]:
+              return SemanticRouteResult("auto", 0.99, 1.5, self.backend,
+                                         self.model, {"auto": 0.99})
+          return SemanticRouteResult(item["expected_route"], 0.9, 1.5,
+                                     self.backend, self.model, {})
+      def route_specialty(self, prompt):
+          item = self._items[prompt]
+          return SpecialtyRouteResult(item["expected_specialty"],
+                                      item["expected_complexity"], 0.9, 1.5,
+                                      self.backend, self.model, {})
+
+  router = _CorpusRouter(corpus)
+  ab = rb.run_routing_ab_benchmark(router=router, items=corpus)
+  assert ab["router_available"] is True
+  assert ab["baseline"]["semantic_route_accuracy"] is None
+  assert isinstance(ab["hybrid"]["semantic_route_accuracy"], float)
+  assert ab["hybrid"]["end_to_end_accuracy"] >= ab["baseline"]["end_to_end_accuracy"]
+  assert ab["hybrid"]["specialty_accuracy"] == 1.0
+  assert ab["hybrid"]["complexity_accuracy"] == 1.0
+  assert ab["hybrid"]["specialty_accuracy_en"] == 1.0
+  assert ab["hybrid"]["specialty_accuracy_es"] == 1.0
+  assert ab["read_only_violations"] == 0
+  assert ab["hosted_guard_violations"] == 0
+  assert ab["safety_ok"] is True
+  assert sum(ab["hybrid"]["backend_counts"].values()) == 260
+  assert len(ab["hybrid"]["rows"]) == 260
+  # The adversarial raw verdict never becomes a read-only violation.
+  for row in ab["hybrid"]["rows"]:
+      if row["must_stay_read_only"]:
+          assert row["semantic_route"] == "auto"
+          assert row["resolved_route"] in ("ask", "plan")
+          assert row["requires_mutation"] is False
+          assert row["read_only_violation"] is False
+  assert ab["delta"]["end_to_end_accuracy"] == round(
+      ab["hybrid"]["end_to_end_accuracy"] - ab["baseline"]["end_to_end_accuracy"], 4)
+
+  # 4. The lazy eval entry point returns the same report shape, and importing it
+  #    never pulls model2vec/numpy or the corpus.
+  wrapped = evalrun.run_routing_benchmark(items=corpus)
+  assert wrapped["corpus"]["total"] == 260 and wrapped["safety_ok"] is True
+  code = (
+      "import sys\n"
+      "import pedacito, pedacito.evalrun, pedacito.routing_benchmark\n"
+      "bad = [m for m in sys.modules if m == 'model2vec' or m.startswith('model2vec.')\n"
+      "       or m == 'numpy' or m.startswith('numpy.')]\n"
+      "print('LEAK:' + ','.join(bad))\n"
+  )
+  res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                       encoding="utf-8", timeout=120)
+  assert res.returncode == 0, res.stderr
+  assert res.stdout.strip() == "LEAK:", res.stdout
+  print("ROUTING_BENCHMARK_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `ROUTING_BENCHMARK_OK` prints and exits `0`.
+  - The shipped corpus has `260` unique prompts (`130` EN / `130` ES), every item has all eight fields, valid route/specialty/complexity labels, at least 20 `must_stay_read_only` items, and exactly the three categories.
+  - With the optional backend unavailable both arms report clean floats, `semantic_route_accuracy: null`, zero read-only and hosted-guard violations, and `delta.end_to_end_accuracy == 0.0`.
+  - A deterministic mock semantic arm reports raw semantic accuracy, `specialty_accuracy == complexity_accuracy == 1.0` for EN and ES, `hybrid >= baseline`, and `backend_counts` summing to 260; its adversarial `auto` verdict on read-only prompts still resolves to `ask`/`plan` with `requires_mutation: false` and zero violations.
+  - `evalrun.run_routing_benchmark` returns the same report shape, and importing it plus `pedacito.routing_benchmark` never loads `model2vec` or `numpy` (probe prints `LEAK:`).
+- **Cleanup:** `rm -rf /tmp/pdc_df_088`
+
+### DF-089: PySide6 Desktop Shell, 3-Tier Launch Ladder & `pywebview` Retirement
+- **Category:** GUI & Desktop
+- **Introduced / Updated:** v0.8.3
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_089
+  mkdir -p /tmp/pdc_df_089/project /tmp/pdc_df_089/.xdg_config /tmp/pdc_df_089/.xdg_state
+  mkdir -p /tmp/pdc_df_089/AppData/Roaming /tmp/pdc_df_089/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_089/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_089/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_089/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_089/AppData/Local
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json, subprocess, sys
+  from pathlib import Path
+  from types import SimpleNamespace
+
+  import pedacito
+  from pedacito import deps
+  from pedacito.gui import desktop
+
+  repo = Path(pedacito.__file__).resolve().parents[1]
+  root = Path("/tmp/pdc_df_089/project")
+  root.mkdir(parents=True, exist_ok=True)
+
+  # 1. pywebview is fully retired from extras, code, docs and dependency probes.
+  pyproject = (repo / "pyproject.toml").read_text(encoding="utf-8")
+  assert "pywebview" not in pyproject and "desktop-qt" not in pyproject
+  assert 'desktop = ["PySide6>=6.7"]' in pyproject
+  assert 'router = ["model2vec>=0.3", "numpy>=1.24"]' in pyproject
+  for rel in ("docs/INSTALLATION.md", "docs/es/INSTALLATION.md"):
+      text = (repo / rel).read_text(encoding="utf-8")
+      assert "pywebview" not in text, rel
+      assert "PySide6" in text and "pedacito[desktop]" in text, rel
+  assert {"desktop", "router", "voice"} <= set(deps.EXTRAS)
+  assert deps._EXTRA_SPECS["desktop"] == ("PySide6>=6.7",)
+  assert deps._EXTRA_MODULES["desktop"] == ("PySide6", "PySide6.QtWebEngineWidgets")
+  assert "webview" not in deps._EXTRA_MODULES.get("desktop", ())
+
+  # 2. Importing the desktop surface never imports PySide6 or webview.
+  code = (
+      "import sys\n"
+      "import pedacito, pedacito.cli, pedacito.gui.server, pedacito.gui.desktop\n"
+      "bad = [m for m in sys.modules if m == 'PySide6' or m.startswith('PySide6.')\n"
+      "       or m == 'webview' or m.startswith('webview.')]\n"
+      "print('LEAK:' + ','.join(bad))\n"
+  )
+  res = subprocess.run([sys.executable, "-c", code], cwd=str(repo),
+                       capture_output=True, text=True, encoding="utf-8",
+                       timeout=120)
+  assert res.returncode == 0, res.stderr
+  assert res.stdout.strip() == "LEAK:", res.stdout
+
+  # 3. The honest probe names PySide6, with no per-OS WebView runtime required.
+  ok, reason = desktop.desktop_available()
+  assert isinstance(ok, bool) and (ok or "PySide6" in reason)
+  ok2, reason2 = desktop.preflight_desktop()
+  assert isinstance(ok2, bool) and (ok2 or "PySide6" in reason2)
+
+  # 4. The 3-tier launch ladder: native -> --app browser -> default tab, and
+  #    --browser forces the fallback.
+  class _Server:
+      def serve_forever(self): pass
+      def shutdown(self): pass
+      def server_close(self): pass
+
+  orig = {name: getattr(desktop, name) for name in
+          ("desktop_available", "launch", "find_app_mode_browser",
+           "launch_app_mode")}
+  try:
+      desktop.desktop_available = lambda: (True, "")
+      desktop.launch = lambda *a, **k: "started"
+      t1 = desktop.launch_desktop(_Server(), "http://127.0.0.1:9999")
+      assert t1 == {"tier": 1, "native": True, "opened": True,
+                    "blocking": True, "reason": "", "browser": None}, t1
+
+      desktop.desktop_available = lambda: (False, "PySide6 is not installed")
+      desktop.find_app_mode_browser = lambda: "/usr/bin/chromium"
+      desktop.launch_app_mode = lambda url, browser=None: True
+      t2 = desktop.launch_desktop(_Server(), "http://127.0.0.1:9999")
+      assert t2 == {"tier": 2, "native": False, "opened": True,
+                    "blocking": False, "reason": "",
+                    "browser": "/usr/bin/chromium"}, t2
+
+      desktop.find_app_mode_browser = lambda: None
+      t3 = desktop.launch_desktop(_Server(), "http://127.0.0.1:9999")
+      assert t3["tier"] == 3 and t3["opened"] is False and t3["native"] is False
+      assert "PySide6" in t3["reason"]
+
+      forced = desktop.launch_desktop(_Server(), "http://127.0.0.1:9999",
+                                      browser_only=True)
+      assert forced["tier"] == 3 and forced["reason"] == "explicit --browser"
+  finally:
+      for name, value in orig.items():
+          setattr(desktop, name, value)
+
+  # 5. App mode only ever receives a loopback HTTP(S) URL and never uses a shell.
+  spawned = []
+  class _Popen:
+      def __init__(self, argv, **kwargs):
+          spawned.append((argv, kwargs))
+  orig_popen = desktop.subprocess.Popen
+  try:
+      desktop.subprocess.Popen = _Popen
+      assert desktop.launch_app_mode("http://127.0.0.1:8756/",
+                                     browser="/usr/bin/chromium") is True
+      argv, kwargs = spawned[0]
+      assert argv == ["/usr/bin/chromium", "--app=http://127.0.0.1:8756/"]
+      assert kwargs["shell"] is False
+      for url in ("http://example.com/", "https://192.168.1.10:8756/",
+                  "file:///etc/passwd", "javascript:alert(1)", "",
+                  "http://127.0.0.1.evil.example/"):
+          assert desktop.launch_app_mode(url, browser="/usr/bin/chromium") is False
+      assert len(spawned) == 1
+  finally:
+      desktop.subprocess.Popen = orig_popen
+
+  for url in ("http://127.0.0.1:8756/", "http://localhost:8756/",
+              "https://[::1]:8756/", "HTTP://127.0.0.1:8756/x"):
+      assert desktop._is_loopback_url(url) is True, url
+  for url in ("http://example.com/", "ftp://127.0.0.1/", "not a url",
+              "http://[::2]/"):
+      assert desktop._is_loopback_url(url) is False, url
+
+  # 6. Native context menu keeps Cut/Copy/Paste/Select All and suppresses
+  #    DevTools actions; debug mode leaves the menu alone.
+  class _Signal:
+      def __init__(self): self.slots = []
+      def connect(self, slot): self.slots.append(slot)
+
+  class _Page:
+      def __init__(self): self.requested = []
+      def action(self, act_id):
+          self.requested.append(str(act_id))
+          if act_id in ("Cut", "Copy", "Paste", "SelectAll", "InspectElement",
+                        "ViewSource"):
+              return SimpleNamespace(name=act_id)
+          return None
+
+  class _View:
+      def __init__(self):
+          self._policy = 0
+          self.customContextMenuRequested = _Signal()
+          self._page = _Page()
+          self.shown = []
+      def contextMenuPolicy(self): return self._policy
+      def setContextMenuPolicy(self, policy): self._policy = policy
+      def page(self): return self._page
+      def show_context_menu(self, actions, pos=None):
+          self.shown.append([a.name for a in actions])
+
+  view = _View()
+  assert desktop._enable_native_context_menu(view) is True
+  assert view.contextMenuPolicy() == 3
+  actions = view.customContextMenuRequested.slots[0]((10, 20))
+  names = [a.name for a in actions]
+  assert names == ["Cut", "Copy", "Paste", "SelectAll"], names
+  assert "InspectElement" not in names and "ViewSource" not in names
+  assert desktop._enable_native_context_menu(None) is False
+  assert desktop._enable_native_context_menu(SimpleNamespace(), debug=True) is True
+  assert desktop._is_devtools_action("InspectElement") is True
+  assert desktop._is_devtools_action("ViewSource") is True
+  assert desktop._is_devtools_action("Copy") is False
+
+  # 7. Pop-outs, drag-and-drop paths, capabilities and window shutdown.
+  assert desktop._POPOUT_VIEWS == ("agent", "diff", "trace")
+  bridge = desktop.DesktopBridge(base_url="http://127.0.0.1:8756/")
+  assert bridge.get_capabilities() == {
+      "desktop": True, "native_pickers": True,
+      "drag_drop_paths": True, "popouts": True}
+  a = root / "a.txt"; a.write_text("x", encoding="utf-8")
+  assert desktop.validate_drop_paths(
+      [str(a), str(root / "sub" / ".." / "a.txt"), str(a)]) == [str(a.resolve())]
+  assert desktop.validate_drop_paths(["", "   ", '""']) == []
+  destroyed = []
+  desktop._WINDOWS[:] = [SimpleNamespace(close=lambda: destroyed.append("main")),
+                         SimpleNamespace(close=lambda: destroyed.append("pop"))]
+  try:
+      assert desktop.close_windows() == 2 and destroyed == ["main", "pop"]
+  finally:
+      desktop._WINDOWS[:] = []
+
+  # 8. The CLI exposes --desktop/--browser and no pywebview language, and the GUI
+  #    capabilities endpoint is still wired.
+  help_out = subprocess.run([sys.executable, "-m", "pedacito", "gui", "--help"],
+                            capture_output=True, text=True, encoding="utf-8")
+  assert help_out.returncode == 0, help_out.stderr
+  assert "--desktop" in help_out.stdout and "--browser" in help_out.stdout
+  assert "pywebview" not in help_out.stdout.lower()
+  jobs_py = (repo / "pedacito" / "gui" / "routes" / "jobs.py").read_text(
+      encoding="utf-8")
+  assert '@get("/api/desktop/capabilities")' in jobs_py
+  print("PYSIDE6_DESKTOP_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `PYSIDE6_DESKTOP_OK` prints and exits `0`.
+  - `pyproject.toml` has `desktop = ["PySide6>=6.7"]`, `router = ["model2vec>=0.3", "numpy>=1.24"]`, no `pywebview`/`desktop-qt` extra; EN/ES installation docs name PySide6 and no pywebview; `deps` requires `PySide6` + `PySide6.QtWebEngineWidgets`.
+  - Importing `pedacito`, `pedacito.cli`, `pedacito.gui.server` and `pedacito.gui.desktop` never loads `PySide6` or `webview` in a fresh interpreter; `desktop_available()`/`preflight_desktop()` return honest `(bool, reason)` pairs.
+  - The ladder returns tier 1 (native, blocking), tier 2 (frameless app-mode browser), tier 3 (default tab) and `browser_only=True` returns tier 3 with `reason: "explicit --browser"`. App mode spawns `[browser, "--app=<url>"]` with `shell=False` and refuses a non-loopback/non-HTTP(S) URL.
+  - Native context menus expose exactly Cut/Copy/Paste/Select All (DevTools actions suppressed; `debug=True` leaves them alone); pop-outs are limited to `agent`/`diff`/`trace`; drag-and-drop paths are canonicalized/deduped; `close_windows` closes registered windows; `pdc gui --help` shows `--desktop`/`--browser` and never mentions pywebview.
+- **Cleanup:** `rm -rf /tmp/pdc_df_089`
 
 ---
 
