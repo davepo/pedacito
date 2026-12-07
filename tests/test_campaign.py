@@ -615,7 +615,8 @@ def test_git_failure_preserves_worktree(tmp_path):
     assert wp.status == "failed"
     assert wp.worktree_path and wp.worktree_branch
     assert Path(wp.worktree_path).exists()          # preserved for inspection
-    assert (Path(wp.worktree_path) / "a.txt").read_text() == "partial\n"
+    assert (Path(wp.worktree_path) / "a.txt").read_text(
+        encoding="utf-8") == "partial\n"
     # The main repo is untouched.
     assert _git(root, "rev-parse", "HEAD") == before
     assert not (root / "a.txt").exists()

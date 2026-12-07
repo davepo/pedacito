@@ -6,7 +6,9 @@ Una campaña convierte un objetivo de varias partes en paquetes de trabajo (WP) 
 primero, ejecuta bajo tu aprobación, detiene en puertas de revisión y reanuda con seguridad tras un
 fallo. Esta guía cubre la CLI, la cabina en vivo de la GUI, el comando `/campaign` de la TUI y las
 alertas de `--channels`. Para los comandos del día a día, consulta [USAGE.md](USAGE.md). Para los ajustes
-que controlan los canales de relé, consulta [CONFIG.md](CONFIG.md).
+que controlan los canales de relé, consulta [CONFIG.md](CONFIG.md). Para el plan operativo para compilar
+Pedacito de forma nativa dentro de Pedacito y retirar OpenCode, consulta la
+[Lista de corte al autoalojamiento](SELF_HOSTING_CUTOVER.md).
 
 ## Modo campaña
 

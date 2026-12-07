@@ -6,7 +6,8 @@ A campaign turns one multi-part goal into work packages (WPs) that Pedacito plan
 under your approval, pauses at review gates, and resumes safely after a crash. This guide covers
 the CLI, the live cockpit in the GUI, the `/campaign` command in the TUI, and the `--channels`
 alerts. For the everyday commands, see [USAGE.md](USAGE.md). For the settings that gate relay
-channels, see [CONFIG.md](CONFIG.md).
+channels, see [CONFIG.md](CONFIG.md). For the operator plan to build Pedacito natively inside
+Pedacito and retire OpenCode, see the [Self-Hosting Cutover Checklist](SELF_HOSTING_CUTOVER.md).
 
 ## Campaign mode
 

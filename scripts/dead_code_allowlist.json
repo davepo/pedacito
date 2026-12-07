@@ -75,6 +75,7 @@
         "pedacito/cli/cmd_ops.py::_audit_root": "dynamic_cli_entrypoint / registered through the command dispatch table",
         "pedacito/cli/cmd_ops.py::_cmd_audit": "dynamic_cli_entrypoint / registered through the command dispatch table",
         "pedacito/cli/cmd_ops.py::_print_audit_findings": "dynamic_cli_entrypoint / registered through the command dispatch table",
+        "pedacito/cli/cmd_campaign.py::_cmd_campaign": "dynamic_cli_entrypoint / registered through the command dispatch table",
         "pedacito/cli/cmd_state.py::_cmd_tree": "dynamic_cli_entrypoint / registered through the command dispatch table",
         "pedacito/config/templates.py::_ask": "CLI shared namespace / interactive config prompt",
         "pedacito/config/templates.py::interactive_setup": "CLI shared namespace / config setup",

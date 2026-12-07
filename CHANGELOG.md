@@ -2,9 +2,29 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
-## v0.8.3 — 2026-12-06
+## v0.8.4 — 2026-12-06
 
-Release delivering **v0.8.3**, the first published release in this cycle. **v0.8.1 and v0.8.2 were not published separately**: their reliability, security, cross-platform and decomposition work is consolidated into this entry (retained in full below), together with the three-tier routing release. Core installs remain pure Python 3.11+, and every optional backend (semantic router, desktop shell, voice, trace) stays strictly lazy-loaded.
+Release delivering **v0.8.4**. **v0.8.1, v0.8.2 and v0.8.3 were not published separately**; all three are consolidated into this release, with their highlights retained below. This entry adds the native campaign planner and self-hosting workflow alongside the retained routing, desktop, decomposition, reliability and security work. Core installs remain pure Python 3.11+, and every optional backend (semantic router, desktop shell, voice, trace) stays strictly lazy-loaded.
+
+### Index-Backed Campaign Planner, WP DAG & Git/Non-Git Snapshot/Worktree Isolation (WP-8401)
+
+- **Plan-first campaign engine**: campaigns build a validated WP dependency DAG from the code index, infer mutex locks for overlapping file ownership, and require explicit approval before execution. Git clean-tree campaigns isolate packages in worktrees; non-git, dirty-tree and no-worktree runs use serialized checkpoint-backed virtual workspaces.
+
+### Zero-Tool-Loop Review Packets, Tiered Gates & Escalation Caps (WP-8402)
+
+- **Bounded review gates**: scrubbed review packets let tiered gates inspect diffs and test evidence without sending secrets to a model. Gate decisions are explicit and journaled; repair/escalation attempts are capped and unresolved work waits for operator action.
+
+### Crash-Proof `CampaignJournal`, Self-Hosting Bootstrap Guard & Optional CI-Watch (WP-8403)
+
+- **Durable orchestration**: atomic, locked `CampaignJournal` writes and resume recovery preserve completed work across crashes. The self-hosting bootstrap guard refuses unsafe in-place editable self-campaigns; optional CI-watch reports status without granting merge authority.
+
+### Live Campaign Cockpit (GUI/TUI), Manual Takeover, `--channels` Alerts & EN/ES Parity (WP-8404)
+
+- **Operator control**: the GUI cockpit and TUI expose campaign state, budgets, gates, pause/resume and one-click manual takeover. Configured `--channels` relay campaign events, with English and Spanish campaign guidance kept in parity.
+
+### Self-Hosting Cutover Checklist & Consolidated Release Gate (WP-8405)
+
+- **v0.9.0+ operator cutover**: bilingual `docs/SELF_HOSTING_CUTOVER.md` guides isolated native building inside Pedacito, profile and budget policy, campaign execution, pre-merge verification and human Go/No-Go sign-off. Release verification keeps manual merge to `main` mandatory; zero auto-merge.
 
 ### Optional CPU-Only Semantic Routing (WP-8301)
 
@@ -29,13 +49,7 @@ Release delivering **v0.8.3**, the first published release in this cycle. **v0.8
 ### EN/ES Routing A/B Benchmark & Release Gate (WP-8305)
 
 - **Curated 260-prompt EN/ES corpus** (`pedacito/data/routing_benchmark_en_es.json`) and `pedacito/routing_benchmark.py`: a deterministic A/B runner compares the heuristic baseline with the hybrid semantic arm on route, specialty and complexity, reporting overall/EN/ES accuracy, median/p95 CPU latency and the `read_only_violations` / `hosted_guard_violations` safety counters (both must be zero).
-- **Release gate**: `pedacito.evalrun.run_routing_benchmark(...)` exposes the runner lazily, the corpus ships in the wheel, and the version is `0.8.3` in `pyproject.toml`, `pedacito/__init__.py`, `pdc --version` and the changelog.
-
-### Desktop Shell Migration (WP-8304)
-
-- **Direct `PySide6` desktop shell (`pedacito/gui/desktop.py`)**: the `pywebview`-based shell is replaced with a thin, strictly lazy-loaded `PySide6` (`QMainWindow` + `QWebEngineView`) shell for `pedacito[desktop]` (LGPL wheels, zero Node.js), with native Cut/Copy/Paste/Select All context menus (DevTools suppressed), native Qt clipboard, OS taskbar/dock icons, `QFileDialog` pickers, full-path drag-and-drop, and pop-out windows.
-- **3-tier launch ladder**: `pdc gui` now prefers the native shell when `pedacito[desktop]` is installed, falls back to a frameless `--app=<url>` Chromium-family browser window when one is detected, and finally the default system browser tab. `--browser` still forces the browser.
-- **`pywebview` retirement**: `desktop = ["PySide6>=6.7"]` replaces the `pywebview` / `desktop-qt` / `desktop-gtk` extras in `pyproject.toml` and `pedacito/deps.py`, and all EN/ES docs drop the stale `pywebview` instructions.
+- **Release gate**: `pedacito.evalrun.run_routing_benchmark(...)` exposes the runner lazily, the corpus ships in the wheel, and the consolidated version is `0.8.4` in `pyproject.toml`, `pedacito/__init__.py`, `pdc --version` and this changelog.
 
 ### Behavior-Preserving Monolith Decomposition (WP-8201–WP-8203)
 
@@ -106,7 +120,7 @@ Release delivering **v0.8.3**, the first published release in this cycle. **v0.8
 
 ### Release Gate (WP-8205)
 
-- **Version**: `pyproject.toml` and `pedacito/__init__.py` are both `0.8.2`, and `pdc --version` reports it.
+- **Version**: the consolidated `0.8.4` version is consistent in `pyproject.toml`, `pedacito/__init__.py`, and `pdc --version`.
 - **Packaging**: the decomposed subpackages (`pedacito.tools`, `pedacito.edits`, `pedacito.loop.phases`, `pedacito.llm.transports`, `pedacito.gui.routes`) and the `pedacito/data/how/*.json` index ship in the wheel.
 - **Quality gate**: the AST dead-code reachability sweep understands packages and shims, so every decomposed module stays checked, and the static-gate fallback understands `bind_routes` namespace injection and PEP 562 `__getattr__` lazy exports instead of reporting false positives on them.
 

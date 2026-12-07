@@ -18,6 +18,7 @@ const SHELL = [
   '/views/agents.js',
   '/views/artifacts.js',
   '/views/benchmarks.js',
+  '/views/campaign.js',
   '/views/chat.js',
   '/views/help.js',
   '/views/plan.js',
