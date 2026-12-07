@@ -112,11 +112,11 @@ def test_v080_eocc_warm_prefix_stability_over_long_session():
                for m in msgs)
 
 
-def test_current_version_matches_0_8_3():
-    assert __version__ == "0.8.3"
+def test_current_version_matches_0_8_4():
+    assert __version__ == "0.8.4"
     pyproject = _read("pyproject.toml")
-    assert re.search(r'^version = "0\.8\.3"$', pyproject, re.M)
-    assert re.search(r"^## v0\.8\.3\b", _read("CHANGELOG.md"), re.M)
+    assert re.search(r'^version = "0\.8\.4"$', pyproject, re.M)
+    assert re.search(r"^## v0\.8\.4\b", _read("CHANGELOG.md"), re.M)
 
 
 def test_v080_perf_budget_ceilings_are_unchanged():

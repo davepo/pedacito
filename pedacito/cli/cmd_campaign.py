@@ -542,6 +542,30 @@ def _campaign_cfg(args):
         return None, 2
 
 
+def _campaign_gate_stack(root: Path, cfg):
+    """Resolve the production gate hook, policy enforcer and repair policy.
+
+    ``ProfilePolicyEnforcer`` is always built so the hard local-only boundary
+    is checked on the live worker/gate paths. The single-turn tiered gate hook
+    is only attached when the config resolves a gate profile (``roles.gate``,
+    ``roles.verifier`` or ``gate_profile``); without one there is no model that
+    may sign off, so the campaign reports gates as unavailable instead of
+    dispatching a review to an unrelated worker model.
+    """
+    from ..campaign_gates import (ProfilePolicyEnforcer,
+                                  RepairEscalationController,
+                                  TieredGateEvaluator, make_gate_hook)
+
+    enforcer = ProfilePolicyEnforcer(cfg)
+    controller = RepairEscalationController(
+        root, cfg=cfg, enforcer=enforcer, max_repair_attempts=2)
+    if not str(enforcer.resolve_role_name("gate") or "").strip():
+        return None, enforcer, controller
+    evaluator = TieredGateEvaluator(cfg=cfg, enforcer=enforcer)
+    return (make_gate_hook(evaluator, cfg=cfg, enforcer=enforcer),
+            enforcer, controller)
+
+
 def _campaign_self_hosting_result(root: Path, allow_unsafe: bool):
     from ..campaign_journal import (SelfHostingGuardError,
                                     check_self_hosting_safety)
@@ -673,6 +697,13 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
     if cfg is None:
         return code
 
+    gate_hook, enforcer, repair_controller = _campaign_gate_stack(root, cfg)
+    try:
+        enforcer.enforce_local_profile("worker")
+    except Exception as exc:  # GateError / HostedRoutingBlockedError
+        print(f"campaign: {exc}", file=sys.stderr)
+        return 2
+
     channels = getattr(args, "channels", None)
     journal_events = make_journal_event_callback(journal)
     alert_cb = _campaign_make_alert_callback(channels, cfg, journal)
@@ -685,8 +716,10 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
     runner = CampaignRunner(
         plan,
         cfg=cfg,
+        gate_hook=gate_hook,
         journal_hook=make_journal_hook(journal),
         event_callback=event_cb,
+        max_repair_attempts=repair_controller.max_repair_attempts,
     )
 
     import time as _time
@@ -716,6 +749,7 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
     if budget.exceeded and journal.status == "paused":
         print(f"campaign: paused; {budget.reason}", file=sys.stderr)
     report = _campaign_handoff_report(journal)
+    gates_enabled = gate_hook is not None
     if _campaign_json_out(args):
         payload = {
             "campaign_id": journal.campaign_id,
@@ -724,6 +758,8 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
             "summary": summary or {},
             "report": report.to_dict(),
             "journal_path": str(journal.path),
+            "gates_enabled": gates_enabled,
+            "max_repair_attempts": repair_controller.max_repair_attempts,
         }
         if resume:
             payload["recovered"] = recovered
@@ -732,6 +768,8 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
         if resume:
             print(f"Resume: {len(recovered.get('resumed') or [])} resumed, "
                   f"{len(recovered.get('rolled_back') or [])} rolled back.")
+        if not gates_enabled:
+            print("campaign: review gates: no gate profile configured")
         _campaign_print_summary(summary or {}, journal)
         if safety is not None and safety.is_self_target:
             print("Self-host note: " + (
@@ -797,6 +835,33 @@ def _campaign_cmd_list(args) -> int:
     return 0
 
 
+def _campaign_review_packets(journal) -> dict:
+    """Build one scrubbed review packet per applied/gated work package.
+
+    Review packets are bounded and fully redacted by
+    :mod:`pedacito.campaign_gates`, so a handoff report can carry the same
+    evidence the gate saw without leaking secrets or unbounded diffs."""
+    from ..campaign_gates import build_review_packet, classify_tier
+
+    if journal.plan is None:
+        return {}
+    packets: dict = {}
+    for wp in journal.plan.work_packages:
+        if str(getattr(wp, "status", "") or "") not in ("applied", "gated"):
+            continue
+        try:
+            packet = build_review_packet(
+                journal.project_root,
+                wp=wp,
+                checkpoint_id=str(getattr(wp, "checkpoint_id", "") or ""),
+                tier=classify_tier(wp),
+            )
+        except Exception:  # noqa: BLE001 - a report never fails on evidence
+            continue
+        packets[wp.wp_id] = packet.to_dict()
+    return packets
+
+
 def _campaign_cmd_report(args) -> int:
     campaign_id = str(getattr(args, "campaign_id", "") or "").strip()
     if not campaign_id:
@@ -806,10 +871,18 @@ def _campaign_cmd_report(args) -> int:
     if journal is None:
         return code
     report = _campaign_handoff_report(journal)
+    packets = _campaign_review_packets(journal)
     if _campaign_json_out(args):
-        _campaign_print_json(report.to_dict())
+        payload = report.to_dict()
+        payload["review_packets"] = packets
+        _campaign_print_json(payload)
     else:
         print(report.to_markdown())
+        if packets:
+            hits = sum(int(p.get("redaction_hits") or 0)
+                       for p in packets.values())
+            print(f"\nReview packets: {len(packets)} "
+                  f"(redaction hits: {hits})")
     return 0
 
 
