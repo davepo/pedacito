@@ -25,7 +25,9 @@ Design goals, enforced here:
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import math
+import os
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -137,11 +139,25 @@ _CHAT_PROTOTYPES: dict[str, tuple[str, ...]] = {
         "take the next step",
         "figure out the best action",
         "just handle it for me",
+        # Multi-step / architecture phrasing (the corpus's "auto" semantics).
+        "refactor across the backend and frontend",
+        "build the whole system from scratch",
+        "migrate the entire project",
+        "implement a plugin architecture",
+        "set up an end-to-end pipeline",
+        "redesign the schema and update every service",
+        "overhaul the frontend and backend",
         "tú decides qué hacer",
         "haz lo que sea mejor",
         "da el siguiente paso",
         "determina la mejor acción",
         "solo encárgate tú",
+        "refactoriza en el backend y el frontend",
+        "construye el sistema completo desde cero",
+        "migra todo el proyecto",
+        "implementa una arquitectura de plugins",
+        "rediseña el esquema y actualiza cada servicio",
+        "renueva el frontend y el backend",
     ),
     "plan": (
         "plan how to do this",
@@ -335,7 +351,18 @@ def _dot(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b))
 
 
-def _softmax(sims: dict[str, float], temperature: float = 0.5) -> dict[str, float]:
+# Softmax temperature calibrated against the 260-prompt EN/ES corpus with the
+# real ``minishlab/potion-multilingual-128M`` model. At the old default of 0.5 a
+# 5-class softmax caps near 0.396 (even on verbatim prototype phrases), so the
+# semantic backend never cleared the default 0.65 confidence threshold and the
+# heuristic always won. At 0.1 a confident match scores ~0.8-1.0 (clearing the
+# threshold, so ``model2vec`` actually fires) while ambiguous/borderline prompts
+# stay below it and fall back to the heuristic safely.
+_SOFTMAX_TEMPERATURE = 0.1
+
+
+def _softmax(sims: dict[str, float],
+             temperature: float = _SOFTMAX_TEMPERATURE) -> dict[str, float]:
     """Temperature-scaled softmax over ``label -> cosine`` into ``[0, 1]``."""
     labels = list(sims)
     values = [sims[label] for label in labels]
@@ -391,6 +418,34 @@ class Model2VecSemanticRouter(SemanticRouter):
             centroids[domain] = domain_centroids
         return centroids
 
+    def _resolve_model_path(self) -> str:
+        """Resolve the model id to a loadable source for ``from_pretrained``.
+
+        Real ``model2vec`` (0.3.x-0.12.x) accepts a local directory or a Hub id
+        but has no ``local_files_only`` parameter, so offline/local-cache support
+        is handled here rather than forwarded. A model id that already names an
+        existing directory is used as-is. Otherwise, when ``local_files_only`` is
+        set, the Hub snapshot is resolved from the local Hugging Face cache only
+        (``snapshot_download(..., local_files_only=True)``) and its directory
+        path is returned, so ``from_pretrained`` never needs to download. When the
+        model is not cached (or ``huggingface_hub`` is unavailable) the original
+        id is returned; any download or failure there still degrades gracefully
+        through the loader's try/except.
+        """
+        name = self.model_name
+        if name and os.path.isdir(os.path.expanduser(name)):
+            return name
+        if self.local_files_only:
+            try:
+                from huggingface_hub import snapshot_download  # noqa: PLC0415
+
+                local = snapshot_download(name, local_files_only=True)
+                if local and os.path.isdir(local):
+                    return str(local)
+            except Exception:  # noqa: BLE001 - not cached / no hub; fall through
+                pass
+        return name
+
     def _ensure_loaded(self) -> bool:
         if self._model is not None:
             return True
@@ -403,8 +458,14 @@ class Model2VecSemanticRouter(SemanticRouter):
         try:
             from model2vec import StaticModel  # noqa: PLC0415 - lazy import
 
-            model = StaticModel.from_pretrained(
-                self.model_name, local_files_only=self.local_files_only)
+            # Never forward ``local_files_only`` to a model2vec that does not
+            # accept it (0.3.x-0.12.x raise TypeError). Offline resolution is
+            # handled by :meth:`_resolve_model_path` instead.
+            kwargs: dict[str, object] = {}
+            if "local_files_only" in inspect.signature(
+                    StaticModel.from_pretrained).parameters:
+                kwargs["local_files_only"] = self.local_files_only
+            model = StaticModel.from_pretrained(self._resolve_model_path(), **kwargs)
             self._model = model
             self._centroids = self._build_centroids(model)
             return True

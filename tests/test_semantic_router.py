@@ -91,8 +91,12 @@ class _FakeStaticModel:
         self.model_id = model_id
 
     @classmethod
-    def from_pretrained(cls, model_id, local_files_only=True, **kwargs):
-        return cls(model_id)
+    def from_pretrained(cls, path, token=None, normalize=None,
+                        force_download=False):
+        # Mirror the real model2vec signature (0.3.x-0.12.x): no
+        # `local_files_only`, no `**kwargs`, so an unexpected kwarg raises
+        # TypeError exactly like the real package.
+        return cls(path)
 
     def encode(self, texts):
         return [_embed_text(str(t)) for t in texts]
@@ -261,6 +265,41 @@ def test_route_specialty_complexity(monkeypatch, prompt, expected):
 
 
 # --------------------------------------------------------------------------- #
+# from_pretrained signature parity + local/offline cache resolution.
+# --------------------------------------------------------------------------- #
+
+
+def test_fake_static_model_mirrors_real_model2vec_signature():
+    """The mock's ``from_pretrained`` mirrors real model2vec and rejects the
+    unsupported ``local_files_only`` kwarg exactly like the real package."""
+    assert _FakeStaticModel.from_pretrained(
+        "minishlab/potion-base-8M").model_id == "minishlab/potion-base-8M"
+    with pytest.raises(TypeError):
+        _FakeStaticModel.from_pretrained("x", local_files_only=True)
+
+
+def test_router_never_forwards_local_files_only(monkeypatch):
+    """The loader resolves the model id itself and never forwards the
+    unsupported ``local_files_only`` kwarg: the real-signature fake raises
+    TypeError for it, so a clean classification proves it was not passed."""
+    _install_fake_model2vec(monkeypatch)
+    result = _router().route_chat("implement this feature")
+    assert result.route == "task"
+    assert result.fallback_reason == ""
+
+
+def test_router_loads_from_local_directory(monkeypatch, tmp_path):
+    """A model id that is an existing directory is used directly (offline)."""
+    _install_fake_model2vec(monkeypatch)
+    model_dir = tmp_path / "local-model"
+    model_dir.mkdir()
+    router = Model2VecSemanticRouter(model_name=str(model_dir))
+    result = router.route_chat("implement this feature")
+    assert result.route == "task"
+    assert router._model.model_id == str(model_dir)
+
+
+# --------------------------------------------------------------------------- #
 # Graceful degradation when model2vec/numpy is missing.
 # --------------------------------------------------------------------------- #
 
@@ -288,13 +327,15 @@ def test_router_falls_back_on_model_load_failure(monkeypatch):
 
     class _BrokenStaticModel:
         @classmethod
-        def from_pretrained(cls, model_id, local_files_only=True, **kwargs):
+        def from_pretrained(cls, path, token=None, normalize=None,
+                            force_download=False):
             raise RuntimeError("weights not cached")
 
     module.StaticModel = _BrokenStaticModel
     monkeypatch.setitem(sys.modules, "model2vec", module)
 
-    result = _router().route_chat("anything")
+    result = Model2VecSemanticRouter(
+        local_files_only=False).route_chat("anything")
     assert result.fallback_reason
     assert result.confidence == 0.0
     assert "RuntimeError" in result.fallback_reason

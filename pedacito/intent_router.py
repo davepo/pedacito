@@ -96,9 +96,10 @@ _EDIT_CMD_RE = re.compile(
     r"improve|enhance|optimize|adjust|enable|disable|support|handle|"
     r"set\s+up|clean\s+up|style|"
     # Spanish edit verbs.
-    r"arregla|corrige|agrega|a[ñn]ade|crea|implementa|actualiza|edita|"
-    r"cambia|escribe|elimina|borra|renombra|mueve|refactoriza|construye|"
-    r"aplica|modifica|reemplaza|integra|migra|instala)(?![\w-])",
+    r"arregla|corrige|agrega|agregar|a[ñn]ade|a[ñn]adir|crea|crear|"
+    r"implementa|actualiza|edita|cambia|escribe|escribir|elimina|borra|"
+    r"renombra|mueve|refactoriza|construye|aplica|modifica|reemplaza|"
+    r"integra|migra|instala|genera|generar)(?![\w-])",
     re.IGNORECASE,
 )
 # Shell/execution asks mutate runtime state even without an edit verb.
@@ -130,9 +131,11 @@ _NEGATED_EXISTING_RE = re.compile(
     r"(?:existing|other|current|old|pre-existing)\b"
     r"|(?:the|this|that|my|our|your)\s+[\w./-]+"
     r")"
-    # Spanish: "no modifiques los archivos existentes".
+    # Spanish: "no modifiques los archivos existentes" and
+    # "no modifiques ningún archivo existente".
     r"|no\s+(?:cambies|modifiques|edites|toques|escribas|borres|elimines)\s+"
-    r"(?:(?:los\s+|las\s+)?(?:archivos?\s+)?(?:existentes|actuales)\b"
+    r"(?:(?:los\s+|las\s+|ning[uú]n(?:o|a|os|as)?\s+|cualquier\s+)?"
+    r"(?:archivos?\s+|ficheros?\s+)?(?:existentes?|actuales?)\b"
     r"|(?:el|la|los|las)\s+[\w./-]+)"
     r")(?![\w-])",
     re.IGNORECASE,
@@ -148,6 +151,11 @@ _CREATE_VERB_RE = re.compile(
 _CREATE_TARGET_RE = re.compile(
     r"(?<!\w)(?:new\s+(?:file|module|test|tests|script|component|page|"
     r"package|directory|folder)s?|"
+    # Spanish concrete creation targets ("un archivo nuevo", "un nuevo fichero").
+    r"(?:(?:un|una)\s+)?nuev[oa]s?\s+(?:archivo|fichero|m[oó]dulo|"
+    r"prueba|test|script|componente|p[aá]gina|paquete|directorio|carpeta)s?|"
+    r"(?:(?:un|una)\s+)?(?:archivo|fichero|m[oó]dulo|prueba|test|script|"
+    r"componente|p[aá]gina|paquete|directorio|carpeta)s?\s+nuev[oa]s?|"
     r"(?:[\w.@+-]+/)+[\w.@+-]+|"
     r"[\w.@+-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|json|md|markdown|txt|css|"
     r"scss|html|htm|yaml|yml|toml|sh|bash|go|rs|java|kt|rb|php|c|h|cpp|"
