@@ -143,6 +143,55 @@ def _uninterruptible(fn, *args, **kwargs):
 
 # --- running jobs -------------------------------------------------------------
 
+STALL_NOTE_AFTER_S = 45.0
+_STALL_POLL_S = 5.0
+
+
+def stall_status(job: Job | None, llm_call: dict | None, now: float) -> str:
+    """The visible status for an active job that has streamed no tokens for
+    `STALL_NOTE_AFTER_S` seconds (a stalled or uncalibrated model). `""` when
+    the job is healthy, finished, or still producing tokens."""
+    if job is None or not job.active or job.live_tokens:
+        return ""
+    since = max(float(job.started or 0.0), float(job.live_updated or 0.0))
+    idle = now - since
+    if since <= 0.0 or idle < STALL_NOTE_AFTER_S:
+        return ""
+    call = llm_call or {}
+    model = str(call.get("model") or "").strip()
+    where = f" ({model})" if model else ""
+    return (f"waiting on model / uncalibrated profile{where}: no tokens for "
+            f"{int(idle)}s. Check the active profile or press Stop.")
+
+
+def _watch_stall(job: Job, target_state) -> None:
+    """Keep a silent job visible: publish `stall_status` into the session's
+    note (carried by /api/state) and the transcript while the job is quiet."""
+    noted = ""
+    while job.active:
+        time.sleep(_STALL_POLL_S)
+        if not job.active:
+            break
+        try:
+            with target_state.lock:
+                text = stall_status(job, dict(target_state.llm_call or {}),
+                                    time.time())
+                if text == noted:
+                    continue
+                target_state.note = text
+            if text:
+                target_state.add_message("system", text, kind="stall")
+            target_state.bus.publish("status")
+            noted = text
+        except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+            logger.debug("Could not publish job stall status: %s", exc)
+            return
+    if noted:
+        with target_state.lock:
+            if target_state.note == noted:
+                target_state.note = ""
+
+
 def spawn(kind: str, title: str, fn, *, echo=None,
           _target_state=None) -> Job | None:
     """Run `fn(job)` on a background thread; None while another job runs.
@@ -305,6 +354,8 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             daemon=True,
             name=f"pedacito-gui-job-{job.id}",
         )
+    threading.Thread(target=_watch_stall, args=(job, target_state),
+                     daemon=True, name=f"pedacito-gui-stall-{job.id}").start()
     return job
 
 

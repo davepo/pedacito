@@ -15,9 +15,10 @@ def test_domain_route_modules_import_cleanly():
 
 def test_existing_route_registry_paths_and_methods_are_preserved():
     # v0.8.4 adds the two campaign cockpit GET routes and nine campaign
-    # POST action routes on top of the v0.8.2 baseline (46 GET / 108 POST).
+    # POST action routes (including `run`) on top of the v0.8.2 baseline
+    # (46 GET / 108 POST).
     assert len(server.GET_ROUTES) == 48
-    assert len(server.POST_ROUTES) == 117
+    assert len(server.POST_ROUTES) == 118
 
     for path in (
         "/api/state", "/api/files", "/api/git/status", "/api/preview",
@@ -32,7 +33,8 @@ def test_existing_route_registry_paths_and_methods_are_preserved():
         "/api/runner/exec", "/api/review/decide", "/api/project/reset",
         "/api/servers/load", "/api/run", "/api/settings/set",
         "/api/benchmarks/run", "/api/campaign/plan", "/api/campaign/approve",
-        "/api/campaign/pause", "/api/campaign/resume", "/api/campaign/steer",
+        "/api/campaign/pause", "/api/campaign/resume", "/api/campaign/run",
+        "/api/campaign/steer",
         "/api/campaign/reassign", "/api/campaign/gate",
         "/api/campaign/restore", "/api/campaign/takeover",
     ):

@@ -83,17 +83,32 @@ def _trace_runs(q, body=None):
         Path(root), session_id="" if all_runs else session_id, limit=limit)
     return 200, {"ok": True, "runs": runs}
 
+_LATEST_RUN_ALIASES = ("", "last", "latest")
+
+def _resolve_latest_run(root, session_id: str) -> str:
+    """The newest non-empty run the trace picker lists: this session's first,
+    then any session's, so `latest` shows what the picker shows at the top."""
+    from .. import trace_store
+    for scope in (session_id or "", ""):
+        runs = trace_store.list_trace_runs(Path(root), session_id=scope, limit=1)
+        if runs and runs[0].get("run_id"):
+            return str(runs[0]["run_id"])
+    return "last"
+
 @get("/api/trace")
 def _trace(q, body=None):
-    """One unified, redacted execution trace for `?run=<id|last>` with optional
-    `?q=` search and `?kind=` span-kind filter. Read-only, zero model calls."""
+    """One unified, redacted execution trace for `?run=<id|latest>` with optional
+    `?q=` search and `?kind=` span-kind filter. `latest` (or `last`, or no run)
+    resolves to the newest real run. Read-only, zero model calls."""
     from .. import trace_store
     with STATE.lock:
         root = STATE.root
         session_id = STATE.session_id
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
-    run_id = str((q.get("run") or ["last"])[0] or "last").strip()[:200] or "last"
+    run_id = str((q.get("run") or ["latest"])[0] or "latest").strip()[:200]
+    if run_id.lower() in _LATEST_RUN_ALIASES:
+        run_id = _resolve_latest_run(root, session_id)
     if not _run_id_ok(run_id):
         return 400, {"ok": False, "detail": "Invalid run id."}
     search = str((q.get("q") or [""])[0] or "").strip()

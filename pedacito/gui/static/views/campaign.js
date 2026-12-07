@@ -2,7 +2,7 @@
 // no framework and no network beyond the local /api/campaign/* routes. Colors
 // come from the theme variables, so High-Contrast mode applies unchanged.
 // Every server string reaches the page as a text node, never as HTML.
-import { PDC } from '../app.js';
+import { PDC, setPromptDraft, setView } from '../app.js';
 
 const tt = (key, vars, fallback) => PDC.t('gui.campaign.' + key, vars || null, fallback);
 const POLL_MS = 3000;
@@ -203,6 +203,10 @@ export function CampaignCockpit(container) {
     out.push(PDC.h('div', { class: 'campaign-actions ws-tools' },
       c.approved ? null : PDC.h('button', { class: 'small primary', text: tt('act_approve_plan', null, 'Approve Plan'),
         onclick: () => call('/api/campaign/approve', { campaign_id: c.campaign_id }, tt('done_approve', null, 'Plan approved.')) }),
+      c.approved && !st.takeover && !c.takeover_wp_id && !['running', 'paused', 'completed'].includes(c.status)
+        ? PDC.h('button', { class: 'small primary', text: tt('act_run', null, 'Run'),
+          onclick: () => call('/api/campaign/run', { id: c.campaign_id }, tt('done_run', null, 'Campaign run started. Follow the work packages below.')) })
+        : null,
       c.status === 'paused'
         ? PDC.h('button', { class: 'small', text: tt('act_resume', null, 'Resume'),
           onclick: () => call('/api/campaign/resume', { campaign_id: c.campaign_id }, tt('done_resume', null, 'Campaign resumed.')) })
@@ -327,7 +331,13 @@ export function CampaignCockpit(container) {
       if (!j || !j.ok) { PDC.toast((j && j.detail) || tt('error', null, 'Campaign action failed.'), true); return; }
       st.takeover = { campaign_id: cid, wp_id: wid, worktree_path: j.worktree_path || '', session_branch_id: j.session_branch_id || '' };
       saveTakeover(st.takeover);
-      if (PDC.enterTaskMode) PDC.enterTaskMode();
+      const row = j.work_package || {};
+      const known = (st.detail && st.detail.work_packages || []).find((w) => w.wp_id === wid) || {};
+      const files = (row.target_files || known.target_files || []).join(', ') || '-';
+      setPromptDraft(tt('takeover_prompt', {
+        wp: wid, id: cid, files: files, worktree: j.worktree_path || '-', checkpoint: j.checkpoint_id || '-',
+      }, 'Manual takeover of ' + wid + ' (campaign ' + cid + '). The campaign stays paused until you resume it from the Campaign cockpit.'), 'task');
+      setView('chat');
       if (PDC.openWsTab) PDC.openWsTab('campaign');
       PDC.toast(tt('done_takeover', { wp: wid }, 'Manual takeover of ' + wid + ': the campaign is paused. Fix it in Task/Diff mode.'));
       load();
