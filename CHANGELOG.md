@@ -6,6 +6,12 @@ All notable changes to Pedacito (`pdc`) are documented here.
 
 Release delivering **v0.8.2**: a behavior-preserving decomposition of the v0.8 monoliths into focused packages, plus the reliability, security and cross-platform work that was prepared for v0.8.1. **v0.8.1 was not published separately**; its changes and release notes are consolidated into this entry. Core installs remain pure Python 3.11+, with the same lazy-loading contract for optional voice, trace and WebView modules.
 
+### Desktop Shell Migration (WP-8304)
+
+- **Direct `PySide6` desktop shell (`pedacito/gui/desktop.py`)**: the `pywebview`-based shell is replaced with a thin, strictly lazy-loaded `PySide6` (`QMainWindow` + `QWebEngineView`) shell for `pedacito[desktop]` (LGPL wheels, zero Node.js), with native Cut/Copy/Paste/Select All context menus (DevTools suppressed), native Qt clipboard, OS taskbar/dock icons, `QFileDialog` pickers, full-path drag-and-drop, and pop-out windows.
+- **3-tier launch ladder**: `pdc gui` now prefers the native shell when `pedacito[desktop]` is installed, falls back to a frameless `--app=<url>` Chromium-family browser window when one is detected, and finally the default system browser tab. `--browser` still forces the browser.
+- **`pywebview` retirement**: `desktop = ["PySide6>=6.7"]` replaces the `pywebview` / `desktop-qt` / `desktop-gtk` extras in `pyproject.toml` and `pedacito/deps.py`, and all EN/ES docs drop the stale `pywebview` instructions.
+
 ### Behavior-Preserving Monolith Decomposition (WP-8201–WP-8203)
 
 - **`pedacito/tools` and `pedacito/edits` (WP-8201)**: the former single modules are split by concern (navigation, execution, write, MCP, web; anchor resolution, target validation, structured edits, batch commit). Importing the old module paths still works through compatibility shims.

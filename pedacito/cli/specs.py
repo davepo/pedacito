@@ -1661,9 +1661,9 @@ COMMAND_SPECS = [
         arg(("--no-open",), dest="open_browser", action="store_false"),
         arg(("--browser",), dest="browser_only", action="store_true",
             help="open the legacy browser GUI even when the "
-                 "pywebview desktop shell is installed"),
+                 "native desktop shell is installed"),
         arg(("--desktop",), dest="desktop", action="store_true",
-            help="request the native pywebview desktop shell "
+            help="request the native PySide6 desktop shell "
                  "(falls back to the browser GUI if unavailable)"),
         arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
     ]},

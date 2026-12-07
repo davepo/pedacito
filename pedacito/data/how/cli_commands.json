@@ -3186,7 +3186,7 @@
   {
     "name": "gui",
     "usage": "pedacito gui [PROJECT] [--profile NAME] [--port N] [--no-open] [--browser | --desktop]",
-    "summary": "Open the local browser control panel (127.0.0.1 only), or the optional native pywebview desktop shell when `pedacito[desktop]` is installed (falls back to the browser GUI automatically).",
+    "summary": "Open the local browser control panel (127.0.0.1 only), or the optional native PySide6 desktop shell when `pedacito[desktop]` is installed (falls back to the browser GUI automatically).",
     "keywords": [
       "browser",
       "interface",
@@ -3194,7 +3194,7 @@
       "control panel",
       "web",
       "desktop",
-      "pywebview",
+      "PySide6",
       "native window",
       "webview"
     ],
@@ -3225,11 +3225,11 @@
       },
       {
         "flag": "--browser",
-        "help": "open the legacy browser GUI even when pywebview is installed"
+        "help": "open the legacy browser GUI even when the native desktop shell is installed"
       },
       {
         "flag": "--desktop",
-        "help": "request the native pywebview desktop shell (falls back to the browser GUI if unavailable)"
+        "help": "request the native PySide6 desktop shell (falls back to the browser GUI if unavailable)"
       },
       {
         "flag": "--lang {en,es}",
@@ -3981,7 +3981,7 @@
       "keyring",
       "pillow",
       "desktop",
-      "pywebview",
+      "PySide6",
       "install extra",
       "pipx inject",
       "deps"
