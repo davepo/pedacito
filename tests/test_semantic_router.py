@@ -434,11 +434,11 @@ def test_cache_router_model_confirmed_streams_output(monkeypatch):
     assert calls and calls[0][0] == sys.executable
 
 
-def test_cache_router_model_cache_dir(monkeypatch):
+def test_cache_router_model_cache_dir(monkeypatch, tmp_path):
     monkeypatch.setattr(deps, "_router_importable", lambda: True)
-    result = deps.cache_router_model(cache_dir=Path("/tmp/router-cache"),
-                                     dry_run=True)
-    assert result["argv"][-1] == "/tmp/router-cache"
+    cache_dir = tmp_path / "router-cache"
+    result = deps.cache_router_model(cache_dir=cache_dir, dry_run=True)
+    assert result["argv"][-1] == str(cache_dir)
 
 
 # --------------------------------------------------------------------------- #
