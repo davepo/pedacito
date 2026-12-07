@@ -243,6 +243,43 @@ def test_campaign_runner_journal_hook_integration(tmp_path):
     assert loaded.wp_records["A"]["status"] == "applied"
 
 
+def test_campaign_journal_accumulates_token_and_cost_usage(tmp_path):
+    """CAMPAIGN-03: a WP's real token/cost usage reaches the journal ledger."""
+    root = _proj(tmp_path)
+    plan = _plan(root, "A")
+    approve_plan(plan)
+    journal = CampaignJournal(root, plan.campaign_id, plan=plan)
+
+    def executor(wp, ctx):
+        ctx.ws.edit("mod.py", "VALUE = 1", "VALUE = 2")
+        return {"ok": True, "summary": "bumped", "tokens_in": 120,
+                "tokens_out": 45, "cached_tokens": 30, "cost_usd": 0.0125}
+
+    runner = CampaignRunner(
+        plan, cfg=Config(), wp_executor=executor,
+        journal_hook=make_journal_hook(journal))
+    result = runner.run()
+
+    assert result["ok"] is True and result["applied"] == ["A"]
+    assert journal.ledger.tokens_in == 120
+    assert journal.ledger.tokens_out == 45
+    assert journal.ledger.cached_tokens == 30
+    assert journal.ledger.cost_usd == pytest.approx(0.0125)
+
+    loaded = load_campaign_journal(root, plan.campaign_id)
+    assert loaded.ledger.tokens_in == 120
+    assert loaded.ledger.tokens_out == 45
+    assert loaded.ledger.cached_tokens == 30
+    assert loaded.ledger.cost_usd == pytest.approx(0.0125)
+
+    report = PostCampaignPipeline(test_command="true",
+                                  test_runner=lambda cmd, r: {"ok": True,
+                                                              "command": cmd})
+    handoff = report.run(journal)
+    assert handoff.ledger["tokens_in"] == 120
+    assert handoff.ledger["tokens_out"] == 45
+
+
 # --------------------------------------------------------------------------- #
 # self-hosting bootstrap guard
 # --------------------------------------------------------------------------- #

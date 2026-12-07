@@ -825,17 +825,35 @@ def prepare_resume(journal: CampaignJournal) -> dict[str, Any]:
 # runner hooks
 # --------------------------------------------------------------------------- #
 
+def _wp_usage(wp: Any) -> dict[str, Any]:
+    """Token/cost usage the runner stashed on ``wp.micro_facts['_usage']``."""
+    if isinstance(wp, dict):
+        micro = wp.get("micro_facts") or {}
+    else:
+        micro = getattr(wp, "micro_facts", None) or {}
+    usage = micro.get("_usage") if isinstance(micro, dict) else None
+    return dict(usage) if isinstance(usage, dict) else {}
+
+
 def make_journal_hook(journal: CampaignJournal) -> Callable[..., Any]:
     """A ``journal_hook`` for ``CampaignRunner(..., journal_hook=...)``.
 
     The runner calls ``hook(plan, wp, event)`` with ``event`` ``"applied"`` or
-    ``"failed"``. Each call adopts the live plan, records the WP, and persists
-    atomically. Never raises back into the runner.
+    ``"failed"``. Each call adopts the live plan, records the WP, adds the WP's
+    token/cost usage (from ``wp.micro_facts['_usage']``) to the campaign
+    ledger, and persists atomically. Never raises back into the runner.
     """
     def _hook(plan: Any, wp: Any, event: Any) -> None:
         try:
             journal.sync_plan(plan)
             journal.record_wp(wp, event=str(event or ""))
+            if str(event or "") in ("applied", "failed"):
+                usage = _wp_usage(wp)
+                if usage:
+                    journal.add_tokens(usage.get("tokens_in") or 0,
+                                       usage.get("tokens_out") or 0,
+                                       usage.get("cached_tokens") or 0)
+                    journal.add_cost(usage.get("cost_usd") or 0.0)
             journal.save()
         except Exception:  # noqa: BLE001 - journal must never break the run
             pass
