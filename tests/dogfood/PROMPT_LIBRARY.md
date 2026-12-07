@@ -1,14 +1,14 @@
 ﻿# Pedacito Canonical Dogfooding Prompt Library
 
 <!--
-last_audited_version: 0.8.3
+last_audited_version: 0.8.4
 last_updated: 2026-12-06
-total_scenarios: 89
+total_scenarios: 96
 -->
 
-- **last_audited_version:** `0.8.3`
+- **last_audited_version:** `0.8.4`
 - **last_updated:** `2026-12-06`
-- **total_scenarios:** `89`
+- **total_scenarios:** `96`
 
 ## Coverage Matrix Mapping (10 Dimensions)
 
@@ -19,15 +19,27 @@ retired, or materially repurposed.
 | # | Dimension | Primary scenarios |
 |---|---|---|
 | 1 | Onboarding/Config | DF-057, DF-003, DF-044, DF-074, DF-083, DF-085 |
-| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061, DF-067, DF-071, DF-072, DF-073, DF-080, DF-081, DF-086 |
+| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061, DF-067, DF-071, DF-072, DF-073, DF-080, DF-081, DF-086, DF-090, DF-092 |
 | 3 | Polyglot/Frontend Gates | DF-026, DF-060, DF-072 |
-| 4 | Daily-Driver CLI | DF-059, DF-058, DF-066, DF-067, DF-074, DF-083 |
-| 5 | Headless TUI Journey | DF-062, DF-040, DF-041, DF-076, DF-087 |
-| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053, DF-068, DF-075, DF-076, DF-082, DF-087, DF-089 |
-| 7 | Security/Sandbox/CSRF/Secrets | DF-003, DF-020, DF-044, DF-065, DF-069, DF-077, DF-086 |
-| 8 | Sessions/Worktrees/Fault Resilience | DF-013, DF-022, DF-024, DF-050, DF-051, DF-064, DF-070, DF-084 |
-| 9 | Packages/Creator/Audit DAG/Voice/Hosted Cost | DF-011, DF-047, DF-048, DF-049, DF-052, DF-077, DF-088 |
+| 4 | Daily-Driver CLI | DF-059, DF-058, DF-066, DF-067, DF-074, DF-083, DF-090, DF-093, DF-095 |
+| 5 | Headless TUI Journey | DF-062, DF-040, DF-041, DF-076, DF-087, DF-095 |
+| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053, DF-068, DF-075, DF-076, DF-082, DF-087, DF-089, DF-094 |
+| 7 | Security/Sandbox/CSRF/Secrets | DF-003, DF-020, DF-044, DF-065, DF-069, DF-077, DF-086, DF-091, DF-092, DF-093, DF-096 |
+| 8 | Sessions/Worktrees/Fault Resilience | DF-013, DF-022, DF-024, DF-050, DF-051, DF-064, DF-070, DF-084, DF-091, DF-093 |
+| 9 | Packages/Creator/Audit DAG/Voice/Hosted Cost | DF-011, DF-047, DF-048, DF-049, DF-052, DF-077, DF-088, DF-092, DF-096 |
 | 10 | Wheel Packaging & Windows Edge Cases | DF-012, DF-061, DF-063, DF-069, DF-077, DF-089 |
+
+> **v0.8.4 audit note:** v0.8.4 consolidates the unpublished v0.8.1–v0.8.3 work
+> and adds **Campaign Mode**: `pdc campaign plan|approve|run|resume|status|list|
+> report|self-check`, the TUI `/campaign` cockpit, the GUI Live Campaign
+> Cockpit, git-worktree vs non-git snapshot/overlay isolation, zero-tool-loop
+> tiered review gates, the crash-proof `CampaignJournal` with resume recovery,
+> the Self-Hosting Bootstrap Guard and scrubbed `--channels` alerts. DF-090–DF-096
+> give each surface its own self-contained scenario, including the negative
+> paths (unapproved run, cyclic DAG, protected-branch merge, corrupt journal,
+> editable in-place self-edit, unknown alert channel, foreign-origin POST).
+> DF-012, DF-063 and DF-079 were updated in place for the v0.8.4 cold-import
+> frontier, wheel contents and release metadata; scenario IDs are unchanged.
 
 > **v0.8.3 audit note:** v0.8.3 is the first published release in this cycle
 > (v0.8.1 and v0.8.2 are consolidated into it) and adds the three-tier routing
@@ -46,7 +58,7 @@ retired, or materially repurposed.
 
 ---
 
-## Scenarios (`v0.4.0` – `v0.8.3`)
+## Scenarios (`v0.4.0` – `v0.8.4`)
 
 ### DF-001: Structured Edit Mode, Lean Prompt Profile & Atomic Syntax-Gate Rollback [Updated in v0.8.1]
 - **Category:** Core Loop
@@ -624,9 +636,9 @@ retired, or materially repurposed.
   - `/tmp/pdc_df_011/diag.zip` is created, exits `0`, and inspecting its entries confirms zero `.env`, zero `app.py` source, and zero `sk-ant-secret-` strings inside the ZIP.
 - **Cleanup:** `rm -rf /tmp/pdc_df_011`
 
-### DF-012: Zero-Node / Zero-CDN Offline Guarantees & Cold-Import Lazy-Loading Gate [Updated in v0.8.3]
+### DF-012: Zero-Node / Zero-CDN Offline Guarantees & Cold-Import Lazy-Loading Gate [Updated in v0.8.4]
 - **Category:** Core Loop
-- **Introduced / Updated:** v0.5.0 / v0.8.0 / v0.8.2 / v0.8.3
+- **Introduced / Updated:** v0.5.0 / v0.8.0 / v0.8.2 / v0.8.3 / v0.8.4
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_012 && mkdir -p /tmp/pdc_df_012
@@ -724,6 +736,31 @@ retired, or materially repurposed.
                        capture_output=True, text=True, encoding="utf-8",
                        timeout=120, check=True)
   assert out.stdout.strip() == "LEAK:", out.stdout
+
+  # 5. v0.8.4: importing the CLI, TUI and package entry points never pulls the
+  #    campaign stack. The package + CLI cold import also stays free of
+  #    index/checkpoints (the TUI imports those for its own panes).
+  campaign_cold = (
+      "import sys\n"
+      "import pedacito, pedacito.cli, pedacito.tui\n"
+      "bad = [m for m in sys.modules if m in (\n"
+      "    'pedacito.campaign', 'pedacito.campaign_gates',\n"
+      "    'pedacito.campaign_journal', 'pedacito.campaign_cockpit')]\n"
+      "print('CAMPAIGN_LEAK:' + ','.join(bad))\n"
+  )
+  out = subprocess.run([sys.executable, "-c", campaign_cold], cwd=str(repo),
+                       capture_output=True, text=True, encoding="utf-8",
+                       timeout=120, check=True)
+  assert out.stdout.strip() == "CAMPAIGN_LEAK:", out.stdout
+  cold_imports = (
+      "import sys\nimport pedacito, pedacito.cli\n"
+      "print('HEAVY:' + ','.join(m for m in ('pedacito.index',\n"
+      "      'pedacito.checkpoints') if m in sys.modules))\n"
+  )
+  out = subprocess.run([sys.executable, "-c", cold_imports], cwd=str(repo),
+                       capture_output=True, text=True, encoding="utf-8",
+                       timeout=120, check=True)
+  assert out.stdout.strip() == "HEAVY:", out.stdout
   print("ZERO_BLOAT_OFFLINE_OK")
   PY
   ```
@@ -732,6 +769,7 @@ retired, or materially repurposed.
   - Cold-importing `pedacito` and `pedacito.cli` never loads `webview`, optional ML frameworks, the v0.8 `faster_whisper` speech engine, `pedacito.voice`, or `pedacito.trace_store`, and `gui/static/index.html` contains zero remote CDN references.
   - **v0.8.2:** importing `pedacito.cli.specs`, `pedacito.cli.registry`, or building the parser loads none of `pedacito.config`, `pedacito.loop`, `pedacito.agent`, `pedacito.llm`, `requests`, `tree_sitter*`, `playwright`, `PIL` or `keyring`; importing `pedacito.how_index` leaves all nine data attributes unset until first access, then loads them once (self-identical) and prints `HOW_LAZY_OK`.
   - **v0.8.3:** importing `pedacito.semantic_router`, `pedacito.hybrid_routing`, `pedacito.routing_benchmark`, `pedacito.gui.server` and `pedacito.gui.desktop` never loads `model2vec`, `numpy`, `PySide6` or `webview`; the cold-import probe prints `LEAK:`. The core cold-import load also excludes `PySide6`, `model2vec` and `numpy`.
+  - **v0.8.4:** importing `pedacito`, `pedacito.cli` and `pedacito.tui` prints `CAMPAIGN_LEAK:` with no campaign module loaded, and importing `pedacito` + `pedacito.cli` prints `HEAVY:` with neither `pedacito.index` nor `pedacito.checkpoints` loaded. The GUI route module is allowed to register the campaign routes on import without changing this core guarantee.
 - **Cleanup:** `rm -rf /tmp/pdc_df_012`
 
 ### DF-013: SQLite `SessionStore` Branching, `pdc tree`, TUI `/fork`, `/branch`, `/clone` & `/rewind` [Updated in v0.8.1]
@@ -4650,9 +4688,9 @@ retired, or materially repurposed.
   - **v0.8.1:** with 12 checkpoints, `/checkpoints` prints `Use /checkpoints --all`; `/theme high-contrast on` and `off` print both receipts; no traceback appears.
 - **Cleanup:** `rm -rf /tmp/pdc_df_062`
 
-### DF-063: Installed Wheel Packaging & Data-Files Verification [Updated in v0.8.3]
+### DF-063: Installed Wheel Packaging & Data-Files Verification [Updated in v0.8.4]
 - **Category:** CLI
-- **Introduced / Updated:** v0.8.0 / v0.8.1 / v0.8.2 / v0.8.3
+- **Introduced / Updated:** v0.8.0 / v0.8.1 / v0.8.2 / v0.8.3 / v0.8.4
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_063
@@ -4672,12 +4710,12 @@ retired, or materially repurposed.
 
   wheels = list(Path("/tmp/pdc_df_063/dist").glob("pedacito-*.whl"))
   assert len(wheels) == 1, wheels
-  assert "0.8.3" in wheels[0].name, wheels[0].name
+  assert "0.8.4" in wheels[0].name, wheels[0].name
   with zipfile.ZipFile(wheels[0]) as zf:
       names = set(zf.namelist())
       metadata = zf.read(next(n for n in names
                               if n.endswith(".dist-info/METADATA"))).decode("utf-8")
-  assert "Version: 0.8.3" in metadata
+  assert "Version: 0.8.4" in metadata
 
   assert any(n.startswith("pedacito/starter_packs/pedacito-security-audit/") for n in names)
   assert "pedacito/gui/static/views/trace.js" in names
@@ -4695,6 +4733,16 @@ retired, or materially repurposed.
   # optional extras advertise the new dependency families.
   assert "pedacito/data/routing_benchmark_en_es.json" in names
   assert "pedacito/gui/desktop.py" in names
+  # v0.8.4: the campaign engine, cockpit view and EN/ES campaign docs ship.
+  for module in ("pedacito/campaign.py", "pedacito/campaign_gates.py",
+                 "pedacito/campaign_journal.py", "pedacito/campaign_cockpit.py",
+                 "pedacito/gui/routes/campaign.py",
+                 "pedacito/gui/static/views/campaign.js"):
+      assert module in names, module
+  assert any(n.endswith("share/pedacito/docs/CAMPAIGNS.md") for n in names)
+  assert any(n.endswith("share/pedacito/docs/es/CAMPAIGNS.md") for n in names)
+  assert any(n.endswith("share/pedacito/docs/SELF_HOSTING_CUTOVER.md")
+             for n in names)
   for line in ("Provides-Extra: router",
                'Requires-Dist: model2vec>=0.3; extra == "router"',
                'Requires-Dist: numpy>=1.24; extra == "router"',
@@ -4718,6 +4766,7 @@ retired, or materially repurposed.
   - **v0.8.1:** the wheel filename and `METADATA` both record version `0.8.1`.
   - **v0.8.2:** the wheel filename and `METADATA` record `0.8.2`; `pedacito/tools`, `pedacito/edits`, `pedacito/loop/phases`, `pedacito/llm/transports` and `pedacito/gui/routes` each ship an `__init__.py`; and `pedacito/data/how/` ships `schema.json`, `cli_commands.json` and `topics.json` with the decomposed packages.
   - **v0.8.3:** the wheel filename and `METADATA` record `0.8.3`; `pedacito/data/routing_benchmark_en_es.json` and `pedacito/gui/desktop.py` ship; `METADATA` carries the `router` (`model2vec`, `numpy`) and `desktop` (`PySide6`) extras and no `pywebview`/`desktop-qt` extra.
+  - **v0.8.4:** the wheel filename and `METADATA` record `0.8.4`; `pedacito/campaign.py`, `campaign_gates.py`, `campaign_journal.py`, `campaign_cockpit.py`, `gui/routes/campaign.py` and `gui/static/views/campaign.js` ship, and `share/pedacito/docs/` includes EN and ES `CAMPAIGNS.md` plus `SELF_HOSTING_CUTOVER.md`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_063`
 
 ### DF-064: TUI & GUI Session Recovery, `/compact` / `/consolidate` / Idle Compaction & Corrupt State File Resilience [Introduced in v0.8.0]
@@ -6517,9 +6566,9 @@ retired, or materially repurposed.
   - Remote Ollama advice names `OLLAMA_HOST=0.0.0.0`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_078`
 
-### DF-079: v0.8.3 Release Metadata, Read-Only Store Open Hygiene & JS Test-File Detection [Updated in v0.8.3]
+### DF-079: v0.8.4 Release Metadata, Read-Only Store Open Hygiene & JS Test-File Detection [Updated in v0.8.4]
 - **Category:** CLI
-- **Introduced / Updated:** v0.8.1 / v0.8.2 / v0.8.3
+- **Introduced / Updated:** v0.8.1 / v0.8.2 / v0.8.3 / v0.8.4
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_079
@@ -6546,22 +6595,24 @@ retired, or materially repurposed.
   root = Path("/tmp/pdc_df_079")
 
   # 1. Release metadata agrees everywhere.
-  assert pedacito.__version__ == "0.8.3"
+  assert pedacito.__version__ == "0.8.4"
   pyproject = (repo / "pyproject.toml").read_text(encoding="utf-8")
-  assert re.search(r'^version = "0\.8\.3"$', pyproject, re.M)
+  assert re.search(r'^version = "0\.8\.4"$', pyproject, re.M)
   changelog = (repo / "CHANGELOG.md").read_text(encoding="utf-8")
-  assert re.search(r"^## v0\.8\.3\b", changelog, re.M)
-  # v0.8.1 and v0.8.2 were never published separately: their notes live
-  # in the v0.8.3 entry.
+  assert re.search(r"^## v0\.8\.4\b", changelog, re.M)
+  # v0.8.1, v0.8.2 and v0.8.3 were never published separately: their notes
+  # live in the v0.8.4 entry.
   assert not re.search(r"^## v0\.8\.1\b", changelog, re.M)
   assert not re.search(r"^## v0\.8\.2\b", changelog, re.M)
-  entry = changelog.split("## v0.8.3", 1)[1].split("\n## ", 1)[0]
-  assert "v0.8.1" in entry and "v0.8.2" in entry and "consolidated" in entry
+  assert not re.search(r"^## v0\.8\.3\b", changelog, re.M)
+  entry = changelog.split("## v0.8.4", 1)[1].split("\n## ", 1)[0]
+  assert ("v0.8.1" in entry and "v0.8.2" in entry and "v0.8.3" in entry
+          and "consolidated" in entry)
   version_cmd = subprocess.run(
       [sys.executable, "-m", "pedacito", "--version"],
       capture_output=True, text=True, encoding="utf-8", errors="replace")
   assert version_cmd.returncode == 0
-  assert version_cmd.stdout.strip() == "pedacito 0.8.3"
+  assert version_cmd.stdout.strip() == "pedacito 0.8.4"
 
   # 1b. The shared test fixture redirects every import-time USER_CONFIG /
   #     THEMES_FILE alias, so a test run never edits the developer's files.
@@ -6598,7 +6649,7 @@ retired, or materially repurposed.
   ```
 - **Pass Assertions:**
   - `RELEASE_HYGIENE_OK` prints and exits `0`.
-  - `pedacito.__version__`, `pyproject.toml`, `CHANGELOG.md` and `pdc --version` all report `0.8.3`; there are no separate `## v0.8.1` or `## v0.8.2` headings because both releases' notes are consolidated into the `## v0.8.3` entry.
+  - `pedacito.__version__`, `pyproject.toml`, `CHANGELOG.md` and `pdc --version` all report `0.8.4`; there are no separate `## v0.8.1`, `## v0.8.2` or `## v0.8.3` headings because every earlier release's notes are consolidated into the `## v0.8.4` entry.
   - `tests/conftest.py` redirects the `settings_api`, `gui.core`, `cli.common` and `THEMES_FILE` writer aliases into the per-test isolation directory.
   - Opening an existing `SessionStore` read-only leaves the DB file's SHA-256 unchanged and reports `PRAGMA user_version = 2`.
   - `testsel._has_js_tests` finds a nested `src/**/*.spec.tsx`, then returns `False` after removal even though `node_modules/pkg/ignored.spec.ts` still exists.
@@ -8027,6 +8078,1265 @@ retired, or materially repurposed.
   - The ladder returns tier 1 (native, blocking), tier 2 (frameless app-mode browser), tier 3 (default tab) and `browser_only=True` returns tier 3 with `reason: "explicit --browser"`. App mode spawns `[browser, "--app=<url>"]` with `shell=False` and refuses a non-loopback/non-HTTP(S) URL.
   - Native context menus expose exactly Cut/Copy/Paste/Select All (DevTools actions suppressed; `debug=True` leaves them alone); pop-outs are limited to `agent`/`diff`/`trace`; drag-and-drop paths are canonicalized/deduped; `close_windows` closes registered windows; `pdc gui --help` shows `--desktop`/`--browser` and never mentions pywebview.
 - **Cleanup:** `rm -rf /tmp/pdc_df_089`
+
+---
+
+## Scenarios (`v0.8.4`)
+
+### DF-090: Plan-First Campaign CLI (`plan`/`approve`/`run`/`status`/`list`/`report`), Spec Files & Index-Backed WP DAG [Introduced in v0.8.4]
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.4
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_090 /tmp/pdc_df_090_logs
+  mkdir -p /tmp/pdc_df_090/proj/pkg /tmp/pdc_df_090/proj/gui
+  mkdir -p /tmp/pdc_df_090/.xdg_config /tmp/pdc_df_090/.xdg_state /tmp/pdc_df_090_logs
+  mkdir -p /tmp/pdc_df_090/AppData/Roaming /tmp/pdc_df_090/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_090/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_090/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_090/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_090/AppData/Local
+  cat > /tmp/pdc_df_090/proj/core.py <<'EOF'
+  VALUE = 1
+  EOF
+  cat > /tmp/pdc_df_090/proj/pkg/a.py <<'EOF'
+  def helper():
+      return 1
+  EOF
+  cat > /tmp/pdc_df_090/proj/pkg/b.py <<'EOF'
+  from pkg.a import helper
+
+  def run():
+      return helper()
+  EOF
+  echo 'export const panel = 1;' > /tmp/pdc_df_090/proj/gui/panel.jsx
+  echo 'export const dialog = 1;' > /tmp/pdc_df_090/proj/gui/dialog.tsx
+  cat > /tmp/pdc_df_090/proj/campaign.md <<'EOF'
+  # harden the widget pipeline
+
+  ## WP-1: Security hardening
+  files: core.py
+  tier: worker_systems
+  test: python -m pytest -x -q
+
+  ## WP-2: GUI panel
+  files: gui/panel.jsx, gui/dialog.tsx
+  deps: WP-1
+  EOF
+  cat > /tmp/pdc_df_090/proj/cycle.md <<'EOF'
+  # cyclic goal
+
+  ## WP-A: alpha
+  files: pkg/a.py
+  deps: WP-B
+
+  ## WP-B: beta
+  files: pkg/b.py
+  deps: WP-A
+  EOF
+  ```
+- **Execution Steps:**
+  ```bash
+  pdc campaign --help > /tmp/pdc_df_090_logs/help.out 2>&1
+  pdc campaign plan --root /tmp/pdc_df_090/proj --spec /tmp/pdc_df_090/proj/campaign.md --max-cost 2.00 --max-minutes 45 --json > /tmp/pdc_df_090_logs/plan.json
+  pdc campaign plan --root /tmp/pdc_df_090/proj --spec /tmp/pdc_df_090/proj/cycle.md > /tmp/pdc_df_090_logs/cycle.out 2> /tmp/pdc_df_090_logs/cycle.err; echo "CYCLE_RC=$?" > /tmp/pdc_df_090_logs/cycle.rc
+  pdc campaign plan --root /tmp/pdc_df_090/proj --spec /tmp/pdc_df_090/proj/missing.json > /tmp/pdc_df_090_logs/missing.out 2> /tmp/pdc_df_090_logs/missing.err; echo "MISSING_RC=$?" > /tmp/pdc_df_090_logs/missing.rc
+  CID="$(python -c "import json;print(json.load(open('/tmp/pdc_df_090_logs/plan.json'))['campaign_id'])")"
+  pdc campaign run "$CID" --root /tmp/pdc_df_090/proj > /tmp/pdc_df_090_logs/run_before.out 2>&1; echo "RUN_BEFORE_RC=$?" > /tmp/pdc_df_090_logs/run_before.rc
+  pdc campaign approve "$CID" --root /tmp/pdc_df_090/proj --json > /tmp/pdc_df_090_logs/approve.json
+  pdc campaign run "$CID" --root /tmp/pdc_df_090/proj --json > /tmp/pdc_df_090_logs/run.json 2>&1; echo "RUN_RC=$?" > /tmp/pdc_df_090_logs/run.rc
+  pdc campaign status "$CID" --root /tmp/pdc_df_090/proj --json > /tmp/pdc_df_090_logs/status.json
+  pdc campaign list --root /tmp/pdc_df_090/proj --json > /tmp/pdc_df_090_logs/list.json
+  pdc campaign report "$CID" --root /tmp/pdc_df_090/proj --json > /tmp/pdc_df_090_logs/report.json 2>&1
+  python - <<'PY'
+  import json
+  from pathlib import Path
+
+  logs = Path("/tmp/pdc_df_090_logs")
+  plan = json.loads((logs / "plan.json").read_text(encoding="utf-8"))
+  cid = plan["campaign_id"]
+  assert plan["approved"] is False
+  assert plan["order"] == ["WP-1", "WP-2"]
+  assert plan["mutex_locks"] == {}
+  assert plan["is_git"] is False and plan["use_worktrees"] is True
+  assert plan["max_cost"] == 2.0 and plan["max_minutes"] == 45.0
+  assert plan["journal_path"].endswith(f".pedacito/campaigns/{cid}.json")
+  assert Path(plan["journal_path"]).is_file()
+  help_text = (logs / "help.out").read_text(encoding="utf-8")
+  for action in ("plan", "approve", "run", "resume", "status", "list",
+                 "report", "self-check"):
+      assert action in help_text, action
+  assert "CYCLE_RC=2" in (logs / "cycle.rc").read_text()
+  assert "dependency cycle detected" in (logs / "cycle.err").read_text()
+  assert "MISSING_RC=2" in (logs / "missing.rc").read_text()
+  assert "cannot read --spec" in (logs / "missing.err").read_text()
+  assert "RUN_BEFORE_RC=2" in (logs / "run_before.rc").read_text()
+  assert "is not approved" in (logs / "run_before.out").read_text()
+  assert Path("/tmp/pdc_df_090/proj/core.py").read_text() == "VALUE = 1\n"
+  assert "RUN_RC=0" in (logs / "run.rc").read_text()
+  run = json.loads((logs / "run.json").read_text())
+  assert run["ok"] is True and run["status"] == "done"
+  assert run["summary"]["applied"] == ["WP-1", "WP-2"]
+  assert run["gates_enabled"] is False and run["max_repair_attempts"] == 2
+  assert run["report"]["auto_merged_to_main"] is False
+  assert set(run["report"]["wp_statuses"].values()) == {"applied"}
+  assert len(run["report"]["checkpoints"]) == 2
+  status = json.loads((logs / "status.json").read_text())
+  assert status["status"] == "completed" and status["approved"] is True
+  assert [w["status"] for w in status["work_packages"]] == ["applied", "applied"]
+  assert status["ledger"]["max_cost"] == 2.0
+  assert status["ledger"]["max_minutes"] == 45.0
+  assert status["cooldown_seconds"] == 0
+  listing = json.loads((logs / "list.json").read_text())
+  assert any(c["campaign_id"] == cid for c in listing["campaigns"])
+  report = json.loads((logs / "report.json").read_text())
+  assert set(report["review_packets"]) == {"WP-1", "WP-2"}
+  assert {p["tier"] for p in report["review_packets"].values()} == {"tier1", "tier2"}
+  assert all(p["redacted_clean"] for p in report["review_packets"].values())
+  assert report["auto_merged_to_main"] is False
+  print("CAMPAIGN_CLI_PLAN_OK")
+  PY
+  python - <<'PY'
+  from pathlib import Path
+
+  from pedacito.campaign import (CampaignApprovalRequiredError, CampaignDAGError,
+                                 CampaignRunner, WorkPackage, plan_campaign,
+                                 topological_order)
+  from pedacito.chunker import chunk_source
+  from pedacito.config import Config
+  from pedacito.index import Index
+
+  root = Path("/tmp/pdc_df_090/proj")
+  sources = {rel: (root / rel).read_text(encoding="utf-8")
+             for rel in ("pkg/a.py", "pkg/b.py")}
+  chunks, imports = [], {}
+  for rel, source in sources.items():
+      parsed = chunk_source(rel, source)
+      chunks.extend(parsed)
+      imports[rel] = [imp for chunk in parsed for imp in chunk.imports]
+  index = Index(root, chunks, file_imports=imports)
+
+  plan = plan_campaign(
+      "wire the widget pipeline",
+      [WorkPackage("WP-A", title="helper", target_files=["pkg/a.py"]),
+       WorkPackage("WP-B", title="consumer", target_files=["pkg/b.py"]),
+       WorkPackage("WP-G1", title="gui panel", target_files=["gui/panel.jsx"]),
+       WorkPackage("WP-G2", title="gui dialog", target_files=["gui/dialog.tsx"])],
+      project_root=root, index=index, is_git=False, use_worktrees=False)
+  by_id = {wp.wp_id: wp for wp in plan.work_packages}
+  assert by_id["WP-B"].dependencies == ["WP-A"]
+  assert plan.mutex_locks == {"mutex-1": ["WP-A", "WP-B"],
+                              "gui": ["WP-G1", "WP-G2"]}
+  assert topological_order(plan.work_packages) == ["WP-A", "WP-B", "WP-G1", "WP-G2"]
+  assert by_id["WP-A"].test_command == "python -m pytest tests/test_a.py -x -q"
+  assert by_id["WP-G1"].profile_tier == "worker_ui"
+  assert plan.approved is False
+
+  before = (root / "core.py").read_text(encoding="utf-8")
+  try:
+      CampaignRunner(plan, cfg=Config(), index=index).run()
+      raise AssertionError("an unapproved plan must not run")
+  except CampaignApprovalRequiredError:
+      pass
+  assert (root / "core.py").read_text(encoding="utf-8") == before
+
+  for bad in ([WorkPackage("X", dependencies=["Y"]),
+               WorkPackage("Y", dependencies=["X"])],
+              [WorkPackage("X"), WorkPackage("X")],
+              [WorkPackage("X", dependencies=["NOPE"])]):
+      try:
+          topological_order(bad)
+          raise AssertionError("invalid DAG was accepted")
+      except CampaignDAGError:
+          pass
+  print("CAMPAIGN_DAG_INFERENCE_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `CAMPAIGN_CLI_PLAN_OK` and `CAMPAIGN_DAG_INFERENCE_OK` print and every step exits `0` except the three refusal paths, which exit `2`.
+  - `campaign plan` saves an **unapproved** JSON journal under `.pedacito/campaigns/`, reports `order: ["WP-1","WP-2"]`, keeps `max_cost`/`max_minutes`, and creates no checkpoint directory; `campaign --help` lists all eight actions.
+  - A cyclic `--spec` exits `2` with `dependency cycle detected`; a missing spec file exits `2` with `cannot read --spec`; `campaign run` on an unapproved plan exits `2` with `is not approved` and leaves `core.py` byte-identical.
+  - `approve` unlocks the run: `run` exits `0`, applies both WPs, reports `auto_merged_to_main: False`, two checkpoints and `gates_enabled: False` (no gate profile configured); `status` shows `completed`, both WPs `applied` and the caps in the ledger; `list` includes the campaign; `report` carries scrubbed `review_packets` for both WPs with one `tier1` and one `tier2` packet, all `redacted_clean`.
+  - Python planning with an index infers `WP-B → WP-A` from imports, assigns `mutex-1` to the import-overlap pair and `gui` to the two GUI packages, picks `tests/test_a.py`, assigns `worker_ui` to the GUI package, and refuses to run until approved; unknown-dependency, duplicate-id and cyclic DAGs raise `CampaignDAGError`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_090 /tmp/pdc_df_090_logs`
+
+### DF-091: Git Worktree vs Non-Git Snapshot/Overlay Isolation, Protected-Branch Refusal & Failure Preservation [Introduced in v0.8.4]
+- **Category:** Worktrees
+- **Introduced / Updated:** v0.8.4
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_091 /tmp/pdc_df_091_logs
+  mkdir -p /tmp/pdc_df_091/.xdg_config /tmp/pdc_df_091/.xdg_state /tmp/pdc_df_091_logs
+  mkdir -p /tmp/pdc_df_091/AppData/Roaming /tmp/pdc_df_091/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_091/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_091/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_091/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_091/AppData/Local
+  for name in repo mainrepo failrepo; do
+    mkdir -p /tmp/pdc_df_091/$name
+    git -C /tmp/pdc_df_091/$name init -q
+    git -C /tmp/pdc_df_091/$name config user.email a@b.c
+    git -C /tmp/pdc_df_091/$name config user.name test
+    printf 'base\n' > /tmp/pdc_df_091/$name/README.md
+    git -C /tmp/pdc_df_091/$name add README.md
+    git -C /tmp/pdc_df_091/$name commit -qm base
+    git -C /tmp/pdc_df_091/$name branch -M main
+  done
+  git -C /tmp/pdc_df_091/repo checkout -qb v0.8.4-dev
+  git -C /tmp/pdc_df_091/failrepo checkout -qb feature/x
+  mkdir -p /tmp/pdc_df_091/overlay
+  printf 'VALUE = 1\n' > /tmp/pdc_df_091/overlay/core.py
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import subprocess
+  import threading
+  import time
+  from pathlib import Path
+
+  from pedacito.campaign import (CampaignError, CampaignRunner, WorkPackage,
+                                 approve_plan, plan_campaign)
+  from pedacito.config import Config
+
+
+  def git(root, *args):
+      proc = subprocess.run(["git", *args], cwd=str(root), capture_output=True,
+                            text=True, encoding="utf-8", errors="replace")
+      return (proc.stdout or "") + (proc.stderr or "")
+
+
+  # 1. Clean git repo on a feature branch: parallel worktrees + GUI mutex.
+  root = Path("/tmp/pdc_df_091/repo")
+  before_main = git(root, "rev-parse", "main").strip()
+  assert git(root, "symbolic-ref", "--short", "HEAD").strip() == "v0.8.4-dev"
+  plan = plan_campaign(
+      "parallel worktree campaign",
+      [WorkPackage("WP-A", target_files=["a.txt"]),
+       WorkPackage("WP-B", target_files=["b.txt"]),
+       WorkPackage("WP-G1", target_files=["gui/panel.jsx"]),
+       WorkPackage("WP-G2", target_files=["gui/dialog.tsx"])],
+      project_root=root, is_git=True, use_worktrees=True)
+  assert plan.mutex_locks == {"gui": ["WP-G1", "WP-G2"]}
+  approve_plan(plan)
+  lock = threading.Lock()
+  state = {"active": 0, "max": 0, "gui_active": 0, "gui_max": 0}
+
+
+  def executor(wp, ctx):
+      is_gui = wp.wp_id.startswith("WP-G")
+      with lock:
+          state["active"] += 1
+          state["max"] = max(state["max"], state["active"])
+          if is_gui:
+              state["gui_active"] += 1
+              state["gui_max"] = max(state["gui_max"], state["gui_active"])
+      try:
+          time.sleep(0.2)
+          ctx.ws.write(wp.target_files[0], f"content {wp.wp_id}\n")
+          return {"ok": True, "summary": wp.wp_id}
+      finally:
+          with lock:
+              state["active"] -= 1
+              if is_gui:
+                  state["gui_active"] -= 1
+
+
+  result = CampaignRunner(plan, cfg=Config(), wp_executor=executor,
+                          max_parallel=4).run()
+  assert result["ok"] is True
+  assert set(result["applied"]) == {"WP-A", "WP-B", "WP-G1", "WP-G2"}
+  assert state["max"] >= 2, state
+  assert state["gui_max"] == 1, state
+  branches = [wp.worktree_branch for wp in plan.work_packages]
+  assert all(branches) and len(set(branches)) == 4
+  assert all(wp.worktree_path is None for wp in plan.work_packages)
+  for target in ("a.txt", "b.txt", "gui/panel.jsx", "gui/dialog.tsx"):
+      assert (root / target).is_file(), target
+  log = git(root, "log", "--oneline")
+  for wid in ("WP-A", "WP-B", "WP-G1", "WP-G2"):
+      assert f"campaign: merge {wid}" in log, wid
+  assert git(root, "rev-parse", "main").strip() == before_main
+  main_tree = git(root, "ls-tree", "-r", "--name-only", "main")
+  for target in ("a.txt", "b.txt", "gui/panel.jsx", "gui/dialog.tsx"):
+      assert target not in main_tree, target
+  assert "campaign-" not in git(root, "worktree", "list")
+
+  # 2. A dirty tree silently falls back to the serial overlay (no worktree).
+  (root / "README.md").write_text("base\ndirty\n", encoding="utf-8")
+  dirty_plan = plan_campaign(
+      "dirty fallback", [WorkPackage("WP-D", target_files=["d.txt"])],
+      project_root=root, is_git=True, use_worktrees=True)
+  approve_plan(dirty_plan)
+
+
+  def dirty_executor(wp, ctx):
+      ctx.ws.write("d.txt", "dirty fallback\n")
+      return {"ok": True}
+
+
+  dirty = CampaignRunner(dirty_plan, cfg=Config(),
+                         wp_executor=dirty_executor).run()
+  assert dirty["ok"] is True
+  assert dirty_plan.work_packages[0].worktree_branch is None
+  assert dirty_plan.work_packages[0].worktree_path is None
+  assert (root / "d.txt").read_text(encoding="utf-8") == "dirty fallback\n"
+  assert (root / "README.md").read_text(encoding="utf-8").endswith("dirty\n")
+
+  # 3. A clean repo on main refuses to auto-merge (protected branch).
+  main_root = Path("/tmp/pdc_df_091/mainrepo")
+  before = git(main_root, "rev-parse", "main").strip()
+  main_plan = plan_campaign(
+      "must not auto-merge", [WorkPackage("WP-A", target_files=["a.txt"])],
+      project_root=main_root, is_git=True, use_worktrees=True)
+  approve_plan(main_plan)
+
+
+  def main_executor(wp, ctx):
+      ctx.ws.write("a.txt", "content\n")
+      return {"ok": True}
+
+
+  try:
+      CampaignRunner(main_plan, cfg=Config(),
+                     wp_executor=main_executor).run()
+      raise AssertionError("a campaign merged into main")
+  except CampaignError as exc:
+      assert "protected branch" in str(exc), exc
+  assert git(main_root, "rev-parse", "main").strip() == before
+  assert not (main_root / "a.txt").exists()
+  worktrees = main_root / ".pedacito" / "worktrees"
+  assert not worktrees.exists() or not any(worktrees.iterdir())
+
+  # 4. A failed package preserves its worktree and branch for inspection.
+  fail_root = Path("/tmp/pdc_df_091/failrepo")
+  fail_plan = plan_campaign(
+      "failure preserves worktree", [WorkPackage("WP-F", target_files=["f.txt"])],
+      project_root=fail_root, is_git=True, use_worktrees=True)
+  approve_plan(fail_plan)
+
+
+  def failing_executor(wp, ctx):
+      ctx.ws.write("f.txt", "broken\n")
+      raise RuntimeError("candidate failed")
+
+
+  failed = CampaignRunner(fail_plan, cfg=Config(),
+                          wp_executor=failing_executor).run()
+  wp = fail_plan.work_packages[0]
+  assert failed["ok"] is False and failed["status"] == "failed"
+  assert wp.status == "failed" and wp.repair_attempts == 1
+  assert wp.escalated is False
+  assert wp.worktree_path and Path(wp.worktree_path).is_dir()
+  assert wp.worktree_branch
+  assert "candidate failed" in (wp.error or "")
+
+  # 5. Non-git overlay: checkpoint rollback + serial execution.
+  overlay = Path("/tmp/pdc_df_091/overlay")
+  overlay_plan = plan_campaign(
+      "overlay isolation",
+      [WorkPackage("WP-OK", target_files=["ok.txt"]),
+       WorkPackage("WP-BAD", target_files=["bad.txt"])],
+      project_root=overlay, is_git=False, use_worktrees=False)
+  approve_plan(overlay_plan)
+
+
+  def overlay_executor(wp, ctx):
+      ctx.ws.write(wp.target_files[0], f"{wp.wp_id}\n")
+      if wp.wp_id == "WP-BAD":
+          raise RuntimeError("candidate failed")
+      return {"ok": True}
+
+
+  overlay_result = CampaignRunner(overlay_plan, cfg=Config(),
+                                  wp_executor=overlay_executor).run()
+  overlay_by_id = {w.wp_id: w for w in overlay_plan.work_packages}
+  assert overlay_result["applied"] == ["WP-OK"]
+  assert overlay_result["failed"] == ["WP-BAD"]
+  assert overlay_by_id["WP-OK"].status == "applied"
+  assert overlay_by_id["WP-BAD"].status == "failed"
+  assert overlay_by_id["WP-BAD"].repair_attempts == 1
+  assert (overlay / "ok.txt").read_text(encoding="utf-8") == "WP-OK\n"
+  assert not (overlay / "bad.txt").exists()
+  assert overlay_by_id["WP-OK"].worktree_branch is None
+  print("CAMPAIGN_ISOLATION_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `CAMPAIGN_ISOLATION_OK` prints and exits `0`.
+  - With a clean git tree on `v0.8.4-dev`, non-conflicting packages run in parallel (`max >= 2`) while the two GUI packages stay serial (`gui_max == 1`); each package commits on its own branch, merges (`campaign: merge WP-…`), cleans up its worktree and leaves no worktree path; `main`'s ref and tree are unchanged.
+  - A dirty tree falls back to serial overlay execution with no worktree branch/path, applies the change and preserves the user's uncommitted edit.
+  - A clean campaign on `main` raises `CampaignError: ... protected branch ...` before touching files: `main`'s ref is unchanged, the target file does not exist and no worktree directory is left behind.
+  - A failing git package is marked `failed`, keeps its worktree on disk and its branch, records `repair_attempts == 1`/`escalated == False` and the executor error. A failing non-git package rolls back its new file via the checkpoint while an independent package still applies.
+- **Cleanup:** `rm -rf /tmp/pdc_df_091 /tmp/pdc_df_091_logs`
+
+### DF-092: Zero-Tool-Loop Review Packets, Tiered Gates, Repair/Escalation Caps & Local-Only Profile Policy [Introduced in v0.8.4]
+- **Category:** Security & Guardrails
+- **Introduced / Updated:** v0.8.4
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_092 /tmp/pdc_df_092_logs
+  mkdir -p /tmp/pdc_df_092/proj /tmp/pdc_df_092/repair /tmp/pdc_df_092/cli
+  mkdir -p /tmp/pdc_df_092/.xdg_config /tmp/pdc_df_092/.xdg_state /tmp/pdc_df_092_logs
+  mkdir -p /tmp/pdc_df_092/AppData/Roaming /tmp/pdc_df_092/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_092/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_092/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_092/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_092/AppData/Local
+  printf 'VALUE = 1\n' > /tmp/pdc_df_092/proj/core.py
+  printf 'VALUE = 1\n' > /tmp/pdc_df_092/repair/core.py
+  printf 'VALUE = 1\n' > /tmp/pdc_df_092/cli/core.py
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json
+  from pathlib import Path
+  from types import SimpleNamespace
+
+  from pedacito import checkpoints, ratchet
+  from pedacito.campaign import (CampaignRunner, WorkPackage, approve_plan,
+                                 plan_campaign)
+  from pedacito.campaign_gates import (HostedRoutingBlockedError,
+                                       ProfilePolicyEnforcer,
+                                       RepairEscalationController, ReviewPacket,
+                                       TieredGateEvaluator, build_review_packet,
+                                       classify_tier, make_gate_hook,
+                                       parse_gate_verdict)
+  from pedacito.config import Config
+
+  SECRET = "AKIAIOSFODNN7EXAMPLE"
+  root = Path("/tmp/pdc_df_092/proj")
+  security_wp = WorkPackage("WP-S", title="security hardening",
+                            target_files=["core.py"])
+  style_wp = WorkPackage("WP-C", title="tweak button color",
+                         target_files=["app.css"])
+  assert classify_tier(security_wp) == "tier1"
+  assert classify_tier(style_wp) == "tier2"
+
+  packet = build_review_packet(
+      root, wp=security_wp, tier="tier1",
+      changed_files=["core.py", "aws_key.py"],
+      checkpoint_diff=f"--- a/core.py\n+++ b/core.py\n+AWS={SECRET}\n",
+      test_output="1 passed\n",
+      verify_findings=["ruff clean"],
+      lang_gate_summaries=["python: ok"],
+      lsp_diagnostics=["core.py: no errors"])
+  assert packet.schema == "pedacito.review-packet/1"
+  assert packet.redacted_clean is True and packet.redaction_hits > 0
+  assert SECRET not in packet.checkpoint_diff
+  assert SECRET not in json.dumps(packet.to_dict())
+  prompt = packet.to_prompt_text(max_chars=400)
+  assert "truncated" in prompt and len(prompt) <= 400
+  assert packet.to_dict()["verify_findings"] == ["ruff clean"]
+  assert packet.to_dict()["lang_gate_summaries"] == ["python: ok"]
+
+  calls = []
+
+
+  def approving_caller(messages, max_tokens, schema, tools):
+      calls.append({"tools": tools, "schema": schema, "max_tokens": max_tokens})
+      return json.dumps({"verdict": "approved", "reasons": ["consistent"],
+                         "risk_level": "low"})
+
+
+  evaluator = TieredGateEvaluator(llm_caller=approving_caller)
+  decision = evaluator.evaluate(packet, wp=security_wp, tier="tier1")
+  assert decision.approved is True and decision.tier == "tier1"
+  assert evaluator.turns == 1
+  assert calls[0]["tools"] == ()
+  assert calls[0]["schema"]["required"] == ["verdict"]
+  assert parse_gate_verdict("pass").verdict == "approved"
+  assert parse_gate_verdict("needs repair").verdict == "needs_repair"
+  assert parse_gate_verdict("no idea").verdict == "rejected"
+  assert TieredGateEvaluator(
+      llm_caller=lambda *a, **k: "I cannot decide"
+  ).evaluate(ReviewPacket(wp_id="x")).verdict == "rejected"
+
+  plan = plan_campaign("gate integration", [security_wp, style_wp],
+                       project_root=root, is_git=False, use_worktrees=False)
+  approve_plan(plan)
+  gate_calls = []
+
+
+  def rejecting_caller(messages, max_tokens, schema, tools):
+      gate_calls.append(tools)
+      return json.dumps({"verdict": "rejected", "reasons": ["diff too risky"]})
+
+
+  def static_packet(**kwargs):
+      return ReviewPacket(wp_id="", tier=kwargs.get("tier", "tier2"),
+                          changed_files=["core.py"])
+
+
+  def executor(wp, ctx):
+      target = wp.target_files[0]
+      ctx.ws.write(target, f"VALUE = '{wp.wp_id}'\n"
+                   if target.endswith(".py") else "body{}\n")
+      return {"ok": True}
+
+
+  hook = make_gate_hook(
+      TieredGateEvaluator(llm_caller=rejecting_caller),
+      packet_builder=SimpleNamespace(build=static_packet))
+  gated = CampaignRunner(plan, cfg=Config(), wp_executor=executor,
+                         gate_hook=hook).run()
+  assert gated["gated"] == ["WP-C", "WP-S"]
+  assert all(wp.status == "gated" for wp in plan.work_packages)
+  assert all(wp.micro_facts["gate_decision"]["verdict"] == "rejected"
+             for wp in plan.work_packages)
+  assert len(gate_calls) == 2 and all(tools == () for tools in gate_calls)
+
+  repair_root = Path("/tmp/pdc_df_092/repair")
+  checkpoint = checkpoints.create_checkpoint(repair_root, "before-WP-1",
+                                             mode="task", require_complete=True)
+  ratchet.begin(repair_root, 1, task="WP-1")
+  repair_wp = WorkPackage("WP-1", target_files=["core.py"],
+                          profile_tier="worker_fast",
+                          checkpoint_id=checkpoint["id"], ratchet_id="1")
+  (repair_root / "core.py").write_text("VALUE = 999\n", encoding="utf-8")
+  (repair_root / "feature_new.py").write_text("BROKEN = True\n", encoding="utf-8")
+  autofix_calls, codemod_calls, profiles, notified = [], [], [], []
+  controller = RepairEscalationController(
+      repair_root, max_repair_attempts=2, worker_profile="worker_fast",
+      escalation_profile="escalate_strong",
+      autofix=lambda r, files, cfg=None: (
+          autofix_calls.append(list(files)),
+          SimpleNamespace(verified=False))[1],
+      codemod=lambda r, files, cfg=None: (
+          codemod_calls.append(list(files)), False)[1],
+      repair=lambda profile, wp: (profiles.append(profile), False)[1],
+      verify=lambda wp: False,
+      notify=lambda payload: (notified.append(payload), payload)[1])
+  outcome = controller.run(repair_wp)
+  assert autofix_calls == [["core.py"]]
+  assert codemod_calls == [["core.py"]]
+  assert profiles == ["worker_fast", "worker_fast", "escalate_strong"]
+  assert outcome.ok is False and outcome.status == "failed"
+  assert outcome.repair_attempts == 2 and outcome.escalated is True
+  assert (repair_root / "core.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+  assert not (repair_root / "feature_new.py").exists()
+  assert outcome.failed_candidate_ref == f"checkpoint:{checkpoint['id']}"
+  assert repair_wp.micro_facts["failed_candidate_ref"] == \
+      outcome.failed_candidate_ref
+  assert notified[0]["event"] == "campaign_repair_escalation_exhausted"
+  assert notified[0]["repair_attempts"] == 2
+
+  cfg = Config()
+  cfg.auto_route_allow_hosted = False
+  cfg.profiles = {
+      "worker_hosted": {"base_url": "https://api.openai.com/v1",
+                        "model": "gpt-4o"},
+      "escalate_hosted": {"base_url": "https://api.anthropic.com/v1",
+                          "model": "claude"},
+      "gate_hosted": {"base_url": "https://api.deepseek.com/v1",
+                      "model": "deepseek"},
+  }
+  cfg.roles = {"worker": "worker_hosted", "escalate": "escalate_hosted",
+               "gate": "gate_hosted"}
+  cfg.active_profile = "worker_hosted"
+  enforcer = ProfilePolicyEnforcer(cfg)
+  for role in ("worker", "escalation", "gate"):
+      try:
+          enforcer.enforce_local_profile(role)
+          raise AssertionError(f"hosted {role} was allowed")
+      except HostedRoutingBlockedError:
+          pass
+  cfg.profiles["worker_local"] = {"base_url": "http://127.0.0.1:1234/v1",
+                                  "model": "local"}
+  assert ProfilePolicyEnforcer(cfg).enforce_local_profile("worker") == "worker_local"
+  cfg.auto_route_allow_hosted = True
+  assert ProfilePolicyEnforcer(cfg).enforce_local_profile("gate") == "gate_hosted"
+  print("CAMPAIGN_GATES_OK")
+  PY
+  pdc campaign plan "gate cli" --root /tmp/pdc_df_092/cli --json > /tmp/pdc_df_092_logs/gate_plan.json
+  CID="$(python -c "import json;print(json.load(open('/tmp/pdc_df_092_logs/gate_plan.json'))['campaign_id'])")"
+  pdc campaign approve "$CID" --root /tmp/pdc_df_092/cli > /dev/null
+  pdc campaign run "$CID" --root /tmp/pdc_df_092/cli > /tmp/pdc_df_092_logs/gate_run.out 2>&1; echo "GATE_RUN_RC=$?" > /tmp/pdc_df_092_logs/gate_run.rc
+  python - <<'PY'
+  from pathlib import Path
+
+  logs = Path("/tmp/pdc_df_092_logs")
+  assert "GATE_RUN_RC=0" in (logs / "gate_run.rc").read_text()
+  out = (logs / "gate_run.out").read_text()
+  assert "review gates: no gate profile configured" in out
+  assert "applied" in out
+  assert "Traceback" not in out
+  print("CAMPAIGN_GATES_CLI_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `CAMPAIGN_GATES_OK` and `CAMPAIGN_GATES_CLI_OK` print and every command exits `0`.
+  - Tier classification is deterministic: security/concurrency-style titles are `tier1`, routine work is `tier2`. A review packet is schema `pedacito.review-packet/1`, `redacted_clean`, records `redaction_hits > 0`, never carries the AWS-shaped secret (in the diff or the serialized dict) and truncates at the prompt budget.
+  - The gate evaluator is exactly **one turn** with `tools == ()` and a schema whose only required field is `verdict`; verdict aliases parse (`pass`→`approved`, `needs repair`→`needs_repair`) and an unparseable reply fails closed to `rejected`. A rejecting gate parks every package as `gated` with `wp.micro_facts["gate_decision"]["verdict"] == "rejected"`.
+  - Repair escalation runs the deterministic autofix then codemod once, exactly two capped worker repairs, exactly one escalation to the stronger profile, then rolls back to the checkpoint (edited file restored, new file removed), preserves `failed_candidate_ref`, records it on `micro_facts`, and emits the `campaign_repair_escalation_exhausted` notification.
+  - With `auto_route_allow_hosted = False`, `ProfilePolicyEnforcer` raises `HostedRoutingBlockedError` for hosted worker/escalation/gate profiles, falls back to an available local profile, and permits hosted only when the flag is enabled. Without a gate profile the CLI run reports `review gates: no gate profile configured` and still applies the package, with no traceback.
+- **Cleanup:** `rm -rf /tmp/pdc_df_092 /tmp/pdc_df_092_logs`
+
+### DF-093: Crash-Proof `CampaignJournal`, Atomic Locked Save, Resume Recovery, Secret Scrubbing & Self-Hosting Bootstrap Guard [Introduced in v0.8.4]
+- **Category:** Fault Injection
+- **Introduced / Updated:** v0.8.4
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_093 /tmp/pdc_df_093_logs
+  mkdir -p /tmp/pdc_df_093/proj /tmp/pdc_df_093/proj_cli
+  mkdir -p /tmp/pdc_df_093/fake_src/pedacito
+  mkdir -p /tmp/pdc_df_093/.xdg_config /tmp/pdc_df_093/.xdg_state /tmp/pdc_df_093_logs
+  mkdir -p /tmp/pdc_df_093/AppData/Roaming /tmp/pdc_df_093/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_093/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_093/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_093/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_093/AppData/Local
+  : > /tmp/pdc_df_093/fake_src/pedacito/__init__.py
+  printf '[project]\nname = "pedacito"\nversion = "0.9.0"\n' > /tmp/pdc_df_093/fake_src/pyproject.toml
+  printf 'VALUE = 1\n' > /tmp/pdc_df_093/proj/core.py
+  printf '# docs\n' > /tmp/pdc_df_093/proj/docs.md
+  printf 'VALUE = 1\n' > /tmp/pdc_df_093/proj_cli/core.py
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json
+  import threading
+  from pathlib import Path
+
+  from pedacito import campaign_journal
+  from pedacito.campaign import WorkPackage, approve_plan, plan_campaign
+  from pedacito.campaign_journal import (CampaignJournal, CampaignJournalError,
+                                         SelfHostingGuardError,
+                                         check_self_hosting_safety,
+                                         load_campaign_journal, prepare_resume)
+
+  SECRET = "AKIAIOSFODNN7EXAMPLE"
+  root = Path("/tmp/pdc_df_093/proj")
+  plan = plan_campaign(
+      "crash and resume",
+      [WorkPackage("WP-1", target_files=["core.py"]),
+       WorkPackage("WP-2", target_files=["docs.md"], dependencies=["WP-1"]),
+       WorkPackage("WP-3", target_files=["extra.md"], dependencies=["WP-2"])],
+      project_root=root, is_git=False, use_worktrees=False)
+  approve_plan(plan)
+  journal = CampaignJournal(root, plan.campaign_id, plan=plan)
+  wp1, wp2 = plan.work_packages[:2]
+  wp1.status = "applied"
+  wp1.checkpoint_id = "cp_1"
+  journal.record_wp(wp1)
+  wp2.status = "running"
+  wp2.checkpoint_id = "cp_interrupted"
+  journal.mark_wp_running("WP-2")
+  journal.record_wp(wp2)
+  journal.status = "running"
+  journal.save()
+  assert journal.path.is_file()
+  assert json.loads(journal.path.read_text())["schema_version"] == 1
+  assert [p.name for p in journal.path.parent.iterdir()
+          if p.name != journal.path.name] == [".lock"]
+
+  loaded = load_campaign_journal(root, plan.campaign_id)
+  recovered = prepare_resume(loaded)
+  assert recovered == {"resumed": ["WP-2"], "rolled_back": []}
+  by_id = {wp.wp_id: wp for wp in loaded.plan.work_packages}
+  assert loaded.status == "pending"
+  assert by_id["WP-1"].status == "applied"
+  assert by_id["WP-2"].status == "pending"
+  assert by_id["WP-2"].checkpoint_id == "cp_interrupted"
+
+  wp3 = by_id["WP-3"]
+  wp3.status = "running"
+  wp3.checkpoint_id = None
+  wp3.worktree_path = "/tmp/pdc_df_093/in-flight"
+  loaded.record_wp(wp3)
+  loaded.status = "running"
+  loaded.save()
+  dirty = prepare_resume(loaded)
+  assert dirty == {"resumed": [], "rolled_back": ["WP-3"]}
+  assert by_id["WP-3"].status == "pending"
+  assert by_id["WP-3"].checkpoint_id is None
+  assert by_id["WP-3"].worktree_path is None
+
+  scrub_plan = plan_campaign(
+      "scrub", [WorkPackage("WP-X", title=f"token {SECRET}",
+                            target_files=["x.py"])],
+      project_root=root, is_git=False, use_worktrees=False)
+  scrub = CampaignJournal(root, scrub_plan.campaign_id, plan=scrub_plan)
+  scrub.plan.work_packages[0].error = f"failed with {SECRET}"
+  scrub.record_wp(scrub.plan.work_packages[0])
+  scrub.save()
+  raw = scrub.path.read_text(encoding="utf-8")
+  assert SECRET not in raw and "[REDACTED]" in raw
+
+
+  def save_many():
+      for _ in range(15):
+          scrub.save()
+
+
+  threads = [threading.Thread(target=save_many) for _ in range(3)]
+  for thread in threads:
+      thread.start()
+  for thread in threads:
+      thread.join()
+  assert isinstance(json.loads(scrub.path.read_text(encoding="utf-8")), dict)
+
+  bad = root / ".pedacito" / "campaigns" / "camp_bad.json"
+  bad.write_text("{not json", encoding="utf-8")
+  try:
+      load_campaign_journal(root, "camp_bad")
+      raise AssertionError("a corrupt journal loaded")
+  except CampaignJournalError as exc:
+      assert "not valid JSON" in str(exc)
+      assert "Traceback" not in str(exc)
+
+  source = Path("/tmp/pdc_df_093/fake_src")
+  original = campaign_journal._active_package_dir
+  try:
+      campaign_journal._active_package_dir = lambda: str(source / "pedacito")
+      try:
+          check_self_hosting_safety(source)
+          raise AssertionError("an editable in-place self-edit was allowed")
+      except SelfHostingGuardError as exc:
+          assert "editable in-place" in str(exc)
+          assert "isolated builder" in str(exc)
+      allowed = check_self_hosting_safety(source, allow_unsafe_self_edit=True)
+      assert allowed.safe is True and allowed.is_editable_in_place is True
+      campaign_journal._active_package_dir = lambda: (
+          "/tmp/pdc_df_093/builder/site-packages/pedacito")
+      isolated = check_self_hosting_safety(source)
+      assert isolated.safe is True
+      assert isolated.is_self_target is True
+      assert isolated.is_editable_in_place is False
+      assert "isolated" in isolated.warning
+  finally:
+      campaign_journal._active_package_dir = original
+
+  # A resume that is still over budget pauses again instead of running.
+  from pedacito.campaign_cockpit import pause_campaign, resume_campaign
+  budget_plan = plan_campaign(
+      "budget pause", [WorkPackage("WP-B", target_files=["b.py"])],
+      project_root=root, is_git=False, use_worktrees=False, max_cost=1.0)
+  approve_plan(budget_plan)
+  budget_journal = CampaignJournal(root, budget_plan.campaign_id,
+                                   plan=budget_plan)
+  budget_journal.save()
+  pause_campaign(root, budget_plan.campaign_id)
+  budget_journal = load_campaign_journal(root, budget_plan.campaign_id)
+  budget_journal.ledger.cost_usd = 2.0
+  budget_journal.save()
+  resumed = resume_campaign(root, budget_plan.campaign_id)
+  assert resumed["budget_exceeded"] is True
+  assert resumed["status"] == "paused"
+  assert "max_cost" in resumed["budget_reason"]
+  assert load_campaign_journal(root, budget_plan.campaign_id).status == "paused"
+  print("CAMPAIGN_JOURNAL_OK")
+  PY
+  pdc campaign self-check --root /tmp/pdc_df_093/fake_src --json > /tmp/pdc_df_093_logs/self_check.json 2>&1; echo "SELF_RC=$?" > /tmp/pdc_df_093_logs/self_check.rc
+  pdc campaign plan "resume via cli" --root /tmp/pdc_df_093/proj_cli --json > /tmp/pdc_df_093_logs/cli_plan.json
+  CID="$(python -c "import json;print(json.load(open('/tmp/pdc_df_093_logs/cli_plan.json'))['campaign_id'])")"
+  pdc campaign approve "$CID" --root /tmp/pdc_df_093/proj_cli > /dev/null
+  python - <<PY
+  from pathlib import Path
+
+  from pedacito.campaign_journal import load_campaign_journal
+
+  root = Path("/tmp/pdc_df_093/proj_cli")
+  journal = load_campaign_journal(root, "$CID")
+  wp = journal.plan.work_packages[0]
+  wp.status = "running"
+  wp.checkpoint_id = "cp_interrupted"
+  journal.mark_wp_running("WP-1")
+  journal.record_wp(wp)
+  journal.status = "running"
+  journal.save()
+  PY
+  pdc campaign resume "$CID" --root /tmp/pdc_df_093/proj_cli --json > /tmp/pdc_df_093_logs/resume.json 2>&1; echo "RESUME_RC=$?" > /tmp/pdc_df_093_logs/resume.rc
+  python - <<'PY'
+  import json
+  from pathlib import Path
+
+  logs = Path("/tmp/pdc_df_093_logs")
+  self_check = json.loads((logs / "self_check.json").read_text())
+  assert "SELF_RC=0" in (logs / "self_check.rc").read_text()
+  assert self_check["safe"] is True
+  assert self_check["is_self_target"] is True
+  assert self_check["is_editable_in_place"] is False
+  assert "isolated" in self_check["warning"]
+  assert "RESUME_RC=0" in (logs / "resume.rc").read_text()
+  resume = json.loads((logs / "resume.json").read_text())
+  assert resume["ok"] is True and resume["status"] == "done"
+  assert resume["recovered"] == {"resumed": ["WP-1"], "rolled_back": []}
+  assert resume["summary"]["applied"] == ["WP-1"]
+  assert "Traceback" not in (logs / "resume.json").read_text()
+  print("CAMPAIGN_JOURNAL_CLI_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `CAMPAIGN_JOURNAL_OK` and `CAMPAIGN_JOURNAL_CLI_OK` print and every command exits `0`.
+  - Saving writes `.pedacito/campaigns/<id>.json` with `schema_version: 1` and only a `.lock` sibling (atomic temp file, `fsync`, `os.replace`, no leftover partial JSON); three threads saving 15 times each still leave parseable JSON.
+  - `prepare_resume` recovers an interrupted WP with a green checkpoint back to `pending` (checkpoint preserved), rolls a dirty/in-flight WP back to `pending` with checkpoint/worktree refs cleared, never touches `applied` WPs and returns the `resumed`/`rolled_back` lists.
+  - Every persisted string is scrubbed: a secret in a WP title and error never reaches disk, which shows `[REDACTED]`. A malformed journal raises `CampaignJournalError("... is not valid JSON")` with no traceback.
+  - The self-hosting guard raises `SelfHostingGuardError` when the running package resolves inside the target tree, explains the fix, allows it only with `allow_unsafe_self_edit=True`, and passes an isolated builder package with `safe=True`/`is_editable_in_place=False`; `pdc campaign self-check` prints the same JSON and exits `0` for the isolated case.
+  - `pdc campaign resume` recovers the crashed WP (`recovered.resumed == ["WP-1"]`), finishes the campaign and exits `0`; a resume whose cost is still over `max_cost` reports `budget_exceeded: True`, stays `paused` and records the reason.
+- **Cleanup:** `rm -rf /tmp/pdc_df_093 /tmp/pdc_df_093_logs`
+
+### DF-094: Live Campaign Cockpit GUI — `/api/campaign/*` Routes, WP DAG/Budget/Lease Snapshot, One-Click Actions & Vanilla JS [Introduced in v0.8.4]
+- **Category:** GUI & Desktop
+- **Introduced / Updated:** v0.8.4
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_094 /tmp/pdc_df_094_logs
+  mkdir -p /tmp/pdc_df_094/proj
+  mkdir -p /tmp/pdc_df_094/.xdg_config /tmp/pdc_df_094/.xdg_state /tmp/pdc_df_094_logs
+  mkdir -p /tmp/pdc_df_094/AppData/Roaming /tmp/pdc_df_094/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_094/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_094/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_094/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_094/AppData/Local
+  printf 'VALUE = 1\n' > /tmp/pdc_df_094/proj/core.py
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json
+  import threading
+  import urllib.error
+  import urllib.request
+  from pathlib import Path
+
+  import pedacito
+  from pedacito import checkpoints
+  from pedacito.campaign_cockpit import plan_campaign_action
+  from pedacito.campaign_journal import load_campaign_journal
+  from pedacito.gui import server as gui_server
+
+  root = Path("/tmp/pdc_df_094/proj")
+  plan = plan_campaign_action(root, "cockpit live goal", max_cost=1.5,
+                              max_minutes=10)
+  cid = plan["campaign_id"]
+
+  journal = load_campaign_journal(root, cid)
+  wp = journal.plan.work_packages[0]
+  checkpoint = checkpoints.create_checkpoint(root, "before-WP-1", mode="task")
+  wp.checkpoint_id = str(checkpoint["id"])
+  wp.status = "gated"
+  journal.record_wp(wp)
+  journal.save()
+
+  gui_server.STATE.set_root(root)
+  httpd = None
+  try:
+      httpd = gui_server.create_server(0)
+      port = httpd.server_address[1]
+      threading.Thread(target=httpd.serve_forever, daemon=True).start()
+      base = f"http://127.0.0.1:{port}"
+
+
+      def req(method, path, payload=None, origin=None):
+          data = json.dumps(payload).encode() if payload is not None else None
+          headers = {}
+          if data is not None:
+              headers["Content-Type"] = "application/json"
+          if origin:
+              headers["Origin"] = origin
+          request = urllib.request.Request(base + path, data=data,
+                                           method=method, headers=headers)
+          try:
+              with urllib.request.urlopen(request) as response:
+                  return response.status, json.loads(response.read())
+          except urllib.error.HTTPError as exc:
+              return exc.code, json.loads(exc.read())
+
+
+      status, listing = req("GET", "/api/campaign/list")
+      assert status == 200 and listing["ok"]
+      assert any(c["campaign_id"] == cid for c in listing["campaigns"])
+
+      status, detail = req("GET", f"/api/campaign/detail?id={cid}")
+      assert status == 200 and detail["ok"]
+      campaign = detail["campaign"]
+      assert campaign["status"] == "pending" and campaign["approved"] is False
+      assert campaign["is_git"] is False and campaign["use_worktrees"] is True
+      assert detail["budget"]["max_cost"] == 1.5
+      assert detail["budget"]["max_minutes"] == 10.0
+      assert detail["budget"]["exceeded"] is False
+      assert sorted(detail["panels"]) == ["blackboard", "checkpoints", "review",
+                                          "session_tree", "trace"]
+      row = detail["work_packages"][0]
+      assert row["status"] == "gated" and row["checkpoint_id"]
+      assert row["links"]["review"] == row["wp_id"]
+      assert row["links"]["blackboard"] == str(root.resolve())
+
+      status, approved = req("POST", "/api/campaign/approve",
+                             {"campaign_id": cid})
+      assert status == 200 and approved["approved"] is True
+
+      status, steered = req("POST", "/api/campaign/steer",
+                            {"campaign_id": cid, "wp_id": "WP-1",
+                             "note": "keep the retry loop bounded"})
+      assert status == 200 and steered["note"] == "keep the retry loop bounded"
+      status, detail = req("GET", f"/api/campaign/detail?id={cid}")
+      assert detail["work_packages"][0]["steer_note"] == \
+          "keep the retry loop bounded"
+
+      status, reassigned = req("POST", "/api/campaign/reassign",
+                               {"campaign_id": cid, "wp_id": "WP-1",
+                                "profile": "worker_systems"})
+      assert status == 200 and reassigned["profile_tier"] == "worker_systems"
+      assert reassigned["previous"] == "worker_fast"
+
+      status, gate = req("POST", "/api/campaign/gate",
+                         {"campaign_id": cid, "wp_id": "WP-1",
+                          "decision": "reject", "reason": "needs tests"})
+      assert status == 200 and gate["decision"] == "reject"
+      assert gate["status"] == "failed"
+      status, detail = req("GET", f"/api/campaign/detail?id={cid}")
+      decision = detail["work_packages"][0]["gate_decision"]
+      assert decision["decision"] == "reject"
+      assert decision["reason"] == "needs tests"
+
+      status, bad = req("POST", "/api/campaign/gate",
+                        {"campaign_id": cid, "wp_id": "WP-1",
+                         "decision": "maybe"})
+      assert status == 400 and "approve" in bad["detail"]
+      status, unknown = req("POST", "/api/campaign/steer",
+                            {"campaign_id": cid, "wp_id": "WP-404",
+                             "note": "x"})
+      assert status == 404
+      status, missing = req("GET", "/api/campaign/detail?id=camp_missing")
+      assert status == 404 and "no campaign journal" in missing["detail"]
+
+      (root / "core.py").write_text("VALUE = 2\n", encoding="utf-8")
+      status, restored = req("POST", "/api/campaign/restore",
+                             {"campaign_id": cid, "wp_id": "WP-1"})
+      assert status == 200 and restored["status"] == "pending"
+      assert restored["checkpoint_id"] == str(checkpoint["id"])
+      assert (root / "core.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+      status, takeover = req("POST", "/api/campaign/takeover",
+                             {"campaign_id": cid, "wp_id": "WP-1"})
+      assert status == 200 and takeover["status"] == "paused"
+      assert takeover["takeover_wp_id"] == "WP-1"
+      assert takeover["mode"] == "task_diff"
+      assert takeover["resume_banner"] is True
+      assert takeover["work_package"]["wp_id"] == "WP-1"
+
+      status, resumed = req("POST", "/api/campaign/resume",
+                            {"campaign_id": cid})
+      assert status == 200 and resumed["status"] == "pending"
+      assert resumed["cleared_takeover_wp_id"] == "WP-1"
+      assert resumed["budget_exceeded"] is False
+
+      status, paused = req("POST", "/api/campaign/pause",
+                           {"campaign_id": cid})
+      assert status == 200 and paused["status"] == "paused"
+      status, foreign = req("POST", "/api/campaign/resume",
+                            {"campaign_id": cid}, origin="http://evil.example")
+      assert status == 403
+
+      static = Path(pedacito.__file__).resolve().parent / "gui" / "static"
+      view = (static / "views" / "campaign.js").read_text(encoding="utf-8")
+      assert "PDC.CampaignCockpit" in view
+      assert "POLL_MS = 3000" in view
+      assert "/api/campaign/list" in view
+      assert "api/campaign/takeover" in view
+      assert "https://cdn" not in view and "unpkg" not in view
+      assert "openWsTab('campaign')" in view
+      index_html = (static / "index.html").read_text(encoding="utf-8")
+      assert "/static/views/campaign.js" in index_html
+      app_js = (static / "app.js").read_text(encoding="utf-8")
+      assert "['campaign'" in app_js and "views/campaign.js" in app_js
+      assert "PDC.enterTaskMode" in app_js
+      worker = (static / "sw.js").read_text(encoding="utf-8")
+      assert "/views/campaign.js" in worker
+
+      locales = Path(pedacito.__file__).resolve().parent / "locales"
+      en = json.loads((locales / "en.json").read_text(encoding="utf-8"))
+      es = json.loads((locales / "es.json").read_text(encoding="utf-8"))
+      for prefix in ("gui.campaign.", "tui.campaign."):
+          en_keys = {k for k in en if k.startswith(prefix)}
+          es_keys = {k for k in es if k.startswith(prefix)}
+          assert en_keys and en_keys == es_keys, prefix
+      print("CAMPAIGN_COCKPIT_GUI_OK")
+  finally:
+      if httpd is not None:
+          httpd.shutdown()
+          httpd.server_close()
+  PY
+  ```
+- **Pass Assertions:**
+  - `CAMPAIGN_COCKPIT_GUI_OK` prints and exits `0`; the loopback server is shut down and closed in `finally`.
+  - `GET /api/campaign/list` and `/api/campaign/detail` return the campaign, its goal, `is_git`/`use_worktrees`, the WP DAG row (status, checkpoint, deps, mutex groups, profile, steer note, links, leases), the budget (`max_cost`/`max_minutes`/`exceeded`) and the five native panel links (`blackboard`, `checkpoints`, `review`, `session_tree`, `trace`).
+  - One-click actions work over HTTP: `approve`, `steer` (persisted and visible in detail), `reassign` (`previous` profile returned), `gate` reject (records decision/reason, marks failed), `restore` (rolls the file back to the checkpoint and marks `pending`), `takeover` (`paused`, `takeover_wp_id`, `mode: task_diff`, `resume_banner: true`) and `resume` (clears takeover, `pending`). Invalid decision → `400`, unknown WP → `404`, missing journal → `404`, foreign `Origin` POST → `403`.
+  - `gui/static/views/campaign.js` is server-served, polls `/api/campaign/*` every 3 s, drives the takeover/resume and `openWsTab('campaign')` flow, and contains no CDN URL; `index.html`, `app.js` and `sw.js` all wire the view, and EN/ES `gui.campaign.*`/`tui.campaign.*` catalogs have identical key sets.
+- **Cleanup:** `rm -rf /tmp/pdc_df_094 /tmp/pdc_df_094_logs`
+
+### DF-095: Headless TUI `/campaign` Cockpit Journey — Status DAG, Plan/Approve, Gate, Steer, Reassign, Takeover, Restore & Resume [Introduced in v0.8.4]
+- **Category:** CLI
+- **Introduced / Updated:** v0.8.4
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_095 /tmp/pdc_df_095_logs
+  mkdir -p /tmp/pdc_df_095/proj
+  mkdir -p /tmp/pdc_df_095/.xdg_config /tmp/pdc_df_095/.xdg_state /tmp/pdc_df_095_logs
+  mkdir -p /tmp/pdc_df_095/AppData/Roaming /tmp/pdc_df_095/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_095/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_095/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_095/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_095/AppData/Local
+  printf 'VALUE = 1\n' > /tmp/pdc_df_095/proj/core.py
+  ```
+- **Execution Steps:**
+  ```bash
+  printf "/campaign plan ship the retry loop\n/quit\n" \
+    | pdc tui /tmp/pdc_df_095/proj --headless --width 120 --height 36 \
+    > /tmp/pdc_df_095_logs/tui_plan.out 2> /tmp/pdc_df_095_logs/tui_plan.err
+  echo "PLAN_RC=$?" > /tmp/pdc_df_095_logs/tui_plan.rc
+  CID="$(python -c "
+  from pathlib import Path
+  root = Path('/tmp/pdc_df_095/proj')
+  print(sorted(p.stem for p in (root / '.pedacito' / 'campaigns').glob('*.json'))[0])")"
+  echo "CID=$CID" > /tmp/pdc_df_095_logs/cid.txt
+  python - <<PY
+  from pathlib import Path
+
+  from pedacito import checkpoints
+  from pedacito.campaign_journal import load_campaign_journal
+
+  root = Path("/tmp/pdc_df_095/proj")
+  journal = load_campaign_journal(root, "$CID")
+  wp = journal.plan.work_packages[0]
+  checkpoint = checkpoints.create_checkpoint(root, "before-WP-1", mode="task")
+  wp.checkpoint_id = str(checkpoint["id"])
+  wp.status = "gated"
+  journal.record_wp(wp)
+  journal.save()
+  PY
+  printf "/campaign\n/campaign list\n/campaign approve $CID\n/campaign steer $CID WP-1 keep retries bounded\n/campaign reassign $CID WP-1 worker_systems\n/campaign gate $CID WP-1 approve reviewed\n/campaign takeover $CID WP-1\n/campaign resume $CID\n/campaign pause $CID\n/campaign resume $CID\n/campaign restore $CID WP-1\n/campaign status $CID\n/quit\n" \
+    | pdc tui /tmp/pdc_df_095/proj --headless --width 120 --height 36 \
+    > /tmp/pdc_df_095_logs/tui_session.out 2> /tmp/pdc_df_095_logs/tui_session.err
+  echo "SESSION_RC=$?" > /tmp/pdc_df_095_logs/tui_session.rc
+  python - <<'PY'
+  from pathlib import Path
+
+  from pedacito.campaign_journal import load_campaign_journal
+
+  logs = Path("/tmp/pdc_df_095_logs")
+  plan_out = (logs / "tui_plan.out").read_text(encoding="utf-8")
+  out = (logs / "tui_session.out").read_text(encoding="utf-8")
+  err = (logs / "tui_session.err").read_text(encoding="utf-8")
+  all_out = plan_out + "\n" + out
+  combined = out + "\n" + err
+  cid = (logs / "cid.txt").read_text().strip().split("=", 1)[1]
+  assert "PLAN_RC=0" in (logs / "tui_plan.rc").read_text()
+  assert "SESSION_RC=0" in (logs / "tui_session.rc").read_text()
+  assert "Traceback (most recent call last):" not in combined
+  for text in (
+          "planned (NOT approved)",
+          "Campaign camp_",
+          "burn: cost",
+          "approved.",
+          "Steering note saved on WP-1",
+          "WP-1 now runs on profile worker_systems.",
+          "Gate on WP-1: approve recorded; status is now applied.",
+          "paused for manual takeover of WP-1",
+          "resumed.",
+          "paused. It will not start again until resumed.",
+          "rolled back to checkpoint",
+          "STATUS",
+          "PROFILE"):
+      assert text in all_out, text
+
+  root = Path("/tmp/pdc_df_095/proj")
+  journal = load_campaign_journal(root, cid)
+  wp = journal.plan.work_packages[0]
+  record = journal.wp_records["WP-1"]
+  assert journal.status == "pending"
+  assert journal.takeover_wp_id == ""
+  assert wp.profile_tier == "worker_systems"
+  assert wp.micro_facts["operator_steer"] == "keep retries bounded"
+  assert record["steer_note"] == "keep retries bounded"
+  assert record["gate_decision"]["decision"] == "approve"
+  assert record["gate_decision"]["reason"] == "reviewed"
+  assert record["restored_checkpoint"] == wp.checkpoint_id
+  assert wp.status == "pending"
+  print("CAMPAIGN_TUI_COCKPIT_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `CAMPAIGN_TUI_COCKPIT_OK` prints; both headless sessions exit `0` and neither stdout nor stderr contains a Python traceback.
+  - `/campaign plan` saves an unapproved campaign and prints `planned (NOT approved)` plus the approve hint; `/campaign` (no id) and `/campaign status ID` render the same DAG table with `STATUS`/`PROFILE` columns, burn line and leases line; `/campaign list` lists the campaign.
+  - `/campaign approve`, `/campaign gate … approve`, `/campaign steer`, `/campaign reassign`, `/campaign takeover`, `/campaign resume`, `/campaign pause` and `/campaign restore` print their receipts without errors.
+  - The durable journal agrees with the receipts: status `pending`, `takeover_wp_id` cleared, profile `worker_systems`, steer note on both `micro_facts["operator_steer"]` and the WP record, `gate_decision` `{decision: approve, reason: reviewed}`, `restored_checkpoint` equal to the package checkpoint, and the WP back in `pending`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_095 /tmp/pdc_df_095_logs`
+
+### DF-096: Scrubbed `--channels` Campaign Alerts (`gate_pending`/`wp_failed`/`wp_escalated`/`budget_paused`/`gate_decided`) & EN/ES Campaign Docs Parity [Introduced in v0.8.4]
+- **Category:** Security & Guardrails
+- **Introduced / Updated:** v0.8.4
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_096 /tmp/pdc_df_096_logs
+  mkdir -p /tmp/pdc_df_096/proj
+  mkdir -p /tmp/pdc_df_096/.xdg_config /tmp/pdc_df_096/.xdg_state /tmp/pdc_df_096_logs
+  mkdir -p /tmp/pdc_df_096/AppData/Roaming /tmp/pdc_df_096/AppData/Local
+  export XDG_CONFIG_HOME=/tmp/pdc_df_096/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_096/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_096/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_096/AppData/Local
+  printf 'VALUE = 1\n' > /tmp/pdc_df_096/proj/core.py
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import json
+  from pathlib import Path
+
+  import pedacito
+  from pedacito import channels, config
+  from pedacito.campaign import WorkPackage, approve_plan, plan_campaign
+  from pedacito.campaign_cockpit import gate_campaign
+  from pedacito.campaign_journal import CampaignJournal
+  from pedacito.channels import (CAMPAIGN_ALERT_EVENTS, format_campaign_alert,
+                                 notify_campaign_event, select_channels)
+  from pedacito.cli.cmd_campaign import _campaign_make_alert_callback
+  from pedacito.config import Config
+
+  SECRET = "AKIAIOSFODNN7EXAMPLE"
+  repo = Path(pedacito.__file__).resolve().parents[1]
+  root = Path("/tmp/pdc_df_096/proj")
+
+  assert CAMPAIGN_ALERT_EVENTS == (
+      "gate_pending", "wp_blocked", "wp_escalated", "wp_failed",
+      "budget_paused", "campaign_completed", "gate_decided")
+
+  payload = {
+      "campaign_id": "camp_x", "wp_id": "WP-1", "wp_title": "retry loop",
+      "reason": f"reading token {SECRET}", "cost_usd": 1.0, "max_cost": 1.0,
+      "elapsed_seconds": 60.0, "max_minutes": 1.0, "applied": 2, "failed": 1,
+      "blocked": 0, "decision": "approve", "repair_attempts": 2,
+  }
+  for event in CAMPAIGN_ALERT_EVENTS:
+      title, message = format_campaign_alert(event, payload)
+      assert title and message, event
+      assert len(title) <= 160 and len(message) <= 1200, event
+      assert "\n" not in title and "\n" not in message, event
+  assert format_campaign_alert("not_an_event", payload) == ("", "")
+  long_reason = format_campaign_alert("wp_failed",
+                                      {**payload, "reason": "x" * 5000})
+  assert len(long_reason[1]) <= 1200
+
+  cfg = Config()
+  cfg.permission_relay_channels = [
+      {"name": "desk", "kind": "ntfy", "url": "https://ntfy.sh/topic"},
+      {"name": "ops", "kind": "slack", "url": "https://hooks.slack.com/x"},
+  ]
+  assert [c["name"] for c in select_channels(cfg, "desk")] == ["desk"]
+  assert [c["name"] for c in select_channels(cfg, "slack")] == ["ops"]
+  assert select_channels(cfg, "attacker") == []
+  assert "permission_relay_channels" in config.EXEC_FIELDS
+
+  posted = []
+  original = channels._post_json
+  channels._post_json = (lambda ch, c, body, *, source_label="<relay>":
+                         (posted.append((ch.name, body)), "sent")[1])
+  try:
+      sent = notify_campaign_event("ops,desk", "wp_escalated", {
+          "campaign_id": "camp_x", "wp_id": "WP-1", "wp_title": "retry loop",
+          "status": "failed", "repair_attempts": 2,
+          "reason": f"reading token {SECRET}"}, cfg=cfg)
+      assert sent == {"desk": "sent", "ops": "sent"}, sent
+      assert {name for name, _ in posted} == {"desk", "ops"}
+      body = posted[0][1]
+      assert body["kind"] == "campaign_alert"
+      assert body["event"] == "campaign_wp_escalated"
+      assert body["wp_id"] == "WP-1" and body["repair_attempts"] == 2
+      dumped = json.dumps(posted)
+      assert SECRET not in dumped and "[REDACTED]" in dumped
+      assert notify_campaign_event("attacker", "wp_failed",
+                                   {"campaign_id": "camp_x"}, cfg=cfg) == {}
+
+      plan = plan_campaign("alerts", [WorkPackage("WP-1", title="retry loop",
+                                                  target_files=["core.py"])],
+                           project_root=root, is_git=False,
+                           use_worktrees=False, max_cost=1.0)
+      approve_plan(plan)
+      journal = CampaignJournal(root, plan.campaign_id, plan=plan)
+
+      posted.clear()
+      callback = _campaign_make_alert_callback("desk", cfg, journal)
+      wp = plan.work_packages[0]
+      wp.status = "failed"
+      wp.error = f"boom {SECRET}"
+      callback("wp_end", wp, None)
+      assert posted[-1][1]["event"] == "campaign_wp_failed"
+      wp.escalated = True
+      wp.repair_attempts = 2
+      callback("wp_end", wp, None)
+      assert posted[-1][1]["event"] == "campaign_wp_escalated"
+      wp.status = "gated"
+      callback("wp_end", wp, None)
+      assert posted[-1][1]["event"] == "campaign_gate_pending"
+      wp.status = "blocked"
+      callback("wp_end", wp, None)
+      assert posted[-1][1]["event"] == "campaign_wp_blocked"
+      journal.ledger.cost_usd = 2.0
+      callback("wp_end", wp, None)
+      assert posted[-1][1]["event"] == "campaign_budget_paused"
+      budget_events = [b for _, b in posted
+                       if b["event"] == "campaign_budget_paused"]
+      assert len(budget_events) == 1
+      callback("wp_end", wp, None)
+      budget_events = [b for _, b in posted
+                       if b["event"] == "campaign_budget_paused"]
+      assert len(budget_events) == 1
+      journal.ledger.cost_usd = 0.0
+      callback("campaign_end", None, {"ok": True, "status": "done",
+                                      "applied": ["WP-1"], "failed": [],
+                                      "blocked": []})
+      assert posted[-1][1]["event"] == "campaign_campaign_completed"
+
+      wp.status = "gated"
+      journal.record_wp(wp)
+      journal.save()
+      posted.clear()
+      gate = gate_campaign(root, plan.campaign_id, "WP-1", "reject",
+                           reason=f"needs work {SECRET}", channels="desk",
+                           cfg=cfg)
+      assert gate["status"] == "failed"
+      assert gate["notified"] == {"desk": "sent"}
+      assert posted[0][1]["event"] == "campaign_gate_decided"
+      assert SECRET not in json.dumps(posted)
+  finally:
+      channels._post_json = original
+
+  docs = repo / "docs"
+  en_doc = (docs / "CAMPAIGNS.md").read_text(encoding="utf-8")
+  es_doc = (docs / "es" / "CAMPAIGNS.md").read_text(encoding="utf-8")
+  assert en_doc.count("\n## ") == es_doc.count("\n## ")
+  for event in CAMPAIGN_ALERT_EVENTS:
+      assert event in en_doc and event in es_doc, event
+  for token in ("--channels", "self-check", "allow-unsafe-self-edit"):
+      assert token in en_doc and token in es_doc, token
+  assert "takeover" in en_doc.lower()
+  en_cut = (docs / "SELF_HOSTING_CUTOVER.md").read_text(encoding="utf-8")
+  es_cut = (docs / "es" / "SELF_HOSTING_CUTOVER.md").read_text(encoding="utf-8")
+  assert en_cut.count("\n## ") == es_cut.count("\n## ")
+  assert "pdc campaign self-check" in en_cut
+  assert "pdc campaign self-check" in es_cut
+  print("CAMPAIGN_CHANNELS_OK")
+  PY
+  pdc campaign run --help > /tmp/pdc_df_096_logs/run_help.out 2>&1
+  pdc campaign resume --help > /tmp/pdc_df_096_logs/resume_help.out 2>&1
+  python - <<'PY'
+  from pathlib import Path
+
+  logs = Path("/tmp/pdc_df_096_logs")
+  for name in ("run_help.out", "resume_help.out"):
+      text = (logs / name).read_text(encoding="utf-8")
+      assert "--channels" in text, name
+      assert "--allow-unsafe-self-edit" in text, name
+      assert "Traceback" not in text, name
+  print("CAMPAIGN_CHANNELS_CLI_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `CAMPAIGN_CHANNELS_OK` and `CAMPAIGN_CHANNELS_CLI_OK` print and every command exits `0`.
+  - The seven event names are exactly `gate_pending`, `wp_blocked`, `wp_escalated`, `wp_failed`, `budget_paused`, `campaign_completed`, `gate_decided`; every formatted alert is non-empty, single-line, ≤160-char title and ≤1200-char message, long reasons are clipped, and an unknown event returns `("", "")`.
+  - `--channels` can only select names/kinds already present in `permission_relay_channels` (an unknown name selects nothing and sends nothing), and the key stays in `config.EXEC_FIELDS` so an untrusted project config cannot point alerts at an attacker.
+  - Dispatched bodies are `kind: campaign_alert` with the `campaign_*` event, WP id and repair count; the AWS-shaped secret never leaves the process and `[REDACTED]` replaces it. The runner callback maps `gated`→`gate_pending`, `blocked`→`wp_blocked`, `failed`→`wp_failed`/`wp_escalated`, emits `budget_paused` exactly once, and `campaign_completed`; the cockpit gate rejection emits `gate_decided`.
+  - `pdc campaign run --help` and `pdc campaign resume --help` both expose `--channels` and `--allow-unsafe-self-edit`; EN/ES `docs/CAMPAIGNS.md` share the same `##` section count and name every event, `--channels`, `self-check` and `allow-unsafe-self-edit`, and EN/ES `SELF_HOSTING_CUTOVER.md` are structurally mirrored and reference `pdc campaign self-check`.
+- **Cleanup:** `rm -rf /tmp/pdc_df_096 /tmp/pdc_df_096_logs`
 
 ---
 
