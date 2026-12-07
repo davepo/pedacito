@@ -229,6 +229,8 @@ _PAYLOADS = {
                       "elapsed_seconds": 60.0, "max_minutes": 10.0},
     "campaign_completed": {"campaign_id": "camp_x", "applied": 2,
                            "failed": 1, "blocked": 0},
+    "gate_decided": {"campaign_id": "camp_x", "wp_id": "WP-5",
+                     "decision": "approve"},
 }
 
 

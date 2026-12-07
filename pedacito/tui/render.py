@@ -1208,3 +1208,61 @@ class RenderMixin:
             else:
                 lines.append(self._style(cut, "muted"))
         return lines
+
+
+def _campaign_cell(value, width: int) -> str:
+    text = " ".join(str(value or "-").split()) or "-"
+    if len(text) > width:
+        text = text[:max(1, width - 1)] + "~"
+    return text.ljust(width)
+
+
+def campaign_dag_lines(detail: dict, tr, *, width: int = 100) -> list[str]:
+    """A compact, ASCII-only status table for one campaign snapshot.
+
+    ``tr`` maps an ``tui.campaign.*`` key (with keyword placeholders) to text.
+    Plain characters and no box-drawing, so it reads the same on a headless
+    console and in high-contrast mode.
+    """
+    camp = detail.get("campaign") or {}
+    bud = detail.get("budget") or {}
+    rows = detail.get("work_packages") or []
+    cid = str(camp.get("campaign_id") or "")
+    lines = [tr("head", id=cid, status=str(camp.get("status") or ""),
+                approved="yes" if camp.get("approved") else "no")]
+    goal = str(camp.get("goal") or "")
+    if goal:
+        lines.append("  " + tr("goal", goal=goal[:width]))
+    cost_cap = (f"${float(bud['max_cost']):.4f}" if bud.get("max_cost") is not None
+                else tr("unbounded"))
+    time_cap = (f"{float(bud['max_minutes']):.1f}m"
+                if bud.get("max_minutes") is not None else tr("unbounded"))
+    lines.append("  " + tr(
+        "burn", cost=f"{float(bud.get('cost_usd') or 0.0):.4f}", cost_cap=cost_cap,
+        elapsed=f"{float(bud.get('elapsed_seconds') or 0.0):.1f}", time_cap=time_cap,
+        tin=int(bud.get("tokens_in") or 0), tout=int(bud.get("tokens_out") or 0)))
+    leases = (detail.get("leases") or {}).get("active") or []
+    lease_text = ", ".join(
+        f"{lease.get('model_id') or '?'}@{lease.get('server_url') or '?'}"
+        for lease in leases) or tr("none")
+    lines.append("  " + tr("leases", leases=lease_text))
+    head = (f"  {_campaign_cell(tr('col_wp'), 12)} {_campaign_cell(tr('col_status'), 9)} "
+            f"{_campaign_cell(tr('col_tier'), 13)} {_campaign_cell(tr('col_locks'), 12)} "
+            f"{_campaign_cell(tr('col_deps'), 12)} {tr('col_lease')}")
+    lines.append(head.rstrip())
+    for row in rows:
+        lease_bits = [str(lease.get("model_id") or "?")
+                      for lease in row.get("leases") or []]
+        cells = (
+            _campaign_cell(row.get("wp_id"), 12),
+            _campaign_cell(row.get("status"), 9),
+            _campaign_cell(row.get("profile_tier"), 13),
+            _campaign_cell(", ".join(row.get("mutex_groups") or []), 12),
+            _campaign_cell(", ".join(row.get("dependencies") or []), 12),
+            ", ".join(lease_bits) or "-",
+        )
+        lines.append(("  " + " ".join(cells)).rstrip())
+    takeover = str(camp.get("takeover_wp_id") or "")
+    if takeover:
+        lines.append(tr("takeover", wp=takeover, id=cid))
+    return lines

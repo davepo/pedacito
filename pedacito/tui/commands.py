@@ -125,6 +125,14 @@ Pedacito TUI commands
                             remove skill:NAME or /pin clear unpins it
   /memory [list|add FACT|forget TEXT]
   /procs [list|logs NAME|stop NAME]
+  /campaign [ID|list]       live campaign DAG: status, leases, spend and time burn
+  /campaign plan GOAL       plan a campaign (unapproved); approve it before running
+  /campaign approve|pause|resume ID
+  /campaign steer ID WP NOTE
+  /campaign reassign ID WP PROFILE
+  /campaign gate ID WP approve|reject [REASON]
+  /campaign restore ID WP   roll WP back to its pre-run checkpoint
+  /campaign takeover ID WP  pause and hand WP to you (Task/Diff), then resume
   /pin [list|add REF|remove REF|clear]
                             explicit context pins for this session; REF is
                             a file path or indexed symbol (Class.method)
@@ -296,6 +304,14 @@ Comandos de Pedacito TUI
   /skill NOMBRE             cargar la lista de verificación de una habilidad
   /memory [list|add|forget] consultar o actualizar la memoria del proyecto
   /procs [list|logs|stop]   administrar procesos en segundo plano
+  /campaign [ID|list]       DAG de la campaña: estado, leases, gasto y tiempo
+  /campaign plan OBJETIVO   planificar una campaña (sin aprobar); apruébala antes
+  /campaign approve|pause|resume ID
+  /campaign steer ID WP NOTA
+  /campaign reassign ID WP PERFIL
+  /campaign gate ID WP approve|reject [MOTIVO]
+  /campaign restore ID WP   volver el WP a su punto de control previo
+  /campaign takeover ID WP  pausar y tomar el WP (Task/Diff), luego reanudar
   /pin [list|add|remove|clear] fijar archivos o símbolos al contexto
   /rules [list|set|clear]   ver o editar .pedacito/rules.md
   /security [ack|gitignore] escanear secretos o archivos .env expuestos
@@ -2025,6 +2041,9 @@ class CommandsMixin:
         if cmd == "procs":
             self._procs(arg)
             return
+        if cmd == "campaign":
+            self._campaign(arg)
+            return
         if cmd == "diff":
             self._diff_command(arg)
             return
@@ -3433,6 +3452,112 @@ class CommandsMixin:
                 self._append(f"procs {action}: {exc}", "error")
             return
         self._append("Usage: /procs [list|logs NAME|stop NAME]", "error")
+
+    def _campaign(self, arg: str) -> None:
+        """`/campaign` cockpit: status and operator actions, shared with the GUI."""
+        from .. import campaign_cockpit as cockpit
+        from . import render as render_mod
+        lang = self.lang
+
+        def tr(key, **kw):
+            return i18n.t(f"tui.campaign.{key}", lang=lang, **kw)
+
+        words = arg.split(None, 1)
+        action = words[0].lower() if words else ""
+        rest = words[1].strip() if len(words) > 1 else ""
+        known = ("plan", "approve", "pause", "resume", "steer", "reassign",
+                 "gate", "restore", "takeover", "list", "status")
+        try:
+            if action == "plan":
+                if not rest:
+                    self._append(tr("usage_plan"), "error")
+                    return
+                out = cockpit.plan_campaign_action(self.root, rest)
+                self._append(tr("planned", id=out["campaign_id"],
+                                path=out["journal_path"]), "system")
+                self._append(tr("approve_hint", id=out["campaign_id"]), "system")
+                return
+            if action == "list":
+                rows = cockpit.list_payload(self.root)["campaigns"]
+                if not rows:
+                    self._append(tr("none_yet"), "system")
+                    return
+                self._append("\n".join(
+                    f"{row['campaign_id']:<28} {row['status']:<10} "
+                    f"{row.get('goal', '')[:60]}" for row in rows), "system")
+                return
+            if action in ("", "status") or action not in known:
+                target = rest if action in ("", "status") else arg.strip()
+                cid = target.split()[0] if target else ""
+                cid = cid or cockpit.latest_campaign_id(self.root)
+                if not cid:
+                    self._append(tr("none_yet"), "system")
+                    return
+                detail = cockpit.detail_payload(self.root, cid)
+                self._append("\n".join(
+                    render_mod.campaign_dag_lines(detail, tr)), "system")
+                return
+            parts = rest.split(None, 3)
+            cid = parts[0] if parts else ""
+            if action in ("approve", "pause", "resume"):
+                fn = {"approve": cockpit.approve_campaign,
+                      "pause": cockpit.pause_campaign,
+                      "resume": cockpit.resume_campaign}[action]
+                if not cid:
+                    self._append(tr("usage_id", action=action), "error")
+                    return
+                out = fn(self.root, cid)
+                self._append(tr(f"done_{action}", id=out["campaign_id"]), "system")
+                if action == "resume" and out.get("budget_exceeded"):
+                    self._append(tr("budget_still_paused", reason=out["budget_reason"]),
+                                 "error")
+                return
+            if action == "steer":
+                if len(parts) < 3:
+                    self._append(tr("usage_steer"), "error")
+                    return
+                out = cockpit.steer_campaign(self.root, cid, parts[1],
+                                             " ".join(parts[2:]))
+                self._append(tr("done_steer", id=out["campaign_id"],
+                                wp=out["wp_id"]), "system")
+                return
+            if action == "reassign":
+                if len(parts) < 3:
+                    self._append(tr("usage_reassign"), "error")
+                    return
+                out = cockpit.reassign_campaign(self.root, cid, parts[1], parts[2])
+                self._append(tr("done_reassign", wp=out["wp_id"],
+                                profile=out["profile_tier"]), "system")
+                return
+            if action == "gate":
+                if len(parts) < 3 or parts[2].lower() not in ("approve", "reject"):
+                    self._append(tr("usage_gate"), "error")
+                    return
+                reason = parts[3] if len(parts) > 3 else ""
+                out = cockpit.gate_campaign(self.root, cid, parts[1],
+                                            parts[2].lower(), reason=reason)
+                self._append(tr("done_gate", wp=out["wp_id"],
+                                decision=out["decision"], status=out["status"]),
+                             "system")
+                return
+            if action in ("restore", "takeover"):
+                if len(parts) < 2:
+                    self._append(tr("usage_wp", action=action), "error")
+                    return
+                if action == "restore":
+                    out = cockpit.restore_campaign_checkpoint(self.root, cid, parts[1])
+                    self._append(tr("done_restore", wp=out["wp_id"],
+                                    checkpoint=out["checkpoint_id"]), "system")
+                else:
+                    out = cockpit.takeover_campaign(self.root, cid, parts[1])
+                    self._append(tr("done_takeover", wp=out["takeover_wp_id"],
+                                    id=out["campaign_id"],
+                                    path=out["worktree_path"] or "-"), "system")
+                return
+        except cockpit.CockpitError as exc:
+            self._append(tr("error", detail=exc.detail), "error")
+            return
+        self._append(tr("usage"), "error")
 
     # --- git, checkpoints and runs -----------------------------------------
     def _diff(self) -> None:

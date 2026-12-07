@@ -1,0 +1,473 @@
+"""Operator actions and live snapshots for the campaign cockpit (WP-8404).
+
+The GUI routes (``gui/routes/campaign.py``) and the TUI ``/campaign`` command
+both call these functions, so every surface reads and writes the same durable
+journal under ``<root>/.pedacito/campaigns``. Each action loads the journal,
+applies one change and saves it atomically. Nothing here calls a model: resume
+prepares the journal and the next ``pdc campaign run`` continues the work.
+
+Limits worth knowing: a pause or takeover is durable journal state. A run that
+is already executing in another process is not interrupted, and it overwrites
+the status on its next save. Steer notes are stored on the work package's
+micro-facts, which the runner passes to dependent packages.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any, Iterable
+
+from . import checkpoints as checkpoints_mod
+from .campaign_journal import (CampaignJournal, CampaignJournalError,
+                               _now_iso, list_campaigns,
+                               load_campaign_journal, prepare_resume)
+
+NOTE_MAX = 2000
+REASON_MAX = 500
+PROFILE_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+GATE_DECISIONS = ("approve", "reject")
+_FINISHED = ("completed",)
+
+
+class CockpitError(Exception):
+    """A refused or failed operator action, carrying an HTTP-style status."""
+
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status = int(status)
+        self.detail = detail
+
+
+def _text(value: Any, limit: int) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _load(root: Path | str, campaign_id: Any) -> CampaignJournal:
+    cid = str(campaign_id or "").strip()
+    if not cid:
+        raise CockpitError(400, "A campaign id is required.")
+    try:
+        return load_campaign_journal(root, cid)
+    except CampaignJournalError as exc:
+        text = str(exc)
+        status = 404 if text.startswith("no campaign journal") else 400
+        raise CockpitError(status, text) from exc
+
+
+def _save(journal: CampaignJournal) -> None:
+    try:
+        journal.save()
+    except (CampaignJournalError, OSError) as exc:
+        raise CockpitError(500, f"could not save the journal: {exc}") from exc
+
+
+def _find_wp(journal: CampaignJournal, wp_id: Any) -> Any:
+    if journal.plan is None:
+        raise CockpitError(409, f"{journal.campaign_id} has no plan.")
+    wid = str(wp_id or "").strip()
+    for wp in journal.plan.work_packages:
+        if str(wp.wp_id) == wid:
+            return wp
+    raise CockpitError(404, f"No work package {wid!r} in {journal.campaign_id}.")
+
+
+def _refuse_finished(journal: CampaignJournal, verb: str) -> None:
+    if journal.status in _FINISHED:
+        raise CockpitError(409, f"{journal.campaign_id} is already completed; "
+                                f"it cannot be {verb}.")
+
+
+def _order(journal: CampaignJournal) -> list[str]:
+    plan = journal.plan
+    if plan is None:
+        return []
+    from .campaign import CampaignDAGError, topological_order
+    try:
+        return topological_order(plan.work_packages)
+    except CampaignDAGError:
+        return [str(wp.wp_id) for wp in plan.work_packages]
+
+
+def _budget(journal: CampaignJournal) -> dict[str, Any]:
+    led = journal.ledger
+    cost_pct = (round(led.cost_usd / led.max_cost * 100, 1)
+                if led.max_cost else None)
+    time_cap = (led.max_minutes * 60) if led.max_minutes else None
+    time_pct = (round(led.elapsed_seconds / time_cap * 100, 1)
+                if time_cap else None)
+    exceeded = bool(
+        (led.max_cost is not None and led.cost_usd >= led.max_cost)
+        or (time_cap is not None and led.elapsed_seconds >= time_cap))
+    return {
+        "tokens_in": int(led.tokens_in),
+        "tokens_out": int(led.tokens_out),
+        "cached_tokens": int(led.cached_tokens),
+        "cost_usd": round(float(led.cost_usd), 6),
+        "max_cost": led.max_cost,
+        "cost_pct": cost_pct,
+        "elapsed_seconds": round(float(led.elapsed_seconds), 1),
+        "max_minutes": led.max_minutes,
+        "elapsed_pct": time_pct,
+        "exceeded": exceeded,
+    }
+
+
+def _lease_snapshot(manager: Any = None) -> dict[str, Any]:
+    from . import leases
+    mgr = manager if manager is not None else leases.default_lease_manager()
+    return mgr.snapshot()
+
+
+def _wp_leases(snapshot: dict[str, Any], session_id: str | None) -> list[dict]:
+    if not session_id:
+        return []
+    return [dict(lease) for lease in snapshot.get("active_leases", [])
+            if lease.get("session_id") == session_id]
+
+
+def _wp_row(journal: CampaignJournal, wp: Any, snapshot: dict[str, Any],
+            scope: str) -> dict[str, Any]:
+    rec = journal.wp_records.get(str(wp.wp_id)) or {}
+    session_id = wp.session_branch_id or rec.get("session_branch_id")
+    checkpoint_id = wp.checkpoint_id or rec.get("checkpoint_id")
+    return {
+        "wp_id": str(wp.wp_id),
+        "title": wp.title,
+        "status": wp.status,
+        "dependencies": list(wp.dependencies),
+        "mutex_groups": list(wp.mutex_groups),
+        "profile_tier": wp.profile_tier,
+        "checkpoint_id": checkpoint_id,
+        "session_branch_id": session_id,
+        "worktree_path": wp.worktree_path or rec.get("worktree_path"),
+        "worktree_branch": wp.worktree_branch or rec.get("worktree_branch"),
+        "repair_attempts": int(wp.repair_attempts or 0),
+        "escalated": bool(wp.escalated),
+        "error": wp.error or rec.get("error"),
+        "started_at": rec.get("started_at"),
+        "finished_at": rec.get("finished_at"),
+        "steer_note": str((wp.micro_facts or {}).get("operator_steer") or ""),
+        "gate_decision": rec.get("gate_decision") or None,
+        "leases": _wp_leases(snapshot, session_id),
+        "links": {
+            "checkpoint_id": checkpoint_id,
+            "session_branch_id": session_id,
+            "trace": {"campaign_id": journal.campaign_id, "wp_id": str(wp.wp_id)},
+            "review": str(wp.wp_id),
+            "blackboard": scope,
+        },
+    }
+
+
+def _matched_session_ids(rows: Iterable[dict]) -> set[str]:
+    return {str(row["session_branch_id"]) for row in rows
+            if row.get("session_branch_id")}
+
+
+def list_payload(root: Path | str) -> dict[str, Any]:
+    """Every campaign under ``root``, newest first, with its goal and counts."""
+    rows: list[dict[str, Any]] = []
+    for entry in list_campaigns(root):
+        item = dict(entry)
+        try:
+            journal = load_campaign_journal(root, entry["campaign_id"])
+        except CampaignJournalError:
+            journal = None
+        if journal is not None:
+            item["goal"] = journal.plan.goal if journal.plan is not None else ""
+            counts: dict[str, int] = {}
+            for rec in journal.wp_records.values():
+                status = str(rec.get("status") or "pending")
+                counts[status] = counts.get(status, 0) + 1
+            item["wp_counts"] = counts
+        rows.append(item)
+    rows.sort(key=lambda row: row.get("updated_at") or "", reverse=True)
+    return {"ok": True, "campaigns": rows}
+
+
+def latest_campaign_id(root: Path | str) -> str:
+    rows = list_payload(root)["campaigns"]
+    return str(rows[0]["campaign_id"]) if rows else ""
+
+
+def detail_payload(root: Path | str, campaign_id: Any, *,
+                   lease_manager: Any = None) -> dict[str, Any]:
+    """The live snapshot of one campaign: WP DAG, leases, burn and links."""
+    journal = _load(root, campaign_id)
+    plan = journal.plan
+    snapshot = _lease_snapshot(lease_manager)
+    scope = str(Path(root).expanduser().resolve())
+    by_id = {str(wp.wp_id): wp for wp in plan.work_packages} if plan else {}
+    rows = [_wp_row(journal, by_id[wid], snapshot, scope)
+            for wid in _order(journal) if wid in by_id]
+    matched = _matched_session_ids(rows)
+    unmatched = [dict(lease) for lease in snapshot.get("active_leases", [])
+                 if lease.get("session_id") not in matched]
+    return {
+        "ok": True,
+        "campaign": {
+            "campaign_id": journal.campaign_id,
+            "goal": plan.goal if plan else "",
+            "status": journal.status,
+            "approved": bool(plan and plan.approved),
+            "is_git": bool(plan and plan.is_git),
+            "use_worktrees": bool(plan and plan.use_worktrees),
+            "created_at": journal.created_at,
+            "updated_at": journal.updated_at,
+            "resume_reason": journal.ledger.resume_reason,
+            "takeover_wp_id": journal.takeover_wp_id,
+            "journal_path": str(journal.path),
+        },
+        "budget": _budget(journal),
+        "work_packages": rows,
+        "mutex_locks": ({k: list(v) for k, v in plan.mutex_locks.items()}
+                        if plan else {}),
+        "leases": {
+            "single_gpu_pool": bool(snapshot.get("single_gpu_pool", True)),
+            "active": unmatched,
+            "waiters": list(snapshot.get("waiters", [])),
+            "pinned": list(snapshot.get("pinned", [])),
+        },
+        "panels": {
+            "checkpoints": {"campaign_id": journal.campaign_id},
+            "trace": {"campaign_id": journal.campaign_id},
+            "review": {"campaign_id": journal.campaign_id},
+            "blackboard": {"scope": scope,
+                           "mutex_locks": ({k: list(v) for k, v in plan.mutex_locks.items()}
+                                           if plan else {})},
+            "session_tree": {"campaign_id": journal.campaign_id},
+        },
+    }
+
+
+def plan_campaign_action(root: Path | str, goal: Any,
+                         work_packages: Any = None, *,
+                         max_cost: Any = None, max_minutes: Any = None,
+                         use_worktrees: bool = True,
+                         campaign_id: str = "") -> dict[str, Any]:
+    """Create an unapproved plan and persist it. A single package is used when
+    no packages are given, mirroring ``pdc campaign plan``."""
+    from .campaign import CampaignError, plan_campaign
+    text = _text(goal, 2000)
+    if not text:
+        raise CockpitError(400, "A campaign goal is required.")
+    if work_packages in (None, "", []):
+        wps: list[dict] = [{"wp_id": "WP-1", "title": text}]
+    elif isinstance(work_packages, list) and all(
+            isinstance(item, dict) for item in work_packages):
+        wps = [dict(item) for item in work_packages]
+    else:
+        raise CockpitError(400, "work_packages must be a list of objects.")
+    try:
+        cost = None if max_cost in (None, "") else float(max_cost)
+        minutes = None if max_minutes in (None, "") else float(max_minutes)
+    except (TypeError, ValueError) as exc:
+        raise CockpitError(400, "max_cost and max_minutes must be numbers.") from exc
+    try:
+        plan = plan_campaign(
+            text, wps, project_root=Path(root).expanduser().resolve(),
+            use_worktrees=bool(use_worktrees), max_cost=cost,
+            max_minutes=minutes, campaign_id=str(campaign_id or ""))
+    except (CampaignError, ValueError, TypeError) as exc:
+        raise CockpitError(400, str(exc)) from exc
+    journal = CampaignJournal(root, plan.campaign_id, plan=plan)
+    _save(journal)
+    return {
+        "ok": True,
+        "campaign_id": plan.campaign_id,
+        "approved": False,
+        "order": _order(journal),
+        "journal_path": str(journal.path),
+    }
+
+
+def approve_campaign(root: Path | str, campaign_id: Any) -> dict[str, Any]:
+    from .campaign import approve_plan
+    journal = _load(root, campaign_id)
+    if journal.plan is None:
+        raise CockpitError(409, f"{journal.campaign_id} has no plan to approve.")
+    approve_plan(journal.plan)
+    journal.sync_plan(journal.plan)
+    _save(journal)
+    return {"ok": True, "campaign_id": journal.campaign_id, "approved": True}
+
+
+def pause_campaign(root: Path | str, campaign_id: Any) -> dict[str, Any]:
+    journal = _load(root, campaign_id)
+    _refuse_finished(journal, "paused")
+    journal.status = "paused"
+    _save(journal)
+    return {"ok": True, "campaign_id": journal.campaign_id,
+            "status": journal.status}
+
+
+def resume_campaign(root: Path | str, campaign_id: Any) -> dict[str, Any]:
+    journal = _load(root, campaign_id)
+    _refuse_finished(journal, "resumed")
+    if journal.plan is None:
+        raise CockpitError(409, f"{journal.campaign_id} has no plan to resume.")
+    recovered = prepare_resume(journal)
+    cleared = journal.takeover_wp_id
+    journal.takeover_wp_id = ""
+    if journal.status in ("paused", "cooldown", "failed", "running"):
+        journal.status = "pending"
+    journal.ledger.cooldown_until = 0.0
+    journal.ledger.resume_reason = "resumed by operator"
+    budget = journal.check_budget()
+    _save(journal)
+    return {
+        "ok": True,
+        "campaign_id": journal.campaign_id,
+        "status": journal.status,
+        "recovered": recovered,
+        "cleared_takeover_wp_id": cleared,
+        "budget_exceeded": budget.exceeded,
+        "budget_reason": budget.reason,
+    }
+
+
+def steer_campaign(root: Path | str, campaign_id: Any, wp_id: Any,
+                   note: Any) -> dict[str, Any]:
+    journal = _load(root, campaign_id)
+    wp = _find_wp(journal, wp_id)
+    text = str(note or "").strip()
+    if not text:
+        raise CockpitError(400, "A steering note is required.")
+    if len(text) > NOTE_MAX:
+        raise CockpitError(400, f"A steering note is at most {NOTE_MAX} characters.")
+    wp.micro_facts = dict(wp.micro_facts or {})
+    wp.micro_facts["operator_steer"] = text
+    journal.record_wp(wp)
+    rec = journal.wp_records[str(wp.wp_id)]
+    rec["steer_note"] = text
+    rec["steer_at"] = _now_iso()
+    _save(journal)
+    return {"ok": True, "campaign_id": journal.campaign_id,
+            "wp_id": str(wp.wp_id), "note": text}
+
+
+def reassign_campaign(root: Path | str, campaign_id: Any, wp_id: Any,
+                      profile: Any) -> dict[str, Any]:
+    journal = _load(root, campaign_id)
+    wp = _find_wp(journal, wp_id)
+    name = str(profile or "").strip()
+    if not PROFILE_RE.fullmatch(name):
+        raise CockpitError(400, "A profile name uses letters, digits, '.', '_' or '-'.")
+    if wp.status == "running":
+        raise CockpitError(409, f"{wp.wp_id} is running; reassign it after it stops.")
+    previous = wp.profile_tier
+    wp.profile_tier = name
+    journal.record_wp(wp)
+    _save(journal)
+    return {"ok": True, "campaign_id": journal.campaign_id,
+            "wp_id": str(wp.wp_id), "profile_tier": name,
+            "previous": previous}
+
+
+def gate_campaign(root: Path | str, campaign_id: Any, wp_id: Any,
+                  decision: Any, *, reason: Any = "", channels: Any = None,
+                  cfg: Any = None) -> dict[str, Any]:
+    journal = _load(root, campaign_id)
+    wp = _find_wp(journal, wp_id)
+    verdict = str(decision or "").strip().lower()
+    if verdict not in GATE_DECISIONS:
+        raise CockpitError(400, "decision must be 'approve' or 'reject'.")
+    if wp.status != "gated":
+        raise CockpitError(409, f"{wp.wp_id} is {wp.status}, not gated.")
+    note = _text(reason, REASON_MAX)
+    if verdict == "approve":
+        wp.status = "applied"
+        wp.error = None
+    else:
+        wp.status = "failed"
+        wp.error = "gate rejected by operator" + (f": {note}" if note else "")
+    journal.record_wp(wp, event=f"gate_{verdict}")
+    rec = journal.wp_records[str(wp.wp_id)]
+    rec["gate_decision"] = {"decision": verdict, "reason": note,
+                            "at": _now_iso()}
+    _save(journal)
+    notified: dict[str, str] = {}
+    if channels:
+        from .channels import notify_campaign_event
+        notified = notify_campaign_event(channels, "gate_decided", {
+            "campaign_id": journal.campaign_id,
+            "wp_id": str(wp.wp_id),
+            "wp_title": wp.title,
+            "decision": verdict,
+            "reason": note,
+        }, cfg=cfg)
+    return {"ok": True, "campaign_id": journal.campaign_id,
+            "wp_id": str(wp.wp_id), "status": wp.status,
+            "decision": verdict, "notified": notified}
+
+
+def restore_campaign_checkpoint(root: Path | str, campaign_id: Any,
+                                wp_id: Any) -> dict[str, Any]:
+    """Roll the workspace back to the checkpoint taken before this package
+    ran, then mark the package pending so a resume runs it again."""
+    journal = _load(root, campaign_id)
+    wp = _find_wp(journal, wp_id)
+    checkpoint_id = wp.checkpoint_id or (
+        journal.wp_records.get(str(wp.wp_id)) or {}).get("checkpoint_id")
+    if not checkpoint_id:
+        raise CockpitError(409, f"{wp.wp_id} has no checkpoint to restore.")
+    try:
+        result = checkpoints_mod.restore_checkpoint(root, str(checkpoint_id))
+    except checkpoints_mod.CheckpointError as exc:
+        raise CockpitError(409, str(exc)) from exc
+    except OSError as exc:
+        raise CockpitError(500, f"restore failed: {exc}") from exc
+    if not result.get("ok", True):
+        raise CockpitError(409, str(result.get("detail") or "restore refused"))
+    wp.status = "pending"
+    wp.error = None
+    journal.record_wp(wp)
+    rec = journal.wp_records[str(wp.wp_id)]
+    rec["restored_checkpoint"] = str(checkpoint_id)
+    _save(journal)
+    return {
+        "ok": True,
+        "campaign_id": journal.campaign_id,
+        "wp_id": str(wp.wp_id),
+        "checkpoint_id": str(checkpoint_id),
+        "restored_files": list(result.get("restored_files") or []),
+        "deleted": list(result.get("deleted") or []),
+        "status": wp.status,
+    }
+
+
+def takeover_campaign(root: Path | str, campaign_id: Any,
+                      wp_id: Any) -> dict[str, Any]:
+    """Pause the campaign and hand one package to the operator: returns the
+    context the Task/Diff view needs. Resume once the package is fixed."""
+    journal = _load(root, campaign_id)
+    wp = _find_wp(journal, wp_id)
+    _refuse_finished(journal, "taken over")
+    journal.status = "paused"
+    journal.takeover_wp_id = str(wp.wp_id)
+    journal.record_wp(wp)
+    _save(journal)
+    scope = str(Path(root).expanduser().resolve())
+    row = _wp_row(journal, wp, {"active_leases": []}, scope)
+    return {
+        "ok": True,
+        "campaign_id": journal.campaign_id,
+        "status": journal.status,
+        "takeover_wp_id": str(wp.wp_id),
+        "work_package": row,
+        "worktree_path": row["worktree_path"],
+        "session_branch_id": row["session_branch_id"],
+        "checkpoint_id": row["checkpoint_id"],
+        "mode": "task_diff",
+        "resume_banner": True,
+    }
+
+
+__all__ = [
+    "CockpitError", "GATE_DECISIONS", "detail_payload", "approve_campaign",
+    "gate_campaign", "latest_campaign_id", "list_payload",
+    "pause_campaign", "plan_campaign_action", "reassign_campaign",
+    "restore_campaign_checkpoint", "resume_campaign", "steer_campaign",
+    "takeover_campaign",
+]

@@ -1,0 +1,342 @@
+// pedacito gui view -- Live Campaign Cockpit (WP-8404). Plain DOM, no build,
+// no framework and no network beyond the local /api/campaign/* routes. Colors
+// come from the theme variables, so High-Contrast mode applies unchanged.
+// Every server string reaches the page as a text node, never as HTML.
+import { PDC } from '../app.js';
+
+const tt = (key, vars, fallback) => PDC.t('gui.campaign.' + key, vars || null, fallback);
+const POLL_MS = 3000;
+const TAKEOVER_KEY = 'pedacito_campaign_takeover';
+const STATUS_TONE = {
+  running: 'info', applied: 'success', completed: 'success', gated: 'warning',
+  paused: 'warning', cooldown: 'warning', failed: 'error', blocked: 'error',
+  pending: '',
+};
+const num = (v) => Number(v) || 0;
+const pct = (v) => Math.max(0, Math.min(100, num(v)));
+const money = (v) => '$' + num(v).toFixed(4);
+const secs = (v) => num(v).toFixed(1) + 's';
+
+function loadTakeover() {
+  try { return JSON.parse(localStorage.getItem(TAKEOVER_KEY) || 'null'); } catch (e) { return null; }
+}
+function saveTakeover(v) {
+  try {
+    if (v) localStorage.setItem(TAKEOVER_KEY, JSON.stringify(v));
+    else localStorage.removeItem(TAKEOVER_KEY);
+  } catch (e) { /* storage may be unavailable; the banner then lasts this page only */ }
+}
+
+function statusBadge(status) {
+  const tone = STATUS_TONE[status];
+  return PDC.h('span', {
+    class: 'tag campaign-badge' + (tone ? ' ' + tone : ''),
+    'data-status': status || '',
+    text: tt('st_' + status, null, status || '?'),
+  });
+}
+
+function chip(text, cls) {
+  return PDC.h('span', { class: 'tag campaign-chip' + (cls ? ' ' + cls : ''), text: text });
+}
+
+function meter(label, used, cap, usedText, capText) {
+  const share = cap ? pct(used / cap * 100) : 0;
+  return PDC.h('div', { class: 'campaign-meter' },
+    PDC.h('div', { class: 'campaign-meter-head' },
+      PDC.h('span', { text: label }),
+      PDC.h('span', { class: 'muted small-text', text: usedText + ' / ' + capText })),
+    PDC.h('div', { class: 'campaign-bar', role: 'progressbar', 'aria-valuemin': '0',
+      'aria-valuemax': '100', 'aria-valuenow': String(Math.round(share)),
+      'aria-label': label },
+      PDC.h('span', { style: 'width:' + share + '%' })));
+}
+
+export function CampaignCockpit(container) {
+  const st = {
+    list: [], campaignId: '', detail: null, selected: '', error: '',
+    takeover: loadTakeover(), loadedAt: 0, pending: false,
+    showBlackboard: false, showSessions: false,
+  };
+  let timer = null;
+  let stopped = false;
+
+  const body = PDC.h('div', { class: 'campaign-body' });
+  const planBox = PDC.h('div', { class: 'campaign-plan' });
+  const picker = PDC.h('select', { class: 'grow', 'aria-label': tt('select', null, 'Campaign'),
+    onchange: (e) => { st.campaignId = e.target.value; st.selected = ''; st.showBlackboard = false; st.showSessions = false; load(); } });
+  const root = PDC.h('div', { class: 'campaign-cockpit' },
+    PDC.h('div', { class: 'ws-tools' },
+      picker,
+      PDC.h('button', { class: 'small', title: tt('refresh', null, 'Refresh'), text: '\u27F3',
+        'aria-label': tt('refresh', null, 'Refresh'), onclick: () => load(true) })),
+    body, planBox);
+  container.appendChild(root);
+  buildPlanForm();
+
+  function call(path, payload, okText) {
+    if (st.pending) return Promise.resolve(null);
+    st.pending = true;
+    return PDC.api(path, payload || {}).catch(() => ({ ok: false })).then((j) => {
+      st.pending = false;
+      if (j && j.ok) {
+        if (okText) PDC.toast(okText);
+      } else {
+        PDC.toast((j && j.detail) || tt('error', null, 'Campaign action failed.'), true);
+      }
+      load();
+      return j;
+    });
+  }
+
+  function load(force) {
+    if (stopped) return;
+    if (!root.isConnected) { stop(); return; }
+    PDC.api('/api/campaign/list').then((list) => {
+      if (!list || list._status === 400) {
+        st.error = (list && list.detail) || '';
+        st.list = []; st.detail = null; draw();
+        return null;
+      }
+      st.error = '';
+      st.list = list.campaigns || [];
+      if (!st.campaignId || !st.list.some((c) => c.campaign_id === st.campaignId)) {
+        st.campaignId = st.list.length ? st.list[0].campaign_id : '';
+      }
+      if (!st.campaignId) { st.detail = null; draw(); return null; }
+      return PDC.api('/api/campaign/detail?id=' + encodeURIComponent(st.campaignId)).then((d) => {
+        st.detail = d && d.ok ? d : null;
+        if (!st.detail && d && d.detail) st.error = d.detail;
+        st.loadedAt = Date.now();
+        if (st.detail && st.takeover && st.takeover.campaign_id === st.campaignId
+            && !st.detail.campaign.takeover_wp_id && st.detail.campaign.status !== 'paused') {
+          st.takeover = null; saveTakeover(null);
+        }
+        draw();
+      });
+    }).catch(() => { st.error = tt('error', null, 'Campaign action failed.'); draw(); });
+    if (force) PDC.toast(tt('refreshed', null, 'Refreshed.'));
+  }
+
+  function start() {
+    if (!timer) timer = setInterval(() => load(), POLL_MS);
+  }
+  function stop() {
+    stopped = true;
+    if (timer) clearInterval(timer);
+    timer = null;
+  }
+
+  function buildPlanForm() {
+    const goal = PDC.h('textarea', { rows: 2, class: 'grow', 'aria-label': tt('goal_label', null, 'Goal'),
+      placeholder: tt('plan_placeholder', null, 'Describe the goal to plan\u2026') });
+    const maxCost = PDC.h('input', { type: 'number', min: '0', step: '0.01', class: 'campaign-num',
+      placeholder: tt('max_cost', null, 'max $') , 'aria-label': tt('max_cost', null, 'max $') });
+    const maxMin = PDC.h('input', { type: 'number', min: '0', step: '1', class: 'campaign-num',
+      placeholder: tt('max_minutes', null, 'max min'), 'aria-label': tt('max_minutes', null, 'max min') });
+    planBox.append(
+      PDC.h('div', { class: 'campaign-section-title', text: tt('plan_title', null, 'Plan a campaign') }),
+      PDC.h('div', { class: 'muted small-text', text: tt('plan_hint', null, 'Plans are not run until you approve them. Each package gets its own checkpoint.') }),
+      PDC.h('div', { class: 'ws-tools' }, goal),
+      PDC.h('div', { class: 'ws-tools' }, maxCost, maxMin,
+        PDC.h('button', { class: 'small primary', text: tt('plan_button', null, 'Plan Campaign'),
+          onclick: () => {
+            const text = goal.value.trim();
+            if (!text) { PDC.toast(tt('plan_need_goal', null, 'Write a goal first.'), true); return; }
+            const body = { goal: text };
+            if (maxCost.value) body.max_cost = Number(maxCost.value);
+            if (maxMin.value) body.max_minutes = Number(maxMin.value);
+            PDC.api('/api/campaign/plan', body).then((j) => {
+              if (j && j.ok) {
+                goal.value = '';
+                st.campaignId = j.campaign_id;
+                PDC.toast(tt('plan_done', { id: j.campaign_id }, 'Plan saved as ' + j.campaign_id + '. Approve it before running.'));
+                load();
+              } else PDC.toast((j && j.detail) || tt('error', null, 'Campaign action failed.'), true);
+            });
+          } })));
+  }
+
+  function draw() {
+    picker.textContent = '';
+    st.list.forEach((c) => picker.append(PDC.h('option', { value: c.campaign_id,
+      selected: c.campaign_id === st.campaignId,
+      text: c.campaign_id + ' \u00B7 ' + (c.status || '') + (c.goal ? ' \u00B7 ' + c.goal.slice(0, 48) : '') })));
+    picker.disabled = !st.list.length;
+    const nodes = [];
+    if (st.error && !st.detail) {
+      nodes.push(PDC.h('div', { class: 'note-box err', text: st.error }));
+    }
+    if (!st.detail) {
+      if (!st.error) nodes.push(PDC.h('div', { class: 'tip', text: tt('none', null, 'No campaigns in this project yet. Plan one below.') }));
+    } else {
+      nodes.push(...detailNodes(st.detail));
+    }
+    PDC.clear(body);
+    body.append(...nodes);
+  }
+
+  function detailNodes(d) {
+    const c = d.campaign;
+    const b = d.budget;
+    const wps = d.work_packages || [];
+    if (st.takeover && st.takeover.campaign_id !== c.campaign_id) st.takeover = null;
+    const out = [];
+    out.push(PDC.h('div', { class: 'campaign-head' },
+      PDC.h('strong', { text: c.campaign_id }), ' ', statusBadge(c.status),
+      PDC.h('span', { class: 'muted small-text', text: ' \u00B7 ' + (c.is_git ? tt('git', null, 'git') : tt('nogit', null, 'non-git')) + ' \u00B7 ' + (c.use_worktrees ? tt('worktrees', null, 'worktrees') : tt('overlay', null, 'serial overlay')) }),
+      PDC.h('div', { class: 'muted small-text', text: c.goal || '' }),
+      PDC.h('div', { class: 'muted small-text', text: tt('live', null, 'live \u00B7 refreshes every few seconds') })));
+
+    if (st.takeover || c.takeover_wp_id) {
+      const wp = st.takeover && st.takeover.wp_id ? st.takeover.wp_id : c.takeover_wp_id;
+      out.push(PDC.h('div', { class: 'note-box campaign-banner', role: 'status' },
+        PDC.h('div', { text: tt('banner_title', { wp: wp }, 'Manual takeover: ' + wp) }),
+        PDC.h('div', { class: 'small-text', text: tt('banner_body', { wp: wp }, 'The campaign is paused while you work on ' + wp + '. When it is fixed, resume the campaign.') }),
+        PDC.h('div', { class: 'ws-tools' },
+          PDC.h('button', { class: 'small primary', text: tt('banner_resume', null, 'Resume Campaign'),
+            onclick: () => call('/api/campaign/resume', { campaign_id: c.campaign_id }, tt('done_resume', null, 'Campaign resumed.')).then((j) => {
+              if (j && j.ok) { st.takeover = null; saveTakeover(null); draw(); }
+            }) }))));
+    }
+
+    out.push(PDC.h('div', { class: 'campaign-actions ws-tools' },
+      c.approved ? null : PDC.h('button', { class: 'small primary', text: tt('act_approve_plan', null, 'Approve Plan'),
+        onclick: () => call('/api/campaign/approve', { campaign_id: c.campaign_id }, tt('done_approve', null, 'Plan approved.')) }),
+      c.status === 'paused'
+        ? PDC.h('button', { class: 'small', text: tt('act_resume', null, 'Resume'),
+          onclick: () => call('/api/campaign/resume', { campaign_id: c.campaign_id }, tt('done_resume', null, 'Campaign resumed.')) })
+        : (c.status === 'completed' ? null : PDC.h('button', { class: 'small', text: tt('act_pause', null, 'Pause'),
+          onclick: () => call('/api/campaign/pause', { campaign_id: c.campaign_id }, tt('done_pause', null, 'Campaign paused.')) }))));
+
+    out.push(PDC.h('div', { class: 'campaign-burn' },
+      meter(tt('elapsed', null, 'Elapsed'), b.elapsed_seconds, (b.max_minutes || 0) * 60,
+        secs(b.elapsed_seconds), b.max_minutes ? (num(b.max_minutes).toFixed(1) + 'm') : tt('unbounded', null, 'unbounded')),
+      meter(tt('cost', null, 'Cost'), b.cost_usd, b.max_cost || 0,
+        money(b.cost_usd), b.max_cost != null ? money(b.max_cost) : tt('unbounded', null, 'unbounded')),
+      PDC.h('div', { class: 'muted small-text', text: tt('tokens', null, 'Tokens in / out') + ': ' +
+        PDC.fmtInt(b.tokens_in) + ' / ' + PDC.fmtInt(b.tokens_out) + (b.cached_tokens ? ' \u00B7 ' + tt('cached', null, 'cached') + ' ' + PDC.fmtInt(b.cached_tokens) : '') }),
+      b.exceeded ? PDC.h('div', { class: 'note-box err', text: tt('over_budget', null, 'Budget reached: the campaign pauses at the cap.') }) : null));
+
+    out.push(PDC.h('div', { class: 'campaign-section-title', text: tt('wp_title', null, 'Work packages') }));
+    if (!wps.length) out.push(PDC.h('div', { class: 'tip', text: tt('no_wp', null, 'This campaign has no work packages.') }));
+    wps.forEach((wp) => out.push(wpCard(c, wp)));
+
+    const sel = wps.find((w) => w.wp_id === st.selected);
+    if (sel) out.push(selectedPanel(c, sel, d));
+
+    out.push(PDC.h('div', { class: 'campaign-section-title', text: tt('leases_title', null, 'Model leases') }));
+    const active = (d.leases && d.leases.active) || [];
+    const waiters = (d.leases && d.leases.waiters) || [];
+    if (!active.length && !waiters.length) out.push(PDC.h('div', { class: 'muted small-text', text: tt('no_lease', null, 'no lease') }));
+    active.forEach((l) => out.push(PDC.h('div', { class: 'small-text' },
+      chip(l.model_id || '?', 'info'), ' ', PDC.h('span', { class: 'muted', text: (l.hosted ? tt('hosted', null, 'hosted API') : tt('local', null, 'local')) + ' \u00B7 ' + (l.server_url || '') + ' \u00B7 ' + (l.session_id || '') }))));
+    waiters.forEach((w) => out.push(PDC.h('div', { class: 'small-text muted', text: (w.model_id || '?') + ' \u00B7 ' + tt('waiting', null, 'waiting') + ' #' + (w.queue_position || '') })));
+    return out;
+  }
+
+  function wpCard(c, wp) {
+    const deps = wp.dependencies || [];
+    const locks = wp.mutex_groups || [];
+    const leases = wp.leases || [];
+    return PDC.h('div', { class: 'campaign-wp' + (wp.wp_id === st.selected ? ' on' : ''), 'data-wp': wp.wp_id },
+      PDC.h('button', { class: 'campaign-wp-head ghost', 'aria-pressed': wp.wp_id === st.selected ? 'true' : 'false',
+        onclick: () => { st.selected = wp.wp_id === st.selected ? '' : wp.wp_id; draw(); } },
+        PDC.h('strong', { text: wp.wp_id }), ' ', statusBadge(wp.status),
+        wp.title ? PDC.h('span', { class: 'muted small-text', text: ' ' + wp.title }) : null),
+      PDC.h('div', { class: 'campaign-chips' },
+        chip(tt('profile', null, 'Profile') + ': ' + (wp.profile_tier || '-')),
+        deps.length ? chip(tt('deps', null, 'Depends on') + ': ' + deps.join(', ')) : null,
+        locks.map((g) => chip('\u26BF ' + g, 'warn')),
+        leases.length ? leases.map((l) => chip(tt('lease', null, 'Lease') + ': ' + (l.model_id || '?'), 'info')) : chip(tt('no_lease', null, 'no lease'), 'muted'),
+        wp.repair_attempts ? chip('repairs ' + wp.repair_attempts) : null,
+        wp.escalated ? chip(tt('escalated', null, 'escalated'), 'error') : null),
+      wp.error ? PDC.h('div', { class: 'small-text muted', text: wp.error }) : null,
+      wp.steer_note ? PDC.h('div', { class: 'small-text', text: tt('steer_note', null, 'Steering') + ': ' + wp.steer_note }) : null);
+  }
+
+  function selectedPanel(c, wp, d) {
+    const cid = c.campaign_id;
+    const wid = wp.wp_id;
+    const links = wp.links || {};
+    const actions = [
+      PDC.h('button', { class: 'small', text: tt('act_steer', null, 'Steer'), onclick: () => {
+        const note = window.prompt(tt('steer_prompt', { wp: wid }, 'Steering note for ' + wid), wp.steer_note || '');
+        if (note && note.trim()) call('/api/campaign/steer', { campaign_id: cid, wp_id: wid, note: note.trim() }, tt('done_steer', null, 'Steering note saved.'));
+      } }),
+      PDC.h('button', { class: 'small', text: tt('act_reassign', null, 'Reassign Profile'), onclick: () => {
+        const profile = window.prompt(tt('reassign_prompt', { wp: wid }, 'Worker profile for ' + wid), wp.profile_tier || '');
+        if (profile && profile.trim()) call('/api/campaign/reassign', { campaign_id: cid, wp_id: wid, profile: profile.trim() }, tt('done_reassign', null, 'Profile reassigned.'));
+      } }),
+      wp.status === 'gated' ? PDC.h('button', { class: 'small primary', text: tt('act_gate_approve', null, 'Approve Gate'),
+        onclick: () => call('/api/campaign/gate', { campaign_id: cid, wp_id: wid, decision: 'approve' }, tt('done_gate', null, 'Gate approved.')) }) : null,
+      wp.status === 'gated' ? PDC.h('button', { class: 'small danger', text: tt('act_gate_reject', null, 'Reject Gate'),
+        onclick: () => {
+          const reason = window.prompt(tt('reject_prompt', { wp: wid }, 'Why reject the gate on ' + wid + '? (optional)'), '');
+          if (reason === null) return;
+          call('/api/campaign/gate', { campaign_id: cid, wp_id: wid, decision: 'reject', reason: reason }, tt('done_gate_reject', null, 'Gate rejected.'));
+        } }) : null,
+      wp.checkpoint_id ? PDC.h('button', { class: 'small danger', text: tt('act_restore', null, 'Restore Checkpoint'),
+        onclick: () => {
+          if (!window.confirm(tt('restore_confirm', { wp: wid }, 'Restore the workspace to the checkpoint taken before ' + wid + ' ran? Files changed since then are overwritten.'))) return;
+          call('/api/campaign/restore', { campaign_id: cid, wp_id: wid }, tt('done_restore', null, 'Workspace restored.'));
+        } }) : null,
+      PDC.h('button', { class: 'small primary', text: tt('act_takeover', null, 'Take Over Manually'),
+        onclick: () => takeover(cid, wid) }),
+    ];
+    const panels = [
+      links.checkpoint_id ? PDC.h('button', { class: 'small ghost', text: tt('open_checkpoints', null, 'Checkpoints / Undo'),
+        onclick: () => import('./review.js').then((m) => m.openCheckpointsDialog()) }) : null,
+      PDC.h('button', { class: 'small ghost', text: tt('open_trace', null, 'Execution Trace'),
+        onclick: () => { if (PDC.openWsTab) PDC.openWsTab('trace'); } }),
+      PDC.h('button', { class: 'small ghost', text: tt('open_review', null, 'Diff / Review'),
+        onclick: () => { const el = document.getElementById('diffPanel'); if (el) el.scrollIntoView({ block: 'nearest' }); } }),
+      PDC.h('button', { class: 'small ghost', text: tt('open_blackboard', null, 'Blackboard'),
+        onclick: () => { st.showBlackboard = !st.showBlackboard; draw(); } }),
+      PDC.h('button', { class: 'small ghost', text: tt('open_sessions', null, 'Session Tree'),
+        onclick: () => { st.showSessions = !st.showSessions; draw(); } }),
+    ];
+    const notes = [];
+    if (st.showBlackboard) {
+      const bb = (d.panels && d.panels.blackboard) || {};
+      const locks = bb.mutex_locks || {};
+      notes.push(PDC.h('div', { class: 'campaign-panel' },
+        PDC.h('div', { class: 'campaign-section-title', text: tt('open_blackboard', null, 'Blackboard') }),
+        PDC.h('div', { class: 'small-text', text: tt('blackboard_scope', null, 'Scope') + ': ' + (bb.scope || '') }),
+        PDC.h('div', { class: 'small-text', text: tt('mutex_title', null, 'Mutex locks') + ': ' + (Object.keys(locks).length ? Object.keys(locks).map((k) => k + ' (' + locks[k].join(', ') + ')').join('; ') : '-') })));
+    }
+    if (st.showSessions) {
+      notes.push(PDC.h('div', { class: 'campaign-panel' },
+        PDC.h('div', { class: 'campaign-section-title', text: tt('open_sessions', null, 'Session Tree') }),
+        PDC.h('div', { class: 'small-text', text: tt('session_branch', null, 'Session branch') + ': ' + (wp.session_branch_id || '-') }),
+        PDC.h('div', { class: 'small-text', text: tt('worktree', null, 'Worktree') + ': ' + (wp.worktree_path || '-') })));
+    }
+    return PDC.h('div', { class: 'campaign-panel selected' },
+      PDC.h('div', { class: 'campaign-section-title', text: wid + ' \u00B7 ' + tt('actions', null, 'Actions') }),
+      PDC.h('div', { class: 'ws-tools campaign-actions' }, actions),
+      PDC.h('div', { class: 'campaign-section-title', text: tt('links_title', null, 'Native panels') }),
+      PDC.h('div', { class: 'ws-tools campaign-actions' }, panels),
+      notes);
+  }
+
+  function takeover(cid, wid) {
+    if (st.pending) return;
+    st.pending = true;
+    PDC.api('/api/campaign/takeover', { campaign_id: cid, wp_id: wid }).then((j) => {
+      st.pending = false;
+      if (!j || !j.ok) { PDC.toast((j && j.detail) || tt('error', null, 'Campaign action failed.'), true); return; }
+      st.takeover = { campaign_id: cid, wp_id: wid, worktree_path: j.worktree_path || '', session_branch_id: j.session_branch_id || '' };
+      saveTakeover(st.takeover);
+      if (PDC.enterTaskMode) PDC.enterTaskMode();
+      if (PDC.openWsTab) PDC.openWsTab('campaign');
+      PDC.toast(tt('done_takeover', { wp: wid }, 'Manual takeover of ' + wid + ': the campaign is paused. Fix it in Task/Diff mode.'));
+      load();
+    }).catch(() => { st.pending = false; PDC.toast(tt('error', null, 'Campaign action failed.'), true); });
+  }
+
+  load();
+  start();
+  return { destroy: stop, reload: load };
+}
+
+PDC.CampaignCockpit = CampaignCockpit;

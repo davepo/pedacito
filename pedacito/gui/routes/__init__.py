@@ -57,6 +57,8 @@ _ROUTE_ORDER = {
         '/api/profiles',
         '/api/providers/presets',
         '/api/benchmarks',
+        '/api/campaign/list',
+        '/api/campaign/detail',
     ),
     "POST": (
         '/api/reload',
@@ -167,6 +169,15 @@ _ROUTE_ORDER = {
         '/api/providers/import',
         '/api/providers/refresh',
         '/api/benchmarks/run',
+        '/api/campaign/plan',
+        '/api/campaign/approve',
+        '/api/campaign/pause',
+        '/api/campaign/resume',
+        '/api/campaign/steer',
+        '/api/campaign/reassign',
+        '/api/campaign/gate',
+        '/api/campaign/restore',
+        '/api/campaign/takeover',
     ),
 }
 
@@ -188,11 +199,11 @@ def post(path):
 
 
 from . import sessions, jobs, files, git, preview, review, settings, projects
-from . import servers, misc
+from . import servers, misc, campaign
 
 _ROUTE_MODULES = (
     sessions, jobs, files, git, preview, review, settings, projects, servers,
-    misc,
+    misc, campaign,
 )
 
 

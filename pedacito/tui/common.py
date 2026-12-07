@@ -109,7 +109,7 @@ _SLASH_COMMANDS = [
     "/auto-delegate", "/auto-route", "/think", "/effort", "/mode", "/exec-mode",
     "/creative", "/servers", "/unload",
     "/apply", "/verify", "/skills", "/skill", "/skill-doctor", "/memory",
-    "/procs", "/security",
+    "/procs", "/campaign", "/security",
     "/theme", "/lang", "/picard", "/image", "/attach",
     "/pin", "/rules", "/hybrid", "/arena",
     "/diff", "/btw", "/checkpoints", "/export", "/undo", "/checkout", "/run", "/fix", "/tools",

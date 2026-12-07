@@ -1,0 +1,149 @@
+"""Campaign cockpit routes: live DAG snapshot and one-click operator actions.
+
+Every action delegates to :mod:`pedacito.campaign_cockpit`, the same code the
+TUI ``/campaign`` command uses, so both surfaces stay in step.
+"""
+
+# ruff: noqa: F401, F403, F405
+
+from __future__ import annotations
+
+from . import get, post
+from ._context import *  # noqa: F403
+from ... import campaign_cockpit as cockpit
+
+
+def _campaign_root():
+    with STATE.lock:
+        return STATE.root
+
+
+def _campaign_call(fn, *args, **kwargs):
+    try:
+        return 200, fn(*args, **kwargs)
+    except cockpit.CockpitError as exc:
+        return exc.status, {"ok": False, "detail": exc.detail}
+
+
+def _campaign_id(q, body):
+    raw = (body or {}).get("campaign_id") or (body or {}).get("id")
+    if raw is None and q:
+        raw = (q.get("id") or [""])[0]
+    return str(raw or "").strip()
+
+
+def _campaign_channels(body):
+    raw = body.get("channels")
+    if isinstance(raw, str):
+        return raw.strip() or None
+    if isinstance(raw, list):
+        names = [str(item).strip() for item in raw if str(item).strip()]
+        return names or None
+    return None
+
+
+@get("/api/campaign/list")
+def _campaign_list(q, body=None):
+    root = _campaign_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open.", "campaigns": []}
+    return _campaign_call(cockpit.list_payload, root)
+
+
+@get("/api/campaign/detail")
+def _campaign_detail(q, body=None):
+    root = _campaign_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    return _campaign_call(cockpit.detail_payload, root, _campaign_id(q, body))
+
+
+@post("/api/campaign/plan")
+def _campaign_plan(q, body):
+    root = _campaign_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    return _campaign_call(
+        cockpit.plan_campaign_action, root, body.get("goal"),
+        body.get("work_packages"), max_cost=body.get("max_cost"),
+        max_minutes=body.get("max_minutes"),
+        use_worktrees=body.get("use_worktrees", True) is not False,
+        campaign_id=str(body.get("campaign_id") or ""))
+
+
+@post("/api/campaign/approve")
+def _campaign_approve(q, body):
+    root = _campaign_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    return _campaign_call(cockpit.approve_campaign, root, _campaign_id(q, body))
+
+
+@post("/api/campaign/pause")
+def _campaign_pause(q, body):
+    root = _campaign_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    return _campaign_call(cockpit.pause_campaign, root, _campaign_id(q, body))
+
+
+@post("/api/campaign/resume")
+def _campaign_resume(q, body):
+    root = _campaign_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    return _campaign_call(cockpit.resume_campaign, root, _campaign_id(q, body))
+
+
+@post("/api/campaign/steer")
+def _campaign_steer(q, body):
+    root = _campaign_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    return _campaign_call(cockpit.steer_campaign, root, _campaign_id(q, body),
+                          body.get("wp_id"), body.get("note"))
+
+
+@post("/api/campaign/reassign")
+def _campaign_reassign(q, body):
+    root = _campaign_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    return _campaign_call(cockpit.reassign_campaign, root, _campaign_id(q, body),
+                          body.get("wp_id"), body.get("profile"))
+
+
+@post("/api/campaign/gate")
+def _campaign_gate(q, body):
+    root = _campaign_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    with STATE.lock:
+        cfg = STATE.cfg
+    return _campaign_call(
+        cockpit.gate_campaign, root, _campaign_id(q, body), body.get("wp_id"),
+        body.get("decision"), reason=body.get("reason") or "",
+        channels=_campaign_channels(body), cfg=cfg)
+
+
+@post("/api/campaign/restore")
+def _campaign_restore(q, body):
+    root = _campaign_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    with STATE.lock:
+        busy = STATE.job is not None and STATE.job.active
+    if busy:
+        return 409, {"ok": False,
+                     "detail": "A job is running. Wait for it or press Stop."}
+    return _campaign_call(cockpit.restore_campaign_checkpoint, root,
+                          _campaign_id(q, body), body.get("wp_id"))
+
+
+@post("/api/campaign/takeover")
+def _campaign_takeover(q, body):
+    root = _campaign_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    return _campaign_call(cockpit.takeover_campaign, root, _campaign_id(q, body),
+                          body.get("wp_id"))

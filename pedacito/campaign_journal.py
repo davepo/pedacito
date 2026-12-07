@@ -499,6 +499,7 @@ class CampaignJournal:
         updated_at: str = "",
         ledger: CampaignLedger | None = None,
         wp_records: dict[str, dict[str, Any]] | None = None,
+        takeover_wp_id: str = "",
     ) -> None:
         self.project_root = Path(project_root).expanduser().resolve()
         self.campaign_id = _safe_campaign_id(campaign_id)
@@ -507,6 +508,7 @@ class CampaignJournal:
         self.created_at = created_at or _now_iso()
         self.updated_at = updated_at or self.created_at
         self.ledger = ledger or CampaignLedger()
+        self.takeover_wp_id = str(takeover_wp_id or "")
         self.wp_records: dict[str, dict[str, Any]] = {
             str(k): dict(v) for k, v in (wp_records or {}).items()}
         self._sync_ledger_budget()
@@ -661,6 +663,7 @@ class CampaignJournal:
             "plan": self.plan.to_dict() if self.plan is not None else {},
             "wp_records": {k: dict(v) for k, v in self.wp_records.items()},
             "ledger": self.ledger.to_dict(),
+            "takeover_wp_id": self.takeover_wp_id,
         }
 
     def save(self) -> None:
@@ -717,6 +720,7 @@ def load_campaign_journal(project_root: Path | str,
         ledger=CampaignLedger.from_dict(data.get("ledger")),
         wp_records={str(k): dict(v) for k, v in (data.get("wp_records")
                                                   or {}).items()},
+        takeover_wp_id=str(data.get("takeover_wp_id") or ""),
     )
     return journal
 
