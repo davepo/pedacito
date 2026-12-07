@@ -6235,9 +6235,9 @@ retired, or materially repurposed.
   - `/tree` lists the markdown session record beside the store tree (`Markdown session records (1)`).
 - **Cleanup:** `rm -rf /tmp/pdc_df_076`
 
-### DF-077: Honest Sandbox Network Status, Ratchet/Watch Degradation, Desktop Preflight, SSH/Voice/Train/ACP Parity [Introduced in v0.8.1]
+### DF-077: Honest Sandbox Network Status, Ratchet/Watch Degradation, Desktop Preflight, SSH/Voice/Train/ACP Parity [Updated in v0.8.3]
 - **Category:** Security & Guardrails
-- **Introduced / Updated:** v0.8.1
+- **Introduced / Updated:** v0.8.1; updated v0.8.3
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_077
@@ -6294,17 +6294,23 @@ retired, or materially repurposed.
   assert remote_connect.is_portable_ssh_argv(
       ["ssh", "-oControlMaster=auto", "u@h"]) is False
 
-  # 4. Desktop preflight names the real missing runtime per OS.
+  # 4. Desktop preflight requires the PySide6 `[desktop]` extra; with PySide6
+  #    absent it names the real fix, not the retired per-OS pywebview backend.
+  original_find_spec = desktop._find_spec
+  try:
+      desktop._find_spec = lambda module: False
+      available, reason = desktop.preflight_desktop()
+      assert available is False, reason
+      assert "PySide6 is not installed" in reason, reason
+      assert 'pip install "pedacito[desktop]"' in reason, reason
+  finally:
+      desktop._find_spec = original_find_spec
   available, reason = desktop.preflight_desktop()
   assert isinstance(available, bool)
-  if not available:
-      assert reason.strip()
-  if sys.platform == "win32":
-      assert "WebView2" in reason or available
-  elif sys.platform == "darwin":
-      assert "WKWebView" in reason or available
+  if available:
+      assert "PySide6" in reason and reason.strip(), reason
   else:
-      assert available or "backend" in reason.lower() or "pywebview" in reason.lower()
+      assert "PySide6 is not installed" in reason, reason
 
   # 5. Voice capture, training backend and ACP line framing are honest and
   #    portable.
@@ -6337,7 +6343,7 @@ retired, or materially repurposed.
   - `CROSS_PLATFORM_HONESTY_OK` prints and exits `0`.
   - `network_off_status` reports `on` when the sandbox is off or `sandbox_network = true`, and `off`/`unavailable` with an actionable reason otherwise; Windows `win_restricted` never claims network isolation.
   - `ratchet._transient_copy_error` retries `EBUSY` but not `EACCES`; `watcher.classify_watch_error` maps ENOSPC/EXDEV/EACCES/ENOENT and the message names the fix.
-  - The SSH argv carries no `ControlMaster`/`ControlPath`/`ControlPersist`; a non-portable argv is rejected. Desktop preflight returns an honest per-OS reason.
+  - The SSH argv carries no `ControlMaster`/`ControlPath`/`ControlPersist`; a non-portable argv is rejected. Desktop preflight requires `PySide6.QtWebEngineWidgets` and, when it is missing, names `pip install "pedacito[desktop]"` instead of a retired pywebview backend.
   - Voice capture names WASAPI/CoreAudio/PipeWire requirements; MLX is refused off macOS Apple Silicon; ACP normalizes CRLF/LF/CR; LSP URIs round-trip with `%20` for spaces.
 - **Cleanup:** `rm -rf /tmp/pdc_df_077`
 
