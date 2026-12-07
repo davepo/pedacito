@@ -5,9 +5,7 @@ Pedacito's optional features ship behind extras in ``pyproject.toml``:
     vision      -> Pillow >= 10         (screenshot capture / pixel analysis)
     browser     -> playwright >= 1.40   (headless browser automation)
     keyring     -> keyring >= 25        (OS keychain API-key storage)
-    desktop     -> pywebview >= 5.0     (native OS WebView shell; Qt on Linux)
-    desktop-qt  -> pywebview[qt] >= 5.0 (native desktop shell with Qt WebEngine)
-    desktop-gtk -> pywebview[gtk] >= 5.0 (native desktop shell with GTK/WebKit2)
+    desktop     -> PySide6 >= 6.7       (native QtWebEngine desktop shell)
     router      -> model2vec >= 0.3 + numpy >= 1.24 (CPU semantic routing)
     full        -> vision + browser + keyring in one step
 
@@ -37,15 +35,9 @@ from pathlib import Path
 
 from . import update as update_mod
 
-_DESKTOP_SPEC: tuple[str, ...] = (
-    ("pywebview[qt]>=5.0",)
-    if sys.platform.startswith("linux")
-    else ("pywebview>=5.0",)
-)
-_LINUX_QT_MODULES: tuple[str, ...] = (
-    "PyQt6.QtWebEngineWidgets",
+_DESKTOP_MODULES: tuple[str, ...] = (
+    "PySide6",
     "PySide6.QtWebEngineWidgets",
-    "PyQt5.QtWebEngineWidgets",
 )
 
 # name -> (modules that must import, distribution name for the version, specs)
@@ -55,9 +47,7 @@ _EXTRA_SPECS: dict[str, tuple[str, ...]] = {
     "browser": ("playwright>=1.40",),
     "keyring": ("keyring>=25",),
     "voice": ("faster-whisper>=1.0",),
-    "desktop": _DESKTOP_SPEC,
-    "desktop-qt": ("pywebview[qt]>=5.0",),
-    "desktop-gtk": ("pywebview[gtk]>=5.0",),
+    "desktop": ("PySide6>=6.7",),
     "router": ("model2vec>=0.3", "numpy>=1.24"),
     "full": ("Pillow>=10", "playwright>=1.40", "keyring>=25"),
 }
@@ -66,9 +56,7 @@ _EXTRA_MODULES: dict[str, tuple[str, ...]] = {
     "browser": ("playwright",),
     "keyring": ("keyring",),
     "voice": ("faster_whisper",),
-    "desktop": ("webview",),
-    "desktop-qt": ("webview", "PyQt6.QtWebEngineWidgets"),
-    "desktop-gtk": ("webview", "gi"),
+    "desktop": _DESKTOP_MODULES,
     "router": ("model2vec", "numpy"),
     "full": ("PIL", "playwright", "keyring"),
 }
@@ -77,9 +65,7 @@ _EXTRA_VERSION_DIST: dict[str, str] = {
     "browser": "playwright",
     "keyring": "keyring",
     "voice": "faster-whisper",
-    "desktop": "pywebview",
-    "desktop-qt": "pywebview",
-    "desktop-gtk": "pywebview",
+    "desktop": "PySide6",
     "router": "model2vec",
     "full": "",            # an aggregate: no single primary version
 }
@@ -90,8 +76,6 @@ EXTRAS: tuple[str, ...] = (
     "keyring",
     "voice",
     "desktop",
-    "desktop-qt",
-    "desktop-gtk",
     "router",
     "full",
 )
@@ -155,21 +139,10 @@ def _install_argv(method: str, specs: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _extra_specs(name: str) -> tuple[str, ...]:
-    if name == "desktop" and sys.platform.startswith("linux"):
-        return ("pywebview[qt]>=5.0",)
     return _EXTRA_SPECS[name]
 
 
 def _extra_installed(name: str) -> bool:
-    if name == "desktop-qt":
-        return _module_present("webview") and any(
-            _module_present(m) for m in _LINUX_QT_MODULES
-        )
-    if name == "desktop" and sys.platform.startswith("linux"):
-        return _module_present("webview") and (
-            any(_module_present(m) for m in _LINUX_QT_MODULES)
-            or _module_present("gi")
-        )
     return all(_module_present(m) for m in _EXTRA_MODULES[name])
 
 

@@ -4639,7 +4639,8 @@ loadI18n();
 loadActiveTheme();
 loadSnapshot();
 setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
-// pywebview (debug=False) disables the native reload shortcuts: F5 and
+// The native desktop shell (debug=False) disables the native reload shortcuts:
+// F5 and
 // Ctrl/Cmd+R reload the UI in place; the desktop window and running jobs stay.
 document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey

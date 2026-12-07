@@ -862,8 +862,8 @@ class _Handler(BaseHTTPRequestHandler):
 def shutdown_server() -> None:
     """Stop serve_forever() from a thread other than the one running it.
 
-    When the native pywebview desktop shell is active, also destroy its
-    windows so pressing Exit closes the whole desktop app cleanly."""
+    When the native PySide6 desktop shell is active, also close its windows so
+    pressing Exit closes the whole desktop app cleanly."""
     STATE.bus.close()
     if DESKTOP_ACTIVE:
         time.sleep(0.08)
@@ -889,9 +889,10 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
     """Start the GUI server; block until Ctrl-C or the page's Exit button.
     `project` (and `profile`) open that folder as soon as the server is up.
 
-    Unless `browser_only` is set, a native pywebview desktop shell is attempted
-    (when `pedacito[desktop]` is installed); if it is unavailable or fails to
-    initialise, the legacy browser GUI opens instead with a one-line notice.
+    Unless `browser_only` is set, the 3-tier desktop launch ladder is attempted
+    (`pedacito.gui.desktop.launch_desktop`): a native PySide6 shell when
+    `pedacito[desktop]` is installed, else a frameless app-mode browser when a
+    Chromium-family browser is found, else the legacy default-browser GUI.
     """
     global _RUN_ARGS, DESKTOP_ACTIVE
     srv = create_server(port)
@@ -911,35 +912,34 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         STATE.set_root(path)     # report any existing index before the open job
         jobs.spawn("project", "opening project",
                    lambda job: jobs.open_project(path, profile or ""))
+    desktop_result = None
     if not browser_only:
-        desktop_mod = None
         try:
             from . import desktop as desktop_mod
-            available, reason = desktop_mod.desktop_available()
-        except Exception as exc:
-            available, reason = False, str(exc)
-        if available and desktop_mod is not None:
             DESKTOP_ACTIVE = True
             try:
-                result = desktop_mod.launch(srv, url, project=project,
-                                            profile=profile)
-            except Exception as exc:
-                result = "failed"
-                reason = str(exc)
+                desktop_result = desktop_mod.launch_desktop(
+                    srv, url, project=project, profile=profile)
             finally:
                 DESKTOP_ACTIVE = False
-            if result == "started":
-                uninstall_permission_broker()
-                uninstall_runner()
-                uninstall_tee(originals)
-                STATE.bus.close()
-                return
-            if not reason:
-                get_err = getattr(desktop_mod, "last_launch_error", None)
-                reason = get_err() if callable(get_err) else ""
-            print(_desktop_notice(reason), file=sys.stderr)
-        else:
-            print(_desktop_notice(reason), file=sys.stderr)
+        except Exception as exc:
+            desktop_result = {"tier": 3, "native": False, "opened": False,
+                              "blocking": False, "reason": str(exc)}
+    if desktop_result is not None and desktop_result.get("blocking") \
+            and desktop_result.get("opened"):
+        # Tier 1: the native window opened and closed cleanly; the server has
+        # already been shut down by launch().
+        uninstall_permission_broker()
+        uninstall_runner()
+        uninstall_tee(originals)
+        STATE.bus.close()
+        return
+    if desktop_result is not None:
+        if desktop_result.get("opened"):
+            # Tier 2: the app-mode browser is already open.
+            open_browser = False
+        elif desktop_result.get("reason"):
+            print(_desktop_notice(desktop_result["reason"]), file=sys.stderr)
     if open_browser:
         try:
             webbrowser.open(url)

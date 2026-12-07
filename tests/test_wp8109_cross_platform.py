@@ -296,44 +296,37 @@ def test_snapshot_records_inotify_limit_once(monkeypatch, tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# 5. desktop: WebView2 / WKWebView preflight and macOS context-menu parity
+# 5. desktop: PySide6 QtWebEngine preflight and context-menu DevTools suppression
 # --------------------------------------------------------------------------- #
-def test_preflight_desktop_linux_backend_probe(monkeypatch):
+def test_preflight_desktop_requires_pyside6(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(desktop_mod, "_find_spec", lambda m: m == "webview")
-    monkeypatch.setattr(desktop_mod, "probe_linux_backend",
-                        lambda: ("qt", "PyQt6.QtWebEngineWidgets"))
+    monkeypatch.setattr(desktop_mod, "_find_spec", lambda m: False)
     ok, reason = desktop_mod.preflight_desktop()
-    assert ok is True and "qt" in reason
+    assert ok is False and "PySide6" in reason
 
 
-def test_preflight_desktop_webview2_runtime_required_on_windows(monkeypatch):
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(desktop_mod, "_find_spec", lambda m: m == "webview")
-    monkeypatch.setattr(desktop_mod, "_webview2_runtime_available", lambda: False)
+def test_preflight_desktop_reports_platform_backend(monkeypatch):
+    monkeypatch.setattr(desktop_mod, "_find_spec",
+                        lambda m: m == "PySide6.QtWebEngineWidgets")
+    for plat, token in (("win32", "Windows"), ("darwin", "macOS"),
+                        ("linux", "Linux")):
+        monkeypatch.setattr(sys, "platform", plat)
+        ok, reason = desktop_mod.preflight_desktop()
+        assert ok is True and token in reason and "PySide6" in reason
+
+
+def test_preflight_desktop_refuses_unsupported_platform(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "freebsd13")
+    monkeypatch.setattr(desktop_mod, "_find_spec", lambda m: True)
     ok, reason = desktop_mod.preflight_desktop()
-    assert ok is False and "WebView2" in reason
-    monkeypatch.setattr(desktop_mod, "_webview2_runtime_available", lambda: True)
-    ok, reason = desktop_mod.preflight_desktop()
-    assert ok is True and "WebView2" in reason
+    assert ok is False and "freebsd13" in reason
 
 
-def test_preflight_desktop_macos_wkwebview(monkeypatch):
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setattr(desktop_mod, "_find_spec", lambda m: m == "webview")
-    ok, reason = desktop_mod.preflight_desktop()
-    assert ok is True and "WKWebView" in reason
-
-
-def test_webview2_runtime_available_is_true_off_windows():
-    assert desktop_mod._webview2_runtime_available() is True
-
-
-def test_macos_context_menu_marks_parity(monkeypatch):
-    win = SimpleNamespace()
-    assert desktop_mod._enable_macos_context_menu(win) is True
-    assert win._pedacito_macos_ctx_enabled is True
-    assert desktop_mod._enable_macos_context_menu(None) is False
+def test_devtools_actions_are_suppressed(monkeypatch):
+    assert desktop_mod._is_devtools_action("InspectElement") is True
+    assert desktop_mod._is_devtools_action("ViewSource") is True
+    assert desktop_mod._is_devtools_action("Cut") is False
+    assert desktop_mod._is_devtools_action("Paste") is False
 
 
 # --------------------------------------------------------------------------- #
