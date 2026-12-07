@@ -263,7 +263,7 @@ function traceLoad() {
   const seq = ++t.seq;
   t.loading = true;
   emit();
-  return PDC.api('/api/trace?run=' + encodeURIComponent(t.run || 'last')).then((j) => {
+  return PDC.api('/api/trace?run=' + encodeURIComponent(t.run || 'latest')).then((j) => {
     if (seq !== t.seq || sid !== S.activeSessionId) return;
     t.loading = false;
     if (j && j._status === 200 && j.ok && j.trace) {

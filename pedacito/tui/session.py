@@ -210,6 +210,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._headless_sent = 0
         self._headless_activity_sent = 0
         self._headless_telemetry = ""
+        # Slash commands piped on stdin while a task waits on a prompt: run
+        # in order once the task finishes (see input._read_headless_answer).
+        self._headless_pending: list[str] = []
         # Security notices already printed in this session (fingerprints and
         # unignored-file keys), so a run does not repeat the same warning.
         self._security_notified: set[str] = set()
@@ -1259,13 +1262,21 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
 
     def _run_headless(self) -> int:
         while not self._quit:
-            line = self._readline()
+            if self._headless_pending:
+                line = self._headless_pending.pop(0)
+            else:
+                line = self._readline()
             if line is None:
                 break
             if not line.strip():
                 continue
             self.handle_line(line)
             self._redraw(force=True)
+        for line in self._headless_pending:
+            self._append(f"not run (session ended before it could start): "
+                         f"{line}", "error")
+        self._headless_pending.clear()
+        self._redraw(force=True)
         return 0
 
     def run(self, initial_task: str = "") -> int:

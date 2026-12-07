@@ -2917,6 +2917,7 @@ function imageGenDialog() {
   ].forEach(([value, text]) => presetSel.appendChild(h('option', { value, text })));
   presetSel.addEventListener('change', () => {
     if (presetSel.value !== 'seamless') return;
+    if (!tileChk.checked) { tileChk.checked = true; paintPreview(); }
     const current = (promptEl.value || '').trim();
     if (current.toLowerCase().indexOf('seamless tileable') >= 0
         || current.toLowerCase().indexOf(seamlessGuidance.toLowerCase()) >= 0) return;
