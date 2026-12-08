@@ -107,7 +107,12 @@ PREVIEW_STORAGE_SHIM = (
     "['localStorage','sessionStorage'].forEach(function(name){"
     "try{void window[name];return}catch(e){}"
     "var store=mem();try{Object.defineProperty(window,name,{configurable:true,"
-    "get:function(){return store}})}catch(e){}});})();</script>"
+    "get:function(){return store}})}catch(e){}});"
+    "var OrigImage=window.Image;if(typeof OrigImage==='function'){"
+    "window.Image=function(w,h){"
+    "var img=arguments.length?new OrigImage(w,h):new OrigImage();"
+    "if(!img.crossOrigin)img.crossOrigin='anonymous';return img};"
+    "window.Image.prototype=OrigImage.prototype}})();</script>"
 )
 _HTML_HEAD_RE = re.compile(rb"<head\b[^>]*>", re.IGNORECASE)
 _HTML_DOCTYPE_RE = re.compile(rb"<!doctype[^>]*>", re.IGNORECASE)

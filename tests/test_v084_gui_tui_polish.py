@@ -372,3 +372,60 @@ def test_status_router_line_says_fallback_when_model2vec_is_missing(
     assert "fallback -> heuristic" in line
     assert "ON (model2vec)" not in line
     assert i18n.t("tui.status.router_pkg_missing", lang="en") in line
+
+
+# --------------------------------------------------------- WP-8422 ---
+
+def test_preview_storage_shim_defaults_image_cross_origin():
+    assert "OrigImage=window.Image" in server.PREVIEW_STORAGE_SHIM
+    assert "crossOrigin='anonymous'" in server.PREVIEW_STORAGE_SHIM
+
+
+def test_trace_latest_populates_top_level_fields_from_nested_trace(
+        gui, monkeypatch):
+    from pedacito import trace_store
+    with core.STATE.lock:
+        core.STATE.root = str(gui.tmp)
+    monkeypatch.setattr(
+        trace_store, "build_execution_trace",
+        lambda *a, **kw: types.SimpleNamespace(
+            run_id="r-42", model="", provider="", started_at=0.0,
+            routing={"model": "m-nested", "provider": "p-nested"},
+            spans=[{"started_at": 1234.5}],
+        ))
+    monkeypatch.setattr(
+        trace_store, "trace_to_dict",
+        lambda t: {
+            "run_id": "",
+            "model": "",
+            "provider": "",
+            "started_at": 0.0,
+            "summary": {"run_id": "r-42", "started_at": 1234.5},
+            "routing": t.routing,
+            "spans": t.spans,
+        })
+    status, data = gui.get("/api/trace?run=latest")
+    assert status == 200
+    assert data["run"] == "r-42"
+    assert data["model"] == "m-nested"
+    assert data["provider"] == "p-nested"
+    assert data["started_at"] == 1234.5
+
+
+def test_post_api_chat_accepts_text_field(gui):
+    status, data = gui.post("/api/chat", {"text": "hello via text"})
+    assert status == 202
+    assert data.get("ok") is True
+
+
+def test_status_formats_model_card_score_on_ten_point_scale(tmp_path):
+    cfg = Config()
+    cfg._card = {"measured": {"overall": 1.0}}
+    out_buf = io.StringIO()
+    with TuiSession(tmp_path, cfg, headless=True,
+                    stdin=io.StringIO("/status\n"), stdout=out_buf) as session:
+        session.run()
+    out = out_buf.getvalue()
+    assert "10.0 / 10" in out
+    assert "1.0 / 10" not in out
+

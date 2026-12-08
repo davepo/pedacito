@@ -2211,7 +2211,10 @@ class CommandsMixin:
                 card = None
         if isinstance(card, dict):
             score = (card.get("measured") or {}).get("overall")
-            score_txt = score if score is not None else "?"
+            if isinstance(score, (int, float)):
+                score_txt = f"{float(score) * 10:.1f}"
+            else:
+                score_txt = "?"
             lines.append(
                 f"  {tr('model_card')}: "
                 + tr("model_card_calibrated", score=score_txt))

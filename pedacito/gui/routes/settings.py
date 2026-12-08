@@ -117,13 +117,24 @@ def _trace(q, body=None):
         Path(root), session_id=session_id, run_id=run_id,
         search=search, kind_filter=kind)
     payload = trace_store.trace_to_dict(trace)
+    summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+    routing = payload.get("routing") if isinstance(payload.get("routing"), dict) else {}
+    spans = payload.get("spans") if isinstance(payload.get("spans"), list) else []
+    first_span = spans[0] if spans and isinstance(spans[0], dict) else {}
+    run_val = payload.get("run_id") or summary.get("run_id") or run_id or ""
+    model_val = (payload.get("model") or summary.get("model")
+                 or routing.get("model") or first_span.get("model") or "")
+    provider_val = (payload.get("provider") or summary.get("provider")
+                    or routing.get("provider") or first_span.get("provider") or "")
+    started_val = (payload.get("started_at") or summary.get("started_at")
+                   or first_span.get("started_at") or 0.0)
     # Top-level aliases of the run's identity, so a consumer reading the
     # envelope does not see an empty trace. `trace` stays nested and unchanged.
     return 200, {"ok": True,
-                 "run": payload.get("run_id"),
-                 "model": payload.get("model"),
-                 "provider": payload.get("provider"),
-                 "started_at": payload.get("started_at"),
+                 "run": run_val,
+                 "model": model_val,
+                 "provider": provider_val,
+                 "started_at": started_val,
                  "trace": payload,
                  "debug_report_ready": True}
 
