@@ -468,7 +468,11 @@ def test_tui_status_router_lines_localize_to_spanish(tmp_path):
         sess.handle_line("/lang es")
         report = sess.status_report()
         assert "enrutador" in report
-        assert "ACTIVO (model2vec)" in report
+        # TUI-10: without model2vec the router really runs heuristic, so the
+        # line must not claim "ACTIVO (model2vec)" next to "paquete ausente".
+        assert "fallback -> heuristic" in report
+        assert "paquete ausente" in report
+        assert "ACTIVO (model2vec)" not in report
         assert "ruta ask" in report
     finally:
         sess.close()

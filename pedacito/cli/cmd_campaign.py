@@ -488,6 +488,11 @@ def _campaign_cmd_plan(args) -> int:
               file=sys.stderr)
         return 2
 
+    # CLI-12: surface the deterministic inferred-cycle breaks instead of
+    # leaving them only in the journal metadata.
+    for warning in (plan.metadata or {}).get("dag_warnings") or []:
+        print(f"campaign plan: warning: {warning}", file=sys.stderr)
+
     if _campaign_json_out(args):
         _campaign_print_json(_campaign_plan_payload(plan, journal))
     else:

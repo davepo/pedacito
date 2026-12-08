@@ -122,7 +122,7 @@ def requirement_titles(task: str, limit: int = 16) -> list[str]:
     # splitting there fragments one coherent change. Explicit bullets,
     # numbered lists, newlines and multiple sentences still split.
     compact = " ".join((task or "").split())
-    bulleted = bool(re.match(r"^\s*(?:[-*]|\d+[.)])\s+", task or ""))
+    bulleted = _is_bulleted(task)
     sentence_breaks = re.findall(r"[.!?](?:\s|$)", compact)
     if (not bulleted and "\n" not in (task or "").rstrip("\n")
             and len(sentence_breaks) <= 1):
