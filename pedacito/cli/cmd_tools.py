@@ -2421,24 +2421,45 @@ def _cmd_doctor_bundle(args, cfg) -> int:
     return 0
 
 
+_PLACEHOLDER_API_KEYS = frozenset((
+    "lm-studio", "ollama", "not-needed", "none", "local", "dummy", "empty",
+))
+
+
+def _is_placeholder_api_key(value) -> bool:
+    """CFG-03: True for the built-in dummy keys local servers expect.
+
+    LM Studio/Ollama accept any bearer token, and Pedacito's own default is
+    ``api_key = "lm-studio"``. Flagging those as an inline secret was pure
+    noise on a file with no secret in it; a real inline key (``sk-...``,
+    ``AIza...``) is still reported.
+    """
+    return str(value or "").strip().strip("\"'").lower() \
+        in _PLACEHOLDER_API_KEYS
+
+
 def _plaintext_key_lint(cfg) -> list[str]:
     """WP-8106: warnings for plaintext inline ``api_key`` values.
 
     A literal key written in the config file (top level or a profile) is a
     secret at rest; ``api_key_env`` (an environment variable) or
     ``api_key_keyring`` (the OS keyring) keep it out of the file. Returns one
-    warning per inline key, naming where it lives.
+    warning per inline key, naming where it lives. CFG-03: the known local
+    placeholders (``lm-studio``, ``ollama``, ``not-needed``, ...) are not
+    secrets and are skipped.
     """
     warns: list[str] = []
     recommend = ("use api_key_env = \"VAR\" (read from the environment) or "
                  "api_key_keyring instead of a literal api_key")
     src = (getattr(cfg, "sources", None) or {}).get("api_key", "default")
     if str(getattr(cfg, "api_key", "") or "") \
-            and not src.startswith("env") and "keyring" not in src:
+            and not src.startswith("env") and "keyring" not in src \
+            and not _is_placeholder_api_key(cfg.api_key):
         warns.append("api_key is stored inline (plaintext) in the config; "
                      + recommend)
     for name, body in (getattr(cfg, "profiles", None) or {}).items():
-        if isinstance(body, dict) and str(body.get("api_key") or ""):
+        if isinstance(body, dict) and str(body.get("api_key") or "") \
+                and not _is_placeholder_api_key(body.get("api_key")):
             warns.append(f"[profiles.{name}] api_key is stored inline "
                          "(plaintext); " + recommend)
     return warns

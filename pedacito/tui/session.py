@@ -32,6 +32,20 @@ SWITCHER_MAX_ROWS = 60
 # How often an open live /diff pane re-reads the working tree while idle.
 DIFF_PANE_REFRESH_S = 2.0
 
+
+class _TuiSignalExit(SystemExit):
+    """TUI-06: a headless session was stopped by SIGTERM/SIGINT.
+
+    Raised from the signal handler so `run()`'s `finally` runs `close()`
+    (which releases `<root>/.pedacito/run.lock`) instead of the process
+    dying mid-`readline` and leaving the lock naming a dead pid.
+    """
+
+    def __init__(self, signum: int):
+        self.signum = int(signum or 0)
+        super().__init__(128 + self.signum)
+
+
 def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
             initial_images: list[dict] | None = None,
             headless: bool = False, stdin=None, stdout=None,
@@ -973,16 +987,32 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._dirty = True
 
     # --- terminal ----------------------------------------------------------
-    def _signal_handler(self, _signum, _frame):
-        # The run loop / task joiner catches KeyboardInterrupt and the
-        # try/finally restores the terminal; restoring here would leave the
-        # session alive with cbreak/alternate-screen already torn down.
-        raise KeyboardInterrupt
+    def _signal_handler(self, signum, _frame):
+        if self.interactive:
+            # The run loop / task joiner catches KeyboardInterrupt and the
+            # try/finally restores the terminal; restoring here would leave the
+            # session alive with cbreak/alternate-screen already torn down.
+            raise KeyboardInterrupt
+        # TUI-06: a headless session (a scripted/CI `pdc tui`, often a child
+        # process) must exit through run()'s finally so close() releases the
+        # project run.lock. Raising here lands in that try/finally; the
+        # handler never does teardown itself (it may hold no locks).
+        self._quit = True
+        try:
+            cancel = getattr(self.client, "cancel", None)
+            if callable(cancel):
+                cancel()
+        except Exception:
+            pass
+        raise _TuiSignalExit(signum)
 
-    def _prepare_terminal(self) -> None:
-        if not self.interactive:
-            return
-        enable_vt_mode(self.stdout)
+    def _install_signal_handlers(self) -> None:
+        """Route SIGINT/SIGTERM through `_signal_handler` (TUI-06).
+
+        Interactive sessions install them with the terminal setup; headless
+        sessions install them at run() start, since they have no alternate
+        screen to restore but still own the process's run lock.
+        """
         for sig in (getattr(signal, "SIGINT", None),
                     getattr(signal, "SIGTERM", None)):
             if sig is None:
@@ -992,6 +1022,27 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 signal.signal(sig, self._signal_handler)
             except (ValueError, OSError, RuntimeError):
                 pass
+
+    def _release_project_lock(self) -> None:
+        """Drop this process's `<root>/.pedacito/run.lock` claim (TUI-06).
+
+        `pdc tui` takes the project lock in the CLI dispatcher before the
+        session starts. A SIGTERM'd headless session used to skip that
+        release, leaving the next run to exit 2 on a lock naming a dead pid.
+        `release_lock` is thread-scoped, so close() (which runs on the same
+        main thread as the dispatcher's acquire) releases exactly that claim;
+        a session that never acquired it is a no-op.
+        """
+        try:
+            workspace.release_lock(self.root)
+        except Exception:
+            pass
+
+    def _prepare_terminal(self) -> None:
+        if not self.interactive:
+            return
+        enable_vt_mode(self.stdout)
+        self._install_signal_handlers()
         self._enter_raw_mode()
         self._terminal_ready = True
         self._write(_ALT_SCREEN_ON)
@@ -1044,6 +1095,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # Restore the process-global broker first: it must never leak even if
         # a later terminal/listener teardown step raises.
         self._restore_permission_handler()
+        # TUI-06: every exit path -- SIGTERM'd headless run included -- hands
+        # the project's run.lock back before the process goes away.
+        self._release_project_lock()
         self._stop_watcher()
         try:
             if self._listener in self.elog.listeners:
@@ -1304,6 +1358,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._running = True
         try:
             self._prepare_terminal()
+            if not self.interactive:
+                # TUI-06: headless sessions skip the terminal setup (and its
+                # handler install) but still need SIGTERM/SIGINT to unwind
+                # through this finally so close() releases the run lock.
+                self._install_signal_handlers()
             self._redraw(force=True)
             task = initial_task or self.initial_task
             if task:
@@ -1312,6 +1371,15 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             if self.interactive:
                 return self._run_interactive()
             return self._run_headless()
+        except _TuiSignalExit as exc:
+            if self.headless:
+                try:
+                    self._append(f"terminated by signal {exc.signum}; "
+                                 "released the project run lock", "error")
+                    self._redraw(force=True)
+                except Exception:
+                    pass
+            raise
         except KeyboardInterrupt:
             if self.headless:
                 self._append("interrupted", "error")

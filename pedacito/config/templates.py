@@ -430,6 +430,10 @@ context_tokens = 8192
 reserve_tokens = 2048
 auto_fit = true
 auto_detect_context = true
+# CFG-02: clamp an explicit context_tokens pin that the local VRAM estimate
+# cannot hold by more than 2x (in memory for this run only; the file is never
+# rewritten). false keeps the pin and prints a warning instead.
+auto_clamp_context = false
 request_max_tokens_cap = 32768
 flat_map_token_budget = 4000
 file_card_line_ranges = true

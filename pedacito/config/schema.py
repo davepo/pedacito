@@ -610,6 +610,12 @@ class Config:
     # API, Lemonade /v1/models, Ollama /api/show). Overrides context_tokens
     # unless you set it explicitly. false = trust your file verbatim.
     auto_detect_context: bool = True
+    # CFG-02: an explicit context_tokens pin the local VRAM estimate cannot
+    # hold by more than 2x is almost always a stale pin copied from another
+    # machine. false keeps the pin and warns; true clamps the EFFECTIVE window
+    # to the estimate for this process only -- config.toml is never rewritten,
+    # so the pin still wins next run if the hardware really changed.
+    auto_clamp_context: bool = False
     # max_tokens sent on generation calls; auto_fit clamps it to the window.
     # 0 omits max_tokens from requests entirely.
     request_max_tokens_cap: int = 32768
@@ -1496,6 +1502,13 @@ _FIELDS = {f.name: f for f in fields(Config)
            if f.name not in ("sources", "profiles", "active_profile",
                              "model_size_bytes", "_hosted_server",
                              "safe_mode")}
+
+# CFG-04: keys a `[profiles.NAME]` body may carry besides the Config fields.
+# `model_size_bytes` is bookkeeping auto_fit fills from the server; a scan or
+# import persists it so a model id with no `*B*` token still resolves a
+# size-based tier before the first calibration. It stays out of the top-level
+# settings so `pdc config` never advertises it as a user knob.
+PROFILE_EXTRA_FIELDS = {"model_size_bytes": int}
 
 
 # Runtime-only fields accepted in a file for forward compatibility but never

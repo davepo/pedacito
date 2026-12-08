@@ -9,6 +9,7 @@ orchestrator`` remains the backwards-compatible facade that delegates
 
 from __future__ import annotations
 
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -98,6 +99,52 @@ from .phases.execute_step import (
     run_investigation_task,
     run_task,
 )
+
+
+# TUI-03: a plain task-mode run whose answer was pure prose ("I updated the
+# header ...") with ZERO edit blocks applied used to fall straight through to
+# "no changes". One bounded retry states the edit protocol before the loop
+# gives up; the task is still free to declare `No changes: <reason>`.
+_PROSE_ONLY_EDIT_RETRY_NOTE = (
+    "### RETRY -- YOUR PREVIOUS REPLY DESCRIBED THE CHANGES IN PROSE\n"
+    "Your previous reply described changes in prose without emitting an edit "
+    "block, so nothing was written. Emit ONLY the SEARCH/REPLACE or create "
+    "edit block(s) now: one block per file, with the file's current text "
+    "quoted exactly in SEARCH (an empty SEARCH creates a new file). Do not "
+    "re-explain the change -- just emit the blocks. If -- and only if -- this "
+    "task genuinely needs no change, write exactly `No changes: <reason>` as "
+    "your first line and emit no blocks.")
+
+# The verbs that name a file-modifying ask (the same family the planner and
+# mode check use, so a task routed here as an edit agrees with them).
+_FILE_EDIT_INTENT_RE = re.compile(
+    r"(?<!\w)(?:replace|create|rewrite|update|add|fix|implement)(?![\w-])",
+    re.IGNORECASE)
+
+
+def _prose_edit_intent(task: str) -> bool:
+    """TUI-03: True when a zero-edit task clearly asked to modify a file.
+
+    Requires an edit verb AND a concrete file target: a bare "fix the bug"
+    with no file named keeps the old "no applied edits" verdict, while
+    "replace the greeting in app.py" earns one spoken-protocol retry.
+    """
+    text = str(task or "")
+    if not text or not _FILE_EDIT_INTENT_RE.search(text):
+        return False
+    try:
+        from .. import verify as _verify_mod
+        if _verify_mod.create_targets(text):
+            return True
+    except Exception:
+        pass
+    try:
+        from .planner import _mode_file_mentions
+        if _mode_file_mentions(text):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 @dataclass
@@ -1101,6 +1148,33 @@ class RunCoordinator:
                     _loop_attr("mark_done", mark_done)(plan_path, task, notify=plan_changed)
                     done += 1
                     continue
+                if (not (getattr(tr, "results", None) or ())
+                        and task != _REMEDIATION_TITLE
+                        and not bool(getattr(tr, "no_change_needed", False))
+                        and _prose_edit_intent(task)):
+                    # TUI-03: the reply answered in prose with zero edit
+                    # blocks while the task names a file edit. That is a
+                    # protocol miss, not (yet) a verdict: one bounded retry
+                    # that spells out the SEARCH/REPLACE form, then the normal
+                    # failure path below. A declared `No changes:` reply is
+                    # exempt -- that is the sanctioned way to refuse.
+                    tries = retried.get(task, 0)
+                    if tries < _MAX_TASK_RETRIES:
+                        retried[task] = tries + 1
+                        retry_note[:] = [_PROSE_ONLY_EDIT_RETRY_NOTE]
+                        print("  [task described the change in prose but "
+                              "emitted no edit block -- retrying once with the "
+                              "edit protocol spelled out]", file=sys.stderr)
+                        workspace.log_event(
+                            root, "prose-only task reply with zero edit "
+                                  "blocks; retrying once", "WARN")
+                        continue
+                    print("  [task again described changes in prose with no "
+                          "edit block; giving up on this task]",
+                          file=sys.stderr)
+                    workspace.log_event(
+                        root, "prose-only task reply twice with zero edit "
+                              "blocks", "ERROR")
                 print(f"  [task produced no applied edits -- {'stopping' if stop_on_fail else 'skipping'}]",
                       file=sys.stderr)
                 workspace.log_event(root, "task produced no applied edits", "ERROR")

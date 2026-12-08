@@ -813,6 +813,9 @@ def _to_scan_entry(m: dict) -> dict:
                    "quant": m.get("quant"),
                    "size_gb": (f"{m['size_bytes'] / (1024 ** 3):.1f}"
                                if m.get("size_bytes") else None),
+                   # CFG-04: exact bytes so the persisted profile size feeds
+                   # the tier and VRAM estimate without a 1-decimal rounding.
+                   "size_bytes": m.get("size_bytes"),
                    "api_key_env": api_key_env,
                    "prompt_cache": m.get("prompt_cache"),
                    "json_mode": m.get("json_mode"),

@@ -90,17 +90,16 @@ def requirement_titles(task: str, limit: int = 16) -> list[str]:
     rides along as background context for every step.
 
     A task that targets a SINGLE file is never split into sentence fragments
-    (BUG-009): its sentences ("Use tmp_path...", "Keep the file under 80
-    lines...") are instructions for that one edit, not separate plan steps.
-    An explicitly BULLETED single-file brief still splits: those markers are
-    the author saying "these are separate requirements" (raise LIMIT ... /
-    keep check() working). Only a genuinely multi-file or multi-deliverable
-    brief fragments into one step per requirement.
+    or one step per bullet (BUG-009, CLI-13): its sentences and bullets
+    ("Use tmp_path...", "Keep the file under 80 lines...") are instructions
+    for that one edit, not separate plan steps. Only an explicit
+    multi-milestone scope ("phase 1 / phase 2", "across three files") or a
+    genuinely multi-file brief fragments into one step per requirement.
 
     The cap matches the requirement ledger's (BUG-203/205/212): a six-step
     ceiling truncated a five-file repair to its head clauses and marked the
     dropped tail done. Sixteen slots hold a realistic multi-file brief."""
-    if len(_distinct_file_mentions(task)) == 1 and not _is_bulleted(task):
+    if _is_one_focused_task(task):
         return []
     # One extra slot: the umbrella clause must not eat a concrete step's
     # place under the cap (the src/main.js step lost to it in BUG-312).
@@ -131,6 +130,34 @@ def requirement_titles(task: str, limit: int = 16) -> list[str]:
     return [text for text, _terms in reqs][:limit]
 
 
+_MULTI_MILESTONE_RE = re.compile(
+    r"(?<!\w)(?:multi[-\s]?step|multi[-\s]?phase|multi[-\s]?milestone|"
+    r"milestones?|phases?|stages?|sprints?|roadmap)(?![\w-])"
+    r"|(?<!\w)(?:across|in|into|over|spanning)\s+"
+    r"(?:three|four|five|six|seven|eight|nine|ten|[3-9]|\d{2,})\s+"
+    r"(?:files|modules)(?![\w-])",
+    re.IGNORECASE)
+
+
+def _multi_milestone(task: str) -> bool:
+    """CLI-13: does the brief itself ask for several milestones/stages?
+
+    Only this explicit scope -- or naming several files -- earns a multi-task
+    split of a single-file/focused brief. A bullet or numbered checklist is
+    NOT one: it is how people write ONE task spec, and turning its bullets
+    into N sequential auto-plan tasks silently multiplied a `pdc ask
+    --task-file` run.
+    """
+    return bool(_MULTI_MILESTONE_RE.search(str(task or "")))
+
+
+def _is_one_focused_task(task: str) -> bool:
+    """CLI-13: the brief targets exactly one file and no explicit multi-
+    milestone scope, so it runs as one cohesive task by default."""
+    return (len(_distinct_file_mentions(task)) == 1
+            and not _multi_milestone(task))
+
+
 def _is_refined_spec(task: str) -> bool:
     """True for the sectioned spec produced by `--refine`.
 
@@ -152,6 +179,12 @@ def should_plan(task: str, idx, cfg) -> bool:
     model does not count as an opt-out -- it measured skill on small probes,
     not window capacity on a five-file task)."""
     if _is_refined_spec(task):
+        return False
+    if _is_one_focused_task(task):
+        # CLI-13: a single-file brief with a bullet/numbered checklist is ONE
+        # task spec, not a multi-milestone goal. Auto-planning it produced one
+        # sequential task per bullet (`pdc ask --task-file` turned a 12-bullet
+        # spec into 12 tasks). `--plan` still forces the planned path.
         return False
     n = int(getattr(cfg, "plan_threshold", 0) or 0)
     try:
@@ -179,10 +212,11 @@ def make_plan(task: str, idx, client, cfg, root: Path
     titles = requirement_titles(task)
     if titles:
         return titles, "requirements"
-    if len(_distinct_file_mentions(task)) == 1 and not _is_bulleted(task):
-        # A single-file task never needs the planner to break it up (BUG-009):
-        # its sentences are one edit, and the planner would fragment them into
-        # sentence steps that re-read and re-write the same file.
+    if len(_distinct_file_mentions(task)) == 1:
+        # A single-file task never needs the planner to break it up (BUG-009,
+        # CLI-13): its sentences and checklist bullets are one edit, and the
+        # planner would fragment them into steps that re-read and re-write the
+        # same file.
         return [task.strip()], "requirements"
     compact = " ".join((task or "").split())
     if (len(compact) <= 220 and not re.search(r"[\n.!?]\s+\S", compact)

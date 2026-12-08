@@ -41,14 +41,25 @@ def _int_or_zero(value) -> int:
         return 0
 
 
+def _gb_to_bytes(value) -> int:
+    """Bytes for a GB/GiB figure written by a scan/profile ("18.2", "18.2 GB")."""
+    try:
+        text = str(value or "").strip().split()[0]
+        gb = float(text)
+    except (TypeError, ValueError, IndexError):
+        return 0
+    return int(gb * (1024 ** 3)) if gb > 0 else 0
+
+
 def _profile_size_bytes(body: dict, card: dict | None = None) -> int:
     """The model's weight size: calibrated card first, then the profile.
 
     A calibrated card records ``measured.size_bytes`` (and older/imported
     cards may carry it at the top level); an imported or scanned profile can
-    carry ``model_size_bytes`` / ``size_bytes`` itself. CFG-01: without this
-    the tier lookup only sees the profile body and a model id with no ``*B*``
-    token (``Inkling-2-Mini``) resolves to no tier at all.
+    carry ``model_size_bytes`` / ``size_bytes`` itself, or the ``size_gb``
+    figure `models scan` writes. CFG-01/CFG-04: without this the tier lookup
+    only sees the profile body and a model id with no ``*B*`` token
+    (``Inkling-2-Mini``) resolves to no tier at all.
     """
     if isinstance(card, dict):
         measured = card.get("measured") or {}
@@ -62,6 +73,10 @@ def _profile_size_bytes(body: dict, card: dict | None = None) -> int:
         size = _int_or_zero(body.get(key))
         if size > 0:
             return size
+    for key in ("model_size_gb", "size_gb", "size_gib"):
+        size = _gb_to_bytes(body.get(key))
+        if size > 0:
+            return size
     return 0
 
 
@@ -72,6 +87,8 @@ def _tier_body(body: dict, size_bytes: int) -> dict:
     if _int_or_zero(body.get("model_size_bytes")) > 0 \
             or _int_or_zero(body.get("size_bytes")) > 0:
         return body
+    # `_guess_tier` reads model_size_bytes/size_bytes only; a body that kept
+    # only the scan's `size_gb` gets the byte count added for the lookup.
     sized = dict(body)
     sized["size_bytes"] = size_bytes
     return sized
