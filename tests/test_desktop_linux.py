@@ -10,6 +10,7 @@ suppression, the clipboard bridge, and the server's clean fallback notices.
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -52,6 +53,47 @@ def test_desktop_available_missing_pyside6(monkeypatch):
     ok, reason = desktop_mod.desktop_available()
     assert ok is False
     assert "PySide6" in reason and 'pedacito[desktop]' in reason
+
+
+# ------------------------------------ QtWebEngine GPU/SIGTRAP environment guard
+
+def test_linux_qtwebengine_env_disables_gpu_and_preserves_user_flags(monkeypatch):
+    monkeypatch.delenv("PEDACITO_DESKTOP_GPU", raising=False)
+    monkeypatch.setenv("QTWEBENGINE_CHROMIUM_FLAGS",
+                       "--enable-features=VaapiVideoDecoder --user-flag")
+    desktop_mod._configure_qtwebengine_env("linux")
+    assert os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] == (
+        "--enable-features=VaapiVideoDecoder --user-flag "
+        "--disable-gpu --disable-gpu-compositing")
+
+    # Idempotent: a second call must not duplicate either flag.
+    desktop_mod._configure_qtwebengine_env("linux")
+    flags = os.environ["QTWEBENGINE_CHROMIUM_FLAGS"].split()
+    assert flags.count("--disable-gpu") == 1
+    assert flags.count("--disable-gpu-compositing") == 1
+
+
+def test_linux_qtwebengine_env_opt_out_skips_gpu_flags(monkeypatch):
+    monkeypatch.setenv("PEDACITO_DESKTOP_GPU", "1")
+    monkeypatch.setenv("QTWEBENGINE_CHROMIUM_FLAGS", "--user-flag")
+    desktop_mod._configure_qtwebengine_env("linux")
+    assert os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] == "--user-flag"
+
+
+def test_linux_qtwebengine_env_respects_enable_gpu_flag(monkeypatch):
+    monkeypatch.delenv("PEDACITO_DESKTOP_GPU", raising=False)
+    monkeypatch.setenv("QTWEBENGINE_CHROMIUM_FLAGS", "--enable-gpu")
+    desktop_mod._configure_qtwebengine_env("linux")
+    assert os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] == "--enable-gpu"
+
+
+def test_non_linux_qtwebengine_env_untouched(monkeypatch):
+    monkeypatch.delenv("PEDACITO_DESKTOP_GPU", raising=False)
+    for plat in ("win32", "darwin"):
+        monkeypatch.setenv("QTWEBENGINE_CHROMIUM_FLAGS", "--user-flag")
+        desktop_mod._configure_qtwebengine_env(plat)
+        assert os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] == "--user-flag"
+        monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS")
 
 
 # -------------------------------------------------- server.py clean stderr notice

@@ -874,6 +874,44 @@ def _make_shutdown_bridge() -> Any:
 
 # --- Tier 1: the native PySide6 shell ------------------------------------------
 
+# Chromium flags that keep QtWebEngine off the GPU on Linux: its compositor can
+# abort the whole process with an eglDupNativeFenceFDANDROID SIGTRAP when the
+# local LLM has saturated VRAM, and leaving the GPU free also gives the model
+# the full VRAM budget.
+_QT_GPU_DISABLE_FLAGS = ("--disable-gpu", "--disable-gpu-compositing")
+_QT_GPU_OPTOUT_VALUES = ("1", "true", "yes")
+
+
+def _configure_qtwebengine_env(platform: str | None = None) -> None:
+    """Keep QtWebEngine off the GPU on Linux unless explicitly opted out.
+
+    Chromium's GPU compositor can fail ``eglDupNativeFenceFDANDROID`` with
+    error=-1 (notably AMD Mesa/ROCm under heavy VRAM load from a local LLM) and
+    abort the entire ``pdc gui`` process with SIGTRAP. Disabling the GPU for the
+    embedded browser both avoids that crash and keeps all VRAM available to the
+    model. An existing ``QTWEBENGINE_CHROMIUM_FLAGS`` value is preserved; set
+    ``PEDACITO_DESKTOP_GPU=1`` (or include ``--enable-gpu`` yourself) to opt out.
+    Non-Linux platforms are untouched.
+    """
+    plat = (platform or sys.platform).lower()
+    if not plat.startswith("linux"):
+        return
+    if os.environ.get("PEDACITO_DESKTOP_GPU", "").strip().lower() \
+            in _QT_GPU_OPTOUT_VALUES:
+        return
+    current = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+    tokens = current.split()
+    if "--enable-gpu" in tokens:
+        return
+    missing = [flag for flag in _QT_GPU_DISABLE_FLAGS if flag not in tokens]
+    if not missing:
+        return
+    updated = current.rstrip()
+    for flag in missing:
+        updated = f"{updated} {flag}" if updated else flag
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = updated
+
+
 def _ensure_qapplication() -> Any:
     """The running QApplication (created on first use)."""
     from PySide6.QtWidgets import QApplication
@@ -894,6 +932,9 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
     global _LAST_LAUNCH_ERROR, _SHUTDOWN_BRIDGE, _QT_MAIN_THREAD
     _SHUTDOWN_BRIDGE = None
     _QT_MAIN_THREAD = None
+    # Must run before PySide6/QtWebEngine is imported (it reads the env at
+    # module load) and before QApplication exists.
+    _configure_qtwebengine_env()
     try:
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QIcon

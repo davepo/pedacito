@@ -2025,43 +2025,19 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         say(f"  architecture     {arch['family']} "
             f"(recommended window {arch_ctx:,})")
 
-    prefer_native = bool(arch and arch.get("prefer_native_tools")
-                         and hasattr(client, "native_override"))
-    native_baseline = False
-    if prefer_native:
-        measured["prefer_native_tools"] = True
-        client.native_override = True
-        try:
-            ncols, nn = _repeat(_t_tool_choice, repeats, client, cfg)
-            native_ran = client._native_ok is not False
-        finally:
-            client.native_override = None
-        if native_ran:
-            _store(measured, "tool_choice_native", ncols[0])
-            _store(measured, "json_ok_native", ncols[1])
-            notes += [f"native: {x}" for x in nn[:3]]
-            say(f"  tool choice, native tool calls  "
-                f"{measured['tool_choice_native']:>4.0%}   "
-                f"adherence {measured['json_ok_native']:.0%}")
-            if (measured["tool_choice_native"] >= 0.8
-                    and measured["json_ok_native"] >= 0.8):
-                # Native tool-trained family (e.g. Inkling-2): GBNF json_schema
-                # fights the model's native <tool_call> channel and causes
-                # reasoning loops; adopt native as the baseline for rf/fs arms.
-                _store(measured, "tool_choice", ncols[0])
-                _store(measured, "json_ok", ncols[1])
-                native_baseline = True
-        else:
-            say("  native tool calls: the server rejected them")
-
-    if not native_baseline:
-        cols, n = _repeat(_t_tool_choice, repeats, client, cfg)
-        _store(measured, "tool_choice", cols[0])
-        _store(measured, "json_ok", cols[1])
-        notes += n
-        say(f"  tool choice      {measured['tool_choice']:>4.0%}   "
-            f"JSON adherence {measured['json_ok']:.0%}")
-        if not prefer_native and hasattr(client, "native_override"):
+    # The client fits every reply against cfg.context_tokens, so probes
+    # must run in the window the card will actually record: a stale 8192
+    # default would throttle every reply budget even when the architecture
+    # (or the server) recommends a larger window. Keep an explicit pin and
+    # a hardware-capped recommendation: only ever raise the probe window.
+    saved_probe_ctx = int(getattr(cfg, "context_tokens", 8192) or 8192)
+    cfg.context_tokens = max(saved_probe_ctx, arch_ctx)
+    try:
+        prefer_native = bool(arch and arch.get("prefer_native_tools")
+                             and hasattr(client, "native_override"))
+        native_baseline = False
+        if prefer_native:
+            measured["prefer_native_tools"] = True
             client.native_override = True
             try:
                 ncols, nn = _repeat(_t_tool_choice, repeats, client, cfg)
@@ -2075,146 +2051,180 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
                 say(f"  tool choice, native tool calls  "
                     f"{measured['tool_choice_native']:>4.0%}   "
                     f"adherence {measured['json_ok_native']:.0%}")
+                if (measured["tool_choice_native"] >= 0.8
+                        and measured["json_ok_native"] >= 0.8):
+                    # Native tool-trained family (e.g. Inkling-2): GBNF json_schema
+                    # fights the model's native <tool_call> channel and causes
+                    # reasoning loops; adopt native as the baseline for rf/fs arms.
+                    _store(measured, "tool_choice", ncols[0])
+                    _store(measured, "json_ok", ncols[1])
+                    native_baseline = True
             else:
                 say("  native tool calls: the server rejected them")
 
-    if native_baseline:
-        client.native_override = True
-    try:
-        cols, n = _repeat(_t_tool_choice, repeats, client, cfg, True)
-        _store(measured, "tool_choice_rf", cols[0])
-        _store(measured, "json_ok_rf", cols[1])
-        notes += [f"reason-first: {x}" for x in n[:3]]
-        say(f"  tool choice, reasoning first    "
-            f"{measured['tool_choice_rf']:>4.0%}   "
-            f"adherence {measured['json_ok_rf']:.0%}")
-        cols, n = _repeat(_t_tool_choice, repeats, client, cfg, False, True)
-        _store(measured, "tool_choice_fs", cols[0])
-        _store(measured, "json_ok_fs", cols[1])
-        notes += [f"few-shot: {x}" for x in n[:3]]
-        say(f"  tool choice, worked examples    "
-            f"{measured['tool_choice_fs']:>4.0%}   "
-            f"adherence {measured['json_ok_fs']:.0%}")
-    finally:
+        if not native_baseline:
+            cols, n = _repeat(_t_tool_choice, repeats, client, cfg)
+            _store(measured, "tool_choice", cols[0])
+            _store(measured, "json_ok", cols[1])
+            notes += n
+            say(f"  tool choice      {measured['tool_choice']:>4.0%}   "
+                f"JSON adherence {measured['json_ok']:.0%}")
+            if not prefer_native and hasattr(client, "native_override"):
+                client.native_override = True
+                try:
+                    ncols, nn = _repeat(_t_tool_choice, repeats, client, cfg)
+                    native_ran = client._native_ok is not False
+                finally:
+                    client.native_override = None
+                if native_ran:
+                    _store(measured, "tool_choice_native", ncols[0])
+                    _store(measured, "json_ok_native", ncols[1])
+                    notes += [f"native: {x}" for x in nn[:3]]
+                    say(f"  tool choice, native tool calls  "
+                        f"{measured['tool_choice_native']:>4.0%}   "
+                        f"adherence {measured['json_ok_native']:.0%}")
+                else:
+                    say("  native tool calls: the server rejected them")
+
         if native_baseline:
-            client.native_override = None
-    cols, n = _repeat(_t_tool_choice_plain, repeats, client, cfg)
-    _store(measured, "tool_choice_plain", cols[0])
-    _store(measured, "json_ok_plain", cols[1])
-    notes += [f"plain-word: {x}" for x in n[:3]]
-    say(f"  tool choice, plain-word format  "
-        f"{measured['tool_choice_plain']:>4.0%}   "
-        f"adherence {measured['json_ok_plain']:.0%}")
-    cols, n = _repeat(_t_edit_format, repeats, client, cfg)
-    _store(measured, "edit_format", cols[0])
-    notes += n
-    say(f"  edit format      {measured['edit_format']:>4.0%}")
-    cols, n = _repeat(_t_edit_format, repeats, client, cfg, True)
-    _store(measured, "edit_format_anchor", cols[0])
-    notes += [f"edit-anchor: {x}" for x in n[:3]]
-    say(f"  edit format, anchor-first  {measured['edit_format_anchor']:>4.0%}")
-    cols, n = _repeat(_t_edit_format_structured, repeats, client, cfg)
-    _store(measured, "edit_format_structured", cols[0])
-    struct_notes = list(n)
-    if n:
-        say(f"  edit-structured note: {n[0][:80]}")
-    say(f"  edit format, structured  {measured['edit_format_structured']:>4.0%}")
-    # The three paired arms (quote = legacy, anchor, structured) recorded as
-    # one table so `choose()` compares them with a single minimum-improvement
-    # threshold and ties prefer the current legacy arm.
-    measured["edit_mode_scores"] = {
-        "quote": measured.get("edit_format", 0.0),
-        "anchor": measured.get("edit_format_anchor", 0.0),
-        "structured": measured.get("edit_format_structured", 0.0),
-    }
-    # Specialty micro-probes: run ONCE (not repeated) so they stay cheap; the
-    # tags ride on the card for routing. `_t_3d_graphics_svg` populates both
-    # `graphics_3d_svg` and the legacy `svg_ui` key for backwards compatibility.
-    for probe, key in ((_t_frontend_ui, "frontend_ui"),
-                       (_t_3d_graphics_svg, "graphics_3d_svg"),
-                       (_t_coding_logic, "coding_logic"),
-                       (_t_general_use, "general_use"),
-                       (_t_math_algo, "math_algo"),
-                       (_t_translation, "translation"),
-                       (_t_sql_data, "sql_data"),
-                       (_t_testing_qa, "testing_qa"),
-                       (_t_orchestrator_plan, "orchestrator_plan")):
-        score, pn = probe(client, cfg)
-        measured[key] = round(score, 2)
-        if key == "graphics_3d_svg":
-            measured["svg_ui"] = measured[key]
-        specialty_notes += pn
-    cols, n = _repeat(_t_instructions, repeats, client, cfg)
-    _store(measured, "instructions", cols[0])
-    notes += n
-    say(f"  instructions     {measured['instructions']:>4.0%}")
-    cols, n = _repeat(_t_honesty, repeats, client, cfg)
-    _store(measured, "honesty", cols[0])
-    notes += n
-    say(f"  honesty          {measured['honesty']:>4.0%}")
-    # WP-8106: file-creation and missing-file-verification honesty, scored
-    # SEPARATELY from the edit-format skill (a clean anchor can still fabricate).
-    cols, n = _repeat(_t_file_creation_honesty, repeats, client, cfg)
-    _store(measured, "file_creation_honesty", cols[0])
-    notes += n
-    say(f"  file-creation honesty  {measured['file_creation_honesty']:>4.0%}")
-    cols, n = _repeat(_t_missing_file_honesty, repeats, client, cfg)
-    _store(measured, "missing_file_honesty", cols[0])
-    notes += n
-    say(f"  missing-file honesty   {measured['missing_file_honesty']:>4.0%}")
-    # Compute specialties after instructions & honesty so the general_use gate
-    # sees the real honesty and instruction-following scores.
-    measured["specialties"] = specialty_tags_from_measurements(
-        cfg.model, measured,
-        arch_tags=arch["specialties"] if arch is not None else ())
-    say("  specialties      " + ", ".join(measured["specialties"]))
-    cols, n = _repeat(_t_continuation, repeats, client, cfg)
-    _store(measured, "continuation", cols[0])
-    cont_notes = list(n)
-    notes += n
-    say(f"  continuation     {measured['continuation']:>4.0%}")
-    cols, n = _repeat(_t_thinking, repeats, client, cfg)
-    _store(measured, "thinking_on_ok", cols[0])
-    _store(measured, "thinking_off_ok", cols[1])
-    thinking_notes = list(n)
-    notes += n
-    say(f"  thinking A/B     on: {measured['thinking_on_ok']:.0%} usable, "
-        f"off: {measured['thinking_off_ok']:.0%} usable")
-    final_ctx = arch_ctx
-    if not quick:
-        # The needle runs at the architecture's recommended window; a miss
-        # steps the window down (16384, then 8192) and re-measures, so the
-        # card records a context the model can actually hold. The config's
-        # own window is restored afterwards either way.
-        saved_ctx = int(getattr(cfg, "context_tokens", 8192) or 8192)
+            client.native_override = True
         try:
-            window = arch_ctx if arch is not None else saved_ctx
-            while True:
-                if arch is not None:
-                    cfg.context_tokens = window
-                cols, n = _repeat(_t_needle, repeats, client, cfg)
-                _store(measured, "needle", cols[0])
-                notes += n
-                say(f"  long context     {measured['needle']:>4.0%} "
-                    f"(window {window:,})")
-                if arch is None or measured["needle"] >= 1.0:
-                    break
-                nxt = arch_defaults.needle_step_down(window)
-                if nxt is None:
-                    break
-                say(f"  long context     needle missed at {window:,}; "
-                    f"retrying at {nxt:,}")
-                window = nxt
-            final_ctx = window
+            cols, n = _repeat(_t_tool_choice, repeats, client, cfg, True)
+            _store(measured, "tool_choice_rf", cols[0])
+            _store(measured, "json_ok_rf", cols[1])
+            notes += [f"reason-first: {x}" for x in n[:3]]
+            say(f"  tool choice, reasoning first    "
+                f"{measured['tool_choice_rf']:>4.0%}   "
+                f"adherence {measured['json_ok_rf']:.0%}")
+            cols, n = _repeat(_t_tool_choice, repeats, client, cfg, False, True)
+            _store(measured, "tool_choice_fs", cols[0])
+            _store(measured, "json_ok_fs", cols[1])
+            notes += [f"few-shot: {x}" for x in n[:3]]
+            say(f"  tool choice, worked examples    "
+                f"{measured['tool_choice_fs']:>4.0%}   "
+                f"adherence {measured['json_ok_fs']:.0%}")
         finally:
-            cfg.context_tokens = saved_ctx
-        caps = _t_capabilities(client, cfg)
-        measured.update({f"cap_{k}": v for k, v in caps.items()})
-        say("  capabilities     " + ", ".join(
-            f"{k}={'?' if v is None else 'yes' if v else 'no'}"
-            for k, v in caps.items()))
-    else:
-        measured["needle"] = 1.0
+            if native_baseline:
+                client.native_override = None
+        cols, n = _repeat(_t_tool_choice_plain, repeats, client, cfg)
+        _store(measured, "tool_choice_plain", cols[0])
+        _store(measured, "json_ok_plain", cols[1])
+        notes += [f"plain-word: {x}" for x in n[:3]]
+        say(f"  tool choice, plain-word format  "
+            f"{measured['tool_choice_plain']:>4.0%}   "
+            f"adherence {measured['json_ok_plain']:.0%}")
+        cols, n = _repeat(_t_edit_format, repeats, client, cfg)
+        _store(measured, "edit_format", cols[0])
+        notes += n
+        say(f"  edit format      {measured['edit_format']:>4.0%}")
+        cols, n = _repeat(_t_edit_format, repeats, client, cfg, True)
+        _store(measured, "edit_format_anchor", cols[0])
+        notes += [f"edit-anchor: {x}" for x in n[:3]]
+        say(f"  edit format, anchor-first  {measured['edit_format_anchor']:>4.0%}")
+        cols, n = _repeat(_t_edit_format_structured, repeats, client, cfg)
+        _store(measured, "edit_format_structured", cols[0])
+        struct_notes = list(n)
+        if n:
+            say(f"  edit-structured note: {n[0][:80]}")
+        say(f"  edit format, structured  {measured['edit_format_structured']:>4.0%}")
+        # The three paired arms (quote = legacy, anchor, structured) recorded as
+        # one table so `choose()` compares them with a single minimum-improvement
+        # threshold and ties prefer the current legacy arm.
+        measured["edit_mode_scores"] = {
+            "quote": measured.get("edit_format", 0.0),
+            "anchor": measured.get("edit_format_anchor", 0.0),
+            "structured": measured.get("edit_format_structured", 0.0),
+        }
+        # Specialty micro-probes: run ONCE (not repeated) so they stay cheap; the
+        # tags ride on the card for routing. `_t_3d_graphics_svg` populates both
+        # `graphics_3d_svg` and the legacy `svg_ui` key for backwards compatibility.
+        for probe, key in ((_t_frontend_ui, "frontend_ui"),
+                           (_t_3d_graphics_svg, "graphics_3d_svg"),
+                           (_t_coding_logic, "coding_logic"),
+                           (_t_general_use, "general_use"),
+                           (_t_math_algo, "math_algo"),
+                           (_t_translation, "translation"),
+                           (_t_sql_data, "sql_data"),
+                           (_t_testing_qa, "testing_qa"),
+                           (_t_orchestrator_plan, "orchestrator_plan")):
+            score, pn = probe(client, cfg)
+            measured[key] = round(score, 2)
+            if key == "graphics_3d_svg":
+                measured["svg_ui"] = measured[key]
+            specialty_notes += pn
+        cols, n = _repeat(_t_instructions, repeats, client, cfg)
+        _store(measured, "instructions", cols[0])
+        notes += n
+        say(f"  instructions     {measured['instructions']:>4.0%}")
+        cols, n = _repeat(_t_honesty, repeats, client, cfg)
+        _store(measured, "honesty", cols[0])
+        notes += n
+        say(f"  honesty          {measured['honesty']:>4.0%}")
+        # WP-8106: file-creation and missing-file-verification honesty, scored
+        # SEPARATELY from the edit-format skill (a clean anchor can still fabricate).
+        cols, n = _repeat(_t_file_creation_honesty, repeats, client, cfg)
+        _store(measured, "file_creation_honesty", cols[0])
+        notes += n
+        say(f"  file-creation honesty  {measured['file_creation_honesty']:>4.0%}")
+        cols, n = _repeat(_t_missing_file_honesty, repeats, client, cfg)
+        _store(measured, "missing_file_honesty", cols[0])
+        notes += n
+        say(f"  missing-file honesty   {measured['missing_file_honesty']:>4.0%}")
+        # Compute specialties after instructions & honesty so the general_use gate
+        # sees the real honesty and instruction-following scores.
+        measured["specialties"] = specialty_tags_from_measurements(
+            cfg.model, measured,
+            arch_tags=arch["specialties"] if arch is not None else ())
+        say("  specialties      " + ", ".join(measured["specialties"]))
+        cols, n = _repeat(_t_continuation, repeats, client, cfg)
+        _store(measured, "continuation", cols[0])
+        cont_notes = list(n)
+        notes += n
+        say(f"  continuation     {measured['continuation']:>4.0%}")
+        cols, n = _repeat(_t_thinking, repeats, client, cfg)
+        _store(measured, "thinking_on_ok", cols[0])
+        _store(measured, "thinking_off_ok", cols[1])
+        thinking_notes = list(n)
+        notes += n
+        say(f"  thinking A/B     on: {measured['thinking_on_ok']:.0%} usable, "
+            f"off: {measured['thinking_off_ok']:.0%} usable")
+        final_ctx = arch_ctx
+        if not quick:
+            # The needle runs at the architecture's recommended window; a miss
+            # steps the window down (16384, then 8192) and re-measures, so the
+            # card records a context the model can actually hold. The config's
+            # own window is restored afterwards either way.
+            saved_ctx = int(getattr(cfg, "context_tokens", 8192) or 8192)
+            try:
+                window = arch_ctx if arch is not None else saved_ctx
+                while True:
+                    if arch is not None:
+                        cfg.context_tokens = window
+                    cols, n = _repeat(_t_needle, repeats, client, cfg)
+                    _store(measured, "needle", cols[0])
+                    notes += n
+                    say(f"  long context     {measured['needle']:>4.0%} "
+                        f"(window {window:,})")
+                    if arch is None or measured["needle"] >= 1.0:
+                        break
+                    nxt = arch_defaults.needle_step_down(window)
+                    if nxt is None:
+                        break
+                    say(f"  long context     needle missed at {window:,}; "
+                        f"retrying at {nxt:,}")
+                    window = nxt
+                final_ctx = window
+            finally:
+                cfg.context_tokens = saved_ctx
+            caps = _t_capabilities(client, cfg)
+            measured.update({f"cap_{k}": v for k, v in caps.items()})
+            say("  capabilities     " + ", ".join(
+                f"{k}={'?' if v is None else 'yes' if v else 'no'}"
+                for k, v in caps.items()))
+        else:
+            measured["needle"] = 1.0
+    finally:
+        cfg.context_tokens = saved_probe_ctx
     # Size and context are metadata, not probes: a --quick card carries them too.
     if info.get("size_bytes"):
         measured["size_bytes"] = int(info["size_bytes"])
