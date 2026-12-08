@@ -132,6 +132,22 @@ _CHAT_PROTOTYPES: dict[str, tuple[str, ...]] = {
         "escribe el código ahora",
         "refactoriza esta función",
         "actualiza la documentación",
+        # RTR-01: concrete feature/level/component additions are edit
+        # requests, not planning or open-ended "auto" asks. These bilingual
+        # prototypes keep a new floor, enemy, level or component above the
+        # 0.65 routing threshold instead of falling back to the heuristic.
+        "add a third floor with dart traps and pressure plates",
+        "add another floor with traps and two pressure plates",
+        "add a new enemy type and weapon pickup",
+        "add a new level with moving platforms",
+        "implement a new level with moving platforms",
+        "add a new component to the existing feature",
+        "agrega un tercer piso con trampas de dardos y placas de presión",
+        "agrega otro piso con trampas y dos placas de presión",
+        "agrega un nuevo tipo de enemigo y objeto",
+        "agrega un nuevo nivel con plataformas móviles",
+        "implementa un nuevo nivel con plataformas móviles",
+        "agrega un nuevo componente a la función existente",
     ),
     "auto": (
         "you decide what to do",
