@@ -134,6 +134,7 @@ __all__ = [
     "scrub",
     "security_status",
     "select_command_external_rw_paths",
+    "set_active_grant_providers",
     "set_permission_handler",
     "ssrf_error",
     "suggest_shell_pattern",
@@ -1304,14 +1305,38 @@ class SessionPermissionBroker:
 
 _hook = None
 _hook_lock = threading.Lock()
+_external_write_roots_provider: Callable[[], Any] | None = None
+_local_service_ports_provider: Callable[[], Any] | None = None
+
+
+def set_active_grant_providers(
+    *,
+    external_write_roots: Callable[[], Any] | None = None,
+    local_service_ports: Callable[[], Any] | None = None,
+) -> None:
+    """Register callables returning active session external-write roots and
+    local-service ports for the currently installed global permission handler.
+    Automatically cleared when `set_permission_handler(None)` (or a different
+    handler) is installed."""
+    global _external_write_roots_provider, _local_service_ports_provider
+    with _hook_lock:
+        _external_write_roots_provider = external_write_roots
+        _local_service_ports_provider = local_service_ports
 
 
 def install_permission_hook(hook) -> None:
     """Activate the live broker: `hook(info) -> (allowed: bool, message: str)`
     is called for every gated action and BLOCKS until the user decides (the
     GUI installs its own hook here; only the GUI server should)."""
-    global _hook
+    global _hook, _external_write_roots_provider, _local_service_ports_provider
     with _hook_lock:
+        try:
+            changed = (hook != _hook)
+        except Exception:
+            changed = (hook is not _hook)
+        if hook is None or changed:
+            _external_write_roots_provider = None
+            _local_service_ports_provider = None
         _hook = hook
 
 
@@ -2048,15 +2073,64 @@ def _external_write_grant_matches(key: str, granted_key: str) -> bool:
     return _external_read_grant_matches(key, granted_key)
 
 
+def _filter_external_write_roots(raw_roots) -> tuple[Path, ...]:
+    """Defense-in-depth filter: keep only absolute, resolved paths that are
+    not overly broad or on the host-denylist, deduplicated and sorted."""
+    out: dict[str, Path] = {}
+    for entry in (raw_roots or ()):
+        if entry is None:
+            continue
+        try:
+            p = entry if isinstance(entry, Path) else Path(str(entry).strip())
+            if not str(p).strip() or not p.is_absolute():
+                continue
+            if is_external_always_allow_blocked(p)[0]:
+                continue
+            resolved = p.resolve()
+            if is_external_always_allow_blocked(resolved)[0]:
+                continue
+            out[resolved.as_posix()] = resolved
+        except (OSError, ValueError, TypeError):
+            continue
+    return tuple(sorted(out.values(), key=lambda p: p.as_posix()))
+
+
+def _filter_local_service_ports(raw_ports) -> tuple[int, ...]:
+    """Defense-in-depth filter: keep only valid TCP port ints in 1..65535."""
+    ports: set[int] = set()
+    for port in (raw_ports or ()):
+        if (isinstance(port, int) and not isinstance(port, bool)
+                and 1 <= port <= 65535):
+            ports.add(port)
+    return tuple(sorted(ports))
+
+
 def active_external_write_roots() -> tuple[Path, ...]:
     """Session-granted external write folders (non-broad, non-denylisted) from
-    the active session's permission broker, for WP-8502b to pass into OS
-    sandbox bind-mounts."""
+    the active session's permission broker or installed global permission
+    handler, for WP-8502b to pass into OS sandbox bind-mounts."""
     sess = session_ctx.current_session()
     broker = getattr(sess, "permission_broker", None) if sess is not None else None
     if broker is not None and hasattr(broker, "active_external_write_roots"):
         try:
-            return broker.active_external_write_roots()
+            return _filter_external_write_roots(
+                broker.active_external_write_roots())
+        except Exception:
+            return ()
+    with _hook_lock:
+        handler = _hook
+        provider = _external_write_roots_provider
+    if handler is None:
+        return ()
+    if callable(provider):
+        try:
+            return _filter_external_write_roots(provider())
+        except Exception:
+            return ()
+    attr = getattr(handler, "active_external_write_roots", None)
+    if callable(attr):
+        try:
+            return _filter_external_write_roots(attr())
         except Exception:
             return ()
     return ()
@@ -2064,14 +2138,32 @@ def active_external_write_roots() -> tuple[Path, ...]:
 
 def active_local_service_ports() -> tuple[int, ...]:
     """Deduplicated, sorted loopback ports granted to `CAT_LOCAL_SERVICE`
-    commands by the active session's permission broker (empty with no session
-    or no broker). Mirrors `SessionPermissionBroker.active_local_service_ports`
-    for callers that only hold the module (WP-8502b)."""
+    commands by the active session's permission broker or installed global
+    permission handler (empty with no session or handler). Mirrors
+    `SessionPermissionBroker.active_local_service_ports` for callers that only
+    hold the module (WP-8502b)."""
     sess = session_ctx.current_session()
     broker = getattr(sess, "permission_broker", None) if sess is not None else None
     if broker is not None and hasattr(broker, "active_local_service_ports"):
         try:
-            return broker.active_local_service_ports()
+            return _filter_local_service_ports(
+                broker.active_local_service_ports())
+        except Exception:
+            return ()
+    with _hook_lock:
+        handler = _hook
+        provider = _local_service_ports_provider
+    if handler is None:
+        return ()
+    if callable(provider):
+        try:
+            return _filter_local_service_ports(provider())
+        except Exception:
+            return ()
+    attr = getattr(handler, "active_local_service_ports", None)
+    if callable(attr):
+        try:
+            return _filter_local_service_ports(attr())
         except Exception:
             return ()
     return ()

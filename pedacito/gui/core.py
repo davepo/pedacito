@@ -693,6 +693,49 @@ def _external_read_covered(run_allow, session_allow, key: str) -> bool:
     return False
 
 
+def _external_write_covered(run_allow, session_allow, key: str) -> bool:
+    """True when `key` (a resolved external file path or folder) is covered by
+    an `allow_run`/`allow_session` grant for `CAT_EXTERNAL_WRITE`. Overly broad
+    or host-denylisted granted roots never prefix-match."""
+    if not key:
+        return False
+    for grp in (run_allow, session_allow):
+        for cat, k in grp:
+            if cat != security.CAT_EXTERNAL_WRITE:
+                continue
+            if security._external_write_grant_matches(key, k):
+                return True
+    return False
+
+
+def _taint_quarantined(capability: str, detail: str = "") -> bool:
+    """True when the active session turn is taint-quarantined for `capability`."""
+    try:
+        from .. import taint
+        quarantined, _reason = taint.quarantine_gate(capability, detail or "")
+        return bool(quarantined)
+    except Exception:
+        return False
+
+
+def _is_external_write_blocked(key: str, target_path: str = "",
+                               flagged: bool = False) -> bool:
+    """True when an external write target or folder must not be cached or
+    persisted as an Always-Allow / session-folder grant."""
+    if flagged:
+        return True
+    for candidate in (key, target_path):
+        text = str(candidate or "").strip()
+        if not text:
+            continue
+        try:
+            if security.is_external_always_allow_blocked(Path(text))[0]:
+                return True
+        except (OSError, ValueError):
+            return True
+    return False
+
+
 class State:
     """Everything held between HTTP requests (one active session/project)."""
 
@@ -809,6 +852,8 @@ class State:
         # "Always Allow" for categories without a config knob (sensitive
         # file paths): remembered for the life of this GUI process.
         self.session_allow: set[tuple[str, str]] = set()
+        # Loopback ports approved for `CAT_LOCAL_SERVICE` commands this session.
+        self.local_service_ports: set[int] = set()
 
         self.steer_queue: queue.Queue[str] = queue.Queue()
         self._qid = 0
@@ -891,9 +936,10 @@ class State:
             if same_root:
                 return
             # A project switch must not leak session/run grants -- especially
-            # external-read directory grants -- into the newly opened folder.
+            # external-read/write directory grants -- into the newly opened folder.
             self.session_allow.clear()
             self.run_allow.clear()
+            self.local_service_ports.clear()
             self.threads = {r["id"]: r for r in records}
             if records:
                 self._attach_thread(records[0])
@@ -2049,6 +2095,39 @@ class State:
             logger.debug("Could not dispatch completed-job notification: %s", exc)
             pass
 
+    def _record_local_service_ports(self, ports) -> None:
+        with self.lock:
+            for port in (ports or ()):
+                if (isinstance(port, int) and not isinstance(port, bool)
+                        and 1 <= port <= 65535):
+                    self.local_service_ports.add(port)
+
+    def active_local_service_ports(self) -> tuple[int, ...]:
+        with self.lock:
+            return tuple(sorted(self.local_service_ports))
+
+    def active_external_write_roots(self) -> tuple[Path, ...]:
+        out: dict[str, Path] = {}
+        with self.lock:
+            grants = list(self.run_allow) + list(self.session_allow)
+        for cat, k in grants:
+            if cat != security.CAT_EXTERNAL_WRITE:
+                continue
+            text = str(k or "").strip()
+            if not text:
+                continue
+            try:
+                p = Path(text)
+                if not p.is_absolute():
+                    continue
+                if security.is_external_always_allow_blocked(p)[0]:
+                    continue
+                resolved = p.resolve()
+                out[resolved.as_posix()] = resolved
+            except (OSError, ValueError):
+                continue
+        return tuple(sorted(out.values(), key=lambda p: p.as_posix()))
+
     def request_permission(self, info: dict) -> tuple[bool, str]:
         """The broker hook (installed into `pedacito.security`). Blocks the
         calling worker thread until the user answers the GUI modal.
@@ -2059,13 +2138,44 @@ class State:
         category = str(info.get("category") or "")
         key = str(info.get("key") or info.get("detail") or "")
         setting_key = str(info.get("setting_key") or "")
+        diff_preview = str(info.get("diff_preview") or "")[:4000]
+        target_path = str(info.get("target_path") or "")
+        always_allow_blocked = bool(info.get("always_allow_blocked"))
+        always_allow_block_reason = str(
+            info.get("always_allow_block_reason") or "")
+        service_cli = str(info.get("service_cli") or "")
+        _raw_ports = info.get("service_ports")
+        if isinstance(_raw_ports, int):
+            _raw_ports = (_raw_ports,)
+        service_ports = tuple(
+            int(p) for p in (_raw_ports or ())
+            if isinstance(p, int) and not isinstance(p, bool)
+            and 1 <= int(p) <= 65535
+        )
         with self.lock:
-            if (category, key) in self.run_allow \
-                    or (category, key) in self.session_allow:
-                return True, ""
-            if category == security.CAT_EXTERNAL_READ and _external_read_covered(
-                    self.run_allow, self.session_allow, key):
-                return True, ""
+            if category == security.CAT_EXTERNAL_WRITE:
+                check_target = target_path or key
+                if not _taint_quarantined("external_write", check_target):
+                    if (not always_allow_blocked
+                            and ((category, key) in self.run_allow
+                                 or (category, key) in self.session_allow
+                                 or _external_write_covered(
+                                     self.run_allow, self.session_allow,
+                                     check_target))):
+                        return True, ""
+            elif category == security.CAT_LOCAL_SERVICE:
+                if ((category, key) in self.run_allow
+                        or (category, key) in self.session_allow):
+                    if not _taint_quarantined("local_service", key):
+                        self._record_local_service_ports(service_ports)
+                        return True, ""
+            else:
+                if (category, key) in self.run_allow \
+                        or (category, key) in self.session_allow:
+                    return True, ""
+                if category == security.CAT_EXTERNAL_READ and _external_read_covered(
+                        self.run_allow, self.session_allow, key):
+                    return True, ""
             self._perm_seq += 1
             pid = f"perm-{self._perm_seq}"
             req = {"id": pid, "session_id": self.session_id, "category": category,
@@ -2076,7 +2186,13 @@ class State:
                    "setting_key": setting_key,
                    "suggested_pattern": str(info.get("suggested_pattern") or ""),
                    "project_root": str(info.get("project_root") or ""),
-                   "key": key, "created_at": time.time()}
+                   "key": key, "created_at": time.time(),
+                   "diff_preview": diff_preview,
+                   "target_path": target_path,
+                   "always_allow_blocked": always_allow_blocked,
+                   "always_allow_block_reason": always_allow_block_reason,
+                   "service_ports": list(service_ports),
+                   "service_cli": service_cli}
             slot = {"event": threading.Event(), "decision": "", "req": req}
             slot_key = (self.session_id, pid)
             self._perm_slots[slot_key] = slot
@@ -2096,25 +2212,63 @@ class State:
             self._perm_slots.pop(slot_key, None)
             self._refresh_pending_locked()
         if decision == "allow_once":
+            if category == security.CAT_LOCAL_SERVICE:
+                self._record_local_service_ports(service_ports)
             self.bus.publish("status")
             return True, ""
-        if decision == "allow_run":
-            with self.lock:
-                self.run_allow.add((category, key))
+        if decision in ("allow_run", "allow_session"):
+            if category == security.CAT_EXTERNAL_WRITE:
+                if not _is_external_write_blocked(
+                        key, target_path, always_allow_blocked):
+                    with self.lock:
+                        if decision == "allow_session":
+                            self.session_allow.add((category, key))
+                        else:
+                            self.run_allow.add((category, key))
+            elif category == security.CAT_LOCAL_SERVICE:
+                with self.lock:
+                    if decision == "allow_session":
+                        self.session_allow.add((category, key))
+                    else:
+                        self.run_allow.add((category, key))
+                self._record_local_service_ports(service_ports)
+            else:
+                with self.lock:
+                    if decision == "allow_session":
+                        self.session_allow.add((category, key))
+                    else:
+                        self.run_allow.add((category, key))
             self.bus.publish("status")
             return True, ""
         if decision == "allow_always":
-            self._always_allow(category, key, setting_key)
-            if category == security.CAT_EXTERNAL_READ:
-                # Persist the resolved external directory root as an
-                # Always-Allow for this project (overly broad roots are
-                # refused by save_trusted_external_root). The live session
-                # grant is recorded either way, so this run proceeds.
-                try:
-                    security.save_trusted_external_root(
-                        str(req.get("project_root") or ""), Path(key))
-                except (OSError, ValueError):
-                    pass
+            if category == security.CAT_EXTERNAL_WRITE:
+                if not _is_external_write_blocked(
+                        key, target_path, always_allow_blocked):
+                    with self.lock:
+                        self.session_allow.add((category, key))
+                    try:
+                        security.save_trusted_external_write_root(
+                            str(req.get("project_root") or ""), Path(key))
+                    except (OSError, ValueError):
+                        pass
+            elif category == security.CAT_LOCAL_SERVICE:
+                # Never persist CAT_LOCAL_SERVICE into broad shell rules;
+                # scope to exact session key and record approved ports.
+                with self.lock:
+                    self.session_allow.add((category, key))
+                self._record_local_service_ports(service_ports)
+            else:
+                self._always_allow(category, key, setting_key)
+                if category == security.CAT_EXTERNAL_READ:
+                    # Persist the resolved external directory root as an
+                    # Always-Allow for this project (overly broad roots are
+                    # refused by save_trusted_external_root). The live session
+                    # grant is recorded either way, so this run proceeds.
+                    try:
+                        security.save_trusted_external_root(
+                            str(req.get("project_root") or ""), Path(key))
+                    except (OSError, ValueError):
+                        pass
             self.bus.publish("status")
             return True, ""
         if decision == "allow_project":
@@ -2138,6 +2292,15 @@ class State:
         `setting_key` (the web tools set `enable_web`); otherwise the knob
         comes from the category table. Categories without a knob (a specific
         sensitive file) are remembered for the GUI session."""
+        if category == security.CAT_EXTERNAL_WRITE:
+            if not _is_external_write_blocked(key):
+                with self.lock:
+                    self.session_allow.add((category, key))
+            return
+        if category == security.CAT_LOCAL_SERVICE:
+            with self.lock:
+                self.session_allow.add((category, key))
+            return
         setting = setting_key or {security.CAT_WEB: "allow_fetch",
                                   security.CAT_SHELL: "allow_shell",
                                   security.CAT_PACKAGE_INSTALL:
@@ -3172,6 +3335,14 @@ def _gui_permission_hook(info: dict) -> tuple[bool, str]:
     return STATE.request_permission(info)
 
 
+_gui_permission_hook.active_external_write_roots = (
+    lambda: STATE.active_external_write_roots()
+)
+_gui_permission_hook.active_local_service_ports = (
+    lambda: STATE.active_local_service_ports()
+)
+
+
 def install_permission_broker() -> None:
     """Route gated tool calls (web fetch, package install, unapproved shell
     command, sensitive file read) into the page: the worker thread parks in
@@ -3180,6 +3351,10 @@ def install_permission_broker() -> None:
     hook, so headless runs keep their historical "disabled in config"
     errors instead of waiting on a human who is not there."""
     security.install_permission_hook(_gui_permission_hook)
+    security.set_active_grant_providers(
+        external_write_roots=lambda: STATE.active_external_write_roots(),
+        local_service_ports=lambda: STATE.active_local_service_ports(),
+    )
 
 
 def uninstall_permission_broker() -> None:

@@ -1780,11 +1780,11 @@ COMMAND_SPECS = [
         arg(("--port",), type=int, default=0),
         arg(("--no-open",), dest="open_browser", action="store_false"),
         arg(("--browser",), dest="browser_only", action="store_true",
-            help="open the legacy browser GUI even when the "
-                 "native desktop shell is installed"),
+            help="open the standard browser GUI even when the "
+                 "native PySide6 desktop shell is installed"),
         arg(("--desktop",), dest="desktop", action="store_true",
             help="request the native PySide6 desktop shell "
-                 "(falls back to the browser GUI if unavailable)"),
+                 "(falls back to the standard browser GUI if unavailable)"),
         arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
     ]},
     {"name": "image", "help": t_("cli.cmd.image"), "args": [

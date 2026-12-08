@@ -1,4 +1,4 @@
-"""WP-8304: the PySide6 desktop shell, its 3-tier launch ladder, and lazy-import contract.
+"""WP-8304 / WP-8503: the PySide6 desktop shell, its 2-tier launch model, and lazy-import contract.
 
 The desktop shell (`pedacito.gui.desktop`) wraps the loopback web GUI in a
 native PySide6 (QtWebEngine) window with native file/folder pickers,
@@ -561,7 +561,7 @@ def test_apply_desktop_file_name_noop_without_setter():
 
 
 
-# --- 3-tier launch ladder ------------------------------------------------------
+# --- 2-tier launch ladder ------------------------------------------------------
 
 class _DummyServer:
     def serve_forever(self):
@@ -572,6 +572,16 @@ class _DummyServer:
 
     def server_close(self):
         return None
+
+
+def test_app_mode_helpers_are_retired():
+    from pedacito.gui import desktop
+
+    assert not hasattr(desktop, "find_app_mode_browser")
+    assert not hasattr(desktop, "launch_app_mode")
+    assert not hasattr(desktop, "_is_loopback_url")
+    assert "find_app_mode_browser" not in desktop.__all__
+    assert "launch_app_mode" not in desktop.__all__
 
 
 def test_tier1_launch_uses_native_shell(monkeypatch):
@@ -601,124 +611,30 @@ def test_launch_desktop_tier1_native(monkeypatch):
                         lambda *a, **k: "started")
     result = desktop.launch_desktop(_DummyServer(), "http://127.0.0.1:9999")
     assert result == {"tier": 1, "native": True, "opened": True,
-                      "blocking": True, "reason": "", "browser": None}
+                      "blocking": True, "reason": ""}
 
 
-def test_tier2_find_app_mode_browser_linux(monkeypatch):
-    from pedacito.gui import desktop
-
-    monkeypatch.setattr(desktop.sys, "platform", "linux")
-    monkeypatch.setattr(desktop.shutil, "which",
-                        lambda name: "/usr/bin/chromium"
-                        if name == "chromium" else None)
-    assert desktop.find_app_mode_browser() == "/usr/bin/chromium"
-
-
-def test_tier2_find_app_mode_browser_none(monkeypatch):
-    from pedacito.gui import desktop
-
-    monkeypatch.setattr(desktop.sys, "platform", "linux")
-    monkeypatch.setattr(desktop.shutil, "which", lambda name: None)
-    assert desktop.find_app_mode_browser() is None
-
-
-def test_tier2_find_app_mode_browser_macos(monkeypatch):
-    from pedacito.gui import desktop
-
-    monkeypatch.setattr(desktop.sys, "platform", "darwin")
-
-    def fake_isfile(path):
-        return path == "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-
-    monkeypatch.setattr(desktop.os.path, "isfile", fake_isfile)
-    assert desktop.find_app_mode_browser() == \
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-
-
-def test_tier2_launch_app_mode_shell_false(monkeypatch):
-    from pedacito.gui import desktop
-
-    spawned: list[tuple] = []
-
-    class _FakePopen:
-        def __init__(self, argv, **kwargs):
-            spawned.append((argv, kwargs))
-
-    monkeypatch.setattr(desktop.subprocess, "Popen", _FakePopen)
-    assert desktop.launch_app_mode("http://127.0.0.1:8756/",
-                                   browser="/usr/bin/chromium") is True
-    argv, kwargs = spawned[0]
-    assert argv == ["/usr/bin/chromium", "--app=http://127.0.0.1:8756/"]
-    assert kwargs["shell"] is False
-
-
-def test_tier2_launch_app_mode_no_browser(monkeypatch):
-    from pedacito.gui import desktop
-
-    monkeypatch.setattr(desktop, "find_app_mode_browser", lambda: None)
-    assert desktop.launch_app_mode("http://127.0.0.1:8756/") is False
-
-
-def test_tier2_launch_app_mode_refuses_non_loopback_url(monkeypatch):
-    from pedacito.gui import desktop
-
-    spawned: list[tuple] = []
-    monkeypatch.setattr(desktop.subprocess, "Popen",
-                        lambda *a, **k: spawned.append((a, k)))
-    for url in ("http://example.com/", "https://192.168.1.10:8756/",
-                "file:///etc/passwd", "javascript:alert(1)", "",
-                "http://127.0.0.1.evil.example/"):
-        assert desktop.launch_app_mode(url, browser="/usr/bin/chromium") is False
-    assert spawned == []
-
-
-def test_is_loopback_url_accepts_loopback_hosts():
-    from pedacito.gui import desktop
-
-    for url in ("http://127.0.0.1:8756/", "http://localhost:8756/",
-                "https://[::1]:8756/", "HTTP://127.0.0.1:8756/x"):
-        assert desktop._is_loopback_url(url) is True, url
-    for url in ("http://example.com/", "ftp://127.0.0.1/", "not a url",
-                "http://[::2]/"):
-        assert desktop._is_loopback_url(url) is False, url
-
-
-def test_launch_desktop_tier2_app_mode(monkeypatch):
+def test_launch_desktop_tier2_no_pyside6(monkeypatch):
     from pedacito.gui import desktop
 
     monkeypatch.setattr(desktop, "desktop_available",
                         lambda: (False, "PySide6 not installed"))
-    monkeypatch.setattr(desktop, "find_app_mode_browser",
-                        lambda: "/usr/bin/chromium")
-    monkeypatch.setattr(desktop, "launch_app_mode",
-                        lambda url, browser=None: True)
     result = desktop.launch_desktop(_DummyServer(), "http://127.0.0.1:9999")
-    assert result == {"tier": 2, "native": False, "opened": True,
-                      "blocking": False, "reason": "", "browser": "/usr/bin/chromium"}
+    assert result == {
+        "tier": 2, "native": False, "opened": False,
+        "blocking": False, "reason": "PySide6 not installed",
+    }
 
 
-def test_launch_desktop_tier3_no_browser(monkeypatch):
-    from pedacito.gui import desktop
-
-    monkeypatch.setattr(desktop, "desktop_available",
-                        lambda: (False, "PySide6 not installed"))
-    monkeypatch.setattr(desktop, "find_app_mode_browser", lambda: None)
-    result = desktop.launch_desktop(_DummyServer(), "http://127.0.0.1:9999")
-    assert result["tier"] == 3
-    assert result["native"] is False
-    assert result["opened"] is False
-    assert result["blocking"] is False
-    assert "PySide6" in result["reason"]
-
-
-def test_launch_desktop_tier3_explicit_browser(monkeypatch):
+def test_launch_desktop_tier2_explicit_browser(monkeypatch):
     from pedacito.gui import desktop
 
     result = desktop.launch_desktop(_DummyServer(), "http://127.0.0.1:9999",
                                     browser_only=True)
-    assert result["tier"] == 3
-    assert result["opened"] is False
-    assert result["reason"] == "explicit --browser"
+    assert result == {
+        "tier": 2, "native": False, "opened": False,
+        "blocking": False, "reason": "explicit --browser",
+    }
 
 
 def test_launch_desktop_tier1_failed_falls_through(monkeypatch):
@@ -728,10 +644,11 @@ def test_launch_desktop_tier1_failed_falls_through(monkeypatch):
     monkeypatch.setattr(desktop, "launch", lambda *a, **k: "failed")
     monkeypatch.setattr(desktop, "last_launch_error",
                         lambda: "Qt failed to initialise")
-    monkeypatch.setattr(desktop, "find_app_mode_browser", lambda: None)
     result = desktop.launch_desktop(_DummyServer(), "http://127.0.0.1:9999")
-    assert result["tier"] == 3
-    assert result["reason"] == "Qt failed to initialise"
+    assert result == {
+        "tier": 2, "native": False, "opened": False,
+        "blocking": False, "reason": "Qt failed to initialise",
+    }
 
 
 # --- pywebview retirement ------------------------------------------------------

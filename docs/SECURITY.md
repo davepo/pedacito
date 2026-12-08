@@ -219,9 +219,10 @@ or `..` path read-only from disk — the file slice, a directory listing, a file
 grep — and never add the external folder to `.pedacito/index.db`. The read is authorised
 only when the target falls under a trusted root:
 
-- **`allowed_read_roots`** (your user config, or a trusted project config) names
-  directories the model may read without a per-file prompt. It is an `EXEC_FIELDS`
-  setting, so an untrusted `.pedacito.toml` cannot grant out-of-tree reads.
+- **`allowed_read_roots`** (in your user `config.toml` or `--config`) names
+  directories the model may read without a per-file prompt. It is a **user-only**
+  setting (`USER_ONLY_FIELDS`): a repository's `.pedacito.toml` can never set it,
+  even after `pedacito trust`.
 - **The Permission Broker.** With the GUI/TUI/RPC live, a first read outside the project
   pauses for your answer. "Allow for This Run" scopes the grant to the resolved external
   directory, so further files under that folder do not re-prompt; "Always Allow" persists
@@ -234,7 +235,43 @@ Even inside an approved root the usual guards stay in force: `security.is_sensit
 still blocks `.env`, keys and credential files (they keep their own human approval), and
 `realpath()` symlink containment is enforced — a symlink inside an approved folder that
 points outside it is never followed. Writes, edits, moves, deletes, renames and codemods
-remain strictly confined to the project root regardless of `allowed_read_roots`.
+stay outside `allowed_read_roots` (external writes go through their own diff-gated broker
+and `allowed_write_roots` below).
+
+### Diff-gated external writes & Host Denylist
+
+Editing a host-app configuration file outside the project root goes through
+`CAT_EXTERNAL_WRITE`, which is in `NEVER_AUTO_APPROVE_CATEGORIES` (never silently
+auto-approved, even under `auto-safe` or `auto-classified`):
+
+- **User-only boundary (`USER_ONLY_FIELDS`).** Both `allowed_read_roots` and
+  `allowed_write_roots` are stripped unconditionally from any project `.pedacito.toml`
+  by `loader._drop_user_only`, even after `pedacito trust`. Pre-approved external write
+  folders come only from your user `config.toml`, `--config`, or an interactive
+  Always-Allow answer stored per-project in your user state directory
+  (`external_write_roots.json`).
+- **Diff-gated prompts.** Before writing outside the project, Pedacito resolves the
+  target and its parent directory with `realpath()` + Windows junction checks, scans
+  the proposed content with the union secret scrubber (refusing any secret), and computes
+  a scrubbed unified before/after diff. In the GUI, TUI, and RPC, the prompt shows the
+  exact `target_path` and diff with four choices: **Allow This Edit** (`allow_once`),
+  **Allow Folder for Session** (`allow_session`), **Always Allow Folder** (`allow_always`),
+  or **Deny & Redirect** (`deny`).
+- **Hard-blocked Host Denylist (`is_host_denylisted`).** Credential and keychain stores
+  (`~/.ssh`, `~/.aws`, `~/.gnupg`, macOS Keychains, Linux keyrings, Windows Credential
+  Manager/Vault, `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.config/gh`,
+  `~/.config/pedacito`), shell/PowerShell startup profiles (`~/.bashrc`, `~/.zshrc`,
+  `profile.ps1`, etc.), critical system directories/files (`/etc/sudoers`, `/usr`,
+  `/bin`, `C:/Windows`), and overly broad roots (`/`, `~`, drive roots, UNC share roots)
+  are permanently blocked from `Always Allow`, session-folder caching, and pre-approval.
+  UI prompts hide/disable Always Allow on denylisted paths and show the block reason.
+- **Taint quarantine.** When the active turn is taint-quarantined (`taint.quarantine_gate`),
+  cached folder grants and `allowed_write_roots` never auto-approve an external write.
+- **External `/undo` preimage backups.** Every approved external write first records an
+  atomic preimage backup under `USER_STATE_DIR/external_backups/` (capturing the original
+  bytes, or recording that the file is new so `/undo` deletes it). If the backup fails,
+  the write fails closed. `/undo` (CLI, TUI, and GUI Restore) reverts the latest external
+  edit alongside the project checkpoint.
 
 ### Writes are guarded
 
@@ -296,9 +333,11 @@ own. These settings are ignored from a project file until you read it and run
   file cannot auto-start the daemon or raise/lower the concurrency cap.
 - Anything that widens where data can go: `fetch_allowed_hosts`,
   `browser_eval_hosts`, `shell_allowlist`.
-- Read-boundary widening: `allowed_read_roots`. A project file cannot grant
-  read-only access to an out-of-tree directory; the workspace
-  `workspace_roots` / `workspace_manifest` follow the same rule.
+- Read/write-boundary widening (`USER_ONLY_FIELDS`): `allowed_read_roots` and
+  `allowed_write_roots` are **user-only** — they are stripped from any project
+  `.pedacito.toml` unconditionally, even after `pedacito trust`, and are honoured only
+  from your user `config.toml` or `--config`. Workspace `workspace_roots` and
+  `workspace_manifest` remain `EXEC_FIELDS` trust-gated.
 
 Editing a trusted file revokes the approval. Harmless settings from the same
 file still apply, and these fields stay honoured from your user config, from
@@ -470,6 +509,26 @@ strictly additive, so this fallback is weaker than `bwrap` in three ways, and
 
 Choose `sandbox_strict = true` when a run must not proceed unless `bwrap` or another
 full backend is active.
+
+### Local service bridging & dynamic OS sandbox scoping
+
+Commands that talk to a local host service or admin CLI (such as `lemonade`, `ollama`,
+`lms`, `docker`, `podman`, `systemctl`, `nginx`, `caddy`, `launchctl`, `brew services`,
+or an explicit `localhost:<port>` / `127.0.0.1:<port>` / `[::1]:<port>` reference) go
+through two dynamic guards:
+
+- **`CAT_LOCAL_SERVICE` broker gate.** Detected via `detect_local_service_target`
+  (unwrapping `env`/`sudo`/`timeout`/`bash -c` prefixes) and listed in
+  `NEVER_AUTO_APPROVE_CATEGORIES`. Prompts in the GUI, TUI, and RPC show the exact
+  `service_cli` and `service_ports` (`localhost:<port>`), offer **Allow Once** or
+  **Allow for Session** (never persisted to broad shell rules, never wildcarded as
+  `local_service:*`), and always re-prompt when the turn is taint-quarantined.
+- **Dynamic bind-mounts & loopback port scoping.** For each approved command,
+  `select_command_external_rw_paths` binds only the approved external-write directories
+  actually referenced by that command's argv (filtered against broad/denylisted roots,
+  and omitted in `read-only` sandbox mode), while `sandbox.wrap` bridges only the
+  approved `allowed_loopback_ports` inside the OS sandbox (keeping broad network off
+  when `sandbox_network = false`).
 
 ### Sandbox mode and `approval_policy` compose independently
 

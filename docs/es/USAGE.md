@@ -126,8 +126,10 @@ adicionales, así que funciona sin conexión. Ejecuta el mismo motor que los com
 - **Changes** muestra las ediciones propuestas como código antiguo y nuevo lado a lado, con
   aceptar, rechazar o editar a mano por archivo.
 - Los diálogos **Permission requested** pausan una ejecución cuando el modelo pide acceso web,
-  la instalación de un paquete, un comando de shell no aprobado o un archivo sensible.
-  Consulta [Seguridad y confianza](SECURITY.md).
+  la instalación de un paquete, un comando de shell no aprobado, un archivo sensible, una
+  escritura externa (con diff, ruta exacta y copia previa para `/undo`) o acceso a un
+  servicio local (CLI acotada y puertos `localhost:<port>`). Consulta
+  [Seguridad y confianza](SECURITY.md).
 - **Settings** edita tus perfiles, cada ajuste, el asistente Auto-Tune, los servidores
   MCP con nombre y el archivo de configuración sin procesar, sin borrar tus comentarios.
 - **Benchmarks** ejecuta los ocho proyectos de diagnóstico (incluidos
@@ -182,7 +184,7 @@ comandos. Ejecuta `pedacito <command> --help` para ver cada opción.
 | `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--scope project\|user] [--prompt TEXT \| --from-chat] [--dry-run] [--json]` | Modo creador: escribe un paquete validado de skill, comando, hook o codemod, y lo audita y evalúa antes de recargarlo. Ver [Modo creador y create-skill](#modo-creador-y-create-skill) |
 | `pedacito package eval NAME_OR_PATH [--offline \| --live] [--tasks ID ...] [--json]` | Alias de `pedacito pkg`: evalúa el costo en prompt y los disparadores de un paquete (ver [Diagnóstico de skills y evaluación de paquetes](SKILLS_AND_TOOLS.md#diagnóstico-de-skills-y-evaluación-de-paquetes)) |
 | `pedacito campaign plan\|approve\|run\|resume\|status\|list\|report\|self-check [OBJETIVO\|ID_CAMPAÑA]` | Campañas de varios paquetes de trabajo con aprobación previa. `plan` construye el DAG de WP (dependencias, bloqueos mutex, niveles, comandos de prueba) y guarda un diario sin aprobar en `.pedacito/campaigns/`; `approve` lo desbloquea; `run` ejecuta a través de `CampaignRunner`; `status` y `report` muestran los puntos de control por WP, el ledger de gasto y tiempo y el informe de traspaso. `--channels NOMBRE` envía alertas de puerta, fallo y finalización; `--allow-unsafe-self-edit` es necesario para una autocampaña editable en su sitio. Guía completa: [CAMPAIGNS.md](CAMPAIGNS.md) |
-| `pedacito gui [PROJECT]` | Abre el panel de control en el navegador (o el shell de escritorio nativo PySide6 cuando `pedacito[desktop]` está instalado; `--browser` fuerza el navegador, `--desktop` solicita el shell) |
+| `pedacito gui [PROJECT]` | Lanzamiento en 2 niveles: abre el shell de escritorio nativo PySide6 cuando `pedacito[desktop]` está instalado (Nivel 1), o el panel de control en el navegador predeterminado (Nivel 2; `--browser` fuerza el navegador, `--desktop` solicita el shell, `--no-open` solo imprime la URL) |
 | `pedacito setup [--offline BUNDLE_DIR] [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]` | Asistente guiado de primera ejecución: inspecciona el hardware (etiquetando la VRAM desconocida como `"unknown"`), recomienda modelos `tiny`/`small`/`medium` sin conexión, ejecuta `models pull`/`serve` con consentimiento, escribe la configuración, autocalibra y ejecuta una prueba rápida opcional. `--offline` verifica primero un paquete, no descubre servidores, omite pull/serve/calibración y fija `check_for_updates = false` y `auto_refresh_model_catalog = false` para cero llamadas de red |
 | `pedacito bundle create OUT_DIR [--include-wheels] [--json]` | Crea un paquete sin conexión: documentación, idiomas EN/ES, metadatos de gramáticas de parsers, metadatos de paquetes de prompts/modelos y wheels locales opcionales, con un `bundle-manifest.json` SHA-256 |
 | `pedacito bundle verify BUNDLE_DIR [--json]` | Verifica el esquema, la contención de rutas, el rechazo de enlaces simbólicos/junctions, el conjunto de archivos y cada digest SHA-256. Sale con 0 si es válido y 1 si no |
@@ -1326,8 +1328,33 @@ El pie se actualiza después de cada llamada al modelo y evento: un
 **Burn Rate** (tasa de consumo de tokens) del turno y de la sesión, `Speed: 44.2 tok/s (avg 41.8 tok/s)`,
 la tasa de aciertos de caché KV, la cuenta de pliegues y `Active: <profile> [<role>/<specialty>]` con `$cost`
 cuando hay precios. `pedacito tui` registra el intermediario de permisos en vivo, de modo que una herramienta MCP
-no confiable, la lectura de un archivo sensible o un comando de shell preguntan en la barra de prompt:
-`y` permite una vez, `a` permite esa clave durante la sesión, `n` deniega.
+no confiable, la lectura de un archivo sensible, una escritura externa, un comando de servicio local
+o un comando de shell preguntan en la barra de prompt: `y` permite una vez, `s` (o `a`) permite en
+la sesión, `w` permite siempre una carpeta externa elegible y `n` deniega.
+
+#### Ediciones externas del host, `/undo` y servicios locales
+
+Cuando una tarea interactiva necesita editar un archivo de configuración fuera del proyecto
+(o hablar con un demonio local como Lemonade u Ollama):
+
+- **Escrituras externas por diff (`CAT_EXTERNAL_WRITE`).** Los avisos en GUI, TUI y RPC
+  muestran la ruta de destino resuelta y un diff unificado antes/después depurado. Elige
+  **Permitir esta edición** (`allow_once`), **Permitir carpeta en esta sesión**
+  (`allow_session`), **Permitir carpeta siempre** (`allow_always` — guardado por proyecto en
+  el estado de usuario, nunca en `.pedacito.toml`) o **Denegar y redirigir**. Tanto
+  `allowed_read_roots` como `allowed_write_roots` son **solo de usuario** (`USER_ONLY_FIELDS`)
+  y se ignoran en el `.pedacito.toml` de un repositorio.
+- **Lista de denegación del host.** Los almacenes de credenciales (`~/.ssh`, `~/.aws`,
+  `~/.gnupg`, llaveros del SO, `~/.config/pedacito`), perfiles de inicio de shell/PowerShell,
+  directorios del sistema (`/etc/sudoers`, `/usr`, `C:/Windows`) y raíces amplias (`/`, `~`,
+  raíces de unidad) quedan bloqueados para Permitir siempre, caché en sesión y preaprobación.
+- **Respaldos externos para `/undo`.** Cada escritura externa aprobada guarda antes su
+  imagen previa en `USER_STATE_DIR/external_backups/` (fallando cerrado si no puede). `/undo`
+  (CLI, TUI y Restaurar en GUI) revierte la última edición externa junto con el checkpoint.
+- **Puentes a servicios locales (`CAT_LOCAL_SERVICE`).** Los comandos dirigidos a CLIs locales
+  (`lemonade`, `ollama`, `docker`, etc.) o `localhost:<port>` piden confirmación mostrando la
+  CLI y los puertos exactos, puenteando solo esos puertos loopback y las carpetas de escritura
+  referenciadas dentro del sandbox del SO. Consulta [Seguridad y confianza](SECURITY.md).
 
 Comandos slash: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
 `/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,

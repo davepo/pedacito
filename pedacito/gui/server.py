@@ -894,10 +894,10 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
     """Start the GUI server; block until Ctrl-C or the page's Exit button.
     `project` (and `profile`) open that folder as soon as the server is up.
 
-    Unless `browser_only` is set, the 3-tier desktop launch ladder is attempted
-    (`pedacito.gui.desktop.launch_desktop`): a native PySide6 shell when
-    `pedacito[desktop]` is installed, else a frameless app-mode browser when a
-    Chromium-family browser is found, else the legacy default-browser GUI.
+    Unless `browser_only` is set, the 2-tier desktop launch ladder is attempted
+    (`pedacito.gui.desktop.launch_desktop`): Tier 1 opens the native PySide6
+    shell when `pedacito[desktop]` is installed; Tier 2 falls back to the
+    default system browser (`webbrowser.open`).
     """
     global _RUN_ARGS, DESKTOP_ACTIVE
     srv = create_server(port)
@@ -928,7 +928,7 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
             finally:
                 DESKTOP_ACTIVE = False
         except Exception as exc:
-            desktop_result = {"tier": 3, "native": False, "opened": False,
+            desktop_result = {"tier": 2, "native": False, "opened": False,
                               "blocking": False, "reason": str(exc)}
     if desktop_result is not None and desktop_result.get("blocking") \
             and desktop_result.get("opened"):
@@ -939,12 +939,8 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         uninstall_tee(originals)
         STATE.bus.close()
         return
-    if desktop_result is not None:
-        if desktop_result.get("opened"):
-            # Tier 2: the app-mode browser is already open.
-            open_browser = False
-        elif desktop_result.get("reason"):
-            print(_desktop_notice(desktop_result["reason"]), file=sys.stderr)
+    if desktop_result is not None and desktop_result.get("reason"):
+        print(_desktop_notice(desktop_result["reason"]), file=sys.stderr)
     if open_browser:
         try:
             webbrowser.open(url)

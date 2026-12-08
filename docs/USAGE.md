@@ -126,8 +126,10 @@ dependencies, so it works offline. It runs the same engine as the commands.
 - **Changes** show proposed edits as old and new code side by side, with
   per-file accept, reject, or hand edits.
 - **Permission requested** dialogs pause a run when the model asks for web
-  access, a package install, an unapproved shell command, or a sensitive file.
-  See [Safety and trust](SECURITY.md).
+  access, a package install, an unapproved shell command, a sensitive file, an
+  external file write (diff-gated, with target path, before/after diff, and
+  preimage backup for `/undo`), or local service access (scoped CLI and exact
+  `localhost:<port>` loopback bridging). See [Safety and trust](SECURITY.md).
 - **Settings** edits your profiles, every setting, the Auto-Tune wizard, named
   MCP servers, and the raw config file, without deleting your comments.
 - **Benchmarks** runs the eight diagnostic projects (including `sqlite_ledger_cli`
@@ -180,7 +182,7 @@ commands. Run `pedacito <command> --help` for every flag.
 | `pedacito audit [PROJECT] [--offline] [--fix ID ...] [--severity LEVEL] [--max-cost USD] [--max-minutes M] [--json]` | Security review: a deterministic pre-scan (`--offline` makes zero model calls), then the multi-agent security-review DAG. `--fix` applies only the selected findings, inside an isolated git worktree. See [Security audit with pdc audit](#security-audit-with-pdc-audit) |
 | `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--scope project\|user] [--prompt TEXT \| --from-chat] [--dry-run] [--json]` | Creator Mode: write a validated skill, command, hook or codemod package, then audit and evaluate it before reload. See [Creator Mode and create-skill](#creator-mode-and-create-skill) |
 | `pedacito package eval NAME_OR_PATH [--offline \| --live] [--tasks ID ...] [--json]` | Alias of `pedacito pkg`: benchmark a package's prompt cost and trigger behaviour (see [Skill doctor and package eval](SKILLS_AND_TOOLS.md#skill-doctor-and-package-eval)) |
-| `pedacito gui [PROJECT]` | Open the browser control panel (or the native PySide6 desktop shell when `pedacito[desktop]` is installed; `--browser` forces the browser, `--desktop` requests the shell) |
+| `pedacito gui [PROJECT]` | 2-tier launch: open the native PySide6 desktop shell when `pedacito[desktop]` is installed (Tier 1), or fall back to the default browser control panel (Tier 2; `--browser` forces the browser, `--desktop` requests the shell, `--no-open` prints the URL only) |
 | `pedacito setup [--offline BUNDLE_DIR] [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]` | Guided first-run wizard: probe hardware (labeling unknown VRAM `"unknown"`), recommend offline `tiny`/`small`/`medium` models, run consent-gated `models pull`/`serve`, write config, auto-calibrate, and run an optional smoke task. `--offline` verifies a bundle first, uses no server discovery, skips pull/serve/calibration, and pins `check_for_updates = false` plus `auto_refresh_model_catalog = false` for zero network calls |
 | `pedacito bundle create OUT_DIR [--include-wheels] [--json]` | Build an air-gapped bundle: docs, EN/ES locales, parser grammar metadata, prompt/model pack metadata and optional local wheels, with a SHA-256 `bundle-manifest.json` |
 | `pedacito bundle verify BUNDLE_DIR [--json]` | Verify a bundle's schema, path containment, symlink/junction refusal, file set and every SHA-256 digest. Exit 0 valid, 1 invalid |
@@ -1302,8 +1304,36 @@ The footer updates after every model call and event: a green/amber/red
 session **Burn Rate** (token burn rate), `Speed: 44.2 tok/s (avg 41.8 tok/s)`,
 KV cache hit rate, fold count, and `Active: <profile> [<role>/<specialty>]` with `$cost`
 when priced. `pedacito tui` registers the live permission broker, so an untrusted
-MCP tool, sensitive file read or shell command asks in the prompt bar:
-`y` allows once, `a` allows that key for the session, `n` denies.
+MCP tool, sensitive file read, external file write, local service command or shell
+command asks in the prompt bar: `y` allows once, `s` (or `a`) allows for the session,
+`w` always allows an eligible external folder, and `n` denies.
+
+#### External host-app edits, `/undo` and local services
+
+When an interactive task needs to update a host-app config file outside the project
+(or talk to a local daemon like Lemonade or Ollama):
+
+- **Diff-gated external writes (`CAT_EXTERNAL_WRITE`).** The GUI, TUI and RPC
+  prompt shows the exact resolved target path and a scrubbed before/after unified
+  diff. Choose **Allow This Edit** (`allow_once`), **Allow Folder for Session**
+  (`allow_session`), **Always Allow Folder** (`allow_always` — saved per-project
+  to user state, never to `.pedacito.toml`), or **Deny & Redirect**. Both
+  `allowed_read_roots` and `allowed_write_roots` are **user-only**
+  (`USER_ONLY_FIELDS`) and are ignored from repository `.pedacito.toml` files.
+- **Host Denylist.** Sensitive credential stores (`~/.ssh`, `~/.aws`, `~/.gnupg`,
+  OS keychains, `~/.config/pedacito`), shell/PowerShell startup profiles, system
+  directories (`/etc/sudoers`, `/usr`, `C:/Windows`), and overly broad roots
+  (`/`, `~`, drive roots) are hard-blocked from `Always Allow`, session-folder
+  caching, and pre-approval.
+- **External `/undo` backups.** Every approved external write records a preimage
+  backup under `USER_STATE_DIR/external_backups/` first (failing closed if backup
+  fails). `/undo` (CLI, TUI and GUI Restore) reverts the latest external edit
+  alongside the project checkpoint.
+- **Local service bridging (`CAT_LOCAL_SERVICE`).** Commands targeting local
+  admin CLIs (`lemonade`, `ollama`, `docker`, etc.) or `localhost:<port>` prompt
+  with the exact CLI and port(s), bridging only the approved loopback ports and
+  command-referenced external-write folders inside the OS sandbox. See
+  [Safety and trust](SECURITY.md).
 
 Slash commands: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
 `/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,

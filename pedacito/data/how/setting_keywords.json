@@ -806,7 +806,17 @@
     "outside the project",
     "external file read",
     "allowed read roots",
-    "read another folder"
+    "read another folder",
+    "user-only"
+  ],
+  "allowed_write_roots": [
+    "external write",
+    "external file write",
+    "write outside",
+    "outside the project",
+    "allowed write roots",
+    "host config",
+    "user-only"
   ],
   "semantic_router_enabled": [
     "semantic router",

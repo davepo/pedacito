@@ -234,6 +234,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._watch_thread: threading.Thread | None = None
         self._git_cache: tuple[float, dict] = (0.0, {})
         self._session_allows: set[str] = set()
+        self._external_write_allows: set[str] = set()
+        self._local_service_allows: set[str] = set()
+        self._local_service_ports: set[int] = set()
         # Ctrl+K fuzzy session switcher: each session's unsent prompt, cursor
         # and transcript scroll, keyed by session id, plus the overlay state.
         self._active_session_id = TUI_DEFAULT_SESSION_ID
@@ -644,8 +647,41 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self._redraw()
 
     # --- permissions -------------------------------------------------------
+    def active_local_service_ports(self) -> tuple[int, ...]:
+        """Deduplicated, sorted loopback ports granted to `CAT_LOCAL_SERVICE`
+        commands this session."""
+        return tuple(sorted(
+            p for p in self._local_service_ports
+            if isinstance(p, int) and not isinstance(p, bool)
+            and 1 <= p <= 65535
+        ))
+
+    def active_external_write_roots(self) -> tuple[Path, ...]:
+        """Session-granted external write folders (non-broad, non-denylisted)
+        for dynamic sandbox bind-mounts."""
+        out: dict[str, Path] = {}
+        for k in list(self._external_write_allows):
+            text = str(k or "").strip()
+            if not text:
+                continue
+            try:
+                p = Path(text)
+                if not p.is_absolute():
+                    continue
+                if security.is_external_always_allow_blocked(p)[0]:
+                    continue
+                resolved = p.resolve()
+                out[resolved.as_posix()] = resolved
+            except (OSError, ValueError):
+                continue
+        return tuple(sorted(out.values(), key=lambda p: p.as_posix()))
+
     def install_permission_handler(self) -> None:
         security.set_permission_handler(self._permission_hook)
+        security.set_active_grant_providers(
+            external_write_roots=self.active_external_write_roots,
+            local_service_ports=self.active_local_service_ports,
+        )
 
     def _permission_hook(self, info: dict) -> tuple[bool, str]:
         category = str(info.get("category") or security.CAT_SHELL)
@@ -653,22 +689,107 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         detail = (str(info.get("detail") or "")
                   or str(info.get("action_summary") or "")).strip()
         key = str(info.get("key") or category)
-        if key in self._session_allows or f"{category}:*" in self._session_allows:
+        target_path = str(info.get("target_path") or "")
+        diff_preview = str(info.get("diff_preview") or "")
+        always_allow_blocked = bool(info.get("always_allow_blocked"))
+        always_allow_block_reason = str(
+            info.get("always_allow_block_reason") or "")
+        service_cli = str(info.get("service_cli") or "")
+        _raw_ports = info.get("service_ports")
+        if isinstance(_raw_ports, int):
+            _raw_ports = (_raw_ports,)
+        service_ports = tuple(
+            int(p) for p in (_raw_ports or ())
+            if isinstance(p, int) and not isinstance(p, bool)
+            and 1 <= int(p) <= 65535
+        )
+        if category == security.CAT_EXTERNAL_WRITE:
+            tainted = False
+            try:
+                from .. import taint
+                tainted, _ = taint.quarantine_gate(
+                    "external_write", target_path or key)
+            except Exception:
+                tainted = False
+            if not tainted and not always_allow_blocked:
+                check_target = target_path or key
+                if any(security._external_write_grant_matches(check_target, gk)
+                       for gk in self._external_write_allows):
+                    return True, f"Allowed for this session ({label})."
+        elif category == security.CAT_LOCAL_SERVICE:
+            tainted = False
+            try:
+                from .. import taint
+                tainted, _ = taint.quarantine_gate("local_service", key)
+            except Exception:
+                tainted = False
+            if not tainted and key in self._local_service_allows:
+                self._local_service_ports.update(service_ports)
+                return True, f"Allowed for this session ({label})."
+        elif key in self._session_allows or f"{category}:*" in self._session_allows:
             return True, f"Allowed for this session ({label})."
+
         pattern = str(info.get("suggested_pattern") or "")
         if not pattern and category in (security.CAT_SHELL,
                                         security.CAT_TEST_EXECUTION):
             pattern = security.suggest_shell_pattern(detail)
         root = str(info.get("project_root") or "") or str(self.root)
-        opts = "y = once / a = session / n = deny"
-        if pattern:
-            opts += " / " + i18n.t("tui.perm.allow_project", lang=self.lang,
-                                   pattern=pattern)
         allow_cue = (i18n.t("picard.confirm", lang=self.lang)
                      if bool(getattr(self.cfg, "picard_mode", False))
                      else "Allow?")
-        banner = (f"[Permission Required: {category} ({label}) "
-                  f"\u2014 {detail[:160]}] {allow_cue} ({opts}):")
+        ext_blocked = False
+        if category == security.CAT_EXTERNAL_WRITE:
+            ext_blocked = always_allow_blocked
+            if not ext_blocked:
+                for cand in (key, target_path):
+                    if not cand:
+                        continue
+                    try:
+                        if Path(cand).is_absolute() and \
+                                security.is_external_always_allow_blocked(
+                                    Path(cand))[0]:
+                            ext_blocked = True
+                            break
+                    except (OSError, ValueError):
+                        ext_blocked = True
+                        break
+            target_shown = target_path or key or detail
+            self._append(f"Target: {target_shown}", "activity")
+            if diff_preview:
+                diff_lines = diff_preview.splitlines()
+                max_diff_lines = 24
+                if len(diff_lines) > max_diff_lines:
+                    shown_diff = "\n".join(diff_lines[:max_diff_lines]) + (
+                        f"\n... ({len(diff_lines) - max_diff_lines} more lines)")
+                else:
+                    shown_diff = "\n".join(diff_lines)
+                self._append(shown_diff, "diff")
+            if ext_blocked:
+                why_blk = always_allow_block_reason or "protected host path"
+                self._append(f"Always Allow blocked: {why_blk}", "warn")
+                opts = "[y] Allow This Edit / [n] Deny"
+            else:
+                opts = ("[y] Allow This Edit / [s] Allow Folder for Session / "
+                        "[w] Always Allow Folder / [n] Deny")
+            banner = (f"[Permission Required: {category} ({label}) "
+                      f"\u2014 {target_shown[:160]}] {allow_cue} ({opts}):")
+        elif category == security.CAT_LOCAL_SERVICE:
+            ports_text = (", ".join(f"localhost:{p}" for p in service_ports)
+                          if service_ports else "(none)")
+            cli_text = service_cli or "(port-only)"
+            self._append(
+                f"Local Service CLI: {cli_text} | Loopback ports: {ports_text}",
+                "activity")
+            opts = "[y] Allow Once / [s] Allow for Session / [n] Deny"
+            banner = (f"[Permission Required: {category} ({label}) "
+                      f"\u2014 {detail[:160]}] {allow_cue} ({opts}):")
+        else:
+            opts = "y = once / a = session / n = deny"
+            if pattern:
+                opts += " / " + i18n.t("tui.perm.allow_project", lang=self.lang,
+                                       pattern=pattern)
+            banner = (f"[Permission Required: {category} ({label}) "
+                      f"\u2014 {detail[:160]}] {allow_cue} ({opts}):")
         self._set_banner(banner)
         self._append(banner, "activity")
         self._redraw(force=True)
@@ -682,6 +803,60 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._set_banner("")
         text = (answer or "").strip().lower()
         first = text.split()[0] if text else "n"
+
+        if category == security.CAT_EXTERNAL_WRITE:
+            if first in ("y", "yes", "once"):
+                self._append("permission: allowed once", "receipt")
+                self._dirty = True
+                return True, f"Allowed once ({label})."
+            if first in ("s", "session", "a", "all"):
+                if ext_blocked:
+                    self._append(
+                        "permission: folder session grant refused (blocked path)",
+                        "warn")
+                    self._dirty = True
+                    return False, security.DENIED_MESSAGE
+                self._external_write_allows.add(key)
+                self._append("permission: allowed folder for this session",
+                             "receipt")
+                self._dirty = True
+                return True, f"Allowed for this session ({label})."
+            if first in ("w", "always"):
+                if ext_blocked:
+                    self._append(
+                        "permission: Always Allow refused (blocked host path)",
+                        "warn")
+                    self._dirty = True
+                    return False, security.DENIED_MESSAGE
+                self._external_write_allows.add(key)
+                try:
+                    security.save_trusted_external_write_root(root, Path(key))
+                except (OSError, ValueError):
+                    pass
+                self._append("permission: always allowed external folder",
+                             "receipt")
+                self._dirty = True
+                return True, f"Always allowed folder ({label})."
+            self._append("permission: denied", "receipt")
+            self._dirty = True
+            return False, security.DENIED_MESSAGE
+
+        if category == security.CAT_LOCAL_SERVICE:
+            if first in ("y", "yes", "once"):
+                self._local_service_ports.update(service_ports)
+                self._append("permission: allowed once", "receipt")
+                self._dirty = True
+                return True, f"Allowed once ({label})."
+            if first in ("s", "session", "a", "all"):
+                self._local_service_allows.add(key)
+                self._local_service_ports.update(service_ports)
+                self._append("permission: allowed for this session", "receipt")
+                self._dirty = True
+                return True, f"Allowed for this session ({label})."
+            self._append("permission: denied", "receipt")
+            self._dirty = True
+            return False, security.DENIED_MESSAGE
+
         if first in ("y", "yes", "once"):
             self._append("permission: allowed once", "receipt")
             self._dirty = True

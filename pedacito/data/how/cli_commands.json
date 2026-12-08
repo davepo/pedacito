@@ -3186,7 +3186,7 @@
   {
     "name": "gui",
     "usage": "pedacito gui [PROJECT] [--profile NAME] [--port N] [--no-open] [--browser | --desktop]",
-    "summary": "Open the local browser control panel (127.0.0.1 only), or the optional native PySide6 desktop shell when `pedacito[desktop]` is installed (falls back to the browser GUI automatically).",
+    "summary": "Open the optional native PySide6 desktop shell when `pedacito[desktop]` is installed (Tier 1), or the local browser control panel on 127.0.0.1 (Tier 2).",
     "keywords": [
       "browser",
       "interface",
@@ -3225,11 +3225,11 @@
       },
       {
         "flag": "--browser",
-        "help": "open the legacy browser GUI even when the native desktop shell is installed"
+        "help": "open the standard browser GUI even when the native PySide6 desktop shell is installed"
       },
       {
         "flag": "--desktop",
-        "help": "request the native PySide6 desktop shell (falls back to the browser GUI if unavailable)"
+        "help": "request the native PySide6 desktop shell (falls back to the standard browser GUI if unavailable)"
       },
       {
         "flag": "--lang {en,es}",
