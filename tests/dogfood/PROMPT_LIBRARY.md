@@ -8853,7 +8853,7 @@ retired, or materially repurposed.
   assert parse_gate_verdict("no idea").verdict == "rejected"
   assert TieredGateEvaluator(
       llm_caller=lambda *a, **k: "I cannot decide"
-  ).evaluate(ReviewPacket(wp_id="x")).verdict == "rejected"
+  ).evaluate(ReviewPacket(wp_id="x")).verdict == "request_changes"
 
   plan = plan_campaign("gate integration", [security_wp, style_wp],
                        project_root=root, is_git=False, use_worktrees=False)
@@ -8971,7 +8971,7 @@ retired, or materially repurposed.
 - **Pass Assertions:**
   - `CAMPAIGN_GATES_OK` and `CAMPAIGN_GATES_CLI_OK` print and every command exits `0`.
   - Tier classification is deterministic: security/concurrency-style titles are `tier1`, routine work is `tier2`. A review packet is schema `pedacito.review-packet/1`, `redacted_clean`, records `redaction_hits > 0`, never carries the AWS-shaped secret (in the diff or the serialized dict) and truncates at the prompt budget.
-  - The gate evaluator is exactly **one turn** with `tools == ()` and a schema whose only required field is `verdict`; verdict aliases parse (`pass`→`approved`, `needs repair`→`needs_repair`) and an unparseable reply fails closed to `rejected`. A rejecting gate parks every package as `gated` with `wp.micro_facts["gate_decision"]["verdict"] == "rejected"`.
+  - The gate evaluator is exactly **one turn** with `tools == ()` and a schema whose only required field is `verdict`; verdict aliases parse (`pass`→`approved`, `needs repair`→`needs_repair`) and an unparseable reply fails closed to `request_changes`. A rejecting gate parks every package as `gated` with `wp.micro_facts["gate_decision"]["verdict"] == "rejected"`.
   - Repair escalation runs the deterministic autofix then codemod once, exactly two capped worker repairs, exactly one escalation to the stronger profile, then rolls back to the checkpoint (edited file restored, new file removed), preserves `failed_candidate_ref`, records it on `micro_facts`, and emits the `campaign_repair_escalation_exhausted` notification.
   - With `auto_route_allow_hosted = False`, `ProfilePolicyEnforcer` raises `HostedRoutingBlockedError` for hosted worker/escalation/gate profiles, falls back to an available local profile, and permits hosted only when the flag is enabled. Without a gate profile the CLI run reports `review gates: no gate profile configured` and still applies the package, with no traceback. The CLI leg runs the live agent executor against a loopback mock OpenAI server at `$0` spend; stdout and stderr are captured separately and neither carries a traceback.
 - **Cleanup:**
@@ -10508,7 +10508,11 @@ retired, or materially repurposed.
 
   # 4. Pure-DOM diff rendering: no innerHTML in the permission modal path.
   app_js = (repo / "pedacito/gui/static/app.js").read_text(encoding="utf-8")
+  perm_js = (repo / "pedacito/gui/static/views/permission.js").read_text(
+      encoding="utf-8")
   app_css = (repo / "pedacito/gui/static/app.css").read_text(encoding="utf-8")
+  # app.js delegates the modal to the extracted module; keep that wiring.
+  assert "views/permission.js" in app_js
   for needle in (
       "external_write: 'External File Write'",
       "local_service: 'Local Service Access'",
@@ -10518,9 +10522,10 @@ retired, or materially repurposed.
       "Allow This Edit", "Allow Folder for Session", "Always Allow Folder",
       "Allow for Session", "'allow_session'",
   ):
-      assert needle in app_js, needle
-  perm_slice = app_js[app_js.index("function renderPermDiff"):
-                      app_js.index("function inlineNodes")]
+      assert needle in perm_js, needle
+  perm_start = perm_js.index("function renderPermDiff(")
+  perm_end = perm_js.find("\nfunction ", perm_start + 1)
+  perm_slice = perm_js[perm_start:perm_end if perm_end != -1 else len(perm_js)]
   assert "innerHTML" not in perm_slice
   for cls in (".pb-external_write", ".pb-local_service", ".perm-target",
               ".perm-diff", ".perm-diff-add", ".perm-diff-del",
@@ -10549,7 +10554,7 @@ retired, or materially repurposed.
   - `launch_desktop` exposes exactly Tier 1 (`native`, `blocking`, `reason: ""`) and Tier 2 (`default browser`, non-blocking, honest reason or `"explicit --browser"`). `find_app_mode_browser`, `launch_app_mode`, `_is_loopback_url` and the `--app=` argv builder are absent from the module and `__all__`.
   - `pdc gui --help` exposes `--desktop`/`--browser` and never mentions `--app`, app mode or pywebview. With a mocked Tier 2 result, `server.run(open_browser=True)` opens the standard browser URL and `open_browser=False` opens nothing.
   - The live loopback `/api/state` starts with `pending_permission: None`, then exposes the parked external-write request with its `diff_preview` and `target_path`; the live `POST /api/permission/decide` with `{"decision": "allow_session"}` returns 200/`ok: True`, unblocks the worker, caches the folder (never `"*"`) and makes `security.active_external_write_roots()` return the approved folder. The server is shut down and closed before cleanup.
-  - `renderPermDiff` builds DOM nodes with `h(...)` and contains no `innerHTML`; the four external-write choices and the local-service `Allow for Session` text are present, and the `.pb-external_write`/`.perm-diff*`/`.perm-blocked-note` CSS classes exist. EN/ES `SECURITY.md` and all seven locale catalogs carry the v0.8.5 external-write/local-service strings.
+  - `views/permission.js` (imported by `app.js`) provides `renderPermDiff`, which builds DOM nodes with `h(...)` and contains no `innerHTML`; the four external-write choices and the local-service `Allow for Session` text are present, and the `.pb-external_write`/`.perm-diff*`/`.perm-blocked-note` CSS classes exist. EN/ES `SECURITY.md` and all seven locale catalogs carry the v0.8.5 external-write/local-service strings.
 - **Cleanup:** `rm -rf /tmp/pdc_df_100 /tmp/pdc_df_100_home`
 
 ---
