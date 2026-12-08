@@ -4722,7 +4722,14 @@ retired, or materially repurposed.
 - **Execution Steps:**
   ```bash
   REPO_ROOT="$(pwd)"
-  python -m pip wheel --no-deps --no-build-isolation -w /tmp/pdc_df_063/dist "$REPO_ROOT"
+  # --no-build-isolation reuses an installed setuptools; when it is absent
+  # (the default in a fresh venv) let pip build in an isolated environment
+  # instead of failing with "Cannot import setuptools.build_meta".
+  if python -c 'import setuptools' >/dev/null 2>&1; then
+    python -m pip wheel --no-deps --no-build-isolation -w /tmp/pdc_df_063/dist "$REPO_ROOT"
+  else
+    python -m pip wheel --no-deps -w /tmp/pdc_df_063/dist "$REPO_ROOT"
+  fi
   python - <<'PY'
   import zipfile
   from pathlib import Path
@@ -4785,7 +4792,7 @@ retired, or materially repurposed.
   PY
   ```
 - **Pass Assertions:**
-  - `python -m pip wheel` exits `0` and `WHEEL_MANIFEST_OK` prints.
+  - `python -m pip wheel` exits `0` and `WHEEL_MANIFEST_OK` prints. The wheel builds with `--no-build-isolation` only when `setuptools` is importable; otherwise the isolated build (no flag) is used, so a venv without setuptools still succeeds.
   - Built `.whl` contains `pedacito/starter_packs/pedacito-security-audit/`, `pedacito/gui/static/views/trace.js`, all 7 `pedacito/locales/*.json` catalogs, `share/pedacito/docs/CONFIG.md`, and `share/pedacito/docs/es/CONFIG.md`, with zero `__pycache__` or `.env` entries.
   - **v0.8.1:** the wheel filename and `METADATA` both record version `0.8.1`.
   - **v0.8.2:** the wheel filename and `METADATA` record `0.8.2`; `pedacito/tools`, `pedacito/edits`, `pedacito/loop/phases`, `pedacito/llm/transports` and `pedacito/gui/routes` each ship an `__init__.py`; and `pedacito/data/how/` ships `schema.json`, `cli_commands.json` and `topics.json` with the decomposed packages.
@@ -5526,12 +5533,48 @@ retired, or materially repurposed.
   if not made:
       raise AssertionError("sandbox could not create a symlink or junction")
   assert security.safe_tree_path(root / ".pedacito", link) is False
+  if link.is_symlink():
+      # POSIX: reset deliberately UNLINKS the top-level symlink without
+      # following it, so the target directory is never walked or removed.
+      reset_result = workspace.reset(root)
+      assert "linked" in reset_result["removed"], reset_result
+      assert not link.exists() and not link.is_symlink()
+  else:
+      # Windows junction/reparse point: reset refuses the whole operation
+      # before deleting anything.
+      try:
+          workspace.reset(root)
+          raise AssertionError("workspace.reset followed a junction")
+      except OSError as exc:
+          assert "junction" in str(exc).lower() \
+              or "reparse" in str(exc).lower() \
+              or "symlink" in str(exc).lower(), exc
+      assert link.exists()
+  assert (Path("/tmp/pdc_df_069_home") / "secret.txt").read_text(
+      encoding="utf-8") == "outside-secret\n"
+
+  # 5b. A junction/reparse point that is not a symlink (the Windows shape) is
+  #     refused during the pre-scan, before any deletion. `is_junction_or_reparse`
+  #     is monkeypatched so the refusal is exercised on POSIX too.
+  monkey = root / "monkey"
+  planted = monkey / ".pedacito" / "planted_junction"
+  planted.mkdir(parents=True)
+  inside = planted / "inside.txt"
+  inside.write_text("keep\n", encoding="utf-8")
+  original_junction = security.is_junction_or_reparse
+  security.is_junction_or_reparse = (
+      lambda p: Path(p) == planted or original_junction(p))
   try:
-      workspace.reset(root)
-      raise AssertionError("workspace.reset followed a junction/symlink")
-  except OSError as exc:
-      assert "junction" in str(exc) or "symlink" in str(exc), exc
-  assert (Path("/tmp/pdc_df_069_home") / "secret.txt").is_file()
+      try:
+          workspace.reset(monkey)
+          raise AssertionError(
+              "workspace.reset followed a junction/reparse point")
+      except OSError as exc:
+          assert "junction" in str(exc).lower() \
+              or "reparse" in str(exc).lower(), exc
+  finally:
+      security.is_junction_or_reparse = original_junction
+  assert inside.is_file()
 
   # 6. Worktree names and branch refs are validated before git sees them.
   assert worktree._safe_name("..") == "" and worktree._safe_name(".") == ""
@@ -5548,7 +5591,7 @@ retired, or materially repurposed.
   - `safety.scrub`/`security.scrub` removes both a scanner-only PyPI token and a redact-only Hugging Face token in one pass.
   - `policy.enforce(..., "delete", ...)` denies the delete in `plan` mode and `edits.apply_edits(..., cfg=...)` refuses it before unlinking; `workspace-write` still permits a deliberate delete.
   - `tools._approve_command` and `processes.start_async_job` refuse a command with `allow_shell = false` (no async bypass), and accept it when shell is allowed.
-  - Python/Node/shell one-liner file writes are detected; a symlink/junction inside `.pedacito/` is refused by `workspace.reset` and `security.safe_tree_path` without touching the sibling `HOME` file.
+  - Python/Node/shell one-liner file writes are detected; a symlink/junction inside `.pedacito/` is refused by `security.safe_tree_path`, and `workspace.reset` either raises `OSError` for a junction/reparse point or (POSIX) unlinks the top-level symlink without following it; the sibling `HOME` file stays byte-identical, and a monkeypatched `security.is_junction_or_reparse` junction is refused before any deletion.
   - Dot-only worktree names return `""` and an invalid branch ref raises `WorktreeError`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_069 /tmp/pdc_df_069_home`
 
@@ -5903,17 +5946,27 @@ retired, or materially repurposed.
   assert plan.requirement_titles(
       "Improve the parser, add a lexer, fix the emitter, and update tests.") == []
 
-  # 3b. A complex scaffold keeps the user's explicit file order and puts the
-  #     vertical slice (entry points and schemas) before peripheral files.
-  spec_text = ("Build app.py first, then lib.py, and tests/test_app.py. "
-               "Also styles.css please.")
+  # 3b. A complex scaffold keeps the user's explicit file order and keeps the
+  #     vertical slice (entry points and schemas) ahead of peripheral files;
+  #     a named test file is never dropped, only ranked last.
+  spec_text = "Create `app.py`, `lib.py`, `styles.css`, and `tests/test_app.py`."
   explicit = scaffold._explicit_spec_files(spec_text)
-  assert explicit == ["app.py", "lib.py", "styles.css"], explicit
+  assert explicit == ["app.py", "lib.py", "styles.css", "tests/test_app.py"], \
+      explicit
   planned = [scaffold.PlannedFile("tests/test_app.py", "t"),
              scaffold.PlannedFile("lib.py", "l"),
+             scaffold.PlannedFile("styles.css", "s"),
              scaffold.PlannedFile("app.py", "a")]
   ordered = [f.path for f in scaffold._vertical_order(planned, explicit)]
-  assert ordered == ["app.py", "lib.py", "tests/test_app.py"], ordered
+  assert ordered == ["app.py", "lib.py", "styles.css", "tests/test_app.py"], \
+      ordered
+  # The test file is only ranked last by the vertical pass when the spec does
+  # not put it in the explicit slice: it is preserved, never dropped.
+  ordered_unlisted = [
+      f.path for f in scaffold._vertical_order(
+          planned, [p for p in explicit if p != "tests/test_app.py"])]
+  assert ordered_unlisted[-1] == "tests/test_app.py", ordered_unlisted
+  assert len(ordered_unlisted) == len(planned)
   assert len(scaffold._manifest_description("x" * 250)) <= 200
 
   # 4. Today's event file survives prune even when older files rotate away.
@@ -5977,7 +6030,7 @@ retired, or materially repurposed.
   - `chunk_write_content` splits 30 lines into `[7, 7, 7, 7, 2]` and the joined chunks equal the original; `tool_write_chunked` writes the exact file and reports chunked application instead of refusing.
   - `spec._placeholder_source` treats `raise NotImplementedError`/`...` stubs as contract-free and a real `return` body as contract-bearing.
   - A single comma-rich sentence produces no requirement split; today's event file survives `events.prune(keep=2)` while two older files rotate away.
-  - `_explicit_spec_files` keeps the user's named file order (and drops `tests/`), `_vertical_order` puts the explicit slice before peripheral test files, and `_manifest_description` caps at 200 characters.
+  - `_explicit_spec_files` keeps the user's backticked file order (including `tests/test_app.py`), `_vertical_order` preserves every named file and leaves `tests/test_app.py` last (never dropped), and `_manifest_description` caps at 200 characters.
   - `RunBudget.remaining_with_grace()` exceeds the hard remaining time by the configured grace; Inkling-2 edit generation asks for `disable_thinking=True`; `reply_was_cut` detects `stream_truncated`.
   - An empty `finish_reason="length"` answer retries once with `max(2×budget, 2048)` tokens and an edit-block-only instruction, emitting `reasoning_only` telemetry.
 - **Cleanup:** `rm -rf /tmp/pdc_df_073`
@@ -5988,11 +6041,22 @@ retired, or materially repurposed.
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_074 /tmp/pdc_df_074_logs
-  mkdir -p /tmp/pdc_df_074/.pedacito/prompts /tmp/pdc_df_074/.xdg_config /tmp/pdc_df_074/.xdg_state /tmp/pdc_df_074_logs
+  mkdir -p /tmp/pdc_df_074/.pedacito/prompts /tmp/pdc_df_074/.xdg_config/pedacito /tmp/pdc_df_074/.xdg_state /tmp/pdc_df_074_logs
   mkdir -p /tmp/pdc_df_074/AppData/Roaming/pedacito /tmp/pdc_df_074/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_074/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_074/.xdg_state
   export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
   export APPDATA=/tmp/pdc_df_074/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_074/AppData/Local
+  cat > /tmp/pdc_df_074/.xdg_config/pedacito/config.toml <<'EOF'
+  [universal]
+  vram_gb = 8
+  context_tokens = 4096
+  check_for_updates = false
+  schedules = [{ id = "legacy" }]
+  watch_rules = []
+  draft_model = "legacy-draft"
+  draft_profile = "legacy-profile"
+  prefix_affinity_routing = true
+  EOF
   cat > /tmp/pdc_df_074/AppData/Roaming/pedacito/config.toml <<'EOF'
   [universal]
   vram_gb = 8
@@ -6089,7 +6153,7 @@ retired, or materially repurposed.
   - `pdc config --resolved` prints post-auto-fit budgets with `context_tokens ... <- explicit config`.
   - `pdc context` prints the effective prompt pack and `answer <- project` for `.pedacito/prompts/answer.md`.
   - Missing and empty `--task-file` both exit `2` with `cannot read --task-file` / `is empty`, zero tracebacks.
-  - The legacy config with all five retired keys loads; none is a `Config` attribute; `context_tokens` stays the explicit `4096`.
+  - The legacy config with all five retired keys loads on Linux/macOS (`$XDG_CONFIG_HOME/pedacito/config.toml`) and Windows (`$APPDATA/pedacito/config.toml`); none is a `Config` attribute; `context_tokens` stays the explicit `4096`.
   - 17 GiB infers ~30B parameters and the `medium` tier; a literal `api_key` is linted while an env-sourced one is clean.
   - **Bench root:** `benchmarks.default_benchmarks_root` returns the existing `benchmarks/` parent (no `benchmarks/benchmarks` nesting).
 - **Cleanup:** `rm -rf /tmp/pdc_df_074 /tmp/pdc_df_074_logs /tmp/pdc_df_074_empty.md`
@@ -8098,7 +8162,7 @@ retired, or materially repurposed.
   ```bash
   rm -rf /tmp/pdc_df_090 /tmp/pdc_df_090_logs
   mkdir -p /tmp/pdc_df_090/proj/pkg /tmp/pdc_df_090/proj/gui
-  mkdir -p /tmp/pdc_df_090/.xdg_config /tmp/pdc_df_090/.xdg_state /tmp/pdc_df_090_logs
+  mkdir -p /tmp/pdc_df_090/.xdg_config/pedacito /tmp/pdc_df_090/.xdg_state /tmp/pdc_df_090_logs
   mkdir -p /tmp/pdc_df_090/AppData/Roaming /tmp/pdc_df_090/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_090/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_090/.xdg_state
   export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
@@ -8124,7 +8188,7 @@ retired, or materially repurposed.
   ## WP-1: Security hardening
   files: core.py
   tier: worker_systems
-  test: python -m pytest -x -q
+  test: python -c "import sys; sys.exit(0)"
 
   ## WP-2: GUI panel
   files: gui/panel.jsx, gui/dialog.tsx
@@ -8141,20 +8205,144 @@ retired, or materially repurposed.
   files: pkg/b.py
   deps: WP-A
   EOF
+  # Deterministic loopback OpenAI-compatible server: `run` now wires the live
+  # agent executor, so the CLI legs need a model endpoint that costs nothing.
+  # It reads each WP target once, then answers with a valid legacy edit block.
+  cat > /tmp/pdc_df_090/mock_openai.py <<'PY'
+  import json, os, re
+  from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+  PROJECT = os.environ["PDC_MOCK_PROJECT"]
+  STATE = {"n": 0}
+
+  def targets(text):
+      m = re.search(r"Target files:\s*([^\n]+)", text)
+      if not m:
+          return ["core.py"]
+      return [p.strip() for p in m.group(1).split(",") if p.strip()]
+
+  def body(rel, n):
+      low = rel.lower()
+      if low.endswith(".py"):
+          return f'VALUE = "campaign-{n}"'
+      if low.endswith((".js", ".jsx", ".ts", ".tsx")):
+          return f"export const campaign = {n};"
+      return f"campaign update {n}"
+
+  def edit_reply(text):
+      blocks = []
+      for rel in targets(text):
+          STATE["n"] += 1
+          first = ""
+          try:
+              with open(os.path.join(PROJECT, rel), encoding="utf-8") as fh:
+                  first = next((ln for ln in fh.read().splitlines() if ln.strip()), "")
+          except OSError:
+              pass
+          blocks.append(f"--- FILE: {rel}\n<<<<<<< SEARCH\n{first}\n=======\n"
+                        f"{body(rel, STATE['n'])}\n>>>>>>> REPLACE\n")
+      return "Applied the campaign work package.\n\n" + "\n".join(blocks)
+
+  class H(BaseHTTPRequestHandler):
+      def log_message(self, *a):
+          pass
+
+      def _send(self, obj):
+          data = json.dumps(obj).encode()
+          self.send_response(200)
+          self.send_header("Content-Type", "application/json")
+          self.send_header("Content-Length", str(len(data)))
+          self.end_headers()
+          self.wfile.write(data)
+
+      def do_GET(self):
+          if self.path.startswith("/v1/models"):
+              self._send({"object": "list", "data": [{"id": "mock-local"}]})
+          else:
+              self.send_response(404)
+              self.end_headers()
+
+      def do_POST(self):
+          n = int(self.headers.get("Content-Length") or 0)
+          req = json.loads(self.rfile.read(n) or b"{}")
+          msgs = req.get("messages", [])
+          text = "\n".join(str(m.get("content") or "") for m in msgs)
+          props = (((req.get("response_format") or {}).get("json_schema") or {})
+                   .get("schema") or {}).get("properties") or {}
+          if "verdict" in props:
+              self._send({"choices": [{"message": {"content": json.dumps({
+                  "verdict": "approved", "reasons": ["deterministic"],
+                  "risk_level": "low"})}, "finish_reason": "stop"}], "usage": {}})
+              return
+          if "tasks" in props:
+              self._send({"choices": [{"message": {"content": json.dumps(
+                  {"tasks": [{"title": "apply the change"}]})},
+                  "finish_reason": "stop"}], "usage": {}})
+              return
+          if "action" in props:
+              read = set()
+              for m in msgs:
+                  if m.get("role") != "assistant":
+                      continue
+                  try:
+                      obj = json.loads(m.get("content") or "{}")
+                  except (TypeError, ValueError):
+                      continue
+                  if obj.get("action") == "read":
+                      read.add(str(obj.get("file") or ""))
+              pending = [t for t in targets(text) if t not in read]
+              action = ({"action": "read", "file": pending[0], "pattern": "",
+                         "symbol": "", "start": 1, "end": 200, "content": "",
+                         "reasoning": "read target"} if pending else
+                        {"action": "done", "file": "", "pattern": "",
+                         "symbol": "", "start": 0, "end": 0, "content": "",
+                         "reasoning": "done"})
+              self._send({"choices": [{"message": {"content": json.dumps(action)},
+                                       "finish_reason": "stop"}], "usage": {}})
+              return
+          if "single word: ok" in text:
+              reply = "ok"
+          else:
+              reply = edit_reply(text)
+          self._send({"choices": [{"message": {"content": reply},
+                                   "finish_reason": "stop"}], "usage": {}})
+
+  server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+  print(server.server_address[1], flush=True)
+  server.serve_forever()
+  PY
+  PDC_MOCK_PROJECT=/tmp/pdc_df_090/proj python /tmp/pdc_df_090/mock_openai.py > /tmp/pdc_df_090/mock.port 2> /tmp/pdc_df_090/mock.err &
+  echo $! > /tmp/pdc_df_090/mock.pid
+  for _ in $(seq 1 100); do [ -s /tmp/pdc_df_090/mock.port ] && break; sleep 0.1; done
+  PORT="$(cat /tmp/pdc_df_090/mock.port)"
+  if [ -z "$PORT" ]; then cat /tmp/pdc_df_090/mock.err >&2; exit 1; fi
+  cat > /tmp/pdc_df_090/.xdg_config/pedacito/config.toml <<EOF
+  [universal]
+  vram_gb = 24
+  context_tokens = 16384
+  permission_mode = "workspace-write"
+  allow_shell = true
+  allow_write = true
+  verify_tests = false
+  json_mode = "schema"
+  base_url = "http://127.0.0.1:$PORT/v1"
+  model = "mock-local"
+  EOF
   ```
 - **Execution Steps:**
   ```bash
-  pdc campaign --help > /tmp/pdc_df_090_logs/help.out 2>&1
-  pdc campaign plan --root /tmp/pdc_df_090/proj --spec /tmp/pdc_df_090/proj/campaign.md --max-cost 2.00 --max-minutes 45 --json > /tmp/pdc_df_090_logs/plan.json
+  pdc campaign --help > /tmp/pdc_df_090_logs/help.out 2> /tmp/pdc_df_090_logs/help.err
+  pdc campaign plan --root /tmp/pdc_df_090/proj --spec /tmp/pdc_df_090/proj/campaign.md --max-cost 2.00 --max-minutes 45 --json > /tmp/pdc_df_090_logs/plan.json 2> /tmp/pdc_df_090_logs/plan.err
   pdc campaign plan --root /tmp/pdc_df_090/proj --spec /tmp/pdc_df_090/proj/cycle.md > /tmp/pdc_df_090_logs/cycle.out 2> /tmp/pdc_df_090_logs/cycle.err; echo "CYCLE_RC=$?" > /tmp/pdc_df_090_logs/cycle.rc
   pdc campaign plan --root /tmp/pdc_df_090/proj --spec /tmp/pdc_df_090/proj/missing.json > /tmp/pdc_df_090_logs/missing.out 2> /tmp/pdc_df_090_logs/missing.err; echo "MISSING_RC=$?" > /tmp/pdc_df_090_logs/missing.rc
   CID="$(python -c "import json;print(json.load(open('/tmp/pdc_df_090_logs/plan.json'))['campaign_id'])")"
   pdc campaign run "$CID" --root /tmp/pdc_df_090/proj > /tmp/pdc_df_090_logs/run_before.out 2>&1; echo "RUN_BEFORE_RC=$?" > /tmp/pdc_df_090_logs/run_before.rc
+  cp /tmp/pdc_df_090/proj/core.py /tmp/pdc_df_090_logs/core_before.txt
   pdc campaign approve "$CID" --root /tmp/pdc_df_090/proj --json > /tmp/pdc_df_090_logs/approve.json
-  pdc campaign run "$CID" --root /tmp/pdc_df_090/proj --json > /tmp/pdc_df_090_logs/run.json 2>&1; echo "RUN_RC=$?" > /tmp/pdc_df_090_logs/run.rc
+  pdc campaign run "$CID" --root /tmp/pdc_df_090/proj --json > /tmp/pdc_df_090_logs/run.json 2> /tmp/pdc_df_090_logs/run.err; echo "RUN_RC=$?" > /tmp/pdc_df_090_logs/run.rc
   pdc campaign status "$CID" --root /tmp/pdc_df_090/proj --json > /tmp/pdc_df_090_logs/status.json
   pdc campaign list --root /tmp/pdc_df_090/proj --json > /tmp/pdc_df_090_logs/list.json
-  pdc campaign report "$CID" --root /tmp/pdc_df_090/proj --json > /tmp/pdc_df_090_logs/report.json 2>&1
+  pdc campaign report "$CID" --root /tmp/pdc_df_090/proj --json > /tmp/pdc_df_090_logs/report.json 2> /tmp/pdc_df_090_logs/report.err
   python - <<'PY'
   import json
   from pathlib import Path
@@ -8179,7 +8367,9 @@ retired, or materially repurposed.
   assert "cannot read --spec" in (logs / "missing.err").read_text()
   assert "RUN_BEFORE_RC=2" in (logs / "run_before.rc").read_text()
   assert "is not approved" in (logs / "run_before.out").read_text()
-  assert Path("/tmp/pdc_df_090/proj/core.py").read_text() == "VALUE = 1\n"
+  assert Path("/tmp/pdc_df_090_logs/core_before.txt").read_text() == "VALUE = 1\n"
+  # The approved live-executor run applied its deterministic edit.
+  assert "campaign-" in Path("/tmp/pdc_df_090/proj/core.py").read_text()
   assert "RUN_RC=0" in (logs / "run.rc").read_text()
   run = json.loads((logs / "run.json").read_text())
   assert run["ok"] is True and run["status"] == "done"
@@ -8201,6 +8391,11 @@ retired, or materially repurposed.
   assert {p["tier"] for p in report["review_packets"].values()} == {"tier1", "tier2"}
   assert all(p["redacted_clean"] for p in report["review_packets"].values())
   assert report["auto_merged_to_main"] is False
+  # --json owns stdout: progress/loop noise must be on stderr, and neither
+  # stream may carry a traceback.
+  assert "Traceback" not in (logs / "run.err").read_text()
+  assert "Traceback" not in (logs / "report.err").read_text()
+  assert "Traceback" not in (logs / "plan.err").read_text()
   print("CAMPAIGN_CLI_PLAN_OK")
   PY
   python - <<'PY'
@@ -8264,8 +8459,20 @@ retired, or materially repurposed.
   - `campaign plan` saves an **unapproved** JSON journal under `.pedacito/campaigns/`, reports `order: ["WP-1","WP-2"]`, keeps `max_cost`/`max_minutes`, and creates no checkpoint directory; `campaign --help` lists all eight actions.
   - A cyclic `--spec` exits `2` with `dependency cycle detected`; a missing spec file exits `2` with `cannot read --spec`; `campaign run` on an unapproved plan exits `2` with `is not approved` and leaves `core.py` byte-identical.
   - `approve` unlocks the run: `run` exits `0`, applies both WPs, reports `auto_merged_to_main: False`, two checkpoints and `gates_enabled: False` (no gate profile configured); `status` shows `completed`, both WPs `applied` and the caps in the ledger; `list` includes the campaign; `report` carries scrubbed `review_packets` for both WPs with one `tier1` and one `tier2` packet, all `redacted_clean`.
+  - The CLI legs run the real agent executor against a loopback mock OpenAI server (`127.0.0.1:0`, isolated `config.toml`, `vram_gb = 24`, `context_tokens = 16384`): each WP reads its target and applies a deterministic edit at `$0` spend. `--json` stdout is pure (`run.json`/`report.json` parse with no progress noise or traceback; the noise is in the matching `.err` files).
   - Python planning with an index infers `WP-B → WP-A` from imports, assigns `mutex-1` to the import-overlap pair and `gui` to the two GUI packages, picks `tests/test_a.py`, assigns `worker_ui` to the GUI package, and refuses to run until approved; unknown-dependency, duplicate-id and cyclic DAGs raise `CampaignDAGError`.
-- **Cleanup:** `rm -rf /tmp/pdc_df_090 /tmp/pdc_df_090_logs`
+- **Cleanup:**
+  ```bash
+  # Stop the loopback mock server and verify it exited before removing files.
+  if [ -f /tmp/pdc_df_090/mock.pid ]; then
+    MOCK_PID="$(cat /tmp/pdc_df_090/mock.pid)"
+    kill "$MOCK_PID" 2>/dev/null || true
+    wait "$MOCK_PID" 2>/dev/null || true
+    for _ in $(seq 1 50); do kill -0 "$MOCK_PID" 2>/dev/null || break; sleep 0.1; done
+    ! kill -0 "$MOCK_PID" 2>/dev/null && echo "MOCK_SERVER_STOPPED"
+  fi
+  rm -rf /tmp/pdc_df_090 /tmp/pdc_df_090_logs
+  ```
 
 ### DF-091: Git Worktree vs Non-Git Snapshot/Overlay Isolation, Protected-Branch Refusal & Failure Preservation [Updated in v0.8.5]
 - **Category:** Worktrees
@@ -8490,7 +8697,7 @@ retired, or materially repurposed.
   ```bash
   rm -rf /tmp/pdc_df_092 /tmp/pdc_df_092_logs
   mkdir -p /tmp/pdc_df_092/proj /tmp/pdc_df_092/repair /tmp/pdc_df_092/cli
-  mkdir -p /tmp/pdc_df_092/.xdg_config /tmp/pdc_df_092/.xdg_state /tmp/pdc_df_092_logs
+  mkdir -p /tmp/pdc_df_092/.xdg_config/pedacito /tmp/pdc_df_092/.xdg_state /tmp/pdc_df_092_logs
   mkdir -p /tmp/pdc_df_092/AppData/Roaming /tmp/pdc_df_092/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_092/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_092/.xdg_state
   export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
@@ -8498,6 +8705,89 @@ retired, or materially repurposed.
   printf 'VALUE = 1\n' > /tmp/pdc_df_092/proj/core.py
   printf 'VALUE = 1\n' > /tmp/pdc_df_092/repair/core.py
   printf 'VALUE = 1\n' > /tmp/pdc_df_092/cli/core.py
+  cat > /tmp/pdc_df_092/cli.md <<'EOF'
+  # gate cli
+
+  ## WP-1: apply the gate change
+  files: core.py
+  test: python -c "import sys; sys.exit(0)"
+  EOF
+  # Deterministic loopback OpenAI-compatible server for the CLI leg: read
+  # core.py once, then apply one valid legacy edit block. No network, $0.
+  cat > /tmp/pdc_df_092/mock_openai.py <<'PY'
+  import json
+  from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+  REPLY = ("--- FILE: core.py\n<<<<<<< SEARCH\nVALUE = 1\n=======\n"
+           "VALUE = 2\n>>>>>>> REPLACE\n")
+
+  class H(BaseHTTPRequestHandler):
+      def log_message(self, *a):
+          pass
+
+      def _send(self, obj):
+          data = json.dumps(obj).encode()
+          self.send_response(200)
+          self.send_header("Content-Type", "application/json")
+          self.send_header("Content-Length", str(len(data)))
+          self.end_headers()
+          self.wfile.write(data)
+
+      def do_GET(self):
+          if self.path.startswith("/v1/models"):
+              self._send({"object": "list", "data": [{"id": "mock-local"}]})
+          else:
+              self.send_response(404)
+              self.end_headers()
+
+      def do_POST(self):
+          n = int(self.headers.get("Content-Length") or 0)
+          req = json.loads(self.rfile.read(n) or b"{}")
+          msgs = req.get("messages", [])
+          props = (((req.get("response_format") or {}).get("json_schema") or {})
+                   .get("schema") or {}).get("properties") or {}
+          if "verdict" in props:
+              self._send({"choices": [{"message": {"content": json.dumps({
+                  "verdict": "approved", "reasons": ["deterministic"],
+                  "risk_level": "low"})}, "finish_reason": "stop"}], "usage": {}})
+              return
+          if "action" in props:
+              read = any(m.get("role") == "assistant"
+                         and '"read"' in str(m.get("content") or "")
+                         for m in msgs)
+              action = ({"action": "done", "file": "", "pattern": "",
+                         "symbol": "", "start": 0, "end": 0, "content": "",
+                         "reasoning": "done"} if read else
+                        {"action": "read", "file": "core.py", "pattern": "",
+                         "symbol": "", "start": 1, "end": 200, "content": "",
+                         "reasoning": "read target"})
+              self._send({"choices": [{"message": {"content": json.dumps(action)},
+                                       "finish_reason": "stop"}], "usage": {}})
+              return
+          self._send({"choices": [{"message": {"content": REPLY},
+                                   "finish_reason": "stop"}], "usage": {}})
+
+  server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+  print(server.server_address[1], flush=True)
+  server.serve_forever()
+  PY
+  python /tmp/pdc_df_092/mock_openai.py > /tmp/pdc_df_092/mock.port 2> /tmp/pdc_df_092/mock.err &
+  echo $! > /tmp/pdc_df_092/mock.pid
+  for _ in $(seq 1 100); do [ -s /tmp/pdc_df_092/mock.port ] && break; sleep 0.1; done
+  PORT="$(cat /tmp/pdc_df_092/mock.port)"
+  if [ -z "$PORT" ]; then cat /tmp/pdc_df_092/mock.err >&2; exit 1; fi
+  cat > /tmp/pdc_df_092/.xdg_config/pedacito/config.toml <<EOF
+  [universal]
+  vram_gb = 24
+  context_tokens = 16384
+  permission_mode = "workspace-write"
+  allow_shell = true
+  allow_write = true
+  verify_tests = false
+  json_mode = "schema"
+  base_url = "http://127.0.0.1:$PORT/v1"
+  model = "mock-local"
+  EOF
   ```
 - **Execution Steps:**
   ```bash
@@ -8661,19 +8951,20 @@ retired, or materially repurposed.
   assert ProfilePolicyEnforcer(cfg).enforce_local_profile("gate") == "gate_hosted"
   print("CAMPAIGN_GATES_OK")
   PY
-  pdc campaign plan "gate cli" --root /tmp/pdc_df_092/cli --json > /tmp/pdc_df_092_logs/gate_plan.json
+  pdc campaign plan --root /tmp/pdc_df_092/cli --spec /tmp/pdc_df_092/cli.md --json > /tmp/pdc_df_092_logs/gate_plan.json 2> /tmp/pdc_df_092_logs/gate_plan.err
   CID="$(python -c "import json;print(json.load(open('/tmp/pdc_df_092_logs/gate_plan.json'))['campaign_id'])")"
-  pdc campaign approve "$CID" --root /tmp/pdc_df_092/cli > /dev/null
-  pdc campaign run "$CID" --root /tmp/pdc_df_092/cli > /tmp/pdc_df_092_logs/gate_run.out 2>&1; echo "GATE_RUN_RC=$?" > /tmp/pdc_df_092_logs/gate_run.rc
+  pdc campaign approve "$CID" --root /tmp/pdc_df_092/cli > /dev/null 2> /tmp/pdc_df_092_logs/gate_approve.err
+  pdc campaign run "$CID" --root /tmp/pdc_df_092/cli > /tmp/pdc_df_092_logs/gate_run.out 2> /tmp/pdc_df_092_logs/gate_run.err; echo "GATE_RUN_RC=$?" > /tmp/pdc_df_092_logs/gate_run.rc
   python - <<'PY'
   from pathlib import Path
 
   logs = Path("/tmp/pdc_df_092_logs")
   assert "GATE_RUN_RC=0" in (logs / "gate_run.rc").read_text()
   out = (logs / "gate_run.out").read_text()
+  err = (logs / "gate_run.err").read_text()
   assert "review gates: no gate profile configured" in out
   assert "applied" in out
-  assert "Traceback" not in out
+  assert "Traceback" not in out + err
   print("CAMPAIGN_GATES_CLI_OK")
   PY
   ```
@@ -8682,8 +8973,18 @@ retired, or materially repurposed.
   - Tier classification is deterministic: security/concurrency-style titles are `tier1`, routine work is `tier2`. A review packet is schema `pedacito.review-packet/1`, `redacted_clean`, records `redaction_hits > 0`, never carries the AWS-shaped secret (in the diff or the serialized dict) and truncates at the prompt budget.
   - The gate evaluator is exactly **one turn** with `tools == ()` and a schema whose only required field is `verdict`; verdict aliases parse (`pass`→`approved`, `needs repair`→`needs_repair`) and an unparseable reply fails closed to `rejected`. A rejecting gate parks every package as `gated` with `wp.micro_facts["gate_decision"]["verdict"] == "rejected"`.
   - Repair escalation runs the deterministic autofix then codemod once, exactly two capped worker repairs, exactly one escalation to the stronger profile, then rolls back to the checkpoint (edited file restored, new file removed), preserves `failed_candidate_ref`, records it on `micro_facts`, and emits the `campaign_repair_escalation_exhausted` notification.
-  - With `auto_route_allow_hosted = False`, `ProfilePolicyEnforcer` raises `HostedRoutingBlockedError` for hosted worker/escalation/gate profiles, falls back to an available local profile, and permits hosted only when the flag is enabled. Without a gate profile the CLI run reports `review gates: no gate profile configured` and still applies the package, with no traceback.
-- **Cleanup:** `rm -rf /tmp/pdc_df_092 /tmp/pdc_df_092_logs`
+  - With `auto_route_allow_hosted = False`, `ProfilePolicyEnforcer` raises `HostedRoutingBlockedError` for hosted worker/escalation/gate profiles, falls back to an available local profile, and permits hosted only when the flag is enabled. Without a gate profile the CLI run reports `review gates: no gate profile configured` and still applies the package, with no traceback. The CLI leg runs the live agent executor against a loopback mock OpenAI server at `$0` spend; stdout and stderr are captured separately and neither carries a traceback.
+- **Cleanup:**
+  ```bash
+  if [ -f /tmp/pdc_df_092/mock.pid ]; then
+    MOCK_PID="$(cat /tmp/pdc_df_092/mock.pid)"
+    kill "$MOCK_PID" 2>/dev/null || true
+    wait "$MOCK_PID" 2>/dev/null || true
+    for _ in $(seq 1 50); do kill -0 "$MOCK_PID" 2>/dev/null || break; sleep 0.1; done
+    ! kill -0 "$MOCK_PID" 2>/dev/null && echo "MOCK_SERVER_STOPPED"
+  fi
+  rm -rf /tmp/pdc_df_092 /tmp/pdc_df_092_logs
+  ```
 
 ### DF-093: Crash-Proof `CampaignJournal`, Atomic Locked Save, Resume Recovery, Secret Scrubbing & Self-Hosting Bootstrap Guard [Introduced in v0.8.4]
 - **Category:** Fault Injection
@@ -8693,7 +8994,7 @@ retired, or materially repurposed.
   rm -rf /tmp/pdc_df_093 /tmp/pdc_df_093_logs
   mkdir -p /tmp/pdc_df_093/proj /tmp/pdc_df_093/proj_cli
   mkdir -p /tmp/pdc_df_093/fake_src/pedacito
-  mkdir -p /tmp/pdc_df_093/.xdg_config /tmp/pdc_df_093/.xdg_state /tmp/pdc_df_093_logs
+  mkdir -p /tmp/pdc_df_093/.xdg_config/pedacito /tmp/pdc_df_093/.xdg_state /tmp/pdc_df_093_logs
   mkdir -p /tmp/pdc_df_093/AppData/Roaming /tmp/pdc_df_093/AppData/Local
   export XDG_CONFIG_HOME=/tmp/pdc_df_093/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_093/.xdg_state
   export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
@@ -8703,6 +9004,89 @@ retired, or materially repurposed.
   printf 'VALUE = 1\n' > /tmp/pdc_df_093/proj/core.py
   printf '# docs\n' > /tmp/pdc_df_093/proj/docs.md
   printf 'VALUE = 1\n' > /tmp/pdc_df_093/proj_cli/core.py
+  cat > /tmp/pdc_df_093/cli.md <<'EOF'
+  # resume via cli
+
+  ## WP-1: update core
+  files: core.py
+  test: python -c "import sys; sys.exit(0)"
+  EOF
+  # Deterministic loopback OpenAI-compatible server for the resume CLI leg:
+  # read core.py once, then apply one valid legacy edit block. No network, $0.
+  cat > /tmp/pdc_df_093/mock_openai.py <<'PY'
+  import json
+  from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+  REPLY = ("--- FILE: core.py\n<<<<<<< SEARCH\nVALUE = 1\n=======\n"
+           "VALUE = 2\n>>>>>>> REPLACE\n")
+
+  class H(BaseHTTPRequestHandler):
+      def log_message(self, *a):
+          pass
+
+      def _send(self, obj):
+          data = json.dumps(obj).encode()
+          self.send_response(200)
+          self.send_header("Content-Type", "application/json")
+          self.send_header("Content-Length", str(len(data)))
+          self.end_headers()
+          self.wfile.write(data)
+
+      def do_GET(self):
+          if self.path.startswith("/v1/models"):
+              self._send({"object": "list", "data": [{"id": "mock-local"}]})
+          else:
+              self.send_response(404)
+              self.end_headers()
+
+      def do_POST(self):
+          n = int(self.headers.get("Content-Length") or 0)
+          req = json.loads(self.rfile.read(n) or b"{}")
+          msgs = req.get("messages", [])
+          props = (((req.get("response_format") or {}).get("json_schema") or {})
+                   .get("schema") or {}).get("properties") or {}
+          if "verdict" in props:
+              self._send({"choices": [{"message": {"content": json.dumps({
+                  "verdict": "approved", "reasons": ["deterministic"],
+                  "risk_level": "low"})}, "finish_reason": "stop"}], "usage": {}})
+              return
+          if "action" in props:
+              read = any(m.get("role") == "assistant"
+                         and '"read"' in str(m.get("content") or "")
+                         for m in msgs)
+              action = ({"action": "done", "file": "", "pattern": "",
+                         "symbol": "", "start": 0, "end": 0, "content": "",
+                         "reasoning": "done"} if read else
+                        {"action": "read", "file": "core.py", "pattern": "",
+                         "symbol": "", "start": 1, "end": 200, "content": "",
+                         "reasoning": "read target"})
+              self._send({"choices": [{"message": {"content": json.dumps(action)},
+                                       "finish_reason": "stop"}], "usage": {}})
+              return
+          self._send({"choices": [{"message": {"content": REPLY},
+                                   "finish_reason": "stop"}], "usage": {}})
+
+  server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+  print(server.server_address[1], flush=True)
+  server.serve_forever()
+  PY
+  python /tmp/pdc_df_093/mock_openai.py > /tmp/pdc_df_093/mock.port 2> /tmp/pdc_df_093/mock.err &
+  echo $! > /tmp/pdc_df_093/mock.pid
+  for _ in $(seq 1 100); do [ -s /tmp/pdc_df_093/mock.port ] && break; sleep 0.1; done
+  PORT="$(cat /tmp/pdc_df_093/mock.port)"
+  if [ -z "$PORT" ]; then cat /tmp/pdc_df_093/mock.err >&2; exit 1; fi
+  cat > /tmp/pdc_df_093/.xdg_config/pedacito/config.toml <<EOF
+  [universal]
+  vram_gb = 24
+  context_tokens = 16384
+  permission_mode = "workspace-write"
+  allow_shell = true
+  allow_write = true
+  verify_tests = false
+  json_mode = "schema"
+  base_url = "http://127.0.0.1:$PORT/v1"
+  model = "mock-local"
+  EOF
   ```
 - **Execution Steps:**
   ```bash
@@ -8840,10 +9224,10 @@ retired, or materially repurposed.
   assert load_campaign_journal(root, budget_plan.campaign_id).status == "paused"
   print("CAMPAIGN_JOURNAL_OK")
   PY
-  pdc campaign self-check --root /tmp/pdc_df_093/fake_src --json > /tmp/pdc_df_093_logs/self_check.json 2>&1; echo "SELF_RC=$?" > /tmp/pdc_df_093_logs/self_check.rc
-  pdc campaign plan "resume via cli" --root /tmp/pdc_df_093/proj_cli --json > /tmp/pdc_df_093_logs/cli_plan.json
+  pdc campaign self-check --root /tmp/pdc_df_093/fake_src --json > /tmp/pdc_df_093_logs/self_check.json 2> /tmp/pdc_df_093_logs/self_check.err; echo "SELF_RC=$?" > /tmp/pdc_df_093_logs/self_check.rc
+  pdc campaign plan --root /tmp/pdc_df_093/proj_cli --spec /tmp/pdc_df_093/cli.md --json > /tmp/pdc_df_093_logs/cli_plan.json 2> /tmp/pdc_df_093_logs/cli_plan.err
   CID="$(python -c "import json;print(json.load(open('/tmp/pdc_df_093_logs/cli_plan.json'))['campaign_id'])")"
-  pdc campaign approve "$CID" --root /tmp/pdc_df_093/proj_cli > /dev/null
+  pdc campaign approve "$CID" --root /tmp/pdc_df_093/proj_cli > /dev/null 2> /tmp/pdc_df_093_logs/cli_approve.err
   python - <<PY
   from pathlib import Path
 
@@ -8859,7 +9243,7 @@ retired, or materially repurposed.
   journal.status = "running"
   journal.save()
   PY
-  pdc campaign resume "$CID" --root /tmp/pdc_df_093/proj_cli --json > /tmp/pdc_df_093_logs/resume.json 2>&1; echo "RESUME_RC=$?" > /tmp/pdc_df_093_logs/resume.rc
+  pdc campaign resume "$CID" --root /tmp/pdc_df_093/proj_cli --json > /tmp/pdc_df_093_logs/resume.json 2> /tmp/pdc_df_093_logs/resume.err; echo "RESUME_RC=$?" > /tmp/pdc_df_093_logs/resume.rc
   python - <<'PY'
   import json
   from pathlib import Path
@@ -8877,6 +9261,9 @@ retired, or materially repurposed.
   assert resume["recovered"] == {"resumed": ["WP-1"], "rolled_back": []}
   assert resume["summary"]["applied"] == ["WP-1"]
   assert "Traceback" not in (logs / "resume.json").read_text()
+  assert "Traceback" not in (logs / "resume.err").read_text()
+  assert "Traceback" not in (logs / "self_check.err").read_text()
+  assert "Traceback" not in (logs / "cli_plan.err").read_text()
   print("CAMPAIGN_JOURNAL_CLI_OK")
   PY
   ```
@@ -8886,8 +9273,18 @@ retired, or materially repurposed.
   - `prepare_resume` recovers an interrupted WP with a green checkpoint back to `pending` (checkpoint preserved), rolls a dirty/in-flight WP back to `pending` with checkpoint/worktree refs cleared, never touches `applied` WPs and returns the `resumed`/`rolled_back` lists.
   - Every persisted string is scrubbed: a secret in a WP title and error never reaches disk, which shows `[REDACTED]`. A malformed journal raises `CampaignJournalError("... is not valid JSON")` with no traceback.
   - The self-hosting guard raises `SelfHostingGuardError` when the running package resolves inside the target tree, explains the fix, allows it only with `allow_unsafe_self_edit=True`, and passes an isolated builder package with `safe=True`/`is_editable_in_place=False`; `pdc campaign self-check` prints the same JSON and exits `0` for the isolated case.
-  - `pdc campaign resume` recovers the crashed WP (`recovered.resumed == ["WP-1"]`), finishes the campaign and exits `0`; a resume whose cost is still over `max_cost` reports `budget_exceeded: True`, stays `paused` and records the reason.
-- **Cleanup:** `rm -rf /tmp/pdc_df_093 /tmp/pdc_df_093_logs`
+  - `pdc campaign resume` recovers the crashed WP (`recovered.resumed == ["WP-1"]`), finishes the campaign and exits `0`; a resume whose cost is still over `max_cost` reports `budget_exceeded: True`, stays `paused` and records the reason. The resume CLI leg runs the live agent executor against a loopback mock OpenAI server at `$0` spend; stdout and stderr are captured separately and neither carries a traceback.
+- **Cleanup:**
+  ```bash
+  if [ -f /tmp/pdc_df_093/mock.pid ]; then
+    MOCK_PID="$(cat /tmp/pdc_df_093/mock.pid)"
+    kill "$MOCK_PID" 2>/dev/null || true
+    wait "$MOCK_PID" 2>/dev/null || true
+    for _ in $(seq 1 50); do kill -0 "$MOCK_PID" 2>/dev/null || break; sleep 0.1; done
+    ! kill -0 "$MOCK_PID" 2>/dev/null && echo "MOCK_SERVER_STOPPED"
+  fi
+  rm -rf /tmp/pdc_df_093 /tmp/pdc_df_093_logs
+  ```
 
 ### DF-094: Live Campaign Cockpit GUI — `/api/campaign/*` Routes, WP DAG/Budget/Lease Snapshot, One-Click Actions & Vanilla JS [Introduced in v0.8.4]
 - **Category:** GUI & Desktop
