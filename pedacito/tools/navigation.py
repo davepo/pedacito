@@ -1038,6 +1038,17 @@ def tool_read(index, cfg, file: str, start: int, end: int,
     symbol = _as_text(symbol).strip()
     raw_start = _as_int(start, 1)
     raw_end = _as_int(end, 0)
+    # BUG-012a: `read src/main.js` with start=226, end=223 used to be clamped
+    # into an empty/reversed slice (or reported only as "has only N lines"),
+    # so a small model re-picked it until the loop lease died. Reject it up
+    # front with the corrected range, before any path resolution or line-cap
+    # clamping can hide the inversion.
+    if raw_start > 0 and raw_end > 0 and raw_start > raw_end:
+        target = file.strip() or symbol or "(no file)"
+        return (f"ERROR: inverted line range start={raw_start} > "
+                f"end={raw_end} for {target}. This is an invalid line "
+                f"range: start must be <= end (e.g. start={raw_end}, "
+                f"end={raw_start}).")
     start, end = raw_start, raw_end
     max_lines = max(1, _as_int(getattr(cfg, "max_read_lines", 200), 200))
     if not file.strip() and not symbol:

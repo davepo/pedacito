@@ -997,6 +997,267 @@ def _pending_target(root, error: str, pending: set[str]) -> str:
     return ""
 
 
+# BUG-009: the JS contract gate's arity range counts every plain parameter as
+# required, so a call omitting an OPTIONAL trailing parameter (one guarded in
+# the body, e.g. `if (Array.isArray(enemyProjectiles)) ...`) was rejected and
+# rolled back working files. The gate seam here re-proves the real
+# (min_arity, max_arity) from the definition before blocking such an error.
+_JS_ARITY_ERROR_RE = re.compile(
+    r"calls ([A-Za-z_$][\w$]*)\(\.\.\.\) with (\d+) argument\(s\) "
+    r"imported from ([^,\n]+), where the function is defined as ")
+_JS_FUNC_DEF_RE = re.compile(
+    r"\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(")
+_JS_IDENT_BOUNDARY = r"(?![\w$])"
+
+
+def _js_skip_literal(text: str, i: int) -> int:
+    """Index past the string/template literal or comment starting at ``i``
+    (or ``i`` itself when none starts there). Keeps brace/paren scanners from
+    counting punctuation inside literals."""
+    n = len(text)
+    ch = text[i]
+    if ch in "'\"`":
+        quote = ch
+        i += 1
+        while i < n:
+            if text[i] == "\\":
+                i += 2
+                continue
+            if text[i] == quote:
+                return i + 1
+            i += 1
+        return n
+    if ch == "/" and i + 1 < n:
+        if text[i + 1] == "/":
+            j = text.find("\n", i)
+            return n if j == -1 else j + 1
+        if text[i + 1] == "*":
+            j = text.find("*/", i + 2)
+            return n if j == -1 else j + 2
+    return i
+
+
+def _js_matching(text: str, start: int, open_ch: str, close_ch: str) -> int:
+    """Index just past the bracket matching ``text[start]`` (literal-aware),
+    or -1 when unbalanced."""
+    depth = 0
+    i, n = start, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "'\"`" or (ch == "/" and i + 1 < n
+                            and text[i + 1] in "/*"):
+            i = _js_skip_literal(text, i)
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
+def _js_split_params(params: str) -> list[str]:
+    """Top-level comma split of a parameter list (nesting/literal aware)."""
+    out: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    i, n = 0, len(params)
+    while i < n:
+        ch = params[i]
+        if ch in "'\"`" or (ch == "/" and i + 1 < n
+                            and params[i + 1] in "/*"):
+            j = _js_skip_literal(params, i)
+            cur.append(params[i:j])
+            i = j
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if "".join(cur).strip():
+        out.append("".join(cur))
+    return [p.strip() for p in out if p.strip()]
+
+
+def _js_mask_literals_comments(text: str) -> str:
+    """Blank out string/template literals and comments (length-preserving) so
+    guard detection never reads ``if (b)`` inside a comment or string."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "'\"`" or (ch == "/" and i + 1 < n and text[i + 1] in "/*"):
+            j = _js_skip_literal(text, i)
+            out.append(" " * (j - i))
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _js_param_optional_in_body(body: str, name: str) -> bool:
+    """True when the function body guards ``name`` as optional: ``if (p)``,
+    ``if (!p)``, ``if (p !== undefined)`` / ``== null`` (either order),
+    ``typeof p``, ``Array.isArray(p)``, ``p &&`` / ``p ||`` / ``p ??`` or
+    ``p?.`` (BUG-009)."""
+    if not body or not name:
+        return False
+    body = _js_mask_literals_comments(body)
+    n = re.escape(name)
+    pat = (
+        rf"(?<![\w$])if\s*\(\s*!?\s*{n}{_JS_IDENT_BOUNDARY}"
+        rf"|(?<![\w$])typeof\s+{n}{_JS_IDENT_BOUNDARY}"
+        rf"|Array\.isArray\(\s*{n}\s*\)"
+        rf"|(?<![\w$]){n}\s*(?:&&|\|\||\?\?)"
+        rf"|(?<![\w$]){n}\?\."
+        rf"|(?<![\w$]){n}\s*(?:===|!==|==|!=)\s*(?:undefined|null)\b"
+        rf"|(?:undefined|null)\s*(?:===|!==|==|!=)\s*{n}{_JS_IDENT_BOUNDARY}"
+    )
+    return re.search(pat, body) is not None
+
+
+def _js_function_arity_range(source: str, name: str) -> tuple[int, int | None] | None:
+    """``(min_arity, max_arity)`` proven from a JS function definition, or None
+    when the shape cannot be proven (BUG-009). ``max_arity`` is None for a
+    ``...rest`` tail (any number of arguments). A trailing parameter lowers
+    ``min_arity`` when it has a ``= default``, is ``...rest``, is TS-optional
+    (``p?``), or is guarded as optional in the body; a NON-trailing or
+    unguarded required parameter still counts. Only a contiguous trailing
+    run of optional parameters lowers the minimum -- a guarded middle
+    parameter cannot be skipped by a shorter call."""
+    if not source or not name:
+        return None
+    esc = re.escape(name)
+    params_start = -1
+    arrow = False
+    m = None
+    for fm in _JS_FUNC_DEF_RE.finditer(source):
+        if fm.group(1) == name:
+            m = fm
+            params_start = fm.end() - 1      # the '(' itself
+            break
+    if m is None:
+        am = re.search(
+            rf"\b(?:const|let|var)\s+{esc}\s*=\s*(?:async\s*)?\(", source)
+        if am:
+            arrow = True
+            params_start = am.end() - 1
+    if params_start < 0:
+        return None
+    params_end = _js_matching(source, params_start, "(", ")")
+    if params_end < 0:
+        return None
+    params = _js_split_params(source[params_start + 1:params_end - 1])
+    # The block body (guard evidence). Expression-body arrows carry no block;
+    # defaults/rest still prove optionality without one.
+    body = ""
+    k = params_end
+    n = len(source)
+    while k < n and source[k] in " \t\r\n":
+        k += 1
+    if arrow:
+        if source[k:k + 2] == "=>":
+            k += 2
+            while k < n and source[k] in " \t\r\n":
+                k += 1
+    if k < n and source[k] == "{":
+        end = _js_matching(source, k, "{", "}")
+        if end > 0:
+            body = source[k + 1:end - 1]
+    flags: list[bool] = []
+    has_rest = False
+    for p in params:
+        rest = p.startswith("...")
+        if rest:
+            has_rest = True
+            p = p[3:].strip()
+        # A top-level `= default` (not ==, =>, <=, >=, !=) marks optional.
+        defaulted = False
+        depth = 0
+        i, pn = 0, len(p)
+        name_end = pn
+        while i < pn:
+            ch = p[i]
+            if ch in "'\"`" or (ch == "/" and i + 1 < pn
+                                and p[i + 1] in "/*"):
+                i = _js_skip_literal(p, i)
+                continue
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif depth == 0 and ch == "=" and p[i:i + 2] not in ("==", "=>") \
+                    and (i == 0 or p[i - 1] not in "=!<>"):
+                defaulted = True
+                name_end = i
+                break
+            elif depth == 0 and ch == ":" and not rest:
+                name_end = i                 # TS type annotation
+                break
+            i += 1
+        head = p[:name_end].strip()
+        ts_optional = head.endswith("?")
+        if ts_optional:
+            head = head[:-1].strip()
+        if head.startswith("{") or head.startswith("["):
+            # Destructured parameter: no simple name to guard-check; only a
+            # default (or rest) proves it optional.
+            flags.append(defaulted or rest)
+            continue
+        if not re.fullmatch(r"[A-Za-z_$][\w$]*", head):
+            return None                      # unknown shape: never guess
+        optional = (defaulted or rest or ts_optional
+                    or _js_param_optional_in_body(body, head))
+        flags.append(optional)
+    total = len(params)
+    minimum = total
+    while minimum > 0 and flags[minimum - 1]:
+        minimum -= 1
+    return (minimum, None if has_rest else total)
+
+
+def _optional_arity_false_positive(root, error: str, results=None) -> bool:
+    """True when a JS arity ContractError is provably a false positive: the
+    call's argument count fits the definition's REAL (min, max) range once
+    optional trailing parameters are honoured (BUG-009). Reads the target's
+    applied buffer (or disk); never raises and never guesses -- an unprovable
+    shape keeps the original error blocking."""
+    try:
+        m = _JS_ARITY_ERROR_RE.search(str(error or ""))
+        if not m:
+            return False
+        name, argc, target = m.group(1), int(m.group(2)), m.group(3).strip()
+        rel = _norm_rel(target)
+        if not rel or ".." in rel.split("/"):
+            return False
+        source = None
+        for r in results or ():
+            if getattr(r, "ok", False) and _norm_rel(getattr(r, "file", "")) == rel:
+                source = getattr(r, "after", None)
+                break
+        if source is None:
+            path = Path(root) / rel
+            if not path.is_file() or path.stat().st_size > 2_000_000:
+                return False
+            source = fileio.read_text(path)
+        rng = _js_function_arity_range(str(source or ""), name)
+        if rng is None:
+            return False
+        minimum, maximum = rng
+        return minimum <= argc and (maximum is None or argc <= maximum)
+    except Exception:
+        return False
+
+
 def creation_aware_frontend_errors(root, errors, results=None,
                                    pending_files=()) -> tuple[list[str],
                                                               list[str]]:
@@ -1010,6 +1271,11 @@ def creation_aware_frontend_errors(root, errors, results=None,
       before this edit either' without verifying that claim.
     - A missing import/asset whose target is queued in the same plan or
       scaffold (`pending_files`) is pending, not a hard contract error.
+    - An arity error whose call actually fits the definition's REAL range
+      once optional trailing parameters (``= default``, ``...rest`` or a
+      body guard like ``if (Array.isArray(p))``) are honoured is a false
+      positive, not a contract breach (BUG-009). Too MANY arguments or an
+      omitted REQUIRED parameter stay blocking.
     - Everything else stays blocking, unchanged.
     Never raises: a gate helper must not sink the task it cannot check."""
     blocking: list[str] = []
@@ -1035,6 +1301,11 @@ def creation_aware_frontend_errors(root, errors, results=None,
                     notes.append(text + f" [pending: '{target}' is queued "
                                  "in this plan/scaffold]")
                     continue
+            if "argument(s)" in text and _optional_arity_false_positive(
+                    root, text, results):
+                notes.append(text + " [optional trailing parameters: the "
+                             "call fits the function's real arity range]")
+                continue
             blocking.append(text)
     except Exception:
         return list(errors or ()), []
@@ -2243,6 +2514,140 @@ def _duplicate_object_keys(text: str, suffix: str = ".js") -> list[str]:
     return dups
 
 
+def _duplicate_switch_cases_brace_fallback(text: str) -> list[str]:
+    """Brace-depth switch-stack scanner used when tree-sitter is unavailable.
+
+    Tracks each ``switch (...) {`` body as its own scope on a stack; a
+    ``case`` label only counts toward the innermost switch whose body is at
+    the current brace depth, so separate (or nested) switches never collide.
+    Strings and comments are skipped so braces/keywords inside them cannot
+    shift the depth. Conservative: an unprovable shape is simply not flagged."""
+    dups: list[str] = []
+    scopes: list[tuple[int, list[str]]] = []   # (switch body depth, labels)
+    depth = 0
+    pending_switch = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "'\"`":                     # skip a string literal
+            quote = ch
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            j = text.find("\n", i)
+            i = n if j == -1 else j + 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            j = text.find("*/", i + 2)
+            i = n if j == -1 else j + 2
+            continue
+        if ch == "{":
+            depth += 1
+            if pending_switch:
+                scopes.append((depth, []))
+                pending_switch = False
+            i += 1
+            continue
+        if ch == "}":
+            if scopes and scopes[-1][0] == depth:
+                for label in _dup_counts(scopes[-1][1]):
+                    if label not in dups:
+                        dups.append(label)
+                scopes.pop()
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if ch.isalpha() or ch in "_$":
+            j = i
+            while j < n and (text[j].isalnum() or text[j] in "_$"):
+                j += 1
+            word = text[i:j]
+            if word == "switch":
+                k = j
+                while k < n and text[k] in " \t\r\n":
+                    k += 1
+                if k < n and text[k] == "(":
+                    paren = 1
+                    k += 1
+                    while k < n and paren:
+                        if text[k] == "(":
+                            paren += 1
+                        elif text[k] == ")":
+                            paren -= 1
+                        k += 1
+                    while k < n and text[k] in " \t\r\n":
+                        k += 1
+                    if k < n and text[k] == "{":
+                        pending_switch = True
+                        i = k                # the body '{' opens next loop
+                        continue
+            elif word == "case" and scopes and depth == scopes[-1][0]:
+                m = _JS_CASE_RE.match(text, i)
+                if m:
+                    label = m.group(1).strip()
+                    if label:
+                        scopes[-1][1].append(label)
+                    i = m.end()
+                    continue
+            i = j
+            continue
+        i += 1
+    return dups
+
+
+def _duplicate_switch_cases(text: str, suffix: str = ".js") -> list[str]:
+    """Case labels repeated within the SAME ``switch`` block (BUG-011).
+
+    Two separate ``switch`` statements in one file may legitimately share
+    labels (``applyPickup`` and ``drawPickup`` both handle ``case "shield"``);
+    the old file-wide ledger flagged that as a duplicate. Scoping is per
+    ``switch_statement`` AST node when tree-sitter is available, with a
+    brace-depth switch-stack fallback otherwise. Labels are returned RAW
+    (quotes kept) so ``case "1"`` never collides with ``case 1``; the caller
+    strips quotes for display."""
+    try:
+        from . import spec as spec_mod
+    except Exception:
+        spec_mod = None
+    if spec_mod is not None:
+        try:
+            with spec_mod._ts_guard():
+                root_node = spec_mod._ts_parse(text, suffix)
+                if root_node is not None:
+                    dups: list[str] = []
+                    for node in spec_mod._walk_ts(root_node):
+                        if node.type != "switch_statement":
+                            continue
+                        body = node.child_by_field_name("body")
+                        if body is None:
+                            continue
+                        labels: list[str] = []
+                        for case in body.named_children:
+                            if case.type != "switch_case":
+                                continue
+                            val = case.child_by_field_name("value")
+                            if val is None:
+                                continue
+                            label = spec_mod._ts_text(val).strip()
+                            if label:
+                                labels.append(label)
+                        for label in _dup_counts(labels):
+                            if label not in dups:
+                                dups.append(label)
+                    return dups
+        except Exception:
+            pass
+    return _duplicate_switch_cases_brace_fallback(text)
+
+
 def check_duplicate_css_js(results, root=None) -> list[Finding]:
     """Duplicate CSS selectors / JS `export` names / `case` labels / object
     keys in the edited text of `.css`/`.js`/`.mjs`/`.ts` files. A duplicate
@@ -2271,11 +2676,13 @@ def check_duplicate_css_js(results, root=None) -> list[Finding]:
                     "duplicate", "warn", rel,
                     f"duplicate JS export '{name}' in {rel}: a later `export "
                     "{name}` shadows the first and breaks importers"))
-            for label in _dup_counts(
-                    [m.group(1).strip() for m in _JS_CASE_RE.finditer(text)]):
+            # BUG-011: scoped per switch block -- separate switches sharing
+            # labels never collide; quotes are stripped for display only.
+            for label in _duplicate_switch_cases(text, suffix=f".{ext}"):
+                shown = label.strip("'\"`")
                 out.append(Finding(
                     "duplicate", "warn", rel,
-                    f"duplicate switch case '{label}' in {rel}: only the first "
+                    f"duplicate switch case '{shown}' in {rel}: only the first "
                     "branch is ever reached"))
             for key in _duplicate_object_keys(text, suffix=f".{ext}"):
                 out.append(Finding(
@@ -3334,11 +3741,49 @@ def create_targets(task: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+# BUG-002: WP-8511 wraps injected prior-WP handoff summaries in delimited
+# blocks (and a `### Prior Work Package Context` heading). They are HISTORY,
+# not requirements of the current task: mining them produced phantom coverage
+# clauses ("WP-1 created src/old.js ...") and pointless [coverage follow-up]
+# rounds. Strip them BEFORE any coverage clause extraction.
+_HANDOFF_BLOCK_RE = re.compile(
+    r"<!--\s*pedacito:handoff:start\s*-->.*?<!--\s*pedacito:handoff:end\s*-->",
+    re.DOTALL | re.IGNORECASE)
+_PRIOR_WP_HEADING_RE = re.compile(
+    r"(?m)^(#{1,6})[ \t]+Prior Work Package Context[ \t]*$")
+_TASK_MARKER_RE = re.compile(r"\n(?:NEW TASK|CURRENT TASK|TASK)\n")
+
+
+def strip_handoff_context(text: str) -> str:
+    """Remove campaign handoff history from a task before coverage mining
+    (BUG-002): every delimited ``<!-- pedacito:handoff:start --> ...
+    <!-- pedacito:handoff:end -->`` block, plus any bare
+    ``### Prior Work Package Context`` heading section (cut up to the next
+    heading of the same or higher level, the next NEW/CURRENT TASK marker, or
+    the end of the text). The user's own clauses are never touched."""
+    t = _HANDOFF_BLOCK_RE.sub("", text or "")
+    while True:
+        m = _PRIOR_WP_HEADING_RE.search(t)
+        if not m:
+            break
+        level = len(m.group(1))
+        rest = t[m.end():]
+        nxt = re.search(r"(?m)^#{1,%d}[ \t]+\S" % level, rest)
+        marker = _TASK_MARKER_RE.search(rest)
+        cuts = [x.start() for x in (nxt, marker) if x is not None]
+        end = m.end() + min(cuts) if cuts else len(t)
+        t = t[:m.start()] + t[end:]
+    return t
+
+
 def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
     # Only the CURRENT task is mined. An injected handoff/checkpoint carries
     # earlier session notes above a `NEW TASK` / `CURRENT TASK` / `TASK`
     # marker; mining the whole blob turned stale, already-finished work into
     # mandatory requirements of a standalone Ask run (D3).
+    # BUG-002: delimited campaign handoff blocks are stripped first, so a
+    # prior-WP summary injected BELOW the task marker is never mined either.
+    task = strip_handoff_context(task)
     text = re.split(r"\n(?:NEW TASK|CURRENT TASK|TASK)\n", task or "")[-1].strip()
     if not text:
         return []
@@ -3864,7 +4309,7 @@ def clean_task_for_coverage(task: str) -> str:
     be mined for coverage requirements; strip everything from the first
     harness marker (and the goal block's ``ORIGINAL USER GOAL`` prefix).
     """
-    text = task or ""
+    text = strip_handoff_context(task or "")
     marker = "\nCURRENT TASK\n"
     if marker in text:
         text = text.split(marker, 1)[1]
@@ -4276,11 +4721,14 @@ def check_fuzzy(results) -> list[Finding]:
 # so the prompt-prefix cache survives the round (TECHNIQUES.md #2). A plain
 # `file:line` citation is not a request: the path needs an extension and a
 # `:` or space before the line numbers.
+# BUG-012b: models also emit `NEED path L120-168` / `NEED path:L120-L168`
+# (an `L` line-number prefix on either or both ends); accept every spelling.
 _NEED_RE = re.compile(
     r"(?im)^[ \t]*(?:[-*]|\d+[.)])?[ \t]*NEED[ \t]+[`'\"]?[ \t]*"
     r"((?:[A-Za-z]:)?[\w./\\-]+\.[A-Za-z][A-Za-z0-9]{0,7})"
-    r"(?:[ \t]*:[ \t]*|[ \t]+)"
-    r"(\d+)(?:[ \t]*(?:-|\u2013|[ \t]to)[ \t]*(\d+))?[ \t]*[`'\"]?[ \t]*$")
+    r"[`'\"]?(?:[ \t]*:[ \t]*|[ \t]+)"
+    r"[Ll]?(\d+)(?:[ \t]*(?:-|\u2013|[ \t]to)[ \t]*[Ll]?(\d+))?"
+    r"[ \t]*[`'\"]?[ \t]*$")
 
 
 def find_needs(reply: str) -> list[tuple[str, int, int]]:

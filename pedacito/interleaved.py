@@ -570,6 +570,88 @@ def _call_from_obj(obj, valid, n: int) -> ToolCall | None:
     return ToolCall(str(obj.get("id") or f"call_json_{n}"), name, args, err)
 
 
+def _call_tool_name(item: dict) -> str:
+    """The tool name an emitted call object carries, from any known key."""
+    if not isinstance(item, dict):
+        return ""
+    fn = item.get("function")
+    if isinstance(fn, dict):
+        name = fn.get("name")
+    elif isinstance(fn, str):
+        name = fn
+    else:
+        name = None
+    return str(name or item.get("name") or item.get("tool")
+               or item.get("action") or "").strip()
+
+
+# A bare `{"tool_calls": [` envelope written as assistant text (BUG-010).
+_TOOL_CALLS_ENVELOPE_RE = re.compile(
+    r"\{\s*\"tool_calls\"\s*:\s*\[", re.IGNORECASE)
+
+
+def text_tool_calls_error(text: str, valid) -> str:
+    """The corrective protocol message for a bare text-emitted
+    ``{"tool_calls": [...]}`` envelope, or "" when there is nothing to
+    correct.
+
+    BUG-010: an interleaved local model wrote the tool-call envelope as plain
+    assistant text, sometimes with a missing/malformed `name`. Without this
+    the turn looked like ordinary prose and the run ended with
+    `[no edit blocks in the reply]`. Returns "" when the envelope carries at
+    least one runnable call (the normal parser dispatches those), so this is
+    only the "nothing here can run" diagnostic.
+    """
+    body = str(text or "")
+    if not _TOOL_CALLS_ENVELOPE_RE.search(body):
+        return ""
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        i = body.find("{", pos)
+        if i < 0:
+            return ("the `tool_calls` JSON could not be parsed (it looks "
+                    "truncated or malformed)")
+        try:
+            obj, end = decoder.raw_decode(body, i)
+        except ValueError:
+            pos = i + 1
+            continue
+        pos = end
+        if not isinstance(obj, dict) \
+                or not isinstance(obj.get("tool_calls"), list):
+            continue
+        items = obj["tool_calls"]
+        if not items:
+            return ("the `tool_calls` list was empty; it must contain at "
+                    "least one call object.")
+        problems: list[str] = []
+        runnable = 0
+        for n, item in enumerate(items, 1):
+            if not isinstance(item, dict):
+                problems.append(f"call {n} is not a JSON object")
+                continue
+            call = _call_from_obj(item, valid, n)
+            if call is not None:
+                if call.error:
+                    problems.append(f"call {n} (`{call.name}`): {call.error}")
+                else:
+                    runnable += 1
+                continue
+            raw_name = _call_tool_name(item)
+            if not raw_name:
+                keys = ", ".join(sorted(item)) or "no fields"
+                problems.append(f"call {n} has no tool `name` (has {keys})")
+            else:
+                problems.append(f"call {n} names an unknown tool "
+                                f"`{raw_name}`")
+        if runnable:
+            return ""
+        if problems:
+            return "; ".join(problems[:4])
+    return ""
+
+
 _XML_FUNC_RE = re.compile(
     r"<function=([A-Za-z0-9_.\-]+)\s*>(.*?)</function>",
     re.DOTALL | re.IGNORECASE)
@@ -1247,6 +1329,13 @@ class _ToolRunner:
         max_lines = max(1, _as_int(getattr(self.cfg, "max_read_lines", 200), 200))
         start = max(1, _as_int(_arg(args, "start_line", "start", default=1), 1))
         end = _as_int(_arg(args, "end_line", "end", default=0), 0)
+        # BUG-012a: never quietly turn `start=226, end=223` into a forward
+        # slice; name the corrected range so the model can retry exactly once.
+        if end > 0 and start > end:
+            return ToolOutcome(
+                f"ERROR: inverted line range start={start} > end={end} for "
+                f"{rel}. This is an invalid line range: start must be <= end "
+                f"(e.g. start={end}, end={start}).", ok=False)
         if start > total:
             return ToolOutcome(
                 f"ERROR: {rel} has {total} line(s); start_line {start} is "
@@ -1791,6 +1880,7 @@ class _Loop:
         self.finish_refused = False
         self.pre_stop_intercepts = 0       # bounded (max 2) pre-stop gate
         self.text_nudges = 0
+        self.envelope_nudges = 0           # bounded (max 1) BUG-010 correction
         self.folds = 0
         self.t0 = time.time()
         self._user0 = ""
@@ -2087,6 +2177,32 @@ class _Loop:
         reply fails on the FIRST turn: re-asking it would only burn budget.
         """
         text = turn.content.strip()
+        # BUG-010: a bare text-emitted `{"tool_calls": [...]}` that could not
+        # be dispatched (missing/unknown `name`, bad arguments) must not fall
+        # through to the generic nudge and end as `[no edit blocks in the
+        # reply]`. Tell the model the exact schema once; a second bad payload
+        # stops with the explicit error rather than looping.
+        envelope_err = text_tool_calls_error(text, self.valid)
+        if envelope_err:
+            names = ", ".join(sorted(self.valid))
+            msg = (
+                "Your reply wrote `{\"tool_calls\": [...]}` as plain text, "
+                f"but it could not be executed: {envelope_err}. Every call "
+                "needs a tool `name` and an `arguments` object, e.g.\n"
+                '{"tool_calls": [{"name": "read", "arguments": '
+                '{"file": "a.py"}}]}\n'
+                f"Valid tool names: {names}.")
+            self.result.error = msg
+            self.emit("schema_error", protocol="tool_calls_text",
+                      message=msg)
+            if self.envelope_nudges < 1:
+                self.envelope_nudges += 1
+                self._append({"turn": turn, "calls": [], "results": [],
+                              "content": text, "nudge": msg})
+                self.no_progress += 1
+                return self._progress_stop()
+            self.result.summary = "ERROR: " + msg
+            return STOP_ERROR
         wrapper_err = arguments_wrapper_error(text)
         if wrapper_err:
             self.result.error = wrapper_err

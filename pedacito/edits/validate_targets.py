@@ -15,6 +15,31 @@ from pathlib import Path
 
 from ..chunker_ts import LANG_BY_EXT, TS_AVAILABLE, has_syntax_error
 
+# Binary asset extensions a text edit can never legitimately produce
+# (BUG-014 / WP-8512). Mirrors `pedacito.tools.schema.BINARY_ASSET_EXTS`; the
+# set is duplicated here rather than imported because `pedacito.tools` imports
+# `pedacito.edits`, so an `edits -> tools.schema` import would be circular.
+BINARY_ASSET_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".ico", ".gif", ".bmp",
+    ".wav", ".mp3", ".ogg", ".flac", ".pdf", ".zip", ".wasm",
+    ".ttf", ".otf", ".woff", ".woff2",
+})
+
+
+def binary_asset_text_refusal(rel: str) -> str | None:
+    """Why a text edit targeting `rel` must be refused, or None when it is not
+    a binary asset path (BUG-014 / WP-8512).
+
+    A model writing "placeholder text" into a `.png`/`.wasm`/`.pdf` corrupts a
+    binary asset the task asked for; the edit path used to bypass the check
+    that `tools.write` already applies. Deletions are the caller's business
+    (an explicit `DELETE_FILE` may still be policy-checked and removed)."""
+    suffix = Path(rel or "").suffix.lower()
+    if suffix not in BINARY_ASSET_EXTS:
+        return None
+    return (f"refusing text edit to binary asset '{rel}' ({suffix}): use "
+            "generate_image for image assets instead of writing plain text.")
+
 
 def _validate(path: Path, text: str) -> str | None:
     """Return an error message if `text` does not parse as source of `path`'s

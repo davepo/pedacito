@@ -331,7 +331,10 @@ def test_tier3_below_threshold_falls_back_to_heuristic(monkeypatch):
     assert decision.resolved_route == "ask"
     assert decision.router_backend == "heuristic"
     assert decision.router_fallback_reason == "below_threshold"
-    assert decision.router_confidence == 0.0
+    # BUG-001: a below-threshold fallback carries the model's REAL top
+    # confidence (0.5 here), not a misleading 0.0, so /status and Trace
+    # Inspector show the actual score next to `fallback: below_threshold`.
+    assert decision.router_confidence == pytest.approx(0.5)
 
 
 def test_tier3_not_installed_extra_falls_back(monkeypatch):

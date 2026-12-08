@@ -38,6 +38,46 @@ _STREAM_BLOCK_DONE_RE = re.compile(
     re.DOTALL | re.MULTILINE,
 )
 
+# BUG-004: a local model with thinking disabled sometimes emits its literal
+# EOS / chat-stop token as VISIBLE text, over and over (DaisyRose-27B printed
+# ~200 `</s>` lines). The cycle detector above needs an 80+ char cycle, so a
+# short special-token loop slipped past it to the token cap. These are protocol
+# tokens, not prose: five back to back is unambiguously degenerate, while one
+# or two can be a legitimate mention in HTML/XML/a prompt document and must
+# never abort the reply.
+_STREAM_SPECIAL_STOP_TOKENS = ("</s>", "<|im_end|>", "<|eot_id|>",
+                               "<|endoftext|>", "<|end|>", "<eos>")
+
+_STREAM_SPECIAL_STOP_ALT = "|".join(
+    re.escape(tok) for tok in _STREAM_SPECIAL_STOP_TOKENS)
+
+_STREAM_SPECIAL_STOP_ANY_RE = re.compile(
+    _STREAM_SPECIAL_STOP_ALT, re.IGNORECASE)
+
+# A whitespace/newline-separated run of five or more stop tokens.
+_STREAM_SPECIAL_STOP_RUN_RE = re.compile(
+    rf"(?:\s*(?:{_STREAM_SPECIAL_STOP_ALT})){{5,}}", re.IGNORECASE)
+
+# Two or more stop tokens trailing the reply, as left behind by the loop above.
+_STREAM_SPECIAL_STOP_TAIL_RE = re.compile(
+    rf"(?:\s*(?:{_STREAM_SPECIAL_STOP_ALT})){{2,}}\s*$", re.IGNORECASE)
+
+_STREAM_SPECIAL_STOP_WINDOW = 1024   # chars of tail inspected for the run
+
+
+def strip_trailing_stop_token_spam(text: str) -> str:
+    """Drop a trailing run of repeated EOS/chat stop tokens emitted as text.
+
+    Only a run of two or more tokens is removed: a single token at the end (or
+    anywhere else) may be a legitimate mention in prose, HTML or a prompt doc,
+    and is left untouched. Companion of ``_StreamLoopGuard``'s special-token
+    check (BUG-004), so an aborted reply does not hand the loop a wall of
+    `</s>` junk.
+    """
+    if not text:
+        return text
+    return _STREAM_SPECIAL_STOP_TAIL_RE.sub("", text)
+
 def _repeat_run(text: str) -> tuple[int, int]:
     """(cycle, copies) when the whitespace-collapsed tail of `text` is one
     exact cycle repeated >= ``_STREAM_REPEAT_MIN_TIMES`` times back to back;
@@ -246,6 +286,7 @@ class _StreamLoopGuard:
         self.rep_since = 0
         self.block_acc = ""
         self.block_tail = ""
+        self.stop_acc = ""
 
     def feed(self, client: "LLMClient", delta: str) -> bool:
         """Feed one content delta; return True when the stream must stop."""
@@ -256,6 +297,22 @@ class _StreamLoopGuard:
             print("\n[stopped the reply: the model is repeating "
                   "tool-call syntax instead of answering; no tools "
                   "can run in this phase]", file=sys.stderr)
+            return True
+        # BUG-004: a short loop of literal EOS/chat-stop tokens (`</s>`,
+        # `<|im_end|>`, ...) is too short for the cycle detector below, so
+        # catch it directly. Only a run of five (whitespace-separated) tokens
+        # trips it: one or two mentions in docs/code are legitimate.
+        self.stop_acc += delta
+        if len(self.stop_acc) > _STREAM_SPECIAL_STOP_WINDOW:
+            self.stop_acc = self.stop_acc[-_STREAM_SPECIAL_STOP_WINDOW:]
+        if ">" in delta and _STREAM_SPECIAL_STOP_ANY_RE.search(self.stop_acc) \
+                and _STREAM_SPECIAL_STOP_RUN_RE.search(self.stop_acc):
+            client.stream_repetition = True
+            client._nudge_presence = True
+            client.stream_truncated = True
+            print("\n[stopped the reply: the model is repeating its "
+                  "end-of-sequence token as text -- a degenerate loop; "
+                  "treating the answer as cut off]", file=sys.stderr)
             return True
         self.rep_acc += delta
         self.rep_since += len(delta)
@@ -429,4 +486,4 @@ def dedupe_stream_chunks(chunks, seen_ids=None):
         new.append((key, text))
     return new, seen
 
-__all__ = ['CallTiming', 'RetryPolicy', '_MAX_STREAM_DUP_BLOCKS', '_MAX_STREAM_TOOL_OPENS', '_NATIVE_TOOL_OPEN_RE', '_STREAM_BLOCK_DONE_RE', '_STREAM_BLOCK_MIN_CHARS', '_STREAM_BLOCK_WINDOW', '_STREAM_LIVE_BUFFER', '_STREAM_REPEAT_CHECK_CHARS', '_STREAM_REPEAT_MIN_CYCLE', '_STREAM_REPEAT_MIN_TIMES', '_STREAM_REPEAT_WINDOW', '_STREAM_THINK_CLOSE', '_STREAM_THINK_CLOSE_RE', '_STREAM_THINK_MAX_TAG', '_STREAM_THINK_OPEN', '_STREAM_THINK_OPEN_RE', '_STREAM_THINK_TAGS', '_StreamLoopGuard', '_StreamThinkSplitter', '_repeat_run', '_retry_after', 'dedupe_stream_chunks', 'parse_retry_after', 'timing_record']
+__all__ = ['CallTiming', 'RetryPolicy', '_MAX_STREAM_DUP_BLOCKS', '_MAX_STREAM_TOOL_OPENS', '_NATIVE_TOOL_OPEN_RE', '_STREAM_BLOCK_DONE_RE', '_STREAM_BLOCK_MIN_CHARS', '_STREAM_BLOCK_WINDOW', '_STREAM_LIVE_BUFFER', '_STREAM_REPEAT_CHECK_CHARS', '_STREAM_REPEAT_MIN_CYCLE', '_STREAM_REPEAT_MIN_TIMES', '_STREAM_REPEAT_WINDOW', '_STREAM_SPECIAL_STOP_ANY_RE', '_STREAM_SPECIAL_STOP_RUN_RE', '_STREAM_SPECIAL_STOP_TAIL_RE', '_STREAM_SPECIAL_STOP_TOKENS', '_STREAM_SPECIAL_STOP_WINDOW', '_STREAM_THINK_CLOSE', '_STREAM_THINK_CLOSE_RE', '_STREAM_THINK_MAX_TAG', '_STREAM_THINK_OPEN', '_STREAM_THINK_OPEN_RE', '_STREAM_THINK_TAGS', '_StreamLoopGuard', '_StreamThinkSplitter', '_repeat_run', '_retry_after', 'dedupe_stream_chunks', 'parse_retry_after', 'strip_trailing_stop_token_spam', 'timing_record']

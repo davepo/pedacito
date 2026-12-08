@@ -23,6 +23,7 @@ from .classify_renames import (
 from .validate_targets import (
     _plausible_new_path,
     _validate,
+    binary_asset_text_refusal,
     fragment_refusal,
     resolve_inside,
 )
@@ -130,6 +131,18 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
         if rest:
             groups[rel] = rest
         else:
+            del groups[rel]
+
+    # ---- binary asset guard (BUG-014) --------------------------------------
+    # A non-delete text edit can never legitimately produce a binary asset: a
+    # model writing "placeholder text" into a .png/.wasm/.pdf corrupts the
+    # asset. Refuse creation AND modification of any such path, leaving the
+    # filesystem untouched. Deletes were already split out above, so an
+    # explicit `DELETE_FILE` on a binary asset can still be policy-checked.
+    for rel in list(groups):
+        refusal = binary_asset_text_refusal(rel)
+        if refusal:
+            results.append(Result(False, rel, refusal))
             del groups[rel]
 
     # ---- rename detection --------------------------------------------------

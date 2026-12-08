@@ -26,8 +26,11 @@ Telemetry field semantics (kept uniform across every caller):
 
 ``router_confidence``
     ``1.0`` for deterministic rules, the semantic model's confidence when the
-    semantic router answered, and ``0.0`` whenever the semantic router did not
-    authoritatively route (disabled, not installed, below threshold, or error).
+    semantic router answered, and ``0.0`` when the semantic router did not
+    authoritatively route (disabled, not installed, or error). A
+    ``below_threshold`` fallback carries the model's REAL top confidence
+    (BUG-001), so the TUI ``/status`` view and Trace Inspector show the actual
+    score next to ``fallback: below_threshold`` instead of a misleading 0.00.
 
 ``router_fallback_reason``
     ``""`` for deterministic/semantic wins, else ``"disabled"``,
@@ -97,8 +100,11 @@ def _telemetry(*, backend, model, confidence, latency_ms, reason):
     }
 
 
-def _fallback_telemetry(model, reason, *, latency_ms=0.0):
-    return _telemetry(backend="heuristic", model=model, confidence=0.0,
+def _fallback_telemetry(model, reason, *, latency_ms=0.0, confidence=0.0):
+    """Heuristic-fallback telemetry. ``confidence`` defaults to 0.0 (disabled,
+    not installed, error); a ``below_threshold`` fallback passes the model's
+    real top confidence so telemetry shows the actual score (BUG-001)."""
+    return _telemetry(backend="heuristic", model=model, confidence=confidence,
                       latency_ms=latency_ms, reason=reason)
 
 
@@ -181,8 +187,11 @@ def semantic_chat_route(prompt, cfg, *, enabled=None, model=None, threshold=None
     if route not in SEMANTIC_CHAT_ROUTES:
         return None, _fallback_telemetry(model, "error", latency_ms=latency_ms)
     if confidence < threshold:
+        # BUG-001: keep the REAL top confidence alongside the fallback reason
+        # so /status and Trace Inspector never display a misleading 0.00.
         return None, _fallback_telemetry(
-            model, "below_threshold", latency_ms=latency_ms)
+            model, "below_threshold", latency_ms=latency_ms,
+            confidence=confidence)
     return route, _telemetry(backend=backend, model=model, confidence=confidence,
                              latency_ms=latency_ms, reason="")
 
@@ -219,8 +228,11 @@ def semantic_specialty_route(prompt, cfg, *, enabled=None, model=None,
     if not specialty:
         return None, _fallback_telemetry(model, "error", latency_ms=latency_ms)
     if confidence < threshold:
+        # BUG-001: keep the REAL top confidence alongside the fallback reason
+        # so /status and Trace Inspector never display a misleading 0.00.
         return None, _fallback_telemetry(
-            model, "below_threshold", latency_ms=latency_ms)
+            model, "below_threshold", latency_ms=latency_ms,
+            confidence=confidence)
     telemetry = _telemetry(backend=backend, model=model, confidence=confidence,
                            latency_ms=latency_ms, reason="")
     telemetry["specialty"] = specialty
