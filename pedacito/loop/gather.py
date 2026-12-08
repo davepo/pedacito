@@ -99,38 +99,66 @@ _MUTATING = {"write", "append", "move", "delete", "undo", "rename",
 # Steps discarded for a cut-off payload before gather gives up.
 _MAX_PAYLOAD_CUTS = 2
 
+# Bounded salvage rounds for a whole-file write whose continuations keep
+# arriving cut off: beyond this many, gather stops instead of thrashing
+# (GUI-01 / TUI-04).
+_MAX_WRITE_CONTINUATIONS = 4
+
 # A write-capable gather turn must not be starved below this reply budget when
 # the model is emitting a whole-file write/append: the schema caps `content`
 # at 8000 chars (~2.2k tokens), and anything less turns every large file into
 # a cut-off payload that needs several continuation rounds (CLI-09 / TUI-04).
 _WRITE_STEP_TOKEN_FLOOR = 3072
 
+# Tool-call verbs that carry a whole file in `content`. The step schema only
+# offers `write`/`append`, but the interleaved/native path and plain-word
+# replies also use `create` / `write_file`; every spelling maps to a real
+# write verb so a truncated payload is salvaged instead of discarded.
+_WRITE_VERB_ALIASES = {"write": "write", "append": "append",
+                       "create": "write", "write_file": "write",
+                       "create_file": "write"}
+
 
 def _write_step_budget(agent, step_schema: dict) -> int:
-    """max_tokens_step for one gather turn, floored for write-capable steps.
+    """max_tokens_step for one gather turn, raised for write-capable steps.
 
     The window-fit inside chat() may still lower it when headroom is truly
     gone, but it must never be starved below a workable write chunk while the
-    context window allows it (CLI-09 / TUI-04)."""
+    context window allows it (CLI-09 / TUI-04). A whole-file write is raised
+    toward the answer budget, capped by the usable headroom, so one `content`
+    payload fits instead of being force-closed at the schema cap (GUI-01 /
+    TUI-04)."""
     budget = int(getattr(agent.cfg, "max_tokens_step", 0) or 0)
     enum = ((step_schema or {}).get("properties", {}).get("action", {})
             .get("enum", []) or [])
     if "write" in enum or "append" in enum:
         budget = max(budget, _WRITE_STEP_TOKEN_FLOOR)
+        answer = int(getattr(agent.cfg, "max_tokens_answer", 0) or 0)
+        if answer > budget:
+            ctx = int(getattr(agent.cfg, "context_tokens", 0) or 0)
+            reserve = int(getattr(agent.cfg, "reserve_tokens", 0) or 0)
+            headroom = max(0, ctx - reserve) if ctx > reserve else 0
+            if headroom > budget:
+                budget = min(answer, max(budget, headroom))
     return budget
 
 
 def salvage_write_prefix(stepjson: dict) -> dict | None:
-    """Salvage the complete-line prefix of a truncated write/append payload.
+    """Salvage the complete-line prefix of a truncated write payload.
+
+    Accepts the step schema's ``write``/``append`` plus the ``create`` /
+    ``write_file`` / ``create_file`` spellings the interleaved and plain-word
+    paths use, mapping every one onto a real ``write``/``append`` verb.
 
     Returns {"action", "file", "content", "lines"} where ``content`` is the
     partial body trimmed to its last whole line and ``lines`` is how many
-    lines it holds -- or None when the step is not a write/append or holds no
-    usable partial content (CLI-09 / TUI-04)."""
+    lines it holds -- or None when the step is not a write or holds no usable
+    partial content (CLI-09 / TUI-04 / GUI-01)."""
     if not isinstance(stepjson, dict):
         return None
     action = str(stepjson.get("action") or "").strip()
-    if action not in ("write", "append"):
+    verb = _WRITE_VERB_ALIASES.get(action)
+    if verb is None:
         return None
     file = str(stepjson.get("file") or "").strip()
     content = stepjson.get("content")
@@ -139,7 +167,7 @@ def salvage_write_prefix(stepjson: dict) -> dict | None:
     text, lines = trim_to_complete_lines(content)
     if not lines:
         return None
-    return {"action": action, "file": file, "content": text, "lines": lines}
+    return {"action": verb, "file": file, "content": text, "lines": lines}
 
 
 def write_continuation_prompt(prefix: dict) -> str:
@@ -1443,6 +1471,7 @@ def run_gather(agent, task: str, verbose: bool = True,
     payload_cuts = 0         # steps discarded for a cut-off payload
     payload_cut_signatures: set[tuple] = set()
     pending_write_suffix: dict = {}   # partial write payload awaiting a suffix
+    write_continuations = 0  # salvaged whole-file write continuations so far
     malformed_streak = 0     # consecutive steps rejected before dispatch
     # One targeted recovery prompt per distress signal before gather gives
     # up (cfg.stuck_recovery): a small model often escapes a loop when
@@ -1797,10 +1826,20 @@ def run_gather(agent, task: str, verbose: bool = True,
             agent._emit("payload_cut", n=step, field=cut,
                         preserved_chars=len(partial), identical=identical)
             # A cut file body is salvaged as a complete-line prefix, not
-            # discarded (CLI-09 / TUI-04): the prefix is trimmed to its last
-            # whole line, held, and joined to the model's `append` suffix on
-            # the next turn -- so the existing file is never truncated.
-            salvaged = salvage_write_prefix(stepjson) if cut == "content" \
+            # discarded (CLI-09 / TUI-04 / GUI-01): the prefix is trimmed to
+            # its last whole line, held, and joined to the model's `append`
+            # suffix on the next turn -- so the existing file is never
+            # truncated. A `write`/`create`/`write_file` whose `content` was
+            # cut is ALWAYS salvageable: `cut == "content"` (the normal
+            # truncation signal) OR `step_truncated` with a non-empty
+            # `content` and `file` (the truncation landed somewhere the cut
+            # detector could not name, but the payload clearly is a file body).
+            _truncated_write = cut == "content" or (
+                getattr(gclient, "step_truncated", False)
+                and isinstance(stepjson.get("content"), str)
+                and str(stepjson.get("content") or "").strip()
+                and str(stepjson.get("file") or "").strip())
+            salvaged = salvage_write_prefix(stepjson) if _truncated_write \
                 else None
             if salvaged:
                 _file = salvaged["file"]
@@ -1820,6 +1859,7 @@ def run_gather(agent, task: str, verbose: bool = True,
                 pending_write_suffix = {
                     "action": _action, "file": _file, "partial": _partial,
                 }
+                write_continuations += 1
                 _lines = _partial.count("\n")
                 agent.steps_log.append(
                     f"{step}. (partial `content` preserved, "
@@ -1848,7 +1888,15 @@ def run_gather(agent, task: str, verbose: bool = True,
                       f"({payload_cuts}/{_MAX_PAYLOAD_CUTS}); "
                       f"{'salvaged' if salvaged else 'not executed'}]",
                       file=sys.stderr)
-            if identical or payload_cuts >= _MAX_PAYLOAD_CUTS or budget <= 0:
+            # An identical cut re-echoes the same partial payload: stop. A
+            # salvaged whole-file write is progress, so it is allowed a few
+            # more continuation rounds than a bare cut (GUI-01 / TUI-04);
+            # a non-salvageable cut still stops at the ordinary bound.
+            exhausted = (
+                payload_cuts >= _MAX_PAYLOAD_CUTS
+                and (not salvaged
+                     or write_continuations >= _MAX_WRITE_CONTINUATIONS))
+            if identical or exhausted or budget <= 0:
                 if verbose:
                     print("  [gather stopped: payloads keep arriving "
                           "cut off; moving to answer]", file=sys.stderr)
@@ -1864,8 +1912,7 @@ def run_gather(agent, task: str, verbose: bool = True,
             pend = pending_write_suffix
             pending_write_suffix = {}
             if (str(stepjson.get("file") or "") == pend["file"]
-                    and str(stepjson.get("action") or "") in
-                    ("write", "append")):
+                    and str(stepjson.get("action") or "") in _WRITE_VERB_ALIASES):
                 suffix = stepjson.get("content")
                 if isinstance(suffix, str) and suffix.strip():
                     partial = pend["partial"]

@@ -414,6 +414,119 @@ def check_static_js(results) -> list[Finding]:
     return out
 
 
+# ------------------------------------- JS undefined free identifiers (GUI-02/
+# GUI-04). A generated JS module referencing a bare name with no binding in the
+# file -- `dist.append(...)`, `images.forEach(...)` -- parses clean and throws
+# `ReferenceError: <name> is not defined` the first time the line runs. This is
+# a conservative single-file check: only ES modules are examined, `typeof x`
+# operands are ignored, property names never count (they are not `identifier`
+# nodes), and only tree-sitter scope analysis is trusted (no parser -> no
+# finding). Host globals are honoured through the same list the frontend gate
+# uses.
+_JS_UNDEF_EXTS = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts",
+                  ".cts")
+_JS_UNDEF_EXTRA_GLOBALS = frozenset({"__dirname", "__filename"})
+
+
+def _js_free_references(root_node, spec_mod) -> list[tuple[str, int]]:
+    """(name, line) for every identifier READ as a value in a JS/TS tree.
+
+    Property names are `property_identifier`/`shorthand_property_identifier`
+    nodes, never `identifier`, so they are excluded automatically. Declaration
+    names, import specifiers, parameters and assignment targets are bindings
+    (all present in the file's bound set), so collecting them here is harmless
+    and lets the caller filter with one set membership test."""
+    out: list[tuple[str, int]] = []
+    for node in spec_mod._walk_ts(root_node):
+        if node.type != "identifier":
+            continue
+        name = spec_mod._ts_text(node)
+        if not name:
+            continue
+        # `typeof x` never throws a ReferenceError, so its operand is not a
+        # real read.
+        parent = node.parent
+        if parent is not None and parent.type == "unary_expression":
+            op = parent.child_by_field_name("operator")
+            if op is not None and spec_mod._ts_text(op) == "typeof":
+                continue
+        out.append((name, node.start_point[0] + 1))
+    return out
+
+
+def _js_arrow_param_bindings(root_node, spec_mod) -> set[str]:
+    """Binding names `_js_bound_names` can miss: a single unparenthesised
+    arrow parameter (`i => ...`) sits directly on ``arrow_function``, not
+    inside a ``formal_parameters`` node."""
+    out: set[str] = set()
+    for node in spec_mod._walk_ts(root_node):
+        if node.type != "arrow_function":
+            continue
+        for child in node.named_children:
+            if child.type == "identifier":
+                out.add(spec_mod._ts_text(child))
+    return out
+
+
+def check_js_undefined(results) -> list[Finding]:
+    """Flag a JS/ESM edit whose buffer references a bare identifier with no
+    binding in the module and no host-global meaning (GUI-02 / GUI-04).
+
+    Zero-false-positive by construction: a classic script (no `import`/
+    `export`, not `.mjs`) is skipped because a sibling `<script>` may define
+    the name in the page's global scope; a name bound anywhere in the file, a
+    browser/Node global, or a `typeof` operand is never reported."""
+    out: list[Finding] = []
+    for r in results or ():
+        if not getattr(r, "ok", False) or not getattr(r, "file", ""):
+            continue
+        suffix = _file_suffix(r.file)
+        if suffix not in _JS_UNDEF_EXTS:
+            continue
+        after = getattr(r, "after", None)
+        if after is None:
+            continue
+        if suffix != ".mjs" and not re.search(
+                r"(?m)^\s*(?:import|export)\b", after):
+            continue
+        try:
+            from . import spec as spec_mod
+        except Exception:
+            continue
+        try:
+            with spec_mod._ts_guard():
+                root_node = spec_mod._ts_parse(after, suffix)
+                if root_node is None:
+                    continue
+                bound = (spec_mod._js_bound_names(root_node)
+                         | _js_arrow_param_bindings(root_node, spec_mod))
+                refs = _js_free_references(root_node, spec_mod)
+        except Exception:
+            continue
+        flagged: list[tuple[str, int]] = []
+        told: set[str] = set()
+        for name, line in refs:
+            if name in bound or name in told:
+                continue
+            if spec_mod._js_is_host_name(name) or name in _JS_UNDEF_EXTRA_GLOBALS:
+                continue
+            told.add(name)
+            flagged.append((name, line))
+        if not flagged:
+            continue
+        first_line = min(ln for _n, ln in flagged)
+        out.append(Finding(
+            "static", "error", r.file,
+            "this edit references identifier(s) with no binding in this "
+            "module and no browser/Node global meaning, so the line throws "
+            "`ReferenceError: <name> is not defined` at runtime (no linter "
+            "or test process was run). Declare, import or remove each name:\n"
+            + "\n".join(f"- `{n}` (used near line {ln})"
+                        for n, ln in flagged[:15]),
+            line=first_line))
+    return out
+
+
 # ------------------------------------------- empty JS test files (item 10)
 # `node --test` exits 0 on a file that defines no test cases: a "test" file
 # of helpers, constants or commented-out cases reads as a green suite while
@@ -2805,6 +2918,13 @@ _META_INSTRUCTION_RE = re.compile(
     r"|ascii[ -]?only"
     r"|plain[ -]?text[ -]?only"
     r"|no (?:unicode|emoji|emojis|smart[ -]?quotes|non[ -]?ascii)"
+    r"|search/replace"
+    r"|search\s+section|replace\s+section|empty[- ]?search"
+    r"|lines?\s+\d+\s*[-–—]\s*\d+"
+    r"|edit\s+block|emit\s+(?:an?\s+)?edit"
+    r"|anchored\s+search"
+    r"|do\s+not\s+(?:modify|change|touch|edit)"
+    r"|never\s+(?:modify|change|touch|edit)"
     r")\b", re.IGNORECASE)
 
 
@@ -2884,14 +3004,29 @@ def _clip_clause(p: str, limit: int = 140) -> str:
 _ELLIPSIS_CODE_RE = re.compile(r"[(),;{}\[\]]|=>")
 _SLASH_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
 
+# Prompt edit-format meta-instructions a harness or model brief quotes are
+# instructions TO the model, not copy that must appear in the file (CLI-14):
+# "SEARCH/REPLACE", "LINES N-M", "emit edit block", "do not modify", and the
+# edit-block fence markers. Treated like a code fragment so they never become
+# coverage literals and fire a false "missing copy" warning after `[ok] applied`.
+_EDIT_FORMAT_META_RE = re.compile(
+    r"(?i)(?:search/replace|search\s+section|replace\s+section|"
+    r"empty[- ]?search|lines?\s+\d+\s*[-–—]\s*\d+|edit\s+block|"
+    r"emit\s+(?:an?\s+)?edit|anchored\s+search|"
+    r"do\s+not\s+(?:modify|change|touch|edit)\b|"
+    r"never\s+(?:modify|change|touch|edit)\b|<<<<<<<|=======|>>>>>>>)")
+
 
 def _literal_is_code_fragment(lit: str) -> bool:
-    """True when a quoted literal is inline CODE rather than copy to check
-    verbatim. Never used for prose copy: an ellipsis only marks a snippet
-    when code punctuation is present, and a slash only abbreviates a property
-    pair when at least one side is dotted or camelCase (so "and/or" stays)."""
+    """True when a quoted literal is inline CODE (or an edit-format meta-
+    instruction) rather than copy to check verbatim. Never used for prose
+    copy: an ellipsis only marks a snippet when code punctuation is present,
+    and a slash only abbreviates a property pair when at least one side is
+    dotted or camelCase (so "and/or" stays)."""
     lit = (lit or "").strip()
     if not lit:
+        return True
+    if _EDIT_FORMAT_META_RE.search(lit):
         return True
     if ("..." in lit or "\u2026" in lit) and _ELLIPSIS_CODE_RE.search(lit):
         return True
@@ -3981,6 +4116,7 @@ def check(agent, task: str, reply: str, results, gathered: str = ""
         if getattr(cfg, "static_gate", True):
             findings += check_static(results, root=root, cfg=cfg)
             findings += check_static_js(results)
+            findings += check_js_undefined(results)
             findings += check_gui_hazards(results, root=root, task=task)
         findings += check_placeholders(task, edits)
         findings += check_unread(agent, edits, results)

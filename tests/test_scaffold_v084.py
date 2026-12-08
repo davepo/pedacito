@@ -176,6 +176,9 @@ def _stub_new_build(monkeypatch):
     monkeypatch.setattr(scaffold, "_web_contract_gate", lambda *a, **k: [])
     monkeypatch.setattr(scaffold, "_diagnose_gate", lambda *a, **k: False)
     monkeypatch.setattr(scaffold, "_script_entry_gate", lambda *a, **k: [])
+    # These CLI-04 tests stub the build, so the scaffold writes only header
+    # stubs; the TUI-02 assertion/parse gate is covered separately.
+    monkeypatch.setattr(scaffold, "_scaffold_write_gate", lambda *a, **k: [])
 
 
 def test_new_skips_explicit_npm_test_without_test_files(tmp_path, monkeypatch,
@@ -247,3 +250,52 @@ def test_complex_does_not_hand_a_missing_test_command_to_the_loop(
     assert code == 0
     assert seen["verify"] == ""
     assert seen["verify_final"] is False
+
+
+# ------------------------------------------------------------ TUI-01/TUI-02
+def test_scaffold_write_gate_strips_self_path_and_accepts_clean_files(tmp_path):
+    plan = _plan(["index.html", "src/main.js", "tests/app.test.js"])
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "index.html").write_text(
+        "index.html\n<!DOCTYPE html>\n", encoding="utf-8")
+    (tmp_path / "src" / "main.js").write_text(
+        "src/main.js\nconst app = document.querySelector('#app');\n",
+        encoding="utf-8")
+    (tmp_path / "tests" / "app.test.js").write_text(
+        "const assert = require('node:assert');\nassert.ok(true);\n",
+        encoding="utf-8")
+
+    issues = scaffold._scaffold_write_gate(tmp_path, plan, _cfg(),
+                                           verbose=False)
+    assert issues == []
+    # the self-path echo line was stripped from disk
+    assert (tmp_path / "index.html").read_text(
+        encoding="utf-8") == "<!DOCTYPE html>\n"
+    assert (tmp_path / "src" / "main.js").read_text(
+        encoding="utf-8") == "const app = document.querySelector('#app');\n"
+
+
+def test_scaffold_write_gate_flags_broken_package_json(tmp_path):
+    plan = _plan(["package.json"])
+    (tmp_path / "package.json").write_text(
+        "package.json\n{not valid json}\n", encoding="utf-8")
+    issues = scaffold._scaffold_write_gate(tmp_path, plan, _cfg(),
+                                           verbose=False)
+    assert any("package.json" in i and "JSON" in i for i in issues)
+
+
+def test_scaffold_write_gate_flags_comment_only_test_stub(tmp_path):
+    plan = _plan(["tests/logic.test.js"])
+    (tmp_path / "tests").mkdir(parents=True)
+    (tmp_path / "tests" / "logic.test.js").write_text("// nothing here\n",
+                                                       encoding="utf-8")
+    issues = scaffold._scaffold_write_gate(tmp_path, plan, _cfg(),
+                                           verbose=False)
+    assert any("tests/logic.test.js" in i for i in issues)
+
+
+def test_scaffold_strip_leading_self_path_is_reusable():
+    assert scaffold._strip_leading_self_path(
+        "package.json", "package.json\n{\"name\": \"x\"}\n") == \
+        "{\"name\": \"x\"}\n"

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import shutil
 import sys
 from pathlib import Path, PurePosixPath
@@ -218,6 +219,51 @@ def _policy_denied(cfg, capability: str, target: str, root=None) -> str:
     return ""
 
 
+def _strip_leading_self_path(rel_path: str, content: str) -> str:
+    """Drop line 1 when it is the file's own relative path (or basename) and
+    the real file content begins on the next line (TUI-01).
+
+    A model echoing a whole file often writes its own path first --
+    ``package.json\n{...}``, ``index.html\n<!DOCTYPE ...``,
+    ``src/main.js\nimport ...`` -- which corrupts the file (and, for a JS
+    module, parses as a stray expression). Only an EXACT match is stripped
+    (ignoring whitespace, backticks/quotes and a trailing colon), and only
+    when the following line begins real file content, so a legitimate file
+    that genuinely opens with its own name is left untouched."""
+    text = str(content or "")
+    if not text:
+        return text
+    nl = text.find("\n")
+    if nl < 0:
+        return text
+    first = text[:nl].strip().strip("`'\"：:;").strip()
+    if not first:
+        return text
+    rel = str(rel_path or "").replace("\\", "/").lstrip("./")
+    base = PurePosixPath(rel).name if rel else ""
+    if first != rel and first != base:
+        return text
+    rest = text[nl + 1:]
+    body = rest.lstrip("\n")
+    if not body:
+        return text
+    head = body.split("\n", 1)[0]
+    if not _SELF_PATH_CONTENT_HEAD_RE.match(head):
+        return text
+    return rest
+
+
+# The first non-empty line after a stripped self-path must look like file
+# content -- a JSON/HTML/JS/Python/Go/Rust/Ruby/PHP... opening, or a comment
+# -- so stripping never fires on a file that legitimately opens with its name.
+_SELF_PATH_CONTENT_HEAD_RE = re.compile(
+    r"(?i)^\s*(?:\{|\<|<!doctype\b|<\?|//|/\*|\#|@import\b|@media\b|"
+    r"import\b|export\b|const\b|let\b|var\b|function\b|async\b|class\b|"
+    r"def\b|package\b|from\b|use\b|fn\b|func\b|pub\b|mod\b|require\b|"
+    r"module\.exports\b|'use strict'|\"use strict\"|set\b|return\b|if\b|"
+    r"for\b|while\b|try\b|begin\b|#!)")
+
+
 def trim_to_complete_lines(content: str) -> tuple[str, int]:
     """The complete-line prefix of `content` and how many lines it holds.
 
@@ -327,6 +373,9 @@ def tool_write(index, cfg, file: str, content: str,
     if not isinstance(content, str):
         return (f"ERROR: {verb} needs `content` to be a string of file text, "
                 f"not {type(content).__name__}.")
+    # TUI-01: drop a leading self-path line (`package.json\n{...}`) so a whole
+    # file write never records its own path as line 1 of the content.
+    content = _strip_leading_self_path(rel, content)
     if not content.strip():
         if append:
             return ("ERROR: append needs non-empty `content` (the next lines to "
@@ -340,8 +389,9 @@ def tool_write(index, cfg, file: str, content: str,
     # existence/content check.
     suffix = Path(rel).suffix.lower()
     if suffix in BINARY_ASSET_EXTS:
-        return (f"ERROR: {verb} refuses {rel}: it is a binary {suffix} asset, "
-                "which text `write`/`append` cannot produce. Use the "
+        return (f"ERROR: binary asset protected: cannot overwrite {rel} with "
+                f"text. It is a binary {suffix} asset, which text "
+                "`write`/`append`/`create` cannot produce. Use the "
                 "binary-producing tool for this format (e.g. `generate_image` "
                 "for images) instead of writing text into a binary path.")
     root = Path(index.root).resolve()
