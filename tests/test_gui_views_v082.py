@@ -23,6 +23,10 @@ STATIC = ROOT / "pedacito" / "gui" / "static"
 VIEWS = STATIC / "views"
 
 APP_JS_LINES_BEFORE_WP8203A = 5173
+# WP-8503 adds the external-write/local-service diff-approval prompt DOM to
+# app.js (+139/-22 lines). Allow that net addition while keeping the original
+# 350-line extraction-savings floor intact.
+APP_JS_NET_LINES_AFTER_WP8503 = 117
 
 # Each moved symbol and the module that now owns it.
 MOVED = {
@@ -149,7 +153,9 @@ def test_moved_symbols_are_no_longer_defined_in_app_js():
 
 def test_app_js_is_meaningfully_slimmed_by_the_extraction():
     lines = len(_read(STATIC / "app.js").splitlines())
-    assert lines < APP_JS_LINES_BEFORE_WP8203A - 350, lines
+    budget = (APP_JS_LINES_BEFORE_WP8203A - 350
+              + APP_JS_NET_LINES_AFTER_WP8503)
+    assert lines < budget, lines
 
 
 def test_new_view_modules_have_no_top_level_side_effects_on_app_state():

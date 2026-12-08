@@ -2,9 +2,34 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
-## v0.8.4 — 2026-12-06
+## v0.8.5 — 2026-12-08
 
-Release delivering **v0.8.4**. **v0.8.1, v0.8.2 and v0.8.3 were not published separately**; all three are consolidated into this release, with their highlights retained below. This entry adds the native campaign planner and self-hosting workflow alongside the retained routing, desktop, decomposition, reliability and security work. Core installs remain pure Python 3.11+, and every optional backend (semantic router, desktop shell, voice, trace) stays strictly lazy-loaded.
+Release delivering **v0.8.5**. **v0.8.1, v0.8.2, v0.8.3 and v0.8.4 were not published separately**; all four are consolidated into this release, with their highlights retained below. This entry adds diff-gated external host-config editing with a hard-blocked Host Denylist and preimage `/undo` backups, dynamic OS sandbox bind-mounts for local admin CLIs and loopback services, and a clean 2-tier GUI launch ladder alongside the retained campaign, routing, desktop, decomposition, reliability and security work. Core installs remain pure Python 3.11+, and every optional backend (semantic router, desktop shell, voice, trace) stays strictly lazy-loaded.
+
+### External-Write Broker, Host Denylist & External `/undo` Backups (WP-8501)
+
+- **`CAT_EXTERNAL_WRITE`**: an out-of-tree write (for example a host application's config) is classified and requires diff-gated approval through the GUI/TUI/RPC Permission Broker. The prompt shows the exact target and diff with **Allow This Edit** (`allow_once`), **Allow Folder for Session** (`allow_session`) and **Always Allow Folder** (`allow_always`, persisted per project).
+- **`USER_ONLY_FIELDS`**: `allowed_read_roots` and `allowed_write_roots` are never honored from a repository `.pedacito/` config, even after `pedacito trust`; only the user config or an interactive grant can add them.
+- **Hard-Blocked Host Denylist**: sensitive host locations (shell startup files, credential stores, system services and similar) are refused outright, with the same containment guards for `realpath()` and Windows junctions/reparse points and the union secret scanner applied to diffs and preimages.
+- **Never auto-approved**: external writes are never auto-approved under `auto-safe`, `auto-classified`, unattended, campaign or tainted sessions; they always fall back to an explicit human decision.
+- **External `/undo`**: `pedacito/external_backups.py` records timestamped preimages under `external_backups/`, so `/undo` can roll an approved out-of-tree edit back to its exact prior bytes.
+
+### Dynamic OS Sandbox Bind-Mounts & `CAT_LOCAL_SERVICE` (WP-8502)
+
+- **`CAT_LOCAL_SERVICE`**: a Permission Broker category for local admin CLIs and loopback services, including recursive detection through shell and environment wrappers, so a wrapped command cannot slip past the classifier.
+- **Tight per-command sandbox mounts**: approved local services pass only the needed `extra_rw_paths` and `allowed_loopback_ports` to the OS sandbox, instead of widening the whole run.
+- **Cross-platform parity**: dynamic bind-mounts and loopback port scoping land on Linux (`bwrap` plus Landlock ABI v4 `LANDLOCK_RULE_NET_PORT`), macOS (`seatbelt`) and Windows (`win_restricted`, with an honest fallback when the host cannot enforce the scope).
+
+### 2-Tier GUI Simplification & External-Access UI/Docs (WP-8503)
+
+- **Clean 2-tier launch**: the interim Chromium/Edge/Brave `--app=` intermediary mode is retired from `pedacito/gui/desktop.py` and `pedacito/gui/server.py`. The ladder is now an optional, lazy-loaded `PySide6` desktop extra or the default system browser (`--browser` forces the browser tier).
+- **Wired approval prompts**: the pure-DOM diff-approval prompt reaches the GUI, TUI and RPC clients, and a session grant bridges the approved folder into the OS sandbox.
+- **Docs and locales**: the English and Spanish guides, the `how` index and all seven UI locales are updated for external-write, local-service and 2-tier launch behaviour.
+
+### Consolidated Release Gate (WP-8504)
+
+- **Version**: the consolidated `0.8.5` version is consistent across `pyproject.toml`, `pedacito/__init__.py`, `pdc --version` and this changelog.
+- **Verification**: full security audit, dead-code sweep, `perf_budget.json` and lazy-import gate, wheel packaging verification and the full pytest suite all pass.
 
 ### Index-Backed Campaign Planner, WP DAG & Git/Non-Git Snapshot/Worktree Isolation (WP-8401)
 
@@ -44,12 +69,12 @@ Release delivering **v0.8.4**. **v0.8.1, v0.8.2 and v0.8.3 were not published se
 ### Native Desktop Shell Migration (WP-8304)
 
 - **Direct `PySide6` (`QWebEngineView`) shell**: `pedacito/gui/desktop.py` replaces `pywebview` with a thin, lazy-loaded Qt shell (native context menus, DevTools suppressed outside debug, native clipboard, file pickers, drag-and-drop paths and pop-outs), and `launch_app_mode` refuses any non-loopback or non-HTTP(S) URL.
-- **3-tier launch ladder**: native `PySide6` window → frameless `--app` Chromium-family browser → default browser tab (`--browser` forces the fallback). `pywebview` is fully retired from extras, `pedacito/deps.py` and the EN/ES docs.
+- **3-tier launch ladder**: native `PySide6` window → frameless `--app` Chromium-family browser → default browser tab (`--browser` forces the fallback). `pywebview` is fully retired from extras, `pedacito/deps.py` and the EN/ES docs. **WP-8503 later simplified this to a 2-tier ladder, retiring the `--app=` intermediary mode.**
 
 ### EN/ES Routing A/B Benchmark & Release Gate (WP-8305)
 
 - **Curated 260-prompt EN/ES corpus** (`pedacito/data/routing_benchmark_en_es.json`) and `pedacito/routing_benchmark.py`: a deterministic A/B runner compares the heuristic baseline with the hybrid semantic arm on route, specialty and complexity, reporting overall/EN/ES accuracy, median/p95 CPU latency and the `read_only_violations` / `hosted_guard_violations` safety counters (both must be zero).
-- **Release gate**: `pedacito.evalrun.run_routing_benchmark(...)` exposes the runner lazily, the corpus ships in the wheel, and the consolidated version is `0.8.4` in `pyproject.toml`, `pedacito/__init__.py`, `pdc --version` and this changelog.
+- **Release gate**: `pedacito.evalrun.run_routing_benchmark(...)` exposes the runner lazily, the corpus ships in the wheel, and the consolidated version is `0.8.5` in `pyproject.toml`, `pedacito/__init__.py`, `pdc --version` and this changelog.
 
 ### Behavior-Preserving Monolith Decomposition (WP-8201–WP-8203)
 
@@ -120,7 +145,7 @@ Release delivering **v0.8.4**. **v0.8.1, v0.8.2 and v0.8.3 were not published se
 
 ### Release Gate (WP-8205)
 
-- **Version**: the consolidated `0.8.4` version is consistent in `pyproject.toml`, `pedacito/__init__.py`, and `pdc --version`.
+- **Version**: the consolidated `0.8.5` version is consistent in `pyproject.toml`, `pedacito/__init__.py`, and `pdc --version`.
 - **Packaging**: the decomposed subpackages (`pedacito.tools`, `pedacito.edits`, `pedacito.loop.phases`, `pedacito.llm.transports`, `pedacito.gui.routes`) and the `pedacito/data/how/*.json` index ship in the wheel.
 - **Quality gate**: the AST dead-code reachability sweep understands packages and shims, so every decomposed module stays checked, and the static-gate fallback understands `bind_routes` namespace injection and PEP 562 `__getattr__` lazy exports instead of reporting false positives on them.
 
