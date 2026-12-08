@@ -122,6 +122,7 @@ from .validate_targets import (
     _wipe_refusal,
     fragment_refusal,
     resolve_inside,
+    symbol_shrink_refusal,
     syntax_error,
     unexpected_shrink_refusal,
 )
@@ -234,6 +235,7 @@ __all__ = [
     "safety",
     "security",
     "syntax_error",
+    "symbol_shrink_refusal",
     "TS_AVAILABLE",
     "unexpected_shrink_refusal",
 ]

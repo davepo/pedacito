@@ -157,6 +157,54 @@ def unexpected_shrink_refusal(rel: str, before: str, after: str) -> str | None:
             "`--- FILE: <path> LINES <start>-<end>`.")
 
 
+# A single symbol/LINES-anchored hunk that replaces one large function/block
+# with a much smaller body is a silent deletion, not a surgical edit (CLI-15):
+# a coverage follow-up replaced an entire `updateGame` function and deleted its
+# enemy-bolt and projectile blocks. The whole-file shrink guard never sees that
+# shape -- the file shrank by one function, not by half -- so the replaced span
+# is compared to its replacement here. Below these floors ordinary function
+# shrinks stay allowed.
+_BLOCK_SHRINK_MIN_LINES = 25   # the replaced block must be big enough to matter
+_BLOCK_SHRINK_KEEP_RATIO = 5   # refuse when 5 * kept < 2 * original (drop > 60%)
+
+# Explicit rewrite/delete intent: a task that says "rewrite/delete/simplify the
+# function" sanctions a large shrink, so the guard stands down.
+_SYMBOL_REWRITE_DELETE_RE = re.compile(
+    r"\b(?:delete|remove|drop|strip|cut|rewrite|re-?write|overhaul|"
+    r"replace|simplify|shorten|reduce|shrink)\b", re.IGNORECASE)
+
+
+def symbol_shrink_refusal(rel: str, needle: str, repl: str,
+                          task: str = "") -> str | None:
+    """Why a single symbol/LINES-anchored hunk replacing a large block with a
+    much smaller body should be refused, or None when it is acceptable
+    (CLI-15).
+
+    `needle` is the exact replaced span (the function/block text), `repl` the
+    replacement body. A block over `_BLOCK_SHRINK_MIN_LINES` lines whose
+    replacement drops more than 60% of those lines, without explicit
+    rewrite/delete intent in the task, is a silent deletion wearing a targeted
+    edit's costume."""
+    b_lines = [l for l in (needle or "").splitlines() if l.strip()]
+    a_lines = [l for l in (repl or "").splitlines() if l.strip()]
+    if not b_lines or len(b_lines) <= _BLOCK_SHRINK_MIN_LINES:
+        return None
+    # kept >= 40% of original (dropped <= 60%): a real edit, not a wipe.
+    if _BLOCK_SHRINK_KEEP_RATIO * len(a_lines) >= 2 * len(b_lines):
+        return None
+    from ..prompts import whole_rewrite_allowed
+    if whole_rewrite_allowed(task, rel):
+        return None
+    if _SYMBOL_REWRITE_DELETE_RE.search(task or ""):
+        return None
+    return (f"ERROR: refusing to shrink {rel}: this block replaces "
+            f"{len(b_lines)} non-blank lines with {len(a_lines)}, deleting "
+            f"{len(b_lines) - len(a_lines)} lines (over 60%) with no "
+            "rewrite/delete intent in the task. If you truly mean to rewrite "
+            "or delete this function/block, say so in the task; otherwise "
+            "keep the surrounding code and make a smaller targeted edit.")
+
+
 def fragment_refusal(rel: str, original: str, new_text: str,
                      task: str = "") -> str | None:
     """Why replacing `original` with `new_text` looks like a fragment of a
