@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pedacito import domcheck, index as index_mod, loop, verify  # noqa: E402
 from pedacito.agent import Agent  # noqa: E402
 from pedacito.config import Config  # noqa: E402
-from pedacito.edits import Result  # noqa: E402
+from pedacito.edits import Result, apply_edits, symbol_shrink_refusal  # noqa: E402
 
 
 def _w(root: Path, rel: str, text: str) -> None:
@@ -365,3 +365,155 @@ def test_coverage_ignores_edit_format_meta_literals():
     assert "do not modify" not in literals
     assert "LINES 3-12" not in literals
     assert "edit block" not in literals
+
+
+# ============================================================ WP-8419 TUI-08
+# for-of/for-in loop variables and destructured parameters are bound names,
+# never free identifiers.
+
+def test_js_undefined_binds_for_of_and_for_in_loop_vars():
+    res = [_result("src/main.js", "", (
+        "export function run(floor, obj) {\n"
+        "  for (const p of floor.plates) { console.log(p.x, p.y); }\n"
+        "  for (const k in obj) { console.log(k); }\n"
+        "  for (const {x, y} of floor.plates) { console.log(x, y); }\n"
+        "}\n"))]
+    assert verify.check_js_undefined(res) == []
+
+
+def test_js_undefined_binds_destructured_params_with_defaults():
+    res = [_result("src/main.js", "", (
+        "export function play({type = 'sine', freq, dur, peak, attack}, "
+        "[left, right]) {\n"
+        "  return type + freq + dur + peak + attack + left + right;\n"
+        "}\n"))]
+    assert verify.check_js_undefined(res) == []
+
+
+# ============================================================ WP-8419 P3-02
+
+def test_js_tdz_flags_const_and_let_self_shadow():
+    res = [_result("src/main.js", "", (
+        "const TOWERS = TOWERS;\n"
+        "let x = x + 1;\n"
+        "export { TOWERS, x };\n"))]
+    findings = verify.check_js_tdz(res)
+    assert len(findings) == 2
+    names = {f.line: f.message for f in findings}
+    assert "TOWERS" in names[1] and "x" in names[2]
+
+
+def test_js_tdz_skips_recursive_arrows_and_property_access():
+    res = [_result("src/main.js", "", (
+        "const f = () => f();\n"
+        "const obj = { x: obj.x };\n"
+        "const sh = { x };\n"
+        "export { f, obj, sh, x };\n"))]
+    assert verify.check_js_tdz(res) == []
+
+
+# ============================================================ WP-8419 CLI-06
+
+def test_duplicate_object_keys_are_scoped_per_object():
+    # two separate objects each with an `x` key are NOT duplicates, and a
+    # `Score: ` string literal is not a key.
+    src = ("const a = { x: 1, y: 2 };\n"
+           "const b = { x: 3 };\n"
+           "function g() { return { name: 'a', val: 1 }; }\n"
+           "const s = 'Score: ' + label;\n")
+    assert verify._duplicate_object_keys(src, suffix=".js") == []
+    # a real duplicate WITHIN one object is still flagged
+    dup = "const o = { a: 1, a: 2 };\n"
+    assert verify._duplicate_object_keys(dup, suffix=".js") == ["a"]
+
+
+def test_check_duplicate_css_js_does_not_false_positive_across_objects():
+    src = ("const a = { x: 1, y: 2 };\n"
+           "const b = { x: 3 };\n"
+           "const s = 'Score: ' + label;\n")
+    findings = verify.check_duplicate_css_js([_result("main.js", "", src)])
+    assert findings == []
+
+
+# ============================================================ WP-8419 CLI-07
+
+def test_deny_paths_from_task_mines_hard_deny_files():
+    task = "Fix the level but do not modify src/game.js or package.json."
+    assert verify.deny_paths_from_task(task) == ["src/game.js", "package.json"]
+
+
+def test_exclude_denied_seeds_strips_denied_file_references(tmp_path):
+    from pedacito.verify import Requirement
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "src" / "game.js").write_text("// game\n", encoding="utf-8")
+    (tmp_path / "src" / "levels.js").write_text("// levels\n", encoding="utf-8")
+    req = Requirement("remove the old copy", ["old", "copy"])
+    req.anchors = [("src/game.js", 1, 1), ("src/levels.js", 1, 1)]
+    req.terms = ["old", "game.js", "levels.js"]
+    out = verify.exclude_denied_seeds(
+        [req], "Fix it; do not modify src/game.js", root=tmp_path)
+    assert out[0].anchors == [("src/levels.js", 1, 1)]
+    assert "game.js" not in out[0].terms
+    assert "levels.js" in out[0].terms
+
+
+def test_unmet_requirements_skips_denied_files(tmp_path):
+    from pedacito.verify import Requirement, RequirementTracker
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "src" / "game.js").write_text(
+        "legacy-mode\n", encoding="utf-8")
+    (tmp_path / "src" / "levels.js").write_text(
+        "legacy-mode\n", encoding="utf-8")
+    task = "Remove the phrase 'legacy-mode'; do not modify src/game.js"
+    req = Requirement(task, ["legacy-mode"], kind="edit")
+    req.literals = ["legacy-mode"]
+    req.literal_remove = True
+    tracker = RequirementTracker(task)
+    tracker.items = [req]
+    hits = verify.unmet_requirements(tmp_path, task, [], tracker=tracker)
+    # src/game.js is hard-deny, so the only literal_hits point at levels.js
+    for r in hits:
+        assert all(h[0] == "src/levels.js" for h in r.literal_hits)
+
+
+def test_deny_seed_filter_honours_blanket_rule(tmp_path):
+    (tmp_path / "a.py").write_text("x\n", encoding="utf-8")
+    denied = verify._deny_seed_filter(
+        "add a feature; do not modify any existing file", root=tmp_path)
+    assert denied("a.py")
+    # a fresh creation is still in scope under the blanket rule
+    assert not denied("brand_new.py")
+
+
+# ============================================================ WP-8419 CLI-15
+
+def _big_function(lines=31):
+    return ("def updateGame(self):\n"
+            + "\n".join(f"    line{i}()" for i in range(1, lines + 1)) + "\n")
+
+
+def test_symbol_shrink_refusal_flags_large_block_deletion():
+    needle = _big_function(31)
+    repl = "def updateGame(self):\n    pass\n"
+    refusal = symbol_shrink_refusal("game.py", needle, repl)
+    assert refusal is not None and "shrink" in refusal
+    # explicit rewrite/delete intent sanctions the shrink
+    assert symbol_shrink_refusal("game.py", needle, repl,
+                                 task="rewrite updateGame") is None
+    # a block at or below the floor is never refused
+    assert symbol_shrink_refusal("game.py", _big_function(24), repl) is None
+
+
+def test_symbol_shrink_guard_via_apply(tmp_path):
+    from pedacito.edits import parse_edits
+    p = tmp_path / "game.py"
+    p.write_text(_big_function(31)
+                 + "def draw():\n    return 1\n"
+                 + "def reset():\n    return 2\n", encoding="utf-8")
+    reply = ("--- FILE: game.py SYMBOL updateGame\n"
+             "<<<<<<< SEARCH\n=======\n"
+             "def updateGame(self):\n    pass\n"
+             ">>>>>>> REPLACE\n")
+    [res] = apply_edits(tmp_path, parse_edits(reply), dry_run=True)
+    assert not res.ok
+    assert "shrink" in res.message

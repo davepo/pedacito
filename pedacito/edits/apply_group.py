@@ -27,6 +27,7 @@ from .resolve_anchor import locate, _closest_hint
 from .validate_targets import (
     _wipe_refusal,
     fragment_refusal,
+    symbol_shrink_refusal,
     unexpected_shrink_refusal,
 )
 
@@ -389,6 +390,20 @@ def apply_group(rel: str, path, group: list[Edit], original: str, style,
             # just like an empty SEARCH: mark it so the lost-export and
             # context-pressure gates see this shape too.
             whole_file = True
+        # CLI-15: a symbol/LINES-anchored hunk that replaces a large block
+        # (a function, a method) with a much smaller body is a silent
+        # deletion -- the whole-file shrink guard cannot see it because the
+        # file only shrank by one definition. Compare the replaced span to
+        # its replacement and refuse a >60% drop with no rewrite/delete
+        # intent in the task. A whole-file replacement (empty-SEARCH or a
+        # LINES range covering every line) is already judged by
+        # `fragment_refusal` above and must not be re-refused here.
+        if k in anchored and not whole_file:
+            refusal = symbol_shrink_refusal(
+                rel, text[span.start:span.stop], span.replacement, task_text)
+            if refusal:
+                return GroupOutcome(result=Result(
+                    False, rel, f"block {k}: {refusal}"))
         text = text[:span.start] + span.replacement + text[span.stop:]
         if span.fuzzy:
             fuzzy_blocks.append(k)

@@ -925,6 +925,47 @@ def _stub_language_error(rel: str, code: str) -> str | None:
     return None
 
 
+def _validate_package_json(text: str, has_tests: bool = False) -> list[str]:
+    """CLI-01: concrete manifest-shape violations for a scaffolded package.json.
+
+    `pdc new` used to write ``{"test": "node --test tests/*.test.js"}`` at the
+    TOP level (outside ``scripts``), with no ``name``/``description``, and still
+    exit 0 -- a manifest `npm test` cannot actually run. Validate the shape so
+    a corrupt manifest fails the scaffold gate (non-zero exit) instead of
+    shipping a broken project. Returns concrete violation strings; [] is clean.
+    """
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError) as e:
+        return [f"package.json does not parse as JSON: {e}"]
+    if not isinstance(data, dict):
+        return ["package.json is not a JSON object"]
+    issues: list[str] = []
+    name = data.get("name")
+    if not isinstance(name, str) or not name.strip():
+        issues.append('package.json has no non-empty "name"')
+    description = data.get("description")
+    if not isinstance(description, str) or not description.strip():
+        issues.append('package.json has no non-empty "description"')
+    # CLI-01: the test command belongs in `scripts`, never at the top level.
+    if "test" in data and isinstance(data["test"], str):
+        issues.append('package.json has a top-level "test" key outside '
+                      '"scripts"; move it into "scripts": {"test": ...}')
+    scripts = data.get("scripts")
+    has_scripts = scripts is not None
+    if has_scripts and not isinstance(scripts, dict):
+        issues.append('package.json "scripts" is not an object')
+        scripts = None
+    # A JS project (or any manifest that declares scripts) must carry a real
+    # `test` command so `npm test` / test detection cannot silently no-op.
+    if (has_tests or has_scripts) and isinstance(scripts, dict):
+        test_cmd = scripts.get("test")
+        if not isinstance(test_cmd, str) or not test_cmd.strip():
+            issues.append('package.json "scripts" is missing a non-empty '
+                          '"test" command')
+    return issues
+
+
 def _scaffold_write_gate(root: Path, plan: Plan, cfg, verbose: bool = True
                          ) -> list[str]:
     """TUI-01 / TUI-02: after a scaffold writes its files, strip a leading
@@ -936,8 +977,9 @@ def _scaffold_write_gate(root: Path, plan: Plan, cfg, verbose: bool = True
       1. a file whose line 1 is its own path/basename is rewritten without it
          (the ``package.json\\n{...}`` / ``index.html\\n<!DOCTYPE ...`` /
          ``src/main.js\\nimport ...`` echo a model emits for whole files);
-      2. ``package.json`` must parse as JSON and every JS/ESM file must parse
-         (tree-sitter first, mirroring the frontend gate's ground truth);
+      2. ``package.json`` must parse as JSON with a complete manifest shape
+         (CLI-01) and every JS/ESM file must parse (tree-sitter first,
+         mirroring the frontend gate's ground truth);
       3. a planned test file must hold at least one real assertion, so a
          comment-only stub can never let `new` exit 0 over ``0 assertions``.
     """
@@ -951,6 +993,7 @@ def _scaffold_write_gate(root: Path, plan: Plan, cfg, verbose: bool = True
 
     issues: list[str] = []
     test_evidence: list = []
+    has_tests = any(classify(f.path)[0] for f in plan.files)
     for rel in rels:
         path = root / rel
         try:
@@ -971,10 +1014,7 @@ def _scaffold_write_gate(root: Path, plan: Plan, cfg, verbose: bool = True
                       f"{rel}", file=sys.stderr)
         low = rel.lower()
         if low == "package.json":
-            try:
-                json.loads(text)
-            except (ValueError, TypeError) as e:
-                issues.append(f"package.json does not parse as JSON: {e}")
+            issues.extend(_validate_package_json(text, has_tests=has_tests))
             continue
         ext = Path(rel).suffix.lower()
         if ext in (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts",
@@ -3261,7 +3301,7 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
             max_minutes: int | None = None,
             keep_going: bool = False, auto_install: bool = False,
             design: bool = False, log_command: str = "",
-            no_complex: bool = False) -> int:
+            no_complex: bool = False, no_git: bool = False) -> int:
     """Plan a new project from `spec`, lay down its skeleton, and (unless asked
     to stop earlier) implement every source file. Returns a process exit code;
     progress goes to stderr.
@@ -3292,7 +3332,8 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
                     repair_rounds=repair_rounds, max_tasks=max_tasks,
                     max_minutes=max_minutes, keep_going=keep_going,
                     auto_install=auto_install, design=design,
-                    log_command=log_command, no_complex=no_complex)
+                    log_command=log_command, no_complex=no_complex,
+                    no_git=no_git)
     if code not in (0, 2):
         if not issues:
             issues.append(("build", "a step reported failure without detail"))
@@ -3316,7 +3357,7 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
              max_minutes: int | None = None,
              keep_going: bool = False, auto_install: bool = False,
              design: bool = False, log_command: str = "",
-             no_complex: bool = False) -> int:
+             no_complex: bool = False, no_git: bool = False) -> int:
     """The body of `run_new`. Each gate that makes the run fail appends a
     `(gate, reason)` pair to `issues` next to the exit code it sets."""
     # Establish the run's deadline + strict cost budget before any model load.
@@ -3481,7 +3522,7 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
         if apply and _diagnose_gate(root, cfg, client, idx, plan,
                                     verbose=verbose, issues=issues):
             code = 1
-        if _ensure_git_repo(root) and verbose:
+        if not no_git and _ensure_git_repo(root) and verbose:
             print("  initialized git repository (git init only; no commit "
                   "was made)", file=sys.stderr)
         _new_checkpoint(f"new: {plan.project_name}")
@@ -3642,7 +3683,9 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
     if apply:
         # BUG-17: a freshly applied scaffold is a real project; give it a git
         # repository so `git status`/checkpoints/worktrees work immediately.
-        if _ensure_git_repo(root) and verbose:
+        # CLI-03: `--no-git` skips this for a caller that wants the directory
+        # intentionally left out of version control.
+        if not no_git and _ensure_git_repo(root) and verbose:
             print("  initialized git repository (git init only; no commit "
                   "was made)", file=sys.stderr)
 

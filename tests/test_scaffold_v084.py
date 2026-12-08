@@ -299,3 +299,72 @@ def test_scaffold_strip_leading_self_path_is_reusable():
     assert scaffold._strip_leading_self_path(
         "package.json", "package.json\n{\"name\": \"x\"}\n") == \
         "{\"name\": \"x\"}\n"
+
+
+# ---------------------------------------------------------------- CLI-01 ----
+def test_validate_package_json_rejects_misplaced_test_and_missing_fields():
+    broken = '{"test": "node --test tests/*.test.js"}\n'
+    issues = scaffold._validate_package_json(broken)
+    assert any('"name"' in i for i in issues)
+    assert any('"description"' in i for i in issues)
+    assert any('top-level "test"' in i for i in issues)
+
+
+def test_validate_package_json_accepts_a_complete_manifest():
+    good = scaffold.starter_package_json("demo", "a demo project")
+    assert scaffold._validate_package_json(good) == []
+
+
+def test_validate_package_json_requires_a_test_script_when_scripts_present():
+    no_test = ('{"name": "demo", "description": "a demo", '
+               '"scripts": {"start": "node main.js"}}\n')
+    issues = scaffold._validate_package_json(no_test, has_tests=True)
+    assert any('"test" command' in i for i in issues)
+
+
+def test_scaffold_write_gate_flags_misplaced_test_manifest(tmp_path):
+    plan = _plan(["src/main.js", "tests/app.test.js"])
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "main.js").write_text("// main\n", encoding="utf-8")
+    (tmp_path / "tests" / "app.test.js").write_text(
+        "const assert = require('node:assert');\nassert.ok(true);\n",
+        encoding="utf-8")
+    (tmp_path / "package.json").write_text(
+        '{"test": "node --test tests/*.test.js"}\n', encoding="utf-8")
+    issues = scaffold._scaffold_write_gate(tmp_path, plan, _cfg(),
+                                           verbose=False)
+    assert any("package.json" in i for i in issues)
+
+
+# ---------------------------------------------------------------- CLI-03 ----
+def test_run_new_no_git_skips_git_init(tmp_path, monkeypatch, capsys):
+    _stub_new_build(monkeypatch)
+    monkeypatch.setattr(scaffold, "build_plan",
+                        lambda *a, **k: _plan(["main.py"]))
+    called = []
+    monkeypatch.setattr(scaffold, "_ensure_git_repo",
+                        lambda root: called.append(root) or True)
+
+    root = tmp_path / "proj"
+    code = scaffold.run_new(root, _cfg(), _StubClient(),
+                            scaffold.Spec("a python cli"),
+                            apply=True, no_git=True, verbose=False)
+    assert code == 0
+    assert called == []          # no git init was attempted
+
+
+def test_run_new_defaults_to_git_init(tmp_path, monkeypatch):
+    _stub_new_build(monkeypatch)
+    monkeypatch.setattr(scaffold, "build_plan",
+                        lambda *a, **k: _plan(["main.py"]))
+    called = []
+    monkeypatch.setattr(scaffold, "_ensure_git_repo",
+                        lambda root: called.append(root) or True)
+
+    root = tmp_path / "proj"
+    code = scaffold.run_new(root, _cfg(), _StubClient(),
+                            scaffold.Spec("a python cli"),
+                            apply=True, verbose=False)
+    assert code == 0
+    assert called == [root]

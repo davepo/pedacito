@@ -468,6 +468,80 @@ def _js_arrow_param_bindings(root_node, spec_mod) -> set[str]:
     return out
 
 
+def _js_pattern_bindings(node, spec_mod) -> set[str]:
+    """Every identifier a JS/TS binding-pattern node binds, recursively.
+
+    Mirrors and extends ``spec._js_pattern_names`` for the binding shapes
+    ``check_js_undefined`` must honour: a plain identifier, an object/array
+    destructuring, a rest parameter, a default-value ``assignment_pattern``,
+    a ``shorthand_property_identifier_pattern``, a ``pair_pattern``, and --
+    crucially -- a ``lexical_declaration``/``variable_declaration`` a
+    for-in/of `left` may wrap in some tree-sitter-javascript versions. Only
+    identifier nodes count, so a name that merely appears inside a string
+    literal or as a property is never bound."""
+    if node is None:
+        return set()
+    k = node.type
+    if k in ("identifier", "shorthand_property_identifier_pattern"):
+        return {spec_mod._ts_text(node)}
+    if k == "rest_pattern":
+        return _js_pattern_bindings(
+            node.named_children[0] if node.named_children else None, spec_mod)
+    if k in ("assignment_pattern", "required_parameter", "optional_parameter",
+             "object_assignment_pattern", "array_assignment_pattern"):
+        target = node.child_by_field_name("pattern") \
+            or node.child_by_field_name("left") \
+            or (node.named_children[0] if node.named_children else None)
+        return _js_pattern_bindings(target, spec_mod)
+    if k == "pair_pattern":
+        return _js_pattern_bindings(node.child_by_field_name("value"), spec_mod)
+    if k in ("object_pattern", "array_pattern"):
+        out: set[str] = set()
+        for child in node.named_children:
+            if child.type == "property_identifier":
+                continue
+            out |= _js_pattern_bindings(child, spec_mod)
+        return out
+    if k in ("lexical_declaration", "variable_declaration"):
+        out = set()
+        for child in node.named_children:
+            if child.type == "variable_declarator":
+                out |= _js_pattern_bindings(
+                    child.child_by_field_name("name"), spec_mod)
+        return out
+    if k == "variable_declarator":
+        return _js_pattern_bindings(
+            node.child_by_field_name("name"), spec_mod)
+    return set()
+
+
+def _js_loop_bindings(root_node, spec_mod) -> set[str]:
+    """Binding names `_js_bound_names` misses or under-covers (TUI-08 /
+    P3-11):
+
+    - the `left` of a ``for_in_statement`` (which tree-sitter-javascript uses
+      for BOTH `for..in` and `for..of`): in the current grammar a `const`/`let`
+      loop binding parses as a bare ``identifier`` (or a destructuring pattern)
+      directly on the ``for_in_statement`` node -- not a ``variable_declarator``
+      -- so the general bound-name walk never sees it and the loop variable is
+      flagged as a free identifier;
+    - destructured parameters with default values and computed keys, whose
+      ``object_assignment_pattern`` / ``array_assignment_pattern`` nodes the
+      shared pattern walker does not descend into, so a parameter like
+      `{type = 'sine'}` leaked its name as a free identifier.
+
+    It is unioned into the bound set, so anything it repeats is idempotent."""
+    out: set[str] = set()
+    for node in spec_mod._walk_ts(root_node):
+        if node.type == "for_in_statement":
+            out |= _js_pattern_bindings(
+                node.child_by_field_name("left"), spec_mod)
+        elif node.type in ("formal_parameters", "catch_clause"):
+            for param in node.named_children:
+                out |= _js_pattern_bindings(param, spec_mod)
+    return out
+
+
 def check_js_undefined(results) -> list[Finding]:
     """Flag a JS/ESM edit whose buffer references a bare identifier with no
     binding in the module and no host-global meaning (GUI-02 / GUI-04).
@@ -499,7 +573,8 @@ def check_js_undefined(results) -> list[Finding]:
                 if root_node is None:
                     continue
                 bound = (spec_mod._js_bound_names(root_node)
-                         | _js_arrow_param_bindings(root_node, spec_mod))
+                         | _js_arrow_param_bindings(root_node, spec_mod)
+                         | _js_loop_bindings(root_node, spec_mod))
                 refs = _js_free_references(root_node, spec_mod)
         except Exception:
             continue
@@ -524,6 +599,97 @@ def check_js_undefined(results) -> list[Finding]:
             + "\n".join(f"- `{n}` (used near line {ln})"
                         for n, ln in flagged[:15]),
             line=first_line))
+    return out
+
+
+# ------------------------------- JS temporal-dead-zone self-shadow (P3-02)
+# `const TOWERS = TOWERS;` (or `let x = x + 1;`) declares a binding and reads
+# it inside its own initializer, which is a temporal-dead-zone ReferenceError
+# the moment the line runs. This is a conservative AST check: only a bare
+# `identifier` read of the declared name inside its own initializer -- one
+# evaluated immediately (never inside a nested function/class body) and not a
+# property-access base -- is flagged. Property names are `property_identifier`
+# nodes and shorthand `{ x }` is a `shorthand_property_identifier`, so both
+# are excluded automatically.
+_JS_TDZ_SKIP_NODES = frozenset({
+    "arrow_function", "function_expression", "function_declaration",
+    "generator_function", "generator_function_declaration",
+    "method_definition", "class", "class_declaration",
+    "abstract_class_declaration",
+})
+
+
+def _js_tdz_self_shadows(root_node, spec_mod) -> list[tuple[str, int]]:
+    """(name, line) for each const/let self-shadow in a JS/TS tree."""
+    out: list[tuple[str, int]] = []
+    for node in spec_mod._walk_ts(root_node):
+        if node.type != "variable_declarator":
+            continue
+        name_node = node.child_by_field_name("name")
+        if name_node is None or name_node.type != "identifier":
+            continue
+        name = spec_mod._ts_text(name_node)
+        if not name:
+            continue
+        value = node.child_by_field_name("value")
+        if value is None:
+            continue
+        # Walk the initializer WITHOUT descending into nested function/class
+        # bodies: `const f = () => f()` is a valid recursive arrow (the body
+        # runs after the binding is initialised), not a TDZ read.
+        stack = [value]
+        while stack:
+            sub = stack.pop()
+            if sub.type == "identifier" and spec_mod._ts_text(sub) == name:
+                parent = sub.parent
+                # `const obj = obj.x` / `const obj = obj[0]`: the name is the
+                # base of a property access, not a direct free read.
+                if parent is not None and parent.type in (
+                        "member_expression", "subscript_expression"):
+                    if parent.child_by_field_name("object") == sub:
+                        continue
+                out.append((name, node.start_point[0] + 1))
+                break
+            if sub.type in _JS_TDZ_SKIP_NODES:
+                continue
+            stack.extend(reversed(sub.named_children))
+    return out
+
+
+def check_js_tdz(results) -> list[Finding]:
+    """P3-02: flag a const/let self-shadow that throws a temporal-dead-zone
+    ReferenceError the moment the declaration is evaluated."""
+    out: list[Finding] = []
+    for r in results or ():
+        if not getattr(r, "ok", False) or not getattr(r, "file", ""):
+            continue
+        suffix = _file_suffix(r.file)
+        if suffix not in _JS_UNDEF_EXTS:
+            continue
+        after = getattr(r, "after", None)
+        if after is None:
+            continue
+        try:
+            from . import spec as spec_mod
+        except Exception:
+            continue
+        try:
+            with spec_mod._ts_guard():
+                root_node = spec_mod._ts_parse(after, suffix)
+                if root_node is None:
+                    continue
+                hits = _js_tdz_self_shadows(root_node, spec_mod)
+        except Exception:
+            continue
+        for name, line in hits:
+            out.append(Finding(
+                "tdz_self", "error", r.file,
+                f"`const {name} = {name};` (or a `let` twin) reads its own "
+                f"binding inside its initializer, which throws "
+                f"`ReferenceError: Cannot access '{name}' before "
+                f"initialization` at runtime (no linter or test process was "
+                f"run). Rename one side of the declaration.",
+                line=line))
     return out
 
 
@@ -2014,8 +2180,6 @@ _JS_EXPORT_NAME_RE = re.compile(
     r"\bexport\s+(?:const|let|var|function|class|async\s+function)\s+"
     r"([A-Za-z_$][\w$]*)")
 _JS_CASE_RE = re.compile(r"\bcase\s+([^:\n]+?)\s*:")
-_JS_OBJECT_KEY_RE = re.compile(
-    r"([A-Za-z_$][\w$]*)\s*:")
 
 _JS_FAMILY = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts")
 
@@ -2031,24 +2195,51 @@ def _dup_counts(items: list[str]) -> list[str]:
     return dups
 
 
-def _duplicate_object_keys(text: str) -> list[str]:
-    """Object-literal keys that repeat within the same `{...}` block."""
+def _duplicate_object_keys(text: str, suffix: str = ".js") -> list[str]:
+    """Object-literal keys that repeat within the SAME `{...}` object literal.
+
+    Scoped per-`object` AST node (CLI-06 / TUI-07): each ``object`` node's
+    direct ``pair`` / ``shorthand_property_identifier`` children are checked
+    in isolation, so keys never merge across sibling objects or separate
+    functions, and a `Score: ` string literal is never read as a key (string
+    fragments are not key nodes). The regex predecessor kept one ledger for
+    the whole file and matched inside strings, flooding clean files with
+    false-positive duplicate-key errors.
+
+    Falls back to [] when tree-sitter is unavailable -- a heuristic warning
+    must never invent a finding it cannot prove."""
     dups: list[str] = []
-    depth = 0
-    # Per-brace-depth key ledger: keys seen at the CURRENT object depth.
-    keys_at: dict[int, list[str]] = {}
-    for m in _JS_OBJECT_KEY_RE.finditer(text):
-        key = m.group(1)
-        # Skip reserved/structural words that are not object keys.
-        if key in ("return", "if", "for", "while", "switch", "catch", "else",
-                   "function", "case", "default", "new", "typeof", "import",
-                   "export", "let", "var", "const", "in", "of", "do"):
-            continue
-        ctx = keys_at.setdefault(depth, [])
-        if key in ctx and key not in dups:
-            dups.append(key)
-        else:
-            ctx.append(key)
+    try:
+        from . import spec as spec_mod
+    except Exception:
+        return dups
+    try:
+        with spec_mod._ts_guard():
+            root_node = spec_mod._ts_parse(text, suffix)
+            if root_node is None:
+                return dups
+            for obj in spec_mod._walk_ts(root_node):
+                if obj.type != "object":
+                    continue
+                keys: list[str] = []
+                for child in obj.named_children:
+                    key = ""
+                    if child.type == "pair":
+                        knode = child.child_by_field_name("key")
+                        if knode is not None and knode.type == "property_identifier":
+                            key = spec_mod._ts_text(knode)
+                        elif knode is not None and knode.type == "string":
+                            key = spec_mod._ts_text(knode).strip("'\"`")
+                    elif child.type == "shorthand_property_identifier":
+                        key = spec_mod._ts_text(child)
+                    if not key:
+                        continue
+                    if key in keys and key not in dups:
+                        dups.append(key)
+                    else:
+                        keys.append(key)
+    except Exception:
+        return []
     return dups
 
 
@@ -2086,7 +2277,7 @@ def check_duplicate_css_js(results, root=None) -> list[Finding]:
                     "duplicate", "warn", rel,
                     f"duplicate switch case '{label}' in {rel}: only the first "
                     "branch is ever reached"))
-            for key in _duplicate_object_keys(text):
+            for key in _duplicate_object_keys(text, suffix=f".{ext}"):
                 out.append(Finding(
                     "duplicate", "warn", rel,
                     f"duplicate object key '{key}' in {rel}: the earlier value "
@@ -2950,25 +3141,100 @@ def strip_meta_instructions(text: str) -> str:
 # "do not modify game.js" / "never touch styles.css" / "don't change x.md"
 # name files the task forbids changing. These are HARD DENY rules, not
 # allowlist entries: a write to any of them is refused outright (WP-8103).
+# A single deny-path token: a leading alnum/underscore, path chars, an
+# extension. The list form below repeats it across `,` / `and` / `or` so
+# "do not modify src/game.js or package.json" denies BOTH files (CLI-07).
+_DENY_PATH_TOKEN = r"[A-Za-z0-9_][A-Za-z0-9_./\\-]*\.\w{1,8}"
 _DENY_PATH_RE = re.compile(
     r"\b(?:do not|don'?t|never|avoid)\s+"
     r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
     r"overwrite|update|write to)\s+"
-    r"(?P<path>[A-Za-z0-9_][A-Za-z0-9_./\\-]*\.\w{1,8})",
+    r"(?P<paths>" + _DENY_PATH_TOKEN +
+    r"(?:\s*(?:,|and|or)\s*" + _DENY_PATH_TOKEN + r")*)",
+    re.IGNORECASE)
+
+# "do not modify any existing file" / "never touch an existing file": a
+# stronger blanket rule. Under it, ONLY new files may be written, so every
+# existing file is out of scope for a coverage follow-up, not just the named
+# ones (CLI-07).
+_NO_EXISTING_FILES_RE = re.compile(
+    r"\b(?:do not|don'?t|never|avoid)\s+"
+    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
+    r"overwrite|update|write to)\s+"
+    r"(?:any|all|every|each|no)\s+"
+    r"(?:existing|current|other|present|pre[- ]existing)\s+files?\b",
     re.IGNORECASE)
 
 
 def deny_paths_from_task(task: str) -> list[str]:
     """Hard-deny file paths a task forbids modifying. Returns normalised
-    project-relative paths, in first-mention order, deduplicated."""
+    project-relative paths, in first-mention order, deduplicated. A comma/
+    `and`/`or` list ("do not modify src/game.js or package.json") denies every
+    listed file, not just the first (CLI-07)."""
     out: list[str] = []
     seen: set[str] = set()
     for m in _DENY_PATH_RE.finditer(task or ""):
-        rel = fileio.normalise_rel(m.group("path"))
-        key = fileio.path_key(rel)
-        if rel and key not in seen:
-            seen.add(key)
-            out.append(rel)
+        for fm in _FILE_TOKEN_RE.finditer(m.group("paths")):
+            rel = fileio.normalise_rel(fm.group(0))
+            key = fileio.path_key(rel)
+            if rel and key not in seen:
+                seen.add(key)
+                out.append(rel)
+    return out
+
+
+def _forbids_any_existing_file(task: str) -> bool:
+    """True when the task forbids modifying ANY existing file (a blanket rule),
+    so only fresh creations are in scope for a follow-up (CLI-07)."""
+    return bool(_NO_EXISTING_FILES_RE.search(task or ""))
+
+
+def _deny_seed_filter(task: str, root=None):
+    """A `denied(rel)` predicate for coverage follow-up seeding (CLI-07): True
+    for a file matched by "do not modify <path>" (by exact path or bare
+    basename) or, under a blanket rule, any existing file -- so that file is
+    hard-excluded from the follow-up targets."""
+    deny_paths = deny_paths_from_task(task)
+    forbid_existing = _forbids_any_existing_file(task)
+    deny_keys = {fileio.path_key(p) for p in deny_paths}
+    deny_bases = {p.rsplit("/", 1)[-1] for p in deny_paths}
+
+    def denied(rel: str) -> bool:
+        rel = fileio.normalise_rel(rel or "")
+        if not rel:
+            return False
+        if fileio.path_key(rel) in deny_keys:
+            return True
+        if rel.rsplit("/", 1)[-1] in deny_bases:
+            return True
+        if forbid_existing and root is not None and (Path(root) / rel).is_file():
+            return True
+        return False
+
+    return denied
+
+
+def exclude_denied_seeds(seeds, task: str, root=None) -> list:
+    """CLI-07: strip every file reference in coverage seeds that points at a
+    hard-deny path ("do not modify <path>") or, under a "do not modify any
+    existing file" blanket rule, at any existing file. The requirement objects
+    are deep copies (see `_unaddressed`), so mutating their anchor/span/term/
+    hit lists never touches the run's authoritative tracker, and a follow-up
+    target the task forbade editing is never handed to the model."""
+    if not seeds:
+        return list(seeds)
+    deny_paths = deny_paths_from_task(task)
+    if not deny_paths and not _forbids_any_existing_file(task):
+        return list(seeds)
+    denied = _deny_seed_filter(task, root=root)
+    out: list = []
+    for req in seeds:
+        req.anchors = [s for s in req.anchors if not denied(s[0])]
+        req.read_spans = [s for s in req.read_spans if not denied(s[0])]
+        req.edit_spans = [s for s in req.edit_spans if not denied(s[0])]
+        req.literal_hits = [h for h in req.literal_hits if not denied(h[0])]
+        req.terms = [t for t in req.terms if not denied(t)]
+        out.append(req)
     return out
 
 
@@ -3858,9 +4124,9 @@ def coverage_seeds(task: str, reply: str, edits,
     `check_coverage`. `root` (BUG-002) suppresses seeds for clauses whose
     literals / tests are already satisfied on disk."""
     evidence = list(edits or ()) + list(gather_edits or ())
-    return [req for req in _unaddressed(task, reply, evidence, tracker,
-                                        root=root)
-            if req.is_edit]
+    seeds = [req for req in _unaddressed(task, reply, evidence, tracker,
+                                          root=root) if req.is_edit]
+    return exclude_denied_seeds(seeds, task, root=root)
 
 
 def unmet_requirements(root, task: str, edits,
@@ -3885,15 +4151,20 @@ def unmet_requirements(root, task: str, edits,
     root = Path(root)
     touched = [fileio.normalise_rel(getattr(e, "file", "") or "")
                for e in edits if getattr(e, "ok", True)]
+    # CLI-07: a removal whose copy still sits in a "do not modify" file (or,
+    # under a blanket rule, any existing file) must not seed a follow-up that
+    # targets it. Drop those candidates before re-checking the disk.
+    denied = _deny_seed_filter(task, root=root)
     out: list[Requirement] = []
     for req in tracker.items:
         gone_lits = [l for l in req.literals if req.literal_must_go(l)]
         if not gone_lits:
             continue
-        cands = list(dict.fromkeys(touched))
+        cands = [rel for rel in dict.fromkeys(touched) if not denied(rel)]
         for m in _FILE_TOKEN_RE.finditer(req.text):
             rel = fileio.normalise_rel(m.group(0))
-            if rel and (root / rel).is_file() and rel not in cands:
+            if rel and not denied(rel) and (root / rel).is_file() \
+                    and rel not in cands:
                 cands.append(rel)
         hits: list[tuple] = []
         missing: list[str] = []
@@ -4117,6 +4388,7 @@ def check(agent, task: str, reply: str, results, gathered: str = ""
             findings += check_static(results, root=root, cfg=cfg)
             findings += check_static_js(results)
             findings += check_js_undefined(results)
+            findings += check_js_tdz(results)
             findings += check_gui_hazards(results, root=root, task=task)
         findings += check_placeholders(task, edits)
         findings += check_unread(agent, edits, results)
