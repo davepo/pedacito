@@ -22,6 +22,11 @@ from .types import TaskResult, _loop_attr, _snapshot_stats, _task_stats
 _TASK_LINE = re.compile(
     r"^(\s*(?:[-*]|\d+\.)\s*)\[([ xX])\]\s*(.*)$")
 
+# A terminal failed box (`[!]`). `_TASK_LINE` only matches unchecked/done
+# boxes, so reopening a failed task for the final repair pass needs its own.
+_FAILED_LINE = re.compile(
+    r"^(\s*(?:[-*]|\d+\.)\s*)\[!\]\s*(.*)$")
+
 PLAN_HEADER = "# Plan\n\n"
 
 _INVESTIGATE_START = (
@@ -370,6 +375,31 @@ def mark_unverified(path: Path, task: str, notify=None) -> bool:
     (never re-picked) and is NOT a done tick: a human (or a rerun) can see
     exactly which tasks still owe verification."""
     return _loop_attr("_set_box", _set_box)(path, task, "?", notify=notify)
+
+
+def reopen_failed(path: Path, notify=None) -> int:
+    """TUI-01/P3-01: reopen every failed (`[!]`) box in a plan to unchecked
+    (`[ ]`) so a bounded final repair pass can re-attempt them. Returns the
+    number of tasks reopened. A done (`[x]`) or unverified (`[?]`) box is
+    terminal and is never reopened."""
+    changed = [0]
+
+    def updater(text: str) -> str:
+        lines = text.split("\n") if text else []
+        for i, ln in enumerate(lines):
+            m = _FAILED_LINE.match(ln)
+            if m:
+                lines[i] = f"{m.group(1)}[ ] {m.group(2)}"
+                changed[0] += 1
+        return "\n".join(lines)
+
+    workspace.atomic_update_text(path, updater)
+    if changed[0] and notify is not None:
+        try:
+            notify(path, "reopened")
+        except Exception:
+            pass
+    return changed[0]
 
 
 def insert_task_before(path: Path, task: str, new_title: str,
@@ -816,6 +846,114 @@ def _titles_from(raw) -> list[str]:
     return titles
 
 
+# TUI-02: a plan item that only re-runs a check the loop already performs after
+# every edit task ("verify ...", "run tests to confirm ..."). Pure filler: no
+# edit verb, so it never changes code and its evidence gate duplicates the
+# per-task verification.
+_VERIFY_ONLY_FILLER_RE = re.compile(
+    r"^\s*(?:verify\b|run\s+(?:the\s+)?tests?\b|"
+    r"check\s+that\b|test\s+that\b|confirm\b)",
+    re.IGNORECASE)
+
+# TUI-02: files a fresh plan must NOT re-create when they already exist as real
+# (non-stub) files, unless the goal explicitly asks to modify them.
+_REDUNDANT_CREATE_FILES = ("package.json", "index.html", "styles.css")
+_CREATE_VERB_RE = re.compile(
+    r"^\s*(?:create|add|write|scaffold)\b", re.IGNORECASE)
+
+
+def _is_verify_only_filler(task: str) -> bool:
+    """True for a verification-only filler task (no edit verb, nothing to
+    implement): its deliverable is already covered by the loop's per-task
+    verification."""
+    low = (task or "").strip().lower()
+    if not _VERIFY_ONLY_FILLER_RE.match(low):
+        return False
+    return not _EDIT_WORDS_RE.search(low)
+
+
+def _file_is_non_stub(root: Path, rel: str) -> bool:
+    """True when `rel` exists and carries more than a skeleton header."""
+    path = Path(root) / rel
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    if not text:
+        return False
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    code = [ln for ln in lines
+            if not ln.lstrip().startswith(("#", "//", "/*", "*", "<!--"))]
+    return bool(code)
+
+
+def _redundant_create_task(title: str, spec_text: str, root: Path) -> bool:
+    """TUI-02: a "create package.json/index.html/styles.css" task is redundant
+    when the file already exists as a real file and the goal does not name it."""
+    low = (title or "").strip().lower()
+    if not _CREATE_VERB_RE.match(low):
+        return False
+    mentions = _loop_attr("_mode_file_mentions", _mode_file_mentions)(low)
+    if not mentions:
+        return False
+    goal = (spec_text or "").lower()
+    for rel in mentions:
+        base = rel.rsplit("/", 1)[-1].lower()
+        if base not in _REDUNDANT_CREATE_FILES:
+            continue
+        if not _loop_attr("_file_is_non_stub", _file_is_non_stub)(root, rel):
+            continue
+        if base in goal:
+            return False            # the goal explicitly asks to touch it
+        return True
+    return False
+
+
+def _filter_fresh_plan_titles(titles: list[str], spec_text: str,
+                              root: Path | None) -> list[str]:
+    """TUI-02/TUI-05: prune a fresh plan of filler and redundant tasks.
+
+    Drops verification-only filler only when real implementation tasks remain
+    (verification already runs after every edit task), and skips "create
+    package.json/index.html/styles.css" when those files already exist. Never
+    returns an empty list: the caller's fallback fills a genuinely empty plan."""
+    if root is not None:
+        titles = [t for t in titles
+                  if not _loop_attr("_redundant_create_task",
+                                    _redundant_create_task)(t, spec_text, root)]
+    implementation = [t for t in titles
+                      if not _loop_attr("_is_verify_only_filler",
+                                        _is_verify_only_filler)(t)]
+    return implementation or titles
+
+
+def grant_auto_test_command(root: Path, cfg) -> str:
+    """TUI-03/CLI-04: `/auto!` is an explicit user-approved autonomous loop, so
+    a declared, safe project test command (package.json ``scripts.test`` ->
+    ``npm test``, or a pytest suite) is granted for the run: set
+    ``test_command`` and ``verify_tests`` so the per-task impacted tests and
+    the final gate actually run. Only when real test files exist; an explicit
+    user ``test_command`` already wins and is never overridden."""
+    if (getattr(cfg, "test_command", "") or "").strip():
+        return ""
+    from .. import testsel
+    try:
+        if not testsel.has_test_files_on_disk(root):
+            return ""
+        detected = str(testsel.detect_test_command(root, cfg) or "").strip()
+    except Exception:
+        return ""
+    if not detected:
+        return ""
+    cfg.test_command = detected
+    cfg.verify_tests = True
+    try:
+        cfg.sources["test_command"] = "tui /auto! (granted)"
+    except Exception:
+        pass
+    return detected
+
+
 def generate_tasks(spec_text: str, client, cfg,
                    root: Path | None = None, with_deps: bool = False):
     """Ask the model to break `spec_text` into an ordered task list.
@@ -924,7 +1062,11 @@ def generate_tasks(spec_text: str, client, cfg,
         return (only, [[]]) if with_deps else only
     if with_deps:
         return titles, _loop_attr("deps_from", deps_from)(raw, len(titles))
-    return titles
+    # TUI-02/TUI-05: prune filler and redundant tasks from a fresh plan. The
+    # dependency-carrying path (`make_plan`) skips this to keep its 1-based
+    # `depends_on` indexes aligned with the returned titles.
+    return _loop_attr("_filter_fresh_plan_titles", _filter_fresh_plan_titles)(
+        titles, body, root)
 
 _HYBRID_SYSTEM = """\
 You are the ARCHITECT in a split-stage coding pipeline. A faster editor model

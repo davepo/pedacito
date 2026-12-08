@@ -212,6 +212,7 @@ from .planner import (
     emit_plan_updated as emit_plan_updated,
     evaluate_mode_suitability as evaluate_mode_suitability,
     generate_tasks as generate_tasks,
+    grant_auto_test_command as grant_auto_test_command,
     hybrid_active as hybrid_active,
     insert_task_before as insert_task_before,
     mark_done as mark_done,
@@ -222,6 +223,7 @@ from .planner import (
     plan_matches_goal as plan_matches_goal,
     read_plan as read_plan,
     read_plan_goal as read_plan_goal,
+    reopen_failed as reopen_failed,
     replace_unchecked as replace_unchecked,
     write_plan as write_plan,
 )

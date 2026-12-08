@@ -1746,7 +1746,8 @@ def test_run_loop_respects_max_minutes_between_tasks(tmp_path, monkeypatch):
     monkeypatch.setattr(loop, "run_task", fake_run_task)
     code = loop.run_loop(tmp_path, _cfg(), None, idx, plan, apply=True,
                          max_minutes=1)
-    assert code == 0
+    # TUI-01/P3-01: a run that leaves tasks unchecked is not a clean finish.
+    assert code == 1
     assert calls == ["a"]
     text = plan.read_text(encoding="utf-8")
     assert "- [x] a" in text
