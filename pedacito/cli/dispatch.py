@@ -657,6 +657,7 @@ def _main(argv=None) -> int:
             return tui_mod.run_tui(
                 root, cfg, initial_task=str(getattr(args, "task", "") or ""),
                 initial_images=cli_images,
+                apply=bool(getattr(args, "apply", True)),
                 headless=headless, stdin=sys.stdin, stdout=sys.stdout,
                 lang=getattr(args, "lang", None),
                 screen_reader=screen_reader)

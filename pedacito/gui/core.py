@@ -460,6 +460,7 @@ class Job:
         self.live_tok_per_sec = 0.0
         self.stream_phase = ""
         self.live_updated = 0.0
+        self.stall_reset_at = 0.0
         # A completed `new` job reports the project it created, so the page
         # can adopt the workspace without a manual refresh (see end_job).
         self.project_root = ""
@@ -2211,6 +2212,8 @@ class State:
         with self.lock:
             self._perm_slots.pop(slot_key, None)
             self._refresh_pending_locked()
+            if self.job is not None and self.job.active:
+                self.job.stall_reset_at = time.time()
         if decision == "allow_once":
             if category == security.CAT_LOCAL_SERVICE:
                 self._record_local_service_ports(service_ports)
@@ -2707,6 +2710,8 @@ class State:
                 detail = f"Discard failed: {e}"
         with self.lock:
             rv.outcome, rv.detail = outcome, detail
+            if self.job is not None and self.job.active:
+                self.job.stall_reset_at = time.time()
             extra: dict = {"outcome": outcome, "detail": detail}
             if outcome == "applied":
                 total_h = 0

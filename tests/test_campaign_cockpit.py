@@ -420,10 +420,20 @@ def test_api_campaign_run_wires_the_real_executor(gui, tmp_path, monkeypatch):
                         _fake_executor_factory())
     status, data = gui.post("/api/campaign/run", {"campaign_id": cid})
     assert status == 200 and data["ok"] is True
-    assert data["applied"] == ["WP-1", "WP-2"]
+    assert data["started"] is True and data["async"] is True
+    assert data["campaign_id"] == cid and data["job_id"]
+    job = core.STATE.job
+    assert job is not None and job.thread is not None
+    job.thread.join(timeout=5)
+    assert not job.thread.is_alive()
+
+    status, detail = gui.get(f"/api/campaign/detail?id={cid}")
+    assert status == 200 and detail["campaign"]["status"] == "completed"
+    assert [wp["status"] for wp in detail["work_packages"]] == [
+        "applied", "applied"]
     assert (root / "generated.txt").is_file()
 
-    # A run on an unapproved plan is refused by the cockpit action.
+    # A run on an unapproved plan is refused synchronously before spawning.
     cid2 = _seed(root)
     status, data = gui.post("/api/campaign/run", {"campaign_id": cid2})
     assert status == 409 and "not approved" in data["detail"]

@@ -2579,7 +2579,13 @@ function showThemeManager(initial) {
       nameInp.value = st.builtin.has(selected) ? '' : selected;
       syncInputs(st.draft);
       applyThemePayload(j, true);
-      st.mode = 'engine';
+      if (isCssScheme(st.active)) {
+        lastServerTheme = j.gui_theme || st.active;
+        st.mode = 'css';
+        st.cssActive = st.active;
+      } else {
+        st.mode = 'engine';
+      }
       renderGrid();
       delBtn.disabled = st.builtin.has(selected);
       say('Active: ' + selected + (st.project ? ' (project override)' : ''), 'ok');

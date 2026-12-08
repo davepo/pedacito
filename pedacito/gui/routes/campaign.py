@@ -63,12 +63,14 @@ def _campaign_plan(q, body):
     root = _campaign_root()
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
+    body = body or {}
     return _campaign_call(
         cockpit.plan_campaign_action, root, body.get("goal"),
         body.get("work_packages"), max_cost=body.get("max_cost"),
         max_minutes=body.get("max_minutes"),
         use_worktrees=body.get("use_worktrees", True) is not False,
-        campaign_id=str(body.get("campaign_id") or ""))
+        campaign_id=str(body.get("campaign_id") or ""),
+        spec=body.get("spec"))
 
 
 @post("/api/campaign/approve")
@@ -100,16 +102,48 @@ def _campaign_run(q, body):
     root = _campaign_root()
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
+    body = body or {}
+    cid = _campaign_id(q, body)
+    channels = _campaign_channels(body)
+    allow_unsafe = bool(body.get("allow_unsafe_self_edit") or False)
     with STATE.lock:
         busy = STATE.job is not None and STATE.job.active
         cfg = STATE.cfg
     if busy:
         return 409, {"ok": False,
                      "detail": "A job is running. Wait for it or press Stop."}
-    return _campaign_call(
-        cockpit.run_campaign, root, _campaign_id(q, body), cfg=cfg,
-        channels=_campaign_channels(body),
-        allow_unsafe_self_edit=bool(body.get("allow_unsafe_self_edit") or False))
+    try:
+        journal, run_cfg = cockpit.validate_run_campaign(
+            root, cid, cfg=cfg, allow_unsafe_self_edit=allow_unsafe)
+    except cockpit.CockpitError as exc:
+        return exc.status, {"ok": False, "detail": exc.detail}
+
+    def _mark_running():
+        journal.status = "running"
+        try:
+            journal.save()
+        except Exception:  # noqa: BLE001 - worker updates status too
+            pass
+
+    def _run_job(_job):
+        cockpit.run_campaign(
+            root, journal.campaign_id, cfg=run_cfg,
+            channels=channels, allow_unsafe_self_edit=allow_unsafe)
+
+    job = jobs.spawn(
+        "campaign", f"campaign {journal.campaign_id}", _run_job,
+        echo=_mark_running)
+    if job is None:
+        return 409, {"ok": False,
+                     "detail": "A job is running. Wait for it or press Stop."}
+    return 200, {
+        "ok": True,
+        "started": True,
+        "async": True,
+        "campaign_id": journal.campaign_id,
+        "job_id": job.id,
+        "status": journal.status,
+    }
 
 
 @post("/api/campaign/steer")
