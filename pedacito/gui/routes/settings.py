@@ -116,8 +116,15 @@ def _trace(q, body=None):
     trace = trace_store.build_execution_trace(
         Path(root), session_id=session_id, run_id=run_id,
         search=search, kind_filter=kind)
+    payload = trace_store.trace_to_dict(trace)
+    # Top-level aliases of the run's identity, so a consumer reading the
+    # envelope does not see an empty trace. `trace` stays nested and unchanged.
     return 200, {"ok": True,
-                 "trace": trace_store.trace_to_dict(trace),
+                 "run": payload.get("run_id"),
+                 "model": payload.get("model"),
+                 "provider": payload.get("provider"),
+                 "started_at": payload.get("started_at"),
+                 "trace": payload,
                  "debug_report_ready": True}
 
 def _security_cfg():

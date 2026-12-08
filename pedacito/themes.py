@@ -22,6 +22,7 @@ import colorsys
 import json
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Mapping
 
@@ -346,6 +347,9 @@ def to_high_contrast(tokens: Mapping[str, str]) -> dict[str, str]:
 
 # ------------------------------------------------------------------- store
 
+_STORE_LOCK = threading.RLock()
+
+
 def _store_path() -> Path:
     return themes_path()
 
@@ -384,10 +388,14 @@ def high_contrast_enabled() -> bool:
 
 
 def set_high_contrast(on: bool) -> bool:
-    """Persist the shared high-contrast toggle in `themes.json`."""
-    store = _load_store()
-    store["high_contrast"] = bool(on)
-    _save_store(store)
+    """Persist the shared high-contrast toggle in `themes.json`.
+
+    The load-modify-save runs under `_STORE_LOCK`, so rapid on/off toggles in
+    one process land in call order and the last one always persists."""
+    with _STORE_LOCK:
+        store = _load_store()
+        store["high_contrast"] = bool(on)
+        _save_store(store)
     return bool(on)
 
 
@@ -395,16 +403,17 @@ def set_user_high_contrast(on: bool) -> bool:
     """The TUI's toggle: the shared `themes.json` flag plus `gui_high_contrast`
     in the user config, so the GUI shows the same palette. Raises OSError when
     the config cannot be written."""
-    value = set_high_contrast(on)
     # Lazy: the GUI settings module is heavy and only needed to edit the file.
     from .gui import settings as gui_settings
-    path = Path(config_mod.USER_CONFIG).expanduser()
-    created = not path.exists()
-    text = (config_mod.TEMPLATE if created
-            else path.read_text(encoding="utf-8-sig"))
-    new_text = gui_settings.set_values(text, {"gui_high_contrast": value})
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fileio.write_bytes(path, new_text.encode("utf-8"))
+    with _STORE_LOCK:
+        value = set_high_contrast(on)
+        path = Path(config_mod.USER_CONFIG).expanduser()
+        created = not path.exists()
+        text = (config_mod.TEMPLATE if created
+                else path.read_text(encoding="utf-8-sig"))
+        new_text = gui_settings.set_values(text, {"gui_high_contrast": value})
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fileio.write_bytes(path, new_text.encode("utf-8"))
     return value
 
 
@@ -548,17 +557,18 @@ def set_active_theme(name: str, root=None) -> dict[str, str]:
     project override changes.  Otherwise the global store is updated.  The
     selected palette is returned.  Unknown names raise ``ValueError``.
     """
-    store = _load_store()
-    themes = _merged(store)
-    match = _find_name(name, themes)
-    if not match:
-        raise ValueError(f"unknown theme {name!r}. Available: "
-                         + ", ".join(themes))
-    if _project_theme_name(root):
-        set_project_theme(match, root)
-    else:
-        store["active_theme"] = match
-        _save_store(store)
+    with _STORE_LOCK:
+        store = _load_store()
+        themes = _merged(store)
+        match = _find_name(name, themes)
+        if not match:
+            raise ValueError(f"unknown theme {name!r}. Available: "
+                             + ", ".join(themes))
+        if _project_theme_name(root):
+            set_project_theme(match, root)
+        else:
+            store["active_theme"] = match
+            _save_store(store)
     return dict(themes[match])
 
 
@@ -570,12 +580,13 @@ def save_custom_theme(name: str, tokens, root=None) -> dict[str, str]:
     reused across projects.
     """
     del root
-    store = _load_store()
-    themes = _merged(store)
-    clean_name = _validate_theme_name(name, themes)
-    clean = validate_theme(tokens)
-    store.setdefault("custom_themes", {})[clean_name] = clean
-    _save_store(store)
+    with _STORE_LOCK:
+        store = _load_store()
+        themes = _merged(store)
+        clean_name = _validate_theme_name(name, themes)
+        clean = validate_theme(tokens)
+        store.setdefault("custom_themes", {})[clean_name] = clean
+        _save_store(store)
     return dict(clean)
 
 
@@ -586,15 +597,16 @@ def delete_custom_theme(name: str) -> bool:
         return False
     if _find_name(wanted, BUILTIN_THEMES):
         return False
-    store = _load_store()
-    custom = store.get("custom_themes") or {}
-    match = _find_name(wanted, custom)
-    if not match:
-        return False
-    del custom[match]
-    if str(store.get("active_theme", "")).casefold() == match.casefold():
-        store["active_theme"] = DEFAULT_THEME
-    _save_store(store)
+    with _STORE_LOCK:
+        store = _load_store()
+        custom = store.get("custom_themes") or {}
+        match = _find_name(wanted, custom)
+        if not match:
+            return False
+        del custom[match]
+        if str(store.get("active_theme", "")).casefold() == match.casefold():
+            store["active_theme"] = DEFAULT_THEME
+        _save_store(store)
     return True
 
 

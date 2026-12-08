@@ -2256,6 +2256,12 @@ def run_new(job: Job, opts: dict) -> None:
         client.warmup()
         if images:
             cfg._task_images = list(images)
+        # The scaffold's interface and plan calls are not token-streamed, so
+        # without this the page shows an empty phase and 0 tokens for minutes.
+        with STATE.lock:
+            job.stream_phase = "scaffold"
+            job.live_updated = time.time()
+        STATE.bus.publish("status")
         try:
             code = scaffold.run_new(
                 target, cfg, client, spec,

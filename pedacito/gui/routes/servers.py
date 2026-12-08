@@ -131,6 +131,15 @@ def _server_payload(config, memory=None, fresh_memory=False) -> dict:
     out["badge"] = out.get("hardware_label") or servers.memory_badge(snap)
     out["hardware_label"] = servers.hardware_label(
         snap, out.get("servers") or [])
+    # Every server's resident models in one list (deduped, probe order), so
+    # the top-level field is a list, never null, once servers are probed.
+    loaded_all: list[str] = []
+    for state in out.get("servers") or []:
+        for name in (state.get("all_models_loaded") or []
+                     if isinstance(state, dict) else []):
+            if name not in loaded_all:
+                loaded_all.append(str(name))
+    out["all_models_loaded"] = loaded_all
     out["remote_hardware_unknown"] = (
         out["hardware_label"] != servers.memory_badge(snap))
     out["snapshot"] = snap
@@ -152,7 +161,7 @@ def _servers_get(q, body=None):
         from .. import profiler
         return 200, {"ok": False, "detail": f"{type(e).__name__}: {e}",
                      "memory": profiler.snapshot(),
-                     "servers": []}
+                     "servers": [], "all_models_loaded": []}
 
 @get("/api/hardware")
 def _hardware_get(q, body=None):

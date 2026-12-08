@@ -2261,10 +2261,15 @@ class CommandsMixin:
         state = tr("router_on") if enabled else tr("router_off")
         backend = "model2vec" if enabled else "heuristic"
         package = tr("router_pkg_ok") if installed else tr("router_pkg_missing")
-        lines = [f"  {tr('router'):<8}: "
-                 + tr("router_value", state=state, backend=backend,
-                      model=model, threshold=f"{threshold:.2f}",
-                      package=package)]
+        if enabled and not installed:
+            # No model2vec: the router really runs heuristic, so say that
+            # instead of "ON (model2vec)" next to "package missing".
+            lines = [f"  {tr('router'):<8}: fallback -> heuristic ({package})"]
+        else:
+            lines = [f"  {tr('router'):<8}: "
+                     + tr("router_value", state=state, backend=backend,
+                          model=model, threshold=f"{threshold:.2f}",
+                          package=package)]
         try:
             from .. import hybrid_routing
             last = hybrid_routing.last_routing(cfg)
