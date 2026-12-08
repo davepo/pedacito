@@ -85,6 +85,25 @@ def test_sanitize_dynamic_rw_paths_refuses_system_paths(tmp_path, monkeypatch):
             sandbox._sanitize_dynamic_rw_paths([bad])
 
 
+def test_sanitize_dynamic_rw_paths_refuses_private_etc_alias(tmp_path,
+                                                             monkeypatch):
+    # On macOS `/etc` resolves to `/private/etc`; the `/private/etc/...`
+    # spelling must raise `SandboxRefused` on every platform (defense-in-depth
+    # even when `security` cannot be imported).
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    for bad in (
+        "/private/etc/sudoers",
+        "/private/etc/sudoers.d/local",
+        "/private/etc/passwd",
+        "/private/etc/cron.d/evil",
+    ):
+        with pytest.raises(SandboxRefused):
+            sandbox._sanitize_dynamic_rw_paths([bad])
+
+
 def test_dynamic_sandbox_scope_dataclass():
     scope = sandbox.DynamicSandboxScope(
         extra_rw_paths=(Path("/a"),), allowed_loopback_ports=(13305,))

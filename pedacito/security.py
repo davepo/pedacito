@@ -1684,9 +1684,24 @@ _DENYLIST_FILES = (
 
 
 def _denylist_keys() -> tuple[set[str], set[str]]:
-    """The normalised comparison keys for denylisted directories and files."""
+    """The normalised comparison keys for denylisted directories and files.
+
+    On macOS `/etc` is a symlink to `/private/etc`, so `Path("/etc/sudoers")
+    .resolve()` yields `/private/etc/sudoers`; every `/etc/...` entry therefore
+    also contributes its `/private/etc/...` counterpart, so the resolved
+    spelling is blocked on every platform."""
     dirs = {_denylist_normalize(raw) for raw, _label in _DENYLIST_DIRS}
     files = {_denylist_normalize(raw) for raw, _label in _DENYLIST_FILES}
+
+    def _with_private_aliases(keys: set[str]) -> set[str]:
+        out = set(keys)
+        for key in keys:
+            if key == "/etc" or key.startswith("/etc/"):
+                out.add("/private" + key)
+        return out
+
+    dirs = _with_private_aliases(dirs)
+    files = _with_private_aliases(files)
     dirs.discard("/")
     files.discard("/")
     return dirs, files
@@ -1765,13 +1780,24 @@ def is_host_denylisted(path) -> tuple[bool, str]:
             continue
         if _is_powershell_profile("", parts):
             return True, "PowerShell startup profile"
-        # Walk the candidate and every ancestor, checking each prefix.
-        for i in range(1, len(parts) + 1):
-            prefix = "/" + "/".join(parts[:i])
-            if prefix in files:
-                return True, "shell startup / critical system file"
-            if prefix in dirs:
-                return True, "credential / keychain / critical system directory"
+        # On macOS `/etc` resolves to `/private/etc`: also judge the alias
+        # without the leading `private` (and vice versa), so a candidate whose
+        # normalised spelling starts with `["private", "etc", ...]` matches the
+        # plain `/etc/...` denylist entries, and one spelled `/etc/...` matches
+        # the `/private/etc/...` counterparts.
+        variants: list[list[str]] = [parts]
+        if parts[:2] == ["private", "etc"]:
+            variants.append(parts[1:])
+        elif parts[:1] == ["etc"]:
+            variants.append(["private", *parts])
+        for variant in variants:
+            # Walk the candidate and every ancestor, checking each prefix.
+            for i in range(1, len(variant) + 1):
+                prefix = "/" + "/".join(variant[:i])
+                if prefix in files:
+                    return True, "shell startup / critical system file"
+                if prefix in dirs:
+                    return True, "credential / keychain / critical system directory"
     return False, ""
 
 
@@ -2667,6 +2693,14 @@ def select_command_external_rw_paths(
         p = Path(text).expanduser()
         if not p.is_absolute():
             p = base / p
+        # Judge the RAW spelling before resolving it: on macOS `/etc` resolves
+        # to `/private/etc`, and on Windows `Path("/usr").resolve()` becomes
+        # `C:\usr`, so the raw spelling must be checked on every OS.
+        try:
+            if is_external_always_allow_blocked(p)[0]:
+                continue
+        except (OSError, ValueError):
+            continue
         try:
             p = p.resolve()
         except OSError:

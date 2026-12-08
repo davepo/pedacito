@@ -325,6 +325,19 @@ def test_select_command_external_rw_paths_never_returns_denylisted(
             cwd=tmp_path) == ()
 
 
+def test_select_command_external_rw_paths_blocks_private_etc_alias(tmp_path):
+    # On macOS `/etc` resolves to `/private/etc`; the `/private/etc/...`
+    # spelling must be dropped from dynamic bind-mounts on every platform.
+    for target in (
+        "/private/etc/sudoers",
+        "/private/etc/sudoers.d/local",
+        "/private/etc/passwd",
+        "/private/etc/cron.d/evil",
+    ):
+        assert security.select_command_external_rw_paths(
+            ["cat", target], (Path(target),), cwd=tmp_path) == ()
+
+
 # ----------------------------------------------------- end-to-end tool_run wiring --
 
 def _mock_run_harness(monkeypatch, tmp_path):
