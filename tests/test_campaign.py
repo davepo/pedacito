@@ -854,3 +854,139 @@ def test_build_agent_wp_executor_ok_none_with_changes_is_success(
     assert out["tokens_in"] == 11
     assert out["tokens_out"] == 7
     assert out["cached_tokens"] == 3
+
+
+# --------------------------------------------------------------------------- #
+# CLI-11: explicit test commands run deterministically with captured evidence
+# --------------------------------------------------------------------------- #
+
+def test_runner_runs_explicit_test_command_and_captures_output(tmp_path):
+    root = _proj(tmp_path)
+    plan = plan_campaign(
+        "g",
+        [WorkPackage("A", target_files=["mod.py"],
+                     test_command="python -c \"print('OK-TESTS')\"")],
+        project_root=root, is_git=False)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        ctx.ws.edit("mod.py", "VALUE = 1", "VALUE = 2")
+        return {"ok": True, "summary": "bumped"}
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor,
+                            run_test_commands=True)
+    result = runner.run()
+    assert result["ok"] is True and result["applied"] == ["A"]
+    wp = plan.work_packages[0]
+    assert wp.status == "applied"
+    assert "OK-TESTS" in (wp.micro_facts or {}).get("_test_output", "")
+
+
+def test_runner_fails_and_rolls_back_on_nonzero_test_command(tmp_path):
+    root = _proj(tmp_path)
+    before = (root / "mod.py").read_text(encoding="utf-8")
+    plan = plan_campaign(
+        "g",
+        [WorkPackage("A", target_files=["mod.py"],
+                     test_command="python -c \"import sys; sys.exit(3)\"")],
+        project_root=root, is_git=False)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        ctx.ws.edit("mod.py", "VALUE = 1", "VALUE = 999")
+        return {"ok": True, "summary": "bumped"}
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor,
+                            run_test_commands=True)
+    result = runner.run()
+    assert result["failed"] == ["A"]
+    wp = plan.work_packages[0]
+    assert wp.status == "failed"
+    assert "test command" in (wp.error or "")
+    # The failing package is rolled back to the pre-WP checkpoint.
+    assert (root / "mod.py").read_text(encoding="utf-8") == before
+
+
+def test_runner_skips_auto_default_test_command(tmp_path):
+    root = _proj(tmp_path)
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["mod.py"])],
+                         project_root=root, is_git=False)
+    approve_plan(plan)
+    # The auto-defaulted pytest command does not exist in this temp project, so
+    # it must NOT run even with run_test_commands on (only author-declared
+    # commands are executed deterministically).
+    def executor(wp, ctx):
+        ctx.ws.edit("mod.py", "VALUE = 1", "VALUE = 2")
+        return {"ok": True, "summary": "bumped"}
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor,
+                            run_test_commands=True)
+    result = runner.run()
+    assert result["ok"] is True and result["applied"] == ["A"]
+    assert "_test_output" not in (plan.work_packages[0].micro_facts or {})
+
+
+def test_build_agent_wp_executor_enables_wp_test_command(tmp_path, monkeypatch):
+    """CLI-11: the real executor clones the cfg with ``verify_tests`` on and
+    the WP's declared ``test_command`` set, so the loop runs it with consent."""
+    from pedacito.campaign import WPExecutionContext, build_agent_wp_executor
+    from pedacito.loop import types as loop_types
+
+    captured: dict = {}
+
+    def fake_run_task(root, cfg, client, agent, idx, task, apply=True):
+        captured["cfg"] = cfg
+        return loop_types.TaskResult(results=[], reply="", applied=True,
+                                     changed=["mod.py"], idx=None, stats={})
+
+    monkeypatch.setattr("pedacito.loop.orchestrator.run_task", fake_run_task)
+    monkeypatch.setattr("pedacito.llm.LLMClient", lambda cfg: object())
+    monkeypatch.setattr("pedacito.agent.Agent",
+                        lambda idx, client, cfg: object())
+
+    wp = WorkPackage("A", title="t", target_files=["mod.py"],
+                     test_command="npm test")
+    ctx = WPExecutionContext(wp=wp, root=tmp_path, ws=None, index=object())
+    out = build_agent_wp_executor(Config())(wp, ctx)
+    assert out["ok"] is True
+    assert captured["cfg"].verify_tests is True
+    assert captured["cfg"].test_command == "npm test"
+
+
+# --------------------------------------------------------------------------- #
+# CLI-12: deterministic cycle-breaking for index-inferred dependencies
+# --------------------------------------------------------------------------- #
+
+def test_plan_breaks_index_inferred_cycles_deterministically(tmp_path):
+    root = _proj(tmp_path)
+    # Two functions that call each other across files infer a mutual dependency
+    # between the two packages; the planner must break it deterministically.
+    idx = _make_index(root, {
+        "a.py": "def helper_a():\n    return helper_b()\n",
+        "b.py": "def helper_b():\n    return helper_a()\n",
+    })
+    wps = [
+        WorkPackage("H1", target_files=["a.py"]),
+        WorkPackage("H2", target_files=["b.py"]),
+    ]
+    plan = plan_campaign("break the cycle", wps, project_root=root,
+                         index=idx, is_git=False)
+    order = topological_order(plan.work_packages)
+    assert order == ["H1", "H2"]
+    by_id = {wp.wp_id: wp for wp in plan.work_packages}
+    assert by_id["H1"].dependencies == []
+    assert by_id["H2"].dependencies == ["H1"]
+    assert plan.metadata.get("dag_warnings")
+    # The overlapping/cyclic packages are still serialised via a mutex lock.
+    assert plan.mutex_locks
+
+
+def test_plan_still_raises_on_explicit_cycle_with_index(tmp_path):
+    root = _proj(tmp_path)
+    idx = Index(root, [])
+    with pytest.raises(CampaignDAGError):
+        plan_campaign(
+            "x",
+            [WorkPackage("A", dependencies=["B"]),
+             WorkPackage("B", dependencies=["A"])],
+            project_root=root, index=idx, is_git=False)

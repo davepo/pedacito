@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 import threading
@@ -549,15 +550,21 @@ def default_test_command(target_files, project_root=None) -> str:
 # dependency + mutex inference
 # --------------------------------------------------------------------------- #
 
-def infer_dependencies(wps: list[WorkPackage], index: Any) -> None:
+def infer_dependencies(wps: list[WorkPackage], index: Any
+                        ) -> list[tuple[str, str]]:
     """Add index-backed dependencies to ``wps`` in place.
 
     A package *b* depends on a package *a* when one of *b*'s target files
     imports one of *a*'s target files, or calls a symbol *a* defines. Only
     adds edges; never removes the caller's explicit dependencies.
+
+    Returns the inferred ``(dependent, dependency)`` edges, in declaration
+    order, so :func:`plan_campaign` can break inferred cycles deterministically
+    (CLI-12) without touching author-declared dependencies.
     """
+    inferred: list[tuple[str, str]] = []
     if index is None:
-        return
+        return inferred
     file_sets = {
         wp.wp_id: {_resolve_target(index, f) for f in wp.target_files} - {""}
         for wp in wps
@@ -573,6 +580,57 @@ def infer_dependencies(wps: list[WorkPackage], index: Any) -> None:
                 if file_sets[b.wp_id] & consumers:
                     if a.wp_id not in b.dependencies:
                         b.dependencies.append(a.wp_id)
+                        inferred.append((b.wp_id, a.wp_id))
+    return inferred
+
+
+def _break_inferred_cycles(
+    wps: list[WorkPackage],
+    inferred: list[tuple[str, str]],
+    explicit_deps: dict[str, list[str]],
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Drop index-inferred back-edges that would close a cycle (CLI-12).
+
+    Explicit (author-declared) dependencies are never touched: a cycle among
+    them still raises :class:`CampaignDAGError` in :func:`topological_order`.
+    Inferred edges are added in declaration order; an edge whose dependency
+    already (transitively) depends on it -- the back-edge of a shared-file or
+    bidirectional-import overlap -- is dropped with a warning. The overlapping
+    packages remain serialised through ``mutex_locks``, so correctness is
+    preserved without aborting the plan with exit 2.
+    """
+    deps: dict[str, list[str]] = {
+        wp.wp_id: list(explicit_deps.get(wp.wp_id, ())) for wp in wps
+    }
+    warnings: list[str] = []
+
+    def reaches(start: str, target: str) -> bool:
+        """True when `start` already (transitively) depends on `target`."""
+        seen: set[str] = set()
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            if cur == target:
+                return True
+            if cur in seen:
+                continue
+            seen.add(cur)
+            stack.extend(deps.get(cur, ()))
+        return False
+
+    for b_id, a_id in inferred:
+        if b_id not in deps or a_id not in deps:
+            continue
+        if a_id in deps[b_id]:
+            continue
+        if reaches(a_id, b_id):
+            warnings.append(
+                f"dropped index-inferred dependency {b_id} -> {a_id}: it would "
+                "close a cycle; the packages remain serialised via "
+                "mutex_locks")
+            continue
+        deps[b_id].append(a_id)
+    return deps, warnings
 
 
 def compute_mutex_locks(wps: list[WorkPackage], index: Any
@@ -670,19 +728,42 @@ def plan_campaign(
         except Exception:
             is_git = False
 
-    infer_dependencies(wps, index)
+    # Snapshot author-declared dependencies BEFORE inference so the cycle
+    # breaker (CLI-12) can tell them apart from index-inferred back-edges.
+    explicit_deps = {wp.wp_id: list(wp.dependencies) for wp in wps}
+
+    inferred = infer_dependencies(wps, index) or []
     mutex_locks, wp_groups = compute_mutex_locks(wps, index)
 
+    dag_warnings: list[str] = []
+    if inferred:
+        deps, dag_warnings = _break_inferred_cycles(wps, inferred,
+                                                    explicit_deps)
+        for wp in wps:
+            wp.dependencies = list(deps.get(wp.wp_id, ()))
+
     for wp in wps:
+        # Record whether the test command was author-declared (CLI-11): only
+        # explicit commands are run deterministically by the runner -- the
+        # auto-default is a hint, not a mandate.
+        explicit_test = bool(wp.test_command)
         if not wp.profile_tier or wp.profile_tier == "worker_fast":
             wp.profile_tier = default_profile_tier(wp)
         if not wp.test_command:
             wp.test_command = default_test_command(wp.target_files,
                                                    project_root=root)
         wp.mutex_groups = list(wp_groups.get(wp.wp_id, ()))
+        if explicit_test:
+            if not isinstance(wp.micro_facts, dict):
+                wp.micro_facts = {}
+            wp.micro_facts["_test_command_explicit"] = True
 
     # Validate the DAG (duplicate ids, unknown deps, cycles) before returning.
     topological_order(wps)
+
+    meta = dict(metadata or {})
+    if dag_warnings:
+        meta.setdefault("dag_warnings", []).extend(dag_warnings)
 
     plan = CampaignPlan(
         campaign_id=campaign_id or f"camp_{uuid.uuid4().hex[:16]}",
@@ -696,7 +777,7 @@ def plan_campaign(
         max_cost=max_cost,
         max_minutes=max_minutes,
         created_at=_now_iso(),
-        metadata=dict(metadata or {}),
+        metadata=meta,
     )
     return plan
 
@@ -840,11 +921,28 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
             if idx is None:
                 idx = Index(ctx.root, [])
 
-        client = LLMClient(cfg)
-        agent = Agent(idx, client, cfg)
+        # CLI-11: a work package that declares a test command makes that check
+        # part of its guarantee. Run the WP's verification through a per-WP cfg
+        # clone with ``verify_tests`` on and the declared ``test_command`` set,
+        # so the loop's verification runner executes it (a user-declared test
+        # command carries its own consent) instead of reporting
+        # "tests: NOT RUN -- verify_tests/allow_shell is off".
+        run_cfg = cfg
+        test_command = str(wp.test_command or "").strip()
+        if test_command:
+            try:
+                import copy
+                run_cfg = copy.copy(cfg)
+                run_cfg.verify_tests = True
+                run_cfg.test_command = test_command
+            except Exception:  # noqa: BLE001 - fall back to the shared cfg
+                run_cfg = cfg
+
+        client = LLMClient(run_cfg)
+        agent = Agent(idx, client, run_cfg)
         task = _wp_task_text(wp, ctx)
         try:
-            tr = loop_mod.run_task(ctx.root, cfg, client, agent, idx, task,
+            tr = loop_mod.run_task(ctx.root, run_cfg, client, agent, idx, task,
                                    apply=True)
         except Exception as exc:
             return {"ok": False,
@@ -962,6 +1060,7 @@ class CampaignRunner:
         session_store: Any = None,
         max_parallel: int = 4,
         max_repair_attempts: int = 2,
+        run_test_commands: bool = False,
         protected_branches: tuple[str, ...] | list[str] | set[str]
         | frozenset[str] | None = None,
     ) -> None:
@@ -976,6 +1075,7 @@ class CampaignRunner:
         self._session_store = session_store
         self.max_parallel = max(1, int(max_parallel))
         self.max_repair_attempts = max(0, int(max_repair_attempts))
+        self._run_test_commands = bool(run_test_commands)
         # Branches a worktree merge must never land on. ``None`` means the
         # default ``{"main", "master"}``; an explicit empty set disables the
         # guard; any other iterable replaces the protected set.
@@ -1316,6 +1416,51 @@ class CampaignRunner:
                 "work package applied with no file changes and did not set "
                 "no_change_needed; refusing to mark it applied", [])
 
+    def _run_wp_test_command(self, wp: WorkPackage, work_root: Path
+                             ) -> tuple[bool, str]:
+        """Run a WP's *author-declared* test command in ``work_root`` after its
+        edits land (CLI-11), capturing the output into
+        ``wp.micro_facts['_test_output']`` so review packets carry real test
+        evidence. Returns ``(ok, detail)``.
+
+        Skipped (returns ``(True, "")``) when test running is disabled, when the
+        WP has no test command, or when the command was auto-defaulted rather
+        than explicitly declared -- the runner must not fire a best-guess pytest
+        at a project that has no such suite. A non-zero exit fails the WP and
+        rolls the package back via the normal failure path.
+        """
+        if not self._run_test_commands:
+            return True, ""
+        command = str(wp.test_command or "").strip()
+        if not command:
+            return True, ""
+        if not isinstance(wp.micro_facts, dict):
+            wp.micro_facts = {}
+        if not wp.micro_facts.get("_test_command_explicit"):
+            return True, ""
+        try:
+            argv = shlex.split(command)
+        except ValueError as exc:
+            detail = f"test command {command!r} could not be parsed: {exc}"
+            wp.micro_facts["_test_output"] = detail
+            return False, detail
+        try:
+            proc = subprocess.run(
+                argv, cwd=str(work_root), shell=False, capture_output=True,
+                text=True, encoding="utf-8", errors="replace", timeout=600,
+                stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as exc:
+            detail = (f"test command {command!r} could not run: "
+                      f"{type(exc).__name__}: {exc}")
+            wp.micro_facts["_test_output"] = detail
+            return False, detail
+        output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        wp.micro_facts["_test_output"] = output
+        if proc.returncode != 0:
+            return False, (f"test command {command!r} failed "
+                           f"(exit {proc.returncode})")
+        return True, output
+
     def _execute(self, wp: WorkPackage, work_root: Path,
                  ws: Any) -> Any:
         ctx = WPExecutionContext(
@@ -1385,6 +1530,13 @@ class CampaignRunner:
             except Exception as exc:
                 ok, summary, error, changed = False, "", \
                     f"{type(exc).__name__}: {exc}", list(ws.changed_files())
+
+            if ok:
+                test_ok, test_detail = self._run_wp_test_command(wp, root)
+                if not test_ok:
+                    ok = False
+                    error = test_detail or \
+                        f"test command {wp.test_command!r} failed"
 
             if ok:
                 try:
@@ -1509,6 +1661,16 @@ class CampaignRunner:
             except Exception as exc:
                 ok, summary, error, changed = False, "", \
                     f"{type(exc).__name__}: {exc}", list(ws.changed_files())
+
+            # Run the WP's declared test command in the worktree BEFORE commit:
+            # a red suite must never be merged back into the root.
+            if ok:
+                test_ok, test_detail = self._run_wp_test_command(wp,
+                                                                 handle.path)
+                if not test_ok:
+                    ok = False
+                    error = test_detail or \
+                        f"test command {wp.test_command!r} failed"
 
             if ok:
                 try:

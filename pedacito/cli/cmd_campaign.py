@@ -548,21 +548,39 @@ def _campaign_gate_stack(root: Path, cfg):
 
     ``ProfilePolicyEnforcer`` is always built so the hard local-only boundary
     is checked on the live worker/gate paths. The single-turn tiered gate hook
-    is only attached when the config resolves a gate profile (``roles.gate``,
-    ``roles.verifier`` or ``gate_profile``); without one there is no model that
-    may sign off, so the campaign reports gates as unavailable instead of
-    dispatching a review to an unrelated worker model.
+    is attached whenever the config resolves a gate profile -- explicitly via
+    ``roles.gate`` / ``roles.verifier`` / ``gate_profile``, or (CLI-11) by
+    falling back cleanly to the active local profile when one is configured.
+    Only a truly profile-less config (e.g. a bare ``Config()`` in a unit test)
+    leaves gates unavailable, so review gates run instead of always printing
+    "no gate profile configured".
     """
-    from ..campaign_gates import (ProfilePolicyEnforcer,
+    from ..campaign_gates import (HostedRoutingBlockedError,
+                                  ProfilePolicyEnforcer,
                                   RepairEscalationController,
                                   TieredGateEvaluator, make_gate_hook)
 
     enforcer = ProfilePolicyEnforcer(cfg)
     controller = RepairEscalationController(
         root, cfg=cfg, enforcer=enforcer, max_repair_attempts=2)
-    if not str(enforcer.resolve_role_name("gate") or "").strip():
+    gate_profile = str(enforcer.resolve_role_name("gate") or "").strip()
+    if not gate_profile:
+        # No explicit gate role: fall back to the active local profile when a
+        # live one is configured, so review gates still run.
+        gate_profile = str(getattr(cfg, "active_profile", "") or "").strip()
+    if not gate_profile:
+        gate_profile = str(enforcer.local_fallback("gate") or "").strip()
+    if not gate_profile:
         return None, enforcer, controller
-    evaluator = TieredGateEvaluator(cfg=cfg, enforcer=enforcer)
+    try:
+        # Strictly respect auto_route_allow_hosted=False: a hosted gate profile
+        # is refused (or falls back to a local profile) before any dispatch.
+        gate_profile = enforcer.enforce_local_profile(
+            "gate", gate_profile) or gate_profile
+    except HostedRoutingBlockedError:
+        return None, enforcer, controller
+    evaluator = TieredGateEvaluator(cfg=cfg, enforcer=enforcer,
+                                    profile_used=gate_profile)
     return (make_gate_hook(evaluator, cfg=cfg, enforcer=enforcer),
             enforcer, controller)
 
@@ -726,6 +744,7 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
         journal_hook=make_journal_hook(journal),
         event_callback=event_cb,
         max_repair_attempts=repair_controller.max_repair_attempts,
+        run_test_commands=True,
     )
 
     import time as _time
@@ -865,6 +884,8 @@ def _campaign_review_packets(journal) -> dict:
                 wp=wp,
                 checkpoint_id=str(getattr(wp, "checkpoint_id", "") or ""),
                 tier=classify_tier(wp),
+                test_output=str((wp.micro_facts or {}).get("_test_output")
+                                or ""),
             )
         except Exception:  # noqa: BLE001 - a report never fails on evidence
             continue
