@@ -5,6 +5,8 @@ Hermetic checks for: headless stdin commands piped while a prompt waits
 resolution (GUI-02), the seamless-preset 2x2 tile preview (GUI-03) and the
 campaign Run button plus the takeover hand-off into the Task composer.
 """
+# The `gui` fixture is test_gui's server, imported for each test below.
+# ruff: noqa: F811
 from __future__ import annotations
 
 import io
