@@ -545,8 +545,23 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
     timeout = max(1, _as_int(getattr(cfg, "shell_timeout", 120), 120))
     idle = max(0, _as_int(getattr(cfg, "shell_idle_seconds", 10), 10))
     cap = max(200, _as_int(getattr(cfg, "max_shell_output_chars", 8000), 8000))
+
+    # WP-8502b: dynamic sandbox scope for THIS command only. A local admin CLI
+    # or loopback port grant is approved through the broker (never silently
+    # auto-approved), and only the approved external-write folder(s) actually
+    # referenced by this command are dynamically bind-mounted.
+    cmd_loopback_ports, local_err = security.approve_local_service_command(
+        cfg, index.root, argv, cmd)
+    if local_err:
+        return local_err
+    cmd_rw_paths = security.select_command_external_rw_paths(
+        argv, security.collect_external_write_roots(cfg, index.root),
+        cwd=index.root)
     try:
-        run_argv, box = sandbox.wrap(argv, cfg, index.root)
+        run_argv, box = sandbox.wrap(
+            argv, cfg, index.root,
+            extra_rw_paths=cmd_rw_paths,
+            allowed_loopback_ports=cmd_loopback_ports)
     except sandbox.SandboxRefused as e:
         return f"ERROR: {e}"
     resolved, env = _resolved_execution_env(cfg, index.root)
@@ -555,7 +570,9 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
         max_output=cap, env=env,
         windows_sandbox=sandbox.windows_sandbox_active(cfg, root=index.root),
         sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=index.root),
-        bin_dirs=resolved.bin_dirs)
+        bin_dirs=resolved.bin_dirs,
+        sandbox_extra_rw=cmd_rw_paths,
+        sandbox_loopback_ports=cmd_loopback_ports)
     if stopped == "error":
         return f"ERROR: could not run command: {out}"
 

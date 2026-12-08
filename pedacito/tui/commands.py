@@ -4075,6 +4075,10 @@ class CommandsMixin:
                 self._append(f"  restored {rel}", "system")
             for rel in result["deleted"]:
                 self._append(f"  deleted  {rel}", "system")
+            for rel in result.get("external_restored") or ():
+                self._append(f"  reverted external {rel}", "system")
+            if result.get("external_note"):
+                self._append(f"  {result['external_note']}", "system")
             if result.get("safety_id"):
                 self._append(f"  safety snapshot: {result['safety_id']}",
                              "system")

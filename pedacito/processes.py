@@ -1349,8 +1349,20 @@ def start_async_job(root, command, *, cfg, timeout_s: int = 300,
         argv = _argv(command_text) if command_text else []
     if not argv:
         raise ValueError("empty command")
+    # WP-8502b: dynamic sandbox scope for THIS command only (a local admin CLI
+    # or loopback port grant is approved through the broker, and only the
+    # approved external-write folder(s) actually referenced are bind-mounted).
+    cmd_loopback_ports, local_err = security.approve_local_service_command(
+        cfg, root, argv, command_text)
+    if local_err:
+        raise ValueError(local_err)
+    cmd_rw_paths = security.select_command_external_rw_paths(
+        argv, security.collect_external_write_roots(cfg, root), cwd=root)
     try:
-        run_argv, _note = sandbox.wrap(argv, cfg, root)
+        run_argv, _note = sandbox.wrap(
+            argv, cfg, root,
+            extra_rw_paths=cmd_rw_paths,
+            allowed_loopback_ports=cmd_loopback_ports)
     except sandbox.SandboxRefused as exc:
         raise ValueError(f"sandbox refused: {exc}") from exc
     env = safety.child_env(cfg)

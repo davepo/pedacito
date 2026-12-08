@@ -180,6 +180,12 @@ _EXTRA_FIELD_HELP = {
                           "Writes, edits, moves and deletes stay confined to "
                           "the project root, and every read still passes the "
                           "sensitive-file gate and symlink containment.",
+    "allowed_write_roots": "Folders outside the project root the model may "
+                           "write to, after diff-gated approval and the hard "
+                           "host denylist. A USER-ONLY setting: a project "
+                           "config can never set it (even when trusted), and "
+                           "the Always-Allow answer persists to the user state "
+                           "store instead of the project config.",
     "v_cache_quant": "V-cache quantization the server was loaded with (f16, "
                      "bf16, q8_0, q5_1, q5_0, q4_1, q4_0, iq4_nl, iq4_xs); "
                      "empty means 16-bit.",

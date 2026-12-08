@@ -39,6 +39,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from typing import NamedTuple
 
 # --------------------------------------------------------------------------- #
 # Landlock constants (linux/landlock.h)                                       #
@@ -146,6 +147,16 @@ class _LandlockPathBeneathAttr(ctypes.Structure):
     _pack_ = 1
     _fields_ = [("allowed_access", ctypes.c_uint64),
                 ("parent_fd", ctypes.c_int32)]
+
+
+class _LandlockNetPortAttr(ctypes.Structure):
+    """`struct landlock_net_port_attr` -- two `__u64` fields, standard
+    alignment (NOT packed), matching `linux/landlock.h`. Landlock filters TCP
+    rules by port only; it does not distinguish loopback vs non-loopback IP
+    addresses at the Landlock layer."""
+
+    _fields_ = [("allowed_access", ctypes.c_uint64),
+                ("port", ctypes.c_uint64)]
 
 
 _libc_handle = None
@@ -272,6 +283,21 @@ def _add_path_rule(ruleset_fd: int, path: str, allowed_access: int) -> int:
         os.close(fd)
 
 
+def _add_net_port_rule(ruleset_fd: int, port: int, allowed_access: int) -> int:
+    """Add a `LANDLOCK_RULE_NET_PORT` rule granting `allowed_access` on the
+    exact TCP `port`; returns -1 on any failure (or off-Linux)."""
+    if not sys.platform.startswith("linux"):
+        return -1
+    number = _sc("landlock_add_rule")
+    if number is None:
+        return -1
+    attr = _LandlockNetPortAttr(allowed_access, port)
+    return _syscall(number, ctypes.c_int(ruleset_fd),
+                    ctypes.c_uint32(LANDLOCK_RULE_NET_PORT),
+                    ctypes.c_void_p(ctypes.addressof(attr)),
+                    ctypes.c_uint32(0))
+
+
 def _restrict_self(ruleset_fd: int) -> int:
     number = _sc("landlock_restrict_self")
     if number is None:
@@ -309,11 +335,22 @@ def build_wrapper_argv(
     extra_rw: list[Path],
     guarded: tuple[str, ...],
     network: bool = False,
+    allowed_loopback_ports: tuple[int, ...] = (),
+    net_only: bool = False,
 ) -> list[str]:
     """Return `[sys.executable, '-m', 'pedacito.sandbox_linux', ... , '--',
     *argv]` so Landlock restrictions apply inside the fresh child process
-    before `os.execvp` without multithreaded `preexec_fn` hazards."""
+    before `os.execvp` without multithreaded `preexec_fn` hazards.
+
+    `net_only=True` emits `--net-only` + `--allow-tcp-port` flags (no `--mode`/
+    `--root`/`--rw`/`--guarded`), for chaining inside `bwrap` where the
+    filesystem/secret/PID isolation is already bwrap's."""
     args = [sys.executable, "-m", "pedacito.sandbox_linux"]
+    if net_only:
+        args.append("--net-only")
+        for port in allowed_loopback_ports:
+            args += ["--allow-tcp-port", str(port)]
+        return args + ["--", *argv]
     args += ["--mode", mode]
     args += ["--root", str(root)]
     for p in extra_rw:
@@ -322,6 +359,8 @@ def build_wrapper_argv(
         args += ["--guarded", str(name)]
     if network:
         args.append("--network")
+    for port in allowed_loopback_ports:
+        args += ["--allow-tcp-port", str(port)]
     return args + ["--", *argv]
 
 
@@ -358,13 +397,26 @@ def _fail(message: str) -> "None":
     sys.exit(1)
 
 
-def _parse_argv(argv: list[str]):
+class _Parsed(NamedTuple):
+    mode: str | None
+    root: str | None
+    extra_rw: list[str]
+    guarded: list[str]
+    network: bool
+    target: list[str]
+    allowed_ports: list[int]
+    net_only: bool
+
+
+def _parse_argv(argv: list[str]) -> _Parsed:
     """Parse the wrapper argv, failing closed on any unknown flag, missing
     value, or an omitted `--mode`."""
     mode: str | None = None
     root: str | None = None
     extra_rw: list[str] = []
     guarded: list[str] = []
+    allowed_ports: list[int] = []
+    net_only = False
     network = False
     target: list[str] = []
     i = 0
@@ -401,16 +453,124 @@ def _parse_argv(argv: list[str]):
             network = True
             i += 1
             continue
+        if a == "--net-only":
+            net_only = True
+            i += 1
+            continue
+        if a == "--allow-tcp-port":
+            raw = _value("--allow-tcp-port")
+            try:
+                port = int(raw)
+            except (TypeError, ValueError):
+                _fail(f"invalid --allow-tcp-port value {raw!r}")
+            if not (1 <= port <= 65535):
+                _fail(f"invalid --allow-tcp-port value {raw!r}")
+            allowed_ports.append(port)
+            continue
         if a.startswith("-"):
             _fail(f"unknown flag {a!r}")
         _fail(f"unexpected argument {a!r}")
-    return mode, root, extra_rw, guarded, network, target
+    return _Parsed(mode, root, extra_rw, guarded, network, target,
+                   allowed_ports, net_only)
+
+
+def apply_landlock(
+    root: Path,
+    mode: str,
+    extra_rw: list[str],
+    network: bool,
+    allowed_loopback_ports: tuple[int, ...] = (),
+    *,
+    net_only: bool = False,
+) -> None:
+    """Apply Landlock restrictions in-process: `PR_SET_NO_NEW_PRIVS`, a
+    ruleset, the filesystem rules (unless `net_only`), the loopback TCP port
+    rules, and `landlock_restrict_self`.
+
+    `net_only=True` applies ONLY the TCP network ruleset (no filesystem rules),
+    for chaining inside `bwrap`, which already provides filesystem/secret/PID
+    isolation."""
+    abi = landlock_abi_version()
+    if abi < 1:
+        _fail("Landlock is unavailable on this kernel (ABI 0)")
+
+    if _prctl() != 0:
+        _fail(f"prctl(PR_SET_NO_NEW_PRIVS) failed (errno {ctypes.get_errno()})")
+
+    if net_only:
+        if abi < 4:
+            _fail("Landlock ABI < 4 cannot filter TCP ports")
+        handled_fs, handled_net = 0, (
+            LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP)
+    else:
+        handled_fs, handled_net = _handled_access(abi, network)
+
+    ruleset = _create_ruleset(abi, handled_fs, handled_net)
+    if ruleset < 0:
+        _fail(f"landlock_create_ruleset failed (errno {ctypes.get_errno()})")
+
+    try:
+        if not net_only:
+            read_exec = _ACCESS_FS_READ | LANDLOCK_ACCESS_FS_EXECUTE
+            if _add_path_rule(ruleset, "/", read_exec) < 0:
+                _fail("landlock_add_rule(/) failed")
+            writable = [] if mode == "read-only" \
+                else [root, *[Path(p) for p in extra_rw]]
+            for path in writable:
+                if _add_path_rule(ruleset, str(path), handled_fs) < 0:
+                    _fail(f"landlock_add_rule({path}) failed")
+            # `guarded` cannot be enforced (Landlock rules are additive-only),
+            # so it is intentionally not applied -- `sandbox.status()` discloses
+            # this.
+            tmp = Path(tempfile.gettempdir()).resolve()
+            if tmp == Path("/"):
+                _fail("private temp directory resolves to '/', refusing")
+            if _add_path_rule(ruleset, str(tmp), handled_fs) < 0:
+                _fail(f"landlock_add_rule({tmp}) failed")
+            # Allow writing to standard null/tty device nodes (needed by pytest
+            # capture, subprocess DEVNULL, and POSIX CLI tools).
+            dev_rw = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE
+            if abi >= 3:
+                dev_rw |= LANDLOCK_ACCESS_FS_TRUNCATE
+            for dev in ("/dev/null", "/dev/tty"):
+                if Path(dev).exists():
+                    _add_path_rule(ruleset, dev, dev_rw)
+
+        # Loopback TCP port scoping: an empty allowlist on a handled access
+        # DENIES it; each approved port adds a CONNECT rule for that exact
+        # port. (Landlock TCP rules filter by port, not loopback vs non-
+        # loopback IP.)
+        if abi >= 4 and not network:
+            for port in allowed_loopback_ports:
+                if _add_net_port_rule(ruleset, port,
+                                      LANDLOCK_ACCESS_NET_CONNECT_TCP) < 0:
+                    _fail(f"landlock_add_rule(net port {port}) failed")
+
+        if _restrict_self(ruleset) != 0:
+            _fail(f"landlock_restrict_self failed (errno {ctypes.get_errno()})")
+    finally:
+        os.close(ruleset)
 
 
 def main(argv: list[str] | None = None) -> None:
     if argv is None:
         argv = sys.argv[1:]
-    mode, root, extra_rw, _guarded, network, target = _parse_argv(argv)
+    parsed = _parse_argv(argv)
+    mode = parsed.mode
+    root = parsed.root
+    extra_rw = parsed.extra_rw
+    network = parsed.network
+    target = parsed.target
+    allowed_ports = tuple(sorted(set(parsed.allowed_ports)))
+    net_only = parsed.net_only
+
+    if net_only:
+        if not target:
+            _fail("missing target argv after '--'")
+        apply_landlock(Path(os.getcwd()), "workspace-write", [], False,
+                       allowed_ports, net_only=True)
+        os.execvp(target[0], target)
+
     if mode is None:
         _fail("--mode is required (read-only | workspace-write)")
     if mode not in ("read-only", "workspace-write"):
@@ -421,47 +581,7 @@ def main(argv: list[str] | None = None) -> None:
         root = os.getcwd()
     root_path = Path(root)
 
-    abi = landlock_abi_version()
-    if abi < 1:
-        _fail("Landlock is unavailable on this kernel (ABI 0)")
-
-    if _prctl() != 0:
-        _fail(f"prctl(PR_SET_NO_NEW_PRIVS) failed (errno {ctypes.get_errno()})")
-
-    handled_fs, handled_net = _handled_access(abi, network)
-    ruleset = _create_ruleset(abi, handled_fs, handled_net)
-    if ruleset < 0:
-        _fail(f"landlock_create_ruleset failed (errno {ctypes.get_errno()})")
-
-    read_exec = _ACCESS_FS_READ | LANDLOCK_ACCESS_FS_EXECUTE
-    try:
-        if _add_path_rule(ruleset, "/", read_exec) < 0:
-            _fail("landlock_add_rule(/) failed")
-        writable = [] if mode == "read-only" \
-            else [root_path, *[Path(p) for p in extra_rw]]
-        for path in writable:
-            if _add_path_rule(ruleset, str(path), handled_fs) < 0:
-                _fail(f"landlock_add_rule({path}) failed")
-        # `guarded` cannot be enforced (Landlock rules are additive-only), so
-        # it is intentionally not applied -- `sandbox.status()` discloses this.
-        tmp = Path(tempfile.gettempdir()).resolve()
-        if tmp == Path("/"):
-            _fail("private temp directory resolves to '/', refusing")
-        if _add_path_rule(ruleset, str(tmp), handled_fs) < 0:
-            _fail(f"landlock_add_rule({tmp}) failed")
-        # Allow writing to standard null/tty device nodes (needed by pytest
-        # capture, subprocess DEVNULL, and POSIX CLI tools).
-        dev_rw = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE
-        if abi >= 3:
-            dev_rw |= LANDLOCK_ACCESS_FS_TRUNCATE
-        for dev in ("/dev/null", "/dev/tty"):
-            if Path(dev).exists():
-                _add_path_rule(ruleset, dev, dev_rw)
-        if _restrict_self(ruleset) != 0:
-            _fail(f"landlock_restrict_self failed (errno {ctypes.get_errno()})")
-    finally:
-        os.close(ruleset)
-
+    apply_landlock(root_path, mode, extra_rw, network, allowed_ports)
     os.execvp(target[0], target)
 
 
