@@ -570,7 +570,7 @@ def _chat(q, body):
     `/api/new` and `/api/how` keep their exact behaviour.
     """
     from .. import intent_router
-    prompt = str(body.get("prompt") or "").strip()
+    prompt = str(body.get("prompt") or body.get("text") or "").strip()
     if not prompt:
         return 400, {"ok": False, "detail": "Type a message first."}
     raw_mode = str(body.get("mode") or "").strip().lower()
