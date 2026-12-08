@@ -735,16 +735,22 @@ def select_references(question: str, chunks: list[Chunk], cfg: Config,
         if code_added >= 2:
             break
 
-    # Second section from each doc file, then fill with the best remaining
-    # hits until the budget is exhausted.
-    for name in DOC_FILES:
-        candidates = [(s, c) for s, c in by_file.get(name, []) if c.source]
-        if len(candidates) > 1:
-            add(candidates[1][1])
+    # Fill with the best remaining hits until the budget is nearly exhausted.
+    # This runs before the root guides' second sections: a lower-ranked
+    # README/QUICKSTART section must not crowd out a higher-ranked docs/ answer
+    # (for example the Install section of docs/INSTALLATION.md when the
+    # question also mentions "GPU").
     for _score, chunk in ranked:
         if used >= budget * 0.92:
             break
         add(chunk)
+    # Top up with a second section from each root guide while there is room.
+    for name in DOC_FILES:
+        if used >= budget * 0.92:
+            break
+        candidates = [(s, c) for s, c in by_file.get(name, []) if c.source]
+        if len(candidates) > 1:
+            add(candidates[1][1])
     return "\n\n".join(blocks), picked
 
 
