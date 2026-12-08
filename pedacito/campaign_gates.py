@@ -126,13 +126,11 @@ _LOCAL_PROVIDER_LABELS = frozenset((
     "ollama", "strata", "avalon",
 ))
 
-# Substrings that mark a hosted/cloud provider (used only as a fail-closed
-# heuristic for profiles with an EMPTY base_url).
-_HOSTED_PROVIDER_HINTS = (
-    "openai", "anthropic", "deepseek", "groq", "together", "mistral",
-    "moonshot", "x.ai", "google", "gemini", "cohere", "bedrock", "azure",
-    "api.", "hosted", "cloud", "claude",
-)
+# Hostedness is an ENDPOINT property, never a model-id property: a local GGUF
+# whose id starts with "google/gemma-...", "openai/gpt-oss-...", "qwen/..." or
+# "deepseek/..." is served from the user's box and must stay local. Only an
+# explicit hosted signal (a non-local provider label, an ``api_key_env``, or a
+# non-default ``api_key``) marks a profile with no base_url of its own.
 
 
 # --------------------------------------------------------------------------- #
@@ -1197,8 +1195,12 @@ class ProfilePolicyEnforcer:
         body = (getattr(self.cfg, "profiles", None) or {}).get(str(name)) or {}
         base_url = str(body.get("base_url") or "").strip()
         # A profile with no base_url of its own falls back to ``cfg.base_url``
-        # in roles.profile_is_hosted, which would read a local default as local
-        # (fail-open). An explicit hosted indicator must win instead.
+        # in roles.profile_is_hosted below. A LOCAL fallback base_url (loopback
+        # / LAN) is not hosted even when the model id starts with "google/
+        # gemma-...", "openai/gpt-oss-...", "qwen/..." or "deepseek/..." -- the
+        # endpoint, not the model id, decides. An explicit hosted indicator
+        # (provider / api_key / api_key_env) must still win, so a hosted API
+        # without a local base_url can never silently route through.
         if not base_url and self._has_hosted_indicator(name):
             return True
         try:
@@ -1211,7 +1213,14 @@ class ProfilePolicyEnforcer:
     def _has_hosted_indicator(self, name: str) -> bool:
         """True when a profile with no base_url still carries an explicit
         hosted signal: a cloud provider label, an ``api_key_env``, or an
-        ``api_key`` that is not the default local ``lm-studio`` placeholder."""
+        ``api_key`` that is not the default local ``lm-studio`` placeholder.
+
+        The model id and profile name are deliberately NOT signals here: a
+        local GGUF named ``google/gemma-3-27b`` (the default ``Config().model``)
+        or ``openai/gpt-oss-...`` is served from loopback/LAN and must never be
+        misclassified as a hosted API. Hostedness is an endpoint property
+        (``base_url`` / ``provider`` / ``api_key``), exactly as
+        :func:`~pedacito.config.endpoints.is_hosted` decides it."""
         if self.cfg is None:
             return False
         body = (getattr(self.cfg, "profiles", None) or {}).get(str(name)) or {}
@@ -1221,16 +1230,13 @@ class ProfilePolicyEnforcer:
                           or getattr(self.cfg, "api_key_env", "") or "").strip()
         api_key = str(body.get("api_key")
                       or getattr(self.cfg, "api_key", "") or "").strip()
-        model = str(body.get("model")
-                    or getattr(self.cfg, "model", "") or "").strip().lower()
         if api_key_env:
             return True
         if provider and provider not in _LOCAL_PROVIDER_LABELS:
             return True
         if api_key and api_key != "lm-studio":
             return True
-        hay = f"{str(name).lower()} {provider} {model}"
-        return any(hint in hay for hint in _HOSTED_PROVIDER_HINTS)
+        return False
 
     def resolve_role_name(self, role: str) -> str:
         key = _ROLE_KEYS.get(role, role)

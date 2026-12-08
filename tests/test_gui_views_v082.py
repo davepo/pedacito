@@ -23,10 +23,6 @@ STATIC = ROOT / "pedacito" / "gui" / "static"
 VIEWS = STATIC / "views"
 
 APP_JS_LINES_BEFORE_WP8203A = 5173
-# WP-8503 adds the external-write/local-service diff-approval prompt DOM to
-# app.js (+139/-22 lines). Allow that net addition while keeping the original
-# 350-line extraction-savings floor intact.
-APP_JS_NET_LINES_AFTER_WP8503 = 117
 
 # Each moved symbol and the module that now owns it.
 MOVED = {
@@ -34,6 +30,7 @@ MOVED = {
     "benchmarks.js": ["openBenchmarks"],
     "security.js": ["SecurityBanner"],
     "agents.js": ["PopoutAgents"],
+    "permission.js": ["decidePermission", "syncPermissionModal"],
 }
 
 _HAS_PW = domcheck.available()[0]
@@ -90,7 +87,7 @@ def test_each_view_module_is_native_esm_with_no_build_artifacts():
     modules = sorted(VIEWS.glob("*.js"))
     assert {p.name for p in modules} >= {
         "agents.js", "artifacts.js", "benchmarks.js", "chat.js", "help.js",
-        "plan.js", "review.js", "security.js", "trace.js"}
+        "permission.js", "plan.js", "review.js", "security.js", "trace.js"}
     for path in modules:
         src = _read(path)
         assert src.strip(), path.name
@@ -153,13 +150,11 @@ def test_moved_symbols_are_no_longer_defined_in_app_js():
 
 def test_app_js_is_meaningfully_slimmed_by_the_extraction():
     lines = len(_read(STATIC / "app.js").splitlines())
-    budget = (APP_JS_LINES_BEFORE_WP8203A - 350
-              + APP_JS_NET_LINES_AFTER_WP8503)
-    assert lines < budget, lines
+    assert lines < APP_JS_LINES_BEFORE_WP8203A - 350, lines
 
 
 def test_new_view_modules_have_no_top_level_side_effects_on_app_state():
-    for filename in ("help.js", "benchmarks.js", "security.js"):
+    for filename in ("help.js", "benchmarks.js", "security.js", "permission.js"):
         src = _read(VIEWS / filename)
         assert not re.search(r"^(?:PDC|window|S)\.", src, flags=re.M), filename
 

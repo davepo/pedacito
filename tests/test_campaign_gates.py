@@ -626,6 +626,70 @@ def test_profile_hosted_empty_base_url_hosted_indicator():
     assert enforcer.profile_hosted("p") is True   # empty base_url + hosted signal
 
 
+# --------------------------------------------------------------------------- #
+# DF-090/092/093: the model id is NOT a hosted signal; the endpoint is
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("model", [
+    "google/gemma-3-27b",          # the default Config().model
+    "openai/gpt-oss-120b",
+    "qwen/qwen2.5-coder-32b",
+    "deepseek/deepseek-coder-6.7b",
+])
+def test_local_model_id_is_not_a_hosted_signal(model):
+    """A local loopback endpoint stays local even when the model id carries a
+    hosted vendor prefix -- hostedness is an endpoint property."""
+    cfg = Config()
+    cfg.model = model
+    cfg.base_url = "http://localhost:1234/v1"
+    cfg.auto_route_allow_hosted = False
+    enforcer = ProfilePolicyEnforcer(cfg)
+    assert enforcer.profile_hosted("escalate") is False
+    assert enforcer.enforce_local_profile("escalation") == "escalate"
+
+
+def test_profileless_default_config_escalation_is_not_blocked():
+    """DF-090/092: a bare profile-less Config() (local base_url, default model
+    "google/gemma-3-27b") must NOT raise HostedRoutingBlockedError on the
+    default "escalate" repair fallback role."""
+    cfg = Config()                       # base_url local, model "google/gemma-3-27b"
+    cfg.auto_route_allow_hosted = False
+    enforcer = ProfilePolicyEnforcer(cfg)
+    assert enforcer.profile_hosted("escalate") is False
+    assert enforcer.enforce_local_profile("escalation") == "escalate"
+
+
+def test_genuine_hosted_profiles_still_blocked():
+    """DF-093: genuine hosted endpoints and hosted provider/api_key signals are
+    still detected and blocked with auto_route_allow_hosted=False."""
+    hosted_base_urls = [
+        "https://generativelanguage.googleapis.com/v1beta",
+        "https://api.openai.com/v1",
+        "https://api.anthropic.com/v1",
+        "https://api.deepseek.com/v1",
+    ]
+    for url in hosted_base_urls:
+        cfg = Config()
+        cfg.auto_route_allow_hosted = False
+        cfg.profiles = {"escalate": {"base_url": url,
+                                     "model": "google/gemma-3-27b"}}
+        enforcer = ProfilePolicyEnforcer(cfg)
+        assert enforcer.profile_hosted("escalate") is True
+        with pytest.raises(HostedRoutingBlockedError):
+            enforcer.enforce_local_profile("escalation")
+
+    # provider="gemini" with no local base_url is still an explicit hosted signal
+    cfg = Config()
+    cfg.auto_route_allow_hosted = False
+    cfg.base_url = "http://localhost:1234/v1"
+    cfg.profiles = {"escalate": {"provider": "gemini",
+                                 "model": "gemini-2.5-pro"}}
+    enforcer = ProfilePolicyEnforcer(cfg)
+    assert enforcer.profile_hosted("escalate") is True
+    with pytest.raises(HostedRoutingBlockedError):
+        enforcer.enforce_local_profile("escalation")
+
+
 def test_policy_transition_denied_raises():
     from pedacito.policy import PolicyDecision
 

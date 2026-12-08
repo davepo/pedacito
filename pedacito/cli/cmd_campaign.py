@@ -9,6 +9,7 @@ heavy import stays inside a command handler so ``import pedacito`` and
 
 from __future__ import annotations
 
+import contextlib
 import re
 
 from . import common as _common  # noqa: F401
@@ -749,43 +750,50 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
         if alert_cb is not None:
             alert_cb(name, wp, data)
 
-    index = load_or_build_index(root, cfg)
-    wp_executor = build_agent_wp_executor(cfg, index=index)
-    runner = CampaignRunner(
-        plan,
-        cfg=cfg,
-        index=index,
-        wp_executor=wp_executor,
-        gate_hook=gate_hook,
-        journal_hook=make_journal_hook(journal),
-        event_callback=event_cb,
-        repair_controller=repair_controller,
-        max_repair_attempts=repair_controller.max_repair_attempts,
-        run_test_commands=True,
-    )
+    # --json owns stdout for its single closing object (DF-092): every
+    # human/progress line the indexer, executor or agent loop prints during the
+    # run must go to stderr, so the JSON document on stdout stays parseable.
+    want_json = _campaign_json_out(args)
+    _run_stdout = (contextlib.redirect_stdout(sys.stderr) if want_json
+                   else contextlib.nullcontext())
+    with _run_stdout:
+        index = load_or_build_index(root, cfg)
+        wp_executor = build_agent_wp_executor(cfg, index=index)
+        runner = CampaignRunner(
+            plan,
+            cfg=cfg,
+            index=index,
+            wp_executor=wp_executor,
+            gate_hook=gate_hook,
+            journal_hook=make_journal_hook(journal),
+            event_callback=event_cb,
+            repair_controller=repair_controller,
+            max_repair_attempts=repair_controller.max_repair_attempts,
+            run_test_commands=True,
+        )
 
-    import time as _time
-    started = _time.monotonic()
-    try:
-        if resume:
-            summary = _campaign_resume_pending(runner, plan, event_cb)
-        else:
-            summary = runner.run()
-    except CampaignApprovalRequiredError as exc:
-        print(f"campaign: {exc}", file=sys.stderr)
-        return 2
-    except CampaignDAGError as exc:
-        print(f"campaign: invalid plan: {exc}", file=sys.stderr)
-        return 2
-    except CampaignError as exc:
-        print(f"campaign: {exc}", file=sys.stderr)
-        return 1
-    finally:
-        journal.add_elapsed(_time.monotonic() - started)
+        import time as _time
+        started = _time.monotonic()
         try:
-            journal.save()
-        except Exception:  # noqa: BLE001 - reporting follows either way
-            pass
+            if resume:
+                summary = _campaign_resume_pending(runner, plan, event_cb)
+            else:
+                summary = runner.run()
+        except CampaignApprovalRequiredError as exc:
+            print(f"campaign: {exc}", file=sys.stderr)
+            return 2
+        except CampaignDAGError as exc:
+            print(f"campaign: invalid plan: {exc}", file=sys.stderr)
+            return 2
+        except CampaignError as exc:
+            print(f"campaign: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            journal.add_elapsed(_time.monotonic() - started)
+            try:
+                journal.save()
+            except Exception:  # noqa: BLE001 - reporting follows either way
+                pass
 
     budget = journal.check_budget()
     if budget.exceeded and journal.status == "paused":
