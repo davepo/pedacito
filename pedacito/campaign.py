@@ -908,6 +908,25 @@ def _task_changed_files(tr: Any) -> list[str]:
     return changed
 
 
+def _re_root_index(idx: Any, root: Path) -> Any:
+    """A fresh ``Index`` rooted at `root` that clones `idx`'s chunks and
+    metadata (mirrors ``subagent._re_root_index``). Tools resolve every read
+    and write through ``index.root``, so a worktree WP must carry an Index
+    rooted at the isolated checkout; otherwise shell/edit calls land in the
+    campaign's project root and are left untracked (CAM-07)."""
+    from .index import Index
+    if idx is None:
+        return Index(root, [])
+    return Index(
+        root,
+        list(getattr(idx, "chunks", []) or []),
+        dict(getattr(idx, "file_summaries", None) or {}),
+        dict(getattr(idx, "file_hashes", None) or {}),
+        dict(getattr(idx, "file_stats", None) or {}),
+        dict(getattr(idx, "file_imports", None) or {}),
+    )
+
+
 def build_agent_wp_executor(cfg: Any, *, index: Any = None,
                             enforcer: Any = None) -> Callable[..., Any]:
     """Build a real ``wp_executor`` callable that runs one Pedacito task turn.
@@ -952,6 +971,10 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
                 idx = None
             if idx is None:
                 idx = Index(workspace, [])
+        elif getattr(ctx, "worktree_path", ""):
+            # Tools resolve through ``index.root``; re-root the campaign's
+            # project-root Index onto the worktree so writes land there.
+            idx = _re_root_index(idx, workspace)
 
         # CLI-11: a work package that declares a test command makes that check
         # part of its guarantee. Run the WP's verification through a per-WP cfg

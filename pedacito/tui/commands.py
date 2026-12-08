@@ -2264,7 +2264,11 @@ class CommandsMixin:
         if isinstance(card, dict):
             score = (card.get("measured") or {}).get("overall")
             if isinstance(score, (int, float)):
-                score_txt = f"{float(score) * 10:.1f}"
+                # Cards store a 0..1 fraction from calibration; older/mock
+                # cards may already hold a 10-point score. Scale only the
+                # fraction so both shapes render on the same /10 scale.
+                value = float(score)
+                score_txt = f"{(value * 10 if value <= 1.0 else value):.1f}"
             else:
                 score_txt = "?"
             lines.append(

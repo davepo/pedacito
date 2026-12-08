@@ -548,6 +548,9 @@ COMMAND_SPECS = [
         arg(("--no-complex", "--single"), dest="no_complex", action="store_true",
             help="disable the silent auto-escalation to Complex "
                  "scaffolding for multi-module prompts"),
+        arg(("--no-git",), dest="no_git", action="store_true",
+            help="do not initialise a git repository in the new project "
+                 "directory (the scaffold is still written)"),
         arg(("--verify",), default=None,
             help="(with --complex) shell command run after each task, "
                  "e.g. 'pytest -q'; failures feed back for repair"),

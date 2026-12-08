@@ -459,7 +459,11 @@ def test_tui_status_shows_backend_and_last_routing_decision(tmp_path, monkeypatc
         sess.close()
 
 
-def test_tui_status_router_lines_localize_to_spanish(tmp_path):
+def test_tui_status_router_lines_localize_to_spanish(tmp_path, monkeypatch):
+    # This case models a host without model2vec: the router falls back to the
+    # heuristic and must say so. Pin availability so an environment that has
+    # the optional package installed does not flip the expected line.
+    monkeypatch.setattr(sem_mod, "router_available", lambda: False)
     cfg = _cfg(semantic_router_enabled=True)
     cfg._last_router_telemetry = hybrid_routing.routing_snapshot(
         _chat_telemetry(), route="ask")
