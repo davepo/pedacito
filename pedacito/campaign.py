@@ -293,6 +293,7 @@ class WPExecutionContext:
     wp: WorkPackage
     root: Path                       # worktree path, or the project root
     ws: Any                          # VirtualWorkspace (apply=True)
+    worktree_path: str = ""          # isolated worktree path (CAM-07), else ""
     index: Any = None
     cfg: Any = None
     handoffs: tuple[HandoffContext, ...] = ()
@@ -691,10 +692,19 @@ def compute_mutex_locks(wps: list[WorkPackage], index: Any
 
 def _coerce_wp(raw: Any) -> WorkPackage:
     if isinstance(raw, WorkPackage):
-        return WorkPackage(**raw.to_dict())
-    if isinstance(raw, dict):
-        return WorkPackage.from_dict(raw)
-    raise CampaignError(f"cannot interpret work package: {raw!r}")
+        wp = WorkPackage(**raw.to_dict())
+    elif isinstance(raw, dict):
+        wp = WorkPackage.from_dict(raw)
+    else:
+        raise CampaignError(f"cannot interpret work package: {raw!r}")
+    # CLI-12: remember when the *spec* explicitly supplied a profile_tier (or a
+    # `tier` alias) so ``plan_campaign`` preserves it instead of overwriting it
+    # with the auto-default (e.g. "worker_ui" for a GUI package).
+    if isinstance(raw, dict) and ("profile_tier" in raw or "tier" in raw):
+        if not isinstance(wp.micro_facts, dict):
+            wp.micro_facts = {}
+        wp.micro_facts["_profile_tier_explicit"] = True
+    return wp
 
 
 def plan_campaign(
@@ -747,7 +757,12 @@ def plan_campaign(
         # explicit commands are run deterministically by the runner -- the
         # auto-default is a hint, not a mandate.
         explicit_test = bool(wp.test_command)
-        if not wp.profile_tier or wp.profile_tier == "worker_fast":
+        # CLI-12: preserve an explicitly supplied profile_tier (e.g. "worker_fast"
+        # from a campaign spec) instead of overwriting it with the auto-default
+        # ("worker_ui" for a GUI package). Only an unset/auto tier is replaced.
+        explicit_tier = bool((wp.micro_facts or {}).get("_profile_tier_explicit"))
+        if not explicit_tier and (not wp.profile_tier
+                                  or wp.profile_tier == "worker_fast"):
             wp.profile_tier = default_profile_tier(wp)
         if not wp.test_command:
             wp.test_command = default_test_command(wp.target_files,
@@ -764,6 +779,17 @@ def plan_campaign(
     meta = dict(metadata or {})
     if dag_warnings:
         meta.setdefault("dag_warnings", []).extend(dag_warnings)
+
+    # CAM-06: warn at plan time when the repository is currently checked out on
+    # a protected branch, so the operator branches off before running.
+    if is_git:
+        branch = _git_current_branch(root)
+        if branch in ("main", "master"):
+            meta.setdefault(
+                "branch_warning",
+                f"this repository is currently checked out on protected "
+                f"branch {branch!r}; run `git checkout -b <feature-branch>` "
+                f"before running the campaign")
 
     plan = CampaignPlan(
         campaign_id=campaign_id or f"camp_{uuid.uuid4().hex[:16]}",
@@ -912,14 +938,20 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
         except HostedRoutingBlockedError as exc:
             return {"ok": False, "error": str(exc), "changed_files": []}
 
+        # CAM-07: every edit must land inside the isolated workspace -- the
+        # worktree path in worktree mode, the project root otherwise. Re-root
+        # the index, Agent and run_task onto that path so nothing is executed
+        # against plan.project_root while the worktree branch stays at base.
+        workspace = (Path(ctx.worktree_path) if getattr(ctx, "worktree_path", "")
+                     else Path(ctx.root))
         idx = ctx.index if ctx.index is not None else index
         if idx is None:
             try:
-                idx = Index.load(ctx.root)
+                idx = Index.load(workspace)
             except Exception:
                 idx = None
             if idx is None:
-                idx = Index(ctx.root, [])
+                idx = Index(workspace, [])
 
         # CLI-11: a work package that declares a test command makes that check
         # part of its guarantee. Run the WP's verification through a per-WP cfg
@@ -942,7 +974,7 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
         agent = Agent(idx, client, run_cfg)
         task = _wp_task_text(wp, ctx)
         try:
-            tr = loop_mod.run_task(ctx.root, run_cfg, client, agent, idx, task,
+            tr = loop_mod.run_task(workspace, run_cfg, client, agent, idx, task,
                                    apply=True)
         except Exception as exc:
             return {"ok": False,
@@ -995,6 +1027,26 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
 # --------------------------------------------------------------------------- #
 # runner
 # --------------------------------------------------------------------------- #
+
+def _git_current_branch(root: Path) -> str:
+    """The checked-out branch at `root` via ``git symbolic-ref --short HEAD``.
+
+    Returns ``""`` (never raises) when git is absent, the repo is detached, or
+    the command fails. Used for CAM-06 (plan-time protected-branch warning)."""
+    if not shutil.which("git"):
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "symbolic-ref", "--short", "HEAD"],
+            shell=False, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=10, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return (proc.stdout or "").strip()
+
 
 def _run_git(root: Path, *args: str, timeout: int = 120) -> str:
     """Run ``git <args>`` as an argv list in `root`; return trimmed stdout.
@@ -1058,6 +1110,7 @@ class CampaignRunner:
         event_callback: Callable[..., Any] | None = None,
         blackboard: Any = None,
         session_store: Any = None,
+        repair_controller: Any = None,
         max_parallel: int = 4,
         max_repair_attempts: int = 2,
         run_test_commands: bool = False,
@@ -1073,6 +1126,7 @@ class CampaignRunner:
         self.event_callback = event_callback
         self.blackboard = blackboard
         self._session_store = session_store
+        self.repair_controller = repair_controller
         self.max_parallel = max(1, int(max_parallel))
         self.max_repair_attempts = max(0, int(max_repair_attempts))
         self._run_test_commands = bool(run_test_commands)
@@ -1319,17 +1373,28 @@ class CampaignRunner:
             except Exception as exc:  # pragma: no cover - best effort
                 logger.debug("Could not reindex changed files: %s", exc)
 
-    def _gate_hook(self, wp: WorkPackage) -> None:
+    def _gate_verdict(self, wp: WorkPackage) -> str | None:
+        """Run the post-apply gate hook and return its verdict.
+
+        Returns ``"approved"``, ``"gated"``, ``"needs_repair"`` or ``None``
+        (no gate hook). A ``needs_repair`` verdict is NOT turned into ``gated``
+        here -- the runner routes it through the repair controller (CLI-09)."""
         if self.gate_hook is None:
-            return
+            return None
         try:
-            verdict = self.gate_hook(wp, self.plan)
-            if verdict is False:
-                wp.status = "gated"
-                wp.error = wp.error or "blocked by campaign gate"
+            approved = self.gate_hook(wp, self.plan)
         except Exception as exc:
             wp.status = "gated"
             wp.error = f"gate error: {type(exc).__name__}: {exc}"
+            return "gated"
+        if approved is False:
+            decision = (wp.micro_facts or {}).get("gate_decision") or {}
+            if decision.get("verdict") == "needs_repair":
+                return "needs_repair"
+            wp.status = "gated"
+            wp.error = wp.error or "blocked by campaign gate"
+            return "gated"
+        return "approved"
 
     def _journal_hook(self, wp: WorkPackage, ok: bool) -> None:
         if self.journal_hook is None:
@@ -1466,6 +1531,7 @@ class CampaignRunner:
         ctx = WPExecutionContext(
             wp=wp,
             root=Path(work_root),
+            worktree_path=wp.worktree_path or "",
             ws=ws,
             index=self.index,
             cfg=self.cfg,
@@ -1477,6 +1543,101 @@ class CampaignRunner:
         )
         executor = self.wp_executor or self._default_executor
         return executor(wp, ctx)
+
+    def _mark_applied(self, wp: WorkPackage, root: Path, step: int,
+                      changed: list[str], summary: str) -> None:
+        """Mark a successfully-applied WP green (ratchet, status, reindex,
+        publish) without running the gate."""
+        from . import ratchet
+        try:
+            ratchet.green(root, step)
+        except Exception as exc:
+            logger.debug("ratchet.green failed: %s", exc)
+        wp.ratchet_id = str(step)
+        wp.handoff_brief = summary
+        wp.status = "applied"
+        wp.error = None
+        wp.changed_files = list(changed or [])
+        self._reindex_changed(self.index, changed, self.cfg)
+        self._publish_findings(wp, changed)
+
+    def _repair_failure(self, wp: WorkPackage, work_root: Path, ws: Any,
+                        error: str, step: int
+                        ) -> tuple[bool, list[str], str]:
+        """Route a failed WP through the ``RepairEscalationController`` (CLI-09).
+
+        Feeds the concrete failure output into each repair attempt (via
+        ``wp.micro_facts['_repair_context']``), re-runs the executor and the
+        WP's test command on every attempt, and returns
+        ``(repaired, changed, summary)``. With no controller wired, returns
+        ``(False, [], '')`` so the legacy rollback path stays intact.
+        """
+        template = self.repair_controller
+        if template is None:
+            return False, [], ""
+
+        holder: dict[str, Any] = {"changed": [], "summary": ""}
+
+        def _repair(profile: str, w: WorkPackage) -> bool:
+            if not isinstance(w.micro_facts, dict):
+                w.micro_facts = {}
+            w.micro_facts["_repair_context"] = str(error or w.error or "")
+            w.profile_tier = profile
+            try:
+                result = self._execute(w, work_root, ws)
+            except Exception as exc:
+                w.error = f"{type(exc).__name__}: {exc}"
+                return False
+            ok, summary, err, changed, no_change_needed, usage = \
+                self._normalise_result(w, result, ws)
+            self._record_usage(w, usage)
+            ok, err, changed = self._refuse_silent_noop(
+                ok, err, changed, no_change_needed)
+            if not ok:
+                w.error = err or error
+                return False
+            test_ok, detail = self._run_wp_test_command(w, work_root)
+            if not test_ok:
+                w.error = detail or f"test command {w.test_command!r} failed"
+                return False
+            holder["changed"] = list(changed or [])
+            holder["summary"] = summary
+            w.changed_files = list(changed or [])
+            w.error = None
+            return True
+
+        # Build a fresh controller from the shared template so parallel WPs
+        # never race on the shared repair/verify callables. The controller's
+        # default rollback targets the campaign root (where the checkpoint /
+        # ratchet snapshot live), not the worktree.
+        from .campaign_gates import RepairEscalationController
+        controller = RepairEscalationController(
+            getattr(template, "root", None) or self.root,
+            cfg=getattr(template, "cfg", None),
+            max_repair_attempts=getattr(template, "max_repair_attempts", 2),
+            worker_profile=getattr(template, "worker_profile", ""),
+            escalation_profile=getattr(template, "escalation_profile", ""),
+            autofix=getattr(template, "autofix", None),
+            codemod=getattr(template, "codemod", None),
+            repair=_repair,
+            verify=lambda w: True,
+            rollback=getattr(template, "rollback", None),
+            preserve_candidate=getattr(template, "preserve_candidate", None),
+            notify=getattr(template, "notify", None),
+            enforcer=getattr(template, "policy_enforcer", None),
+        )
+        # Give the controller's default rollback the same green-step reference
+        # the legacy path rolls back to.
+        wp.ratchet_id = str(step)
+        try:
+            outcome = controller.run(wp)
+        except Exception as exc:  # noqa: BLE001 - policy denial must not crash
+            wp.error = f"repair: {type(exc).__name__}: {exc}"
+            wp.status = "failed"
+            return False, holder["changed"], holder["summary"]
+        if not outcome.ok:
+            return False, holder["changed"], holder["summary"]
+        return True, holder["changed"], holder["summary"]
 
     # ------------------------------------------------------------ execution
     def execute_wp(self, wp: WorkPackage) -> dict[str, Any]:
@@ -1538,33 +1699,48 @@ class CampaignRunner:
                     error = test_detail or \
                         f"test command {wp.test_command!r} failed"
 
+            # CLI-09: a failed test command / frontend / verification run goes
+            # through the repair controller (when wired) before escalating or
+            # rolling back.
+            if not ok:
+                repaired, changed, summary = self._repair_failure(
+                    wp, root, ws, error, step)
+                if repaired:
+                    ok = True
+
             if ok:
-                try:
-                    ratchet.green(root, step)
-                except Exception as exc:
-                    logger.debug("ratchet.green failed: %s", exc)
-                wp.ratchet_id = str(step)
-                wp.handoff_brief = summary
-                wp.status = "applied"
-                wp.error = None
-                wp.changed_files = list(changed or [])
-                self._reindex_changed(self.index, changed, self.cfg)
-                self._publish_findings(wp, changed)
-                self._gate_hook(wp)
+                self._mark_applied(wp, root, step, changed, summary)
+                verdict = self._gate_verdict(wp)
+                if verdict == "needs_repair" and self.repair_controller is not None:
+                    repaired, changed, summary = self._repair_failure(
+                        wp, root, ws, error or "gate requested repair", step)
+                    if repaired:
+                        self._mark_applied(wp, root, step, changed, summary)
+                        self._gate_verdict(wp)
+                    else:
+                        ok = False
             else:
-                wp.status = "failed"
-                wp.error = error
-                wp.repair_attempts += 1
-                if wp.repair_attempts > self.max_repair_attempts:
-                    wp.escalated = True
-                try:
-                    ratchet.rollback(root, step)
-                except Exception:
-                    pass
-                try:
-                    checkpoints.restore_checkpoint(root, wp.checkpoint_id)
-                except Exception as exc:
-                    logger.debug("checkpoint restore failed: %s", exc)
+                if self.repair_controller is None:
+                    wp.status = "failed"
+                    wp.error = error
+                    wp.repair_attempts += 1
+                    if wp.repair_attempts > self.max_repair_attempts:
+                        wp.escalated = True
+                    try:
+                        ratchet.rollback(root, step)
+                    except Exception:
+                        pass
+                    try:
+                        checkpoints.restore_checkpoint(root, wp.checkpoint_id)
+                    except Exception as exc:
+                        logger.debug("checkpoint restore failed: %s", exc)
+                else:
+                    # The repair controller already rolled back and set the
+                    # terminal status/error (CLI-09).
+                    if wp.status != "failed":
+                        wp.status = "failed"
+                    if not wp.error:
+                        wp.error = error
         finally:
             self._release_locks(wp)
         self._journal_hook(wp, ok)
@@ -1672,6 +1848,14 @@ class CampaignRunner:
                     error = test_detail or \
                         f"test command {wp.test_command!r} failed"
 
+            # CLI-09: route a failed test / frontend / verification run through
+            # the repair controller before escalating/rolling back.
+            if not ok:
+                repaired, changed, summary = self._repair_failure(
+                    wp, handle.path, ws, error, step)
+                if repaired:
+                    ok = True
+
             if ok:
                 try:
                     self._commit_worktree(handle, changed, wp)
@@ -1683,30 +1867,42 @@ class CampaignRunner:
                     changed = []
 
             if ok:
-                try:
-                    ratchet.green(root, step)
-                except Exception as exc:
-                    logger.debug("ratchet.green failed: %s", exc)
-                wp.ratchet_id = str(step)
-                wp.handoff_brief = summary
-                wp.status = "applied"
-                wp.error = None
-                wp.changed_files = list(changed or [])
-                self._reindex_changed(self.index, changed, self.cfg)
-                self._publish_findings(wp, changed)
-                self._gate_hook(wp)
-                try:
-                    worktree.remove_session_worktree(handle, force=True,
-                                                     delete_branch=False)
-                except Exception:
-                    pass
-                wp.worktree_path = None
+                self._mark_applied(wp, root, step, changed, summary)
+                verdict = self._gate_verdict(wp)
+                if verdict == "needs_repair" and self.repair_controller is not None:
+                    repaired, changed, summary = self._repair_failure(
+                        wp, handle.path, ws,
+                        error or "gate requested repair", step)
+                    if repaired:
+                        try:
+                            self._commit_worktree(handle, changed, wp)
+                        except CampaignError as exc:
+                            repaired = False
+                            error = f"commit/merge: {exc}"
+                        if repaired:
+                            self._mark_applied(wp, root, step, changed, summary)
+                            self._gate_verdict(wp)
+                    if not repaired:
+                        ok = False
+                if ok:
+                    try:
+                        worktree.remove_session_worktree(handle, force=True,
+                                                         delete_branch=False)
+                    except Exception:
+                        pass
+                    wp.worktree_path = None
             else:
-                wp.status = "failed"
-                wp.error = error
-                wp.repair_attempts += 1
-                if wp.repair_attempts > self.max_repair_attempts:
-                    wp.escalated = True
+                if self.repair_controller is None:
+                    wp.status = "failed"
+                    wp.error = error
+                    wp.repair_attempts += 1
+                    if wp.repair_attempts > self.max_repair_attempts:
+                        wp.escalated = True
+                else:
+                    if wp.status != "failed":
+                        wp.status = "failed"
+                    if not wp.error:
+                        wp.error = error
                 # Preserve the worktree + branch on failure for inspection.
         finally:
             self._release_locks(wp)

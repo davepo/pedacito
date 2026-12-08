@@ -990,3 +990,198 @@ def test_plan_still_raises_on_explicit_cycle_with_index(tmp_path):
             [WorkPackage("A", dependencies=["B"]),
              WorkPackage("B", dependencies=["A"])],
             project_root=root, index=idx, is_git=False)
+
+
+# --------------------------------------------------------------------------- #
+# CLI-09: failed WPs / gates route through the RepairEscalationController
+# --------------------------------------------------------------------------- #
+
+def test_runner_routes_failed_wp_through_repair_controller(tmp_path):
+    from pedacito.campaign_gates import RepairEscalationController
+    root = _proj(tmp_path)
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["mod.py"])],
+                         project_root=root, is_git=False)
+    approve_plan(plan)
+
+    calls = {"n": 0}
+
+    def executor(wp, ctx):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            ctx.ws.write("mod.py", "VALUE = 9\n")
+            raise RuntimeError("frontend contract failure")
+        ctx.ws.write("mod.py", "VALUE = 2\n")
+        return {"ok": True, "summary": "fixed", "changed_files": ["mod.py"]}
+
+    controller = RepairEscalationController(root, max_repair_attempts=2)
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor,
+                            repair_controller=controller)
+    result = runner.run()
+
+    assert result["ok"] is True and result["applied"] == ["A"]
+    wp = plan.work_packages[0]
+    assert wp.status == "applied"
+    assert wp.repair_attempts == 1
+    assert "VALUE = 2" in (root / "mod.py").read_text(encoding="utf-8")
+
+
+def test_runner_routes_needs_repair_gate_through_repair(tmp_path):
+    from pedacito.campaign_gates import (RepairEscalationController,
+                                         TieredGateEvaluator, make_gate_hook)
+    root = _proj(tmp_path)
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["mod.py"])],
+                         project_root=root, is_git=False)
+    approve_plan(plan)
+
+    calls = {"n": 0, "gate": 0}
+
+    def executor(wp, ctx):
+        calls["n"] += 1
+        ctx.ws.write("mod.py", f"VALUE = {calls['n']}\n")
+        return {"ok": True, "summary": "edit", "changed_files": ["mod.py"]}
+
+    def gate_caller(messages, max_tokens, schema, tools):
+        calls["gate"] += 1
+        verdict = "needs_repair" if calls["gate"] == 1 else "approved"
+        return '{"verdict": "%s", "required_fixes": ["improve"]}' % verdict
+
+    hook = make_gate_hook(TieredGateEvaluator(llm_caller=gate_caller))
+    controller = RepairEscalationController(root, max_repair_attempts=2)
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor,
+                            gate_hook=hook, repair_controller=controller)
+    result = runner.run()
+
+    assert result["ok"] is True and result["applied"] == ["A"]
+    wp = plan.work_packages[0]
+    assert wp.status == "applied"
+    assert wp.repair_attempts == 1
+    assert calls["gate"] == 2        # needs_repair, then re-gated approved
+    assert calls["n"] == 2           # executor re-ran during repair
+
+
+def test_runner_without_repair_controller_keeps_legacy_rollback(tmp_path):
+    root = _proj(tmp_path)
+    before = (root / "mod.py").read_text(encoding="utf-8")
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["mod.py"])],
+                         project_root=root, is_git=False)
+    approve_plan(plan)
+
+    def executor(wp, ctx):
+        ctx.ws.write("mod.py", "VALUE = 999\n")
+        raise RuntimeError("boom")
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor)
+    result = runner.run()
+    assert result["failed"] == ["A"]
+    wp = plan.work_packages[0]
+    assert wp.status == "failed" and wp.repair_attempts == 1
+    assert (root / "mod.py").read_text(encoding="utf-8") == before
+
+
+@gitmark
+def test_runner_routes_failed_worktree_wp_through_repair(tmp_path):
+    from pedacito.campaign_gates import RepairEscalationController
+    root = _git_repo(tmp_path)
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["a.txt"])],
+                         project_root=root, is_git=True, use_worktrees=True)
+    approve_plan(plan)
+
+    calls = {"n": 0}
+
+    def executor(wp, ctx):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            ctx.ws.write("a.txt", "bad\n")
+            raise RuntimeError("frontend contract failure")
+        ctx.ws.write("a.txt", "good\n")
+        return {"ok": True, "summary": "fixed", "changed_files": ["a.txt"]}
+
+    controller = RepairEscalationController(root, max_repair_attempts=2)
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor,
+                            repair_controller=controller)
+    result = runner.run()
+
+    assert result["ok"] is True and result["applied"] == ["A"]
+    assert (root / "a.txt").read_text(encoding="utf-8") == "good\n"
+    assert plan.work_packages[0].repair_attempts == 1
+
+
+# --------------------------------------------------------------------------- #
+# CLI-12: explicit profile_tier is preserved
+# --------------------------------------------------------------------------- #
+
+def test_plan_preserves_explicit_profile_tier_from_spec(tmp_path):
+    root = _proj(tmp_path)
+    plan = plan_campaign(
+        "g",
+        [{"wp_id": "A", "target_files": ["gui/panel.jsx"],
+          "profile_tier": "worker_fast"}],
+        project_root=root, is_git=False)
+    assert plan.work_packages[0].profile_tier == "worker_fast"
+
+    # The same GUI target without an explicit tier defaults to worker_ui.
+    plan2 = plan_campaign(
+        "g",
+        [{"wp_id": "B", "target_files": ["gui/panel.jsx"]}],
+        project_root=root, is_git=False)
+    assert plan2.work_packages[0].profile_tier == "worker_ui"
+
+
+# --------------------------------------------------------------------------- #
+# CAM-06: plan-time protected-branch warning
+# --------------------------------------------------------------------------- #
+
+@gitmark
+def test_plan_records_protected_branch_warning(tmp_path):
+    root = _git_repo(tmp_path)
+    _git(root, "branch", "-M", "main")
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["a.txt"])],
+                         project_root=root, is_git=True)
+    assert "branch_warning" in plan.metadata
+    assert "main" in plan.metadata["branch_warning"]
+    assert "git checkout -b" in plan.metadata["branch_warning"]
+
+
+# --------------------------------------------------------------------------- #
+# CAM-07: executor targets the worktree path, not plan.project_root
+# --------------------------------------------------------------------------- #
+
+def test_build_agent_wp_executor_reroots_index_and_task_to_worktree(
+        tmp_path, monkeypatch):
+    from pedacito import index as index_mod
+    from pedacito.campaign import WPExecutionContext, build_agent_wp_executor
+    from pedacito.loop import types as loop_types
+
+    wt = tmp_path / "worktree"
+    wt.mkdir()
+    seen = {}
+
+    class FakeIndex:
+        def __init__(self, root, chunks):
+            seen["built"] = root
+
+        @staticmethod
+        def load(root):
+            seen["load"] = root
+            return None
+
+    monkeypatch.setattr(index_mod, "Index", FakeIndex)
+
+    def fake_run_task(root, cfg, client, agent, idx, task, apply=True):
+        seen["task_root"] = root
+        return loop_types.TaskResult(results=[], reply="", applied=True,
+                                     changed=["a.txt"], idx=None, stats={})
+
+    monkeypatch.setattr("pedacito.loop.orchestrator.run_task", fake_run_task)
+    monkeypatch.setattr("pedacito.llm.LLMClient", lambda cfg: object())
+    monkeypatch.setattr("pedacito.agent.Agent",
+                        lambda idx, client, cfg: object())
+
+    wp = WorkPackage("A", title="t", target_files=["a.txt"])
+    ctx = WPExecutionContext(wp=wp, root=tmp_path, ws=None, index=None,
+                             worktree_path=str(wt))
+    out = build_agent_wp_executor(Config())(wp, ctx)
+    assert out["ok"] is True
+    assert seen["load"] == wt          # index re-rooted onto the worktree
+    assert seen["built"] == wt
+    assert seen["task_root"] == wt     # the task ran inside the worktree

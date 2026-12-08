@@ -68,6 +68,7 @@ __all__ = [
     "SelfHostingCheckResult",
     "SelfHostingGuardError",
     "check_self_hosting_safety",
+    "current_git_branch",
     "list_campaigns",
     "load_campaign_journal",
     "make_journal_event_callback",
@@ -128,6 +129,26 @@ def _now_iso() -> str:
 
     return (datetime.now(timezone.utc).isoformat(timespec="seconds")
             .replace("+00:00", "Z"))
+
+
+def current_git_branch(project_root: Path | str) -> str:
+    """The checked-out git branch at ``project_root`` (``git symbolic-ref
+    --short HEAD``), or ``""`` when it is not a git repo, the HEAD is detached,
+    or git is unavailable. Never raises (CAM-07)."""
+    root = Path(project_root).expanduser().resolve()
+    if not shutil.which("git"):
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "symbolic-ref", "--short", "HEAD"],
+            shell=False, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=10, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return (proc.stdout or "").strip()
 
 
 def _campaigns_dir(project_root: Path | str) -> Path:
@@ -570,6 +591,12 @@ class CampaignJournal:
             rec["started_at"] = _now_iso()
         if status in _TERMINAL_WP_STATUSES and not rec.get("finished_at"):
             rec["finished_at"] = _now_iso()
+        # CLI-11: timestamps are monotonic -- a WP can never finish before it
+        # started (clock skew / out-of-order events clamp, never invert).
+        started = rec.get("started_at")
+        finished = rec.get("finished_at")
+        if started and finished and str(finished) < str(started):
+            rec["finished_at"] = started
         return rec
 
     def mark_wp_running(self, wp_id: str) -> dict[str, Any]:
@@ -1352,7 +1379,12 @@ class PostCampaignPipeline:
         report = HandoffReport(campaign_id=journal.campaign_id)
         if journal.plan is not None:
             report.is_git = bool(journal.plan.is_git)
-        report.branch = self.dev_branch or ("" if not report.is_git else "")
+        # CAM-07: report the actual checked-out branch for a git repo (never
+        # "(none / non-git)" when the repo is real), preferring an explicit
+        # dev_branch when one is configured.
+        report.branch = self.dev_branch
+        if report.is_git and not report.branch:
+            report.branch = current_git_branch(root)
         for wid in sorted(journal.wp_records):
             report.wp_statuses[wid] = str(
                 journal.wp_records[wid].get("status") or "pending")

@@ -76,7 +76,11 @@ _GATE_SYSTEM_PROMPT = (
     "commands, or make follow-up requests. Decide from the pre-filtered review "
     "packet alone and reply with exactly one JSON object matching the schema. "
     "Never invent files, logs, secrets or commands; when the packet is not "
-    "sufficient to approve, say so via the verdict instead of guessing."
+    "sufficient to approve, say so via the verdict instead of guessing. "
+    "An optional linter/tool marked 'n/a (optional tool not installed)' is "
+    "NEVER a rejection reason: a missing optional tool is not a failing gate. "
+    "If the review packet's TEST OUTPUT shows passing tests, never claim that "
+    "no test execution results were provided."
 )
 
 _GATE_SCHEMA: dict[str, Any] = {
@@ -404,10 +408,18 @@ class ReviewPacketBuilder:
             return []
         summaries: list[str] = []
         for r in results:
-            if getattr(r, "status", "") in ("unavailable", "passed"):
+            status = str(getattr(r, "status", "") or "")
+            if status == "passed":
+                continue
+            if status == "unavailable":
+                # CLI-08: an optional tool that is missing/uninstalled is
+                # 'n/a', never a failing gate the reviewer can reject on.
+                summaries.append(
+                    f"{getattr(r, 'tool', '')}: n/a (optional tool not "
+                    f"installed) -- {getattr(r, 'raw_summary', '')}")
                 continue
             summaries.append(
-                f"{getattr(r, 'tool', '')}: {getattr(r, 'status', '')} -- "
+                f"{getattr(r, 'tool', '')}: {status} -- "
                 f"{getattr(r, 'raw_summary', '')}")
         return summaries
 
@@ -510,6 +522,26 @@ class ReviewPacketBuilder:
             return {}
         return data if isinstance(data, dict) else {}
 
+    def _collect_test_output(self, wp: Any) -> str:
+        """The real executed test evidence from the work package, used when the
+        caller did not pass an explicit ``test_output`` (CLI-08): the WP's
+        declared ``test_command`` plus its captured ``_test_output``, so the
+        gate always sees the tests that actually ran."""
+        if wp is None:
+            return ""
+        micro = getattr(wp, "micro_facts", None)
+        micro = micro if isinstance(micro, dict) else {}
+        command = str(getattr(wp, "test_command", "") or "").strip()
+        output = str(micro.get("_test_output") or "").strip()
+        if not command and not output:
+            return ""
+        parts: list[str] = []
+        if command:
+            parts.append(f"command: {command}")
+        if output:
+            parts.append(output)
+        return "\n".join(parts)
+
     # -- build --------------------------------------------------------------
     def build(
         self,
@@ -549,7 +581,7 @@ class ReviewPacketBuilder:
         if lsp_diagnostics is _UNSET:
             lsp_diagnostics = self._collect_lsp(list(changed_files or []))
         if test_output is _UNSET:
-            test_output = ""
+            test_output = self._collect_test_output(self.wp)
 
         autopsy = self._collect_autopsy(autopsy_result)
         telemetry = self._collect_telemetry(trace, prompt_report)
@@ -830,8 +862,10 @@ def make_gate_hook(evaluator: TieredGateEvaluator | None = None, *,
     """A ``gate_hook(wp, plan)`` compatible with ``CampaignRunner``.
 
     Returns ``False`` (blocking the package into ``gated``) for every verdict
-    other than ``approved``, exactly as ``CampaignRunner._gate_hook`` expects.
-    The decision is stashed on ``wp.micro_facts['gate_decision']`` either way.
+    other than ``approved``, exactly as ``CampaignRunner._gate_verdict`` expects
+    (a ``needs_repair`` verdict is routed to the repair controller by the
+    runner). The decision is stashed on ``wp.micro_facts['gate_decision']``
+    either way.
     """
     if evaluator is None:
         evaluator = TieredGateEvaluator(cfg=cfg, llm_caller=llm_caller,
