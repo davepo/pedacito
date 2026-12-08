@@ -10,7 +10,6 @@ heavy import stays inside a command handler so ``import pedacito`` and
 from __future__ import annotations
 
 import contextlib
-import re
 
 from . import common as _common  # noqa: F401
 from .common import *  # noqa: F401, F403
@@ -21,19 +20,6 @@ globals().update({key: value for key, value in vars(_common).items()
 
 class CampaignSpecError(ValueError):
     """A `--spec` file could not be interpreted as campaign work packages."""
-
-
-_TOP_HEADING_RE = re.compile(r"^#\s+(.+?)\s*#*\s*$")
-_HEADING_RE = re.compile(r"^(#{2,6})\s+(.+?)\s*#*\s*$")
-_TASK_RE = re.compile(r"^\s*[-*+]\s+\[[ xX]\]\s+(.+?)\s*$")
-_WP_ID_RE = re.compile(
-    r"^((?:WP|wp|Wp|TASK|Task|task|STEP|Step|step)[-_ ]?[A-Za-z0-9]"
-    r"[A-Za-z0-9_.-]*)\s*[:\-\u2013\u2014]\s*(.+)$")
-_KEY_RE = re.compile(
-    r"^\s*(files?|targets?|target_files?|deps?|depends(?:\s*on)?|dependencies"
-    r"|tier|profile(?:\s*tier)?|tests?|test_command|verify)\s*[:=]\s*(.*)$",
-    re.IGNORECASE)
-_BULLET_PREFIX_RE = re.compile(r"^\s*[-*+]\s+")
 
 
 # --------------------------------------------------------------------------- #
@@ -66,31 +52,9 @@ def _campaign_print_json(payload) -> None:
 # campaign spec parsing
 # --------------------------------------------------------------------------- #
 
-def _campaign_split_spec_list(text: str) -> list[str]:
-    return [part for part in re.split(r"[,\s]+", str(text or "").strip())
-            if part]
-
-
 def _campaign_new_spec_wp(order: int, raw_title: str) -> dict:
-    title = " ".join(str(raw_title or "").split())
-    wp_id = f"WP-{order}"
-    match = _WP_ID_RE.match(title)
-    if match:
-        wp_id = match.group(1).strip()
-        title = match.group(2).strip()
-    return {"wp_id": wp_id, "title": title or wp_id}
-
-
-def _campaign_apply_spec_key(wp: dict, key: str, value: str) -> None:
-    low = key.lower()
-    if low.startswith(("file", "target")):
-        wp.setdefault("target_files", []).extend(_campaign_split_spec_list(value))
-    elif low.startswith("dep"):
-        wp.setdefault("dependencies", []).extend(_campaign_split_spec_list(value))
-    elif low == "tier" or low.startswith("profile"):
-        wp["profile_tier"] = " ".join(value.split())
-    elif low.startswith("test") or low == "verify":
-        wp["test_command"] = value.strip()
+    from ..campaign import _spec_new_wp
+    return _spec_new_wp(order, raw_title)
 
 
 def _campaign_spec_from_json(data) -> tuple[str, list[dict]]:
@@ -129,31 +93,8 @@ def _campaign_spec_from_json(data) -> tuple[str, list[dict]]:
 
 
 def _campaign_spec_from_text(text: str) -> tuple[str, list[dict]]:
-    goal = ""
-    work_packages: list[dict] = []
-    current: dict | None = None
-    for line in text.splitlines():
-        top = _TOP_HEADING_RE.match(line)
-        if top and not goal:
-            goal = top.group(1).strip()
-            continue
-        heading = _HEADING_RE.match(line)
-        task = _TASK_RE.match(line)
-        if heading or task:
-            title = (heading.group(2) if heading else task.group(1)).strip()
-            current = _campaign_new_spec_wp(len(work_packages) + 1, title)
-            work_packages.append(current)
-            continue
-        if current is None:
-            if line.strip() and not goal:
-                goal = line.strip()
-            continue
-        key = _KEY_RE.match(_BULLET_PREFIX_RE.sub("", line))
-        if key:
-            _campaign_apply_spec_key(current, key.group(1), key.group(2))
-    if not goal and work_packages:
-        goal = str(work_packages[0].get("title") or "")
-    return goal, work_packages
+    from ..campaign import parse_spec
+    return parse_spec(text)
 
 
 def _load_campaign_spec(path: str) -> tuple[str, list[dict]]:

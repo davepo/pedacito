@@ -245,15 +245,24 @@ def plan_campaign_action(root: Path | str, goal: Any,
                          work_packages: Any = None, *,
                          max_cost: Any = None, max_minutes: Any = None,
                          use_worktrees: bool = True,
-                         campaign_id: str = "") -> dict[str, Any]:
+                         campaign_id: str = "",
+                         spec: Any = None) -> dict[str, Any]:
     """Create an unapproved plan and persist it. A single package is used when
     no packages are given, mirroring ``pdc campaign plan``."""
-    from .campaign import CampaignError, load_or_build_index, plan_campaign
-    text = _text(goal, 2000)
+    from .campaign import (CampaignError, load_or_build_index, parse_spec,
+                           plan_campaign)
+    spec_text = str(spec or "")
+    has_spec = bool(spec_text.strip())
+    if has_spec:
+        spec_goal, spec_wps = parse_spec(spec_text)
+    else:
+        spec_goal, spec_wps = "", []
+    text = _text(goal, 2000) or _text(spec_goal, 2000)
     if not text:
         raise CockpitError(400, "A campaign goal is required.")
     if work_packages in (None, "", []):
-        wps: list[dict] = [{"wp_id": "WP-1", "title": text}]
+        wps: list[dict] = (spec_wps if spec_wps
+                           else [{"wp_id": "WP-1", "title": text}])
     elif isinstance(work_packages, list) and all(
             isinstance(item, dict) for item in work_packages):
         wps = [dict(item) for item in work_packages]
@@ -269,7 +278,8 @@ def plan_campaign_action(root: Path | str, goal: Any,
             text, wps, project_root=Path(root).expanduser().resolve(),
             index=load_or_build_index(root),
             use_worktrees=bool(use_worktrees), max_cost=cost,
-            max_minutes=minutes, campaign_id=str(campaign_id or ""))
+            max_minutes=minutes, campaign_id=str(campaign_id or ""),
+            spec_text=spec_text if has_spec else None)
     except (CampaignError, ValueError, TypeError) as exc:
         raise CockpitError(400, str(exc)) from exc
     journal = CampaignJournal(root, plan.campaign_id, plan=plan)
@@ -328,24 +338,14 @@ def resume_campaign(root: Path | str, campaign_id: Any) -> dict[str, Any]:
     }
 
 
-def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
-                 channels: Any = None, wp_executor: Any = None,
-                 allow_unsafe_self_edit: bool = False) -> dict[str, Any]:
-    """Run the campaign's pending packages with the real agent executor.
-
-    Mirrors ``pdc campaign run``: the plan must be approved, the self-hosting
-    guard and the local-only worker boundary are enforced, then every
-    non-applied package runs in dependency order through the injected (or
-    real) ``wp_executor``. Returns the same summary shape the CLI reports.
-    """
-    from .campaign import (CampaignError, CampaignRunner,
-                           build_agent_wp_executor, load_or_build_index,
-                           topological_order)
+def validate_run_campaign(root: Path | str, campaign_id: Any, *,
+                          cfg: Any = None,
+                          allow_unsafe_self_edit: bool = False
+                          ) -> tuple[CampaignJournal, Any]:
+    """Validate that a campaign exists, is approved and is safe to run."""
     from .campaign_gates import ProfilePolicyEnforcer
     from .campaign_journal import (SelfHostingGuardError,
-                                   check_self_hosting_safety,
-                                   make_journal_event_callback,
-                                   make_journal_hook)
+                                   check_self_hosting_safety)
 
     journal = _load(root, campaign_id)
     _refuse_finished(journal, "run")
@@ -372,6 +372,30 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
     except Exception as exc:  # noqa: BLE001 - HostedRoutingBlockedError et al.
         raise CockpitError(409, str(exc)) from exc
 
+    return journal, cfg
+
+
+def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
+                 channels: Any = None, wp_executor: Any = None,
+                 allow_unsafe_self_edit: bool = False) -> dict[str, Any]:
+    """Run the campaign's pending packages with the real agent executor.
+
+    Mirrors ``pdc campaign run``: the plan must be approved, the self-hosting
+    guard and the local-only worker boundary are enforced, then every
+    non-applied package runs in dependency order through the injected (or
+    real) ``wp_executor``. Returns the same summary shape the CLI reports.
+    """
+    from .campaign import (CampaignError, CampaignRunner,
+                           build_agent_wp_executor, load_or_build_index,
+                           topological_order)
+    from .campaign_journal import make_journal_event_callback, make_journal_hook
+
+    journal, cfg = validate_run_campaign(
+        root, campaign_id, cfg=cfg,
+        allow_unsafe_self_edit=bool(allow_unsafe_self_edit))
+    plan = journal.plan
+    assert plan is not None
+
     executor = wp_executor if wp_executor is not None else \
         build_agent_wp_executor(cfg, index=load_or_build_index(root, cfg))
 
@@ -381,6 +405,9 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
         event_callback=make_journal_event_callback(journal),
         run_test_commands=True,
     )
+
+    journal.status = "running"
+    _save(journal)
 
     order = topological_order(plan.work_packages)
     by_id = {wp.wp_id: wp for wp in plan.work_packages}
@@ -394,34 +421,43 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
         "blocked": [],
         "gated": [],
     }
-    for wid in order:
-        wp = by_id[wid]
-        if wp.status == "applied":
-            summary["statuses"][wid] = "applied"
-            summary["applied"].append(wid)
-            continue
-        missing = [dep for dep in wp.dependencies
-                   if by_id[dep].status != "applied"]
-        if missing:
-            wp.status = "blocked"
-            wp.error = ("a dependency failed or was not applied: "
-                        + ", ".join(missing))
-        else:
-            try:
-                runner.execute_wp(wp)
-            except CampaignError as exc:
-                wp.status = "failed"
-                wp.error = str(exc)
-        journal.record_wp(wp)
-        summary["statuses"][wid] = wp.status
-        if wp.status == "applied":
-            summary["applied"].append(wid)
-        elif wp.status == "failed":
-            summary["failed"].append(wid)
-        elif wp.status == "blocked":
-            summary["blocked"].append(wid)
-        elif wp.status == "gated":
-            summary["gated"].append(wid)
+    try:
+        for wid in order:
+            wp = by_id[wid]
+            if wp.status == "applied":
+                summary["statuses"][wid] = "applied"
+                summary["applied"].append(wid)
+                continue
+            missing = [dep for dep in wp.dependencies
+                       if by_id[dep].status != "applied"]
+            if missing:
+                wp.status = "blocked"
+                wp.error = ("a dependency failed or was not applied: "
+                            + ", ".join(missing))
+            else:
+                try:
+                    runner.execute_wp(wp)
+                except CampaignError as exc:
+                    wp.status = "failed"
+                    wp.error = str(exc)
+            journal.record_wp(wp)
+            summary["statuses"][wid] = wp.status
+            if wp.status == "applied":
+                summary["applied"].append(wid)
+            elif wp.status == "failed":
+                summary["failed"].append(wid)
+            elif wp.status == "blocked":
+                summary["blocked"].append(wid)
+            elif wp.status == "gated":
+                summary["gated"].append(wid)
+    except Exception:
+        journal.sync_plan(plan)
+        journal.status = "failed"
+        try:
+            journal.save()
+        except Exception:  # noqa: BLE001 - preserve original exception
+            pass
+        raise
 
     if summary["blocked"]:
         summary["ok"] = False
@@ -582,5 +618,5 @@ __all__ = [
     "gate_campaign", "latest_campaign_id", "list_payload",
     "pause_campaign", "plan_campaign_action", "reassign_campaign",
     "restore_campaign_checkpoint", "resume_campaign", "run_campaign",
-    "steer_campaign", "takeover_campaign",
+    "steer_campaign", "takeover_campaign", "validate_run_campaign",
 ]

@@ -594,6 +594,15 @@ def _themes_select(q, body):
         themes_mod.set_active_theme(name, STATE.root)
     except ValueError as e:
         raise ConfigError(str(e)) from e
+    active = themes_mod.get_active_theme_name(STATE.root)
+    low = active.lower()
+    if low in config_mod._ENUM_FIELDS["gui_theme"]:
+        if not themes_mod._project_theme_name(STATE.root):
+            settings_api.save_theme(low)
+        else:
+            with STATE.lock:
+                if STATE.cfg is not None:
+                    STATE.cfg.gui_theme = low
     return 200, _themes_payload()
 
 @post("/api/themes/high-contrast")

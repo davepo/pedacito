@@ -147,13 +147,41 @@ STALL_NOTE_AFTER_S = 45.0
 _STALL_POLL_S = 5.0
 
 
+def _waiting_on_human(target_state) -> bool:
+    """True while a Permission or Review modal is open waiting for human input."""
+    if target_state is None:
+        return False
+    if getattr(target_state, "pending_permission", None) is not None:
+        return True
+    if getattr(target_state, "_perm_slots", None):
+        return True
+    if getattr(target_state, "pending_review", None) is not None:
+        return True
+    rv = getattr(target_state, "review", None)
+    if rv is not None and not getattr(rv, "outcome", ""):
+        return True
+    rq = getattr(target_state, "review_queue", None)
+    pending_fn = getattr(rq, "pending_reviews", None)
+    if callable(pending_fn):
+        try:
+            if pending_fn():
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def stall_status(job: Job | None, llm_call: dict | None, now: float) -> str:
     """The visible status for an active job that has streamed no tokens for
     `STALL_NOTE_AFTER_S` seconds (a stalled or uncalibrated model). `""` when
     the job is healthy, finished, or still producing tokens."""
     if job is None or not job.active or job.live_tokens:
         return ""
-    since = max(float(job.started or 0.0), float(job.live_updated or 0.0))
+    since = max(
+        float(job.started or 0.0),
+        float(job.live_updated or 0.0),
+        float(getattr(job, "stall_reset_at", 0.0) or 0.0),
+    )
     idle = now - since
     if since <= 0.0 or idle < STALL_NOTE_AFTER_S:
         return ""
@@ -168,17 +196,37 @@ def _watch_stall(job: Job, target_state) -> None:
     """Keep a silent job visible: publish `stall_status` into the session's
     note (carried by /api/state) and the transcript while the job is quiet."""
     noted = ""
+    was_waiting = False
     while job.active:
         time.sleep(_STALL_POLL_S)
         if not job.active:
             break
         try:
+            now = time.time()
+            publish_clear = False
             with target_state.lock:
-                text = stall_status(job, dict(target_state.llm_call or {}),
-                                    time.time())
-                if text == noted:
-                    continue
-                target_state.note = text
+                if _waiting_on_human(target_state):
+                    was_waiting = True
+                    job.stall_reset_at = now
+                    if noted and target_state.note == noted:
+                        target_state.note = ""
+                        noted = ""
+                        publish_clear = True
+                    text = None
+                else:
+                    if was_waiting:
+                        was_waiting = False
+                        prev_reset = float(
+                            getattr(job, "stall_reset_at", 0.0) or 0.0)
+                        job.stall_reset_at = max(prev_reset, now)
+                    text = stall_status(
+                        job, dict(target_state.llm_call or {}), now)
+                    if text != noted:
+                        target_state.note = text
+            if publish_clear:
+                target_state.bus.publish("status")
+            if text is None or text == noted:
+                continue
             if text:
                 target_state.add_message("system", text, kind="stall")
             target_state.bus.publish("status")
