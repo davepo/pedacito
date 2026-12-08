@@ -1185,3 +1185,36 @@ def test_build_agent_wp_executor_reroots_index_and_task_to_worktree(
     assert seen["load"] == wt          # index re-rooted onto the worktree
     assert seen["built"] == wt
     assert seen["task_root"] == wt     # the task ran inside the worktree
+
+
+def test_build_agent_wp_executor_reroots_a_provided_index_to_worktree(
+        tmp_path, monkeypatch):
+    """The campaign passes its project-root Index; worktree mode must clone
+    and re-root it onto the checkout so tools never write into the root."""
+    from pedacito.campaign import WPExecutionContext, build_agent_wp_executor
+    from pedacito.index import Index
+    from pedacito.loop import types as loop_types
+
+    wt = tmp_path / "worktree"
+    wt.mkdir()
+    seen = {}
+
+    def fake_run_task(root, cfg, client, agent, idx, task, apply=True):
+        seen["task_root"] = root
+        seen["index_root"] = idx.root
+        return loop_types.TaskResult(results=[], reply="", applied=True,
+                                     changed=["a.txt"], idx=None, stats={})
+
+    monkeypatch.setattr("pedacito.loop.orchestrator.run_task", fake_run_task)
+    monkeypatch.setattr("pedacito.llm.LLMClient", lambda cfg: object())
+    monkeypatch.setattr("pedacito.agent.Agent",
+                        lambda idx, client, cfg: object())
+
+    wp = WorkPackage("A", title="t", target_files=["a.txt"])
+    ctx = WPExecutionContext(wp=wp, root=tmp_path, ws=None,
+                             index=Index(tmp_path, []),
+                             worktree_path=str(wt))
+    out = build_agent_wp_executor(Config())(wp, ctx)
+    assert out["ok"] is True
+    assert seen["task_root"] == wt
+    assert Path(seen["index_root"]) == wt

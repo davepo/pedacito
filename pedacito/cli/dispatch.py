@@ -899,6 +899,7 @@ def _main(argv=None) -> int:
                     keep_going=args.keep_going,
                     design=bool(getattr(args, "design", False)),
                     no_complex=bool(getattr(args, "no_complex", False)),
+                    no_git=bool(getattr(args, "no_git", False)),
                     auto_install=bool(getattr(args, "auto_install", False)
                                       or cfg.auto_install_deps),
                     log_command="command: " + " ".join(sys.argv))
