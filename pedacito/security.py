@@ -2690,6 +2690,15 @@ def select_command_external_rw_paths(
         text = str(raw or "").strip()
         if not text:
             continue
+        # Judge the RAW spelling BEFORE joining a relative path to `base`: on
+        # Windows `Path("/private/etc/sudoers").is_absolute()` is False (no
+        # drive letter), so joining first would turn it into
+        # `C:\private\etc\sudoers` and hide the blocked spelling.
+        try:
+            if is_external_always_allow_blocked(text)[0]:
+                continue
+        except (OSError, ValueError):
+            continue
         p = Path(text).expanduser()
         if not p.is_absolute():
             p = base / p
