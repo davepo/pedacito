@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import io
 import queue
+import re
 import sys
 import threading
 import time
@@ -310,8 +311,13 @@ def test_tui_external_write_choices_and_blocked_path(tmp_path, monkeypatch):
         assert str(ext) in sess_s._external_write_allows
         assert "external_write:*" not in sess_s._session_allows
         rendered = out_s.getvalue()
-        assert str(target) in rendered
-        assert "[w] Always Allow Folder" in rendered
+        # The transcript wraps at the terminal width (80 cols); a long Windows
+        # temp path can split across lines, so compare against the unwrapped
+        # text and also check the leaf name survives in the raw render.
+        unwrapped = re.sub(r"\s+", "", rendered)
+        assert str(target) in unwrapped
+        assert target.name in rendered
+        assert "[w]AlwaysAllowFolder" in unwrapped
     finally:
         sess_s.close()
 

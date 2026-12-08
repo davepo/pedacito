@@ -388,9 +388,12 @@ def test_trusted_project_config_still_cannot_set_boundary_roots(
     proj.mkdir()
     ext = tmp_path / "external"
     ext.mkdir()
+    # json.dumps escapes Windows backslashes so `C:\Users\...` is valid TOML
+    # (a raw `\U` in a basic string is read as an invalid hex escape).
+    root_toml = json.dumps(str(ext))
     (proj / ".pedacito.toml").write_text(
-        f'allowed_read_roots = ["{ext}"]\n'
-        f'allowed_write_roots = ["{ext}"]\n'
+        f'allowed_read_roots = [{root_toml}]\n'
+        f'allowed_write_roots = [{root_toml}]\n'
         'max_steps = 9\n', encoding="utf-8")
 
     cfg = config_mod.load(root=proj, use_env=False, require_hardware=False,
@@ -412,7 +415,8 @@ def test_allowed_write_roots_filtered_at_collection(tmp_path):
     proj, ext = _project_and_external(tmp_path)
     idx = _index(proj)
     cfg = Config()
-    cfg.allowed_write_roots = ("", str(ext), str(Path.home()), "/usr")
+    cfg.allowed_write_roots = (
+        "", str(ext), str(Path.home()), "/usr", r"C:\Windows")
     roots = tools._collect_approved_external_write_roots(idx, cfg)
     assert list(roots) == [ext.resolve()]
 
@@ -560,7 +564,8 @@ def test_external_write_denies_denylisted_path_headless(tmp_path):
     finally:
         pass
     assert "protected system path" in out
-    assert (Path.home() / ".bashrc").read_text(encoding="utf-8") != "echo pwned\n"
+    rc = Path.home() / ".bashrc"
+    assert (not rc.exists()) or rc.read_text(encoding="utf-8") != "echo pwned\n"
 
 
 # ------------------------------------------------------ union secret scanning --
