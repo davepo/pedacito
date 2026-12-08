@@ -389,6 +389,12 @@ def _collect_approved_external_write_roots(index, cfg) -> tuple[Path, ...]:
             p = Path(text).expanduser()
         except (TypeError, ValueError):
             continue
+        # Reject a denylisted or overly broad raw spelling before resolving it:
+        # on Windows `Path("/usr").resolve()` becomes `C:\usr`, which no longer
+        # matches the POSIX `/usr` denylist entry, so the raw `/usr` must be
+        # judged on every OS.
+        if security.is_external_always_allow_blocked(text)[0]:
+            continue
         if not p.is_absolute():
             p = base / p
         try:
