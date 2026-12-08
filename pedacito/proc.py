@@ -417,20 +417,42 @@ def _cancel_requested_proc(cancel_event: threading.Event | None) -> bool:
 
 def _run_windows_sandboxed(command, *, cwd, timeout, idle_timeout, max_output,
                            env, stdin_text, cancel_event, writable_dirs=(),
-                           bin_dirs=None, sandbox_mode="workspace-write"):
+                           bin_dirs=None, sandbox_mode="workspace-write",
+                           extra_rw_paths=(), allowed_loopback_ports=()):
     """Run `command` through the Windows Job Object + restricted-token sandbox
-    and map the result onto `run()`'s (rc, output, stopped, seconds) shape."""
+    and map the result onto `run()`'s (rc, output, stopped, seconds) shape.
+
+    `extra_rw_paths` (WP-8502a/b) are extra directories to relabel Low
+    Integrity so the child can write them (merged into `writable_dirs` only in
+    `workspace-write` mode, mirroring `sandbox_win.run_sandboxed`).
+    `allowed_loopback_ports` are validated defensively but carry no per-port
+    kernel filtering without an AppContainer (the honest fallback is disclosed
+    by `sandbox.wrap`)."""
     from . import sandbox_win
     started = time.monotonic()
     full_env = with_venv_path(env, cwd, bin_dirs=bin_dirs)
     command = resolve_executable(list(command), full_env, cwd)
+    # Merge the dynamic extra-rw paths into the writable dirs the child may
+    # write (Low-Integrity relabel), matching `sandbox_win.run_sandboxed`; in
+    # `read-only` mode dynamic writes never grant the child write access.
+    writable = tuple(Path(p) for p in (writable_dirs or ()))
+    extra = tuple(Path(p) for p in (extra_rw_paths or ()) if p is not None)
+    if sandbox_mode != "read-only" and extra:
+        writable = tuple(dict.fromkeys((*writable, *extra)))
+    # Defensively keep only well-formed ports (the strict fail-closed check
+    # already ran in `sandbox.wrap`).
+    try:
+        ports = sandbox_win._sanitize_ports(allowed_loopback_ports)
+    except Exception:
+        ports = ()
+    del ports  # recorded; no per-port kernel filtering without AppContainer
     try:
         rc, out, err, _elapsed, stopped = sandbox_win._run_nt(
             list(command), cwd=Path(cwd), env=full_env,
             timeout=timeout or None, idle_timeout=idle_timeout,
             max_output=max_output, stdin_text=stdin_text,
             cancel_event=cancel_event,
-            writable_dirs=tuple(Path(p) for p in (writable_dirs or ())),
+            writable_dirs=writable,
             sandbox_mode=sandbox_mode)
     except Exception as exc:            # sandbox unavailable at dispatch time
         return None, str(exc), "error", time.monotonic() - started
@@ -452,6 +474,8 @@ def run(command, *, cwd, timeout: float | None = None,
         writable_dirs: tuple = (),
         bin_dirs: tuple | list | None = None,
         sandbox_mode: str = "workspace-write",
+        sandbox_extra_rw: tuple = (),
+        sandbox_loopback_ports: tuple[int, ...] = (),
         ) -> tuple[int | None, str, str, float]:
     """Run `command` and return (returncode, output, stopped, seconds).
 
@@ -477,6 +501,10 @@ def run(command, *, cwd, timeout: float | None = None,
     `sandbox_mode` (Windows sandbox only) is "read-only" or "workspace-write":
     in "read-only" mode the project root is NOT relabeled Low Integrity, so the
     child cannot write the workspace.
+    `sandbox_extra_rw` / `sandbox_loopback_ports` (Windows sandbox only,
+    WP-8502b) are the dynamic per-command grants: extra directories to relabel
+    writable and the exact loopback ports a `CAT_LOCAL_SERVICE` command may
+    reach, forwarded to the Windows sandbox backend.
     `bin_dirs` overrides the legacy venv PATH probe with a resolved
     environment's bin directories (see `env_resolve.command_env`).
     """
@@ -488,7 +516,10 @@ def run(command, *, cwd, timeout: float | None = None,
             command, cwd=cwd, timeout=timeout, idle_timeout=idle_timeout,
             max_output=max_output, env=env, stdin_text=stdin_text,
             cancel_event=cancel_event, writable_dirs=writable_dirs,
-            bin_dirs=bin_dirs, sandbox_mode=sandbox_mode)
+            bin_dirs=bin_dirs, sandbox_mode=sandbox_mode,
+            extra_rw_paths=tuple(Path(p) for p in (sandbox_extra_rw or ())
+                                 if p is not None),
+            allowed_loopback_ports=tuple(sandbox_loopback_ports or ()))
     timeout = float(timeout or 0)
     idle_timeout = float(idle_timeout or 0)
     cap = max(200, int(max_output or 8000))

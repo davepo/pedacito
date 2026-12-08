@@ -1283,6 +1283,26 @@ def undo_last_run(root, force: bool = False) -> dict:
     """
     data = _load_index(root)
     if not data["checkpoints"]:
+        # WP-8501: even a workspace with no checkpoints may still have an
+        # approved external file edit to revert (a broken host-app config).
+        try:
+            from . import external_backups
+            ext = external_backups.undo_last_external_write(root)
+        except Exception:
+            ext = {"ok": False, "external_restored": []}
+        if ext.get("ok"):
+            return {
+                "ok": True,
+                "undone_to": "",
+                "from": "",
+                "from_label": "external backup",
+                "restored": [],
+                "deleted": [],
+                "identical": [],
+                "files": 0,
+                "safety_id": "",
+                "external_restored": ext.get("external_restored", []),
+            }
         return {"ok": False, "detail": "No checkpoints have been recorded yet."}
     head = _find_entry(data, data.get("head_id") or "")
     if head is None:
@@ -1311,6 +1331,16 @@ def undo_last_run(root, force: bool = False) -> dict:
     result["undone_to"] = target
     result["from"] = str(head.get("id") or "")
     result["from_label"] = str(head.get("label") or "")
+    # WP-8501: revert the most recent approved external file edit in the same
+    # step, so a broken host-app config is fixed by the one `/undo`.
+    try:
+        from . import external_backups
+        ext = external_backups.undo_last_external_write(root)
+        result["external_restored"] = ext.get("external_restored", [])
+        if ext.get("detail") and not ext.get("ok"):
+            result["external_note"] = ext.get("detail")
+    except Exception:
+        result["external_restored"] = []
     return result
 
 

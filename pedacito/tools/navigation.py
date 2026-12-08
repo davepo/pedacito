@@ -746,18 +746,27 @@ def _is_external_read_candidate(target: str) -> bool:
 
 def _collect_approved_external_roots(index, cfg) -> tuple[Path, ...]:
     """Approved external read roots: `cfg.allowed_read_roots` plus the
-    persisted Always-Allow roots for this project root. Empty entries are
-    dropped; a non-absolute entry is anchored to the project root later by
+    persisted Always-Allow roots for this project root. Empty entries and
+    overly broad roots (which should never pre-approve a whole-machine read)
+    are dropped; a non-absolute entry is anchored to the project root later by
     `resolve_external_read_path`."""
     roots: list[Path] = []
+    base = Path(index.root).resolve()
     for entry in (getattr(cfg, "allowed_read_roots", ()) or ()):
         text = str(entry or "").strip()
         if not text:
             continue
         try:
-            roots.append(Path(text))
+            p = Path(text).expanduser()
         except (TypeError, ValueError):
             continue
+        probe = p if p.is_absolute() else base / p
+        try:
+            if security.is_overly_broad_root(probe):
+                continue
+        except (OSError, ValueError):
+            pass
+        roots.append(p)
     roots.extend(security.load_trusted_external_roots(index.root))
     return tuple(roots)
 
@@ -903,7 +912,8 @@ def _external_grep(resolved: Path, pattern: str) -> str:
         rel = path.relative_to(root).as_posix()
         for i, line in enumerate(lines, 1):
             if rx.search(line):
-                hits.append(f"{rel}:{i}: {line.strip()[:200]}")
+                shown = security.scrub(line.strip()[:200])
+                hits.append(f"{rel}:{i}: {shown}")
                 if len(hits) >= GREP_MAX_HITS:
                     return _grep_result("", hits)
     if not hits:
@@ -951,6 +961,9 @@ def _external_read(index, cfg, target: str, start: int, end: int,
     else:
         note = ""
     body = _numbered(lines[start - 1:end], start)
+    # Union secret scan: secrets in external content are redacted before they
+    # reach a prompt, log or event payload.
+    body = security.scrub(body)
     return f"{target} lines {start}-{end}:{note}\n{body}"
 
 
@@ -972,7 +985,7 @@ def _external_grep_read(index, cfg, pattern: str, scope: str) -> str:
             lines = fileio.read_lines(resolved)
         except OSError as e:
             return f"ERROR: could not read {scope}: {e}"
-        hits = [f"{scope}:{i}: {line.strip()[:200]}"
+        hits = [f"{scope}:{i}: {security.scrub(line.strip()[:200])}"
                 for i, line in enumerate(lines, 1) if rx.search(line)]
         if not hits:
             return f"No matches for /{pattern}/ in {scope}."

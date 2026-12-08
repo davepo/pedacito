@@ -5,6 +5,8 @@ image generation, plus the snapshot and policy helpers they share.
 from __future__ import annotations
 
 import ast
+import difflib
+import hashlib
 import os
 import re
 import shutil
@@ -354,6 +356,248 @@ def tool_write_chunked(index, cfg, file: str, content: str,
                    "minify code to fit a budget.]")
 
 
+# --- external file writes (CAT_EXTERNAL_WRITE, WP-8501) ----------------------
+
+def _is_external_write_candidate(target: str) -> bool:
+    """True when `target` is an explicit external path -- an absolute path or
+    one carrying a `..` component -- which is the only spelling that routes to
+    the external-write authorization path (mirrors `_is_external_read_candidate`
+    in navigation.py)."""
+    raw = str(target or "").strip().strip("`\"'")
+    if not raw:
+        return False
+    try:
+        cand = Path(raw)
+    except (TypeError, ValueError):
+        return False
+    return cand.is_absolute() or any(
+        part == ".." for part in raw.replace("\\", "/").split("/"))
+
+
+def _collect_approved_external_write_roots(index, cfg) -> tuple[Path, ...]:
+    """Approved external write roots: `cfg.allowed_write_roots` plus the
+    persisted Always-Allow roots for this project root. Empty entries, overly
+    broad roots and host-denylisted paths are dropped; a non-absolute entry is
+    anchored to the project root."""
+    roots: list[Path] = []
+    base = Path(index.root).resolve()
+    for entry in (getattr(cfg, "allowed_write_roots", ()) or ()):
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        try:
+            p = Path(text).expanduser()
+        except (TypeError, ValueError):
+            continue
+        if not p.is_absolute():
+            p = base / p
+        try:
+            p = p.resolve()
+        except OSError:
+            continue
+        if security.is_overly_broad_root(p) or security.is_host_denylisted(p)[0]:
+            continue
+        if p not in roots:
+            roots.append(p)
+    roots.extend(security.load_trusted_external_write_roots(index.root))
+    return tuple(roots)
+
+
+def _external_write_diff(before: str, after: str, label: str) -> str:
+    """A unified before/after diff for an external write, scrubbed of secrets."""
+    before_lines = (before or "").splitlines(keepends=True)
+    after_lines = (after or "").splitlines(keepends=True)
+    label = str(label or "").lstrip("/") or "file"
+    try:
+        diff = "".join(difflib.unified_diff(
+            before_lines, after_lines, fromfile=f"a/{label}",
+            tofile=f"b/{label}", n=3))
+    except (TypeError, ValueError):
+        diff = ""
+    # Secrets must never leak into a diff preview, log or event payload.
+    return security.scrub(diff or "")
+
+
+def _external_write(index, cfg, file: str, content: str,
+                    append: bool = False, verb: str = "write") -> str:
+    """Authorize and perform a write to a path OUTSIDE the project root.
+
+    The strict flow (WP-8501): resolve via `resolve_external_write_path`
+    (realpath + junction checks on target AND parent), refuse hard-blocked
+    host-denylisted paths outright in non-interactive/unattended/tainted
+    contexts, scan the proposed content with the union secret scrubber, compute
+    a scrubbed before/after diff, authorize (approved root / session grant /
+    diff-gated broker approval), then capture a preimage backup and write
+    atomically. External files are never added to the index.
+    """
+    from .. import taint as taint_mod
+
+    raw = str(file or "").strip().strip("`\"'")
+    if not raw:
+        return f"ERROR: {verb} needs a `file` path."
+    if not isinstance(content, str):
+        return (f"ERROR: {verb} needs `content` to be a string of file text, "
+                f"not {type(content).__name__}.")
+    content = str(content)
+    if not content.strip():
+        if append:
+            return ("ERROR: append needs non-empty `content` (the next lines "
+                    "to add to the end of the file).")
+        return ("ERROR: write needs non-empty `content` (the complete new file "
+                "text).")
+
+    # 1. Resolve strictly (realpath + junction checks on target and parents).
+    approved = _collect_approved_external_write_roots(index, cfg)
+    try:
+        resolved, matched = security.resolve_external_write_path(
+            index.root, raw, approved_roots=approved)
+    except security.SecurityError as exc:
+        _note_refusal(cfg, raw)
+        return f"ERROR: {exc}"
+
+    if resolved.is_dir():
+        return f"ERROR: {raw} is a directory, not a file."
+
+    # Host denylist + always-allow block.
+    host_denied, host_reason = security.is_host_denylisted(resolved)
+    always_blocked, always_reason = security.is_external_always_allow_blocked(
+        resolved)
+
+    # 2. Read existing content (for append, diff and preimage).
+    existed = False
+    original = ""
+    try:
+        if resolved.is_file() and not resolved.is_symlink() \
+                and not security.is_junction_or_reparse(resolved):
+            existed = True
+            original = fileio.read_text(resolved)
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"ERROR: could not read {raw} before writing: {exc}"
+
+    new_text = content.replace("\r\n", "\n").replace("\r", "\n")
+    if append and existed:
+        base = original
+        if base and not base.endswith("\n"):
+            base += "\n"
+        text = base + new_text
+    else:
+        text = new_text
+    if not text.endswith("\n"):
+        text += "\n"
+
+    # 3. Union secret scan on the proposed external write content BEFORE writing.
+    scrubbed = security.scrub(new_text)
+    if scrubbed != new_text:
+        _note_refusal(cfg, raw)
+        return (f"ERROR: refusing external {verb} to {raw}: the content "
+                "contains a detected secret. Redact it before writing; secrets "
+                "are never written outside the project or shown in a diff.")
+
+    # 4. Before/after unified diff (already scrubbed: no secret can leak).
+    scrubbed_diff = _external_write_diff(original, text, raw)
+
+    # 5. Taint gate: a quarantined turn never auto-approves via roots/grants.
+    tainted = False
+    taint_reason = ""
+    try:
+        tainted, taint_reason = taint_mod.quarantine_gate(
+            "external_write", str(resolved))
+    except Exception:
+        tainted = False
+
+    # 6. Authorization.
+    if not tainted and not host_denied and matched is not None:
+        return _perform_external_write(
+            index, cfg, resolved, text, existed, raw, verb, append)
+
+    if not security.permission_broker_active():
+        _note_refusal(cfg, raw)
+        if host_denied:
+            return (f"ERROR: refusing external {verb} to a protected system "
+                    f"path ({host_reason}). {verb} outside the project root "
+                    "needs interactive approval, and this path can never be "
+                    "Always-Allowed.")
+        if tainted:
+            return ("ERROR: external write blocked: " + taint_reason +
+                    " (headless: a quarantined turn needs explicit human "
+                    "approval)")
+        return security.EXTERNAL_WRITE_DENIED_MESSAGE
+
+    # Diff-gated approval. A broad/denylisted parent is granted file-exact.
+    grant_dir = resolved.parent
+    if security.is_external_always_allow_blocked(grant_dir)[0]:
+        grant_dir = resolved
+    allowed, msg = security.request_permission(
+        category=security.CAT_EXTERNAL_WRITE,
+        action_summary=f"Approve external {verb} to `{raw}`",
+        detail=f"{resolved}\n\n{scrubbed_diff}",
+        risk_level="high",
+        reason="writing outside the project root requires approval",
+        key=str(grant_dir),
+        project_root=str(index.root),
+        diff_preview=scrubbed_diff,
+        target_path=str(resolved),
+        always_allow_blocked=always_blocked,
+        always_allow_block_reason=always_reason)
+    if not allowed:
+        _note_refusal(cfg, raw)
+        return msg or security.EXTERNAL_WRITE_DENIED_MESSAGE
+
+    return _perform_external_write(index, cfg, resolved, text, existed, raw,
+                                   verb, append)
+
+
+def _perform_external_write(index, cfg, resolved: Path, text: str,
+                            existed: bool, raw: str, verb: str,
+                            append: bool) -> str:
+    """Back up the preimage, then write atomically. Never touches the index.
+
+    The preimage backup is a hard requirement, not a best-effort nicety: without
+    it an external write has no `/undo` safety net, so a backup failure refuses
+    the write outright instead of overwriting a host file with no recovery path
+    (WP-8501)."""
+    backup = None
+    try:
+        from .. import external_backups
+        from .. import session_ctx as _session_ctx
+        session_id = ""
+        try:
+            sess = _session_ctx.current_session()
+            if sess is not None:
+                session_id = sess.session_id
+        except Exception:
+            session_id = ""
+        backup = external_backups.record_external_backup(
+            index.root, resolved, session_id=session_id)
+    except Exception as e:
+        _note_refusal(cfg, raw)
+        return f"ERROR: could not save preimage backup for {raw}: {e}"
+
+    try:
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        fileio.write_bytes(resolved, text.encode("utf-8"))
+    except OSError as e:
+        return f"ERROR: could not write {raw}: {e}"
+
+    if backup is not None:
+        try:
+            from .. import external_backups
+            sha_after = hashlib.sha256(resolved.read_bytes()).hexdigest()
+            external_backups.finalize_external_backup(
+                index.root, backup["backup_id"], sha256_after=sha_after)
+        except Exception:
+            pass
+
+    n = len(text.splitlines())
+    if append and existed:
+        return (f"APPENDED to external file {raw} (now {n} lines total). "
+                "[This external write was approved and applied directly; "
+                "undo with `pedacito undo` if it was wrong.]")
+    return (f"WROTE external file {raw} ({n} lines). "
+            "[This external write was approved and applied directly; "
+            "undo with `pedacito undo` if it was wrong.]")
+
+
 def tool_write(index, cfg, file: str, content: str,
                append: bool = False, chunked: bool = False) -> str:
     """Replace a whole file with `content` (or append it when `append` is
@@ -367,6 +611,15 @@ def tool_write(index, cfg, file: str, content: str,
     verb = "append" if append else "write"
     if not _as_text(file).strip():
         return f"ERROR: {verb} needs a `file` path."
+    # An explicit external absolute/`..` path that actually escapes the project
+    # root is authorized (diff-gated) and written outside -- never indexed. An
+    # absolute path that stays INSIDE the root keeps the normal in-root flow.
+    if _is_external_write_candidate(file):
+        try:
+            security.resolve_safe_path(index.root, file)
+        except security.SecurityError:
+            return _external_write(index, cfg, file, content, append=append,
+                                   verb=verb)
     rel = _root_rel(index, file)
     if rel is None:
         return f"ERROR: refusing to write outside the project root: {file}"

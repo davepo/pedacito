@@ -798,6 +798,14 @@ class Config:
     # it is never written to the project config.
     allowed_read_roots: tuple[str, ...] = ()
 
+    # Folders the model may WRITE to outside the project root (a TOML
+    # list[str] of directories), gated by diff-gated approval and the hard
+    # host denylist. This is a USER-ONLY setting: it can never be set from a
+    # project `.pedacito.toml`, even one trusted via `pedacito trust` -- the
+    # "Always Allow Folder" answer persists to the user state store
+    # (`external_write_roots.json`) instead, never to the project config.
+    allowed_write_roots: tuple[str, ...] = ()
+
     # Profile applied when --profile is not given (or PEDACITO_PROFILE). May be
     # set at the top level of the file, which `--setup` does; must exist in
     # [profiles.*].
@@ -1480,7 +1488,7 @@ _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
                  "sandbox_writable", "specialties",
                  "web_search_allow_domains", "web_search_deny_domains",
                  "package_registries", "workspace_roots",
-                 "allowed_read_roots")
+                 "allowed_read_roots", "allowed_write_roots")
 
 
 # Settings that are a bool or a number, or None when the model card (or the
@@ -1822,9 +1830,17 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                 "otel_include_prompts",
                 "permission_relay_channels", "permission_relay_timeout_s",
                 "workspace_roots", "workspace_manifest",
-                "allowed_read_roots",
+                "allowed_read_roots", "allowed_write_roots",
                "remote_allow", "remote_token_ttl_s", "remote_read_only",
                "whisper_cpp_bin")
+
+
+# Settings that widen the read/write boundary around the project. These may be
+# set ONLY from the user config (or `--config`): a repository's own
+# `.pedacito.toml` can never grant reads or writes of out-of-tree directories,
+# even after `pedacito trust`. The loader strips them from any project config
+# layer unconditionally (see `loader._drop_user_only`).
+USER_ONLY_FIELDS = ("allowed_read_roots", "allowed_write_roots")
 
 
 # Events the notifiers understand (pedacito/notify.py): run finished, run

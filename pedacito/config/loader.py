@@ -36,6 +36,7 @@ from .schema import (
     PROFILE_EXTRA_FIELDS,
     PROFILE_SECTION,
     RETIRED_FIELDS,
+    USER_ONLY_FIELDS,
     _canonical,
     _normalise_kv_quant,
     normalize_specialty,
@@ -506,6 +507,29 @@ def _drop_untrusted(path: Path, settings: dict, root, quiet: bool = False
     return {k: v for k, v in settings.items() if k not in EXEC_FIELDS}
 
 
+_user_only_warned: set[str] = set()
+
+
+def _drop_user_only(path: Path, settings: dict, root,
+                    quiet: bool = False) -> dict:
+    """`settings` minus the USER_ONLY_FIELDS (read/write boundary roots), which
+    a project config can NEVER set -- not even one trusted via `pedacito
+    trust`. One warning per file per process."""
+    bad = [k for k in settings if k in USER_ONLY_FIELDS]
+    if not bad:
+        return settings
+    key = str(path)
+    if not quiet and key not in _user_only_warned:
+        _user_only_warned.add(key)
+        print(
+            f"[config] ignoring {', '.join(bad)} from {path}: these are "
+            "user-only settings and can never be set by a project config, "
+            "even one you have trusted. Set them in your user config "
+            "(or --config) instead.",
+            file=sys.stderr)
+    return {k: v for k, v in settings.items() if k not in USER_ONLY_FIELDS}
+
+
 def load(root: Path | None = None, explicit: Path | None = None,
          use_env: bool = True, profile: str | None = None,
          require_hardware: bool = True, warn_budgets: bool = True,
@@ -566,6 +590,13 @@ def load(root: Path | None = None, explicit: Path | None = None,
         if label == "project config":
             settings = _drop_untrusted(path, settings, root)
             found = {n: _drop_untrusted(path, b, root, quiet=True)
+                     for n, b in found.items()}
+            # WP-8501: the read/write boundary roots are user-only. Strip them
+            # from ANY project config layer -- even one trusted via
+            # `pedacito trust` -- so a cloned repo can never widen where the
+            # model reads from or writes to.
+            settings = _drop_user_only(path, settings, root)
+            found = {n: _drop_user_only(path, b, root, quiet=True)
                      for n, b in found.items()}
         # BUG-326: merge each profile per key over the earlier layers instead
         # of replacing it wholesale. A partial `[profiles.X]` in --config (say

@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 # Directories under $HOME that hold credentials; hidden inside the sandbox.
@@ -41,6 +42,16 @@ SECRET_FILES = (".netrc", ".git-credentials", ".npmrc", ".pypirc",
 # Inside the project: readable, never writable by a sandboxed command.
 GUARDED = (".git", ".pedacito", ".pedacito.toml", "pedacito.toml",
            ".pedacitoignore")
+
+
+@dataclass(frozen=True)
+class DynamicSandboxScope:
+    """The per-command dynamic sandbox scope (WP-8502a): extra read-write
+    bind-mount paths and allowed loopback ports. WP-8502b wires the
+    ``CAT_LOCAL_SERVICE`` broker grants through this type into
+    ``tools/execution.py`` and ``runner.py``."""
+    extra_rw_paths: tuple[Path, ...] = ()
+    allowed_loopback_ports: tuple[int, ...] = ()
 
 # The sandbox strengths, ordered strictest -> loosest. Mirrors
 # `config.SANDBOX_MODES`; kept local so `sandbox.py` stays import-light.
@@ -247,6 +258,215 @@ def _existing_secrets(root: Path) -> tuple[list[Path], list[Path]]:
     return dirs, files
 
 
+# --------------------------------------------------------------------------- #
+# dynamic scoped grants (WP-8502a)                                            #
+# --------------------------------------------------------------------------- #
+
+def _security_module():
+    """The `pedacito.security` module, or None when it cannot be imported
+    (keeps `sandbox.py` import-light and standalone)."""
+    try:
+        from . import security
+        return security
+    except Exception:
+        return None
+
+
+def _is_overly_broad(p: Path) -> bool:
+    """True when `p` is too broad to bind-mount read-write: a filesystem root
+    (`/`, a drive root like ``C:\\``), a UNC share root, or the user's home."""
+    try:
+        if p == p.parent:                       # filesystem root
+            return True
+    except (OSError, ValueError):
+        pass
+    if len(p.parts) <= 1:                       # "/" or a UNC share root
+        return True
+    try:
+        if str(p) == str(Path(p.anchor)):       # drive root, e.g. "C:\\"
+            return True
+    except (OSError, ValueError):
+        pass
+    return p == _home()
+
+
+# Sensitive host paths a dynamic grant must never make writable, beyond the
+# credential dirs/files in SECRET_DIRS / SECRET_FILES (checked separately).
+_DENYLISTED_SYSTEM_DIRS = (
+    "/usr", "/bin", "/sbin", "/boot", "/System", "/Library", "/Applications",
+    "C:/Windows", "C:/Program Files", "C:/Program Files (x86)",
+)
+_DENYLISTED_SYSTEM_FILES = ("/etc/sudoers", "/etc/passwd", "/etc/shadow")
+_SHELL_PROFILE_FILES = (
+    ".bashrc", ".bash_profile", ".zshrc", ".profile", ".zprofile",
+    ".config/fish/config.fish",
+    "Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+    "Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
+)
+
+
+def _is_denylisted(p: Path) -> bool:
+    """True when the resolved `p` is (or lies under) a denylisted host path: a
+    credential directory/file, a system directory, `/etc/sudoers`, or a shell
+    profile. Defense-in-depth so `sandbox.py` never mounts a secret or system
+    tree writable even when `security` cannot be imported."""
+    home = _home()
+    for rel in SECRET_DIRS:
+        d = home / rel
+        try:
+            if p == d or _under(p, d):
+                return True
+        except (OSError, ValueError):
+            pass
+    for rel in SECRET_FILES:
+        if p == (home / rel):
+            return True
+    for s in _DENYLISTED_SYSTEM_DIRS:
+        d = Path(s)
+        try:
+            if p == d or _under(p, d):
+                return True
+        except (OSError, ValueError):
+            pass
+    for s in _DENYLISTED_SYSTEM_FILES:
+        if p == Path(s):
+            return True
+    for rel in _SHELL_PROFILE_FILES:
+        if p == (home / rel):
+            return True
+    return False
+
+
+def _security_blocks(sec, p: Path) -> bool:
+    """True when `security` blocks `p`, tolerating either a bool or a
+    `(blocked, reason)` tuple return across the three gate functions."""
+    for attr in ("is_external_always_allow_blocked", "is_host_denylisted",
+                 "is_overly_broad_root"):
+        checker = getattr(sec, attr, None)
+        if not callable(checker):
+            continue
+        try:
+            result = checker(p)
+        except Exception:
+            continue
+        if isinstance(result, tuple):
+            if len(result) >= 1 and bool(result[0]):
+                return True
+        elif bool(result):
+            return True
+    return False
+
+
+def _check_dynamic_rw_path(p: Path) -> None:
+    """Refuse (`SandboxRefused`) an `extra_rw_paths` entry that is overly broad
+    or denylisted, consulting `security` when importable, else the local
+    defense-in-depth checks above. Fails closed: never silently widen."""
+    if _is_overly_broad(p):
+        raise SandboxRefused(
+            f"refusing dynamic writable mount of overly broad path {str(p)!r}")
+    sec = _security_module()
+    if sec is not None and _security_blocks(sec, p):
+        raise SandboxRefused(
+            f"refusing dynamic writable mount of blocked path {str(p)!r}")
+    if _is_denylisted(p):
+        raise SandboxRefused(
+            f"refusing dynamic writable mount of denylisted path {str(p)!r}")
+
+
+def _sanitize_dynamic_rw_paths(paths) -> list[Path]:
+    """Validate `extra_rw_paths`: resolve each, skip empties and non-existent
+    paths, refuse overly broad / denylisted entries with `SandboxRefused`, and
+    return the de-duplicated list of existing paths to bind-mount read-write."""
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for raw in paths or ():
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        p = Path(text).expanduser()
+        try:
+            p = p.resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue                     # cannot resolve -> skip
+        _check_dynamic_rw_path(p)        # raises on broad/denylisted
+        if not p.exists():
+            continue                     # skip non-existent (after denylist)
+        if p in seen:
+            continue
+        seen.add(p)
+        out.append(p)
+    return out
+
+
+def _sanitize_loopback_ports(ports) -> tuple[int, ...]:
+    """Validate `allowed_loopback_ports`: every value must be an int (not a
+    bool) in 1..65535; duplicates are removed and the result sorted."""
+    if ports is None:
+        return ()
+    if isinstance(ports, int):
+        ports = (ports,)
+    seen: set[int] = set()
+    for port in ports:
+        if isinstance(port, bool) or not isinstance(port, int):
+            raise SandboxRefused(
+                f"invalid loopback port {port!r}: expected an int in 1..65535")
+        if not (1 <= port <= 65535):
+            raise SandboxRefused(
+                f"invalid loopback port {port}: must be in 1..65535")
+        seen.add(port)
+    return tuple(sorted(seen))
+
+
+def _landlock_abi() -> int:
+    """The Landlock ABI version (0 when unsupported/unimportable)."""
+    try:
+        from . import sandbox_linux
+        return sandbox_linux.landlock_abi_version()
+    except Exception:
+        return 0
+
+
+def _landlock_net_only_argv(argv: list[str],
+                            ports: tuple[int, ...]) -> list[str]:
+    """Chain Landlock TCP filtering inside `bwrap`: a `--net-only` wrapper that
+    applies only the TCP network ruleset (filesystem isolation is bwrap's)."""
+    from . import sandbox_linux
+    return sandbox_linux.build_wrapper_argv(
+        argv, root=Path("/"), mode="workspace-write", extra_rw=[], guarded=(),
+        network=False, allowed_loopback_ports=ports, net_only=True)
+
+
+def _loopback_note(ports: tuple[int, ...]) -> str:
+    listed = ", ".join(str(p) for p in ports)
+    return (f" loopback ports ({listed}) scoped via Landlock ABI v4 TCP port "
+            "filter (UDP/non-TCP not filtered)")
+
+
+def _loopback_fallback_note(ports: tuple[int, ...]) -> str:
+    listed = ", ".join(str(p) for p in ports)
+    return (f" loopback ports ({listed}) approved, but kernel lacks Landlock "
+            "ABI v4+ per-port TCP filtering \u2014 running without "
+            "--unshare-net (outbound network unrestricted for this command; "
+            "filesystem and secret isolation remain active)")
+
+
+def _win_scope_note(dynamic_rw: list[Path],
+                    ports: tuple[int, ...]) -> str:
+    recorded = []
+    if dynamic_rw:
+        recorded.append("extra_rw_paths=["
+                        + ", ".join(str(p) for p in dynamic_rw) + "]")
+    if ports:
+        recorded.append("allowed_loopback_ports=["
+                        + ", ".join(str(p) for p in ports) + "]")
+    return (" dynamic scope recorded (" + "; ".join(recorded) + "); "
+            "win_restricted (Job Object + Low Integrity token) lacks "
+            "per-folder/per-port kernel bind-mount filtering without "
+            "AppContainer")
+
+
 def _bwrap_args(root: Path, network: bool, extra_rw: list[Path], *,
                 mode: str = "workspace-write") -> list[str]:
     args = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid",
@@ -306,7 +526,8 @@ def _seatbelt_canonical(p: Path) -> str:
 
 
 def seatbelt_profile(root: Path, network: bool, extra_rw: list[Path], *,
-                     mode: str = "workspace-write") -> str:
+                     mode: str = "workspace-write",
+                     allowed_loopback_ports: tuple[int, ...] = ()) -> str:
     """The Seatbelt profile (last matching rule wins)."""
     # `/private/tmp` and `/private/var/folders` are always writable; in
     # `read-only` mode they are the ONLY writable trees (the project and
@@ -320,6 +541,11 @@ def seatbelt_profile(root: Path, network: bool, extra_rw: list[Path], *,
     lines = ["(version 1)", "(allow default)"]
     if not network:
         lines.append("(deny network*)")
+        # Narrow loopback-only allows come AFTER the deny (Seatbelt is
+        # last-match-wins): only the explicitly approved localhost ports are
+        # reachable, and no broad `(allow network*)` is ever emitted.
+        for port in allowed_loopback_ports:
+            lines.append(f'(allow network-outbound (remote tcp "localhost:{port}"))')
     lines.append("(deny file-write*)")
     lines.append("(allow file-write* "
                  + " ".join(f"(subpath {_sbpl(str(p))})" for p in writable)
@@ -344,13 +570,16 @@ def seatbelt_profile(root: Path, network: bool, extra_rw: list[Path], *,
 
 
 def _prefix(backend: str, root: Path, network: bool, extra_rw: list[Path],
-            mode: str = "workspace-write") -> list[str]:
+            mode: str = "workspace-write",
+            allowed_loopback_ports: tuple[int, ...] = ()) -> list[str]:
     if backend == "bwrap":
         return _bwrap_args(root, network, extra_rw, mode=mode)
     # `--` ends sandbox-exec's own options, so an argv[0] starting with `-`
     # can never be read as a Seatbelt flag.
     return ["sandbox-exec", "-p",
-            seatbelt_profile(root, network, extra_rw, mode=mode), "--"]
+            seatbelt_profile(root, network, extra_rw, mode=mode,
+                             allowed_loopback_ports=allowed_loopback_ports),
+            "--"]
 
 
 def _probe(backend: str, network: bool) -> tuple[bool, str]:
@@ -475,9 +704,23 @@ def enforce_unattended_gate(cfg, *, permission_mode: str = "",
     # with the sandbox switched off is allowed.
 
 
-def wrap(argv: list[str], cfg, root) -> tuple[list[str], str]:
+def wrap(
+    argv: list[str],
+    cfg,
+    root,
+    *,
+    extra_rw_paths: tuple[Path | str, ...] | list[Path | str] = (),
+    allowed_loopback_ports: tuple[int, ...] | list[int] = (),
+) -> tuple[list[str], str]:
     """(argv to run, note). The note is '' when unsandboxed, else a short
-    description the caller can show the model on failure."""
+    description the caller can show the model on failure.
+
+    `extra_rw_paths` and `allowed_loopback_ports` are the per-command dynamic
+    scoped grants (WP-8502a): additional read-write bind-mounts and the exact
+    loopback ports a `CAT_LOCAL_SERVICE` command may reach. Both are strictly
+    validated (overly broad / denylisted paths and invalid ports raise
+    `SandboxRefused`); in `read-only` mode `extra_rw_paths` never grants
+    writes (it is omitted, mirroring `sandbox_writable`)."""
     mode = effective_sandbox_mode(cfg, root=root)
     if mode in ("off", "danger-full-access"):
         return list(argv), ""
@@ -491,6 +734,15 @@ def wrap(argv: list[str], cfg, root) -> tuple[list[str], str]:
                   "sandbox = false to silence this.", file=sys.stderr)
         return list(argv), ""
     root = Path(root).resolve()
+
+    # Strict validation of the dynamic scoped grants, fail-closed.
+    allowed_ports = _sanitize_loopback_ports(allowed_loopback_ports)
+    dynamic_rw = _sanitize_dynamic_rw_paths(extra_rw_paths)
+    # `read-only` mode never grants dynamic writes: the paths are omitted,
+    # exactly like the trusted `sandbox_writable` list in `_bwrap_args`.
+    if mode == "read-only":
+        dynamic_rw = []
+
     extra = [Path(p).expanduser().resolve()
              for p in (getattr(cfg, "sandbox_writable", ()) or ())
              if Path(p).expanduser().exists()]
@@ -507,14 +759,49 @@ def wrap(argv: list[str], cfg, root) -> tuple[list[str], str]:
             f"refusing to sandbox a command whose program name starts with '-' "
             f"({head!r}); pass an explicit existing path instead")
     backend = backend_name()
+    note = detail
     if backend == "win_restricted":
         # The Job Object + restricted token are applied inside
-        # proc.run -> sandbox_win.run_sandboxed (no argv prefix).
-        return argv, detail
+        # proc.run -> sandbox_win.run_sandboxed (no argv prefix). The dynamic
+        # scope is recorded and disclosed honestly: win_restricted has no
+        # per-folder/per-port kernel filtering without an AppContainer.
+        if dynamic_rw or allowed_ports:
+            note += _win_scope_note(dynamic_rw, allowed_ports)
+        return argv, note
     if backend == "landlock":
         from . import sandbox_linux
         prefix = sandbox_linux.build_wrapper_argv(
-            argv, root=root, mode=mode, extra_rw=extra,
-            guarded=GUARDED, network=net)
-        return prefix, detail
-    return _prefix(backend, root, net, extra, mode=mode) + argv, detail
+            argv, root=root, mode=mode, extra_rw=extra + dynamic_rw,
+            guarded=GUARDED, network=net,
+            allowed_loopback_ports=allowed_ports if not net else ())
+        if allowed_ports and not net:
+            note += _loopback_note(allowed_ports)
+        return prefix, note
+    if backend == "bwrap" and allowed_ports and not net:
+        abi = _landlock_abi()
+        if abi >= 4:
+            # Chain: bwrap (full filesystem/secret/PID isolation, no
+            # `--unshare-net`) wraps `sandbox_linux --net-only`, which applies
+            # Landlock ABI v4 TCP rules granting CONNECT only on the approved
+            # ports. `bwrap` sets no_new_privs, so `landlock_restrict_self`
+            # chains cleanly inside it. The note names the filter and that
+            # UDP/non-TCP traffic is not filtered.
+            inner = _landlock_net_only_argv(argv, allowed_ports)
+            return _prefix(backend, root, True, extra + dynamic_rw,
+                           mode=mode) + inner, note + _loopback_note(allowed_ports)
+        # Landlock ABI < 4 cannot filter individual TCP ports: scoping to only
+        # the approved loopback ports is impossible, and omitting `--unshare-net`
+        # opens the FULL host network. `sandbox_strict` refuses that widening
+        # outright instead of silently dropping outbound isolation.
+        if getattr(cfg, "sandbox_strict", False):
+            raise SandboxRefused(
+                "bwrap cannot scope loopback ports without Landlock ABI v4+ "
+                "per-port TCP filtering; refusing to run without --unshare-net "
+                "(sandbox_strict is on)")
+        # Landlock ABI < 4 cannot filter individual TCP ports: keep bwrap's
+        # full filesystem/secret isolation, drop `--unshare-net` only for this
+        # explicitly approved CAT_LOCAL_SERVICE command, and disclose honestly.
+        prefix = _prefix(backend, root, True, extra + dynamic_rw, mode=mode)
+        return prefix + argv, note + _loopback_fallback_note(allowed_ports)
+    return (_prefix(backend, root, net, extra + dynamic_rw, mode=mode,
+                    allowed_loopback_ports=allowed_ports) + argv, note)

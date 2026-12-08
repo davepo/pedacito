@@ -1656,6 +1656,17 @@ def restore_snapshot(name: str = "") -> tuple[bool, str]:
             idx = index_mod.reindex_file(idx, rel, cfg)
         _swap_index(idx)
     detail = f"Restored {len(restored)} file(s) from {snap.name}."
+    # WP-8501: also revert the most recent approved external file edit, so
+    # GUI Undo fixes a broken host-app config in the same click.
+    try:
+        from .. import external_backups
+        ext = external_backups.undo_last_external_write(root)
+        external_restored = ext.get("external_restored", [])
+        if external_restored:
+            detail += f" Reverted {len(external_restored)} external file(s): " \
+                      + ", ".join(external_restored) + "."
+    except Exception:
+        external_restored = []
     STATE.add_message("system", detail, kind="restored")
     return True, detail
 

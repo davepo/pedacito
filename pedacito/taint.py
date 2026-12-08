@@ -25,9 +25,13 @@ TAINT_MODES = ("off", "warn", "strict")
 
 # Capabilities whose effect mutates state or executes something. Mirrored from
 # policy._MUTATING_CAPABILITIES so this module stays dependency-light.
+# `external_write` (WP-8501) writes outside the project root, and
+# `local_service` (WP-8502b) reaches a local admin CLI / loopback service, so
+# both are mutating capabilities too: a quarantined turn must never
+# auto-approve them.
 _MUTATING_CAPABILITIES = frozenset({
     "write", "delete", "run", "hook", "mcp", "network", "subagent",
-    "sensitive_write",
+    "sensitive_write", "external_write", "local_service",
 })
 
 

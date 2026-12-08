@@ -608,9 +608,8 @@ def test_parse_argv_fails_closed():
     with pytest.raises(SystemExit):
         sandbox_linux._parse_argv(["unexpected"])        # bare positional
     # `--mode` is now required: omitted -> None (main() fails closed).
-    mode, _root, _rw, _g, _net, _target = sandbox_linux._parse_argv(
-        ["--root", "/", "--", "x"])
-    assert mode is None
+    parsed = sandbox_linux._parse_argv(["--root", "/", "--", "x"])
+    assert parsed.mode is None
 
 
 # Finding 8: packed 12-byte `landlock_path_beneath_attr` without `reserved`.
