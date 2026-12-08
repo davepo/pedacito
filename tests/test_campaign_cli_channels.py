@@ -242,6 +242,38 @@ def test_campaign_run_emits_completion_alert(tmp_path, monkeypatch, capsys):
                in alerts)
 
 
+def test_campaign_run_json_stdout_is_pure_json(tmp_path, monkeypatch, capsys):
+    """DF-092: `pdc campaign run --json` emits exactly one JSON document on
+    stdout; loop/progress noise ("--- looking things up ---", "[map: ...]")
+    is diverted to stderr instead of corrupting the JSON for callers."""
+    monkeypatch.chdir(tmp_path)
+    code, out, err = _run(capsys, ["campaign", "plan", "Run quietly", "--json"])
+    assert code == 0, err
+    campaign_id = json.loads(out)["campaign_id"]
+    assert _run(capsys, ["campaign", "approve", campaign_id])[0] == 0
+
+    import pedacito.campaign as campaign_mod
+
+    def fake_executor_factory(cfg, *, index=None, enforcer=None):
+        def executor(wp, ctx):
+            print("--- looking things up ---")        # progress noise -> stdout
+            print("[map: tier2, ~1 tokens, 1 files]")
+            ctx.ws.write("generated.txt", f"{wp.wp_id} applied\n")
+            return {"ok": True, "summary": f"{wp.wp_id} applied",
+                    "changed_files": ["generated.txt"]}
+        return executor
+
+    monkeypatch.setattr(campaign_mod, "build_agent_wp_executor",
+                        fake_executor_factory)
+    code, out, err = _run(capsys, ["campaign", "run", campaign_id, "--json"])
+    assert code == 0, err
+    payload = json.loads(out)          # pure, valid JSON on stdout
+    assert payload["ok"] is True
+    assert "looking things up" not in out
+    assert "[map:" not in out
+    assert "looking things up" in err  # the noise was diverted to stderr
+
+
 def test_campaign_plan_reads_a_json_spec(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     spec = tmp_path / "campaign.json"

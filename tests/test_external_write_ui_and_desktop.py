@@ -675,8 +675,15 @@ def test_security_active_grant_providers_defense_in_depth_and_clear(tmp_path):
 def test_gui_static_renders_external_write_diff_and_local_service():
     app_js = (ROOT / "pedacito" / "gui" / "static" / "app.js").read_text(
         encoding="utf-8")
+    perm_js = (
+        ROOT / "pedacito" / "gui" / "static" / "views" / "permission.js"
+    ).read_text(encoding="utf-8")
     app_css = (ROOT / "pedacito" / "gui" / "static" / "app.css").read_text(
         encoding="utf-8")
+
+    assert "./views/permission.js" in app_js
+    assert "PDC.decidePermission = decidePermission" in app_js
+    assert "syncPermissionModal(s)" in app_js
 
     for needle in (
         "external_write: 'External File Write'",
@@ -694,10 +701,10 @@ def test_gui_static_renders_external_write_diff_and_local_service():
         "Allow for Session",
         "'allow_session'",
     ):
-        assert needle in app_js, f"app.js missing {needle!r}"
+        assert needle in perm_js, f"views/permission.js missing {needle!r}"
 
-    # Pure DOM rendering: never use innerHTML in app.js permission rendering
-    perm_slice = app_js[app_js.index("function renderPermDiff"):app_js.index("function inlineNodes")]
+    # Pure DOM rendering: never use innerHTML in permission rendering
+    perm_slice = perm_js[perm_js.index("function renderPermDiff"):]
     assert "innerHTML" not in perm_slice
 
     for cls in (
