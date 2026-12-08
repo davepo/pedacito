@@ -22,6 +22,7 @@ from pedacito import events  # noqa: E402
 from pedacito.config import Config  # noqa: E402
 from pedacito.gui import core, jobs, server  # noqa: E402
 from pedacito.tui import TuiSession  # noqa: E402
+from test_gui import gui  # noqa: F401,E402  (the shared server fixture)
 
 STATIC = Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"
 LOCALES = Path(__file__).resolve().parents[1] / "pedacito" / "locales"
@@ -230,3 +231,142 @@ def test_new_campaign_labels_exist_in_every_locale():
                                       catalog["gui.campaign.takeover_prompt"]))
         assert placeholders == {"{wp}", "{id}", "{files}", "{worktree}",
                                 "{checkpoint}"}, path.name
+
+
+# ---------------------------------------------- GUI-06 / GUI-09 / GUI-07 ---
+
+def test_trace_envelope_mirrors_the_nested_run_identity(tmp_path, monkeypatch):
+    _write_run(tmp_path, "gui-default", "20260101-000000-1.jsonl")
+    state = types.SimpleNamespace(root=tmp_path, session_id="gui-default",
+                                  lock=threading.RLock())
+    monkeypatch.setattr(server, "STATE", state)
+    status, payload = server._trace({"run": ["latest"]})
+    trace = payload["trace"]
+    assert status == 200
+    assert payload["run"] == trace["run_id"] == "gui-default"
+    assert payload["model"] == trace["model"]
+    assert payload["provider"] == trace["provider"]
+    assert payload["started_at"] == trace["started_at"] > 0
+
+
+def test_servers_top_level_all_models_loaded_aggregates_every_server(monkeypatch):
+    from pedacito import profiler, servers
+    from pedacito.gui.routes import servers as servers_routes
+    snap = {"vram": {}, "ram": {}}
+    monkeypatch.setattr(profiler, "snapshot", lambda **kw: snap)
+    monkeypatch.setattr(servers, "hardware_label", lambda mem, states: "hw")
+    monkeypatch.setattr(servers, "memory_badge", lambda mem: "hw")
+    monkeypatch.setattr(servers, "server_summary", lambda config, memory=None: {
+        "ok": True, "servers": [
+            {"base_url": "http://a", "all_models_loaded": ["m1", "m2"]},
+            {"base_url": "http://b", "all_models_loaded": ["m2", "m3"]}]})
+    payload = servers_routes._server_payload(None)
+    assert payload["all_models_loaded"] == ["m1", "m2", "m3"]
+    assert payload["servers"][0]["all_models_loaded"] == ["m1", "m2"]
+
+    monkeypatch.setattr(servers, "server_summary", lambda config, memory=None: {
+        "ok": True, "servers": [{"base_url": "http://a",
+                                 "all_models_loaded": []}]})
+    assert servers_routes._server_payload(None)["all_models_loaded"] == []
+
+
+def test_new_build_stamps_the_scaffold_phase_before_the_build(gui, monkeypatch):
+    class _Client:
+        def __init__(self, cfg):
+            self.cfg = cfg
+            self.stats = {"calls": 0, "prompt_tokens": 0,
+                          "completion_tokens": 0, "cost": 0.0, "seconds": 0.0}
+            self.stream_callback = None
+            self.echo_stream = False
+            self.site = ""
+
+        def check(self, warn=True):
+            return ""
+
+        def warmup(self):
+            return None
+
+        def cancel(self):
+            return None
+
+    seen = {}
+
+    def fake_run_new(root, cfg, client, spec, **kw):
+        seen["phase"] = core.STATE.job.stream_phase
+        seen["updated"] = core.STATE.job.live_updated
+        (Path(root) / "main.py").write_text("x = 1\n", encoding="utf-8")
+        return 0
+
+    gui.cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    gui.cfg_path.write_text(
+        'default_profile = "fast"\n\n[universal]\nvram_gb = 8\n\n'
+        '[profiles.fast]\nmodel = "fast-model"\ntier = "small"\n',
+        encoding="utf-8")
+    monkeypatch.setattr(jobs, "LLMClient", _Client)
+    monkeypatch.setattr(jobs.scaffold, "run_new", fake_run_new)
+    target = gui.tmp / "phase-app"
+    status, _ = gui.post("/api/new", {"text": "a tiny app",
+                                      "project": str(target),
+                                      "build": "build"})
+    assert status == 202 and gui.wait_idle(30)
+    assert "phase" in seen, gui.get("/api/state")[1]["error"]
+    assert seen["phase"] == "scaffold"
+    assert seen["updated"] > 0
+
+
+# ---------------------------------------------------- TUI-07 / TUI-10 ---
+
+def test_theme_on_then_off_in_one_process_persists_off(tmp_path, monkeypatch):
+    from pedacito import config as config_mod
+    from pedacito import themes
+    path = tmp_path / "cfg" / "themes.json"
+    monkeypatch.setattr(themes, "THEMES_FILE", path)
+    monkeypatch.setattr(config_mod, "USER_CONFIG",
+                        tmp_path / "cfg" / "config.toml")
+    monkeypatch.delenv("PEDACITO_THEMES_FILE", raising=False)
+    assert themes.set_user_high_contrast(True) is True
+    assert themes.set_user_high_contrast(False) is False
+    assert json.loads(path.read_text(encoding="utf-8"))["high_contrast"] is False
+    assert themes.high_contrast_enabled() is False
+
+
+def test_rapid_concurrent_theme_toggles_leave_a_valid_store(tmp_path, monkeypatch):
+    from pedacito import themes
+    path = tmp_path / "cfg" / "themes.json"
+    monkeypatch.setattr(themes, "THEMES_FILE", path)
+    monkeypatch.delenv("PEDACITO_THEMES_FILE", raising=False)
+    errors = []
+
+    def toggle(flag):
+        try:
+            for _ in range(20):
+                themes.set_high_contrast(flag)
+        except Exception as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=toggle, args=(i % 2 == 0,))
+               for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert not errors
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["high_contrast"] in (True, False)
+    assert not list(path.parent.glob("*.pedacito-tmp"))
+
+
+def test_status_router_line_says_fallback_when_model2vec_is_missing(
+        tmp_path, monkeypatch):
+    from pedacito import i18n
+    from pedacito import semantic_router as semantic_router_mod
+    monkeypatch.setattr(semantic_router_mod, "router_available", lambda: False)
+    cfg = Config()
+    cfg.semantic_router_enabled = True
+    with TuiSession(tmp_path, cfg, headless=True,
+                    stdin=io.StringIO(""), stdout=io.StringIO()) as session:
+        tr = lambda key, **kw: i18n.t(f"tui.status.{key}", lang="en", **kw)  # noqa: E731
+        line = session._router_status_lines(tr)[0]
+    assert "fallback -> heuristic" in line
+    assert "ON (model2vec)" not in line
+    assert i18n.t("tui.status.router_pkg_missing", lang="en") in line
