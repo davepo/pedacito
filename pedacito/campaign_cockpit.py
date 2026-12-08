@@ -379,6 +379,7 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
         plan, cfg=cfg, wp_executor=executor,
         journal_hook=make_journal_hook(journal),
         event_callback=make_journal_event_callback(journal),
+        run_test_commands=True,
     )
 
     order = topological_order(plan.work_packages)
@@ -428,6 +429,13 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
     elif summary["failed"]:
         summary["ok"] = False
         summary["status"] = "failed"
+    # GUI-05: persist the terminal state atomically BEFORE returning the HTTP
+    # response. Adopt the live plan (with every updated WorkPackage status,
+    # checkpoint_id, changed_files and error), set the campaign status and save,
+    # so a later `pdc campaign status` reads "completed" -- never a stale
+    # "running" with an empty work_packages list.
+    journal.sync_plan(plan)
+    journal.status = "completed" if summary["ok"] else "failed"
     _save(journal)
     return summary
 

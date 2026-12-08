@@ -77,6 +77,49 @@ def test_parser_campaign_flags_and_defaults():
     assert "campaign" in registry.LIGHT_COMMANDS
 
 
+def test_parser_campaign_accepts_config_and_profile():
+    """CLI-17: `pdc campaign plan/run/resume` accept `--config`/`--profile`."""
+    plan = build_parser().parse_args([
+        "campaign", "plan", "Improve", "docs",
+        "--config", "custom.toml", "--profile", "worker_fast",
+    ])
+    assert plan.config == "custom.toml"
+    assert plan.profile == "worker_fast"
+
+    run = build_parser().parse_args([
+        "campaign", "run", "camp_1", "--config", "custom.toml",
+        "--profile", "worker_fast",
+    ])
+    assert run.config == "custom.toml"
+    assert run.profile == "worker_fast"
+
+    resume = build_parser().parse_args([
+        "campaign", "resume", "camp_1", "--config", "custom.toml",
+        "--profile", "worker_fast",
+    ])
+    assert resume.config == "custom.toml"
+    assert resume.profile == "worker_fast"
+
+
+def test_campaign_gate_stack_falls_back_to_active_local_profile():
+    """CLI-11: with no explicit gate role, a live local profile is used as the
+    gate profile (so review gates run), while a bare Config() stays gated off."""
+    from pedacito.cli import cmd_campaign
+
+    cfg = Config()
+    cfg.profiles = {"worker_local": {"base_url": "http://127.0.0.1:1234/v1",
+                                     "model": "local-model"}}
+    cfg.active_profile = "worker_local"
+    cfg.auto_route_allow_hosted = False
+    gate_hook, enforcer, controller = cmd_campaign._campaign_gate_stack(
+        Path("."), cfg)
+    assert gate_hook is not None
+
+    gate_hook_bare, _, _ = cmd_campaign._campaign_gate_stack(
+        Path("."), Config())
+    assert gate_hook_bare is None
+
+
 # --------------------------------------------------------------------------- #
 # end-to-end CLI flow (temp non-git directory)
 # --------------------------------------------------------------------------- #

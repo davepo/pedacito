@@ -445,6 +445,30 @@ def test_run_campaign_requires_approval_and_runs_pending(tmp_path, monkeypatch):
     assert (root / "generated.txt").is_file()
 
 
+def test_run_campaign_persists_completed_journal_atomically(
+        tmp_path, monkeypatch):
+    """GUI-05: `run_campaign` must persist a terminal, populated journal before
+    returning -- never a stale `running` with an empty work_packages list."""
+    import pedacito.campaign as campaign_mod
+    root = tmp_path / "proj"
+    root.mkdir()
+    cid = cockpit.plan_campaign_action(root, "goal")["campaign_id"]
+    cockpit.approve_campaign(root, cid)
+    monkeypatch.setattr(campaign_mod, "build_agent_wp_executor",
+                        _fake_executor_factory())
+    out = cockpit.run_campaign(root, cid)
+    assert out["ok"] is True and out["applied"] == ["WP-1"]
+
+    journal = load_campaign_journal(root, cid)
+    assert journal.status == "completed"
+    assert len(journal.plan.work_packages) == 1
+    wp = journal.plan.work_packages[0]
+    assert wp.status == "applied"
+    assert wp.checkpoint_id
+    assert journal.wp_records["WP-1"]["status"] == "applied"
+    assert journal.wp_records["WP-1"]["checkpoint_id"]
+
+
 # ------------------------------------------------------------------- TUI ----
 
 def _tui(tmp_path):
