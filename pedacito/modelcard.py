@@ -420,10 +420,14 @@ def stale_context_pin_warning(cfg, card_context: int = 0) -> str:
     window is not an explicit user pin or is healthy.
     """
     from .config import _is_explicit_limit
+    from .config.budgets import _context_pin_scope
     src = (getattr(cfg, "sources", None) or {}).get(
         "context_tokens", "default")
     if not _is_explicit_limit(src):
         return ""
+    # CFG-02: an inherited universal default (e.g. 8192) is not an explicit
+    # user pin; say "default context_tokens" instead of "explicit".
+    label = "default" if _context_pin_scope(cfg) == "default" else "explicit"
     try:
         ctx = int(getattr(cfg, "context_tokens", 0) or 0)
         reserve = int(getattr(cfg, "reserve_tokens", 0) or 0)
@@ -431,13 +435,13 @@ def stale_context_pin_warning(cfg, card_context: int = 0) -> str:
         return ""
     if ctx <= reserve + 1024:
         return (
-            f"WARNING: explicit context_tokens ({ctx}) leaves at most 1024 "
+            f"WARNING: {label} context_tokens ({ctx}) leaves at most 1024 "
             f"tokens beyond reserve_tokens ({reserve}); prompts will barely "
             f"fit. Raise context_tokens to the server's real window, or remove "
             f"the stale pin and let auto-fit / calibrate size it")
     if card_context > 0 and ctx < card_context:
         return (
-            f"WARNING: explicit context_tokens ({ctx}) is below the calibrated "
+            f"WARNING: {label} context_tokens ({ctx}) is below the calibrated "
             f"model-card window ({card_context}); the pin is stale. Remove it, "
             f"or re-calibrate to refresh it")
     return ""

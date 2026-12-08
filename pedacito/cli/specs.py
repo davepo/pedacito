@@ -497,6 +497,10 @@ COMMAND_SPECS = [
             help="run this verification command once after an "
                  "applied task; overrides auto_verify for this run "
                  "only (in memory, never written to a config file)"),
+        arg(("--allow-red",), action="store_true",
+            help="exit 0 even when an explicit target file failed to "
+                 "apply or --verify-cmd finished RED (the failure is "
+                 "reported, not treated as a process failure)"),
         arg(("--save-trajectory",), dest="save_trajectory", action="store_true",
             help="save this run's full ChatML transcript to "
                  ".pedacito/trajectories/ (redacted, local only) "

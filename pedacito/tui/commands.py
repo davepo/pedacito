@@ -1433,6 +1433,13 @@ class CommandsMixin:
             self._append(f"plan: {plan_path}", "system")
             for box, text in self.plan_items():
                 self._append(f"[{box}] {text}", "system")
+            # TUI-03/CLI-04: `/auto!` is an explicit user-approved autonomous
+            # loop, so a declared, safe project test command (package.json
+            # scripts.test -> npm test, or pytest) is granted for the run.
+            granted = loop.grant_auto_test_command(self.root, cfg)
+            if granted:
+                self._append(f"granted test command for the run: {granted}",
+                             "system")
             return loop.run_loop(
                 self.root, cfg, client, idx, plan_path, apply=self.apply,
                 verify=cfg.auto_verify, repair_rounds=cfg.auto_repair_rounds,
@@ -1470,6 +1477,51 @@ class CommandsMixin:
         if not condition:
             self._append("Usage: /goal <condition>", "error")
             return
+        # TUI-10: `/goal` mutates through the autonomous loop, so after a
+        # read-only Q&A turn the unified-chat escalation guard applies. A
+        # headless denial must be loud and actionable -- never a silent
+        # 2-iteration stall -- and `--yes`/`approval_policy="never"` are
+        # honoured by the same PolicyEngine the loop uses.
+        if self._last_route == "ask":
+            verdict = None
+            try:
+                from .. import policy as policy_mod
+                verdict = policy_mod.PolicyEngine(
+                    self.cfg, root=self.root).evaluate_escalation(
+                        from_route="ask", to_route="auto",
+                        prompt_preview=condition[:240])
+            except Exception:
+                pass
+            if verdict is not None and verdict.decision != "allow":
+                if not self.interactive:
+                    self._append(
+                        "goal: mode_escalation denied in headless mode -- "
+                        're-run with --yes or permission_mode="accept-edits"',
+                        "error")
+                    self._dirty = True
+                    self._redraw(force=True)
+                    return
+                allowed, message = security.request_permission(
+                    security.CAT_MODE_ESCALATION,
+                    "Unified chat: switch from read-only Q&A to the /goal "
+                    "loop",
+                    detail=condition[:240], risk_level="medium",
+                    reason=getattr(verdict, "reason", ""),
+                    key="unified_chat_escalation",
+                    project_root=str(self.root))
+                if not allowed:
+                    self._append(
+                        "goal: escalation denied: "
+                        + str(message or getattr(verdict, "reason", "")),
+                        "error")
+                    self._dirty = True
+                    self._redraw(force=True)
+                    return
+        self._last_route = "goal"
+        try:
+            self.cfg._last_intent_route = "goal"
+        except Exception:
+            pass
         self._evict_servers()
         client, agent, idx = self._ensure_backend()
         cfg = self.cfg

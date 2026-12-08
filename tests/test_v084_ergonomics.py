@@ -464,3 +464,257 @@ def test_profile_body_size_gb_resolves_a_tier():
                if r["name"] == "inkling")
     assert rec["tier"] not in ("", "-")
     assert rec["size_bytes"] > 0
+
+
+# --------------------------------------------------------------------------- #
+# WP-8420: TUI-01 / P3-01 -- keep-going final repair pass + honest exit code.
+# --------------------------------------------------------------------------- #
+
+def _fail_then_ok(tmp_path, idx, calls, fail_title: str):
+    def fake_run_task(root, cfg, client, agent, idx_, task, apply=True,
+                      review=False, answer_system=None, is_repair=False):
+        title = task.split("\n\n")[0]
+        calls.append(title)
+        if title == fail_title and calls.count(fail_title) == 1:
+            return loop.TaskResult([], "It is probably the cache.", False, [],
+                                   idx_)
+        return loop.TaskResult([_edit_ok()], "done", True, ["a.py"], idx_)
+    return fake_run_task
+
+
+def test_keep_going_runs_a_bounded_final_repair_pass(tmp_path, monkeypatch):
+    plan_path = tmp_path / "PLAN.md"
+    loop.write_plan(plan_path, "goal", ["task A", "task B"])
+    idx = types.SimpleNamespace(root=tmp_path)
+    calls: list[str] = []
+    monkeypatch.setattr(loop, "run_task", _fail_then_ok(tmp_path, idx, calls,
+                                                        "task A"))
+    # answer_system marks a multi-file scaffold build (complex `new`), which
+    # keeps going past the failed task and then runs the final repair pass.
+    code = loop.run_loop(tmp_path, _cfg(), None, idx, plan_path, apply=True,
+                         answer_system="scaffold")
+    assert code == 0
+    assert calls.count("task A") == 2        # failed once, then repaired
+    assert calls.count("task B") == 1
+    text = plan_path.read_text(encoding="utf-8")
+    assert "- [x] task A" in text
+    assert "- [x] task B" in text
+
+
+def test_run_loop_exits_nonzero_when_tasks_remain_unchecked(tmp_path,
+                                                            monkeypatch):
+    plan_path = tmp_path / "PLAN.md"
+    loop.write_plan(plan_path, "", ["a", "b", "c"])
+    idx = types.SimpleNamespace(root=tmp_path)
+    monkeypatch.setattr(
+        loop, "run_task",
+        lambda *a, **k: loop.TaskResult([_edit_ok()], "done", True,
+                                        ["x.py"], idx))
+    code = loop.run_loop(tmp_path, _cfg(), None, idx, plan_path, apply=True,
+                         max_tasks=2)
+    assert code == 1                          # 'c' left unchecked -> not clean
+    assert "- [ ] c" in plan_path.read_text(encoding="utf-8")
+
+
+def test_reopen_failed_reopens_only_failed_boxes(tmp_path):
+    plan_path = tmp_path / "PLAN.md"
+    loop.write_plan(plan_path, "goal", ["a", "b", "c"])
+    loop.mark_done(plan_path, "a")
+    loop.mark_failed(plan_path, "b")
+    assert loop.reopen_failed(plan_path) == 1
+    lines = plan_path.read_text(encoding="utf-8").splitlines()
+    assert any(ln.strip() == "- [x] a" for ln in lines)
+    assert any(ln.strip() == "- [ ] b" for ln in lines)
+    assert any(ln.strip() == "- [ ] c" for ln in lines)
+
+
+# --------------------------------------------------------------------------- #
+# WP-8420: TUI-02 / TUI-05 -- filter filler + redundant create tasks.
+# --------------------------------------------------------------------------- #
+
+def test_planner_filters_verification_only_filler():
+    from pedacito.loop.planner import _filter_fresh_plan_titles
+
+    titles = ["Create the parser", "Verify everything works",
+              "run tests to confirm the parser"]
+    out = _filter_fresh_plan_titles(titles, "build a tool", None)
+    assert out == ["Create the parser"]
+
+
+def test_planner_keeps_verify_tasks_when_nothing_else_remains():
+    from pedacito.loop.planner import _filter_fresh_plan_titles
+
+    titles = ["Verify the spawn schedule", "Verify frog growth by pixels"]
+    assert _filter_fresh_plan_titles(titles, "six checks", None) == titles
+
+
+def test_planner_skips_redundant_create_tasks(tmp_path):
+    from pedacito.loop.planner import _filter_fresh_plan_titles
+
+    (tmp_path / "package.json").write_text(
+        '{"scripts": {"test": "node --test"}}\n', encoding="utf-8")
+    (tmp_path / "index.html").write_text("<html><body>hi</body></html>\n",
+                                         encoding="utf-8")
+    (tmp_path / "styles.css").write_text("body { color: red; }\n",
+                                         encoding="utf-8")
+    titles = ["Create package.json with the scripts",
+              "Create index.html with the hero", "Create styles.css",
+              "Implement the app.js logic"]
+    out = _filter_fresh_plan_titles(titles, "build a website", tmp_path)
+    assert "Implement the app.js logic" in out
+    assert not any("package.json" in t for t in out)
+    assert not any("index.html" in t for t in out)
+    assert not any("styles.css" in t for t in out)
+
+
+def test_planner_keeps_create_task_when_the_goal_names_the_file(tmp_path):
+    from pedacito.loop.planner import _filter_fresh_plan_titles
+
+    (tmp_path / "styles.css").write_text("body { color: red; }\n",
+                                         encoding="utf-8")
+    titles = ["Create styles.css with a dark theme"]
+    out = _filter_fresh_plan_titles(
+        titles, "restyle the landing page styles.css", tmp_path)
+    assert out == titles
+
+
+# --------------------------------------------------------------------------- #
+# WP-8420: TUI-03 / CLI-04 -- grant a declared test command inside /auto!.
+# --------------------------------------------------------------------------- #
+
+def test_auto_grant_declared_test_command(tmp_path):
+    (tmp_path / "package.json").write_text(
+        '{"scripts": {"test": "node --test"}}\n', encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.test.js").write_text(
+        "const test = require('node:test');\n", encoding="utf-8")
+    cfg = _cfg()
+    assert loop.grant_auto_test_command(tmp_path, cfg) == "npm test"
+    assert cfg.test_command == "npm test"
+    assert cfg.verify_tests is True
+
+
+def test_auto_grant_skips_without_test_files(tmp_path):
+    (tmp_path / "package.json").write_text(
+        '{"scripts": {"test": "node --test"}}\n', encoding="utf-8")
+    cfg = _cfg()
+    assert loop.grant_auto_test_command(tmp_path, cfg) == ""
+    assert not (getattr(cfg, "test_command", "") or "").strip()
+
+
+def test_auto_grant_never_overrides_an_explicit_test_command(tmp_path):
+    (tmp_path / "package.json").write_text(
+        '{"scripts": {"test": "node --test"}}\n', encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.test.js").write_text("// test\n",
+                                                  encoding="utf-8")
+    cfg = _cfg()
+    cfg.test_command = "pytest -q"
+    assert loop.grant_auto_test_command(tmp_path, cfg) == ""
+    assert cfg.test_command == "pytest -q"
+
+
+# --------------------------------------------------------------------------- #
+# WP-8420: CLI-05 / CLI-14 -- non-zero exit on a partial batch / RED verify.
+# --------------------------------------------------------------------------- #
+
+def test_strict_task_error_flags_a_partial_batch_by_default():
+    from types import SimpleNamespace
+
+    from pedacito.cli import _strict_task_error
+
+    ok = types.SimpleNamespace(ok=True, file="a.py", message="applied")
+    bad = types.SimpleNamespace(ok=False, file="b.py", message="not found")
+    tr = types.SimpleNamespace(results=[ok, bad], tests_ok=None,
+                               tests_preexisting_only=False)
+    assert "1 of 2 edit block(s) failed" in _strict_task_error(
+        SimpleNamespace(strict=False, allow_red=False), tr)
+    # --allow-red softens the new default
+    assert _strict_task_error(
+        SimpleNamespace(strict=False, allow_red=True), tr) == ""
+    # a bare namespace (no allow_red attr) keeps the historical --strict-only
+    # behaviour so older unit tests are unaffected
+    assert _strict_task_error(SimpleNamespace(strict=False), tr) == ""
+
+
+def test_strict_task_error_flags_a_red_verify_cmd():
+    from types import SimpleNamespace
+
+    from pedacito.cli import _strict_task_error
+
+    tr = types.SimpleNamespace(results=[], tests_ok=None,
+                               tests_preexisting_only=False, _verify_red=True)
+    assert "verification failed" in _strict_task_error(
+        SimpleNamespace(strict=False, allow_red=False), tr)
+    assert _strict_task_error(
+        SimpleNamespace(strict=False, allow_red=True), tr) == ""
+    assert _strict_task_error(SimpleNamespace(strict=False), tr) == ""
+
+
+# --------------------------------------------------------------------------- #
+# WP-8420: TUI-10 -- /goal prints a clear message on a headless denial.
+# --------------------------------------------------------------------------- #
+
+def test_headless_goal_denial_prints_a_clear_message(tmp_path, monkeypatch):
+    from pedacito import policy as policy_mod
+
+    deny = types.SimpleNamespace(decision="deny", reason="test deny")
+    monkeypatch.setattr(
+        policy_mod, "PolicyEngine",
+        lambda *a, **k: types.SimpleNamespace(
+            evaluate_escalation=lambda **kw: deny))
+    session = _tui(tmp_path)
+    session._last_route = "ask"
+    try:
+        session.run_goal("make the tests pass")
+    finally:
+        session.close()
+    joined = "\n".join(line for _kind, line in session.transcript)
+    assert "mode_escalation denied in headless mode" in joined
+
+
+# --------------------------------------------------------------------------- #
+# WP-8420: TUI-11 -- a killed `pdc ask` releases its run lock.
+# --------------------------------------------------------------------------- #
+
+def test_ask_signal_handler_releases_the_lock(tmp_path):
+    from pedacito.cli import cmd_run
+
+    workspace.acquire_lock(tmp_path)
+    assert workspace._DEFAULT_LOCK_MANAGER.is_locked(tmp_path)
+    try:
+        cmd_run._ASK_LOCK_ROOTS.append(tmp_path)
+        with pytest.raises(KeyboardInterrupt):
+            cmd_run._ask_signal_handler(signal.SIGTERM, None)
+    finally:
+        cmd_run._ASK_LOCK_ROOTS[:] = [
+            r for r in cmd_run._ASK_LOCK_ROOTS if str(r) != str(tmp_path)]
+    assert not workspace._DEFAULT_LOCK_MANAGER.is_locked(tmp_path)
+    assert not workspace._lock_path(tmp_path).exists()
+
+
+# --------------------------------------------------------------------------- #
+# WP-8420: CFG-02 follow-up -- universal default says "default", not "explicit".
+# --------------------------------------------------------------------------- #
+
+def test_stale_pin_warning_says_default_for_a_universal_pin():
+    from pedacito import modelcard
+
+    cfg = _cfg()
+    cfg.context_tokens = 8192
+    cfg.reserve_tokens = 7680
+    cfg.sources["context_tokens"] = "user config"
+    warn = modelcard.stale_context_pin_warning(cfg, 0)
+    assert "default context_tokens (8192)" in warn
+    assert "explicit context_tokens" not in warn
+
+
+def test_stale_pin_warning_says_explicit_for_a_config_pin():
+    from pedacito import modelcard
+
+    cfg = _cfg()
+    cfg.context_tokens = 8192
+    cfg.reserve_tokens = 7680
+    cfg.sources["context_tokens"] = "config file (x)"
+    warn = modelcard.stale_context_pin_warning(cfg, 0)
+    assert "explicit context_tokens (8192)" in warn

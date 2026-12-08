@@ -38,6 +38,7 @@ from .planner import (
     mark_unverified,
     next_task,
     read_plan,
+    reopen_failed,
 )
 from .repair import (
     _injected_lessons,
@@ -271,6 +272,14 @@ class RunCoordinator:
         validate_plan = self.validate_plan
         pinned = self.pinned
 
+        # TUI-01/P3-01: a multi-file scaffold build (complex `new` / GUI
+        # `/api/new`) hands the loop an `answer_system`; a single failed file
+        # must not abort the whole build, so it keeps going past failures and
+        # relies on the bounded final repair pass (and the non-zero exit when
+        # tasks remain) instead of halting on task one.
+        scaffold_build = bool(answer_system)
+        if scaffold_build:
+            stop_on_fail = False
         import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
 
         if getattr(cfg, "safe_mode", False):
@@ -321,6 +330,12 @@ class RunCoordinator:
         done = 0
         failed = 0
         strict_bad = False
+        # TUI-01/P3-01: a bounded final repair pass re-attempts the tasks a
+        # scaffold build left marked [!]. Capped by the configured repair
+        # rounds (never more than one extra shot per failed task). A plain
+        # keep-going run (stop_on_fail=False) keeps its existing
+        # record-and-continue behaviour without a re-attempt.
+        final_repairs_left = max(1, repair_rounds) if scaffold_build else 0
         # Tasks that ticked done with SOME of their blocks not applied: each is
         # reported at the moment it happens and in the finish line -- a partial
         # edit is by design, silence about it was the defect.
@@ -641,6 +656,23 @@ class RunCoordinator:
                 break
             nxt = _loop_attr("next_task", next_task)(_loop_attr("read_plan", read_plan)(plan_path))
             if nxt is None:
+                # TUI-01/P3-01: a scaffold build that still has failed tasks
+                # gets a bounded final repair pass -- reopen the [!] boxes and
+                # re-attempt them once, instead of leaving the build half-done.
+                if (final_repairs_left > 0 and failed and max_tasks == 0
+                        and not _loop_attr("_cancel_requested",
+                                           _cancel_requested)(cfg, client)):
+                    final_repairs_left -= 1
+                    reopened = _loop_attr("reopen_failed", reopen_failed)(
+                        plan_path, notify=plan_changed)
+                    if reopened:
+                        print(f"\n[final repair pass: re-attempting "
+                              f"{reopened} failed task(s)]", file=sys.stderr)
+                        workspace.log_event(
+                            root, f"final repair pass: reopening {reopened} "
+                                  "failed task(s) for one more attempt", "WARN")
+                        failed = 0
+                        continue
                 if failed:
                     # Nothing unchecked is left, but the plan is NOT finished in
                     # the sense a reader assumes: --keep-going ran past failures,
@@ -1714,7 +1746,10 @@ class RunCoordinator:
         # Exit-code contract is unchanged (BUG-008 surfaces the unverified count in
         # the summary, not a new default failure): --strict already exits 1 via
         # strict_bad; without it a red gate stays exit 0 but is labelled UNVERIFIED.
-        return 0 if failed == 0 and not strict_bad else 1
+        # TUI-01/P3-01: a run that leaves tasks UNCHECKED (a cap, a time limit, or
+        # a hard stop) is not a clean finish either -- exit non-zero so a caller
+        # that watched for a "success" verdict cannot mistake stubs for done.
+        return 0 if failed == 0 and not strict_bad and remaining == 0 else 1
 
 
 def run_loop(root: Path, cfg, client, idx, plan_path: Path, *,

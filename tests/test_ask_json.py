@@ -257,11 +257,23 @@ def test_ask_json_dry_run_reports_no_applied_changes(project, cfg_file,
     assert "LIMIT = 10" in (project / "app.py").read_text(encoding="utf-8")
 
 
-def test_verify_cmd_failure_marks_ok_false_but_keeps_exit_code(
+def test_verify_cmd_failure_marks_ok_false_and_exits_nonzero(
         project, cfg_file, monkeypatch, capsys):
+    # CLI-14: a RED --verify-cmd is a process failure by default now.
     code = _run(project, cfg_file, monkeypatch, "--apply", "--json",
                 "--verify-cmd", "false")
-    assert code == 0                      # exit semantics are unchanged
+    assert code == 1
+    obj = _one_object(capsys.readouterr().out)
+    assert obj["verify_passed"] is False
+    assert obj["ok"] is False
+
+
+def test_verify_cmd_failure_exits_zero_with_allow_red(
+        project, cfg_file, monkeypatch, capsys):
+    # --allow-red reports the RED check but does not fail the process.
+    code = _run(project, cfg_file, monkeypatch, "--apply", "--json",
+                "--verify-cmd", "false", "--allow-red")
+    assert code == 0
     obj = _one_object(capsys.readouterr().out)
     assert obj["verify_passed"] is False
     assert obj["ok"] is False
