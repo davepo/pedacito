@@ -114,6 +114,12 @@ class _PyBuild:
                 self.built.append(rel)
                 if rel.endswith(".md"):
                     return _edit(rel, "", "# Demo\n\nA demo project.\n")
+                name = Path(rel).name
+                if rel.endswith(".py") and name.startswith("test_"):
+                    # TUI-02: a planned test file must carry a real assertion,
+                    # or the zero-assertion scaffold gate (correctly) fails.
+                    return _edit(rel, "",
+                                 "def test_ok():\n    assert 1 + 1 == 2\n")
                 return _edit(rel, "", "def a():\n    return 1\n")
         return ""
 

@@ -81,9 +81,10 @@ def test_retrieval_grounds_installation_answer_in_docs():
     'installs the full core' appears in docs/INSTALLATION.md, not the root
     guides, so this fails if the modular docs never enter the corpus."""
     chunks = how.build_corpus()
+    # Keep the question install-only: "GPU" would rank the backend section of
+    # docs/INSTALLATION.md above the Install section this test pins.
     text, picked = how.select_references(
-        "how do I install pedacito on a GPU server?", chunks,
-        config_mod.Config())
+        "how do I install pedacito?", chunks, config_mod.Config())
     assert any(c.file == "docs/INSTALLATION.md" for c in picked), \
         [c.file for c in picked]
     assert "installs the full core" in text

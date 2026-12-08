@@ -1561,6 +1561,7 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `kv_cache_bytes_per_token` | `0` | Measured KV-cache bytes per token. `0` = estimate from the model size. A non-zero value bypasses both the size proxy and the quantization adjustment. |
 | `auto_fit` | `true` | Fit every token budget to the real context window before each run: shrink oversized budgets and grow them when there is room. |
 | `auto_detect_context` | `true` | Probe the server for its configured context length and use it in place of `context_tokens`, unless you set that key explicitly. `false` trusts your file verbatim. |
+| `auto_clamp_context` | `false` | Opt-in: when an explicit `context_tokens` pin exceeds what the local VRAM estimate can hold by more than 2x, lower the effective window for this run only. `config.toml` is never rewritten, so the pin is not lost. |
 | `sampler` | `{}` | Extra sampler parameters (`top_k`, `min_p`, `repeat_penalty`, `seed`, `stop`, ...) merged verbatim into every `/chat/completions` body. `model`, `messages` and `stream` cannot be overridden. |
 | `thinking_suffix` | `""` | Soft switch appended to the last message, such as `/no_think`. Empty = automatic (`/no_think` for Qwen3 and SmolLM3 only). |
 | `reasoning_effort` | `"default"` | `default` sends no field. `off`, `minimal`, `low`, `medium`, `high` and `max` are forwarded as `reasoning_effort` on models that expose it; the effective level never exceeds `max_effort_level`. |
