@@ -294,15 +294,29 @@ def _is_overly_broad(p: Path) -> bool:
 # credential dirs/files in SECRET_DIRS / SECRET_FILES (checked separately).
 _DENYLISTED_SYSTEM_DIRS = (
     "/usr", "/bin", "/sbin", "/boot", "/System", "/Library", "/Applications",
+    "/etc/sudoers.d", "/etc/pam.d", "/etc/cron.d", "/etc/cron.daily",
+    "/etc/cron.hourly", "/etc/cron.weekly", "/etc/cron.monthly",
     "C:/Windows", "C:/Program Files", "C:/Program Files (x86)",
 )
-_DENYLISTED_SYSTEM_FILES = ("/etc/sudoers", "/etc/passwd", "/etc/shadow")
+_DENYLISTED_SYSTEM_FILES = (
+    "/etc/sudoers", "/etc/passwd", "/etc/shadow", "/etc/crontab",
+    "/etc/ld.so.preload", "/etc/environment",
+)
 _SHELL_PROFILE_FILES = (
     ".bashrc", ".bash_profile", ".zshrc", ".profile", ".zprofile",
     ".config/fish/config.fish",
     "Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
     "Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
 )
+
+
+def _system_path_aliases(s: str) -> tuple[str, ...]:
+    """The path plus its macOS `/private`-prefixed alias: `/etc` is a symlink to
+    `/private/etc`, so `/etc/sudoers` resolves to `/private/etc/sudoers` and the
+    local defense-in-depth denylist must block both spellings on every OS."""
+    if s == "/etc" or s.startswith("/etc/"):
+        return (s, "/private" + s)
+    return (s,)
 
 
 def _is_denylisted(p: Path) -> bool:
@@ -322,15 +336,17 @@ def _is_denylisted(p: Path) -> bool:
         if p == (home / rel):
             return True
     for s in _DENYLISTED_SYSTEM_DIRS:
-        d = Path(s)
-        try:
-            if p == d or _under(p, d):
-                return True
-        except (OSError, ValueError):
-            pass
+        for alias in _system_path_aliases(s):
+            d = Path(alias)
+            try:
+                if p == d or _under(p, d):
+                    return True
+            except (OSError, ValueError):
+                pass
     for s in _DENYLISTED_SYSTEM_FILES:
-        if p == Path(s):
-            return True
+        for alias in _system_path_aliases(s):
+            if p == Path(alias):
+                return True
     for rel in _SHELL_PROFILE_FILES:
         if p == (home / rel):
             return True
@@ -386,6 +402,11 @@ def _sanitize_dynamic_rw_paths(paths) -> list[Path]:
         if not text:
             continue
         p = Path(text).expanduser()
+        # Judge the RAW spelling before resolving it: on macOS `/etc/sudoers`
+        # resolves to `/private/etc/sudoers`, and on Windows `Path("/usr")
+        # .resolve()` becomes `C:\usr`; the raw spelling must be checked on
+        # every OS (mirrors `tools.write._collect_approved_external_write_roots`).
+        _check_dynamic_rw_path(p)        # raises on broad/denylisted
         try:
             p = p.resolve()
         except (OSError, RuntimeError, ValueError):

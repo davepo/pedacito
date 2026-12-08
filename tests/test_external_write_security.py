@@ -475,6 +475,39 @@ def test_host_denylist_allows_ordinary_paths(tmp_path):
         assert not security.is_host_denylisted(p)[0]
 
 
+def test_host_denylist_blocks_private_etc_alias_on_every_platform():
+    # On macOS `/etc` is a symlink to `/private/etc`, so `Path("/etc/sudoers")
+    # .resolve()` yields `/private/etc/sudoers`. Both spellings must be blocked
+    # on EVERY platform (the alias is a pure string comparison, never a
+    # filesystem resolution).
+    for p in (
+        "/private/etc/sudoers",
+        "/private/etc/sudoers.d/local",
+        "/private/etc/passwd",
+        "/private/etc/cron.d/evil",
+    ):
+        blocked, reason = security.is_host_denylisted(p)
+        assert blocked, f"{p!r} was not denylisted"
+        assert reason
+    # And the plain `/etc/...` spelling is still blocked.
+    for p in ("/etc/sudoers", "/etc/sudoers.d/local", "/etc/passwd",
+              "/etc/cron.d/evil"):
+        assert security.is_host_denylisted(p)[0], f"{p!r} was not denylisted"
+
+
+def test_select_command_external_rw_paths_blocks_private_etc_alias(tmp_path):
+    # The `/private/etc/...` alias must never be returned as a dynamic
+    # bind-mount root, even when it is passed as an approved root directly.
+    for target in (
+        "/private/etc/sudoers",
+        "/private/etc/sudoers.d/local",
+        "/private/etc/passwd",
+        "/private/etc/cron.d/evil",
+    ):
+        assert security.select_command_external_rw_paths(
+            ["cat", target], (Path(target),), cwd=tmp_path) == ()
+
+
 def test_external_always_allow_blocked_combines_broad_and_denylist():
     assert security.is_external_always_allow_blocked("/")[0]
     assert security.is_external_always_allow_blocked(Path.home())[0]
