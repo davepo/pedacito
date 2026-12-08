@@ -47,7 +47,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # function words ("this", "write", "a") do not smear the classification.
 # --------------------------------------------------------------------------- #
 
-_EMBED_DIM = 64
+_EMBED_DIM = 384
 
 
 def _token_vector(token: str) -> list[float]:
@@ -83,7 +83,12 @@ def _embed_text(text: str) -> list[float]:
         weight = _idf(token)
         for i, value in enumerate(_token_vector(token)):
             vec[i] += weight * value
-    return vec
+    # The real model2vec `StaticModel` returns L2-normalized embeddings, so a
+    # long phrase is not automatically "louder" than a short one. Normalizing
+    # here keeps the mock's phrase geometry faithful (and its centroids stable
+    # as the prototype corpus grows).
+    norm = math.sqrt(sum(value * value for value in vec))
+    return [value / norm for value in vec] if norm else vec
 
 
 class _FakeStaticModel:
@@ -214,6 +219,37 @@ def test_route_chat_classifies_en_and_es(monkeypatch, prompt, expected):
     assert result.fallback_reason == ""
     assert set(result.scores) == {"ask", "task", "auto", "plan", "how"}
     assert sum(result.scores.values()) == pytest.approx(1.0, abs=1e-6)
+
+
+# RTR-01: concrete feature/level/component additions ("add a third floor with
+# dart traps") are edit requests. Without dedicated bilingual prototypes the
+# real model2vec routed them to `plan`/`auto` at ~0.43-0.47, below the 0.65
+# threshold, and the heuristic fallback then chose `plan`.
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "Add a third floor with dart traps and two pressure plates",
+        "Agrega un tercer piso con trampas de dardos y dos placas de presión",
+        "Add a new enemy type and weapon pickup",
+        "Agrega un nuevo tipo de enemigo y objeto",
+        "Implement a new level with moving platforms",
+        "Implementa un nuevo nivel con plataformas móviles",
+    ],
+)
+def test_route_chat_concrete_feature_additions_are_tasks(monkeypatch, prompt):
+    _install_fake_model2vec(monkeypatch)
+    result = _router().route_chat(prompt)
+    assert result.route == "task"
+    assert result.fallback_reason == ""
+
+
+def test_task_prototypes_cover_concrete_feature_additions():
+    """Guard the RTR-01 prototypes (bilingual) against accidental removal."""
+    task = " | ".join(semantic_router._CHAT_PROTOTYPES["task"])
+    for phrase in ("third floor", "tercer piso", "dart traps", "trampas de dardos",
+                   "new enemy", "nuevo tipo de enemigo", "moving platforms",
+                   "plataformas móviles", "new component", "nuevo componente"):
+        assert phrase in task
 
 
 # --------------------------------------------------------------------------- #

@@ -97,7 +97,13 @@ def _tier_body(body: dict, size_bytes: int) -> dict:
 def list_profiles(cfg) -> list[dict]:
     """One record per profile, in config order: identity plus the card-derived
     score. The card is matched on (base_url, model), exactly as `calibrate`
-    keys it."""
+    keys it.
+
+    CFG-03: an image-generator profile has no text harness score or text tier.
+    It is tagged ``is_image``, its tier reads ``image`` and its ``fit`` stays
+    ``None`` so it never enters the text-LLM ranking as a bogus 10.00.
+    """
+    from . import imagegen
     from . import roles
     from .config import _guess_tier, hardware_context_tokens
     from .evalrun import eval_reports as _eval_reports
@@ -112,6 +118,10 @@ def list_profiles(cfg) -> list[dict]:
         rep = reports.get(key) if model else None
         card = cards.get(key) if model else None
         size_bytes = _profile_size_bytes(body, card)
+        try:
+            is_image = bool(imagegen.profile_is_image_model(cfg, name))
+        except Exception:
+            is_image = False
         # CFG-01: prefer the tier `calibrate` inferred from the file size
         # (persisted on the card), else let `_guess_tier` use that same size.
         card_tier = ""
@@ -122,22 +132,26 @@ def list_profiles(cfg) -> list[dict]:
             "name": name,
             "model": model,
             "server": base_url,
-            "tier": (body.get("tier") or card_tier
-                     or _guess_tier(name, _tier_body(body, size_bytes)) or ""),
+            "tier": ("image" if is_image else
+                     (body.get("tier") or card_tier
+                      or _guess_tier(name, _tier_body(body, size_bytes)) or "")),
             "active": name == cfg.active_profile,
             "specialties": roles.specialties_for(cfg, name),
             # Badge metadata: endpoint-based hosted-ness (routing's rule,
             # not the name-heuristic tier) plus the raw card's calibration
             # stamp, so an expired card still reads as stale, not absent.
             "is_hosted": roles.profile_is_hosted(cfg, name),
+            "is_image": is_image,
         }
         rec["eval"] = (rep.get("summary") or {}).get("pass_rate") \
             if isinstance(rep, dict) else None
         if isinstance(card, dict):
             measured = card.get("measured") or {}
-            rec["fit"] = measured.get("overall")
-            rec["spread"] = _spread(measured)
-            rec["tok_per_s"] = measured.get("tok_per_s")
+            # CFG-03: an image card's "overall" is an image-quality score, not
+            # a text harness fit; it must not surface as 10.00 in the ranking.
+            rec["fit"] = None if is_image else measured.get("overall")
+            rec["spread"] = None if is_image else _spread(measured)
+            rec["tok_per_s"] = None if is_image else measured.get("tok_per_s")
             rec["repeats"] = card.get("repeats", 1)
             rec["size_bytes"] = size_bytes or None
             age = (time.time() - float(card.get("ts", 0))) / 86400
@@ -227,7 +241,12 @@ def _is_local(rec: dict) -> bool:
 
 def _score(rec: dict):
     """The ranking score: the eval pass rate when a report exists, else the
-    card's overall harness-fit. Eval evidence is the strongest signal."""
+    card's overall harness-fit. Eval evidence is the strongest signal.
+
+    CFG-03: an image-generator profile has no text harness fit, so it never
+    enters the text-LLM ranking (its card score is on another scale)."""
+    if rec.get("is_image"):
+        return None
     if rec.get("eval") is not None:
         return rec["eval"]
     return rec.get("fit")
@@ -355,9 +374,13 @@ def render(profiles: list[dict], recommend_rows=None) -> str:
         "tok_s", "context", "status"))
     rows = []
     for p in profiles:
-        fit = f"{p['fit']:.2f}" if p.get("fit") is not None else "-"
-        if p.get("spread"):
-            fit += f" +-{p['spread']:.2f}"
+        if p.get("is_image"):
+            # CFG-03: an image profile's card score is not a harness fit.
+            fit = "n/a"
+        else:
+            fit = f"{p['fit']:.2f}" if p.get("fit") is not None else "-"
+            if p.get("spread"):
+                fit += f" +-{p['spread']:.2f}"
         ev = f"{p['eval']:.0%}" if p.get("eval") is not None else "-"
         tok = f"{p['tok_per_s']:.0f}" if p.get("tok_per_s") is not None else "-"
         ctx = (f"{p['context_fits'] / 1000:.0f}k"
