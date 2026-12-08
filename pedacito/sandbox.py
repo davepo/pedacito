@@ -452,15 +452,14 @@ def _loopback_fallback_note(ports: tuple[int, ...]) -> str:
             "filesystem and secret isolation remain active)")
 
 
-def _win_scope_note(dynamic_rw: list[Path],
-                    ports: tuple[int, ...]) -> str:
+def _win_scope_note(scope: DynamicSandboxScope) -> str:
     recorded = []
-    if dynamic_rw:
+    if scope.extra_rw_paths:
         recorded.append("extra_rw_paths=["
-                        + ", ".join(str(p) for p in dynamic_rw) + "]")
-    if ports:
+                        + ", ".join(str(p) for p in scope.extra_rw_paths) + "]")
+    if scope.allowed_loopback_ports:
         recorded.append("allowed_loopback_ports=["
-                        + ", ".join(str(p) for p in ports) + "]")
+                        + ", ".join(str(p) for p in scope.allowed_loopback_ports) + "]")
     return (" dynamic scope recorded (" + "; ".join(recorded) + "); "
             "win_restricted (Job Object + Low Integrity token) lacks "
             "per-folder/per-port kernel bind-mount filtering without "
@@ -742,6 +741,10 @@ def wrap(
     # exactly like the trusted `sandbox_writable` list in `_bwrap_args`.
     if mode == "read-only":
         dynamic_rw = []
+    scope = DynamicSandboxScope(
+        extra_rw_paths=tuple(dynamic_rw),
+        allowed_loopback_ports=allowed_ports,
+    )
 
     extra = [Path(p).expanduser().resolve()
              for p in (getattr(cfg, "sandbox_writable", ()) or ())
@@ -765,19 +768,21 @@ def wrap(
         # proc.run -> sandbox_win.run_sandboxed (no argv prefix). The dynamic
         # scope is recorded and disclosed honestly: win_restricted has no
         # per-folder/per-port kernel filtering without an AppContainer.
-        if dynamic_rw or allowed_ports:
-            note += _win_scope_note(dynamic_rw, allowed_ports)
+        if scope.extra_rw_paths or scope.allowed_loopback_ports:
+            note += _win_scope_note(scope)
         return argv, note
     if backend == "landlock":
         from . import sandbox_linux
         prefix = sandbox_linux.build_wrapper_argv(
-            argv, root=root, mode=mode, extra_rw=extra + dynamic_rw,
+            argv, root=root, mode=mode,
+            extra_rw=extra + list(scope.extra_rw_paths),
             guarded=GUARDED, network=net,
-            allowed_loopback_ports=allowed_ports if not net else ())
-        if allowed_ports and not net:
-            note += _loopback_note(allowed_ports)
+            allowed_loopback_ports=(scope.allowed_loopback_ports
+                                    if not net else ()))
+        if scope.allowed_loopback_ports and not net:
+            note += _loopback_note(scope.allowed_loopback_ports)
         return prefix, note
-    if backend == "bwrap" and allowed_ports and not net:
+    if backend == "bwrap" and scope.allowed_loopback_ports and not net:
         abi = _landlock_abi()
         if abi >= 4:
             # Chain: bwrap (full filesystem/secret/PID isolation, no
@@ -786,9 +791,11 @@ def wrap(
             # ports. `bwrap` sets no_new_privs, so `landlock_restrict_self`
             # chains cleanly inside it. The note names the filter and that
             # UDP/non-TCP traffic is not filtered.
-            inner = _landlock_net_only_argv(argv, allowed_ports)
-            return _prefix(backend, root, True, extra + dynamic_rw,
-                           mode=mode) + inner, note + _loopback_note(allowed_ports)
+            inner = _landlock_net_only_argv(argv, scope.allowed_loopback_ports)
+            return (_prefix(backend, root, True,
+                            extra + list(scope.extra_rw_paths), mode=mode)
+                    + inner,
+                    note + _loopback_note(scope.allowed_loopback_ports))
         # Landlock ABI < 4 cannot filter individual TCP ports: scoping to only
         # the approved loopback ports is impossible, and omitting `--unshare-net`
         # opens the FULL host network. `sandbox_strict` refuses that widening
@@ -801,7 +808,11 @@ def wrap(
         # Landlock ABI < 4 cannot filter individual TCP ports: keep bwrap's
         # full filesystem/secret isolation, drop `--unshare-net` only for this
         # explicitly approved CAT_LOCAL_SERVICE command, and disclose honestly.
-        prefix = _prefix(backend, root, True, extra + dynamic_rw, mode=mode)
-        return prefix + argv, note + _loopback_fallback_note(allowed_ports)
-    return (_prefix(backend, root, net, extra + dynamic_rw, mode=mode,
-                    allowed_loopback_ports=allowed_ports) + argv, note)
+        prefix = _prefix(backend, root, True,
+                         extra + list(scope.extra_rw_paths), mode=mode)
+        return (prefix + argv,
+                note + _loopback_fallback_note(scope.allowed_loopback_ports))
+    return (_prefix(backend, root, net, extra + list(scope.extra_rw_paths),
+                    mode=mode,
+                    allowed_loopback_ports=scope.allowed_loopback_ports)
+            + argv, note)

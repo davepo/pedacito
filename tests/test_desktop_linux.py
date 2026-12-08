@@ -1,4 +1,4 @@
-"""WP-8304: Linux desktop shell, 3-tier launch ladder, and lazy-import guards.
+"""WP-8304 / WP-8503: Linux desktop shell, 2-tier launch model, and lazy-import guards.
 
 All tests run offline with mocked ``sys.platform``, ``importlib.util.find_spec``,
 and fake window objects so no real GUI toolkit or display server is needed. The
@@ -124,7 +124,7 @@ def _fake_server_runner(monkeypatch):
 
 def test_server_run_emits_clean_linux_fallback_notice_on_stderr(monkeypatch, capsys):
     monkeypatch.setattr(desktop_mod, "launch_desktop", lambda *a, **k: {
-        "tier": 3, "native": False, "opened": False, "blocking": False,
+        "tier": 2, "native": False, "opened": False, "blocking": False,
         "reason": "PySide6 is not installed; install it with "
                   "`pip install \"pedacito[desktop]\"`",
     })
@@ -139,7 +139,7 @@ def test_server_run_emits_clean_linux_fallback_notice_on_stderr(monkeypatch, cap
 
 def test_server_run_reports_clean_launch_error_on_stderr(monkeypatch, capsys):
     monkeypatch.setattr(desktop_mod, "launch_desktop", lambda *a, **k: {
-        "tier": 3, "native": False, "opened": False, "blocking": False,
+        "tier": 2, "native": False, "opened": False, "blocking": False,
         "reason": "RuntimeError: display unavailable",
     })
     _fake_server_runner(monkeypatch)
@@ -150,25 +150,25 @@ def test_server_run_reports_clean_launch_error_on_stderr(monkeypatch, capsys):
     assert "display unavailable" in err
 
 
-def test_server_run_tier2_skips_default_browser(monkeypatch):
+def test_server_run_tier2_opens_default_browser(monkeypatch):
     opened: list[str] = []
     monkeypatch.setattr(desktop_mod, "launch_desktop", lambda *a, **k: {
-        "tier": 2, "native": False, "opened": True, "blocking": False,
-        "reason": "", "browser": "/usr/bin/chromium",
+        "tier": 2, "native": False, "opened": False, "blocking": False,
+        "reason": "PySide6 is not installed",
     })
     _fake_server_runner(monkeypatch)
     monkeypatch.setattr(gui_server.webbrowser, "open",
                         lambda url: opened.append(url))
 
     gui_server.run(port=0, open_browser=True, browser_only=False)
-    # Tier 2 already opened an app-mode browser; webbrowser.open must not fire.
-    assert opened == []
+    assert len(opened) == 1
+    assert opened[0].startswith("http://127.0.0.1:")
 
 
 def test_server_run_tier1_blocks_and_returns(monkeypatch):
     monkeypatch.setattr(desktop_mod, "launch_desktop", lambda *a, **k: {
         "tier": 1, "native": True, "opened": True, "blocking": True,
-        "reason": "", "browser": None,
+        "reason": "",
     })
     _fake_server_runner(monkeypatch)
     # Should return cleanly (no serve_forever loop) when the native window

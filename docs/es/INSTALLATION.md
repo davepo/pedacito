@@ -67,13 +67,17 @@ instalar:
 - `pip install "pedacito[desktop]"` instala las ruedas `PySide6>=6.7` (LGPL)
   para tu plataforma.
 
-`pedacito gui` ejecuta la escalera de lanzamiento de 3 niveles automáticamente:
-el shell nativo cuando `pedacito[desktop]` está instalado, una ventana de
-navegador sin marco `--app=<url>` cuando se detecta un navegador de la familia
-Chromium, o la pestaña del navegador predeterminado en caso contrario.
-`pdc gui --browser` fuerza la interfaz del navegador. El clic derecho
-(Cortar/Copiar/Pegar/Seleccionar todo) funciona de forma nativa en el shell,
-manteniendo desactivadas las DevTools.
+`pedacito gui` ejecuta automáticamente un modelo de lanzamiento limpio de 2 niveles:
+
+- **Nivel 1 (shell de escritorio nativo)**: abre la ventana nativa `PySide6`
+  (`QWebEngineView`) cuando `pedacito[desktop]` está instalado.
+- **Nivel 2 (respaldo en navegador)**: abre el panel de control local en tu
+  navegador predeterminado del sistema (`webbrowser.open`) cuando
+  `pedacito[desktop]` no está instalado o no puede iniciarse, o cuando pasas
+  `pdc gui --browser`.
+
+El clic derecho (Cortar/Copiar/Pegar/Seleccionar todo) funciona de forma nativa
+en el shell de escritorio, manteniendo desactivadas las DevTools.
 
 <details>
 <summary>Instalar desde el código fuente (desarrollo)</summary>

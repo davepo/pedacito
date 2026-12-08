@@ -66,12 +66,16 @@ WebView runtime to install:
 - `pip install "pedacito[desktop]"` installs the `PySide6>=6.7` wheels
   (LGPL) for your platform.
 
-`pedacito gui` runs the 3-tier launch ladder automatically: the native shell
-when `pedacito[desktop]` is installed, a frameless `--app=<url>` browser window
-when a Chromium-family browser is detected, or the default browser tab
-otherwise. `pdc gui --browser` forces the browser GUI. Right-click
-Cut/Copy/Paste/Select All works natively in the shell while keeping DevTools
-disabled.
+`pedacito gui` runs a clean 2-tier launch model automatically:
+
+- **Tier 1 (native desktop shell)** — opens the native `PySide6` (`QWebEngineView`)
+  window when `pedacito[desktop]` is installed.
+- **Tier 2 (browser fallback)** — opens the local control panel in your default
+  system browser (`webbrowser.open`) when `pedacito[desktop]` is absent or fails
+  to start, or when you pass `pdc gui --browser`.
+
+Right-click Cut/Copy/Paste/Select All works natively in the desktop shell while
+keeping DevTools disabled.
 
 <details>
 <summary>Install from source (development)</summary>

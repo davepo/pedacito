@@ -80,8 +80,8 @@ API_RATE_WINDOW_S = 60.0
 # Unambiguous pairing alphabet: no 0/O, 1/I/L.
 _PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
-_ALLOWED_DECISIONS = ("allow", "allow_once", "allow_run", "allow_always",
-                      "allow_project", "deny")
+_ALLOWED_DECISIONS = ("allow", "allow_once", "allow_run", "allow_session",
+                      "allow_always", "allow_project", "deny")
 
 
 class RemoteServerError(RuntimeError):

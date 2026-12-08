@@ -1287,7 +1287,12 @@ def undo_last_run(root, force: bool = False) -> dict:
         # approved external file edit to revert (a broken host-app config).
         try:
             from . import external_backups
-            ext = external_backups.undo_last_external_write(root)
+            pending = [
+                b for b in external_backups.list_external_backups(root)
+                if not b.get("restored")
+            ]
+            ext = (external_backups.undo_last_external_write(root)
+                   if pending else {"ok": False, "external_restored": []})
         except Exception:
             ext = {"ok": False, "external_restored": []}
         if ext.get("ok"):
@@ -1335,10 +1340,14 @@ def undo_last_run(root, force: bool = False) -> dict:
     # step, so a broken host-app config is fixed by the one `/undo`.
     try:
         from . import external_backups
-        ext = external_backups.undo_last_external_write(root)
-        result["external_restored"] = ext.get("external_restored", [])
-        if ext.get("detail") and not ext.get("ok"):
-            result["external_note"] = ext.get("detail")
+        if any(not b.get("restored")
+               for b in external_backups.list_external_backups(root)):
+            ext = external_backups.undo_last_external_write(root)
+            result["external_restored"] = ext.get("external_restored", [])
+            if ext.get("detail") and not ext.get("ok"):
+                result["external_note"] = ext.get("detail")
+        else:
+            result["external_restored"] = []
     except Exception:
         result["external_restored"] = []
     return result

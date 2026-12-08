@@ -700,8 +700,8 @@ def _permission_decide(q, body):
     session_id = str(
         body.get("session_id") or (q.get("session_id") or [""])[0] or ""
     ).strip()
-    if decision not in ("allow_once", "allow_run", "allow_always",
-                        "allow_project", "deny"):
+    if decision not in ("allow_once", "allow_run", "allow_session",
+                        "allow_always", "allow_project", "deny"):
         return 400, {"ok": False, "detail": f"unknown decision {decision!r}"}
     if session_id:
         target = REGISTRY.get(session_id, create=False)

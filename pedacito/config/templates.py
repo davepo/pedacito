@@ -176,10 +176,14 @@ _EXTRA_FIELD_HELP = {
                           "roots); trust-gated (EXEC_FIELDS).",
     "allowed_read_roots": "Read-only external folders the model may read "
                           "(files, directory listings, find and grep) without "
-                          "a per-file prompt; trust-gated (EXEC_FIELDS). "
-                          "Writes, edits, moves and deletes stay confined to "
-                          "the project root, and every read still passes the "
-                          "sensitive-file gate and symlink containment.",
+                          "a per-file prompt. A USER-ONLY setting "
+                          "(USER_ONLY_FIELDS): a project config can never set "
+                          "it (even after `pedacito trust`), and the GUI's "
+                          "Always-Allow answer persists to the user state "
+                          "store instead. Writes, edits, moves and deletes "
+                          "stay outside unless approved via `CAT_EXTERNAL_WRITE` "
+                          "or `allowed_write_roots`, and every read still "
+                          "passes the sensitive-file gate and symlink containment.",
     "allowed_write_roots": "Folders outside the project root the model may "
                            "write to, after diff-gated approval and the hard "
                            "host denylist. A USER-ONLY setting: a project "

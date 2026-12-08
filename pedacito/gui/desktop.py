@@ -7,15 +7,13 @@ inside functions, never at module top level: importing `pedacito`,
 `webview`) into `sys.modules`, so the cold-import budget stays green without the
 extra installed. Availability probes use ``importlib.util.find_spec`` only.
 
-`launch_desktop(...)` runs the 3-tier launch ladder:
+`launch_desktop(...)` runs the 2-tier launch ladder:
 
   * **Tier 1** — `pedacito[desktop]` installed: a native `QMainWindow` +
     `QWebEngineView` shell over the loopback HTTP/SSE GUI (a blocking Qt event
     loop on the caller's thread).
-  * **Tier 2** — no `[desktop]` extra but a Chromium-family browser is found:
-    launch it in frameless app mode ``<browser> --app=<url>`` (`shell=False`).
-  * **Tier 3** — fallback (or an explicit ``--browser``): the default system
-    browser tab (`webbrowser.open`), unchanged from the legacy behaviour.
+  * **Tier 2** — fallback (or an explicit ``--browser``): the default system
+    browser tab (`webbrowser.open` in `pedacito.gui.server`).
 
 The shell preserves the legacy API surface for existing callers:
 `launch`, `desktop_available`, `preflight_desktop`, `last_launch_error`,
@@ -33,11 +31,8 @@ import threading
 import webbrowser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 __all__ = [
-    "find_app_mode_browser",
-    "launch_app_mode",
     "preflight_desktop",
     "desktop_available",
     "last_launch_error",
@@ -116,108 +111,6 @@ def preflight_desktop() -> tuple[bool, str]:
 def last_launch_error() -> str:
     """Concise single-line error from the most recent ``launch()`` failure."""
     return _LAST_LAUNCH_ERROR
-
-
-# --- 3-tier launch ladder: Tier 2 (app-mode browser) ---------------------------
-
-_LINUX_APP_BROWSERS = (
-    "google-chrome", "google-chrome-stable", "chromium",
-    "chromium-browser", "microsoft-edge", "msedge", "brave-browser", "brave",
-)
-
-_MACOS_APP_BROWSERS = (
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-)
-
-# (env var, relative path) pairs resolved against the standard Windows roots.
-_WINDOWS_APP_BROWSERS = (
-    ("PROGRAMFILES", "Google/Chrome/Application/chrome.exe"),
-    ("PROGRAMFILES", "Microsoft/Edge/Application/msedge.exe"),
-    ("PROGRAMFILES(X86)", "Google/Chrome/Application/chrome.exe"),
-    ("PROGRAMFILES(X86)", "Microsoft/Edge/Application/msedge.exe"),
-    ("PROGRAMFILES", "BraveSoftware/Brave-Browser/Application/brave.exe"),
-    ("PROGRAMFILES(X86)", "BraveSoftware/Brave-Browser/Application/brave.exe"),
-    ("LOCALAPPDATA", "Google/Chrome/Application/chrome.exe"),
-    ("LOCALAPPDATA", "Microsoft/Edge/Application/msedge.exe"),
-    ("LOCALAPPDATA", "BraveSoftware/Brave-Browser/Application/brave.exe"),
-)
-
-_WINDOWS_APP_PATH_NAMES = ("msedge", "chrome", "chromium", "brave")
-
-# `--app=<url>` may only ever point at the local GUI: the HTTP server binds a
-# loopback interface, so a non-loopback or non-HTTP URL is refused before a
-# browser process is spawned with it.
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
-
-
-def _is_loopback_url(url: str) -> bool:
-    """True when `url` is an http(s) URL on a loopback host."""
-    try:
-        parts = urlsplit(str(url))
-    except (TypeError, ValueError):
-        return False
-    if parts.scheme.lower() not in _ALLOWED_URL_SCHEMES:
-        return False
-    host = (parts.hostname or "").lower()
-    return host in _LOOPBACK_HOSTS
-
-
-def find_app_mode_browser() -> str | None:
-    """The first detected Chromium-family browser binary for ``--app`` mode.
-
-    Cross-platform and subprocess-free: Linux probes ``$PATH``, macOS checks the
-    standard ``/Applications`` bundles, Windows resolves ``Program Files`` /
-    ``Program Files (x86)`` / ``%LOCALAPPDATA%`` (then ``$PATH``). Returns the
-    binary path or ``None``.
-    """
-    if sys.platform == "win32":
-        for env, rel in _WINDOWS_APP_BROWSERS:
-            base = os.environ.get(env)
-            if not base:
-                continue
-            candidate = os.path.join(base, *rel.split("/"))
-            if os.path.isfile(candidate):
-                return candidate
-        for name in _WINDOWS_APP_PATH_NAMES:
-            found = shutil.which(name)
-            if found:
-                return found
-        return None
-    if sys.platform == "darwin":
-        for candidate in _MACOS_APP_BROWSERS:
-            if os.path.isfile(candidate):
-                return candidate
-        return None
-    for name in _LINUX_APP_BROWSERS:
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
-
-
-def launch_app_mode(url: str, *, browser: str | None = None) -> bool:
-    """Launch `url` in a frameless Chromium-family browser via ``--app=<url>``.
-
-    Uses ``subprocess.Popen(argv, shell=False)``. Returns True when a browser
-    was found and spawned, False otherwise. Never raises.
-    """
-    if not _is_loopback_url(url):
-        return False
-    binary = browser or find_app_mode_browser()
-    if not binary:
-        return False
-    argv = [binary, f"--app={url}"]
-    try:
-        subprocess.Popen(
-            argv, shell=False, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, start_new_session=(os.name == "posix"))
-        return True
-    except Exception:
-        return False
 
 
 # --- drop-path validation ------------------------------------------------------
@@ -1022,16 +915,17 @@ def launch(server: Any, url: str, *, project: str | None = None,
 def launch_desktop(server: Any, url: str, *, project: str | None = None,
                    profile: str | None = None, debug: bool = False,
                    browser_only: bool = False) -> dict:
-    """The 3-tier desktop launch ladder (see the module docstring).
+    """The 2-tier desktop launch ladder (see the module docstring).
 
     Returns structured info::
 
-        {"tier": 1|2|3, "native": bool, "opened": bool, "blocking": bool,
-         "reason": str, "browser": str | None}
+        {"tier": 1|2, "native": bool, "opened": bool, "blocking": bool,
+         "reason": str}
 
     Tier 1 blocks until the window closes and has already shut the server down
-    (``blocking=True``); Tiers 2 and 3 are non-blocking and the caller keeps
-    serving on its own thread. Never raises.
+    (``blocking=True``); Tier 2 is non-blocking and the caller keeps serving on
+    its own thread (opening the default browser unless ``--no-open``). Never
+    raises.
     """
     detail = ""
     if not browser_only:
@@ -1041,15 +935,11 @@ def launch_desktop(server: Any, url: str, *, project: str | None = None,
                             debug=debug)
             if result == "started":
                 return {"tier": 1, "native": True, "opened": True,
-                        "blocking": True, "reason": "", "browser": None}
+                        "blocking": True, "reason": ""}
             detail = last_launch_error() or reason
         else:
             detail = reason
-        binary = find_app_mode_browser()
-        if binary is not None and launch_app_mode(url, browser=binary):
-            return {"tier": 2, "native": False, "opened": True,
-                    "blocking": False, "reason": "", "browser": binary}
     else:
         detail = "explicit --browser"
-    return {"tier": 3, "native": False, "opened": False,
-            "blocking": False, "reason": detail, "browser": None}
+    return {"tier": 2, "native": False, "opened": False,
+            "blocking": False, "reason": detail}
