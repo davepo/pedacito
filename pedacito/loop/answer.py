@@ -173,6 +173,82 @@ Rules:
 _MAX_EDIT_INTENTS = 8
 _INTERNAL_SYMBOLS = {"", "file", "whole file", "*", "(file)", "(whole file)"}
 
+# BUG-008 / WP-8512: symbols that mark whole-file CREATION rather than a
+# definition to edit. The planner emits "" for a new file, but small models
+# write "new file", "create", or "(file)" -- all of which used to be treated
+# as a definition name and failed with "cannot be resolved to a project file".
+_CREATE_SYMBOL_MARKERS = frozenset({
+    "new file", "newfile", "new_file", "new-file", "new", "create",
+    "create file", "createfile", "create_file", "create-file",
+    "(new file)", "(create)", "(file)", "n/a", "none", "file",
+})
+
+# BUG-007 / WP-8512: negative file constraints in the task prompt. These mirror
+# verify.py's hard-deny parsing but add the "only create new files" phrasing
+# and the "never touch existing files" shape (no any/all/every quantifier),
+# because the incremental edit loop and the ordinary apply path must honor the
+# same forbiddance at apply time, before a file is ever written.
+_NO_EXISTING_FILES_RE = re.compile(
+    r"\b(?:do not|don'?t|never|avoid)\s+"
+    r"(?:modify|edit|change|touch|rewrite|alter|delete|remove|rename|move|"
+    r"overwrite|update|write to)\s+"
+    r"(?:any|all|every|each|no|an|the)?\s*"
+    r"(?:existing|current|other|present|pre[- ]existing)\s+files?\b",
+    re.IGNORECASE)
+_ONLY_CREATE_FILES_RE = re.compile(
+    r"\b(?:only|just|merely|solely)\s+(?:create|add|write|make|produce)\s+"
+    r"(?:new|fresh|additional)?\s*files?\b",
+    re.IGNORECASE)
+
+
+def _create_intent(symbol: str) -> bool:
+    """True when an intent's `symbol` marks whole-file creation rather than a
+    definition to edit (BUG-008 / WP-8512)."""
+    s = (symbol or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    return low in _INTERNAL_SYMBOLS or low in _CREATE_SYMBOL_MARKERS
+
+
+def negative_file_scope(task: str):
+    """``(deny_paths, forbids_existing)`` parsed from the task prompt.
+
+    `deny_paths` are the explicit "do not modify <path>" hard-deny paths
+    (reusing ``verify.deny_paths_from_task``). `forbids_existing` is True when
+    the task forbids modifying ANY existing file ("do not modify any existing
+    file", "never touch existing files", or "only create new files"), so only
+    fresh creations are in scope (BUG-007 / WP-8512)."""
+    from ..verify import deny_paths_from_task
+    deny_paths = deny_paths_from_task(task or "")
+    forbids_existing = bool(_NO_EXISTING_FILES_RE.search(task or "")
+                            or _ONLY_CREATE_FILES_RE.search(task or ""))
+    return deny_paths, forbids_existing
+
+
+def forbidden_target_refusal(agent, rel: str, deny_paths: list[str],
+                             forbids_existing: bool,
+                             created_keys: set[str]) -> str | None:
+    """The refusal message when editing `rel` is forbidden by the task's
+    negative file scope, or None when it is allowed (BUG-007 / WP-8512).
+
+    A file named by "do not modify <path>" (exact path or bare basename) is
+    always refused; under a "do not modify any existing file" blanket rule an
+    EXISTING file is refused unless this same task created it (`created_keys`).
+    """
+    rel = fileio.normalise_rel(rel or "")
+    if not rel:
+        return None
+    key = fileio.path_key(rel)
+    deny_keys = {fileio.path_key(p) for p in deny_paths}
+    deny_bases = {p.rsplit("/", 1)[-1].lower() for p in deny_paths}
+    if key in deny_keys or rel.rsplit("/", 1)[-1].lower() in deny_bases:
+        return f"refused: task forbids modifying this file ({rel})"
+    if forbids_existing and key not in created_keys \
+            and (agent.index.root / rel).is_file():
+        return f"refused: task forbids modifying existing files ({rel})"
+    return None
+
 
 def parse_edit_intents(text: str) -> list[dict]:
     """Structured `[{file, symbol, intended_change}]` intents from a reply.
@@ -641,8 +717,7 @@ def resolve_edit_intent(agent, intent: dict):
     if not rel and raw_file:
         cand = fileio.normalise_rel(raw_file)
         if cand and ((agent.index.root / cand).exists()
-                     or not symbol
-                     or symbol.lower() in _INTERNAL_SYMBOLS):
+                     or _create_intent(symbol)):
             rel = cand
     if not rel and symbol:
         hits = agent.index.find_symbol(symbol)
@@ -655,8 +730,22 @@ def resolve_edit_intent(agent, intent: dict):
             f"edit intent cannot be resolved to a project file "
             f"(file={raw_file!r}, symbol={symbol!r})")
 
+    # BUG-008: a create intent still must resolve to a safe, project-contained,
+    # non-binary path -- an escaping/absolute path or a binary asset is refused
+    # here, before any hunk is prompted for or applied.
+    if _create_intent(symbol):
+        from .. import security as security_mod
+        from ..edits import binary_asset_text_refusal as _binary_refusal
+        try:
+            security_mod.resolve_safe_path(agent.index.root, rel)
+        except security_mod.SecurityError as exc:
+            return None, Result(False, rel, f"refused: {exc}")
+        refusal = _binary_refusal(rel)
+        if refusal:
+            return None, Result(False, rel, refusal)
+
     path = agent.index.root / rel
-    if not symbol or symbol.lower() in _INTERNAL_SYMBOLS:
+    if _create_intent(symbol):
         if path.is_file():
             try:
                 lines = fileio.read_lines(path)
@@ -1003,6 +1092,19 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
     full_answer = max(512, int(getattr(agent.cfg, "max_tokens_answer",
                                        40000) or 40000))
     total = len(intents)
+    # BUG-007 / WP-8512: negative file constraints from the task forbid editing
+    # pre-existing files (a blanket rule) or named deny paths. Refused before
+    # any hunk is prompted for or written; `created_keys` grows with each file
+    # THIS task creates, so a later micro-step in the same task may still edit
+    # it under a "do not modify any existing file" rule.
+    deny_paths, forbids_existing = negative_file_scope(task)
+    # `created_keys` is shared with `agent._task_created_keys` so the per-hunk
+    # `apply_once` gate (which reads `cfg._task_text`, set during gather) also
+    # knows which files THIS task created and does not re-refuse them.
+    created_keys = getattr(agent, "_task_created_keys", None)
+    if created_keys is None:
+        created_keys = set()
+        agent._task_created_keys = created_keys
     # BUG-304: distinct intents can resolve to the SAME target -- three
     # describe() titles that are not definitions each fall back to the
     # whole file. Re-asking a target an earlier hunk already wrote burns
@@ -1029,6 +1131,21 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
             continue
         rel = target["file"]
         symbol = target["symbol"]
+        # BUG-007 / WP-8512: honor negative file constraints BEFORE prompting
+        # or applying anything for this target.
+        refusal = forbidden_target_refusal(
+            agent, rel, deny_paths, forbids_existing, created_keys)
+        if refusal:
+            results_all.append(Result(False, rel, refusal))
+            receipts.append(agent._incremental_receipt(
+                rel, symbol, False, refusal[:120]))
+            agent._emit("incremental_edit", target=n, of=total, ok=False,
+                        reason=refusal[:160])
+            if verbose:
+                print(f"  [incremental {n}/{total}: {rel}:"
+                      f"{symbol or '(file)'} refused -- {refusal[:120]}]",
+                      file=sys.stderr)
+            continue
         target_key = (fileio.path_key(rel), fileio.path_key(symbol))
         if target_key in applied_targets:
             receipt = agent._incremental_receipt(rel, symbol, True)
@@ -1191,6 +1308,11 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
             results_all.extend(applied)
             findings_all.extend(hunk_findings)
             applied_targets.add(target_key)
+            if target.get("end", 0) == 0:
+                # This hunk CREATED a new file: register it so a later
+                # micro-step in the same task may still edit it under a
+                # "do not modify any existing file" blanket rule.
+                created_keys.add(fileio.path_key(rel))
             try:
                 from .. import index as index_mod
                 index_mod.reindex_file(agent.index, rel, agent.cfg,
@@ -2744,6 +2866,23 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
                     False, f, "refused: this file has unresolved git merge "
                               "conflicts; resolve them first"))
             edits = [e for e in edits if e not in blocked]
+    # BUG-007 / WP-8512: negative file constraints ("do not modify any existing
+    # file" / "do not modify <path>") gate the ordinary answer path too, before
+    # `apply_edits`/`apply_edits_atomic` is ever called. A dry run filters the
+    # same way, so a preflight sees exactly what the write would refuse.
+    deny_paths, forbids_existing = negative_file_scope(
+        str(getattr(agent.cfg, "_task_text", "") or ""))
+    if deny_paths or forbids_existing:
+        created = getattr(agent, "_task_created_keys", None) or set()
+        kept_edits: list = []
+        for e in edits:
+            refusal = forbidden_target_refusal(
+                agent, e.file, deny_paths, forbids_existing, created)
+            if refusal:
+                failed.append(Result(False, e.file, refusal))
+            else:
+                kept_edits.append(e)
+        edits = kept_edits
     if edits and not dry_run and atomic_edits_enabled(agent.cfg):
         # Staged all-or-nothing transaction (WP-4105C): every candidate is
         # validated and snapshotted to a durable WAL before the first

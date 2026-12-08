@@ -308,8 +308,9 @@ def test_parse_gate_verdict_json_and_text():
 
     assert parse_gate_verdict("approved").verdict == "approved"
     assert parse_gate_verdict("repair it").verdict == "needs_repair"
-    # Fail closed on an unparseable verdict.
-    assert parse_gate_verdict("gibberish").verdict == "rejected"
+    # Fail closed on an unparseable verdict: BUG-006 requires request_changes,
+    # never approved.
+    assert parse_gate_verdict("gibberish").verdict == "request_changes"
     assert isinstance(parse_gate_verdict({}), GateDecision)
 
 

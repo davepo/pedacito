@@ -28,7 +28,12 @@ from ..diagnostics import (
 )
 from ..errors import LLMError, RunCancelledError
 from ..routing import _is_local_server, _native_transport, cost_route, requests
-from ..streaming import _StreamLoopGuard, _StreamThinkSplitter, _STREAM_LIVE_BUFFER
+from ..streaming import (
+    _STREAM_LIVE_BUFFER,
+    _StreamLoopGuard,
+    _StreamThinkSplitter,
+    strip_trailing_stop_token_spam,
+)
 from ..tokens import (
     CHARS_PER_TOKEN,
     _reasoning_text,
@@ -753,7 +758,7 @@ class _OpenAICompatMixin:
         if self._cancel_requested(external_cancel):
             cancelled = True
         self.last_reasoning_chars = reasoning_chars
-        text = strip_reasoning("".join(out))
+        text = strip_trailing_stop_token_spam(strip_reasoning("".join(out)))
         self.partial_text = text
         reasoning_text = "".join(reasoning_parts)
         reasoning_items = ([{"type": "reasoning_content", "text": reasoning_text}]
@@ -1081,7 +1086,8 @@ class _OpenAICompatMixin:
             cand = "".join(tool_call_parts[first_idx])
             if cand.strip():
                 tc_text = cand
-        text = tc_text or strip_reasoning("".join(out))
+        text = tc_text or strip_trailing_stop_token_spam(
+            strip_reasoning("".join(out)))
         if native and self._native_ok is None and text:
             self._native_ok = True
         self.partial_text = text

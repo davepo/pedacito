@@ -80,6 +80,47 @@ _MAX_DUPLICATE_READS = 2
 _MAX_CONSECUTIVE_ERRORS = 4
 _MAX_REPEATED_STEPS = 3
 
+# BUG-012a: an identical FAILED step (bad path, inverted line range) is
+# redirected by the failure cache below. BUG-320 pinned two redirect notes
+# (a small model gets the exact cause twice); a third repeat with an
+# unchanged world stops gather instead of resetting the repeat counter and
+# letting the same bad `read` run 6+ times.
+_MAX_FAILED_STEP_REPEATS = 3
+
+
+def _as_step_int(value, default: int) -> int:
+    """Coerce a step's start/end value to int, falling back to `default`."""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def inverted_read_range_error(step: dict) -> str:
+    """The corrective observation for a `read` whose range is inverted.
+
+    BUG-012a: `read src/main.js` with start=226, end=223 used to be tolerated
+    (or reported only as "has only N lines"), so a small model re-picked it
+    until the loop lease died. Returns "" for every other step.
+    """
+    step = step if isinstance(step, dict) else {}
+    if str(step.get("action") or "").strip().lower() != "read":
+        return ""
+    start = _as_step_int(step.get("start", 1), 1)
+    end = _as_step_int(step.get("end", 0), 0)
+    if start > 0 and end > 0 and start > end:
+        target = str(step.get("file") or step.get("symbol")
+                     or "(no file)").strip()
+        return (f"ERROR: inverted line range start={start} > end={end} for "
+                f"{target}. This is an invalid line range: start must be <= "
+                f"end (e.g. start={end}, end={start}).")
+    return ""
+
+
+def _failed_repeat_should_stop(count: int) -> bool:
+    """True once an identical FAILED step has repeated enough (BUG-012a)."""
+    return count >= _MAX_FAILED_STEP_REPEATS
+
 # Read-only steps whose result cannot change when the previous step is the
 # identical call. `read` has its own duplicate-range guard.
 _DEDUP_STEP_ACTIONS = {"grep", "find", "outline", "usages", "callers",
@@ -1486,6 +1527,7 @@ def run_gather(agent, task: str, verbose: bool = True,
     # no-progress lease. Remember each failure's signature; a repeat with
     # an unchanged world is redirected, not dispatched again.
     seen_failures: dict = {}
+    failed_repeats: dict = {}    # sig -> identical failed-step repeats (BUG-012a)
     mutations = 0            # bumps when something that can change results ran
     recover_on = bool(getattr(agent.cfg, "stuck_recovery", True))
     # Action-independent global leases: they bound gather even when
@@ -1936,10 +1978,14 @@ def run_gather(agent, task: str, verbose: bool = True,
         # BUG-209: a `read` with neither a file nor a symbol names nothing
         # to fetch. Dispatching it only produces an ERROR observation the
         # model re-picks ("read (no file) L1-end" three times in a row)
-        # until the no-progress lease dies. Reject it before dispatch, as
-        # a failed step: the failure cache redirects repeats and the
-        # error streak bounds the stall, without spending a live lookup.
-        if action == "read" and not str(stepjson.get("file") or "").strip() \
+        # until the no-progress lease dies. BUG-012a: the same applies to an
+        # inverted range (`start=226, end=223`), which used to be tolerated
+        # six times in a row. Reject both before dispatch, as a failed step:
+        # the failure cache redirects repeats and the error streak bounds
+        # the stall, without spending a live lookup.
+        reject = inverted_read_range_error(stepjson)
+        if not reject and action == "read" \
+                and not str(stepjson.get("file") or "").strip() \
                 and not str(stepjson.get("symbol") or "").strip():
             # Name a concrete, copyable example -- a real path from the
             # index when there is one -- instead of only saying what is
@@ -1951,15 +1997,23 @@ def run_gather(agent, task: str, verbose: bool = True,
                 example = (' Example: {"action":"read","file":'
                            + json.dumps(indexed[0])
                            + ',"start":1,"end":100}')
-            obs = ("ERROR: `read` needs a `file` (or a `symbol`) to read. "
-                   "Pick an exact path from the PROJECT MAP, or use "
-                   "`find`/`outline` to locate one first." + example)
+            reject = ("ERROR: `read` needs a `file` (or a `symbol`) to read. "
+                      "Pick an exact path from the PROJECT MAP, or use "
+                      "`find`/`outline` to locate one first." + example)
+        if reject:
+            obs = reject
+            inverted = reject.startswith("ERROR: inverted line")
+            rejected_why = ("inverted range" if inverted
+                            else "no file or symbol given")
+            rejected_label = ("(inverted range)" if inverted
+                              else "(no file)")
             seen_failures.setdefault(
                 sig, (step, agent.index.generation, agent.fold_count,
                       mutations))
             agent.steps_log.append(
-                f"{step}. read (rejected: no file or symbol given)")
-            agent._emit("step", n=step, action=action, detail="(no file)",
+                f"{step}. read (rejected: {rejected_why})")
+            agent._emit("step", n=step, action=action,
+                       detail=rejected_label,
                        obs_chars=len(obs), error=True)
             messages.append({"role": "assistant",
                              "content": _compact(stepjson)})
@@ -1970,8 +2024,8 @@ def run_gather(agent, task: str, verbose: bool = True,
             malformed_streak += 1
             agent._emit("step_rejected", n=step, reason="malformed")
             if verbose:
-                print("  [step rejected: `read` (no file) -- no file or "
-                      f"symbol given ({malformed_streak}/"
+                print(f"  [step rejected: `read` {rejected_label} -- "
+                      f"{rejected_why} ({malformed_streak}/"
                       f"{_MAX_MALFORMED_STEPS})]", file=sys.stderr)
             # This path never dispatches, so the ERROR streak below
             # cannot see it: bound the stall here too.
@@ -2219,6 +2273,18 @@ def run_gather(agent, task: str, verbose: bool = True,
             # A mutation may have created the missing file or fixed the
             # cause: the same step is legitimate work again.
             failed_earlier = None
+        if failed_earlier is not None:
+            # BUG-012a: the repeat guard below resets its counter after one
+            # recovery prompt, so an identical FAILED read could run six
+            # times. Bound the failed repeats themselves.
+            failed_tries = failed_repeats.get(sig, 0) + 1
+            failed_repeats[sig] = failed_tries
+            if _failed_repeat_should_stop(failed_tries):
+                if verbose:
+                    print(f"  [gather stopped: the same `{action}` step "
+                          f"already failed and was repeated {failed_tries} "
+                          "times; moving to answer]", file=sys.stderr)
+                break
         if dedup_step:
             # Identical to the previous (read-only) step: skip the dispatch.
             obs = (f"[This exact `{action}` step already ran and its "

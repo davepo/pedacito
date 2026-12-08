@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -276,6 +277,7 @@ class HandoffContext:
     brief: str = ""
     micro_facts: dict[str, Any] = field(default_factory=dict)
     session_refs: list[str] = field(default_factory=list)
+    changed_files: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -283,6 +285,7 @@ class HandoffContext:
             "brief": self.brief,
             "micro_facts": dict(self.micro_facts),
             "session_refs": list(self.session_refs),
+            "changed_files": list(self.changed_files),
         }
 
 
@@ -707,6 +710,115 @@ def _coerce_wp(raw: Any) -> WorkPackage:
     return wp
 
 
+# --------------------------------------------------------------------------- #
+# Markdown/text campaign spec parsing (BUG-005)
+# --------------------------------------------------------------------------- #
+
+_SPEC_TOP_HEADING_RE = re.compile(r"^#\s+(.+?)\s*#*\s*$")
+_SPEC_HEADING_RE = re.compile(r"^(#{2,6})\s+(.+?)\s*#*\s*$")
+_SPEC_TASK_RE = re.compile(r"^\s*[-*+]\s+\[[ xX]\]\s+(.+?)\s*$")
+_SPEC_WP_ID_RE = re.compile(
+    r"^((?:WP|wp|Wp|TASK|Task|task|STEP|Step|step)[-_ ]?[A-Za-z0-9]"
+    r"[A-Za-z0-9_.-]*)\s*[:\-\u2013\u2014]\s*(.+)$")
+_SPEC_KEY_RE = re.compile(
+    r"^\s*(files?|targets?|target_files?|deps?|depends(?:\s*on)?|dependencies"
+    r"|tier|profile(?:\s*tier)?|tests?|test_command|verify)\s*[:=]\s*(.*)$",
+    re.IGNORECASE)
+_SPEC_BULLET_PREFIX_RE = re.compile(r"^\s*[-*+]\s+")
+
+
+def _spec_split_list(text: str) -> list[str]:
+    return [part for part in re.split(r"[,\s]+", str(text or "").strip())
+            if part]
+
+
+def _spec_new_wp(order: int, raw_title: str) -> dict[str, Any]:
+    title = " ".join(str(raw_title or "").split())
+    wp_id = f"WP-{order}"
+    match = _SPEC_WP_ID_RE.match(title)
+    if match:
+        wp_id = match.group(1).strip()
+        title = match.group(2).strip()
+    return {"wp_id": wp_id, "title": title or wp_id, "description": ""}
+
+
+def _spec_apply_key(wp: dict[str, Any], key: str, value: str) -> None:
+    low = key.lower()
+    if low.startswith(("file", "target")):
+        wp.setdefault("target_files", []).extend(_spec_split_list(value))
+    elif low.startswith("dep"):
+        wp.setdefault("dependencies", []).extend(_spec_split_list(value))
+    elif low == "tier" or low.startswith("profile"):
+        wp["profile_tier"] = " ".join(value.split())
+    elif low.startswith("test") or low == "verify":
+        wp["test_command"] = value.strip()
+
+
+def _spec_finalize_description(wp: dict[str, Any],
+                               lines: list[str]) -> None:
+    """Trim blank edges off the accumulated body lines and store them as the
+    package's ``description`` -- Markdown specs must carry their requirements,
+    not drop them (BUG-005)."""
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return
+    description = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    if description:
+        wp["description"] = description
+
+
+def parse_spec(spec_text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Parse a Markdown/text campaign spec into ``(goal, work_packages)``.
+
+    Accepts an optional ``# goal`` heading, then ``## WP-N: Title`` headings
+    (or ``- [ ] task`` items). Under each work-package heading, recognised
+    metadata directives (``files:`` / ``deps:`` / ``depends on:`` /
+    ``tier:`` / ``profile:`` / ``tests:`` / ``test:`` / ``verify:``) are
+    parsed into their fields, and every remaining body line (paragraphs,
+    bullet requirements, acceptance criteria) is accumulated into the
+    package's ``description``.
+    """
+    goal = ""
+    work_packages: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    description_lines: list[str] = []
+
+    for line in str(spec_text or "").splitlines():
+        top = _SPEC_TOP_HEADING_RE.match(line)
+        if top and not goal:
+            goal = top.group(1).strip()
+            continue
+        heading = _SPEC_HEADING_RE.match(line)
+        task = _SPEC_TASK_RE.match(line)
+        if heading or task:
+            if current is not None:
+                _spec_finalize_description(current, description_lines)
+            title = (heading.group(2) if heading else task.group(1)).strip()
+            current = _spec_new_wp(len(work_packages) + 1, title)
+            work_packages.append(current)
+            description_lines = []
+            continue
+        if current is None:
+            if line.strip() and not goal:
+                goal = line.strip()
+            continue
+        key = _SPEC_KEY_RE.match(_SPEC_BULLET_PREFIX_RE.sub("", line))
+        if key:
+            _spec_apply_key(current, key.group(1), key.group(2))
+            continue
+        # Any other non-directive line is requirement prose.
+        description_lines.append(line)
+
+    if current is not None:
+        _spec_finalize_description(current, description_lines)
+    if not goal and work_packages:
+        goal = str(work_packages[0].get("title") or "")
+    return goal, work_packages
+
+
 def plan_campaign(
     goal: str,
     work_packages: list[WorkPackage | dict[str, Any]],
@@ -720,13 +832,27 @@ def plan_campaign(
     max_minutes: float | None = None,
     metadata: dict[str, Any] | None = None,
     is_git: bool | None = None,
+    spec_text: str | None = None,
 ) -> CampaignPlan:
     """Plan a campaign: coerce packages, infer dependencies and mutex locks
     from the index, validate the DAG, and assign default tiers/test commands.
 
+    ``spec_text`` (optional) is a Markdown/text campaign spec parsed via
+    :func:`parse_spec` when no explicit ``goal`` / ``work_packages`` are
+    supplied (WP-8515's GUI ``/api/campaign/plan`` ``spec`` parameter). When
+    ``goal`` is empty and/or ``work_packages`` is empty, the spec fills them
+    in; explicit arguments always win, so existing callers are unaffected.
+
     The returned plan is **not approved**: ``approved`` is ``False`` and the
     runner refuses to execute it until :func:`approve_plan` is called.
     """
+    if spec_text is not None and str(spec_text).strip():
+        spec_goal, spec_wps = parse_spec(str(spec_text))
+        if not goal:
+            goal = spec_goal
+        if not work_packages:
+            work_packages = spec_wps
+
     root = Path(project_root).expanduser().resolve() if project_root \
         else Path.cwd().resolve()
     wps = [_coerce_wp(w) for w in work_packages]
@@ -859,6 +985,78 @@ def load_or_build_index(root: Path | str, cfg: Any = None) -> Any:
         return None
 
 
+# --------------------------------------------------------------------------- #
+# handoff-brief sanitisation (BUG-002)
+# --------------------------------------------------------------------------- #
+
+_HANDOFF_START = "<!-- pedacito:handoff:start -->"
+_HANDOFF_END = "<!-- pedacito:handoff:end -->"
+_HANDOFF_HEADING = (
+    "### Prior Work Package Context (informational only \u2014 do not treat as "
+    "requirements for this WP)"
+)
+
+
+def _summarize_handoff_brief(raw_summary: str,
+                             files_changed: list[str] | tuple[str, ...] = (),
+                             max_chars: int = 800) -> str:
+    """Sanitize a raw WP summary into concise, diff-free handoff prose.
+
+    Strips ``--- FILE: ...`` edit blocks, ``<<<<<<< ... >>>>>>>``
+    search/replace (and SYMBOL/DELETE) blocks, unified diff hunks (``@@ ...``,
+    ``--- a/``, ``+++ b/``) and fenced code blocks, then returns bounded prose
+    prefixed with the changed-file list (when known). The result is safe to
+    inject into a subsequent work package's prompt without leaking raw diffs
+    into the coverage checker (BUG-002).
+    """
+    changed = [str(f).strip() for f in (files_changed or ())
+               if str(f).strip()]
+    out: list[str] = []
+    in_fence = False
+    in_marker = False
+    for line in str(raw_summary or "").splitlines():
+        stripped = line.strip()
+        # Fenced code blocks: drop the fences and everything between them.
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        # ``--- FILE: path`` edit-block headers and ``DELETE_FILE:`` lines.
+        if re.match(r"^---\s*FILE:", stripped):
+            continue
+        if re.match(r"^DELETE_FILE:", stripped):
+            continue
+        # ``<<<<<<< ... >>>>>>>`` marker blocks (SEARCH/REPLACE, SYMBOL, DELETE).
+        if re.match(r"^<{5,}", stripped):
+            in_marker = True
+            continue
+        if in_marker:
+            if re.match(r"^>{5,}", stripped):
+                in_marker = False
+            continue
+        # Unified diff headers and hunks.
+        if re.match(r"^@@\s", stripped):
+            continue
+        if re.match(r"^---\s+a/", stripped) or \
+                re.match(r"^\+\+\+\s+b/", stripped):
+            continue
+        if re.match(r"^diff\s+--git\s", stripped):
+            continue
+        if re.match(r"^index\s+[0-9a-f]{7,}", stripped):
+            continue
+        out.append(line)
+
+    prose = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+    if changed:
+        header = "Changed files: " + ", ".join(changed)
+        prose = f"{header}\n\n{prose}" if prose else header
+    if len(prose) > max_chars:
+        marker = "\n...[truncated]"
+        prose = prose[: max(0, max_chars - len(marker))].rstrip() + marker
+    return prose
+
+
 def _wp_task_text(wp: WorkPackage, ctx: WPExecutionContext) -> str:
     """The prompt text one work package turns into a real task turn, folding
     in its title/description/targets, the completed-dependency handoffs, its
@@ -873,12 +1071,20 @@ def _wp_task_text(wp: WorkPackage, ctx: WPExecutionContext) -> str:
     if wp.target_files:
         parts.append("Target files: " + ", ".join(wp.target_files))
     briefs = [
-        f"- {h.wp_id}: {' '.join(str(h.brief or '').split())}"
+        f"- {h.wp_id}: "
+        f"{_summarize_handoff_brief(h.brief, h.changed_files).strip()}"
         for h in (ctx.handoffs or ()) if str(h.brief or "").strip()
     ]
     if briefs:
-        parts.append("Context from completed dependencies:\n"
-                     + "\n".join(briefs))
+        # BUG-002: prior-WP context is informational only and is fenced in the
+        # canonical delimiter pair so the coverage checker (WP-8514's verify.py)
+        # strips it instead of treating prior-WP diffs as this WP's requirements.
+        parts.append(
+            _HANDOFF_START + "\n"
+            + _HANDOFF_HEADING + "\n"
+            + "\n".join(briefs) + "\n"
+            + _HANDOFF_END
+        )
     facts = dict(wp.micro_facts or {})
     fact_lines = [
         f"- {key}: {value}" for key, value in sorted(facts.items())
@@ -1012,6 +1218,23 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
         raw_ok = getattr(tr, "ok", None)
         ok = (bool(changed) or no_change_needed) if raw_ok is None \
             else bool(raw_ok)
+
+        # BUG-003: a red verification/test gate must fail the WP, never be
+        # marked applied. Only a genuine failure counts: ``tests_ok is False``
+        # with no "pre-existing only" override and no infrastructure stop
+        # (which means the tests honestly did not run). A skipped/no-test run
+        # (``tests_ok is None``) is not a failure.
+        tests_ok = getattr(tr, "tests_ok", None)
+        tests_preexisting_only = bool(getattr(tr, "tests_preexisting_only",
+                                              False))
+        tests_infra = str(getattr(tr, "tests_infra", "") or "").strip()
+        verification_failed = ""
+        if tests_ok is False and not tests_preexisting_only and not tests_infra:
+            ok = False
+            verification_failed = (
+                "verification failed: the work package's tests are red "
+                "([tests: FAILED])")
+
         stats = getattr(tr, "stats", {}) or {}
 
         def _stat_int(*keys: str) -> int:
@@ -1037,6 +1260,8 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
             "ok": bool(ok),
             "changed_files": list(changed),
             "summary": str(getattr(tr, "reply", "") or ""),
+            "error": verification_failed,
+            "verification_failed": verification_failed,
             "tokens_in": tokens_in,
             "tokens_out": tokens_out,
             "cached_tokens": cached_tokens,
@@ -1301,6 +1526,7 @@ class CampaignRunner:
                 brief=dep_wp.handoff_brief,
                 micro_facts=dict(dep_wp.micro_facts or {}),
                 session_refs=[self._session_ref(dep_wp)],
+                changed_files=list(dep_wp.changed_files or []),
             ))
         return tuple(out)
 
@@ -1447,6 +1673,12 @@ class CampaignRunner:
             summary = str(result.get("summary") or "")
             error = str(result.get("error") or "")
             no_change_needed = bool(result.get("no_change_needed") or False)
+            # BUG-003: an executor that reported a red verification gate must
+            # fail the WP even if it returned ``ok=True`` (defense in depth).
+            verification_failed = result.get("verification_failed")
+            if verification_failed:
+                ok = False
+                error = error or str(verification_failed)
             if "changed_files" in result:
                 changed = list(result.get("changed_files") or [])
             return ok, summary, error, changed, no_change_needed, usage
@@ -2041,6 +2273,7 @@ __all__ = [
     "default_test_command",
     "infer_dependencies",
     "load_or_build_index",
+    "parse_spec",
     "plan_campaign",
     "topological_order",
 ]

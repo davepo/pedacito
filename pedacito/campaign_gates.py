@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,10 +51,12 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- #
 
 GateTier = Literal["tier1", "tier2"]
-GateVerdict = Literal["approved", "rejected", "needs_repair", "escalate"]
+GateVerdict = Literal[
+    "approved", "rejected", "needs_repair", "escalate", "request_changes",
+]
 
 _GATE_VERDICTS: tuple[str, ...] = (
-    "approved", "rejected", "needs_repair", "escalate",
+    "approved", "rejected", "needs_repair", "escalate", "request_changes",
 )
 _GATE_TIERS: tuple[str, ...] = ("tier1", "tier2")
 
@@ -690,7 +693,29 @@ _VERDICT_ALIASES = {
     "no": "rejected", "needs_repair": "needs_repair", "repair": "needs_repair",
     "needs-repair": "needs_repair", "needs repair": "needs_repair",
     "fix": "needs_repair", "escalate": "escalate", "escalation": "escalate",
+    "request_changes": "request_changes",
+    "request changes": "request_changes",
+    "request-changes": "request_changes",
+    "needs changes": "request_changes",
 }
+
+# The clean fail-closed reason used whenever the judge output is empty,
+# truncated, or unparseable (BUG-006): never leak raw reasoning, never approve.
+_UNPARSEABLE_REASON = (
+    "Review gate returned unparseable verdict; requiring explicit re-review "
+    "or operator sign-off."
+)
+
+
+def _strip_thinking(text: str) -> str:
+    """Remove ``<think>...</think>`` (and any unclosed ``<think>...``) blocks
+    so chain-of-thought reasoning can never leak into JSON parsing or into
+    ``GateDecision.reasons`` (BUG-006)."""
+    body = str(text or "")
+    body = re.sub(r"<think>.*?</think>", "", body, flags=re.DOTALL | re.IGNORECASE)
+    body = re.sub(r"<think>.*$", "", body, flags=re.DOTALL | re.IGNORECASE)
+    body = re.sub(r"</think>", "", body, flags=re.IGNORECASE)
+    return body
 
 
 def _extract_json(text: str) -> Any:
@@ -710,14 +735,52 @@ def _extract_json(text: str) -> Any:
         return None
 
 
+def _recognised_verdict(value: Any) -> bool:
+    """True when ``value`` is an explicit verdict (alias match), not the
+    fail-closed default."""
+    key = str(value or "").strip().lower()
+    if not key:
+        return False
+    if key in _VERDICT_ALIASES:
+        return True
+    return any(re.search(r"\b" + re.escape(alias) + r"\b", key)
+               for alias in _VERDICT_ALIASES)
+
+
 def _normalise_verdict(value: Any) -> GateVerdict:
     key = str(value or "").strip().lower()
     if key in _VERDICT_ALIASES:
         return _VERDICT_ALIASES[key]  # type: ignore[return-value]
+    # Word-boundary match so a reasoning sentence can never trip an alias like
+    # "ok"/"pass" inside an unrelated word ("looking", "passage") (BUG-006).
     for alias, canonical in _VERDICT_ALIASES.items():
-        if alias in key:
+        if re.search(r"\b" + re.escape(alias) + r"\b", key):
             return canonical  # type: ignore[return-value]
-    return "rejected"          # fail closed on an unparseable verdict
+    return "request_changes"   # fail closed on an unparseable verdict
+
+
+def _bare_text_verdict(text: str) -> tuple[GateVerdict, bool]:
+    """A strict verdict reading of a non-JSON reply.
+
+    Only a short, clean reply that is essentially just a verdict word (or a
+    word-boundary alias) is accepted. A longer sentence of reasoning -- even
+    one that asks what the verdict "likely" is, or contains a verdict word as
+    a substring -- fails closed to ``request_changes`` (BUG-006).
+    """
+    raw = " ".join(str(text or "").split()).strip()
+    if not raw:
+        return "request_changes", False
+    if "?" in raw or len(raw) > 60:
+        return "request_changes", False
+    clean = raw.lower().strip(".!;:")
+    if not clean:
+        return "request_changes", False
+    if clean in _VERDICT_ALIASES:
+        return _VERDICT_ALIASES[clean], True  # type: ignore[return-value]
+    for alias, canonical in _VERDICT_ALIASES.items():
+        if re.search(r"\b" + re.escape(alias) + r"\b", clean):
+            return canonical, True  # type: ignore[return-value]
+    return "request_changes", False
 
 
 def _as_str_list(value: Any) -> list[str]:
@@ -730,25 +793,42 @@ def _as_str_list(value: Any) -> list[str]:
 
 
 def parse_gate_verdict(raw: Any) -> GateDecision:
-    """Parse a structured verdict from a model reply (JSON or bare text)."""
+    """Parse a structured verdict from a model reply (JSON or bare text).
+
+    Chain-of-thought is stripped first; an empty, truncated or unparseable
+    reply fails closed to ``request_changes`` (never ``approved``) with a
+    clean reason and zero raw reasoning leaked into ``reasons`` (BUG-006)."""
     if isinstance(raw, dict):
         text = str(raw.get("text") or raw.get("content") or "")
         usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
     else:
         text = str(raw or "")
         usage = {}
+    # Strip reasoning BEFORE JSON extraction AND before reasons are built.
+    text = _strip_thinking(text)
     data = _extract_json(text)
     if isinstance(data, dict):
-        verdict = _normalise_verdict(data.get("verdict"))
-        reasons = _as_str_list(data.get("reasons"))
-        fixes = _as_str_list(data.get("required_fixes")
-                             or data.get("required_fix") or data.get("fixes"))
+        raw_verdict = data.get("verdict")
+        if not _recognised_verdict(raw_verdict):
+            verdict: GateVerdict = "request_changes"
+            reasons = [_UNPARSEABLE_REASON]
+            fixes: list[str] = []
+        else:
+            verdict = _normalise_verdict(raw_verdict)
+            reasons = _as_str_list(data.get("reasons"))
+            fixes = _as_str_list(data.get("required_fixes")
+                                 or data.get("required_fix")
+                                 or data.get("fixes"))
         risk = str(data.get("risk_level") or "medium").strip().lower()
     else:
-        lowered = (text or "").lower()
-        verdict = _normalise_verdict(lowered)
-        reasons = [text.strip()] if text.strip() else []
-        fixes = []
+        verdict, matched = _bare_text_verdict(text)
+        if matched:
+            reasons = [text.strip()] if text.strip() else []
+            fixes = []
+        else:
+            verdict = "request_changes"
+            reasons = [_UNPARSEABLE_REASON]
+            fixes = []
         risk = "medium"
     if risk not in ("low", "medium", "high", "critical"):
         risk = "medium"
@@ -772,7 +852,11 @@ def _default_llm_caller(cfg: Any) -> Callable[..., Any]:
     def caller(messages: list[dict], max_tokens: int,
                schema: dict | None, tools: tuple) -> str:
         del tools
-        return client.chat(messages, max_tokens=max_tokens, json_schema=schema)
+        # BUG-006: the gate judge is a structured-JSON call, so thinking is
+        # disabled (matching WP-8105) to keep chain-of-thought out of the
+        # verdict and the reasons.
+        return client.chat(messages, max_tokens=max_tokens, json_schema=schema,
+                           disable_thinking=True)
 
     return caller
 

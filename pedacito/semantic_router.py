@@ -118,6 +118,33 @@ _CHAT_PROTOTYPES: dict[str, tuple[str, ...]] = {
         "por qué sucede esto",
         "cuéntame sobre esto",
         "puedes aclarar esto",
+        # BUG-001: "Explain how the X system works" / "Explica cómo funciona
+        # el sistema de X" are explanation asks about EXISTING code, not
+        # multi-step builds. Without these the shared word "system" pulled
+        # them toward the auto prototype "build the whole system from
+        # scratch" (observed live: auto 0.33 over ask 0.05).
+        "explain how the system works",
+        "explain how this works",
+        "how does this work",
+        "how does the system work",
+        "explain how the algorithm works",
+        "describe how this works",
+        "explain what this does",
+        "explica cómo funciona el sistema",
+        "explica cómo funciona",
+        "cómo funciona esto",
+        "cómo funciona el sistema",
+        "describe cómo funciona",
+        "explica qué hace esto",
+        # Brief summaries and complexity questions are read-only asks too.
+        "give me a one-line summary",
+        "summarize this briefly",
+        "analyze the complexity of this code",
+        "what is the time complexity of this",
+        "dame un resumen de una línea",
+        "resume esto brevemente",
+        "analiza la complejidad de este código",
+        "cuál es la complejidad de este código",
     ),
     "task": (
         "implement this feature",
@@ -148,6 +175,37 @@ _CHAT_PROTOTYPES: dict[str, tuple[str, ...]] = {
         "agrega un nuevo nivel con plataformas móviles",
         "implementa un nuevo nivel con plataformas móviles",
         "agrega un nuevo componente a la función existente",
+        # BUG-001: single-feature HUD/key/button edits ("Add a mute toggle
+        # key to the HUD" / "Agrega una tecla de silencio en el HUD") are
+        # one-shot task edits. The generic task prototypes shared no
+        # vocabulary with them, so they scored ~0.27-0.45 and fell back.
+        "add a toggle key to the HUD",
+        "add a mute button",
+        "add a mute toggle key",
+        "add a key binding for muting",
+        "add a pause button to the menu",
+        "add a new keyboard shortcut",
+        "agrega una tecla al HUD",
+        "agrega una tecla de silencio",
+        "agrega un botón de silencio",
+        "agrega una tecla de atajo",
+        "agrega un botón de pausa al menú",
+        "agrega un atajo de teclado",
+        # Bug-report phrasings ("The API returns a 500 error on empty input")
+        # are fix requests even without an imperative verb.
+        "the API returns an error on empty input",
+        "fix the crash on empty input",
+        "the button is broken on mobile",
+        "el botón no funciona en el móvil",
+        "arregla el error que devuelve la API",
+        # Single-feature data edits: migrating ONE dataset or building ONE
+        # pipeline is a task, unlike migrating the entire project (auto).
+        "migrate the data to a new database",
+        "migrate the data from one database to another",
+        "build an ETL pipeline for the data files",
+        "migra los datos a una nueva base de datos",
+        "migra los datos de una base de datos a otra",
+        "construye un pipeline ETL para los archivos de datos",
     ),
     "auto": (
         "you decide what to do",
@@ -163,6 +221,12 @@ _CHAT_PROTOTYPES: dict[str, tuple[str, ...]] = {
         "set up an end-to-end pipeline",
         "redesign the schema and update every service",
         "overhaul the frontend and backend",
+        # A complete multi-component build from scratch (API + database +
+        # auth + tests) is auto, unlike a single data migration/ETL task.
+        "build a complete API with database, auth and tests",
+        "build a complete app with database and tests from scratch",
+        "construye una API completa con base de datos y pruebas",
+        "construye una aplicación completa con base de datos y pruebas desde cero",
         "tú decides qué hacer",
         "haz lo que sea mejor",
         "da el siguiente paso",
@@ -202,6 +266,10 @@ _CHAT_PROTOTYPES: dict[str, tuple[str, ...]] = {
         "guíame por esto",
         "instrúyeme sobre esto",
         "dame instrucciones",
+        "guide me through setting it up",
+        "guide me through the configuration",
+        "guíame para configurarlo",
+        "guíame para configurar la base de datos",
     ),
 }
 
@@ -353,33 +421,59 @@ def _normalize(vector: list[float]) -> list[float]:
     return [x / norm for x in vector]
 
 
-def _mean(vectors: list[list[float]]) -> list[float]:
-    dim = len(vectors[0])
-    out = [0.0] * dim
-    for vec in vectors:
-        for i in range(dim):
-            out[i] += vec[i]
-    n = len(vectors)
-    return [x / n for x in out]
-
-
 def _dot(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b))
 
 
-# Softmax temperature calibrated against the 260-prompt EN/ES corpus with the
-# real ``minishlab/potion-multilingual-128M`` model. At the old default of 0.5 a
-# 5-class softmax caps near 0.396 (even on verbatim prototype phrases), so the
-# semantic backend never cleared the default 0.65 confidence threshold and the
-# heuristic always won. At 0.1 a confident match scores ~0.8-1.0 (clearing the
-# threshold, so ``model2vec`` actually fires) while ambiguous/borderline prompts
-# stay below it and fall back to the heuristic safely.
-_SOFTMAX_TEMPERATURE = 0.1
+# BUG-001 calibration, measured against the 260-prompt EN/ES corpus with the
+# real ``minishlab/potion-multilingual-128M`` model.
+#
+# ``potion-multilingual-128M`` raw cosines on clear real prompts sit around
+# 0.27-0.45 (nonsense/empty prompts around 0.0-0.2), so a raw cosine can never
+# be compared against the 0.65 routing threshold directly. The confidence is
+# therefore a temperature-scaled softmax over per-class TOP-K MEAN cosine
+# similarities (the mean of a class's k best-matching prototypes, which is
+# robust to one stray prototype and rewards a class that matches the prompt
+# from several angles), multiplied by a linear raw-cosine floor gate:
+#
+# * ``_TOP_K`` prototypes per class feed the mean;
+# * ``_SOFTMAX_TEMPERATURE`` sharpens the class separation (at the old 0.5 a
+#   5-class softmax caps near 0.396 even on verbatim phrases, so the semantic
+#   backend never cleared 0.65 and the heuristic always won);
+# * the gate ramps 0 -> 1 between ``_RAW_COSINE_FLOOR`` and
+#   ``_RAW_COSINE_CLEAR``: a winning class whose best-k mean cosine is at or
+#   below the floor carries NO evidence (nonsense, empty or off-topic prompts
+#   stay near 0.0, safely below 0.65), while a clear EN/ES match at or above
+#   the clear point keeps its full softmax confidence (~0.8-1.0).
+_TOP_K = 3
+_SOFTMAX_TEMPERATURE = 0.075
+_RAW_COSINE_FLOOR = 0.22
+_RAW_COSINE_CLEAR = 0.34
+
+
+def _top_k_mean(sims: list[float], k: int = _TOP_K) -> float:
+    """Mean of the ``k`` largest similarities (all of them when fewer)."""
+    top = sorted(sims, reverse=True)[:max(1, k)]
+    return sum(top) / len(top) if top else 0.0
+
+
+def _raw_floor_gate(raw: float) -> float:
+    """Linear 0..1 evidence gate on the winning class's raw top-k mean cosine.
+
+    At/below :data:`_RAW_COSINE_FLOOR` the match carries no evidence (0.0);
+    at/above :data:`_RAW_COSINE_CLEAR` it is a clear match (1.0); in between it
+    ramps linearly, so borderline prompts keep a proportionally lower
+    confidence and fall back to the heuristic below the 0.65 threshold."""
+    if raw <= _RAW_COSINE_FLOOR:
+        return 0.0
+    if raw >= _RAW_COSINE_CLEAR:
+        return 1.0
+    return (raw - _RAW_COSINE_FLOOR) / (_RAW_COSINE_CLEAR - _RAW_COSINE_FLOOR)
 
 
 def _softmax(sims: dict[str, float],
              temperature: float = _SOFTMAX_TEMPERATURE) -> dict[str, float]:
-    """Temperature-scaled softmax over ``label -> cosine`` into ``[0, 1]``."""
+    """Temperature-scaled softmax over ``label -> score`` into ``[0, 1]``."""
     labels = list(sims)
     values = [sims[label] for label in labels]
     peak = max(values)
@@ -392,10 +486,11 @@ class Model2VecSemanticRouter(SemanticRouter):
     """CPU-only static-embedding router backed by ``model2vec``.
 
     The ``model2vec.StaticModel`` is loaded lazily on the first routed turn and
-    its normalized prototype centroids are precomputed once and cached in
-    memory. All scoring is pure-Python (cosine similarity + softmax) over the
-    model's float vectors, so this class can be unit-tested with a mock model
-    that returns plain lists and no ``numpy`` in the interpreter.
+    its normalized prototype vectors are precomputed once and cached in
+    memory. All scoring is pure-Python (per-class top-k mean cosine similarity
+    + temperature softmax + raw-cosine floor gate) over the model's float
+    vectors, so this class can be unit-tested with a mock model that returns
+    plain lists and no ``numpy`` in the interpreter.
     """
 
     def __init__(self, model_name: str = DEFAULT_ROUTER_MODEL, *,
@@ -405,7 +500,7 @@ class Model2VecSemanticRouter(SemanticRouter):
         self.model = model_name
         self.local_files_only = bool(local_files_only)
         self._model = None
-        self._centroids: dict[str, dict[str, list[float]]] = {}
+        self._prototype_vectors: dict[str, dict[str, list[list[float]]]] = {}
         self._load_error: str | None = None
 
     # -- loading ------------------------------------------------------------ #
@@ -414,8 +509,15 @@ class Model2VecSemanticRouter(SemanticRouter):
         encoded = model.encode(texts)
         return [[float(value) for value in row] for row in encoded]
 
-    def _build_centroids(self, model) -> dict[str, dict[str, list[float]]]:
-        centroids: dict[str, dict[str, list[float]]] = {}
+    def _build_prototype_vectors(
+            self, model) -> dict[str, dict[str, list[list[float]]]]:
+        """Normalized per-prototype vectors, kept per class (BUG-001).
+
+        Scoring uses the mean of each class's top-k prototype cosines rather
+        than one averaged centroid: a centroid smears distinctive phrasings
+        into the class mean, while the top-k mean rewards the prototypes that
+        actually match the prompt."""
+        all_vectors: dict[str, dict[str, list[list[float]]]] = {}
         for domain, prototypes in (
             ("chat", _CHAT_PROTOTYPES),
             ("specialty", _SPECIALTY_PROTOTYPES),
@@ -424,15 +526,15 @@ class Model2VecSemanticRouter(SemanticRouter):
             labels = list(prototypes)
             phrases = [phrase for label in labels for phrase in prototypes[label]]
             vectors = self._encode(model, phrases)
-            domain_centroids: dict[str, list[float]] = {}
+            domain_vectors: dict[str, list[list[float]]] = {}
             offset = 0
             for label in labels:
                 count = len(prototypes[label])
-                domain_centroids[label] = _normalize(
-                    _mean(vectors[offset:offset + count]))
+                domain_vectors[label] = [
+                    _normalize(v) for v in vectors[offset:offset + count]]
                 offset += count
-            centroids[domain] = domain_centroids
-        return centroids
+            all_vectors[domain] = domain_vectors
+        return all_vectors
 
     def _resolve_model_path(self) -> str:
         """Resolve the model id to a loadable source for ``from_pretrained``.
@@ -483,7 +585,7 @@ class Model2VecSemanticRouter(SemanticRouter):
                 kwargs["local_files_only"] = self.local_files_only
             model = StaticModel.from_pretrained(self._resolve_model_path(), **kwargs)
             self._model = model
-            self._centroids = self._build_centroids(model)
+            self._prototype_vectors = self._build_prototype_vectors(model)
             return True
         except Exception as exc:  # noqa: BLE001 - graceful fallback
             self._load_error = f"{type(exc).__name__}: {exc}"
@@ -493,13 +595,21 @@ class Model2VecSemanticRouter(SemanticRouter):
     # -- scoring ------------------------------------------------------------ #
 
     def _score(self, domain: str, vector: list[float]) -> tuple[str, float, dict[str, float]]:
-        sims = {
-            label: _dot(vector, centroid)
-            for label, centroid in self._centroids[domain].items()
+        """ ``(best_label, confidence, probs)`` for one domain (BUG-001).
+
+        ``probs`` is the temperature-scaled softmax over the per-class top-k
+        mean cosines (a distribution summing to 1, reported as ``scores``).
+        ``confidence`` is the winning class's probability multiplied by the
+        raw-cosine floor gate, so nonsense/empty prompts stay near 0.0 while
+        clear EN/ES matches keep their full softmax confidence."""
+        means = {
+            label: _top_k_mean([_dot(vector, pv) for pv in prototypes])
+            for label, prototypes in self._prototype_vectors[domain].items()
         }
-        probs = _softmax(sims)
-        best = max(sims, key=sims.get)
-        return best, probs[best], probs
+        probs = _softmax(means)
+        best = max(means, key=means.get)
+        confidence = probs[best] * _raw_floor_gate(means[best])
+        return best, confidence, probs
 
     # -- public routing ----------------------------------------------------- #
 
