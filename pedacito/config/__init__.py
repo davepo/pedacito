@@ -95,6 +95,7 @@ from .schema import (
     NOTIFY_EVENTS,
     PRESETS,
     PRESET_TIERS,
+    PROFILE_EXTRA_FIELDS,
     PROFILE_SECTION,
     RETIRED_FIELDS,
     RUNTIME_ONLY_FIELDS,
@@ -146,13 +147,17 @@ from .endpoints import (
 
 # --- budgets ----------------------------------------------------------------
 from .budgets import (
+    CONTEXT_CLAMP_RATIO,
     _GIB,
     _is_explicit_limit,
     apply_local_moe_defaults,
     auto_fit,
     budget_warnings,
+    clamp_context_to_hardware,
+    hardware_context_estimate,
     hardware_context_tokens,
     missing_hardware,
+    oversized_context_pin,
     resolve_execution_mode,
 )
 
@@ -214,6 +219,7 @@ __all__ = [
     "NOTIFY_EVENTS",
     "PRESETS",
     "PRESET_TIERS",
+    "PROFILE_EXTRA_FIELDS",
     "PROFILE_SECTION",
     "RETIRED_FIELDS",
     "RUNTIME_ONLY_FIELDS",
@@ -249,8 +255,11 @@ __all__ = [
     "apply_local_moe_defaults",
     "auto_fit",
     "budget_warnings",
+    "clamp_context_to_hardware",
+    "hardware_context_estimate",
     "hardware_context_tokens",
     "missing_hardware",
+    "oversized_context_pin",
     "resolve_execution_mode",
     # loader
     "TRUST_FILE",

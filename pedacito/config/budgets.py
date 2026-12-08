@@ -75,7 +75,95 @@ def _context_pin_vram_warning(cfg: Config) -> str:
             f"VRAM fits about {hw_ctx:,} tokens for this model; the KV cache "
             f"will spill to system RAM and tokens/sec will drop. Lower "
             f"context_tokens to ~{hw_ctx:,}, remove the pin and let auto-fit "
-            f"size it, or run {_calibrate_command(cfg)} to re-measure it")
+            f"size it, or run {_calibrate_command(cfg)} to re-measure it. Set "
+            f"`auto_clamp_context = true` to clamp this run's effective "
+            f"window in memory instead (config.toml is never rewritten)")
+
+
+# CFG-02: a pin more than this many times the local VRAM estimate is treated
+# as stale when `auto_clamp_context` asks for the clamp.
+CONTEXT_CLAMP_RATIO = 2.0
+
+
+def _vram_describes_remote(cfg: Config) -> bool:
+    """True when `vram_gb` is the CLIENT's figure, not the serving machine's.
+
+    `[universal] vram_gb` says nothing about a LAN/Tailscale server unless the
+    profile itself pinned it (the same rule auto_fit and the pin warning use).
+    """
+    host = _endpoints._hostname(cfg.base_url)
+    is_loopback = host in _endpoints._LOCAL_HOSTS
+    is_lan = (not is_loopback) and _endpoints._endpoint_is_local(
+        cfg.base_url, getattr(cfg, "provider", ""))
+    vram_src = str((getattr(cfg, "sources", None) or {}).get(
+        "vram_gb", "default"))
+    vram_on_profile = (("profile " in vram_src and "explicit" in vram_src)
+                       or vram_src.startswith(("--", "env ")))
+    return bool(is_lan and not vram_on_profile)
+
+
+def hardware_context_estimate(cfg: Config) -> int:
+    """Context tokens the LOCAL VRAM estimate holds for cfg's model, or 0.
+
+    0 means "can't tell": hosted API, unknown model size, no VRAM figure, a
+    LAN server whose VRAM belongs to the client, or weights that do not fit.
+    """
+    try:
+        if _live("is_hosted")(cfg):
+            return 0
+    except Exception:
+        pass
+    vram = int(getattr(cfg, "vram_gb", 0) or 0)
+    size = int(getattr(cfg, "model_size_bytes", 0) or 0)
+    if vram <= 0 or size <= 0 or _vram_describes_remote(cfg):
+        return 0
+    try:
+        return hardware_context_tokens(
+            vram, size, cfg.k_cache_quant, cfg.v_cache_quant,
+            int(cfg.kv_cache_bytes_per_token or 0))
+    except (ConfigError, TypeError, ValueError):
+        return 0
+
+
+def oversized_context_pin(cfg: Config,
+                          ratio: float = CONTEXT_CLAMP_RATIO) -> bool:
+    """CFG-02: is an explicit context pin beyond `ratio` x the VRAM estimate?"""
+    if not _is_explicit_limit(cfg.sources.get("context_tokens", "default")):
+        return False
+    hw_ctx = hardware_context_estimate(cfg)
+    try:
+        ctx = int(getattr(cfg, "context_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if hw_ctx <= 0 or ctx <= 0:
+        return False
+    return ctx > hw_ctx * float(ratio)
+
+
+def clamp_context_to_hardware(cfg: Config, *,
+                              ratio: float = CONTEXT_CLAMP_RATIO,
+                              force: bool = False) -> int:
+    """CFG-02: opt-in clamp of a wildly oversized context pin.
+
+    Applies only when ``cfg.auto_clamp_context`` is on (or ``force``), the
+    pin came from a user/config source, and it exceeds the local VRAM estimate
+    by more than ``ratio`` (2x by default). The EFFECTIVE ``context_tokens``
+    is lowered in memory for this process; `config.toml` on disk is never
+    rewritten, so the pin is not silently lost. Returns the tokens removed
+    (0 = untouched).
+    """
+    if not (force or bool(getattr(cfg, "auto_clamp_context", False))):
+        return 0
+    if not oversized_context_pin(cfg, ratio=ratio):
+        return 0
+    hw_ctx = hardware_context_estimate(cfg)
+    before = int(cfg.context_tokens)
+    if hw_ctx <= 0 or hw_ctx >= before:
+        return 0
+    cfg.context_tokens = hw_ctx
+    cfg.sources["context_tokens"] = (
+        "auto-fit (auto_clamp_context, in memory only)")
+    return before - hw_ctx
 
 
 def budget_warnings(cfg: Config) -> list[str]:
@@ -498,6 +586,23 @@ def auto_fit(cfg: Config, verbose: bool = True) -> list[str]:
             notes.append(
                 "memory: server did not report the model file size; using "
                 "the server/fallback window without a VRAM estimate")
+
+        if clamp_context_to_hardware(cfg) > 0:
+            # CFG-02: the opt-in clamp runs AFTER the mismatch warning above,
+            # so the run is honest about what changed and why. `ctx` and the
+            # derived budgets below all use the clamped window; the file on
+            # disk still holds the user's pin.
+            ctx = int(cfg.context_tokens)
+            notes.append(
+                f"context_tokens: clamped to {ctx:,} for this run "
+                f"(auto_clamp_context: the pin exceeded the local VRAM "
+                f"estimate by more than {CONTEXT_CLAMP_RATIO:g}x; "
+                f"config.toml is unchanged)")
+            print(f"[config warning] auto_clamp_context: using "
+                  f"{ctx:,} context tokens for this run; the pinned value "
+                  f"exceeds the local VRAM estimate by more than "
+                  f"{CONTEXT_CLAMP_RATIO:g}x and config.toml was not "
+                  f"modified", file=sys.stderr)
 
     def setv(key: str, value):
         cur = getattr(cfg, key)

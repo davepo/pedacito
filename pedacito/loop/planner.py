@@ -528,6 +528,72 @@ def read_plan_goal(path: Path) -> str:
     return "\n".join(out).strip() if seen else ""
 
 
+_GOAL_STOPWORDS = frozenset((
+    "a", "an", "and", "the", "to", "of", "in", "on", "for", "with", "by",
+    "it", "its", "this", "that", "these", "those", "is", "are", "be", "was",
+    "were", "i", "we", "you", "my", "our", "your", "please", "make", "then",
+    "so", "as", "at", "from", "into", "via", "using", "use", "all", "any",
+))
+
+
+def _goal_tokens(text: str) -> set[str]:
+    """Significant lowercase words of a goal/plan, for a content comparison."""
+    return {tok for tok in re.findall(r"[a-z0-9_]+", str(text or "").lower())
+            if len(tok) > 1 and tok not in _GOAL_STOPWORDS}
+
+
+def normalize_goal(text: str) -> str:
+    """A goal reduced to comparable words: case, punctuation, whitespace and
+    markdown punctuation differences must never read as a new goal."""
+    return " ".join(re.findall(r"[a-z0-9_]+", str(text or "").lower()))
+
+
+def _tokens_match(existing: str, goal: str,
+                  threshold: float = 0.85) -> bool:
+    """True when `goal`'s significant words are (almost) all the existing
+    ones: a re-worded summary of the same ask matches, a goal that adds a new
+    requirement does not."""
+    want = _goal_tokens(goal)
+    have = _goal_tokens(existing)
+    if not want or not have:
+        return False
+    return len(want & have) / len(want) >= threshold
+
+
+def plan_matches_goal(path: Path, goal: str) -> bool:
+    """TUI-05: does the plan at `path` belong to `goal`?
+
+    `run_auto` used to reuse whatever plan file was on disk, so `/auto! <new
+    goal>` silently ran the previous goal's checklist. A plan records its goal
+    on the `Goal:` line, so the comparison is deterministic: the normalized
+    texts must be equal, or the goal's significant words must (almost) all
+    appear in the recorded goal (a paraphrase of the same ask). When the plan
+    is legacy/hand-written and carries no `Goal:` line, its task text is the
+    fallback: the goal's words must appear there, so a genuinely new goal
+    starts fresh instead of replaying old tasks.
+
+    A missing/empty plan is never a match; the caller writes a fresh one.
+    """
+    goal_text = str(goal or "").strip()
+    if not goal_text:
+        return False
+    try:
+        if not Path(path).is_file():
+            return False
+    except OSError:
+        return False
+    recorded = read_plan_goal(Path(path))
+    if recorded:
+        if normalize_goal(recorded) == normalize_goal(goal_text):
+            return True
+        return _tokens_match(recorded, goal_text)
+    try:
+        body = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return _tokens_match(body, goal_text)
+
+
 TASK_SCHEMA = {
     "type": "object",
     "properties": {

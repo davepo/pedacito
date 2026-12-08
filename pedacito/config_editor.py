@@ -1663,6 +1663,28 @@ def _norm_url(url: str) -> str:
     return discovery.normalize_url(url)
 
 
+def _scan_size_bytes(entry: dict) -> int:
+    """CFG-04: the model's weight size in bytes from a scan record.
+
+    `models scan`/the GUI import hand over `size_bytes` (server metadata) or
+    the display string `size_gb` ("18.2"). Persisting it as
+    `model_size_bytes` lets a profile whose model id carries no `*B*` token
+    (Inkling-2-Mini) resolve its tier before the first calibration.
+    """
+    for key in ("size_bytes", "model_size_bytes"):
+        try:
+            value = int(entry.get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            return value
+    try:
+        gb = float(str(entry.get("size_gb") or "").strip().split()[0])
+    except (TypeError, ValueError, IndexError):
+        return 0
+    return int(gb * (1024 ** 3)) if gb > 0 else 0
+
+
 def _provenance(entry: dict, when: str) -> str:
     """The leading `# added by pedacito models scan, ...` comment."""
     parts = ["added by pedacito models scan", when]
@@ -1729,6 +1751,11 @@ def upsert_profiles(text: str, found, *, now: str | None = None) -> str:
                   "prompt_cache", "json_mode", "tool_mode"):
             if entry.get(k):
                 values[k] = entry[k]
+        # CFG-04: persist the scan's weight size so the profile's tier and
+        # VRAM context estimate resolve before the first calibration.
+        size_bytes = _scan_size_bytes(entry)
+        if size_bytes > 0:
+            values["model_size_bytes"] = size_bytes
         blocks.append(_profile_block(name, values, _provenance(entry, when)))
 
     if not blocks:

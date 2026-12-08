@@ -141,6 +141,25 @@ def test_profile_tier_from_card_inferred_tier(card_home):
     assert rec["tier"] == "medium"
 
 
+def test_profile_model_size_bytes_key_is_a_valid_profile_setting(tmp_path):
+    """CFG-04: a scan persists `model_size_bytes` in the profile block; the
+    loader must accept it (it is bookkeeping, not a top-level setting) and the
+    tier resolves before the first calibration."""
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[universal]\nvram_gb = 24\ndefault_profile = "inkling"\n\n'
+        '[profiles.inkling]\nmodel = "Inkling-2-Mini"\n'
+        f'base_url = "{LOCAL}"\nmodel_size_bytes = 19542101197\n',
+        encoding="utf-8")
+    cfg = config_mod.load(explicit=path, use_env=False,
+                          require_hardware=False, warn_budgets=False)
+    assert cfg.model_size_bytes == 19_542_101_197
+    rec = next(r for r in profiles.list_profiles(cfg)
+               if r["name"] == "inkling")
+    assert rec["tier"] not in ("", "-")
+    assert rec["size_bytes"] == 19_542_101_197
+
+
 def test_profile_body_size_bytes_populates_tier():
     model = "Inkling-2-Mini"
     cfg = _cfg(model)

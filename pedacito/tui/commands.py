@@ -1408,11 +1408,28 @@ class CommandsMixin:
 
         def work():
             lines = loop.read_plan(plan_path)
-            if not lines or loop.next_task(lines) is None:
+            same_goal = not lines or loop.plan_matches_goal(plan_path, goal)
+            reuse_plan = (bool(lines) and same_goal
+                          and loop.next_task(lines) is not None)
+            if lines and not same_goal:
+                # TUI-05: `/auto! <new goal>` used to resume the PREVIOUS
+                # goal's still-unchecked plan. A plan whose recorded goal is
+                # a different ask is superseded: archive it (the old run stays
+                # inspectable) and generate a fresh checklist for this goal.
+                archived = loop.archive_plan(plan_path, self.root,
+                                             reason="goal changed")
+                note = ("new /auto goal: starting a fresh plan instead of "
+                        "resuming the previous goal's")
+                if archived is not None:
+                    note += f" (archived to {archived})"
+                self._append(note, "system")
+                workspace.log_event(self.root, note, "INFO")
+            if not reuse_plan:
                 titles = loop.generate_tasks(
                     goal, roles_mod.client_for(cfg, "planner", client), cfg,
                     root=self.root)
                 loop.write_plan(plan_path, goal, titles, generated=True)
+                self._active_plan_path = plan_path
             self._append(f"plan: {plan_path}", "system")
             for box, text in self.plan_items():
                 self._append(f"[{box}] {text}", "system")

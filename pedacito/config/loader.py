@@ -33,6 +33,7 @@ from .schema import (
     NOTIFY_EVENTS,
     PRESETS,
     PRESET_TIERS,
+    PROFILE_EXTRA_FIELDS,
     PROFILE_SECTION,
     RETIRED_FIELDS,
     _canonical,
@@ -65,7 +66,9 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
                 and _canonical(k) not in RETIRED_FIELDS}
         # `tier` is a preset selector consumed by _apply_preset, not a setting.
         bad = [k for k in body
-               if _canonical(k) not in _FIELDS and k != "tier"]
+               if _canonical(k) not in _FIELDS
+               and _canonical(k) not in PROFILE_EXTRA_FIELDS
+               and k != "tier"]
         if bad:
             raise ConfigError(f"{path}: [profiles.{name}] unknown setting(s): "
                               f"{', '.join(bad)}")
@@ -108,11 +111,22 @@ def _flatten(data: dict, path: Path) -> tuple[dict, dict]:
 def _coerce(name: str, value, path: Path | None = None):
     """Convert a raw TOML value to its Config field's type; forgives
     int-for-float and list-for-tuple, strict about everything else."""
+    where = f"{path}: " if path else ""
+    if name in PROFILE_EXTRA_FIELDS:
+        # CFG-04: profile-only bookkeeping (`model_size_bytes`) written by the
+        # scan/import so a non-`*B*` model resolves its size-based tier.
+        try:
+            if isinstance(value, bool):
+                raise ValueError(value)
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            raise ConfigError(
+                f"{where}{name} must be a whole number of bytes, "
+                f"got {value!r}")
     target = _FIELDS[name].type
     if isinstance(target, str):  # from __future__ annotations
         target = {"str": str, "float": float, "int": int, "bool": bool}.get(
             target, target)
-    where = f"{path}: " if path else ""
     if name == "vram_gb":
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ConfigError(

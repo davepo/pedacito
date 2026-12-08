@@ -219,6 +219,7 @@ from .planner import (
     mark_unverified as mark_unverified,
     next_task as next_task,
     order_by_dependencies as order_by_dependencies,
+    plan_matches_goal as plan_matches_goal,
     read_plan as read_plan,
     read_plan_goal as read_plan_goal,
     replace_unchecked as replace_unchecked,
