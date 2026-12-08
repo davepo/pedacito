@@ -41,6 +41,7 @@ from .config import PROJECT_CONFIG_NAMES, ConfigError
 from .edits import Result, apply_edits, parse_edits
 from .index import Index, file_hash
 from .llm import CancelledError, LLMError, thinking_suffix_for
+from .tools.write import _strip_leading_self_path as _strip_leading_self_path
 
 MAX_SPEC_CHARS = 60_000          # longer specs are truncated (with a notice)
 PLAN_SCHEMA = {
@@ -922,6 +923,71 @@ def _stub_language_error(rel: str, code: str) -> str | None:
     except Exception:
         return None
     return None
+
+
+def _scaffold_write_gate(root: Path, plan: Plan, cfg, verbose: bool = True
+                         ) -> list[str]:
+    """TUI-01 / TUI-02: after a scaffold writes its files, strip a leading
+    self-path line and reject a tree that cannot honestly stand.
+
+    Returns concrete violation strings; an empty list means the scaffold is
+    clean. Three deterministic checks run over every written file:
+
+      1. a file whose line 1 is its own path/basename is rewritten without it
+         (the ``package.json\\n{...}`` / ``index.html\\n<!DOCTYPE ...`` /
+         ``src/main.js\\nimport ...`` echo a model emits for whole files);
+      2. ``package.json`` must parse as JSON and every JS/ESM file must parse
+         (tree-sitter first, mirroring the frontend gate's ground truth);
+      3. a planned test file must hold at least one real assertion, so a
+         comment-only stub can never let `new` exit 0 over ``0 assertions``.
+    """
+    from . import verify as verify_mod
+    from .testlinks import classify
+
+    rels: list[str] = [f.path for f in plan.files]
+    for extra in ("package.json", "tsconfig.json", "README.md", ".gitignore"):
+        if (root / extra).is_file() and extra not in rels:
+            rels.append(extra)
+
+    issues: list[str] = []
+    test_evidence: list = []
+    for rel in rels:
+        path = root / rel
+        try:
+            if not path.is_file():
+                continue
+            text, style = fileio.read(path, errors="replace")
+        except (OSError, ValueError):
+            continue
+        stripped = _strip_leading_self_path(rel, text)
+        if stripped != text:
+            try:
+                fileio.write(path, stripped, style)
+            except OSError:
+                pass
+            text = stripped
+            if verbose:
+                print(f"  [scaffold] stripped a leading self-path line from "
+                      f"{rel}", file=sys.stderr)
+        low = rel.lower()
+        if low == "package.json":
+            try:
+                json.loads(text)
+            except (ValueError, TypeError) as e:
+                issues.append(f"package.json does not parse as JSON: {e}")
+            continue
+        ext = Path(rel).suffix.lower()
+        if ext in (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts",
+                   ".cts"):
+            why = _stub_language_error(rel, text)
+            if why:
+                issues.append(f"{rel} does not parse: {why}")
+        if classify(rel)[0]:
+            test_evidence.append(Result(True, rel, "scaffold", after=text))
+    if test_evidence:
+        for f in verify_mod.check_test_assertions([], gather_edits=test_evidence):
+            issues.append(f"{f.file}: {f.message}")
+    return issues
 
 
 def build_interface(plan: Plan, client, cfg, verbose: bool = True,
@@ -3467,6 +3533,7 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
     tests_failed = False
     scripts_failed = False
     diagnose_failed = False
+    scaffold_failed = False
 
     # Files are built independently, so repair cross-file import mismatches.
     n_fixed = fix_import_errors(client, cfg, idx, plan, backup_dir,
@@ -3579,6 +3646,16 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
             print("  initialized git repository (git init only; no commit "
                   "was made)", file=sys.stderr)
 
+    # TUI-01 / TUI-02: a corrupt scaffold (leading self-path, a JSON/JS file
+    # that does not parse, a comment-only test stub) must fail `new` instead
+    # of letting it exit 0.
+    if apply or review:
+        gate_issues = _scaffold_write_gate(root, plan, cfg, verbose=verbose)
+        if gate_issues:
+            issues.append(("scaffold", f"{len(gate_issues)} file(s) are "
+                           "corrupt: " + "; ".join(gate_issues[:3])))
+            scaffold_failed = True
+
     if review and summary["done"]:
         results = _review_build(root, plan, summary, cfg, backup_dir, when)
         if results is None:
@@ -3595,7 +3672,7 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
                        + ", ".join(_failed_label(item)
                                    for item in summary["failed"][:3])))
     return 1 if (summary["failed"] or contract_failed or tests_failed
-                 or scripts_failed or diagnose_failed) else 0
+                 or scripts_failed or diagnose_failed or scaffold_failed) else 0
 
 
 def verify_receipt(root: Path, explicit_cmd: str, smoke: bool,
@@ -3907,6 +3984,16 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
                                     [], render_plan(plan), [], None,
                                     workspace.stamp())
         print(f"[session: {p.relative_to(root)}]", file=sys.stderr)
+
+    # TUI-01 / TUI-02: a corrupt scaffold (leading self-path, a JSON/JS file
+    # that does not parse, a comment-only test stub) must fail `new --complex`
+    # instead of letting it exit 0.
+    gate_issues = _scaffold_write_gate(root, plan, cfg, verbose=verbose)
+    if gate_issues:
+        issues.append(("scaffold", f"{len(gate_issues)} file(s) are corrupt: "
+                       + "; ".join(gate_issues[:3])))
+        if code == 0:
+            code = 1
     return code
 
 

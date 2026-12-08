@@ -304,3 +304,64 @@ def test_coverage_keeps_prose_literals_with_ellipsis():
     literals = [lit for r in reqs for lit in r.literals]
     assert "Here's a bit about me..." in literals
     assert "Our Mission" in literals
+
+
+# ==================================================================== GUI-02/04
+
+def test_js_undefined_flags_bare_free_identifiers():
+    res = [_result("src/main.js", "", (
+        "import { render } from './render.js';\n"
+        "const canvas = document.querySelector('#app');\n"
+        "dist.appendChild(canvas);\n"
+        "images.forEach(i => i.load());\n"))]
+    findings = verify.check_js_undefined(res)
+    assert len(findings) == 1
+    assert findings[0].severity == "error"
+    assert "dist" in findings[0].message and "images" in findings[0].message
+
+
+def test_js_undefined_accepts_bound_imported_and_global_names():
+    res = [_result("src/main.js", "", (
+        "import { dist } from './dist.js';\n"
+        "const images = [new Image()];\n"
+        "function render() { return window.innerWidth; }\n"
+        "dist.appendChild(images[0]);\n"
+        "console.log(typeof missing);\n"))]
+    assert verify.check_js_undefined(res) == []
+
+
+def test_js_undefined_skips_classic_scripts_and_property_names():
+    # a classic script (no import/export) may reference a sibling <script>'s
+    # global; the check stays silent rather than guessing
+    res = [_result("legacy.js", "", "dist.append(1);\nimages.push(2);\n")]
+    assert verify.check_js_undefined(res) == []
+    # property names (`obj.dist`) are not bare references, and `typeof` never
+    # throws -- a real module using only globals/bindings is clean
+    res = [_result("src/main.js", "", (
+        "export function setup(dom) {\n"
+        "  dom.title = 'x';\n"
+        "  return typeof dom;\n"
+        "}\n"))]
+    assert verify.check_js_undefined(res) == []
+
+
+# ==================================================================== CLI-14
+
+def test_literal_edit_format_meta_instructions_are_not_copy():
+    for meta in ("SEARCH/REPLACE", "LINES 3-12", "do not modify",
+                 "emit edit block", "anchored SEARCH/REPLACE"):
+        assert verify._literal_is_code_fragment(meta), meta
+    assert not verify._literal_is_code_fragment("Our Mission")
+    assert not verify._literal_is_code_fragment("I build thoughtful software.")
+
+
+def test_coverage_ignores_edit_format_meta_literals():
+    task = ('Use a normal anchored "SEARCH/REPLACE" block and '
+            '"do not modify" anything else, then emit an "edit block" for '
+            '"LINES 3-12".')
+    reqs = verify._requirements_from_task(task)
+    literals = [lit for r in reqs for lit in r.literals]
+    assert "SEARCH/REPLACE" not in literals
+    assert "do not modify" not in literals
+    assert "LINES 3-12" not in literals
+    assert "edit block" not in literals
