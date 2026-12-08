@@ -1,14 +1,14 @@
 ﻿# Pedacito Canonical Dogfooding Prompt Library
 
 <!--
-last_audited_version: 0.8.4
-last_updated: 2026-12-06
-total_scenarios: 96
+last_audited_version: 0.8.5
+last_updated: 2026-12-08
+total_scenarios: 100
 -->
 
-- **last_audited_version:** `0.8.4`
-- **last_updated:** `2026-12-06`
-- **total_scenarios:** `96`
+- **last_audited_version:** `0.8.5`
+- **last_updated:** `2026-12-08`
+- **total_scenarios:** `100`
 
 ## Coverage Matrix Mapping (10 Dimensions)
 
@@ -19,15 +19,30 @@ retired, or materially repurposed.
 | # | Dimension | Primary scenarios |
 |---|---|---|
 | 1 | Onboarding/Config | DF-057, DF-003, DF-044, DF-074, DF-083, DF-085 |
-| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061, DF-067, DF-071, DF-072, DF-073, DF-080, DF-081, DF-086, DF-090, DF-092 |
+| 2 | Core Edit/Auto/New | DF-001, DF-055, DF-056, DF-061, DF-067, DF-071, DF-072, DF-073, DF-080, DF-081, DF-086, DF-090, DF-092, DF-097, DF-098 |
 | 3 | Polyglot/Frontend Gates | DF-026, DF-060, DF-072 |
-| 4 | Daily-Driver CLI | DF-059, DF-058, DF-066, DF-067, DF-074, DF-083, DF-090, DF-093, DF-095 |
-| 5 | Headless TUI Journey | DF-062, DF-040, DF-041, DF-076, DF-087, DF-095 |
-| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053, DF-068, DF-075, DF-076, DF-082, DF-087, DF-089, DF-094 |
-| 7 | Security/Sandbox/CSRF/Secrets | DF-003, DF-020, DF-044, DF-065, DF-069, DF-077, DF-086, DF-091, DF-092, DF-093, DF-096 |
-| 8 | Sessions/Worktrees/Fault Resilience | DF-013, DF-022, DF-024, DF-050, DF-051, DF-064, DF-070, DF-084, DF-091, DF-093 |
+| 4 | Daily-Driver CLI | DF-059, DF-058, DF-066, DF-067, DF-074, DF-083, DF-090, DF-093, DF-095, DF-098 |
+| 5 | Headless TUI Journey | DF-062, DF-040, DF-041, DF-076, DF-087, DF-095, DF-099 |
+| 6 | Live GUI HTTP/JS/Browser | DF-054, DF-025, DF-046, DF-053, DF-068, DF-075, DF-076, DF-082, DF-087, DF-089, DF-094, DF-100 |
+| 7 | Security/Sandbox/CSRF/Secrets | DF-003, DF-020, DF-044, DF-065, DF-069, DF-077, DF-086, DF-091, DF-092, DF-093, DF-096, DF-097, DF-098, DF-099 |
+| 8 | Sessions/Worktrees/Fault Resilience | DF-013, DF-022, DF-024, DF-050, DF-051, DF-064, DF-070, DF-084, DF-091, DF-093, DF-098 |
 | 9 | Packages/Creator/Audit DAG/Voice/Hosted Cost | DF-011, DF-047, DF-048, DF-049, DF-052, DF-077, DF-088, DF-092, DF-096 |
 | 10 | Wheel Packaging & Windows Edge Cases | DF-012, DF-061, DF-063, DF-069, DF-077, DF-089 |
+
+> **v0.8.5 audit note:** v0.8.5 consolidates the unpublished v0.8.1–v0.8.4 work
+> and adds the **external-write broker** (`CAT_EXTERNAL_WRITE`, diff-gated
+> approval, user-only `allowed_read_roots`/`allowed_write_roots`, hard-blocked
+> Host Denylist, union secret scan, taint refusal), **external preimage
+> backups** with one-step `/undo`, `CAT_LOCAL_SERVICE` with tight dynamic OS
+> sandbox bind-mounts and loopback port scoping, and the clean **2-tier GUI**
+> launch model that retires the interim Chromium `--app=` tier. DF-097–DF-100
+> add self-contained coverage for each surface, including the negative paths
+> (project-config boundary roots after trust, denylisted host paths, symlink
+> escapes, symlink-swap undo refusal, failed preimages, ABI<4 strict refusal,
+> taint grants, pure-DOM modal safety and foreign access to retired helpers).
+> DF-012, DF-063, DF-068, DF-079, DF-089 and DF-091 were updated in place for
+> the cold-import frontier, wheel contents, release metadata, 2-tier desktop
+> and current dev-branch naming; scenario IDs are unchanged.
 
 > **v0.8.4 audit note:** v0.8.4 consolidates the unpublished v0.8.1–v0.8.3 work
 > and adds **Campaign Mode**: `pdc campaign plan|approve|run|resume|status|list|
@@ -47,8 +62,8 @@ retired, or materially repurposed.
 > semantic router (`pedacito[router]`), its strict lazy-loading and clean
 > degradation, the three-tier advisory routing safety floors, routing telemetry
 > parity across config/GUI/Trace/`prompt_inspect`/TUI `/status`, the 260-prompt
-> EN/ES A/B benchmark, and the PySide6 3-tier launch ladder that retires
-> `pywebview`. DF-012, DF-036, DF-063, DF-068 and DF-079 were updated in place
+> EN/ES A/B benchmark, and the PySide6 launch ladder that retires `pywebview`
+> (v0.8.3 shipped it as 3 tiers; v0.8.5 simplifies it to the 2-tier model). DF-012, DF-036, DF-063, DF-068 and DF-079 were updated in place
 > for the new cold-import frontier, PySide6 probe, shipped benchmark corpus,
 > retired pywebview scenario, and 0.8.3 release metadata. The GUI category was
 > renamed from `GUI & pywebview` to `GUI & Desktop`; scenario IDs are unchanged.
@@ -58,7 +73,7 @@ retired, or materially repurposed.
 
 ---
 
-## Scenarios (`v0.4.0` – `v0.8.4`)
+## Scenarios (`v0.4.0` – `v0.8.5`)
 
 ### DF-001: Structured Edit Mode, Lean Prompt Profile & Atomic Syntax-Gate Rollback [Updated in v0.8.1]
 - **Category:** Core Loop
@@ -636,9 +651,9 @@ retired, or materially repurposed.
   - `/tmp/pdc_df_011/diag.zip` is created, exits `0`, and inspecting its entries confirms zero `.env`, zero `app.py` source, and zero `sk-ant-secret-` strings inside the ZIP.
 - **Cleanup:** `rm -rf /tmp/pdc_df_011`
 
-### DF-012: Zero-Node / Zero-CDN Offline Guarantees & Cold-Import Lazy-Loading Gate [Updated in v0.8.4]
+### DF-012: Zero-Node / Zero-CDN Offline Guarantees & Cold-Import Lazy-Loading Gate [Updated in v0.8.5]
 - **Category:** Core Loop
-- **Introduced / Updated:** v0.5.0 / v0.8.0 / v0.8.2 / v0.8.3 / v0.8.4
+- **Introduced / Updated:** v0.5.0 / v0.8.0 / v0.8.2 / v0.8.3 / v0.8.4 / v0.8.5
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_012 && mkdir -p /tmp/pdc_df_012
@@ -721,11 +736,14 @@ retired, or materially repurposed.
 
   # 4. v0.8.3: the optional router and desktop shell stay out of a cold import
   #    even when their own modules are imported, and the retired webview extra
-  #    never appears anywhere in the dependency probes.
+  #    never appears anywhere in the dependency probes. v0.8.5 adds the
+  #    external-backup store to the same probe: `/undo` preimages must not pull
+  #    PySide6/webview (or any optional backend) at import time.
   cold = (
       "import sys\n"
       "import pedacito, pedacito.cli, pedacito.semantic_router, "
       "pedacito.hybrid_routing, pedacito.routing_benchmark\n"
+      "import pedacito.external_backups\n"
       "import pedacito.gui.server, pedacito.gui.desktop\n"
       "bad = [m for m in sys.modules\n"
       "       if m in ('model2vec', 'numpy', 'PySide6', 'webview')\n"
@@ -770,6 +788,7 @@ retired, or materially repurposed.
   - **v0.8.2:** importing `pedacito.cli.specs`, `pedacito.cli.registry`, or building the parser loads none of `pedacito.config`, `pedacito.loop`, `pedacito.agent`, `pedacito.llm`, `requests`, `tree_sitter*`, `playwright`, `PIL` or `keyring`; importing `pedacito.how_index` leaves all nine data attributes unset until first access, then loads them once (self-identical) and prints `HOW_LAZY_OK`.
   - **v0.8.3:** importing `pedacito.semantic_router`, `pedacito.hybrid_routing`, `pedacito.routing_benchmark`, `pedacito.gui.server` and `pedacito.gui.desktop` never loads `model2vec`, `numpy`, `PySide6` or `webview`; the cold-import probe prints `LEAK:`. The core cold-import load also excludes `PySide6`, `model2vec` and `numpy`.
   - **v0.8.4:** importing `pedacito`, `pedacito.cli` and `pedacito.tui` prints `CAMPAIGN_LEAK:` with no campaign module loaded, and importing `pedacito` + `pedacito.cli` prints `HEAVY:` with neither `pedacito.index` nor `pedacito.checkpoints` loaded. The GUI route module is allowed to register the campaign routes on import without changing this core guarantee.
+  - **v0.8.5:** importing `pedacito.external_backups` alongside the package, CLI, router and GUI modules still prints `LEAK:` with no `PySide6`, `webview`, `model2vec` or `numpy` loaded, so the external `/undo` preimage store stays dependency-light.
 - **Cleanup:** `rm -rf /tmp/pdc_df_012`
 
 ### DF-013: SQLite `SessionStore` Branching, `pdc tree`, TUI `/fork`, `/branch`, `/clone` & `/rewind` [Updated in v0.8.1]
@@ -4688,9 +4707,9 @@ retired, or materially repurposed.
   - **v0.8.1:** with 12 checkpoints, `/checkpoints` prints `Use /checkpoints --all`; `/theme high-contrast on` and `off` print both receipts; no traceback appears.
 - **Cleanup:** `rm -rf /tmp/pdc_df_062`
 
-### DF-063: Installed Wheel Packaging & Data-Files Verification [Updated in v0.8.4]
+### DF-063: Installed Wheel Packaging & Data-Files Verification [Updated in v0.8.5]
 - **Category:** CLI
-- **Introduced / Updated:** v0.8.0 / v0.8.1 / v0.8.2 / v0.8.3 / v0.8.4
+- **Introduced / Updated:** v0.8.0 / v0.8.1 / v0.8.2 / v0.8.3 / v0.8.4 / v0.8.5
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_063
@@ -4710,12 +4729,12 @@ retired, or materially repurposed.
 
   wheels = list(Path("/tmp/pdc_df_063/dist").glob("pedacito-*.whl"))
   assert len(wheels) == 1, wheels
-  assert "0.8.4" in wheels[0].name, wheels[0].name
+  assert "0.8.5" in wheels[0].name, wheels[0].name
   with zipfile.ZipFile(wheels[0]) as zf:
       names = set(zf.namelist())
       metadata = zf.read(next(n for n in names
                               if n.endswith(".dist-info/METADATA"))).decode("utf-8")
-  assert "Version: 0.8.4" in metadata
+  assert "Version: 0.8.5" in metadata
 
   assert any(n.startswith("pedacito/starter_packs/pedacito-security-audit/") for n in names)
   assert "pedacito/gui/static/views/trace.js" in names
@@ -4743,6 +4762,11 @@ retired, or materially repurposed.
   assert any(n.endswith("share/pedacito/docs/es/CAMPAIGNS.md") for n in names)
   assert any(n.endswith("share/pedacito/docs/SELF_HOSTING_CUTOVER.md")
              for n in names)
+  # v0.8.5: the external preimage/undo store and the EN/ES security guides
+  # describing the external-write broker, Host Denylist and local services ship.
+  assert "pedacito/external_backups.py" in names
+  assert any(n.endswith("share/pedacito/docs/SECURITY.md") for n in names)
+  assert any(n.endswith("share/pedacito/docs/es/SECURITY.md") for n in names)
   for line in ("Provides-Extra: router",
                'Requires-Dist: model2vec>=0.3; extra == "router"',
                'Requires-Dist: numpy>=1.24; extra == "router"',
@@ -4767,6 +4791,7 @@ retired, or materially repurposed.
   - **v0.8.2:** the wheel filename and `METADATA` record `0.8.2`; `pedacito/tools`, `pedacito/edits`, `pedacito/loop/phases`, `pedacito/llm/transports` and `pedacito/gui/routes` each ship an `__init__.py`; and `pedacito/data/how/` ships `schema.json`, `cli_commands.json` and `topics.json` with the decomposed packages.
   - **v0.8.3:** the wheel filename and `METADATA` record `0.8.3`; `pedacito/data/routing_benchmark_en_es.json` and `pedacito/gui/desktop.py` ship; `METADATA` carries the `router` (`model2vec`, `numpy`) and `desktop` (`PySide6`) extras and no `pywebview`/`desktop-qt` extra.
   - **v0.8.4:** the wheel filename and `METADATA` record `0.8.4`; `pedacito/campaign.py`, `campaign_gates.py`, `campaign_journal.py`, `campaign_cockpit.py`, `gui/routes/campaign.py` and `gui/static/views/campaign.js` ship, and `share/pedacito/docs/` includes EN and ES `CAMPAIGNS.md` plus `SELF_HOSTING_CUTOVER.md`.
+  - **v0.8.5:** the wheel filename and `METADATA` record `0.8.5`; `pedacito/external_backups.py` and the EN/ES `SECURITY.md` guides ship, and all seven locale catalogs remain in the wheel.
 - **Cleanup:** `rm -rf /tmp/pdc_df_063`
 
 ### DF-064: TUI & GUI Session Recovery, `/compact` / `/consolidate` / Idle Compaction & Corrupt State File Resilience [Introduced in v0.8.0]
@@ -5348,9 +5373,9 @@ retired, or materially repurposed.
   - `pdc bench --list --json` lists all 8 benchmarks including `sqlite_ledger_cli` and `canvas_3d_viewer`, and both new holdout rubrics (10 checks each) plus `run_model_tests` pass cleanly offline.
 - **Cleanup:** `rm -rf /tmp/pdc_df_067`
 
-### DF-068: Windows WebView2 Context Menu Restoration, `text_select=True`, `zoomable=True` & DevTools Suppression (Main & Pop-Outs) [Deprecated in v0.8.3]
+### DF-068: Windows WebView2 Context Menu Restoration, `text_select=True`, `zoomable=True` & DevTools Suppression (Main & Pop-Outs) [Deprecated in v0.8.3] [Updated in v0.8.5]
 - **Category:** GUI & Desktop
-- **Introduced / Updated:** v0.8.0 / v0.8.3
+- **Introduced / Updated:** v0.8.0 / v0.8.3 / v0.8.5
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_068
@@ -5390,14 +5415,18 @@ retired, or materially repurposed.
   assert ok is False and "PySide6" in reason
   assert desktop._POPOUT_VIEWS == ("agent", "diff", "trace")
   assert "launch_desktop" in desktop.__all__
-  assert "launch_app_mode" in desktop.__all__
+  # v0.8.5: the interim `--app=` tier is retired with the rest of the legacy
+  # shell shims, leaving only the 2-tier `launch_desktop` ladder.
+  assert "launch_app_mode" not in desktop.__all__
+  assert not hasattr(desktop, "launch_app_mode")
+  assert not hasattr(desktop, "find_app_mode_browser")
   print("PYWEBVIEW_RETIRED_OK")
   PY
   ```
 - **Pass Assertions:**
   - `PYWEBVIEW_RETIRED_OK` prints and exits `0`.
   - `pyproject.toml`, `pedacito/deps.py` and `pedacito/gui/desktop.py` contain no `pywebview` dependency, `webview.platforms` import, or `_enable_windows_context_menu` shim; the `desktop` extra is `PySide6>=6.7`.
-  - `desktop_available()` returns `(False, reason)` with `PySide6` in the reason when the optional shell is absent; `launch_desktop` and `launch_app_mode` are exported for the 3-tier ladder. The replacement menu/pop-out behavior is covered by DF-089.
+  - `desktop_available()` returns `(False, reason)` with `PySide6` in the reason when the optional shell is absent; `launch_desktop` is exported for the v0.8.5 2-tier ladder, while `launch_app_mode`/`find_app_mode_browser` are gone. The replacement menu/pop-out behavior is covered by DF-089.
 - **Cleanup:** `rm -rf /tmp/pdc_df_068`
 
 ---
@@ -6566,9 +6595,9 @@ retired, or materially repurposed.
   - Remote Ollama advice names `OLLAMA_HOST=0.0.0.0`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_078`
 
-### DF-079: v0.8.4 Release Metadata, Read-Only Store Open Hygiene & JS Test-File Detection [Updated in v0.8.4]
+### DF-079: v0.8.5 Release Metadata, Read-Only Store Open Hygiene & JS Test-File Detection [Updated in v0.8.5]
 - **Category:** CLI
-- **Introduced / Updated:** v0.8.1 / v0.8.2 / v0.8.3 / v0.8.4
+- **Introduced / Updated:** v0.8.1 / v0.8.2 / v0.8.3 / v0.8.4 / v0.8.5
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_079
@@ -6595,24 +6624,25 @@ retired, or materially repurposed.
   root = Path("/tmp/pdc_df_079")
 
   # 1. Release metadata agrees everywhere.
-  assert pedacito.__version__ == "0.8.4"
+  assert pedacito.__version__ == "0.8.5"
   pyproject = (repo / "pyproject.toml").read_text(encoding="utf-8")
-  assert re.search(r'^version = "0\.8\.4"$', pyproject, re.M)
+  assert re.search(r'^version = "0\.8\.5"$', pyproject, re.M)
   changelog = (repo / "CHANGELOG.md").read_text(encoding="utf-8")
-  assert re.search(r"^## v0\.8\.4\b", changelog, re.M)
-  # v0.8.1, v0.8.2 and v0.8.3 were never published separately: their notes
-  # live in the v0.8.4 entry.
+  assert re.search(r"^## v0\.8\.5\b", changelog, re.M)
+  # v0.8.1, v0.8.2, v0.8.3 and v0.8.4 were never published separately: their
+  # notes live in the consolidated v0.8.5 entry.
   assert not re.search(r"^## v0\.8\.1\b", changelog, re.M)
   assert not re.search(r"^## v0\.8\.2\b", changelog, re.M)
   assert not re.search(r"^## v0\.8\.3\b", changelog, re.M)
-  entry = changelog.split("## v0.8.4", 1)[1].split("\n## ", 1)[0]
+  assert not re.search(r"^## v0\.8\.4\b", changelog, re.M)
+  entry = changelog.split("## v0.8.5", 1)[1].split("\n## ", 1)[0]
   assert ("v0.8.1" in entry and "v0.8.2" in entry and "v0.8.3" in entry
-          and "consolidated" in entry)
+          and "v0.8.4" in entry and "consolidated" in entry)
   version_cmd = subprocess.run(
       [sys.executable, "-m", "pedacito", "--version"],
       capture_output=True, text=True, encoding="utf-8", errors="replace")
   assert version_cmd.returncode == 0
-  assert version_cmd.stdout.strip() == "pedacito 0.8.4"
+  assert version_cmd.stdout.strip() == "pedacito 0.8.5"
 
   # 1b. The shared test fixture redirects every import-time USER_CONFIG /
   #     THEMES_FILE alias, so a test run never edits the developer's files.
@@ -6649,7 +6679,7 @@ retired, or materially repurposed.
   ```
 - **Pass Assertions:**
   - `RELEASE_HYGIENE_OK` prints and exits `0`.
-  - `pedacito.__version__`, `pyproject.toml`, `CHANGELOG.md` and `pdc --version` all report `0.8.4`; there are no separate `## v0.8.1`, `## v0.8.2` or `## v0.8.3` headings because every earlier release's notes are consolidated into the `## v0.8.4` entry.
+  - `pedacito.__version__`, `pyproject.toml`, `CHANGELOG.md` and `pdc --version` all report `0.8.5`; there are no separate `## v0.8.1`, `## v0.8.2`, `## v0.8.3` or `## v0.8.4` headings because every earlier release's notes are consolidated into the `## v0.8.5` entry.
   - `tests/conftest.py` redirects the `settings_api`, `gui.core`, `cli.common` and `THEMES_FILE` writer aliases into the per-test isolation directory.
   - Opening an existing `SessionStore` read-only leaves the DB file's SHA-256 unchanged and reports `PRAGMA user_version = 2`.
   - `testsel._has_js_tests` finds a nested `src/**/*.spec.tsx`, then returns `False` after removal even though `node_modules/pkg/ignored.spec.ts` still exists.
@@ -7874,9 +7904,9 @@ retired, or materially repurposed.
   - `evalrun.run_routing_benchmark` returns the same report shape, and importing it plus `pedacito.routing_benchmark` never loads `model2vec` or `numpy` (probe prints `LEAK:`).
 - **Cleanup:** `rm -rf /tmp/pdc_df_088`
 
-### DF-089: PySide6 Desktop Shell, 3-Tier Launch Ladder & `pywebview` Retirement
+### DF-089: PySide6 Desktop Shell, Clean 2-Tier Launch Ladder & Retired `--app=` Mode [Updated in v0.8.5]
 - **Category:** GUI & Desktop
-- **Introduced / Updated:** v0.8.3
+- **Introduced / Updated:** v0.8.3 / v0.8.5
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_089
@@ -7935,70 +7965,45 @@ retired, or materially repurposed.
   ok2, reason2 = desktop.preflight_desktop()
   assert isinstance(ok2, bool) and (ok2 or "PySide6" in reason2)
 
-  # 4. The 3-tier launch ladder: native -> --app browser -> default tab, and
-  #    --browser forces the fallback.
+  # 4. v0.8.5: the clean 2-tier ladder -- native PySide6 or the default
+  #    browser -- with the interim `--app=` tier fully retired.
   class _Server:
       def serve_forever(self): pass
       def shutdown(self): pass
       def server_close(self): pass
 
+  for name in ("launch_app_mode", "find_app_mode_browser", "_is_loopback_url"):
+      assert not hasattr(desktop, name), name
+      assert name not in desktop.__all__, name
+
   orig = {name: getattr(desktop, name) for name in
-          ("desktop_available", "launch", "find_app_mode_browser",
-           "launch_app_mode")}
+          ("desktop_available", "launch")}
   try:
       desktop.desktop_available = lambda: (True, "")
       desktop.launch = lambda *a, **k: "started"
       t1 = desktop.launch_desktop(_Server(), "http://127.0.0.1:9999")
       assert t1 == {"tier": 1, "native": True, "opened": True,
-                    "blocking": True, "reason": "", "browser": None}, t1
+                    "blocking": True, "reason": ""}, t1
 
       desktop.desktop_available = lambda: (False, "PySide6 is not installed")
-      desktop.find_app_mode_browser = lambda: "/usr/bin/chromium"
-      desktop.launch_app_mode = lambda url, browser=None: True
       t2 = desktop.launch_desktop(_Server(), "http://127.0.0.1:9999")
-      assert t2 == {"tier": 2, "native": False, "opened": True,
-                    "blocking": False, "reason": "",
-                    "browser": "/usr/bin/chromium"}, t2
-
-      desktop.find_app_mode_browser = lambda: None
-      t3 = desktop.launch_desktop(_Server(), "http://127.0.0.1:9999")
-      assert t3["tier"] == 3 and t3["opened"] is False and t3["native"] is False
-      assert "PySide6" in t3["reason"]
+      assert t2 == {"tier": 2, "native": False, "opened": False,
+                    "blocking": False,
+                    "reason": "PySide6 is not installed"}, t2
 
       forced = desktop.launch_desktop(_Server(), "http://127.0.0.1:9999",
                                       browser_only=True)
-      assert forced["tier"] == 3 and forced["reason"] == "explicit --browser"
+      assert forced == {"tier": 2, "native": False, "opened": False,
+                        "blocking": False, "reason": "explicit --browser"}, forced
   finally:
       for name, value in orig.items():
           setattr(desktop, name, value)
 
-  # 5. App mode only ever receives a loopback HTTP(S) URL and never uses a shell.
-  spawned = []
-  class _Popen:
-      def __init__(self, argv, **kwargs):
-          spawned.append((argv, kwargs))
-  orig_popen = desktop.subprocess.Popen
-  try:
-      desktop.subprocess.Popen = _Popen
-      assert desktop.launch_app_mode("http://127.0.0.1:8756/",
-                                     browser="/usr/bin/chromium") is True
-      argv, kwargs = spawned[0]
-      assert argv == ["/usr/bin/chromium", "--app=http://127.0.0.1:8756/"]
-      assert kwargs["shell"] is False
-      for url in ("http://example.com/", "https://192.168.1.10:8756/",
-                  "file:///etc/passwd", "javascript:alert(1)", "",
-                  "http://127.0.0.1.evil.example/"):
-          assert desktop.launch_app_mode(url, browser="/usr/bin/chromium") is False
-      assert len(spawned) == 1
-  finally:
-      desktop.subprocess.Popen = orig_popen
-
-  for url in ("http://127.0.0.1:8756/", "http://localhost:8756/",
-              "https://[::1]:8756/", "HTTP://127.0.0.1:8756/x"):
-      assert desktop._is_loopback_url(url) is True, url
-  for url in ("http://example.com/", "ftp://127.0.0.1/", "not a url",
-              "http://[::2]/"):
-      assert desktop._is_loopback_url(url) is False, url
+  # 5. v0.8.5: only `launch_desktop`/`launch` are exported; no `--app` argv
+  #    builder, no Chromium probe and no loopback-URL helper survive.
+  assert "launch_desktop" in desktop.__all__ and "launch" in desktop.__all__
+  assert not any("app_mode" in name or "app=" in name
+                 for name in dir(desktop))
 
   # 6. Native context menu keeps Cut/Copy/Paste/Select All and suppresses
   #    DevTools actions; debug mode leaves the menu alone.
@@ -8064,7 +8069,10 @@ retired, or materially repurposed.
                             capture_output=True, text=True, encoding="utf-8")
   assert help_out.returncode == 0, help_out.stderr
   assert "--desktop" in help_out.stdout and "--browser" in help_out.stdout
-  assert "pywebview" not in help_out.stdout.lower()
+  lower_help = help_out.stdout.lower()
+  assert "pywebview" not in lower_help
+  assert "--app" not in lower_help
+  assert "app mode" not in lower_help and "app-mode" not in lower_help
   jobs_py = (repo / "pedacito" / "gui" / "routes" / "jobs.py").read_text(
       encoding="utf-8")
   assert '@get("/api/desktop/capabilities")' in jobs_py
@@ -8075,8 +8083,8 @@ retired, or materially repurposed.
   - `PYSIDE6_DESKTOP_OK` prints and exits `0`.
   - `pyproject.toml` has `desktop = ["PySide6>=6.7"]`, `router = ["model2vec>=0.3", "numpy>=1.24"]`, no `pywebview`/`desktop-qt` extra; EN/ES installation docs name PySide6 and no pywebview; `deps` requires `PySide6` + `PySide6.QtWebEngineWidgets`.
   - Importing `pedacito`, `pedacito.cli`, `pedacito.gui.server` and `pedacito.gui.desktop` never loads `PySide6` or `webview` in a fresh interpreter; `desktop_available()`/`preflight_desktop()` return honest `(bool, reason)` pairs.
-  - The ladder returns tier 1 (native, blocking), tier 2 (frameless app-mode browser), tier 3 (default tab) and `browser_only=True` returns tier 3 with `reason: "explicit --browser"`. App mode spawns `[browser, "--app=<url>"]` with `shell=False` and refuses a non-loopback/non-HTTP(S) URL.
-  - Native context menus expose exactly Cut/Copy/Paste/Select All (DevTools actions suppressed; `debug=True` leaves them alone); pop-outs are limited to `agent`/`diff`/`trace`; drag-and-drop paths are canonicalized/deduped; `close_windows` closes registered windows; `pdc gui --help` shows `--desktop`/`--browser` and never mentions pywebview.
+  - **v0.8.5:** the ladder has exactly two tiers. Tier 1 is the native, blocking PySide6 shell and returns `{"tier": 1, "native": True, "opened": True, "blocking": True, "reason": ""}`; Tier 2 is the default system browser, is non-blocking, and returns `opened: False` with the honest `reason` (or `"explicit --browser"` when forced). `find_app_mode_browser`, `launch_app_mode`, `_is_loopback_url` and the `--app=` argv builder do not exist on the module or in `__all__`.
+  - Native context menus expose exactly Cut/Copy/Paste/Select All (DevTools actions suppressed; `debug=True` leaves them alone); pop-outs are limited to `agent`/`diff`/`trace`; drag-and-drop paths are canonicalized/deduped; `close_windows` closes registered windows; `pdc gui --help` shows `--desktop`/`--browser`, never mentions pywebview, `--app`, or app mode.
 - **Cleanup:** `rm -rf /tmp/pdc_df_089`
 
 ---
@@ -8259,9 +8267,9 @@ retired, or materially repurposed.
   - Python planning with an index infers `WP-B → WP-A` from imports, assigns `mutex-1` to the import-overlap pair and `gui` to the two GUI packages, picks `tests/test_a.py`, assigns `worker_ui` to the GUI package, and refuses to run until approved; unknown-dependency, duplicate-id and cyclic DAGs raise `CampaignDAGError`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_090 /tmp/pdc_df_090_logs`
 
-### DF-091: Git Worktree vs Non-Git Snapshot/Overlay Isolation, Protected-Branch Refusal & Failure Preservation [Introduced in v0.8.4]
+### DF-091: Git Worktree vs Non-Git Snapshot/Overlay Isolation, Protected-Branch Refusal & Failure Preservation [Updated in v0.8.5]
 - **Category:** Worktrees
-- **Introduced / Updated:** v0.8.4
+- **Introduced / Updated:** v0.8.4 / v0.8.5
 - **Sandbox Setup:**
   ```bash
   rm -rf /tmp/pdc_df_091 /tmp/pdc_df_091_logs
@@ -8280,7 +8288,7 @@ retired, or materially repurposed.
     git -C /tmp/pdc_df_091/$name commit -qm base
     git -C /tmp/pdc_df_091/$name branch -M main
   done
-  git -C /tmp/pdc_df_091/repo checkout -qb v0.8.4-dev
+  git -C /tmp/pdc_df_091/repo checkout -qb v0.8.5-dev
   git -C /tmp/pdc_df_091/failrepo checkout -qb feature/x
   mkdir -p /tmp/pdc_df_091/overlay
   printf 'VALUE = 1\n' > /tmp/pdc_df_091/overlay/core.py
@@ -8307,7 +8315,7 @@ retired, or materially repurposed.
   # 1. Clean git repo on a feature branch: parallel worktrees + GUI mutex.
   root = Path("/tmp/pdc_df_091/repo")
   before_main = git(root, "rev-parse", "main").strip()
-  assert git(root, "symbolic-ref", "--short", "HEAD").strip() == "v0.8.4-dev"
+  assert git(root, "symbolic-ref", "--short", "HEAD").strip() == "v0.8.5-dev"
   plan = plan_campaign(
       "parallel worktree campaign",
       [WorkPackage("WP-A", target_files=["a.txt"]),
@@ -8469,7 +8477,7 @@ retired, or materially repurposed.
   ```
 - **Pass Assertions:**
   - `CAMPAIGN_ISOLATION_OK` prints and exits `0`.
-  - With a clean git tree on `v0.8.4-dev`, non-conflicting packages run in parallel (`max >= 2`) while the two GUI packages stay serial (`gui_max == 1`); each package commits on its own branch, merges (`campaign: merge WP-…`), cleans up its worktree and leaves no worktree path; `main`'s ref and tree are unchanged.
+  - With a clean git tree on `v0.8.5-dev`, non-conflicting packages run in parallel (`max >= 2`) while the two GUI packages stay serial (`gui_max == 1`); each package commits on its own branch, merges (`campaign: merge WP-…`), cleans up its worktree and leaves no worktree path; `main`'s ref and tree are unchanged.
   - A dirty tree falls back to serial overlay execution with no worktree branch/path, applies the change and preserves the user's uncommitted edit.
   - A clean campaign on `main` raises `CampaignError: ... protected branch ...` before touching files: `main`'s ref is unchanged, the target file does not exist and no worktree directory is left behind.
   - A failing git package is marked `failed`, keeps its worktree on disk and its branch, records `repair_attempts == 1`/`escalated == False` and the executor error. A failing non-git package rolls back its new file via the checkpoint while an independent package still applies.
@@ -9344,6 +9352,808 @@ retired, or materially repurposed.
   - Dispatched bodies are `kind: campaign_alert` with the `campaign_*` event, WP id and repair count; the AWS-shaped secret never leaves the process and `[REDACTED]` replaces it. The runner callback maps `gated`→`gate_pending`, `blocked`→`wp_blocked`, `failed`→`wp_failed`/`wp_escalated`, emits `budget_paused` exactly once, and `campaign_completed`; the cockpit gate rejection emits `gate_decided`.
   - `pdc campaign run --help` and `pdc campaign resume --help` both expose `--channels` and `--allow-unsafe-self-edit`; EN/ES `docs/CAMPAIGNS.md` share the same `##` section count and name every event, `--channels`, `self-check` and `allow-unsafe-self-edit`, and EN/ES `SELF_HOSTING_CUTOVER.md` are structurally mirrored and reference `pdc campaign self-check`.
 - **Cleanup:** `rm -rf /tmp/pdc_df_096 /tmp/pdc_df_096_logs`
+
+---
+
+## Scenarios (`v0.8.5`)
+
+### DF-097: `CAT_EXTERNAL_WRITE` Diff-Gated Approval, `USER_ONLY_FIELDS` Project-Config Rejection & Hard-Blocked Host Denylist [Introduced in v0.8.5]
+- **Category:** Security & Guardrails
+- **Introduced / Updated:** v0.8.5
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_097 /tmp/pdc_df_097_home /tmp/pdc_df_097_logs
+  mkdir -p /tmp/pdc_df_097/project /tmp/pdc_df_097/ext /tmp/pdc_df_097/outside
+  mkdir -p /tmp/pdc_df_097/.xdg_config /tmp/pdc_df_097/.xdg_state /tmp/pdc_df_097_logs
+  mkdir -p /tmp/pdc_df_097/AppData/Roaming /tmp/pdc_df_097/AppData/Local
+  mkdir -p /tmp/pdc_df_097_home/.ssh
+  export HOME=/tmp/pdc_df_097_home USERPROFILE=/tmp/pdc_df_097_home
+  export XDG_CONFIG_HOME=/tmp/pdc_df_097/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_097/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_097/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_097/AppData/Local
+  printf 'old=0\n' > /tmp/pdc_df_097/ext/app.conf
+  printf 'outside-secret\n' > /tmp/pdc_df_097/outside/secret.txt
+  ln -s /tmp/pdc_df_097/outside/secret.txt /tmp/pdc_df_097/ext/link.txt
+  printf 'max_steps = 9\nallowed_read_roots = ["/tmp/pdc_df_097/outside"]\nallowed_write_roots = ["/tmp/pdc_df_097/outside"]\n' > /tmp/pdc_df_097/project/.pedacito.toml
+  echo 'x = 1' > /tmp/pdc_df_097/project/main.py
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import threading, time
+  from pathlib import Path
+
+  from pedacito import config as config_mod
+  from pedacito import security, session_ctx, tools
+  from pedacito.config import Config, USER_ONLY_FIELDS
+  from pedacito.index import Index
+
+  project = Path("/tmp/pdc_df_097/project")
+  ext = Path("/tmp/pdc_df_097/ext")
+  outside = Path("/tmp/pdc_df_097/outside")
+  home = Path("/tmp/pdc_df_097_home")
+
+  # 1. Category registration and the never-auto-approve posture.
+  assert security.CAT_EXTERNAL_WRITE == "external_write"
+  assert security.CATEGORY_LABELS["external_write"] == "External File Write"
+  assert security.CAT_EXTERNAL_WRITE in security.NEVER_AUTO_APPROVE_CATEGORIES
+  assert "allowed_write_roots" in config_mod.EXEC_FIELDS
+  assert USER_ONLY_FIELDS == ("allowed_read_roots", "allowed_write_roots")
+
+  # 2. USER_ONLY_FIELDS are stripped even after the project config is trusted.
+  config_mod.trust_project(project / ".pedacito.toml")
+  cfg = config_mod.load(root=project, use_env=False, require_hardware=False,
+                        warn_budgets=False)
+  assert cfg.allowed_read_roots == (), cfg.allowed_read_roots
+  assert cfg.allowed_write_roots == (), cfg.allowed_write_roots
+  assert cfg.max_steps == 9, cfg.max_steps
+
+  # 3. Hard-blocked Host Denylist and broad roots.
+  for p in (home / ".ssh", home / ".bashrc", "/etc/sudoers", "/", "~"):
+      blocked, reason = security.is_host_denylisted(p)
+      assert blocked and reason, p
+  assert not security.is_host_denylisted(ext)[0]
+  assert security.is_external_always_allow_blocked(home / ".ssh")[0]
+
+  # 4. A symlink under an approved root never pre-approves its escape target.
+  resolved, matched = security.resolve_external_write_path(
+      project, str(ext / "link.txt"), approved_roots=(ext,))
+  assert matched is None and resolved == (outside / "secret.txt").resolve(), (
+      resolved, matched)
+
+  # 5. The union secret scan refuses writing a detected secret externally.
+  idx = Index(project, [])
+  cfg2 = Config()
+  cfg2.allowed_write_roots = (str(ext),)
+  out = tools.tool_write(
+      idx, cfg2, str(ext / "secret.txt"),
+      'api_key = "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890"')
+  assert "secret" in out.lower(), out
+  assert not (ext / "secret.txt").exists()
+
+  # 6. auto-safe, never and taint all refuse a silent external write.
+  def request_parks(broker, info, sid="s", timeout=5.0):
+      out = {}
+      def run():
+          out["res"] = broker.request(info)
+      t = threading.Thread(target=run)
+      t.start()
+      deadline = time.monotonic() + timeout
+      while not broker.pending() and time.monotonic() < deadline:
+          time.sleep(0.01)
+      pending = list(broker.pending())
+      if not pending:
+          t.join(timeout)
+          return False, out.get("res")
+      broker.decide(sid, pending[0]["id"], "deny")
+      t.join(timeout)
+      assert not t.is_alive()
+      return True, out.get("res")
+
+  broker = security.SessionPermissionBroker(
+      "s", interactive=True, approval_policy="auto-safe", timeout_s=2.0)
+  parked, res = request_parks(broker, {
+      "category": security.CAT_EXTERNAL_WRITE,
+      "key": str(ext.resolve()), "detail": str(ext.resolve()),
+      "risk_level": "low"})
+  assert parked and res is not None and res[0] is False
+
+  broker_never = security.SessionPermissionBroker(
+      "s", interactive=True, approval_policy="never")
+  ok, msg = broker_never.request({
+      "category": security.CAT_EXTERNAL_WRITE,
+      "key": str(ext.resolve()), "detail": str(ext.resolve())})
+  assert ok is False and security.DENIED_MESSAGE in msg
+
+  broker_taint = security.SessionPermissionBroker(
+      "s", interactive=True, approval_policy="auto-safe", timeout_s=2.0)
+  ctx = session_ctx.SessionContext(session_id="s", root=project,
+                                   permission_broker=broker_taint)
+  with session_ctx.use_session(ctx):
+      ctx.taint.quarantined = True
+      parked, res = request_parks(broker_taint, {
+          "category": security.CAT_EXTERNAL_WRITE,
+          "key": str(ext.resolve()), "detail": str(ext.resolve()),
+          "risk_level": "low"})
+      assert parked and res is not None and res[0] is False
+
+  # 7. The diff-gated prompt shows the exact target and before/after diff;
+  #    allow_once applies exactly one edit and does not cache a folder grant.
+  target = ext / "app.conf"
+  broker2 = security.SessionPermissionBroker("s", interactive=True,
+                                             timeout_s=2.0)
+  ctx2 = session_ctx.SessionContext(session_id="s", root=project,
+                                    permission_broker=broker2)
+  with session_ctx.use_session(ctx2):
+      out = {}
+      def run():
+          with session_ctx.use_session(ctx2):
+              out["res"] = tools.tool_write(
+                  idx, Config(), str(target), "old=1")
+      t = threading.Thread(target=run)
+      t.start()
+      deadline = time.monotonic() + 5.0
+      while not broker2.pending() and time.monotonic() < deadline:
+          time.sleep(0.01)
+      pending = list(broker2.pending())
+      assert pending and pending[0]["category"] == security.CAT_EXTERNAL_WRITE, pending
+      assert pending[0]["target_path"] == str(target.resolve()), pending[0]
+      assert "-old=0" in pending[0]["diff_preview"], pending[0]["diff_preview"]
+      assert "+old=1" in pending[0]["diff_preview"], pending[0]["diff_preview"]
+      broker2.decide("s", pending[0]["id"], "allow_once")
+      t.join(5.0)
+      assert not t.is_alive()
+      assert "WROTE external" in out["res"], out["res"]
+      assert target.read_text(encoding="utf-8") == "old=1\n"
+      assert broker2.active_external_write_roots() == ()
+
+  print("EXTERNAL_WRITE_BROKER_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `EXTERNAL_WRITE_BROKER_OK` prints and exits `0`; the config loader prints the user-only warning on stderr but no traceback.
+  - `CAT_EXTERNAL_WRITE` is `external_write`, labelled `External File Write`, and is in `NEVER_AUTO_APPROVE_CATEGORIES`. `allowed_read_roots`/`allowed_write_roots` remain empty after `pedacito trust` while `max_steps = 9` still loads from the project config.
+  - The Host Denylist blocks `~/.ssh`, `~/.bashrc`, `/etc/sudoers`, `/` and `~`, with a non-empty reason, while an ordinary external folder is allowed; `~/.ssh` is always-allow blocked.
+  - A symlink from an approved external folder to an outside file resolves to the outside target with `matched is None`, so it cannot be pre-approved. A proposed external write containing an API-key shape is refused by the union secret scan and no file is created.
+  - Under `auto-safe`, `approval_policy = "never"` and a taint-quarantined turn, the request either parks for a human or is denied; it is never auto-approved. The diff-gated `allow_once` prompt carries `category`, resolved `target_path` and a scrubbed `diff_preview` with `-old=0`/`+old=1`; after approval the file is `old=1\n` and no folder grant is cached.
+- **Cleanup:** `rm -rf /tmp/pdc_df_097 /tmp/pdc_df_097_home /tmp/pdc_df_097_logs`
+
+### DF-098: External Preimage Backups (`USER_STATE_DIR/external_backups/`), Symlink-Swap Refusal & One-Step `/undo` Rollback [Introduced in v0.8.5]
+- **Category:** Security & Guardrails
+- **Introduced / Updated:** v0.8.5
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_098 /tmp/pdc_df_098_home
+  mkdir -p /tmp/pdc_df_098/proj1 /tmp/pdc_df_098/proj2 /tmp/pdc_df_098/ext /tmp/pdc_df_098/outside
+  mkdir -p /tmp/pdc_df_098/.xdg_config /tmp/pdc_df_098/.xdg_state
+  mkdir -p /tmp/pdc_df_098/AppData/Roaming /tmp/pdc_df_098/AppData/Local /tmp/pdc_df_098_home
+  export HOME=/tmp/pdc_df_098_home USERPROFILE=/tmp/pdc_df_098_home
+  export XDG_CONFIG_HOME=/tmp/pdc_df_098/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_098/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_098/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_098/AppData/Local
+  printf 'before\n' > /tmp/pdc_df_098/proj1/app.py
+  printf 'host-original\n' > /tmp/pdc_df_098/ext/host.conf
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import hashlib, json
+  from pathlib import Path
+
+  from pedacito import checkpoints, config as config_mod
+  from pedacito import external_backups, tools
+  from pedacito.config import Config
+  from pedacito.index import Index
+
+  root = Path("/tmp/pdc_df_098")
+  proj1 = root / "proj1"
+  proj2 = root / "proj2"
+  ext = root / "ext"
+  state = Path(config_mod.USER_STATE_DIR)
+  assert state.is_relative_to(root), state
+  store = state / "external_backups"
+
+  # 1. A project change plus an external host-config edit, undone in one call.
+  checkpoints.ensure_baseline(proj1, "baseline")
+  (proj1 / "app.py").write_text("after\n", encoding="utf-8")
+  target = ext / "host.conf"
+  backup = external_backups.record_external_backup(proj1, target)
+  assert backup["existed"] is True
+  assert backup["sha256_before"] == hashlib.sha256(b"host-original\n").hexdigest()
+  target.write_text("host-broken\n", encoding="utf-8")
+  external_backups.finalize_external_backup(proj1, backup["backup_id"])
+  checkpoints.create_checkpoint(proj1, "the run")
+
+  assert store.is_dir(), store
+  assert (store / "history.json").is_file()
+  bdir = store / external_backups._project_hash(proj1) / backup["backup_id"]
+  assert (bdir / "preimage.bin").read_bytes() == b"host-original\n"
+  meta = json.loads((bdir / "meta.json").read_text(encoding="utf-8"))
+  assert meta["existed"] is True and meta["restored"] is False
+  assert meta["target_path"] == str(target)
+  assert len(external_backups.list_external_backups(proj1)) == 1
+
+  result = checkpoints.undo_last_run(proj1)
+  assert result["ok"] is True, result
+  assert result["external_restored"] == [str(target)], result
+  assert (proj1 / "app.py").read_text(encoding="utf-8") == "before\n"
+  assert target.read_text(encoding="utf-8") == "host-original\n"
+  assert external_backups.list_external_backups(proj1)[0]["restored"] is True
+
+  # 2. A brand-new external file is deleted by the external-only undo path.
+  new_target = ext / "brand_new.conf"
+  new_backup = external_backups.record_external_backup(proj2, new_target)
+  assert new_backup["existed"] is False and new_backup["sha256_before"] == ""
+  new_target.write_text("created\n", encoding="utf-8")
+  external_backups.finalize_external_backup(proj2, new_backup["backup_id"])
+  new_dir = store / external_backups._project_hash(proj2) / new_backup["backup_id"]
+  assert not (new_dir / "preimage.bin").exists()
+  result2 = checkpoints.undo_last_run(proj2)
+  assert result2["ok"] is True and result2["external_restored"] == [str(new_target)], result2
+  assert not new_target.exists()
+
+  # 3. A symlink swap before restore is refused, never followed.
+  swap = ext / "swap.conf"
+  swap.write_text("original\n", encoding="utf-8")
+  swap_backup = external_backups.record_external_backup(proj2, swap)
+  swap.write_text("modified\n", encoding="utf-8")
+  external_backups.finalize_external_backup(proj2, swap_backup["backup_id"])
+  outside = root / "outside"
+  outside.mkdir(exist_ok=True)
+  (outside / "secret.txt").write_text("secret\n", encoding="utf-8")
+  swap.unlink()
+  swap.symlink_to(outside / "secret.txt")
+  refused = external_backups.undo_last_external_write(proj2)
+  assert refused["ok"] is False and "symlink" in refused["detail"], refused
+  assert (outside / "secret.txt").read_text(encoding="utf-8") == "secret\n"
+  assert swap.is_symlink()
+
+  # 4. A failed preimage backup fails the external write closed.
+  fail_target = ext / "fail_closed.conf"
+  fail_target.write_text("original\n", encoding="utf-8")
+  idx = Index(proj2, [])
+  cfg = Config()
+  orig = external_backups.record_external_backup
+  def boom(*a, **k):
+      raise OSError("disk full")
+  external_backups.record_external_backup = boom
+  try:
+      out = tools._perform_external_write(
+          idx, cfg, fail_target.resolve(), "pwned\n", True,
+          str(fail_target), "write", False)
+  finally:
+      external_backups.record_external_backup = orig
+  assert "could not save preimage backup" in out, out
+  assert fail_target.read_text(encoding="utf-8") == "original\n"
+  print("EXTERNAL_BACKUP_UNDO_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `EXTERNAL_BACKUP_UNDO_OK` prints and exits `0`; `USER_STATE_DIR` is inside `/tmp/pdc_df_098` and the store lives at `USER_STATE_DIR/external_backups/`.
+  - An existing external file records `existed=True`, the exact original SHA-256, `preimage.bin` with the original bytes, and `meta.json` (`restored=False`) plus a `history.json` ledger entry. A brand-new file records `existed=False` with no `preimage.bin`.
+  - `checkpoints.undo_last_run` reverts the workspace checkpoint **and** the external file in one step (`external_restored == [target]`, original bytes restored); with no checkpoint it still deletes a brand-new external file via the external-only path.
+  - Replacing the target with a symlink before restore makes `undo_last_external_write` return `ok=False` with `symlink` in the detail; the outside file is untouched. A failing `record_external_backup` refuses the write with `could not save preimage backup` and leaves the host file unchanged.
+- **Cleanup:** `rm -rf /tmp/pdc_df_098 /tmp/pdc_df_098_home`
+
+### DF-099: `CAT_LOCAL_SERVICE` Wrapper Detection, Tight External Bind-Mounts, Portable Loopback Scoping & GUI/TUI/RPC Grant Visibility [Introduced in v0.8.5]
+- **Category:** Security & Guardrails
+- **Introduced / Updated:** v0.8.5
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_099 /tmp/pdc_df_099_home /tmp/pdc_df_099_logs
+  mkdir -p /tmp/pdc_df_099/project /tmp/pdc_df_099/nginx /tmp/pdc_df_099/other
+  mkdir -p /tmp/pdc_df_099/.xdg_config /tmp/pdc_df_099/.xdg_state /tmp/pdc_df_099_logs
+  mkdir -p /tmp/pdc_df_099/AppData/Roaming /tmp/pdc_df_099/AppData/Local
+  mkdir -p /tmp/pdc_df_099_home/.ssh
+  export HOME=/tmp/pdc_df_099_home USERPROFILE=/tmp/pdc_df_099_home
+  export XDG_CONFIG_HOME=/tmp/pdc_df_099/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_099/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_099/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_099/AppData/Local
+  echo 'x=1' > /tmp/pdc_df_099/project/main.py
+  echo 'server {}' > /tmp/pdc_df_099/nginx/nginx.conf
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import contextvars, io, queue, threading, time
+  from pathlib import Path
+  from types import SimpleNamespace
+
+  from pedacito import rpc, sandbox, security
+  from pedacito.config import Config
+  from pedacito.gui import core as gui_core
+  from pedacito.sandbox import SandboxRefused
+  from pedacito.tui import TuiSession
+
+  root = Path("/tmp/pdc_df_099")
+  proj = root / "project"
+  nginx = root / "nginx"
+  other = root / "other"
+  home = Path("/tmp/pdc_df_099_home")
+  ext = root / "ext"
+  ext.mkdir(exist_ok=True)
+
+  # 1. Local-service classification, including wrappers and loopback URLs.
+  assert security.CAT_LOCAL_SERVICE == "local_service"
+  assert security.CATEGORY_LABELS["local_service"] == "Local Service Access"
+  assert security.CAT_LOCAL_SERVICE in security.NEVER_AUTO_APPROVE_CATEGORIES
+  lemonade = security.detect_local_service_target(
+      ["lemonade", "config", "set", "x", "y"])
+  assert lemonade == {
+      "cli": "lemonade", "ports": (13305,),
+      "target_summary": "local service CLI `lemonade` (loopback port 13305)",
+      "key": "local_service:lemonade:13305",
+  }, lemonade
+  curl = security.detect_local_service_target(
+      "curl http://localhost:13305/api/v1/health")
+  assert curl == {"cli": "", "ports": (13305,),
+                  "target_summary": "loopback port 13305",
+                  "key": "port:13305"}, curl
+  bash = security.detect_local_service_target(
+      'bash -c "lemonade config set a b"')
+  assert bash["cli"] == "lemonade" and bash["ports"] == (13305,), bash
+  assert security.detect_local_service_target("pytest -q") is None
+  assert security.detect_local_service_target(["git", "status"]) is None
+  assert security.detect_local_service_target('bash -c "echo hi"') is None
+
+  # 2. Tight per-command external-rw mounts.
+  got = security.select_command_external_rw_paths(
+      ["nano", str(nginx / "nginx.conf")], (nginx, other), cwd=root)
+  assert got == (nginx.resolve(),), got
+  assert security.select_command_external_rw_paths(
+      ["git", "status"], (nginx, other), cwd=root) == ()
+  assert security.select_command_external_rw_paths(
+      ["cat", str(home / ".ssh" / "config")], (home / ".ssh",),
+      cwd=root) == ()
+
+  # 3. sandbox.wrap across the four mocked backends.
+  cfg = Config()
+  orig_backend, orig_probe, orig_abi = (
+      sandbox.backend_name, sandbox._probe, sandbox._landlock_abi)
+  try:
+      sandbox.backend_name = lambda: "bwrap"
+      sandbox._probe = lambda backend, net: (True, "")
+      sandbox._landlock_abi = lambda: 4
+      argv, note = sandbox.wrap(
+          ["curl", "localhost:13305"], cfg, proj,
+          extra_rw_paths=[nginx], allowed_loopback_ports=(13305,))
+      assert "--unshare-net" not in argv
+      assert "--net-only" in argv and "--allow-tcp-port" in argv
+      assert str(nginx.resolve()) in argv and "13305" in argv
+      assert argv[-3:] == ["--", "curl", "localhost:13305"]
+      assert "Landlock ABI v4 TCP port filter" in note
+      assert "UDP/non-TCP not filtered" in note
+
+      sandbox._landlock_abi = lambda: 3
+      argv, note = sandbox.wrap(
+          ["curl", "localhost:13305"], cfg, proj,
+          allowed_loopback_ports=(13305,))
+      assert "--unshare-net" not in argv and "--net-only" not in argv
+      assert argv[-2:] == ["curl", "localhost:13305"]
+      assert "outbound network unrestricted" in note
+      assert "filesystem and secret isolation remain active" in note
+
+      strict = Config()
+      strict.sandbox_strict = True
+      try:
+          sandbox.wrap(["curl", "localhost:13305"], strict, proj,
+                       allowed_loopback_ports=(13305,))
+          raise AssertionError("sandbox_strict did not refuse ABI<4 port scoping")
+      except SandboxRefused:
+          pass
+
+      sandbox.backend_name = lambda: "landlock"
+      argv, note = sandbox.wrap(
+          ["curl", "localhost:13305"], cfg, proj,
+          extra_rw_paths=[nginx], allowed_loopback_ports=(13305,))
+      assert argv[0] == __import__("sys").executable
+      assert argv[1:3] == ["-m", "pedacito.sandbox_linux"]
+      assert "--rw" in argv and str(nginx.resolve()) in argv
+      assert "--allow-tcp-port" in argv and "13305" in note
+
+      sandbox.backend_name = lambda: "seatbelt"
+      argv, _note = sandbox.wrap(
+          ["curl", "localhost:13305"], cfg, proj,
+          allowed_loopback_ports=(13305,))
+      profile = argv[2]
+      assert "(deny network*)" in profile
+      assert '(allow network-outbound (remote tcp "localhost:13305"))' in profile
+      assert "(allow network*)" not in profile
+
+      sandbox.backend_name = lambda: "win_restricted"
+      argv, note = sandbox.wrap(
+          ["echo", "hi"], cfg, proj,
+          extra_rw_paths=[nginx], allowed_loopback_ports=(13305,))
+      assert argv == ["echo", "hi"]
+      assert "win_restricted" in note and "AppContainer" in note
+      assert "13305" in note and str(nginx.resolve()) in note
+
+      for bad in (0, -1, 70000, True, "13305"):
+          try:
+              sandbox._sanitize_loopback_ports((bad,))
+              raise AssertionError(f"port {bad!r} accepted")
+          except SandboxRefused:
+              pass
+      for bad in (home / ".ssh", "/", "~"):
+          try:
+              sandbox._sanitize_dynamic_rw_paths([bad])
+              raise AssertionError(f"path {bad!r} accepted")
+          except SandboxRefused:
+              pass
+  finally:
+      sandbox.backend_name, sandbox._probe, sandbox._landlock_abi = (
+          orig_backend, orig_probe, orig_abi)
+
+  # 4. GUI/TUI/RPC session grants are visible through security.* providers.
+  security.install_permission_hook(None)
+  target = ext / "app.conf"
+  tui = TuiSession(proj, Config(), headless=True,
+                   stdin=io.StringIO("s\ns\n"), stdout=io.StringIO())
+  try:
+      ok, _ = security.request_permission(
+          security.CAT_EXTERNAL_WRITE, "Approve external write",
+          detail=str(target), key=str(ext), project_root=str(proj),
+          diff_preview="+key=1\n", target_path=str(target),
+          always_allow_blocked=False)
+      assert ok is True
+      assert security.active_external_write_roots() == (ext.resolve(),)
+      ok, _ = security.request_permission(
+          security.CAT_LOCAL_SERVICE, "Access local service",
+          detail="lemonade status", key="local_service:lemonade:13305",
+          project_root=str(proj), service_ports=(13305,),
+          service_cli="lemonade")
+      assert ok is True
+      assert security.active_local_service_ports() == (13305,)
+  finally:
+      tui.close()
+  assert security.active_external_write_roots() == ()
+  assert security.active_local_service_ports() == ()
+
+  prev_hook = security.permission_handler()
+  state = gui_core.REGISTRY.default()
+  with state.lock:
+      orig_root = state.root
+      orig_run = set(state.run_allow)
+      orig_sess = set(state.session_allow)
+      orig_ports = set(state.local_service_ports)
+  try:
+      state.root = proj
+      state.run_allow.clear()
+      state.session_allow.clear()
+      state.local_service_ports.clear()
+      gui_core.install_permission_broker()
+      out = {}
+      ctx_copy = contextvars.copy_context()
+      info = {
+          "category": security.CAT_EXTERNAL_WRITE,
+          "action_summary": "Approve external write",
+          "detail": str(target), "key": str(ext), "project_root": str(proj),
+          "diff_preview": "+key=1\n", "target_path": str(target),
+          "always_allow_blocked": False,
+      }
+      def run():
+          out["res"] = ctx_copy.run(state.request_permission, info)
+      t = threading.Thread(target=run)
+      t.start()
+      deadline = time.monotonic() + 5.0
+      while state.pending_permission is None and time.monotonic() < deadline:
+          time.sleep(0.01)
+      pending = dict(state.pending_permission or {})
+      assert pending
+      ok, _ = state.decide_permission(pending["id"], "allow_session")
+      assert ok
+      t.join(5.0)
+      assert not t.is_alive() and out["res"] == (True, "")
+      assert security.active_external_write_roots() == (ext.resolve(),)
+      assert (security.CAT_EXTERNAL_WRITE, "*") not in state.session_allow
+      gui_core.uninstall_permission_broker()
+  finally:
+      security.install_permission_hook(prev_hook)
+      with state.lock:
+          state.root = orig_root
+          state.run_allow = orig_run
+          state.session_allow = orig_sess
+          state.local_service_ports = orig_ports
+  assert security.active_external_write_roots() == ()
+
+  class _QueueIn:
+      def __init__(self): self._q = queue.Queue()
+      def readline(self): return self._q.get()
+      def close(self): self._q.put("")
+  class _FakeOut:
+      def emit(self, _obj): return None
+      def close(self): return None
+
+  q_in = _QueueIn()
+  srv = rpc.RpcServer(
+      run=lambda *a, **k: SimpleNamespace(ok=True),
+      explain=lambda *a, **k: "", status=lambda: {},
+      switch=lambda *a, **k: {},
+      input_stream=q_in, output=_FakeOut())
+  prev_hook = security.permission_handler()
+  security.install_permission_hook(None)
+  serve_thread = threading.Thread(target=srv.serve, daemon=True)
+  serve_thread.start()
+  try:
+      assert srv.wait_ready(5.0)
+      assert security.active_external_write_roots() == ()
+
+      def answer_later(decision):
+          deadline = time.monotonic() + 5.0
+          while not srv._perm and time.monotonic() < deadline:
+              time.sleep(0.01)
+          rid = next(iter(srv._perm))
+          with srv._mu:
+              srv._perm[rid]["decision"] = decision
+              srv._perm[rid]["event"].set()
+
+      t1 = threading.Thread(target=answer_later, args=("allow_session",))
+      t1.start()
+      ok, _ = security.request_permission(
+          security.CAT_EXTERNAL_WRITE, "Approve external write",
+          detail=str(target), key=str(ext), project_root=str(proj),
+          diff_preview="+key=2\n", target_path=str(target),
+          always_allow_blocked=False)
+      t1.join(5.0)
+      assert ok is True
+      assert security.active_external_write_roots() == (ext.resolve(),)
+
+      t2 = threading.Thread(target=answer_later, args=("allow_session",))
+      t2.start()
+      ok, _ = security.request_permission(
+          security.CAT_LOCAL_SERVICE, "Access local service",
+          detail="lemonade status", key="local_service:lemonade:13305",
+          project_root=str(proj), service_ports=(13305,),
+          service_cli="lemonade")
+      t2.join(5.0)
+      assert ok is True
+      assert security.active_local_service_ports() == (13305,)
+  finally:
+      q_in.close()
+      serve_thread.join(5.0)
+  assert not serve_thread.is_alive()
+  assert security.active_external_write_roots() == ()
+  assert security.active_local_service_ports() == ()
+  security.install_permission_hook(prev_hook)
+  print("LOCAL_SERVICE_SANDBOX_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `LOCAL_SERVICE_SANDBOX_OK` prints and exits `0` with no traceback.
+  - `detect_local_service_target` returns the exact `lemonade`/`ollama`/`docker` scoped shapes, recurses through `bash -c "lemonade ..."`, recognizes `curl http://localhost:13305/...` as `port:13305`, and returns `None` for ordinary `pytest`, `git status` and `bash -c "echo hi"` commands. `CAT_LOCAL_SERVICE` is in `NEVER_AUTO_APPROVE_CATEGORIES`.
+  - `select_command_external_rw_paths` mounts only the approved directory actually referenced by the command (`nginx`, never sibling `other`), returns `()` for an ordinary command, and refuses a denylisted `~/.ssh` root.
+  - Mocked `bwrap` with Landlock ABI v4 chains `--net-only`/`--allow-tcp-port 13305`, mounts only the approved path and never adds `--unshare-net`; the note names the TCP-only/UDP caveat. ABI<4 keeps filesystem/secret isolation, drops `--unshare-net`, discloses `outbound network unrestricted`, and `sandbox_strict` refuses instead. Landlock, Seatbelt and `win_restricted` each receive the scoped path/port; invalid ports and broad/denylisted paths raise `SandboxRefused`.
+  - A TUI `allow_session` grant exposes `security.active_external_write_roots() == (ext.resolve(),)` and `active_local_service_ports() == (13305,)`, then clears on close. A GUI `allow_session` does the same with no wildcard in `state.session_allow` and clears on `uninstall_permission_broker()`. An RPC `allow_session` reply exposes both through the same module providers and clears on EOF/close.
+- **Cleanup:** `rm -rf /tmp/pdc_df_099 /tmp/pdc_df_099_home /tmp/pdc_df_099_logs`
+
+### DF-100: Clean 2-Tier `launch_desktop`, Pure-DOM Diff Permission Modal & Live `/api/state` + `/api/permission/decide allow_session` [Introduced in v0.8.5]
+- **Category:** GUI & Desktop
+- **Introduced / Updated:** v0.8.5
+- **Sandbox Setup:**
+  ```bash
+  rm -rf /tmp/pdc_df_100 /tmp/pdc_df_100_home
+  mkdir -p /tmp/pdc_df_100/project /tmp/pdc_df_100/ext
+  mkdir -p /tmp/pdc_df_100/.xdg_config /tmp/pdc_df_100/.xdg_state
+  mkdir -p /tmp/pdc_df_100/AppData/Roaming /tmp/pdc_df_100/AppData/Local /tmp/pdc_df_100_home
+  export HOME=/tmp/pdc_df_100_home USERPROFILE=/tmp/pdc_df_100_home
+  export XDG_CONFIG_HOME=/tmp/pdc_df_100/.xdg_config XDG_STATE_HOME=/tmp/pdc_df_100/.xdg_state
+  export PYTHONPATH="$(python -c 'import os, site; print(os.pathsep.join(p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p))')"
+  export APPDATA=/tmp/pdc_df_100/AppData/Roaming LOCALAPPDATA=/tmp/pdc_df_100/AppData/Local
+  echo 'x=1' > /tmp/pdc_df_100/project/main.py
+  echo 'old=0' > /tmp/pdc_df_100/ext/app.conf
+  ```
+- **Execution Steps:**
+  ```bash
+  python - <<'PY'
+  import contextvars, json, subprocess, sys, threading, time, urllib.request
+  from pathlib import Path
+
+  import pedacito
+  from pedacito import security
+  from pedacito.gui import core, desktop, server
+
+  root = Path("/tmp/pdc_df_100")
+  proj = root / "project"
+  ext = root / "ext"
+  target = ext / "app.conf"
+  repo = Path(pedacito.__file__).resolve().parents[1]
+
+  # 1. Clean 2-tier launch model; the retired --app helpers are absent.
+  for name in ("launch_app_mode", "find_app_mode_browser", "_is_loopback_url"):
+      assert not hasattr(desktop, name), name
+      assert name not in desktop.__all__, name
+  assert hasattr(desktop, "launch_desktop") and hasattr(desktop, "launch")
+
+  class _Server:
+      server_address = ("127.0.0.1", 9999)
+      def serve_forever(self): return None
+      def shutdown(self): return None
+      def server_close(self): return None
+
+  orig_avail, orig_launch = desktop.desktop_available, desktop.launch
+  try:
+      desktop.desktop_available = lambda: (True, "")
+      desktop.launch = lambda *a, **k: "started"
+      assert desktop.launch_desktop(_Server(), "http://127.0.0.1:9999/") == {
+          "tier": 1, "native": True, "opened": True, "blocking": True,
+          "reason": ""}
+      desktop.desktop_available = lambda: (False, "PySide6 missing")
+      assert desktop.launch_desktop(_Server(), "http://127.0.0.1:9999/") == {
+          "tier": 2, "native": False, "opened": False, "blocking": False,
+          "reason": "PySide6 missing"}
+      assert desktop.launch_desktop(
+          _Server(), "http://127.0.0.1:9999/", browser_only=True) == {
+          "tier": 2, "native": False, "opened": False, "blocking": False,
+          "reason": "explicit --browser"}
+  finally:
+      desktop.desktop_available, desktop.launch = orig_avail, orig_launch
+
+  help_out = subprocess.run(
+      [sys.executable, "-m", "pedacito", "gui", "--help"],
+      capture_output=True, text=True, encoding="utf-8", errors="replace")
+  assert help_out.returncode == 0, help_out.stderr
+  assert "--desktop" in help_out.stdout and "--browser" in help_out.stdout
+  lower_help = help_out.stdout.lower()
+  assert "--app" not in lower_help and "app-mode" not in lower_help
+  assert "pywebview" not in lower_help
+
+  # 2. Tier 2 opens the standard browser unless --no-open.
+  opened = []
+  orig = {name: getattr(server, name) for name in (
+      "create_server", "install_tee", "uninstall_tee", "install_runner",
+      "uninstall_runner", "install_permission_broker",
+      "uninstall_permission_broker")}
+  orig_update = server.update_mod.check_for_update_async
+  orig_open = server.webbrowser.open
+  orig_launch_desktop = desktop.launch_desktop
+  try:
+      server.create_server = lambda port=0: _Server()
+      for name in ("install_tee", "uninstall_tee", "install_runner",
+                   "uninstall_runner", "install_permission_broker",
+                   "uninstall_permission_broker"):
+          setattr(server, name, lambda *a, **k: None)
+      server.update_mod.check_for_update_async = lambda **k: None
+      server.webbrowser.open = lambda url: opened.append(url)
+      desktop.launch_desktop = lambda *a, **k: {
+          "tier": 2, "native": False, "opened": False, "blocking": False,
+          "reason": "PySide6 missing"}
+      server.run(port=0, open_browser=True, browser_only=False)
+      assert opened == ["http://127.0.0.1:9999/"], opened
+      opened.clear()
+      server.run(port=0, open_browser=False, browser_only=False)
+      assert opened == []
+  finally:
+      for name, value in orig.items():
+          setattr(server, name, value)
+      server.update_mod.check_for_update_async = orig_update
+      server.webbrowser.open = orig_open
+      desktop.launch_desktop = orig_launch_desktop
+
+  # 3. Live /api/state exposes the diff-gated pending request, and the live
+  #    /api/permission/decide route accepts allow_session.
+  old_root, old_cfg = core.STATE.root, core.STATE.cfg
+  prev_hook = security.permission_handler()
+  srv = None
+  thread = None
+  try:
+      core.STATE.set_root(str(proj))
+      core.install_permission_broker()
+      srv = server.create_server(0)
+      port = srv.server_address[1]
+      thread = threading.Thread(target=srv.serve_forever, daemon=True)
+      thread.start()
+      base = f"http://127.0.0.1:{port}"
+      with urllib.request.urlopen(f"{base}/api/state", timeout=5) as resp:
+          assert resp.status == 200
+          state = json.loads(resp.read().decode("utf-8"))
+      assert state.get("pending_permission") is None
+      assert "security" in state and "engine" in state
+
+      info = {
+          "category": security.CAT_EXTERNAL_WRITE,
+          "action_summary": "Approve external write to app.conf",
+          "detail": f"{target}\n\n+old=1",
+          "risk_level": "high",
+          "reason": "writing outside the project root requires approval",
+          "key": str(ext),
+          "project_root": str(proj),
+          "diff_preview": ("--- a/app.conf\n+++ b/app.conf\n@@ -1 +1 @@\n"
+                           "-old=0\n+old=1\n"),
+          "target_path": str(target),
+          "always_allow_blocked": False,
+          "always_allow_block_reason": "",
+      }
+      out = {}
+      ctx_copy = contextvars.copy_context()
+      def run():
+          out["res"] = ctx_copy.run(core.STATE.request_permission, info)
+      t = threading.Thread(target=run)
+      t.start()
+      deadline = time.monotonic() + 5.0
+      pending = None
+      while time.monotonic() < deadline:
+          with urllib.request.urlopen(f"{base}/api/state", timeout=5) as resp:
+              live = json.loads(resp.read().decode("utf-8"))
+          pending = live.get("pending_permission")
+          if pending:
+              break
+          time.sleep(0.02)
+      assert pending, "GUI /api/state never exposed pending_permission"
+      assert pending["category"] == security.CAT_EXTERNAL_WRITE
+      assert pending["diff_preview"].startswith("--- a/app.conf")
+      assert pending["target_path"] == str(target)
+
+      body = json.dumps({"id": pending["id"],
+                         "decision": "allow_session"}).encode()
+      req = urllib.request.Request(
+          f"{base}/api/permission/decide", data=body, method="POST",
+          headers={"Content-Type": "application/json", "Origin": base})
+      with urllib.request.urlopen(req, timeout=5) as resp:
+          assert resp.status == 200
+          decided = json.loads(resp.read().decode("utf-8"))
+      assert decided["ok"] is True
+      t.join(5.0)
+      assert not t.is_alive() and out["res"] == (True, "")
+      assert (security.CAT_EXTERNAL_WRITE, str(ext)) in core.STATE.session_allow
+      assert (security.CAT_EXTERNAL_WRITE, "*") not in core.STATE.session_allow
+      assert security.active_external_write_roots() == (ext.resolve(),)
+  finally:
+      if srv is not None:
+          try: srv.shutdown()
+          except Exception: pass
+          try: srv.server_close()
+          except Exception: pass
+      if thread is not None:
+          thread.join(5.0)
+      core.uninstall_permission_broker()
+      security.install_permission_hook(prev_hook)
+      core.STATE.root, core.STATE.cfg = old_root, old_cfg
+
+  # 4. Pure-DOM diff rendering: no innerHTML in the permission modal path.
+  app_js = (repo / "pedacito/gui/static/app.js").read_text(encoding="utf-8")
+  app_css = (repo / "pedacito/gui/static/app.css").read_text(encoding="utf-8")
+  for needle in (
+      "external_write: 'External File Write'",
+      "local_service: 'Local Service Access'",
+      "function renderPermDiff(",
+      "pp.diff_preview", "pp.target_path", "pp.always_allow_blocked",
+      "pp.always_allow_block_reason", "pp.service_ports", "pp.service_cli",
+      "Allow This Edit", "Allow Folder for Session", "Always Allow Folder",
+      "Allow for Session", "'allow_session'",
+  ):
+      assert needle in app_js, needle
+  perm_slice = app_js[app_js.index("function renderPermDiff"):
+                      app_js.index("function inlineNodes")]
+  assert "innerHTML" not in perm_slice
+  for cls in (".pb-external_write", ".pb-local_service", ".perm-target",
+              ".perm-diff", ".perm-diff-add", ".perm-diff-del",
+              ".perm-diff-hunk", ".perm-blocked-note"):
+      assert cls in app_css, cls
+
+  # 5. EN/ES docs and all seven locale catalogs carry v0.8.5 text.
+  for rel in ("docs/SECURITY.md", "docs/es/SECURITY.md"):
+      text = (repo / rel).read_text(encoding="utf-8")
+      for token in ("CAT_EXTERNAL_WRITE", "allowed_write_roots",
+                    "is_host_denylisted", "external_backups",
+                    "CAT_LOCAL_SERVICE", "detect_local_service_target"):
+          assert token in text, (rel, token)
+  for loc in ("en", "es", "fr", "de", "pt-br", "ja", "zh"):
+      data = json.loads((repo / f"pedacito/locales/{loc}.json").read_text(
+          encoding="utf-8"))
+      for key in ("gui.perm.external_write", "gui.perm.local_service",
+                  "gui.perm.external_write.allow_session",
+                  "gui.perm.local_service.allow_session"):
+          assert key in data, (loc, key)
+  print("TWO_TIER_GUI_DIFF_MODAL_OK")
+  PY
+  ```
+- **Pass Assertions:**
+  - `TWO_TIER_GUI_DIFF_MODAL_OK` prints and exits `0`; the two harmless `pedacito gui running at ...`/`Desktop shell unavailable` notices from the mocked `server.run` calls are expected stderr.
+  - `launch_desktop` exposes exactly Tier 1 (`native`, `blocking`, `reason: ""`) and Tier 2 (`default browser`, non-blocking, honest reason or `"explicit --browser"`). `find_app_mode_browser`, `launch_app_mode`, `_is_loopback_url` and the `--app=` argv builder are absent from the module and `__all__`.
+  - `pdc gui --help` exposes `--desktop`/`--browser` and never mentions `--app`, app mode or pywebview. With a mocked Tier 2 result, `server.run(open_browser=True)` opens the standard browser URL and `open_browser=False` opens nothing.
+  - The live loopback `/api/state` starts with `pending_permission: None`, then exposes the parked external-write request with its `diff_preview` and `target_path`; the live `POST /api/permission/decide` with `{"decision": "allow_session"}` returns 200/`ok: True`, unblocks the worker, caches the folder (never `"*"`) and makes `security.active_external_write_roots()` return the approved folder. The server is shut down and closed before cleanup.
+  - `renderPermDiff` builds DOM nodes with `h(...)` and contains no `innerHTML`; the four external-write choices and the local-service `Allow for Session` text are present, and the `.pb-external_write`/`.perm-diff*`/`.perm-blocked-note` CSS classes exist. EN/ES `SECURITY.md` and all seven locale catalogs carry the v0.8.5 external-write/local-service strings.
+- **Cleanup:** `rm -rf /tmp/pdc_df_100 /tmp/pdc_df_100_home`
 
 ---
 
