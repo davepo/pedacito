@@ -341,6 +341,11 @@ def _campaign_handoff_report(journal):
     branch = ""
     if plan is not None:
         branch = str((plan.metadata or {}).get("branch") or "")
+        # CAM-07: resolve the real checked-out git branch so a git campaign
+        # never reports "(none / non-git)".
+        if not branch and plan.is_git:
+            from ..campaign_journal import current_git_branch
+            branch = current_git_branch(journal.project_root)
     return HandoffReport(
         campaign_id=journal.campaign_id,
         branch=branch,
@@ -492,6 +497,12 @@ def _campaign_cmd_plan(args) -> int:
     # leaving them only in the journal metadata.
     for warning in (plan.metadata or {}).get("dag_warnings") or []:
         print(f"campaign plan: warning: {warning}", file=sys.stderr)
+
+    # CAM-06: surface the plan-time protected-branch warning so the operator
+    # branches off before running.
+    branch_warning = (plan.metadata or {}).get("branch_warning")
+    if branch_warning:
+        print(f"campaign plan: warning: {branch_warning}", file=sys.stderr)
 
     if _campaign_json_out(args):
         _campaign_print_json(_campaign_plan_payload(plan, journal))
@@ -748,6 +759,7 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
         gate_hook=gate_hook,
         journal_hook=make_journal_hook(journal),
         event_callback=event_cb,
+        repair_controller=repair_controller,
         max_repair_attempts=repair_controller.max_repair_attempts,
         run_test_commands=True,
     )
@@ -969,6 +981,96 @@ def _campaign_cmd_self_check(args) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# operator actions (CLI-10): gate / pause / takeover / restore
+# --------------------------------------------------------------------------- #
+
+def _campaign_cockpit_error(exc, action: str) -> int:
+    print(f"campaign {action}: {exc.detail}", file=sys.stderr)
+    return 1 if getattr(exc, "status", 400) >= 500 else 2
+
+
+def _campaign_cmd_gate(args) -> int:
+    from ..campaign_cockpit import CockpitError, gate_campaign
+    campaign_id = str(getattr(args, "campaign_id", "") or "").strip()
+    wp_id = str(getattr(args, "wp_id", "") or "").strip()
+    decision = str(getattr(args, "decision", "") or "").strip()
+    if not campaign_id or not wp_id:
+        print("campaign gate: campaign_id and wp_id are required",
+              file=sys.stderr)
+        return 2
+    reason = str(getattr(args, "reason", "") or "").strip()
+    try:
+        result = gate_campaign(
+            _campaign_root(args), campaign_id, wp_id, decision, reason=reason)
+    except CockpitError as exc:
+        return _campaign_cockpit_error(exc, "gate")
+    if _campaign_json_out(args):
+        _campaign_print_json(result)
+    else:
+        print(f"Campaign {result['campaign_id']} {result['wp_id']}: "
+              f"{result['decision']} ({result['status']})")
+    return 0
+
+
+def _campaign_cmd_pause(args) -> int:
+    from ..campaign_cockpit import CockpitError, pause_campaign
+    campaign_id = str(getattr(args, "campaign_id", "") or "").strip()
+    if not campaign_id:
+        print("campaign pause: a campaign_id is required", file=sys.stderr)
+        return 2
+    try:
+        result = pause_campaign(_campaign_root(args), campaign_id)
+    except CockpitError as exc:
+        return _campaign_cockpit_error(exc, "pause")
+    if _campaign_json_out(args):
+        _campaign_print_json(result)
+    else:
+        print(f"Campaign {result['campaign_id']} paused.")
+    return 0
+
+
+def _campaign_cmd_takeover(args) -> int:
+    from ..campaign_cockpit import CockpitError, takeover_campaign
+    campaign_id = str(getattr(args, "campaign_id", "") or "").strip()
+    wp_id = str(getattr(args, "wp_id", "") or "").strip()
+    if not campaign_id or not wp_id:
+        print("campaign takeover: campaign_id and wp_id are required",
+              file=sys.stderr)
+        return 2
+    try:
+        result = takeover_campaign(_campaign_root(args), campaign_id, wp_id)
+    except CockpitError as exc:
+        return _campaign_cockpit_error(exc, "takeover")
+    if _campaign_json_out(args):
+        _campaign_print_json(result)
+    else:
+        print(f"Campaign {result['campaign_id']} paused; work package "
+              f"{result['takeover_wp_id']} handed to the operator.")
+    return 0
+
+
+def _campaign_cmd_restore(args) -> int:
+    from ..campaign_cockpit import CockpitError, restore_campaign_checkpoint
+    campaign_id = str(getattr(args, "campaign_id", "") or "").strip()
+    wp_id = str(getattr(args, "wp_id", "") or "").strip()
+    if not campaign_id or not wp_id:
+        print("campaign restore: campaign_id and wp_id are required",
+              file=sys.stderr)
+        return 2
+    try:
+        result = restore_campaign_checkpoint(
+            _campaign_root(args), campaign_id, wp_id)
+    except CockpitError as exc:
+        return _campaign_cockpit_error(exc, "restore")
+    if _campaign_json_out(args):
+        _campaign_print_json(result)
+    else:
+        print(f"Campaign {result['campaign_id']} {result['wp_id']} restored "
+              f"from checkpoint {result['checkpoint_id']} ({result['status']}).")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # dispatch
 # --------------------------------------------------------------------------- #
 
@@ -981,11 +1083,15 @@ _CAMPAIGN_ACTIONS = {
     "list": _campaign_cmd_list,
     "report": _campaign_cmd_report,
     "self-check": _campaign_cmd_self_check,
+    "gate": _campaign_cmd_gate,
+    "pause": _campaign_cmd_pause,
+    "takeover": _campaign_cmd_takeover,
+    "restore": _campaign_cmd_restore,
 }
 
 
 def _cmd_campaign(args) -> int:
-    """`pedacito campaign plan|approve|run|resume|status|list|report|self-check`."""
+    """`pedacito campaign plan|approve|run|resume|status|list|report|self-check|gate|pause|takeover|restore`."""
     action = str(getattr(args, "campaign_action", "") or "").strip()
     handler = _CAMPAIGN_ACTIONS.get(action)
     if handler is None:

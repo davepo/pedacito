@@ -202,6 +202,51 @@ def test_to_prompt_text_rescrubs_mutated_packet(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# CLI-08: real test evidence + optional-missing-tool n/a classification
+# --------------------------------------------------------------------------- #
+
+def test_packet_pulls_test_output_and_command_from_wp(tmp_path):
+    root = _proj(tmp_path)
+    wp = WorkPackage("A", target_files=["mod.py"], test_command="npm test")
+    wp.micro_facts["_test_output"] = "3 passed, 0 failed"
+    packet = build_review_packet(root, wp=wp)
+    assert "npm test" in packet.test_output
+    assert "3 passed" in packet.test_output
+
+
+def test_packet_explicit_test_output_wins_over_wp_evidence(tmp_path):
+    root = _proj(tmp_path)
+    wp = WorkPackage("A", target_files=["mod.py"], test_command="npm test")
+    wp.micro_facts["_test_output"] = "stale output"
+    packet = build_review_packet(root, wp=wp, test_output="explicit output")
+    assert packet.test_output == "explicit output"
+
+
+def test_lang_gates_missing_tool_is_na_not_failure(tmp_path, monkeypatch):
+    from pedacito import lang_gates
+    root = _proj(tmp_path)
+
+    def fake_run_lang_gates(*args, **kwargs):
+        return [lang_gates.GateResult(
+            "js", "eslint", "unavailable", (), (), 0.0, "eslint/npx not found")]
+
+    monkeypatch.setattr(lang_gates, "run_lang_gates", fake_run_lang_gates)
+    builder = ReviewPacketBuilder(root, cfg=Config(), wp=WorkPackage("A"))
+    summaries = builder._collect_lang_gates(["x.js"])
+    assert any("n/a (optional tool not installed)" in s for s in summaries)
+    assert all("failed" not in s for s in summaries)
+
+
+def test_gate_prompt_instructs_na_never_rejection_and_test_evidence():
+    caller = RecordingCaller('{"verdict":"approved"}')
+    TieredGateEvaluator(llm_caller=caller).evaluate(ReviewPacket(wp_id="A"))
+    system = caller.calls[0]["messages"][0]["content"]
+    assert "n/a (optional tool not installed)" in system
+    assert "NEVER a rejection reason" in system
+    assert "no test execution results were provided" in system
+
+
+# --------------------------------------------------------------------------- #
 # tier classification
 # --------------------------------------------------------------------------- #
 

@@ -11,6 +11,7 @@ push+poll+fix) and ``HandoffReport`` markdown.
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -40,6 +41,9 @@ from pedacito.campaign_journal import (
     prepare_resume,
 )
 from pedacito.config import Config
+
+_HAS_GIT = shutil.which("git") is not None
+gitmark = pytest.mark.skipif(not _HAS_GIT, reason="git is not installed")
 
 
 # --------------------------------------------------------------------------- #
@@ -511,3 +515,80 @@ def test_prepare_resume_planless_wp_records(tmp_path):
     assert loaded.wp_records["B"]["checkpoint_id"] is None
     assert loaded.wp_records["C"]["status"] == "applied"   # never re-run
     assert loaded.status == "pending"
+
+
+# --------------------------------------------------------------------------- #
+# CLI-11: monotonic WP timestamps
+# --------------------------------------------------------------------------- #
+
+def test_record_wp_clamps_finished_at_to_started_at(tmp_path):
+    root = _proj(tmp_path)
+    plan = _plan(root, "A")
+    journal = CampaignJournal(root, plan.campaign_id, plan=plan)
+    wp = plan.work_packages[0]
+    # A future started_at (clock skew / out-of-order events) must never let the
+    # finished_at fall earlier than it.
+    journal.wp_records["A"]["started_at"] = "2999-01-01T00:00:00Z"
+    wp.status = "applied"
+    journal.record_wp(wp)
+
+    rec = journal.wp_records["A"]
+    assert rec["finished_at"] >= rec["started_at"]
+    assert rec["finished_at"] == "2999-01-01T00:00:00Z"
+
+
+# --------------------------------------------------------------------------- #
+# CAM-07: handoff report resolves the real checked-out git branch
+# --------------------------------------------------------------------------- #
+
+def test_current_git_branch_resolves_and_detaches(tmp_path):
+    import subprocess
+    from pedacito.campaign_journal import current_git_branch
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.email", "a@b.c"], cwd=root,
+                   check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=root, check=True)
+    (root / "f.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "add", "f.txt"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=root, check=True)
+    subprocess.run(["git", "checkout", "-qb", "feature/qa"], cwd=root,
+                   check=True)
+
+    assert current_git_branch(root) == "feature/qa"
+    # A non-git directory resolves to "" (never "(none / non-git)" from a repo).
+    nongit = tmp_path / "nongit"
+    nongit.mkdir()
+    assert current_git_branch(nongit) == ""
+
+
+@gitmark
+def test_pipeline_run_resolves_git_branch_in_handoff_report(tmp_path):
+    import subprocess
+    from pedacito.campaign_journal import current_git_branch
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.email", "a@b.c"], cwd=root,
+                   check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=root, check=True)
+    (root / "f.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "add", "f.txt"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=root, check=True)
+    subprocess.run(["git", "checkout", "-qb", "feature/qa"], cwd=root,
+                   check=True)
+
+    plan = plan_campaign("g", [WorkPackage("A", target_files=["f.txt"])],
+                         project_root=root, is_git=True)
+    journal = CampaignJournal(root, plan.campaign_id, plan=plan)
+    report = PostCampaignPipeline(
+        test_command="true",
+        test_runner=lambda cmd, r: {"ok": True, "command": cmd}).run(journal)
+    assert report.is_git is True
+    assert report.branch == current_git_branch(root) == "feature/qa"
+    markdown = report.to_markdown()
+    assert "feature/qa" in markdown
+    assert "(none / non-git)" not in markdown

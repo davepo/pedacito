@@ -48,6 +48,29 @@ def test_parser_recognizes_every_campaign_action(argv, action):
     assert args.campaign_action == action
 
 
+# CLI-10: operator subcommands
+@pytest.mark.parametrize("argv,action", [
+    (["campaign", "gate", "camp_1", "WP-1", "approve"], "gate"),
+    (["campaign", "gate", "camp_1", "WP-1", "reject", "--reason", "bad"], "gate"),
+    (["campaign", "pause", "camp_1"], "pause"),
+    (["campaign", "takeover", "camp_1", "WP-1"], "takeover"),
+    (["campaign", "restore", "camp_1", "WP-1"], "restore"),
+])
+def test_parser_recognizes_operator_actions(argv, action):
+    args = build_parser().parse_args(argv)
+    assert args.cmd == "campaign"
+    assert args.campaign_action == action
+
+
+def test_campaign_cli_gate_decision_and_reason_args():
+    gate = build_parser().parse_args(
+        ["campaign", "gate", "camp_1", "WP-1", "reject", "--reason", "rewrite"])
+    assert gate.campaign_id == "camp_1"
+    assert gate.wp_id == "WP-1"
+    assert gate.decision == "reject"
+    assert gate.reason == "rewrite"
+
+
 def test_parser_campaign_flags_and_defaults():
     plan = build_parser().parse_args([
         "campaign", "plan", "Improve", "docs",
@@ -265,6 +288,64 @@ def test_campaign_plan_reads_a_markdown_spec(tmp_path, monkeypatch, capsys):
     assert by_id["WP-A"]["target_files"] == ["a.py", "b.py"]
     assert by_id["WP-A"]["test_command"] == "pytest -q a"
     assert by_id["WP-2"]["dependencies"] == ["WP-A"]
+
+
+# --------------------------------------------------------------------------- #
+# CLI-10: gate / pause / takeover / restore delegate to the cockpit
+# --------------------------------------------------------------------------- #
+
+def test_campaign_cli_operator_subcommands_end_to_end(
+        tmp_path, monkeypatch, capsys):
+    from pedacito import checkpoints
+    from pedacito.campaign_journal import load_campaign_journal
+
+    monkeypatch.chdir(tmp_path)
+    code, out, err = _run(
+        capsys, ["campaign", "plan", "op actions", "--json"])
+    assert code == 0, err
+    campaign_id = json.loads(out)["campaign_id"]
+
+    # pause -> paused
+    code, out, err = _run(
+        capsys, ["campaign", "pause", campaign_id, "--json"])
+    assert code == 0, err
+    assert json.loads(out)["status"] == "paused"
+
+    assert _run(capsys, ["campaign", "approve", campaign_id])[0] == 0
+
+    # takeover -> WP handed to the operator, campaign paused
+    code, out, err = _run(
+        capsys, ["campaign", "takeover", campaign_id, "WP-1", "--json"])
+    assert code == 0, err
+    assert json.loads(out)["takeover_wp_id"] == "WP-1"
+
+    # restore -> rolls WP-1 back to its checkpoint
+    (tmp_path / "app.py").write_text("before\n", encoding="utf-8")
+    cp = checkpoints.create_checkpoint(tmp_path, label="campaign:WP-1")
+    journal = load_campaign_journal(tmp_path, campaign_id)
+    wp = next(w for w in journal.plan.work_packages if w.wp_id == "WP-1")
+    wp.checkpoint_id = cp["id"]
+    journal.record_wp(wp)
+    journal.save()
+    (tmp_path / "app.py").write_text("after\n", encoding="utf-8")
+
+    code, out, err = _run(
+        capsys, ["campaign", "restore", campaign_id, "WP-1", "--json"])
+    assert code == 0, err
+    assert json.loads(out)["checkpoint_id"] == cp["id"]
+    assert (tmp_path / "app.py").read_text(encoding="utf-8") == "before\n"
+
+    # gate -> approve a gated package
+    journal = load_campaign_journal(tmp_path, campaign_id)
+    wp = next(w for w in journal.plan.work_packages if w.wp_id == "WP-1")
+    wp.status = "gated"
+    journal.record_wp(wp)
+    journal.save()
+
+    code, out, err = _run(
+        capsys, ["campaign", "gate", campaign_id, "WP-1", "approve", "--json"])
+    assert code == 0, err
+    assert json.loads(out)["status"] == "applied"
 
 
 # --------------------------------------------------------------------------- #
