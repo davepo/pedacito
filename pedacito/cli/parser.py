@@ -75,7 +75,7 @@ class _StoreFlagSource(argparse.Action):
         setattr(namespace, f"{self.dest}_source", option_string)
 
 
-def _add_common(p, paths_nargs="+", dest="paths"):
+def _add_common(p, paths_nargs="+", dest="paths", include_no_think: bool = True):
     """Register the flags shared by the project subcommands. `paths_nargs="?"`
     lets a command run from the current directory with no argument (rpc); the
     `tui` command uses `dest="project"` so its positional reads naturally.
@@ -108,10 +108,18 @@ def _add_common(p, paths_nargs="+", dest="paths"):
                    help="opt in to a running loopback daemon for this run")
     p.add_argument("--config", metavar="FILE", help="use this config file as well")
     p.add_argument("--profile", metavar="NAME",
-                   help="apply a [profiles.NAME] block from your config")
-    p.add_argument("--effort", choices=("default", "off", "minimal", "low", "medium",
-                                        "high", "max"), default=None,
-                   help="reasoning effort (clamped by max_effort_level)")
+                   help="apply a [profiles.NAME] block from your config "
+                        "(NAME:level sets thinking level)")
+    p.add_argument("--think", "--effort", dest="effort",
+                   choices=("default", "off", "on", "low", "medium",
+                            "high", "xhigh", "minimal", "max"), default=None,
+                   help="thinking level: default, off, on, low, medium, high, "
+                        "or xhigh (also accepts --effort / minimal / max; "
+                        "clamped by max_thinking_level)")
+    if include_no_think:
+        p.add_argument("--no-think", dest="no_think", action="store_true",
+                       default=argparse.SUPPRESS,
+                       help="alias for --think off (sets disable_thinking)")
     p.add_argument("--steps", type=int,
                    help="hard lookup limit for the gather phase; 0 = no limit "
                         "(the default)")

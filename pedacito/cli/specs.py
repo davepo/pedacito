@@ -752,7 +752,7 @@ COMMAND_SPECS = [
         grp("persona"),
     ]},
     {"name": "tui", "help": t_("cli.cmd.tui"), "args": [
-        grp("common", paths_nargs="?", dest="project"),
+        grp("common", paths_nargs="?", dest="project", include_no_think=False),
         arg(("-t", "--task"), default="",
             help="run this task immediately after the screen opens"),
         arg(("--no-apply",), dest="apply", action="store_false", default=True,
@@ -1644,8 +1644,9 @@ COMMAND_SPECS = [
     {"name": "eval", "help": t_("cli.cmd.eval"), "args": [
         arg(("--task",), action="append", default=[], metavar="ID",
             help="run only this task id; repeatable"),
-        arg(("--effort",), choices=("default", "off", "minimal", "low", "medium",
-                                    "high", "max"), default=None),
+        arg(("--think", "--effort"), dest="effort",
+            choices=("default", "off", "on", "low", "medium",
+                     "high", "xhigh", "minimal", "max"), default=None),
         arg(("--out",), metavar="FILE", help="write the JSON report here"),
         arg(("--baseline",), metavar="FILE",
             help="A/B gate: compare this run's metrics with an "

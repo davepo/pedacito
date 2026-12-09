@@ -116,8 +116,16 @@
     "help": "read-only run: plan permissions; no shell, writes, MCP, web, hooks, skills or project instructions (config and environment cannot weaken it)"
   },
   {
+    "flag": "--think LEVEL",
+    "help": "thinking level: default, off, on, low, medium, high or xhigh (alias --effort also accepts minimal/max); capped by max_thinking_level. Inline profile:level and model:level work too"
+  },
+  {
+    "flag": "--no-think",
+    "help": "alias for --think off (sets disable_thinking)"
+  },
+  {
     "flag": "--effort LEVEL",
-    "help": "reasoning effort: default, off, minimal, low, medium, high or max; capped by max_effort_level. Inline model:effort works too"
+    "help": "compatibility alias for --think: default, off, minimal, low, medium, high or max; capped by max_thinking_level / max_effort_level. Inline model:effort works too"
   },
   {
     "flag": "--sandbox-mode MODE",

@@ -312,6 +312,20 @@ def _coerce(name: str, value, path: Path | None = None):
         from .. import i18n
         if i18n.is_valid_lang(value):
             return i18n.normalize_lang(value)
+    if name in ("thinking_level", "max_thinking_level"):
+        if not isinstance(value, str):
+            raise ConfigError(
+                f"{where}{name} should be str, "
+                f"got {type(value).__name__} ({value!r})")
+        norm = value.strip().lower()
+        norm = {"minimal": "low", "max": "xhigh", "none": "off"}.get(norm, norm)
+        if name == "thinking_level" and norm == "auto":
+            norm = "default"
+        if norm not in _ENUM_FIELDS[name]:
+            raise ConfigError(
+                f"{where}{name} must be one of "
+                f"{', '.join(repr(v) for v in _ENUM_FIELDS[name])}, got {value!r}")
+        return norm
     if name in _ENUM_FIELDS:
         norm = str(value).strip().lower()
         if norm not in _ENUM_FIELDS[name]:
@@ -639,6 +653,13 @@ def load(root: Path | None = None, explicit: Path | None = None,
         profile = "default"
         origin = "implicit [profiles.default]"
     if profile:
+        inline_profile_thinking = ""
+        if profile not in profiles:
+            from .. import thinking as _thinking_mod
+            clean_profile, maybe_level = _thinking_mod.parse_inline_thinking(profile)
+            if maybe_level and clean_profile in profiles:
+                profile = clean_profile
+                inline_profile_thinking = maybe_level
         if profile not in profiles:
             known = ", ".join(sorted(profiles)) or "(none defined)"
             # XDG_CONFIG_HOME can silently redirect the user config, so say
@@ -679,6 +700,11 @@ def load(root: Path | None = None, explicit: Path | None = None,
             cfg.sources[key] = f"profile '{profile}' (via {origin}; {how})"
         cfg.active_profile = profile
         cfg.active_tier = tier
+        if inline_profile_thinking:
+            cfg.thinking_level = _coerce("thinking_level", inline_profile_thinking)
+            cfg.sources["thinking_level"] = (
+                f"{origin} ({profile}:{inline_profile_thinking})")
+            cfg._inline_profile_thinking = cfg.thinking_level
 
     # default_profile is excluded: profile selection has already happened.
     if use_env:
@@ -696,6 +722,11 @@ def load(root: Path | None = None, explicit: Path | None = None,
         if lang_alias is not None:
             cfg.language = _parse_env("language", lang_alias)
             cfg.sources["language"] = "env PEDACITO_LANG"
+
+    # Keep legacy disable_thinking aligned when thinking_level is explicitly set.
+    if cfg.sources.get("thinking_level", "default") != "default":
+        if cfg.sources.get("disable_thinking", "default") == "default":
+            cfg.disable_thinking = (cfg.thinking_level == "off")
 
     # Tiered local MoE servers (Strata/Avalon) reason before they answer:
     # floor their output budgets and pin one stream. Hosted APIs with a

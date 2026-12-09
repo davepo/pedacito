@@ -22,7 +22,7 @@ escalation guard itself lives in :meth:`pedacito.policy.PolicyEngine.evaluate_es
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 UNIFIED_MODES = ("auto-route", "ask", "task", "auto", "plan")
@@ -236,6 +236,13 @@ class IntentRouteDecision:
     router_confidence: float = 1.0
     router_latency_ms: float = 0.0
     router_fallback_reason: str = ""
+    # --- dynamic thinking policy (WP-8603a) --------------------------------
+    thinking_level: str = ""
+    thinking_requested_level: str = ""
+    thinking_clamped: bool = False
+    thinking_reason: str = ""
+    thinking_directive: str = ""
+    thinking_allow_override: bool = True
 
     @property
     def route_badge(self) -> str:
@@ -243,7 +250,7 @@ class IntentRouteDecision:
         return self.badge_label
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "pinned_mode": self.pinned_mode,
             "resolved_route": self.resolved_route,
             "badge_label": self.badge_label,
@@ -260,6 +267,16 @@ class IntentRouteDecision:
             "router_latency_ms": self.router_latency_ms,
             "router_fallback_reason": self.router_fallback_reason,
         }
+        if self.thinking_level or self.thinking_reason:
+            out["thinking_policy"] = {
+                "requested_level": self.thinking_requested_level,
+                "effective_level": self.thinking_level,
+                "clamped": bool(self.thinking_clamped),
+                "reason": self.thinking_reason,
+                "directive": self.thinking_directive,
+                "allow_override": bool(self.thinking_allow_override),
+            }
+        return out
 
 
 def normalize_mode(mode: str) -> str:
@@ -469,6 +486,38 @@ def route_intent(
         semantic_router_enabled=semantic_router_enabled,
         semantic_router_model=semantic_router_model,
         semantic_router_threshold=semantic_router_threshold)
+    try:
+        from . import thinking as thinking_mod
+        raw_model = str(getattr(cfg, "model", "") or "")
+        clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+        spec = thinking_mod.resolve_thinking_spec(
+            clean_model or raw_model,
+            base_url=str(getattr(cfg, "base_url", "") or ""),
+            provider=str(getattr(cfg, "provider", "") or ""),
+            server_kind=str(getattr(cfg, "server_kind", "") or ""),
+            cfg=cfg,
+        )
+        complexity = (
+            "complex" if decision.resolved_route in ("auto", "plan")
+            else ("routine" if decision.resolved_route == "ask" else "")
+        )
+        tdec = thinking_mod.resolve_orchestrator_thinking(
+            cfg, prompt, spec=spec, route=decision.resolved_route,
+            complexity=complexity,
+        )
+        decision = replace(
+            decision,
+            thinking_level=tdec.effective_level,
+            thinking_requested_level=tdec.requested_level,
+            thinking_clamped=tdec.clamped,
+            thinking_reason=tdec.reason,
+            thinking_directive=tdec.directive,
+            thinking_allow_override=tdec.allow_override,
+        )
+        if cfg is not None:
+            cfg._last_thinking_telemetry = tdec.to_dict()
+    except Exception:
+        pass
     try:
         from . import hybrid_routing
         cfg._last_router_telemetry = hybrid_routing.routing_snapshot(

@@ -989,26 +989,53 @@ class _ModelIO:
                 if hosted and k in llm_mod._HOSTED_SAMPLING_KEYS:
                     continue
                 payload[k] = v
-            effort = llm_mod.resolve_effective_effort(
-                cfg, inline_effort=getattr(client, "inline_effort", ""),
-                cli_effort=getattr(client, "cli_effort", ""))
-            want_off = bool(getattr(cfg, "disable_thinking", False)
-                            or effort == "off")
-            if want_off:
-                kwargs, top = llm_mod.thinking_off_fields(cfg)
-            else:
-                kwargs, top = llm_mod.effort_transport_fields(cfg, effort)
-            if kwargs:
-                current = payload.get("chat_template_kwargs")
-                merged = dict(current) if isinstance(current, dict) else {}
-                merged.update(kwargs)
-                payload["chat_template_kwargs"] = merged
-            payload.update(top)
-            if want_off and msgs:
-                suffix = llm_mod.thinking_suffix_for(cfg)
-                if suffix:
+            from .llm.thinking_wire import (
+                build_thinking_wire_for_cfg,
+                strip_unsupported_thinking_fields,
+                thinking_level_is_set,
+            )
+            wire = None
+            if thinking_level_is_set(getattr(cfg, "thinking_level", "default")):
+                wire = build_thinking_wire_for_cfg(
+                    cfg, endpoint_kind="openai_chat")
+                want_off = wire.effective_level == "off"
+                if wire.chat_template_kwargs:
+                    current = payload.get("chat_template_kwargs")
+                    merged = dict(current) if isinstance(current, dict) else {}
+                    merged.update(wire.chat_template_kwargs)
+                    payload["chat_template_kwargs"] = merged
+                payload.update(wire.top_level)
+                if wire.strip_fields:
+                    payload = strip_unsupported_thinking_fields(
+                        payload,
+                        allowed_keys=set(wire.top_level)
+                        | ({"chat_template_kwargs"} if wire.chat_template_kwargs else set()),
+                        strip_fields=wire.strip_fields,
+                    )
+                if wire.prompt_suffix and msgs:
                     llm_mod._append_message_text(
-                        msgs[-1], "\n\n" + suffix)
+                        msgs[-1], "\n\n" + wire.prompt_suffix)
+            else:
+                effort = llm_mod.resolve_effective_effort(
+                    cfg, inline_effort=getattr(client, "inline_effort", ""),
+                    cli_effort=getattr(client, "cli_effort", ""))
+                want_off = bool(getattr(cfg, "disable_thinking", False)
+                                or effort == "off")
+                if want_off:
+                    kwargs, top = llm_mod.thinking_off_fields(cfg)
+                else:
+                    kwargs, top = llm_mod.effort_transport_fields(cfg, effort)
+                if kwargs:
+                    current = payload.get("chat_template_kwargs")
+                    merged = dict(current) if isinstance(current, dict) else {}
+                    merged.update(kwargs)
+                    payload["chat_template_kwargs"] = merged
+                payload.update(top)
+                if want_off and msgs:
+                    suffix = llm_mod.thinking_suffix_for(cfg)
+                    if suffix:
+                        llm_mod._append_message_text(
+                            msgs[-1], "\n\n" + suffix)
         with contextlib.suppress(Exception):
             key = getattr(cfg, "prompt_cache_key", "") or ""
             if key:

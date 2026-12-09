@@ -100,6 +100,9 @@ _TIMELINE_FIELDS = (
     "schema_actions",
     "router_backend", "router_model", "router_route", "router_specialty",
     "router_confidence", "router_latency_ms", "router_fallback_reason",
+    "wp_id", "campaign_id", "requested_level", "effective_level",
+    "max_thinking_level", "clamped", "overridden", "allow_override",
+    "source", "directive", "thinking_category",
 )
 
 _NEXT_STEPS = {

@@ -166,15 +166,7 @@ def thinking_level_is_set(value: Any) -> bool:
 def _max_ceiling(cfg) -> str:
     """The strictest configured max level (``max_thinking_level`` /
     ``max_effort_level``), as a canonical level or ``""``."""
-    ceilings: list[str] = []
-    for cap in (getattr(cfg, "max_thinking_level", ""),
-                getattr(cfg, "max_effort_level", "")):
-        concrete = _concrete(cap)
-        if concrete:
-            ceilings.append(concrete)
-    if not ceilings:
-        return ""
-    return min(ceilings, key=_LEVEL_INDEX.get)
+    return thinking.max_thinking_ceiling(cfg)
 
 
 def _cap_to_max(level: str, cfg) -> str:

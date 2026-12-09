@@ -129,7 +129,7 @@ def routing_snapshot(telemetry=None, *, route: str = "") -> dict:
         latency_ms = round(float(t.get("router_latency_ms") or 0.0), 3)
     except (TypeError, ValueError):
         latency_ms = 0.0
-    return {
+    snap = {
         "route": str(route or t.get("resolved_route") or "")[:40],
         "specialty": str(t.get("specialty") or "")[:40],
         "backend": str(t.get("router_backend") or "")[:40],
@@ -138,6 +138,17 @@ def routing_snapshot(telemetry=None, *, route: str = "") -> dict:
         "latency_ms": latency_ms,
         "fallback_reason": str(t.get("router_fallback_reason") or "")[:80],
     }
+    tp = t.get("thinking_policy")
+    if isinstance(tp, dict) and tp:
+        snap["thinking_policy"] = {
+            "requested_level": str(tp.get("requested_level") or "")[:24],
+            "effective_level": str(tp.get("effective_level") or "")[:24],
+            "clamped": bool(tp.get("clamped")),
+            "reason": str(tp.get("reason") or "")[:200],
+            "directive": str(tp.get("directive") or "")[:200],
+            "allow_override": bool(tp.get("allow_override", True)),
+        }
+    return snap
 
 
 def last_routing(cfg) -> dict:
@@ -153,6 +164,9 @@ def last_routing(cfg) -> dict:
         if not snap:
             snap = routing_snapshot(spec)
         snap["specialty"] = str(spec.get("specialty"))[:40]
+    tp = getattr(cfg, "_last_thinking_telemetry", None)
+    if isinstance(tp, dict) and tp and "thinking_policy" not in snap:
+        snap["thinking_policy"] = dict(tp)
     return snap
 
 

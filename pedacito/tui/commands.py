@@ -88,9 +88,10 @@ Pedacito TUI commands
   /arena A:B PROMPT         run PROMPT on two contestants (profile names or
                             provider:model) in isolated sandboxes, compare
   /arena apply a|b          adopt a winner's changes (checkpointed, undoable)
-  /think [on|off]           thinking on/off (off sets disable_thinking)
-  /effort [LEVEL]           reasoning effort: default, low, medium or high
-                            (forwarded to local-moe and reasoning APIs)
+  /think [LEVEL]            thinking level: default, off, on, low, medium,
+                            high, or xhigh (no argument shows model support)
+  /effort [LEVEL]           compatibility alias for /think (default, off,
+                            minimal, low, medium, high, max)
   /mode [MODE]              execution engine: two_phase, interleaved or auto
                             (alias /exec-mode; no argument shows the active
                             and the resolved mode)
@@ -281,8 +282,10 @@ Comandos de Pedacito TUI
   /hybrid [off | PROV MOD]  ruteo híbrido: arquitecto planifica, editor edita
   /arena A:B PROMPT         comparar dos modelos en entornos aislados
   /arena apply a|b          aplicar los cambios del modelo ganador
-  /think [on|off]           activar o desactivar el razonamiento del modelo
-  /effort [NIVEL]           esfuerzo de razonamiento: default, low, medium, high
+  /think [NIVEL]            nivel de pensamiento: default, off, on, low, medium,
+                            high o xhigh (sin argumento muestra soporte del modelo)
+  /effort [NIVEL]           alias compatible de /think (default, off, minimal,
+                            low, medium, high, max)
   /mode [MODO]              motor de ejecución: two_phase, interleaved o auto
                             (alias /exec-mode; sin argumento muestra el modo
                             activo y el resuelto)
@@ -2223,8 +2226,13 @@ class CommandsMixin:
                                          False) else "ON (local only)")
         else:
             route_val = "OFF"
-        think_val = "off" if getattr(self.cfg, "disable_thinking", False) else "on"
-        effort_val = getattr(self.cfg, "reasoning_effort", "default") or "default"
+        from ..llm.thinking_wire import resolve_requested_thinking_level
+        think_val = resolve_requested_thinking_level(self.cfg)
+        effort_val = (
+            getattr(self.cfg, "thinking_level", "default")
+            if getattr(self.cfg, "thinking_level", "default") != "default"
+            else (getattr(self.cfg, "reasoning_effort", "default") or "default")
+        )
         streams_val = getattr(self.cfg, "max_concurrency", 0) or "auto"
         lines = [
             tr("title"),
@@ -2600,26 +2608,160 @@ class CommandsMixin:
                      "system")
 
     def _think(self, arg: str) -> None:
+        """`/think [default|off|on|low|medium|high|xhigh]`: inspect or set the
+        live session thinking level for the active model."""
+        from .. import thinking as thinking_mod
+        from ..llm.thinking_wire import (
+            build_thinking_wire,
+            resolve_requested_thinking_level,
+        )
+
+        raw_model = str(getattr(self.cfg, "model", "") or "")
+        clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
+        model_id = clean_model or raw_model
+        base_url = str(getattr(self.cfg, "base_url", "") or "")
+        provider = str(getattr(self.cfg, "provider", "") or "")
+        server_kind = str(getattr(self.cfg, "server_kind", "") or "")
+        card = getattr(self.cfg, "_card", None)
+        spec = thinking_mod.resolve_thinking_spec(
+            model_id, base_url=base_url, provider=provider,
+            server_kind=server_kind,
+            model_card=card if isinstance(card, dict) else None,
+            cfg=self.cfg)
+
         value = arg.strip().lower()
-        if value in ("", "toggle"):
-            self.cfg.disable_thinking = not bool(self.cfg.disable_thinking)
-        elif value in ("on", "true", "yes", "1"):
-            self.cfg.disable_thinking = False
-        elif value in ("off", "false", "no", "0"):
-            self.cfg.disable_thinking = True
-        else:
-            self._append("Usage: /think on|off", "error")
+        if not value:
+            inline_eff = (getattr(self.client, "inline_effort", "")
+                          if self.client is not None else "")
+            requested = resolve_requested_thinking_level(
+                self.cfg, inline_effort=inline_eff)
+            effective = (
+                "default" if requested == "default"
+                else (spec.clamp_level(requested)
+                      if spec.supports_thinking else requested)
+            )
+            ceiling = thinking_mod.max_thinking_ceiling(self.cfg)
+            options = spec.dropdown_options()
+            supported_txt = (
+                "N/A (non-thinking)"
+                if spec.mode == "none" or not options
+                else " | ".join(options)
+            )
+            hint_level = (
+                spec.levels[0]
+                if requested == "default" and spec.levels and not spec.ui_hint
+                else requested
+            )
+            wire = build_thinking_wire(
+                self.cfg, level=hint_level, spec=spec,
+                server_kind=server_kind, provider_id=provider)
+            hint = spec.ui_hint or wire.ui_hint
+            configured = str(getattr(self.cfg, "thinking_level", "default")
+                             or "default")
+            lines = [
+                f"Thinking: {effective} (configured: {configured})",
+                f"Model: {model_id} | mode: {spec.mode} | supported: {supported_txt}",
+            ]
+            if ceiling:
+                lines.append(f"Ceiling (max_thinking_level): {ceiling}")
+            if hint:
+                lines.append(f"Note: {hint}")
+            lines.append("Usage: /think [default|off|on|low|medium|high|xhigh]")
+            self._append("\n".join(lines), "system")
             return
+
+        if value == "toggle":
+            norm = ("on" if bool(getattr(self.cfg, "disable_thinking", False))
+                    else "off")
+        elif value == "auto":
+            norm = "default"
+        else:
+            norm = thinking_mod.normalize_level(value)
+        if norm not in thinking_mod.CANONICAL_THINKING_LEVELS:
+            self._append(
+                "Usage: /think [default|off|on|low|medium|high|xhigh]",
+                "error",
+            )
+            return
+
+        if spec.mode == "none":
+            if norm == "default":
+                self.cfg.thinking_level = "default"
+                self.cfg.disable_thinking = False
+                self.cfg.reasoning_effort = "default"
+                try:
+                    self.cfg.sources["thinking_level"] = "tui /think"
+                except Exception:
+                    pass
+                self._append(
+                    f"Thinking: default (model '{model_id}' is non-thinking; mode: none)",
+                    "system",
+                )
+                return
+            self._append(
+                f"Model '{model_id}' does not support thinking controls "
+                "(mode: none; supported: N/A (non-thinking)).",
+                "error",
+            )
+            return
+
+        if spec.mode == "always_on_levels" and norm == "off":
+            valid = ", ".join(spec.levels)
+            self._append(
+                f"Model '{model_id}' is always-thinking ({spec.mode}) and "
+                f"cannot be turned off. Valid levels: {valid}.",
+                "error",
+            )
+            return
+
+        if norm == "default":
+            capped = "default"
+            effective = "default"
+        else:
+            capped = resolve_requested_thinking_level(
+                self.cfg, thinking_level=norm)
+            effective = spec.clamp_level(capped)
+
+        if self.client is not None and hasattr(self.client, "inline_effort"):
+            self.client.inline_effort = ""
+        self.cfg.thinking_level = effective
+        self.cfg.disable_thinking = (effective == "off")
+        self.cfg.reasoning_effort = (
+            "max" if effective == "xhigh"
+            else ("default" if effective == "on" else effective)
+        )
         try:
-            self.cfg.sources["disable_thinking"] = "tui toggle"
+            self.cfg.sources["thinking_level"] = "tui /think"
+            self.cfg.sources["disable_thinking"] = "tui /think"
+            self.cfg.sources["reasoning_effort"] = "tui /think"
         except Exception:
             pass
-        self._append("Thinking: "
-                     f"{'OFF' if self.cfg.disable_thinking else 'ON'}", "system")
+
+        wire = build_thinking_wire(
+            self.cfg, level=effective, spec=spec,
+            server_kind=server_kind, provider_id=provider)
+        hint = spec.ui_hint or wire.ui_hint
+        notes: list[str] = []
+        if norm != "default" and capped != norm:
+            ceiling = thinking_mod.max_thinking_ceiling(self.cfg)
+            notes.append(f"clamped by max_thinking_level ({ceiling})")
+        elif norm != "default" and effective != capped:
+            notes.append(f"clamped to {spec.mode} spec ({effective})")
+        if hint:
+            notes.append(hint)
+        label = ("OFF" if effective == "off"
+                 else ("ON" if effective == "on" else effective))
+        msg = f"Thinking: {label} ({spec.mode})"
+        if notes:
+            msg += " \u2014 " + "; ".join(notes)
+        self._append(msg, "system")
 
     def _effort(self, arg: str) -> None:
-        """`/effort [default|off|minimal|low|medium|high|max]`: effort forwarded to
-        local-MoE runtimes and reasoning-capable hosted APIs."""
+        """`/effort [default|off|minimal|low|medium|high|max]`: compatibility
+        alias delegating to the unified thinking-level logic."""
+        from .. import thinking as thinking_mod
+        from ..llm.thinking_wire import resolve_requested_thinking_level
+
         value = arg.strip().lower()
         if not value:
             current = str(getattr(self.cfg, "reasoning_effort", "default")
@@ -2630,20 +2772,34 @@ class CommandsMixin:
             return
         if value in ("auto", "none"):
             value = "off" if value == "none" else "default"
-        if value not in ("default", "off", "minimal", "low", "medium",
-                         "high", "max"):
+        if value not in ("default", "off", "on", "minimal", "low", "medium",
+                         "high", "max", "xhigh"):
             self._append(
                 "Usage: /effort default|off|minimal|low|medium|high|max",
                 "error")
             return
         if self.client is not None:
             self.client.inline_effort = ""
-        if value != "default":
-            from ..llm.client import resolve_effective_effort
-            value = resolve_effective_effort(self.cfg, cli_effort=value)
-        self.cfg.reasoning_effort = value
+        canonical = thinking_mod.normalize_level(value)
+        if canonical == "default":
+            unified = "default"
+            legacy = "default"
+        else:
+            unified = resolve_requested_thinking_level(
+                self.cfg, thinking_level=canonical)
+            if value in ("minimal", "low", "medium", "high", "max", "off"):
+                from ..llm.client import resolve_effective_effort
+                legacy = resolve_effective_effort(self.cfg, cli_effort=value)
+            else:
+                legacy = ("max" if unified == "xhigh"
+                          else ("default" if unified == "on" else unified))
+        self.cfg.reasoning_effort = legacy
+        self.cfg.thinking_level = unified
+        self.cfg.disable_thinking = (unified == "off")
         try:
             self.cfg.sources["reasoning_effort"] = "tui /effort"
+            self.cfg.sources["thinking_level"] = "tui /effort"
+            self.cfg.sources["disable_thinking"] = "tui /effort"
         except Exception:
             pass
         klass = ""
@@ -2653,10 +2809,10 @@ class CommandsMixin:
         except Exception:
             pass
         self._append(
-            f"Reasoning effort: {value}"
+            f"Reasoning effort: {legacy}"
             + (f" ({klass})" if klass else "")
             + (" \u2014 no field is sent at default"
-               if value == "default" else
+               if legacy == "default" else
                " \u2014 sent as reasoning_effort, clamped by "
                "max_effort_level"),
             "system")
